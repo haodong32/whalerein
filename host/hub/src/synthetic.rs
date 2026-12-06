@@ -113,6 +113,8 @@ pub struct SyntheticInstanceSpec {
     pub questions: Vec<QuestionRequest>,
     #[cfg(test)]
     pub question_inventory: Option<crate::question::NativeQuestionInventory>,
+    #[cfg(test)]
+    pub question_read_error: Option<fn() -> AdapterError>,
     pub model_read: Option<crate::SessionModel>,
     pub wait_state: Option<crate::WaitState>,
     #[cfg(test)]
@@ -140,6 +142,8 @@ impl SyntheticInstanceSpec {
             questions: Vec::new(),
             #[cfg(test)]
             question_inventory: None,
+            #[cfg(test)]
+            question_read_error: None,
             model_read: None,
             wait_state: None,
             #[cfg(test)]
@@ -822,16 +826,20 @@ impl AgentConnection for SyntheticConnection {
     #[cfg(test)]
     async fn question_batches(
         &self,
-        session: &NativeSessionId,
+        _session: &NativeSessionId,
     ) -> Result<crate::question::NativeQuestionInventory, AdapterError> {
-        let mut inventory = self
-            .runtime
+        if let Some(gate) = &self.runtime.spec.read_gate {
+            gate.signal_entered();
+            gate.wait_release().await;
+        }
+        if let Some(error) = self.runtime.spec.question_read_error {
+            return Err(error());
+        }
+        self.runtime
             .spec
             .question_inventory
             .clone()
-            .ok_or(AdapterError::Unsupported)?;
-        inventory.batches.retain(|batch| &batch.session == session);
-        Ok(inventory)
+            .ok_or(AdapterError::Unsupported)
     }
 
     #[cfg(test)]
@@ -840,6 +848,22 @@ impl AgentConnection for SyntheticConnection {
         batch: &crate::question::NativeQuestionBatch,
         answers: &[crate::question::BatchAnswerItem],
     ) -> Result<ExecutionOutcome, AdapterError> {
+        match answers
+            .first()
+            .and_then(|answer| answer.selected.first())
+            .map(String::as_str)
+        {
+            Some("expired") => {
+                return Ok(ExecutionOutcome::Rejected {
+                    code: crate::types::RejectCode::Expired,
+                    detail: "native fixture expired".into(),
+                })
+            }
+            Some("transport") => {
+                return Err(AdapterError::Transport("fixture response lost".into()))
+            }
+            _ => {}
+        }
         let mut answered = self.runtime.answered.lock().unwrap();
         if !answered.insert(batch.native_id.clone()) {
             return Ok(ExecutionOutcome::Rejected {

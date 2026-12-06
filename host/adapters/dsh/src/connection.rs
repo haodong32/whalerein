@@ -859,6 +859,7 @@ impl AgentConnection for DshConnection {
                 json!({
                     "question_id": batch.native_id, "guard": batch.native_guard,
                     "answer": { "answers": answers }, "admission_receipt": true,
+                "preserve_native_selection": true,
                 }),
             )
             .await

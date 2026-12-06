@@ -447,6 +447,7 @@ async fn serve_client(socket: impl AsyncRead + AsyncWrite + Unpin, hello: Value)
             "question.answer" if params["question_id"] == "native-batch" => {
                 assert_eq!(params["expected_incarnation_id"], hello["incarnation_id"]);
                 assert_eq!(params["admission_receipt"], true);
+                assert_eq!(params["preserve_native_selection"], true);
                 assert_eq!(params["guard"], "guard");
                 assert_eq!(
                     params["answer"],

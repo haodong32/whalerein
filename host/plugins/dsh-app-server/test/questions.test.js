@@ -190,3 +190,22 @@ test('question inventory stamps are scoped to a stable collection and advance on
   assert.equal(resolved.stamp.revision, current.stamp.revision + 1)
   close()
 })
+
+test('the native selection option preserves ordinary labels and still checks approval choices', async () => {
+  const { call, capture, close, list, questions } = setup()
+  const pending = capture({})
+  const [item] = await list()
+  const answer = { answers: [{ id: questions[0].id, selected: ['Two', 'Missing', 'Two'] }] }
+  await assert.rejects(call('question.answer', { ...item, answer }), { code: ERROR.INVALID_PARAMS })
+  assert.deepEqual(await call('question.answer', { ...item, answer, preserve_native_selection: true }), { outcome: 'confirmed' })
+  assert.deepEqual(await pending, answer)
+
+  const approval = capture({ questions: [{ ...questions[0], intent: { kind: 'approval' } }] })
+  const [decision] = await list()
+  await assert.rejects(call('question.answer', {
+    ...decision, answer, preserve_native_selection: true,
+  }), { code: ERROR.INVALID_PARAMS })
+  await call('question.answer', { ...decision, answer: { answers: [{ id: questions[0].id, selected: ['One'] }] } })
+  await approval
+  close()
+})

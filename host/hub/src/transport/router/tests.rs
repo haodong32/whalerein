@@ -4424,6 +4424,46 @@ async fn a_watched_question_is_listed_and_answered() {
             custom: None,
         }],
     };
+    for (id, reply, expected) in [
+        (
+            "q-wq-empty",
+            whalerein_proto::AnswerQuestion {
+                answers: vec![],
+                ..answer_request()
+            },
+            ErrorCode::InvalidArgument,
+        ),
+        (
+            "q-wq-item",
+            whalerein_proto::AnswerQuestion {
+                answers: vec![whalerein_proto::QuestionAnswerItem {
+                    id: "different".into(),
+                    ..Default::default()
+                }],
+                ..answer_request()
+            },
+            ErrorCode::InvalidArgument,
+        ),
+        (
+            "q-wq-version",
+            whalerein_proto::AnswerQuestion {
+                expected_version: batch.version + 1,
+                ..answer_request()
+            },
+            ErrorCode::Conflict,
+        ),
+    ] {
+        let reply = query_host(
+            &router,
+            &mut device,
+            id,
+            RequestPayload {
+                payload: Some(request_payload::Payload::AnswerQuestion(reply)),
+            },
+        )
+        .await;
+        assert_eq!(reply.error_code, expected as i32);
+    }
     let answer = query(
         &router,
         &mut device,
@@ -6870,61 +6910,13 @@ async fn wait_rejects_expired_requests_and_sources_without_the_wait_capability()
 
 #[tokio::test]
 async fn native_question_batch_views_guard_a_single_recoverable_answer() {
-    use crate::question::{
-        NativeQuestionBatch, NativeQuestionInventory, NativeQuestionPhase, QuestionInventoryStamp,
-    };
     use whalerein_proto::{
         AnswerQuestion, GetCommandResult, GetQuestion, ListQuestions, QuestionAnswerItem,
         QuestionPhase,
     };
 
     let (hub, router, mut device) = fixture().await;
-    let mut source = crate::synthetic::SyntheticInstanceSpec::new(
-        "batch",
-        "Batch",
-        "batch",
-        crate::StoreKind::Isolated,
-    )
-    .with_send()
-    .with_session(crate::synthetic::session(
-        "native-batch",
-        "Batch",
-        true,
-        true,
-        None,
-    ));
-    let items = serde_json::from_value(serde_json::json!([
-        {
-            "id": "first", "question": "Pick one", "detail": "Fixture detail", "header": "Fixture header",
-            "options": [{"label": "One", "description": "First option"}], "multiSelect": false,
-            "intent": {"kind": "approval", "approve": "One", "reject": "No",
-                "subject": {"name":"Fixture","icon":"local"},
-                "display":{"question":{"en":"Display"}, "detail":{"en":"Detail"}, "approve":{"en":"Approve"}}}
-        },
-        {"id": "second", "question": "Pick two", "multiSelect": true, "options":[{"label":"A"},{"label":"B"}]}
-    ])).unwrap();
-    source.question_inventory = Some(NativeQuestionInventory {
-        stamp: QuestionInventoryStamp {
-            observation_epoch: "inventory".into(),
-            revision: 3,
-        },
-        batches: vec![NativeQuestionBatch {
-            native_id: "actual-native-batch".into(),
-            session: crate::NativeSessionId("native-batch".into()),
-            source_epoch: "broker".into(),
-            native_guard: "native-guard".into(),
-            version: 1,
-            phase: NativeQuestionPhase::Continued,
-            answerable: true,
-            questions: items,
-        }],
-    });
-    let adapter = Arc::new(SyntheticAdapter::new(vec![source]));
-    let candidate = adapter.candidate("batch").unwrap();
-    hub.register_adapter(adapter.clone()).unwrap();
-    let instance = hub.attach_candidate("synthetic", &candidate).await.unwrap();
-    hub.set_checked(&instance.public_id, true).unwrap();
-    hub.refresh_inventory(&instance.public_id).await.unwrap();
+    let adapter = attach_question_fixture(&hub, question_batch_fixture()).await;
     establish(&router, &mut device).await;
     let session = only_session(&router, &mut device).await;
 
@@ -7020,6 +7012,38 @@ async fn native_question_batch_views_guard_a_single_recoverable_answer() {
     let incomplete = query_host(&router, &mut device, "batch-incomplete", submit(incomplete)).await;
     assert_eq!(incomplete.error_code, ErrorCode::InvalidArgument as i32);
 
+    let malformed = AnswerQuestion {
+        expected_phase: QuestionPhase::QuestionSettled as i32,
+        ..answer.clone()
+    };
+    let failure = query_host(&router, &mut device, "batch-phase", submit(malformed)).await;
+    assert_eq!(failure.error_code, ErrorCode::InvalidArgument as i32);
+    let unrelated = AnswerQuestion {
+        batch_id: "00".repeat(16),
+        ..answer.clone()
+    };
+    let failure = query_host(&router, &mut device, "batch-unrelated", submit(unrelated)).await;
+    assert_eq!(failure.error_code, ErrorCode::Conflict as i32);
+    let mut expired = answer.clone();
+    expired.answers[0].selected = vec!["expired".into()];
+    let failure = query_host(
+        &router,
+        &mut device,
+        "batch-native-expired",
+        submit(expired),
+    )
+    .await;
+    assert_eq!(failure.error_code, ErrorCode::Expired as i32);
+    let mut transport = answer.clone();
+    transport.answers[0].selected = vec!["transport".into()];
+    let failure = query_host(
+        &router,
+        &mut device,
+        "batch-native-transport",
+        submit(transport),
+    )
+    .await;
+    assert_eq!(failure.error_code, ErrorCode::Unavailable as i32);
     let response = query(&router, &mut device, "batch-answer", submit(answer)).await;
     let Some(response_payload::Payload::QuestionReceipt(receipt)) = response.payload else {
         panic!("admission receipt");
@@ -7049,4 +7073,170 @@ async fn native_question_batch_views_guard_a_single_recoverable_answer() {
         Some(response_payload::Payload::QuestionReceipt(receipt))
     );
     assert_eq!(adapter.answer_count("batch"), 1);
+}
+
+fn question_batch_fixture() -> crate::synthetic::SyntheticInstanceSpec {
+    use crate::question::{
+        NativeQuestionBatch, NativeQuestionInventory, NativeQuestionPhase, QuestionInventoryStamp,
+    };
+    let mut source = crate::synthetic::SyntheticInstanceSpec::new(
+        "batch",
+        "Batch",
+        "batch",
+        crate::StoreKind::Isolated,
+    )
+    .with_send()
+    .with_session(crate::synthetic::session(
+        "native-batch",
+        "Batch",
+        true,
+        true,
+        None,
+    ));
+    let items = serde_json::from_value(serde_json::json!([
+        {
+            "id": "first", "question": "Pick one", "detail": "Fixture detail", "header": "Fixture header",
+            "options": [{"label": "One", "description": "First option"}], "multiSelect": false,
+            "intent": {"kind": "approval", "approve": "One", "reject": "No",
+                "subject": {"name":"Fixture","icon":"local"},
+                "display":{"question":{"en":"Display"}, "detail":{"en":"Detail"}, "approve":{"en":"Approve"}}}
+        },
+        {"id": "second", "question": "Pick two", "multiSelect": true, "options":[{"label":"A"},{"label":"B"}]}
+    ])).unwrap();
+    source.question_inventory = Some(NativeQuestionInventory {
+        stamp: QuestionInventoryStamp {
+            observation_epoch: "inventory".into(),
+            revision: 3,
+        },
+        batches: vec![NativeQuestionBatch {
+            native_id: "actual-native-batch".into(),
+            session: crate::NativeSessionId("native-batch".into()),
+            source_epoch: "broker".into(),
+            native_guard: "native-guard".into(),
+            version: 1,
+            phase: NativeQuestionPhase::Continued,
+            answerable: true,
+            questions: items,
+        }],
+    });
+    source
+}
+
+async fn attach_question_fixture(
+    hub: &Hub,
+    source: crate::synthetic::SyntheticInstanceSpec,
+) -> Arc<SyntheticAdapter> {
+    let adapter = Arc::new(SyntheticAdapter::new(vec![source]));
+    let candidate = adapter.candidate("batch").unwrap();
+    hub.register_adapter(adapter.clone()).unwrap();
+    let instance = hub.attach_candidate("synthetic", &candidate).await.unwrap();
+    hub.set_checked(&instance.public_id, true).unwrap();
+    hub.refresh_inventory(&instance.public_id).await.unwrap();
+    adapter
+}
+
+#[tokio::test]
+async fn a_revocation_during_native_question_resolution_prevents_mutation() {
+    use crate::question::{BatchAnswer, BatchAnswerItem, NativeQuestionPhase};
+    let (hub, router, mut device) = fixture().await;
+    let gate = crate::Gate::new();
+    let mut source = question_batch_fixture();
+    source.read_gate = Some(gate.clone());
+    let adapter = attach_question_fixture(&hub, source).await;
+    establish(&router, &mut device).await;
+    let session =
+        crate::PublicSessionId::from_hex(only_session(&router, &mut device).await).unwrap();
+    let device_id = DeviceId::parse(PHONE).unwrap();
+    gate.release();
+    let view = hub
+        .read_question_inventory(&device_id, &session)
+        .await
+        .unwrap()
+        .unwrap();
+    gate.wait_entered().await;
+    let batch = &view.inventory.batches[0];
+    let operation = crate::RoutedOperation {
+        operation_id: "revoke-during-answer".into(),
+        protocol_version: crate::CURRENT_PROTOCOL_VERSION,
+        target: crate::OperationTarget::Session(session),
+        kind: crate::OperationKind::AnswerQuestion,
+        payload: crate::OperationPayload::BatchQuestion(BatchAnswer {
+            batch_id: view.batch_id(batch),
+            source_epoch: batch.source_epoch.clone(),
+            version: batch.version,
+            digest: crate::router::question_guard(batch),
+            phase: NativeQuestionPhase::Continued,
+            answers: vec![
+                BatchAnswerItem {
+                    id: "second".into(),
+                    selected: vec!["B".into()],
+                    custom: None,
+                },
+                BatchAnswerItem {
+                    id: "first".into(),
+                    selected: vec!["One".into()],
+                    custom: None,
+                },
+            ],
+        }),
+        deadline_ms: 30_000,
+    };
+    let dispatch = hub.dispatch(&device_id, operation);
+    let revoke = async {
+        gate.wait_entered().await;
+        assert!(hub.revoke_grant(&device.grant_id, "fixture").unwrap());
+        gate.release();
+    };
+    let (result, ()) = tokio::join!(dispatch, revoke);
+    assert_eq!(result.unwrap().detail.as_deref(), Some("stale_target"));
+    assert_eq!(adapter.answer_count("batch"), 0);
+}
+
+#[tokio::test]
+async fn question_inventory_read_keeps_source_errors_and_scope_distinct() {
+    use crate::{AdapterError, HubError, NativeSessionId};
+    let errors: [(fn() -> AdapterError, fn(HubError) -> bool); 3] = [
+        (
+            || AdapterError::Unsupported,
+            |error| matches!(error, HubError::Unsupported),
+        ),
+        (
+            || AdapterError::Unauthorized,
+            |error| matches!(error, HubError::ScopeDenied),
+        ),
+        (
+            || AdapterError::Transport("fixture source failure".into()),
+            |error| matches!(error, HubError::Offline),
+        ),
+    ];
+    for (source_error, matches) in errors {
+        let (hub, router, mut device) = fixture().await;
+        let mut source = question_batch_fixture();
+        source.question_read_error = Some(source_error);
+        attach_question_fixture(&hub, source).await;
+        establish(&router, &mut device).await;
+        let session =
+            crate::PublicSessionId::from_hex(only_session(&router, &mut device).await).unwrap();
+        let device_id = DeviceId::parse(PHONE).unwrap();
+        let error = hub
+            .read_question_inventory(&device_id, &session)
+            .await
+            .err()
+            .unwrap();
+        assert!(matches(error));
+    }
+    let (hub, router, mut device) = fixture().await;
+    let mut source = question_batch_fixture();
+    source.question_inventory.as_mut().unwrap().batches[0].session =
+        NativeSessionId("foreign".into());
+    attach_question_fixture(&hub, source).await;
+    establish(&router, &mut device).await;
+    let session =
+        crate::PublicSessionId::from_hex(only_session(&router, &mut device).await).unwrap();
+    let error = hub
+        .read_question_inventory(&DeviceId::parse(PHONE).unwrap(), &session)
+        .await
+        .err()
+        .unwrap();
+    assert!(matches!(error, HubError::Adapter(_)));
 }

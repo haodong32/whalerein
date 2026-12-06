@@ -506,18 +506,29 @@ def test_native_question_open_answer_shape_probe(rust_scenario, rust_paired_devi
     pytest.param("multiple", ["Yes", "No"], None, id="multiple", marks=pytest.mark.description("A remote open answer preserves multiple selected labels accepted by native DSH.")),
     pytest.param("custom", [], "Fixture custom", id="custom", marks=pytest.mark.description("A remote open answer preserves native custom-only text.")),
 ])
-def test_native_question_remote_answer_shape_roundtrip(scenario, paired_device, shape, selected, custom):
-    session = scenario.create()
-    scenario.request("question-enable-remote-fixture")
-    scenario.request("question-start-remote-fixture", sessionId=session)
-    batch = paired_device.call("session", "question", "list", "--session", session)["batches"][0]
-    answer = scenario.directory / "answer.json"
-    answer.write_text(json.dumps({"answers": [{"id": "q1", "selected": selected, "custom": custom}]}))
-    receipt = paired_device.call("session", "question", "answer", "--session", session, "--batch", batch["batch_id"],
-        "--epoch", batch["source_epoch"], "--version", str(batch["version"]), "--digest", batch["digest"],
-        "--phase", batch["phase"], "--input", str(answer))
-    assert receipt["question_receipt"]["phase"] == "QUESTION_SETTLED"
-    assert scenario.request("question-result-remote-shape", sessionId=session) == {"selected": selected, "custom": custom}
+@pytest.mark.source_question_probe
+def test_native_question_remote_answer_shape_roundtrip(
+    rust_scenario, rust_paired_device, rust_session_id, shape, selected, custom,
+):
+    """An encrypted ordinary answer reaches the native provider with its original labels and order."""
+    scenario, device, session = rust_scenario, rust_paired_device, rust_session_id
+    values = [{"id": "q1", "selected": selected}]
+    if custom is not None:
+        values[0]["custom"] = custom
+    try:
+        facts = scenario.start_question(
+            device, session, [{"id": "q1", "question": "Fixture",
+                               "options": [{"label": "Yes"}, {"label": "No"}]}], values,
+        )
+        batch, = device.call("session", "question", "list", "--session", session)["batches"]
+        answer = scenario.directory / "answer.json"
+        answer.write_text(json.dumps({"answers": [{"id": "q1", "selected": selected, "custom": custom}]}))
+        receipt = device.call(*guarded_answer_args(session, batch, answer))
+        assert receipt["question_receipt"]["phase"] == "QUESTION_SETTLED"
+        wait(facts.is_file, timeout=5)
+        assert json.loads(facts.read_text())["answersMatch"]
+    finally:
+        scenario.model.release.set()
 
 
 @pytest.mark.timed_questions

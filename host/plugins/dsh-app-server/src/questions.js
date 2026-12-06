@@ -6,7 +6,7 @@ import {
   callSignal, cursorFor, fingerprint, readCursor, requiredString, sessionIdOf,
 } from './session-values.js'
 
-function validateAnswer(questions, value) {
+function validateAnswer(questions, value, preserveNativeSelection) {
   const answers = value?.answers
   if (!Array.isArray(answers) || answers.length !== questions.length) {
     throw rpcError(ERROR.INVALID_PARAMS, 'answer must cover every question')
@@ -24,11 +24,15 @@ function validateAnswer(questions, value) {
       }
       seen.add(answer.id)
       const offered = new Set((question.options ?? []).map(option => option.label))
-      if (new Set(answer.selected).size !== answer.selected.length ||
-          (question.multiSelect !== true && answer.selected.length > 1) ||
-          answer.selected.some(label => !offered.has(label)) ||
-          (question.intent?.kind === 'approval' &&
-            (answer.selected.length !== 1 || answer.custom !== undefined))) {
+      const approval = question.intent?.kind === 'approval'
+      const invalidSelection = new Set(answer.selected).size !== answer.selected.length ||
+        (question.multiSelect !== true && answer.selected.length > 1) ||
+        answer.selected.some(label => !offered.has(label))
+      // The Host retains the native provider's selection semantics for
+      // ordinary questions. Approval decisions still require one offered
+      // label and must never substitute free text for an explicit choice.
+      if (((!preserveNativeSelection || approval) && invalidSelection) ||
+          (approval && (answer.selected.length !== 1 || answer.custom !== undefined))) {
         throw rpcError(ERROR.INVALID_PARAMS, 'invalid question selection')
       }
       return { id: answer.id, selected: answer.selected, ...(answer.custom === undefined ? {} : { custom: answer.custom }) }
@@ -204,11 +208,12 @@ export function createQuestions(ctx, controller) {
     if (params.admission_receipt !== undefined && typeof params.admission_receipt !== 'boolean') {
       throw rpcError(ERROR.INVALID_PARAMS, 'invalid admission receipt preference')
     }
+    const preserveNativeSelection = params.preserve_native_selection === true
     const record = open.get(id)
     if (record) {
       if (!owns(record) || record.busy) return { outcome: 'already_resolved' }
       if (guard !== record.item.guard) throw rpcError(ERROR.GUARD_MISMATCH, 'question guard changed')
-      const answer = cancel ? null : validateAnswer(record.item.questions, params.answer)
+      const answer = cancel ? null : validateAnswer(record.item.questions, params.answer, preserveNativeSelection)
       const claim = new AbortController()
       const signal = callSignal(client, claim)
       let iterator
@@ -253,7 +258,7 @@ export function createQuestions(ctx, controller) {
     if (owner === null) throw rpcError(ERROR.UNAVAILABLE, 'continued question has no live agent')
     const owned = item(sessionId, callId, current.state, current.questions, owner)
     if (owned.guard !== guard) throw rpcError(ERROR.GUARD_MISMATCH, 'question agent changed')
-    const answer = validateAnswer(current.questions, params.answer)
+    const answer = validateAnswer(current.questions, params.answer, preserveNativeSelection)
     client.signal.throwIfAborted()
     if (!await service.answer(agent, callId, answer)) return { outcome: 'already_resolved' }
     // Native admission enqueues the reply; the Agent can commit it later.
