@@ -20,6 +20,11 @@ use whalerein_hub::{
     WaitReason, WaitState, WatchStream,
 };
 
+use whalerein_hub::question::{
+    BatchAnswerItem, NativeQuestionBatch, NativeQuestionInventory, NativeQuestionPhase,
+    QuestionInventoryStamp,
+};
+
 use crate::discovery::Instance;
 use crate::events::{content_blocks, live_from_native_frame, Projection};
 use crate::protocol::{
@@ -79,6 +84,7 @@ struct Queue {
 
 #[derive(Deserialize)]
 struct QuestionList {
+    stamp: Option<QuestionInventoryStamp>,
     availability: String,
     items: Vec<QuestionItem>,
 }
@@ -136,9 +142,21 @@ impl DshConnection {
         if !self.hello.supports("question.list") {
             return Ok(Vec::new());
         }
-        let response: QuestionList = self.call("question.list", session_filter(session)).await?;
+        Ok(self.question_inventory(session, false).await?.items)
+    }
+
+    async fn question_inventory(
+        &self,
+        session: Option<&NativeSessionId>,
+        normalize_admission: bool,
+    ) -> Result<QuestionList, AdapterError> {
+        let mut params = session_filter(session);
+        if normalize_admission {
+            params["normalize_admission"] = json!(true);
+        }
+        let response: QuestionList = self.call("question.list", params).await?;
         match response.availability.as_str() {
-            "available" => Ok(response.items),
+            "available" => Ok(response),
             "unsupported" => Err(AdapterError::Unsupported),
             _ => Err(AdapterError::Transport(
                 "DSH question inventory is unavailable".into(),
@@ -769,6 +787,95 @@ impl AgentConnection for DshConnection {
                     })
             })
             .collect())
+    }
+
+    fn supports_question_batches(&self) -> bool {
+        self.hello.supports("question.list_stamp")
+            && self.hello.supports("question.answer_admission")
+    }
+
+    async fn question_batches(
+        &self,
+        session: &NativeSessionId,
+    ) -> Result<NativeQuestionInventory, AdapterError> {
+        let response = self.question_inventory(Some(session), true).await?;
+        let invalid = || AdapterError::Protocol("invalid DSH question inventory".into());
+        let stamp = response
+            .stamp
+            .filter(|stamp| !stamp.observation_epoch.is_empty())
+            .ok_or_else(invalid)?;
+        let batches = response
+            .items
+            .into_iter()
+            .map(|item| {
+                let phase = match item.state.as_str() {
+                    "open" => NativeQuestionPhase::Open,
+                    "continued" => NativeQuestionPhase::Continued,
+                    "reply_queued" => NativeQuestionPhase::ReplyQueued,
+                    _ => return Err(invalid()),
+                };
+                if item.session_id != session.0
+                    || item.question_id.is_empty()
+                    || item.guard.is_empty()
+                {
+                    return Err(invalid());
+                }
+                Ok(NativeQuestionBatch {
+                    native_id: item.question_id,
+                    session: session.clone(),
+                    source_epoch: item
+                        .source_epoch
+                        .filter(|epoch| !epoch.is_empty())
+                        .ok_or_else(invalid)?,
+                    native_guard: item.guard,
+                    version: u64::try_from(item.version).map_err(|_| invalid())?,
+                    answerable: item.answerable.ok_or_else(invalid)?,
+                    phase,
+                    questions: item.questions,
+                })
+            })
+            .collect::<Result<_, _>>()?;
+        Ok(NativeQuestionInventory { stamp, batches })
+    }
+
+    async fn answer_question_batch(
+        &self,
+        batch: &NativeQuestionBatch,
+        answers: &[BatchAnswerItem],
+    ) -> Result<ExecutionOutcome, AdapterError> {
+        let expected = match batch.phase {
+            NativeQuestionPhase::Open => "confirmed",
+            NativeQuestionPhase::Continued => "reply_queued",
+            NativeQuestionPhase::ReplyQueued => {
+                return Ok(reject(
+                    RejectCode::Conflict,
+                    "question reply already queued",
+                ))
+            }
+        };
+        let value = match self
+            .mutate(
+                "question.answer",
+                json!({
+                    "question_id": batch.native_id, "guard": batch.native_guard,
+                    "answer": { "answers": answers }, "admission_receipt": true,
+                }),
+            )
+            .await
+        {
+            Ok(value) => value,
+            Err(outcome) => return Ok(outcome),
+        };
+        if value["outcome"] == expected {
+            return Ok(confirm("question answer"));
+        }
+        Ok(match value["outcome"].as_str() {
+            Some("already_resolved" | "rejected") => {
+                reject(RejectCode::Conflict, "question is no longer answerable")
+            }
+            Some("expired") => reject(RejectCode::Expired, "question expired"),
+            _ => uncertain("DSH did not confirm the requested question answer"),
+        })
     }
 
     async fn execute(&self, command: NativeCommand) -> Result<ExecutionOutcome, AdapterError> {

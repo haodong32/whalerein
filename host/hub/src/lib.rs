@@ -18,6 +18,7 @@ pub mod inventory;
 pub mod isolation;
 pub mod lock;
 pub mod observe;
+pub mod question;
 pub mod registry;
 pub mod router;
 pub mod runtime;

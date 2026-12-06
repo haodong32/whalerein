@@ -389,7 +389,7 @@ export function createSessions(ctx, { pendingQueueEnabled = true } = {}) {
     registered.some(method => method.startsWith(`${group}.`)))
   if (methods['session.wait']) capabilities.push('session.wait_ids')
   if (methods['session.history']) capabilities.push('session.history_forward')
-  if (methods['question.answer']) capabilities.push('question.answer_admission')
+  if (methods['question.answer']) capabilities.push('question.answer_admission', 'question.list_stamp')
   const live = Boolean(methods['session.watch'])
   return {
     methods,

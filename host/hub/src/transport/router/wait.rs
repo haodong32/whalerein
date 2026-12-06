@@ -286,11 +286,6 @@ impl HostRouter {
     }
 }
 
-fn parse_session(id: String) -> Result<crate::PublicSessionId, (ErrorCode, String)> {
-    crate::PublicSessionId::from_hex(id)
-        .map_err(|_| (ErrorCode::InvalidArgument, "invalid session id".into()))
-}
-
 // The encrypted payload identifies a source failure without exposing its
 // diagnostic or treating it as a device or channel denial.
 fn sealed_source_error(error: HubError) -> ResponsePayload {

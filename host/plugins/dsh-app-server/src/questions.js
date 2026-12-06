@@ -53,6 +53,7 @@ export function createQuestions(ctx, controller) {
   }
 
   const open = new Map()
+  const inventories = new Map()
   const owners = new WeakMap()
   const epoch = randomUUID()
   let closed = false
@@ -78,9 +79,9 @@ export function createQuestions(ctx, controller) {
       session_id: sessionId,
       call_id: callId,
       source_epoch: epoch,
-      answerable: owner !== null,
+      answerable: owner !== null && state !== 'reply_queued',
       guard: fingerprint([epoch, questionId, state, questions, owner]),
-      version: 1,
+      version: state === 'reply_queued' ? 2 : 1,
       state,
       questions,
     }
@@ -136,22 +137,47 @@ export function createQuestions(ctx, controller) {
     return value.values.userQuestions
   }
 
-  async function listSession(sessionId, signal) {
+  async function listSession(sessionId, signal, normalizeAdmission = false) {
     const view = await projected(sessionId, signal)
     const captures = [...open.values()].filter(record => record.item.session_id === sessionId && owns(record))
-    const owner = ownerId(agents.get(sessionId))
+    const agent = agents.get(sessionId)
+    const owner = ownerId(agent)
+    const queued = normalizeAdmission && owner !== null
+      ? new Set([...agent.inbox.nextTurn, ...agent.inbox.nextStep]
+        .filter(message => message.source?.kind === 'user-question-reply')
+        .map(message => message.source.callId))
+      : new Set()
     const items = captures.map(record => record.item)
     const calls = new Set(items.map(item => item.call_id))
     for (const question of view.active) {
       if (calls.has(question.callId)) continue
       if (question.state === 'continued') {
-        items.push(item(sessionId, question.callId, question.state, question.questions, owner))
+        const state = queued.has(question.callId) ? 'reply_queued' : question.state
+        items.push(item(sessionId, question.callId, state, question.questions, owner))
       }
     }
     return items
   }
 
+  // An observation stamp tracks the collection. Answer guards still bind
+  // each batch to its live native owner. Retiring an idle collection entry
+  // gives its next observation a new epoch so revisions cannot go backwards.
+  function stamp(sessionId, items) {
+    const signature = fingerprint(items.map(item => [item.question_id, item.guard, item.answerable]))
+    const previous = inventories.get(sessionId)
+    const current = previous ?? { epoch: randomUUID(), revision: 0, signature: null }
+    if (current.signature !== signature) {
+      current.revision++
+      current.signature = signature
+    }
+    inventories.delete(sessionId)
+    inventories.set(sessionId, current)
+    if (inventories.size > 512) inventories.delete(inventories.keys().next().value)
+    return { observation_epoch: current.epoch, revision: current.revision }
+  }
+
   async function list(params, client) {
+    const normalizeAdmission = params.normalize_admission === true
     let sessionIds
     if (params.session_id !== undefined) {
       sessionIds = [sessionIdOf(params)]
@@ -163,13 +189,13 @@ export function createQuestions(ctx, controller) {
     const items = []
     for (const sessionId of new Set(sessionIds)) {
       try {
-        items.push(...await listSession(sessionId, client.signal))
+        items.push(...await listSession(sessionId, client.signal, normalizeAdmission))
       } catch (error) {
         if (error?.code === ERROR.NOT_FOUND && params.session_id !== undefined) throw error
         return { availability: 'unavailable', items }
       }
     }
-    return { availability: 'available', items }
+    return { availability: 'available', items, stamp: stamp(JSON.stringify([params.session_id ?? null, normalizeAdmission]), items) }
   }
 
   async function resolve(params, client, cancel) {

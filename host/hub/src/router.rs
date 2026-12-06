@@ -55,7 +55,9 @@ use crate::types::{
 };
 use crate::util::{now_unix_ms, random_hex};
 
+mod question;
 mod wait;
+pub(crate) use question::{question_guard, RoutedQuestionInventory};
 mod watch;
 
 /// Hub configuration.
@@ -142,6 +144,7 @@ pub enum OperationPayload {
         public_id: PublicQuestionId,
         answer: QuestionAnswer,
     },
+    BatchQuestion(crate::question::BatchAnswer),
     QueueEdit {
         item: String,
         text: String,
@@ -1888,13 +1891,21 @@ impl Hub {
                 );
             }
         }
+        let uses_question_alias = match &operation.payload {
+            OperationPayload::Question { .. } => true,
+            OperationPayload::BatchQuestion(answer) => self
+                .store
+                .question_by_public(&authority, answer.batch_id.as_str())?
+                .is_some(),
+            _ => false,
+        };
         match operation.kind {
             OperationKind::Approve => {
                 return self
                     .dispatch_approval(&binding, &grant, &operation, &digest, &resolved)
                     .await
             }
-            OperationKind::AnswerQuestion => {
+            OperationKind::AnswerQuestion if uses_question_alias => {
                 return self
                     .dispatch_answer(&binding, &grant, &operation, &digest, &resolved)
                     .await
@@ -1978,9 +1989,26 @@ impl Hub {
             }
         };
         let deadline = self.isolation.deadline(operation.deadline_ms);
-        let outcome = self
-            .invoke(&authority, &operation, &resolved, &attached, deadline)
-            .await;
+        let outcome = match (&operation.payload, resolved.session.as_ref()) {
+            (OperationPayload::BatchQuestion(answer), Some(session)) => {
+                let call = self.answer_batch(
+                    &binding,
+                    device,
+                    &grant,
+                    &resolved.instance,
+                    session,
+                    &attached,
+                    answer,
+                );
+                tokio::time::timeout(deadline, call)
+                    .await
+                    .unwrap_or_else(|_| NativeCallOutcome::Unknown("deadline exceeded".into()))
+            }
+            _ => {
+                self.invoke(&authority, &operation, &resolved, &attached, deadline)
+                    .await
+            }
+        };
         drop(permit);
         let receipt = self.finish_native(
             &authority,
@@ -2555,7 +2583,26 @@ impl Hub {
     ) -> HubResult<OperationReceipt> {
         let authority = binding.authority.as_str();
         let (public_id, answer) = match &operation.payload {
-            OperationPayload::Question { public_id, answer } => (public_id, answer),
+            OperationPayload::Question { public_id, answer } => (public_id, answer.clone()),
+            OperationPayload::BatchQuestion(batch) => {
+                let [item] = batch.answers.as_slice() else {
+                    return Err(HubError::InvalidRequest(
+                        "a single-item source requires one answer".into(),
+                    ));
+                };
+                if item.id != batch.batch_id.as_str() {
+                    return Err(HubError::InvalidRequest(
+                        "answer belongs to another question".into(),
+                    ));
+                }
+                (
+                    &batch.batch_id,
+                    QuestionAnswer {
+                        selected: item.selected.clone(),
+                        free_text: item.custom.clone(),
+                    },
+                )
+            }
             _ => {
                 return Err(HubError::InvalidRequest(
                     "question payload is missing".into(),
@@ -2598,6 +2645,31 @@ impl Hub {
                 Some(&resolved.instance.incarnation),
             );
         }
+        if let OperationPayload::BatchQuestion(batch) = &operation.payload {
+            let expected = question_digest(&alias.public_id, alias.version);
+            if batch.source_epoch != format!("questions:{}", session.public_id)
+                || batch.version != alias.version as u64
+                || batch.phase != crate::question::NativeQuestionPhase::Open
+                || !bool::from(
+                    expected
+                        .as_bytes()
+                        .ct_eq(hex::encode(&batch.digest).as_bytes()),
+                )
+            {
+                return self.record_terminal(
+                    authority,
+                    grant,
+                    operation,
+                    digest,
+                    JournalState::Rejected,
+                    Some(RejectCode::Conflict),
+                    "conflict",
+                    Some(&resolved.instance.public_id),
+                    Some(&session.public_id),
+                    Some(&resolved.instance.incarnation),
+                );
+            }
+        }
         if alias.answered {
             return self.deny_error(
                 authority,
@@ -2622,7 +2694,7 @@ impl Hub {
                 Some(&resolved.instance.incarnation),
             );
         }
-        let answer = normalize_answer(&alias.options, answer);
+        let answer = normalize_answer(&alias.options, &answer);
         if !valid_answer(
             &alias.options,
             alias.allows_free_text,
@@ -2704,11 +2776,12 @@ impl Hub {
             native_guard: alias.native_guard.clone(),
         };
         let deadline = self.isolation.deadline(operation.deadline_ms);
-        let call = attached
-            .connection
-            .answer_question(&request, answer.clone());
+        let call = attached.connection.answer_question(&request, answer);
         let outcome = match tokio::time::timeout(deadline, call).await {
             Err(_) => NativeCallOutcome::Unknown("deadline exceeded".into()),
+            Ok(Ok(crate::ExecutionOutcome::Confirmed(_))) => {
+                question::question_outcome(public_id, crate::question::QuestionAnswerPhase::Settled)
+            }
             Ok(Ok(outcome)) => NativeCallOutcome::from(outcome),
             Ok(Err(error)) => NativeCallOutcome::from_error(error),
         };
@@ -3434,7 +3507,7 @@ fn payload_matches(kind: &OperationKind, payload: &OperationPayload) -> bool {
             | (OperationKind::Approve, OperationPayload::Approval { .. })
             | (
                 OperationKind::AnswerQuestion,
-                OperationPayload::Question { .. }
+                OperationPayload::Question { .. } | OperationPayload::BatchQuestion(_)
             )
             | (OperationKind::QueueEdit, OperationPayload::QueueEdit { .. })
             | (

@@ -547,34 +547,44 @@ def test_native_question_continued_replaced_root(scenario, paired_device):
     assert paired_device.call(*args(new))["question_receipt"]["phase"] == "QUESTION_REPLY_QUEUED"
 
 
+def guarded_answer_args(session, batch, answer):
+    return (
+        "session", "question", "answer", "--session", session, "--batch", batch["batch_id"],
+        "--epoch", batch["source_epoch"], "--version", str(batch["version"]),
+        "--digest", batch["digest"], "--phase", batch["phase"], "--input", str(answer),
+    )
+
+
 @pytest.mark.timed_questions
-def test_native_question_continued_remote_without_projection_override(scenario, paired_device):
-    """A native continued projection is remotely answerable and visibly queued without replacing its projection logic."""
-    assert scenario.request("question-enable-continued-subclass-fixture")["enabled"]
-    session = scenario.create()
+def test_native_question_continued_remote_without_projection_override(rust_scenario, rust_paired_device, rust_session_id):
+    """The encrypted client reports the actual admission of the native continued answer."""
+    scenario, device, session = rust_scenario, rust_paired_device, rust_session_id
+    native = scenario.only_native_session()
     scenario.model.plan("question", hold=True)
-    scenario.request("start", sessionId=session)
-    wait(lambda: scenario.model.calls >= 2, timeout=15, process=scenario.native)
-    wait(lambda: scenario.request("question-projected", sessionId=session)["phases"] == ["QUESTION_CONTINUED"], timeout=5, process=scenario.native)
-    batch = paired_device.call("session", "question", "list", "--session", session)["batches"][0]
-    assert batch["phase"] == "QUESTION_CONTINUED" and batch["answerable"]
-    answer = scenario.directory / "answer.json"
-    answer.write_text(json.dumps({"answers": [{"id": "q1", "selected": ["Yes"]}]}))
-    args = ["session", "question", "answer", "--session", session, "--batch", batch["batch_id"], "--epoch", batch["source_epoch"],
-        "--version", str(batch["version"]), "--digest", batch["digest"], "--phase", batch["phase"], "--input", str(answer)]
-    assert paired_device.call(*args)["question_receipt"]["phase"] == "QUESTION_REPLY_QUEUED"
-    queued = paired_device.call("session", "question", "list", "--session", session)["batches"][0]
-    assert queued["phase"] == "QUESTION_REPLY_QUEUED" and not queued["answerable"]
-    assert queued["version"] > batch["version"] and queued["digest"] != batch["digest"]
-    code, result = paired_device.invoke(*args, success=False)
-    # A batch that is already reply_queued is an unanswerable phase; the
-    # retained CLI contract classifies that as an input error, not a stale
-    # conflict. The native arbitration still reports REPLY_QUEUED downstream.
-    assert code == 2 and result[-1]["error"]["code"] == "invalid_argument"
-    assert "not answerable" in result[-1]["error"]["message"]
-    assert scenario.request("question-continued-duplicate", sessionId=session)["code"] == "REPLY_QUEUED"
-    scenario.model.release.set()
-    wait(lambda: paired_device.call("session", "question", "list", "--session", session)["batches"] == [], timeout=15, process=scenario.native)
+    try:
+        device.send_confirmed(session, "synthetic remote continuation", delivery="start-if-idle")
+        wait(lambda: scenario.model.calls >= 2, timeout=15)
+        wait(lambda: continued_question(scenario, native), timeout=5)
+        native_batch = continued_question(scenario, native)
+        batch, = device.call("session", "question", "list", "--session", session)["batches"]
+        assert batch["phase"] == "QUESTION_CONTINUED" and batch["answerable"]
+        answer = scenario.directory / "answer.json"
+        answer.write_text(json.dumps({"answers": [{"id": "q1", "selected": ["Yes"]}]}))
+        args = guarded_answer_args(session, batch, answer)
+        assert device.call(*args)["question_receipt"]["phase"] == "QUESTION_REPLY_QUEUED"
+        queued, = device.call("session", "question", "list", "--session", session)["batches"]
+        assert queued["batch_id"] == batch["batch_id"]
+        assert queued["phase"] == "QUESTION_REPLY_QUEUED" and not queued["answerable"]
+        assert queued["version"] > batch["version"] and queued["digest"] != batch["digest"]
+        code, result = device.invoke(*args, success=False)
+        assert code == 2 and result[-1]["error"]["code"] == "invalid_argument"
+        assert "not answerable" in result[-1]["error"]["message"]
+        with pytest.raises(subprocess.CalledProcessError) as duplicate:
+            scenario.request("question.answer", **continued_answer_params(native_batch))
+        assert "probe failed: -32003 " in duplicate.value.stderr
+    finally:
+        scenario.model.release.set()
+    wait(lambda: device.call("session", "question", "list", "--session", session)["batches"] == [], timeout=15)
 
 
 def test_native_question_two_remote_providers_and_reused_call(scenario, paired_device):
@@ -695,32 +705,37 @@ def test_native_question_multiple_answers_are_atomic_and_preserve_labels(scenari
 
 
 @pytest.mark.timed_questions
-def test_native_question_multiple_continued_answers_are_atomic(scenario, paired_device):
-    """A native continued multi-question batch rejects incomplete answers and queues one complete answer."""
-    assert scenario.request("question-enable-continued-subclass-fixture")["enabled"]
-    session = scenario.create()
+def test_native_question_multiple_continued_answers_are_atomic(rust_scenario, rust_paired_device, rust_session_id):
+    """An incomplete or ill-scoped answer queues nothing. A valid batch queues once in submitted order."""
+    scenario, device, session = rust_scenario, rust_paired_device, rust_session_id
+    native = scenario.only_native_session()
     scenario.model.plan("question-multiple", hold=True)
-    scenario.request("start", sessionId=session)
     try:
-        wait(lambda: scenario.model.calls >= 2, timeout=15, process=scenario.native)
-        wait(lambda: scenario.request("question-projected", sessionId=session)["phases"] == ["QUESTION_CONTINUED"], timeout=5, process=scenario.native)
-        batch = paired_device.call("session", "question", "list", "--session", session)["batches"][0]
+        device.send_confirmed(session, "synthetic multiple continued questions", delivery="start-if-idle")
+        wait(lambda: scenario.model.calls >= 2, timeout=15)
+        wait(lambda: continued_question(scenario, native), timeout=5)
+        raw = continued_question(scenario, native)
+        batch, = device.call("session", "question", "list", "--session", session)["batches"]
         assert [(q["id"], q["multi_select"]) for q in batch["questions"]] == [("q1", True), ("q2", False)]
         answer = scenario.directory / "multiple-continued-answer.json"
-        args = ["session", "question", "answer", "--session", session, "--batch", batch["batch_id"], "--epoch", batch["source_epoch"],
-                "--version", str(batch["version"]), "--digest", batch["digest"], "--phase", batch["phase"], "--input", str(answer)]
-        for values in [[{"id": "q1", "selected": ["A"]}],
-                       [{"id": "q1", "selected": []}, {"id": "q1", "selected": []}],
-                       [{"id": "q1", "selected": []}, {"id": "other", "selected": []}]]:
+        args = guarded_answer_args(session, batch, answer)
+        for values in [
+            [{"id": "q1", "selected": ["A"]}],
+            [{"id": "q1", "selected": []}, {"id": "q1", "selected": []}],
+            [{"id": "q1", "selected": []}, {"id": "other", "selected": []}],
+        ]:
             answer.write_text(json.dumps({"answers": values}))
-            code, result = paired_device.invoke(*args, success=False)
+            code, result = device.invoke(*args, success=False)
             assert code != 0 and result[-1]["error"]["code"] == "invalid_argument"
-            assert scenario.request("question-continued-status", sessionId=session) == {"continued": 1, "queued": 0}
-        answer.write_text(json.dumps({"answers": [{"id": "q2", "selected": ["No"], "custom": "Fixture custom"},
-                                                    {"id": "q1", "selected": ["B", "A"]}]}))
-        assert paired_device.call(*args)["question_receipt"]["phase"] == "QUESTION_REPLY_QUEUED"
-        assert scenario.request("question-continued-status", sessionId=session) == {"continued": 1, "queued": 1}
-        assert scenario.request("question-continued-multi-proof", sessionId=session) == {"oneReply": True, "answerMatches": True}
+            assert continued_question(scenario, native) == raw
+            assert scenario.request("session.state", session_id=native)["state"]["queue"] == []
+        values = [{"id": "q2", "selected": ["No"], "custom": "Fixture custom"}, {"id": "q1", "selected": ["B", "A"]}]
+        answer.write_text(json.dumps({"answers": values}))
+        assert device.call(*args)["question_receipt"]["phase"] == "QUESTION_REPLY_QUEUED"
+        assert continued_question(scenario, native) == raw
+        entry, = scenario.request("session.state", session_id=native)["state"]["queue"]
+        queued_answer = json.loads(entry["content"][0]["text"])
+        assert queued_answer["answers"] == values
     finally:
         scenario.model.release.set()
-    wait(lambda: scenario.request("question-projected", sessionId=session)["count"] == 0, timeout=15, process=scenario.native)
+    wait(lambda: device.call("session", "question", "list", "--session", session)["batches"] == [], timeout=15)

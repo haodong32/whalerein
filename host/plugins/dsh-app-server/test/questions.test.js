@@ -137,13 +137,17 @@ test('batch validation leaves the answer order and exact selections with the sou
 })
 
 test('a continued reply can confirm queue admission while the native projection stays open', async () => {
-  const { answer, call, close, list, questions, view, userQuestions } = setup()
+  const { agent, answer, call, close, list, questions, view, userQuestions } = setup()
   view.active.push({ callId: 'pending-native-call', questions, state: 'continued' })
-  const [item] = await list()
+  agent.inbox = { nextTurn: [], nextStep: [] }
+  const read = () => call('question.list', { session_id: 'fixture', normalize_admission: true })
+  const before = await read()
+  const [item] = before.items
   let queued
   userQuestions.answer = (_agent, _callId, value) => {
     if (queued) throw Object.assign(new Error('private fixture detail'), { code: 'REPLY_QUEUED' })
     queued = value
+    agent.inbox.nextStep.push({ source: { kind: 'user-question-reply', callId: 'pending-native-call' } })
     return true
   }
   const params = { ...item, answer, admission_receipt: true }
@@ -151,8 +155,38 @@ test('a continued reply can confirm queue admission while the native projection 
   assert.deepEqual(queued, answer)
   assert.deepEqual(view.settled, [])
   assert.deepEqual(await list(), [item])
+  const after = await read()
+  const [admitted] = after.items
+  assert.equal(after.stamp.revision, before.stamp.revision + 1)
+  assert.equal(admitted.question_id, item.question_id)
+  assert.equal(admitted.state, 'reply_queued')
+  assert.equal(admitted.answerable, false)
+  assert.ok(admitted.version > item.version)
+  assert.notEqual(admitted.guard, item.guard)
   await assert.rejects(call('question.answer', params), {
     code: ERROR.ALREADY_RESOLVED, message: 'native request already resolved',
   })
+  close()
+})
+
+test('question inventory stamps are scoped to a stable collection and advance on mutation', async () => {
+  const { answer, call, capture, close } = setup()
+  const read = () => call('question.list', { session_id: 'fixture' })
+  const initial = await read()
+  assert.deepEqual(await read(), initial)
+  const question = capture({})
+  const current = await read()
+  assert.equal(current.stamp.observation_epoch, initial.stamp.observation_epoch)
+  assert.equal(current.stamp.revision, initial.stamp.revision + 1)
+  assert.notEqual(current.stamp.observation_epoch, current.items[0].source_epoch)
+  const aggregate = await call('question.list')
+  assert.notEqual(aggregate.stamp.observation_epoch, current.stamp.observation_epoch)
+  assert.deepEqual(await read(), current)
+  await call('question.answer', { ...current.items[0], answer })
+  await question
+  const resolved = await read()
+  assert.deepEqual(resolved.items, [])
+  assert.equal(resolved.stamp.observation_epoch, current.stamp.observation_epoch)
+  assert.equal(resolved.stamp.revision, current.stamp.revision + 1)
   close()
 })

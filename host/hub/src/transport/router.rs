@@ -19,6 +19,7 @@ mod attachments;
 mod handshake;
 mod owner;
 mod pairing;
+mod question;
 mod wait;
 mod watch;
 
@@ -2181,7 +2182,7 @@ impl HostRouter {
             request_payload::Payload::ListQuestions(list) => {
                 self.list_questions(device, list).await
             }
-            request_payload::Payload::GetQuestion(get) => self.get_question(device, get),
+            request_payload::Payload::GetQuestion(get) => self.get_question(device, get).await,
             request_payload::Payload::GetApproval(get) => self.get_approval(device, get),
             other => match other {
                 request_payload::Payload::OpenAttachment(open) => {
@@ -2191,35 +2192,6 @@ impl HostRouter {
                 other => self.operation(request, device, other).await,
             },
         }
-    }
-
-    async fn list_questions(
-        &self,
-        device: &DeviceId,
-        request: whalerein_proto::ListQuestions,
-    ) -> Result<ResponsePayload, (ErrorCode, String)> {
-        let session = PublicSessionId::from_hex(&request.session_id)
-            .map_err(|_| (ErrorCode::InvalidArgument, "invalid session id".into()))?;
-        let questions = self
-            .hub
-            .questions(device, Some(&session))
-            .map_err(hub_error)?;
-        let stamp = question_stamp(session.as_str());
-        let batches = questions
-            .into_iter()
-            .map(|question| question_batch(question, &stamp))
-            .collect();
-        Ok(ResponsePayload {
-            payload: Some(response_payload::Payload::QuestionPage(
-                whalerein_proto::QuestionPage {
-                    batches,
-                    next_cursor: String::new(),
-                    stamp: Some(stamp),
-                    complete: true,
-                },
-            )),
-            ..Default::default()
-        })
     }
 
     fn get_command_result(
@@ -2271,6 +2243,13 @@ impl HostRouter {
             // successful create/fork look unconfirmed to the caller.
             lifecycle_result_payload(&row)
                 .or_else(|| {
+                    if row.kind != OperationKind::AnswerQuestion.wire_code() {
+                        return None;
+                    }
+                    let result = serde_json::from_str(row.result.as_deref()?).ok()?;
+                    question::receipt_payload(&result).map(|response| response.encode_to_vec())
+                })
+                .or_else(|| {
                     if row.kind != OperationKind::SetModel.wire_code() {
                         return None;
                     }
@@ -2301,23 +2280,6 @@ impl HostRouter {
                     error_code: error_code as i32,
                 },
             )),
-            ..Default::default()
-        })
-    }
-
-    fn get_question(
-        &self,
-        device: &DeviceId,
-        request: whalerein_proto::GetQuestion,
-    ) -> Result<ResponsePayload, (ErrorCode, String)> {
-        let id = PublicQuestionId::from_hex(&request.batch_id)
-            .map_err(|_| (ErrorCode::InvalidArgument, "invalid question id".into()))?;
-        let question = self.hub.question(device, &id).map_err(hub_error)?;
-        let stamp = question_stamp(&request.session_id);
-        Ok(ResponsePayload {
-            payload: Some(response_payload::Payload::QuestionBatch(question_batch(
-                question, &stamp,
-            ))),
             ..Default::default()
         })
     }
@@ -2968,10 +2930,6 @@ impl HostRouter {
         let is_model_selection = kind == OperationKind::SetModel;
         let is_create = kind == OperationKind::CreateSession;
         let is_fork = kind == OperationKind::Fork;
-        let answer_batch = match &payload {
-            OperationPayload::Question { public_id, .. } => Some(public_id.as_str().to_string()),
-            _ => None,
-        };
         let operation = RoutedOperation {
             operation_id: if request.command_id.is_empty() {
                 request.request_id.clone()
@@ -3046,16 +3004,10 @@ impl HostRouter {
                     return self.history_response(&receipt, device.as_str(), read);
                 }
                 if is_answer {
-                    if let Some(batch_id) = answer_batch {
-                        return Ok(ResponsePayload {
-                            payload: Some(response_payload::Payload::QuestionReceipt(
-                                whalerein_proto::QuestionReceipt {
-                                    batch_id,
-                                    phase: whalerein_proto::QuestionPhase::QuestionSettled as i32,
-                                },
-                            )),
-                            ..Default::default()
-                        });
+                    if let Some(response) =
+                        receipt.result.as_ref().and_then(question::receipt_payload)
+                    {
+                        return Ok(response);
                     }
                 }
                 if is_create || is_fork {
@@ -4348,24 +4300,11 @@ fn map_operation(
             ))
         }
         P::AnswerQuestion(answer) => {
-            let id = PublicQuestionId::from_hex(&answer.batch_id)
-                .map_err(|_| (ErrorCode::InvalidArgument, "invalid question id".into()))?;
-            let selected = answer
-                .answers
-                .first()
-                .map(|item| item.selected.clone())
-                .unwrap_or_default();
-            let free_text = answer.answers.first().and_then(|item| item.custom.clone());
+            let target = session(&answer.session_id)?;
             Ok((
                 OperationKind::AnswerQuestion,
-                session(&answer.session_id)?,
-                OperationPayload::Question {
-                    public_id: id,
-                    answer: crate::QuestionAnswer {
-                        selected,
-                        free_text,
-                    },
-                },
+                target,
+                OperationPayload::BatchQuestion(question::parse_answer(answer)?),
             ))
         }
         P::ListModels(models) => Ok((
@@ -4481,6 +4420,11 @@ fn channel_error(error: RegistryError) -> (ErrorCode, String) {
             (ErrorCode::Unavailable, "broker connection closed".into())
         }
     }
+}
+
+fn parse_session(id: String) -> Result<crate::PublicSessionId, (ErrorCode, String)> {
+    crate::PublicSessionId::from_hex(id)
+        .map_err(|_| (ErrorCode::InvalidArgument, "invalid session id".into()))
 }
 
 fn hub_error(error: HubError) -> (ErrorCode, String) {

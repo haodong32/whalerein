@@ -117,6 +117,8 @@ pub(crate) struct ApprovalItem {
 
 #[derive(Clone, Debug, Deserialize)]
 pub(crate) struct QuestionItem {
+    pub source_epoch: Option<String>,
+    pub answerable: Option<bool>,
     pub question_id: String,
     pub session_id: String,
     pub guard: String,
@@ -124,7 +126,7 @@ pub(crate) struct QuestionItem {
     #[serde(default)]
     pub state: String,
     pub expires_at_unix_ms: Option<i64>,
-    pub questions: Vec<WireQuestionItem>,
+    pub questions: Vec<whalerein_hub::question::NativeQuestionItem>,
 }
 
 #[derive(Clone, Debug, Deserialize)]
@@ -251,22 +253,4 @@ pub struct WireModelSelection {
     pub model: String,
     #[serde(alias = "reasoningEffort", default)]
     pub effort: Option<String>,
-}
-
-#[derive(Clone, Debug, Deserialize)]
-pub struct WireQuestionItem {
-    #[serde(default)]
-    pub id: String,
-    #[serde(default)]
-    pub question: String,
-    #[serde(default)]
-    pub options: Vec<WireQuestionOption>,
-    #[serde(rename = "multiSelect", default)]
-    pub multi_select: bool,
-}
-
-#[derive(Clone, Debug, Deserialize)]
-pub struct WireQuestionOption {
-    #[serde(default)]
-    pub label: String,
 }

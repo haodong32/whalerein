@@ -273,6 +273,27 @@ pub trait AgentConnection: Send + Sync {
         Err(AdapterError::Unsupported)
     }
 
+    fn supports_question_batches(&self) -> bool {
+        false
+    }
+
+    async fn question_batches(
+        &self,
+        _session: &NativeSessionId,
+    ) -> Result<crate::question::NativeQuestionInventory, AdapterError> {
+        Err(AdapterError::Unsupported)
+    }
+
+    /// Settle the guarded batch in one source call. A continued reply can
+    /// confirm admission without waiting for the Agent to finish its turn.
+    async fn answer_question_batch(
+        &self,
+        _batch: &crate::question::NativeQuestionBatch,
+        _answers: &[crate::question::BatchAnswerItem],
+    ) -> Result<crate::types::ExecutionOutcome, AdapterError> {
+        Err(AdapterError::Unsupported)
+    }
+
     /// Execute one exact, already-authorized native command. This must not
     /// retry: a transport loss after invocation is reported as `Unknown`.
     async fn execute(

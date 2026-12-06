@@ -4440,6 +4440,28 @@ async fn a_watched_question_is_listed_and_answered() {
         receipt.phase,
         whalerein_proto::QuestionPhase::QuestionSettled as i32
     );
+    let recovered = query(
+        &router,
+        &mut device,
+        "q-wq-recover",
+        RequestPayload {
+            payload: Some(request_payload::Payload::GetCommandResult(
+                whalerein_proto::GetCommandResult {
+                    command_id: "q-wq-answer".into(),
+                },
+            )),
+        },
+    )
+    .await;
+    let Some(response_payload::Payload::CommandResult(result)) = recovered.payload else {
+        panic!("command result");
+    };
+    assert!(result.found);
+    let replay = ResponsePayload::decode(result.result_payload.as_slice()).unwrap();
+    assert_eq!(
+        replay.payload,
+        Some(response_payload::Payload::QuestionReceipt(receipt))
+    );
     let duplicate = query_host(
         &router,
         &mut device,
