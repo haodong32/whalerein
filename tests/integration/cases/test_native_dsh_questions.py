@@ -191,28 +191,22 @@ def test_native_question_cancel_scopes_cancellation_to_the_owner(rust_scenario, 
         assert json.loads(facts.read_text())["answersMatch"]
 
 
-def test_native_question_abrupt_client_exit_releases_by_request_expiry(scenario, paired_device):
-    """A killed client leaves no answer; an unobservable disconnect releases its claim by the existing request deadline."""
-    session = scenario.create()
-    scenario.request("question-enable-remote-fixture")
-    scenario.request("question-start-remote-fixture", sessionId=session)
-    batch = paired_device.call("session", "question", "list", "--session", session)["batches"][0]
-    answer = scenario.directory / "answer.json"
-    answer.write_text(json.dumps({"answers": [{"id": "q1", "selected": ["Yes"]}]}))
-    scenario.request("question-hold-native-claim")
-    process = subprocess.Popen(paired_device.args("session", 'question', 'answer', "--session", session, "--batch", batch["batch_id"], "--epoch", batch["source_epoch"], "--version", str(batch["version"]), "--digest", batch["digest"], "--phase", batch["phase"], "--input", str(answer), "--command-id", "native-killed-fixture"), cwd=ROOT, env=paired_device.env(), stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
-    try:
-        wait(lambda: scenario.request("question-native-claim-status")["held"] == 1, timeout=15, process=scenario.native)
-        process.kill(); process.communicate(timeout=5)
+@pytest.mark.source_question_probe
+def test_native_question_abrupt_client_exit_releases_by_request_expiry(
+    rust_scenario, rust_paired_device, rust_session_id,
+):
+    """When the CLI cannot cancel explicitly, the request deadline releases its claim."""
+    scenario, device, session = rust_scenario, rust_paired_device, rust_session_id
+    with held_native_answer(scenario, device, session, "native-killed-fixture") as (process, held, _hold, _args, batch, facts):
+        process.kill()
+        process.communicate(timeout=5)
+        scenario.model.release.set()
         time.sleep(0.25)
-        early_held = scenario.request("question-native-claim-status")["held"]
-        Path("/reports/question-abrupt-client-diagnostic.json").write_text(json.dumps({"held_after_250ms": early_held}))
-        wait(lambda: scenario.request("question-native-claim-status")["held"] == 0, timeout=35, process=scenario.native)
-        result = scenario.request("question-result-remote-fixture", sessionId=session)
-        assert result == {"selected": "", "pending": True}
-    finally:
-        if process.poll() is None:
-            process.kill(); process.communicate(timeout=5)
+        assert held.is_file(), "a lost client must leave the accepted claim with its original deadline"
+        wait(lambda: not held.exists(), timeout=35)
+        assert not facts.exists()
+        current, = device.call("session", "question", "list", session)["batches"]
+        assert current == batch and current["answerable"]
 
 
 @pytest.mark.source_question_probe

@@ -843,12 +843,24 @@ impl AgentConnection for SyntheticConnection {
     }
 
     #[cfg(test)]
+    fn supports_question_answer_cancellation(&self) -> bool {
+        self.runtime.spec.question_inventory.is_some()
+    }
+
+    #[cfg(test)]
     async fn answer_question_batch(
         &self,
         batch: &crate::question::NativeQuestionBatch,
         answers: &[crate::question::BatchAnswerItem],
-        _cancel: Option<tokio::sync::oneshot::Receiver<()>>,
+        cancel: Option<tokio::sync::oneshot::Receiver<()>>,
     ) -> Result<ExecutionOutcome, AdapterError> {
+        if let (Some(gate), Some(cancel)) = (&self.runtime.spec.execute_gate, cancel) {
+            gate.signal_entered();
+            tokio::select! {
+                _ = cancel => return Ok(ExecutionOutcome::Unknown { detail: "synthetic cancelled answer".into() }),
+                _ = gate.wait_release() => {}
+            }
+        }
         match answers
             .first()
             .and_then(|answer| answer.selected.first())

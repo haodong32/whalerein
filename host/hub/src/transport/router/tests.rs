@@ -7241,3 +7241,101 @@ async fn question_inventory_read_keeps_source_errors_and_scope_distinct() {
         .unwrap();
     assert!(matches!(error, HubError::Adapter(_)));
 }
+
+#[tokio::test]
+async fn cancelling_a_native_question_answer_requires_the_submitting_grant_and_session() {
+    use crate::question::{BatchAnswer, BatchAnswerItem, NativeQuestionPhase};
+    let (hub, router, mut device) = fixture().await;
+    let mut source = question_batch_fixture();
+    source.question_inventory.as_mut().unwrap().batches[0].phase = NativeQuestionPhase::Open;
+    let held = crate::Gate::new();
+    source.execute_gate = Some(held.clone());
+    let adapter = attach_question_fixture(&hub, source).await;
+    establish(&router, &mut device).await;
+    let session =
+        crate::PublicSessionId::from_hex(only_session(&router, &mut device).await).unwrap();
+    let owner = DeviceId::parse(PHONE).unwrap();
+    let other = DeviceId::parse("other-question-device").unwrap();
+    let public = Device::new().public;
+    hub.admit_cloud_device(
+        &other,
+        crate::PublicKeyRef::from_public_key(&public),
+        Rights::FULL,
+    )
+    .unwrap();
+
+    let view = hub
+        .read_question_inventory(&owner, &session)
+        .await
+        .unwrap()
+        .unwrap();
+    let batch = &view.inventory.batches[0];
+    let operation = crate::RoutedOperation {
+        operation_id: "held-open-answer".into(),
+        protocol_version: crate::CURRENT_PROTOCOL_VERSION,
+        target: crate::OperationTarget::Session(session.clone()),
+        kind: crate::OperationKind::AnswerQuestion,
+        payload: crate::OperationPayload::BatchQuestion(BatchAnswer {
+            batch_id: view.batch_id(batch),
+            source_epoch: batch.source_epoch.clone(),
+            version: batch.version,
+            digest: crate::router::question_guard(batch),
+            phase: NativeQuestionPhase::Open,
+            answers: vec![
+                BatchAnswerItem {
+                    id: "second".into(),
+                    selected: vec!["B".into()],
+                    custom: None,
+                },
+                BatchAnswerItem {
+                    id: "first".into(),
+                    selected: vec!["One".into()],
+                    custom: None,
+                },
+            ],
+        }),
+        deadline_ms: 30_000,
+    };
+    let dispatch = hub.dispatch(&owner, operation);
+    let cancel = async {
+        held.wait_entered().await;
+        assert!(!hub
+            .cancel_question_answer(&other, &session, "held-open-answer")
+            .unwrap());
+        assert!(!hub
+            .cancel_question_answer(
+                &owner,
+                &crate::PublicSessionId::generate(),
+                "held-open-answer"
+            )
+            .unwrap());
+        let response = query(
+            &router,
+            &mut device,
+            "cancel-own-answer",
+            RequestPayload {
+                payload: Some(request_payload::Payload::CancelQuestionAnswer(
+                    whalerein_proto::CancelQuestionAnswer {
+                        session_id: session.as_str().into(),
+                        command_id: "held-open-answer".into(),
+                    },
+                )),
+            },
+        )
+        .await;
+        assert!(matches!(
+            response.payload,
+            Some(response_payload::Payload::QuestionCancelReceipt(
+                whalerein_proto::QuestionCancelReceipt {
+                    cancellation_requested: true
+                }
+            ))
+        ));
+        assert!(!hub
+            .cancel_question_answer(&owner, &session, "held-open-answer")
+            .unwrap());
+    };
+    let (outcome, ()) = tokio::join!(dispatch, cancel);
+    assert_eq!(outcome.unwrap().state, crate::ReceiptState::Unknown);
+    assert_eq!(adapter.answer_count("batch"), 0);
+}

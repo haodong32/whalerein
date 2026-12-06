@@ -187,7 +187,7 @@ impl TestHome {
                 "session.send", "session.cancel", "session.fork", "session.wait", "session.wait_state",
                 "session.cancel_wait", "session.wait_ids", "model.read", "model.list", "model.select", "queue.read",
                 "queue.update", "question.list", "question.answer", "question.cancel",
-                "question.answer_admission", "question.list_stamp",
+                "question.answer_admission", "question.list_stamp", "question.abort_answer",
                 "approval.list", "approval.subscribe", "approval.decide", "attachment.open",
                 "attachment.pull", "attachment.close"
             ],
@@ -444,6 +444,11 @@ async fn serve_client(socket: impl AsyncRead + AsyncWrite + Unpin, hello: Value)
                 "question_id":"batch","session_id":"session","guard":"question-guard","version":1,
                 "questions":[{"id":"q","question":"Fixture","options":[{"label":"Yes"}]},{"id":"q2","question":"Optional"}]
             }]}),
+            "question.abort_answer" => {
+                assert_eq!(params["expected_incarnation_id"], hello["incarnation_id"]);
+                assert_eq!(params["answer_id"].as_str().unwrap().len(), 32);
+                json!({"outcome":"not_pending"})
+            }
             "question.answer" if params["question_id"] == "native-batch" => {
                 assert_eq!(params["expected_incarnation_id"], hello["incarnation_id"]);
                 assert_eq!(params["admission_receipt"], true);
@@ -1369,6 +1374,17 @@ async fn native_question_batches_keep_order_and_verify_admission() {
             .question_batches(&NativeSessionId("session".into()))
             .await,
         Err(AdapterError::Protocol(_))
+    ));
+    let mut open = batch.clone();
+    open.phase = NativeQuestionPhase::Open;
+    let (cancel, receiver) = tokio::sync::oneshot::channel();
+    drop(cancel);
+    assert!(matches!(
+        connection
+            .answer_question_batch(&open, &answers, Some(receiver))
+            .await
+            .unwrap(),
+        ExecutionOutcome::Unknown { .. }
     ));
     server.abort();
 }
