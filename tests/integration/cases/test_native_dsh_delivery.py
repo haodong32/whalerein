@@ -507,23 +507,26 @@ def test_native_queue_promote_after_remove_failure_is_unknown(scenario, paired_d
     scenario.model.release.set()
 
 
-def test_native_queue_splice_preserves_live_history_continuity(scenario, paired_device):
+def test_native_queue_splice_preserves_live_history_continuity(rust_scenario, rust_paired_device, rust_session_id):
     """A live watch advances over queue splices and still receives the later committed answer."""
-    session = scenario.create()
-    paired_device.sessions(scenario.host)
-    scenario.model.plan(hold=True)
-    tail = scenario.tail(paired_device, session, baseline=True)
-    scenario.request("start", sessionId=session)
-    assert scenario.model.started.wait(timeout=15)
-    scenario.request("queue-add", sessionId=session)
-    source = scenario.request("queue-read", sessionId=session)
-    item = source["items"][0]["id"]
-    assert scenario.request("queue-remove-direct", sessionId=session, itemId=item)["accepted"]
-    scenario.model.release.set()
-    observed = events(scenario.finish_tail(tail))
-    assert any(event.get("type") == "message" and event.get("role") == "ASSISTANT" for event in observed)
-    # A fresh watch may emit an initial snapshot reset, never a later reset.
-    assert all(index == 0 for index, event in enumerate(observed) if event.get("type") == "reset")
+    scenario, device, session = rust_scenario, rust_paired_device, rust_session_id
+    watcher = device.start_watch("session", "watch", session, "--host", scenario.host, "--timeout", "45")
+    try:
+        watcher.wait_for_baseline(session, host=scenario.host)
+        with held_native_queue(scenario, device, session, "synthetic queued for withdrawal") as (native, [item]):
+            removed = scenario.request("queue.update", session_id=native, item_id=item["id"], op="remove")
+            assert removed["outcome"] == "accepted" and removed["items"] == []
+
+        def committed_answer(value):
+            event, = events([value])
+            return event.get("type") == "message" and event.get("role") == "ASSISTANT"
+
+        watcher.wait(committed_answer, timeout=30)
+        scenario.wait_for_idle(native)
+        assert all(index == 0 for index, event in enumerate(events(watcher.values)) if event.get("type") == "reset")
+        assert not any(message["id"] == item["id"] for message in native_user_messages(scenario, native))
+    finally:
+        watcher.close()
 
 
 def test_native_queue_unknown_survives_restart(scenario, paired_device):
@@ -649,32 +652,30 @@ def test_native_queue_refresh_failure_keeps_receipt(scenario, paired_device):
     scenario.model.release.set()
 
 
-def test_native_queue_live_empty_and_cold_passive(scenario, paired_device):
-    """An empty live queue is available, while cold reads neither activate a session nor claim emptiness."""
-    session=scenario.create()
+def test_native_queue_live_empty_and_cold_passive(rust_scenario, rust_paired_device, rust_session_id):
+    """An empty live queue is available; cold reads leave the session inactive."""
+    scenario, device, session = rust_scenario, rust_paired_device, rust_session_id
+    native = scenario.only_native_session()
     scenario.model.plan(hold=True)
-    scenario.request("start",sessionId=session)
-    assert scenario.model.started.wait(timeout=15)
-    state=scenario.request("state",sessionId=session)
-    assert state["active"] and state["running"]
-    queue=scenario.request("queue-read",sessionId=session)
-    assert queue["available"] and queue["items"] == []
-    paired_device.sessions(scenario.host)
-    remote=paired_device.call("session", "queue","list","--session",session)
-    assert remote["available"] and remote["items"] == []
-    scenario.model.release.set()
-    scenario.wait_idle(session)
-    calls=scenario.model.calls
-    scenario.native.close()
-    scenario.start_native()
-    assert not scenario.request("state",sessionId=session)["active"]
-    queue=scenario.request("queue-read",sessionId=session)
+    try:
+        device.send_confirmed(session, "synthetic running without queued work", delivery="start-if-idle")
+        assert scenario.model.started.wait(timeout=15)
+        state = scenario.request("session.state", session_id=native)["state"]
+        assert state["active"] and state["running"] and state["queue"] == []
+        queue = device.call("session", "queue", "list", session)
+        assert queue["available"] and queue["items"] == []
+    finally:
+        scenario.model.release.set()
+
+    scenario.wait_for_assistant(native)
+    scenario.wait_for_idle(native)
+    scenario.restart_source()
+    state = scenario.request("session.state", session_id=native)["state"]
+    assert not state["active"] and state["queue"] is None
+    queue = device.call("session", "queue", "list", session)
     assert not queue["available"] and queue["items"] == []
-    paired_device.sessions(scenario.host)
-    remote=paired_device.call("session", "queue","list","--session",session)
-    assert not remote["available"] and remote["items"] == []
-    assert not scenario.request("state",sessionId=session)["active"]
-    assert scenario.model.calls == calls
+    assert not scenario.request("session.state", session_id=native)["state"]["active"]
+    assert scenario.model.calls == 1
 
 
 def test_native_queue_context_rejects_every_mutation(scenario, paired_device):
