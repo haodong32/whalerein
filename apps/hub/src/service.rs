@@ -344,6 +344,11 @@ pub fn validate_external_url(value: &str) -> Result<String, String> {
     }
     if let Some(rest) = value.strip_prefix("http://") {
         let authority = rest.split(['/', '?', '#']).next().unwrap_or_default();
+        // Reject URL userinfo outright: `127.0.0.1:80@evil.example` would pass
+        // a naive host split while the browser connects to evil.example.
+        if authority.contains('@') {
+            return Err("plain HTTP is only allowed for 127.0.0.1".to_string());
+        }
         let host = authority.split(':').next().unwrap_or_default();
         if host != "127.0.0.1" {
             return Err("plain HTTP is only allowed for 127.0.0.1".to_string());
@@ -897,6 +902,8 @@ mod tests {
         assert!(validate_external_url("https://app.whalerein.com/").is_ok());
         assert!(validate_external_url("http://127.0.0.1:18090/").is_ok());
         assert!(validate_external_url("http://127.0.0.1.evil.com").is_err());
+        assert!(validate_external_url("http://127.0.0.1:80@evil.example/").is_err());
+        assert!(validate_external_url("http://user@127.0.0.1/").is_err());
         assert!(validate_external_url("file:///etc/passwd").is_err());
         assert!(validate_external_url("https://").is_err());
         assert!(validate_external_url("https://example.com/a b").is_err());

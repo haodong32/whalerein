@@ -1558,6 +1558,21 @@ impl HostRouter {
             .clone()
     }
 
+    /// Answer the internal HostClients probe with the Devices that currently
+    /// hold a live Session observation lease. The body is a `HostClients`
+    /// message; an empty body would be decoded as "no observing Device".
+    fn host_clients(&self, request: &HostRequest) -> HostResult {
+        let observing_device_ids = self
+            .channel_registry
+            .observing_device_ids(crate::util::now_unix_ms());
+        let mut result = self.reply_empty(request, OnlineStatus::Succeeded);
+        result.result_body = whalerein_proto::HostClients {
+            observing_device_ids,
+        }
+        .encode_to_vec();
+        result
+    }
+
     fn outbox(&self) -> Option<Outbox> {
         self.outbox
             .lock()
@@ -1648,7 +1663,7 @@ impl HostRouter {
         match kind {
             RequestKind::Handshake => Some(self.handshake(request).await),
             RequestKind::Query | RequestKind::Command => Some(self.encrypted(request).await),
-            RequestKind::HostClients => Some(self.reply_empty(&request, OnlineStatus::Succeeded)),
+            RequestKind::HostClients => Some(self.host_clients(&request)),
             RequestKind::Revocation => Some(self.revocation(request)),
             RequestKind::PairingClaim => Some(self.pairing(request).await),
             RequestKind::PairingAuthorize => Some(self.pairing(request).await),
@@ -2010,7 +2025,23 @@ impl HostRouter {
                 )
             }
         };
-        let mut result = self.reply_empty(&request, OnlineStatus::Succeeded);
+        // An admitted or uncertain execution is not a confirmed success. The
+        // sealed payload already carries `unavailable`; the outer status must
+        // also say `unknown` so Access records the unconfirmed outcome instead
+        // of persisting it as succeeded.
+        let uncertain =
+            response.error_code == ErrorCode::Unavailable as i32 && response.payload.is_none();
+        let mut result = self.reply_empty(
+            &request,
+            if uncertain {
+                OnlineStatus::Unknown
+            } else {
+                OnlineStatus::Succeeded
+            },
+        );
+        if uncertain {
+            result.error_code = response.error_code;
+        }
         let sealed_bytes = sealed.encode_to_vec();
         if sealed_bytes.len() > RESULT_INLINE_LIMIT {
             if let Some(access) = self.access() {
@@ -4315,6 +4346,10 @@ fn channel_error(error: RegistryError) -> (ErrorCode, String) {
 fn hub_error(error: HubError) -> (ErrorCode, String) {
     match error {
         HubError::Unauthorized => (ErrorCode::Unauthorized, "device unauthorized".into()),
+        HubError::RecoveryRequired => (
+            ErrorCode::Unauthorized,
+            "device key changed; pair again".into(),
+        ),
         HubError::Revoked => (ErrorCode::Forbidden, "device grant revoked".into()),
         HubError::RightDenied => (ErrorCode::Forbidden, "right denied".into()),
         HubError::NotChecked => (ErrorCode::Forbidden, "instance not checked".into()),
@@ -4338,6 +4373,10 @@ fn hub_error(error: HubError) -> (ErrorCode, String) {
         HubError::QuestionNotFound => (ErrorCode::NotFound, "question not found".into()),
         HubError::ApprovalGuardMismatch => (ErrorCode::Conflict, "approval guard mismatch".into()),
         HubError::StaleTarget => (ErrorCode::Conflict, "stale target".into()),
+        HubError::OperationConflict(_) => (
+            ErrorCode::PayloadDigestMismatch,
+            "operation id was reused with a different payload".into(),
+        ),
         HubError::Expired => (ErrorCode::Expired, "expired".into()),
         HubError::Unsupported => (ErrorCode::UnsupportedCapability, "unsupported".into()),
         HubError::Busy => (ErrorCode::Conflict, "busy".into()),
@@ -4357,6 +4396,13 @@ fn error_code_for(detail: Option<&str>) -> ErrorCode {
             ErrorCode::Forbidden
         }
         Some("protocol_mismatch") => ErrorCode::ProtocolVersionIncompatible,
+        Some("approval_guard_mismatch") => ErrorCode::ApprovalVersionMismatch,
+        // A second decision on a question is a state conflict, not an internal
+        // failure. Approval resolves use the dedicated code above instead.
+        Some("already_decided") | Some("already_answered") => ErrorCode::Conflict,
+        Some("approval_expired") => ErrorCode::ApprovalExpired,
+        Some("approval_already_resolved") => ErrorCode::ApprovalAlreadyResolved,
+        Some("approval_unavailable") => ErrorCode::ApprovalUnavailable,
         Some("approval_not_found")
         | Some("question_not_found")
         | Some("session_not_found")

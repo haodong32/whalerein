@@ -1632,6 +1632,37 @@ func TestHostCommitConfirmationRejectsMismatchedOrFailedAcknowledgement(t *testi
 	}
 }
 
+func TestHostCommitPreservesCorrelatedAuthorizationRefusal(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		requestID string
+		want      error
+	}{
+		{"correlated", "commit", ErrUnauthorized},
+		{"mismatched", "other", ErrHostRejected},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newFixture(t)
+			done := &completedClaim{
+				response: &whalereinv1.PairingClaimResponse{ClaimId: "claim", HostId: "h1", DeviceId: "d1"},
+				commit:   &whalereinv1.HostRequest{RequestId: "commit", HostId: "h1", DeviceId: "d1"},
+			}
+			f.transport.awaitFn = func(*whalereinv1.HostRequest) (*whalereinv1.HostResult, error) {
+				return &whalereinv1.HostResult{
+					RequestId: tc.requestID, HostId: "h1", DeviceId: "d1",
+					Status: whalereinv1.OnlineStatus_rejected, ErrorCode: whalereinv1.ErrorCode_unauthorized,
+				}, nil
+			}
+			if _, err := f.service.completeClaim(context.Background(), done); !errors.Is(err, tc.want) {
+				t.Fatalf("COMMIT refusal = %v, want %v", err, tc.want)
+			}
+			if f.store.confirmCalls != 0 {
+				t.Fatal("rejected COMMIT was confirmed")
+			}
+		})
+	}
+}
+
 func TestSuccessfulFinishAppliesPairingPolicyBeforeReturning(t *testing.T) {
 	f := newFixture(t)
 	ctx := context.Background()

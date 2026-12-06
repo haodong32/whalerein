@@ -43,8 +43,8 @@ use crate::isolation::{Isolation, IsolationConfig};
 use crate::lock::StateLock;
 use crate::registry::{RegisteredInstance, Registry};
 use crate::store::{
-    Admission, AttachmentRow, Availability, InstanceRow, JournalRow, JournalState, NewJournal,
-    SessionRow, Store,
+    Admission, ApprovalAdmission, AttachmentRow, Availability, InstanceRow, JournalRow,
+    JournalState, NewJournal, SessionRow, Store,
 };
 use crate::types::{
     approval_digest_v2, digest_hex, ApprovalRequest, Decision, DeviceId, HistoryCursor,
@@ -2226,6 +2226,16 @@ impl Hub {
         incarnation: Option<&str>,
     ) -> HubResult<OperationReceipt> {
         let (state, code, detail) = denial_for(error);
+        // Approval refusals have four dedicated wire codes. The generic
+        // journal detail names the mechanism; map the kind-specific ones here
+        // so a client can refresh instead of treating them as internal faults.
+        let detail = match (&operation.kind, error) {
+            (crate::types::OperationKind::Approve, HubError::Expired) => "approval_expired",
+            (crate::types::OperationKind::Approve, HubError::AlreadyDecided) => {
+                "approval_already_resolved"
+            }
+            _ => detail,
+        };
         self.record_terminal(
             authority,
             grant,
@@ -2443,19 +2453,22 @@ impl Hub {
             decision_key,
             now_unix_ms(),
         )?;
-        match admission {
-            Admission::Inserted => {}
-            Admission::Existing(row) => return duplicate_receipt(operation, &row, digest),
-            Admission::DecisionTaken => {
-                return Ok(OperationReceipt {
-                    operation_id: operation.operation_id.clone(),
-                    state: ReceiptState::Denied,
-                    instance: Some(resolved.instance.public_id.clone()),
-                    session: Some(PublicSessionId::from_hex(&session.public_id)?),
-                    detail: Some("already_decided".into()),
-                    result: None,
-                });
-            }
+        let refusal = match admission {
+            ApprovalAdmission::Inserted => None,
+            ApprovalAdmission::Existing(row) => return duplicate_receipt(operation, &row, digest),
+            ApprovalAdmission::AlreadyResolved => Some("approval_already_resolved"),
+            ApprovalAdmission::Expired => Some("approval_expired"),
+            ApprovalAdmission::Unavailable => Some("approval_unavailable"),
+        };
+        if let Some(detail) = refusal {
+            return Ok(OperationReceipt {
+                operation_id: operation.operation_id.clone(),
+                state: ReceiptState::Denied,
+                instance: Some(resolved.instance.public_id.clone()),
+                session: Some(PublicSessionId::from_hex(&session.public_id)?),
+                detail: Some(detail.into()),
+                result: None,
+            });
         }
         let attached = match self.registry.fence(
             &binding.authority,

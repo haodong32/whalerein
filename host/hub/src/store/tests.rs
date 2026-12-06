@@ -1007,6 +1007,60 @@ fn instance_metadata_and_visibility_generation_helpers() {
 }
 
 #[test]
+fn approval_admission_distinguishes_late_and_duplicate_decisions() {
+    let (_dir, store) = store();
+    instance(&store);
+    let expires_at = now_unix_ms() + 60_000;
+    let request = ApprovalRequest {
+        native_id: "native-approval".into(),
+        session: NativeSessionId("native-session".into()),
+        turn: None,
+        tool_name: "test".into(),
+        call_id: "call".into(),
+        reason: "test".into(),
+        version: 1,
+        expires_at_unix_ms: expires_at,
+        native_guard: "guard".into(),
+    };
+    let alias = store
+        .alias_approval(authority(), "reg-1", "inc-1", "public-session", &request)
+        .unwrap();
+    let admit = |operation_id, now| {
+        let entry = NewJournal {
+            grant_id: "grant-1",
+            operation_id,
+            digest: "digest",
+            kind: "approve",
+            instance_public: None,
+            public_session: None,
+            incarnation: None,
+        };
+        store
+            .admit_approval(authority(), &entry, &alias.public_id, "approve", now)
+            .unwrap()
+    };
+
+    // Model the deadline crossing between the router's read and the write.
+    assert!(matches!(
+        admit("late", expires_at),
+        ApprovalAdmission::Expired
+    ));
+    assert!(matches!(
+        admit("winner", expires_at - 1),
+        ApprovalAdmission::Inserted
+    ));
+    assert!(matches!(
+        admit("loser", expires_at - 1),
+        ApprovalAdmission::AlreadyResolved
+    ));
+    store.retire_approvals(authority(), "reg-1").unwrap();
+    assert!(matches!(
+        admit("retired", expires_at - 1),
+        ApprovalAdmission::Unavailable
+    ));
+}
+
+#[test]
 fn approval_and_question_reservations_are_single_use() {
     let (_dir, store) = store();
     instance(&store);
@@ -1043,7 +1097,7 @@ fn approval_and_question_reservations_are_single_use() {
                 now_unix_ms()
             )
             .expect("admit"),
-        Admission::Inserted
+        ApprovalAdmission::Inserted
     ));
     assert!(matches!(
         store
@@ -1055,7 +1109,7 @@ fn approval_and_question_reservations_are_single_use() {
                 now_unix_ms()
             )
             .expect("again"),
-        Admission::Existing(_)
+        ApprovalAdmission::Existing(_)
     ));
     store
         .complete_approval(authority(), &alias.public_id, "confirmed")

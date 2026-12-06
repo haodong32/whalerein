@@ -912,8 +912,14 @@ func (s *Service) completeClaim(ctx context.Context, done *completedClaim) (*wha
 		if err != nil {
 			return nil, ErrHostUnavailable
 		}
+		if result.GetHostId() != done.response.HostId || result.GetDeviceId() != done.response.DeviceId || result.GetRequestId() != done.commit.RequestId {
+			return nil, ErrHostRejected
+		}
+		if result.GetStatus() == whalereinv1.OnlineStatus_rejected && result.GetErrorCode() == whalereinv1.ErrorCode_unauthorized {
+			return nil, ErrUnauthorized
+		}
 		committed, err := decodePairingResult(result)
-		if err != nil || result.GetStatus() != whalereinv1.OnlineStatus_succeeded || !committed.Authorized || committed.DeviceId != done.response.DeviceId || result.GetHostId() != done.response.HostId || result.GetDeviceId() != done.response.DeviceId || result.GetRequestId() != done.commit.RequestId {
+		if err != nil || result.GetStatus() != whalereinv1.OnlineStatus_succeeded || !committed.Authorized || committed.DeviceId != done.response.DeviceId {
 			return nil, ErrHostRejected
 		}
 		// The Host's COMMIT acknowledgement names the committed grant. Keep it

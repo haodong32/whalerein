@@ -149,10 +149,11 @@ func (s *Stager) Stage(ctx context.Context, request broker.StageRequest) (*whale
 		} else if row.ChannelID != "" && input.ChannelID != row.ChannelID {
 			return nil, fmt.Errorf("%w: request channel mismatch", broker.ErrStagingFailed)
 		}
-		input.MessageID = request.MessageID
-		if input.MessageID == "" {
-			input.MessageID = row.RequestID
-		}
+		// A request/result body is scoped by its request identity only. The
+		// broker also derives a composite message identity for the wire, but
+		// payload admission accepts exactly one parent (request, message or
+		// event); supplying both makes every reference-path body invalid.
+		input.MessageID = ""
 		// The parent's fixed deadline always wins over a later wire value.
 		input.ParentDeadline = row.ExpiresAt
 		input.GrantGeneration = int64Pointer(row.Stamp.GrantGeneration)
@@ -404,7 +405,11 @@ func stagingUnavailable(err error) error {
 	}
 	switch {
 	case errors.Is(err, payload.ErrTooLarge), errors.Is(err, payload.ErrQuota),
-		errors.Is(err, payload.ErrCapacity), errors.Is(err, payload.ErrHeadroom):
+		errors.Is(err, payload.ErrCapacity), errors.Is(err, payload.ErrHeadroom),
+		// The s3 adapter translates its provider refusals into relay
+		// sentinels before they reach this seam; both forms are the same
+		// permanent payload_too_large class.
+		errors.Is(err, ErrTooLarge), errors.Is(err, ErrQuota):
 		return fmt.Errorf("%w: %w", broker.ErrMessageBudget, err)
 	default:
 		return fmt.Errorf("%w: %w", broker.ErrPeerTransportUnsupported, err)

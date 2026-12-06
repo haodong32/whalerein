@@ -388,6 +388,19 @@ impl ChannelRegistry {
         counts
     }
 
+    /// Devices with an unexpired Session observation lease.
+    pub(crate) fn observing_device_ids(&self, now: i64) -> Vec<String> {
+        self.lock()
+            .watches
+            .values()
+            .filter(|watch| watch.expires_at_unix_ms > now)
+            .map(|watch| watch.device.as_str())
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .map(str::to_owned)
+            .collect()
+    }
+
     pub(crate) fn client_presence(&self) -> BTreeMap<String, ClientPresence> {
         let state = self.lock();
         let mut clients = BTreeMap::<String, ClientPresence>::new();
@@ -943,6 +956,9 @@ mod tests {
         let registry = ChannelRegistry::new();
         install(&registry, "a", "phone", 100);
         let mut cancelled = watch(&registry, "w", "a", "phone", "s1", 100);
+        let expiry = 100 + CHANNEL_IDLE_TTL_MS;
+        assert_eq!(registry.observing_device_ids(expiry - 1), ["phone"]);
+        assert!(registry.observing_device_ids(expiry).is_empty());
         registry.expire_channel_for_test("a", 100 + CHANNEL_IDLE_TTL_MS);
 
         registry.prune(100 + CHANNEL_IDLE_TTL_MS);
