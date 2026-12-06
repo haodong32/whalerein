@@ -2,7 +2,10 @@
 import { existsSync, readFileSync, unlinkSync, writeFileSync } from 'node:fs';
 
 export const name = 'whalerein-fork-probe';
-export const inject = ['sessionController', 'workspaceController', 'workspaceRegistry', 'agentPresets'];
+export const inject = [
+  'sessionController', 'workspaceController', 'workspaceRegistry',
+  'agentPresets', 'agents', 'agentDefaultModel',
+];
 
 export function apply(ctx) {
   const path = process.env.WHALEREIN_FIXTURE_FORK_PROBE;
@@ -19,6 +22,11 @@ export function apply(ctx) {
       await fork.call(this, request);
       observe({ entered: true, created: true });
       throw new Error('Fixture fault after native fork');
+    }
+    if (mode === 'privacy-observe') {
+      const result = await fork.call(this, request);
+      process.stderr.write('Fixture native fork completed\n');
+      return result;
     }
     if (mode === 'workspace') {
       const result = await ctx.workspaceController.create({ path: process.cwd() });
@@ -49,6 +57,34 @@ export function apply(ctx) {
         return await fork.call(this, request);
       } finally {
         presets.resolve = resolve;
+      }
+    }
+    if (mode === 'inheritance') {
+      const parent = ctx.agents.get(request.sessionId);
+      const presets = ctx.agentPresets;
+      const defaults = ctx.agentDefaultModel;
+      const preset = presets.presetForSession(parent.session);
+      const selection = parent.model.current();
+      const original = defaults.currentSelection;
+      // Change the source-wide default during fork to distinguish a fallback
+      // from the selection and preset inherited from the completed parent.
+      const fallback = { provider: 'fixture-default-provider', model: 'fixture-default-model' };
+      defaults.currentSelection = () => fallback;
+      try {
+        const result = await fork.call(this, request);
+        const child = ctx.agents.get(result.sessionId);
+        observe({
+          defaultFallback: child?.model?.options?.provider === fallback.provider &&
+            child?.model?.options?.model === fallback.model,
+          currentInherited: Boolean(selection) &&
+            JSON.stringify(child?.model?.current()) === JSON.stringify(selection),
+          parentUnchanged: JSON.stringify(parent.model.current()) === JSON.stringify(selection),
+          inheritedPreset: Boolean(preset && child &&
+            presets.presetForSession(child.session) === preset),
+        });
+        return result;
+      } finally {
+        defaults.currentSelection = original;
       }
     }
     throw new Error('Unsupported fork probe');

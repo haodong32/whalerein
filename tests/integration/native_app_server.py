@@ -19,7 +19,7 @@ PROBE = ROOT / "tests" / "integration" / "fixtures" / "dsh_app_server.mjs"
 
 
 @contextmanager
-def app_server(tmp_path, *, observe_source=False, fork_probe=False):
+def app_server(tmp_path, *, observe_source=False, fork_probe=False, fork_privacy=False):
     tmp_path.mkdir(parents=True, exist_ok=True)
     with ExitStack() as cleanup:
         model = Model()
@@ -67,6 +67,8 @@ def app_server(tmp_path, *, observe_source=False, fork_probe=False):
         if fork_probe:
             environment["WHALEREIN_FIXTURE_FORK_PROBE"] = str(tmp_path / "fork-probe")
             add_fixture("whalerein-fork-probe", "fork_probe.mjs")
+        if fork_privacy:
+            add_fixture("whalerein-fork-privacy-tool", "fork_privacy_tool.mjs")
         env = {**os.environ, **environment}
         installed = subprocess.run(
             [DSH, "plugin", "--profile", "web", "add", str(BUNDLE)],
@@ -112,7 +114,7 @@ def app_server(tmp_path, *, observe_source=False, fork_probe=False):
                     timeout=30,
                     process=process,
                 )
-                yield
+                yield process
             finally:
                 process.close()
 

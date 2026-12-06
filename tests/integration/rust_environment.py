@@ -26,11 +26,12 @@ class RustScenario(Scenario):
         self.request = request
         self.model = model
         self.host_key = secrets.token_hex(32)
+        self.metrics_address = None
         self.owner_directory = directory / "owner"
         self.owner_directory.mkdir(mode=0o700)
 
     def start_source(self):
-        self._source.enter_context(self._start_source())
+        self.source_process = self._source.enter_context(self._start_source())
 
     def restart_source(self):
         # The direct connector used to restart together with DSH. Restart the
@@ -67,6 +68,8 @@ class RustScenario(Scenario):
         }
         if endpoint.scheme == "mqtts":
             environment["WHALEREIN_HUB_MQTT_CA_FILE"] = str(self.tls_ca)
+        if self.metrics_address:
+            environment["WHALEREIN_HUB_METRICS_ADDR"] = self.metrics_address
         self.plugin = Process(
             [str(ROOT / "target/debug/examples/relay_host"), "--invitations=1"],
             self.directory,

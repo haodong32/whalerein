@@ -461,6 +461,8 @@ def rust_scenario(tmp_path, broker_control, shared_broker, request):
     from native_app_server import app_server
     from rust_environment import RustScenario
 
+    fork_probe = request.node.get_closest_marker("source_fork_probe") is not None
+    fork_privacy = fork_probe and request.node.get_closest_marker("privacy_debug_logging") is not None
     with ExitStack() as cleanup:
         start_source, _, source_request, model, runtime = cleanup.enter_context(
             app_server(
@@ -469,10 +471,15 @@ def rust_scenario(tmp_path, broker_control, shared_broker, request):
                     request.node.get_closest_marker(marker) is not None
                     for marker in ("source_create_counter", "source_history_gate")
                 ),
-                fork_probe=request.node.get_closest_marker("source_fork_probe") is not None,
+                fork_probe=fork_probe,
+                fork_privacy=fork_privacy,
             )
         )
         value = RustScenario(tmp_path, start_source, runtime, source_request, model)
+        if fork_privacy:
+            value.metrics_address = "127.0.0.1:19464"
+            config = value.config.read_text()
+            value.config.write_text(config.replace("log:\n  level: error", "log:\n  level: info", 1))
         broker = shared_broker if shared_broker is not None else broker_control
         value.broker = broker
         value.tls_broker = None

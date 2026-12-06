@@ -5,11 +5,12 @@ from hashlib import sha256
 from pathlib import Path
 import json
 import sqlite3
-from subprocess import CalledProcessError
+from urllib.request import urlopen
+from subprocess import CalledProcessError, run
 
 import pytest
 
-from environment import http, wait
+from environment import ROOT, http, wait
 
 from _native_dsh_support import events
 
@@ -528,16 +529,23 @@ def test_native_fork_proven_context_prefix(running_fork_source):
     scenario.wait_for_idle(parent)
 
 
-def test_native_fork_proven_default_model_and_preset(scenario, paired_device):
+@pytest.mark.source_fork_probe
+def test_native_fork_proven_default_model_and_preset(completed_fork_parent):
     """Native fork inherits recorded selection and preset while using current defaults as fallback."""
-    parent = scenario.create()
-    scenario.model.plan()
-    paired_device.send(parent, "synthetic complete turn", delivery="start-if-idle")
-    scenario.wait_idle(parent)
-    result = scenario.request("fork-native-default-probe", sessionId=parent)
-    assert result["childId"] != parent
-    assert result["defaultFallback"] and result["currentInherited"] and result["parentUnchanged"] and result["inheritedPreset"]
-    assert not scenario.request("state", sessionId=result["childId"])["running"]
+    scenario, device, parent, native_parent = completed_fork_parent
+    facts = _arm_fork_probe(scenario, "inheritance")
+    receipt = device.call("session", "fork", parent)["lifecycle_receipt"]
+    assert receipt["session_id"] != parent and receipt["parent_session_id"] == parent
+    assert json.loads(facts.read_text()) == {
+        "defaultFallback": True,
+        "currentInherited": True,
+        "parentUnchanged": True,
+        "inheritedPreset": True,
+    }
+    native_ids = {row["sessionId"] for row in scenario.native_sessions()}
+    assert native_parent in native_ids and len(native_ids) == 2
+    native_child, = native_ids - {native_parent}
+    assert not scenario.request("session.state", session_id=native_child)["state"]["running"]
 
 
 def test_native_fork_proven_wrong_host_route(rust_scenario, rust_paired_device, rust_session_id):
@@ -668,40 +676,58 @@ def test_native_fork_start_while_watch_baselines_inflight(
 
 
 @pytest.mark.privacy_debug_logging
-def test_native_remote_fork_privacy_in_cli_access_dsh_logs(scenario, paired_device):
+@pytest.mark.source_fork_probe
+def test_native_remote_fork_privacy_in_cli_access_dsh_logs(
+    rust_scenario, rust_paired_device, rust_session_id
+):
     """Encrypted fork diagnostics and its receipt do not expose a synthetic prior message."""
-    import os
-    import subprocess
-    from environment import ROOT
-
-    secret = "fork-synthetic-private-content-91e9d7"
-    parent = scenario.create()
+    scenario, device, parent = rust_scenario, rust_paired_device, rust_session_id
+    native_parent = scenario.only_native_session()
+    markers = ("fork-synthetic-private-content-91e9d7", "fork-synthetic-tool-parameter-b4821")
     scenario.model.plan("tool-sensitive")
-    paired_device.send(parent, secret, delivery="start-if-idle")
-    wait(lambda: bool(paired_device.approvals(parent)), process=scenario.native)
-    paired_device.resolve("approve", paired_device.approvals(parent)[0])
-    scenario.wait_idle(parent)
-    assert scenario.request("synthetic-tool-marker-present", sessionId=parent)["present"]
-    assert scenario.request("test-enable-fork")["enabled"]
-    # Inspect only output emitted after the source has already consumed the marker.
-    outputs = [scenario.access.output, scenario.native.output]
-    positions = {stream.name: Path(stream.name).stat().st_size for stream in outputs}
-    result = subprocess.run(
-        paired_device.args("session", 'fork', parent),
-        cwd=ROOT, env=paired_device.env(),
-        capture_output=True, text=True, timeout=90, check=False,
+    device.send_confirmed(parent, markers[0], delivery="start-if-idle")
+    wait(lambda: bool(device.approvals(parent)), timeout=15, process=scenario.plugin)
+    approval, = device.approvals(parent)
+    device.resolve("approve", approval)
+    scenario.wait_for_idle(native_parent)
+    history = scenario.request("session.history", session_id=native_parent)["events"]
+    assert all(marker in json.dumps(history) for marker in markers)
+
+    _arm_fork_probe(scenario, "privacy-observe")
+    access_log = Path(scenario.access.output.name)
+    host_log = Path(scenario.plugin.output.name)
+    source_log = Path(scenario.source_process.output.name)
+    logs = (access_log, host_log, source_log)
+    offsets = {path: path.stat().st_size for path in logs}
+    result = run(
+        device.args("session", "fork", parent),
+        cwd=ROOT, env=device.env(), capture_output=True, text=True, timeout=90, check=False,
     )
     assert result.returncode == 0
-    envelope = json.loads(result.stdout)
-    assert envelope["data"]["lifecycle_receipt"]["parent_session_id"] == parent
-    markers = [secret, "fork-synthetic-tool-parameter-b4821"]
+    command = json.loads(result.stdout)["data"]
+    assert command["lifecycle_receipt"]["disposition"] == "READY"
+    assert command["lifecycle_receipt"]["parent_session_id"] == parent
     assert all(marker not in result.stdout and marker not in result.stderr for marker in markers)
-    for stream in outputs:
-        stream.flush()
-        assert all(marker.encode() not in Path(stream.name).read_bytes()[positions[stream.name]:] for marker in markers)
-    native_log = Path(scenario.native.output.name).read_bytes()[positions[scenario.native.output.name]:]
-    assert b"mqtt_publish_started" in native_log
-    with sqlite3.connect(scenario.directory / "plugin/state.sqlite") as db:
-        receipts = db.execute("SELECT result_payload FROM commands WHERE request_id=?", (envelope["data"]["request_id"],)).fetchall()
-    assert len(receipts) == 1
-    assert all(marker.encode() not in (receipts[0][0] or b"") for marker in markers)
+
+    def log_since_fork(path):
+        with path.open("rb") as log:
+            log.seek(offsets[path])
+            return log.read()
+
+    wait(lambda: b"host result stored" in log_since_fork(access_log), timeout=10)
+    assert b"host request accepted" in log_since_fork(access_log)
+    assert b"Fixture native fork completed" in log_since_fork(source_log)
+    with urlopen(f"http://{scenario.metrics_address}/metrics", timeout=5) as response:
+        metrics = response.read()
+    assert b'whalerein_hub_operations_total{kind="fork",outcome="confirmed"} 1' in metrics
+    assert all(marker.encode() not in metrics for marker in markers)
+    assert all(marker.encode() not in log_since_fork(path) for path in logs for marker in markers)
+
+    database = scenario.directory / "hub" / "hub-state.sqlite"
+    with closing(sqlite3.connect(database)) as db:
+        state, durable_receipt = db.execute(
+            "SELECT state, result FROM journal WHERE kind = 'fork' AND operation_id = ?",
+            (command["command_id"],),
+        ).fetchone()
+    assert state == "confirmed"
+    assert all(marker not in durable_receipt for marker in markers)
