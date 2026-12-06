@@ -527,12 +527,6 @@ export function apply(ctx) {
             await new Promise(resolve => setImmediate(resolve))
             return { started: true }
           }
-          if (method === 'question-reload-adapter-fixture') {
-            const adapter = host().adapter
-            await adapter.close()
-            await adapter.open()
-            return { reloaded: true }
-          }
           if (method === 'question-hold-native-claim') {
             const service = ctx.userQuestions
             const original = service.attachWait

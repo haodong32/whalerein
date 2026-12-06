@@ -106,20 +106,41 @@ def test_native_question_restart_does_not_recreate_handle(rust_scenario, rust_pa
         scenario.model.release.set()
 
 
-def test_native_question_adapter_reload_does_not_recreate_handle(scenario, paired_device):
-    """Reloading the adapter cannot turn an earlier native Promise into a newly answerable handle."""
-    session = scenario.create()
-    scenario.request("question-enable-remote-fixture")
-    scenario.request("question-start-remote-fixture", sessionId=session)
-    batch = paired_device.call("session", "question", "list", "--session", session)["batches"][0]
-    assert scenario.request("question-reload-adapter-fixture")["reloaded"]
-    assert paired_device.call("session", "question", "list", "--session", session)["batches"] == []
+@pytest.mark.source_question_probe
+def test_native_question_adapter_reload_does_not_recreate_handle(rust_scenario, rust_paired_device, rust_session_id):
+    """A retired App Server request cannot settle a fresh native question after reload."""
+    scenario, device, session = rust_scenario, rust_paired_device, rust_session_id
+    native = scenario.only_native_session()
     answer = scenario.directory / "answer.json"
-    answer.write_text(json.dumps({"answers": [{"id": "q1", "selected": ["Yes"]}]}))
-    code, result = paired_device.invoke("session", "question", "answer", "--session", session, "--batch", batch["batch_id"],
-        "--epoch", batch["source_epoch"], "--version", str(batch["version"]), "--digest", batch["digest"],
-        "--phase", batch["phase"], "--input", str(answer), success=False)
-    assert code != 0 and result[-1]["error"]["code"] == "conflict"
+    answer.write_text(json.dumps({"answers": simple_answer()}))
+    try:
+        facts = scenario.start_question(device, session, simple_open_prompt(), simple_answer())
+        old, = device.call("session", "question", "list", session)["batches"]
+        assert old["answerable"]
+        assert scenario.request("question.list", session_id=native)["items"]
+
+        scenario.restart_source()
+        assert scenario.only_native_session() == native
+        assert scenario.request("question.list", session_id=native)["items"] == []
+        assert device.call("session", "question", "list", session)["batches"] == []
+        stale = guarded_answer_args(session, old, answer)
+        code, result = device.invoke(*stale, success=False)
+        assert code == 8 and result[-1]["error"]["code"] == "conflict"
+        facts.unlink(missing_ok=True)
+
+        scenario.start_question(device, session, simple_open_prompt(), simple_answer())
+        current, = device.call("session", "question", "list", session)["batches"]
+        assert current["answerable"] and current["batch_id"] != old["batch_id"]
+        code, result = device.invoke(*stale, success=False)
+        assert code == 8 and result[-1]["error"]["code"] == "conflict"
+        assert device.call("session", "question", "list", session)["batches"] == [current]
+        assert not facts.exists()
+        settled = device.call(*guarded_answer_args(session, current, answer))["question_receipt"]
+        assert settled["phase"] == "QUESTION_SETTLED"
+        wait(facts.is_file, timeout=5)
+        assert json.loads(facts.read_text())["answersMatch"]
+    finally:
+        scenario.model.release.set()
 
 
 @pytest.mark.timed_questions

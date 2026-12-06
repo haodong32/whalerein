@@ -12,7 +12,7 @@ different wire contract.
 | App server operation | Verified native signature and adaptation |
 | --- | --- |
 | Session list | `list({}, signal)` returns `{ items }` in activity order. Apply the page limit and a server cursor to that inventory. |
-| Create | `create({ sessionId?, cwd?, workspaceId?, agentPreset? })` returns `{ sessionId, agentPreset? }`. Native create may reuse the requested blank session. |
+| Create | `create({ sessionId?, cwd?, workspaceId?, agentPreset? })` returns `{ sessionId, agentPreset? }`. Native create may reuse the requested blank session. When available, `workspaceRegistry.get(workspaceId)` and `agentPresets.resolve(agentPreset)` establish explicit missing-placement errors before the mutation starts. |
 | Fork | `fork({ sessionId, atSeq?, allowMigration? })` returns `{ sessionId }`. |
 | State | `state({ sessionId }, signal)` returns cursor, active, running, queue, and pendingInput without starting an Agent. |
 | History | `events({ address: { kind: 'session', sessionId }, throughSeq?, beforeSeq?, maxMessages? }, signal)` returns a chronological page of `{ type: 'event', event }` records and `{ cursor, hasMore }`. Pin the first page's `cursor` as the cut for earlier pages. The App Server accepts `through_seq` for a read pinned to the watch cut, reports that cut as `head_seq`, and uses a separate opaque cursor for the next older page. |

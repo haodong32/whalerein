@@ -64,8 +64,12 @@ def test_standalone_pair_restart_and_follow_reply(rust_scenario, tmp_path):
         delivery = client.call("session", "send", session, "Standalone fixture request", "--timeout", "25")
         assert delivery["target"]["session_id"] == session
         assert delivery["reply"]["state"] == "committed"
-        assert delivery["reply"]["attempt_id"]
-        assert delivery["reply"]["text"] == "native fixture response"
+        assert delivery["reference"] and delivery["read_error"] is None
+        committed = delivery["message"]
+        assert committed["role"] == "ASSISTANT"
+        assert [block["text"] for block in committed["blocks"] if block["type"] == "text"] == ["native fixture response"]
+        native_assistant, = scenario.wait_for_assistant(native)
+        assert committed["message_id"] == native_assistant["data"]["message"]["id"]
         assert scenario.model.calls == 1
         send_id = delivery["operation_id"]
         message_id = delivery["receipt"]["message_id"]
@@ -93,6 +97,9 @@ def test_standalone_pair_restart_and_follow_reply(rust_scenario, tmp_path):
         assert recovered_send["target"] == delivery["target"]
         assert recovered_send["receipt"]["message_id"] == message_id
         assert recovered_send["reply"] == delivery["reply"]
+        assert recovered_send["reference"] == delivery["reference"]
+        assert recovered_send["message"] == committed
+        assert recovered_send["read_error"] is None
         assert scenario.model.calls == 1
         assert native_event_positions() == before
 
