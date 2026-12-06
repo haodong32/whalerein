@@ -21,7 +21,7 @@ PROBE = ROOT / "tests" / "integration" / "fixtures" / "dsh_app_server.mjs"
 @contextmanager
 def app_server(
     tmp_path, *, observe_source=False, fork_probe=False, approval_probe=None, model_probe=None,
-    wait_probe=False, queue_disabled=False, question_probe=False, timed_questions=False, queue_context=False, creation_probe=False,
+    wait_probe=False, queue_disabled=False, question_probe=False, timed_questions=False, queue_context=False, creation_probe=False, transcript_probe=False, reasoning=False,
 ):
     tmp_path.mkdir(parents=True, exist_ok=True)
     with ExitStack() as cleanup:
@@ -44,14 +44,14 @@ def app_server(
             "llm-deepseek-account",
             "llm-pi-ai",
         )
+        reasoning_config = "    reasoningEffort: high" if reasoning else "    thinking: disabled\n    reasoningEffort: off"
         patch.write_text(
             "".join(f"- id: {plugin}\n  disabled: true\n" for plugin in disabled)
             + f"""- id: llm-deepseek
   config:
     baseURL: http://127.0.0.1:{model.server.server_port}
     apiKeyEnv: NATIVE_MODEL_KEY
-    thinking: disabled
-    reasoningEffort: off
+{reasoning_config}
 """,
             encoding="utf-8",
         )
@@ -80,6 +80,9 @@ def app_server(
         if observe_source:
             environment["WHALEREIN_FIXTURE_SOURCE_COUNTERS"] = str(counters)
             add_fixture("whalerein-source-counters", "source_counters.mjs")
+        if transcript_probe:
+            environment["WHALEREIN_FIXTURE_TRANSCRIPT"] = str(tmp_path / "transcript")
+            add_fixture("whalerein-transcript-probe", "transcript_probe.mjs")
         if creation_probe:
             environment["WHALEREIN_FIXTURE_CREATION_PROBE"] = str(tmp_path / "creation-probe")
             add_fixture("whalerein-creation-probe", "creation_probe.mjs")

@@ -19,35 +19,34 @@ def event_types(shape):
     return [event["type"] for event in shape["events"]]
 
 
+def _facts(scenario, kind):
+    return [
+        json.loads(line)
+        for line in (scenario.directory / "source" / f"transcript.{kind}").read_text(encoding="utf-8").splitlines()
+    ]
+
+
 @pytest.mark.native_reasoning
-def test_w8_reasoning_interleaved_blocks(scenario, paired_device):
-    """When the native route runs with reasoning enabled and interleaved thinking/text deltas, the committed message keeps both blocks in index order and only structural metadata is exported."""
-    session = scenario.create()
-    scenario.model.plan("interleaved")
-    paired_device.send(session, "native reasoning fixture", delivery="start-if-idle")
-    scenario.wait_idle(session)
-    shape = scenario.request("events-shape", sessionId=session)
-    header = [event for event in shape["events"] if event["type"] == "request/header"][-1]
-    assert header["reasoningEffort"] == "high"
-    assert header["thinking"] is None
-    assistant = [event for event in shape["events"] if event["type"] == "assistant/message"][-1]
-    assert [block["type"] for block in assistant["blocks"]] == ["reasoning", "text"]
-    assert assistant["blocks"][0]["textDigest"] == digest("native reasoning")
-    assert assistant["blocks"][1]["textDigest"] == digest("native fixture response")
-    assert assistant["interrupted"] is False
-    frames = scenario.request("stream-shape", sessionId=session)["frames"]
-    reasoning = [frame for frame in frames if frame.get("chunkType") == "reasoning-delta"]
-    text = [frame for frame in frames if frame.get("chunkType") == "text-delta"]
-    assert reasoning and text
-    assert reasoning[0]["chunkIndex"] != text[0]["chunkIndex"]
-    assert {
-        frame["blockType"]
-        for frame in frames
-        if frame.get("phase") == "chunk" and frame.get("blockType")
-    } == {"reasoning", "text"}
-    exported = json.dumps({"shape": shape, "frames": frames})
-    assert "native reasoning" not in exported
-    assert "fixture response" not in exported
+@pytest.mark.source_transcript_probe
+def test_w8_reasoning_interleaved_blocks(rust_scenario, rust_paired_device, rust_session_id):
+    """Native reasoning and text keep their original block order and distinct stream indices."""
+    scenario = rust_scenario
+    history = _source_turn(scenario, rust_paired_device, rust_session_id, "interleaved")
+    header = _source_events(history, "request/header")[-1]["data"]["header"]["config"]
+    assert header["reasoningEffort"] == "high" and header.get("thinking") is None
+    assistant = _source_events(history, "assistant/message")[-1]["data"]
+    blocks = assistant["message"]["content"]
+    assert [block["type"] for block in blocks] == ["reasoning", "text"]
+    assert [digest(block["text"]) for block in blocks] == [
+        digest("native reasoning"), digest("native fixture response"),
+    ]
+    assert not assistant.get("interrupted")
+    frames = _facts(scenario, "frames")
+    reasoning = next(frame for frame in frames if frame["kind"] == "reasoning-delta")
+    text = next(frame for frame in frames if frame["kind"] == "text-delta")
+    assert reasoning["index"] != text["index"]
+    assert {frame["block"] for frame in frames if frame["block"]} == {"reasoning", "text"}
+    assert "native reasoning" not in json.dumps(frames) and "fixture response" not in json.dumps(frames)
 
 
 def _source_turn(scenario, device, session, kind="text"):
@@ -78,51 +77,37 @@ def test_w8_reasoning_disabled_is_text_only(rust_scenario, rust_paired_device, r
     assert digest(blocks[0]["text"]) == digest("native fixture response")
 
 
-def test_w8_block_end_correction_is_authoritative(scenario):
-    """When the pinned native assembler receives a block-end after deltas, the block-end text wins and later deltas are ignored."""
-    result = scenario.request("block-assembler-probe")
-    corrected = result["corrected"]
-    assert [block["type"] for block in corrected] == ["text"]
-    assert corrected[0]["textDigest"] == digest("native corrected block")
-    ordered = result["ordered"]
-    assert [block["type"] for block in ordered] == ["reasoning", "text"]
-    assert ordered[0]["textDigest"] == digest("native reasoning")
-    assert ordered[1]["textDigest"] == digest("native answer")
+@pytest.mark.source_transcript_probe
+def test_w8_block_end_correction_is_authoritative(rust_scenario):
+    """The pinned native assembler takes corrected block-end text and ignores later deltas."""
+    result, = _facts(rust_scenario, "assembler")
+    assert result["corrected"] == [{"type": "text", "textDigest": digest("native corrected block")}]
+    assert result["ordered"] == [
+        {"type": "reasoning", "textDigest": digest("native reasoning")},
+        {"type": "text", "textDigest": digest("native answer")},
+    ]
 
 
-def test_w8_tool_parallel_out_of_order_and_failure(scenario, paired_device):
-    """When one step requests two concurrent calls and the faster call fails, execution overlaps, durable results keep model order against their call identities, and no execution-progress event exists."""
-    session = scenario.create()
-    scenario.model.plan("tool-parallel")
-    paired_device.send(session, "native parallel tool fixture", delivery="start-if-idle")
-    scenario.wait_idle(session, assistant_count=2)
-    shape = scenario.request("events-shape", sessionId=session)
-    calls = [event for event in shape["events"] if event["type"] == "tool/call"]
-    results = [event for event in shape["events"] if event["type"] == "tool/result"]
-    assert {call["name"] for call in calls} == {
-        "native_fixture_parallel_a",
-        "native_fixture_parallel_b",
-    }
+@pytest.mark.source_transcript_probe
+def test_w8_tool_parallel_out_of_order_and_failure(rust_scenario, rust_paired_device, rust_session_id):
+    """Parallel native tool effects overlap while the source commits their results in model order."""
+    scenario = rust_scenario
+    history = _source_turn(scenario, rust_paired_device, rust_session_id, "tool-parallel")
+    calls = {event["data"]["name"]: event["data"]["callId"] for event in _source_events(history, "tool/call")}
+    assert set(calls) == {"native_fixture_parallel_a", "native_fixture_parallel_b"}
+    results = _source_events(history, "tool/result")
     assert len(results) == 2
-    failing = next(call for call in calls if call["name"].endswith("_b"))
-    succeeding = next(call for call in calls if call["name"].endswith("_a"))
-    by_call = {result["callDigest"]: result for result in results}
-    assert by_call[failing["callDigest"]]["isError"] is True
-    assert by_call[succeeding["callDigest"]]["isError"] is False
-    # Native DSH commits results in model order even when execution overlaps.
-    assert by_call[succeeding["callDigest"]]["seq"] < by_call[failing["callDigest"]]["seq"]
-    overlap = scenario.request("tool-overlap")["runs"]
-    assert {run["name"] for run in overlap} == {"parallel_a", "parallel_b"}
-    first = next(run for run in overlap if run["name"] == "parallel_a")
-    second = next(run for run in overlap if run["name"] == "parallel_b")
-    assert second["startedMs"] < first["finishedMs"]
-    assistant = [event for event in shape["events"] if event["type"] == "assistant/message"]
-    assert assistant[-1]["seq"] > max(result["seq"] for result in results)
-    frames = scenario.request("stream-shape", sessionId=session)["frames"]
-    assert any(frame.get("chunkType") == "tool-call-delta" for frame in frames)
-    assert not any("progress" in event_type for event_type in event_types(shape))
-    exported = json.dumps({"shape": shape, "frames": frames})
-    assert "native fixture failure" not in exported
+    first, second = [event["data"]["message"] for event in results]
+    assert first["source"]["callId"] == calls["native_fixture_parallel_a"] and not first.get("isError")
+    assert second["source"]["callId"] == calls["native_fixture_parallel_b"] and second["isError"]
+    overlap = {row["tool"]: row for row in _facts(scenario, "tools")}
+    assert set(overlap) == {"a", "b"}
+    assert overlap["a"]["started"] <= overlap["b"]["started"] < overlap["a"]["finished"]
+    assert _source_events(history, "assistant/message")[-1]["seq"] > results[-1]["seq"]
+    frames = _facts(scenario, "frames")
+    assert any(frame["kind"] == "tool-call-delta" for frame in frames)
+    assert not any("progress" in event["type"] for event in history)
+    assert "native fixture failure" not in json.dumps({"overlap": overlap, "frames": frames})
 
 
 def test_w8_tool_result_attachment_hot_and_cold(scenario, paired_device):

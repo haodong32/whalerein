@@ -482,6 +482,8 @@ def rust_scenario(tmp_path, broker_control, shared_broker, request):
                 queue_disabled=queue_disabled,
                 queue_context=request.node.get_closest_marker("source_queue_context") is not None,
                 creation_probe=request.node.get_closest_marker("source_creation_probe") is not None,
+                transcript_probe=request.node.get_closest_marker("source_transcript_probe") is not None,
+                reasoning=request.node.get_closest_marker("native_reasoning") is not None,
             )
         )
         value = RustScenario(tmp_path, start_source, runtime, source_request, model)
