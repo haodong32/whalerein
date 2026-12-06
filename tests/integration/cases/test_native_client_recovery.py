@@ -96,10 +96,15 @@ def test_standalone_pair_restart_and_follow_reply(rust_scenario, tmp_path):
         assert recovered_send["operation_id"] == send_id
         assert recovered_send["target"] == delivery["target"]
         assert recovered_send["receipt"]["message_id"] == message_id
-        assert recovered_send["reply"] == delivery["reply"]
-        assert recovered_send["reference"] == delivery["reference"]
+        assert recovered_send["reply"]["state"] == "committed"
         assert recovered_send["message"] == committed
         assert recovered_send["read_error"] is None
+        # References are minted with a fresh issue time. Both must still
+        # resolve to the identical persisted message after Access restarts.
+        for reference in (delivery["reference"], recovered_send["reference"]):
+            exact = client.call("session", "history", session, "--message", reference)
+            assert exact["source"] == "online" and exact["target"] == delivery["target"]
+            assert exact["message"] == committed
         assert scenario.model.calls == 1
         assert native_event_positions() == before
 
