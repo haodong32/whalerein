@@ -337,6 +337,7 @@ struct Runtime {
     sessions: Mutex<Vec<SessionSummary>>,
     inventory_mode: Mutex<InventoryMode>,
     list_gate: Mutex<Option<Gate>>,
+    create_failure: Mutex<Option<AdapterError>>,
     guards: Mutex<HashMap<String, String>>,
     resolved: Mutex<HashSet<String>>,
     answered: Mutex<HashSet<String>>,
@@ -358,6 +359,7 @@ impl Runtime {
             sessions: Mutex::new(spec.sessions.clone()),
             inventory_mode: Mutex::new(spec.inventory_mode),
             list_gate: Mutex::new(spec.list_gate.clone()),
+            create_failure: Mutex::new(None),
             guards: Mutex::new(guards),
             spec,
             incarnation: RwLock::new(incarnation.to_string()),
@@ -428,6 +430,13 @@ impl SyntheticAdapter {
             Err(mpsc::error::TrySendError::Closed(_)) => false,
         });
         guard.len()
+    }
+
+    pub fn fail_next_create(&self, registration: &str, error: AdapterError) {
+        let runtime = self
+            .runtime(registration)
+            .expect("synthetic create instance");
+        *runtime.create_failure.lock().unwrap() = Some(error);
     }
 
     pub fn execute_count(&self, registration: &str) -> usize {
@@ -607,6 +616,9 @@ impl AgentConnection for SyntheticConnection {
     ) -> Result<crate::CreatedSession, AdapterError> {
         if !self.capabilities.contains(&OperationKind::CreateSession) {
             return Err(AdapterError::Unsupported);
+        }
+        if let Some(error) = self.runtime.create_failure.lock().unwrap().take() {
+            return Err(error);
         }
         Ok(crate::CreatedSession {
             native_id: request

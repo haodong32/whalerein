@@ -437,7 +437,7 @@ async fn a_replaced_device_key_fails_at_handshake_finish() {
     );
 }
 
-async fn attach_shared(hub: &Hub, registration: &str) {
+async fn attach_shared(hub: &Hub, registration: &str) -> Arc<SyntheticAdapter> {
     let adapter = std::sync::Arc::new(crate::synthetic::SyntheticAdapter::new(vec![
         crate::synthetic::SyntheticInstanceSpec::new(
             registration,
@@ -461,6 +461,7 @@ async fn attach_shared(hub: &Hub, registration: &str) {
     let instance = hub.attach_candidate("synthetic", &candidate).await.unwrap();
     hub.set_checked(&instance.public_id, true).unwrap();
     hub.refresh_inventory(&instance.public_id).await.unwrap();
+    adapter
 }
 
 async fn query_host(
@@ -1935,6 +1936,72 @@ async fn preferred_create_reuses_the_public_session() {
         denied.error_code,
         whalerein_proto::ErrorCode::Forbidden as i32
     );
+}
+
+#[tokio::test]
+async fn missing_create_placement_has_a_terminal_receipt_without_identity() {
+    let (hub, router, mut device) = fixture().await;
+    let source = attach_shared(&hub, "reg-a").await;
+    establish(&router, &mut device).await;
+    let catalog = query(
+        &router,
+        &mut device,
+        "q-preflight-catalog",
+        RequestPayload {
+            payload: Some(request_payload::Payload::ListSources(
+                whalerein_proto::ListSources {},
+            )),
+        },
+    )
+    .await;
+    let Some(response_payload::Payload::SourceCatalog(catalog)) = catalog.payload else {
+        panic!("catalog");
+    };
+    let agent = &catalog.instances[0].agent_id;
+    for (error, reason, workspace_id, agent_preset) in [
+        (
+            crate::AdapterError::CreateWorkspaceNotFound,
+            "WORKSPACE_NOT_FOUND",
+            Some("missing".into()),
+            None,
+        ),
+        (
+            crate::AdapterError::CreatePresetNotFound,
+            "PRESET_NOT_FOUND",
+            None,
+            Some("missing".into()),
+        ),
+    ] {
+        source.fail_next_create("reg-a", error);
+        let reply = query(
+            &router,
+            &mut device,
+            reason,
+            RequestPayload {
+                payload: Some(request_payload::Payload::CreateSession(
+                    whalerein_proto::CreateSession {
+                        agent_id: agent.clone(),
+                        workspace_id,
+                        agent_preset,
+                        ..Default::default()
+                    },
+                )),
+            },
+        )
+        .await;
+        let Some(response_payload::Payload::LifecycleReceipt(receipt)) = reply.payload else {
+            panic!("create preflight receipt");
+        };
+        assert_eq!(
+            receipt.disposition,
+            whalerein_proto::LifecycleDisposition::Failed as i32
+        );
+        assert_eq!(receipt.operation, "create");
+        assert_eq!(receipt.phase, "PREFLIGHT");
+        assert_eq!(receipt.reason_code, reason);
+        assert!(receipt.session_id.is_empty() && receipt.parent_session_id.is_empty());
+        assert!(receipt.retryable && !receipt.operation_id.is_empty());
+    }
 }
 
 #[tokio::test]
