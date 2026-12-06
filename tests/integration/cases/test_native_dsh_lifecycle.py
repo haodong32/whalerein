@@ -8,6 +8,8 @@ import pytest
 
 from environment import http, wait
 from native_creation_helpers import arm_creation_fault, native_workspace
+from native_history_helpers import public_cut_facts, public_history_page
+from native_history_helpers import public_cut_facts, public_history_page
 
 from _native_dsh_support import events, text_fields
 
@@ -50,59 +52,60 @@ def test_native_pair_send_revoke(rust_scenario, rust_paired_device, rust_session
 
 
 @pytest.mark.relay_directory
-def test_native_stream_prefix_and_fixed_cut(scenario, paired_device):
-    """When an actual native Attempt streams a large message and later history grows, intact preview prefixes match the final message and fixed-cut paging excludes the later turn."""
-    session = scenario.create()
+def test_native_stream_prefix_and_fixed_cut(rust_scenario, rust_paired_device, rust_session_id):
+    """An intact streamed prefix matches the full committed message and the frozen cut excludes later work."""
+    scenario, device, session = rust_scenario, rust_paired_device, rust_session_id
+    native = scenario.only_native_session()
     scenario.model.plan("large", hold=True)
-    tail = scenario.tail(paired_device, session)
-    scenario.request("start", sessionId=session)
-    assert scenario.model.started.wait(timeout=15), "Native model request did not start"
-    wait(lambda: scenario.preview_ready(tail), timeout=8, process=tail)
-    scenario.model.release.set()
-    values = events(scenario.finish_tail(tail))
-    final = [
-        item
-        for item in values
-        if item.get("type") == "message" and item.get("role") == "ASSISTANT"
-    ]
-    assert len({item["message_id"] for item in final}) == 1, (
-        "Native final identity duplicated"
-    )
+    watcher = device.start_watch("session", "watch", session, "--host", scenario.host, "--timeout", "45")
+    try:
+        watcher.wait_for_baseline(session, host=scenario.host)
+        device.send_confirmed(session, "synthetic large transcript", delivery="start-if-idle")
+        assert scenario.model.started.wait(timeout=15)
+
+        def preview(value):
+            return value.get("data", {}).get("event", {}).get("type") == "preview"
+
+        watcher.wait(preview, timeout=15)
+        scenario.model.release.set()
+
+        def assistant(value):
+            event = value.get("data", {}).get("event", {})
+            return event.get("type") == "message" and event.get("role") == "ASSISTANT"
+
+        watcher.wait(assistant, timeout=25)
+    finally:
+        scenario.model.release.set()
+        watcher.close()
+
+    observed = events(watcher.values)
+    final = [item for item in observed if item.get("type") == "message" and item.get("role") == "ASSISTANT"]
+    assert len({item["message_id"] for item in final}) == 1
     body = max(text_fields(final), key=len)
     accumulated = ""
     intact = False
-    for item in values:
+    for item in observed:
         if item.get("type") != "preview":
             continue
         accumulated = item["text"] if item["replace"] else accumulated + item["text"]
         if not item["incomplete"]:
             intact = True
-            prefix_matches = body.startswith(accumulated)
-            assert prefix_matches, "Native preview prefix diverged"
-    final_size, preview_size = len(body), len(accumulated)
-    # Live previews are ephemeral; settlement may supersede an undelivered suffix.
-    # Every intact observed prefix must match, while final delivery is complete.
-    assert intact and final_size == 80015 and 0 < preview_size <= final_size
-    # Golden digest for the deterministic 80 KB fixture; no payload in failures.
-    final_digest = hashlib.sha256(body.encode()).hexdigest()
-    assert (
-        final_digest
-        == "a2f5e1b62155cd7b3d1a2736527c8ac8273767af6a0985291a605681868e163c"
-    )
-    before = scenario.cached(paired_device, session)
-    page = scenario.request("cut-start", sessionId=session)
-    cut = page["cut"]
+            assert body.startswith(accumulated), "Native preview prefix diverged"
+    assert intact and len(body) == 80015 and 0 < len(accumulated) <= len(body)
+    assert hashlib.sha256(body.encode()).hexdigest() == "a2f5e1b62155cd7b3d1a2736527c8ac8273767af6a0985291a605681868e163c"
+
+    scenario.wait_for_idle(native)
+    before = {item["message_id"] for item in device.history(session)["messages"]}
+    assert {item["message_id"] for item in final} <= before
+    first = public_history_page(device, session, messages=1)
+    assert first["continuation"] and not first["complete"]
     scenario.model.plan()
-    paired_device.send(session, "native later-turn fixture", delivery="start-if-idle")
-    scenario.wait_idle(session, assistant_count=2)
-    for _ in range(200):
-        if page["complete"]:
-            break
-        page = scenario.request("cut-next", sessionId=session)
-    assert page["complete"] and page["cut"] == cut
-    assert tuple(page["ids"]) == before[1], (
-        "Frozen cut changed native message identities"
-    )
+    device.send_confirmed(session, "synthetic later turn", delivery="start-if-idle")
+    scenario.wait_for_assistant(native, count=2)
+    scenario.wait_for_idle(native)
+    frozen, _ = public_cut_facts(device, session, first, messages=1)
+    assert frozen == before
+    assert before < {item["message_id"] for item in device.history(session)["messages"]}
 
 
 def test_native_cold_restart(rust_scenario, rust_paired_device, rust_session_id):

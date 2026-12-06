@@ -531,7 +531,9 @@ fn attachment_block(block: &Value) -> Option<whalerein_hub::HistoryBlock> {
 }
 
 fn bound_text(text: String, truncated: &mut bool) -> String {
-    const MAX_BLOCK_BYTES: usize = 64 * 1024;
+    // Keep a large committed block intact within the default 256 KiB
+    // history-page budget without accepting an unbounded source frame.
+    const MAX_BLOCK_BYTES: usize = 128 * 1024;
     if text.len() <= MAX_BLOCK_BYTES {
         return text;
     }
@@ -1167,7 +1169,7 @@ mod projection_tests {
 
     #[test]
     fn unknown_content_blocks_and_truncation_are_visible() {
-        let huge = "x".repeat(70 * 1024);
+        let huge = "x".repeat(140 * 1024);
         let message = message_from_event(&event(
             "assistant/message",
             serde_json::json!({
@@ -1183,7 +1185,7 @@ mod projection_tests {
         .expect("message");
         assert!(matches!(
             &message.blocks[0],
-            whalerein_hub::HistoryBlock::Text { text } if text.len() == 64 * 1024
+            whalerein_hub::HistoryBlock::Text { text } if text.len() == 128 * 1024
         ));
         assert!(message.blocks.iter().any(|block| matches!(
             block,
