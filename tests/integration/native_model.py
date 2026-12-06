@@ -228,14 +228,15 @@ class Model:
                         )
                         emit("message_stop")
                         return
-                    if kind in {"tool", "tool-sensitive", "question", "question-long", "question-multiple"} and call == 1:
+                    if kind in {"tool", "tool-sensitive", "question", "question-long", "question-held", "question-multiple"} and call == 1:
+                        question = kind.startswith("question")
                         emit(
                             "content_block_start",
                             index=0,
                             content_block={
                                 "type": "tool_use",
                                 "id": "native-fixture-call",
-                                "name": "ask_user_question" if kind in {"question", "question-long", "question-multiple"} else "native_fixture",
+                                "name": "ask_user_question" if question else "native_fixture",
                                 "input": {},
                             },
                         )
@@ -244,8 +245,8 @@ class Model:
                             index=0,
                             delta={"type": "input_json_delta", "partial_json": json.dumps({
                                 "questions": ([{"id": "q1", "question": "Fixture question", "multi_select": True, "options": [{"label": "A"}, {"label": "B"}]}, {"id": "q2", "question": "Second fixture", "options": [{"label": "Yes"}, {"label": "No"}]}] if kind == "question-multiple" else [{"id": "q1", "question": "Fixture question", "options": [{"label": "Yes"}, {"label": "No"}]}]),
-                                "timeout": 3 if kind == "question-long" else 1,
-                            }) if kind in {"question", "question-long", "question-multiple"} else (json.dumps({"note": "fork-synthetic-tool-parameter-b4821"}) if kind == "tool-sensitive" else "{}")},
+                                "timeout": {"question-long": 3, "question-held": 60}.get(kind, 1),
+                            }) if question else (json.dumps({"note": "fork-synthetic-tool-parameter-b4821"}) if kind == "tool-sensitive" else "{}")},
                         )
                         reason = "tool_use"
                     else:

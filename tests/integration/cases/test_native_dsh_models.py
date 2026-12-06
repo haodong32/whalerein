@@ -122,17 +122,32 @@ def test_native_model_selection_background_save_failure(rust_scenario, rust_sess
     assert _model_facts(scenario) == [{"event": "save-attempt"}]
 
 
-def test_native_model_selection_while_user_question_waits(scenario):
-    """When a real DSH user question is awaiting an answer, model selection leaves that question pending and unanswered."""
-    session = scenario.create()
-    group = scenario.request("model-catalog")["groups"][0]
-    selection = {"provider": group["id"], "model": group["models"][0]["id"]}
-    assert scenario.request("model-question-start", sessionId=session)["pending"]
-    receipt = scenario.request("model-select", sessionId=session, selection=selection)
+def test_native_model_selection_while_user_question_waits(
+    rust_scenario, rust_paired_device, rust_session_id
+):
+    """When a real DSH user question is awaiting an answer, model selection leaves it pending."""
+    scenario, device = rust_scenario, rust_paired_device
+    session = scenario.only_native_session()
+    scenario.model.plan("question-held")
+    device.send_confirmed(rust_session_id, "synthetic question and model turn", delivery="start-if-idle")
+
+    def questions():
+        return scenario.request("question.list", session_id=session)["items"]
+
+    wait(questions, timeout=20)
+    question, = questions()
+    assert question["state"] == "open"
+    selection = first_native_model(scenario.request)
+    receipt = scenario.request("model.select", session_id=session, **selection)
     assert receipt["selected"]["model"] == selection["model"]
-    assert scenario.request("model-question-state")["state"] == "pending"
-    scenario.request("model-question-answer")
-    wait(lambda: scenario.request("model-question-state")["state"] == "answered", process=scenario.native)
+    assert questions() == [question]
+    outcome = scenario.request(
+        "question.answer", question_id=question["question_id"], guard=question["guard"],
+        answer={"answers": [{"id": question["questions"][0]["id"], "selected": ["Yes"]}]},
+    )
+    assert outcome["outcome"] == "confirmed"
+    scenario.wait_for_idle(session)
+    assert questions() == []
 
 
 def test_native_remote_model_catalog_only(scenario, paired_device):
@@ -163,33 +178,34 @@ def test_native_remote_model_catalog_provider_failure_is_redacted(rust_scenario,
     assert "fixture-provider-private-diagnostic" not in json.dumps(envelopes)
 
 
-def test_native_remote_model_revoked_device_cannot_reach_source(scenario, paired_device):
+@pytest.mark.source_model_probe("counts")
+def test_native_remote_model_revoked_device_cannot_reach_source(
+    rust_scenario, rust_paired_device, rust_session_id
+):
     """After revocation, remote model operations cannot reach the native source."""
-    session = scenario.create()
-    assert scenario.request("test-enable-gx")["enabled"]
-    assert scenario.request("test-model-counts-enable")["enabled"]
-    paired_device.sessions(scenario.host)
-    catalog = paired_device.call("session", "models", "--host", scenario.host)
+    scenario, device, session = rust_scenario, rust_paired_device, rust_session_id
+    catalog = device.call("session", "models", "--host", scenario.host)
     group = next(group for group in catalog["groups"] if group["models"])
-    before = scenario.request("test-model-counts")
-    attempts = [("session", "models", "--host", scenario.host), ("session", "model", "get", "--session", session),
-                ("session", "model", "set", "--session", session, "--provider", group["id"], "--model", group["models"][0]["id"])]
+    before = _model_facts(scenario)
+    attempts = [
+        ("session", "models", "--host", scenario.host),
+        ("session", "model", "get", session),
+        ("session", "model", "set", session, "--provider", group["id"], "--model", group["models"][0]["id"]),
+    ]
     stale_devices = []
     for index in range(len(attempts)):
-        directory = scenario.directory / f"stale-native-model-{index}"
-        directory.mkdir()
-        stale = Device(directory)
-        shutil.copytree(paired_device.instance_dir, stale.instance_dir)
-        stale.identity = paired_device.identity
+        stale = Device(scenario.directory / f"stale-native-model-{index}")
+        shutil.copytree(device.instance_dir, stale.instance_dir)
+        stale.identity = device.identity
         stale_devices.append(stale)
-    with scenario.fixture_bearer(paired_device) as bearer:
-        paired_device.revoke()
+    with scenario.fixture_bearer(device) as bearer:
+        device.revoke()
         with pytest.raises(RuntimeError, match=r"HTTP (401|403)"):
             http("/v1/hosts", token=bearer)
     for stale, args in zip(stale_devices, attempts, strict=True):
         code, _ = stale.invoke(*args, success=False)
         assert code != 0
-    assert scenario.request("test-model-counts") == before
+    assert _model_facts(scenario) == before
 
 
 def test_native_remote_model_selection_preserves_open_question(scenario, paired_device):

@@ -12,6 +12,7 @@ export function apply(ctx) {
     const controller = ctx.sessionController;
     const projections = controller.projections;
     const select = controller.selectModel;
+    const catalog = controller.modelCatalog;
     controller.projections = function (...args) {
       record({ event: 'read-model' });
       return projections.apply(this, args);
@@ -20,10 +21,15 @@ export function apply(ctx) {
       record({ event: 'select-model' });
       return select.apply(this, args);
     };
+    controller.modelCatalog = function (...args) {
+      record({ event: 'catalog' });
+      return catalog.apply(this, args);
+    };
     writeFileSync(facts, '', { mode: 0o600 });
     return () => {
       controller.projections = projections;
       controller.selectModel = select;
+      controller.modelCatalog = catalog;
     };
   }
   if (mode === 'provider-failure') {
