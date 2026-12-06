@@ -15,64 +15,53 @@ from native_queue_helpers import native_user_messages
 pytestmark = pytest.mark.__getattr__("native-dsh")
 
 
-@pytest.fixture
-def platform_keyring(tmp_path):
-    with isolated_keyring(tmp_path) as env:
-        yield env
-
-
-def test_standalone_pair_restart_and_follow_reply(scenario, platform_keyring):
+def test_standalone_pair_restart_and_follow_reply(rust_scenario, tmp_path):
     """Recover interrupted pairing and the original native reply across an Access restart."""
-    client = CutoverClient(scenario.directory, "standalone-instance", platform_keyring)
-    session_id = scenario.create()
-    invitation = scenario.create_invitation()["pairingUri"]
-    assert scenario.request("gx-hold-pair-commit-result")["armed"]
-    child = None
-    released = False
+    scenario = rust_scenario
+    with isolated_keyring(tmp_path) as keyring:
+        client = CutoverClient(scenario.directory, "standalone-instance", keyring)
+        invitation = scenario.create_invitation()["pairingUri"]
+        scenario.owner("set_pair_commit_reply_drop", enabled=True)
+        child = None
+        try:
+            child = subprocess.Popen(
+                client.args("host", "connect", "--invite-stdin", "--yes"),
+                cwd=ROOT, env=client.env, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE, text=True,
+            )
+            child.stdin.write(invitation)
+            child.stdin.close()
+            child.stdin = None
+            with ThreadPoolExecutor(max_workers=1) as executor:
+                pairing = executor.submit(child.wait)
+                try:
+                    scenario.approve_pending_pairing(pairing)
+                    wait(lambda: scenario.owner("dropped_pair_commit_replies") > 0, timeout=25)
+                    child.send_signal(signal.SIGTERM)
+                    assert pairing.result(timeout=10) != 0
+                finally:
+                    if child.poll() is None:
+                        child.kill()
+            stdout, stderr = child.communicate(timeout=5)
+            assert invitation not in stdout and invitation not in stderr
+            operation_id, host_id = client.call("operation", "list")["pending_pairing"]
+            assert host_id == scenario.host and operation_id
+        finally:
+            if child is not None and child.poll() is None:
+                child.kill()
+                child.communicate(timeout=5)
+            scenario.owner("set_pair_commit_reply_drop", enabled=False)
 
-    def at_commit_barrier():
-        if child.poll() is not None:
-            output, _ = child.communicate(timeout=5)
-            result = client.envelope(output)
-            code = result.get("error", {}).get("code", "unknown")
-            raise AssertionError(f"CLI host connect failed with {code}")
-        return scenario.request("gx-held-pair-commit-result")["entered"]
-
-    try:
-        child = subprocess.Popen(
-            client.args("host", "connect", "--invite-stdin", "--yes"),
-            cwd=ROOT,
-            env=client.env,
-            stdin=subprocess.PIPE,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            text=True,
-        )
-        child.stdin.write(invitation)
-        child.stdin.close()
-        child.stdin = None
-        wait(at_commit_barrier, timeout=20)
-        child.send_signal(signal.SIGTERM)
-        stdout, stderr = child.communicate(timeout=15)
-        assert child.returncode != 0, "Pairing should be interrupted before its confirmed response"
-        assert invitation not in stdout and invitation not in stderr
-        pending = client.call("operation", "list")["pending_pairing"]
-        operation_id, host_id = pending
-        assert host_id == scenario.host and operation_id
-        assert scenario.request("gx-release-pair-commit-result")["released"]
-        released = True
         recovered = client.call("operation", "recover", operation_id)
         assert recovered["operation_id"] == operation_id
         assert recovered["connection"]["host_id"] == scenario.host
         assert client.call("operation", "list")["pending_pairing"] is None
-
+        session, native = create_control_session(scenario, client)
         sessions = client.call("session", "list", "--host", scenario.host)
-        assert any(session["session_id"] == session_id for session in sessions["sessions"])
+        assert any(row["session_id"] == session for row in sessions["sessions"])
         scenario.model.plan()
-        delivery = client.call(
-            "session", "send", session_id, "Standalone fixture request", "--timeout", "25"
-        )
-        assert delivery["target"]["session_id"] == session_id
+        delivery = client.call("session", "send", session, "Standalone fixture request", "--timeout", "25")
+        assert delivery["target"]["session_id"] == session
         assert delivery["reply"]["state"] == "committed"
         assert delivery["reply"]["attempt_id"]
         assert delivery["reply"]["text"] == "native fixture response"
@@ -80,19 +69,20 @@ def test_standalone_pair_restart_and_follow_reply(scenario, platform_keyring):
         send_id = delivery["operation_id"]
         message_id = delivery["receipt"]["message_id"]
         assert send_id and message_id
-        before_events = scenario.request("events", sessionId=session_id)["types"]
+        scenario.wait_for_idle(native)
 
+        def native_event_positions():
+            return [(event["seq"], event["type"]) for event in scenario.request("session.history", session_id=native)["events"]]
+
+        before = native_event_positions()
         original_access = scenario.access
         original_access.close()
         status_during_outage = client.call("status")
         assert status_during_outage["device_access"] == "unavailable"
         assert status_during_outage["default_host"] == scenario.host
-        exit_code, failed_read = client.invoke(
-            "session", "model", "get", "--session", session_id, "--host", scenario.host
-        )
+        exit_code, failed_read = client.invoke("session", "model", "get", session, "--host", scenario.host)
         assert exit_code != 0
-        code = failed_read["error"]["code"]
-        assert code in ("unavailable", "timeout"), f"regional outage returned {code}"
+        assert failed_read["error"]["code"] in ("unavailable", "timeout")
         assert failed_read["data"]["target"]["host_id"] == scenario.host
         assert scenario.model.calls == 1
         scenario.start_access()
@@ -103,14 +93,7 @@ def test_standalone_pair_restart_and_follow_reply(scenario, platform_keyring):
         assert recovered_send["receipt"]["message_id"] == message_id
         assert recovered_send["reply"] == delivery["reply"]
         assert scenario.model.calls == 1
-        assert scenario.request("events", sessionId=session_id)["types"] == before_events
-    finally:
-        if not released:
-            scenario.request("gx-release-pair-commit-result")
-        if child is not None and child.poll() is None:
-            child.kill()
-            child.communicate(timeout=5)
-
+        assert native_event_positions() == before
 
 
 def pair_selected_client(scenario, instance, keyring):
