@@ -1,5 +1,7 @@
 """Check that an unconfirmed native admission cannot cause a second prompt."""
 
+import base64
+import hashlib
 import json
 import sqlite3
 import time
@@ -54,13 +56,20 @@ class DeliveryReplay:
             credential = self.credentials[as_device]
         return http(f"/v1/requests/{request}", token=credential)
 
-    def replay(self, command, *, as_device=None, anonymous=False):
+    def replay(self, command, *, as_device=None, anonymous=False, change_body=False):
         with self.lock:
             original, credential = self.requests[command]
             if as_device is not None:
                 credential = self.credentials[as_device]
         copied = {**original, "requestId": uuid4().hex, "expiresAtUnixMs": str(int((time.time() + 60) * 1000))}
-        return http(self.path, copied, None if anonymous else credential, return_status=True)
+        if change_body:
+            altered = base64.b64decode(original["body"]) + b"changed"
+            copied["body"] = base64.b64encode(altered).decode()
+            copied["payloadDigest"] = base64.b64encode(hashlib.sha256(altered).digest()).decode()
+        return http(
+            self.path, copied, None if anonymous else credential,
+            return_status=True, include_conflict_code=change_body,
+        )
 
 
 

@@ -284,6 +284,7 @@ def test_native_pending_queue_local_remote_race(scenario, paired_device):
     scenario.model.release.set()
 
 
+@pytest.mark.capture_delivery_replay
 def test_native_queue_replay_and_digest(rust_scenario, rust_paired_device, rust_session_id):
     """A replay cannot overwrite a later local edit. A changed digest is rejected."""
     scenario, device, session = rust_scenario, rust_paired_device, rust_session_id
@@ -297,10 +298,10 @@ def test_native_queue_replay_and_digest(rust_scenario, rust_paired_device, rust_
         assert later["outcome"] == "accepted"
         expected = later["items"]
         assert expected[0]["content"] == [{"type": "text", "text": "later fixture edit"}]
-        status, replay = scenario.replay_command(device)
+        status, replay = scenario.delivery_replay.replay(receipt["command"]["command_id"])
         assert status in (200, 202) and replay["commandId"] == receipt["command"]["command_id"]
         assert scenario.request("queue.read", session_id=native)["items"] == expected
-        status, conflict = scenario.replay_command(device, changed=True, include_conflict_code=True)
+        status, conflict = scenario.delivery_replay.replay(receipt["command"]["command_id"], change_body=True)
         assert status == 409 and conflict["code"] == "payload_digest_mismatch"
         assert scenario.request("queue.read", session_id=native)["items"] == expected
 
@@ -961,26 +962,24 @@ def test_native_queue_revoked_after_native_keeps_unknown(scenario, paired_device
     _native_queue_revocation_barrier(scenario,paired_device,"post-native")
 
 
-def test_native_queue_unknown_nested_block_is_redacted(scenario, paired_device):
+@pytest.mark.source_queue_probe
+def test_native_queue_unknown_nested_block_is_redacted(rust_scenario, rust_paired_device, rust_session_id):
     """The encrypted queue projection redacts a synthetic future block and nested parameters."""
-    import uuid
-
-    marker = "synthetic-unknown-" + uuid.uuid4().hex
-    session = scenario.create()
-    scenario.model.plan(hold=True)
-    scenario.request("start", sessionId=session)
-    assert scenario.model.started.wait(timeout=15)
-    scenario.request("queue-add", sessionId=session)
-    assert scenario.request("queue-read", sessionId=session)["available"]
-    paired_device.sessions(scenario.host)
-    assert scenario.request("queue-inject-unknown-block", sessionId=session, config={"marker": marker})["armed"]
-    result = paired_device.call("session", "queue", "list", "--session", session)
-    assert len(result["items"]) == 1
-    assert [block.get("type") for block in result["items"][0]["blocks"]] == ["text", "unavailable"]
-    assert marker not in str(result)
-    for process in scenario.processes:
-        assert marker not in Path(process.output.name).read_text(errors="replace")
-    scenario.model.release.set()
+    scenario, device, session = rust_scenario, rust_paired_device, rust_session_id
+    marker = "synthetic-unknown-" + uuid4().hex
+    injection = scenario.directory / "source" / "source-counters.queue-unknown-block"
+    with held_native_queue(scenario, device, session, "synthetic queued prompt") as (native, [queued]):
+        injection.write_text(marker, encoding="utf-8")
+        source, = scenario.request("queue.read", session_id=native)["items"]
+        assert source["content"][-1]["type"] == "unknown-future"
+        result = device.call("session", "queue", "list", session)
+        public, = result["items"]
+        assert public["item_id"] == queued["id"]
+        assert [block["type"] for block in public["blocks"]] == ["text", "unavailable"]
+        if marker in str(result) or any(
+            marker.encode() in Path(process.output.name).read_bytes() for process in [*scenario.processes, scenario.source_process]
+        ):
+            pytest.fail("Unknown queue block contents escaped the source projection", pytrace=False)
 
 
 @pytest.mark.capture_delivery_replay

@@ -1392,17 +1392,6 @@ let channelQueueBarrier = null
           }
           if (method === 'queue-native-meta') { const state=await ctx.sessionController.state({sessionId},signal);return {items:(state.queue ?? []).map(item=>({id:item.id,placement:item.placement,rpcId:item.rpcId ?? ''}))} }
           if (method === 'queue-native-ids') { const state=await ctx.sessionController.state({sessionId},signal);return {ids:(state.queue ?? []).map(item=>item.id)} }
-          if (method === 'queue-inject-unknown-block') {
-            const original=ctx.sessionController.state.bind(ctx.sessionController)
-            const marker=config?.marker
-            if(typeof marker !== 'string' || !marker.startsWith('synthetic-')) throw new Error('invalid synthetic marker')
-            ctx.sessionController.state=async (...args)=>{
-              const state=await original(...args)
-              if(args[0]?.sessionId !== sessionId || !Array.isArray(state?.queue) || !state.queue.length) return state
-              return {...state,queue:state.queue.map((item,index)=>index ? item : {...item,content:[...item.content,{type:'unknown-future',details:{nested:{arguments:{value:marker}}}}]})}
-            }
-            return {armed:true}
-          }
           if (method === 'queue-context-add') {
             const agent = ctx.agents.get(sessionId)
             if (!agent) throw new Error('agent unavailable')

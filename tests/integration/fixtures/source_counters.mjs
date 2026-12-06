@@ -69,6 +69,13 @@ export function apply(ctx) {
           await delay(20, undefined, { signal: args[1] });
         }
       }
+      const futureContent = file + '.queue-unknown-block';
+      if (value.queue?.length && existsSync(futureContent)) {
+        const marker = readFileSync(futureContent, 'utf8');
+        const [item, ...rest] = value.queue;
+        const block = { type: 'unknown-future', details: { nested: { arguments: { value: marker } } } };
+        return { ...value, queue: [{ ...item, content: [...item.content, block] }, ...rest] };
+      }
       return existsSync(file + '.queue-idle') ? { ...value, running: false } : value;
     };
     const observedUpdate = async function (...args) {
