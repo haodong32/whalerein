@@ -92,70 +92,43 @@ def test_invitation_directory_discloses_display_metadata_before_pairing(rust_sce
     assert device.sessions(scenario.host) == []
 
 
-def test_self_status_answers_from_the_live_host(scenario, paired_device):
-    """The unauthenticated bootstrap lane reaches the real Host, which answers the exact grant and challenge."""
-    import base64
+def test_self_status_answers_from_the_live_host(rust_scenario, rust_paired_device):
+    """Service admission loss preserves the exact grant for a Host-authenticated status check."""
     import sqlite3
-    import time
-    import urllib.error
-    import urllib.request
+    from contextlib import closing
 
-    device_id = paired_device.identity["device_id"]
-    with sqlite3.connect(scenario.env["WHALEREIN_DATABASE_PATH"]) as connection:
-        row = connection.execute(
-            "SELECT grant_id FROM pairing_outcomes WHERE device_id=? AND host_confirmed=1",
-            (device_id,),
-        ).fetchone()
-    assert row is not None and row[0], "Access kept no confirmed grant for the paired device"
-    grant_id = row[0]
+    scenario, device = rust_scenario, rust_paired_device
+    device_id = device.identity["device_id"]
+    grant = scenario.active_grant(device_id)
+    assert grant and any(host["host_id"] == scenario.host for host in device.hosts())
 
-    def varint(value):
-        out = bytearray()
-        while value > 0x7F:
-            out.append((value & 0x7F) | 0x80)
-            value >>= 7
-        out.append(value)
-        return bytes(out)
+    # Remove only the case-owned Access credential. The device retains its
+    # signing identity, and the Rust Host still owns the original grant.
+    with closing(sqlite3.connect(scenario.env["WHALEREIN_DATABASE_PATH"])) as db, db:
+        removed = db.execute("DELETE FROM device_credentials WHERE device_id=?", (device_id,))
+        assert removed.rowcount > 0
 
-    def field(number, payload):
-        return varint((number << 3) | 2) + varint(len(payload)) + payload
+    def observed_status(expected):
+        code, values, stderr = device.invoke_captured("--verbose", "host", "list", success=False)
+        if code != 4:
+            return False
+        assert values[-1]["error"]["code"] in {"revoked", "unauthorized", "forbidden"}
+        # Core emits this stage only after verifying the paired Host's pin,
+        # the exact grant and the fresh challenge in the encrypted response.
+        for line in stderr.splitlines():
+            if not line.startswith("{"):
+                continue
+            event = json.loads(line)
+            if event.get("stage") == "self_status" and event.get("outcome") == expected:
+                return True
+        return False
 
-    def status():
-        challenge = os.urandom(32)
-        frame = field(1, grant_id.encode("utf-8")) + field(2, challenge)
-        request = urllib.request.Request(
-            f"http://127.0.0.1:18080/v1/hosts/{scenario.host}/self-status",
-            data=json.dumps({
-                "hostId": scenario.host,
-                "kind": "REQUEST_KIND_SELF_STATUS",
-                "body": base64.b64encode(frame).decode("ascii"),
-            }).encode("utf-8"),
-            headers={"content-type": "application/json"},
-            method="POST",
-        )
-        try:
-            with urllib.request.urlopen(request, timeout=15) as response:
-                assert response.status == 200
-                return json.load(response), challenge
-        except urllib.error.HTTPError as error:
-            raise AssertionError(f"self-status HTTP {error.code}") from error
-
-    active, challenge = status()
-    assert active["grantId"] == grant_id
-    assert active["challenge"] == base64.b64encode(challenge).decode("ascii")
-    assert active["active"] is True
-
-    paired_device.revoke()
-    # Revocation is delivered to the Host asynchronously; poll with a fresh
-    # challenge until the Host has processed its notice.
-    revoked = None
-    for _ in range(50):
-        revoked, _ = status()
-        if revoked.get("grantId") == grant_id and revoked.get("active", False) is False:
-            break
-        time.sleep(0.2)
-    assert revoked is not None and revoked.get("grantId") == grant_id
-    assert revoked.get("active", False) is False
+    wait(lambda: observed_status("grant_active"), timeout=25)
+    assert scenario.active_grant(device_id) == grant
+    scenario.revoke_from_host(device)
+    wait(lambda: not scenario.active_grant(device_id), timeout=25)
+    wait(lambda: observed_status("grant_revoked"), timeout=25)
+    assert device.has_secret("device-identity")
 
 
 @pytest.mark.relay_directory
