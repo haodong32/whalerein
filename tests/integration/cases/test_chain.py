@@ -704,122 +704,107 @@ def test_digest_conflict(rust_scenario, rust_paired_device, rust_session_id):
         )),
     ],
 )
-def test_live_preview(json_output, once, visible_text, scenario, paired_device, session_id):
+def test_live_preview(json_output, once, visible_text, rust_scenario, rust_paired_device, rust_session_id):
     """Delivers authenticated preview text before DSH commits the final message."""
-    import json
-    import os
     import select
     import time
 
-    from environment import ROOT, Process
+    from environment import Process
 
-    paired_device.observe_history(session_id)
-    args = [str(ROOT / "target/debug/whalerein"), "--config", str(paired_device.config_path)]
-    if json_output:
-        args.append("--json")
-    args.extend(["session", "watch", session_id, "--timeout", "15" if visible_text else "2"])
+    scenario, device, session = rust_scenario, rust_paired_device, rust_session_id
+    native = scenario.only_native_session()
+    model = scenario.model
+    model.plan("staggered-preview", hold=True, hold_before_output=True)
+    first = device.send_confirmed(session, "synthetic native live preview", delivery="start-if-idle")
+    assert model.started.wait(timeout=15)
+    observe_cached_window(device, scenario.host, session, (first["delivery_id"],))
+
+    args = device.args("session", "watch", session, "--host", scenario.host, "--timeout", "22" if visible_text else "5")
+    if not json_output:
+        args.remove("--json")
     if once:
         args.append("--once")
-    live = Process(
-        args,
-        scenario.directory,
-        paired_device.env(),
-        control=True,
-    )
+    live = Process(args, scenario.directory, device.env(), control=True)
     buffered = bytearray()
 
     def read_until(predicate):
-        deadline = time.monotonic() + 5
+        deadline = time.monotonic() + 10
         while time.monotonic() < deadline:
             if predicate(bytes(buffered)):
                 return
             ready, _, _ = select.select([live.child.stdout], [], [], 0.1)
             if ready:
                 chunk = os.read(live.child.stdout.fileno(), 65536)
-                assert chunk, "CLI exited before the expected stream output"
                 buffered.extend(chunk)
-        raise AssertionError("Expected live output was not received before settlement")
+                # A --once reader can close immediately after flushing its preview.
+                if not chunk:
+                    break
+        assert predicate(bytes(buffered)), "Expected stream output was not received"
 
     def events(raw):
-        # Only complete newline-delimited envelopes are parseable.
         values = [json.loads(line) for line in raw.split(b"\n")[:-1] if line]
-        return [v["data"]["event"] for v in values if v.get("data", {}).get("event")]
+        return [value["data"]["event"] for value in values if value.get("data", {}).get("event")]
 
     state_line = re.compile(rb"\[state\] [^\n]*\n")
 
     def human_text(raw):
-        # The human renderer prints a `[state] ...` line for each run-phase
-        # transition; those lines are not preview or message content. Line
-        # boundaries depend on whether a transition landed between preview
-        # chunks, so compare the remaining visible text without trailing
-        # newlines.
-        return state_line.sub(b"", raw).rstrip(b"\n")
+        return state_line.sub(b"", raw).strip(b"\n")
 
     try:
         if json_output:
-            read_until(lambda raw: any(e.get("type") == "state" for e in events(raw)))
+            read_until(lambda raw: any(event["type"] == "state" for event in events(raw)))
         else:
             read_until(lambda raw: state_line.search(raw) is not None)
-        scenario.dsh.process.control("preview_start", session_id=session_id)
+        assert live.child.poll() is None
         if visible_text:
-            scenario.dsh.process.control("preview_chunk", session_id=session_id)
+            model.opening_release.set()
             if json_output:
-                read_until(
-                    lambda raw: any(
-                        e.get("type") == "preview" for e in events(raw)
-                    )
-                )
-                assert all(e.get("type") != "message" for e in events(bytes(buffered)))
+                read_until(lambda raw: any(event["type"] == "preview" and event.get("text") for event in events(raw)))
+                assert not any(event["type"] == "message" for event in events(bytes(buffered)))
             else:
-                read_until(lambda raw: human_text(raw) == b"x")
-        else:
-            read_until(lambda raw: any(e.get("type") == "reset" for e in events(raw)))
-        # This assertion runs before the final message is even emitted.
-        assert not scenario.dsh.snapshot(session_id)["events"]
+                read_until(lambda raw: human_text(raw) == b"native ")
+        assert not any(
+            row["type"] == "assistant/message"
+            for row in scenario.request("session.history", session_id=native)["events"]
+        )
         if once:
-            assert live.child.wait(timeout=5) == (0 if visible_text else 7)
-        scenario.dsh.process.control("preview_final", session_id=session_id)
+            assert live.child.wait(timeout=8) == (0 if visible_text else 7)
+            if not visible_text:
+                assert not any(event["type"] in {"preview", "message"} for event in events(bytes(buffered)))
+        model.opening_release.set()
+        model.preview_release.set()
+        model.release.set()
+        reply, = scenario.wait_for_assistant(native)
+        scenario.wait_for_idle(native)
+        reply_id = reply["data"]["message"]["id"]
         if not once:
             if json_output:
-                read_until(lambda raw: any(e.get("type") == "message" for e in events(raw)))
+                read_until(lambda raw: any(event.get("message_id") == reply_id for event in events(raw)))
             else:
-                read_until(lambda raw: human_text(raw) == b"xy")
+                read_until(lambda raw: human_text(raw).endswith(b"native fixture response"))
+                assert human_text(bytes(buffered)).count(b"native ") == 1
     finally:
+        model.opening_release.set()
+        model.preview_release.set()
+        model.release.set()
         live.close()
-    # Restart the CLI and rebuild only this isolated device's disposable cache.
-    # Transport credentials remain intact; history must come from DSH again.
-    cache = paired_device.data_dir / "cache.sqlite3"
+
+    # Force the next process to rebuild its cache from committed Source history.
+    cache = device.data_dir / "cache.sqlite3"
     for suffix in ("", "-wal", "-shm"):
         cache.with_name(cache.name + suffix).unlink(missing_ok=True)
-    paired_device.sessions(scenario.host)
-    # STREAM-01: committed baseline is retained locally without replaying it
-    # as new output. Observe the scoped state before checking the deadline.
-    cold = paired_device.start_watch(
-        "session", "watch", session_id, "--host", scenario.host,
-        "--once", "--timeout", "8"
-    )
+    cold = device.start_watch("session", "watch", session, "--host", scenario.host, "--once", "--timeout", "8")
     try:
-        cold.wait(
-            lambda value: (
-                (event := value.get("data", {}).get("event", {})).get("type") == "state"
-                and event.get("session") == {
-                    "host_id": scenario.host, "session_id": session_id,
-                }
-            ),
-            timeout=10,
-        )
+        cold.wait_for_baseline(session, host=scenario.host)
+        wait_for_cached_window(device, scenario.host, session, (first["delivery_id"], reply_id))
         assert cold.wait_exit(timeout=12) == 7
         assert cold.values[-1]["error"]["code"] == "timeout"
         assert all(
-            value.get("data", {}).get("event", {}).get("type") not in ("preview", "message")
+            value.get("data", {}).get("event", {}).get("type") not in {"preview", "message"}
             for value in cold.values
         )
     finally:
         cold.close()
-    _, committed = paired_device.cached_history_state(scenario.host, session_id)
-    snapshot_events = len(scenario.dsh.snapshot(session_id)["events"])
-    assert len(committed) == 1
-    assert snapshot_events == 1
 
 
 def test_probe_login(rust_scenario, rust_paired_device):
@@ -877,22 +862,32 @@ def test_probe_login(rust_scenario, rust_paired_device):
     ) == "0", "Probe provisioned a host"
 
 
-def test_lost_final_notification_refreshes_without_subsequent_events(scenario, paired_device, session_id):
-    """When the last committed push is lost and no subsequent event arrives, watch refresh repairs the source watermark and delivers the authoritative message."""
-    import json
-
-    from environment import ROOT, Process
-
-    paired_device.observe_history(session_id)
-    live = paired_device.start_watch("session", "watch", session_id, "--once", "--timeout", "12")
+def test_lost_final_notification_refreshes_without_subsequent_events(rust_scenario, rust_paired_device, rust_session_id):
+    """A missed final DSH history update arrives once through Watch lease repair."""
+    scenario, device, session = rust_scenario, rust_paired_device, rust_session_id
+    native = scenario.only_native_session()
+    scenario.model.plan(hold=True, hold_before_output=True)
+    live = device.start_watch("session", "watch", session, "--timeout", "20")
     try:
-        live.wait(lambda value: value.get("data", {}).get("event", {}).get("type") == "state")
-        scenario.dsh.process.control("emit_silent", session_id=session_id)
-        assert live.wait_exit(timeout=15) == 0, "Watch did not recover the lost final notification"
-        events = [value.get("data", {}).get("event", {}) for value in live.values]
-        assert sum(event.get("type") == "message" for event in events) == 1
-        assert len(scenario.dsh.snapshot(session_id)["events"]) == 1
+        live.wait_for_baseline(session, host=scenario.host)
+        sent = device.send_confirmed(session, "synthetic lost final notification", delivery="start-if-idle")
+        live.wait(lambda value: value.get("data", {}).get("event", {}).get("message_id") == sent["delivery_id"])
+        scenario.owner("drop_assistant_history", session=session)
+        scenario.model.release.set()
+        reply, = scenario.wait_for_assistant(native)
+        scenario.wait_for_idle(native)
+        reply_id = reply["data"]["message"]["id"]
+        wait(lambda: scenario.owner("dropped_assistant_history") == 1, timeout=5, process=scenario.plugin)
+        live.wait(lambda value: value.get("data", {}).get("event", {}).get("message_id") == reply_id, timeout=15)
+        assert live.wait_exit(timeout=22) == 0
+        committed = [
+            event["message_id"] for value in live.values
+            if (event := value.get("data", {}).get("event", {})).get("type") == "message"
+            and event["role"] in {"USER", "ASSISTANT"}
+        ]
+        assert committed == [sent["delivery_id"], reply_id]
     finally:
+        scenario.model.release.set()
         live.close()
 
 

@@ -2,7 +2,39 @@
 
 use super::*;
 
+#[cfg(feature = "test-support")]
+#[derive(Default)]
+pub(super) struct HistoryDrop {
+    session: Mutex<Option<String>>,
+    dropped: AtomicU64,
+}
+
+#[cfg(feature = "test-support")]
+impl HistoryDrop {
+    pub(super) fn consume(&self, session: &str, messages: &[crate::HistoryMessage]) -> bool {
+        let mut armed = self.session.lock().unwrap();
+        if armed.as_deref() != Some(session)
+            || !messages.iter().any(|message| message.role == "assistant")
+        {
+            return false;
+        }
+        armed.take();
+        self.dropped.fetch_add(1, Ordering::Relaxed);
+        true
+    }
+}
+
 impl HostRouter {
+    #[cfg(feature = "test-support")]
+    pub fn fixture_drop_assistant_history(&self, session: String) {
+        *self.fixture_history_drop.session.lock().unwrap() = Some(session);
+    }
+
+    #[cfg(feature = "test-support")]
+    pub fn fixture_dropped_assistant_history(&self) -> u64 {
+        self.fixture_history_drop.dropped.load(Ordering::Relaxed)
+    }
+
     /// Observe published history positions without exporting event contents.
     #[cfg(feature = "test-support")]
     pub fn fixture_active_watch_heads(&self) -> Vec<(String, Option<String>)> {
@@ -145,6 +177,8 @@ impl HostRouter {
             self.channel_registry.note_watch_history(&watch_id, cut.0);
         }
         let context = WatchContext {
+            #[cfg(feature = "test-support")]
+            fixture_history_drop: Arc::clone(&self.fixture_history_drop),
             registry: Arc::clone(&self.channel_registry),
             outbox,
             channel,

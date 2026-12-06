@@ -20,13 +20,12 @@ import pytest
 from environment import Device, ROOT, wait
 from native_creation_helpers import second_native_host, shared_session_alias
 from native_pairing_helpers import lost_secondary_finish
-from native_question_helpers import native_answer_count, question_tool_result, start_tool_question
+from native_question_helpers import guarded_answer_args, native_answer_count, question_tool_result, start_tool_question
 from native_queue_helpers import held_native_queue, native_user_messages
 from native_history_helpers import observe_cached_window, wait_for_cached_window
 
 from journey_helpers import (
     PairingInterruption,
-    answer_question,
     host_online,
     invoke_approval,
     live_grants,
@@ -759,36 +758,19 @@ def test_journey_two_operators_answer_one_question(rust_scenario, rust_paired_de
     scenario, paired_device, session = rust_scenario, rust_paired_device, rust_session_id
     native = scenario.only_native_session()
     second = scenario.pair("second-question-operator")
-    first_card = start_tool_question(scenario, paired_device, session, native, "open")
-    second_card = second.call("session", "question", "list", "--session", session)["batches"][0]
-    assert first_card["batch_id"] == second_card["batch_id"]
-    assert first_card["digest"] == second_card["digest"]
-    before = native_answer_count(scenario, "open")
-
-    settled = answer_question(paired_device, session, first_card)
-    assert settled["question_receipt"]["phase"] == "QUESTION_SETTLED"
-    answer = second.directory / f"journey-answer-{second.namespace}.json"
-    answer.write_text(json.dumps({"answers": [{"id": "q1", "selected": ["Yes"]}]}))
-    code, values = second.invoke(
-        "session", "question", "answer",
-        "--session",
-        session,
-        "--batch",
-        second_card["batch_id"],
-        "--epoch",
-        second_card["source_epoch"],
-        "--version",
-        str(second_card["version"]),
-        "--digest",
-        second_card["digest"],
-        "--phase",
-        second_card["phase"],
-        "--input",
-        str(answer),
-        success=False,
-    )
-    assert code == 8 and values[-1]["error"]["code"] == "conflict"
-    assert native_answer_count(scenario, "open") == before + 1
-    assert paired_device.call("session", "question", "list", "--session", session)["batches"] == []
-    assert question_tool_result(scenario, native)["answers"] == [{"id": "q1", "selected": ["Yes"]}]
-    scenario.model.release.set()
+    try:
+        first_card = start_tool_question(scenario, paired_device, session, native, "open")
+        second_card, = second.call("session", "question", "list", session)["batches"]
+        assert first_card == second_card
+        before = native_answer_count(scenario, "open")
+        answer = second.directory / f"journey-answer-{second.namespace}.json"
+        answer.write_text(json.dumps({"answers": [{"id": "q1", "selected": ["Yes"]}]}))
+        settled = paired_device.call(*guarded_answer_args(session, first_card, answer))
+        assert settled["question_receipt"]["phase"] == "QUESTION_SETTLED"
+        code, values = second.invoke(*guarded_answer_args(session, second_card, answer), success=False)
+        assert code == 8 and values[-1]["error"]["code"] == "conflict"
+        assert native_answer_count(scenario, "open") == before + 1
+        assert paired_device.call("session", "question", "list", session)["batches"] == []
+        assert question_tool_result(scenario, native)["answers"] == [{"id": "q1", "selected": ["Yes"]}]
+    finally:
+        scenario.model.release.set()

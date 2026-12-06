@@ -758,6 +758,8 @@ pub struct HostRouter {
     fixture_wait_limit_ms: AtomicU64,
     #[cfg(feature = "test-support")]
     fixture_reply_drop: Mutex<fixture_replies::ReplyDrop>,
+    #[cfg(feature = "test-support")]
+    fixture_history_drop: Arc<watch::HistoryDrop>,
     channel_authority: Mutex<Option<crate::AuthorityId>>,
     /// Process diagnostics ring, installed by the app runtime. Optional so an
     /// embedded router can run without observation.
@@ -959,6 +961,8 @@ impl HostRouter {
             fixture_wait_limit_ms: AtomicU64::new(u64::MAX),
             #[cfg(feature = "test-support")]
             fixture_reply_drop: Mutex::default(),
+            #[cfg(feature = "test-support")]
+            fixture_history_drop: Arc::default(),
             channel_authority: Mutex::new(channel_authority),
             diagnostics: Mutex::new(None),
             hub_metrics: Mutex::new(None),
@@ -3816,6 +3820,8 @@ fn event_batch(
 }
 
 struct WatchContext {
+    #[cfg(feature = "test-support")]
+    fixture_history_drop: Arc<watch::HistoryDrop>,
     registry: Arc<ChannelRegistry>,
     outbox: Outbox,
     channel: Arc<SecureChannel>,
@@ -3955,6 +3961,8 @@ async fn run_watch(
     context: WatchContext,
 ) {
     let WatchContext {
+        #[cfg(feature = "test-support")]
+        fixture_history_drop,
         registry,
         outbox,
         channel,
@@ -4020,6 +4028,13 @@ async fn run_watch(
             event = events.recv() => {
                 match event {
                     Some(crate::RoutedEvent::HistoryBatch { from, messages, cursor, .. }) => {
+                        #[cfg(feature = "test-support")]
+                        if fixture_history_drop.consume(&session.session_id, &messages) {
+                            // Model loss after publishing this cursor. The client
+                            // lease must still expose the new head for repair.
+                            registry.note_watch_history(&watch_id, cursor.0);
+                            continue;
+                        }
                         let update = whalerein_proto::SessionUpdate {
                             watch_id: watch_id.clone(),
                             session: Some(session.clone()),

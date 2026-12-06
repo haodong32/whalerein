@@ -89,6 +89,21 @@ test('advertises capabilities from callable native services', async () => {
   api.close()
 })
 
+test('completed tool turns cannot leave the remote wait pending on a browser approval', async () => {
+  const { call, controller, session } = makeFixture()
+  const state = { active: true, running: false, pendingInput: ['approval'] }
+  controller.wait = async () => ({ reason: 'input-required', state })
+  assert.deepEqual(await call('session.wait', session), {
+    reason: 'idle', state: { ...state, pendingInput: [] },
+  })
+  state.pendingInput.push('question')
+  assert.deepEqual(await call('session.wait', session), {
+    reason: 'input-required', state: { ...state, pendingInput: ['question'] },
+  })
+  state.running = true
+  assert.deepEqual(await call('session.wait', session), { reason: 'input-required', state })
+})
+
 test('inventories sessions with a change-checked cursor and a bounded page', async () => {
   const { call, rows } = makeFixture()
   const first = await call('session.list', { limit: 1 })

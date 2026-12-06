@@ -19,6 +19,8 @@ class Model:
         self.started = threading.Event()
         self.release = threading.Event()
         self.release.set()
+        self.opening_release = threading.Event()
+        self.opening_release.set()
         self.preview_release = threading.Event()
         self.preview_release.set()
         owner = self
@@ -286,7 +288,8 @@ class Model:
                             index=0,
                             content_block={"type": "text", "text": ""},
                         )
-                        if owner.hold_before_output and not owner.release.wait(timeout=25):
+                        opening_gate = owner.opening_release if kind == "staggered-preview" else owner.release
+                        if owner.hold_before_output and not opening_gate.wait(timeout=25):
                             return
                         emit(
                             "content_block_delta",
@@ -338,10 +341,15 @@ class Model:
         self.calls = 0
         self.bulk_calls = 120 if bulk_calls is None else bulk_calls
         self.started.clear()
+        if kind == "staggered-preview" and hold_before_output:
+            self.opening_release.clear()
+        else:
+            self.opening_release.set()
         self.preview_release.clear() if kind == "staggered-preview" else self.preview_release.set()
         self.release.clear() if hold else self.release.set()
 
     def close(self):
+        self.opening_release.set()
         self.release.set()
         self.preview_release.set()
         self.question_release.set()

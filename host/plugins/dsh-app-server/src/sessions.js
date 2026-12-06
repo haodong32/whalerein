@@ -277,7 +277,16 @@ export function createSessions(ctx, { pendingQueueEnabled = true } = {}) {
     const stop = new AbortController()
     pending.set(key, stop)
     try {
-      return await controller.wait(request, callSignal(client, stop))
+      const result = await controller.wait(request, callSignal(client, stop))
+      const state = result.state
+      // A forwarded browser approval may outlive its tool decision. A
+      // native approval requires an active turn, so retire that stale marker
+      // when the source has already stopped running.
+      if (result.reason === 'input-required' && state.running === false && state.pendingInput.includes('approval')) {
+        const pendingInput = state.pendingInput.filter(kind => kind !== 'approval')
+        return { ...result, reason: pendingInput.length ? result.reason : 'idle', state: { ...state, pendingInput } }
+      }
+      return result
     } finally {
       pending.delete(key)
     }
