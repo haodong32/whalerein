@@ -2983,7 +2983,7 @@ async fn a_sent_message_is_committed_and_readable_exactly() {
     assert_eq!(committed.message_id, submitted);
     assert_eq!(committed.session.as_ref().unwrap().session_id, session);
     assert!(!committed.source_locator.is_empty());
-    assert_eq!(committed.projection_id, "whalerein/synthetic/v1");
+    assert_eq!(committed.projection_id, super::WATCH_PROJECTION);
 
     let exact = query(
         &router,
@@ -3003,7 +3003,9 @@ async fn a_sent_message_is_committed_and_readable_exactly() {
     let response_payload::Payload::HistoryPage(page) = exact.payload.unwrap() else {
         panic!("history page");
     };
+    assert_eq!(page.projection_id, committed.projection_id);
     let batch = page.batch.expect("batch");
+    assert_eq!(batch.projection_id, committed.projection_id);
     assert_eq!(batch.changes.len(), 1);
     let message = batch.changes[0].message.as_ref().expect("message");
     assert_eq!(message.message_id, committed.message_id);

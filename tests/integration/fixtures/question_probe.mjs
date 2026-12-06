@@ -16,6 +16,30 @@ const choices = {
   'approval-custom': custom,
 };
 
+async function nativeRootFacts(ctx, agent) {
+  if (!ctx.agents.roots().includes(agent)) throw new Error('Fixture caller is not the live root');
+  const question = { id: 'fixture-root', question: 'Fixture root question', options: [{ label: 'Yes' }] };
+  let observed = 0;
+  const dispose = ctx.on('user-questions/request', (request, next) => {
+    if (request.agent !== agent || request.questions[0]?.id !== question.id) return next();
+    observed++;
+    return Promise.resolve({ answers: [{ id: question.id, selected: ['Yes'] }] });
+  }, { global: true, prepend: true });
+  try {
+    const reply = await ctx.userQuestions.ask({ agent, questions: [question] });
+    const absentContinued = ctx.userQuestions.answer(agent, 'absent-fixture-call', { answers: [] });
+    let stale;
+    try {
+      ctx.userQuestions.answer({ id: agent.id }, 'absent-fixture-call', { answers: [] });
+    } catch (error) {
+      stale = error.code;
+    }
+    return { observed, answered: reply.answers[0].selected[0] === 'Yes', absentContinued, stale };
+  } finally {
+    dispose();
+  }
+}
+
 export function apply(ctx) {
   const marker = process.env.WHALEREIN_FIXTURE_QUESTION_PROBE;
   const controller = ctx.sessionController;
@@ -94,6 +118,12 @@ export function apply(ctx) {
   }, { global: true, prepend: true });
 
   controller.state = async function (...args) {
+    const root = marker + '.root';
+    if (existsSync(root)) {
+      unlinkSync(root);
+      const facts = await nativeRootFacts(ctx, ctx.agents.get(args[0].sessionId));
+      writeFileSync(root + '-facts', JSON.stringify(facts), { mode: 0o600 });
+    }
     const continuedFile = marker + '.continued-answer';
     if (existsSync(continuedFile)) {
       const shape = readFileSync(continuedFile, 'utf8');

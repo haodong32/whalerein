@@ -565,27 +565,6 @@ export function apply(ctx) {
             questionRuns.delete(sessionId)
             return { selected: result?.answers?.[0]?.selected?.[0] ?? '', pending: result?.pending === true }
           }
-          if (method === 'question-root-probe') {
-            const agent = ctx.agents.get(sessionId)
-            if (!agent || !ctx.agents.roots().includes(agent)) throw new Error('root unavailable')
-            let observed = 0
-            const dispose = ctx.on('user-questions/request', (request, next) => {
-              if (request.agent !== agent) return next()
-              observed++
-              return Promise.resolve({ answers: [{ id: 'fixture-q', selected: ['Yes'] }] })
-            }, { global: true, prepend: true })
-            try {
-              const reply = await ctx.userQuestions.ask({ agent, questions: [{ id: 'fixture-q', question: 'Fixture', options: [{ label: 'Yes' }] }] })
-              const absentContinued = ctx.userQuestions.answer(agent, 'missing-fixture-call', { answers: [] })
-              let stale = ''
-              try { ctx.userQuestions.answer({ id: agent.id }, 'missing-fixture-call', { answers: [] }) }
-              catch (error) { stale = error?.code ?? '' }
-              const source = host().adapter.describe()
-              return { observed, answered: reply?.answers?.[0]?.selected?.[0] === 'Yes', absentContinued, stale,
-                openEnabled: source.capabilities.includes('questions-answer-open'),
-                claimed: host().adapter.listClaimedQuestions(sessionId).length }
-            } finally { dispose() }
-          }
           if (method === 'question-owned-child-probe') {
             const parent = ctx.agents.get(sessionId)
             const childHandle = await ctx.agents.create({ sessionId: `fixture-child-${Date.now()}`,

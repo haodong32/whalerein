@@ -2478,7 +2478,7 @@ impl HostRouter {
             crate::types::MessageReplyEvidence::Committed {
                 message_id,
                 source_locator,
-                projection_id,
+                ..
             } => {
                 committed = Some(whalerein_proto::CommittedMessageRef {
                     session: Some(whalerein_proto::SessionKey {
@@ -2487,7 +2487,9 @@ impl HostRouter {
                     }),
                     message_id,
                     source_locator,
-                    projection_id,
+                    // Exact history is served from the Hub projection. The
+                    // source locator is evidence, but its projection is local.
+                    projection_id: WATCH_PROJECTION.into(),
                 });
                 whalerein_proto::MessageReplyState::MessageReplyCommitted
             }

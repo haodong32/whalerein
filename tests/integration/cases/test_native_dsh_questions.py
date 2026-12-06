@@ -19,12 +19,24 @@ from native_question_helpers import (
 pytestmark = pytest.mark.__getattr__("native-dsh")
 
 
-def test_native_question_root_probe(scenario):
-    """A live root delegates to its scoped native provider and a stale caller cannot answer."""
-    session = scenario.create()
-    result = scenario.request("question-root-probe", sessionId=session)
-    assert result == {"observed": 1, "answered": True, "absentContinued": False, "stale": "CALLER_NOT_LIVE",
-                      "openEnabled": True, "claimed": 0}
+@pytest.mark.source_question_probe
+def test_native_question_root_probe(rust_scenario, rust_paired_device, rust_session_id):
+    """The live native root delegates once to its local provider and rejects a stale caller."""
+    scenario, device, session = rust_scenario, rust_paired_device, rust_session_id
+    native = scenario.only_native_session()
+    device.send_confirmed(session, "synthetic native root", delivery="start-if-idle")
+    scenario.wait_for_assistant(native)
+    scenario.wait_for_idle(native)
+    source = scenario.directory / "source"
+    (source / "question-probe.root").touch(exist_ok=False)
+    assert scenario.request("session.state", session_id=native)["state"]["active"]
+    facts = source / "question-probe.root-facts"
+    wait(facts.is_file, timeout=5)
+    assert json.loads(facts.read_text()) == {"observed": 1, "answered": True, "absentContinued": False, "stale": "CALLER_NOT_LIVE"}
+    inventory = scenario.request("question.list", session_id=native)
+    assert inventory["availability"] == "available" and inventory["items"] == []
+    assert device.call("session", "question", "list", session)["batches"] == []
+    assert not (source / "question-probe.claim-events").exists()
 
 
 def test_native_question_owned_child_probe(scenario):
