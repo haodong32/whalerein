@@ -53,6 +53,19 @@ def test_doctor_matrix_command_rejects_a_target(capsys):
     assert cli.main(["doctor", "core", "--matrix", "--json"]) == 2
 
 
+def test_request_flow_changes_suggest_chain_and_dsh_changes_native_dsh():
+    flow = suggest.suggest(ROOT, ["services/access/internal/requests/store.go"])
+    assert flow["integration"] == ["./repo test chain"]
+    assert "request flow" in flow["integration_reasons"]["./repo test chain"]
+    dsh = suggest.suggest(ROOT, ["host/adapters/dsh/src/lib.rs"])
+    assert dsh["integration"] == ["./repo test chain", "./repo test native-dsh"]
+
+
+def test_changed_integration_case_suggests_its_own_leaf():
+    result = suggest.suggest(ROOT, ["tests/integration/cases/test_approval_restart.py"])
+    assert "./repo test chain" in result["integration"]
+
+
 def test_proto_change_adds_protocol_integration_targets():
     result = suggest.suggest(ROOT, ["proto/v1/WIRE.md"])
     assert result["integration"] == ["./repo check proto", "./repo test protocol"]

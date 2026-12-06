@@ -535,7 +535,8 @@ def dispatch(args, root, runner):
             if data[key]:
                 runner.out.info(title + ":")
                 for item in data[key]:
-                    runner.out.info("  " + item)
+                    why = data["integration_reasons"].get(item) if key == "integration" else None
+                    runner.out.info("  " + item + (f"  # {why}" if why else ""))
         return data, 0
     if args.command == "projects":
         data = [p.as_dict() for p in projects]

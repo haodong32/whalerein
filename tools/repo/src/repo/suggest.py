@@ -7,16 +7,53 @@ from pathlib import Path
 
 from . import ci
 from .errors import RepoError
+from .integration_targets import LEAVES
 
-# Integration targets keyed by changed path prefix; mirrors docs/testing.md.
+ACCESS_FLOW = tuple(
+    f"services/access/internal/{name}/"
+    for name in (
+        "admission",
+        "auth",
+        "authority",
+        "control",
+        "line",
+        "pairing",
+        "payload",
+        "policy",
+        "query",
+        "relay",
+        "requests",
+        "route",
+    )
+)
+
+# (path prefixes, command, reason); mirrors docs/testing.md. A hint is a
+# candidate to consider, not a requirement: narrow with --only while iterating.
 INTEGRATION_HINTS = (
-    (("proto/",), ("./repo check proto", "./repo test protocol")),
-    (("services/access/internal/store/",), ("./repo test storage",)),
+    (("proto/",), "./repo check proto", "schema or generated bindings"),
+    (("proto/",), "./repo test protocol", "cross-language wire vectors"),
+    (("services/access/internal/store/",), "./repo test storage", "persistence or migrations"),
     (
         ("deploy/mosquitto/", "services/access/internal/broker/"),
-        ("./repo test transport",),
+        "./repo test transport",
+        "MQTT/TLS connection or framing",
     ),
-    (("host/plugins/dsh-app-server/",), ("./repo test native-dsh",)),
+    (
+        (
+            *ACCESS_FLOW,
+            "apps/cli/",
+            "crates/core/",
+            "host/hub/",
+            "host/adapters/",
+        ),
+        "./repo test chain",
+        "CLI/Access/Host request flow, approval, dedupe or recovery (FakeDSH)",
+    ),
+    (
+        ("host/plugins/dsh-app-server/", "host/adapters/dsh/"),
+        "./repo test native-dsh",
+        "real DSH adapter, session or browser behavior (highest cost)",
+    ),
 )
 
 
@@ -48,10 +85,20 @@ def suggest(root: Path, paths: list[str]) -> dict:
         # JDK-only android-state project is selected only by its own sources.
         iterate = ["./repo check"]
         final = ["./repo test --coverage"]
-    integration = []
-    for prefixes, commands in INTEGRATION_HINTS:
+    integration: list[str] = []
+    reasons: dict[str, str] = {}
+
+    def add(command: str, reason: str) -> None:
+        if command not in reasons:
+            integration.append(command)
+            reasons[command] = reason
+
+    for prefixes, command, reason in INTEGRATION_HINTS:
         if any(path.startswith(prefixes) for path in paths):
-            integration.extend(command for command in commands if command not in integration)
+            add(command, reason)
+    for leaf, spec in LEAVES.items():
+        if any(path in spec.paths for path in paths):
+            add(f"./repo test {leaf}", "an integration case in this leaf changed")
     notes = []
     if paths and not projects:
         notes.append("No registered project is affected; review links and run git diff --check.")
@@ -65,5 +112,6 @@ def suggest(root: Path, paths: list[str]) -> dict:
         "iterate": iterate,
         "final": final,
         "integration": integration,
+        "integration_reasons": reasons,
         "notes": notes,
     }
