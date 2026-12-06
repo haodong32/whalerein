@@ -685,9 +685,18 @@ def test_native_remote_fork_privacy_in_cli_access_dsh_logs(
     markers = ("fork-synthetic-private-content-91e9d7", "fork-synthetic-tool-parameter-b4821")
     scenario.model.plan("tool-sensitive")
     device.send_confirmed(parent, markers[0], delivery="start-if-idle")
-    wait(lambda: bool(device.approvals(parent)), timeout=15, process=scenario.plugin)
-    approval, = device.approvals(parent)
-    device.resolve("approve", approval)
+    def pending_approvals():
+        return scenario.request("approval.list", session_id=native_parent)["items"]
+
+    # Approval is setup for the privacy check. Use the source-owned arbiter
+    # so this case reaches fork independently of CLI approval-list behavior.
+    wait(pending_approvals, timeout=15, process=scenario.source_process)
+    approval, = pending_approvals()
+    decision = scenario.request(
+        "approval.decide", approval_id=approval["approval_id"],
+        guard=approval["guard"], version=approval["version"], decision="approve",
+    )
+    assert decision["outcome"] == "confirmed"
     scenario.wait_for_idle(native_parent)
     history = scenario.request("session.history", session_id=native_parent)["events"]
     assert all(marker in json.dumps(history) for marker in markers)
