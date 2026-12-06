@@ -20,6 +20,8 @@ use crate::observe::logging::{self, LogFields};
 
 use super::router::HostRouter;
 
+const RECEIVE_PACKET_BYTES: u32 = 64 * 1024;
+
 fn outgoing_epoch() -> u32 {
     super::router::relay_version()
 }
@@ -267,6 +269,9 @@ pub async fn run(
         let mut options = MqttOptions::new(&config.client_id, &config.host, config.port);
         options.set_keep_alive(config.keep_alive);
         options.set_clean_start(false);
+        // Access forwards inline requests up to this advertised limit. Keep
+        // rumqttc's parser on the same budget so it accepts those requests.
+        options.set_max_packet_size(Some(RECEIVE_PACKET_BYTES));
         if !config.username.is_empty() {
             options.set_credentials(&config.username, &config.password);
         }
@@ -457,6 +462,10 @@ pub async fn run(
                                     else {
                                         return;
                                     };
+                                    #[cfg(feature = "test-support")]
+                                    if query_reply.is_none() && router.fixture_suppress_reply(&result) {
+                                        return;
+                                    }
                                     if let Some(query_reply) = query_reply {
                                         if let Some(properties) = query_reply.properties() {
                                             let _ = client
@@ -589,7 +598,7 @@ fn host_ready(router: &HostRouter, closing: bool, connection_generation: u64) ->
         receive: Some(whalerein_proto::ReceiveAdvertisement {
             profile: whalerein_proto::TransportProfile::Default as i32,
             budget: Some(whalerein_proto::TransportBudget {
-                packet_bytes: 65536,
+                packet_bytes: RECEIVE_PACKET_BYTES,
                 envelope_bytes: 16 * 1024 * 1024,
                 bulk_concurrency: 4,
                 reserved_bytes: 32 * 1024 * 1024,

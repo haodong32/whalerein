@@ -513,7 +513,13 @@ execution. For Go projects, use `go tool cover -func=<profile>` or `go tool cove
 to inspect the measured code blocks. Kotlin reports each JaCoCo package from
 `apps/android/state/build/reports/jacoco/test/jacocoTestReport.xml`; the state
 build also enforces its 90% per-package line rule.
-Node keeps manifest coverage include/threshold flags. Rust uses a separate
+Native Node tests keep manifest coverage include/threshold flags. Hub UI collects
+Chromium's instrumented TypeScript and Svelte lines, maps them to the original
+sources and merges counts across pages. Fixture-only mock code and dependencies
+are outside the measured application package. A missing or empty line inventory
+fails the coverage check.
+
+Rust uses a separate
 serial cargo-llvm-cov execution in a temporary build directory so cached
 binaries and profile counts do not enter the measurement. The report labels
 it `separate_measurement` and excludes those cases from execution totals.

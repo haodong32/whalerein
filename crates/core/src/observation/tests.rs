@@ -2129,6 +2129,47 @@ async fn paged_observation_cold_cut_keeps_questions_live_and_does_not_certify_fu
 }
 
 #[tokio::test]
+async fn paged_watch_recovers_only_the_tail_after_an_overlapping_reconnect_snapshot() {
+    let (_dir, core, access, key) = setup_paged_observation().await;
+    set_source_history(&access, 2);
+    let mut observation = core
+        .observe_session(
+            &key,
+            ObservationInterests::paged_conversation(4, 256 * 1024),
+            Cancellation::new(),
+        )
+        .await
+        .unwrap();
+    let first = next_history_snapshot(&mut observation).await;
+    assert_eq!(snapshot_ids(&first), ["row-1", "row-2"]);
+
+    // The Source can no longer repair from the old cursor. Its new page
+    // still contains the visible tail and proves which messages followed it.
+    set_source_history(&access, 4);
+    access.host.lock().unwrap().history_forward_error =
+        Some(whalerein_proto::ErrorCode::SnapshotRequired);
+    core.disconnect_host(&key.host_id);
+    let mut messages = Vec::new();
+    loop {
+        match next_event(&mut observation).await.payload {
+            SessionEventPayload::Conversation(ViewUpdate::Message { message, .. }) => {
+                messages.push(message.message_id);
+            }
+            SessionEventPayload::HistorySnapshot(snapshot) => {
+                assert_eq!(
+                    snapshot_ids(&snapshot),
+                    ["row-1", "row-2", "row-3", "row-4"]
+                );
+                break;
+            }
+            _ => {}
+        }
+    }
+    assert_eq!(messages, ["row-3", "row-4"]);
+    observation.close().await;
+}
+
+#[tokio::test]
 async fn paged_observation_retains_disjoint_cache_until_forward_proof_or_explicit_replacement() {
     use crate::api::{test_support::HistoryReadGate, HistoryContinuity};
     use crate::history::HistorySource;

@@ -20,6 +20,8 @@ export const ERROR = Object.freeze({
   PROTOCOL_MISMATCH: -32011,
   UNAVAILABLE: -32012,
   LIMIT_EXCEEDED: -32013,
+  UNAUTHORIZED: -32014,
+  RESPONSE_TOO_LARGE: -32015,
 })
 
 export class RpcError extends Error {
@@ -37,5 +39,5 @@ export function rpcError(code, message, data) {
 export const FENCED_METHODS = new Set([
   'session.create', 'session.fork', 'session.send', 'session.cancel',
   'session.wait', 'session.cancel_wait', 'model.select', 'queue.update',
-  'approval.decide', 'question.answer', 'question.cancel',
+  'approval.decide', 'question.answer', 'question.cancel', 'question.abort_answer',
 ])

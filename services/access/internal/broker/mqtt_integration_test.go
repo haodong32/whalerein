@@ -4,6 +4,7 @@ package broker
 
 import (
 	"context"
+	"crypto/ed25519"
 	"fmt"
 	"io"
 	"log/slog"
@@ -20,6 +21,9 @@ import (
 	whalereinv1 "github.com/whalerein/whalerein/proto/v1/bindings/go"
 	"github.com/whalerein/whalerein/services/access/internal/config"
 	"github.com/whalerein/whalerein/services/access/internal/diagnostics"
+	"github.com/whalerein/whalerein/services/access/internal/route"
+	"github.com/whalerein/whalerein/services/access/pkg/identity/testfixture"
+	"github.com/whalerein/whalerein/services/access/pkg/routeproof"
 	"google.golang.org/protobuf/proto"
 )
 
@@ -96,6 +100,10 @@ func TestMQTTIntegrationRoutesRequestsResultsEventsAndPresenceThroughMosquitto(t
 		events <- envelope.GetDeviceId()
 		return nil
 	})
+	service.SetReadyVerifier((&route.Service{}).VerifyReady)
+	// The routes fixture has no store. The production verifier still checks
+	// the synthetic Host's signed readiness before the callback runs.
+	service.SetHostKeyHandler(func(context.Context, string, []byte) error { return nil })
 	ready := make(chan string, 4)
 	service.SetReadyHandler(func(_ context.Context, hostID string, _ *whalereinv1.HostReady) error {
 		ready <- hostID
@@ -123,8 +131,19 @@ func TestMQTTIntegrationRoutesRequestsResultsEventsAndPresenceThroughMosquitto(t
 	}
 
 	// Host Ready triggers the readiness handler and confirms presence.
+	public, private, err := ed25519.GenerateKey(nil)
+	if err != nil {
+		t.Fatal("cannot create fixture readiness key")
+	}
+	pq := testfixture.PQKey(public)
+	at := time.Now()
+	summary := routeproof.Summary{AuthorityID: "relay-fixture", AtUnixMs: at.UnixMilli()}
+	canonical := []byte(routeproof.Canonical("", "", "h-e2e", "", "", "", 0, pq, at, summary))
 	readyBody, _ := proto.Marshal(&whalereinv1.HostReady{
-		HostId: "h-e2e", ConnectedAtUnixMs: time.Now().UnixMilli(), RelayVersion: RelayEpoch,
+		HostId: "h-e2e", ConnectedAtUnixMs: at.UnixMilli(), RelayVersion: RelayEpoch,
+		IdentityEd25519PublicKey: public, IdentityPqPublicKey: pq,
+		AuthorityId: summary.AuthorityID, SummaryAtUnixMs: summary.AtUnixMs, RouteSignedAtUnixMs: at.UnixMilli(),
+		RouteSignature: ed25519.Sign(private, canonical), RoutePqSignature: testfixture.PQSignature(public, canonical),
 		Receive: &whalereinv1.ReceiveAdvertisement{
 			Profile: whalereinv1.TransportProfile_TRANSPORT_PROFILE_DEFAULT,
 			Budget: &whalereinv1.TransportBudget{
@@ -407,14 +426,4 @@ func publishRawQoS(t *testing.T, client *paho.Client, topic string, payload []by
 	if _, err := client.Publish(ctx, &paho.Publish{Topic: topic, QoS: qos, Payload: payload}); err != nil {
 		t.Fatalf("publish %s: %v", topic, err)
 	}
-}
-
-// TestMQTTLogicalTransportCarriesLargeMessagesBetweenGoNodeAndRust was the
-// fragment-based cross-language relay case. The fragment transport, its
-// WRMQTT2 framing and its receipt topics no longer exist; the epoch-4 inline
-// and reference relay is covered by tests/integration/drivers/transport/
-// mqtt-boundary-message.test.js and mqtt-large-message.test.js. This case is
-// retained only to record that the old fixture cannot speak the new relay.
-func TestMQTTLogicalTransportCarriesLargeMessagesBetweenGoNodeAndRust(t *testing.T) {
-	t.Skip("legacy fragment driver was removed; epoch-4 relay is covered by the boundary and large-message transport cases")
 }

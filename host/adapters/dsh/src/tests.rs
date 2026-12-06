@@ -7,6 +7,7 @@ use std::path::Path;
 use std::path::PathBuf;
 use std::time::Duration;
 
+use base64::{engine::general_purpose::STANDARD, Engine as _};
 use serde_json::{json, Value};
 use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncWrite, AsyncWriteExt, BufReader};
 #[cfg(windows)]
@@ -183,10 +184,11 @@ impl TestHome {
             "profile": "work", "profile_id": PROFILE_ID, "profile_dir": self.profile,
             "dsh_home": self.home, "incarnation_id": incarnation,
             "capabilities": [
-                "session.list", "session.create", "session.history", "session.state", "session.watch",
+                "session.list", "session.create", "session.history", "session.history_forward", "session.state", "session.watch",
                 "session.send", "session.cancel", "session.fork", "session.wait", "session.wait_state",
-                "session.cancel_wait", "model.read", "model.list", "model.select", "queue.read",
+                "session.cancel_wait", "session.wait_ids", "model.read", "model.list", "model.select", "queue.read",
                 "queue.update", "question.list", "question.answer", "question.cancel",
+                "question.answer_admission", "question.list_stamp", "question.abort_answer", "question.content",
                 "approval.list", "approval.subscribe", "approval.decide", "attachment.open",
                 "attachment.pull", "attachment.close"
             ],
@@ -284,7 +286,17 @@ async fn serve_client(socket: impl AsyncRead + AsyncWrite + Unpin, hello: Value)
                 "next_cursor":"next","complete":true,
             }),
             "session.state" | "session.wait_state" => {
-                json!({"state":{"active":true,"running":true,"turnId":"2"}})
+                if params["session_id"] == "cold-queue" {
+                    json!({"state":{"active":false,"running":false,"queue":null}})
+                } else {
+                    json!({"state":{"active":true,"running":true,"turnId":"2"}})
+                }
+            }
+            "session.history" if params["session_id"] == "forward-history" => {
+                assert_eq!(params["after_seq"], 1);
+                assert_eq!(params["through_seq"], 5);
+                assert!(params["cursor"].is_null());
+                json!({"events":[event()],"head_seq":5,"next_cursor":"seq:3","has_more":true})
             }
             "session.history" if params["session_id"] == "bad-history" => {
                 json!({"events":[event()],"has_more":true})
@@ -303,6 +315,7 @@ async fn serve_client(socket: impl AsyncRead + AsyncWrite + Unpin, hello: Value)
             "session.create" => {
                 assert_eq!(params["expected_incarnation_id"], hello["incarnation_id"]);
                 assert_eq!(params["cwd"], "/fixture");
+                assert_eq!(params["preferred_session_id"], "native-preferred");
                 json!({"session_id":"created","disposition":"created"})
             }
             "session.send" if params["request_id"] == "disconnect" => break,
@@ -326,6 +339,18 @@ async fn serve_client(socket: impl AsyncRead + AsyncWrite + Unpin, hello: Value)
                 assert_eq!(params["at_seq"], 2);
                 json!({"session_id":"forked","parent_session_id":"session"})
             }
+            "session.wait" if params.get("wait_id").is_some() => {
+                assert_eq!(params["expected_incarnation_id"], hello["incarnation_id"]);
+                let idle = params["session_id"] == "wait-idle";
+                let reason = if idle {
+                    "idle"
+                } else if params["session_id"] == "wait-invalid" {
+                    "invalid"
+                } else {
+                    "timeout"
+                };
+                json!({"reason":reason,"state":{"active":true,"running":!idle,"queue":[]},"output":{"ignored":"fixture"}})
+            }
             "session.wait" => {
                 assert_eq!(params["expected_incarnation_id"], hello["incarnation_id"]);
                 json!({"state":{"running":false}})
@@ -345,9 +370,16 @@ async fn serve_client(socket: impl AsyncRead + AsyncWrite + Unpin, hello: Value)
             "model.select" => {
                 assert_eq!(params["expected_incarnation_id"], hello["incarnation_id"]);
                 assert_eq!(params["effort"], "low");
-                json!({"selected":{"provider":"fixture","model":"model","effort":"low"}})
+                json!({
+                    "selected":{"provider":"fixture","model":"model","effort":"low"},
+                    "effect_scope":"session_and_source_default_attempt",
+                    "default_persistence":"unconfirmed",
+                })
             }
-            "queue.read" => queue(),
+            "queue.read" => {
+                assert_ne!(params["session_id"], "cold-queue");
+                queue()
+            }
             "queue.update" => {
                 assert_eq!(params["expected_incarnation_id"], hello["incarnation_id"]);
                 assert_eq!(params["expected_version"], "queue-version");
@@ -357,6 +389,18 @@ async fn serve_client(socket: impl AsyncRead + AsyncWrite + Unpin, hello: Value)
                     Some("edit" | "remove" | "promote")
                 ));
                 json!({"outcome":"accepted","items":[],"version":"after"})
+            }
+            "approval.list" if params["session_id"] == "wait-approval" => {
+                let mut item = approval();
+                item["session_id"] = json!("wait-approval");
+                json!({"items":[item]})
+            }
+            "approval.list"
+                if params["session_id"]
+                    .as_str()
+                    .is_some_and(|id| id.starts_with("wait-")) =>
+            {
+                json!({"items":[]})
             }
             "approval.list" => json!({"items":[approval()]}),
             "approval.subscribe" => json!({"subscription_id":"approvals","pending":[approval()]}),
@@ -378,10 +422,63 @@ async fn serve_client(socket: impl AsyncRead + AsyncWrite + Unpin, hello: Value)
             "question.list" if params["session_id"] == "unsupported" => {
                 json!({"availability":"unsupported","items":[]})
             }
+            "question.content" => {
+                let detail = br#"[{"id":"q1","question":"fixture"}]"#;
+                assert_eq!(params["session_id"], "batch-questions");
+                assert_eq!(params["question_id"], "native-batch");
+                let offset = params["offset"].as_u64().unwrap() as usize;
+                let data = &detail[offset..detail.len().min(offset + 9)];
+                let (offset, data) = match params["guard"].as_str().unwrap() {
+                    "wrong-offset" => (offset + 1, STANDARD.encode(data)),
+                    "bad-base64" => (offset, "!".into()),
+                    "empty-chunk" => (offset, String::new()),
+                    "guard" => (offset, STANDARD.encode(data)),
+                    _ => panic!("unexpected question guard"),
+                };
+                json!({"offset": offset, "data_base64": data, "serialized_bytes": detail.len()})
+            }
+            "question.list" if params["session_id"] == "batch-questions" => {
+                assert_eq!(params["normalize_admission"], true);
+                assert_eq!(params["defer_content"], true);
+                json!({
+                    "availability":"available","stamp":{"observation_epoch":"inventory","revision":3},
+                    "items":[{
+                        "question_id":"native-batch","session_id":"batch-questions",
+                        "source_epoch":"broker","guard":"guard","version":1,
+                        "answerable":true,"state":"continued",
+                        "questions":[{"id":"q1","question":"First"},
+                                     {"id":"q2","question":"Second","multiSelect":true}]
+                    }]
+                })
+            }
+            "question.list" if params["session_id"] == "wait-question" => {
+                json!({"availability":"available","items":[{
+                    "question_id":"test-open","session_id":"wait-question","guard":"fixture-guard","version":1,
+                    "state":"open","questions":[{"id":"q","question":"Fixture"}],
+                }]})
+            }
             "question.list" => json!({"availability":"available","items":[{
                 "question_id":"batch","session_id":"session","guard":"question-guard","version":1,
                 "questions":[{"id":"q","question":"Fixture","options":[{"label":"Yes"}]},{"id":"q2","question":"Optional"}]
             }]}),
+            "question.abort_answer" => {
+                assert_eq!(params["expected_incarnation_id"], hello["incarnation_id"]);
+                assert_eq!(params["answer_id"].as_str().unwrap().len(), 32);
+                json!({"outcome":"not_pending"})
+            }
+            "question.answer" if params["question_id"] == "native-batch" => {
+                assert_eq!(params["expected_incarnation_id"], hello["incarnation_id"]);
+                assert_eq!(params["admission_receipt"], true);
+                assert_eq!(params["preserve_native_selection"], true);
+                assert_eq!(params["guard"], "guard");
+                assert_eq!(
+                    params["answer"],
+                    json!({"answers": [
+                        {"id":"q2","selected":["B","A"]}, {"id":"q1","selected":[],"custom":"fixture"}
+                    ]})
+                );
+                json!({"outcome":"reply_queued"})
+            }
             "question.answer" => {
                 assert_eq!(params["expected_incarnation_id"], hello["incarnation_id"]);
                 assert_eq!(params["question_id"], "batch");
@@ -501,9 +598,16 @@ async fn socket_rpc_round_trip_and_mutation_fences() {
         connection.queue(&session).await.unwrap().entries[0].text,
         "fixture"
     );
+    let cold = connection
+        .queue(&NativeSessionId("cold-queue".into()))
+        .await
+        .unwrap();
+    assert!(!cold.available && !cold.running);
+    assert!(cold.entries.is_empty());
     let created = connection
         .create_session(CreateRequest {
             request_id: "create".into(),
+            preferred_session: Some(NativeSessionId("native-preferred".into())),
             cwd: Some("/fixture".into()),
             workspace: None,
             preset: None,
@@ -511,6 +615,35 @@ async fn socket_rpc_round_trip_and_mutation_fences() {
         .await
         .unwrap();
     assert_eq!(created.native_id.0, "created");
+
+    assert_eq!(
+        connection
+            .execute(NativeCommand::Fork {
+                session: session.clone(),
+                from_turn: Some(NativeTurnId("2".into())),
+            })
+            .await
+            .unwrap(),
+        whalerein_hub::ExecutionOutcome::Confirmed(whalerein_hub::Receipt::new("forked")),
+    );
+
+    let model = connection
+        .execute(NativeCommand::SetModel {
+            session: session.clone(),
+            model: "fixture/model".into(),
+            effort: Some("low".into()),
+        })
+        .await
+        .unwrap();
+    let whalerein_hub::ExecutionOutcome::Confirmed(receipt) = model else {
+        panic!("expected model selection to be confirmed");
+    };
+    let selection = receipt.model_selection.unwrap();
+    assert_eq!(selection.provider, "fixture");
+    assert_eq!(selection.model, "model");
+    assert_eq!(selection.effort.as_deref(), Some("low"));
+    assert_eq!(selection.effect_scope, "session_and_source_default_attempt");
+    assert_eq!(selection.default_persistence, "unconfirmed");
 
     let commands = [
         NativeCommand::Send {
@@ -524,15 +657,6 @@ async fn socket_rpc_round_trip_and_mutation_fences() {
         NativeCommand::Interrupt {
             session: session.clone(),
             turn: Some(NativeTurnId("2".into())),
-        },
-        NativeCommand::Fork {
-            session: session.clone(),
-            from_turn: Some(NativeTurnId("2".into())),
-        },
-        NativeCommand::SetModel {
-            session: session.clone(),
-            model: "fixture/model".into(),
-            effort: Some("low".into()),
         },
         NativeCommand::QueueEdit {
             session: session.clone(),
@@ -890,6 +1014,18 @@ async fn opaque_history_continuation_and_model_fallback_round_trip() {
             .await,
         Err(AdapterError::Protocol(_))
     ));
+    let forward = connection
+        .read_history_at(
+            &NativeSessionId("forward-history".into()),
+            Some(HistoryCursor("seq:1".into())),
+            Some(HistoryCursor("seq:5".into())),
+            2,
+        )
+        .await
+        .unwrap();
+    assert_eq!(forward.head_cursor, Some(HistoryCursor("seq:5".into())));
+    assert_eq!(forward.next_cursor, Some(HistoryCursor("seq:3".into())));
+    assert!(!forward.complete);
     let model = connection
         .read_state(&NativeSessionId("no-next-model".into()))
         .await
@@ -1131,4 +1267,181 @@ exit /b %errorlevel%
         unavailable.install_plugin("work").await,
         crate::InstallOutcome::Failed { .. }
     ));
+}
+
+#[tokio::test]
+async fn typed_wait_keeps_native_reasons_and_discovers_broker_input() {
+    use whalerein_hub::{WaitInput, WaitReason};
+    let home = TestHome::new();
+    let _server = home.serve(INCARNATION);
+    let adapter = home.adapter();
+    let discovered = adapter.discover().await.unwrap();
+    let connection = adapter.attach(&discovered[0]).await.unwrap().connection;
+    let state = connection
+        .read_wait_state(&NativeSessionId("wait-approval".into()))
+        .await
+        .unwrap();
+    assert!(state.active && state.running);
+    assert_eq!(state.pending_input, [WaitInput::Approval]);
+    for (id, reason, input) in [
+        ("wait-idle", WaitReason::Idle, vec![]),
+        (
+            "wait-question",
+            WaitReason::InputRequired,
+            vec![WaitInput::Question],
+        ),
+        ("wait-running", WaitReason::Timeout, vec![]),
+    ] {
+        let (_keep, cancel) = tokio::sync::oneshot::channel();
+        let observed = connection
+            .wait_session(
+                &NativeSessionId(id.into()),
+                "fixture-wait",
+                Duration::from_millis(25),
+                cancel,
+            )
+            .await
+            .unwrap();
+        assert_eq!(observed.reason, reason);
+        assert_eq!(observed.state.pending_input, input);
+        assert!(observed.state.queue_available);
+    }
+    let (_keep, cancel) = tokio::sync::oneshot::channel();
+    assert!(connection
+        .wait_session(
+            &NativeSessionId("wait-invalid".into()),
+            "fixture-wait",
+            Duration::from_millis(20),
+            cancel,
+        )
+        .await
+        .is_err());
+    let (stop, cancel) = tokio::sync::oneshot::channel();
+    stop.send(()).unwrap();
+    assert!(connection
+        .wait_session(
+            &NativeSessionId("wait-running".into()),
+            "fixture-cancelled",
+            Duration::from_secs(1),
+            cancel,
+        )
+        .await
+        .is_err());
+}
+
+#[tokio::test]
+async fn native_question_batches_keep_order_and_verify_admission() {
+    use whalerein_hub::question::{BatchAnswerItem, NativeQuestionPhase};
+    let home = TestHome::new();
+    let server = home.serve(INCARNATION);
+    let adapter = home.adapter();
+    let row = adapter.discover().await.unwrap().remove(0);
+    let connection = adapter.attach(&row).await.unwrap().connection;
+    assert!(connection.supports_question_batches());
+    let fetched = connection
+        .question_batches(&NativeSessionId("batch-questions".into()))
+        .await
+        .unwrap();
+    assert_eq!(fetched.stamp.revision, 3);
+    let [batch] = fetched.batches.as_slice() else {
+        panic!("expected one native batch")
+    };
+    assert_eq!(batch.phase, NativeQuestionPhase::Continued);
+    assert_eq!(
+        batch
+            .questions
+            .iter()
+            .map(|item| (&*item.id, item.multi_select))
+            .collect::<Vec<_>>(),
+        [("q1", false), ("q2", true)]
+    );
+    let answers = [
+        BatchAnswerItem {
+            id: "q2".into(),
+            selected: vec!["B".into(), "A".into()],
+            custom: None,
+        },
+        BatchAnswerItem {
+            id: "q1".into(),
+            selected: vec![],
+            custom: Some("fixture".into()),
+        },
+    ];
+    assert!(matches!(
+        connection
+            .answer_question_batch(batch, &answers, None)
+            .await
+            .unwrap(),
+        ExecutionOutcome::Confirmed(_)
+    ));
+    let mut already_queued = batch.clone();
+    already_queued.phase = NativeQuestionPhase::ReplyQueued;
+    assert!(matches!(
+        connection
+            .answer_question_batch(&already_queued, &answers, None)
+            .await
+            .unwrap(),
+        ExecutionOutcome::Rejected {
+            code: RejectCode::Conflict,
+            ..
+        }
+    ));
+    assert!(matches!(
+        connection
+            .question_batches(&NativeSessionId("session".into()))
+            .await,
+        Err(AdapterError::Protocol(_))
+    ));
+    let mut open = batch.clone();
+    open.phase = NativeQuestionPhase::Open;
+    let (cancel, receiver) = tokio::sync::oneshot::channel();
+    drop(cancel);
+    assert!(matches!(
+        connection
+            .answer_question_batch(&open, &answers, Some(receiver))
+            .await
+            .unwrap(),
+        ExecutionOutcome::Unknown { .. }
+    ));
+    server.abort();
+}
+
+#[tokio::test]
+async fn question_content_reassembles_only_matching_nonempty_chunks() {
+    use whalerein_hub::question::{NativeQuestionContent, QUESTION_DETAIL_BYTES};
+
+    let home = TestHome::new();
+    let server = home.serve(INCARNATION);
+    let adapter = home.adapter();
+    let source = adapter.discover().await.unwrap().remove(0);
+    let connection = adapter.attach(&source).await.unwrap().connection;
+    let mut batch = connection
+        .question_batches(&NativeSessionId("batch-questions".into()))
+        .await
+        .unwrap()
+        .batches
+        .remove(0);
+    let content = NativeQuestionContent {
+        serialized_bytes: br#"[{"id":"q1","question":"fixture"}]"#.len(),
+        minimum_wire_bytes: 7,
+    };
+    let questions = connection.question_content(&batch, content).await.unwrap();
+    assert_eq!(questions.len(), 1);
+    assert_eq!(questions[0].question, "fixture");
+    for guard in ["wrong-offset", "bad-base64", "empty-chunk"] {
+        batch.native_guard = guard.into();
+        assert!(matches!(
+            connection.question_content(&batch, content).await,
+            Err(AdapterError::Protocol(_))
+        ));
+    }
+    let oversized = NativeQuestionContent {
+        minimum_wire_bytes: QUESTION_DETAIL_BYTES + 1,
+        ..content
+    };
+    assert!(matches!(
+        connection.question_content(&batch, oversized).await,
+        Err(AdapterError::ResponseTooLarge)
+    ));
+    server.abort();
 }

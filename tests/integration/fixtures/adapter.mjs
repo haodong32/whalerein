@@ -1,7 +1,5 @@
 // Test-only DSH Adapter proxy. The FakeDSH authority survives plugin crashes.
 import net from 'node:net'
-import fs from 'node:fs'
-import path from 'node:path'
 import { randomUUID } from 'node:crypto'
 import { createInterface } from 'node:readline'
 import { DshAdapter } from '../../../host/dsh/src/adapter/base.js'
@@ -16,11 +14,6 @@ export class FixtureAdapter extends DshAdapter {
   approvals = new Set()
   attachmentSources = new Map()
   next = 0
-  waitRecords = []
-  recordWait() {
-    const file = path.join(process.env.WHALEREIN_STATE_DIR, 'test-wait-observations.json')
-    fs.writeFileSync(file, JSON.stringify(this.waitRecords))
-  }
   async open(options) {
     await super.open(options)
     this.deliveryModes = ['START_IF_IDLE', 'ENQUEUE_AFTER_RUN', 'STEER']
@@ -77,31 +70,11 @@ export class FixtureAdapter extends DshAdapter {
   // semantics are established separately against real DSH.
   async waitSession(sessionId, timeoutMs, signal) {
     const until = performance.now() + timeoutMs
-    const record = { sessionId, timeoutMs, status: 'active' }
-    this.waitRecords.push(record)
-    this.recordWait()
-    try {
-    const oversized = path.join(process.env.WHALEREIN_STATE_DIR, 'test-wait-oversized-result')
-    if (fs.existsSync(oversized)) {
-      fs.unlinkSync(oversized)
-      return {reason:'input-required', state:{active:true,running:true,queueAvailable:true,
-        pendingInput:Array(16 * 1024 * 1024).fill('approval')}}
-    }
-    const deny = path.join(process.env.WHALEREIN_STATE_DIR, 'test-wait-source-unauthorized')
-    if (fs.existsSync(deny)) {
-      fs.unlinkSync(deny)
-      throw new AdapterError('unauthorized', 'private fixture detail')
-    }
     for (;;) {
       signal.throwIfAborted()
       const state = await this.readWaitState(sessionId, signal)
       if (state.pendingInput.length) return { reason: 'input-required', state }
       if (!state.running) return { reason: 'idle', state }
-      const forceTimeout = path.join(process.env.WHALEREIN_STATE_DIR, 'test-wait-force-timeout')
-      if (fs.existsSync(forceTimeout)) {
-        fs.unlinkSync(forceTimeout)
-        return { reason: 'timeout', state }
-      }
       const remaining = until - performance.now()
       if (remaining <= 0) return { reason: 'timeout', state }
       await new Promise((resolve, reject) => {
@@ -110,10 +83,6 @@ export class FixtureAdapter extends DshAdapter {
         signal.addEventListener('abort', onAbort, { once: true })
         if (signal.aborted) onAbort()
       })
-    }
-    } finally {
-      record.status = signal.aborted ? 'aborted' : 'completed'
-      this.recordWait()
     }
   }
   async describeHostCapabilities() { return {session_create:true,session_fork:true, model_catalog:true, model_read:true} }

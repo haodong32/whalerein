@@ -12,77 +12,66 @@ import pytest
 
 from environment import Device, ROOT, wait
 from journey_helpers import committed_pairing_reply
+from native_question_helpers import (
+    continued_page_question, guarded_answer_args, held_native_answer, native_answer_count,
+    question_tool_result, start_tool_question,
+)
 
 pytestmark = pytest.mark.chain
 
 
-def test_continued_question(scenario, paired_device, session_id):
+@pytest.mark.timed_questions
+def test_continued_question(rust_scenario, rust_paired_device, rust_session_id):
     """A guarded explicit answer crosses the encrypted chain once and reports queued admission."""
-    scenario.dsh.process.control("request_question", session_id=session_id)
-    batches = paired_device.call("session", "question", "list", "--session", session_id)["batches"]
-    assert len(batches) == 1 and batches[0]["answerable"]
-    batch = batches[0]
-    answer = scenario.directory / "answer.json"
-    answer.write_text(json.dumps({"answers": [{"id": "q1", "selected": ["Yes"]}]}))
-    result = paired_device.call("session", "question", "answer", "--session", session_id, "--batch", batch["batch_id"],
-                                "--epoch", batch["source_epoch"], "--version", str(batch["version"]),
-                                "--digest", batch["digest"], "--phase", batch["phase"], "--input", str(answer))
-    assert result["question_receipt"]["phase"] == "QUESTION_REPLY_QUEUED"
-    assert paired_device.call("session", "question", "list", "--session", session_id)["batches"] == []
-
-
-def test_open_question(scenario, paired_device, session_id):
-    """An explicit guarded open answer crosses the encrypted chain and reports a settled receipt."""
-    scenario.dsh.process.control("request_question_open", session_id=session_id)
-    batch = paired_device.call("session", "question", "list", "--session", session_id)["batches"][0]
-    assert batch["answerable"] and batch["phase"] == "QUESTION_OPEN"
-    answer = scenario.directory / "answer.json"
-    answer.write_text(json.dumps({"answers": [{"id": "q1", "selected": ["Yes"]}]}))
-    result = paired_device.call("session", "question", "answer", "--session", session_id, "--batch", batch["batch_id"],
-                                "--epoch", batch["source_epoch"], "--version", str(batch["version"]),
-                                "--digest", batch["digest"], "--phase", batch["phase"], "--input", str(answer))
-    assert result["question_receipt"]["phase"] == "QUESTION_SETTLED"
-    assert paired_device.call("session", "question", "list", "--session", session_id)["batches"] == []
-
-
-def test_open_question_client_cancel(scenario, paired_device, session_id):
-    """An interrupted CLI explicitly cancels its in-flight open answer and leaves the question available."""
-    scenario.dsh.process.control("request_question_open", session_id=session_id)
-    scenario.dsh.process.control("hold_question_answer", session_id=session_id)
-    batch = paired_device.call("session", "question", "list", "--session", session_id)["batches"][0]
-    answer = scenario.directory / "answer.json"
-    answer.write_text(json.dumps({"answers": [{"id": "q1", "selected": ["Yes"]}]}))
-    command_id = "fixture-cancel-command"
-    process = subprocess.Popen([*paired_device.args(),
-        "session", "question", "answer", "--session", session_id, "--batch", batch["batch_id"], "--epoch", batch["source_epoch"],
-        "--version", str(batch["version"]), "--digest", batch["digest"], "--phase", batch["phase"],
-        "--input", str(answer), "--command-id", command_id,
-    ], cwd=ROOT, env=paired_device.env(), stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
-    diagnostic = {"stage": "starting"}
+    scenario, device, session = rust_scenario, rust_paired_device, rust_session_id
+    native = scenario.only_native_session()
     try:
-        wait(lambda: scenario.dsh.process.control("question_answer_waiting", session_id=session_id), timeout=30)
-        diagnostic["stage"] = "in_flight"
+        batch = start_tool_question(scenario, device, session, native, "continued")
+        answer = scenario.directory / "answer.json"
+        answer.write_text(json.dumps({"answers": [{"id": "q1", "selected": ["Yes"]}]}))
+        result = device.call(*guarded_answer_args(session, batch, answer))
+        assert result["question_receipt"] == {"batch_id": batch["batch_id"], "phase": "QUESTION_REPLY_QUEUED"}
+        queued, = scenario.request("question.list", session_id=native, normalize_admission=True)["items"]
+        assert queued["state"] == "reply_queued"
+    finally:
+        scenario.model.release.set()
+    wait(lambda: device.call("session", "question", "list", session)["batches"] == [], timeout=15)
+
+
+@pytest.mark.timed_questions
+def test_open_question(rust_scenario, rust_paired_device, rust_session_id):
+    """An explicit guarded open answer crosses the encrypted chain and reports a settled receipt."""
+    scenario, device, session = rust_scenario, rust_paired_device, rust_session_id
+    native = scenario.only_native_session()
+    try:
+        batch = start_tool_question(scenario, device, session, native, "open")
+        answer = scenario.directory / "answer.json"
+        answer.write_text(json.dumps({"answers": [{"id": "q1", "selected": ["Yes"]}]}))
+        result = device.call(*guarded_answer_args(session, batch, answer))
+        assert result["question_receipt"] == {"batch_id": batch["batch_id"], "phase": "QUESTION_SETTLED"}
+        assert device.call("session", "question", "list", session)["batches"] == []
+        assert question_tool_result(scenario, native)["answers"] == [{"id": "q1", "selected": ["Yes"]}]
+    finally:
+        scenario.model.release.set()
+
+
+@pytest.mark.timed_questions
+@pytest.mark.source_question_probe
+def test_open_question_client_cancel(rust_scenario, rust_paired_device, rust_session_id):
+    """An interrupted CLI explicitly cancels its in-flight open answer and leaves the question available."""
+    scenario, device, session = rust_scenario, rust_paired_device, rust_session_id
+    command_id = "fixture-cancel-command"
+    with held_native_answer(scenario, device, session, command_id) as (process, held, _, _, batch, native):
         process.send_signal(signal.SIGINT)
         output, _ = process.communicate(timeout=30)
-        diagnostic["stage"] = "cli_exited"
-        diagnostic["returncode"] = process.returncode
-        try:
-            parsed = json.loads(output.strip())
-            diagnostic["code"] = parsed.get("error", {}).get("code")
-            diagnostic["has_command"] = command_id in parsed.get("error", {}).get("message", "")
-        except ValueError:
-            diagnostic["code"] = "invalid_output"
         assert process.returncode == 7
-        envelope = json.loads(output.strip())
-        assert envelope["error"]["code"] == "unknown" and command_id in envelope["error"]["message"]
-        wait(lambda: not scenario.dsh.process.control("question_answer_waiting", session_id=session_id), timeout=5)
-        diagnostic["stage"] = "claim_released"
-        assert paired_device.call("session", "question", "list", "--session", session_id)["batches"][0]["batch_id"] == batch["batch_id"]
-    finally:
-        Path("/reports/question-cancel-diagnostic.json").write_text(json.dumps(diagnostic))
-        if process.poll() is None:
-            process.kill()
-            process.communicate(timeout=5)
+        error = json.loads(output.strip())["error"]
+        assert error["code"] == "unknown" and command_id in error["message"]
+        wait(lambda: not held.exists(), timeout=5)
+        current, = device.call("session", "question", "list", session)["batches"]
+        assert current == batch
+        pending, = scenario.request("question.list", session_id=native)["items"]
+        assert pending["state"] == "open"
 
 
 def test_invitation_directory_discloses_display_metadata_before_pairing(scenario):
@@ -170,44 +159,73 @@ def test_self_status_answers_from_the_live_host(scenario, paired_device):
 
 
 @pytest.mark.relay_directory
-def test_question_payload_pages_and_oversized_detail(scenario, paired_device, session_id):
+@pytest.mark.timed_questions
+@pytest.mark.source_question_probe
+def test_question_payload_pages_and_oversized_detail(rust_scenario, rust_paired_device, rust_session_id):
     """Large complete question pages keep every batch and oversized detail is explicitly unavailable."""
-    scenario.dsh.process.control("request_question_pages", session_id=session_id)
-    first = paired_device.call("session", "question", "list", "--session", session_id)
-    assert len(first["batches"]) == 1 and first["next_cursor"]
-    assert not first["batches"][0]["content_unavailable"]
-    second = paired_device.call("session", "question", "list", "--session", session_id, "--cursor", first["next_cursor"])
-    assert len(second["batches"]) == 1 and not second["next_cursor"]
-    assert first["batches"][0]["batch_id"] != second["batches"][0]["batch_id"]
-    scenario.dsh.process.control("request_question_oversized", session_id=session_id)
-    page = paired_device.call("session", "question", "list", "--session", session_id)
-    batch = page["batches"][0]
+    scenario, device, session = rust_scenario, rust_paired_device, rust_session_id
+    native = scenario.only_native_session()
+    prompts = [
+        continued_page_question(scenario, device, session, native, name, padding=9 * 1024 * 1024)
+        for name in ("first", "second")
+    ]
+    args = ("session", "question", "list", session)
+    first = device.call(*args)
+    assert first["next_cursor"] and not first["complete"]
+    second = device.call(*args, "--cursor", first["next_cursor"])
+    assert not second["next_cursor"] and second["complete"]
+    assert second["stamp"] == first["stamp"]
+    batches = set()
+    for page, expected in zip((first, second), prompts, strict=True):
+        batch, = page["batches"]
+        question, = batch["questions"]
+        assert not batch["content_unavailable"] and batch["answerable"]
+        assert hashlib.sha256(question["question"].encode()).digest() == hashlib.sha256(expected.encode()).digest()
+        batches.add(batch["batch_id"])
+    assert len(batches) == 2
+
+    # A separate real source session still has a visible guard when the
+    # encrypted relay cannot carry the entire question detail.
+    other = device.call("session", "create", "--host", scenario.host)["lifecycle_receipt"]["session_id"]
+    source = scenario.request("session.list", summary_only=True)["items"]
+    native_other, = {item["sessionId"] for item in source} - {native}
+    continued_page_question(scenario, device, other, native_other, "oversized", padding=17 * 1024 * 1024)
+    page = device.call("session", "question", "list", other)
+    batch, = page["batches"]
+    assert page["complete"] and not page["next_cursor"]
     assert batch["content_unavailable"] and not batch["answerable"] and batch["questions"] == []
     answer = scenario.directory / "answer.json"
     answer.write_text(json.dumps({"answers": [{"id": "q1", "selected": []}]}))
-    code, result = paired_device.invoke("session", "question", "answer", "--session", session_id, "--batch", batch["batch_id"],
-        "--epoch", batch["source_epoch"], "--version", str(batch["version"]), "--digest", batch["digest"],
-        "--phase", batch["phase"], "--input", str(answer), success=False)
-    assert code != 0 and result[-1]["error"]["code"] == "payload_too_large"
+    code, result = device.invoke(*guarded_answer_args(other, batch, answer), success=False)
+    assert code == 5 and result[-1]["error"]["code"] == "payload_too_large"
+    pending, = scenario.request("question.list", session_id=native_other, defer_content=True)["items"]
+    assert pending["state"] == "continued" and pending["answerable"]
+    assert native_answer_count(scenario, "continued") == 0
 
 
-def test_question_answer_replay_across_plugin_restart(scenario, paired_device, session_id):
+@pytest.mark.timed_questions
+@pytest.mark.source_question_probe
+def test_question_answer_replay_across_plugin_restart(rust_scenario, rust_paired_device, rust_session_id):
     """Repeated and changed-digest question controls never invoke the source a second time, even after Host restart."""
-    scenario.dsh.process.control("request_question_open", session_id=session_id)
-    batch = paired_device.call("session", "question", "list", "--session", session_id)["batches"][0]
-    answer = scenario.directory / "answer.json"
-    answer.write_text(json.dumps({"answers": [{"id": "q1", "selected": ["Yes"]}]}))
-    receipt = paired_device.call("session", "question", "answer", "--session", session_id, "--batch", batch["batch_id"],
-        "--epoch", batch["source_epoch"], "--version", str(batch["version"]), "--digest", batch["digest"],
-        "--phase", batch["phase"], "--input", str(answer))
-    assert receipt["question_receipt"]["phase"] == "QUESTION_SETTLED"
-    assert scenario.dsh.process.control("question_answer_calls") == 1
-    status, replay = scenario.replay_command(paired_device)
-    assert status in (200, 202) and replay["commandId"] == receipt["command_id"]
-    assert scenario.replay_command(paired_device, changed=True)[0] == 409
-    scenario.plugin.close(); scenario.start_plugin()
-    assert scenario.replay_command(paired_device)[0] in (200, 202)
-    assert scenario.dsh.process.control("question_answer_calls") == 1
+    scenario, device, session = rust_scenario, rust_paired_device, rust_session_id
+    native = scenario.only_native_session()
+    try:
+        batch = start_tool_question(scenario, device, session, native, "open")
+        answer = scenario.directory / "answer.json"
+        answer.write_text(json.dumps({"answers": [{"id": "q1", "selected": ["Yes"]}]}))
+        receipt = device.call(*guarded_answer_args(session, batch, answer))
+        assert receipt["question_receipt"]["phase"] == "QUESTION_SETTLED"
+        assert native_answer_count(scenario, "open") == 1
+        status, replay = scenario.replay_command(device)
+        assert status in (200, 202) and replay["commandId"] == receipt["command_id"]
+        assert scenario.replay_command(device, changed=True)[0] == 409
+        scenario.plugin.close()
+        scenario.start_plugin()
+        status, replay = scenario.replay_command(device)
+        assert status in (200, 202) and replay["commandId"] == receipt["command_id"]
+        assert native_answer_count(scenario, "open") == 1
+    finally:
+        scenario.model.release.set()
 
 
 def test_pair(scenario):
@@ -259,140 +277,205 @@ def test_sessions(scenario, paired_device, session_id):
     )
 
 
-def test_model_selection(scenario, paired_device, session_id):
-    """When a paired CLI selects a FakeDSH model, a fresh read observes it and the receipt reports unconfirmed default persistence."""
-    catalog = paired_device.call("session", "models", "--host", scenario.host)
-    assert catalog["groups"][0]["models"][0]["id"] == "fixture-model"
-    initial = paired_device.call("session", "model", "get", "--session", session_id)
-    assert initial["pending"] is None
-    receipt = paired_device.call("session", "model", "set", "--session", session_id, "--provider", "fixture-provider", "--model", "fixture-model", "--effort", "high")
+def test_model_selection(rust_scenario, rust_paired_device, rust_session_id):
+    """An idle native selection reports unconfirmed default persistence and never prompts the model."""
+    scenario, device, session = rust_scenario, rust_paired_device, rust_session_id
+    native = scenario.only_native_session()
+    catalog = device.call("session", "models", "--host", scenario.host)
+    fallback = catalog["default_selection"]
+    provider, model = next(
+        (group["id"], model["id"])
+        for group in catalog["groups"]
+        for model in group["models"]
+        if (group["id"], model["id"]) != (fallback["provider"], fallback["model"])
+    )
+    before = scenario.request("session.history", session_id=native)
+    assert device.call("session", "model", "get", session)["pending"] is None
+    receipt = device.call(
+        "session", "model", "set", session, "--provider", provider, "--model", model,
+    )
     assert receipt["status"] == "succeeded"
     assert receipt["model_selection"]["default_persistence"] == "unconfirmed"
-    observed = paired_device.call("session", "model", "get", "--session", session_id)
-    assert observed["pending"]["effort"] == "high"
-    assert scenario.dsh.snapshot(session_id)["events"] == []
-    code, values = paired_device.invoke("session", "model", "set", "--session", session_id, "--provider", "invalid", "--model", "invalid", success=False)
+    assert device.call("session", "model", "get", session)["pending"]["model"] == model
+    assert scenario.request("model.read", session_id=native)["pending"]["model"] == model
+    code, values = device.invoke(
+        "session", "model", "set", session, "--provider", "invalid", "--model", "invalid",
+        success=False,
+    )
     assert code != 0 and values[-1]["error"]["code"] == "invalid_argument"
-    assert paired_device.call("session", "model", "get", "--session", session_id)["pending"]["effort"] == "high"
-def test_wait_query(scenario, paired_device, session_id):
-    """When a fake source is idle or running, the CLI reports typed wait observations and both timeout exit policies through the encrypted chain."""
-    idle = paired_device.call("session", "wait", session_id, "--timeout", "3")
+    assert device.call("session", "model", "get", session)["pending"]["model"] == model
+    # DSH writes model-selection metadata even when no conversation starts.
+    after = scenario.request("session.history", session_id=native)
+    messages = {"user/message", "assistant/message", "turn/start"}
+    assert [event["seq"] for event in after["events"] if event["type"] in messages] == [
+        event["seq"] for event in before["events"] if event["type"] in messages
+    ]
+    assert scenario.model.calls == 0
+
+
+def test_wait_query(rust_scenario, rust_paired_device, rust_session_id):
+    """Native idle and running waits report typed state and both timeout exit policies."""
+    scenario, device, session = rust_scenario, rust_paired_device, rust_session_id
+    idle = device.call("session", "wait", session, "--timeout", "3")
     assert idle["reason"] == "idle" and not idle["state"]["running"]
-    scenario.dsh.start_running(session_id)
-    for strict, expected in [(False, 0), (True, 7)]:
-        args = ["session", "wait", session_id, "--timeout", "2"]
-        if strict:
-            args.append("--fail-on-timeout")
-        exit_code, values = paired_device.invoke(*args, success=False)
-        assert exit_code == expected
-        assert values[-1]["data"]["reason"] == "timeout"
-        assert values[-1]["data"]["state"]["running"]
-def test_wait_oversized_result_recovers_over_encrypted_chain(scenario, paired_device, session_id):
-    """An oversized source response fails explicitly; the next wait still works."""
-    paired_device.sessions(scenario.host)
-    (scenario.directory / "plugin" / "test-wait-oversized-result").write_text("1")
-    code, values = paired_device.invoke("session", "wait", session_id, "--timeout", "15", success=False)
-    first = {
-        "exit": code,
-        "code": values[-1].get("error", {}).get("code"),
-        "has_data": values[-1].get("data") is not None,
-    }
-    second = None
+    scenario.model.plan(hold=True)
     try:
-        assert code != 0 and values[-1]["error"]["code"] == "payload_too_large"
-        assert values[-1]["data"] == {"target": {"host_id": scenario.host, "session_id": session_id}}
-        # The Host has just sealed and dropped an oversized result; allow it to
-        # settle before bounding the recovery observation. The contract still
-        # requires the next wait to observe idle.
-        second = paired_device.call("session", "wait", session_id, "--timeout", "15")
-        assert second["reason"] == "idle"
-    except AssertionError:
-        Path("/reports/wait-oversized-diagnostic.json").write_text(
-            json.dumps({"first": first, "second_reason": second and second.get("reason")})
-        )
-        raise
+        device.send_confirmed(session, "synthetic running wait", delivery="start-if-idle")
+        assert scenario.model.started.wait(timeout=15)
+        for strict, expected in [(False, 0), (True, 7)]:
+            args = ["session", "wait", session, "--timeout", "2"]
+            if strict:
+                args.append("--fail-on-timeout")
+            exit_code, values = device.invoke(*args, success=False)
+            assert exit_code == expected
+            assert values[-1]["data"]["reason"] == "timeout"
+            assert values[-1]["data"]["state"]["running"]
+    finally:
+        scenario.model.release.set()
 
 
-def test_session_create(scenario, paired_device):
+@pytest.mark.source_wait_probe
+def test_wait_oversized_result_recovers_over_encrypted_chain(rust_scenario, rust_paired_device, rust_session_id):
+    """An oversized native response fails explicitly and the next encrypted wait observes idle."""
+    scenario, device, session = rust_scenario, rust_paired_device, rust_session_id
+    native = scenario.only_native_session()
+    device.send_confirmed(session, "synthetic wait output", delivery="start-if-idle")
+    scenario.wait_for_assistant(native)
+    scenario.wait_for_idle(native)
+    marker = scenario.directory / "source" / "wait-probe.oversized-output"
+    marker.touch(exist_ok=False)
+    code, values = device.invoke("session", "wait", session, "--timeout", "15", success=False)
+    assert code != 0 and values[-1]["error"]["code"] == "payload_too_large"
+    assert values[-1]["data"] == {"target": {"host_id": scenario.host, "session_id": session}}
+    assert not marker.exists()
+    assert device.call("session", "wait", session, "--timeout", "15")["reason"] == "idle"
+
+
+def test_session_create(rust_scenario, rust_paired_device):
     """A host-scoped create returns its source-owned identity without sending a prompt."""
-    result = paired_device.call("session", "create", "--host", scenario.host)
+    scenario, device = rust_scenario, rust_paired_device
+    assert scenario.native_sessions() == []
+    result = device.call("session", "create", "--host", scenario.host)
     assert result["status"] == "succeeded"
     receipt = result["lifecycle_receipt"]
     assert receipt["operation"] == "create" and receipt["disposition"] == "READY"
     identity = receipt["session_id"]
-    assert identity and any(s["session_id"] == identity for s in paired_device.sessions(scenario.host))
-    assert not scenario.dsh.snapshot(identity)["events"]
+    assert identity and any(item["session_id"] == identity for item in device.sessions(scenario.host))
+    history = scenario.request("session.history", session_id=scenario.only_native_session())
+    assert not {"user/message", "assistant/message", "turn/start"}.intersection(
+        event["type"] for event in history["events"]
+    )
+    assert scenario.model.calls == 0
 
 
-def test_session_create_offline_is_rejected_without_queueing(scenario, paired_device):
+@pytest.mark.source_create_counter
+def test_session_create_offline_is_rejected_without_queueing(rust_scenario, rust_paired_device, rust_session_id):
     """An offline create fails before any native change and leaves the session inventory unchanged."""
-    paired_device.sessions(scenario.host)
-    before = {item["session_id"] for item in paired_device.sessions(scenario.host)}
+    scenario, device = rust_scenario, rust_paired_device
+    before = {item["session_id"] for item in device.sessions(scenario.host)}
+    assert rust_session_id in before
+    source_before = scenario.native_sessions()
+    creates = scenario.source_create_calls()
     scenario.access.close()
-    code, values = paired_device.invoke("session", "create", "--host", scenario.host, success=False)
+    code, values = device.invoke("session", "create", "--host", scenario.host, success=False)
     assert code != 0 and values[-1]["error"]["code"] in ("unavailable", "host_offline", "not_paired")
     scenario.start_access()
-    after = {item["session_id"] for item in paired_device.sessions(scenario.host)}
-    assert after == before
+    wait(lambda: any(row["host_id"] == scenario.host and row["online"] for row in device.hosts()), timeout=25)
+    assert {item["session_id"] for item in device.sessions(scenario.host)} == before
+    assert scenario.native_sessions() == source_before
+    assert scenario.source_create_calls() == creates
 
 
-def test_session_fork_without_complete_turn(scenario, paired_device, session_id):
-    """A source with no completed turn is rejected without creating a child."""
-    before = {item["session_id"] for item in paired_device.sessions(scenario.host)}
-    code, envelopes = paired_device.invoke("session", "fork", session_id, success=False)
-    # PREFLIGHT_CONFLICT decodes through the wire ErrorCode: conflict is exit 8,
-    # not the generic "unavailable" 5.
+def test_session_fork_without_complete_turn(rust_scenario, rust_paired_device, rust_session_id):
+    """A source with no completed turn rejects a fork without creating a child."""
+    scenario, device, session = rust_scenario, rust_paired_device, rust_session_id
+    native = scenario.only_native_session()
+    before = {item["session_id"] for item in device.sessions(scenario.host)}
+    code, envelopes = device.invoke("session", "fork", session, success=False)
     assert code == 8 and envelopes[-1]["error"]["code"] == "conflict"
-    assert envelopes[-1]["data"]["lifecycle_receipt"]["disposition"] == "FAILED"
-    assert envelopes[-1]["data"]["lifecycle_receipt"]["reason_code"] == "PREFLIGHT_CONFLICT"
-    assert {item["session_id"] for item in paired_device.sessions(scenario.host)} == before
+    receipt = envelopes[-1]["data"]["lifecycle_receipt"]
+    assert receipt["disposition"] == "FAILED"
+    assert receipt["phase"] == "NATIVE" and receipt["reason_code"] == "SOURCE_NO_COMPLETE_TURN"
+    assert receipt["reconcile_key"] == session and scenario.only_native_session() == native
+    assert {item["session_id"] for item in device.sessions(scenario.host)} == before
 
 
-def test_session_fork(scenario, paired_device, session_id):
-    """Forking a completed FakeDSH turn returns independent parent and child identities."""
-    paired_device.send(session_id, "synthetic fork fixture")
-    source = scenario.dsh.snapshot(session_id)
-    result = paired_device.call("session", "fork", session_id)
+def is_native_user_input(event):
+    # DSH also records runtime, skill and time context as user/message events.
+    return event["type"] == "user/message" and event["data"].get("source", {}).get("kind") == "user"
+
+
+def test_session_fork(rust_scenario, rust_paired_device, rust_session_id):
+    """Forking a completed native turn returns separate identities and the same committed conversation."""
+    scenario, device, session = rust_scenario, rust_paired_device, rust_session_id
+    parent = scenario.only_native_session()
+    device.send_confirmed(session, "synthetic fork fixture", delivery="start-if-idle")
+    scenario.wait_for_assistant(parent)
+    scenario.wait_for_idle(parent)
+
+    def conversation(native):
+        kinds = {"user/message", "assistant/message"}
+        events = scenario.request("session.history", session_id=native)["events"]
+        return [item for item in events if item["type"] in kinds]
+
+    source = conversation(parent)
+    assert sum(map(is_native_user_input, source)) == 1
+    assert sum(item["type"] == "assistant/message" for item in source) == 1
+    result = device.call("session", "fork", session)
     receipt = result["lifecycle_receipt"]
-    assert receipt["operation"] == "fork" and receipt["parent_session_id"] == session_id
+    assert receipt["operation"] == "fork" and receipt["parent_session_id"] == session
     child = receipt["session_id"]
-    assert child != session_id
-    assert [event["type"] for event in scenario.dsh.snapshot(child)["events"]] == [event["type"] for event in source["events"]]
-    assert not scenario.dsh.snapshot(child)["summary"]["running"]
+    assert child != session and {session, child} <= {item["session_id"] for item in device.sessions(scenario.host)}
+    native_child, = {item["sessionId"] for item in scenario.native_sessions()} - {parent}
+    inherited = conversation(native_child)
+    assert [item["type"] for item in inherited] == [item["type"] for item in source]
+
+    def fingerprint(events):
+        payloads = [(item["type"], item.get("data")) for item in events]
+        return hashlib.sha256(json.dumps(payloads, sort_keys=True).encode()).digest()
+
+    assert fingerprint(inherited) == fingerprint(source) == fingerprint(conversation(parent))
+    assert not scenario.request("session.state", session_id=native_child)["state"]["running"]
 
 
-def test_model_extra_chain_revoked_device_cannot_reach_source(scenario, paired_device, session_id):
-    """When an old device is revoked, catalog, session-model reads and selection are denied before the fake source is invoked."""
-    paired_device.sessions(scenario.host)
-    before = scenario.dsh.process.control("model_counts")
+@pytest.mark.source_model_probe("counts")
+def test_model_extra_chain_revoked_device_cannot_reach_source(rust_scenario, rust_paired_device, rust_session_id):
+    """A Host-revoked device cannot reach its source's catalog, reads or selection."""
+    scenario, device, session = rust_scenario, rust_paired_device, rust_session_id
+    catalog = device.call("session", "models", "--host", scenario.host)
+    group = next(group for group in catalog["groups"] if group["models"])
+    facts = scenario.directory / "source" / "model-facts"
+    before = facts.read_bytes()
     attempts = [
         ("session", "models", "--host", scenario.host),
-        ("session", "model", "get", "--session", session_id),
-        ("session", "model", "set", "--session", session_id, "--provider", "fixture-provider", "--model", "fixture-model"),
+        ("session", "model", "get", "--session", session),
+        ("session", "model", "set", "--session", session, "--provider", group["id"], "--model", group["models"][0]["id"]),
     ]
     stale_devices = []
     for index in range(len(attempts)):
-        stale_directory = scenario.directory / f"stale-model-device-{index}"
-        stale_directory.mkdir()
-        shutil.copytree(paired_device.instance_dir, stale_directory / "client")
-        stale = Device(stale_directory)
-        stale.identity = paired_device.identity
+        stale = Device(scenario.directory / f"stale-model-device-{index}")
+        shutil.copytree(device.instance_dir, stale.instance_dir)
+        stale.identity = device.identity
         stale_devices.append(stale)
-    scenario.revoke_from_host(paired_device)
-    assert paired_device.cli_access_denied()
+    scenario.revoke_from_host(device)
+    wait(device.cli_access_denied, timeout=25)
     for stale, args in zip(stale_devices, attempts, strict=True):
         code, _ = stale.invoke(*args, success=False)
         assert code != 0
-    assert scenario.dsh.process.control("model_counts") == before
+    assert facts.read_bytes() == before
 
 
-def test_send(scenario, paired_device, session_id):
-    """When a message is sent to an available session, the CLI succeeds and FakeDSH records
-    exactly one user-message event.
-    """
-    assert paired_device.send(session_id, "fixture message")["receipt"]["status"] in ("received", "host_accepted", "succeeded")
-    events = scenario.dsh.snapshot(session_id)["events"]
-    assert sum(event["type"] == "user/message" for event in events) == 1
+def test_send(rust_scenario, rust_paired_device, rust_session_id):
+    """A detached CLI send eventually records one user message in the native session."""
+    scenario, device, session = rust_scenario, rust_paired_device, rust_session_id
+    native = scenario.only_native_session()
+    submission = device.send(session, "synthetic detached fixture")
+    assert submission["receipt"]["status"] in ("received", "host_accepted", "succeeded")
+    device.confirm_detached_delivery(submission, session, "synthetic detached fixture", None)
+    scenario.wait_for_assistant(native)
+    scenario.wait_for_idle(native)
+    events = scenario.request("session.history", session_id=native)["events"]
+    assert sum(map(is_native_user_input, events)) == 1
 
 
 def test_tail(scenario, paired_device, session_id):
@@ -435,34 +518,36 @@ def test_tail(scenario, paired_device, session_id):
     assert set(ids).issubset(cached_ids), "Visible committed Messages were not persisted"
 
 
+@pytest.mark.source_approval_probe
 @pytest.mark.parametrize(
     "decision",
     [
         pytest.param(
             "approve",
             marks=pytest.mark.description(
-                "When a valid pending approval is approved, FakeDSH records the approved decision and removes it from pending approvals."
+                "When a valid pending approval is approved, DSH records the approved decision and removes it from pending approvals."
             ),
         ),
         pytest.param(
             "reject",
             marks=pytest.mark.description(
-                "When a valid pending approval is rejected, FakeDSH records the rejected decision and removes it from pending approvals."
+                "When a valid pending approval is rejected, DSH records the rejected decision and removes it from pending approvals."
             ),
         ),
     ],
 )
-def test_approval(decision, scenario, paired_device, session_id, pending_approval):
+def test_approval(decision, rust_scenario, rust_paired_device, rust_session_id):
     """Resolves the pending approval to the requested decision."""
-    approval = paired_device.approvals(session_id)[0]
-    assert approval["approval_id"] == pending_approval["approval_id"]
-    assert paired_device.resolve(decision, approval)["status"] in (
-        "host_accepted",
-        "succeeded",
-    )
-    expected = "approved" if decision == "approve" else "rejected"
-    wait(lambda: scenario.dsh.approval(approval["approval_id"])["state"] == expected)
-    assert not paired_device.approvals(session_id)
+    scenario, device, session = rust_scenario, rust_paired_device, rust_session_id
+    native = scenario.only_native_session()
+    approval = scenario.start_approval(device, session)
+    assert device.approvals(session) == [approval]
+    assert approval["session_id"] == session
+    assert device.resolve(decision, approval)["status"] in ("host_accepted", "succeeded")
+    scenario.wait_for_idle(native)
+    expected = "allowed-once" if decision == "approve" else "rejected"
+    assert scenario.approval_facts() == [{"decision": expected, "effect": decision == "approve"}]
+    assert device.approvals(session) == []
 
 
 def test_interrupt(scenario, paired_device, session_id):
@@ -1057,312 +1142,298 @@ def test_delivery_encoded_envelope_budget(scenario, paired_device, session_id):
     assert scenario.dsh.process.control("budget_count") == 2
 
 
-def test_delivery_denied_for_unpaired_and_revoked_devices(scenario, paired_device, session_id):
-    """Unpaired and revoked devices cannot deliver a message to the source."""
-    from environment import Device
+def test_delivery_denied_for_unpaired_and_revoked_devices(rust_scenario, rust_paired_device, rust_session_id):
+    """Unpaired and revoked devices cannot deliver a message to the native source."""
+    scenario, device, session = rust_scenario, rust_paired_device, rust_session_id
+    native = scenario.only_native_session()
 
-    before = scenario.dsh.snapshot(session_id)["cursor"]
-    stranger = Device(scenario.directory / "unpaired")
-    assert stranger.send_exit(session_id) != 0
-    assert scenario.dsh.snapshot(session_id)["cursor"] == before
-    paired_device.send(session_id, "synthetic authorized fixture")
-    accepted = scenario.dsh.snapshot(session_id)["cursor"]
-    with scenario.fixture_bearer(paired_device) as bearer:
-        paired_device.revoke()
+    def user_turns():
+        return [event["seq"] for event in scenario.request("session.history", session_id=native)["events"]
+                if is_native_user_input(event)]
+
+    before = user_turns()
+    stranger = Device(scenario.directory, "unpaired")
+    assert stranger.send_exit(session) != 0
+    assert user_turns() == before
+    device.send_confirmed(session, "synthetic authorized fixture", delivery="start-if-idle")
+    scenario.wait_for_assistant(native)
+    scenario.wait_for_idle(native)
+    accepted = user_turns()
+    assert len(accepted) == len(before) + 1
+    with scenario.fixture_bearer(device) as bearer:
+        device.revoke()
         with pytest.raises(RuntimeError, match="HTTP (401|403)"):
-            scenario.replay_command(paired_device, token_override=bearer)
-    assert scenario.dsh.snapshot(session_id)["cursor"] == accepted
+            scenario.replay_command(device, token_override=bearer)
+    assert user_turns() == accepted
 
 
-def test_wait_two_sessions_cancellation_isolation(scenario, paired_device, session_id):
-    """Two sessions wait alongside one tail through one Core; cancelling one leaves the other wait and tail active without interrupting Agents."""
-    import json
-    import subprocess
-    from pathlib import Path
-    from environment import ROOT
-
-    second = scenario.dsh.create_session()
-    scenario.dsh.start_running(session_id)
-    scenario.dsh.start_running(second)
-    observations = scenario.directory / "plugin" / "test-wait-observations.json"
+@pytest.mark.source_wait_probe
+def test_wait_two_sessions_cancellation_isolation(rust_scenario, rust_paired_device, rust_session_id):
+    """Cancelling one of two waits on one Core leaves the other wait, tail and Agents active."""
+    scenario, device, session = rust_scenario, rust_paired_device, rust_session_id
+    receipt = device.call("session", "create", "--host", scenario.host)["lifecycle_receipt"]
+    assert receipt["disposition"] == "READY"
+    second = receipt["session_id"]
+    assert second != session
+    native = [item["sessionId"] for item in scenario.native_sessions()]
+    assert len(native) == 2
+    scenario.model.plan(hold=True)
     release = scenario.directory / "release-wait"
+    observations = scenario.directory / "source" / "wait-probe.observations"
+
+    def active():
+        return {row["session_id"]: row["channel"] for row in scenario.owner("active_waits")}
+
+    for target in (session, second):
+        device.send_confirmed(target, "synthetic concurrent wait", delivery="start-if-idle")
     process = subprocess.Popen([
         str(ROOT / "target/debug/examples/wait_concurrency_driver"),
-        str(paired_device.config_path),
-        session_id, second, str(release),
-    ], cwd=ROOT, env=paired_device.env(), stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
-    def records():
-        return json.loads(observations.read_text())
+        str(device.config_path), session, second, str(release),
+    ], cwd=ROOT, env=device.env(), stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
     try:
-        wait(lambda: release.with_suffix(".tail-ready").exists()
-             and {r["sessionId"] for r in records() if r["status"] == "active"} >= {session_id, second}, timeout=12)
+        wait(lambda: scenario.model.calls == 2, timeout=10)
+        wait(lambda: release.with_suffix(".tail-ready").exists() and set(active()) == {session, second},
+             timeout=12)
+        channels = active()
+        assert set(channels) == {session, second} and len(set(channels.values())) == 1
         release.touch()
-        wait(lambda: any(r["sessionId"] == session_id and r["status"] == "aborted" for r in records())
-             and any(r["sessionId"] == second and r["status"] == "active" for r in records()), timeout=5)
+        wait(lambda: set(active()) == {second} and "cancelled" in observations.read_text().splitlines(),
+             timeout=5)
         stdout, _ = process.communicate(timeout=15)
         assert process.returncode == 0
-        assert json.loads(stdout) == {"first_cancelled": True, "tail_active": True, "tail_resets": 1, "second_reason": "Timeout", "second_running": True}
-        for session in (session_id, second):
-            assert not any(event["type"] == "session/interrupted" for event in scenario.dsh.snapshot(session)["events"])
-    except Exception as error:
-        if process.poll() is None:
-            process.kill()
-        stdout, _ = process.communicate(timeout=5)
-        try:
-            state = records()
-            summary = {status: sum(row["status"] == status for row in state) for status in ("active", "aborted", "completed")}
-        except (OSError, ValueError):
-            summary = {}
-        Path('/reports/wait-concurrency-diagnostic.json').write_text(json.dumps({
-            'driver': stdout.strip(), 'tail_ready': release.with_suffix('.tail-ready').exists(), 'records': summary,
-        }))
-        raise AssertionError(f"wait fixture failed: driver={stdout.strip()}, tail_ready={release.with_suffix('.tail-ready').exists()}, records={summary}") from error
+        assert json.loads(stdout) == {
+            "first_cancelled": True, "tail_active": True, "tail_resets": 1,
+            "second_reason": "Timeout", "second_running": True,
+        }
+        assert all(scenario.request("session.state", session_id=item)["state"]["running"] for item in native)
+        assert all(
+            not any(event["type"] == "session/interrupted"
+                    for event in scenario.request("session.history", session_id=item)["events"])
+            for item in native
+        )
     finally:
+        scenario.model.release.set()
         if process.poll() is None:
             process.kill()
             process.communicate(timeout=5)
 
 
-def test_wait_revocation_aborts_only_observation(scenario, paired_device, session_id):
-    """Revoking a device while its encrypted wait is active aborts that observation without interrupting its Agent."""
-    import json
-    import os
-    import subprocess
-    from pathlib import Path
-    from environment import ROOT
-
-    scenario.dsh.start_running(session_id)
-    observations = scenario.directory / "plugin" / "test-wait-observations.json"
-    process = subprocess.Popen([*paired_device.args(),
-        "session", "wait", session_id, "--timeout", "20",
-    ], cwd=ROOT, env=paired_device.env(),
-        stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
-    def records():
-        return json.loads(observations.read_text())
+@pytest.mark.source_wait_probe
+def test_wait_revocation_aborts_only_observation(rust_scenario, rust_paired_device, rust_session_id):
+    """Revocation aborts the encrypted observation without interrupting native work."""
+    scenario, device, session = rust_scenario, rust_paired_device, rust_session_id
+    native = scenario.only_native_session()
+    scenario.model.plan(hold=True)
+    device.send_confirmed(session, "synthetic revoked wait", delivery="start-if-idle")
+    assert scenario.model.started.wait(timeout=15)
+    observations = scenario.directory / "source" / "wait-probe.observations"
+    process = subprocess.Popen(
+        device.args("session", "wait", session, "--timeout", "20"),
+        cwd=ROOT, env=device.env(), stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+    )
     try:
-        wait(lambda: any(row["status"] == "active" for row in records()), timeout=12)
-        paired_device.revoke()
-        wait(lambda: all(row["status"] != "active" for row in records()), timeout=5)
+        wait(lambda: "started" in observations.read_text().splitlines(), timeout=12)
+        device.revoke()
+        wait(lambda: "cancelled" in observations.read_text().splitlines(), timeout=8)
         stdout, _ = process.communicate(timeout=12)
         envelope = json.loads(stdout)
         assert process.returncode != 0 and envelope.get("error")
-        Path('/reports/wait-revocation-diagnostic.json').write_text(json.dumps({'code': envelope['error']['code']}))
-        assert envelope["error"]["code"] in {"revoked", "unauthorized", "forbidden", "not_paired", "unavailable", "expired"}
-        assert any(row["status"] == "aborted" for row in records())
-        assert not any(event["type"] == "session/interrupted" for event in scenario.dsh.snapshot(session_id)["events"])
+        assert envelope["error"]["code"] in {
+            "revoked", "unauthorized", "forbidden", "not_paired", "unavailable", "expired",
+        }
+        Path("/reports/wait-revocation-diagnostic.json").write_text(json.dumps({
+            "code": envelope["error"]["code"],
+        }))
+        assert scenario.request("session.state", session_id=native)["state"]["running"]
     finally:
+        scenario.model.release.set()
         if process.poll() is None:
             process.kill()
             process.communicate(timeout=5)
 
 
-def test_wait_reconnect_after_host_restart(scenario, paired_device, session_id):
-    """An active read-only wait reconnects after the Host restarts without restarting Agent work or its user deadline."""
-    import json
-    import os
-    import subprocess
+def wait_after_channel_recovery(scenario, device, session, restart):
     import time
-    from pathlib import Path
-    from environment import ROOT
 
-    scenario.dsh.start_running(session_id)
-    observations = scenario.directory / "plugin" / "test-wait-observations.json"
-    process = subprocess.Popen([*paired_device.args(),
-        "session", "wait", session_id, "--timeout", "20",
-    ], cwd=ROOT, env=paired_device.env(),
-        stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+    native = scenario.only_native_session()
+    scenario.model.plan(hold=True)
+    device.send_confirmed(session, "synthetic channel recovery", delivery="start-if-idle")
+    assert scenario.model.started.wait(timeout=15)
+    observations = scenario.directory / "source" / "wait-probe.observations"
+    process = subprocess.Popen(
+        device.args("session", "wait", session, "--timeout", "20"), cwd=ROOT, env=device.env(),
+        stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+    )
     started = time.monotonic()
-    stages = {}
-    def records():
-        return json.loads(observations.read_text())
     try:
-        wait(lambda: any(row["status"] == "active" for row in records()), timeout=10)
-        stages['active'] = round(time.monotonic() - started, 3)
-        stages['before_stop'] = [{key: row[key] for key in ('status', 'timeoutMs')} for row in records()]
-        scenario.plugin.close()
-        stages['stopped'] = round(time.monotonic() - started, 3)
-        stages['after_stop'] = [{key: row[key] for key in ('status', 'timeoutMs')} for row in records()]
-        observations.unlink(missing_ok=True)
-        scenario.start_plugin()
-        stages['restarted'] = round(time.monotonic() - started, 3)
-        wait(lambda: any(row["status"] == "active" for row in records()), timeout=15)
-        scenario.dsh.process.control("idle", session_id=session_id)
+        wait(lambda: len(scenario.owner("active_waits")) == 1, timeout=10)
+        first, = scenario.owner("active_waits")
+        if restart:
+            scenario.plugin.close()
+            scenario.start_plugin()
+        else:
+            scenario.owner("close_wait_channel")
+            wait(lambda: "cancelled" in observations.read_text().splitlines(), timeout=5)
+
+        def replaced():
+            active = scenario.owner("active_waits")
+            return len(active) == 1 and active[0]["channel"] != first["channel"]
+
+        wait(replaced, timeout=12)
+        assert scenario.model.calls == 1
+        assert scenario.request("session.state", session_id=native)["state"]["running"]
+        scenario.model.release.set()
         stdout, _ = process.communicate(timeout=12)
-        envelope = json.loads(stdout)
-        assert process.returncode == 0 and envelope["data"]["reason"] == "idle"
+        assert process.returncode == 0
+        assert json.loads(stdout)["data"]["reason"] == "idle"
         assert time.monotonic() - started < 20
-        assert not any(event["type"] == "session/interrupted" for event in scenario.dsh.snapshot(session_id)["events"])
-    except Exception as error:
-        try:
-            plugin_log = Path(scenario.plugin.output.name).read_text()
-            stages['plugin_failure'] = [token for token in ('lock', 'conflict', 'sqlite', 'ENOENT', 'EADDRINUSE', 'unavailable') if token.lower() in plugin_log.lower()]
-        except (OSError, ValueError):
-            stages['plugin_failure'] = []
-        try:
-            stages['at_failure'] = [{key: row[key] for key in ('status', 'timeoutMs')} for row in records()]
-        except (OSError, ValueError, KeyError):
-            stages['at_failure'] = None
-        try:
-            stdout, _ = process.communicate(timeout=15)
-        except subprocess.TimeoutExpired:
-            process.kill()
-            stdout, _ = process.communicate(timeout=5)
-        rows = subprocess.run(['psql', '-h', '127.0.0.1', '-p', '55432', '-U', 'postgres', '-d', 'whalerein_test', '-t', '-A', '-F', ',', '-c',
-            f'SELECT kind,status,error_code,round(extract(epoch from created_at)*1000),round(extract(epoch from updated_at)*1000) FROM "{scenario.schema}".requests ORDER BY created_at'], capture_output=True, text=True, timeout=5, check=True).stdout.splitlines()
-        Path('/reports/wait-reconnect-diagnostic.json').write_text(json.dumps({'driver': stdout.strip(), 'status': process.returncode, 'elapsed_seconds': round(time.monotonic() - started, 3), 'stages': stages, 'request_states': rows}))
-        raise AssertionError('wait reconnect fixture failed') from error
+        assert scenario.model.calls == 1
     finally:
+        scenario.model.release.set()
         if process.poll() is None:
             process.kill()
             process.communicate(timeout=5)
 
 
+@pytest.mark.source_wait_probe
+def test_wait_reconnect_after_host_restart(rust_scenario, rust_paired_device, rust_session_id):
+    """A wait resumes after the Host restarts without restarting work or its deadline."""
+    wait_after_channel_recovery(rust_scenario, rust_paired_device, rust_session_id, restart=True)
 
 
-def test_wait_recovers_after_its_channel_closes(scenario, paired_device, session_id):
-    """A wait recovers from a verified channel replacement with remaining time and never interrupts the Agent."""
-    import json
-    import os
-    import subprocess
-    import time
-    from pathlib import Path
-    from environment import ROOT
+@pytest.mark.source_wait_probe
+def test_wait_recovers_after_its_channel_closes(rust_scenario, rust_paired_device, rust_session_id):
+    """The original deadline survives a verified channel replacement."""
+    wait_after_channel_recovery(rust_scenario, rust_paired_device, rust_session_id, restart=False)
 
-    scenario.dsh.start_running(session_id)
-    observations = scenario.directory / "plugin" / "test-wait-observations.json"
-    process = subprocess.Popen([*paired_device.args(),
-        "session", "wait", session_id, "--timeout", "20",
-    ], cwd=ROOT, env=paired_device.env(),
-        stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
-    started = time.monotonic()
-    def records():
-        return json.loads(observations.read_text())
+
+@pytest.mark.source_wait_probe
+def test_wait_source_authorization_failure_is_not_retried(rust_scenario, rust_paired_device, rust_session_id):
+    """An authenticated source denial is terminal and leaves the paired device authorized."""
+    scenario, device, session = rust_scenario, rust_paired_device, rust_session_id
+    native = scenario.only_native_session()
+    scenario.model.plan(hold=True)
+    device.send_confirmed(session, "synthetic source authorization", delivery="start-if-idle")
+    marker = scenario.directory / "source" / "wait-probe.source-unauthorized"
+    observations = scenario.directory / "source" / "wait-probe.observations"
     try:
-        wait(lambda: any(row["status"] == "active" for row in records()), timeout=10)
-        (observations.parent / "test-wait-close-channel").touch()
-        wait(lambda: any(row["status"] == "aborted" for row in records())
-             and any(row["status"] == "active" for row in records()), timeout=10)
-        scenario.dsh.process.control("idle", session_id=session_id)
-        stdout, _ = process.communicate(timeout=12)
-        result = json.loads(stdout)
-        assert process.returncode == 0 and result["data"]["reason"] == "idle"
-        assert time.monotonic() - started < 20
-        assert not any(event["type"] == "session/interrupted" for event in scenario.dsh.snapshot(session_id)["events"])
-    except Exception as error:
-        if process.poll() is None:
-            process.kill()
-        stdout, _ = process.communicate(timeout=5)
-        try:
-            statuses = [row['status'] for row in records()]
-        except (OSError, ValueError):
-            statuses = []
-        Path('/reports/wait-replacement-diagnostic.json').write_text(json.dumps({'driver': stdout.strip(), 'status': process.returncode, 'observations': statuses}))
-        raise AssertionError('wait channel replacement fixture failed') from error
+        assert scenario.model.started.wait(timeout=15)
+        marker.touch(exist_ok=False)
+        code, values = device.invoke("session", "wait", session, "--timeout", "3", success=False)
+        error = values[-1]["error"]
+        assert code == 4 and error["code"] == "unauthorized" and error["layer"] == "source"
+        assert "private fixture detail" not in json.dumps(values)
+        assert not marker.exists()
+        assert observations.read_text().splitlines() == ["started"]
+        assert any(row["session_id"] == session for row in device.sessions(scenario.host))
+        assert scenario.request("session.state", session_id=native)["state"]["running"]
+        history = scenario.request("session.history", session_id=native)
+        assert not any(event["type"] == "session/interrupted" for event in history["events"])
     finally:
-        if process.poll() is None:
-            process.kill()
-            process.communicate(timeout=5)
+        scenario.model.release.set()
 
 
-def test_wait_source_authorization_failure_is_not_retried(scenario, paired_device, session_id):
-    """An authenticated source authorization failure is returned once without treating the device as revoked."""
-    import json
-
-    scenario.dsh.start_running(session_id)
-    marker = scenario.directory / "plugin" / "test-wait-source-unauthorized"
-    observations = scenario.directory / "plugin" / "test-wait-observations.json"
-    marker.touch()
-    code, values = paired_device.invoke("session", "wait", session_id, "--timeout", "3", success=False)
-    error = values[-1]["error"]
-    assert code == 4 and error["code"] == "unauthorized" and error["layer"] == "source"
-    assert "private fixture detail" not in json.dumps(values)
-    assert not marker.exists()
-    assert len(json.loads(observations.read_text())) == 1
-    assert any(row["session_id"] == session_id for row in paired_device.sessions(scenario.host))
-    assert not any(event["type"] == "session/interrupted" for event in scenario.dsh.snapshot(session_id)["events"])
-
-
-def test_delivery_other_paired_device_cannot_replay_another_device_command(scenario, paired_device, session_id):
+def test_delivery_other_paired_device_cannot_replay_another_device_command(
+    rust_scenario, rust_paired_device, rust_session_id,
+):
     """A separately paired device cannot replay another device's encrypted delivery."""
-    from environment import Device, http
+    scenario, device, session = rust_scenario, rust_paired_device, rust_session_id
+    native = scenario.only_native_session()
+    second = scenario.pair(namespace="delivery-second-device")
+    assert second.identity["device_id"] != device.identity["device_id"]
 
-    second = Device(scenario.directory / "delivery-second-device")
-    invite = scenario.create_invitation()
-    second.identity = second.pair(invite["pairingUri"])
-    assert second.identity["device_id"] != paired_device.identity["device_id"]
-    paired_device.call("session", "send", session_id, "synthetic first device delivery", "--timeout", "15")
-    before = scenario.dsh.snapshot(session_id)["cursor"]
+    def user_turns():
+        return [event["seq"] for event in scenario.request("session.history", session_id=native)["events"]
+                if is_native_user_input(event)]
+
+    device.send_confirmed(session, "synthetic first device delivery", delivery="start-if-idle")
+    scenario.wait_for_assistant(native)
+    scenario.wait_for_idle(native)
+    before = user_turns()
+    assert len(before) == 1
     with scenario.fixture_bearer(second) as bearer, pytest.raises(RuntimeError, match="HTTP (401|403)"):
-        scenario.replay_command(paired_device, token_override=bearer)
-    assert scenario.dsh.snapshot(session_id)["cursor"] == before
-    second.call("session", "send", session_id, "synthetic second device delivery", "--timeout", "15")
-    assert scenario.dsh.snapshot(session_id)["cursor"] != before
+        scenario.replay_command(device, token_override=bearer)
+    assert user_turns() == before
+    second.send_confirmed(session, "synthetic second device delivery", delivery="start-if-idle")
+    scenario.wait_for_assistant(native, count=2)
+    scenario.wait_for_idle(native)
+    assert len(user_turns()) == len(before) + 1
 
 
-def test_wait_offline_is_not_a_cached_observation(scenario, paired_device, session_id):
+def test_wait_offline_is_not_a_cached_observation(rust_scenario, rust_paired_device, rust_session_id):
     """An offline Host cannot turn cached session state into a successful wait."""
-    paired_device.sessions(scenario.host)
+    scenario, device, session = rust_scenario, rust_paired_device, rust_session_id
+    assert any(item["session_id"] == session for item in device.sessions(scenario.host))
     scenario.plugin.close()
-    code, values = paired_device.invoke("session", "wait", session_id, "--timeout", "2", success=False)
+    wait(lambda: any(row["host_id"] == scenario.host and not row["online"] for row in device.hosts()), timeout=40)
+    code, values = device.invoke("session", "wait", session, "--timeout", "2", success=False)
     assert code == 5
-    assert values[-1]["data"] == {"target": {"host_id": scenario.host, "session_id": session_id}}
+    assert values[-1]["data"] == {"target": {"host_id": scenario.host, "session_id": session}}
     assert values[-1]["error"]["code"] in {"host_offline", "unavailable"}
-    assert any(item["session_id"] == session_id for item in paired_device.sessions(scenario.host))
+    assert any(item["session_id"] == session for item in device.sessions(scenario.host))
 
 
-
-def test_question_revoked_device_cannot_query_answer_or_cancel(scenario, paired_device, session_id):
+@pytest.mark.timed_questions
+@pytest.mark.source_question_probe
+def test_question_revoked_device_cannot_query_answer_or_cancel(rust_scenario, rust_paired_device, rust_session_id):
     """A revoked device cannot access a pending question through list, answer or cancellation."""
-    scenario.dsh.process.control("request_question_open", session_id=session_id)
-    batch = paired_device.call("session", "question", "list", "--session", session_id)["batches"][0]
-    answer = scenario.directory / "revoked-answer.json"
-    answer.write_text(json.dumps({"answers": [{"id": "q1", "selected": ["Yes"]}]}))
-    attempts = [
-        ("session", "question", "list", "--session", session_id),
-        ("session", "question", "answer", "--session", session_id, "--batch", batch["batch_id"], "--epoch", batch["source_epoch"],
-         "--version", str(batch["version"]), "--digest", batch["digest"], "--phase", batch["phase"], "--input", str(answer)),
-        ("session", "question", "cancel", "--session", session_id, "--command", "revoked-fixture"),
-    ]
-    devices = []
-    for index in range(len(attempts)):
-        directory = scenario.directory / f"stale-question-device-{index}"
-        directory.mkdir()
-        shutil.copytree(paired_device.instance_dir, directory / "client")
-        stale = Device(directory)
-        stale.identity = paired_device.identity
-        devices.append(stale)
-    before = scenario.dsh.process.control("gx_effect_counts")
-    scenario.revoke_from_host(paired_device)
-    assert paired_device.cli_access_denied()
-    for device, args in zip(devices, attempts, strict=True):
-        code, envelopes = device.invoke(*args, success=False)
-        assert code != 0
-        assert "Fixture question" not in json.dumps(envelopes)
-    after = scenario.dsh.process.control("gx_effect_counts")
-    assert after["answerOpenQuestion"] == before["answerOpenQuestion"]
-    assert after["sendUserMessage"] == before["sendUserMessage"]
+    scenario, device, session = rust_scenario, rust_paired_device, rust_session_id
+    native = scenario.only_native_session()
+    try:
+        batch = start_tool_question(scenario, device, session, native, "open")
+        answer = scenario.directory / "revoked-answer.json"
+        answer.write_text(json.dumps({"answers": [{"id": "q1", "selected": ["Yes"]}]}))
+        attempts = [
+            ("session", "question", "list", session),
+            guarded_answer_args(session, batch, answer),
+            ("session", "question", "cancel", session, "--command", "revoked-fixture"),
+        ]
+        stale_devices = []
+        for index in range(len(attempts)):
+            directory = scenario.directory / f"stale-question-device-{index}"
+            directory.mkdir()
+            shutil.copytree(device.instance_dir, directory / "client")
+            stale = Device(directory)
+            stale.identity = device.identity
+            stale_devices.append(stale)
+        before = scenario.model.calls
+        scenario.revoke_from_host(device)
+        wait(device.cli_access_denied, timeout=25)
+        for stale, args in zip(stale_devices, attempts, strict=True):
+            code, envelopes = stale.invoke(*args, success=False)
+            assert code != 0
+            assert "Fixture question" not in json.dumps(envelopes)
+        assert native_answer_count(scenario, "open") == 0
+        assert scenario.model.calls == before
+        pending, = scenario.request("question.list", session_id=native)["items"]
+        assert pending["state"] == "open"
+    finally:
+        scenario.model.release.set()
 
 
-def test_question_foreign_session_batch_does_not_settle(scenario, paired_device, session_id):
+@pytest.mark.timed_questions
+@pytest.mark.source_question_probe
+def test_question_foreign_session_batch_does_not_settle(rust_scenario, rust_paired_device, rust_session_id):
     """A valid guard from another session neither settles nor exposes its original question."""
-    other = "question-foreign-session"
-    scenario.dsh.process.control("create_session", session_id=other)
-    paired_device.sessions(scenario.host)
-    scenario.dsh.process.control("request_question_open", session_id=session_id)
-    batch = paired_device.call("session", "question", "list", "--session", session_id)["batches"][0]
-    answer = scenario.directory / "foreign-answer.json"
-    answer.write_text(json.dumps({"answers": [{"id": "q1", "selected": ["Yes"]}]}))
-    def args(session):
-        return ["session", "question", "answer", "--session", session, "--batch", batch["batch_id"], "--epoch", batch["source_epoch"],
-                "--version", str(batch["version"]), "--digest", batch["digest"], "--phase", batch["phase"], "--input", str(answer)]
-    before = scenario.dsh.process.control("question_answer_calls")
-    code, response = paired_device.invoke(*args(other), success=False)
-    assert code != 0 and "Fixture question" not in json.dumps(response)
-    # A scoped adapter may be invoked, but must not settle the foreign question.
-    current = paired_device.call("session", "question", "list", "--session", session_id)["batches"]
-    assert len(current) == 1 and current[0]["batch_id"] == batch["batch_id"]
-    assert paired_device.call(*args(session_id))["question_receipt"]["phase"] == "QUESTION_SETTLED"
-    assert scenario.dsh.process.control("question_answer_calls") >= before + 1
+    scenario, device, session = rust_scenario, rust_paired_device, rust_session_id
+    native = scenario.only_native_session()
+    other = device.call("session", "create", "--host", scenario.host)["lifecycle_receipt"]["session_id"]
+    assert other != session
+    assert device.call("session", "question", "list", other)["batches"] == []
+    try:
+        batch = start_tool_question(scenario, device, session, native, "open")
+        answer = scenario.directory / "foreign-answer.json"
+        answer.write_text(json.dumps({"answers": [{"id": "q1", "selected": ["Yes"]}]}))
+        code, response = device.invoke(*guarded_answer_args(other, batch, answer), success=False)
+        assert code == 8 and response[-1]["error"]["code"] == "conflict"
+        assert "Fixture question" not in json.dumps(response)
+        assert native_answer_count(scenario, "open") == 0
+        current, = device.call("session", "question", "list", session)["batches"]
+        assert current == batch
+        assert device.call(*guarded_answer_args(session, batch, answer))["question_receipt"]["phase"] == "QUESTION_SETTLED"
+        assert native_answer_count(scenario, "open") == 1
+    finally:
+        scenario.model.release.set()
 
 
 # Attachment fixture helpers. The authority and this module share one
@@ -1593,36 +1664,36 @@ def test_attachment_configured_chunk_budget_transfers_multipart(scenario, paired
     assert stats["bytes"] == size
 
 
-def test_send_queued_behind_unrelated_input_never_claims_input(scenario, paired_device, session_id):
-    """A queued send behind another operation's pending approval reports pending or uncertain and never claims the foreign input."""
-    scenario.dsh.start_running(session_id)
-    approval = scenario.dsh.request_approval(session_id)
-    code, values = paired_device.invoke(
-        "session",
-        "send",
-        session_id,
-        "queued behind unrelated input",
-        "--delivery",
-        "enqueue-after-run",
-        "--timeout",
-        "5",
-        success=False,
+@pytest.mark.source_approval_probe
+def test_send_queued_behind_unrelated_input_never_claims_input(rust_scenario, rust_paired_device, rust_session_id):
+    """A queued send cannot claim a different operation's still-pending native approval."""
+    scenario, device, session = rust_scenario, rust_paired_device, rust_session_id
+    native = scenario.only_native_session()
+    approval = scenario.start_approval(device, session)
+    pending, = scenario.request("approval.list", session_id=native)["items"]
+
+    def user_turns():
+        return [event["seq"] for event in scenario.request("session.history", session_id=native)["events"]
+                if is_native_user_input(event)]
+
+    before = user_turns()
+    assert before
+    code, values = device.invoke(
+        "session", "send", session, "queued behind unrelated input",
+        "--delivery", "enqueue-after-run", "--timeout", "5", success=False,
     )
     assert code in (0, 7)
     envelope = values[-1]
     data = envelope.get("data") or {}
     reply = data.get("reply") or {}
     assert reply.get("state") in ("pending", "uncertain") or envelope.get("error", {}).get("code") in (
-        "unknown",
-        "uncertain",
+        "unknown", "uncertain",
     )
     assert not data.get("input_kinds")
     assert not reply.get("input_kinds")
-    assert scenario.dsh.approval(approval["approval_id"])["state"] == "pending"
-    assert not any(
-        event["type"] == "user/message"
-        for event in scenario.dsh.snapshot(session_id)["events"]
-    )
+    assert [item["approval_id"] for item in device.approvals(session)] == [approval["approval_id"]]
+    assert scenario.request("approval.list", session_id=native)["items"] == [pending]
+    assert user_turns() == before
 
 
 def test_history_cache_returns_the_synced_page(scenario, paired_device, session_id):

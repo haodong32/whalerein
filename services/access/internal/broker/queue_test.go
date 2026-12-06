@@ -22,11 +22,10 @@ func queueTransport(inFlight, depth uint32, bytes uint64) config.TransportEffect
 // blockingPublisher blocks the first publication on one topic until released
 // and records every publication in order.
 type blockingPublisher struct {
-	mu        sync.Mutex
-	published []string
-	payloads  []byte
-	blocked   map[string]chan struct{}
-	started   chan string
+	mu       sync.Mutex
+	payloads []byte
+	blocked  map[string]chan struct{}
+	started  chan string
 }
 
 func (b *blockingPublisher) publish(_ context.Context, message Message) error {
@@ -40,7 +39,6 @@ func (b *blockingPublisher) publish(_ context.Context, message Message) error {
 		<-gate
 	}
 	b.mu.Lock()
-	b.published = append(b.published, message.Topic)
 	b.payloads = append(b.payloads, message.Payload[0])
 	b.mu.Unlock()
 	return nil
@@ -50,12 +48,6 @@ func (b *blockingPublisher) payloadOrder() []byte {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	return append([]byte(nil), b.payloads...)
-}
-
-func (b *blockingPublisher) order() []string {
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	return append([]string(nil), b.published...)
 }
 
 func TestOrderedPublisherPreservesPerFlowOrder(t *testing.T) {

@@ -14,7 +14,7 @@ function event(seq, type = 'user/message', data = {}) {
   return { type: 'event', event: { type, seq, data } }
 }
 
-function makeFixture() {
+function makeFixture(options) {
   const trace = []
   const sessionId = 'session-test'
   const rows = [sessionId, 'session-other'].map(sessionId => ({ sessionId }))
@@ -71,7 +71,7 @@ function makeFixture() {
       return { accepted: true }
     },
   }
-  const api = createSessions({ get: key => key === 'sessionController' ? controller : undefined })
+  const api = createSessions({ get: key => key === 'sessionController' ? controller : undefined }, options)
   const session = { session_id: sessionId }
   return {
     ...api, controller, rows, selection, session, state, trace,
@@ -103,6 +103,11 @@ test('inventories sessions with a change-checked cursor and a bounded page', asy
   await assert.rejects(call('session.list', { cursor: first.next_cursor }), { code: ERROR.GUARD_MISMATCH })
   rows[0].title = 'a'.repeat(8 * 1024 * 1024)
   await assert.rejects(call('session.list', { limit: 1 }), { code: ERROR.LIMIT_EXCEEDED })
+  rows[0].projections = { values: { title: 'fixture title', userQuestions: rows[0].title } }
+  const summary = await call('session.list', { limit: 1, summary_only: true })
+  assert.deepEqual(summary.items[0].projections.values, { title: 'fixture title' })
+  assert.equal(summary.items[0].sessionId, rows[0].sessionId)
+  assert.ok(summary.next_cursor)
 })
 
 test('binds native create, fork, state, and fixed-cut chronological history', async () => {
@@ -121,8 +126,16 @@ test('binds native create, fork, state, and fixed-cut chronological history', as
   const first = await call('session.history', session)
   assert.deepEqual(first.events.map(event => event.seq), [8, 9])
   assert.equal(first.has_more, true)
+  assert.equal(first.head_seq, 9)
+  const pinned = await call('session.history', { ...session, through_seq: 9 })
+  assert.equal(pinned.head_seq, 9)
+  assert.equal(trace.at(-1)[1].throughSeq, 9)
+  await assert.rejects(call('session.history', { ...session, through_seq: 10, cursor: first.next_cursor }), {
+    code: ERROR.INVALID_PARAMS,
+  })
+
   assert.deepEqual(await call('session.history', { ...session, cursor: first.next_cursor }), {
-    events: [event(7).event], has_more: false,
+    events: [event(7).event], head_seq: 9, has_more: false,
   })
   assert.equal(trace.at(-1)[1].throughSeq, 9)
   assert.equal(trace.at(-1)[1].beforeSeq, 8)
@@ -156,6 +169,15 @@ test('binds prompt admission, target turn checks, interrupt, and independent wai
   assert.deepEqual(await call('session.cancel_wait', session), { outcome: 'not_pending' })
   assert.deepEqual(await call('session.cancel_wait', session, peer), { outcome: 'cancelled' })
   await rejected
+  const first = { ...session, wait_id: 'first' }
+  const second = { ...session, wait_id: 'second' }
+  const firstWait = assert.rejects(call('session.wait', first, peer), { code: ERROR.UNAVAILABLE })
+  const secondWait = assert.rejects(call('session.wait', second, peer), { code: ERROR.UNAVAILABLE })
+  assert.deepEqual(await call('session.cancel_wait', first, peer), { outcome: 'cancelled' })
+  await firstWait
+  assert.deepEqual(await call('session.cancel_wait', first, peer), { outcome: 'not_pending' })
+  assert.deepEqual(await call('session.cancel_wait', second, peer), { outcome: 'cancelled' })
+  await secondWait
   controller.prompt = async () => { throw Object.assign(new Error('native payload'), { code: 'session/attachment-invalid' }) }
   await assert.rejects(call('session.send', { ...session, content: 'fixture' }), {
     code: ERROR.INVALID_PARAMS, message: 'invalid native request',
@@ -215,6 +237,12 @@ test('models publish route data and accurately report pending and default resolu
     selected: normalized, effect_scope: 'session_and_source_default_attempt', default_persistence: 'unconfirmed',
   })
   assert.equal(trace.at(-1)[1].reasoningEffort, 'high')
+  const priorCalls = trace.length
+  await assert.rejects(
+    call('model.select', { ...session, provider: selection.provider, model: 'missing-model' }),
+    { code: ERROR.INVALID_PARAMS },
+  )
+  assert.equal(trace.length, priorCalls)
   controller.projections = async () => ({ kind: 'sequenced', values: { modelSelection: { next: null, lastUsed: null } } })
   assert.equal((await call('model.read', session)).default_is_fallback, true)
   controller.projections = async () => null
@@ -223,6 +251,9 @@ test('models publish route data and accurately report pending and default resolu
   await assert.rejects(call('model.read', session), { code: ERROR.UNAVAILABLE })
   controller.modelCatalog = async () => ({ failures: [{ id: 'provider', name: 'Provider' }], groups: [] })
   assert.deepEqual((await call('model.list')).failures, [{ id: 'provider', name: 'Provider', code: 'unavailable' }])
+  const before = trace.length
+  await assert.rejects(call('model.select', { ...session, provider: 'provider', model: 'model' }), { code: ERROR.INVALID_PARAMS })
+  assert.equal(trace.length, before)
 })
 
 test('queue operations serialize by session and enforce a version before native mutation', async () => {
@@ -233,6 +264,9 @@ test('queue operations serialize by session and enforce a version before native 
   const stale = call('queue.update', { ...update, op: 'remove' })
   await assert.rejects(stale, { code: ERROR.VERSION_MISMATCH })
   assert.notEqual((await edited).version, version)
+  state.running = false
+  await assert.rejects(call('queue.update', { ...update, expected_version: undefined, op: 'promote' }), { code: ERROR.GUARD_MISMATCH })
+  state.running = true
   await call('queue.update', { ...update, expected_version: undefined, op: 'promote' })
   assert.equal(trace.at(-1)[1].action.kind, 'steer')
   assert.deepEqual((await call('queue.update', { ...update, expected_version: undefined, op: 'remove' })).items, [])
@@ -240,4 +274,37 @@ test('queue operations serialize by session and enforce a version before native 
   await assert.rejects(call('queue.update', { ...update, op: 'move' }), { code: ERROR.INVALID_PARAMS })
   state.queue = null
   await assert.rejects(call('queue.read', session), { code: ERROR.UNAVAILABLE })
+})
+
+
+test('omits queue RPCs when the profile opts out', () => {
+  const { capabilities, methods } = makeFixture({ pendingQueueEnabled: false })
+  assert.ok(!capabilities.includes('queue'))
+  assert.ok(!methods['queue.read'])
+  assert.ok(!methods['queue.update'])
+})
+
+test('history repairs advance from an exclusive sequence to the same fixed head', async () => {
+  const { call, controller, session, capabilities } = makeFixture()
+  assert.ok(capabilities.includes('session.history_forward'))
+  let head = 9
+  controller.events = async ({ throughSeq, maxMessages }) => {
+    const cursor = throughSeq ?? head
+    const start = Math.max(0, cursor - maxMessages + 1)
+    const records = Array.from({ length: cursor - start + 1 }, (_, index) => event(start + index))
+    return { cursor, records, hasMore: start > 0 }
+  }
+  const first = await call('session.history', { ...session, after_seq: 5, limit: 2 })
+  assert.deepEqual(first.events.map(item => item.seq), [6, 7])
+  assert.equal(first.next_cursor, 'seq:7')
+  assert.equal(first.head_seq, 9)
+  assert.equal(first.has_more, true)
+  head = 13
+  const last = await call('session.history', { ...session, after_seq: 7, through_seq: first.head_seq, limit: 2 })
+  assert.deepEqual(last.events.map(item => item.seq), [8, 9])
+  assert.equal(last.head_seq, 9)
+  assert.equal(last.has_more, false)
+  assert.equal(last.next_cursor, undefined)
+  await assert.rejects(call('session.history', { ...session, after_seq: 10, through_seq: 9 }), { code: ERROR.INVALID_PARAMS })
+  await assert.rejects(call('session.history', { ...session, after_seq: 5, cursor: 'older' }), { code: ERROR.INVALID_PARAMS })
 })

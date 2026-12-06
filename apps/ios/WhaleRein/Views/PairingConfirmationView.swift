@@ -95,10 +95,6 @@ struct PairingConfirmationView: View {
         .inlineNavigationTitle()
     }
 
-    private var promptHost: String {
-        pairing.prompt?.hostId ?? ""
-    }
-
     /// Directory display metadata is advisory decoration. When Access did not
     /// answer, the opaque Host id remains the only identity shown.
     private var promptHostLabel: String {

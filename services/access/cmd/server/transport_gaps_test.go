@@ -20,22 +20,9 @@ type fullBatchRecorder struct {
 	calls int
 }
 
-func (r *fullBatchRecorder) record() (int64, error) {
+func (r *fullBatchRecorder) record(context.Context, time.Time) (int64, error) {
 	r.calls++
 	return store.CleanupBatchSize, nil
-}
-
-func (r *fullBatchRecorder) ClearExpiredBodies(context.Context, time.Time) (int64, error) {
-	return r.record()
-}
-func (r *fullBatchRecorder) DeleteExpiredPairingTokens(context.Context, time.Time) (int64, error) {
-	return r.record()
-}
-func (r *fullBatchRecorder) DeleteExpiredQueries(context.Context, time.Time) (int64, error) {
-	return r.record()
-}
-func (r *fullBatchRecorder) DeleteExpiredAttachmentFences(context.Context, time.Time) (int64, error) {
-	return r.record()
 }
 
 func TestDrainCleanupTaskStopsAtRoundLimitOrCancellation(t *testing.T) {
@@ -62,9 +49,7 @@ func TestDrainCleanupTaskStopsAtRoundLimitOrCancellation(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			recorder := &fullBatchRecorder{}
-			task.run = func(context.Context, time.Time) (int64, error) {
-				return recorder.record()
-			}
+			task.run = recorder.record
 			var logs bytes.Buffer
 			metrics := diagnostics.NewMetrics()
 			drainCleanupTask(tc.ctx, task, now, slog.New(slog.NewTextHandler(&logs, nil)), metrics)

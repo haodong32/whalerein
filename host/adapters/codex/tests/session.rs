@@ -510,6 +510,7 @@ async fn created_thread_is_listed_before_its_first_turn_without_disclosing_other
     let created = connection
         .create_session(whalerein_hub::CreateRequest {
             request_id: "create-1".into(),
+            preferred_session: None,
             cwd: Some("/tmp/project".into()),
             workspace: None,
             preset: None,
@@ -557,6 +558,7 @@ async fn a_shared_store_thread_is_verified_only_on_the_connection_that_created_i
     let created = first
         .create_session(whalerein_hub::CreateRequest {
             request_id: "shared-create".into(),
+            preferred_session: None,
             cwd: Some("/tmp/project".into()),
             workspace: None,
             preset: None,

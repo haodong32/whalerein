@@ -545,6 +545,15 @@ async fn question_queries_are_scoped_and_guarded_answers_keep_the_receipt() {
         "QUESTION_REPLY_QUEUED"
     );
     let mut invalid = batch.clone();
+    invalid.content_unavailable = true;
+    let before_commands = access.host.lock().unwrap().commands_seen;
+    let unavailable = core
+        .answer_question(&key("host-1", "session-1"), &invalid, vec![answer.clone()])
+        .await
+        .unwrap_err();
+    assert_eq!(unavailable.code(), "payload_too_large");
+    assert_eq!(access.host.lock().unwrap().commands_seen, before_commands);
+    invalid = batch.clone();
     invalid.source_epoch.clear();
     assert!(core
         .answer_question(&key("host-1", "session-1"), &invalid, vec![answer.clone()])
@@ -881,6 +890,28 @@ async fn wait_recovers_only_the_explicit_channel_replacement_signal() {
     assert_eq!(host.wait_ids.len(), 3);
     assert_ne!(host.wait_ids[0], host.wait_ids[1]);
     assert_ne!(host.wait_ids[1], host.wait_ids[2]);
+}
+
+#[tokio::test]
+async fn wait_recovers_transport_unavailability_after_a_valid_slice() {
+    let access = FakeAccess::start().await;
+    let dir = tempfile::tempdir().unwrap();
+    let (core, _) = core(dir.path());
+    core.pair(&access.pairing_uri(), |_| PairingDecision::approve())
+        .await
+        .unwrap();
+    core.sessions("host-1").await.unwrap();
+    {
+        let mut host = access.host.lock().unwrap();
+        host.wait_timeouts = 1;
+        host.wait_unavailable_at = 2;
+    }
+    let result = core
+        .wait_session(&key("host-1", "session-1"), 3000)
+        .await
+        .unwrap();
+    assert_eq!(result.reason, crate::api::WaitReason::Idle);
+    assert_eq!(access.host.lock().unwrap().wait_queries, 3);
 }
 
 #[tokio::test]

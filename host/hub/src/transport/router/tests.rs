@@ -1736,41 +1736,76 @@ async fn interrupt_fork_model_and_create_map_into_operations() {
         panic!("sessions");
     };
     let session = sessions.sessions[0].session_id.clone();
-    for (id, payload) in [
-        (
-            "q-interrupt",
-            request_payload::Payload::Interrupt(whalerein_proto::Interrupt {
+    let interrupted = query(
+        &router,
+        &mut device,
+        "q-interrupt",
+        RequestPayload {
+            payload: Some(request_payload::Payload::Interrupt(
+                whalerein_proto::Interrupt {
+                    session_id: session.clone(),
+                },
+            )),
+        },
+    )
+    .await;
+    assert!(matches!(
+        interrupted.payload,
+        Some(response_payload::Payload::CommandAccepted(_))
+    ));
+
+    let select = |provider: &str| RequestPayload {
+        payload: Some(request_payload::Payload::SelectSessionModel(
+            whalerein_proto::SelectSessionModel {
                 session_id: session.clone(),
-            }),
-        ),
-        (
-            "q-model",
-            request_payload::Payload::SelectSessionModel(whalerein_proto::SelectSessionModel {
-                session_id: session.clone(),
-                provider: "p".into(),
+                provider: provider.into(),
                 model: "m".into(),
                 effort: Some("high".into()),
                 instance_id: Some(instance.clone()),
-            }),
-        ),
-    ] {
-        let response = query(
-            &router,
-            &mut device,
-            id,
-            RequestPayload {
-                payload: Some(payload),
             },
-        )
-        .await;
-        assert!(
-            matches!(
-                response.payload,
-                Some(response_payload::Payload::CommandAccepted(_))
-            ),
-            "{id}: {response:?}"
-        );
-    }
+        )),
+    };
+    let selection = query(&router, &mut device, "q-model", select("p")).await;
+    let Some(response_payload::Payload::ModelSelectionReceipt(model)) = &selection.payload else {
+        panic!("model selection receipt");
+    };
+    let choice = model.selected.as_ref().unwrap();
+    assert_eq!(choice.provider, "p");
+    assert_eq!(choice.model, "m");
+    assert_eq!(choice.effort.as_deref(), Some("high"));
+    assert_eq!(model.default_persistence, "unconfirmed");
+    let recovered = query(
+        &router,
+        &mut device,
+        "q-recover-model",
+        RequestPayload {
+            payload: Some(request_payload::Payload::GetCommandResult(
+                whalerein_proto::GetCommandResult {
+                    command_id: "q-model".into(),
+                },
+            )),
+        },
+    )
+    .await;
+    let Some(response_payload::Payload::CommandResult(result)) = recovered.payload else {
+        panic!("command result");
+    };
+    assert_eq!(
+        ResponsePayload::decode(result.result_payload.as_slice()).unwrap(),
+        selection
+    );
+    let rejected = query_host(
+        &router,
+        &mut device,
+        "q-reject-model",
+        select("unavailable"),
+    )
+    .await;
+    assert_eq!(
+        rejected.error_code,
+        whalerein_proto::ErrorCode::InvalidArgument as i32
+    );
+
     let forked = query(
         &router,
         &mut device,
@@ -1813,6 +1848,92 @@ async fn interrupt_fork_model_and_create_map_into_operations() {
         created.status,
         whalerein_proto::OnlineStatus::Succeeded as i32,
         "{created:?}"
+    );
+}
+
+#[tokio::test]
+async fn preferred_create_reuses_the_public_session() {
+    let (hub, router, mut device) = fixture().await;
+    let adapter = Arc::new(crate::synthetic::SyntheticAdapter::new(
+        ["reg-a", "reg-b"]
+            .into_iter()
+            .map(|registration| {
+                crate::synthetic::SyntheticInstanceSpec::new(
+                    registration,
+                    registration,
+                    registration,
+                    crate::StoreKind::Isolated,
+                )
+                .with_create()
+            })
+            .collect(),
+    ));
+    hub.register_adapter(adapter.clone()).unwrap();
+    for registration in ["reg-a", "reg-b"] {
+        let candidate = adapter.candidate(registration).unwrap();
+        let agent = hub.attach_candidate("synthetic", &candidate).await.unwrap();
+        hub.set_checked(&agent.public_id, true).unwrap();
+        hub.refresh_inventory(&agent.public_id).await.unwrap();
+    }
+    establish(&router, &mut device).await;
+    let catalog = query(
+        &router,
+        &mut device,
+        "preferred-catalog",
+        RequestPayload {
+            payload: Some(request_payload::Payload::ListSources(Default::default())),
+        },
+    )
+    .await;
+    let Some(response_payload::Payload::SourceCatalog(catalog)) = catalog.payload else {
+        panic!("source catalog");
+    };
+    let agent_id = catalog.instances[0].agent_id.clone();
+    let mut public_id = None;
+    for request_id in ["create-first", "create-preferred"] {
+        let response = query(
+            &router,
+            &mut device,
+            request_id,
+            RequestPayload {
+                payload: Some(request_payload::Payload::CreateSession(
+                    whalerein_proto::CreateSession {
+                        agent_id: agent_id.clone(),
+                        preferred_session_id: public_id.clone(),
+                        ..Default::default()
+                    },
+                )),
+            },
+        )
+        .await;
+        let Some(response_payload::Payload::LifecycleReceipt(receipt)) = response.payload else {
+            panic!("create receipt: {response:?}");
+        };
+        if let Some(expected) = &public_id {
+            assert_eq!(&receipt.session_id, expected);
+        } else {
+            assert!(!receipt.session_id.is_empty());
+            public_id = Some(receipt.session_id);
+        }
+    }
+    let denied = query_host(
+        &router,
+        &mut device,
+        "create-other-agent",
+        RequestPayload {
+            payload: Some(request_payload::Payload::CreateSession(
+                whalerein_proto::CreateSession {
+                    agent_id: catalog.instances[1].agent_id.clone(),
+                    preferred_session_id: public_id,
+                    ..Default::default()
+                },
+            )),
+        },
+    )
+    .await;
+    assert_eq!(
+        denied.error_code,
+        whalerein_proto::ErrorCode::Forbidden as i32
     );
 }
 
@@ -3287,7 +3408,38 @@ async fn history_reads_return_typed_text_changes() {
 #[tokio::test]
 async fn session_info_and_model_reads_are_served() {
     let (hub, router, mut device) = fixture().await;
-    attach_shared(&hub, "reg-a").await;
+    let mut spec = crate::synthetic::SyntheticInstanceSpec::new(
+        "reg-a",
+        "Fixture",
+        "fp-a",
+        crate::StoreKind::Isolated,
+    )
+    .with_session(crate::synthetic::session(
+        "session-a",
+        "A",
+        true,
+        true,
+        None,
+    ));
+    let choice = |model: &str| crate::ModelChoice {
+        provider: "fixture".into(),
+        model: model.into(),
+        effort: Some("high".into()),
+    };
+    spec.model_read = Some(crate::SessionModel {
+        pending: Some(choice("pending")),
+        last_used: Some(choice("observed")),
+        default_selection: Some(choice("fallback")),
+        next: Some(choice("pending")),
+        default_is_fallback: false,
+        pending_known: true,
+    });
+    let adapter = std::sync::Arc::new(crate::synthetic::SyntheticAdapter::new(vec![spec]));
+    let candidate = adapter.candidate("reg-a").unwrap();
+    hub.register_adapter(adapter).unwrap();
+    let attached = hub.attach_candidate("synthetic", &candidate).await.unwrap();
+    hub.set_checked(&attached.public_id, true).unwrap();
+    hub.refresh_inventory(&attached.public_id).await.unwrap();
     establish(&router, &mut device).await;
     let sessions = query(
         &router,
@@ -3337,10 +3489,15 @@ async fn session_info_and_model_reads_are_served() {
         },
     )
     .await;
-    assert!(matches!(
-        model.payload,
-        Some(response_payload::Payload::SessionModel(_))
-    ));
+    let Some(response_payload::Payload::SessionModel(model)) = model.payload else {
+        panic!("session model");
+    };
+    assert!(model.pending_known);
+    assert!(!model.default_is_fallback);
+    assert_eq!(model.next.as_ref().unwrap().model, "pending");
+    assert_eq!(model.pending, model.next);
+    assert_eq!(model.last_used.unwrap().model, "observed");
+    assert_eq!(model.default_selection.unwrap().model, "fallback");
 
     let missing = query_host(
         &router,
@@ -3733,6 +3890,7 @@ async fn referenced_bodies_are_fetched_and_verified() {
 #[tokio::test]
 async fn a_watched_approval_is_listed_with_its_instance() {
     let (hub, router, mut device) = fixture().await;
+    let expires = crate::util::now_unix_ms() + 60_000;
     let adapter = std::sync::Arc::new(crate::synthetic::SyntheticAdapter::new(vec![
         crate::synthetic::SyntheticInstanceSpec::new(
             "reg-a",
@@ -3748,12 +3906,13 @@ async fn a_watched_approval_is_listed_with_its_instance() {
             call_id: "call-1".into(),
             reason: "run".into(),
             version: 1,
-            expires_at_unix_ms: crate::util::now_unix_ms() + 60_000,
+            expires_at_unix_ms: expires,
             native_guard: "guard".into(),
         })
         .with_session(crate::synthetic::session(
             "native-1", "One", true, true, None,
-        )),
+        ))
+        .with_send(),
     ]));
     let _ = hub.register_adapter(adapter.clone());
     let candidate = adapter.candidate("reg-a").unwrap();
@@ -3777,6 +3936,24 @@ async fn a_watched_approval_is_listed_with_its_instance() {
         panic!("sessions");
     };
     let session = sessions.sessions[0].session_id.clone();
+    let before_watch = query(
+        &router,
+        &mut device,
+        "q-wa-passive",
+        RequestPayload {
+            payload: Some(request_payload::Payload::ListApprovals(
+                whalerein_proto::ListApprovals {
+                    session_id: session.clone(),
+                },
+            )),
+        },
+    )
+    .await;
+    let response_payload::Payload::ApprovalList(before_watch) = before_watch.payload.unwrap()
+    else {
+        panic!("passive approvals");
+    };
+    assert_eq!(before_watch.approvals.len(), 1);
     query(
         &router,
         &mut device,
@@ -3804,7 +3981,7 @@ async fn a_watched_approval_is_listed_with_its_instance() {
             call_id: "call-1".into(),
             reason: "run".into(),
             version: 1,
-            expires_at_unix_ms: crate::util::now_unix_ms() + 60_000,
+            expires_at_unix_ms: expires,
             native_guard: "guard".into(),
         }),
     );
@@ -3826,6 +4003,11 @@ async fn a_watched_approval_is_listed_with_its_instance() {
         panic!("approvals");
     };
     assert_eq!(list.approvals.len(), 1);
+    assert_eq!(
+        list.approvals[0].approval_id,
+        before_watch.approvals[0].approval_id
+    );
+    assert_eq!(list.approvals[0].digest, before_watch.approvals[0].digest);
     assert_eq!(list.approvals[0].instance_id, instance.public_id);
     assert_eq!(
         list.approvals[0].review_availability,
@@ -4039,64 +4221,61 @@ async fn an_expired_approval_resolve_is_approval_expired() {
             "reg-a",
             crate::StoreKind::Isolated,
         )
-        .with_approval(crate::ApprovalRequest {
-            native_id: "approval-1".into(),
-            session: crate::NativeSessionId("native-1".into()),
-            turn: None,
-            tool_name: "shell".into(),
-            call_id: "call-1".into(),
-            reason: "run".into(),
-            version: 1,
-            expires_at_unix_ms: crate::util::now_unix_ms() + 60_000,
-            native_guard: "guard".into(),
-        })
         .with_session(crate::synthetic::session(
             "native-1", "One", true, true, None,
         ))
         .with_send(),
     ]));
-    let _ = hub.register_adapter(adapter.clone());
+    hub.register_adapter(adapter.clone()).unwrap();
     let candidate = adapter.candidate("reg-a").unwrap();
     let instance = hub.attach_candidate("synthetic", &candidate).await.unwrap();
     hub.set_checked(&instance.public_id, true).unwrap();
     hub.refresh_inventory(&instance.public_id).await.unwrap();
     establish(&router, &mut device).await;
     let session = only_session(&router, &mut device).await;
-    open_watch(&router, &mut device, "q-exp-watch", &session).await;
-    let expires = crate::util::now_unix_ms() + 500;
-    adapter.emit(
-        "reg-a",
-        crate::SourceEvent::ApprovalRequested(crate::ApprovalRequest {
-            native_id: "approval-1".into(),
-            session: crate::NativeSessionId("native-1".into()),
-            turn: None,
-            tool_name: "shell".into(),
-            call_id: "call-1".into(),
-            reason: "run".into(),
-            version: 1,
-            expires_at_unix_ms: expires,
-            native_guard: "guard".into(),
-        }),
-    );
-    tokio::time::sleep(std::time::Duration::from_millis(20)).await;
-    let list = query(
+    let binding = hub.authority().unwrap();
+    let store = hub.store();
+    let instance = store
+        .instance_by_public(binding.authority.as_str(), &instance.public_id)
+        .unwrap()
+        .unwrap();
+    // Seed the stale card directly. The live list filters it, so this
+    // assertion does not race the wall clock while opening a connection.
+    let alias = store
+        .alias_approval(
+            binding.authority.as_str(),
+            &instance.registration,
+            &instance.incarnation,
+            &session,
+            &crate::ApprovalRequest {
+                native_id: "approval-1".into(),
+                session: crate::NativeSessionId("native-1".into()),
+                turn: None,
+                tool_name: "shell".into(),
+                call_id: "call-1".into(),
+                reason: "fixture".into(),
+                version: 1,
+                expires_at_unix_ms: crate::util::now_unix_ms() - 1,
+                native_guard: "guard".into(),
+            },
+        )
+        .unwrap();
+    let card = query(
         &router,
         &mut device,
-        "q-exp-approvals",
+        "q-exp-card",
         RequestPayload {
-            payload: Some(request_payload::Payload::ListApprovals(
-                whalerein_proto::ListApprovals {
-                    session_id: String::new(),
+            payload: Some(request_payload::Payload::GetApproval(
+                whalerein_proto::GetApproval {
+                    approval_id: alias.public_id,
                 },
             )),
         },
     )
     .await;
-    let response_payload::Payload::ApprovalList(list) = list.payload.unwrap() else {
-        panic!("approvals");
+    let Some(response_payload::Payload::Approval(approval)) = card.payload else {
+        panic!("recorded approval");
     };
-    let approval = list.approvals.first().cloned().expect("pending approval");
-    tokio::time::sleep(std::time::Duration::from_millis(600)).await;
     let result = query_host(
         &router,
         &mut device,
@@ -4245,6 +4424,46 @@ async fn a_watched_question_is_listed_and_answered() {
             custom: None,
         }],
     };
+    for (id, reply, expected) in [
+        (
+            "q-wq-empty",
+            whalerein_proto::AnswerQuestion {
+                answers: vec![],
+                ..answer_request()
+            },
+            ErrorCode::InvalidArgument,
+        ),
+        (
+            "q-wq-item",
+            whalerein_proto::AnswerQuestion {
+                answers: vec![whalerein_proto::QuestionAnswerItem {
+                    id: "different".into(),
+                    ..Default::default()
+                }],
+                ..answer_request()
+            },
+            ErrorCode::InvalidArgument,
+        ),
+        (
+            "q-wq-version",
+            whalerein_proto::AnswerQuestion {
+                expected_version: batch.version + 1,
+                ..answer_request()
+            },
+            ErrorCode::Conflict,
+        ),
+    ] {
+        let reply = query_host(
+            &router,
+            &mut device,
+            id,
+            RequestPayload {
+                payload: Some(request_payload::Payload::AnswerQuestion(reply)),
+            },
+        )
+        .await;
+        assert_eq!(reply.error_code, expected as i32);
+    }
     let answer = query(
         &router,
         &mut device,
@@ -4260,6 +4479,28 @@ async fn a_watched_question_is_listed_and_answered() {
     assert_eq!(
         receipt.phase,
         whalerein_proto::QuestionPhase::QuestionSettled as i32
+    );
+    let recovered = query(
+        &router,
+        &mut device,
+        "q-wq-recover",
+        RequestPayload {
+            payload: Some(request_payload::Payload::GetCommandResult(
+                whalerein_proto::GetCommandResult {
+                    command_id: "q-wq-answer".into(),
+                },
+            )),
+        },
+    )
+    .await;
+    let Some(response_payload::Payload::CommandResult(result)) = recovered.payload else {
+        panic!("command result");
+    };
+    assert!(result.found);
+    let replay = ResponsePayload::decode(result.result_payload.as_slice()).unwrap();
+    assert_eq!(
+        replay.payload,
+        Some(response_payload::Payload::QuestionReceipt(receipt))
     );
     let duplicate = query_host(
         &router,
@@ -4632,10 +4873,32 @@ async fn exact_history_returns_one_matching_message_or_not_found() {
         })),
     };
     assert!(router
-        .history_response(&receipt, "device", false, 10, 0, Some("m1"))
+        .history_response(
+            &receipt,
+            "device",
+            &whalerein_proto::HistoryRead {
+                max_messages: 10,
+                exact: Some(whalerein_proto::CommittedMessageRef {
+                    message_id: "m1".into(),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            },
+        )
         .is_ok());
     assert!(router
-        .history_response(&receipt, "device", false, 10, 0, Some("missing"))
+        .history_response(
+            &receipt,
+            "device",
+            &whalerein_proto::HistoryRead {
+                max_messages: 10,
+                exact: Some(whalerein_proto::CommittedMessageRef {
+                    message_id: "missing".into(),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            },
+        )
         .is_err());
 }
 
@@ -4951,7 +5214,16 @@ async fn history_attachments_are_rewritten_to_opaque_tokens() {
         })),
     };
     let response = router
-        .history_response(&receipt, "device", true, 10, 0, None)
+        .history_response(
+            &receipt,
+            "device",
+            &whalerein_proto::HistoryRead {
+                snapshot: true,
+                max_messages: 10,
+                max_bytes: 0,
+                ..Default::default()
+            },
+        )
         .unwrap();
     let response_payload::Payload::HistoryPage(page) = response.payload.unwrap() else {
         panic!("history");
@@ -4966,6 +5238,92 @@ async fn history_attachments_are_rewritten_to_opaque_tokens() {
     assert_ne!(attachment.attachment_ref, "{\"attachmentId\":\"private\"}");
     assert!(!attachment.attachment_ref.is_empty());
     assert!(!attachment.attachment_ref.contains("private"));
+}
+
+#[tokio::test]
+async fn an_unprovable_forward_history_range_requires_a_snapshot() {
+    let (hub, router, mut device) = fixture().await;
+    attach_shared(&hub, "reg-a").await;
+    establish(&router, &mut device).await;
+    let session_id = only_session(&router, &mut device).await;
+    let result = query_host(
+        &router,
+        &mut device,
+        "forward-gap",
+        RequestPayload {
+            payload: Some(request_payload::Payload::ReadHistory(
+                whalerein_proto::HistoryRead {
+                    session_id,
+                    after_cursor: "seq:8".into(),
+                    ..Default::default()
+                },
+            )),
+        },
+    )
+    .await;
+    assert_eq!(
+        result.error_code,
+        whalerein_proto::ErrorCode::SnapshotRequired as i32
+    );
+}
+
+#[tokio::test]
+async fn history_response_keeps_source_cut_separate_from_page_token() {
+    let (_hub, router, _device) = fixture().await;
+    let mut receipt = crate::OperationReceipt {
+        operation_id: "op".into(),
+        state: crate::ReceiptState::Confirmed,
+        instance: None,
+        session: Some(crate::PublicSessionId::generate()),
+        detail: None,
+        result: Some(serde_json::json!({
+            "messages": [],
+            "head_cursor": "seq:12",
+            "next_cursor": "older",
+            "complete": false
+        })),
+    };
+    let mut read = whalerein_proto::HistoryRead {
+        snapshot: true,
+        ..Default::default()
+    };
+    let page = |receipt: &crate::OperationReceipt, read: &whalerein_proto::HistoryRead| {
+        let response = router.history_response(receipt, "device", read).unwrap();
+        let response_payload::Payload::HistoryPage(page) = response.payload.unwrap() else {
+            panic!("history");
+        };
+        page
+    };
+    let first = page(&receipt, &read);
+    assert_eq!(first.cut_cursor, "seq:12");
+    assert_eq!(first.continuation, "older");
+    assert_eq!(first.batch.unwrap().to_cursor, "older");
+    let reverse = page(
+        &receipt,
+        &whalerein_proto::HistoryRead {
+            page: Some(Default::default()),
+            cut_cursor: "seq:12".into(),
+            ..Default::default()
+        },
+    );
+    let interval = reverse.batch.unwrap();
+    assert_eq!(reverse.cut_cursor, "seq:12");
+    assert_eq!(interval.to_cursor, "seq:12");
+    assert_eq!(interval.from_cursor, "older");
+
+    read.after_cursor = first.continuation;
+    receipt.result = Some(serde_json::json!({
+        "messages": [],
+        "head_cursor": "seq:12",
+        "next_cursor": null,
+        "complete": true
+    }));
+    let last = page(&receipt, &read);
+    assert_eq!(last.cut_cursor, first.cut_cursor);
+    assert!(last.continuation.is_empty());
+    let batch = last.batch.unwrap();
+    assert_eq!(batch.from_cursor, "older");
+    assert_eq!(batch.to_cursor, "seq:12");
 }
 
 #[tokio::test]
@@ -4990,7 +5348,16 @@ async fn history_response_honors_the_byte_budget() {
         })),
     };
     let response = router
-        .history_response(&receipt, "device", true, 10, 128, None)
+        .history_response(
+            &receipt,
+            "device",
+            &whalerein_proto::HistoryRead {
+                snapshot: true,
+                max_messages: 10,
+                max_bytes: 128,
+                ..Default::default()
+            },
+        )
         .unwrap();
     let response_payload::Payload::HistoryPage(page) = response.payload.unwrap() else {
         panic!("history");
@@ -6264,4 +6631,998 @@ async fn hybrid_channel_rejects_empty_grants_and_unsupported_versions_before_pen
         );
         assert!(router.pending.lock().unwrap().is_empty());
     }
+}
+
+#[tokio::test]
+async fn remote_wait_routes_read_state_and_each_native_outcome() {
+    for (running, pending_input, reason) in [
+        (false, vec![], whalerein_proto::WaitReason::WaitIdle),
+        (true, vec![], whalerein_proto::WaitReason::WaitTimeout),
+        (
+            true,
+            vec![
+                crate::WaitInput::Approval,
+                crate::WaitInput::Question,
+                crate::WaitInput::Other,
+            ],
+            whalerein_proto::WaitReason::WaitInputRequired,
+        ),
+    ] {
+        let (hub, router, mut device) = fixture().await;
+        let adapter = std::sync::Arc::new(crate::synthetic::SyntheticAdapter::new(vec![
+            crate::synthetic::SyntheticInstanceSpec::new(
+                "reg-wait",
+                "Wait",
+                "fp-wait",
+                crate::StoreKind::Isolated,
+            )
+            .with_session(crate::synthetic::session(
+                "native-wait",
+                "Wait",
+                true,
+                true,
+                None,
+            ))
+            .with_wait_state(crate::WaitState {
+                active: true,
+                running,
+                queue_available: true,
+                pending_input: pending_input.clone(),
+            }),
+        ]));
+        let candidate = adapter.candidate("reg-wait").unwrap();
+        hub.register_adapter(adapter).unwrap();
+        let instance = hub.attach_candidate("synthetic", &candidate).await.unwrap();
+        hub.set_checked(&instance.public_id, true).unwrap();
+        hub.refresh_inventory(&instance.public_id).await.unwrap();
+        establish(&router, &mut device).await;
+        let session = only_session(&router, &mut device).await;
+
+        let request = |timeout_ms| RequestPayload {
+            payload: Some(request_payload::Payload::WaitSession(
+                whalerein_proto::WaitSession {
+                    session_id: session.clone(),
+                    wait_id: "test-wait".into(),
+                    timeout_ms,
+                },
+            )),
+        };
+        let invalid = query_host(&router, &mut device, "bad-wait", request(0)).await;
+        assert_eq!(
+            invalid.error_code,
+            whalerein_proto::ErrorCode::InvalidArgument as i32
+        );
+        let missing = query_host(
+            &router,
+            &mut device,
+            "missing-wait-state",
+            RequestPayload {
+                payload: Some(request_payload::Payload::ReadWaitState(
+                    whalerein_proto::ReadWaitState {
+                        session_id: crate::PublicSessionId::generate().as_str().into(),
+                    },
+                )),
+            },
+        )
+        .await;
+        assert_eq!(
+            missing.error_code,
+            whalerein_proto::ErrorCode::NotFound as i32
+        );
+        let result = query(&router, &mut device, "valid-wait", request(5)).await;
+        let Some(response_payload::Payload::SessionWaitResult(result)) = result.payload else {
+            panic!("wait observation");
+        };
+        assert_eq!(result.wait_id, "test-wait");
+        assert_eq!(result.session_id, session);
+        assert_eq!(result.reason, reason as i32);
+        let state = result.state.unwrap();
+        assert!(state.active && state.queue_available);
+        assert_eq!(state.running, running);
+        assert_eq!(state.pending_input.len(), pending_input.len());
+        let passive = query(
+            &router,
+            &mut device,
+            "wait-state",
+            RequestPayload {
+                payload: Some(request_payload::Payload::ReadWaitState(
+                    whalerein_proto::ReadWaitState {
+                        session_id: session.clone(),
+                    },
+                )),
+            },
+        )
+        .await;
+        let Some(response_payload::Payload::SessionWaitStateResult(passive)) = passive.payload
+        else {
+            panic!("wait state");
+        };
+        assert_eq!(passive.session_id, session);
+        assert_eq!(passive.state.unwrap(), state);
+        let cancel = query(
+            &router,
+            &mut device,
+            "cancel-after-completion",
+            RequestPayload {
+                payload: Some(request_payload::Payload::CancelSessionWait(
+                    whalerein_proto::CancelSessionWait {
+                        session_id: session.clone(),
+                        wait_id: "test-wait".into(),
+                    },
+                )),
+            },
+        )
+        .await;
+        assert!(cancel.payload.is_none());
+
+        if reason == whalerein_proto::WaitReason::WaitTimeout {
+            let wait = whalerein_proto::WaitSession {
+                session_id: session,
+                wait_id: "channel-replaced".into(),
+                timeout_ms: 20,
+            };
+            let request = HostRequest {
+                channel_id: device.channel_id.clone(),
+                device_id: device.id.clone(),
+                expires_at_unix_ms: crate::util::now_unix_ms() + 1_000,
+                ..Default::default()
+            };
+            let device_id = DeviceId::parse(PHONE).unwrap();
+            let replace = async {
+                tokio::task::yield_now().await;
+                router.close_channel_for_test(&device.channel_id);
+            };
+            let (result, ()) =
+                tokio::join!(router.wait_session(&request, &device_id, wait), replace);
+            assert_eq!(result.unwrap_err().0, ErrorCode::ChannelReplaced);
+        }
+    }
+}
+
+#[tokio::test]
+async fn native_wait_failures_are_sealed_without_revoking_the_device() {
+    assert_sealed_wait_failure(
+        || crate::AdapterError::Unauthorized,
+        ErrorCode::Unauthorized,
+        "source authorization failed",
+    )
+    .await;
+    assert_sealed_wait_failure(
+        || crate::AdapterError::ResponseTooLarge,
+        ErrorCode::PayloadTooLarge,
+        "source response exceeds the transport budget",
+    )
+    .await;
+}
+
+async fn assert_sealed_wait_failure(
+    error: fn() -> crate::AdapterError,
+    expected_code: ErrorCode,
+    expected_detail: &str,
+) {
+    let (hub, router, mut device) = fixture().await;
+    let mut source = crate::synthetic::SyntheticInstanceSpec::new(
+        "restricted",
+        "Restricted",
+        "restricted",
+        crate::StoreKind::Isolated,
+    )
+    .with_session(crate::synthetic::session(
+        "native-restricted",
+        "Restricted",
+        true,
+        true,
+        None,
+    ))
+    .with_wait_state(crate::WaitState {
+        active: true,
+        running: true,
+        queue_available: false,
+        pending_input: Vec::new(),
+    });
+    source.wait_error = Some(error);
+    let adapter = Arc::new(SyntheticAdapter::new(vec![source]));
+    let candidate = adapter.candidate("restricted").unwrap();
+    hub.register_adapter(adapter).unwrap();
+    let instance = hub.attach_candidate("synthetic", &candidate).await.unwrap();
+    hub.set_checked(&instance.public_id, true).unwrap();
+    hub.refresh_inventory(&instance.public_id).await.unwrap();
+    establish(&router, &mut device).await;
+    let session = only_session(&router, &mut device).await;
+
+    for payload in [
+        request_payload::Payload::ReadWaitState(whalerein_proto::ReadWaitState {
+            session_id: session.clone(),
+        }),
+        request_payload::Payload::WaitSession(whalerein_proto::WaitSession {
+            session_id: session.clone(),
+            wait_id: "native-denial".into(),
+            timeout_ms: 50,
+        }),
+    ] {
+        let response = query(
+            &router,
+            &mut device,
+            "native-denial",
+            RequestPayload {
+                payload: Some(payload),
+            },
+        )
+        .await;
+        assert_eq!(response.error_code, expected_code as i32);
+        assert_eq!(response.error_detail, expected_detail);
+        assert!(response.payload.is_none());
+    }
+
+    assert_eq!(only_session(&router, &mut device).await, session);
+    let invalid = query_host(
+        &router,
+        &mut device,
+        "invalid-wait-id",
+        RequestPayload {
+            payload: Some(request_payload::Payload::WaitSession(
+                whalerein_proto::WaitSession {
+                    session_id: session,
+                    wait_id: String::new(),
+                    timeout_ms: 50,
+                },
+            )),
+        },
+    )
+    .await;
+    assert_eq!(invalid.error_code, ErrorCode::InvalidArgument as i32);
+}
+
+#[tokio::test]
+async fn wait_rejects_expired_requests_and_sources_without_the_wait_capability() {
+    let (hub, router, mut device) = fixture().await;
+    attach_shared(&hub, "observation-without-wait").await;
+    establish(&router, &mut device).await;
+    let session = only_session(&router, &mut device).await;
+    let wait = whalerein_proto::WaitSession {
+        session_id: session,
+        wait_id: "wait".into(),
+        timeout_ms: 20,
+    };
+    let denied = query_host(
+        &router,
+        &mut device,
+        "unsupported-wait",
+        RequestPayload {
+            payload: Some(request_payload::Payload::WaitSession(wait.clone())),
+        },
+    )
+    .await;
+    assert_eq!(denied.error_code, ErrorCode::UnsupportedCapability as i32);
+
+    // A query can cross its deadline after the outer frame passes admission.
+    let expired = HostRequest {
+        expires_at_unix_ms: crate::util::now_unix_ms() - 1,
+        ..Default::default()
+    };
+    let device = DeviceId::parse(PHONE).unwrap();
+    let error = router
+        .wait_session(&expired, &device, wait)
+        .await
+        .unwrap_err();
+    assert_eq!(error.0, ErrorCode::Expired);
+}
+
+#[tokio::test]
+async fn native_question_batch_views_guard_a_single_recoverable_answer() {
+    use whalerein_proto::{
+        AnswerQuestion, GetCommandResult, GetQuestion, ListQuestions, QuestionAnswerItem,
+        QuestionPhase,
+    };
+
+    let (hub, router, mut device) = fixture().await;
+    let adapter = attach_question_fixture(&hub, question_batch_fixture()).await;
+    establish(&router, &mut device).await;
+    let session = only_session(&router, &mut device).await;
+
+    let list = |cursor: &str| RequestPayload {
+        payload: Some(request_payload::Payload::ListQuestions(ListQuestions {
+            session_id: session.clone(),
+            cursor: cursor.into(),
+        })),
+    };
+    let response = query(&router, &mut device, "batch-list", list("")).await;
+    let Some(response_payload::Payload::QuestionPage(page)) = response.payload else {
+        panic!("native batch collection");
+    };
+    assert_eq!(page.stamp.as_ref().unwrap().revision, 3);
+    let [batch] = page.batches.as_slice() else {
+        panic!("one batch expected")
+    };
+    assert_eq!(batch.phase, QuestionPhase::QuestionContinued as i32);
+    assert_eq!(batch.source_epoch, "broker");
+    assert_ne!(batch.digest, b"native-guard");
+    assert_eq!(batch.questions.len(), 2);
+    assert_eq!(
+        batch.questions[0].options[0].description.as_deref(),
+        Some("First option")
+    );
+    let display = batch.questions[0]
+        .intent
+        .as_ref()
+        .unwrap()
+        .display
+        .as_ref()
+        .unwrap();
+    assert_eq!(
+        display.question.as_ref().unwrap().translations["en"],
+        "Display"
+    );
+
+    let ready = query(
+        &router,
+        &mut device,
+        "batch-watch",
+        RequestPayload {
+            payload: Some(request_payload::Payload::WatchSession(
+                whalerein_proto::WatchSession {
+                    session_id: session.clone(),
+                    interests: Some(whalerein_proto::ObservationInterests {
+                        questions: true,
+                        conversation: false,
+                    }),
+                },
+            )),
+        },
+    )
+    .await;
+    let Some(response_payload::Payload::WatchReady(ready)) = ready.payload else {
+        panic!("question watch");
+    };
+    assert_eq!(ready.questions.unwrap().stamp, page.stamp);
+    let get = |id: String| RequestPayload {
+        payload: Some(request_payload::Payload::GetQuestion(GetQuestion {
+            session_id: session.clone(),
+            batch_id: id,
+        })),
+    };
+    let response = query(
+        &router,
+        &mut device,
+        "batch-get",
+        get(batch.batch_id.clone()),
+    )
+    .await;
+    assert_eq!(
+        response.payload,
+        Some(response_payload::Payload::QuestionBatch(batch.clone()))
+    );
+    let missing = query_host(&router, &mut device, "batch-missing", get("00".repeat(16))).await;
+    assert_eq!(missing.error_code, ErrorCode::NotFound as i32);
+    let invalid = query_host(&router, &mut device, "batch-cursor", list("bad")).await;
+    assert_eq!(invalid.error_code, ErrorCode::InvalidArgument as i32);
+
+    let answer = AnswerQuestion {
+        session_id: session.clone(),
+        batch_id: batch.batch_id.clone(),
+        source_epoch: batch.source_epoch.clone(),
+        expected_version: batch.version,
+        expected_digest: batch.digest.clone(),
+        expected_phase: batch.phase,
+        answers: vec![
+            QuestionAnswerItem {
+                id: "second".into(),
+                selected: vec!["B".into(), "A".into()],
+                custom: None,
+            },
+            QuestionAnswerItem {
+                id: "first".into(),
+                selected: vec!["One".into()],
+                custom: None,
+            },
+        ],
+    };
+    let submit = |answer| RequestPayload {
+        payload: Some(request_payload::Payload::AnswerQuestion(answer)),
+    };
+    let bad_guard = AnswerQuestion {
+        expected_digest: vec![0; 32],
+        ..answer.clone()
+    };
+    let bad_guard = query_host(&router, &mut device, "batch-bad-guard", submit(bad_guard)).await;
+    assert_eq!(bad_guard.error_code, ErrorCode::Conflict as i32);
+    let incomplete = AnswerQuestion {
+        answers: answer.answers[..1].to_vec(),
+        ..answer.clone()
+    };
+    let incomplete = query_host(&router, &mut device, "batch-incomplete", submit(incomplete)).await;
+    assert_eq!(incomplete.error_code, ErrorCode::InvalidArgument as i32);
+
+    let malformed = AnswerQuestion {
+        expected_phase: QuestionPhase::QuestionSettled as i32,
+        ..answer.clone()
+    };
+    let failure = query_host(&router, &mut device, "batch-phase", submit(malformed)).await;
+    assert_eq!(failure.error_code, ErrorCode::InvalidArgument as i32);
+    let unrelated = AnswerQuestion {
+        batch_id: "00".repeat(16),
+        ..answer.clone()
+    };
+    let failure = query_host(&router, &mut device, "batch-unrelated", submit(unrelated)).await;
+    assert_eq!(failure.error_code, ErrorCode::Conflict as i32);
+    let mut expired = answer.clone();
+    expired.answers[0].selected = vec!["expired".into()];
+    let failure = query_host(
+        &router,
+        &mut device,
+        "batch-native-expired",
+        submit(expired),
+    )
+    .await;
+    assert_eq!(failure.error_code, ErrorCode::Expired as i32);
+    let mut transport = answer.clone();
+    transport.answers[0].selected = vec!["transport".into()];
+    let failure = query_host(
+        &router,
+        &mut device,
+        "batch-native-transport",
+        submit(transport),
+    )
+    .await;
+    assert_eq!(failure.error_code, ErrorCode::Unavailable as i32);
+    let response = query(&router, &mut device, "batch-answer", submit(answer)).await;
+    let Some(response_payload::Payload::QuestionReceipt(receipt)) = response.payload else {
+        panic!("admission receipt");
+    };
+    assert_eq!(receipt.batch_id, batch.batch_id);
+    assert_eq!(receipt.phase, QuestionPhase::QuestionReplyQueued as i32);
+    let recovered = query(
+        &router,
+        &mut device,
+        "batch-recover",
+        RequestPayload {
+            payload: Some(request_payload::Payload::GetCommandResult(
+                GetCommandResult {
+                    command_id: "batch-answer".into(),
+                },
+            )),
+        },
+    )
+    .await;
+    let Some(response_payload::Payload::CommandResult(result)) = recovered.payload else {
+        panic!("command result");
+    };
+    assert!(result.found);
+    let restored = ResponsePayload::decode(result.result_payload.as_slice()).unwrap();
+    assert_eq!(
+        restored.payload,
+        Some(response_payload::Payload::QuestionReceipt(receipt))
+    );
+    let check = query(
+        &router,
+        &mut device,
+        "batch-refresh-watch",
+        RequestPayload {
+            payload: Some(request_payload::Payload::CheckVersions(
+                whalerein_proto::CheckVersions {
+                    session_id: session.clone(),
+                },
+            )),
+        },
+    )
+    .await;
+    let Some(response_payload::Payload::VersionChecks(checks)) = check.payload else {
+        panic!("watch version check");
+    };
+    let [check] = checks.checks.as_slice() else {
+        panic!("expected a scoped watch")
+    };
+    assert_eq!(check.watch_id, ready.watch_id);
+    let stamp = check.questions.as_ref().unwrap().stamp.as_ref().unwrap();
+    assert_eq!(stamp.observation_epoch, "inventory");
+    assert_eq!(stamp.revision, 4);
+    assert_eq!(adapter.answer_count("batch"), 1);
+}
+
+#[tokio::test]
+async fn native_question_pages_keep_whole_batches_and_one_observation_stamp() {
+    let (hub, router, mut device) = fixture().await;
+    let mut source = question_batch_fixture();
+    let inventory = source.question_inventory.as_mut().unwrap();
+    let mut oversized = inventory.batches[0].clone();
+    oversized.native_id = "next-native-batch".into();
+    oversized.questions[0].question = "x".repeat(33 * 1024);
+    let mut last = inventory.batches[0].clone();
+    last.native_id = "last-native-batch".into();
+    inventory.batches.extend([oversized, last]);
+    attach_question_fixture(&hub, source).await;
+    establish(&router, &mut device).await;
+    let session = only_session(&router, &mut device).await;
+    let list = |cursor| RequestPayload {
+        payload: Some(request_payload::Payload::ListQuestions(
+            whalerein_proto::ListQuestions {
+                session_id: session.clone(),
+                cursor,
+            },
+        )),
+    };
+    let mut cursor = String::new();
+    let mut seen = std::collections::HashSet::new();
+    for index in 0..3 {
+        let response = query(
+            &router,
+            &mut device,
+            &format!("question-page-{index}"),
+            list(cursor),
+        )
+        .await;
+        let Some(response_payload::Payload::QuestionPage(page)) = response.payload else {
+            panic!("expected a question page");
+        };
+        let [batch] = page.batches.as_slice() else {
+            panic!("a large batch should occupy its own page");
+        };
+        assert!(seen.insert(batch.batch_id.clone()));
+        assert_eq!(batch.questions.len(), 2);
+        assert_eq!(batch.questions[0].question.len() > 32 * 1024, index == 1);
+        assert_eq!(page.stamp.unwrap().revision, 3);
+        assert_eq!(page.complete, index == 2);
+        assert_eq!(page.next_cursor.is_empty(), index == 2);
+        cursor = page.next_cursor;
+    }
+}
+
+#[tokio::test]
+async fn deferred_question_pages_keep_a_guard_for_detail_over_the_relay_budget() {
+    use crate::question::{NativeQuestionContent, QUESTION_DETAIL_BYTES};
+    use whalerein_proto::{AnswerQuestion, GetQuestion, ListQuestions};
+
+    let (hub, router, mut device) = fixture().await;
+    let mut source = question_batch_fixture();
+    let inventory = source.question_inventory.as_mut().unwrap();
+    let mut oversized = inventory.batches[0].clone();
+    oversized.native_id = "question-over-budget".into();
+    oversized.deferred_content = Some(NativeQuestionContent {
+        serialized_bytes: QUESTION_DETAIL_BYTES + 100,
+        minimum_wire_bytes: QUESTION_DETAIL_BYTES + 1,
+    });
+    inventory.batches[0].deferred_content = Some(NativeQuestionContent {
+        serialized_bytes: 1024,
+        minimum_wire_bytes: 8,
+    });
+    inventory.batches.push(oversized);
+    let adapter = attach_question_fixture(&hub, source).await;
+    establish(&router, &mut device).await;
+    let session = only_session(&router, &mut device).await;
+    let response = query(
+        &router,
+        &mut device,
+        "question-deferred-page",
+        RequestPayload {
+            payload: Some(request_payload::Payload::ListQuestions(ListQuestions {
+                session_id: session.clone(),
+                cursor: String::new(),
+            })),
+        },
+    )
+    .await;
+    let Some(response_payload::Payload::QuestionPage(page)) = response.payload else {
+        panic!("expected a question page");
+    };
+    let [readable, unavailable] = page.batches.as_slice() else {
+        panic!("one readable batch and one summary expected");
+    };
+    assert_eq!(readable.questions.len(), 2);
+    assert!(readable.answerable && !readable.content_unavailable);
+    assert!(unavailable.content_unavailable && !unavailable.answerable);
+    assert!(unavailable.questions.is_empty());
+    let response = query(
+        &router,
+        &mut device,
+        "question-deferred-get",
+        RequestPayload {
+            payload: Some(request_payload::Payload::GetQuestion(GetQuestion {
+                session_id: session.clone(),
+                batch_id: unavailable.batch_id.clone(),
+            })),
+        },
+    )
+    .await;
+    assert_eq!(
+        response.payload,
+        Some(response_payload::Payload::QuestionBatch(
+            unavailable.clone()
+        ))
+    );
+    let result = query_host(
+        &router,
+        &mut device,
+        "question-deferred-answer",
+        RequestPayload {
+            payload: Some(request_payload::Payload::AnswerQuestion(AnswerQuestion {
+                session_id: session,
+                batch_id: unavailable.batch_id.clone(),
+                source_epoch: unavailable.source_epoch.clone(),
+                expected_version: unavailable.version,
+                expected_digest: unavailable.digest.clone(),
+                expected_phase: unavailable.phase,
+                answers: Vec::new(),
+            })),
+        },
+    )
+    .await;
+    assert_eq!(result.error_code, ErrorCode::PayloadTooLarge as i32);
+    assert_eq!(adapter.answer_count("batch"), 0);
+}
+
+fn question_batch_fixture() -> crate::synthetic::SyntheticInstanceSpec {
+    use crate::question::{
+        NativeQuestionBatch, NativeQuestionInventory, NativeQuestionPhase, QuestionInventoryStamp,
+    };
+    let mut source = crate::synthetic::SyntheticInstanceSpec::new(
+        "batch",
+        "Batch",
+        "batch",
+        crate::StoreKind::Isolated,
+    )
+    .with_send()
+    .with_session(crate::synthetic::session(
+        "native-batch",
+        "Batch",
+        true,
+        true,
+        None,
+    ));
+    let items = serde_json::from_value(serde_json::json!([
+        {
+            "id": "first", "question": "Pick one", "detail": "Fixture detail", "header": "Fixture header",
+            "options": [{"label": "One", "description": "First option"}], "multiSelect": false,
+            "intent": {"kind": "approval", "approve": "One", "reject": "No",
+                "subject": {"name":"Fixture","icon":"local"},
+                "display":{"question":{"en":"Display"}, "detail":{"en":"Detail"}, "approve":{"en":"Approve"}}}
+        },
+        {"id": "second", "question": "Pick two", "multiSelect": true, "options":[{"label":"A"},{"label":"B"}]}
+    ])).unwrap();
+    source.question_inventory = Some(NativeQuestionInventory {
+        stamp: QuestionInventoryStamp {
+            observation_epoch: "inventory".into(),
+            revision: 3,
+        },
+        batches: vec![NativeQuestionBatch {
+            native_id: "actual-native-batch".into(),
+            session: crate::NativeSessionId("native-batch".into()),
+            source_epoch: "broker".into(),
+            native_guard: "native-guard".into(),
+            version: 1,
+            phase: NativeQuestionPhase::Continued,
+            answerable: true,
+            questions: items,
+            deferred_content: None,
+        }],
+    });
+    source
+}
+
+async fn attach_question_fixture(
+    hub: &Hub,
+    source: crate::synthetic::SyntheticInstanceSpec,
+) -> Arc<SyntheticAdapter> {
+    let adapter = Arc::new(SyntheticAdapter::new(vec![source]));
+    let candidate = adapter.candidate("batch").unwrap();
+    hub.register_adapter(adapter.clone()).unwrap();
+    let instance = hub.attach_candidate("synthetic", &candidate).await.unwrap();
+    hub.set_checked(&instance.public_id, true).unwrap();
+    hub.refresh_inventory(&instance.public_id).await.unwrap();
+    adapter
+}
+
+#[tokio::test]
+async fn a_revocation_during_native_question_resolution_prevents_mutation() {
+    use crate::question::{BatchAnswer, BatchAnswerItem, NativeQuestionPhase};
+    let (hub, router, mut device) = fixture().await;
+    let gate = crate::Gate::new();
+    let mut source = question_batch_fixture();
+    source.read_gate = Some(gate.clone());
+    let adapter = attach_question_fixture(&hub, source).await;
+    establish(&router, &mut device).await;
+    let session =
+        crate::PublicSessionId::from_hex(only_session(&router, &mut device).await).unwrap();
+    let device_id = DeviceId::parse(PHONE).unwrap();
+    gate.release();
+    let view = hub
+        .read_question_inventory(&device_id, &session)
+        .await
+        .unwrap()
+        .unwrap();
+    gate.wait_entered().await;
+    let batch = &view.inventory.batches[0];
+    let operation = crate::RoutedOperation {
+        operation_id: "revoke-during-answer".into(),
+        protocol_version: crate::CURRENT_PROTOCOL_VERSION,
+        target: crate::OperationTarget::Session(session),
+        kind: crate::OperationKind::AnswerQuestion,
+        payload: crate::OperationPayload::BatchQuestion(BatchAnswer {
+            batch_id: view.batch_id(batch),
+            source_epoch: batch.source_epoch.clone(),
+            version: batch.version,
+            digest: crate::router::question_guard(batch),
+            phase: NativeQuestionPhase::Continued,
+            answers: vec![
+                BatchAnswerItem {
+                    id: "second".into(),
+                    selected: vec!["B".into()],
+                    custom: None,
+                },
+                BatchAnswerItem {
+                    id: "first".into(),
+                    selected: vec!["One".into()],
+                    custom: None,
+                },
+            ],
+        }),
+        deadline_ms: 30_000,
+    };
+    let dispatch = hub.dispatch(&device_id, operation);
+    let revoke = async {
+        gate.wait_entered().await;
+        assert!(hub.revoke_grant(&device.grant_id, "fixture").unwrap());
+        gate.release();
+    };
+    let (result, ()) = tokio::join!(dispatch, revoke);
+    assert_eq!(result.unwrap().detail.as_deref(), Some("stale_target"));
+    assert_eq!(adapter.answer_count("batch"), 0);
+}
+
+#[tokio::test]
+async fn question_inventory_read_keeps_source_errors_and_scope_distinct() {
+    use crate::{AdapterError, HubError, NativeSessionId};
+    type ReadFailure = (fn() -> AdapterError, fn(HubError) -> bool);
+    let (hub, router, mut device) = fixture().await;
+    let mut source = question_batch_fixture();
+    source.question_read_unsupported = true;
+    attach_question_fixture(&hub, source).await;
+    establish(&router, &mut device).await;
+    let session =
+        crate::PublicSessionId::from_hex(only_session(&router, &mut device).await).unwrap();
+    let device_id = DeviceId::parse(PHONE).unwrap();
+    assert!(matches!(
+        hub.read_question_inventory(&device_id, &session).await,
+        Err(HubError::Unsupported),
+    ));
+
+    let unavailable = router.question_descriptor(&device_id, &session).await;
+    assert_eq!(
+        unavailable.availability,
+        whalerein_proto::QuestionAvailability::Unsupported as i32
+    );
+    assert!(unavailable.stamp.is_none());
+
+    let errors: [ReadFailure; 3] = [
+        (
+            || AdapterError::Unsupported,
+            |error| matches!(error, HubError::Unsupported),
+        ),
+        (
+            || AdapterError::Unauthorized,
+            |error| matches!(error, HubError::ScopeDenied),
+        ),
+        (
+            || AdapterError::Transport("fixture source failure".into()),
+            |error| matches!(error, HubError::Offline),
+        ),
+    ];
+    for (source_error, matches) in errors {
+        let (hub, router, mut device) = fixture().await;
+        let mut source = question_batch_fixture();
+        source.question_read_error = Some(source_error);
+        attach_question_fixture(&hub, source).await;
+        establish(&router, &mut device).await;
+        let session =
+            crate::PublicSessionId::from_hex(only_session(&router, &mut device).await).unwrap();
+        let device_id = DeviceId::parse(PHONE).unwrap();
+        let error = hub
+            .read_question_inventory(&device_id, &session)
+            .await
+            .err()
+            .unwrap();
+        let unavailable = matches!(error, HubError::Offline);
+        assert!(matches(error));
+        if unavailable {
+            let descriptor = router.question_descriptor(&device_id, &session).await;
+            assert_eq!(
+                descriptor.availability,
+                whalerein_proto::QuestionAvailability::Unavailable as i32
+            );
+        }
+    }
+    let (hub, router, mut device) = fixture().await;
+    let mut source = question_batch_fixture();
+    source.question_inventory.as_mut().unwrap().batches[0].session =
+        NativeSessionId("foreign".into());
+    attach_question_fixture(&hub, source).await;
+    establish(&router, &mut device).await;
+    let session =
+        crate::PublicSessionId::from_hex(only_session(&router, &mut device).await).unwrap();
+    let error = hub
+        .read_question_inventory(&DeviceId::parse(PHONE).unwrap(), &session)
+        .await
+        .err()
+        .unwrap();
+    assert!(matches!(error, HubError::Adapter(_)));
+}
+
+#[tokio::test]
+async fn cancelling_a_native_question_answer_requires_the_submitting_grant_and_session() {
+    use crate::question::{BatchAnswer, BatchAnswerItem, NativeQuestionPhase};
+    let (hub, router, mut device) = fixture().await;
+    let mut source = question_batch_fixture();
+    source.question_inventory.as_mut().unwrap().batches[0].phase = NativeQuestionPhase::Open;
+    let held = crate::Gate::new();
+    source.execute_gate = Some(held.clone());
+    let adapter = attach_question_fixture(&hub, source).await;
+    establish(&router, &mut device).await;
+    let session =
+        crate::PublicSessionId::from_hex(only_session(&router, &mut device).await).unwrap();
+    let owner = DeviceId::parse(PHONE).unwrap();
+    let other = DeviceId::parse("other-question-device").unwrap();
+    let public = Device::new().public;
+    hub.admit_cloud_device(
+        &other,
+        crate::PublicKeyRef::from_public_key(&public),
+        Rights::FULL,
+    )
+    .unwrap();
+
+    let read_only = DeviceId::parse("read-only-question-device").unwrap();
+    hub.admit_cloud_device(
+        &read_only,
+        crate::PublicKeyRef::from_public_key(&public),
+        Rights {
+            read: true,
+            ..Rights::NONE
+        },
+    )
+    .unwrap();
+    assert!(matches!(
+        hub.cancel_question_answer(&read_only, &session, "held-open-answer"),
+        Err(crate::HubError::RightDenied)
+    ));
+    let malformed = query_host(
+        &router,
+        &mut device,
+        "cancel-empty",
+        RequestPayload {
+            payload: Some(request_payload::Payload::CancelQuestionAnswer(
+                whalerein_proto::CancelQuestionAnswer {
+                    session_id: session.as_str().into(),
+                    command_id: String::new(),
+                },
+            )),
+        },
+    )
+    .await;
+    assert_eq!(malformed.error_code, ErrorCode::InvalidArgument as i32);
+
+    let view = hub
+        .read_question_inventory(&owner, &session)
+        .await
+        .unwrap()
+        .unwrap();
+    let batch = &view.inventory.batches[0];
+    let operation = crate::RoutedOperation {
+        operation_id: "held-open-answer".into(),
+        protocol_version: crate::CURRENT_PROTOCOL_VERSION,
+        target: crate::OperationTarget::Session(session.clone()),
+        kind: crate::OperationKind::AnswerQuestion,
+        payload: crate::OperationPayload::BatchQuestion(BatchAnswer {
+            batch_id: view.batch_id(batch),
+            source_epoch: batch.source_epoch.clone(),
+            version: batch.version,
+            digest: crate::router::question_guard(batch),
+            phase: NativeQuestionPhase::Open,
+            answers: vec![
+                BatchAnswerItem {
+                    id: "second".into(),
+                    selected: vec!["B".into()],
+                    custom: None,
+                },
+                BatchAnswerItem {
+                    id: "first".into(),
+                    selected: vec!["One".into()],
+                    custom: None,
+                },
+            ],
+        }),
+        deadline_ms: 30_000,
+    };
+    let dispatch = hub.dispatch(&owner, operation);
+    let cancel = async {
+        held.wait_entered().await;
+        assert!(!hub
+            .cancel_question_answer(&other, &session, "held-open-answer")
+            .unwrap());
+        assert!(!hub
+            .cancel_question_answer(
+                &owner,
+                &crate::PublicSessionId::generate(),
+                "held-open-answer"
+            )
+            .unwrap());
+        let response = query(
+            &router,
+            &mut device,
+            "cancel-own-answer",
+            RequestPayload {
+                payload: Some(request_payload::Payload::CancelQuestionAnswer(
+                    whalerein_proto::CancelQuestionAnswer {
+                        session_id: session.as_str().into(),
+                        command_id: "held-open-answer".into(),
+                    },
+                )),
+            },
+        )
+        .await;
+        assert!(matches!(
+            response.payload,
+            Some(response_payload::Payload::QuestionCancelReceipt(
+                whalerein_proto::QuestionCancelReceipt {
+                    cancellation_requested: true
+                }
+            ))
+        ));
+        assert!(!hub
+            .cancel_question_answer(&owner, &session, "held-open-answer")
+            .unwrap());
+    };
+    let (outcome, ()) = tokio::join!(dispatch, cancel);
+    assert_eq!(outcome.unwrap().state, crate::ReceiptState::Unknown);
+    assert_eq!(adapter.answer_count("batch"), 0);
+}
+
+#[tokio::test]
+async fn a_reply_queued_batch_remains_readable_but_cannot_be_answered() {
+    use crate::question::NativeQuestionPhase;
+    use whalerein_proto::{AnswerQuestion, ListQuestions, QuestionPhase};
+    let (hub, router, mut device) = fixture().await;
+    let mut source = question_batch_fixture();
+    let batch = &mut source.question_inventory.as_mut().unwrap().batches[0];
+    batch.phase = NativeQuestionPhase::ReplyQueued;
+    batch.answerable = false;
+    let adapter = attach_question_fixture(&hub, source).await;
+    establish(&router, &mut device).await;
+    let session = only_session(&router, &mut device).await;
+    let response = query(
+        &router,
+        &mut device,
+        "queued-batch-list",
+        RequestPayload {
+            payload: Some(request_payload::Payload::ListQuestions(ListQuestions {
+                session_id: session.clone(),
+                cursor: String::new(),
+            })),
+        },
+    )
+    .await;
+    let Some(response_payload::Payload::QuestionPage(page)) = response.payload else {
+        panic!("question inventory");
+    };
+    let [batch] = page.batches.as_slice() else {
+        panic!("queued batch")
+    };
+    assert_eq!(batch.phase, QuestionPhase::QuestionReplyQueued as i32);
+    assert!(!batch.answerable);
+    let rejection = query_host(
+        &router,
+        &mut device,
+        "reanswer-queued-batch",
+        RequestPayload {
+            payload: Some(request_payload::Payload::AnswerQuestion(AnswerQuestion {
+                session_id: session,
+                batch_id: batch.batch_id.clone(),
+                source_epoch: batch.source_epoch.clone(),
+                expected_version: batch.version,
+                expected_digest: batch.digest.clone(),
+                expected_phase: QuestionPhase::QuestionContinued as i32,
+                answers: Vec::new(),
+            })),
+        },
+    )
+    .await;
+    assert_eq!(rejection.error_code, ErrorCode::Conflict as i32);
+    assert_eq!(adapter.answer_count("batch"), 0);
 }

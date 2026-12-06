@@ -1,13 +1,7 @@
-"""AC-01/02/05/15 relay wire evidence on the real broker.
+"""Epoch-6 relay cases on the Go broker adapter and Rust Host request path."""
 
-Each case runs one Node probe that uses the real Host ``RelayTransport`` (or
-``MqttAccess``) and a real Mosquitto connection. The probe prints only sizes,
-representation names and stable codes; Python owns the case identity and the
-assertion. The real Access directory is exercised by ``test_relay_chain.py``.
-"""
-
-import json
 import os
+import re
 import subprocess
 
 import pytest
@@ -15,29 +9,11 @@ from environment import BROKER_PASSWORD, ROOT
 
 pytestmark = pytest.mark.transport
 
-PROBE = ROOT / "tests/integration/drivers/transport/relay-epoch-probe.mjs"
-
-
-def run_probe(case, broker):
-    env = {
-        **os.environ,
-        "WHALEREIN_TEST_MQTT_URL": broker,
-        "WHALEREIN_TEST_ACCESS_PASSWORD": BROKER_PASSWORD,
-        "WHALEREIN_TEST_HOST_PASSWORD": "host-pass",
-    }
-    result = subprocess.run(
-        ["node", str(PROBE), case],
-        cwd=ROOT,
-        env=env,
-        capture_output=True,
-        text=True,
-        timeout=120,
-        check=False,
-    )
-    assert result.returncode == 0, f"relay probe {case} failed: {result.stderr.strip()}"
-    lines = [line for line in result.stdout.splitlines() if line.strip()]
-    assert lines, f"relay probe {case} emitted no facts"
-    return json.loads(lines[-1])
+HOST_CASES = {
+    "AC-05.legacy": "legacy",
+    "AC-02.corrupt": "corrupt",
+    "AC-02.truncated": "truncated",
+}
 
 
 @pytest.mark.parametrize(
@@ -88,7 +64,7 @@ def run_probe(case, broker):
             "AC-05.legacy",
             id="AC-05.legacy",
             marks=pytest.mark.description(
-                "When a relay envelope names epoch 0, 2 or the retired epochs 3, 4 and 5, or mixes inline and reference representations, it is rejected as protocol_version_incompatible or invalid_argument and never reaches Host business handling."
+                "When the Host router receives a request from a retired relay epoch, it rejects the request before business handling, while a request on the current epoch receives its normal reply."
             ),
         ),
         pytest.param(
@@ -128,7 +104,7 @@ def run_probe(case, broker):
             "AC-15.live-inline-and-drop",
             id="AC-15.live-inline-and-drop",
             marks=pytest.mark.description(
-                "When live delivery is disconnected, above the packet budget or would need an HTTPS reference, the preview is dropped without a retry or reference and the control event is still delivered at QoS 1."
+                "When a preview would exceed the packet budget or the connection is already closed, the relay drops it without staging; an open connection still delivers its control event at QoS 1."
             ),
         ),
         pytest.param(
@@ -136,7 +112,7 @@ def run_probe(case, broker):
             "AC-02.corrupt",
             id="AC-02.corrupt",
             marks=pytest.mark.description(
-                "When a fetched object's bytes do not match the reference digest, the real Host reader rejects it with payload_digest_mismatch before business handling."
+                "When a fetched object's bytes do not match the reference digest, the Rust Host router rejects it with invalid_argument and a digest mismatch before business handling."
             ),
         ),
         pytest.param(
@@ -144,56 +120,54 @@ def run_probe(case, broker):
             "AC-02.truncated",
             id="AC-02.truncated",
             marks=pytest.mark.description(
-                "When a fetched object is shorter than the declared reference length, the real Host reader rejects it as invalid_argument instead of returning a partial body."
+                "When a fetched object is shorter than the declared reference length, the Rust Host router rejects it with invalid_argument and a length mismatch before business handling."
             ),
         ),
     ],
 )
-def test_relay_transport(case, subcase, broker):
-    """Passes the named epoch-6 relay subcase on the real broker."""
-    facts = run_probe(case, broker)
-    if subcase == "AC-01.receiver-budget":
-        assert facts["inlineBytes"] <= facts["limit"]
-        assert facts["referenceBytes"] <= facts["limit"]
-    elif subcase == "AC-01.second-hop-reference":
-        assert facts["first"] == "inline" and facts["second"] == "reference"
-    elif subcase == "AC-15.asymmetric-hop-budgets":
-        assert facts["inlineBytes"] <= facts["limit"]
-        assert facts["referenceBytes"] <= facts["limit"]
-    elif subcase == "AC-01.reference-limit":
-        assert facts["code"] == "payload_too_large" and facts["packets"] == 0
-    elif subcase == "AC-05.oversize":
-        assert facts["code"] == "payload_too_large" and facts["packets"] == 0
-    elif subcase == "AC-05.legacy":
-        assert facts["codes"] == {
-            "0": "protocol_version_incompatible",
-            "2": "protocol_version_incompatible",
-            "3": "protocol_version_incompatible",
-            "4": "protocol_version_incompatible",
-            "mixed": "invalid_argument",
-        }
-        assert facts["legacyDelivered"] == 0 and facts["validDelivered"] == 1
-    elif subcase == "AC-05.matched":
-        assert facts["packets"] == 6 and facts["reconnects"] == 0
-    elif subcase == "AC-05.no-fragments":
-        assert facts["legacy"] == 0
-    elif subcase == "AC-05.bulk-fairness":
-        assert facts["small"] == "inline" and facts["bulk"] == "reference"
-    elif subcase == "AC-02.corrupt":
-        assert facts["codes"]["inline"] == "payload_digest_mismatch"
-    elif subcase == "AC-02.truncated":
-        assert facts["codes"]["truncated"] in {"invalid_argument", "unavailable"}
-    elif subcase == "AC-15.live-topic-class":
-        assert facts["liveQos"] == 0 and facts["controlQos"] == 1
-        assert facts["livePackets"] == 1 and facts["eventPackets"] == 1
-    elif subcase == "AC-15.live-inline-and-drop":
-        assert facts["dropped"] is False and facts["oversized"] is False and facts["referenced"] is False
-        assert facts["control"] == "inline" and facts["controlQos"] == 1
-    else:  # pragma: no cover - the parametrization is exhaustive
-        raise AssertionError(f"unbound relay subcase {subcase}")
+def test_relay_transport(case, subcase, request, tmp_path):
+    """Runs the native fixture with the named relay case's assertions."""
+    if subcase in HOST_CASES:
+        run_native(
+            [str(ROOT / "target/debug/examples/identity_transport"), HOST_CASES[subcase]],
+            {"WHALEREIN_TEST_STATE_DIR": str(tmp_path)},
+            subcase,
+        )
+        if subcase != "AC-05.legacy":
+            return
+        case = "legacy-wire"
+
+    output = run_native(
+        [
+            "/workspace/.verification/bin/broker-tests",
+            f"-test.run=^TestRelayTransportThroughMosquitto$/^{re.escape(case)}$",
+            "-test.v",
+        ],
+        {
+            "WHALEREIN_TEST_MQTT_URL": request.getfixturevalue("broker"),
+            "WHALEREIN_TEST_ACCESS_PASSWORD": BROKER_PASSWORD,
+        },
+        subcase,
+    )
+    assert f"--- PASS: TestRelayTransportThroughMosquitto/{case}" in output
 
 
-# relay/AC-05.quota is intentionally not a case: the locked Mosquitto 2.1.4
-# configuration exposes no measurable inbound Receive Maximum and no product
-# seam reports unacknowledged PUBLISH count. It stays BLOCKED in the acceptance
-# record instead of becoming a skipped test that could be mistaken for a pass.
+def run_native(command, settings, subcase):
+    result = subprocess.run(
+        command,
+        cwd=ROOT,
+        env={**os.environ, **settings},
+        capture_output=True,
+        text=True,
+        timeout=30,
+        check=False,
+    )
+    locations = sorted(
+        set(re.findall(r"[A-Za-z_]+\.(?:go|rs):\d+", result.stdout + result.stderr))
+    )
+    assert result.returncode == 0, f"Native relay {subcase} failed at {', '.join(locations)}"
+    return result.stdout
+
+
+# relay/AC-05.quota has no asserted case: the broker's configured inbound
+# Receive Maximum is not exposed to this fixture.

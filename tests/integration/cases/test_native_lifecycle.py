@@ -11,8 +11,9 @@ def receipt_of(envelope):
     return envelope["data"]["lifecycle_receipt"]
 
 
-def test_native_lifecycle_create_ready_reports_operation_contract(scenario, paired_device):
+def test_native_lifecycle_create_ready_reports_operation_contract(rust_scenario, rust_paired_device):
     """A successful native create returns READY with identity and a coarse phase."""
+    scenario, paired_device = rust_scenario, rust_paired_device
     created = paired_device.call("session", "create", "--host", scenario.host)
     receipt = created["lifecycle_receipt"]
     assert receipt["operation"] == "create"
@@ -21,6 +22,7 @@ def test_native_lifecycle_create_ready_reports_operation_contract(scenario, pair
     assert receipt["operation_id"]
     assert not receipt.get("warning_code")
     assert any(item["session_id"] == receipt["session_id"] for item in paired_device.sessions(scenario.host))
+    assert scenario.only_native_session()
     assert scenario.model.calls == 0
 
 
@@ -71,11 +73,13 @@ def test_native_lifecycle_attach_failure_keeps_identity_with_warning(scenario, p
     assert any(item["session_id"] == receipt["session_id"] for item in paired_device.sessions(scenario.host))
 
 
-def test_native_lifecycle_empty_fork_source_fails_before_native_call(scenario, paired_device):
-    """A source with no completed turn is a definitive PREFLIGHT fork failure."""
-    parent = scenario.create()
+def test_native_lifecycle_empty_fork_source_fails_before_native_call(
+    rust_scenario, rust_paired_device, rust_session_id
+):
+    """The native empty-turn guard proves the fork failed without creating a child."""
+    scenario, paired_device, parent = rust_scenario, rust_paired_device, rust_session_id
+    native_parent = scenario.only_native_session()
     before = {item["session_id"] for item in paired_device.sessions(scenario.host)}
-    assert scenario.request("test-enable-fork")["enabled"]
     exit_code, envelopes = paired_device.invoke("session", "fork", parent, success=False)
     assert exit_code == 8
     receipt = receipt_of(envelopes[-1])
@@ -84,6 +88,8 @@ def test_native_lifecycle_empty_fork_source_fails_before_native_call(scenario, p
     assert receipt["operation"] == "fork"
     assert receipt.get("session_id", "") == ""
     assert {item["session_id"] for item in paired_device.sessions(scenario.host)} == before
+    assert scenario.only_native_session() == native_parent
+    assert scenario.model.calls == 0
 
 
 def test_native_lifecycle_fork_attach_failure_keeps_child_identity(scenario, paired_device):

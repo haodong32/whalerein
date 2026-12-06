@@ -135,10 +135,12 @@ impl Core {
         let deadline = Instant::now() + Duration::from_millis(timeout_ms);
         let return_allowance = Duration::from_millis((timeout_ms / 5).min(500));
         let mut stale_channel_id: Option<String> = None;
+        let mut saw_timeout_slice = false;
+        let mut transient_error = None;
         loop {
             let now = Instant::now();
             if now >= deadline {
-                return Err(CoreError::Timeout);
+                return Err(transient_error.unwrap_or(CoreError::Timeout));
             }
             let slice_deadline = deadline.min(now + MAX_WAIT_SLICE);
             let wait_id = crate::util::random_id(16);
@@ -169,6 +171,7 @@ impl Core {
             let response = match timeout_at(slice_deadline, slice).await {
                 Ok(Ok(result)) => {
                     stale_channel_id = None;
+                    transient_error = None;
                     result
                 }
                 Ok(Err(error))
@@ -209,12 +212,25 @@ impl Core {
                     }
                     continue;
                 }
+                Ok(Err(error)) if saw_timeout_slice && retryable_wait_transport(&error) => {
+                    // Only a fresh authenticated wait slice may prove a
+                    // business timeout. If Access never recovers, preserve
+                    // its last transport failure at the original deadline.
+                    transient_error = Some(error);
+                    stale_channel_id = attempted_channel.or(stale_channel_id);
+                    tokio::time::sleep_until(
+                        deadline
+                            .min(Instant::now() + self.runtime.next_reconnect_delay(&key.host_id)),
+                    )
+                    .await;
+                    continue;
+                }
                 Ok(Err(error)) => {
                     return timeout_at(deadline, self.settle(Err(error)))
                         .await
                         .unwrap_or(Err(CoreError::Timeout));
                 }
-                Err(_) => return Err(CoreError::Timeout),
+                Err(_) => return Err(transient_error.unwrap_or(CoreError::Timeout)),
             };
             let Some(response_payload::Payload::SessionWaitResult(result)) = response.payload
             else {
@@ -232,6 +248,7 @@ impl Core {
                 Ok(WireReason::WaitInputRequired) => WaitReason::InputRequired,
                 Ok(WireReason::WaitTimeout) => {
                     if deadline.saturating_duration_since(Instant::now()) > return_allowance {
+                        saw_timeout_slice = true;
                         continue;
                     }
                     tokio::time::sleep_until(deadline).await;
@@ -246,6 +263,22 @@ impl Core {
             });
         }
     }
+}
+
+fn retryable_wait_transport(error: &CoreError) -> bool {
+    !matches!(error, CoreError::Timeout)
+        && (error.is_retryable_transport()
+            || matches!(
+                error,
+                CoreError::HostOffline
+                    | CoreError::Host {
+                        code: Some(
+                            whalerein_proto::ErrorCode::Unavailable
+                                | whalerein_proto::ErrorCode::RevocationsPending
+                        ),
+                        ..
+                    }
+            ))
 }
 
 #[cfg(test)]

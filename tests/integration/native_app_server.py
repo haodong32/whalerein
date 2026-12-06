@@ -1,0 +1,181 @@
+"""Boot the shipped App Server in a disposable, pinned DSH profile."""
+
+import json
+import os
+import socket
+import subprocess
+from contextlib import ExitStack, contextmanager
+from pathlib import Path
+from tempfile import TemporaryDirectory
+
+import pytest
+
+from environment import ROOT, Process, wait
+from native_model import Model
+
+DSH = "/opt/native/node_modules/.bin/dsh"
+BUNDLE = ROOT / "host" / "plugins" / "dsh-app-server"
+PROBE = ROOT / "tests" / "integration" / "fixtures" / "dsh_app_server.mjs"
+
+
+@contextmanager
+def app_server(
+    tmp_path, *, observe_source=False, fork_probe=False, approval_probe=None, model_probe=None,
+    wait_probe=False, queue_disabled=False, question_probe=False, timed_questions=False,
+):
+    tmp_path.mkdir(parents=True, exist_ok=True)
+    with ExitStack() as cleanup:
+        model = Model()
+        cleanup.callback(model.close)
+        # Keep the runtime under /tmp so the generated endpoint fits sockaddr_un
+        # even when the pytest case is nested under a long shard directory.
+        runtime = cleanup.enter_context(TemporaryDirectory(prefix="wr-as-", dir="/tmp"))
+        environment = {
+            "DSH_HOME": str(tmp_path / "dsh-home"),
+            "DSH_APP_SERVER_RUN_DIR": runtime,
+            "NATIVE_MODEL_KEY": "sk-" + "0" * 48,
+        }
+        patch = tmp_path / "app-server.yml"
+        disabled = (
+            "hmr",
+            "session-title-llm",
+            "session-telemetry-otel",
+            "otel",
+            "llm-deepseek-account",
+            "llm-pi-ai",
+        )
+        patch.write_text(
+            "".join(f"- id: {plugin}\n  disabled: true\n" for plugin in disabled)
+            + f"""- id: llm-deepseek
+  config:
+    baseURL: http://127.0.0.1:{model.server.server_port}
+    apiKeyEnv: NATIVE_MODEL_KEY
+    thinking: disabled
+    reasoningEffort: off
+""",
+            encoding="utf-8",
+        )
+        if timed_questions:
+            with patch.open("a", encoding="utf-8") as overlay:
+                overlay.write(
+                    "- id: preset-standard\n"
+                    "  config:\n"
+                    "    id: standard\n"
+                    "    order: 1\n"
+                    "    plugins:\n"
+                    "      - id: tool-ask-user\n"
+                    "        name: '@deepseek-ai/dsh-tool-ask-user'\n"
+                    "        config:\n"
+                    "          mode: timed\n"
+                )
+        counters = tmp_path / "source-counters"
+        def add_fixture(name, file):
+            fixture = ROOT / "tests/integration/fixtures" / file
+            with patch.open("a", encoding="utf-8") as overlay:
+                overlay.write(
+                    "- insert:\n"
+                    f"    - id: {name}\n"
+                    f"      name: {json.dumps(fixture.as_uri())}\n"
+                )
+        if observe_source:
+            environment["WHALEREIN_FIXTURE_SOURCE_COUNTERS"] = str(counters)
+            add_fixture("whalerein-source-counters", "source_counters.mjs")
+        if fork_probe:
+            environment["WHALEREIN_FIXTURE_FORK_PROBE"] = str(tmp_path / "fork-probe")
+            add_fixture("whalerein-fork-probe", "fork_probe.mjs")
+        if model_probe:
+            environment["WHALEREIN_FIXTURE_MODEL_PROBE"] = model_probe
+            environment["WHALEREIN_FIXTURE_MODEL_FACTS"] = str(tmp_path / "model-facts")
+            add_fixture("whalerein-model-probe", "model_probe.mjs")
+        if wait_probe:
+            environment["WHALEREIN_FIXTURE_WAIT_PROBE"] = str(tmp_path / "wait-probe")
+            add_fixture("whalerein-wait-probe", "wait_probe.mjs")
+        if question_probe:
+            environment["WHALEREIN_FIXTURE_QUESTION_PROBE"] = str(tmp_path / "question-probe")
+            add_fixture("whalerein-question-probe", "question_probe.mjs")
+        config = {"pendingQueueEnabled": False} if queue_disabled else {}
+        if approval_probe is not None:
+            environment["WHALEREIN_FIXTURE_APPROVAL_FACTS"] = str(tmp_path / "approval-facts")
+            if approval_probe.get("long_reason"):
+                environment["WHALEREIN_FIXTURE_LONG_APPROVAL_REASON"] = "1"
+            add_fixture("whalerein-native-approval-tool", "native_approval_tool.mjs")
+            if ttl_ms := approval_probe.get("ttl_ms"):
+                config["approvalTtlMs"] = ttl_ms
+            if approval_probe.get("delegate"):
+                config["approvalMode"] = "delegate"
+                environment["WHALEREIN_FIXTURE_LOCAL_APPROVAL"] = str(tmp_path / "local-approval")
+        if config:
+            with patch.open("a", encoding="utf-8") as overlay:
+                overlay.write(f"- id: dsh-app-server\n  config: {json.dumps(config)}\n")
+        env = {**os.environ, **environment}
+        installed = subprocess.run(
+            [DSH, "plugin", "--profile", "web", "add", str(BUNDLE)],
+            cwd=tmp_path,
+            env=env,
+            capture_output=True,
+            timeout=60,
+        )
+        assert installed.returncode == 0, "Could not install the local App Server bundle"
+
+        def probe(*args, check, input_data=None):
+            return subprocess.run(
+                ["node", str(PROBE), "web", *args],
+                cwd=tmp_path,
+                env=env,
+                capture_output=True,
+                input=input_data,
+                check=check,
+                text=True,
+                timeout=25,
+            )
+
+        @contextmanager
+        def start():
+            with socket.socket() as listener:
+                listener.bind(("127.0.0.1", 0))
+                port = listener.getsockname()[1]
+            process = Process(
+                [
+                    DSH, "--profile", "web", "--patch", str(patch),
+                    "--no-open", "--port", str(port),
+                ],
+                tmp_path,
+                environment,
+                cwd=tmp_path,
+            )
+            try:
+                wait(
+                    lambda: (not observe_source or counters.is_file())
+                    and (not fork_probe or (tmp_path / "fork-probe.ready").is_file())
+                    and (not model_probe or (tmp_path / "model-facts").is_file())
+                    and (not wait_probe or (tmp_path / "wait-probe.ready").is_file())
+                    and (not question_probe or (tmp_path / "question-probe.ready").is_file())
+                    and (approval_probe is None or (tmp_path / "approval-facts").is_file())
+                    and any(Path(runtime).glob("*.sock"))
+                    and probe("1", check=False).returncode == 0,
+                    timeout=30,
+                    process=process,
+                )
+                yield process
+            finally:
+                process.close()
+
+        def create_preferred(session_id, client_count):
+            result = probe("create-preferred", session_id, str(client_count), check=True)
+            return json.loads(result.stdout)
+
+        def request(method, **params):
+            result = probe(
+                "request",
+                check=True,
+                input_data=json.dumps({"method": method, "params": params}),
+            )
+            return json.loads(result.stdout)
+
+        yield start, create_preferred, request, model, runtime
+
+
+@pytest.fixture
+def native_app_server(tmp_path):
+    with app_server(tmp_path) as running:
+        yield running[:4]

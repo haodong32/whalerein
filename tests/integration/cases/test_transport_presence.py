@@ -324,7 +324,10 @@ def test_two_host_presence_fanout_and_scoped_revocation(scenario, paired_device)
 @pytest.mark.description(
     "The internal HTTP surface exposes only the broker CONNECT validation route; presence is repaired by the broker snapshot, not a REST presence fallback."
 )
-def test_internal_route_surface_has_no_presence_fallback(scenario):
+@pytest.mark.usefixtures("broker")
+def test_internal_route_surface_has_no_presence_fallback(access_scenario):
+    """The internal Access listener exposes no alternate presence endpoint."""
+    access_scenario.start_access()
     request = urllib.request.Request(
         "http://127.0.0.1:18081/internal/broker/connect",
         data=b"clientid=route-snapshot&username=&password=",

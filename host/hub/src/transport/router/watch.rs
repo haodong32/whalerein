@@ -3,6 +3,19 @@
 use super::*;
 
 impl HostRouter {
+    /// Observe published history positions without exporting event contents.
+    #[cfg(feature = "test-support")]
+    pub fn fixture_active_watch_heads(&self) -> Vec<(String, Option<String>)> {
+        let (_, watches) = self.channel_summaries();
+        watches
+            .into_iter()
+            .map(|entry| {
+                let head = self.channel_registry.watch_history_head(&entry.id);
+                (entry.id, head)
+            })
+            .collect()
+    }
+
     pub(super) async fn watch_session(
         &self,
         request: &HostRequest,
@@ -91,7 +104,10 @@ impl HostRouter {
             session: Some(key.clone()),
             live_epoch: format!("watch:{watch_id}"),
             revision: 0,
-            history_head: "history-start".into(),
+            history_head: handle
+                .baseline
+                .as_ref()
+                .map_or_else(|| "history-start".into(), |cut| cut.0.clone()),
             run_phase: whalerein_proto::RunPhase::Idle as i32,
             questions: None,
             projection_id: WATCH_PROJECTION.into(),
@@ -125,6 +141,9 @@ impl HostRouter {
         // Count only an installed replacement, not a preparation that later
         // aborted or was pruned.
         self.record_watch_replacements(prepared + replaced);
+        if let Some(cut) = handle.baseline {
+            self.channel_registry.note_watch_history(&watch_id, cut.0);
+        }
         let context = WatchContext {
             registry: Arc::clone(&self.channel_registry),
             outbox,
@@ -153,15 +172,16 @@ impl HostRouter {
             // removes itself so `CheckVersions` cannot observe a dead watch.
             registry.remove_watch(&cleanup_id, None);
         });
-        let questions = watch
+        let questions = if watch
             .interests
             .as_ref()
-            .filter(|interests| interests.questions)
-            .map(|_| whalerein_proto::QuestionDescriptor {
-                availability: whalerein_proto::QuestionAvailability::Available as i32,
-                unavailable_code: String::new(),
-                stamp: Some(question_stamp(session.as_str())),
-            });
+            .is_some_and(|interests| interests.questions)
+        {
+            self.channel_registry.set_watch_question_interest(&watch_id);
+            Some(self.question_descriptor(device, session).await)
+        } else {
+            None
+        };
         Ok(ResponsePayload {
             payload: Some(response_payload::Payload::WatchReady(
                 whalerein_proto::WatchReady {
@@ -175,9 +195,10 @@ impl HostRouter {
         })
     }
 
-    pub(super) fn check_versions(
+    pub(super) async fn check_versions(
         &self,
         request: &HostRequest,
+        device: &DeviceId,
         check: whalerein_proto::CheckVersions,
     ) -> Result<ResponsePayload, (ErrorCode, String)> {
         let session = PublicSessionId::from_hex(&check.session_id)
@@ -188,7 +209,26 @@ impl HostRouter {
             session.as_str(),
         );
         let Some(watch_id) = watch else {
-            return Err((ErrorCode::NotFound, "watch is not active".into()));
+            // A Host restart loses observations but keeps sessions. Certify
+            // that this device still has access before asking it to reattach.
+            self.hub
+                .check_watch_access(device, &session)
+                .map_err(hub_error)?;
+            return Err((ErrorCode::Expired, "watch is not active".into()));
+        };
+        let questions = if self.channel_registry.watch_question_interest(&watch_id) {
+            let descriptor = self.question_descriptor(device, &session).await;
+            if self
+                .channel_registry
+                .watch_for(&request.device_id, &request.channel_id, session.as_str())
+                .as_ref()
+                != Some(&watch_id)
+            {
+                return Err((ErrorCode::Expired, "watch was replaced".into()));
+            }
+            Some(descriptor)
+        } else {
+            None
         };
         Ok(ResponsePayload {
             payload: Some(response_payload::Payload::VersionChecks(
@@ -198,9 +238,12 @@ impl HostRouter {
                         revision: 0,
                         run_phase: whalerein_proto::RunPhase::Idle as i32,
                         live_epoch: format!("watch:{watch_id}"),
-                        history_head: "history-end".into(),
+                        history_head: self
+                            .channel_registry
+                            .watch_history_head(&watch_id)
+                            .unwrap_or_else(|| "history-end".into()),
                         projection_id: WATCH_PROJECTION.into(),
-                        questions: None,
+                        questions,
                     }],
                 },
             )),

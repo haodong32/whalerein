@@ -16,7 +16,6 @@ from environment import (
     Process,
     Scenario,
     device_keyring,
-    start_connect_policy_stub,
     wait,
 )
 from sharding import parse_shard, partition
@@ -253,28 +252,12 @@ class Broker:
 
 
 @pytest.fixture
-def broker_control(tmp_path, request):
-    policy_stub = None
-    if request.node.path.name in {
-        "test_transport.py",
-        "test_relay_transport.py",
-        "test_relay_cutover.py",
-    }:
-        case = getattr(request.node, "callspec", None)
-        needs_stub = request.node.path.name == "test_transport.py" and (
-            case is not None and case.params.get("case") in ("node", "boundaries")
-        ) or request.node.path.name == "test_relay_transport.py"
-        if needs_stub:
-            # Broker-only Node.js cases have no Access process; the plugin's
-            # deferred CONNECT callback is served by a loopback policy stub.
-            policy_stub = start_connect_policy_stub()
+def broker_control(tmp_path):
     fixture = Broker(tmp_path)
     try:
         yield fixture
     finally:
         fixture.close()
-        if policy_stub is not None:
-            policy_stub.close()
 
 
 @pytest.fixture(scope="session")
@@ -458,5 +441,87 @@ def session_id(scenario):
 
 
 @pytest.fixture
-def pending_approval(scenario, session_id):
-    return scenario.dsh.request_approval(session_id)
+def access_scenario(tmp_path):
+    """Own an Access configuration without starting a Host or source."""
+    value = Scenario(tmp_path, "case_" + uuid.uuid4().hex)
+    try:
+        yield value
+    finally:
+        value.close()
+
+
+@pytest.fixture
+def rust_scenario(tmp_path, broker_control, shared_broker, request):
+    """Start the current Host and DSH stack for a migrated case."""
+    from native_app_server import app_server
+    from rust_environment import RustScenario
+
+    fork_probe = request.node.get_closest_marker("source_fork_probe") is not None
+    fork_privacy = fork_probe and request.node.get_closest_marker("privacy_debug_logging") is not None
+    approval_marker = request.node.get_closest_marker("source_approval_probe")
+    approval_probe = dict(approval_marker.kwargs) if approval_marker else {} if fork_privacy else None
+    model_marker = request.node.get_closest_marker("source_model_probe")
+    queue_disabled = request.node.get_closest_marker("source_queue_disabled") is not None
+    with ExitStack() as cleanup:
+        start_source, _, source_request, model, runtime = cleanup.enter_context(
+            app_server(
+                tmp_path / "source",
+                observe_source=queue_disabled or any(
+                    request.node.get_closest_marker(marker) is not None
+                    for marker in ("source_create_counter", "source_history_gate", "source_queue_probe")
+                ),
+                fork_probe=fork_probe,
+                approval_probe=approval_probe,
+                model_probe=model_marker.args[0] if model_marker else None,
+                wait_probe=request.node.get_closest_marker("source_wait_probe") is not None,
+                question_probe=request.node.get_closest_marker("source_question_probe") is not None,
+                timed_questions=request.node.get_closest_marker("timed_questions") is not None,
+                queue_disabled=queue_disabled,
+            )
+        )
+        value = RustScenario(tmp_path, start_source, runtime, source_request, model)
+        if relay := request.node.get_closest_marker("relay_directory"):
+            value.configure_relay_directory(**relay.kwargs)
+        if request.node.get_closest_marker("host_metrics") is not None:
+            value.metrics_address = "127.0.0.1:19464"
+        if fork_privacy:
+            value.metrics_address = "127.0.0.1:19464"
+            config = value.config.read_text()
+            value.config.write_text(config.replace("log:\n  level: error", "log:\n  level: info", 1))
+        broker = shared_broker if shared_broker is not None else broker_control
+        value.broker = broker
+        value.tls_broker = None
+        tls = request.node.get_closest_marker("tls")
+        if tls is not None:
+            from tls_environment import TlsBroker, certificate
+
+            kind = tls.args[0] if tls.args else "server"
+            value.configure_tls(certificate(kind)["ca"])
+            if shared_broker is not None:
+                shared_broker.close()
+            value.tls_broker = TlsBroker(tmp_path / "tls-broker", cert=kind)
+            cleanup.callback(value.tls_broker.close)
+        cleanup.callback(value.close)
+        value.start_source()
+        value.start_access_process()
+        if value.tls_broker is not None:
+            value.tls_broker.start()
+        else:
+            broker.ensure_started()
+        value.wait_access_ready()
+        value.start_plugin()
+        yield value
+
+
+@pytest.fixture
+def rust_paired_device(rust_scenario):
+    return rust_scenario.pair()
+
+
+@pytest.fixture
+def rust_session_id(rust_scenario, rust_paired_device):
+    receipt = rust_paired_device.call(
+        "session", "create", "--host", rust_scenario.host
+    )["lifecycle_receipt"]
+    assert receipt["disposition"] == "READY"
+    return receipt["session_id"]

@@ -107,8 +107,8 @@ async fn a_channel_close_releases_its_watch() {
     .await;
     assert_eq!(
         check.error_code,
-        whalerein_proto::ErrorCode::NotFound as i32,
-        "the closed channel must not advertise a dead watch"
+        whalerein_proto::ErrorCode::Expired as i32,
+        "a missing observation on a visible session requires reattachment"
     );
 
     // No Hub restart: the reconnected channel can open a replacement watch.
@@ -637,6 +637,23 @@ async fn version_checks_follow_the_active_watch() {
     let before = query_host(&router, &mut device, "q-v-none", check()).await;
     assert_eq!(
         before.error_code,
+        whalerein_proto::ErrorCode::Expired as i32
+    );
+    let unknown = query_host(
+        &router,
+        &mut device,
+        "q-v-unknown",
+        RequestPayload {
+            payload: Some(request_payload::Payload::CheckVersions(
+                whalerein_proto::CheckVersions {
+                    session_id: crate::PublicSessionId::generate().as_str().to_owned(),
+                },
+            )),
+        },
+    )
+    .await;
+    assert_eq!(
+        unknown.error_code,
         whalerein_proto::ErrorCode::NotFound as i32
     );
 

@@ -11,21 +11,26 @@ export function apply(ctx, config = {}) {
   let closed = false
   let transport
   let sessions
-  const approval = createArbiter()
-  ctx.on('approval/request', approval.requestApproval, { global: true, prepend: true })
+  const mode = config.approvalMode ?? 'claim'
+  if (mode !== 'claim' && mode !== 'delegate') throw new RangeError('invalid approvalMode')
+  // Delegated approvals stay entirely in the local DSH approval chain.
+  const approval = mode === 'claim' ? createArbiter({ ttlMs: config.approvalTtlMs }) : null
+  if (approval) {
+    ctx.on('approval/request', approval.requestApproval, { global: true, prepend: true })
+  }
   let stopReady
   let starting
 
   async function start() {
     const identity = await createIdentity(ctx.get('profileContext'))
     if (closed) return
-    sessions = createSessions(ctx)
+    sessions = createSessions(ctx, { pendingQueueEnabled: config.pendingQueueEnabled })
     const attachments = createAttachments(ctx.get('attachments'))
     const methods = { ...sessions.methods, ...attachments }
     const capabilities = new Set([...sessions.capabilities, ...Object.keys(methods)])
     const features = { ...sessions.features, attachments: 'attachment.open' in attachments }
     if (features.attachments) capabilities.add('attachment')
-    if (typeof ctx.get('approval')?.request === 'function') {
+    if (approval && typeof ctx.get('approval')?.request === 'function') {
       for (const [method, callback] of Object.entries(approval.methods)) {
         methods[method] = callback
         capabilities.add(method)
@@ -44,7 +49,7 @@ export function apply(ctx, config = {}) {
     closed = true
     stopReady?.()
     await starting?.catch(() => {})
-    approval.close()
+    approval?.close()
     sessions?.close()
     await transport?.close()
   })

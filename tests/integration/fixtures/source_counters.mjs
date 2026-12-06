@@ -1,0 +1,78 @@
+// Observe the native boundary without recording session IDs or request arguments.
+import { appendFileSync, existsSync, unlinkSync } from 'node:fs';
+import { setTimeout as delay } from 'node:timers/promises';
+
+export const name = 'whalerein-source-counters';
+export const inject = ['sessionController'];
+
+export function apply(ctx) {
+  const file = process.env.WHALEREIN_FIXTURE_SOURCE_COUNTERS;
+  if (!file) throw new Error('Source counter path is required');
+  ctx.effect(() => {
+    const controller = ctx.sessionController;
+    const create = controller.create;
+    const list = controller.list;
+    const events = controller.events;
+    const state = controller.state;
+    const updateQueue = controller.updateQueue;
+    const failList = file + ".fail-list";
+    const holdHistory = file + ".hold-history";
+    appendFileSync(file, '', { mode: 0o600 });
+    const observedCreate = function (...args) {
+      appendFileSync(file, 'create\n');
+      return create.apply(this, args);
+    };
+    const observedList = function (...args) {
+      if (existsSync(failList)) {
+        unlinkSync(failList);
+        throw new Error('Fixture inventory read failed');
+      }
+      return list.apply(this, args);
+    };
+    const observedEvents = async function (query, signal) {
+      const page = await events.call(this, query, signal);
+      if (query?.throughSeq === undefined || query.beforeSeq !== undefined || !existsSync(holdHistory)) {
+        return page;
+      }
+      // Hold an already sampled opening page so live work starts while its
+      // client is still waiting for the anchored history baseline.
+      appendFileSync(file, 'history-held\n');
+      const deadline = Date.now() + 15_000;
+      while (existsSync(holdHistory)) {
+        if (Date.now() >= deadline) throw new Error('Fixture history gate timed out');
+        await delay(20, undefined, { signal });
+      }
+      return page;
+    };
+    controller.create = observedCreate;
+    controller.list = observedList;
+    controller.events = observedEvents;
+    const observedState = async function (...args) {
+      appendFileSync(file, 'read-state\n');
+      const value = await state.apply(this, args);
+      return existsSync(file + '.queue-idle') ? { ...value, running: false } : value;
+    };
+    const observedUpdate = async function (...args) {
+      appendFileSync(file, 'update-queue\n');
+      const gate = file + '.hold-promotion';
+      if (args[0]?.action?.kind === 'steer' && existsSync(gate)) {
+        appendFileSync(file, 'promotion-held\n');
+        const deadline = Date.now() + 15_000;
+        while (existsSync(gate)) {
+          if (Date.now() >= deadline) throw new Error('Fixture promotion gate timed out');
+          await delay(20);
+        }
+      }
+      return updateQueue.apply(this, args);
+    };
+    if (typeof state === 'function') controller.state = observedState;
+    if (typeof updateQueue === 'function') controller.updateQueue = observedUpdate;
+    return () => {
+      if (controller.create === observedCreate) controller.create = create;
+      if (controller.list === observedList) controller.list = list;
+      if (controller.events === observedEvents) controller.events = events;
+      if (controller.state === observedState) controller.state = state;
+      if (controller.updateQueue === observedUpdate) controller.updateQueue = updateQueue;
+    };
+  });
+}

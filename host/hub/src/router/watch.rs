@@ -1,0 +1,433 @@
+//! Admit one session watch and project fenced source events to public aliases.
+
+use std::sync::Arc;
+
+use tokio::sync::mpsc;
+
+use crate::adapter::WatchStream;
+use crate::error::{HubError, HubResult};
+use crate::registry::Registry;
+use crate::store::Store;
+use crate::types::{
+    DeviceId, Interests, NativeSessionId, OperationKind, PublicApprovalId, PublicQuestionId,
+    PublicSessionId, SourceEvent,
+};
+
+use super::{
+    error_kind, question_digest, routed_approval, AuthorityBinding, Grant, Hub, InstanceRow,
+    RoutedEvent, RoutedQuestion, SessionRow, WatchHandle,
+};
+
+struct WatchTarget {
+    binding: AuthorityBinding,
+    grant: Grant,
+    instance: InstanceRow,
+    session: SessionRow,
+}
+
+impl Hub {
+    pub(crate) fn check_watch_access(
+        &self,
+        device: &DeviceId,
+        session: &PublicSessionId,
+    ) -> HubResult<()> {
+        self.watch_target(device, session).map(|_| ())
+    }
+
+    fn watch_target(
+        &self,
+        device: &DeviceId,
+        public_session: &PublicSessionId,
+    ) -> HubResult<WatchTarget> {
+        self.ensure_open()?;
+        let binding = self.authority.require()?;
+        let grant = self.grants.authenticate(&binding, device)?;
+        if !grant.rights.allows(crate::types::Right::Watch) {
+            return Err(HubError::RightDenied);
+        }
+        let authority = binding.authority.as_str();
+        let session = self
+            .store
+            .session_by_public(authority, public_session.as_str())?
+            .ok_or(HubError::SessionNotFound)?;
+        if !session.active {
+            return Err(HubError::StaleTarget);
+        }
+        let instance = self
+            .store
+            .instance_by_public(authority, &session.agent_id)?
+            .ok_or(HubError::InstanceNotFound)?;
+        if !instance.checked {
+            return Err(HubError::NotChecked);
+        }
+        if session.incarnation != instance.incarnation {
+            return Err(HubError::StaleTarget);
+        }
+        if !self.inventory.is_visible(authority, &instance, &session)? {
+            return Err(HubError::ScopeDenied);
+        }
+        if !instance.capabilities.contains(&OperationKind::Watch) {
+            return Err(HubError::Unsupported);
+        }
+        Ok(WatchTarget {
+            binding,
+            grant,
+            instance,
+            session,
+        })
+    }
+
+    /// Open a scoped watch for one visible session.
+    ///
+    /// The caller owns the watch through its receiver. Drop the receiver to
+    /// stop forwarding events and release the source's watch permit, even
+    /// when the source has gone idle.
+    pub async fn watch(
+        &self,
+        device: &DeviceId,
+        public_session: &PublicSessionId,
+    ) -> HubResult<WatchHandle> {
+        let WatchTarget {
+            binding,
+            grant,
+            instance,
+            session,
+        } = self.watch_target(device, public_session)?;
+        let authority = binding.authority.as_str().to_owned();
+        let attached = self.registry.fence(
+            &binding.authority,
+            &instance.public_id,
+            &instance.incarnation,
+            instance.visibility_generation,
+        )?;
+        let watch_permit = self.isolation.begin_watch(&instance.public_id)?;
+        let native = NativeSessionId(session.native_id.clone());
+        let stream = attached
+            .connection
+            .watch(
+                &native,
+                Interests {
+                    conversation: true,
+                    questions: true,
+                    approvals: true,
+                },
+            )
+            .await
+            .map_err(|error| {
+                HubError::Adapter(format!("watch could not start ({})", error_kind(&error)))
+            })?;
+        let (sender, receiver) = mpsc::channel(self.isolation.config().event_buffer.max(1));
+        let authority_changes = self.authority_changes.subscribe();
+        let agent_changes = self.agent_changes.subscribe();
+        if !self.registry.is_publishable(
+            &authority,
+            &instance.public_id,
+            &instance.incarnation,
+            instance.visibility_generation,
+        ) {
+            return Err(HubError::StaleTarget);
+        }
+        let context = WatchContext {
+            store: self.store.clone(),
+            registry: self.registry.clone(),
+            authority,
+            grant_id: grant.grant_id.clone(),
+            instance: instance.public_id.clone(),
+            session: PublicSessionId::from_hex(&session.public_id)?,
+            native: session.native_id.clone(),
+            incarnation: instance.incarnation.clone(),
+            generation: instance.visibility_generation,
+        };
+        let baseline = stream.baseline.clone();
+        tokio::spawn(async move {
+            let _watch_permit = watch_permit;
+            forward_watch(stream, context, authority_changes, agent_changes, sender).await;
+        });
+        Ok(WatchHandle {
+            baseline,
+            events: receiver,
+        })
+    }
+}
+
+struct WatchContext {
+    store: Arc<Store>,
+    registry: Arc<Registry>,
+    authority: String,
+    grant_id: String,
+    instance: String,
+    session: PublicSessionId,
+    native: String,
+    incarnation: String,
+    generation: u64,
+}
+
+async fn forward_watch(
+    mut stream: WatchStream,
+    context: WatchContext,
+    mut authority_changes: tokio::sync::broadcast::Receiver<()>,
+    mut agent_changes: tokio::sync::broadcast::Receiver<String>,
+    sender: mpsc::Sender<RoutedEvent>,
+) {
+    loop {
+        // The receiver belongs to the transport watch. When it is dropped (a
+        // channel close, an explicit unwatch, a replacement watch, or a
+        // revocation) this task must stop even while the adapter stream is
+        // idle, otherwise the Isolation permit would outlive the watch.
+        let event = tokio::select! {
+            _ = sender.closed() => return,
+            // A switch invalidates every grant and alias captured by this
+            // watch. Report one explicit gap and stop before the adapter can
+            // deliver an event that belongs to the replaced authority.
+            _ = authority_changes.recv() => {
+                let _ = sender
+                    .send(RoutedEvent::Gap {
+                        instance: context.instance.clone(),
+                        reason: "authority_changed".into(),
+                    })
+                    .await;
+                return;
+            }
+            change = agent_changes.recv() => {
+                if matches!(change, Ok(ref agent_id) if agent_id != &context.instance)
+                    || context.registry.is_publishable(
+                        &context.authority, &context.instance, &context.incarnation, context.generation,
+                    )
+                {
+                    continue;
+                }
+                let _ = sender.send(RoutedEvent::Gap {
+                    instance: context.instance.clone(),
+                    reason: "agent_conflict".into(),
+                }).await;
+                return;
+            }
+            event = stream.events.recv() => event,
+        };
+        let Some(event) = event else {
+            return;
+        };
+        let grant_active = matches!(
+            context.store.grant_by_id(&context.authority, &context.grant_id),
+            Ok(Some(grant)) if grant.revoked_at.is_none()
+        );
+        if !grant_active
+            || !context.registry.is_publishable(
+                &context.authority,
+                &context.instance,
+                &context.incarnation,
+                context.generation,
+            )
+        {
+            let reason = if grant_active { "unshared" } else { "revoked" };
+            let _ = sender
+                .send(RoutedEvent::Gap {
+                    instance: context.instance.clone(),
+                    reason: reason.into(),
+                })
+                .await;
+            return;
+        }
+        let Some(routed) = map_event(&context, event) else {
+            continue;
+        };
+        match sender.try_send(routed) {
+            Ok(()) => {}
+            Err(mpsc::error::TrySendError::Full(_)) => {
+                // Bounded buffer: report one scoped gap instead of growing or
+                // replaying. Other instances have independent buffers.
+                if sender
+                    .send(RoutedEvent::Gap {
+                        instance: context.instance.clone(),
+                        reason: "overflow".into(),
+                    })
+                    .await
+                    .is_err()
+                {
+                    return;
+                }
+            }
+            Err(mpsc::error::TrySendError::Closed(_)) => return,
+        }
+    }
+}
+
+fn map_event(context: &WatchContext, event: SourceEvent) -> Option<RoutedEvent> {
+    match event {
+        SourceEvent::SessionUpserted(summary) => {
+            if summary.native_id.0 != context.native {
+                return None;
+            }
+            Some(RoutedEvent::SessionUpserted {
+                instance: context.instance.clone(),
+                session: context.session.clone(),
+                title: summary.title,
+                stale: false,
+            })
+        }
+        SourceEvent::SessionWithdrawn { native_id } => {
+            if native_id.0 != context.native {
+                return None;
+            }
+            Some(RoutedEvent::SessionWithdrawn {
+                instance: context.instance.clone(),
+                session: context.session.clone(),
+            })
+        }
+        SourceEvent::HistoryBatch {
+            session,
+            from,
+            messages,
+            cursor,
+        } => {
+            if session.0 != context.native {
+                return None;
+            }
+            Some(RoutedEvent::HistoryBatch {
+                session: context.session.clone(),
+                from,
+                messages,
+                cursor,
+            })
+        }
+        SourceEvent::HistoryReset { session, .. } => {
+            if session.0 != context.native {
+                return None;
+            }
+            // A native reason can contain product-specific data. The public
+            // reset tells clients to resynchronize without disclosing it.
+            Some(RoutedEvent::HistoryReset {
+                session: context.session.clone(),
+                reason: "source reset".into(),
+            })
+        }
+        SourceEvent::Live {
+            session,
+            attempt,
+            update,
+        } => {
+            if session.0 != context.native {
+                return None;
+            }
+            Some(RoutedEvent::Live {
+                session: context.session.clone(),
+                attempt,
+                update,
+            })
+        }
+        SourceEvent::ApprovalRequested(request) => {
+            if request.session.0 != context.native {
+                return None;
+            }
+            let alias = context
+                .store
+                .alias_approval(
+                    &context.authority,
+                    &registration_of(context)?,
+                    &context.incarnation,
+                    context.session.as_str(),
+                    &request,
+                )
+                .ok()?;
+            if alias.retired || !alias.active {
+                return None;
+            }
+            Some(RoutedEvent::ApprovalRequested {
+                instance: context.instance.clone(),
+                approval: routed_approval(alias, context.instance.clone()).ok()?,
+            })
+        }
+        SourceEvent::ApprovalResolved { native_id } => {
+            let alias = context
+                .store
+                .approval_by_native(
+                    &context.authority,
+                    &registration_of(context)?,
+                    &context.incarnation,
+                    &native_id,
+                )
+                .ok()??;
+            if alias.retired || !alias.active {
+                return None;
+            }
+            Some(RoutedEvent::ApprovalResolved {
+                approval: PublicApprovalId::from_hex(alias.public_id).ok()?,
+            })
+        }
+        SourceEvent::QuestionRequested(request) => {
+            if request.session.0 != context.native {
+                return None;
+            }
+            let alias = context
+                .store
+                .alias_question(
+                    &context.authority,
+                    &registration_of(context)?,
+                    &context.incarnation,
+                    context.session.as_str(),
+                    &request,
+                )
+                .ok()?;
+            if alias.retired || !alias.active {
+                return None;
+            }
+            let digest = question_digest(&alias.public_id, alias.version);
+            Some(RoutedEvent::QuestionRequested {
+                instance: context.instance.clone(),
+                question: RoutedQuestion {
+                    question_id: PublicQuestionId::from_hex(alias.public_id).ok()?,
+                    session: context.session.clone(),
+                    prompt: alias.prompt,
+                    options: alias.options,
+                    allows_free_text: alias.allows_free_text,
+                    answers: alias.answers,
+                    version: alias.version,
+                    expires_at_unix_ms: alias.expires_at_unix_ms,
+                    instance: context.instance.clone(),
+                    answered: alias.answered,
+                    digest_hex: digest,
+                },
+            })
+        }
+        SourceEvent::QuestionResolved { native_id } => {
+            let row = context
+                .store
+                .question_by_native(
+                    &context.authority,
+                    &registration_of(context)?,
+                    &context.incarnation,
+                    &native_id,
+                )
+                .ok()??;
+            if row.retired || !row.active {
+                return None;
+            }
+            Some(RoutedEvent::QuestionResolved {
+                question: PublicQuestionId::from_hex(row.public_id).ok()?,
+            })
+        }
+        SourceEvent::QueueChanged { session, entries } => {
+            if session.0 != context.native {
+                return None;
+            }
+            Some(RoutedEvent::QueueChanged {
+                session: context.session.clone(),
+                entries,
+            })
+        }
+        SourceEvent::Gap { .. } => Some(RoutedEvent::Gap {
+            instance: context.instance.clone(),
+            reason: "source_gap".into(),
+        }),
+    }
+}
+
+fn registration_of(context: &WatchContext) -> Option<String> {
+    Some(
+        context
+            .store
+            .session_by_public(&context.authority, context.session.as_str())
+            .ok()??
+            .registration,
+    )
+}

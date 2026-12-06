@@ -10,7 +10,7 @@ import { profileHash } from './identity.js'
 const KNOWN_METHODS = new Set([
   'session.list', 'session.state', 'session.history', 'session.watch', 'session.unwatch',
   'session.wait_state', 'model.list', 'model.read', 'queue.read', 'approval.list',
-  'approval.subscribe', 'approval.unsubscribe', 'question.list', 'attachment.open',
+  'approval.subscribe', 'approval.unsubscribe', 'question.list', 'question.content', 'attachment.open',
   'attachment.pull', 'attachment.close', ...FENCED_METHODS,
 ])
 const MAX_PENDING_BYTES = 2 * MAX_FRAME_BYTES
@@ -246,7 +246,7 @@ function serve(socket, { identity, methods, capabilities, features, token, initT
     // The ID is already bounded, so this fixed error fits and keeps correlation.
     enqueue({ line: line.length <= MAX_FRAME_BYTES + 1
       ? line
-      : frame({ id, error: { code: ERROR.LIMIT_EXCEEDED, message: 'limit_exceeded' } }),
+      : frame({ id, error: { code: ERROR.RESPONSE_TOO_LARGE, message: 'response_too_large' } }),
     })
   }
 

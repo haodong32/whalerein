@@ -7,6 +7,7 @@ import re
 import shlex
 from collections import Counter
 from pathlib import Path
+from tempfile import TemporaryDirectory
 
 from ..diagnostics import redact, sanitize
 from .coverage import CoverageResult
@@ -87,25 +88,35 @@ def collect(project, runner, execute=False, only=None, coverage=False):
         name_filter = name_pattern(name_filter, anchored=True)
     elif only and not any(only in str(path) for path in files):
         name_filter = name_pattern(only)
+    browser_coverage = coverage and project.coverage_source == "browser"
     flags = []
-    if coverage:
+    if coverage and not browser_coverage:
         script = json.loads(project.manifest.read_text()).get("scripts", {}).get("test", "")
         flags = [flag for flag in shlex.split(script) if flag.startswith("--test-coverage-")]
         flags = ["--experimental-test-coverage", *flags]
-    result = runner.run(
-        [
-            "node",
-            "--test",
-            *flags,
-            *(["--test-name-pattern", name_filter] if name_filter else []),
-            "--test-reporter",
-            str(reporter),
-            *map(str, files),
-        ],
-        project.path,
-        quiet=True,
-        timeout=1800,
-    )
+    browser_measurement = None
+    with TemporaryDirectory(prefix="whalerein-node-coverage-") as directory:
+        coverage_file = Path(directory) / "browser.json"
+        result = runner.run(
+            [
+                "node",
+                "--test",
+                *flags,
+                *(["--test-name-pattern", name_filter] if name_filter else []),
+                "--test-reporter",
+                str(reporter),
+                *map(str, files),
+            ],
+            project.path,
+            quiet=True,
+            env={"WHALEREIN_BROWSER_COVERAGE": str(coverage_file) if browser_coverage else ""},
+            timeout=1800,
+        )
+        if browser_coverage:
+            try:
+                browser_measurement = json.loads(coverage_file.read_text())
+            except (OSError, ValueError):
+                pass
     scope["exit_code"] = result.returncode
     if not result.ok:
         scope["errors"] = [sanitize(result.tail()) or "Native test execution failed"]
@@ -213,14 +224,29 @@ def collect(project, runner, execute=False, only=None, coverage=False):
     if coverage:
         measured = CoverageResult(project.name, "node", project.rel)
         measurements = [event["coverage"] for event in events if "coverage" in event]
-        if len(measurements) == 1:
+        if browser_coverage:
+            if isinstance(browser_measurement, dict):
+                total = browser_measurement.get("totalLineCount")
+                covered = browser_measurement.get("coveredLineCount")
+                if (
+                    type(total) is int
+                    and type(covered) is int
+                    and 0 <= covered <= total
+                    and total > 0
+                ):
+                    measured.total = total
+                    measured.covered = covered
+                    measured.percent = covered / total * 100
+            if measured.percent is None:
+                measured.error = "Missing or empty browser line coverage"
+        elif len(measurements) == 1:
             measured.percent = measurements[0]["coveredLinePercent"]
             measured.covered = measurements[0]["coveredLineCount"]
             measured.total = measurements[0]["totalLineCount"]
-            if not result.ok:
-                measured.error = "Coverage execution failed"
         else:
             measured.error = "Missing native Node coverage event"
+        if not result.ok:
+            measured.error = "Coverage execution failed"
         scope["coverage"].append({**measured.as_dict(), "unit": "lines", "phase": "test_execution"})
     scope["note"] += "Native Node test nodes (including parent tests), suites excluded."
     return scope

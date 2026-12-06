@@ -15,6 +15,9 @@ function text(value, limit) {
 }
 
 export function createArbiter({ ttlMs = 300_000 } = {}) {
+  if (!Number.isSafeInteger(ttlMs) || ttlMs < 1 || ttlMs > 2_147_483_647) {
+    throw new RangeError('approvalTtlMs must fit a positive Node.js timer')
+  }
   const pending = new Map()
   const recent = new Map()
   const subscriptions = new Map()

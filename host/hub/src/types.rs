@@ -179,6 +179,8 @@ pub enum OperationKind {
     ReadHistory,
     ReadMessageReply,
     ReadState,
+    Wait,
+    ReadModel,
     Watch,
     Send,
     Interrupt,
@@ -204,7 +206,9 @@ impl OperationKind {
             | Self::ListSessions
             | Self::ReadHistory
             | Self::ReadMessageReply
-            | Self::ReadState => Some(Right::Read),
+            | Self::ReadState
+            | Self::Wait
+            | Self::ReadModel => Some(Right::Read),
             Self::CreateSession => Some(Right::Command),
             Self::Watch => Some(Right::Watch),
             Self::Send
@@ -231,6 +235,8 @@ impl OperationKind {
             Self::ReadHistory => "read_history",
             Self::ReadMessageReply => "read_message_reply",
             Self::ReadState => "read_state",
+            Self::Wait => "wait",
+            Self::ReadModel => "read_model",
             Self::Watch => "watch",
             Self::Send => "send",
             Self::Interrupt => "interrupt",
@@ -455,6 +461,9 @@ pub struct NativeAttachmentRef {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct HistoryPage {
     pub messages: Vec<HistoryMessage>,
+    /// Source head at this read's fixed cut, distinct from the older-page token.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub head_cursor: Option<HistoryCursor>,
     pub next_cursor: Option<HistoryCursor>,
     pub complete: bool,
 }
@@ -466,6 +475,38 @@ pub struct RuntimeState {
     pub turn: Option<NativeTurnId>,
     pub selected_model: Option<String>,
     pub selected_effort: Option<String>,
+    /// Sources that can distinguish recorded, pending and default choices
+    /// report the projection separately from the effective runtime label.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model_read: Option<SessionModel>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct WaitState {
+    pub active: bool,
+    pub running: bool,
+    pub queue_available: bool,
+    pub pending_input: Vec<WaitInput>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WaitInput {
+    Approval,
+    Question,
+    Other,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WaitReason {
+    Idle,
+    InputRequired,
+    Timeout,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct WaitObservation {
+    pub reason: WaitReason,
+    pub state: WaitState,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -592,6 +633,8 @@ pub enum NativeCommand {
         session: NativeSessionId,
         turn: Option<NativeTurnId>,
     },
+    /// A confirmed fork must return the child's exact native session ID in
+    /// `Receipt::native_receipt` so the Hub can register and route to it.
     Fork {
         session: NativeSessionId,
         from_turn: Option<NativeTurnId>,
@@ -632,6 +675,34 @@ pub enum NativeCommand {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ModelChoice {
+    pub provider: String,
+    pub model: String,
+    pub effort: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SessionModel {
+    pub pending: Option<ModelChoice>,
+    pub last_used: Option<ModelChoice>,
+    pub default_selection: Option<ModelChoice>,
+    #[serde(default)]
+    pub default_is_fallback: bool,
+    pub next: Option<ModelChoice>,
+    #[serde(default)]
+    pub pending_known: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ModelSelectionReceipt {
+    pub provider: String,
+    pub model: String,
+    pub effort: Option<String>,
+    pub effect_scope: String,
+    pub default_persistence: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Receipt {
     pub native_receipt: String,
     /// Native identity of the message this command produced, when the source
@@ -644,6 +715,10 @@ pub struct Receipt {
     /// Content projection that owns the message identity.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub projection_id: Option<String>,
+    /// Selection proven at the mutation boundary, before another caller can
+    /// change the effective model. Recovery carries this same evidence.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model_selection: Option<Box<ModelSelectionReceipt>>,
 }
 
 impl Receipt {
@@ -653,6 +728,7 @@ impl Receipt {
             message_id: None,
             source_locator: None,
             projection_id: None,
+            model_selection: None,
         }
     }
 
@@ -726,6 +802,7 @@ pub enum RejectCode {
     NotFound,
     ProtocolMismatch,
     InvalidRequest,
+    PayloadTooLarge,
     Internal,
 }
 
@@ -741,6 +818,7 @@ impl RejectCode {
             Self::NotFound => "not_found",
             Self::ProtocolMismatch => "protocol_mismatch",
             Self::InvalidRequest => "invalid_request",
+            Self::PayloadTooLarge => "payload_too_large",
             Self::Internal => "internal",
         }
     }
@@ -1011,6 +1089,7 @@ mod tests {
             (OperationKind::ReadHistory, "read_history"),
             (OperationKind::ReadMessageReply, "read_message_reply"),
             (OperationKind::ReadState, "read_state"),
+            (OperationKind::ReadModel, "read_model"),
             (OperationKind::Watch, "watch"),
             (OperationKind::Send, "send"),
             (OperationKind::Interrupt, "interrupt"),

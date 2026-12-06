@@ -24,6 +24,12 @@ function request(signal) {
   }
 }
 
+test('rejects invalid approval timers before installing the arbiter', () => {
+  for (const ttlMs of [0, 1.5, 2_147_483_648]) {
+    assert.throws(() => createArbiter({ ttlMs }), RangeError)
+  }
+})
+
 test('settles two remote decisions once and reports the correlated audit ID', async () => {
   const arbiter = createArbiter()
   const a = consumer()

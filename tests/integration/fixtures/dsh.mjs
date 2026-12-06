@@ -242,12 +242,8 @@ createInterface({input:process.stdin}).on('line',async line=>{
     else if(method==='set_questions_enabled') { adapter.behavior.questions=text!==false; adapter.behavior.questionsOpen=text!==false; value=true }
     else if(method==='request_question') { adapter.setFixtureQuestion(session_id,{callId:'fixture-call',state:'continued',questions:[{id:'q1',question:'Fixture question',options:[{label:'Yes'},{label:'No'}]}]}); value=true }
     else if(method==='request_question_open') { adapter.setFixtureQuestion(session_id,{callId:'fixture-call',state:'open',questions:[{id:'q1',question:'Fixture question',options:[{label:'Yes'},{label:'No'}]}]}); value=true }
-    else if(method==='request_question_pages') { adapter.setFixtureQuestions(session_id,['first','second'].map(callId => ({callId,state:'continued',questions:[{id:'q1',question:'x'.repeat(9*1024*1024)}]}))); value=true }
     else if(method==='request_question_custom') { adapter.setFixtureQuestion(session_id,{callId:'custom-call',state:'continued',questions:[{id:'q1',question:text}]}); value=true }
     else if(method==='request_question_unanswerable') { adapter.setFixtureQuestion(session_id,{callId:'answered-call',state:'reply_queued',questions:[{id:'q1',question:'Fixture answered question'}]}); value=true }
-    else if(method==='append_question_page') { adapter.appendFixtureQuestion(session_id,{callId:text,state:'continued',questions:[{id:'q1',question:'x'.repeat(9*1024*1024)}]}); value=true }
-    else if(method==='remove_question_page') { adapter.removeFixtureQuestion(session_id,text); value=true }
-    else if(method==='request_question_oversized') { adapter.setFixtureQuestion(session_id,{callId:'oversized',state:'continued',questions:[{id:'q1',question:'x'.repeat(17*1024*1024)}]}); value=true }
     else if(method==='hold_question_answer') { adapter.holdFixtureQuestion(session_id); value=true }
     else if(method==='release_question_answer') { adapter.releaseFixtureQuestionHold(session_id); value=true }
     else if(method==='question_answer_waiting') value=adapter.fixtureQuestionWaiting(session_id)

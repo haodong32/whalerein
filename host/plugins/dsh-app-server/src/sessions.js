@@ -1,15 +1,14 @@
 import { randomUUID } from 'node:crypto'
 
-import { ERROR, MAX_FRAME_BYTES, rpcError } from './constants.js'
+import { ERROR, rpcError } from './constants.js'
 import { createQuestions } from './questions.js'
+import { createSessionWatches } from './session-watches.js'
 import {
-  addressOf, callSignal, cursorFor, fingerprint, nativeError, normalizeSelection,
+  PAGE_BUDGET, addressOf, callSignal, cursorFor, fingerprint, nativeError, normalizeSelection,
   optionalNumber, readCursor, requiredString, sessionIdOf,
 } from './session-values.js'
 
 const MAX_PAGE = 500
-const PAGE_BUDGET = MAX_FRAME_BYTES - 16 * 1024
-const MAX_WATCHES_PER_CLIENT = 64
 const MODEL_EFFECT = 'session_and_source_default_attempt'
 
 function pageLimit(params) {
@@ -50,16 +49,27 @@ function boundedItems(items, { fromEnd = false } = {}) {
   return fromEnd ? items.slice(items.length - index) : items.slice(0, index)
 }
 
-export function createSessions(ctx) {
+function sessionSummary(row) {
+  // Clients building the session directory need the title. Including all
+  // projections would let one pending question block the whole inventory.
+  return {
+    sessionId: row.sessionId,
+    updatedAt: row.updatedAt,
+    cwd: row.cwd,
+    projections: { values: { title: row.projections?.values?.title } },
+  }
+}
+
+export function createSessions(ctx, { pendingQueueEnabled = true } = {}) {
   const controller = ctx.get?.('sessionController') ?? ctx.sessionController
-  const capabilities = []
   const methods = {}
-  const watches = new WeakMap()
   const waits = new WeakMap()
   const queueOperations = new Map()
-  const watchEpoch = randomUUID()
 
+  // Method presence also determines the advertised capabilities. Bind native
+  // operations only when all of their dependencies are available in this profile.
   function bind(name, requirements, run) {
+    if (!pendingQueueEnabled && name.startsWith('queue.')) return
     if (!requirements.every(method => typeof controller?.[method] === 'function')) return
     methods[name] = async (params, client) => {
       try {
@@ -87,7 +97,8 @@ export function createSessions(ctx) {
       if (inventory !== expected) throw rpcError(ERROR.GUARD_MISMATCH, 'session inventory changed')
       offset = start
     }
-    const page = boundedItems(items.slice(offset, offset + limit))
+    const window = items.slice(offset, offset + limit)
+    const page = boundedItems(params.summary_only === true ? window.map(sessionSummary) : window)
     const next = offset + page.length
     return {
       items: page,
@@ -138,13 +149,41 @@ export function createSessions(ctx) {
     const sessionId = sessionIdOf(params)
     const maxMessages = pageLimit(params)
     const address = addressOf(sessionId)
-    let throughSeq
+    let throughSeq = optionalNumber(params.through_seq, 'history cut', { min: -1 })
+    if (params.after_seq !== undefined) {
+      const afterSeq = optionalNumber(params.after_seq, 'after_seq', { min: -1 })
+      if (params.cursor !== undefined) {
+        throw rpcError(ERROR.INVALID_PARAMS, 'forward history cannot use an older-page cursor')
+      }
+      // Native history reads backwards. Bound the native cut by the number
+      // of sequence positions to recover so a dense range cannot omit its
+      // earliest events. Keep the original head fixed across all pages.
+      const atHead = await controller.events({ address, throughSeq, maxMessages: 1 }, client.signal)
+      const head = atHead.cursor
+      if (afterSeq > head) throw rpcError(ERROR.INVALID_PARAMS, 'history position exceeds the cut')
+      const scanEnd = afterSeq + Math.min(maxMessages, head - afterSeq)
+      const page = await controller.events({ address, throughSeq: scanEnd, maxMessages }, client.signal)
+      const events = page.records.map(record => record.event).filter(event => event.seq > afterSeq)
+      const bounded = boundedItems(events)
+      const end = bounded.length === events.length ? scanEnd : bounded.at(-1).seq
+      return {
+        events: bounded,
+        head_seq: head,
+        ...(end < head ? { next_cursor: `seq:${end}` } : {}),
+        has_more: end < head,
+      }
+    }
     let beforeSeq
+    // Keep the original native cut on continuation so new events cannot move
+    // older entries between pages while the client is reading backwards.
     if (params.cursor !== undefined) {
       const [kind, owner, through, before] = readCursor(params.cursor)
       if (kind !== 'history' || owner !== sessionId || through === undefined || before === undefined ||
           optionalNumber(before, 'cursor position') > optionalNumber(through, 'cursor cut')) {
         throw rpcError(ERROR.INVALID_PARAMS, 'invalid history cursor')
+      }
+      if (throughSeq !== undefined && throughSeq !== through) {
+        throw rpcError(ERROR.INVALID_PARAMS, 'history cut does not match continuation')
       }
       throughSeq = through
       beforeSeq = before
@@ -158,6 +197,7 @@ export function createSessions(ctx) {
     }
     return {
       events,
+      head_seq: throughSeq ?? page.cursor,
       ...(hasMore ? { next_cursor: cursorFor(['history', sessionId, throughSeq ?? page.cursor, events[0].seq]) } : {}),
       has_more: hasMore,
     }
@@ -201,9 +241,11 @@ export function createSessions(ctx) {
 
   bind('session.wait', ['wait'], async (params, client) => {
     const sessionId = sessionIdOf(params)
+    const waitId = params.wait_id === undefined ? '' : requiredString(params.wait_id, 'wait_id')
+    const key = JSON.stringify([sessionId, waitId])
     let pending = waits.get(client)
     if (!pending) waits.set(client, pending = new Map())
-    if (pending.has(sessionId)) throw rpcError(ERROR.LIMIT_EXCEEDED, 'wait already open for session')
+    if (pending.has(key) || pending.size >= 64) throw rpcError(ERROR.LIMIT_EXCEEDED, 'wait limit exceeded')
     const request = {
       sessionId,
       timeoutMs: optionalNumber(params.timeout_ms, 'timeout_ms', { min: 1, max: 60_000 }),
@@ -211,97 +253,29 @@ export function createSessions(ctx) {
       maxMessages: optionalNumber(params.limit, 'limit', { min: 1, max: MAX_PAGE }),
     }
     const stop = new AbortController()
-    pending.set(sessionId, stop)
+    pending.set(key, stop)
     try {
       return await controller.wait(request, callSignal(client, stop))
     } finally {
-      pending.delete(sessionId)
+      pending.delete(key)
     }
   })
 
   bind('session.wait_state', ['state'], readState)
 
   bind('session.cancel_wait', ['wait'], (params, client) => {
-    const stop = waits.get(client)?.get(sessionIdOf(params))
+    const waitId = params.wait_id === undefined ? '' : requiredString(params.wait_id, 'wait_id')
+    const stop = waits.get(client)?.get(JSON.stringify([sessionIdOf(params), waitId]))
     if (!stop || stop.signal.aborted) return { outcome: 'not_pending' }
     stop.abort()
     return { outcome: 'cancelled' }
   })
 
-  bind('session.watch', ['follow'], async (params, client) => {
-    const sessionId = sessionIdOf(params)
-    const fromSeq = optionalNumber(params.from_seq, 'from_seq')
-    let subscriptions = watches.get(client)
-    if (!subscriptions) watches.set(client, subscriptions = new Map())
-    if (subscriptions.size >= MAX_WATCHES_PER_CLIENT) {
-      throw rpcError(ERROR.LIMIT_EXCEEDED, 'watch limit exceeded')
-    }
-    const id = randomUUID()
-    const stop = new AbortController()
-    const signal = callSignal(client, stop)
-    const iterator = controller.follow({
-      address: addressOf(sessionId),
-      maxMessages: 100,
-      ...(params.interests?.conversation === false ? {} : { assistantStream: true }),
-    }, signal)[Symbol.asyncIterator]()
-    const close = () => {
-      subscriptions.delete(id)
-      client.cleanups.delete(close)
-      stop.abort()
-    }
-    subscriptions.set(id, close)
-    client.cleanups.add(close)
-    let snapshot
-    try {
-      const opening = await iterator.next()
-      if (opening.done || opening.value?.type !== 'snapshot' || !Number.isSafeInteger(opening.value.cursor)) {
-        throw rpcError(ERROR.UNAVAILABLE, 'native watch opening missing')
-      }
-      snapshot = opening.value
-    } catch (error) {
-      close()
-      await iterator.return?.()
-      throw error
-    }
-    let seq = snapshot.cursor
-    const publish = event => client.notify('session.event', { watch_id: id, session_id: sessionId, seq, event })
-    const gap = reason => client.notify('session.gap', { watch_id: id, session_id: sessionId, reason, latest_seq: seq })
-    // Give the RPC transport the watch ID before emitting a frame for it.
-    setImmediate(async () => {
-      try {
-        if (signal.aborted) return
-        const firstSeq = snapshot.records?.[0]?.event?.seq ?? seq
-        if (fromSeq !== undefined && (fromSeq > seq || (snapshot.hasMore && fromSeq < firstSeq - 1))) {
-          gap('resume_unavailable')
-        }
-        if (Buffer.byteLength(JSON.stringify(snapshot)) > PAGE_BUDGET) {
-          gap('snapshot_too_large')
-        } else {
-          publish(snapshot)
-        }
-        for await (const event of iterator) {
-          if (event.type === 'event') seq = event.event.seq
-          if (Buffer.byteLength(JSON.stringify(event)) > PAGE_BUDGET) {
-            gap('event_too_large')
-          } else {
-            publish(event)
-          }
-        }
-        if (!signal.aborted) gap('native_watch_closed')
-      } catch {
-        if (!signal.aborted) gap('native_watch_unavailable')
-      } finally {
-        close()
-        await iterator.return?.().catch(() => {})
-      }
-    })
-    return { watch_id: id, baseline_seq: seq, live_epoch: watchEpoch }
-  })
-
-  bind('session.unwatch', ['follow'], (params, client) => {
-    watches.get(client)?.get(requiredString(params.watch_id, 'watch_id'))?.()
-    return { ok: true }
-  })
+  if (typeof controller?.follow === 'function') {
+    const { watch, unwatch } = createSessionWatches(controller)
+    bind('session.watch', [], watch)
+    bind('session.unwatch', [], unwatch)
+  }
 
   bind('model.list', ['modelCatalog'], async () => {
     const catalog = await controller.modelCatalog()
@@ -342,11 +316,29 @@ export function createSessions(ctx) {
   })
 
   bind('model.select', ['selectModel'], async params => {
+    const sessionId = sessionIdOf(params)
+    const provider = requiredString(params.provider, 'provider')
+    const model = requiredString(params.model, 'model')
+    const reasoningEffort = params.effort === undefined ? undefined : requiredString(params.effort, 'effort')
+    // A reported provider failure can be rejected before calling selectModel.
+    // An unavailable catalog alone does not establish whether the choice works.
+    const catalog = await Promise.resolve().then(() => controller.modelCatalog?.()).catch(() => null)
+    if (catalog?.failures?.some(failure => failure.id === provider)) {
+      throw rpcError(ERROR.INVALID_PARAMS, 'model provider is unavailable')
+    }
+    // The source reports both missing choices and provider outages as
+    // model-unavailable. A complete catalog can prove invalid input before
+    // attempting the mutation.
+    if (Array.isArray(catalog?.groups) && (catalog.failures?.length ?? 0) === 0 &&
+        !(catalog.default?.provider === provider && catalog.default?.model === model) &&
+        !catalog.groups.some(group => group.id === provider && group.models.some(item => item.id === model))) {
+      throw rpcError(ERROR.INVALID_PARAMS, 'unknown model selection')
+    }
     const value = await controller.selectModel({
-      sessionId: sessionIdOf(params),
-      provider: requiredString(params.provider, 'provider'),
-      model: requiredString(params.model, 'model'),
-      ...(params.effort === undefined ? {} : { reasoningEffort: requiredString(params.effort, 'effort') }),
+      sessionId,
+      provider,
+      model,
+      ...(reasoningEffort === undefined ? {} : { reasoningEffort }),
     })
     return {
       selected: normalizeSelection(value.selected),
@@ -356,9 +348,9 @@ export function createSessions(ctx) {
   })
 
   async function readQueue(sessionId, signal) {
-    const { queue } = await nativeState(sessionId, signal)
+    const { queue, running } = await nativeState(sessionId, signal)
     if (!Array.isArray(queue)) throw rpcError(ERROR.UNAVAILABLE, 'session queue is unavailable')
-    return { items: queue, version: fingerprint(queue) }
+    return { items: queue, version: fingerprint(queue), running }
   }
 
   bind('queue.read', ['state', 'updateQueue'], (params, client) => readQueue(sessionIdOf(params), client.signal))
@@ -371,6 +363,8 @@ export function createSessions(ctx) {
     const action = op === 'edit'
       ? { kind: 'edit', content: contentParts(params.content, [], { textOnly: true }) }
       : { kind: op === 'promote' ? 'steer' : op }
+    // Serialize the version check, mutation and receipt read across RPC clients
+    // for this session. Native DSH actions can still change the queue independently.
     const previous = queueOperations.get(sessionId) ?? Promise.resolve()
     const operation = previous.catch(() => {}).then(async () => {
       client.signal.throwIfAborted()
@@ -380,6 +374,9 @@ export function createSessions(ctx) {
       }
       if (!before.items.some(item => item.id === itemId)) {
         throw rpcError(ERROR.NOT_FOUND, 'queue item is no longer pending')
+      }
+      if (op === 'promote' && before.running !== true) {
+        throw rpcError(ERROR.GUARD_MISMATCH, 'queue promotion requires a running turn')
       }
       client.signal.throwIfAborted()
       const value = await controller.updateQueue({ sessionId, itemId, action })
@@ -399,9 +396,12 @@ export function createSessions(ctx) {
     bind(name, [], run)
   }
 
-  for (const group of ['session', 'model', 'queue', 'question']) {
-    if (Object.keys(methods).some(method => method.startsWith(`${group}.`))) capabilities.push(group)
-  }
+  const registered = Object.keys(methods)
+  const capabilities = ['session', 'model', 'queue', 'question'].filter(group =>
+    registered.some(method => method.startsWith(`${group}.`)))
+  if (methods['session.wait']) capabilities.push('session.wait_ids')
+  if (methods['session.history']) capabilities.push('session.history_forward')
+  if (methods['question.answer']) capabilities.push('question.answer_admission', 'question.list_stamp')
   const live = Boolean(methods['session.watch'])
   return {
     methods,

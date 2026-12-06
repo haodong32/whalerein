@@ -1,0 +1,135 @@
+// Submit native questions with a local provider that stays active until the
+// App Server resolves the question or aborts the original caller.
+import { appendFileSync, existsSync, readFileSync, unlinkSync, writeFileSync } from 'node:fs';
+
+export const name = 'whalerein-question-probe';
+export const inject = ['sessionController', 'agents', 'userQuestions'];
+
+const custom = { selected: [], custom: 'Fixture custom' };
+const choices = {
+  unknown: { selected: ['Unknown'] },
+  duplicate: { selected: ['Yes', 'Yes'] },
+  multiple: { selected: ['Yes', 'No'] },
+  custom,
+  'approval-custom': custom,
+};
+
+export function apply(ctx) {
+  const marker = process.env.WHALEREIN_FIXTURE_QUESTION_PROBE;
+  const controller = ctx.sessionController;
+  const state = controller.state;
+  const attachWait = ctx.userQuestions.attachWait;
+  const answer = ctx.userQuestions.answer;
+  const stop = new AbortController();
+  const requests = new WeakMap();
+  function waitForCancellation(signal) {
+    signal.throwIfAborted();
+    return new Promise((_, reject) => {
+      signal.addEventListener('abort', () => reject(signal.reason), { once: true });
+    });
+  }
+
+  ctx.userQuestions.attachWait = function (agent, callId, signal) {
+    appendFileSync(marker + '.answer-calls', 'open\n', { mode: 0o600 });
+    const facts = requests.get(agent);
+    if (facts) facts.nativeClaims++;
+    const iterator = attachWait.call(this, agent, callId, signal);
+    const held = marker + '.claim-held';
+    if (!existsSync(marker + '.hold-claim')) return iterator;
+    // Hold only after taking the actual native claim, so a cancelled remote
+    // command has to release the source's waiter.
+    return (async function* () {
+      try {
+        const first = await iterator.next();
+        if (first.done) return;
+        writeFileSync(held, '', { mode: 0o600 });
+        await waitForCancellation(signal);
+        yield first.value;
+      } finally {
+        if (existsSync(held)) unlinkSync(held);
+        await iterator.return?.();
+      }
+    })();
+  };
+  ctx.userQuestions.answer = function (...args) {
+    appendFileSync(marker + '.answer-calls', 'continued\n', { mode: 0o600 });
+    return answer.apply(this, args);
+  };
+  const dispose = ctx.on('user-questions/request', (request, next) => {
+    const facts = requests.get(request.agent);
+    if (!facts || request.questions?.[0]?.id !== facts.firstId) return next();
+    facts.localCalls++;
+    if (facts.shape) {
+      return Promise.resolve({ answers: [{ id: request.questions[0].id, ...choices[facts.shape] }] });
+    }
+    return new Promise((_, reject) => {
+      function aborted() {
+        facts.localAborted++;
+        reject(request.signal.reason);
+      }
+      if (request.signal.aborted) aborted();
+      else request.signal.addEventListener('abort', aborted, { once: true });
+    });
+  }, { global: true, prepend: true });
+
+  controller.state = async function (...args) {
+    const continuedFile = marker + '.continued-answer';
+    if (existsSync(continuedFile)) {
+      const shape = readFileSync(continuedFile, 'utf8');
+      unlinkSync(continuedFile);
+      const agent = ctx.agents.get(args[0].sessionId);
+      const [question] = ctx.userQuestions.continued(agent);
+      const answer = { answers: [{ id: question.questions[0].id, ...choices[shape] }] };
+      const accepted = ctx.userQuestions.answer(agent, question.callId, answer);
+      writeFileSync(marker + '.continued-facts', JSON.stringify({ accepted }), { mode: 0o600 });
+    }
+    const kindFile = marker + '.ask';
+    if (existsSync(kindFile)) {
+      const { kind, shape, prompts, expected } = JSON.parse(readFileSync(kindFile, 'utf8'));
+      unlinkSync(kindFile);
+      const agent = ctx.agents.get(args[0].sessionId);
+      const facts = { shape, firstId: prompts?.[0]?.id ?? 'fixture-context', localCalls: 0, localAborted: 0, nativeClaims: 0 };
+      requests.set(agent, facts);
+      const intent = kind === 'approval'
+        ? { kind, approve: 'Allow', reject: 'Deny', subject: { name: 'Fixture' },
+            display: { question: { en: 'Fixture display' } } }
+        : { kind: 'plan-review', approve: 'Allow', callId: 'plan-call' };
+      const question = {
+        id: 'fixture-context',
+        question: 'Fixture',
+        detail: 'Fixture detail',
+        header: 'Fixture header',
+        options: [
+          { label: 'Allow', description: 'Allow fixture' },
+          { label: 'Deny', description: 'Deny fixture' },
+        ],
+        intent,
+      };
+      function complete(answers = []) {
+        requests.delete(agent);
+        const [answer] = answers;
+        const result = shape
+          ? { accepted: Boolean(answer), selectedCount: answer?.selected.length, customPresent: answer?.custom !== undefined }
+          : { selected: answer?.selected[0] ?? null, localCalls: facts.localCalls,
+              localAborted: facts.localAborted, nativeClaims: facts.nativeClaims };
+        if (expected) result.answersMatch = JSON.stringify(answers) === JSON.stringify(expected);
+        writeFileSync(marker + '.facts', JSON.stringify(result), { mode: 0o600 });
+      }
+      if (shape) {
+        question.options = [{ label: 'Yes' }, { label: 'No' }];
+        question.intent = shape === 'approval-custom' ? { kind: 'approval', approve: 'Yes', reject: 'No' } : undefined;
+      }
+      const request = { agent, signal: stop.signal, questions: prompts ?? [question] };
+      void ctx.userQuestions.ask(request).then(result => complete(result.answers), () => complete());
+    }
+    return state.apply(this, args);
+  };
+  writeFileSync(marker + '.ready', '', { mode: 0o600 });
+  return () => {
+    stop.abort();
+    dispose();
+    controller.state = state;
+    ctx.userQuestions.attachWait = attachWait;
+    ctx.userQuestions.answer = answer;
+  };
+}

@@ -3,7 +3,7 @@
 
 use std::path::{Path, PathBuf};
 use std::sync::atomic::AtomicBool;
-#[cfg(any(test, feature = "test-support"))]
+#[cfg(test)]
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::Duration;
@@ -18,18 +18,15 @@ use super::config::{ConfigStore, PersistedConfig};
 use super::error::{CoreError, CoreResult};
 use super::instance::{ClientConfig, ClientService, Instance, InstanceSecrets};
 use super::types::{
-    ApprovalInfo, CommandHandle, CreateSessionInput, DeliveryMode, DoctorReport, ExportManifest,
-    HostCapabilities, HostInfo, ModelCatalog, ModelChoice, ModelSelectionReceipt, OnlineStatus,
+    ApprovalInfo, CommandHandle, CreateSessionInput, DeliveryMode, HostCapabilities, HostInfo,
+    LifecycleReceipt, ModelCatalog, ModelChoice, ModelSelectionReceipt, OnlineStatus,
     PairingOutcome, PairingPrompt, PendingCommand, PendingQueue, PendingQueueAction,
     QuestionAnswer, QuestionBatchInfo, QuestionPageInfo, QuestionPhase, RevocationOutcome,
     RevocationRetention, RuntimeSnapshot, SessionList, SessionModel, SessionSummary, SourceCatalog,
     SourceInstance,
 };
 use crate::access::{AccessClient, HostDirectoryPreview, MqttSettings};
-use crate::api::{
-    Cancellation, ConnectionSnapshot, DiagnosticExportMode, DiagnosticExportTarget,
-    DiagnosticsSnapshot,
-};
+use crate::api::{Cancellation, ConnectionSnapshot};
 use crate::cache::Cache;
 use crate::commands::CommandService;
 use crate::diagnostics;
@@ -46,6 +43,8 @@ use crate::sync::SyncService;
 
 mod account_session;
 pub(super) mod cloud_pairing;
+mod diagnostic_capture;
+use diagnostic_capture::DiagnosticCapture;
 #[cfg(test)]
 mod legacy_profile_fixture;
 pub(crate) mod revoked_commands;
@@ -162,17 +161,6 @@ fn wire_question_phase(phase: QuestionPhase) -> i32 {
         QuestionPhase::Settled => whalerein_proto::QuestionPhase::QuestionSettled as i32,
         QuestionPhase::ReplyQueued => whalerein_proto::QuestionPhase::QuestionReplyQueued as i32,
     }
-}
-
-/// One redacted capture plus the Host whose runtime facts it includes.
-///
-/// The capture is keyed by Host so a later request for a different Host cannot
-/// reuse a previous Host's runtime view, and a local-only capture (no Host
-/// query) cannot satisfy a Host-aware request.
-struct DiagnosticCapture {
-    /// `Some` only when this capture queried that Host's runtime snapshot.
-    host_id: Option<String>,
-    snapshot: Arc<DiagnosticsSnapshot>,
 }
 
 #[derive(Clone)]
@@ -3269,7 +3257,43 @@ impl Core {
 
     async fn fork_session_receipt(&self, key: &SessionKey) -> CoreResult<CommandHandle> {
         self.authorized_session(key)?;
-        if !self.session_agent_capabilities(key).await?.session_fork {
+        let agent = match self.required_session_agent(key).await {
+            Ok(agent) => agent,
+            Err(error) if error.code() == "not_found" => {
+                // The authorized Host proved the parent is missing before a
+                // command existed. Preserve the lifecycle reason without
+                // minting a request or claiming a child.
+                return Ok(CommandHandle {
+                    request_id: String::new(),
+                    command_id: String::new(),
+                    status: OnlineStatus::Failed,
+                    message_id: None,
+                    delivery_id: None,
+                    model_selection: None,
+                    lifecycle_receipt: Some(LifecycleReceipt {
+                        session_id: String::new(),
+                        parent_session_id: None,
+                        operation: "fork".into(),
+                        disposition: "FAILED".into(),
+                        warning_code: None,
+                        operation_id: None,
+                        phase: Some("PREFLIGHT".into()),
+                        reason_code: Some("SOURCE_NOT_FOUND".into()),
+                        retryable: false,
+                        reconcile_mode: None,
+                        reconcile_key: Some(key.session_id.clone()),
+                        warning_detail: None,
+                    }),
+                    question_receipt: None,
+                });
+            }
+            Err(error) => return Err(error),
+        };
+        if !self
+            .agent_capabilities(&key.host_id, &agent)
+            .await?
+            .session_fork
+        {
             return Err(CoreError::Unsupported);
         }
         let host = key.host_id.as_str();
@@ -3793,11 +3817,12 @@ impl Core {
             .phase_value()
             .filter(|phase| phase.is_answerable())
             .ok_or_else(|| CoreError::InvalidInput("question phase is not answerable".into()))?;
-        if !batch.answerable
-            || batch.content_unavailable
-            || batch.source_epoch.is_empty()
-            || batch.digest.len() != 32
-        {
+        if batch.content_unavailable {
+            return Err(CoreError::payload_too_large(
+                "Question detail exceeds the transport budget.",
+            ));
+        }
+        if !batch.answerable || batch.source_epoch.is_empty() || batch.digest.len() != 32 {
             return Err(CoreError::InvalidInput(
                 "question guard is unavailable".into(),
             ));
@@ -3935,7 +3960,19 @@ impl Core {
             // ids. Re-read the live approval and verify the public v2 digest
             // against the reviewed facts before any decision is dispatched.
             // The legacy reviewed-facts digest is never accepted here.
-            let current = self.get_approval(host_id, approval_id).await?;
+            let current = match self.get_approval(host_id, approval_id).await {
+                Ok(current) => current,
+                // A route may have been replaced since the card was read.
+                // Treat a missing live target as a refusal, before submitting
+                // a decision that could be mistaken for an uncertain command.
+                Err(error) if error.code() == "not_found" => {
+                    return Err(CoreError::Host {
+                        code: Some(whalerein_proto::ErrorCode::ApprovalUnavailable),
+                        message: "approval is unavailable on this Host".into(),
+                    });
+                }
+                Err(error) => return Err(error),
+            };
             if current.instance_id.is_empty() {
                 return Err(CoreError::ProtocolIncompatible);
             }
@@ -4910,228 +4947,6 @@ impl Core {
             .with_ca(self.ca_pem())
             .with_platform_roots(self.platform_roots())
             .with_transport_budget(self.transport_budget()))
-    }
-
-    // -----------------------------------------------------------------
-    // Diagnostics
-    // -----------------------------------------------------------------
-
-    /// Snapshot stored on disk. This does not open a channel.
-    pub fn doctor(&self) -> CoreResult<DoctorReport> {
-        self.doctor_with_cache_status().map(|(report, _)| report)
-    }
-
-    /// Complete doctor report for one Host.
-    ///
-    /// Local disk facts are read once, then the Host is asked for its canonical
-    /// [`RuntimeSnapshot`]. A Host that cannot answer is reported as an error;
-    /// this method never substitutes a client-side probe or directory presence.
-    pub async fn doctor_for_host(&self, host_id: &str) -> CoreResult<DoctorReport> {
-        let (mut report, _) = self.doctor_with_cache_status()?;
-        report.runtime = Some(self.runtime_snapshot(host_id).await?);
-        Ok(report)
-    }
-
-    /// Snapshot stored on disk plus an explicit local-cache warning.
-    ///
-    /// A corrupt `cache.sqlite3` must not make diagnostics unavailable: the
-    /// report is built from an empty in-memory cache and the second value is
-    /// `Some("cache_unavailable")`. Operations that need the real cache keep
-    /// failing through [`Core::cache`]. Callers that can present the warning
-    /// should use this method; [`Core::doctor`] stays source-compatible.
-    pub fn doctor_with_cache_status(&self) -> CoreResult<(DoctorReport, Option<&'static str>)> {
-        let address = self
-            .current_config()
-            .map(|config| config.access_url.clone());
-        match self.cache_or_empty() {
-            Ok(cache) => Ok((diagnostics::build_report(&cache, address), None)),
-            Err(CoreError::Cache(_)) => {
-                let empty = Cache::open_in_memory([0u8; 32])?;
-                Ok((
-                    diagnostics::build_report(&empty, address),
-                    Some("cache_unavailable"),
-                ))
-            }
-            Err(error) => Err(error),
-        }
-    }
-
-    /// The current immutable diagnostic capture.
-    ///
-    /// The first call builds one capture from allowlisted local facts; later
-    /// calls return exactly those bytes even after connection state, command
-    /// counts or the last failure changed. Nothing is written or uploaded.
-    /// Only [`Core::refresh_diagnostics`] replaces the capture explicitly.
-    pub fn diagnostics_snapshot(&self) -> CoreResult<DiagnosticsSnapshot> {
-        let mut capture = self
-            .diagnostic_capture
-            .lock()
-            .expect("diagnostic capture lock");
-        if let Some(existing) = capture.as_ref() {
-            return Ok((*existing.snapshot).clone());
-        }
-        let snapshot = Arc::new(self.build_diagnostic_snapshot()?);
-        *capture = Some(DiagnosticCapture {
-            host_id: None,
-            snapshot: snapshot.clone(),
-        });
-        Ok((*snapshot).clone())
-    }
-
-    /// The diagnostic capture for one Host, including its runtime snapshot.
-    ///
-    /// The capture is keyed by Host. Repeating the same Host returns the exact
-    /// captured bytes; a local-only capture or a capture for another Host is
-    /// replaced by a fresh one for `host_id`. Only an explicit
-    /// [`Core::refresh_diagnostics`] replaces it again.
-    pub async fn diagnostics_snapshot_for_host(
-        &self,
-        host_id: &str,
-    ) -> CoreResult<DiagnosticsSnapshot> {
-        {
-            let capture = self
-                .diagnostic_capture
-                .lock()
-                .expect("diagnostic capture lock");
-            if let Some(existing) = capture
-                .as_ref()
-                .filter(|existing| existing.host_id.as_deref() == Some(host_id))
-            {
-                return Ok((*existing.snapshot).clone());
-            }
-        }
-        let (mut report, cache_warning) = self.doctor_with_cache_status()?;
-        report.runtime = Some(self.runtime_snapshot(host_id).await?);
-        let snapshot = Arc::new(self.build_diagnostic_snapshot_with(report, cache_warning)?);
-        let mut capture = self
-            .diagnostic_capture
-            .lock()
-            .expect("diagnostic capture lock");
-        // Another caller may have captured this same Host while this one was
-        // building; keep that immutable capture. A capture for a different Host
-        // never satisfies this request and is replaced.
-        if let Some(existing) = capture
-            .as_ref()
-            .filter(|existing| existing.host_id.as_deref() == Some(host_id))
-        {
-            return Ok((*existing.snapshot).clone());
-        }
-        *capture = Some(DiagnosticCapture {
-            host_id: Some(host_id.to_owned()),
-            snapshot: snapshot.clone(),
-        });
-        Ok((*snapshot).clone())
-    }
-
-    /// Take a new local capture, replacing any previous snapshot.
-    ///
-    /// A failed capture clears the previous snapshot before returning the
-    /// error, so no stale preview or share action can expose older bytes.
-    pub fn refresh_diagnostics(&self) -> CoreResult<DiagnosticsSnapshot> {
-        let mut capture = self
-            .diagnostic_capture
-            .lock()
-            .expect("diagnostic capture lock");
-        *capture = None;
-        let snapshot = Arc::new(self.build_diagnostic_snapshot()?);
-        *capture = Some(DiagnosticCapture {
-            host_id: None,
-            snapshot: snapshot.clone(),
-        });
-        Ok((*snapshot).clone())
-    }
-
-    fn build_diagnostic_snapshot(&self) -> CoreResult<DiagnosticsSnapshot> {
-        let (report, cache_warning) = self.doctor_with_cache_status()?;
-        self.build_diagnostic_snapshot_with(report, cache_warning)
-    }
-
-    fn build_diagnostic_snapshot_with(
-        &self,
-        report: DoctorReport,
-        cache_warning: Option<&'static str>,
-    ) -> CoreResult<DiagnosticsSnapshot> {
-        #[cfg(any(test, feature = "test-support"))]
-        if self.fail_diagnostic_capture.load(Ordering::Relaxed) {
-            return Err(CoreError::Internal(
-                "diagnostic capture could not be produced".into(),
-            ));
-        }
-        let failure = diagnostics::journal::load_failure(&self.options.data_dir);
-        let config = self.current_config();
-        let mut host_ids = Vec::new();
-        if let Some(config) = &config {
-            host_ids.push(config.host_id.clone());
-            host_ids.extend(config.host_fingerprints.keys().cloned());
-        }
-        host_ids.sort();
-        host_ids.dedup();
-        // Only ordinal labels leave this scope; the Host IDs are join keys for
-        // the in-process runtime state and never enter the captured bytes.
-        let hosts = host_ids
-            .iter()
-            .enumerate()
-            .map(|(index, host_id)| diagnostics::PreviewHost {
-                label: format!("host-{}", index + 1),
-                host_ref: host_id.clone(),
-                connection_state: self.runtime.state(host_id).as_str().to_owned(),
-            })
-            .collect::<Vec<_>>();
-        diagnostics::capture(diagnostics::CaptureInput {
-            report: &report,
-            cache_warning,
-            failure: failure.as_ref(),
-            hosts: &hosts,
-            metrics: &self.metrics(),
-            protocol_version: config.as_ref().map(|config| config.protocol_version),
-        })
-    }
-
-    /// Full report view for an in-app diagnostic preview.
-    ///
-    /// This is the captured document decoded without rewriting it. It reads
-    /// local state only the first time a capture is taken; it never writes a
-    /// file and never opens a channel.
-    pub fn diagnostics_preview(&self) -> CoreResult<String> {
-        Ok(self.diagnostics_snapshot()?.text)
-    }
-
-    /// Classify a diagnostic export destination without following links.
-    pub fn diagnostic_export_target(&self, path: &Path) -> CoreResult<DiagnosticExportTarget> {
-        diagnostics::export::inspect_target(path)
-    }
-
-    /// Write one captured snapshot safely.
-    ///
-    /// `CreateNew` never replaces a file that appears at the destination.
-    /// `ReplaceExisting` stages the whole write in the same directory and only
-    /// renames over the explicitly authorized regular file after the staged
-    /// bytes are durable; a failed write preserves the previous contents.
-    pub fn write_diagnostics_snapshot(
-        &self,
-        snapshot: &DiagnosticsSnapshot,
-        path: &Path,
-        mode: DiagnosticExportMode,
-    ) -> CoreResult<ExportManifest> {
-        diagnostics::export::write_snapshot(snapshot, path, mode)
-    }
-
-    /// Write the current redacted snapshot to `path`.
-    ///
-    /// Bindings that stage a unique path use this; the CLI chooses the mode
-    /// explicitly after an overwrite decision. A symbolic link or directory is
-    /// refused before anything is written.
-    pub fn export_diagnostics(&self, path: &Path) -> CoreResult<ExportManifest> {
-        let snapshot = self.diagnostics_snapshot()?;
-        self.write_diagnostics_snapshot(&snapshot, path, DiagnosticExportMode::ReplaceExisting)
-    }
-
-    /// Test-only failure switch for the capture builder. Available only with
-    /// Core's `test-support` feature or in Core unit tests.
-    #[cfg(any(test, feature = "test-support"))]
-    #[doc(hidden)]
-    pub fn force_diagnostic_capture_failure_for_tests(&self, fail: bool) {
-        self.fail_diagnostic_capture.store(fail, Ordering::Relaxed);
     }
 
     /// Fetch the cached session list without a network call.
