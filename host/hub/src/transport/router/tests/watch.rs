@@ -689,3 +689,25 @@ async fn version_checks_follow_the_active_watch() {
     assert_eq!(first.projection_id, "whalerein/hub/v1");
     assert!(!first.live_epoch.is_empty());
 }
+
+#[cfg(feature = "test-support")]
+#[tokio::test]
+async fn injected_watch_loss_consumes_only_the_armed_frame_and_session() {
+    let (_, router, _) = fixture().await;
+    router.fixture_drop_assistant_history("watched".into());
+    router.fixture_drop_live_delta("watched".into());
+
+    assert!(!router.fixture_watch_drops.history.consume("sibling"));
+    assert!(!router.fixture_watch_drops.delta.consume("sibling"));
+    assert_eq!(router.fixture_dropped_assistant_history(), 0);
+    assert_eq!(router.fixture_dropped_live_deltas(), 0);
+
+    assert!(router.fixture_watch_drops.history.consume("watched"));
+    assert_eq!(router.fixture_dropped_assistant_history(), 1);
+    assert_eq!(router.fixture_dropped_live_deltas(), 0);
+    assert!(!router.fixture_watch_drops.history.consume("watched"));
+
+    assert!(router.fixture_watch_drops.delta.consume("watched"));
+    assert_eq!(router.fixture_dropped_live_deltas(), 1);
+    assert!(!router.fixture_watch_drops.delta.consume("watched"));
+}
