@@ -1,5 +1,6 @@
 """TRAN-01/TRAN-02: the production TLS path must be exercised, not assumed."""
 
+import json
 import urllib.error
 import urllib.request
 
@@ -86,7 +87,7 @@ def _restart_plugin(scenario):
 @pytest.mark.description(
     "A real TLS broker with a trusted CA carries pairing, session creation, send and tail end to end."
 )
-def test_tls_transport_carries_pairing_and_messages(rust_scenario, rust_paired_device):
+def test_tls_transport_carries_pairing_and_messages(rust_scenario, rust_paired_device, record_property):
     """The production TLS handshake path must work for the full product chain."""
     scenario, paired_device = rust_scenario, rust_paired_device
     assert paired_device.call('host', 'list')["hosts"][0]["online"] is True
@@ -97,7 +98,16 @@ def test_tls_transport_carries_pairing_and_messages(rust_scenario, rust_paired_d
     # the committed messages. A separate short-lived watch can race teardown.
     native_id = scenario.only_native_session()
     observer = LiveTopicObserver(scenario)
-    watch = paired_device.start_watch("session", "watch", identity, "--timeout", "60")
+    trace = scenario.directory / "watch-facts.ndjson"
+    watch = paired_device.start_watch(
+        "session", "watch", identity, "--timeout", "60",
+        env={
+            "WHALEREIN_BENCH_MODE": "trace",
+            "WHALEREIN_BENCH_OUTLET": str(trace),
+            "WHALEREIN_BENCH_RUN_ID": "tls-watch",
+            "WHALEREIN_BENCH_CAPTURE_KEY": "ab" * 32,
+        },
+    )
     try:
         watch.wait_for_baseline(identity, host=scenario.host)
         before = observer.snapshot()
@@ -110,6 +120,14 @@ def test_tls_transport_carries_pairing_and_messages(rust_scenario, rust_paired_d
     finally:
         watch.close()
         observer.close()
+        if trace.is_file():
+            facts = [json.loads(line) for line in trace.read_text().splitlines()]
+            dequeued = [record["data"] for record in facts if record["event"] == "core_dequeue"]
+            for reason in ("channel_replaced", "scope_mismatch", "history_gap", "projection_changed"):
+                record_property(reason, sum(item.get("reason") == reason for item in dequeued))
+            record_property("watch_dequeued", len(dequeued))
+            record_property("watch_enqueued", sum(record["event"] == "core_enqueue" for record in facts))
+            record_property("watch_delivery", sum(record["event"] == "core_delivery" for record in facts))
     roles = _message_roles(watch.values)
     assert "USER" in roles and "ASSISTANT" in roles, roles
 
