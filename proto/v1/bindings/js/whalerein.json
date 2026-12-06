@@ -4451,6 +4451,22 @@
                 "observed_at_unix_ms": {
                   "type": "int64",
                   "id": 8
+                },
+                "version": {
+                  "type": "string",
+                  "id": 9
+                },
+                "mqtt_connections_active": {
+                  "type": "uint32",
+                  "id": 10
+                },
+                "cpu_percent": {
+                  "type": "double",
+                  "id": 11
+                },
+                "mem_percent": {
+                  "type": "double",
+                  "id": 12
                 }
               }
             },

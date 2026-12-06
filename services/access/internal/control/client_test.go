@@ -326,3 +326,40 @@ func TestAuthorityDecodesPermitAndRejectsEmptyResponses(t *testing.T) {
 		t.Fatalf("permit = %#v %v", permit, err)
 	}
 }
+
+func TestNodeTelemetryReportsLiveSnapshotAndRetriesLegacyCentral(t *testing.T) {
+	reports := make(chan *whalereinv1.NodeReport, 2)
+	client, _ := clientFixture(t, func(w http.ResponseWriter, r *http.Request) {
+		body, err := io.ReadAll(r.Body)
+		report := new(whalereinv1.NodeReport)
+		if err != nil || protojson.Unmarshal(body, report) != nil {
+			t.Error("could not decode reported load")
+			w.WriteHeader(http.StatusInternalServerError)
+			return
+		}
+		reports <- report
+		if report.GetVersion() != "" {
+			w.WriteHeader(http.StatusBadRequest)
+			return
+		}
+		w.WriteHeader(http.StatusNoContent)
+	})
+	client.config.Snapshot = func(context.Context) (bool, uint32, Telemetry) {
+		return false, 3, Telemetry{
+			Version: "release-a", MQTTConnections: 7, CPUPercent: 25, MemPercent: 50,
+		}
+	}
+	if err := client.reportSnapshot(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	first, second := <-reports, <-reports
+	if first.GetReady() || first.GetHostCount() != 3 || first.GetMqttConnectionsActive() != 7 ||
+		first.GetCpuPercent() != 25 || first.GetMemPercent() != 50 || first.GetVersion() != "release-a" {
+		t.Fatalf("incorrect heartbeat fields: %v", first)
+	}
+	if second.GetSequence() != first.GetSequence() || second.GetHostCount() != 3 || second.GetReady() ||
+		second.GetMqttConnectionsActive() != 0 || second.GetCpuPercent() != 0 || second.GetMemPercent() != 0 ||
+		second.GetVersion() != "" {
+		t.Fatalf("incorrect compatible heartbeat retry: %v", second)
+	}
+}

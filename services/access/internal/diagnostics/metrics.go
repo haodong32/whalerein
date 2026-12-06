@@ -36,6 +36,7 @@ var accessOutcomes = []string{"ok", "error", "expired", "late", "timeout", "fail
 // Metrics is the complete first-version metric set. Labels never contain
 // host, device, session, request or trace identifiers.
 type Metrics struct {
+	business    *businessMetrics
 	Registry    *prometheus.Registry
 	HostResults *prometheus.CounterVec
 
