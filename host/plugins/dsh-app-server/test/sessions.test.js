@@ -231,6 +231,9 @@ test('models publish route data and accurately report pending and default resolu
   await assert.rejects(call('model.read', session), { code: ERROR.UNAVAILABLE })
   controller.modelCatalog = async () => ({ failures: [{ id: 'provider', name: 'Provider' }], groups: [] })
   assert.deepEqual((await call('model.list')).failures, [{ id: 'provider', name: 'Provider', code: 'unavailable' }])
+  const before = trace.length
+  await assert.rejects(call('model.select', { ...session, provider: 'provider', model: 'model' }), { code: ERROR.INVALID_PARAMS })
+  assert.equal(trace.length, before)
 })
 
 test('queue operations serialize by session and enforce a version before native mutation', async () => {

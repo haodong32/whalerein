@@ -3144,6 +3144,15 @@ impl Hub {
                 let call = attached.connection.execute(command);
                 match tokio::time::timeout(deadline, call).await {
                     Err(_) => NativeCallOutcome::Unknown("deadline exceeded".into()),
+                    Ok(Ok(crate::types::ExecutionOutcome::Rejected {
+                        code: RejectCode::InvalidRequest,
+                        ..
+                    })) if operation.kind == OperationKind::SetModel => {
+                        NativeCallOutcome::Rejected(
+                            RejectCode::InvalidRequest,
+                            "invalid_request".into(),
+                        )
+                    }
                     Ok(Ok(outcome)) => NativeCallOutcome::from(outcome),
                     Ok(Err(error)) => NativeCallOutcome::from_error(error),
                 }

@@ -2,12 +2,30 @@
 import { appendFileSync, writeFileSync } from 'node:fs';
 
 export const name = 'whalerein-model-probe';
-export const inject = ['llm', 'agentDefaultModel'];
+export const inject = ['llm', 'agentDefaultModel', 'sessionController'];
 
 export function apply(ctx) {
   const mode = process.env.WHALEREIN_FIXTURE_MODEL_PROBE;
   const facts = process.env.WHALEREIN_FIXTURE_MODEL_FACTS;
   const record = value => appendFileSync(facts, JSON.stringify(value) + '\n');
+  if (mode === 'counts') {
+    const controller = ctx.sessionController;
+    const projections = controller.projections;
+    const select = controller.selectModel;
+    controller.projections = function (...args) {
+      record({ event: 'read-model' });
+      return projections.apply(this, args);
+    };
+    controller.selectModel = function (...args) {
+      record({ event: 'select-model' });
+      return select.apply(this, args);
+    };
+    writeFileSync(facts, '', { mode: 0o600 });
+    return () => {
+      controller.projections = projections;
+      controller.selectModel = select;
+    };
+  }
   if (mode === 'provider-failure') {
     const llm = ctx.llm;
     const providers = llm.listProviders;

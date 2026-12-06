@@ -277,11 +277,21 @@ export function createSessions(ctx) {
   })
 
   bind('model.select', ['selectModel'], async params => {
+    const sessionId = sessionIdOf(params)
+    const provider = requiredString(params.provider, 'provider')
+    const model = requiredString(params.model, 'model')
+    const reasoningEffort = params.effort === undefined ? undefined : requiredString(params.effort, 'effort')
+    // A reported provider failure can be rejected before calling selectModel.
+    // An unavailable catalog alone does not establish whether the choice works.
+    const catalog = await Promise.resolve().then(() => controller.modelCatalog?.()).catch(() => null)
+    if (catalog?.failures?.some(failure => failure.id === provider)) {
+      throw rpcError(ERROR.INVALID_PARAMS, 'model provider is unavailable')
+    }
     const value = await controller.selectModel({
-      sessionId: sessionIdOf(params),
-      provider: requiredString(params.provider, 'provider'),
-      model: requiredString(params.model, 'model'),
-      ...(params.effort === undefined ? {} : { reasoningEffort: requiredString(params.effort, 'effort') }),
+      sessionId,
+      provider,
+      model,
+      ...(reasoningEffort === undefined ? {} : { reasoningEffort }),
     })
     return {
       selected: normalizeSelection(value.selected),
