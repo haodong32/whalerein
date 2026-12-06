@@ -8,10 +8,11 @@ from contextlib import closing, contextmanager
 import pytest
 from environment import wait
 
-from cases.test_native_dsh_questions import (
-    continued_question,
+from native_question_helpers import (
     guarded_answer_args,
+    native_answer_count,
     question_tool_result,
+    start_tool_question,
 )
 
 pytestmark = pytest.mark.__getattr__("native-dsh")
@@ -60,26 +61,13 @@ def test_gx04_native_question_answers_recover_without_replay(
     """A native answer remains single-shot when Host terminal persistence or notification fails."""
     scenario, device, session = rust_scenario, rust_paired_device, rust_session_id
     native = scenario.only_native_session()
-    source_count = scenario.directory / "source" / "question-probe.answer-calls"
-
-    def count_answer_calls():
-        return source_count.read_text().splitlines().count(phase) if source_count.exists() else 0
-
-    scenario.model.plan("question-held" if phase == "open" else "question", hold=True)
-    device.send_confirmed(session, "synthetic question recovery", delivery="start-if-idle")
     try:
-        if phase == "open":
-            wait(lambda: scenario.request("question.list", session_id=native)["items"], timeout=15)
-        else:
-            wait(lambda: scenario.model.calls >= 2 and continued_question(scenario, native), timeout=15)
-        batch, = device.call("session", "question", "list", session)["batches"]
-        expected_phase = "QUESTION_OPEN" if phase == "open" else "QUESTION_CONTINUED"
-        assert batch["answerable"] and batch["phase"] == expected_phase
+        batch = start_tool_question(scenario, device, session, native, phase)
         answer = scenario.directory / "gx-question-answer.json"
         answer.write_text(json.dumps({"answers": [{"id": "q1", "selected": ["Yes"]}]}))
         command = "gx-question-answer"
         args = (*guarded_answer_args(session, batch, answer), "--command-id", command)
-        before = count_answer_calls()
+        before = native_answer_count(scenario, phase)
         if fault == "journal":
             with fail_terminal_question_commit(scenario):
                 code, envelopes = device.invoke(*args, success=False)
@@ -103,7 +91,7 @@ def test_gx04_native_question_answers_recover_without_replay(
             request = receipt["request_id"]
             with closing(sqlite3.connect(device.data_dir / "cache.sqlite3")) as db, db:
                 assert db.execute("UPDATE commands SET status='unknown' WHERE request_id=?", (request,)).rowcount == 1
-        assert count_answer_calls() == before + 1
+        assert native_answer_count(scenario, phase) == before + 1
         with closing(sqlite3.connect(scenario.hub_database)) as db:
             assert db.execute("SELECT state FROM journal WHERE kind = 'answer_question'").fetchall() == [
                 ("admitted" if fault == "journal" else "confirmed",),
@@ -111,13 +99,13 @@ def test_gx04_native_question_answers_recover_without_replay(
 
         scenario.model.release.set()
         scenario.restart_source()
-        assert count_answer_calls() == before + 1
+        assert native_answer_count(scenario, phase) == before + 1
         code, envelopes = device.invoke("operation", "recover", request, success=False)
         if fault == "journal":
             assert code == 7 and envelopes[-1]["error"]["code"] == "unknown"
         else:
             assert code == 0 and envelopes[-1]["data"]["command_id"] == command
             assert envelopes[-1]["data"]["question_receipt"] == receipt["question_receipt"]
-        assert count_answer_calls() == before + 1
+        assert native_answer_count(scenario, phase) == before + 1
     finally:
         scenario.model.release.set()

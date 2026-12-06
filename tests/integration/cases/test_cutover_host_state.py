@@ -12,10 +12,12 @@ from __future__ import annotations
 import base64
 import json
 import sqlite3
+from contextlib import closing
 
 import pytest
 
 from environment import wait
+from native_question_helpers import guarded_answer_args, native_answer_count, start_tool_question
 
 pytestmark = pytest.mark.chain
 
@@ -147,50 +149,41 @@ def test_cutover_retains_host_identity_pins_and_pager_key(
     assert values[-1]["error"]["code"] == "snapshot_required"
 
 
+@pytest.mark.timed_questions
+@pytest.mark.source_question_probe
 @pytest.mark.description(
     "When a settled answer is retained through the cutover, the new Host artifact recovers its original command identity without invoking the native source again."
 )
-def test_cutover_does_not_replay_a_settled_answer(
-    scenario, paired_device, session_id
-):
-    scenario.dsh.process.control("request_question_open", session_id=session_id)
-    batch = paired_device.call("session", "question", "list", "--session", session_id)["batches"][0]
-    answer = scenario.directory / "cutover-answer.json"
-    answer.write_text(json.dumps({"answers": [{"id": "q1", "selected": ["Yes"]}]}))
-    receipt = paired_device.call(
-        "session", "question", "answer",
-        "--session",
-        session_id,
-        "--batch",
-        batch["batch_id"],
-        "--epoch",
-        batch["source_epoch"],
-        "--version",
-        str(batch["version"]),
-        "--digest",
-        batch["digest"],
-        "--phase",
-        batch["phase"],
-        "--input",
-        str(answer),
-    )
-    command_id = receipt["command_id"]
-    assert scenario.dsh.process.control("question_answer_calls") == 1
+def test_cutover_does_not_replay_a_settled_answer(rust_scenario, rust_paired_device, rust_session_id):
+    scenario, device, session = rust_scenario, rust_paired_device, rust_session_id
+    native = scenario.only_native_session()
 
-    before = _state(scenario)
-    assert command_id in before["commands"]
-    retained = before["commands"][command_id]
+    def journal_row(command_id):
+        with closing(sqlite3.connect(scenario.hub_database)) as db:
+            return db.execute(
+                "SELECT state, digest, grant_id FROM journal WHERE operation_id=? AND kind='answer_question'",
+                (command_id,),
+            ).fetchone()
 
-    scenario.plugin.close()
-    scenario.start_plugin()
+    try:
+        batch = start_tool_question(scenario, device, session, native, "open")
+        answer = scenario.directory / "cutover-answer.json"
+        answer.write_text(json.dumps({"answers": [{"id": "q1", "selected": ["Yes"]}]}))
+        receipt = device.call(*guarded_answer_args(session, batch, answer))
+        assert receipt["question_receipt"]["phase"] == "QUESTION_SETTLED"
+        assert native_answer_count(scenario, "open") == 1
+        retained = journal_row(receipt["command_id"])
+        assert retained and retained[0] == "confirmed"
 
-    after = _state(scenario)
-    assert after["commands"].get(command_id) == retained, (
-        "the retained command journal row changed across the cutover"
-    )
-
-    # The retained journal row is the original recovery identity, keyed by the
-    # same device/command pair. Nothing in the new artifact invokes the answer
-    # again merely because the process restarted.
-    assert command_id in after["commands"]
-    assert scenario.dsh.process.control("question_answer_calls") == 1
+        scenario.plugin.close()
+        scenario.start_plugin()
+        assert journal_row(receipt["command_id"]) == retained
+        request = receipt["request_id"]
+        with closing(sqlite3.connect(device.data_dir / "cache.sqlite3")) as db, db:
+            assert db.execute("UPDATE commands SET status='unknown' WHERE request_id=?", (request,)).rowcount == 1
+        recovered = device.call("operation", "recover", request)
+        assert recovered["command_id"] == receipt["command_id"]
+        assert recovered["question_receipt"] == receipt["question_receipt"]
+        assert native_answer_count(scenario, "open") == 1
+    finally:
+        scenario.model.release.set()

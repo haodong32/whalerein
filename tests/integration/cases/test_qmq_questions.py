@@ -5,7 +5,7 @@ import json
 import pytest
 from environment import wait
 
-from cases.test_native_dsh_questions import guarded_answer_args
+from native_question_helpers import guarded_answer_args
 
 pytestmark = pytest.mark.chain
 

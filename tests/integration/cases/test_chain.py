@@ -12,77 +12,65 @@ import pytest
 
 from environment import Device, ROOT, wait
 from journey_helpers import committed_pairing_reply
+from native_question_helpers import (
+    guarded_answer_args, held_native_answer, native_answer_count, question_tool_result, start_tool_question,
+)
 
 pytestmark = pytest.mark.chain
 
 
-def test_continued_question(scenario, paired_device, session_id):
+@pytest.mark.timed_questions
+def test_continued_question(rust_scenario, rust_paired_device, rust_session_id):
     """A guarded explicit answer crosses the encrypted chain once and reports queued admission."""
-    scenario.dsh.process.control("request_question", session_id=session_id)
-    batches = paired_device.call("session", "question", "list", "--session", session_id)["batches"]
-    assert len(batches) == 1 and batches[0]["answerable"]
-    batch = batches[0]
-    answer = scenario.directory / "answer.json"
-    answer.write_text(json.dumps({"answers": [{"id": "q1", "selected": ["Yes"]}]}))
-    result = paired_device.call("session", "question", "answer", "--session", session_id, "--batch", batch["batch_id"],
-                                "--epoch", batch["source_epoch"], "--version", str(batch["version"]),
-                                "--digest", batch["digest"], "--phase", batch["phase"], "--input", str(answer))
-    assert result["question_receipt"]["phase"] == "QUESTION_REPLY_QUEUED"
-    assert paired_device.call("session", "question", "list", "--session", session_id)["batches"] == []
-
-
-def test_open_question(scenario, paired_device, session_id):
-    """An explicit guarded open answer crosses the encrypted chain and reports a settled receipt."""
-    scenario.dsh.process.control("request_question_open", session_id=session_id)
-    batch = paired_device.call("session", "question", "list", "--session", session_id)["batches"][0]
-    assert batch["answerable"] and batch["phase"] == "QUESTION_OPEN"
-    answer = scenario.directory / "answer.json"
-    answer.write_text(json.dumps({"answers": [{"id": "q1", "selected": ["Yes"]}]}))
-    result = paired_device.call("session", "question", "answer", "--session", session_id, "--batch", batch["batch_id"],
-                                "--epoch", batch["source_epoch"], "--version", str(batch["version"]),
-                                "--digest", batch["digest"], "--phase", batch["phase"], "--input", str(answer))
-    assert result["question_receipt"]["phase"] == "QUESTION_SETTLED"
-    assert paired_device.call("session", "question", "list", "--session", session_id)["batches"] == []
-
-
-def test_open_question_client_cancel(scenario, paired_device, session_id):
-    """An interrupted CLI explicitly cancels its in-flight open answer and leaves the question available."""
-    scenario.dsh.process.control("request_question_open", session_id=session_id)
-    scenario.dsh.process.control("hold_question_answer", session_id=session_id)
-    batch = paired_device.call("session", "question", "list", "--session", session_id)["batches"][0]
-    answer = scenario.directory / "answer.json"
-    answer.write_text(json.dumps({"answers": [{"id": "q1", "selected": ["Yes"]}]}))
-    command_id = "fixture-cancel-command"
-    process = subprocess.Popen([*paired_device.args(),
-        "session", "question", "answer", "--session", session_id, "--batch", batch["batch_id"], "--epoch", batch["source_epoch"],
-        "--version", str(batch["version"]), "--digest", batch["digest"], "--phase", batch["phase"],
-        "--input", str(answer), "--command-id", command_id,
-    ], cwd=ROOT, env=paired_device.env(), stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
-    diagnostic = {"stage": "starting"}
+    scenario, device, session = rust_scenario, rust_paired_device, rust_session_id
+    native = scenario.only_native_session()
     try:
-        wait(lambda: scenario.dsh.process.control("question_answer_waiting", session_id=session_id), timeout=30)
-        diagnostic["stage"] = "in_flight"
+        batch = start_tool_question(scenario, device, session, native, "continued")
+        answer = scenario.directory / "answer.json"
+        answer.write_text(json.dumps({"answers": [{"id": "q1", "selected": ["Yes"]}]}))
+        result = device.call(*guarded_answer_args(session, batch, answer))
+        assert result["question_receipt"] == {"batch_id": batch["batch_id"], "phase": "QUESTION_REPLY_QUEUED"}
+        queued, = scenario.request("question.list", session_id=native, normalize_admission=True)["items"]
+        assert queued["state"] == "reply_queued"
+    finally:
+        scenario.model.release.set()
+    wait(lambda: device.call("session", "question", "list", session)["batches"] == [], timeout=15)
+
+
+@pytest.mark.timed_questions
+def test_open_question(rust_scenario, rust_paired_device, rust_session_id):
+    """An explicit guarded open answer crosses the encrypted chain and reports a settled receipt."""
+    scenario, device, session = rust_scenario, rust_paired_device, rust_session_id
+    native = scenario.only_native_session()
+    try:
+        batch = start_tool_question(scenario, device, session, native, "open")
+        answer = scenario.directory / "answer.json"
+        answer.write_text(json.dumps({"answers": [{"id": "q1", "selected": ["Yes"]}]}))
+        result = device.call(*guarded_answer_args(session, batch, answer))
+        assert result["question_receipt"] == {"batch_id": batch["batch_id"], "phase": "QUESTION_SETTLED"}
+        assert device.call("session", "question", "list", session)["batches"] == []
+        assert question_tool_result(scenario, native)["answers"] == [{"id": "q1", "selected": ["Yes"]}]
+    finally:
+        scenario.model.release.set()
+
+
+@pytest.mark.timed_questions
+@pytest.mark.source_question_probe
+def test_open_question_client_cancel(rust_scenario, rust_paired_device, rust_session_id):
+    """An interrupted CLI explicitly cancels its in-flight open answer and leaves the question available."""
+    scenario, device, session = rust_scenario, rust_paired_device, rust_session_id
+    command_id = "fixture-cancel-command"
+    with held_native_answer(scenario, device, session, command_id) as (process, held, _, _, batch, native):
         process.send_signal(signal.SIGINT)
         output, _ = process.communicate(timeout=30)
-        diagnostic["stage"] = "cli_exited"
-        diagnostic["returncode"] = process.returncode
-        try:
-            parsed = json.loads(output.strip())
-            diagnostic["code"] = parsed.get("error", {}).get("code")
-            diagnostic["has_command"] = command_id in parsed.get("error", {}).get("message", "")
-        except ValueError:
-            diagnostic["code"] = "invalid_output"
         assert process.returncode == 7
-        envelope = json.loads(output.strip())
-        assert envelope["error"]["code"] == "unknown" and command_id in envelope["error"]["message"]
-        wait(lambda: not scenario.dsh.process.control("question_answer_waiting", session_id=session_id), timeout=5)
-        diagnostic["stage"] = "claim_released"
-        assert paired_device.call("session", "question", "list", "--session", session_id)["batches"][0]["batch_id"] == batch["batch_id"]
-    finally:
-        Path("/reports/question-cancel-diagnostic.json").write_text(json.dumps(diagnostic))
-        if process.poll() is None:
-            process.kill()
-            process.communicate(timeout=5)
+        error = json.loads(output.strip())["error"]
+        assert error["code"] == "unknown" and command_id in error["message"]
+        wait(lambda: not held.exists(), timeout=5)
+        current, = device.call("session", "question", "list", session)["batches"]
+        assert current == batch
+        pending, = scenario.request("question.list", session_id=native)["items"]
+        assert pending["state"] == "open"
 
 
 def test_invitation_directory_discloses_display_metadata_before_pairing(scenario):
@@ -191,23 +179,29 @@ def test_question_payload_pages_and_oversized_detail(scenario, paired_device, se
     assert code != 0 and result[-1]["error"]["code"] == "payload_too_large"
 
 
-def test_question_answer_replay_across_plugin_restart(scenario, paired_device, session_id):
+@pytest.mark.timed_questions
+@pytest.mark.source_question_probe
+def test_question_answer_replay_across_plugin_restart(rust_scenario, rust_paired_device, rust_session_id):
     """Repeated and changed-digest question controls never invoke the source a second time, even after Host restart."""
-    scenario.dsh.process.control("request_question_open", session_id=session_id)
-    batch = paired_device.call("session", "question", "list", "--session", session_id)["batches"][0]
-    answer = scenario.directory / "answer.json"
-    answer.write_text(json.dumps({"answers": [{"id": "q1", "selected": ["Yes"]}]}))
-    receipt = paired_device.call("session", "question", "answer", "--session", session_id, "--batch", batch["batch_id"],
-        "--epoch", batch["source_epoch"], "--version", str(batch["version"]), "--digest", batch["digest"],
-        "--phase", batch["phase"], "--input", str(answer))
-    assert receipt["question_receipt"]["phase"] == "QUESTION_SETTLED"
-    assert scenario.dsh.process.control("question_answer_calls") == 1
-    status, replay = scenario.replay_command(paired_device)
-    assert status in (200, 202) and replay["commandId"] == receipt["command_id"]
-    assert scenario.replay_command(paired_device, changed=True)[0] == 409
-    scenario.plugin.close(); scenario.start_plugin()
-    assert scenario.replay_command(paired_device)[0] in (200, 202)
-    assert scenario.dsh.process.control("question_answer_calls") == 1
+    scenario, device, session = rust_scenario, rust_paired_device, rust_session_id
+    native = scenario.only_native_session()
+    try:
+        batch = start_tool_question(scenario, device, session, native, "open")
+        answer = scenario.directory / "answer.json"
+        answer.write_text(json.dumps({"answers": [{"id": "q1", "selected": ["Yes"]}]}))
+        receipt = device.call(*guarded_answer_args(session, batch, answer))
+        assert receipt["question_receipt"]["phase"] == "QUESTION_SETTLED"
+        assert native_answer_count(scenario, "open") == 1
+        status, replay = scenario.replay_command(device)
+        assert status in (200, 202) and replay["commandId"] == receipt["command_id"]
+        assert scenario.replay_command(device, changed=True)[0] == 409
+        scenario.plugin.close()
+        scenario.start_plugin()
+        status, replay = scenario.replay_command(device)
+        assert status in (200, 202) and replay["commandId"] == receipt["command_id"]
+        assert native_answer_count(scenario, "open") == 1
+    finally:
+        scenario.model.release.set()
 
 
 def test_pair(scenario):
