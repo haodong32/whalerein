@@ -72,15 +72,41 @@ pub fn load_or_create(
         ),
         None => (crate::util::random_id(16), StaticIdentity::generate()),
     };
+    // This one durable record is committed before any pairing request is sent.
+    save_profile_identity(secrets, &slot, &device_id, &key)?;
+    store_device_identity(secrets, &device_id, &key)?;
+    Ok(DeviceIdentity { device_id, key })
+}
+
+fn save_profile_identity(
+    secrets: &Arc<dyn SecretStore>,
+    slot: &str,
+    device_id: &str,
+    key: &StaticIdentity,
+) -> Result<(), SecurityError> {
     let stored = StoredIdentity {
-        device_id: device_id.clone(),
+        device_id: device_id.to_owned(),
         identity_seed: *key.private_key(),
     };
     let bytes = serde_json::to_vec(&stored).map_err(|_| SecurityError::InvalidKey)?;
-    // This one durable record is committed before any pairing request is sent.
-    secrets.save(&slot, &Zeroizing::new(bytes))?;
-    store_device_identity(secrets, &device_id, &key)?;
-    Ok(DeviceIdentity { device_id, key })
+    secrets.save(slot, &Zeroizing::new(bytes))?;
+    Ok(())
+}
+
+pub(crate) fn restore_pairing_identity(
+    secrets: &Arc<dyn SecretStore>,
+    profile: &Path,
+    device_id: &str,
+    public_key: &[u8],
+) -> Result<DeviceIdentity, SecurityError> {
+    let key = load_device_identity(secrets, device_id)?
+        .filter(|key| key.public_key() == public_key)
+        .ok_or(SecurityError::InvalidKey)?;
+    save_profile_identity(secrets, &storage_key(profile)?, device_id, &key)?;
+    Ok(DeviceIdentity {
+        device_id: device_id.to_owned(),
+        key,
+    })
 }
 
 /// Replace the keypair while preserving the client id. The caller must have
