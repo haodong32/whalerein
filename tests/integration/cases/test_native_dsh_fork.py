@@ -285,16 +285,7 @@ def test_native_remote_fork_journal_fault_stays_unknown(
 
 
 def _recent_cache_digest(device, host, session):
-    """Compare recent-window writes without reading any cached message bodies."""
-    path = device.data_dir / "cache.sqlite3"
-    if not path.is_file():
-        return None
-    with closing(sqlite3.connect(f"{path.absolute().as_uri()}?mode=ro", uri=True)) as cache:
-        row = cache.execute(
-            "SELECT payload FROM conversation_recent WHERE host_id=? AND session_id=?",
-            (host, session),
-        ).fetchone()
-    return sha256(row[0]).hexdigest() if row is not None else None
+    return device.cached_recent_history_digest(host, session)
 
 
 def _seed_recent_history(device, host, session):

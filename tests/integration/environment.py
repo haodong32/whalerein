@@ -538,6 +538,22 @@ class Device:
         finally:
             watcher.close()
 
+    def cached_recent_history_digest(self, host, session):
+        """Check whether a watch changed its cached window without decrypting messages."""
+        import sqlite3
+        from contextlib import closing
+        from hashlib import sha256
+
+        path = self.data_dir / "cache.sqlite3"
+        if not path.is_file():
+            return None
+        with closing(sqlite3.connect(path.absolute().as_uri() + "?mode=ro", uri=True)) as cache:
+            row = cache.execute(
+                "SELECT payload FROM conversation_recent WHERE host_id=? AND session_id=?",
+                (host, session),
+            ).fetchone()
+        return sha256(row[0]).hexdigest() if row is not None else None
+
     def cached_history_state(self, host, session):
         """Read committed identity/cursor metadata without decrypting payloads."""
         import sqlite3

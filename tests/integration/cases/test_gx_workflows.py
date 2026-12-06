@@ -92,10 +92,12 @@ def test_gx02_native_fork_model_and_independent_history(rust_scenario, rust_pair
     device.send_confirmed(parent, "synthetic parent", delivery="enqueue-after-run")
     scenario.wait_for_assistant(native_parent)
     scenario.wait_for_idle(native_parent)
+    def cached(session):
+        return device.cached_recent_history_digest(scenario.host, session)
+
     device.observe_history(parent, host=scenario.host)
-    device.history(parent)
-    parent_before = device.cached_history_state(scenario.host, parent)
-    assert parent_before[1]
+    wait(lambda: cached(parent), timeout=15)
+    parent_before = cached(parent)
     calls = scenario.model.calls
 
     receipt = device.call("session", "fork", parent)["lifecycle_receipt"]
@@ -110,18 +112,27 @@ def test_gx02_native_fork_model_and_independent_history(rust_scenario, rust_pair
     assert not scenario.request("session.state", session_id=native_child)["state"]["running"]
     assert scenario.model.calls == calls
 
-    device.observe_history(child, host=scenario.host)
-    device.history(child)
-    child_before = device.cached_history_state(scenario.host, child)
-    assert child_before[1] and device.cached_history_state(scenario.host, parent) == parent_before
-    scenario.model.plan()
-    device.send_confirmed(child, "synthetic child", delivery="enqueue-after-run")
-    scenario.wait_for_assistant(native_child, count=2)
-    scenario.wait_for_idle(native_child)
-    device.observe_history(child, host=scenario.host)
-    device.history(child)
-    assert device.cached_history_state(scenario.host, child) != child_before
-    assert device.cached_history_state(scenario.host, parent) == parent_before
+    watcher = device.start_watch("session", "watch", child, "--host", scenario.host, "--timeout", "40")
+    try:
+        watcher.wait_for_baseline(child, host=scenario.host)
+        wait(lambda: cached(child), timeout=15)
+        child_before = cached(child)
+        assert cached(parent) == parent_before
+        scenario.model.plan()
+        device.send_confirmed(child, "synthetic child", delivery="enqueue-after-run")
+        scenario.wait_for_assistant(native_child, count=2)
+
+        def committed(value):
+            event = value.get("data", {}).get("event", {})
+            return event.get("type") == "message" and event.get("role") == "ASSISTANT"
+
+        watcher.wait(committed, timeout=20)
+        scenario.wait_for_idle(native_child)
+        assert cached(child) and cached(child) != child_before
+        assert cached(parent) == parent_before
+    finally:
+        watcher.close()
+
 
 
 def test_gx03_native_queue_edit_remove_promote_interrupt_and_wait(
