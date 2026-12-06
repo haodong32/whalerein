@@ -152,3 +152,10 @@ class RustScenario(Scenario):
 
         wait(lambda: len(assistant_messages()) >= count, timeout=30)
         return assistant_messages()
+
+    def wait_for_idle(self, native_id):
+        # An assistant message can commit before the enclosing turn finishes.
+        wait(
+            lambda: not self.request("session.state", session_id=native_id)["state"]["running"],
+            timeout=30,
+        )
