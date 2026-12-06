@@ -1,6 +1,7 @@
 """Native DSH integration scenarios for transcript."""
 
 from pathlib import Path
+from subprocess import CalledProcessError
 import hashlib
 import json
 
@@ -110,66 +111,73 @@ def test_w8_tool_parallel_out_of_order_and_failure(rust_scenario, rust_paired_de
     assert "native fixture failure" not in json.dumps({"overlap": overlap, "frames": frames})
 
 
-def test_w8_tool_result_attachment_hot_and_cold(scenario, paired_device):
-    """When a tool result carries a stored image and an exact file, both resolve from hot and cold history, image bytes match the reference, and streamed file bytes match the source digest."""
-    session = scenario.create()
-    scenario.model.plan("tool-attachment")
-    paired_device.send(session, "native attachment result fixture", delivery="start-if-idle")
-    scenario.wait_idle(session, assistant_count=2)
-    shape = scenario.request("events-shape", sessionId=session)
-    result = [event for event in shape["events"] if event["type"] == "tool/result"][-1]
-    assert {"image", "file"} <= {block["type"] for block in result["blocks"]}
-    image = scenario.request(
-        "attachment-occurrence", sessionId=session, occurrenceKind="image"
-    )
-    assert image["source"] == "hot"
-    assert image["ref"]["mediaType"] == "image/png"
-    read = scenario.request("attachment-read-image", sessionId=session)
-    assert read["available"] and read["isUint8Array"]
-    assert read["dataLen"] == image["ref"]["bytes"] == read["ref"]["bytes"]
-    file = scenario.request(
-        "attachment-occurrence", sessionId=session, occurrenceKind="file"
-    )
-    assert file["source"] == "hot" and file["ref"]["bytes"] > 0
-    file_read = scenario.request("attachment-read-file", sessionId=session)
-    assert file_read["available"] and file_read["bytes"] == file["ref"]["bytes"]
-    assert file_read["digest"] == digest("whalerein native fixture file bytes")
-    scenario.native.close()
-    scenario.start_native()
-    cold_image = scenario.request(
-        "attachment-occurrence", sessionId=session, occurrenceKind="image", cold=True
-    )
-    assert cold_image["source"] == "cold" and cold_image["pages"] >= 1
-    cold_read = scenario.request("attachment-read-image", sessionId=session, cold=True)
-    assert cold_read["available"] and cold_read["digest"] == read["digest"]
-    cold_file = scenario.request("attachment-read-file", sessionId=session, cold=True)
-    assert cold_file["available"] and cold_file["digest"] == file_read["digest"]
+def _attachment_refs(history):
+    tool, = _source_events(history, "tool/result")
+    content = tool["data"]["message"]["content"]
+    return {block["type"]: block["attachment"] for block in content if block["type"] in ("image", "file")}
 
 
-def test_w8_attachment_empty_and_exact_file(scenario):
-    """When files are stored through the pinned native seam, an empty file reads as zero chunks and a fixed file reads back byte-identical."""
-    session = scenario.create()
-    result = scenario.request(
-        "attachment-file-facts",
-        sessionId=session,
-        bytes=list(b"native exact fixture bytes"),
-    )
-    assert result["empty"]["ref"]["bytes"] == 0
-    assert result["empty"]["chunks"] == 0 and result["empty"]["bytes"] == 0
-    assert result["exact"]["bytes"] == len(b"native exact fixture bytes")
-    assert result["digestMatches"] is True
-    assert result["exact"]["digest"] == digest("native exact fixture bytes")
+def _attachment_read(scenario, native, reference):
+    return scenario.request("fixture.read-attachment", session_id=native, attachment_ref=reference)
 
 
-def test_w8_attachment_deleted_source_fails_closed(scenario, paired_device):
-    """When the stored source objects are removed after the committed reference, subsequent native reads fail instead of returning fabricated bytes."""
-    session = scenario.create()
-    scenario.model.plan("tool-attachment")
-    paired_device.send(session, "native attachment removal fixture", delivery="start-if-idle")
-    scenario.wait_idle(session, assistant_count=2)
-    result = scenario.request("attachment-remove-source", sessionId=session)
-    assert result["imageRemoved"] and result["fileRemoved"]
-    assert result["imageError"] and result["fileError"]
+def _attachment_action(scenario, native, kind, **references):
+    marker = scenario.directory / "source" / "transcript.attachment-action"
+    marker.write_text(json.dumps({"kind": kind, **references}), encoding="utf-8")
+    scenario.request("session.state", session_id=native)
+
+
+@pytest.mark.source_transcript_probe
+def test_w8_tool_result_attachment_hot_and_cold(rust_scenario, rust_paired_device, rust_session_id):
+    """Stored image and exact file bytes resolve from hot and cold native history."""
+    scenario = rust_scenario
+    native = scenario.only_native_session()
+    hot = _attachment_refs(_source_turn(scenario, rust_paired_device, rust_session_id, "tool-attachment"))
+    assert set(hot) == {"image", "file"}
+    assert scenario.request("session.state", session_id=native)["state"]["active"]
+    image = _attachment_read(scenario, native, hot["image"])
+    assert image["media_type"] == "image/png" and image["bytes"] == hot["image"]["bytes"] > 0
+    file = _attachment_read(scenario, native, hot["file"])
+    assert file["bytes"] == hot["file"]["bytes"] > 0
+    assert file["digest"] == digest("whalerein native fixture file bytes")
+    scenario.restart_source()
+    assert not scenario.request("session.state", session_id=native)["state"]["active"]
+    cold = _attachment_refs(scenario.request("session.history", session_id=native)["events"])
+    assert cold == hot
+    assert _attachment_read(scenario, native, cold["image"]) == image
+    assert _attachment_read(scenario, native, cold["file"]) == file
+
+
+@pytest.mark.source_transcript_probe
+def test_w8_attachment_empty_and_exact_file(rust_scenario, rust_session_id):
+    """A native empty file has no nonempty chunks; another file reads back byte-identical."""
+    scenario = rust_scenario
+    native = scenario.only_native_session()
+    _attachment_action(scenario, native, "store")
+    refs, = _facts(scenario, "stored")
+    empty = _attachment_read(scenario, native, refs["empty"])
+    assert refs["empty"]["bytes"] == empty["bytes"] == empty["chunks"] == 0
+    assert empty["digest"] == digest("")
+    exact = _attachment_read(scenario, native, refs["exact"])
+    assert exact["bytes"] == refs["exact"]["bytes"] == len(b"native exact fixture bytes")
+    assert exact["chunks"] > 1 and exact["digest"] == digest("native exact fixture bytes")
+
+
+@pytest.mark.source_transcript_probe
+def test_w8_attachment_deleted_source_fails_closed(rust_scenario, rust_paired_device, rust_session_id):
+    """Deleting the committed attachment blobs leaves their references unreadable."""
+    scenario = rust_scenario
+    native = scenario.only_native_session()
+    refs = _attachment_refs(_source_turn(scenario, rust_paired_device, rust_session_id, "tool-attachment"))
+    assert set(refs) == {"image", "file"}
+    assert all(_attachment_read(scenario, native, ref)["bytes"] > 0 for ref in refs.values())
+    _attachment_action(scenario, native, "remove", **refs)
+    assert _facts(scenario, "removed") == [{"image": True, "file": True}]
+    assert _attachment_refs(scenario.request("session.history", session_id=native)["events"]) == refs
+    for reference in refs.values():
+        with pytest.raises(CalledProcessError) as failure:
+            _attachment_read(scenario, native, reference)
+        assert "probe failed: -32002 " in failure.value.stderr
 
 
 def test_w8_context_authorship_shapes(scenario, paired_device):

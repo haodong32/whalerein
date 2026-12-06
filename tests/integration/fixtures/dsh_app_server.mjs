@@ -217,10 +217,40 @@ async function createPreferred(endpoint, preferredSessionId, clientCount) {
   }
 }
 
+async function readAttachment(client, { session_id, attachment_ref, chunk_bytes = 7 }) {
+  const { handle, size, media_type } = await client.request('attachment.open', { session_id, attachment_ref })
+  const hash = createHash('sha256')
+  let offset = 0
+  let chunks = 0
+  try {
+    for (;;) {
+      const chunk = await client.request('attachment.pull', { handle, offset, max_bytes: chunk_bytes })
+      assert.equal(chunk.offset, offset)
+      const bytes = Buffer.from(chunk.data_base64, 'base64')
+      assert.equal(bytes.length, chunk.length)
+      assert.ok(bytes.length <= chunk_bytes)
+      hash.update(bytes)
+      offset += bytes.length
+      if (bytes.length > 0) chunks++
+      if (chunk.final) {
+        const digest = hash.digest('hex')
+        assert.equal(chunk.total_size, size)
+        assert.equal(offset, size)
+        assert.equal(chunk.sha256_hex, digest)
+        return { bytes: offset, media_type, chunks, digest }
+      }
+      assert.ok(bytes.length > 0 && offset <= size)
+    }
+  } finally {
+    await client.request('attachment.close', { handle })
+  }
+}
+
 async function request(endpoint, method, params) {
   const client = await connectAppServer(endpoint)
   try {
     const identity = await initialize(client)
+    if (method === 'fixture.read-attachment') return await readAttachment(client, params)
     if (method === 'fixture.cancel-wait') {
       const foreign = await connectAppServer(endpoint)
       const { await_output: output, ...wait } = params

@@ -1,6 +1,6 @@
 // Deterministic tools and content-free observations at the pinned DSH boundary.
 import { createHash } from 'node:crypto';
-import { appendFileSync, realpathSync, writeFileSync } from 'node:fs';
+import { appendFileSync, existsSync, readFileSync, realpathSync, unlinkSync, writeFileSync } from 'node:fs';
 import { createRequire } from 'node:module';
 import { setTimeout as delay } from 'node:timers/promises';
 
@@ -8,7 +8,7 @@ const installed = createRequire(realpathSync(process.argv[1]));
 const { BlockAssembler } = await import(installed.resolve('@deepseek-ai/dsh-llm'));
 
 export const name = 'whalerein-transcript-probe';
-export const inject = ['tools', 'attachments'];
+export const inject = ['tools', 'attachments', 'sessionController'];
 
 const digest = text => createHash('sha256').update(text).digest('hex');
 const png = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAIAAAACCAIAAAD91JpzAAAAEElEQVR4nGP4z8AARAwQCgAf7gP9i18U1AAAAABJRU5ErkJggg==', 'base64');
@@ -84,5 +84,32 @@ export function apply(ctx) {
       };
     },
   }));
+  const controller = ctx.sessionController;
+  const originalState = controller.state;
+  const observedState = async function (...args) {
+    const action = target + '.attachment-action';
+    if (existsSync(action)) {
+      const { kind, image, file } = JSON.parse(readFileSync(action, 'utf8'));
+      unlinkSync(action);
+      if (kind === 'store') {
+        const empty = await ctx.attachments.saveFile({ data: Buffer.alloc(0), name: 'empty.bin' });
+        const exact = await ctx.attachments.saveFile({ data: Buffer.from('native exact fixture bytes'), name: 'exact.bin' });
+        record('.stored', { empty, exact });
+      } else if (kind === 'remove') {
+        // The test supplies only descriptors from this fixture's committed
+        // tool result. Resolve paths through the owning attachment service.
+        unlinkSync(ctx.attachments.imageHostPath(image));
+        unlinkSync(ctx.attachments.fileHostPath(file));
+        record('.removed', { image: true, file: true });
+      } else {
+        throw new Error('Unknown fixture attachment action');
+      }
+    }
+    return originalState.apply(this, args);
+  };
+  controller.state = observedState;
+  release.push(() => {
+    if (controller.state === observedState) controller.state = originalState;
+  });
   return () => { for (const dispose of release.reverse()) dispose(); };
 }
