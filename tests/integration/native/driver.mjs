@@ -54,7 +54,6 @@ export function apply(ctx) {
     let modelCatalogCount = 0
     let modelOwnerStream = null
     let modelOwnerAbort = null
-    let gxQueueCounterArmed = false
     let gxInterruptCounterArmed = false
     let gxForkCounterArmed = false
     let gxHeldQuestion = null
@@ -601,21 +600,6 @@ let channelQueueBarrier = null
           }
           if (method === 'gx-interrupt-count') {
             const file = socketPath + '.gx-interrupt-count'
-            return {count:fs.existsSync(file) ? Number(fs.readFileSync(file, 'utf8')) : 0}
-          }
-          if (method === 'gx-arm-queue-counter') {
-            if (gxQueueCounterArmed) throw new Error('queue counter already armed')
-            gxQueueCounterArmed = true
-            const controller = ctx.sessionController, original = controller.updateQueue, file = socketPath + '.gx-queue-count'
-            if (!fs.existsSync(file)) fs.writeFileSync(file, '0')
-            controller.updateQueue = async function(...args) {
-              fs.writeFileSync(file, String(Number(fs.readFileSync(file, 'utf8')) + 1))
-              return original.apply(controller,args)
-            }
-            return {armed:true}
-          }
-          if (method === 'gx-queue-count') {
-            const file = socketPath + '.gx-queue-count'
             return {count:fs.existsSync(file) ? Number(fs.readFileSync(file, 'utf8')) : 0}
           }
           if (method === 'gx-arm-model-counter') {
@@ -1410,7 +1394,6 @@ let channelQueueBarrier = null
           if (method === 'gx-release-pair-commit-result') { const state=gxHeldPairCommitResult;if(!state)throw new Error('not armed');state.access.publishResult=state.publish;state.release.resolve();gxHeldPairCommitResult=null;return {released:true} }
           if (method === 'gx-revoke-host-grant') { await pairing.revoke(deviceId); return {revoked:true} }
           if (method === 'channel-revoke-peer') { const result=host().security.forgetPairedDevice(deviceId);return {revoked:Boolean(result?.applied?.includes(deviceId))} }
-          if (method === 'queue-native-meta') { const state=await ctx.sessionController.state({sessionId},signal);return {items:(state.queue ?? []).map(item=>({id:item.id,placement:item.placement,rpcId:item.rpcId ?? ''}))} }
           if (method === 'arm-queue-receipt-loss') {
             const adapter=host().adapter
             const original=adapter.updatePendingQueue.bind(adapter)

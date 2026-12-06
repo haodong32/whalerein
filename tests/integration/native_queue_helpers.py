@@ -1,6 +1,7 @@
 """Exercise the live DSH inbox while a real model turn is held."""
 
-from contextlib import contextmanager
+import sqlite3
+from contextlib import closing, contextmanager
 
 
 def native_user_messages(scenario, native):
@@ -36,3 +37,16 @@ def held_native_queue(scenario, device, session, *messages):
         yield native, queue["items"]
     finally:
         scenario.model.release.set()
+
+
+def queue_update_count(scenario):
+    counters = scenario.directory / "source" / "source-counters"
+    return counters.read_text(encoding="utf-8").splitlines().count("update-queue")
+
+
+def queue_journal_state(scenario, command):
+    with closing(sqlite3.connect(scenario.hub_database.as_uri() + "?mode=ro", uri=True)) as db:
+        return db.execute(
+            "SELECT state FROM journal WHERE operation_id = ? AND kind IN ('queue_edit', 'queue_remove', 'queue_promote')",
+            (command,),
+        ).fetchall()

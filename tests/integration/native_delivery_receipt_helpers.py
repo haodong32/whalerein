@@ -19,7 +19,14 @@ class DeliveryReplay:
         self.path = f"/v1/hosts/{host}/requests"
         self.requests = {}
         self.lock = Lock()
+        self.next_command = None
         self.proxy = PairingInterruption(observe_request=self._capture)
+
+    def before_next_command(self, callback):
+        """Arm a fault before an encrypted command with a CLI-generated ID is forwarded."""
+        with self.lock:
+            assert self.next_command is None
+            self.next_command = callback
 
     def _capture(self, method, path, body, headers):
         if method != "POST" or path != self.path:
@@ -32,6 +39,9 @@ class DeliveryReplay:
                 raise ValueError("Command replay requires a paired Authorization header")
             with self.lock:
                 self.requests[command] = (payload, authorization.removeprefix("Bearer "))
+                callback, self.next_command = self.next_command, None
+            if callback is not None:
+                callback(command)
 
     def replay(self, command):
         with self.lock:

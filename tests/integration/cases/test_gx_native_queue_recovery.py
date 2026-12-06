@@ -1,69 +1,86 @@
 """GX-04 native queue control recovery across isolated result faults."""
 
-import json
 import sqlite3
-from pathlib import Path
+from contextlib import closing, contextmanager, nullcontext
 
 import pytest
+from environment import wait
+from native_queue_helpers import held_native_queue, queue_journal_state, queue_update_count
 
 pytestmark = pytest.mark.__getattr__("native-dsh")
 
 
+@contextmanager
+def fail_terminal_queue_commit(scenario):
+    """Fail only the queue result write so the admitted command survives restart."""
+    with closing(sqlite3.connect(scenario.hub_database.as_uri() + "?mode=rw", uri=True)) as db:
+        db.execute("""
+            CREATE TRIGGER fixture_queue_commit_fault BEFORE UPDATE OF state ON journal
+            WHEN NEW.kind IN ('queue_edit', 'queue_remove', 'queue_promote') AND NEW.state = 'confirmed'
+            BEGIN SELECT RAISE(ABORT, 'fixture queue journal failure'); END
+        """)
+        try:
+            yield
+        finally:
+            db.execute("DROP TRIGGER fixture_queue_commit_fault")
+
+
+@pytest.mark.capture_delivery_replay
+@pytest.mark.source_queue_probe
 @pytest.mark.parametrize("action,fault", [
     pytest.param(action, fault, marks=pytest.mark.description(
         f"Native queue {action} under {fault} recovers without a second source mutation."
     ))
     for action in ("edit", "remove", "steer") for fault in ("journal", "notification")
 ])
-def test_gx04_native_queue_actions_recover_without_replay(action, fault, scenario, paired_device):
+def test_gx04_native_queue_actions_recover_without_replay(
+    action, fault, rust_scenario, rust_paired_device, rust_session_id,
+):
     """An accepted native queue mutation is never reissued after Host result recovery."""
-    def stage(value, **fields):
-        Path(f"/reports/gx04-queue-{action}-{fault}.json").write_text(json.dumps({"stage":value, **fields}))
-    assert scenario.request("test-enable-gx")["enabled"]
-    session = scenario.create()
-    scenario.model.plan(hold=True)
-    scenario.request("start", sessionId=session)
-    assert scenario.model.started.wait(timeout=15)
-    try:
-        scenario.request("queue-add", sessionId=session)
-        assert scenario.request("queue-read", sessionId=session)["available"]
-        paired_device.sessions(scenario.host)
-        queue = paired_device.call("session", "queue", "list", "--session", session)
-        item = queue["items"][0]["item_id"]
-        assert scenario.request("gx-arm-queue-counter")["armed"]
-        before = scenario.request("gx-queue-count")["count"]
-        if fault == "journal":
-            assert scenario.request("arm-fork-journal-fault")["armed"]
+    scenario, device, session = rust_scenario, rust_paired_device, rust_session_id
+    with held_native_queue(scenario, device, session, "synthetic queued prompt") as (native, [queued]):
+        item = queued["id"]
+        count = queue_update_count(scenario)
+        if fault == "notification":
+            scenario.delivery_replay.before_next_command(
+                lambda command: scenario.owner("drop_command_reply", command_id=command),
+            )
+        options = ("replacement fixture",) if action == "edit" else ()
+        commit_fault = fail_terminal_queue_commit(scenario) if fault == "journal" else nullcontext()
+        with commit_fault:
+            code, envelopes = device.invoke("session", "queue", action, session, "--item", item, *options, success=False)
+        assert queue_update_count(scenario) == count + 1
+        items = scenario.request("queue.read", session_id=native)["items"]
+        if action == "remove":
+            assert items == []
         else:
-            assert scenario.request("gx-drop-next-command-success")["armed"]
-        stage("mutate")
-        args = ["session", "queue", action, "--session", session, "--item", item] + (["replacement fixture"] if action == "edit" else [])
-        code, envelopes = paired_device.invoke(*args, success=False)
-        stage("mutated", exit=code, error_code=envelopes[-1].get("error",{}).get("code"))
-        assert scenario.request("gx-queue-count")["count"] == before + 1
+            edited, = items
+            assert edited["id"] == item and edited["rpcId"] == queued["rpcId"]
+            if action == "edit":
+                assert edited["content"] == [{"type": "text", "text": "replacement fixture"}]
+            else:
+                assert edited["placement"] == "steering"
+
         if fault == "journal":
             assert code == 7 and envelopes[-1]["error"]["code"] == "unknown"
-            pending = paired_device.call("operation", "list")["pending_commands"]
-            assert len(pending) == 1
-            request, receipt = pending[0]["request_id"], None
+            pending, = device.call("operation", "list")["pending_commands"]
+            request, command = pending["request_id"], pending["command_id"]
+            assert queue_journal_state(scenario, command) == [("admitted",)]
         else:
-            assert code == 0 and scenario.request("gx-drop-status")["count"] == 1
+            assert code == 0
+            wait(lambda: scenario.owner("dropped_command_replies") == 1, timeout=15, process=scenario.plugin)
             receipt = envelopes[-1]["data"]["command"]
-            request = receipt["request_id"]
-            with sqlite3.connect(paired_device.data_dir / "cache.sqlite3") as db:
+            request, command = receipt["request_id"], receipt["command_id"]
+            assert queue_journal_state(scenario, command) == [("confirmed",)]
+            # Force the CLI to recover from the Host instead of its confirmed cache entry.
+            with closing(sqlite3.connect(device.data_dir / "cache.sqlite3")) as db, db:
                 assert db.execute("UPDATE commands SET status='unknown' WHERE request_id=?", (request,)).rowcount == 1
-        stage("restart")
-        scenario.native.close()
-        scenario.start_native()
-        assert scenario.request("gx-arm-queue-counter")["armed"]
-        assert scenario.request("gx-queue-count")["count"] == before + 1
-        code, envelopes = paired_device.invoke("operation", "recover", request, success=False)
-        stage("recovered", exit=code, error_code=envelopes[-1].get("error",{}).get("code"))
+
+        scenario.restart_source()
+        assert queue_update_count(scenario) == count + 1
+        code, envelopes = device.invoke("operation", "recover", request, success=False)
         if fault == "journal":
             assert code == 7 and envelopes[-1]["error"]["code"] == "unknown"
         else:
-            assert code == 0 and envelopes[-1]["data"]["command_id"] == receipt["command_id"]
-        assert scenario.request("gx-queue-count")["count"] == before + 1
-        stage("done")
-    finally:
-        scenario.model.release.set()
+            assert code == 0 and envelopes[-1]["data"]["command_id"] == command
+        assert queue_update_count(scenario) == count + 1
