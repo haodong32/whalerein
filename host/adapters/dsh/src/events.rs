@@ -64,6 +64,7 @@ impl Projection {
             for id in cancelled {
                 self.retries.remove(&id);
                 out.push(HistoryMessage {
+                    authored_at_unix_ms: event.created_at_unix_ms.max(0),
                     message_id: format!("notice-retry-cancelled-{}", event.seq),
                     role: "notice".into(),
                     blocks: vec![whalerein_hub::HistoryBlock::Notice(
@@ -127,6 +128,7 @@ pub(crate) fn project_one(event: &WireSessionEvent) -> Option<HistoryMessage> {
                 // human. Expose only a fixed safe label, never its body.
                 let label = context_label(source_kind);
                 return Some(HistoryMessage {
+                    authored_at_unix_ms: event.created_at_unix_ms.max(0),
                     message_id: format!("context-{}", event.seq),
                     role: "notice".into(),
                     blocks: vec![whalerein_hub::HistoryBlock::Notice(
@@ -160,6 +162,7 @@ pub(crate) fn project_one(event: &WireSessionEvent) -> Option<HistoryMessage> {
                 return None;
             }
             Some(HistoryMessage {
+                authored_at_unix_ms: event.created_at_unix_ms.max(0),
                 message_id: id,
                 role: "user".into(),
                 blocks,
@@ -174,6 +177,7 @@ pub(crate) fn project_one(event: &WireSessionEvent) -> Option<HistoryMessage> {
                 return None;
             }
             Some(HistoryMessage {
+                authored_at_unix_ms: event.created_at_unix_ms.max(0),
                 message_id: id,
                 role: "assistant".into(),
                 blocks: content_blocks(message.get("content")?),
@@ -235,6 +239,7 @@ pub(crate) fn project_one(event: &WireSessionEvent) -> Option<HistoryMessage> {
                 }
             }
             Some(HistoryMessage {
+                authored_at_unix_ms: event.created_at_unix_ms.max(0),
                 message_id: format!("tool-{}", event.seq),
                 role: "tool".into(),
                 blocks,
@@ -271,6 +276,7 @@ pub(crate) fn project_one(event: &WireSessionEvent) -> Option<HistoryMessage> {
                 }
             }
             Some(HistoryMessage {
+                authored_at_unix_ms: event.created_at_unix_ms.max(0),
                 message_id: format!("tool-ptc-{}", event.seq),
                 role: "tool".into(),
                 blocks: vec![whalerein_hub::HistoryBlock::ToolActivity(
@@ -311,6 +317,7 @@ pub(crate) fn project_one(event: &WireSessionEvent) -> Option<HistoryMessage> {
             let call_id = data.get("callId").and_then(Value::as_str)?;
             let name = data.get("name").and_then(Value::as_str).unwrap_or("Tool");
             Some(HistoryMessage {
+                authored_at_unix_ms: event.created_at_unix_ms.max(0),
                 message_id: format!("tool-call-{}", event.seq),
                 role: "tool".into(),
                 blocks: vec![whalerein_hub::HistoryBlock::ToolActivity(
@@ -377,6 +384,7 @@ pub(crate) fn project_one(event: &WireSessionEvent) -> Option<HistoryMessage> {
                 }
             };
             Some(HistoryMessage {
+                authored_at_unix_ms: event.created_at_unix_ms.max(0),
                 message_id: format!("notice-{}", event.seq),
                 role: "notice".into(),
                 blocks: vec![whalerein_hub::HistoryBlock::Notice(
@@ -418,6 +426,7 @@ pub(crate) fn project_one(event: &WireSessionEvent) -> Option<HistoryMessage> {
                 ),
             };
             Some(HistoryMessage {
+                authored_at_unix_ms: event.created_at_unix_ms.max(0),
                 message_id: format!("notice-{}", event.seq),
                 role: "notice".into(),
                 blocks: vec![whalerein_hub::HistoryBlock::Notice(
@@ -712,8 +721,26 @@ pub fn live_from_native_frame(frame: &Value) -> Option<(String, whalerein_hub::L
 mod tests {
     use super::*;
 
+    #[test]
+    fn committed_history_keeps_the_source_authoring_time() {
+        let event: WireSessionEvent = serde_json::from_value(serde_json::json!({
+            "type": "assistant/message", "seq": 19, "createdAt": 1_725_000_000_123_i64,
+            "data": { "message": { "id": "message", "content": [{"type": "text", "text": "fixture"}] } }
+        })).unwrap();
+        assert_eq!(
+            project_one(&event).unwrap().authored_at_unix_ms,
+            1_725_000_000_123
+        );
+        let legacy = WireSessionEvent {
+            created_at_unix_ms: 0,
+            ..event
+        };
+        assert_eq!(project_one(&legacy).unwrap().authored_at_unix_ms, 0);
+    }
+
     fn event(kind: &str, data: Value) -> WireSessionEvent {
         WireSessionEvent {
+            created_at_unix_ms: 0,
             kind: kind.into(),
             seq: 1,
             data,
@@ -874,6 +901,7 @@ mod tests {
     #[test]
     fn tool_results_and_notices_project_to_ordered_blocks() {
         let tool = WireSessionEvent {
+            created_at_unix_ms: 0,
             kind: "tool/result".into(),
             seq: 7,
             data: serde_json::json!({
@@ -911,6 +939,7 @@ mod tests {
                     })
         ));
         let notice = WireSessionEvent {
+            created_at_unix_ms: 0,
             kind: "llm/retry".into(),
             seq: 8,
             data: serde_json::json!({"retryId": "r", "retry": 1, "maxRetries": 3}),
@@ -999,6 +1028,7 @@ mod projection_tests {
 
     fn event(kind: &str, data: Value) -> WireSessionEvent {
         WireSessionEvent {
+            created_at_unix_ms: 0,
             kind: kind.into(),
             seq: 1,
             data,

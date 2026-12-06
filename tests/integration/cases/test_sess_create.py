@@ -13,27 +13,40 @@ pytestmark = pytest.mark.chain
 @pytest.mark.description(
     "When a completed turn is forked, the CLI reports the child working directory without a second silent lookup."
 )
-def test_fork_reports_the_child_working_directory(scenario, paired_device, session_id):
-    """A confirmed child exposes the directory it shares with its parent."""
-    paired_device.send(session_id, "synthetic fork parent")
-    parent = scenario.dsh.snapshot(session_id)["summary"]
-    result = paired_device.call('session', 'fork', session_id)
-    receipt = result["lifecycle_receipt"]
-    assert receipt["operation"] == "fork"
-    assert receipt["parent_session_id"] == session_id
+def test_fork_reports_the_child_working_directory(rust_scenario, rust_paired_device):
+    """A confirmed child exposes its native directory and retains the exact fork lineage."""
+    scenario, device = rust_scenario, rust_paired_device
+    work = scenario.directory / "fork-working-directory"
+    work.mkdir()
+    receipt = device.call("session", "create", "--host", scenario.host, "--cwd", str(work))["lifecycle_receipt"]
     assert receipt["disposition"] == "READY"
-    assert receipt["session_id"] and receipt["session_id"] != session_id
-    if parent.get("cwd"):
-        assert result.get("working_directory") == parent["cwd"]
-    child = scenario.dsh.snapshot(receipt["session_id"])["summary"]
-    assert child["cwd"] == parent["cwd"]
-    listed = next(
-        row
-        for row in paired_device.sessions(scenario.host)
-        if row["session_id"] == receipt["session_id"]
-    )
-    assert listed["parent_session_id"] == session_id
-    assert listed["origin"] == "fork"
+    parent = receipt["session_id"]
+    native_parent = scenario.only_native_session()
+    device.send_confirmed(parent, "synthetic fork parent", delivery="start-if-idle")
+    scenario.wait_for_assistant(native_parent)
+    scenario.wait_for_idle(native_parent)
+
+    result = device.call("session", "fork", parent)
+    receipt = result["lifecycle_receipt"]
+    assert receipt["operation"] == "fork" and receipt["parent_session_id"] == parent
+    assert receipt["disposition"] == "READY"
+    child = receipt["session_id"]
+    assert child and child != parent
+    assert result["working_directory"] == str(work)
+    source = {row["sessionId"]: row for row in scenario.native_sessions()}
+    native_child, = set(source) - {native_parent}
+    assert source[native_child]["cwd"] == source[native_parent]["cwd"] == str(work)
+
+    def public_child():
+        return next(row for row in device.sessions(scenario.host) if row["session_id"] == child)
+
+    listed = public_child()
+    assert listed["parent_session_id"] == parent and listed["origin"] == "fork"
+    assert listed["cwd"] == str(work)
+    scenario.restart_source()
+    retained = public_child()
+    assert retained["parent_session_id"] == parent and retained["origin"] == "fork"
+    assert retained["cwd"] == str(work)
 
 
 @pytest.mark.description(

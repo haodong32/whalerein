@@ -1,7 +1,7 @@
 //! In-process transport tests: a device performs the Noise handshake and
 //! exchanges encrypted frames with the Host router.
 
-use super::{history_blocks, source_capabilities};
+use super::{history_change, source_capabilities};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
@@ -3478,12 +3478,14 @@ async fn history_reads_return_typed_text_changes() {
         .with_send()
         .with_history(vec![
             crate::HistoryMessage {
+                authored_at_unix_ms: 0,
                 message_id: "m1".into(),
                 role: "user".into(),
                 text: "hello".into(),
                 blocks: Vec::new(),
             },
             crate::HistoryMessage {
+                authored_at_unix_ms: 0,
                 message_id: "m2".into(),
                 role: "system".into(),
                 text: "notice".into(),
@@ -4671,6 +4673,7 @@ async fn a_failed_result_upload_falls_back_to_inline() {
     let (hub, router, mut device) = fixture().await;
     let history = (0..300)
         .map(|index| crate::HistoryMessage {
+            authored_at_unix_ms: 0,
             message_id: format!("m{index}"),
             role: "user".into(),
             text: "x".repeat(120),
@@ -4853,6 +4856,7 @@ fn source_capabilities_surface_adapter_features() {
 #[test]
 fn rich_history_blocks_map_to_the_wire() {
     let message = crate::HistoryMessage {
+        authored_at_unix_ms: 123,
         message_id: "m".into(),
         role: "assistant".into(),
         text: "fallback".into(),
@@ -4891,7 +4895,11 @@ fn rich_history_blocks_map_to_the_wire() {
             }),
         ],
     };
-    let blocks = history_blocks(message, &|_| "sealed".into());
+    let message = history_change(message, &|_| "sealed".into())
+        .message
+        .unwrap();
+    assert_eq!(message.authored_at_unix_ms, 123);
+    let blocks = message.blocks;
     assert_eq!(blocks.len(), 4);
     assert!(matches!(
         blocks[0].content,

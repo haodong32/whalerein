@@ -374,6 +374,49 @@ fn schema_migration_is_idempotent_and_versioned() {
 }
 
 #[test]
+fn migration_recovers_fork_lineage_from_a_confirmed_same_instance_result() {
+    let (dir, store) = store();
+    store.lock().execute_batch(r#"
+        ALTER TABLE sessions DROP COLUMN parent_session_id;
+        PRAGMA user_version = 10;
+        INSERT INTO sessions
+          (authority, public_id, registration, incarnation, native_id, title,
+           active, stale, scope_proved, verified_target, generation, updated_at, created_at)
+        VALUES
+          ('authority', 'parent', 'instance', 'native', 'p', 'Parent', 1, 0, 1, 1, 1, 10, 1),
+          ('authority', 'child', 'instance', 'native', 'c', 'Child', 1, 0, 1, 1, 1, 10, 2),
+          ('authority', 'foreign', 'other-instance', 'native', 'f', 'Foreign', 1, 0, 1, 1, 1, 10, 2),
+          ('authority', 'pending', 'instance', 'native', 'u', 'Unknown', 1, 0, 1, 1, 1, 10, 2);
+        INSERT INTO journal
+          (authority, grant_id, operation_id, digest, kind, public_session, state, result, created_at, updated_at)
+        VALUES
+          ('authority', 'grant', 'valid', 'digest', 'fork', 'parent', 'confirmed', '{"session_id":"child"}', 2, 2),
+          ('authority', 'grant', 'cross-scope', 'digest', 'fork', 'parent', 'confirmed', '{"session_id":"foreign"}', 3, 3),
+          ('authority', 'grant', 'unconfirmed', 'digest', 'fork', 'parent', 'admitted', '{"session_id":"pending"}', 3, 3);
+    "#).unwrap();
+    drop(store);
+    let reopened = Store::open(&dir.path().join("hub.sqlite")).unwrap();
+    let conn = reopened.lock();
+    let mut rows = conn
+        .prepare("SELECT public_id, parent_session_id FROM sessions ORDER BY public_id")
+        .unwrap();
+    let lineage: Vec<(String, Option<String>)> = rows
+        .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
+        .unwrap()
+        .collect::<Result<_, _>>()
+        .unwrap();
+    assert_eq!(
+        lineage,
+        [
+            ("child".into(), Some("parent".into())),
+            ("foreign".into(), None),
+            ("parent".into(), None),
+            ("pending".into(), None),
+        ]
+    );
+}
+
+#[test]
 fn attachment_objects_persist_expire_and_purge() {
     let (dir, store) = store();
     let now = now_unix_ms();
@@ -694,6 +737,7 @@ fn row_debug_outputs_redact_internal_facts() {
         native_id: "native-secret".into(),
         title: "t".into(),
         cwd: None,
+        parent_session_id: None,
         active: true,
         stale: false,
         scope_store_id: None,

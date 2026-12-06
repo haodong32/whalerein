@@ -96,6 +96,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     session: NativeSessionId(SESSION.into()),
                     from: None,
                     messages: vec![HistoryMessage {
+                        authored_at_unix_ms: 0,
                         message_id: "transport-message".into(),
                         role: "assistant".into(),
                         text: "x".repeat(512 * 1024),

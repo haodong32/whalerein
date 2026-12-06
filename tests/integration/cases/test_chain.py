@@ -453,44 +453,46 @@ def test_send(rust_scenario, rust_paired_device, rust_session_id):
     assert sum(map(is_native_user_input, events)) == 1
 
 
-def test_tail(scenario, paired_device, session_id):
-    """When a new message is committed, tail returns its typed user and assistant Messages for the selected session, excluding stale and other-session content."""
-    paired_device.send(session_id, "stale fixture message")
-    paired_device.observe_history(session_id)
-    other = scenario.dsh.create_session()
-    paired_device.send(other, "other session fixture message")
-    text = "selected fixture message — 你好"
-    paired_device.send(session_id, text)
-    source = scenario.dsh.snapshot(session_id)
-    def native_text(event):
-        data = event.get("data") or {}
-        content = data.get("content")
-        if content is None:
-            content = (data.get("message") or {}).get("content") or []
-        return "".join(
-            part.get("text", "") for part in content
-            if isinstance(part, dict) and part.get("type") == "text"
-        )
-
-    expected_times = [
-        event["createdAt"] for event in source["events"]
-        if event["type"] in ("user/message", "assistant/message")
-        and native_text(event) == text
-    ]
-    messages = [event for event in paired_device.events(session_id) if event["type"] == "message"]
-    assert len(messages) == 2, "Tail did not deliver exactly the newly committed pair"
-    assert [message["role"] for message in messages] == ["USER", "ASSISTANT"]
-    matched = all(
-        message["session"] == {"host_id": scenario.host, "session_id": session_id}
-        and message["blocks"] == [{"block_id": "text-0", "type": "text", "text": text}]
-        and message["authored_at_unix_ms"] == expected_time
-        for message, expected_time in zip(messages, expected_times, strict=True)
-    )
-    assert matched, "Tail changed committed content, session scope, or authorship metadata"
-    ids = [message["message_id"] for message in messages]
-    assert len(set(ids)) == 2 and all(ids), "Tail lost distinct stable Message identities"
-    _, cached_ids = paired_device.cached_history_state(scenario.host, session_id)
-    assert set(ids).issubset(cached_ids), "Visible committed Messages were not persisted"
+def test_tail(rust_scenario, rust_paired_device, rust_session_id):
+    """A native watch delivers only new scoped messages with the original authorship metadata."""
+    scenario, device, session = rust_scenario, rust_paired_device, rust_session_id
+    native = scenario.only_native_session()
+    device.send_confirmed(session, "stale fixture message", delivery="start-if-idle")
+    scenario.wait_for_assistant(native)
+    scenario.wait_for_idle(native)
+    other = device.call("session", "create", "--host", scenario.host)["lifecycle_receipt"]["session_id"]
+    sibling, = {row["sessionId"] for row in scenario.native_sessions()} - {native}
+    watcher = device.start_watch("session", "watch", session, "--host", scenario.host, "--timeout", "40")
+    try:
+        watcher.wait_for_baseline(session, host=scenario.host)
+        device.send_confirmed(other, "other session fixture message", delivery="start-if-idle")
+        scenario.wait_for_assistant(sibling)
+        scenario.wait_for_idle(sibling)
+        prompt = "selected fixture message — 你好"
+        receipt = device.send_confirmed(session, prompt, delivery="start-if-idle")
+        scenario.wait_for_assistant(native, count=2)
+        scenario.wait_for_idle(native)
+        source = scenario.request("session.history", session_id=native)["events"]
+        user, = [row for row in source if row["type"] == "user/message"
+                 and row["data"].get("source", {}).get("rpcId") == receipt["delivery_id"]]
+        assistant = next(row for row in reversed(source) if row["type"] == "assistant/message")
+        ids = (receipt["delivery_id"], assistant["data"]["message"]["id"])
+        watcher.wait(lambda value: value.get("data", {}).get("event", {}).get("message_id") == ids[1])
+        messages = [value.get("data", {}).get("event", {}) for value in watcher.values]
+        committed = [event for event in messages if event.get("type") == "message" and event.get("role") in {"USER", "ASSISTANT"}]
+        assert [message["message_id"] for message in committed] == list(ids)
+        assert [message["role"] for message in committed] == ["USER", "ASSISTANT"]
+        expected_contents = (user["data"]["content"], assistant["data"]["message"]["content"])
+        for event, row, content in zip(committed, (user, assistant), expected_contents, strict=True):
+            assert event["session"] == {"host_id": scenario.host, "session_id": session}
+            assert event["authored_at_unix_ms"] == row["createdAt"] > 0
+            assert [block["text"] for block in event["blocks"] if block["type"] == "text"] == [
+                block["text"] for block in content if block["type"] == "text"
+            ]
+    finally:
+        watcher.close()
+    cached = device.call("session", "history", session, "--cache")
+    assert set(ids) <= {message["message_id"] for message in cached["messages"]}
 
 
 @pytest.mark.source_approval_probe
@@ -811,10 +813,9 @@ def test_live_preview(json_output, once, visible_text, scenario, paired_device, 
     assert snapshot_events == 1
 
 
-def test_probe_login(scenario, paired_device):
-    """When a probe signs in, credentials are checked and topics denied without creating a
-    host or displacing the existing host connection.
-    """
+def test_probe_login(rust_scenario, rust_paired_device):
+    """Broker probes neither provision a Host nor displace its actual Rust connection."""
+    scenario, paired_device = rust_scenario, rust_paired_device
     import json
     import os
     import subprocess
@@ -861,7 +862,7 @@ def test_probe_login(scenario, paired_device):
     assert result.returncode == 0, "Probe login or authorization check failed"
     assert result.stdout.strip() == "probe-login-ok"
     assert live_connection() == before, "Probe displaced the existing host connection"
-    assert any(host["online"] for host in paired_device.hosts())
+    assert any(host["online"] and host["host_id"] == scenario.host for host in paired_device.hosts())
     assert scenario.sql(
         "SELECT count(*) FROM hosts WHERE host_id = 'probe-unregistered-host'"
     ) == "0", "Probe provisioned a host"

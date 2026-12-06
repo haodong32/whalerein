@@ -2579,15 +2579,9 @@ impl HostRouter {
             .entries
             .into_iter()
             .map(|entry| {
-                let blocks = history_blocks(
-                    crate::HistoryMessage {
-                        message_id: entry.native_id.clone(),
-                        role: "user".into(),
-                        text: entry.text,
-                        blocks: entry.blocks,
-                    },
-                    &|native| self.seal_attachment(&scope, native),
-                );
+                let blocks = history_blocks(entry.text, entry.blocks, &|native| {
+                    self.seal_attachment(&scope, native)
+                });
                 whalerein_proto::PendingQueueItem {
                     item_id: entry.native_id,
                     placement: match entry.placement {
@@ -2722,21 +2716,7 @@ impl HostRouter {
         let changes = page
             .messages
             .into_iter()
-            .map(|message| {
-                let blocks = history_blocks(message.clone(), &|native| {
-                    self.seal_attachment(&scope, native)
-                });
-                whalerein_proto::MessageUpsert {
-                    message: Some(whalerein_proto::ConversationMessage {
-                        message_id: message.message_id,
-                        role: role_code(&message.role),
-                        blocks,
-                        authored_at_unix_ms: 0,
-                        delivery_id: String::new(),
-                    }),
-                    origin: None,
-                }
-            })
+            .map(|message| history_change(message, &|native| self.seal_attachment(&scope, native)))
             .collect::<Vec<_>>();
         let continuation = page.next_cursor.map(|cursor| cursor.0);
         let end = continuation
@@ -3640,9 +3620,17 @@ fn proto_session(
     operations: &[String],
     session: crate::VisibleSession,
 ) -> whalerein_proto::SessionSummary {
+    let origin = if session.parent_session_id.is_some() {
+        "fork"
+    } else {
+        ""
+    };
     whalerein_proto::SessionSummary {
         session_id: session.session_id.as_str().to_string(),
         title: session.title,
+        cwd: session.cwd.unwrap_or_default(),
+        parent_session_id: session.parent_session_id.unwrap_or_default(),
+        origin: origin.into(),
         created_at_unix_ms: 0,
         updated_at_unix_ms: session.updated_at_unix_ms,
         instance_id: instance_id.to_string(),
@@ -3651,24 +3639,31 @@ fn proto_session(
     }
 }
 
-fn history_blocks(
+fn history_change(
     message: crate::HistoryMessage,
+    seal: &dyn Fn(&crate::NativeAttachmentRef) -> String,
+) -> whalerein_proto::MessageUpsert {
+    whalerein_proto::MessageUpsert {
+        message: Some(whalerein_proto::ConversationMessage {
+            message_id: message.message_id,
+            role: role_code(&message.role),
+            blocks: history_blocks(message.text, message.blocks, seal),
+            authored_at_unix_ms: message.authored_at_unix_ms,
+            delivery_id: String::new(),
+        }),
+        origin: None,
+    }
+}
+
+fn history_blocks(
+    text: String,
+    mut blocks: Vec<crate::HistoryBlock>,
     seal: &dyn Fn(&crate::NativeAttachmentRef) -> String,
 ) -> Vec<whalerein_proto::ContentBlock> {
     use whalerein_proto::content_block::Content;
-    let fallback = crate::HistoryMessage {
-        message_id: message.message_id.clone(),
-        role: message.role.clone(),
-        text: message.text.clone(),
-        blocks: Vec::new(),
-    };
-    let blocks = if message.blocks.is_empty() {
-        vec![crate::HistoryBlock::Text {
-            text: fallback.text,
-        }]
-    } else {
-        message.blocks
-    };
+    if blocks.is_empty() {
+        blocks.push(crate::HistoryBlock::Text { text });
+    }
     blocks
         .into_iter()
         .map(|block| whalerein_proto::ContentBlock {
@@ -3798,19 +3793,7 @@ fn event_batch(
 ) -> whalerein_proto::HistoryBatch {
     let changes = messages
         .into_iter()
-        .map(|message| {
-            let blocks = history_blocks(message.clone(), seal);
-            whalerein_proto::MessageUpsert {
-                message: Some(whalerein_proto::ConversationMessage {
-                    message_id: message.message_id,
-                    role: role_code(&message.role),
-                    blocks,
-                    authored_at_unix_ms: 0,
-                    delivery_id: String::new(),
-                }),
-                origin: None,
-            }
-        })
+        .map(|message| history_change(message, seal))
         .collect();
     whalerein_proto::HistoryBatch {
         from_cursor: from

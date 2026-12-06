@@ -67,47 +67,40 @@ def _texts(event):
 @pytest.mark.description(
     "A fresh self-hosted installation follows the documented commands from an empty database through invitation, pairing, creation, send and tail to its first committed message."
 )
-def test_journey_first_self_hosted_message(scenario):
-    """The first operator conversion works using only documented commands."""
+def test_journey_first_self_hosted_message(rust_scenario):
+    """The freshly enrolled Host reaches its first committed reply through the operator CLI."""
+    scenario = rust_scenario
     device = Device(scenario.directory)
-    # The stack start enrolled the Host itself; no client grant or request exists.
-    assert int(sql(scenario.schema, "SELECT count(*) FROM grants")) == 0
-    assert row_count(scenario.schema, "requests") == 0
-    assert row_count(scenario.schema, "devices") == 0
+    for table in ("grants", "requests", "devices"):
+        assert scenario.sql(f"SELECT count(*) FROM {table}") == "0"
     code, values = device.invoke("host", "list", success=False)
     assert code == 4 and values[-1]["error"]["code"] == "not_paired"
 
-    # Documented operator invitation endpoint, then the documented CLI flow.
-    device.identity = device.pair(invitation(scenario))
+    scenario.pair_device(device, invitation(scenario))
     wait_online(device, scenario.host)
     hosts = device.hosts()
-    assert [row["host_id"] for row in hosts] == [scenario.host]
-    assert hosts[0]["online"] is True
-
+    assert [row["host_id"] for row in hosts] == [scenario.host] and hosts[0]["online"]
     assert device.sessions(scenario.host) == []
     created = device.call("session", "create", "--host", scenario.host)
     receipt = created["lifecycle_receipt"]
     assert created["status"] == "succeeded" and receipt["disposition"] == "READY"
-    session = receipt["session_id"]
+    session, native = receipt["session_id"], scenario.only_native_session()
 
-    # The quickstart opens `tail` in one terminal before sending from another.
-    # Sync first so the watcher attaches to a committed cut: snapshot history is
-    # not replayed as new output (STREAM-01).
-    device.observe_history(session)
-    watch = device.start_watch("session", "watch", session, "--timeout", "30")
+    watch = device.start_watch("session", "watch", session, "--host", scenario.host, "--timeout", "30")
     try:
-        watch.wait(lambda value: _event(value).get("type") == "state", timeout=20)
-        device.send_confirmed(session, "first self-hosted message")
-        watch.wait(
-            lambda value: _event(value).get("role") == "ASSISTANT" and any(
-                "first self-hosted message" in text for text in _texts(_event(value))
-            ),
-            timeout=25,
-        )
+        watch.wait_for_baseline(session, host=scenario.host)
+        delivered = device.send_confirmed(session, "first self-hosted message", delivery="start-if-idle")
+        assistant, = scenario.wait_for_assistant(native)
+        reply_id = assistant["data"]["message"]["id"]
+        reply = _event(watch.wait(lambda value: _event(value).get("message_id") == reply_id, timeout=20))
+        assert reply["role"] == "ASSISTANT" and _texts(reply) == ["native fixture response"]
+        assert reply["session"] == {"host_id": scenario.host, "session_id": session}
+        assert any(_event(value).get("message_id") == delivered["delivery_id"] and
+                   _texts(_event(value)) == ["first self-hosted message"] for value in watch.values)
+        scenario.wait_for_idle(native)
+        assert scenario.model.calls == 1
     finally:
         watch.close()
-    assert any("first self-hosted message" in text for text in assistant_texts(watch.values))
-
 
     doctor = device.call("doctor")
     assert doctor["address"].rstrip("/") == "http://127.0.0.1:18080"
@@ -121,30 +114,25 @@ def test_journey_first_self_hosted_message(scenario):
 @pytest.mark.description(
     "When an approval expires while the operator is away, the stale card fails with approval_expired and wait never reports a phantom pending input."
 )
-def test_journey_approval_expires_while_away(scenario, paired_device):
-    """An expired approval authorizes nothing and leaves no silent pending wait."""
-    session = _session(scenario)
-    scenario.dsh.start_running(session)
-    request_approval(scenario, session, ttl_ms=5000)
-    listed = paired_device.approvals(session)
-    assert len(listed) == 1
-    assert listed[0]["expires_at_unix_ms"] > 0
+@pytest.mark.source_approval_probe(ttl_ms=5_000)
+def test_journey_approval_expires_while_away(rust_scenario, rust_paired_device, rust_session_id):
+    """An expired native approval executes no protected effect and clears pending input."""
+    scenario, device, session = rust_scenario, rust_paired_device, rust_session_id
+    native = scenario.only_native_session()
+    card = scenario.start_approval(device, session)
+    assert device.approvals(session) == [card] and card["expires_at_unix_ms"] > 0
+    wait(lambda: bool(scenario.approval_facts()), timeout=12, process=scenario.source_process)
+    assert scenario.approval_facts() == [{"decision": "unavailable", "effect": False}]
+    assert device.approvals(session) == []
 
-    # The operator is away (locked phone): no interaction until the lifetime passed.
-    time.sleep(max(0, listed[0]["expires_at_unix_ms"] / 1000 - time.time()))
-    assert paired_device.approvals(session) == []
-
-    code, values = invoke_approval(paired_device, "approve", listed[0])
+    code, values = invoke_approval(device, "approve", card)
     assert code == 8 and values[-1]["error"]["code"] == "approval_expired"
     assert values[-1].get("data") is None
-    assert effects(scenario, "resolveApproval") == 0
-
-    observation = paired_device.call("session", "wait", session, "--timeout", "8")
-    # An expired approval releases the native turn: the session is idle, with no
-    # phantom pending input. It must not report a stale running/input-required.
+    observation = device.call("session", "wait", session, "--timeout", "8")
     assert observation["reason"] == "idle"
-    assert observation["state"]["pending_input"] == []
-    assert observation["state"]["running"] is False
+    assert observation["state"]["pending_input"] == [] and not observation["state"]["running"]
+    assert not scenario.request("session.state", session_id=native)["state"]["running"]
+    assert scenario.approval_facts() == [{"decision": "unavailable", "effect": False}]
 
 
 # --- JRNY-04 ----------------------------------------------------------------
@@ -153,40 +141,38 @@ def test_journey_approval_expires_while_away(scenario, paired_device):
 @pytest.mark.description(
     "When the network path to Access and the broker changes, the Host leaves presence, a live watcher rebuilds its channel and later live output arrives exactly once."
 )
-def test_journey_network_path_change_rebuilds_the_channel(scenario, paired_device):
-    """A broker/Access path change ends in a rebuilt channel, not a stuck watch."""
-    session = _session(scenario)
-    paired_device.send(session, "before path change")
-    paired_device.observe_history(session)
-    watch = paired_device.start_watch("session", "watch", session, "--timeout", "90")
+def test_journey_network_path_change_rebuilds_the_channel(rust_scenario, rust_paired_device, rust_session_id):
+    """A broker/Access path change establishes a new watch and delivers subsequent native work once."""
+    scenario, device, session = rust_scenario, rust_paired_device, rust_session_id
+    native = scenario.only_native_session()
+    device.send_confirmed(session, "before path change", delivery="start-if-idle")
+    original, = scenario.wait_for_assistant(native)
+    scenario.wait_for_idle(native)
+    watch = device.start_watch("session", "watch", session, "--host", scenario.host, "--timeout", "90")
     try:
-        watch.wait(lambda value: _event(value).get("type") == "state", timeout=20)
-        # The path disappears, Access notices the missing Host, and both sides restart.
+        watch.wait_for_baseline(session, host=scenario.host)
+        previous, = scenario.owner("active_watch_heads")
         stop_broker(scenario)
-        wait_online(paired_device, scenario.host, online=False, timeout=30)
+        wait_online(device, scenario.host, online=False, timeout=30)
         start_broker(scenario)
         restart_access(scenario)
-        wait_online(paired_device, scenario.host, timeout=45)
+        wait_online(device, scenario.host, timeout=45)
+        wait(lambda: any(row[0] != previous[0] for row in scenario.owner("active_watch_heads")), timeout=30)
 
-        scenario.dsh.process.control("emit", session_id=session)
-        try:
-            watch.wait(
-                lambda value: _event(value).get("type") == "message"
-                and _event(value).get("role") == "ASSISTANT"
-                and any("fixture output" in text for text in _texts(_event(value))),
-                timeout=45,
-            )
-        except Exception as error:  # noqa: BLE001 - observation then re-raise
-            raise
-        paired_device.send_confirmed(session, "after path change")
-        watch.wait(
-            lambda value: any("after path change" in text for text in _texts(_event(value))),
-            timeout=30,
-        )
+        assert scenario.request("session.send", session_id=native, request_id="source-after-path-change",
+                                content="native fixture output")["outcome"] == "accepted"
+        first = scenario.wait_for_assistant(native, count=2)[1]["data"]["message"]["id"]
+        watch.wait(lambda value: _event(value).get("message_id") == first, timeout=25)
+        scenario.wait_for_idle(native)
+        sent = device.send_confirmed(session, "after path change", delivery="start-if-idle")
+        second = scenario.wait_for_assistant(native, count=3)[2]["data"]["message"]["id"]
+        watch.wait(lambda value: _event(value).get("message_id") == second, timeout=25)
+        assert any(_event(value).get("message_id") == sent["delivery_id"] for value in watch.values)
+        received = [_event(value).get("message_id") for value in watch.values if _event(value).get("role") == "ASSISTANT"]
+        assert received.count(first) == received.count(second) == 1
+        assert original["data"]["message"]["id"] not in received
     finally:
         watch.close()
-    assert assistant_texts(watch.values).count("fixture output") == 1
-    assert sum("after path change" in text for text in assistant_texts(watch.values)) == 1
 
 
 # --- JRNY-05 ----------------------------------------------------------------
@@ -195,30 +181,31 @@ def test_journey_network_path_change_rebuilds_the_channel(scenario, paired_devic
 @pytest.mark.description(
     "Two watchers on one session see the mid-join baseline only as history, then both see each new live message exactly once."
 )
-def test_journey_two_watchers_baseline_and_live_boundary(scenario, paired_device):
-    """A late watcher joins through a baseline and shares the live boundary."""
-    session = _session(scenario)
-    paired_device.send(session, "baseline fixture")
-    first = paired_device.start_watch("session", "watch", session, "--timeout", "60")
-    second = scenario.pair_second()
+def test_journey_two_watchers_baseline_and_live_boundary(rust_scenario, rust_paired_device, rust_session_id):
+    """Two verified watchers receive the same fresh native messages without replaying their baseline."""
+    scenario, device, session = rust_scenario, rust_paired_device, rust_session_id
+    native = scenario.only_native_session()
+    before = device.send_confirmed(session, "baseline fixture", delivery="start-if-idle")
+    reply, = scenario.wait_for_assistant(native)
+    scenario.wait_for_idle(native)
+    baseline = {before["delivery_id"], reply["data"]["message"]["id"]}
+    first = device.start_watch("session", "watch", session, "--host", scenario.host, "--timeout", "60")
     other = None
     try:
-        first.wait(lambda value: _event(value).get("type") == "reset", timeout=20)
-        other = second.start_watch("session", "watch", session, "--timeout", "60")
-        other.wait(lambda value: _event(value).get("type") == "reset", timeout=20)
-        paired_device.send(session, "live boundary fixture")
+        first.wait_for_baseline(session, host=scenario.host)
+        second = scenario.pair(namespace="second-watcher")
+        other = second.start_watch("session", "watch", session, "--host", scenario.host, "--timeout", "60")
+        other.wait_for_baseline(session, host=scenario.host)
+        assert len(scenario.owner("active_watch_heads")) == 2
+
+        sent = device.send_confirmed(session, "live boundary fixture", delivery="start-if-idle")
+        reply_id = scenario.wait_for_assistant(native, count=2)[1]["data"]["message"]["id"]
+        scenario.wait_for_idle(native)
         for watch in (first, other):
-            watch.wait(
-                lambda value: any(
-                    "live boundary fixture" in text for text in _texts(_event(value))
-                ),
-                timeout=25,
-            )
-        time.sleep(0.3)
-        for name, watch in (("first", first), ("second", other)):
-            texts = assistant_texts(watch.values)
-            assert sum("live boundary fixture" in text for text in texts) == 1, name
-            assert all("baseline fixture" not in text for text in texts), name
+            watch.wait(lambda value: _event(value).get("message_id") == reply_id, timeout=25)
+            new = [_event(value)["message_id"] for value in watch.values
+                   if _event(value).get("type") == "message" and _event(value).get("role") in {"USER", "ASSISTANT"}]
+            assert new == [sent["delivery_id"], reply_id] and baseline.isdisjoint(new)
     finally:
         first.close()
         if other is not None:
@@ -231,25 +218,27 @@ def test_journey_two_watchers_baseline_and_live_boundary(scenario, paired_device
 @pytest.mark.description(
     "When one operator approves while a second operator sends, the second operator's stale approval card fails with approval_already_resolved and the source decides once."
 )
-def test_journey_stale_approval_card_after_a_second_operator(scenario, paired_device):
-    """An approval card read before another operator's decision cannot be reused."""
-    session = _session(scenario)
-    second = scenario.pair_second()
-    request_approval(scenario, session)
-    first_card = paired_device.approvals(session)[0]
-    stale_card = second.approvals(session)[0]
-    assert stale_card["approval_id"] == first_card["approval_id"]
+@pytest.mark.source_approval_probe
+def test_journey_stale_approval_card_after_a_second_operator(rust_scenario, rust_paired_device, rust_session_id):
+    """A second operator's queued prompt does not let their stale card repeat the first decision."""
+    scenario, device, session = rust_scenario, rust_paired_device, rust_session_id
+    native = scenario.only_native_session()
+    second = scenario.pair(namespace="second-approval-operator")
+    card = scenario.start_approval(device, session)
+    stale, = second.approvals(session)
+    assert stale["approval_id"] == card["approval_id"] and stale["digest"] == card["digest"]
 
-    while_running = second.send_confirmed(session, "operator B send fixture")
-    assert while_running["status"] == "succeeded"
-    decision = paired_device.resolve("approve", first_card)
-    assert decision["status"] in {"host_accepted", "succeeded"}
-    assert effects(scenario, "resolveApproval") == 1
+    queued = second.send_confirmed(session, "operator B send fixture", delivery="enqueue-after-run")
+    assert any(item["rpcId"] == queued["delivery_id"] for item in scenario.request("queue.read", session_id=native)["items"])
+    assert device.resolve("approve", card)["status"] in {"host_accepted", "succeeded"}
+    wait(lambda: bool(scenario.approval_facts()), timeout=10, process=scenario.source_process)
+    original = [{"decision": "allowed-once", "effect": True}]
+    assert scenario.approval_facts() == original
 
-    code, values = invoke_approval(second, "approve", stale_card)
+    code, values = invoke_approval(second, "approve", stale)
     assert code == 8 and values[-1]["error"]["code"] == "approval_already_resolved"
     assert values[-1].get("data") is None
-    assert effects(scenario, "resolveApproval") == 1
+    assert scenario.approval_facts() == original
     assert second.approvals(session) == []
 
 

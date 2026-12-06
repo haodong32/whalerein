@@ -160,6 +160,8 @@ pub struct WireSessionList {
 pub struct WireSessionEvent {
     #[serde(rename = "type")]
     pub kind: String,
+    #[serde(default, rename = "createdAt")]
+    pub created_at_unix_ms: i64,
     #[serde(default)]
     pub seq: i64,
     #[serde(default)]

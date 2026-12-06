@@ -989,6 +989,7 @@ impl AgentConnection for SyntheticConnection {
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner())
                 .push(HistoryMessage {
+                    authored_at_unix_ms: 0,
                     message_id: request_id.clone(),
                     role: "user".into(),
                     blocks: vec![HistoryBlock::Text { text: text.clone() }],
@@ -1232,6 +1233,7 @@ mod tests {
                 .with_session(session("native-1", "One", true, true, None))
                 .with_attachment("att-1", "text/plain", "note.txt", b"hello".to_vec())
                 .with_history(vec![HistoryMessage {
+                    authored_at_unix_ms: 0,
                     message_id: "m1".into(),
                     role: "user".into(),
                     text: "hello".into(),

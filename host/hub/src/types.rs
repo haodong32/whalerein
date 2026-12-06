@@ -338,6 +338,9 @@ pub struct HistoryCursor(pub String);
 pub struct HistoryMessage {
     pub message_id: String,
     pub role: String,
+    /// The source's durable authoring time. Older records can omit it.
+    #[serde(default)]
+    pub authored_at_unix_ms: i64,
     /// Plain fallback used by adapters that only expose text.
     pub text: String,
     /// Ordered rich blocks. When empty, consumers project `text` as one block.

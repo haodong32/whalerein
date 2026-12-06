@@ -22,6 +22,7 @@ pub struct SessionRow {
     pub native_id: String,
     pub title: String,
     pub cwd: Option<String>,
+    pub parent_session_id: Option<String>,
     pub active: bool,
     pub stale: bool,
     pub scope_store_id: Option<String>,
@@ -362,6 +363,7 @@ impl Store {
         generation: u64,
         incarnation: &str,
         summary: &crate::types::SessionSummary,
+        parent_session_id: Option<&str>,
     ) -> StoreResult<bool> {
         let mut conn = self.lock();
         let tx = conn.transaction()?;
@@ -383,6 +385,14 @@ impl Store {
             summary,
             generation,
         )?;
+        if let Some(parent) = parent_session_id {
+            tx.execute(
+                "UPDATE sessions SET parent_session_id = ?4
+                 WHERE authority = ?1 AND registration = ?2 AND native_id = ?3
+                   AND parent_session_id IS NULL AND public_id <> ?4",
+                params![authority, registration, summary.native_id.0, parent],
+            )?;
+        }
         tx.commit()?;
         Ok(true)
     }
@@ -727,7 +737,7 @@ impl Store {
 }
 
 const SESSION_SELECT: &str = "SELECT public_id, registration, incarnation, native_id, title, cwd, \
-    active, stale, scope_store_id, scope_proved, verified_target, generation, updated_at, agent_id \
+    active, stale, scope_store_id, scope_proved, verified_target, generation, updated_at, agent_id, parent_session_id \
     FROM sessions";
 
 const APPROVAL_SELECT: &str = "SELECT public_id, registration, incarnation, public_session, \
@@ -754,6 +764,7 @@ fn session_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<SessionRow> {
         generation: row.get(11)?,
         updated_at_unix_ms: row.get(12)?,
         agent_id: row.get(13)?,
+        parent_session_id: row.get(14)?,
     })
 }
 

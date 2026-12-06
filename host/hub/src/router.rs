@@ -397,6 +397,8 @@ pub struct ServiceStatus {
 pub struct VisibleSession {
     pub session_id: PublicSessionId,
     pub title: String,
+    pub cwd: Option<String>,
+    pub parent_session_id: Option<String>,
     pub updated_at_unix_ms: i64,
     pub stale: bool,
     pub verified_target: bool,
@@ -1246,6 +1248,8 @@ impl Hub {
             sessions.push(VisibleSession {
                 session_id: PublicSessionId::from_hex(session.public_id)?,
                 title: session.title,
+                cwd: session.cwd,
+                parent_session_id: session.parent_session_id,
                 updated_at_unix_ms: session.updated_at_unix_ms,
                 stale: session.stale,
                 verified_target: session.verified_target,
@@ -2991,6 +2995,7 @@ impl Hub {
                 generation,
                 &resolved.instance.incarnation,
                 &summary,
+                None,
             ) {
                 Ok(true) => {}
                 Ok(false) => {
@@ -3051,6 +3056,9 @@ impl Hub {
                     return NativeCallOutcome::Unknown(detail)
                 }
             };
+            if child == parent.native_id || child.is_empty() {
+                return NativeCallOutcome::Unknown("source did not confirm a distinct fork".into());
+            }
             let summary = SessionSummary {
                 native_id: NativeSessionId(child),
                 title: format!("{} (fork)", parent.title),
@@ -3070,6 +3078,7 @@ impl Hub {
                 generation,
                 &resolved.instance.incarnation,
                 &summary,
+                Some(&parent.public_id),
             ) {
                 Ok(true) => {}
                 Ok(false) => {
