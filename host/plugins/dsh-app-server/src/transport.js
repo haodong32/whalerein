@@ -10,7 +10,7 @@ import { profileHash } from './identity.js'
 const KNOWN_METHODS = new Set([
   'session.list', 'session.state', 'session.history', 'session.watch', 'session.unwatch',
   'session.wait_state', 'model.list', 'model.read', 'queue.read', 'approval.list',
-  'approval.subscribe', 'approval.unsubscribe', 'question.list', 'attachment.open',
+  'approval.subscribe', 'approval.unsubscribe', 'question.list', 'question.content', 'attachment.open',
   'attachment.pull', 'attachment.close', ...FENCED_METHODS,
 ])
 const MAX_PENDING_BYTES = 2 * MAX_FRAME_BYTES

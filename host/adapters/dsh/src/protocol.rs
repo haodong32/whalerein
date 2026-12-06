@@ -126,7 +126,9 @@ pub(crate) struct QuestionItem {
     #[serde(default)]
     pub state: String,
     pub expires_at_unix_ms: Option<i64>,
+    #[serde(default)]
     pub questions: Vec<whalerein_hub::question::NativeQuestionItem>,
+    pub content: Option<whalerein_hub::question::NativeQuestionContent>,
 }
 
 #[derive(Clone, Debug, Deserialize)]

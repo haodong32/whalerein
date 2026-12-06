@@ -84,8 +84,7 @@ def held_native_answer(scenario, device, session, command_id, *, question_timeou
 
 
 def continued_page_question(scenario, device, session, native, name, padding=21_000):
-    # Two real projected batches exceed the Host's content budget, while each
-    # one still fits a page and the source RPC response remains below its limit.
+    # Inspect membership without pulling large detail over the source RPC.
     prompt = f"{name} " + "x" * padding
     scenario.model.plan("question", question_prompt=prompt, tool_call_id=f"page-fixture-{name}")
     device.send_confirmed(session, "synthetic question page", delivery="start-if-idle")
@@ -93,9 +92,9 @@ def continued_page_question(scenario, device, session, native, name, padding=21_
     wait(
         lambda: any(
             item["state"] == "continued" and item["call_id"] == f"page-fixture-{name}"
-            for item in scenario.request("question.list", session_id=native)["items"]
+            for item in scenario.request("question.list", session_id=native, defer_content=True)["items"]
         ),
-        timeout=15,
+        timeout=45,
     )
     scenario.wait_for_idle(native)
     return prompt

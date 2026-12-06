@@ -49,6 +49,17 @@ function boundedItems(items, { fromEnd = false } = {}) {
   return fromEnd ? items.slice(items.length - index) : items.slice(0, index)
 }
 
+function sessionSummary(row) {
+  // Clients building the session directory need the title. Including all
+  // projections would let one pending question block the whole inventory.
+  return {
+    sessionId: row.sessionId,
+    updatedAt: row.updatedAt,
+    cwd: row.cwd,
+    projections: { values: { title: row.projections?.values?.title } },
+  }
+}
+
 export function createSessions(ctx, { pendingQueueEnabled = true } = {}) {
   const controller = ctx.get?.('sessionController') ?? ctx.sessionController
   const methods = {}
@@ -86,7 +97,8 @@ export function createSessions(ctx, { pendingQueueEnabled = true } = {}) {
       if (inventory !== expected) throw rpcError(ERROR.GUARD_MISMATCH, 'session inventory changed')
       offset = start
     }
-    const page = boundedItems(items.slice(offset, offset + limit))
+    const window = items.slice(offset, offset + limit)
+    const page = boundedItems(params.summary_only === true ? window.map(sessionSummary) : window)
     const next = offset + page.length
     return {
       items: page,

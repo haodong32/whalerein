@@ -7209,6 +7209,7 @@ fn question_batch_fixture() -> crate::synthetic::SyntheticInstanceSpec {
             phase: NativeQuestionPhase::Continued,
             answerable: true,
             questions: items,
+            deferred_content: None,
         }],
     });
     source

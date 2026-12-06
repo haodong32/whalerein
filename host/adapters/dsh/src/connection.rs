@@ -1,5 +1,7 @@
 //! Map Hub operations onto a single initialized DSH App Server connection.
 
+mod question_content;
+
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -187,6 +189,9 @@ impl DshConnection {
         let mut params = session_filter(session);
         if normalize_admission {
             params["normalize_admission"] = json!(true);
+            if self.hello.supports("question.content") {
+                params["defer_content"] = json!(true);
+            }
         }
         let response: QuestionList = self.call("question.list", params).await?;
         match response.availability.as_str() {
@@ -466,7 +471,10 @@ impl AgentConnection for DshConnection {
     }
 
     async fn list_sessions(&self, cursor: Option<String>) -> Result<SessionPage, AdapterError> {
-        let params = cursor.map_or_else(|| json!({}), |cursor| json!({"cursor": cursor}));
+        let mut params = json!({"summary_only": true});
+        if let Some(cursor) = cursor {
+            params["cursor"] = json!(cursor);
+        }
         let listed: WireSessionList = self.call("session.list", params).await?;
         let complete = listed.complete && listed.next_cursor.is_none();
         Ok(SessionPage {
@@ -855,6 +863,11 @@ impl AgentConnection for DshConnection {
                 if item.session_id != session.0
                     || item.question_id.is_empty()
                     || item.guard.is_empty()
+                    || item.content.is_some_and(|content| {
+                        !item.questions.is_empty()
+                            || content.serialized_bytes == 0
+                            || content.minimum_wire_bytes > content.serialized_bytes
+                    })
                 {
                     return Err(invalid());
                 }
@@ -870,10 +883,19 @@ impl AgentConnection for DshConnection {
                     answerable: item.answerable.ok_or_else(invalid)?,
                     phase,
                     questions: item.questions,
+                    deferred_content: item.content,
                 })
             })
             .collect::<Result<_, _>>()?;
         Ok(NativeQuestionInventory { stamp, batches })
+    }
+
+    async fn question_content(
+        &self,
+        batch: &NativeQuestionBatch,
+        content: whalerein_hub::question::NativeQuestionContent,
+    ) -> Result<Vec<whalerein_hub::question::NativeQuestionItem>, AdapterError> {
+        self.read_question_content(batch, content).await
     }
 
     fn supports_question_answer_cancellation(&self) -> bool {

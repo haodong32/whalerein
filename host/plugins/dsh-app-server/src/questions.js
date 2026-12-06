@@ -6,6 +6,9 @@ import {
   callSignal, cursorFor, fingerprint, readCursor, requiredString, sessionIdOf,
 } from './session-values.js'
 
+const INLINE_DETAIL_BYTES = 2 * 1024 * 1024
+const DETAIL_CHUNK_BYTES = 4 * 1024 * 1024
+
 function validateAnswer(questions, value, preserveNativeSelection) {
   const answers = value?.answers
   if (!Array.isArray(answers) || answers.length !== questions.length) {
@@ -142,7 +145,7 @@ export function createQuestions(ctx, controller) {
     return value.values.userQuestions
   }
 
-  async function listSession(sessionId, signal, normalizeAdmission = false) {
+  async function listSession(sessionId, signal, normalizeAdmission = false, onlyId) {
     const view = await projected(sessionId, signal)
     const captures = [...open.values()].filter(record => record.item.session_id === sessionId && owns(record))
     const agent = agents.get(sessionId)
@@ -152,13 +155,15 @@ export function createQuestions(ctx, controller) {
         .filter(message => message.source?.kind === 'user-question-reply')
         .map(message => message.source.callId))
       : new Set()
-    const items = captures.map(record => record.item)
-    const calls = new Set(items.map(item => item.call_id))
+    const items = captures.map(record => record.item).filter(item => onlyId === undefined || item.question_id === onlyId)
+    const calls = new Set(captures.map(record => record.item.call_id))
     for (const question of view.active) {
       if (calls.has(question.callId)) continue
       if (question.state === 'continued') {
+        const id = cursorFor(['continued', sessionId, question.callId])
+        if (onlyId !== undefined && id !== onlyId) continue
         const state = queued.has(question.callId) ? 'reply_queued' : question.state
-        items.push(item(sessionId, question.callId, state, question.questions, owner))
+        items.push(item(sessionId, question.callId, state, question.questions, owner, id))
       }
     }
     return items
@@ -200,7 +205,58 @@ export function createQuestions(ctx, controller) {
         return { availability: 'unavailable', items }
       }
     }
-    return { availability: 'available', items, stamp: stamp(JSON.stringify([params.session_id ?? null, normalizeAdmission]), items) }
+    const observed = stamp(JSON.stringify([params.session_id ?? null, normalizeAdmission]), items)
+    return {
+      availability: 'available',
+      items: params.defer_content === true ? deferContent(items) : items,
+      stamp: observed,
+    }
+  }
+
+  // Chunk only the detail. The ordered inventory and its stamp remain one
+  // observation, even when the fields would exceed the local RPC frame.
+  function deferContent(items) {
+    let remaining = INLINE_DETAIL_BYTES
+    return items.map(item => {
+      const { questions, ...summary } = item
+      const bytes = Buffer.byteLength(JSON.stringify(questions))
+      if (bytes <= remaining) {
+        remaining -= bytes
+        return item
+      }
+      return {
+        ...summary,
+        content: {
+          serialized_bytes: bytes,
+          // Only count bytes guaranteed to appear in the remote protobuf.
+          minimum_wire_bytes: questions.reduce((sum, question) =>
+            sum + Buffer.byteLength(question.question), 0),
+        },
+      }
+    })
+  }
+
+  async function content(params, client) {
+    const sessionId = sessionIdOf(params)
+    const id = requiredString(params.question_id, 'question_id')
+    const guard = requiredString(params.guard, 'guard')
+    const offset = params.offset
+    if (!Number.isSafeInteger(offset) || offset < 0) {
+      throw rpcError(ERROR.INVALID_PARAMS, 'invalid question content offset')
+    }
+    // Recheck the exact native guard on each chunk. An answer or owner
+    // replacement must never splice detail from two source observations.
+    const [current] = await listSession(sessionId, client.signal, true, id)
+    if (!current || current.guard !== guard) {
+      throw rpcError(ERROR.GUARD_MISMATCH, 'question guard changed')
+    }
+    const bytes = Buffer.from(JSON.stringify(current.questions))
+    if (offset >= bytes.length) throw rpcError(ERROR.INVALID_PARAMS, 'invalid question content offset')
+    return {
+      offset,
+      serialized_bytes: bytes.length,
+      data_base64: bytes.subarray(offset, offset + DETAIL_CHUNK_BYTES).toString('base64'),
+    }
   }
 
   function answerToken(params) {
@@ -316,6 +372,7 @@ export function createQuestions(ctx, controller) {
   return {
     methods: {
       'question.list': list,
+      'question.content': content,
       'question.answer': (params, client) => resolve(params, client, false),
       'question.cancel': (params, client) => resolve(params, client, true),
       'question.abort_answer': abortAnswer,

@@ -288,6 +288,16 @@ pub trait AgentConnection: Send + Sync {
         Err(AdapterError::Unsupported)
     }
 
+    /// Fetch deferred question detail for the exact session and source guard
+    /// in a passive inventory entry. This operation never claims an answer.
+    async fn question_content(
+        &self,
+        _batch: &crate::question::NativeQuestionBatch,
+        _content: crate::question::NativeQuestionContent,
+    ) -> Result<Vec<crate::question::NativeQuestionItem>, AdapterError> {
+        Err(AdapterError::Unsupported)
+    }
+
     fn supports_question_answer_cancellation(&self) -> bool {
         false
     }

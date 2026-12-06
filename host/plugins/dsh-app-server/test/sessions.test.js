@@ -103,6 +103,11 @@ test('inventories sessions with a change-checked cursor and a bounded page', asy
   await assert.rejects(call('session.list', { cursor: first.next_cursor }), { code: ERROR.GUARD_MISMATCH })
   rows[0].title = 'a'.repeat(8 * 1024 * 1024)
   await assert.rejects(call('session.list', { limit: 1 }), { code: ERROR.LIMIT_EXCEEDED })
+  rows[0].projections = { values: { title: 'fixture title', userQuestions: rows[0].title } }
+  const summary = await call('session.list', { limit: 1, summary_only: true })
+  assert.deepEqual(summary.items[0].projections.values, { title: 'fixture title' })
+  assert.equal(summary.items[0].sessionId, rows[0].sessionId)
+  assert.ok(summary.next_cursor)
 })
 
 test('binds native create, fork, state, and fixed-cut chronological history', async () => {

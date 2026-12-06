@@ -802,6 +802,7 @@ pub enum RejectCode {
     NotFound,
     ProtocolMismatch,
     InvalidRequest,
+    PayloadTooLarge,
     Internal,
 }
 
@@ -817,6 +818,7 @@ impl RejectCode {
             Self::NotFound => "not_found",
             Self::ProtocolMismatch => "protocol_mismatch",
             Self::InvalidRequest => "invalid_request",
+            Self::PayloadTooLarge => "payload_too_large",
             Self::Internal => "internal",
         }
     }

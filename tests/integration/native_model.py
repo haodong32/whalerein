@@ -248,14 +248,36 @@ class Model:
                                 "input": {},
                             },
                         )
-                        emit(
-                            "content_block_delta",
-                            index=0,
-                            delta={"type": "input_json_delta", "partial_json": json.dumps({
-                                "questions": ([{"id": "q1", "question": "Fixture question", "multi_select": True, "options": [{"label": "A"}, {"label": "B"}]}, {"id": "q2", "question": "Second fixture", "options": [{"label": "Yes"}, {"label": "No"}]}] if kind == "question-multiple" else [{"id": "q1", "question": owner.question_prompt, "options": [{"label": "Yes"}, {"label": "No"}]}]),
+                        if question:
+                            questions = [{
+                                "id": "q1", "question": owner.question_prompt,
+                                "options": [{"label": "Yes"}, {"label": "No"}],
+                            }]
+                            if kind == "question-multiple":
+                                questions[0].update(
+                                    multi_select=True, options=[{"label": "A"}, {"label": "B"}],
+                                )
+                                questions.append({
+                                    "id": "q2", "question": "Second fixture",
+                                    "options": [{"label": "Yes"}, {"label": "No"}],
+                                })
+                            payload = json.dumps({
+                                "questions": questions,
                                 "timeout": owner.question_timeout or {"question-long": 3, "question-held": 60}.get(kind, 1),
-                            }) if question else (json.dumps({"note": "fork-synthetic-tool-parameter-b4821"}) if kind == "tool-sensitive" else "{}")},
-                        )
+                            })
+                        elif kind == "tool-sensitive":
+                            payload = json.dumps({"note": "fork-synthetic-tool-parameter-b4821"})
+                        else:
+                            payload = "{}"
+                        # Large inputs arrive over several model frames. The
+                        # source tool still receives one complete argument.
+                        block_bytes = 64 * 1024
+                        for offset in range(0, len(payload), block_bytes):
+                            emit(
+                                "content_block_delta",
+                                index=0,
+                                delta={"type": "input_json_delta", "partial_json": payload[offset:offset + block_bytes]},
+                            )
                         reason = "tool_use"
                     else:
                         emit(

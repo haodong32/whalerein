@@ -89,7 +89,7 @@ export async function liveProfiles(directory, profile) {
       const ping = await client.request('ping')
       assert.equal(ping.ok, true)
       assert.equal(ping.incarnation_id, identity.incarnation_id)
-      const inventory = await client.request('session.list', { limit: 1 })
+      const inventory = await client.request('session.list', { limit: 1, summary_only: true })
       assert.ok(Array.isArray(inventory.items))
       assert.equal(typeof inventory.complete, 'boolean')
       results.push({ endpoint, profile_id: identity.profile_id, incarnation_id: identity.incarnation_id })

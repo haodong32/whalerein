@@ -4,13 +4,12 @@ mod cursor;
 
 use super::*;
 use crate::question::{
-    BatchAnswer, BatchAnswerItem, NativeQuestionBatch, NativeQuestionDisplay, NativeQuestionPhase,
-    QuestionAnswerPhase, QuestionCommandReceipt,
+    BatchAnswer, BatchAnswerItem, NativeQuestionBatch, NativeQuestionPhase, QuestionAnswerPhase,
+    QuestionCommandReceipt,
 };
 use crate::router::{question_guard, RoutedQuestionInventory};
 use whalerein_proto::{
-    QuestionBatch, QuestionDisplay, QuestionIntent, QuestionItem, QuestionLocalizedText,
-    QuestionOption, QuestionPage, QuestionPhase, QuestionReceipt, QuestionStamp, QuestionSubject,
+    QuestionBatch, QuestionItem, QuestionPage, QuestionPhase, QuestionReceipt, QuestionStamp,
 };
 
 const QUESTION_PAGE_CONTENT_BYTES: usize = 32 * 1024;
@@ -54,7 +53,7 @@ impl HostRouter {
             .await
             .map_err(hub_error)?
         {
-            native_page(&self.identity, view, &request.cursor)?
+            native_page(&self.hub, device, &self.identity, view, &request.cursor).await?
         } else {
             if !request.cursor.is_empty() {
                 return Err(cursor::invalid());
@@ -132,7 +131,12 @@ impl HostRouter {
                 .iter()
                 .find(|item| view.batch_id(item) == id)
                 .ok_or_else(unavailable)?;
-            native_batch(&view, source, id)
+            let questions = self
+                .hub
+                .read_question_content(device, &view, source)
+                .await
+                .map_err(hub_error)?;
+            native_batch(&view, source, id, questions)
         } else {
             let question = self.hub.question(device, &id).map_err(hub_error)?;
             if question.session != session {
@@ -147,7 +151,9 @@ impl HostRouter {
     }
 }
 
-fn native_page(
+async fn native_page(
+    hub: &Hub,
+    device: &DeviceId,
     identity: &HostIdentity,
     view: RoutedQuestionInventory,
     continuation: &str,
@@ -166,7 +172,16 @@ fn native_page(
         if delivered.contains(&key) {
             continue;
         }
-        let batch = native_batch(&view, source, id);
+        if size >= QUESTION_PAGE_CONTENT_BYTES {
+            page.next_cursor = delivered.seal(identity, &scope)?;
+            page.complete = false;
+            break;
+        }
+        let questions = hub
+            .read_question_content(device, &view, source)
+            .await
+            .map_err(hub_error)?;
+        let batch = native_batch(&view, source, id, questions);
         let encoded = prost::encoding::message::encoded_len(1, &batch);
         // Keep batches whole. A batch larger than the target gets its own page.
         if size > 0 && size + encoded > QUESTION_PAGE_CONTENT_BYTES {
@@ -241,6 +256,7 @@ fn native_batch(
     view: &RoutedQuestionInventory,
     batch: &NativeQuestionBatch,
     id: PublicQuestionId,
+    questions: Option<Vec<QuestionItem>>,
 ) -> QuestionBatch {
     let phase = match batch.phase {
         NativeQuestionPhase::Open => QuestionPhase::QuestionOpen,
@@ -254,51 +270,8 @@ fn native_batch(
         version: batch.version,
         digest: question_guard(batch),
         phase: phase as i32,
-        answerable: batch.answerable,
-        content_unavailable: false,
-        questions: batch
-            .questions
-            .iter()
-            .map(|item| QuestionItem {
-                id: item.id.clone(),
-                question: item.question.clone(),
-                detail: item.detail.clone(),
-                header: item.header.clone(),
-                multi_select: item.multi_select,
-                options: item
-                    .options
-                    .iter()
-                    .map(|option| QuestionOption {
-                        label: option.label.clone(),
-                        description: option.description.clone(),
-                    })
-                    .collect(),
-                intent: item.intent.as_ref().map(|intent| QuestionIntent {
-                    kind: intent.kind.clone(),
-                    approve: intent.approve.clone(),
-                    reject: intent.reject.clone(),
-                    always: intent.always.clone(),
-                    call_id: intent.call_id.clone(),
-                    subject: intent.subject.as_ref().map(|subject| QuestionSubject {
-                        name: subject.name.clone(),
-                        icon: subject.icon.clone(),
-                    }),
-                    display: intent.display.as_ref().map(question_display),
-                }),
-            })
-            .collect(),
-    }
-}
-
-fn question_display(display: &NativeQuestionDisplay) -> QuestionDisplay {
-    fn localized(value: Option<&HashMap<String, String>>) -> Option<QuestionLocalizedText> {
-        value.map(|translations| QuestionLocalizedText {
-            translations: translations.clone(),
-        })
-    }
-    QuestionDisplay {
-        question: localized(display.question.as_ref()),
-        detail: localized(display.detail.as_ref()),
-        approve: localized(display.approve.as_ref()),
+        answerable: batch.answerable && questions.is_some(),
+        content_unavailable: questions.is_none(),
+        questions: questions.unwrap_or_default(),
     }
 }

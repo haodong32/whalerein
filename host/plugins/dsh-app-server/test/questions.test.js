@@ -116,6 +116,35 @@ test('continued answers use the exact live root and report native availability',
   close()
 })
 
+test('large detail is deferred without changing the inventory stamp or native guard', async () => {
+  const { agent, call, close, questions, view, timers } = setup()
+  agent.inbox = { nextTurn: [], nextStep: [] }
+  questions[0].question = 'é'.repeat(3 * 1024 * 1024)
+  view.active.push({ callId: 'large', questions, state: 'continued' })
+  const params = { session_id: 'fixture', normalize_admission: true, defer_content: true }
+  const { items: [summary], stamp } = await call('question.list', params)
+  assert.equal(summary.questions, undefined)
+  assert.equal(summary.content.minimum_wire_bytes, 6 * 1024 * 1024)
+  assert.deepEqual((await call('question.list', params)).stamp, stamp)
+
+  const target = { session_id: params.session_id, question_id: summary.question_id, guard: summary.guard }
+  const first = await call('question.content', { ...target, offset: 0 })
+  const prefix = Buffer.from(first.data_base64, 'base64')
+  assert.equal(first.serialized_bytes, summary.content.serialized_bytes)
+  assert.equal(prefix.length, 4 * 1024 * 1024)
+  const rest = await call('question.content', { ...target, offset: prefix.length })
+  assert.equal(rest.offset, prefix.length)
+  const detail = Buffer.concat([prefix, Buffer.from(rest.data_base64, 'base64')])
+  assert.equal(detail.length, summary.content.serialized_bytes)
+  assert.equal(JSON.stringify(JSON.parse(detail)) === JSON.stringify(questions), true)
+  await assert.rejects(call('question.content', { ...target, offset: detail.length }), { code: ERROR.INVALID_PARAMS })
+  await assert.rejects(call('question.content', { ...target, offset: -1 }), { code: ERROR.INVALID_PARAMS })
+  questions[0].question = 'replacement'
+  await assert.rejects(call('question.content', { ...target, offset: prefix.length }), { code: ERROR.GUARD_MISMATCH })
+  assert.equal(timers.claims, 0)
+  close()
+})
+
 test('batch validation leaves the answer order and exact selections with the source', async () => {
   const { call, capture, close, list, questions } = setup()
   questions.push({ id: 'multi', question: 'Choose values', multiSelect: true, options: [{ label: 'A' }, { label: 'B' }] })

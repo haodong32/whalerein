@@ -3,8 +3,16 @@
 use std::collections::HashMap;
 
 use serde::{Deserialize, Serialize};
+use whalerein_proto::{
+    QuestionDisplay, QuestionIntent, QuestionItem, QuestionLocalizedText, QuestionOption,
+    QuestionSubject,
+};
 
 use crate::NativeSessionId;
+
+/// Leave room in the 16 MiB logical relay result for scope, cursor and
+/// encryption framing. The page target for ordinary batching is smaller.
+pub const QUESTION_DETAIL_BYTES: usize = 16 * 1024 * 1024 - 64 * 1024;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -71,6 +79,14 @@ pub struct NativeQuestionBatch {
     pub phase: NativeQuestionPhase,
     pub answerable: bool,
     pub questions: Vec<NativeQuestionItem>,
+    pub deferred_content: Option<NativeQuestionContent>,
+}
+
+/// A detail omitted from the source inventory to keep that RPC bounded.
+#[derive(Clone, Copy, Debug, Deserialize)]
+pub struct NativeQuestionContent {
+    pub serialized_bytes: usize,
+    pub minimum_wire_bytes: usize,
 }
 
 #[derive(Clone, Debug, Deserialize)]
@@ -116,4 +132,56 @@ pub enum QuestionAnswerPhase {
 pub struct QuestionCommandReceipt {
     pub batch_id: crate::PublicQuestionId,
     pub phase: QuestionAnswerPhase,
+}
+
+/// Encode and measure the exact detail the client will receive.
+pub(crate) fn wire_question_items(questions: &[NativeQuestionItem]) -> Option<Vec<QuestionItem>> {
+    let items: Vec<_> = questions
+        .iter()
+        .map(|item| QuestionItem {
+            id: item.id.clone(),
+            question: item.question.clone(),
+            detail: item.detail.clone(),
+            header: item.header.clone(),
+            multi_select: item.multi_select,
+            options: item
+                .options
+                .iter()
+                .map(|option| QuestionOption {
+                    label: option.label.clone(),
+                    description: option.description.clone(),
+                })
+                .collect(),
+            intent: item.intent.as_ref().map(|intent| QuestionIntent {
+                kind: intent.kind.clone(),
+                approve: intent.approve.clone(),
+                reject: intent.reject.clone(),
+                always: intent.always.clone(),
+                call_id: intent.call_id.clone(),
+                subject: intent.subject.as_ref().map(|subject| QuestionSubject {
+                    name: subject.name.clone(),
+                    icon: subject.icon.clone(),
+                }),
+                display: intent.display.as_ref().map(question_display),
+            }),
+        })
+        .collect();
+    let bytes: usize = items
+        .iter()
+        .map(|item| prost::encoding::message::encoded_len(7, item))
+        .sum();
+    (bytes <= QUESTION_DETAIL_BYTES).then_some(items)
+}
+
+fn question_display(display: &NativeQuestionDisplay) -> QuestionDisplay {
+    fn localized(value: Option<&HashMap<String, String>>) -> Option<QuestionLocalizedText> {
+        value.map(|translations| QuestionLocalizedText {
+            translations: translations.clone(),
+        })
+    }
+    QuestionDisplay {
+        question: localized(display.question.as_ref()),
+        detail: localized(display.detail.as_ref()),
+        approve: localized(display.approve.as_ref()),
+    }
 }

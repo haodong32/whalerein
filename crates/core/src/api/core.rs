@@ -3817,11 +3817,12 @@ impl Core {
             .phase_value()
             .filter(|phase| phase.is_answerable())
             .ok_or_else(|| CoreError::InvalidInput("question phase is not answerable".into()))?;
-        if !batch.answerable
-            || batch.content_unavailable
-            || batch.source_epoch.is_empty()
-            || batch.digest.len() != 32
-        {
+        if batch.content_unavailable {
+            return Err(CoreError::payload_too_large(
+                "Question detail exceeds the transport budget.",
+            ));
+        }
+        if !batch.answerable || batch.source_epoch.is_empty() || batch.digest.len() != 32 {
             return Err(CoreError::InvalidInput(
                 "question guard is unavailable".into(),
             ));

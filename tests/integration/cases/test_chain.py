@@ -13,7 +13,8 @@ import pytest
 from environment import Device, ROOT, wait
 from journey_helpers import committed_pairing_reply
 from native_question_helpers import (
-    guarded_answer_args, held_native_answer, native_answer_count, question_tool_result, start_tool_question,
+    continued_page_question, guarded_answer_args, held_native_answer, native_answer_count,
+    question_tool_result, start_tool_question,
 )
 
 pytestmark = pytest.mark.chain
@@ -158,25 +159,48 @@ def test_self_status_answers_from_the_live_host(scenario, paired_device):
 
 
 @pytest.mark.relay_directory
-def test_question_payload_pages_and_oversized_detail(scenario, paired_device, session_id):
+@pytest.mark.timed_questions
+@pytest.mark.source_question_probe
+def test_question_payload_pages_and_oversized_detail(rust_scenario, rust_paired_device, rust_session_id):
     """Large complete question pages keep every batch and oversized detail is explicitly unavailable."""
-    scenario.dsh.process.control("request_question_pages", session_id=session_id)
-    first = paired_device.call("session", "question", "list", "--session", session_id)
-    assert len(first["batches"]) == 1 and first["next_cursor"]
-    assert not first["batches"][0]["content_unavailable"]
-    second = paired_device.call("session", "question", "list", "--session", session_id, "--cursor", first["next_cursor"])
-    assert len(second["batches"]) == 1 and not second["next_cursor"]
-    assert first["batches"][0]["batch_id"] != second["batches"][0]["batch_id"]
-    scenario.dsh.process.control("request_question_oversized", session_id=session_id)
-    page = paired_device.call("session", "question", "list", "--session", session_id)
-    batch = page["batches"][0]
+    scenario, device, session = rust_scenario, rust_paired_device, rust_session_id
+    native = scenario.only_native_session()
+    prompts = [
+        continued_page_question(scenario, device, session, native, name, padding=9 * 1024 * 1024)
+        for name in ("first", "second")
+    ]
+    args = ("session", "question", "list", session)
+    first = device.call(*args)
+    assert first["next_cursor"] and not first["complete"]
+    second = device.call(*args, "--cursor", first["next_cursor"])
+    assert not second["next_cursor"] and second["complete"]
+    assert second["stamp"] == first["stamp"]
+    batches = set()
+    for page, expected in zip((first, second), prompts, strict=True):
+        batch, = page["batches"]
+        question, = batch["questions"]
+        assert not batch["content_unavailable"] and batch["answerable"]
+        assert hashlib.sha256(question["question"].encode()).digest() == hashlib.sha256(expected.encode()).digest()
+        batches.add(batch["batch_id"])
+    assert len(batches) == 2
+
+    # A separate real source session still has a visible guard when the
+    # encrypted relay cannot carry the entire question detail.
+    other = device.call("session", "create", "--host", scenario.host)["lifecycle_receipt"]["session_id"]
+    source = scenario.request("session.list", summary_only=True)["items"]
+    native_other, = {item["sessionId"] for item in source} - {native}
+    continued_page_question(scenario, device, other, native_other, "oversized", padding=17 * 1024 * 1024)
+    page = device.call("session", "question", "list", other)
+    batch, = page["batches"]
+    assert page["complete"] and not page["next_cursor"]
     assert batch["content_unavailable"] and not batch["answerable"] and batch["questions"] == []
     answer = scenario.directory / "answer.json"
     answer.write_text(json.dumps({"answers": [{"id": "q1", "selected": []}]}))
-    code, result = paired_device.invoke("session", "question", "answer", "--session", session_id, "--batch", batch["batch_id"],
-        "--epoch", batch["source_epoch"], "--version", str(batch["version"]), "--digest", batch["digest"],
-        "--phase", batch["phase"], "--input", str(answer), success=False)
-    assert code != 0 and result[-1]["error"]["code"] == "payload_too_large"
+    code, result = device.invoke(*guarded_answer_args(other, batch, answer), success=False)
+    assert code == 5 and result[-1]["error"]["code"] == "payload_too_large"
+    pending, = scenario.request("question.list", session_id=native_other, defer_content=True)["items"]
+    assert pending["state"] == "continued" and pending["answerable"]
+    assert native_answer_count(scenario, "continued") == 0
 
 
 @pytest.mark.timed_questions

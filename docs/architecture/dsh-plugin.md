@@ -111,7 +111,11 @@ from the previous page. If the inventory changes between reads, the new page
 carries the current stamp so a watch can restart its staged read. A cursor from
 an older Host key yields `snapshot_required` and the reader starts from page one.
 The Host keeps each batch whole, dedicating a page to any batch larger than the
-page content target.
+page content target. It reads large detail in bounded App Server chunks under
+the same source guard and delivers eligible large pages through the encrypted
+relay object path. If the full detail exceeds the logical relay budget, the
+page preserves the batch identity and marks it unavailable. An attempted
+answer reports `payload_too_large` before taking a source claim.
 
 Model selection is a session mutation with the same command deadline as queue and
 answer controls. Re-selecting the session's effective model is a no-op at the CLI

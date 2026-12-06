@@ -4496,6 +4496,7 @@ fn error_code_for(detail: Option<&str>) -> ErrorCode {
         Some("agent_conflict") => ErrorCode::Conflict,
         Some("conflict") => ErrorCode::Conflict,
         Some("invalid_request") => ErrorCode::InvalidArgument,
+        Some("payload_too_large") => ErrorCode::PayloadTooLarge,
         Some("capability_missing" | "unsupported") => ErrorCode::UnsupportedCapability,
         Some("instance_not_checked") | Some("scope_denied") | Some("right_denied") => {
             ErrorCode::Forbidden

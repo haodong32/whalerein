@@ -47,6 +47,16 @@ independent of each batch's answer guard. Passing `normalize_admission: true`
 projects native queued replies as non-answerable while preserving the
 underlying continued question.
 
+If the server advertises `question.content`, send `defer_content: true` on
+`question.list` to keep large details out of the inventory frame. An item
+with `content.serialized_bytes` carries a summary. To fetch its JSON question
+array, send the same `session_id`, `question_id` and `guard` to
+`question.content` with `offset: 0`. Decode each `data_base64` chunk, then
+advance the byte offset until it reaches `serialized_bytes`. If the guard
+changes, discard the partial read and refresh the list. Directory clients can
+request `summary_only: true` on `session.list` for identity, location, update
+time and title without the projection payload.
+
 Set `pendingQueueEnabled: false` to omit queue listing and mutation RPCs
 from the profile's App Server without disabling native queue behavior.
 Set `approvalTtlMs` in the plugin configuration to change the decision window

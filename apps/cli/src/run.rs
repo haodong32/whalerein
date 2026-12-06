@@ -1436,7 +1436,12 @@ async fn dispatch(
                             "question changed; refresh before answering".into(),
                         ));
                     }
-                    if !current.answerable || current.content_unavailable {
+                    if current.content_unavailable {
+                        return Err(CoreError::payload_too_large(
+                            "Question detail exceeds the transport budget.",
+                        ));
+                    }
+                    if !current.answerable {
                         return Err(CoreError::Conflict("Question content is unavailable or cannot be answered. Refresh the question list.".into()));
                     }
                     let answers = if let Some(path) = input {

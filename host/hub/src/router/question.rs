@@ -2,8 +2,9 @@
 
 use super::*;
 use crate::question::{
-    BatchAnswer, NativeQuestionBatch, NativeQuestionInventory, NativeQuestionPhase,
-    QuestionAnswerPhase, QuestionCommandReceipt,
+    wire_question_items, BatchAnswer, NativeQuestionBatch, NativeQuestionInventory,
+    NativeQuestionItem, NativeQuestionPhase, QuestionAnswerPhase, QuestionCommandReceipt,
+    QUESTION_DETAIL_BYTES,
 };
 
 use tokio::sync::oneshot;
@@ -49,6 +50,7 @@ impl Drop for OpenAnswer<'_> {
 }
 
 pub(crate) struct RoutedQuestionInventory {
+    binding: AuthorityBinding,
     authority: String,
     grant: String,
     scope: QuestionScope,
@@ -59,6 +61,7 @@ struct QuestionScope {
     session: PublicSessionId,
     instance: String,
     incarnation: String,
+    visibility_generation: u64,
 }
 
 impl QuestionScope {
@@ -67,6 +70,7 @@ impl QuestionScope {
             session,
             instance: instance.public_id.clone(),
             incarnation: instance.incarnation.clone(),
+            visibility_generation: instance.visibility_generation,
         }
     }
 
@@ -197,12 +201,65 @@ impl Hub {
             instance.visibility_generation,
         )?;
         Ok(Some(RoutedQuestionInventory {
+            binding,
             authority,
             grant: grant.grant_id,
             scope: QuestionScope::new(id.clone(), &instance),
             inventory,
         }))
     }
+
+    pub(crate) async fn read_question_content(
+        &self,
+        device: &DeviceId,
+        view: &RoutedQuestionInventory,
+        batch: &NativeQuestionBatch,
+    ) -> HubResult<Option<Vec<whalerein_proto::QuestionItem>>> {
+        if batch.deferred_content.is_none() {
+            return Ok(wire_question_items(&batch.questions));
+        }
+        let fence = || {
+            if self.authority.require()? != view.binding
+                || self.grants.authenticate(&view.binding, device)?.grant_id != view.grant
+            {
+                return Err(HubError::StaleTarget);
+            }
+            self.registry.fence(
+                &view.binding.authority,
+                &view.scope.instance,
+                &view.scope.incarnation,
+                view.scope.visibility_generation,
+            )
+        };
+        let attached = fence()?;
+        let _permit = self.isolation.try_begin_operation(&view.scope.instance)?;
+        let result = tokio::time::timeout(
+            self.isolation.deadline(0),
+            question_content(attached.connection.as_ref(), batch),
+        )
+        .await
+        .map_err(|_| HubError::Offline)?;
+        fence()?;
+        match result {
+            Ok(items) => Ok(wire_question_items(&items)),
+            Err(AdapterError::ResponseTooLarge) => Ok(None),
+            Err(AdapterError::Unauthorized) => Err(HubError::ScopeDenied),
+            Err(_) => Err(HubError::Offline),
+        }
+    }
+}
+
+async fn question_content(
+    connection: &dyn crate::adapter::AgentConnection,
+    batch: &NativeQuestionBatch,
+) -> Result<Vec<NativeQuestionItem>, AdapterError> {
+    let Some(detail) = batch.deferred_content else {
+        return Ok(batch.questions.clone());
+    };
+    if detail.minimum_wire_bytes > QUESTION_DETAIL_BYTES {
+        return Err(AdapterError::ResponseTooLarge);
+    }
+    connection.question_content(batch, detail).await
 }
 
 impl Hub {
@@ -275,12 +332,19 @@ impl Hub {
         {
             return NativeCallOutcome::Rejected(RejectCode::Conflict, "conflict".into());
         }
-        if answer.answers.len() != batch.questions.len()
+        let questions = match question_content(attached.connection.as_ref(), batch).await {
+            Ok(questions) if wire_question_items(&questions).is_some() => questions,
+            Ok(_) | Err(AdapterError::ResponseTooLarge) => {
+                return NativeCallOutcome::Rejected(
+                    RejectCode::PayloadTooLarge,
+                    "payload_too_large".into(),
+                );
+            }
+            Err(error) => return NativeCallOutcome::from_error(error),
+        };
+        if answer.answers.len() != questions.len()
             || answer.answers.iter().enumerate().any(|(index, item)| {
-                !batch
-                    .questions
-                    .iter()
-                    .any(|question| question.id == item.id)
+                !questions.iter().any(|question| question.id == item.id)
                     || answer.answers[..index]
                         .iter()
                         .any(|earlier| earlier.id == item.id)
