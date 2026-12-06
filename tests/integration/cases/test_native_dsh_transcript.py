@@ -305,10 +305,11 @@ def test_w8_fixed_cut_history_beyond_former_tail(rust_scenario, rust_paired_devi
     device.send_confirmed(session, later, delivery="start-if-idle")
     scenario.wait_for_assistant(native, count=62)
     scenario.wait_for_idle(native)
-    frozen = scenario.request("fixture.history-facts", session_id=native, through_seq=cut, limit=500, pages=100)
+    native_page = {"limit": 10, "pages": 100}
+    frozen = scenario.request("fixture.history-facts", session_id=native, through_seq=cut, **native_page)
     assert frozen["complete"] and frozen["oldest"] == 0 and frozen["newest"] == cut
     assert frozen["records"] == cut + 1 and frozen["max_page_bytes"] < frozen["staged_bytes"]
-    moving = scenario.request("fixture.history-facts", session_id=native, limit=500, pages=100)
+    moving = scenario.request("fixture.history-facts", session_id=native, **native_page)
     assert moving["complete"] and moving["oldest"] == 0 and moving["newest"] > cut
     assert moving["records"] == moving["newest"] + 1
 
@@ -319,7 +320,7 @@ def test_w8_fixed_cut_history_beyond_former_tail(rust_scenario, rust_paired_devi
 
     scenario.restart_source()
     assert not scenario.request("session.state", session_id=native)["state"]["active"]
-    cold = scenario.request("fixture.history-facts", session_id=native, limit=500, pages=100)
+    cold = scenario.request("fixture.history-facts", session_id=native, **native_page)
     assert cold == moving
 
 

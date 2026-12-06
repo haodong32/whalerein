@@ -15,7 +15,8 @@ export async function connectAppServer(endpoint) {
   socket.setTimeout(10_000, () => socket.destroy())
   try {
     await once(socket, 'connect')
-    const lines = createInterface({ input: socket })[Symbol.asyncIterator]()
+    const reader = createInterface({ input: socket })
+    const lines = reader[Symbol.asyncIterator]()
     let nextId = 0
     const received = []
     async function frameFor(criteria) {
@@ -48,7 +49,12 @@ export async function connectAppServer(endpoint) {
       async notification(method, predicate) {
         return (await frameFor(value => value.method === method && predicate(value.params))).params
       },
-      close() { socket.destroy() },
+      close() {
+        // A local socket destroy need not emit `end` on the input. Close the
+        // reader explicitly so a cancelled fixture request wakes immediately.
+        reader.close()
+        socket.destroy()
+      },
     }
   } catch (error) {
     socket.destroy()
@@ -330,6 +336,10 @@ async function request(endpoint, method, params) {
   const client = await connectAppServer(endpoint)
   try {
     const identity = await initialize(client)
+    if (method === 'fixture.identity') {
+      const { pid, dsh_version, server_version } = identity
+      return { pid, dsh_version, server_version }
+    }
     if (method === 'fixture.watch-assistant-facts') return await watchAssistantFacts(client, params)
     if (method === 'fixture.source-turns') return await sourceTurns(client, params)
     if (method === 'fixture.history-facts') return await historyFacts(client, params)

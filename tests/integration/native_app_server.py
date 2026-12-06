@@ -21,7 +21,7 @@ PROBE = ROOT / "tests" / "integration" / "fixtures" / "dsh_app_server.mjs"
 @contextmanager
 def app_server(
     tmp_path, *, observe_source=False, fork_probe=False, approval_probe=None, model_probe=None,
-    wait_probe=False, queue_disabled=False, question_probe=False, timed_questions=False, queue_context=False, creation_probe=False, transcript_probe=False, reasoning=False, compactable=False, launcher=None,
+    wait_probe=False, queue_disabled=False, question_probe=False, timed_questions=False, queue_context=False, creation_probe=False, transcript_probe=False, reasoning=False, compactable=False, launcher=None, provenance=False,
 ):
     tmp_path.mkdir(parents=True, exist_ok=True)
     with ExitStack() as cleanup:
@@ -162,6 +162,13 @@ def app_server(
             link = external / "dsh"
             link.symlink_to(DSH)
             entry = [str(link)]
+
+        if provenance:
+            # Apply the module observer only to the live DSH process. The setup
+            # and probe clients must not contribute evidence for loaded code.
+            loader = PROBE.with_name("app_server_provenance.mjs")
+            environment["WHALEREIN_FIXTURE_APP_SERVER_PROVENANCE"] = str(tmp_path / "app-server-provenance.jsonl")
+            entry = ["node", "--import", str(loader), str(Path(DSH).resolve())]
 
         @contextmanager
         def start():

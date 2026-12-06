@@ -490,6 +490,7 @@ def rust_scenario(tmp_path, broker_control, shared_broker, request):
                 reasoning=request.node.get_closest_marker("native_reasoning") is not None,
                 compactable=request.node.get_closest_marker("native_compaction") is not None,
                 launcher=launcher,
+                provenance=request.node.get_closest_marker("source_provenance") is not None,
             )
         )
         value = RustScenario(tmp_path, start_source, runtime, source_request, model)
