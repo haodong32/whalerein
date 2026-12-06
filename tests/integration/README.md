@@ -30,6 +30,12 @@ contract checks run with `./repo test access`.
 `integration` covers every leaf. A case filter applies within a specific leaf
 after collection. An unmatched filter stops before product services start.
 
+For a branch migration, dispatch the repository's Integration workflow with
+a leaf and a nonempty `only` case ID substring. This runs the selected case
+on the native Linux runner at the dispatch revision and keeps its report as
+an artifact. Complete manual runs still require a main-ancestor revision and
+produce the full-suite verification record.
+
 The storage target compiles tagged Go test binaries and publishes the native
 case inventories and authored descriptions before importing its Python module.
 Tests already present in the unit binaries are excluded from the inventory.

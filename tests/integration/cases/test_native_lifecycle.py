@@ -11,8 +11,9 @@ def receipt_of(envelope):
     return envelope["data"]["lifecycle_receipt"]
 
 
-def test_native_lifecycle_create_ready_reports_operation_contract(scenario, paired_device):
+def test_native_lifecycle_create_ready_reports_operation_contract(rust_scenario, rust_paired_device):
     """A successful native create returns READY with identity and a coarse phase."""
+    scenario, paired_device = rust_scenario, rust_paired_device
     created = paired_device.call("session", "create", "--host", scenario.host)
     receipt = created["lifecycle_receipt"]
     assert receipt["operation"] == "create"
@@ -21,6 +22,7 @@ def test_native_lifecycle_create_ready_reports_operation_contract(scenario, pair
     assert receipt["operation_id"]
     assert not receipt.get("warning_code")
     assert any(item["session_id"] == receipt["session_id"] for item in paired_device.sessions(scenario.host))
+    assert scenario.only_native_session()
     assert scenario.model.calls == 0
 
 

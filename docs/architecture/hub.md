@@ -91,8 +91,12 @@ Clients send `agent_id` on `CreateSession`, `ListModels`, and
 `GetHostCapabilities`. An empty Agent ID returns `invalid_argument`, an
 unknown one returns `not_found`, a conflicted Agent returns `conflict`, and
 an offline Agent returns `unavailable`. Queries and creation stay scoped to
-the named Agent. The transport wire rules are in
-[Wire contract](../../proto/v1/WIRE.md).
+the named Agent. A preferred session for creation is an existing public ID
+on that Agent. Hub checks it against the current visible inventory before
+passing its native ID to the adapter. DSH decides whether the existing
+session is eligible for reuse and can return a new session instead. An
+adapter without preferred-ID support rejects that request before creating
+anything. The transport wire rules are in [Wire contract](../../proto/v1/WIRE.md).
 
 ## Admission order
 

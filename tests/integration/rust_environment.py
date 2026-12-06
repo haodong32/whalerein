@@ -102,9 +102,9 @@ class RustScenario(Scenario):
             return {"pairingUri": uri}
         return self.owner("invite")
 
-    def pair(self, namespace="client"):
+    def pair(self, namespace="client", *, invitation=None):
         device = Device(self.directory, namespace, ca_certificate=getattr(self, "tls_ca", None))
-        return self.pair_device(device, self.create_invitation()["pairingUri"])
+        return self.pair_device(device, invitation or self.create_invitation()["pairingUri"])
 
     def pair_device(self, device, invitation):
         if self.owner("snapshot")["pairing_requests"]:

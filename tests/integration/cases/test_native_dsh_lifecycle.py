@@ -279,16 +279,17 @@ def test_native_browser_claim_ownership(scenario, paired_device):
     scenario.browser_claim(paired_device)
 
 
-def test_native_interrupt_stream(scenario, paired_device):
+def test_native_interrupt_stream(rust_scenario, rust_paired_device, rust_session_id):
     """When the actual native model stream is interrupted before its held completion, the turn stops and read-only recovery starts no replacement model call."""
-    session = scenario.create()
+    scenario, paired_device, session = rust_scenario, rust_paired_device, rust_session_id
+    native_id = scenario.only_native_session()
     scenario.model.plan(hold=True)
     paired_device.send(session, "native stream cancellation fixture", delivery="start-if-idle")
     assert scenario.model.started.wait(timeout=15)
     paired_device.interrupt(session)
     wait(
-        lambda: not scenario.request("state", sessionId=session)["running"],
-        process=scenario.native,
+        lambda: not scenario.request("session.state", session_id=native_id)["state"]["running"],
+        process=scenario.plugin,
     )
     calls = scenario.model.calls
     scenario.model.release.set()
@@ -296,10 +297,12 @@ def test_native_interrupt_stream(scenario, paired_device):
     assert scenario.model.calls == calls == 1
 
 
-def test_native_first_pair_after_access_restart(scenario):
+def test_native_first_pair_after_access_restart(rust_scenario):
     """When Access restarts before the first pairing, the native host recovers framed transport capability without a previously paired client priming it."""
+    scenario = rust_scenario
     scenario.access.close()
     scenario.start_access()
-    device = scenario.pair()
-    session = scenario.create()
+    invitation = scenario.owner("invite")["pairingUri"]
+    device = scenario.pair(invitation=invitation)
+    session = device.call("session", "create", "--host", scenario.host)["lifecycle_receipt"]["session_id"]
     assert any(item["session_id"] == session for item in device.sessions(scenario.host))

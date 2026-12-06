@@ -179,6 +179,7 @@ async fn stop_broker(relay: BrokerTask) {
 enum OwnerCommand {
     Snapshot,
     Invite,
+    RefreshInventory,
     Decide { claim_id: String, approve: bool },
     DisconnectAndApprove { claim_id: String },
     ResumeRelay,
@@ -194,6 +195,7 @@ async fn fixture_command(
     relay: &mut Option<BrokerTask>,
     command: OwnerCommand,
     host: (&str, &HostIdentity),
+    agent: (&Hub, &str),
 ) -> Result<serde_json::Value, Box<dyn std::error::Error>> {
     use OwnerCommand::*;
     match command {
@@ -209,6 +211,9 @@ async fn fixture_command(
                 "token": invitation.token,
                 "expiresAtUnixMs": invitation.expires_at_unix_ms,
             }));
+        }
+        RefreshInventory => {
+            agent.0.refresh_inventory(agent.1).await?;
         }
         Decide { claim_id, approve } => router.decide_pairing(&claim_id, approve)?,
         DisconnectAndApprove { claim_id } => {
@@ -235,6 +240,7 @@ async fn run_owner_fixture(
     config: &MqttConfig,
     relay: &mut Option<BrokerTask>,
     host: (&str, &HostIdentity),
+    agent: (&Hub, &str),
 ) -> std::io::Result<()> {
     use std::fs;
     let command = directory.join("owner-command.json");
@@ -250,7 +256,9 @@ async fn run_owner_fixture(
         };
         fs::remove_file(&command)?;
         let result = match serde_json::from_slice(&bytes) {
-            Ok(command) => fixture_command(router, access, config, relay, command, host).await,
+            Ok(command) => {
+                fixture_command(router, access, config, relay, command, host, agent).await
+            }
             Err(error) => Err(error.into()),
         };
         let answer = match result {
@@ -438,6 +446,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     &config,
                     &mut relay,
                     (&host_id, &identity),
+                    (&hub, &instance.public_id),
                 ).await?;
             }
             Ok::<_, std::io::Error>(())

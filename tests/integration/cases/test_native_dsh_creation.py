@@ -7,14 +7,21 @@ from native_app_server import native_app_server
 pytestmark = pytest.mark.__getattr__("native-dsh")
 
 
-def test_native_adapter_create_default_and_reuse(scenario, paired_device):
+def test_native_adapter_create_default_and_reuse(rust_scenario, rust_paired_device):
     """An isolated DSH create delegates the default location and reuses an eligible blank identity."""
-    first = scenario.request("create-adapter")
-    session = (first.get("identity") or {}).get("session_id", "")
-    assert session
-    second = scenario.request("create-preferred", sessionId=session)
-    assert (second.get("identity") or {}).get("session_id") == session
-    assert any(item["session_id"] == session for item in paired_device.sessions(scenario.host))
+    scenario = rust_scenario
+    device = rust_paired_device
+    assert device.sessions(scenario.host) == []
+    first = scenario.request("session.create")
+    native_id = first["session_id"]
+    assert native_id
+    scenario.owner("refresh_inventory")
+    listed = device.sessions(scenario.host)
+    assert len(listed) == 1
+    second = scenario.request("session.create", preferred_session_id=native_id)
+    assert second["session_id"] == native_id
+    scenario.owner("refresh_inventory")
+    assert [item["session_id"] for item in device.sessions(scenario.host)] == [listed[0]["session_id"]]
     assert scenario.model.calls == 0
 
 
