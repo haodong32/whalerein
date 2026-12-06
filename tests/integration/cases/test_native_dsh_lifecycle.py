@@ -82,19 +82,29 @@ def test_native_stream_prefix_and_fixed_cut(rust_scenario, rust_paired_device, r
     final = [item for item in observed if item.get("type") == "message" and item.get("role") == "ASSISTANT"]
     assert len({item["message_id"] for item in final}) == 1
     body = max(text_fields(final), key=len)
-    accumulated = ""
+    scenario.wait_for_idle(native)
+    history = scenario.request("session.history", session_id=native)["events"]
+    native_message, = [event for event in history if event["type"] == "assistant/message"]
+    native_body = max(text_fields(native_message["data"]["message"]["content"]), key=len)
+    assert len(native_body) == 80015
+    assert hashlib.sha256(native_body.encode()).hexdigest() == "a2f5e1b62155cd7b3d1a2736527c8ac8273767af6a0985291a605681868e163c"
+    assert len(body) == len(native_body), "The Watch must publish a complete committed block"
+    assert hashlib.sha256(body.encode()).digest() == hashlib.sha256(native_body.encode()).digest()
+
+    prefixes = {}
     intact = False
-    for item in observed:
+    for item in observed[:observed.index(final[0])]:
         if item.get("type") != "preview":
             continue
-        accumulated = item["text"] if item["replace"] else accumulated + item["text"]
+        key = (item["live_epoch"], item["attempt_id"], item["block_id"])
+        accumulated = item["text"] if item["replace"] else prefixes.get(key, "") + item["text"]
+        prefixes[key] = accumulated
         if not item["incomplete"]:
             intact = True
-            assert body.startswith(accumulated), "Native preview prefix diverged"
-    assert intact and len(body) == 80015 and 0 < len(accumulated) <= len(body)
-    assert hashlib.sha256(body.encode()).hexdigest() == "a2f5e1b62155cd7b3d1a2736527c8ac8273767af6a0985291a605681868e163c"
+            matches = body.startswith(accumulated)
+            assert matches, "Native preview prefix diverged"
+    assert intact and 0 < max(map(len, prefixes.values())) <= len(body)
 
-    scenario.wait_for_idle(native)
     before = {item["message_id"] for item in device.history(session)["messages"]}
     assert {item["message_id"] for item in final} <= before
     first = public_history_page(device, session, messages=1)
