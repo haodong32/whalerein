@@ -99,8 +99,9 @@ adapter without preferred-ID support rejects that request before creating
 anything. The transport wire rules are in [Wire contract](../../proto/v1/WIRE.md).
 
 DSH committed events use the Source cut from the opening snapshot and the
-previous delivered batch as their cursor boundaries. History reads at that
-same cut keep the older-page token separate from the committed head. Hub asks
+previous delivered batch as their cursor boundaries. The watch publishes
+its opening cut in `WatchReady`. A reverse history read at that cut echoes
+the same position and returns a separate token for the next older page. Hub asks
 Core for a fresh snapshot when a forward range cannot be established, so
 recovery does not try to interpret a live cursor as an older-page token.
 

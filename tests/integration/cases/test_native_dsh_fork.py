@@ -1,5 +1,7 @@
 """Native DSH integration scenarios for fork."""
 
+from contextlib import closing
+from hashlib import sha256
 from pathlib import Path
 import json
 import sqlite3
@@ -200,25 +202,28 @@ def test_native_remote_fork_journal_fault_stays_unknown(scenario, paired_device)
     assert {s["session_id"] for s in paired_device.sessions(scenario.host)} == after
 
 
-def _cached_history_ids(device, host, session, assistant_count=1):
-    """Read the committed IDs once the current CLI watch caches its recent window."""
+def _recent_cache_digest(device, host, session):
+    """Compare recent-window writes without reading any cached message bodies."""
+    path = device.data_dir / "cache.sqlite3"
+    if not path.is_file():
+        return None
+    with closing(sqlite3.connect(f"{path.absolute().as_uri()}?mode=ro", uri=True)) as cache:
+        row = cache.execute(
+            "SELECT payload FROM conversation_recent WHERE host_id=? AND session_id=?",
+            (host, session),
+        ).fetchone()
+    return sha256(row[0]).hexdigest() if row is not None else None
+
+
+def _seed_recent_history(device, host, session):
+    assert _recent_cache_digest(device, host, session) is None
     watcher = device.start_watch("session", "watch", session, "--host", host, "--timeout", "40")
     try:
         watcher.wait_for_baseline(session, host=host)
-
-        def ready():
-            code, envelopes = device.invoke("session", "history", session, "--cache", success=False)
-            if code != 0:
-                return False
-            page = envelopes[-1]["data"]
-            return page["source"] == "cache" and sum(
-                message["role"] == "ASSISTANT" for message in page["messages"]
-            ) == assistant_count
-
-        wait(ready, timeout=20)
-        return tuple(row["message_id"] for row in device.history(session, cache=True)["messages"])
+        wait(lambda: _recent_cache_digest(device, host, session) is not None, timeout=20)
     finally:
         watcher.close()
+    return _recent_cache_digest(device, host, session)
 
 
 def test_native_remote_fork_parent_child_histories_independent(
@@ -229,28 +234,38 @@ def test_native_remote_fork_parent_child_histories_independent(
     native_parent = scenario.only_native_session()
     scenario.model.plan()
     device.send_confirmed(parent, "synthetic parent turn", delivery="start-if-idle")
-    assert len(scenario.wait_for_assistant(native_parent)) == 1
-    parent_before = _cached_history_ids(device, scenario.host, parent)
+    parent_replies = scenario.wait_for_assistant(native_parent)
+    assert len(parent_replies) == 1
+    parent_before = _seed_recent_history(device, scenario.host, parent)
     assert parent_before
 
     receipt = device.call("session", "fork", parent)["lifecycle_receipt"]
     child = receipt["session_id"]
     assert child != parent and receipt["parent_session_id"] == parent
-    child_before = _cached_history_ids(device, scenario.host, child)
+    child_before = _seed_recent_history(device, scenario.host, child)
     assert child_before
-    assert _cached_history_ids(device, scenario.host, parent) == parent_before
+    assert _recent_cache_digest(device, scenario.host, parent) == parent_before
 
     native_ids = {row["sessionId"] for row in scenario.native_sessions()}
     assert native_parent in native_ids and len(native_ids) == 2
     native_child, = native_ids - {native_parent}
-    scenario.model.plan()
-    device.send_confirmed(child, "synthetic child turn", delivery="start-if-idle")
-    assert len(scenario.wait_for_assistant(native_child, count=2)) == 2
-    child_after = _cached_history_ids(device, scenario.host, child, assistant_count=2)
-    assert child_after[: len(child_before)] == child_before and len(child_after) > len(child_before)
-    assert _cached_history_ids(device, scenario.host, parent) == parent_before
-    parent_events = scenario.request("session.history", session_id=native_parent)["events"]
-    assert sum(event["type"] == "assistant/message" for event in parent_events) == 1
+    watcher = device.start_watch("session", "watch", child, "--host", scenario.host, "--timeout", "40")
+    try:
+        watcher.wait_for_baseline(child, host=scenario.host)
+        scenario.model.plan()
+        device.send_confirmed(child, "synthetic child turn", delivery="start-if-idle")
+        assert len(scenario.wait_for_assistant(native_child, count=2)) == 2
+        watcher.wait(
+            lambda value: (event := value.get("data", {}).get("event", {})).get("type") == "message"
+            and event.get("role") == "ASSISTANT",
+            timeout=20,
+        )
+    finally:
+        watcher.close()
+    child_after = _recent_cache_digest(device, scenario.host, child)
+    assert child_after and child_after != child_before
+    assert _recent_cache_digest(device, scenario.host, parent) == parent_before
+    assert scenario.wait_for_assistant(native_parent) == parent_replies
 
 
 def test_native_remote_fork_open_empty_source_unknown(scenario, paired_device):
