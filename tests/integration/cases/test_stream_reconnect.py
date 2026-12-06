@@ -1,5 +1,8 @@
 """A reconnecting watcher neither replays committed history nor drops new output."""
 
+import sqlite3
+from contextlib import closing
+
 import pytest
 
 from environment import wait
@@ -25,11 +28,14 @@ def test_reconnect_does_not_replay_committed_history(rust_scenario, rust_paired_
     scenario.wait_for_assistant(native)
     scenario.wait_for_idle(native)
     def cached_baseline():
-        code, values = device.invoke("session", "history", session, "--cache", success=False)
-        return code == 0 and any(
-            block.get("text") == "baseline history fixture"
-            for message in values[-1]["data"]["messages"] for block in message.get("blocks", [])
-        )
+        path = device.data_dir / "cache.sqlite3"
+        if not path.is_file():
+            return False
+        with closing(sqlite3.connect(f"{path.absolute().as_uri()}?mode=ro", uri=True)) as cache:
+            return cache.execute(
+                "SELECT 1 FROM conversation_recent WHERE host_id=? AND session_id=?",
+                (scenario.host, session),
+            ).fetchone() is not None
 
     watcher = device.start_watch("session", "watch", session, "--timeout", "60")
     try:
