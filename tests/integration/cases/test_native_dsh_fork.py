@@ -38,27 +38,51 @@ def test_native_adapter_fork_completed_turn(rust_scenario, rust_paired_device, r
     assert not scenario.request("session.state", session_id=native_child)["state"]["running"]
 
 
-def test_native_fork_running_source_with_queued_followup(scenario, paired_device):
-    """A running source with queued work forks only its latest completed prefix."""
-    parent = scenario.create()
+@pytest.fixture
+def running_fork_source(rust_scenario, rust_paired_device, rust_session_id):
+    """Keep the next turn open while native DSH holds exactly one queued item."""
+    scenario = rust_scenario
+    native_parent = scenario.only_native_session()
     scenario.model.plan()
-    paired_device.send(parent, "first synthetic turn", delivery="start-if-idle")
-    scenario.wait_idle(parent)
+    rust_paired_device.send_confirmed(
+        rust_session_id, "synthetic completed turn", delivery="start-if-idle"
+    )
+    scenario.wait_for_assistant(native_parent)
+    scenario.wait_for_idle(native_parent)
+    completed = scenario.request("session.history", session_id=native_parent)["events"]
     scenario.model.plan(hold=True)
-    scenario.request("start", sessionId=parent)
-    assert scenario.model.started.wait(timeout=15)
-    scenario.request("start", sessionId=parent)
-    wait(lambda: scenario.request("state", sessionId=parent)["queueCount"] == 1, process=scenario.native)
-    receipt = scenario.request("fork-adapter", sessionId=parent)
-    child = (receipt.get("identity") or {}).get("session_id", "")
-    parent_state = scenario.request("state", sessionId=parent)
-    child_state = scenario.request("state", sessionId=child)
-    assert parent_state["running"] and parent_state["queueCount"] == 1
-    assert not child_state["running"] and child_state["queueCount"] in (None, 0)
-    assert scenario.request("events", sessionId=child)["types"].count("assistant/message") == 1
+    try:
+        assert scenario.request(
+            "session.send", session_id=native_parent, mode="queue", content="synthetic running turn"
+        )["outcome"] == "accepted"
+        assert scenario.model.started.wait(timeout=15)
+        assert scenario.request(
+            "session.send", session_id=native_parent, mode="queue", content="synthetic queued turn"
+        )["outcome"] == "accepted"
+        wait(
+            lambda: len(scenario.request("queue.read", session_id=native_parent)["items"]) == 1,
+            timeout=10,
+        )
+        yield scenario, native_parent, completed
+    finally:
+        scenario.model.release.set()
+
+
+def test_native_fork_running_source_with_queued_followup(running_fork_source):
+    """A running source with queued work forks only its latest completed prefix."""
+    scenario, parent, _ = running_fork_source
+    child = scenario.request("session.fork", session_id=parent)["session_id"]
+    assert child and child != parent
+    parent_state = scenario.request("session.state", session_id=parent)["state"]
+    child_state = scenario.request("session.state", session_id=child)["state"]
+    assert parent_state["running"] and len(parent_state["queue"]) == 1
+    assert not child_state["running"] and child_state.get("queue") in (None, [])
+    child_messages = scenario.request("session.history", session_id=child)["events"]
+    assert sum(event["type"] == "assistant/message" for event in child_messages) == 1
     assert scenario.model.calls == 1
     scenario.model.release.set()
-    scenario.wait_idle(parent, assistant_count=3)
+    assert len(scenario.wait_for_assistant(parent, count=3)) == 3
+    scenario.wait_for_idle(parent)
 
 
 def test_native_fork_empty_parent_rejected(scenario, paired_device):
@@ -435,28 +459,31 @@ def test_native_remote_fork_boundaries_offline_no_deferred_action(
     assert scenario.only_native_session() == native_parent
 
 
-def test_native_fork_proven_context_prefix(scenario, paired_device):
+def test_native_fork_proven_context_prefix(running_fork_source):
     """A fork of a running parent copies exactly the prior committed message content."""
-    parent = scenario.create()
-    scenario.model.plan()
-    paired_device.send(parent, "synthetic complete turn", delivery="start-if-idle")
-    scenario.wait_idle(parent)
-    baseline = scenario.request("snapshot-content-digest", sessionId=parent)
-    full_prefix = scenario.request("snapshot-prefix-digest", sessionId=parent)
-    assert baseline["count"] >= 2 and full_prefix["count"] >= baseline["count"]
-    assert full_prefix["contextCount"] > 0
-    scenario.model.plan(hold=True)
-    scenario.request("start", sessionId=parent)
-    assert scenario.model.started.wait(timeout=15)
-    scenario.request("start", sessionId=parent)
-    wait(lambda: scenario.request("state", sessionId=parent)["queueCount"] == 1, process=scenario.native)
-    child = (scenario.request("fork-adapter", sessionId=parent).get("identity") or {}).get("session_id", "")
-    assert scenario.request("snapshot-content-digest", sessionId=child) == baseline
-    assert scenario.request("snapshot-prefix-digest", sessionId=child, config={"count":full_prefix["count"]}) == full_prefix
-    assert scenario.request("state", sessionId=parent)["running"]
-    assert not scenario.request("state", sessionId=child)["running"]
+    scenario, parent, completed = running_fork_source
+    child = scenario.request("session.fork", session_id=parent)["session_id"]
+    assert child and child != parent
+    inherited = scenario.request("session.history", session_id=child)["events"]
+
+    # Compare the payloads without including source message or context data in
+    # assertion output. The fork can assign new sequence positions.
+    def digest(events):
+        payloads = [(event["type"], event.get("data")) for event in events]
+        return sha256(json.dumps(payloads, sort_keys=True).encode()).hexdigest()
+
+    message_types = {"user/message", "assistant/message", "tool/result"}
+    messages = [event for event in completed if event["type"] in message_types]
+    inherited_messages = [event for event in inherited if event["type"] in message_types]
+    assert len(messages) >= 2 and len(inherited_messages) == len(messages)
+    assert any(event["type"] in {"system/message", "developer/message"} for event in completed)
+    assert digest(inherited_messages) == digest(messages)
+    assert digest(inherited[:len(completed)]) == digest(completed)
+    assert scenario.request("session.state", session_id=parent)["state"]["running"]
+    assert not scenario.request("session.state", session_id=child)["state"]["running"]
     scenario.model.release.set()
-    scenario.wait_idle(parent, assistant_count=3)
+    assert len(scenario.wait_for_assistant(parent, count=3)) == 3
+    scenario.wait_for_idle(parent)
 
 
 def test_native_fork_proven_default_model_and_preset(scenario, paired_device):
