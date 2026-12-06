@@ -11,7 +11,7 @@ from pathlib import Path
 import pytest
 
 from environment import Device, ROOT, wait
-from journey_helpers import committed_pairing_reply
+from journey_helpers import PairingInterruption
 from native_question_helpers import (
     continued_page_question, guarded_answer_args, held_native_answer, native_answer_count,
     question_tool_result, start_tool_question,
@@ -226,7 +226,7 @@ def test_pair(rust_scenario):
     assert access_grant is not None and access_grant[1] == 1, "Access did not keep the confirmed outcome"
     assert host_grant, "Host did not store the committed grant"
     assert access_grant[0] == host_grant, "Access outcome and Host grant disagree"
-    assert access_grant[0].startswith("grant_") and access_grant[0].strip() == access_grant[0]
+    assert re.fullmatch(r"[0-9a-f]{32}", host_grant)
 
 
 def test_hosts(rust_scenario, rust_paired_device):
@@ -864,105 +864,71 @@ def test_host_scoped_revocation_clears_the_committed_host_peer(rust_scenario, ru
 
 
 def test_pairing_receipt_survives_lost_response_and_both_restarts(rust_scenario):
-    """When FINISH commits but its HTTP response is lost, a fresh CLI resumes through restarted Access and Host without re-pairing or leaking credentials into server receipts."""
-    from http.client import HTTPConnection
+    """A fresh CLI resumes the committed pairing after Access and the Host restart."""
+    import sqlite3
     from concurrent.futures import ThreadPoolExecutor
-    import json
-    import socket
-    import threading
-    import urllib.parse
-    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-    from environment import Device, http
+    from contextlib import closing
 
     scenario = rust_scenario
-    lost = threading.Event()
-    allow_finish = threading.Event()
-    errors = []
-
-    class Proxy(BaseHTTPRequestHandler):
-        def log_message(self, *_args):
-            pass
-
-        def forward(self):
-            upstream = HTTPConnection("127.0.0.1", 18080, timeout=25)
-            try:
-                body = self.rfile.read(int(self.headers.get("Content-Length", "0")))
-                headers = {key: value for key, value in self.headers.items() if key.lower() not in {"host", "connection"}}
-                upstream.request(self.command, self.path, body, headers)
-                response = upstream.getresponse()
-                payload = response.read()
-                claim = json.loads(body) if self.path == "/v1/pairing/claims" else {}
-                if committed_pairing_reply(claim, response.status, payload) and not allow_finish.is_set():
-                    lost.set()
-                    self.connection.shutdown(socket.SHUT_RDWR)
-                    self.connection.close()
-                    return
-                self.send_response(response.status)
-                self.send_header("Content-Type", "application/json")
-                self.send_header("Content-Length", str(len(payload)))
-                self.end_headers()
-                self.wfile.write(payload)
-            except (ConnectionError, OSError, ValueError):
-                errors.append("proxy request failed")
-                self.close_connection = True
-            finally:
-                upstream.close()
-
-        do_POST = forward
-        do_GET = forward
-
-    proxy = ThreadingHTTPServer(("127.0.0.1", 0), Proxy)
-    thread = threading.Thread(target=proxy.serve_forever, daemon=True)
-    thread.start()
+    fault = PairingInterruption(drop_at="finish")
+    process = None
     try:
-        invitation = scenario.create_invitation()
-        uri = urllib.parse.urlsplit(invitation["pairingUri"])
-        query = dict(urllib.parse.parse_qsl(uri.query))
-        query["access"] = f"http://127.0.0.1:{proxy.server_port}"
-        invitation_uri = urllib.parse.urlunsplit(uri._replace(query=urllib.parse.urlencode(query)))
         device = Device(scenario.directory)
+        invitation = fault.route(scenario.create_invitation()["pairingUri"])
+        process = subprocess.Popen(
+            device.args("host", "connect", "--invite-stdin", "--yes"),
+            cwd=ROOT, env=device.env(), stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+        )
+        process.stdin.write(invitation)
+        process.stdin.close()
+        process.stdin = None
         with ThreadPoolExecutor(max_workers=1) as executor:
-            connecting = executor.submit(
-                device.invoke, "host", "connect", "--invite-stdin", "--yes",
-                stdin_text=invitation_uri, success=False,
-            )
-            scenario.approve_pending_pairing(connecting)
-            code, values = connecting.result(timeout=45)
-        assert lost.is_set(), "FINISH did not reach committed activation"
-        assert code != 0, "lost response did not preserve an uncertain client operation"
+            connecting = executor.submit(process.wait)
+            try:
+                scenario.approve_pending_pairing(connecting)
+                assert fault.lost.wait(25), "FINISH did not reach committed activation"
+            finally:
+                # The live CLI can retry STATUS for its entire pairing window.
+                # Once the committed reply is lost, exercise a new invocation.
+                if process.poll() is None:
+                    process.kill()
+            assert connecting.result(timeout=5) != 0
+        process.communicate(timeout=5)
+        operation_id, host_id = device.call("operation", "list")["pending_pairing"]
+        assert operation_id and host_id == scenario.host
+
         scenario.access.close()
         scenario.plugin.close()
         scenario.start_access()
         scenario.start_plugin()
-        allow_finish.set()
-        operation_id = values[-1]["data"]["operation_id"]
+        fault.drop_at = None
         device.identity = device.call("operation", "recover", operation_id)["connection"]
+        assert device.call("operation", "list")["pending_pairing"] is None
         assert scenario.active_grant(device.identity["device_id"])
         assert device.sessions(scenario.host) == []
-        # Check stored receipts against the registered hash without reading the
-        # native secret store or writing the credential to diagnostics.
-        import hashlib
-
-        digest, hello, finish = scenario.sql(
-            "SELECT hex(auth_hash) || '|' || hex(hello_response) "
-            "|| '|' || hex(finish_response) FROM pairing_operations",
-        ).split("|")
+        # Check retained receipts against the registered hash without reading
+        # the native secret store or emitting credentials.
+        with closing(sqlite3.connect(scenario.env["WHALEREIN_DATABASE_PATH"])) as db:
+            [receipt] = db.execute(
+                "SELECT auth_hash, hello_response, finish_response FROM pairing_operations",
+            ).fetchall()
+        digest, hello, finish = receipt
         assert digest and finish
-        # The Core generates 32 random bytes in unpadded base64url form.
-        token_bytes = 43
-        for receipt in (hello, finish):
-            body = bytes.fromhex(receipt)
+        token_bytes = 43  # 32 random bytes in unpadded base64url.
+        for body in (hello, finish):
             assert not any(
-                hashlib.sha256(body[start:start + token_bytes]).hexdigest() == digest
+                hashlib.sha256(body[start:start + token_bytes]).digest() == digest
                 for start in range(len(body) - token_bytes + 1)
             ), "plaintext credential persisted in pairing receipt"
         scenario.revoke_from_host(device)
         wait(device.cli_access_denied, timeout=25)
-        assert not errors, "pairing proxy failed before the intended response loss"
+        assert not fault.errors, "pairing proxy failed before the intended response loss"
     finally:
-        proxy.shutdown()
-        proxy.server_close()
-        thread.join(timeout=5)
+        if process is not None and process.poll() is None:
+            process.kill()
+            process.communicate(timeout=5)
+        fault.close()
 
 
 def test_delivery_queue_while_running(scenario, paired_device, session_id):
