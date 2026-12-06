@@ -279,28 +279,37 @@ def test_native_remote_model_selection_preserves_pending_approval(
     assert scenario.approval_facts() == [{"decision": "rejected", "effect": False}]
 
 
-def test_native_remote_model_selection_preserves_gateway_pending_input(scenario, paired_device):
-    """A native owner event stream holds a forwarded user question while remote model selection runs."""
-    session = scenario.create()
-    assert scenario.request("test-enable-gx")["enabled"]
-    assert scenario.request("test-model-owner-open") == {"ready": True, "live": True}
+@pytest.mark.source_question_probe
+def test_native_remote_model_selection_preserves_gateway_pending_input(rust_scenario, rust_paired_device, rust_session_id):
+    """Remote model selection leaves a question with its original native provider."""
+    scenario, device, session = rust_scenario, rust_paired_device, rust_session_id
+    native = scenario.only_native_session()
     try:
-        assert scenario.request("test-model-gateway-question-start", sessionId=session)["started"]
-        wait(lambda: scenario.request("state", sessionId=session)["pendingInputCount"] > 0,
-             timeout=15, process=scenario.native)
-        before = scenario.request("state", sessionId=session)
-        assert scenario.request("test-model-gateway-pending", sessionId=session)["events"] == ["user-questions/request"]
-        catalog = paired_device.call("session", "models", "--host", scenario.host)
+        facts = scenario.start_question(device, session, None)
+        original, = scenario.request("question.list", session_id=native)["items"]
+        remote, = device.call("session", "question", "list", session)["batches"]
+        assert original["state"] == "open" and remote["phase"] == "QUESTION_OPEN"
+
+        catalog = device.call("session", "models", "--host", scenario.host)
         group = next(group for group in catalog["groups"] if group["models"])
-        receipt = paired_device.call("session", "model", "set", "--session", session,
-                                     "--provider", group["id"], "--model", group["models"][0]["id"])
+        model = group["models"][0]["id"]
+        receipt = device.call("session", "model", "set", session, "--provider", group["id"], "--model", model)
         assert receipt["status"] == "succeeded"
-        after = scenario.request("state", sessionId=session)
-        assert after["pendingInputCount"] == before["pendingInputCount"]
-        assert scenario.request("test-model-gateway-pending", sessionId=session)["events"] == ["user-questions/request"]
-        assert scenario.request("effects")["count"] == 0
+        assert scenario.request("model.read", session_id=native)["next"]["model"] == model
+        assert scenario.request("question.list", session_id=native)["items"] == [original]
+        assert device.call("session", "question", "list", session)["batches"] == [remote]
+        assert not facts.exists()
+        assert not facts.with_suffix(".answer-calls").exists()
+
+        answer = scenario.directory / "model-selection-answer.json"
+        answer.write_text(json.dumps({"answers": [{"id": remote["questions"][0]["id"], "selected": ["Deny"]}]}))
+        settled = device.call(*guarded_answer_args(session, remote, answer))["question_receipt"]
+        assert settled["phase"] == "QUESTION_SETTLED"
+        wait(facts.is_file, timeout=5)
+        assert json.loads(facts.read_text()) == {"selected": "Deny", "localCalls": 1, "localAborted": 1, "nativeClaims": 0}
+        assert scenario.request("question.list", session_id=native)["items"] == []
     finally:
-        scenario.request("test-model-owner-close")
+        scenario.model.release.set()
 
 
 def test_model_extra_native_explicit_effort(rust_scenario, rust_session_id):
