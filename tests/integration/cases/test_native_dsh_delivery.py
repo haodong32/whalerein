@@ -9,6 +9,7 @@ import json
 import sqlite3
 import subprocess
 import time
+from uuid import uuid4
 
 import pytest
 
@@ -412,6 +413,7 @@ def test_native_queue_wrong_session_scope(rust_scenario, rust_paired_device, rus
         assert device.call("session", "queue", "list", other)["items"] == []
 
 
+@pytest.mark.source_queue_probe
 @pytest.mark.parametrize(
     "mode",
     [
@@ -423,27 +425,36 @@ def test_native_queue_wrong_session_scope(rust_scenario, rust_paired_device, rus
         )),
     ],
 )
-def test_native_delivery_completion_race(scenario, paired_device, mode):
+def test_native_delivery_completion_race(mode, rust_scenario, rust_paired_device, rust_session_id):
     """A held remote delivery reaches native after the current generation completes."""
-    scenario.request("enable-delivery-for-test")
-    session = scenario.create()
+    scenario, device, session = rust_scenario, rust_paired_device, rust_session_id
+    native = scenario.only_native_session()
+    counters = scenario.directory / "source" / "source-counters"
+    gate = counters.with_name("source-counters.hold-prompt")
     scenario.model.plan(hold=True)
-    paired_device.send(session, "synthetic running")
-    assert scenario.model.started.wait(timeout=15)
-    scenario.request("arm-delivery-barrier")
-    with ThreadPoolExecutor(max_workers=1) as executor:
-        pending = executor.submit(paired_device.send_confirmed, session, "synthetic raced delivery", mode)
-        try:
-            wait(lambda: scenario.request("delivery-barrier-state")["entered"], timeout=10, process=scenario.native)
-            scenario.model.release.set()
-            scenario.wait_idle(session)
-        finally:
-            scenario.request("release-delivery-barrier")
-        receipt = pending.result(timeout=20)
-    assert receipt["delivery_id"]
-    scenario.wait_idle(session, assistant_count=2)
-    assert scenario.request("events", sessionId=session)["types"].count("user/message") >= 2
-    assert scenario.model.calls == 2
+    try:
+        first = device.send_confirmed(session, "synthetic running")["delivery_id"]
+        assert scenario.model.started.wait(timeout=15)
+        gate.touch(exist_ok=False)
+        with ThreadPoolExecutor(max_workers=1) as executor:
+            pending = executor.submit(device.send_confirmed, session, "synthetic raced delivery", mode)
+            try:
+                wait(lambda: "prompt-held" in counters.read_text(encoding="utf-8").splitlines(), timeout=10)
+                scenario.model.release.set()
+                scenario.wait_for_assistant(native)
+                scenario.wait_for_idle(native)
+                assert [message["source"]["rpcId"] for message in native_user_messages(scenario, native)] == [first]
+            finally:
+                gate.unlink(missing_ok=True)
+            receipt = pending.result(timeout=25)
+        scenario.wait_for_assistant(native, count=2)
+        scenario.wait_for_idle(native)
+        assert [message["source"]["rpcId"] for message in native_user_messages(scenario, native)] == [
+            first, receipt["delivery_id"],
+        ]
+        assert receipt["delivery_id"] != first and scenario.model.calls == 2
+    finally:
+        scenario.model.release.set()
 
 
 def test_native_queue_cold_reconnect_and_receipt_recovery(rust_scenario, rust_paired_device, rust_session_id):
@@ -1085,40 +1096,58 @@ def test_native_queue_concurrent_replays_and_private_receipts(rust_scenario, rus
             pytest.fail("Queue replacement appeared in diagnostics", pytrace=False)
 
 
-@pytest.mark.privacy_debug_logging
-def test_native_delivery_privacy_in_receipt_or_diagnostics(scenario, paired_device):
+@pytest.mark.privacy_access_info_logging
+@pytest.mark.host_metrics
+def test_native_delivery_privacy_in_receipt_or_diagnostics(rust_scenario, rust_paired_device, rust_session_id):
     """A native encrypted delivery excludes message content from CLI output, logs and its durable receipt."""
-    import json
-    import os
-    import sqlite3
-    import subprocess
-    import uuid
+    from urllib.request import urlopen
+
     from environment import ROOT
 
-    scenario.request("enable-delivery-for-test")
-    session = scenario.create()
+    scenario, device, session = rust_scenario, rust_paired_device, rust_session_id
+    native = scenario.only_native_session()
     scenario.model.plan()
-    marker = "synthetic-private-" + uuid.uuid4().hex
+    marker = "synthetic-private-" + uuid4().hex
+    access_log = Path(scenario.access.output.name)
+    offset = access_log.stat().st_size
     result = subprocess.run(
-        paired_device.args("session", 'send', '--detach', session, marker),
-        cwd=ROOT,
-        env=paired_device.env(),
-        capture_output=True, text=True, timeout=90, check=False,
+        device.args("session", "send", "--detach", session, marker),
+        cwd=ROOT, env=device.env(), capture_output=True, text=True, timeout=90, check=False,
     )
     assert result.returncode == 0
-    assert marker not in result.stdout and marker not in result.stderr
+    if marker in result.stdout or marker in result.stderr:
+        pytest.fail("Delivery content appeared in CLI output", pytrace=False)
     envelope = json.loads(result.stdout.splitlines()[-1])
-    receipt = paired_device.confirm_detached_delivery(envelope["data"], session, marker, None)
-    assert receipt["delivery_id"] and receipt["command_id"]
-    scenario.wait_idle(session)
-    with sqlite3.connect(scenario.directory / "plugin/state.sqlite") as db:
-        row = db.execute("SELECT result_payload FROM commands WHERE command_id=?", (receipt["command_id"],)).fetchone()
-    assert row and marker.encode() not in (row[0] or b"")
-    for process in scenario.processes:
-        assert marker not in Path(process.output.name).read_text(errors="replace")
-    assert any("mqtt_publish_started" in Path(process.output.name).read_text(errors="replace") for process in scenario.processes)
+    receipt = device.confirm_detached_delivery(envelope["data"], session, marker, None)
+    assert receipt["delivery_id"] == receipt["command_id"]
+    scenario.wait_for_assistant(native)
+    scenario.wait_for_idle(native)
+    with closing(sqlite3.connect(scenario.hub_database.as_uri() + "?mode=ro", uri=True)) as db:
+        state, durable = db.execute(
+            "SELECT state, result FROM journal WHERE kind = 'send' AND operation_id = ?", (receipt["command_id"],),
+        ).fetchone()
+    assert state == "confirmed"
+    if not durable or marker in durable:
+        pytest.fail("The durable delivery receipt was missing or exposed content", pytrace=False)
+
+    def access_since_send():
+        with access_log.open("rb") as log:
+            log.seek(offset)
+            return log.read()
+
+    wait(lambda: b"host result stored" in access_since_send(), timeout=10, process=scenario.access)
+    assert b"host request accepted" in access_since_send()
+    with urlopen(f"http://{scenario.metrics_address}/metrics", timeout=5) as response:
+        metrics = response.read()
+    assert b'whalerein_hub_operations_total{kind="send",outcome="confirmed"} 1' in metrics
+    if marker.encode() in metrics or any(
+        marker.encode() in Path(process.output.name).read_bytes() for process in [*scenario.processes, scenario.source_process]
+    ):
+        pytest.fail("Delivery content appeared in logs or metrics", pytrace=False)
 
 
+@pytest.mark.capture_delivery_replay
+@pytest.mark.source_queue_probe
 @pytest.mark.parametrize("mode", [
     pytest.param("enqueue-after-run", marks=pytest.mark.description(
         "Concurrent encrypted queue replays cause exactly one native user message."
@@ -1130,29 +1159,38 @@ def test_native_delivery_privacy_in_receipt_or_diagnostics(scenario, paired_devi
         "Concurrent encrypted steer replays cause exactly one native user message."
     )),
 ])
-def test_native_delivery_concurrent_replays_reach_source_once(scenario, paired_device, mode):
+def test_native_delivery_concurrent_replays_reach_source_once(
+    mode, rust_scenario, rust_paired_device, rust_session_id,
+):
     """Held native delivery deduplicates simultaneous encrypted replays in every mode."""
-    scenario.request("enable-delivery-for-test")
-    session = scenario.create()
-    paired_device.sessions(scenario.host)
-    baseline = scenario.request("gx-user-delivery-count", sessionId=session)["count"]
+    scenario, device, session = rust_scenario, rust_paired_device, rust_session_id
+    native = scenario.only_native_session()
+    assert not native_user_messages(scenario, native)
+    counters = scenario.directory / "source" / "source-counters"
+    gate = counters.with_name("source-counters.hold-prompt")
     scenario.model.plan()
-    scenario.request("arm-delivery-barrier")
-    text = "synthetic delivery"
+    command = uuid4().hex
+    prompt = "synthetic delivery"
+    gate.touch(exist_ok=False)
     with ThreadPoolExecutor(max_workers=3) as executor:
-        original = executor.submit(paired_device.send, session, text, mode)
+        original = executor.submit(
+            device.invoke, "session", "send", session, "--detach", "--delivery", mode,
+            "--operation-id", command, "--", prompt,
+        )
         try:
-            wait(lambda: scenario.request("delivery-barrier-state")["entered"], timeout=15, process=scenario.native)
-            futures = [executor.submit(scenario.replay_command, paired_device) for _ in range(2)]
-            outcomes = [future.result(timeout=15) for future in futures]
-            assert all(status in (200, 202) for status, _ in outcomes)
-            assert outcomes[0][1]["commandId"] == outcomes[1][1]["commandId"]
+            wait(lambda: "prompt-held" in counters.read_text(encoding="utf-8").splitlines(), timeout=10)
+            copies = [executor.submit(scenario.delivery_replay.replay, command) for _ in range(2)]
+            receipts = [future.result(timeout=10) for future in copies]
+            assert all(status in (200, 202) and receipt["commandId"] == command for status, receipt in receipts)
+            assert not native_user_messages(scenario, native)
         finally:
-            scenario.request("release-delivery-barrier")
-        submission = original.result(timeout=25)
-    receipt = paired_device.confirm_detached_delivery(submission, session, text, mode)
-    assert receipt["command_id"] == outcomes[0][1]["commandId"]
-    assert receipt["delivery_id"]
-    scenario.wait_idle(session)
-    assert scenario.request("gx-user-delivery-count", sessionId=session)["count"] == baseline + 1
+            gate.unlink(missing_ok=True)
+        code, envelopes = original.result(timeout=25)
+    assert code == 0
+    receipt = device.confirm_detached_delivery(envelopes[-1]["data"], session, prompt, mode)
+    assert receipt["command_id"] == receipt["delivery_id"] == command
+    scenario.wait_for_assistant(native)
+    scenario.wait_for_idle(native)
+    assert [message["source"]["rpcId"] for message in native_user_messages(scenario, native)] == [command]
     assert scenario.model.calls == 1
+    assert counters.read_text(encoding="utf-8").splitlines().count("prompt") == 1

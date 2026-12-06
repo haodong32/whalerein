@@ -101,9 +101,8 @@ export function apply(ctx) {
     const observedPrompt = async function (...args) {
       appendFileSync(file, 'prompt\n');
       const marker = file + '.unconfirmed-prompt';
-      if (!existsSync(marker)) return prompt.apply(this, args);
-      const kind = readFileSync(marker, 'utf8');
-      unlinkSync(marker);
+      const kind = existsSync(marker) ? readFileSync(marker, 'utf8') : undefined;
+      if (kind !== undefined) unlinkSync(marker);
       const gate = file + '.hold-prompt';
       if (existsSync(gate)) {
         appendFileSync(file, 'prompt-held\n');
@@ -113,6 +112,7 @@ export function apply(ctx) {
           await delay(20, undefined, { signal: args[1] });
         }
       }
+      if (kind === undefined) return prompt.apply(this, args);
       // Corrupt only the return value, after the real prompt has entered DSH.
       const receipt = await prompt.apply(this, args);
       if (receipt?.accepted !== true) throw new Error('Fixture expected native prompt admission');
