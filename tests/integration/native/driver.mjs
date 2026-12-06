@@ -44,11 +44,6 @@ export function apply(ctx) {
     let gxWaitActive = 0
     let gxHeldCreate = null
     let gxHeldNativeOperation = null
-    let modelReadCount = 0
-    let modelSelectCount = 0
-    let modelCatalogCount = 0
-    let modelOwnerStream = null
-    let modelOwnerAbort = null
     let gxHeldQuestion = null
     let gxHeldContinued = null
     let gxStaleWait = null
@@ -56,13 +51,6 @@ export function apply(ctx) {
     let deliveryPromptReplacement = null
     let deliveryServiceReplacement = null
     let deliveryManifestMutation = null
-    let questionResolve = null
-    let questionState = 'none'
-    const removeQuestion = ctx.on('user-questions/request', (request, next) => {
-      if (request.questions?.[0]?.id !== 'model-fixture-question') return next()
-      questionState = 'pending'
-      return new Promise(resolve => { questionResolve = resolve })
-    }, { global: true, prepend: true })
     const removeTool = ctx.tools.register(defineTool({
       name: 'native_fixture', description: 'Run the isolated approval fixture.', parameters: {},
       output: { schema: { type: 'integer' }, render: (_args, value) => [{ type: 'text', text: String(value) }] },
@@ -278,62 +266,6 @@ export function apply(ctx) {
             workspace.attachSession = async (...args) => { workspace.attachSession = attach; throw new Error('injected fixture fault') }
             return {armed:true}
           }
-          if (method === 'same-cwd') {
-            const rows = (await ctx.sessionController.list({}, signal)).items
-            const left = rows.find(row => row.sessionId === sessionId)
-            const right = rows.find(row => row.sessionId === config.childId)
-            return { same: !!left && !!right && left.cwd === right.cwd && typeof left.cwd === 'string' }
-          }
-          if (method === 'test-model-owner-open') {
-            const gateway = ctx.get('typertGateway')
-            modelOwnerAbort = new AbortController()
-            const peer = {principal:{kind:'owner'}, signal:modelOwnerAbort.signal}
-            modelOwnerStream = gateway.openRemoteEvents({args:{}}, modelOwnerAbort.signal, peer)
-            const first = await modelOwnerStream.next()
-            return {ready:first.value?.type === 'ready', live:gateway.hasLiveClient()}
-          }
-          if (method === 'test-model-owner-close') {
-            modelOwnerAbort?.abort()
-            await modelOwnerStream?.return().catch(() => {})
-            modelOwnerStream = null
-            modelOwnerAbort = null
-            return {closed:true}
-          }
-          if (method === 'test-model-gateway-question-start') {
-            const agent = ctx.agents.get(sessionId)
-            const pending = ctx.userQuestions.ask({agent, questions:[{id:'gateway-fixture', question:'Fixture'}]})
-            pending.catch(() => {})
-            questionRuns.set(sessionId, pending)
-            await new Promise(resolve => setImmediate(resolve))
-            return {started:true}
-          }
-          if (method === 'test-model-gateway-pending') {
-            return {events:ctx.get('typertGateway').getPendingRemoteEvents()
-              .filter(item => String(item.agentId) === sessionId).map(item => item.event)}
-          }
-          if (method === 'test-model-catalog-only') {
-            const adapter = host().adapter
-            const original = adapter.describe.bind(adapter)
-            const originalRead = adapter.readSessionModel.bind(adapter)
-            const originalSelect = adapter.selectSessionModel.bind(adapter)
-            adapter.describe = () => ({...original(), capabilities: ['model-catalog']})
-            adapter.describeHostCapabilities = async () => ({model_catalog: true, model_read: false})
-            adapter.readSessionModel = async (...args) => { modelReadCount++; return originalRead(...args) }
-            adapter.selectSessionModel = async (...args) => { modelSelectCount++; return originalSelect(...args) }
-            return {enabled:true}
-          }
-          if (method === 'test-model-catalog-only-counts') return {read:modelReadCount, select:modelSelectCount}
-          if (method === 'test-model-counts-enable') {
-            const adapter = host().adapter
-            const catalog = adapter.listModels.bind(adapter)
-            const read = adapter.readSessionModel.bind(adapter)
-            const select = adapter.selectSessionModel.bind(adapter)
-            adapter.listModels = async (...args) => { modelCatalogCount++; return catalog(...args) }
-            adapter.readSessionModel = async (...args) => { modelReadCount++; return read(...args) }
-            adapter.selectSessionModel = async (...args) => { modelSelectCount++; return select(...args) }
-            return {enabled:true}
-          }
-          if (method === 'test-model-counts') return {catalog:modelCatalogCount, read:modelReadCount, select:modelSelectCount}
           if (method === 'test-enable-gx') {
             const adapter = host().adapter
             const original = adapter.describe.bind(adapter)
@@ -542,29 +474,7 @@ export function apply(ctx) {
           if (method === 'create-preferred') return host().adapter.executeHost({create_session:{preferred_session_id:sessionId}})
           if (method === 'create') return ctx.sessionController.create({ cwd: process.cwd() })
           if (method === 'model-catalog') return host().adapter.listModels()
-          if (method === 'model-read') return host().adapter.readSessionModel(sessionId)
-          if (method === 'model-select') return host().adapter.selectSessionModel(sessionId, selection)
           if (method === 'model-select-local') return ctx.sessionController.selectModel({ sessionId, provider: selection.provider, model: selection.model })
-          if (method === 'model-question-start') {
-            const agent = ctx.agents.get(sessionId)
-            if (!agent || questionState !== 'none') throw new Error('question fixture unavailable')
-            ctx.userQuestions.ask({ agent, questions: [{ id: 'model-fixture-question', question: 'Fixture question' }] })
-              .then(() => { questionState = 'answered' }, () => { questionState = 'failed' })
-            await Promise.resolve()
-            if (!questionResolve) throw new Error('question fixture did not start')
-            return { pending: questionState === 'pending' }
-          }
-          if (method === 'model-question-state') return { state: questionState }
-          if (method === 'model-question-answer') {
-            if (!questionResolve) throw new Error('question fixture unavailable')
-            questionResolve({ answers: [{ id: 'model-fixture-question', selected: [], custom: 'fixture answer' }] })
-            questionResolve = null
-            await Promise.resolve()
-            return { state: questionState }
-          }
-          if (method === 'model-queue') {
-            return ctx.sessionController.prompt({ requestId: 'model-fixture-queue', sessionId, mode: 'queue', content: [{ type: 'text', text: 'fixture queued message' }] }, signal)
-          }
           if (method === 'question-enable-continued-subclass-fixture') {
             const runtime = host(), previous = runtime.adapter
             runtime.injectedAdapter = new ContinuedFixtureAdapter({ ctx: previous.ctx, config: previous.config, now: previous.now })
@@ -964,8 +874,6 @@ export function apply(ctx) {
     server.listen(socketPath, () => fs.chmodSync(socketPath, 0o600))
     return async () => {
       clearInterval(pairingTimer)
-      if (questionResolve) questionResolve({ answers: [{ id: 'model-fixture-question', selected: [], custom: 'fixture cleanup' }] })
-      removeQuestion?.()
       removeTool?.()
       await new Promise(resolve => server.close(resolve))
       try { fs.unlinkSync(socketPath) } catch {}

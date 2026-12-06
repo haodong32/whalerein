@@ -302,9 +302,17 @@ def test_w8_fixed_cut_history_beyond_former_tail(rust_scenario, rust_paired_devi
         gate.unlink(missing_ok=True)
 
     later = "native long history append"
-    device.send_confirmed(session, later, delivery="start-if-idle")
-    scenario.wait_for_assistant(native, count=62)
+    scenario.model.plan("bulk-tools")
+    receipt = device.send_confirmed(session, later, delivery="start-if-idle")
+    assert scenario.model.started.wait(timeout=15)
     scenario.wait_for_idle(native)
+    assert scenario.model.calls == 2
+    appended = scenario.request("session.history", session_id=native, after_seq=cut, limit=500)["events"]
+    user, = [row["data"] for row in appended if row["type"] == "user/message"
+             and row["data"].get("source", {}).get("kind") == "user"]
+    assert user["source"]["rpcId"] == receipt["delivery_id"]
+    assert any(row["type"] == "assistant/message" for row in appended)
+    assert appended[-1]["type"] == "turn/end"
     native_page = {"limit": 10, "pages": 100}
     frozen = scenario.request("fixture.history-facts", session_id=native, through_seq=cut, **native_page)
     assert frozen["complete"] and frozen["oldest"] == 0 and frozen["newest"] == cut
