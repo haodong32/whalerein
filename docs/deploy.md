@@ -6,6 +6,15 @@ SQLite failure modes, backup/restore validation, and the upgrade window. It
 does not replace environment-specific release validation for production TLS,
 platform credential stores or a multi-instance deployment.
 
+| To change or investigate | Read |
+|---|---|
+| Shutdown or restart behavior | [Graceful shutdown](#graceful-shutdown) |
+| Log size, retention, client addresses | [Log growth](#log-growth-and-rotation), [Client address](#client-address-in-logs) |
+| Request table growth, cleanup | [Request metadata](#request-metadata-retention-and-capacity) |
+| Payload volume or S3 | [Object transport](#object-transport) |
+| SQLite failures, readiness | [SQLite restart](#sqlite-restart-locked-storage-and-disk-full) |
+| Backup, restore, upgrade | [Backup and restore](#backup-and-restore-validation), [Fresh deployment](#fresh-deployment-boundary) |
+
 ## Graceful shutdown
 
 Access handles `SIGTERM` by stopping its public and internal HTTP servers, then
@@ -26,13 +35,6 @@ Use the container stop path, not a bare `docker kill`:
 docker stop --time 20 whalerein-access
 docker start whalerein-access
 ```
-
-Acceptance evidence: `TestGracefulShutdownAndLogRotation` inserts an in-flight
-durable request, polls it while `SIGTERM` arrives, asserts the stop completes
-inside the 10 s budget, the container exits `0` (not `137`), the shutdown log
-record exists, and the in-flight row is neither settled nor cleared. It also
-asserts that the Access log does not contain the admin, Host provisioning,
-device, broker or internal tokens.
 
 ## Log growth and rotation
 
@@ -81,21 +83,8 @@ Generate the 256-bit master key once per environment with
 automatically; the master key changes only on compromise or an explicit annual
 rotation. Never reuse a key across environments.
 
-To relate an operator-held IP (for example from a firewall or load-balancer
-log) to a record, compute the same reference in Python 3:
-
-```python
-import base64, hashlib, hmac, sys
-key = base64.b64decode(sys.argv[1])
-window, address = sys.argv[2], sys.argv[3]
-digest = hmac.new(key, f"whalerein/client/v1\n{window}\n{address}".encode(),
-                  hashlib.sha256).hexdigest()
-print("c1_" + digest[:32])
-```
-
-Run it with the key, the `client_ref_window` from the record, and the candidate
-address; search the Access logs for the printed value. The raw address never
-appears in those logs.
+The reference computation is in the
+[operations runbook](operations/access-runbook.md#correlate-an-operator-held-ip-with-a-record).
 
 ## Request metadata retention and capacity
 
@@ -111,17 +100,8 @@ startup. The policy is intentionally asymmetric:
 
 Capacity consequence: the `requests` table grows with the number of unique
 control commands, not with message payloads. Each retained row is small
-(identifiers, digest, status and timestamps). Monitor it:
-
-```sql
-SELECT (page_count * page_size) AS table_and_index_bytes,
-       count(*) FILTER (WHERE command_id <> '') AS command_rows,
-       count(*) FILTER (WHERE command_id = '') AS bodyless_query_rows,
-       count(*) FILTER (WHERE request_body <> x'' OR result_body <> x'') AS rows_with_bodies,
-       count(*) FILTER (WHERE cancel_pending) AS pending_cancellations,
-       count(*) FILTER (WHERE client_lease_state = 'expired') AS expired_client_leases
-FROM requests;
-```
+(identifiers, digest, status and timestamps). Run the table-growth query from the
+[operations runbook](operations/access-runbook.md#monitor-the-requests-table).
 
 A pending cancellation means Access has closed its forwarding/renewal authority
 but has not yet confirmed publication to the owning Host. It must not be reported
@@ -133,9 +113,7 @@ command table becomes a meaningful share of the database. Do not delete command
 deduplication rows on a live installation without an explicit provenance
 review: a restore or client retry can otherwise repeat an execution. Run normal
 SQLite WAL checkpoints; clearing bodies creates free pages that must be
-reclaimed. Acceptance evidence: `TestRequestMetadataRetentionPolicy` proves an
-expired query row is deleted, the expired command bodies are cleared, and the
-command deduplication row survives exactly once.
+reclaimed.
 
 ## Object transport
 
@@ -202,8 +180,7 @@ a full payload volume. Disabling storage in `access-http` mode removes the
 `/readyz` storage check but also disables reference resolution, so keep it
 enabled whenever the envelope can exceed the packet budget. Access does not
 currently validate `max_object_bytes <= envelope_bytes` at startup; treat that
-relation as an operator invariant. A real disk-full drill is an
-environment-specific acceptance item. Do not point the volume at a network
+relation as an operator invariant. Do not point the volume at a network
 filesystem or delete files behind Access's back.
 
 ### s3 provider settings
@@ -236,20 +213,6 @@ reported as unavailable, never as accepted. A write failure (read-only file,
 busy database, full disk or corruption) makes a revoke return an error instead
 of reporting success. The revocation fence is committed before it is
 acknowledged, survives an Access restart and blocks the old Device credential.
-
-Acceptance evidence from this change:
-
-- `TestSQLiteFreshInstallAndIdempotentMigration` opens a fresh file and applies
-  the schema twice.
-- `TestSQLiteRequestRoundTripPreservesTimestampsAndBytes` proves status, body,
-  digest and exact millisecond expiry survive a round trip.
-- `TestSQLiteRetainsUniqueCommandIdentity` proves a duplicate command identity
-  cannot create a second row.
-- `TestPayloadRestartAbandonsStaleReservation` and its siblings run against
-  SQLite in `-tags integration` and cover reservation recovery, committed-file
-  publication and cleanup retries.
-- `TestCurrentTrustedBackupVerifies`, `TestStaleBackupIsRefused` and
-  `TestMissingOrForgedBackupIsRefused` cover the Standalone restore gates.
 
 A real disk-full drill remains an environment-specific acceptance item: neither
 SQLite nor a container has a portable per-test disk quota. The storage layer maps
