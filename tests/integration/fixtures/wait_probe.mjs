@@ -1,8 +1,9 @@
 // Change only a passive state read so the wait cannot rely on live events.
 import { appendFileSync, existsSync, unlinkSync, writeFileSync } from 'node:fs';
+import { setTimeout as delay } from 'node:timers/promises';
 
 export const name = 'whalerein-wait-probe';
-export const inject = ['sessionController'];
+export const inject = ['sessionController', 'agents'];
 
 export function apply(ctx) {
   const marker = process.env.WHALEREIN_FIXTURE_WAIT_PROBE;
@@ -11,8 +12,21 @@ export function apply(ctx) {
   const readState = state.readState;
   const output = state.historyController.assistantOutput;
   const wait = controller.wait;
+  const record = (name, value = '') => writeFileSync(marker + '.' + name, JSON.stringify(value), { mode: 0o600 });
+  function consume(name) {
+    const file = marker + '.' + name;
+    if (!existsSync(file)) return false;
+    unlinkSync(file);
+    return true;
+  }
+  function waitForAbort(signal) {
+    signal.throwIfAborted();
+    return new Promise((_, reject) =>
+      signal.addEventListener('abort', () => reject(signal.reason), { once: true }));
+  }
   let firstRead;
   state.readState = async function (...args) {
+    if (existsSync(marker + '.no-state')) return waitForAbort(args[1]);
     const value = await readState.apply(this, args);
     if (!existsSync(marker)) return value;
     firstRead ??= Date.now();
@@ -20,16 +34,49 @@ export function apply(ctx) {
     return Date.now() - firstRead >= 100 ? { ...value, pendingInput: ['question'] } : value;
   };
   state.historyController.assistantOutput = async function (...args) {
-    if (existsSync(marker + '.fail-output')) {
-      unlinkSync(marker + '.fail-output');
+    if (consume('fail-output')) {
       throw new Error('synthetic-private-output-marker');
+    }
+    if (consume('hold-output')) {
+      record('output-entered');
+      try {
+        await waitForAbort(args.at(-1));
+      } finally {
+        record('output-aborted');
+      }
     }
     return output.apply(this, args);
   };
   controller.wait = async function (...args) {
-    const result = await wait.apply(this, args);
-    if (result.reason === 'timeout') appendFileSync(marker + '.timeouts', 'timeout\n', { mode: 0o600 });
-    return result;
+    if (consume('maintenance')) {
+      const { sessionId } = args[0];
+      const agent = ctx.agents.get(sessionId);
+      const gate = Promise.withResolvers();
+      const maintenance = agent.runMaintenance(() => gate.promise);
+      try {
+        const { active, running } = await controller.state({ sessionId }, args[1]);
+        let premature = false;
+        const waiting = wait.apply(this, args).then(result => {
+          premature = true;
+          return result;
+        });
+        await delay(150);
+        record('maintenance-facts', { active, running, premature });
+        gate.resolve();
+        return await waiting;
+      } finally {
+        gate.resolve();
+        await maintenance;
+      }
+    }
+    try {
+      const result = await wait.apply(this, args);
+      if (result.reason === 'timeout') appendFileSync(marker + '.timeouts', 'timeout\n', { mode: 0o600 });
+      return result;
+    } catch (error) {
+      if (consume('no-state')) record('state-error', error.code === 'session/wait-timeout');
+      throw error;
+    }
   };
   writeFileSync(marker + '.ready', '', { mode: 0o600 });
   return () => {

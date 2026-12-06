@@ -6570,3 +6570,110 @@ async fn hybrid_channel_rejects_empty_grants_and_unsupported_versions_before_pen
         assert!(router.pending.lock().unwrap().is_empty());
     }
 }
+
+#[tokio::test]
+async fn remote_wait_routes_read_state_and_each_native_outcome() {
+    for (running, pending_input, reason) in [
+        (false, vec![], whalerein_proto::WaitReason::WaitIdle),
+        (true, vec![], whalerein_proto::WaitReason::WaitTimeout),
+        (
+            true,
+            vec![
+                crate::WaitInput::Approval,
+                crate::WaitInput::Question,
+                crate::WaitInput::Other,
+            ],
+            whalerein_proto::WaitReason::WaitInputRequired,
+        ),
+    ] {
+        let (hub, router, mut device) = fixture().await;
+        let adapter = std::sync::Arc::new(crate::synthetic::SyntheticAdapter::new(vec![
+            crate::synthetic::SyntheticInstanceSpec::new(
+                "reg-wait",
+                "Wait",
+                "fp-wait",
+                crate::StoreKind::Isolated,
+            )
+            .with_session(crate::synthetic::session(
+                "native-wait",
+                "Wait",
+                true,
+                true,
+                None,
+            ))
+            .with_wait_state(crate::WaitState {
+                active: true,
+                running,
+                queue_available: true,
+                pending_input: pending_input.clone(),
+            }),
+        ]));
+        let candidate = adapter.candidate("reg-wait").unwrap();
+        hub.register_adapter(adapter).unwrap();
+        let instance = hub.attach_candidate("synthetic", &candidate).await.unwrap();
+        hub.set_checked(&instance.public_id, true).unwrap();
+        hub.refresh_inventory(&instance.public_id).await.unwrap();
+        establish(&router, &mut device).await;
+        let session = only_session(&router, &mut device).await;
+
+        let request = |timeout_ms| RequestPayload {
+            payload: Some(request_payload::Payload::WaitSession(
+                whalerein_proto::WaitSession {
+                    session_id: session.clone(),
+                    wait_id: "test-wait".into(),
+                    timeout_ms,
+                },
+            )),
+        };
+        let invalid = query_host(&router, &mut device, "bad-wait", request(0)).await;
+        assert_eq!(
+            invalid.error_code,
+            whalerein_proto::ErrorCode::InvalidArgument as i32
+        );
+        let result = query(&router, &mut device, "valid-wait", request(5)).await;
+        let Some(response_payload::Payload::SessionWaitResult(result)) = result.payload else {
+            panic!("wait observation");
+        };
+        assert_eq!(result.wait_id, "test-wait");
+        assert_eq!(result.session_id, session);
+        assert_eq!(result.reason, reason as i32);
+        let state = result.state.unwrap();
+        assert!(state.active && state.queue_available);
+        assert_eq!(state.running, running);
+        assert_eq!(state.pending_input.len(), pending_input.len());
+        let passive = query(
+            &router,
+            &mut device,
+            "wait-state",
+            RequestPayload {
+                payload: Some(request_payload::Payload::ReadWaitState(
+                    whalerein_proto::ReadWaitState {
+                        session_id: session.clone(),
+                    },
+                )),
+            },
+        )
+        .await;
+        let Some(response_payload::Payload::SessionWaitStateResult(passive)) = passive.payload
+        else {
+            panic!("wait state");
+        };
+        assert_eq!(passive.session_id, session);
+        assert_eq!(passive.state.unwrap(), state);
+        let cancel = query(
+            &router,
+            &mut device,
+            "cancel-after-completion",
+            RequestPayload {
+                payload: Some(request_payload::Payload::CancelSessionWait(
+                    whalerein_proto::CancelSessionWait {
+                        session_id: session,
+                        wait_id: "test-wait".into(),
+                    },
+                )),
+            },
+        )
+        .await;
+        assert!(cancel.payload.is_none());
+    }
+}

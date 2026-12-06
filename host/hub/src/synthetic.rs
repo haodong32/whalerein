@@ -112,6 +112,7 @@ pub struct SyntheticInstanceSpec {
     pub approvals: Vec<ApprovalRequest>,
     pub questions: Vec<QuestionRequest>,
     pub model_read: Option<crate::SessionModel>,
+    pub wait_state: Option<crate::WaitState>,
     pub history: Vec<HistoryMessage>,
     pub inventory_mode: InventoryMode,
     pub list_gate: Option<Gate>,
@@ -134,6 +135,7 @@ impl SyntheticInstanceSpec {
             approvals: Vec::new(),
             questions: Vec::new(),
             model_read: None,
+            wait_state: None,
             history: Vec::new(),
             inventory_mode: InventoryMode::Complete,
             list_gate: None,
@@ -155,6 +157,12 @@ impl SyntheticInstanceSpec {
     /// Advertise and serve session creation.
     pub fn with_create(mut self) -> Self {
         self.capabilities.insert(OperationKind::CreateSession);
+        self
+    }
+
+    pub fn with_wait_state(mut self, state: crate::WaitState) -> Self {
+        self.capabilities.insert(OperationKind::Wait);
+        self.wait_state = Some(state);
         self
     }
 
@@ -706,6 +714,38 @@ impl AgentConnection for SyntheticConnection {
             selected_effort: None,
             model_read: self.runtime.spec.model_read.clone(),
         })
+    }
+
+    async fn read_wait_state(
+        &self,
+        _session: &NativeSessionId,
+    ) -> Result<crate::WaitState, AdapterError> {
+        self.runtime
+            .spec
+            .wait_state
+            .clone()
+            .ok_or(AdapterError::Unsupported)
+    }
+
+    async fn wait_session(
+        &self,
+        session: &NativeSessionId,
+        _wait_id: &str,
+        timeout: Duration,
+        mut cancel: tokio::sync::oneshot::Receiver<()>,
+    ) -> Result<crate::WaitObservation, AdapterError> {
+        let state = self.read_wait_state(session).await?;
+        let reason = if !state.pending_input.is_empty() {
+            crate::WaitReason::InputRequired
+        } else if !state.running {
+            crate::WaitReason::Idle
+        } else {
+            tokio::select! {
+                _ = &mut cancel => return Err(AdapterError::Transport("wait cancelled".into())),
+                _ = tokio::time::sleep(timeout) => crate::WaitReason::Timeout,
+            }
+        };
+        Ok(crate::WaitObservation { reason, state })
     }
 
     async fn watch(

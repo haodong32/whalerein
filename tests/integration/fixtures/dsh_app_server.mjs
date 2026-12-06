@@ -7,6 +7,7 @@ import { lstat, readdir, realpath } from 'node:fs/promises'
 import net from 'node:net'
 import { resolve } from 'node:path'
 import { createInterface } from 'node:readline'
+import { setTimeout as delay } from 'node:timers/promises'
 import { pathToFileURL } from 'node:url'
 
 export async function connectAppServer(endpoint) {
@@ -30,14 +31,19 @@ export async function connectAppServer(endpoint) {
       throw new Error('DSH App Server closed during a fixture assertion')
     }
     return {
-      async request(method, params = {}) {
+      beginRequest(method, params = {}) {
         const id = ++nextId
         socket.write(JSON.stringify({ jsonrpc: '2.0', id, method, params }) + '\n')
-        const frame = await frameFor(value => value.id === id)
-        if (frame.error) {
-          throw Object.assign(new Error(`${method} failed (${frame.error.code})`), { code: frame.error.code })
+        return async () => {
+          const frame = await frameFor(value => value.id === id)
+          if (frame.error) {
+            throw Object.assign(new Error(`${method} failed (${frame.error.code})`), { code: frame.error.code })
+          }
+          return frame.result
         }
-        return frame.result
+      },
+      request(method, params) {
+        return this.beginRequest(method, params)()
       },
       async notification(method, predicate) {
         return (await frameFor(value => value.method === method && predicate(value.params))).params
@@ -215,6 +221,29 @@ async function request(endpoint, method, params) {
   const client = await connectAppServer(endpoint)
   try {
     const identity = await initialize(client)
+    if (method === 'fixture.cancel-wait') {
+      const foreign = await connectAppServer(endpoint)
+      const { await_output: output, ...wait } = params
+      const target = { ...wait, expected_incarnation_id: identity.incarnation_id }
+      try {
+        await initialize(foreign)
+        const result = client.beginRequest('session.wait', { ...target, timeout_ms: 3_000 })
+        const isolated = await foreign.request('session.cancel_wait', target)
+        if (output) {
+          const marker = process.env.WHALEREIN_FIXTURE_WAIT_PROBE + '.output-entered'
+          for (let retry = 0;; retry++) {
+            if (await lstat(marker).catch(() => null)) break
+            assert.ok(retry < 100, 'native wait never entered output materialization')
+            await delay(20)
+          }
+        }
+        const own = await client.request('session.cancel_wait', target)
+        const aborted = await result().then(() => false, error => error.code === -32012)
+        return { isolated: isolated.outcome === 'not_pending', cancelled: own.outcome === 'cancelled', aborted }
+      } finally {
+        foreign.close()
+      }
+    }
     return await client.request(method, { ...params, expected_incarnation_id: identity.incarnation_id })
   } finally {
     client.close()

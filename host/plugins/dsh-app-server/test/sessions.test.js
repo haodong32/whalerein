@@ -164,6 +164,15 @@ test('binds prompt admission, target turn checks, interrupt, and independent wai
   assert.deepEqual(await call('session.cancel_wait', session), { outcome: 'not_pending' })
   assert.deepEqual(await call('session.cancel_wait', session, peer), { outcome: 'cancelled' })
   await rejected
+  const first = { ...session, wait_id: 'first' }
+  const second = { ...session, wait_id: 'second' }
+  const firstWait = assert.rejects(call('session.wait', first, peer), { code: ERROR.UNAVAILABLE })
+  const secondWait = assert.rejects(call('session.wait', second, peer), { code: ERROR.UNAVAILABLE })
+  assert.deepEqual(await call('session.cancel_wait', first, peer), { outcome: 'cancelled' })
+  await firstWait
+  assert.deepEqual(await call('session.cancel_wait', first, peer), { outcome: 'not_pending' })
+  assert.deepEqual(await call('session.cancel_wait', second, peer), { outcome: 'cancelled' })
+  await secondWait
   controller.prompt = async () => { throw Object.assign(new Error('native payload'), { code: 'session/attachment-invalid' }) }
   await assert.rejects(call('session.send', { ...session, content: 'fixture' }), {
     code: ERROR.INVALID_PARAMS, message: 'invalid native request',

@@ -219,7 +219,7 @@ impl DshConnection {
                     state,
                 });
             }
-            if !state.running {
+            if response.reason == "idle" {
                 return Ok(WaitObservation {
                     reason: WaitReason::Idle,
                     state,

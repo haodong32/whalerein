@@ -176,3 +176,51 @@ fn wire_state(state: crate::WaitState) -> SessionWaitState {
             .collect(),
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn cancellation_checks_every_part_of_the_wait_identity() {
+        let waits = ScopedWaits::default();
+        let key = WaitKey {
+            device: "device".into(),
+            channel: "channel".into(),
+            session: crate::PublicSessionId::generate(),
+            wait: "wait".into(),
+        };
+        let (permit, mut receiver) = waits.begin(key.clone()).unwrap();
+        let duplicate = waits.begin(key.clone());
+        assert!(matches!(duplicate, Err((ErrorCode::Conflict, _))));
+        for update in [
+            WaitKey {
+                device: "other".into(),
+                ..key.clone()
+            },
+            WaitKey {
+                channel: "other".into(),
+                ..key.clone()
+            },
+            WaitKey {
+                session: crate::PublicSessionId::generate(),
+                ..key.clone()
+            },
+            WaitKey {
+                wait: "other".into(),
+                ..key.clone()
+            },
+        ] {
+            waits.cancel(&update);
+            assert_eq!(
+                receiver.try_recv(),
+                Err(oneshot::error::TryRecvError::Empty)
+            );
+        }
+        waits.cancel(&key);
+        assert_eq!(receiver.await, Ok(()));
+        assert!(waits.begin(key.clone()).is_err());
+        drop(permit);
+        assert!(waits.begin(key).is_ok());
+    }
+}
