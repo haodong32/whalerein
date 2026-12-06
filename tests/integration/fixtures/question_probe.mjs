@@ -147,10 +147,13 @@ export function apply(ctx) {
         const installed = createRequire(realpathSync(process.argv[1]));
         const { createUserMessage } = await import(installed.resolve('@deepseek-ai/dsh-llm'));
         const callId = 'fixture-independent-question';
-        const { turn, step } = agent.phase;
-        agent.session.append('tool/call', {
-          callId, turn, step, name: 'ask_user_question',
-          arguments: JSON.stringify({ questions: request.questions }),
+        // Persist the forwarded call independently from the current model
+        // request header. While it is open the App Server lists its live guard.
+        agent.session.append('tool/ptc-dispatch', {
+          rootCallId: 'fixture-parent', parentCallId: 'fixture-parent',
+          subCallId: callId, name: 'ask_user_question', isError: false,
+          arguments: { questions: request.questions },
+          content: [{ type: 'text', text: JSON.stringify({ pending: true, callId }) }],
         });
         void ctx.userQuestions.askTimed(request, callId, 45_000).then(result => {
           if (result.answers) {
