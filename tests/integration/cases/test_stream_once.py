@@ -38,6 +38,9 @@ def test_watch_once_after_sync_reports_only_new_output(rust_scenario, rust_paire
     scenario.wait_for_assistant(native)
     scenario.wait_for_idle(native)
     device.call("session", "show", session)
+    # Isolate the first committed input from the native assistant preview,
+    # which is also allowed to finish --once.
+    scenario.model.plan(hold=True, hold_before_output=True)
     watch = device.start_watch("session", "watch", session, "--once", "--timeout", "15")
     try:
         watch.wait_for_baseline(session, host=scenario.host)
@@ -45,6 +48,7 @@ def test_watch_once_after_sync_reports_only_new_output(rust_scenario, rust_paire
         watch.wait(lambda value: value.get("data", {}).get("event", {}).get("type") == "message", timeout=20)
         assert watch.wait_exit(timeout=10) == 0
     finally:
+        scenario.model.release.set()
         watch.close()
     messages = [
         event for value in watch.values

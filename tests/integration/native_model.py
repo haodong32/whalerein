@@ -8,6 +8,7 @@ import threading
 class Model:
     def __init__(self):
         self.kind = "text"
+        self.hold_before_output = False
         self.question_release = threading.Event()
         self.question_release.set()
         self.calls = 0
@@ -259,6 +260,8 @@ class Model:
                             index=0,
                             content_block={"type": "text", "text": ""},
                         )
+                        if owner.hold_before_output and not owner.release.wait(timeout=25):
+                            return
                         emit(
                             "content_block_delta",
                             index=0,
@@ -294,8 +297,9 @@ class Model:
         self.thread = threading.Thread(target=self.server.serve_forever, daemon=True)
         self.thread.start()
 
-    def plan(self, kind="text", hold=False, bulk_calls=None, question_gated=False):
+    def plan(self, kind="text", hold=False, bulk_calls=None, question_gated=False, hold_before_output=False):
         self.kind = kind
+        self.hold_before_output = hold_before_output
         self.question_release.clear() if question_gated else self.question_release.set()
         if bulk_calls is not None:
             self.bulk_calls = bulk_calls
