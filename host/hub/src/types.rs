@@ -1024,6 +1024,24 @@ mod tests {
     use super::*;
 
     #[test]
+    fn queue_receipt_identity_is_optional_in_adapter_snapshots() {
+        let old = serde_json::json!({"native_id": "item", "position": 0, "text": ""});
+        let mut entry: QueueEntry = serde_json::from_value(old).unwrap();
+        assert!(!serde_json::to_value(&entry)
+            .unwrap()
+            .as_object()
+            .unwrap()
+            .contains_key("delivery_id"));
+        entry.delivery_id = Some("receipt".into());
+        let encoded = serde_json::to_value(&entry).unwrap();
+        assert_eq!(encoded["delivery_id"], "receipt");
+        assert_eq!(
+            serde_json::from_value::<QueueEntry>(encoded).unwrap(),
+            entry
+        );
+    }
+
+    #[test]
     fn unknown_operation_is_denied() {
         assert!(OperationKind::Unknown("future_op".into())
             .required_right()

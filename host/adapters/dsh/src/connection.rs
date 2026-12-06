@@ -1,5 +1,6 @@
 //! Map Hub operations onto a single initialized DSH App Server connection.
 
+mod message_reply;
 mod question_content;
 
 use std::collections::HashMap;
@@ -15,11 +16,11 @@ use tokio::sync::{broadcast, mpsc};
 use whalerein_hub::{
     AdapterError, AgentConnection, ApprovalRequest, CapabilitySet, Completeness, CreateRequest,
     CreatedSession, Decision, DeliveryMode, ExecutionOutcome, HistoryCursor, HistoryPage,
-    InstanceIdentity, Interests, ModelCatalog, ModelGroup, ModelOption, NativeAttachmentRef,
-    NativeCommand, NativeSessionId, NativeTurnId, QuestionAnswer, QuestionOption, QuestionRequest,
-    QueueEntry, QueueSnapshot, Receipt, RejectCode, RuntimeState, ScopeProof, SessionPage,
-    SessionSummary, SourceAttachment, SourceAttachmentChunk, SourceEvent, TurnInput, WaitInput,
-    WaitObservation, WaitReason, WaitState, WatchStream,
+    InstanceIdentity, Interests, MessageReplyEvidence, ModelCatalog, ModelGroup, ModelOption,
+    NativeAttachmentRef, NativeCommand, NativeSessionId, NativeTurnId, QuestionAnswer,
+    QuestionOption, QuestionRequest, QueueEntry, QueueSnapshot, Receipt, RejectCode, RuntimeState,
+    ScopeProof, SessionPage, SessionSummary, SourceAttachment, SourceAttachmentChunk, SourceEvent,
+    TurnInput, WaitInput, WaitObservation, WaitReason, WaitState, WatchStream,
 };
 
 use whalerein_hub::question::{
@@ -601,6 +602,14 @@ impl AgentConnection for DshConnection {
             next_cursor: page.next_cursor.map(HistoryCursor),
             complete: !page.has_more,
         })
+    }
+
+    async fn read_message_reply(
+        &self,
+        session: &NativeSessionId,
+        submitted_message_id: &str,
+    ) -> Result<MessageReplyEvidence, AdapterError> {
+        self.message_reply(session, submitted_message_id).await
     }
 
     async fn read_state(&self, session: &NativeSessionId) -> Result<RuntimeState, AdapterError> {
