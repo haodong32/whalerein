@@ -43,7 +43,13 @@ try {
     await configuration.click()
     await panel.getByRole('textbox', { name: /^Server$|^服务器$/ }).waitFor()
   }
-  if (input.action === 'claim-owner') {
+  if (input.action === 'app-server-owner-boundary') {
+    stage = 'app-server-owner-boundary'
+    await page.locator('[data-slot="sidebar.settings"]').getByRole('button').first().click()
+    await page.getByRole('menuitem', { name: /^Settings$|^设置$/ }).click()
+    await expect(page.getByRole('button', { name: 'WhaleRein', exact: true })).toHaveCount(0)
+    await expect(page.getByRole('button', { name: /Create invitation|Revoke pairing/ })).toHaveCount(0)
+  } else if (input.action === 'claim-owner') {
     stage = 'session-open'
     const workspace = page.locator('[data-row-key^="workspace:"]').first()
     await workspace.waitFor()

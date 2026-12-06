@@ -284,15 +284,19 @@ def test_native_browser_bad_draft_is_read_only(scenario):
     assert scenario.request("ready")["connected"]
 
 
-def test_native_browser_invitation_and_revoke(scenario, paired_device):
-    """The DSH browser cannot issue Standalone invitations or revoke a Device."""
-    scenario.browser(
-        "standalone-owner-boundary",
-        hostToken=scenario.env["WHALEREIN_HOST_PROVISIONING_TOKEN"],
-    )
-    assert scenario.host in {host["host_id"] for host in paired_device.hosts()}
-    with scenario.fixture_bearer(paired_device) as bearer:
-        scenario.revoke_from_host(paired_device)
+def test_native_browser_invitation_and_revoke(rust_scenario, rust_paired_device):
+    """Owner-only invitations and revocation stay outside the native DSH browser."""
+    scenario, device = rust_scenario, rust_paired_device
+    source = scenario.source_process
+    run_browser(native_web_url(source, source.web_port), "app-server-owner-boundary")
+    assert scenario.host in {row["host_id"] for row in device.hosts()}
+    assert scenario.active_grant(device.identity["device_id"])
+    with scenario.fixture_bearer(device) as bearer:
+        scenario.revoke_from_host(device)
+        wait(lambda: scenario.sql(
+            f"SELECT revoked_at IS NOT NULL FROM grants WHERE host_id='{scenario.host}' "
+            f"AND device_id='{device.identity['device_id']}'"
+        ) == "1", timeout=20, process=scenario.access)
         with pytest.raises(RuntimeError, match=r"HTTP (401|403)"):
             http("/v1/hosts", token=bearer)
 
