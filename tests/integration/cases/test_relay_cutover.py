@@ -31,22 +31,6 @@ def query_body(scenario, device, **overrides):
     return payload
 
 
-def command_body(scenario, device):
-    return {
-        "requestId": uuid.uuid4().hex,
-        "hostId": scenario.host,
-        "deviceId": device.identity["device_id"],
-        "commandId": uuid.uuid4().hex,
-        "payloadDigest": base64.b64encode(b"d" * 32).decode(),
-        "kind": "REQUEST_KIND_COMMAND",
-        "expiresAtUnixMs": str(int((time.time() + 60) * 1000)),
-        "protocolVersion": 2,
-        "channelId": "channel-cutover",
-        "relayVersion": 6,
-        "body": base64.b64encode(b"opaque ciphertext").decode(),
-    }
-
-
 def request_row(scenario, request_id):
     """Read the admission identity of one durable Access request."""
     row = scenario.sql(f"SELECT kind,status,relay_version FROM requests WHERE request_id='{request_id}'")
@@ -66,17 +50,18 @@ def post_request(scenario, token, payload):
     )
 
 
-def test_command_submission_stays_on_http(rust_scenario, rust_paired_device):
-    """An epoch-6 COMMAND is admitted on the durable HTTPS route and creates the request row."""
-    scenario, paired_device = rust_scenario, rust_paired_device
-    payload = command_body(scenario, paired_device)
-    with scenario.fixture_bearer(paired_device) as bearer:
-        status, _, body = post_request(scenario, bearer, payload)
-    assert status == 200, body
-    receipt = json.loads(body)
-    assert receipt.get("requestId") == payload["requestId"], receipt
-    row = request_row(scenario, payload["requestId"])
-    assert row is not None and row["kind"] == 3
+@pytest.mark.capture_delivery_replay
+def test_command_submission_stays_on_http(rust_scenario, rust_paired_device, rust_session_id):
+    """An epoch-6 command uses the durable HTTPS route and creates the matching request row."""
+    scenario, device, session = rust_scenario, rust_paired_device, rust_session_id
+    receipt = device.send_confirmed(session, "synthetic HTTP admission", delivery="start-if-idle")
+    command, request = receipt["command_id"], receipt["request_id"]
+    # The proxy captures only POSTs on the Host requests route, which proves
+    # the successful CLI command used it instead of the transient MQTT lane.
+    assert command in scenario.delivery_replay.requests
+    row = request_row(scenario, request)
+    assert row is not None and row["kind"] == 3 and row["relay_version"] == 6
+    assert row["status"] == "succeeded"
 
 
 @pytest.mark.description(
@@ -111,7 +96,7 @@ def test_ac08_cohort_quiesce_and_release(rust_scenario, rust_paired_device, rust
     scenario.plugin.close()
     wait(lambda: not host_online(paired_device, scenario.host), timeout=40)
     code, values = paired_device.invoke(
-        "session", "queue", "list", "--session", session, success=False
+        "session", "queue", "list", session, success=False
     )
     assert code != 0, "a query during quiesce must fail closed"
     assert values[-1]["error"]["code"] in {
@@ -136,12 +121,12 @@ def test_ac08_cohort_quiesce_and_release(rust_scenario, rust_paired_device, rust
     assert paired_device.hosts()[0]["online"] is True
     assert [entry["session_id"] for entry in paired_device.sessions(scenario.host)] == [session]
     paired_device.history(session)
-    paired_device.call("session", "queue", "list", "--session", session)
+    paired_device.call("session", "queue", "list", session)
 
     # A retired enrollment stays retired after the cutover.
     paired_device.revoke()
     code, values = paired_device.invoke(
-        "session", "queue", "list", "--session", session, success=False
+        "session", "queue", "list", session, success=False
     )
     assert code == 4, values[-1]
     assert values[-1]["error"]["code"] in {"revoked", "unauthorized", "not_paired"}
