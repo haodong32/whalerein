@@ -1391,7 +1391,6 @@ let channelQueueBarrier = null
             agent.inbox.append('next-step',message)
             return {id:message.id}
           }
-          if (method === 'queue-remove-direct') { await ctx.sessionController.updateQueue({sessionId,itemId,action:{kind:'remove'}},signal);return {accepted:true} }
           if (method === 'queue-read') {
             host().adapter.config.pendingQueueEnabled = true
             const queue = await host().adapter.readPendingQueue(sessionId)

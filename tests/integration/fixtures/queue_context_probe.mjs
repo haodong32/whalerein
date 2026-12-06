@@ -15,7 +15,18 @@ export function apply(ctx) {
   ctx.effect(() => {
     const controller = ctx.sessionController;
     const state = controller.state;
+    const removeLocal = marker + '.remove-local';
     const observedState = function (request, ...args) {
+      if (existsSync(removeLocal)) {
+        const itemId = readFileSync(removeLocal, 'utf8');
+        unlinkSync(removeLocal);
+        const agent = ctx.agents.get(request.sessionId);
+        if (!agent?.inbox.nextTurn.some(item => item.id === itemId)) {
+          throw new Error('Fixture requires a pending next-turn item');
+        }
+        // A local inbox producer does not acquire the App Server mutation lock.
+        agent.inbox.remove(itemId);
+      }
       if (existsSync(marker)) {
         const agent = ctx.agents.get(request.sessionId);
         if (!agent) throw new Error('Fixture requires an active Agent');

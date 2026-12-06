@@ -247,26 +247,30 @@ def test_native_pending_queue_concurrent_mutations(rust_scenario, rust_paired_de
         assert scenario.request("queue.read", session_id=native)["items"] == []
 
 
-def test_native_pending_queue_local_remote_race(scenario, paired_device):
-    """Concurrent local removal and remote edit never recreate the native occurrence."""
-    from concurrent.futures import ThreadPoolExecutor
-
-    session = scenario.create()
-    scenario.model.plan(hold=True)
-    scenario.request("start", sessionId=session)
-    assert scenario.model.started.wait(timeout=15)
-    scenario.request("queue-add", sessionId=session)
-    assert scenario.request("queue-read", sessionId=session)["available"]
-    paired_device.sessions(scenario.host)
-    item = paired_device.call("session", "queue", "list", "--session", session)["items"][0]["item_id"]
-    with ThreadPoolExecutor(max_workers=2) as executor:
-        local = executor.submit(scenario.request, "queue-remove-direct", sessionId=session, itemId=item)
-        remote = executor.submit(paired_device.invoke, "session", "queue", "edit", "--session", session, "--item", item, "race fixture", success=False)
-        assert local.result()["accepted"]
-        code, envelope = remote.result()
-    assert code == 0 or envelope[-1]["error"]["code"] in ("not_found", "unknown")
-    assert paired_device.call("session", "queue", "list", "--session", session)["items"] == []
-    scenario.model.release.set()
+@pytest.mark.source_queue_context
+@pytest.mark.source_queue_probe
+def test_native_pending_queue_local_remote_race(rust_scenario, rust_paired_device, rust_session_id):
+    """A local removal between remote validation and edit cannot recreate the occurrence."""
+    scenario, device, session = rust_scenario, rust_paired_device, rust_session_id
+    source = scenario.directory / "source"
+    counters = source / "source-counters"
+    gate = source / "source-counters.hold-queue-update"
+    with held_native_queue(scenario, device, session, "synthetic pending") as (native, [item]):
+        gate.touch(exist_ok=False)
+        with ThreadPoolExecutor(max_workers=1) as executor:
+            remote = executor.submit(
+                device.invoke, "session", "queue", "edit", session, "--item", item["id"], "race fixture", success=False,
+            )
+            try:
+                wait(lambda: "queue-update-held" in counters.read_text(encoding="utf-8").splitlines(), timeout=12)
+                (source / "queue-context.remove-local").write_text(item["id"], encoding="utf-8")
+                assert scenario.request("queue.read", session_id=native)["items"] == []
+            finally:
+                gate.unlink(missing_ok=True)
+            code, envelope = remote.result(timeout=25)
+        assert code == 3 and envelope[-1]["error"]["code"] == "not_found"
+        assert device.call("session", "queue", "list", session)["items"] == []
+        assert scenario.request("queue.read", session_id=native)["items"] == []
 
 
 @pytest.mark.capture_delivery_replay
