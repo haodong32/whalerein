@@ -1,10 +1,10 @@
-// Place genuine DSH context in an active inbox so the remote mutation guard
-// is exercised against the native queue projection.
+// Exercise remote queue controls against the active native inbox.
 import { existsSync, readFileSync, realpathSync, unlinkSync } from 'node:fs';
 import { createRequire } from 'node:module';
 
 const installed = createRequire(realpathSync(process.argv[1]));
 const { createSystemMessage, createUserMessage } = await import(installed.resolve('@deepseek-ai/dsh-llm'));
+const { RemoteError } = await import(installed.resolve('@deepseek-ai/dsh-typert-protocol'));
 
 export const name = 'whalerein-queue-context-probe';
 export const inject = ['agents', 'sessionController'];
@@ -21,7 +21,14 @@ export function apply(ctx) {
         if (!agent) throw new Error('Fixture requires an active Agent');
         const kind = readFileSync(marker, 'utf8');
         unlinkSync(marker);
-        if (kind === 'system') {
+        if (kind === 'fail-promotion') {
+          const steer = agent.steer;
+          agent.steer = function () {
+            agent.steer = steer;
+            // DSH has already removed the selected occurrence at this point.
+            throw new RemoteError('session/steer-unavailable', 'Fixture promotion failed', {});
+          };
+        } else if (kind === 'system') {
           agent.inbox.append('next-turn', createSystemMessage('synthetic privileged content'));
         } else if (kind === 'context') {
           const text = 'synthetic hidden context';

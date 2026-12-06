@@ -507,24 +507,27 @@ def test_native_queue_capability_open_by_default(rust_scenario, rust_paired_devi
         assert scenario.request("queue.read", session_id=native)["items"] == []
 
 
-def test_native_queue_promote_after_remove_failure_is_unknown(scenario, paired_device):
-    """A promotion fault after native removal is unknown, never a definitive rejection."""
-    session=scenario.create()
-    scenario.model.plan(hold=True)
-    scenario.request("start", sessionId=session)
-    assert scenario.model.started.wait(timeout=15)
-    scenario.request("queue-add", sessionId=session)
-    source=scenario.request("queue-read", sessionId=session)
-    item=source["items"][0]["id"]
-    paired_device.sessions(scenario.host)
-    assert scenario.request("arm-queue-steer-failure",sessionId=session)["armed"]
-    code, outcome = paired_device.invoke("session", "queue", "steer", "--session", session, "--item", item, success=False)
-    assert code != 0 and outcome[-1]["error"]["code"] == "unknown"
-    assert all(entry["id"] != item for entry in scenario.request("queue-read",sessionId=session)["items"])
-    status, _ = scenario.replay_command(paired_device)
-    assert status in (200,202)
-    assert all(entry["id"] != item for entry in scenario.request("queue-read",sessionId=session)["items"])
-    scenario.model.release.set()
+@pytest.mark.capture_delivery_replay
+@pytest.mark.source_queue_context
+@pytest.mark.source_queue_probe
+def test_native_queue_promote_after_remove_failure_is_unknown(rust_scenario, rust_paired_device, rust_session_id):
+    """A promotion fault after native removal keeps its receipt unknown and never replays."""
+    scenario, device, session = rust_scenario, rust_paired_device, rust_session_id
+    with held_native_queue(scenario, device, session, "synthetic queued prompt") as (native, [queued]):
+        count = queue_update_count(scenario)
+        (scenario.directory / "source" / "queue-context").write_text("fail-promotion", encoding="utf-8")
+        code, outcomes = device.invoke("session", "queue", "steer", session, "--item", queued["id"], success=False)
+        assert code == 7 and outcomes[-1]["error"]["code"] == "unknown"
+        assert scenario.request("queue.read", session_id=native)["items"] == []
+        pending, = device.call("operation", "list")["pending_commands"]
+        command = pending["command_id"]
+        assert queue_journal_state(scenario, command) == [("unknown",)]
+        status, receipt = scenario.delivery_replay.replay(command)
+        assert status in (200, 202) and receipt["commandId"] == command
+        code, outcomes = device.invoke("operation", "recover", pending["request_id"], success=False)
+        assert code == 7 and outcomes[-1]["error"]["code"] == "unknown"
+        assert scenario.request("queue.read", session_id=native)["items"] == []
+        assert queue_update_count(scenario) == count + 1
 
 
 def test_native_queue_splice_preserves_live_history_continuity(rust_scenario, rust_paired_device, rust_session_id):

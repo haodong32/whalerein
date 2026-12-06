@@ -1331,13 +1331,6 @@ let channelQueueBarrier = null
             await host().adapter.sendUserMessage(sessionId, 'pending fixture')
             return {accepted:true}
           }
-          if (method === 'arm-queue-steer-failure') {
-            const agent=ctx.agents.get(sessionId)
-            if (!agent) throw new Error('agent unavailable')
-            const original=agent.steer
-            agent.steer=function(message){agent.steer=original;throw new RemoteError('session/steer-unavailable','synthetic post-removal failure',{itemId:message.id})}
-            return {armed:true}
-          }
           if (method === 'count-queue-mutations') {
             const adapter=host().adapter
             const original=adapter.updatePendingQueue.bind(adapter)

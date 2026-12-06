@@ -277,6 +277,7 @@ test('queue operations serialize by session and enforce a version before native 
   state.running = true
   await call('queue.update', { ...update, expected_version: undefined, op: 'promote' })
   assert.equal(trace.at(-1)[1].action.kind, 'steer')
+  await assert.rejects(call('queue.update', { ...update, expected_version: undefined, op: 'promote' }), { code: ERROR.GUARD_MISMATCH })
   assert.deepEqual((await call('queue.update', { ...update, expected_version: undefined, op: 'remove' })).items, [])
   await assert.rejects(call('queue.update', { ...update, expected_version: undefined, op: 'remove' }), { code: ERROR.NOT_FOUND })
   await assert.rejects(call('queue.update', { ...update, op: 'move' }), { code: ERROR.INVALID_PARAMS })
@@ -284,6 +285,19 @@ test('queue operations serialize by session and enforce a version before native 
   await assert.rejects(call('queue.read', session), { code: ERROR.UNAVAILABLE })
 })
 
+
+test('retains uncertainty when promotion removed the occurrence before failing', async () => {
+  const { call, controller, session, state } = makeFixture()
+  const update = { ...session, item_id: 'item', op: 'promote' }
+  const refusal = () => { throw Object.assign(new Error('fixture'), { code: 'session/steer-unavailable' }) }
+  controller.updateQueue = refusal
+  await assert.rejects(call('queue.update', update), { code: ERROR.GUARD_MISMATCH })
+  controller.updateQueue = () => {
+    state.queue = []
+    refusal()
+  }
+  assert.deepEqual(await call('queue.update', update), { outcome: 'unknown' })
+})
 
 test('refuses queue mutations without a source user submission', async () => {
   const { call, session, state, trace } = makeFixture()

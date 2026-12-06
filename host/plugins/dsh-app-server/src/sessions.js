@@ -381,11 +381,22 @@ export function createSessions(ctx, { pendingQueueEnabled = true } = {}) {
       if (typeof item.rpcId !== 'string' || !item.rpcId || !['queued', 'steering'].includes(item.placement)) {
         throw rpcError(ERROR.GUARD_MISMATCH, 'queue item is read-only')
       }
-      if (op === 'promote' && before.running !== true) {
-        throw rpcError(ERROR.GUARD_MISMATCH, 'queue promotion requires a running turn')
+      if (op === 'promote' && (before.running !== true || item.placement !== 'queued')) {
+        throw rpcError(ERROR.GUARD_MISMATCH, 'queue promotion requires a queued item and running turn')
       }
       client.signal.throwIfAborted()
-      const value = await controller.updateQueue({ sessionId, itemId, action })
+      let value
+      try {
+        value = await controller.updateQueue({ sessionId, itemId, action })
+      } catch (error) {
+        if (op !== 'promote' || error?.code !== 'session/steer-unavailable') throw error
+        // Native promotion removes the queued occurrence before steering it.
+        // The failure proves a refusal only while the original item remains queued.
+        const current = await readQueue(sessionId, client.signal).catch(() => null)
+        if (current?.items.some(other =>
+          other.id === item.id && other.rpcId === item.rpcId && other.placement === 'queued')) throw error
+        return { outcome: 'unknown' }
+      }
       const after = await readQueue(sessionId, client.signal)
       return { outcome: value.accepted === true ? 'accepted' : 'rejected', ...after }
     })
