@@ -3,6 +3,21 @@
 from contextlib import contextmanager
 
 
+def native_user_messages(scenario, native):
+    """DSH also records runtime context as user messages. Only read submitted prompts."""
+    history = scenario.request("session.history", session_id=native)["events"]
+    return [
+        event["data"] for event in history
+        if event["type"] == "user/message" and event["data"].get("source", {}).get("kind") == "user"
+    ]
+
+
+def retained_native_queue(scenario, native):
+    queue = scenario.request("session.state", session_id=native)["state"]["queue"]
+    assert queue is not None
+    return {item["id"] for item in queue}, {message["id"] for message in native_user_messages(scenario, native)}
+
+
 @contextmanager
 def held_native_queue(scenario, device, session, *messages):
     native = scenario.only_native_session()

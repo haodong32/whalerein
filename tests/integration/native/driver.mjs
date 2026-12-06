@@ -1508,7 +1508,6 @@ let channelQueueBarrier = null
             return {armed:true}
           }
           if (method === 'queue-add-external') { await ctx.sessionController.prompt({sessionId,requestId:'external-fixture',mode:'queue',content:[{type:'text',text:'synthetic external'}]},signal);return {accepted:true,deliveryId:'external-fixture'} }
-          if (method === 'queue-retention-evidence') { const state=await ctx.sessionController.state({sessionId},signal); const events=ctx.sessions.get(sessionId)?.snapshotEvents?.() ?? [];return {available:Array.isArray(state.queue),queued:(state.queue ?? []).map(item=>item.id),committed:events.filter(event=>event.type==='user/message' && typeof event.data?.id==='string').map(event=>event.data.id)} }
           if (method === 'queue-privileged-add') { const agent=ctx.agents.get(sessionId);if (!agent) throw new Error('agent unavailable');const message=createSystemMessage('synthetic privileged content');agent.inbox.append('next-turn',message);return {id:message.id} }
           if (method === 'arm-queue-refresh-failure') {
             const adapter=host().adapter
@@ -1521,7 +1520,6 @@ let channelQueueBarrier = null
             }
             return {armed:true}
           }
-          if (method === 'queue-history-fingerprint') { const events=ctx.sessions.get(sessionId)?.snapshotEvents?.() ?? [];const rows=events.filter(event=>event.type==='user/message' || event.type==='assistant/message').map(event=>({type:event.type,data:event.data}));return {count:rows.length,digest:createHash('sha256').update(JSON.stringify(rows)).digest('hex')} }
           if (method === 'queue-context-add') {
             const agent = ctx.agents.get(sessionId)
             if (!agent) throw new Error('agent unavailable')

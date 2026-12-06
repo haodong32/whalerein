@@ -1,6 +1,7 @@
 """Native DSH integration scenarios for delivery."""
 
 from concurrent.futures import ThreadPoolExecutor
+from hashlib import sha256
 from pathlib import Path
 from threading import Barrier
 import json
@@ -10,7 +11,7 @@ import time
 import pytest
 
 from environment import wait
-from native_queue_helpers import held_native_queue
+from native_queue_helpers import held_native_queue, native_user_messages, retained_native_queue
 
 from _native_dsh_support import events
 
@@ -72,26 +73,22 @@ def test_native_start_if_idle_busy(scenario, paired_device):
     scenario.wait_idle(session)
 
 
-def test_native_interrupt_keeps_queued_delivery(scenario, paired_device):
-    """A native interruption retains an accepted queued message instead of silently dropping it."""
-    scenario.request("enable-delivery-for-test")
-    session = scenario.create()
-    scenario.model.plan(hold=True)
-    paired_device.send(session, "synthetic running", delivery="start-if-idle")
-    assert scenario.model.started.wait(timeout=15)
-    queued = paired_device.send_confirmed(session, "synthetic queued")
-    wait(
-        lambda: queued["delivery_id"] in scenario.request("inbox-metadata", sessionId=session)["ids"],
-        process=scenario.native,
-    )
-    paired_device.interrupt(session)
-    scenario.model.release.set()
-    wait(
-        lambda: scenario.request("events", sessionId=session)["types"].count("user/message") >= 2,
-        timeout=30,
-        process=scenario.native,
-    )
-    scenario.wait_idle(session)
+def test_native_interrupt_keeps_queued_delivery(rust_scenario, rust_paired_device, rust_session_id):
+    """An accepted queue item survives cancellation and is committed by a later turn."""
+    scenario, device, session = rust_scenario, rust_paired_device, rust_session_id
+    with held_native_queue(scenario, device, session, "synthetic retained delivery") as (native, [item]):
+        assert device.interrupt(session)["status"] == "succeeded"
+        scenario.wait_for_idle(native)
+        assert item["id"] in retained_native_queue(scenario, native)[0]
+
+    # Native cancellation parks pending work. The next delivery wakes the
+    # queue, so observe the original item rather than using event counts.
+    device.send_confirmed(session, "synthetic wake after interruption", delivery="start-if-idle")
+    wait(lambda: item["id"] in retained_native_queue(scenario, native)[1], timeout=30)
+    scenario.wait_for_idle(native)
+    committed = native_user_messages(scenario, native)
+    assert [message["id"] for message in committed].count(item["id"]) == 1
+    assert [message["source"].get("rpcId") for message in committed].count(item["rpcId"]) == 1
 
 
 def test_native_steer_after_interrupt(scenario, paired_device):
@@ -230,6 +227,7 @@ def test_native_pending_queue_concurrent_mutations(rust_scenario, rust_paired_de
 def test_native_pending_queue_local_remote_race(scenario, paired_device):
     """Concurrent local removal and remote edit never recreate the native occurrence."""
     from concurrent.futures import ThreadPoolExecutor
+from hashlib import sha256
 
     session = scenario.create()
     scenario.model.plan(hold=True)
@@ -303,114 +301,79 @@ def test_native_queue_consumed_item_cannot_return(rust_scenario, rust_paired_dev
     assert device.call("session", "queue", "list", session)["items"] == []
 
 
-def test_native_queue_interrupt_retention(scenario, paired_device):
-    """Interruption retains accepted queued work; a fresh read never implies a stop-and-clear action."""
-    session = scenario.create()
-    scenario.model.plan(hold=True)
-    scenario.request("start", sessionId=session)
-    assert scenario.model.started.wait(timeout=15)
-    scenario.request("queue-add", sessionId=session)
-    initial = scenario.request("queue-read", sessionId=session)
-    item = initial["items"][0]["id"]
-    paired_device.sessions(scenario.host)
-    def wait_succeeded(receipt):
-        assert receipt["status"] in ("succeeded", "host_accepted")
-        if receipt["status"] == "host_accepted":
-            wait(lambda: paired_device.call("operation", "recover", receipt["request_id"])["status"] == "succeeded", timeout=15)
-
-    wait_succeeded(paired_device.interrupt(session))
-    # The source may consume the retained item as soon as the interrupt settles.
-    # Check the exact identity in either source state instead of an event count.
-    def retained_or_committed():
-        observed = scenario.request("queue-retention-evidence", sessionId=session)
-        return item in observed["committed"] or (observed["available"] and item in observed["queued"])
-
-    wait(retained_or_committed, timeout=15)
-    current = paired_device.call("session", "queue", "list", "--session", session)
-    if current["available"] and any(entry["item_id"] == item for entry in current["items"]):
-        code, values = paired_device.invoke("session", "queue", "remove", "--session", session, "--item", item, success=False)
-        if code == 0:
-            wait_succeeded(values[-1]["data"]["command"])
-            assert all(entry["item_id"] != item for entry in paired_device.call("session", "queue", "list", "--session", session)["items"])
-        else:
-            assert values[-1]["error"]["code"] == "not_found"
-            wait(lambda: item in scenario.request("queue-retention-evidence", sessionId=session)["committed"], timeout=15)
-    else:
-        wait(lambda: item in scenario.request("queue-retention-evidence", sessionId=session)["committed"], timeout=15)
-    scenario.model.release.set()
+def test_native_queue_interrupt_retention(rust_scenario, rust_paired_device, rust_session_id):
+    """Interruption retains accepted work, and removal still requires an explicit command."""
+    scenario, device, session = rust_scenario, rust_paired_device, rust_session_id
+    with held_native_queue(scenario, device, session, "synthetic pending withdrawal") as (native, [item]):
+        identity = item["id"]
+        assert device.interrupt(session)["status"] == "succeeded"
+        wait(lambda: identity in set.union(*retained_native_queue(scenario, native)), timeout=15)
+        queue = device.call("session", "queue", "list", session)
+        if queue["available"] and any(entry["item_id"] == identity for entry in queue["items"]):
+            code, values = device.invoke("session", "queue", "remove", session, "--item", identity, success=False)
+            if code == 0:
+                assert values[-1]["data"]["command"]["status"] == "succeeded"
+                assert identity not in set.union(*retained_native_queue(scenario, native))
+                assert all(entry["item_id"] != identity for entry in device.call("session", "queue", "list", session)["items"])
+                return
+            assert code == 3 and values[-1]["error"]["code"] == "not_found"
+        wait(lambda: identity in retained_native_queue(scenario, native)[1], timeout=15)
 
 
-def test_native_queue_order_and_promotion_guard(scenario, paired_device):
-    """Native pending entries preserve order; promoting an already steering item is rejected."""
-    session = scenario.create()
-    scenario.model.plan(hold=True)
-    scenario.request("start", sessionId=session)
-    assert scenario.model.started.wait(timeout=15)
-    scenario.request("queue-add", sessionId=session)
-    scenario.request("queue-add", sessionId=session)
-    source = scenario.request("queue-read", sessionId=session)
-    assert source["available"] and len(source["items"]) == 2
-    source_ids = [item["id"] for item in source["items"]]
-    assert len(set(source_ids)) == 2
-    paired_device.sessions(scenario.host)
-    remote = paired_device.call("session", "queue", "list", "--session", session)
-    assert [item["item_id"] for item in remote["items"]] == source_ids
-    assert all(item["placement"] == "QUEUED" for item in remote["items"])
-    assert set(remote) == {"session_id", "available", "running", "items", "target"}
-    assert remote["target"] == {"host_id": scenario.host, "session_id": session}
-    assert all(set(item) == {"item_id", "placement", "delivery_id", "blocks", "actions"} for item in remote["items"])
-    assert scenario.request("queue-promote", sessionId=session)["id"] == source_ids[0]
-    promoted = paired_device.call("session", "queue","list","--session",session)
-    by_id = {item["item_id"]:item for item in promoted["items"]}
-    assert by_id[source_ids[0]]["placement"] == "STEERING"
-    assert by_id[source_ids[1]]["placement"] == "QUEUED"
-    assert "PROMOTE" not in by_id[source_ids[0]]["actions"]
-    code, outcome = paired_device.invoke("session", "queue", "steer", "--session", session, "--item", source_ids[0], success=False)
-    assert code != 0 and outcome[-1]["error"]["code"] == "conflict"
-    after = scenario.request("queue-read", sessionId=session)
-    assert len(after["items"]) == 2 and len({item["id"] for item in after["items"]}) == 2
-    scenario.model.release.set()
+def test_native_queue_order_and_promotion_guard(rust_scenario, rust_paired_device, rust_session_id):
+    """Native pending entries preserve order. Promoting an already steering item conflicts."""
+    scenario, device, session = rust_scenario, rust_paired_device, rust_session_id
+    messages = ("synthetic first queued turn", "synthetic second queued turn")
+    with held_native_queue(scenario, device, session, *messages) as (native, source):
+        identities = [item["id"] for item in source]
+        assert len(set(identities)) == 2
+        remote = device.call("session", "queue", "list", session)
+        assert [item["item_id"] for item in remote["items"]] == identities
+        assert all(item["placement"] == "QUEUED" for item in remote["items"])
+        assert set(remote) == {"session_id", "available", "running", "items", "target"}
+        assert remote["target"] == {"host_id": scenario.host, "session_id": session}
+        assert all(set(item) == {"item_id", "placement", "delivery_id", "blocks", "actions"} for item in remote["items"])
+
+        first, second = identities
+        native_outcome = scenario.request("queue.update", session_id=native, item_id=first, op="promote")
+        assert native_outcome["outcome"] == "accepted"
+        promoted = device.call("session", "queue", "list", session)
+        by_id = {item["item_id"]: item for item in promoted["items"]}
+        assert by_id[first]["placement"] == "STEERING"
+        assert by_id[second]["placement"] == "QUEUED"
+        assert "PROMOTE" not in by_id[first]["actions"]
+        code, values = device.invoke("session", "queue", "steer", session, "--item", first, success=False)
+        assert code == 8 and values[-1]["error"]["code"] == "conflict"
+        after = scenario.request("queue.read", session_id=native)["items"]
+        assert {item["id"]: item["placement"] for item in after} == {first: "steering", second: "queued"}
 
 
-def test_native_queue_idle_promotion_guard(scenario, paired_device):
-    """A retained native item cannot be promoted when the turn is idle."""
-    session = scenario.create()
-    scenario.model.plan(hold=True)
-    scenario.request("start", sessionId=session)
-    assert scenario.model.started.wait(timeout=15)
-    scenario.request("queue-add", sessionId=session)
-    source = scenario.request("queue-read", sessionId=session)
-    item = source["items"][0]["id"]
-    paired_device.sessions(scenario.host)
-    paired_device.interrupt(session)
-    wait(lambda: not scenario.request("state", sessionId=session)["running"], timeout=15, process=scenario.native)
-    after = scenario.request("queue-read", sessionId=session)
-    assert any(entry["id"] == item for entry in after["items"])
-    code, outcome = paired_device.invoke("session", "queue", "steer", "--session", session, "--item", item, success=False)
-    assert code != 0 and outcome[-1]["error"]["code"] == "conflict"
-    assert any(entry["id"] == item for entry in scenario.request("queue-read", sessionId=session)["items"])
-    scenario.model.release.set()
+def test_native_queue_idle_promotion_guard(rust_scenario, rust_paired_device, rust_session_id):
+    """A retained native queue item cannot be promoted when the turn is idle."""
+    scenario, device, session = rust_scenario, rust_paired_device, rust_session_id
+    with held_native_queue(scenario, device, session, "synthetic retained turn") as (native, [item]):
+        identity = item["id"]
+        assert device.interrupt(session)["status"] == "succeeded"
+        scenario.wait_for_idle(native)
+        assert identity in retained_native_queue(scenario, native)[0]
+        code, values = device.invoke("session", "queue", "steer", session, "--item", identity, success=False)
+        assert code == 8 and values[-1]["error"]["code"] == "conflict"
+        assert identity in retained_native_queue(scenario, native)[0]
 
 
-def test_native_queue_wrong_session_scope(scenario, paired_device):
+def test_native_queue_wrong_session_scope(rust_scenario, rust_paired_device, rust_session_id):
     """A queued item identity cannot mutate work in another native session."""
-    first = scenario.create()
-    second = scenario.create()
-    scenario.model.plan(hold=True)
-    scenario.request("start", sessionId=first)
-    assert scenario.model.started.wait(timeout=15)
-    scenario.request("start", sessionId=second)
-    wait(lambda: scenario.model.calls >= 2, timeout=15, process=scenario.native)
-    scenario.request("queue-add", sessionId=first)
-    first_queue = scenario.request("queue-read", sessionId=first)
-    scenario.request("queue-read", sessionId=second)
-    item = first_queue["items"][0]["id"]
-    paired_device.sessions(scenario.host)
-    code, outcome = paired_device.invoke("session", "queue", "remove", "--session", second, "--item", item, success=False)
-    assert code != 0 and outcome[-1]["error"]["code"] == "not_found"
-    assert scenario.request("queue-read", sessionId=first)["items"][0]["id"] == item
-    assert paired_device.call("session", "queue", "list", "--session", second)["items"] == []
-    scenario.model.release.set()
+    scenario, device, session = rust_scenario, rust_paired_device, rust_session_id
+    with held_native_queue(scenario, device, session, "synthetic first-session pending item") as (native, source):
+        other = device.call("session", "create", "--host", scenario.host)["lifecycle_receipt"]["session_id"]
+        second, = {row["sessionId"] for row in scenario.native_sessions()} - {native}
+        device.send_confirmed(other, "synthetic second-session running turn", delivery="start-if-idle")
+        wait(lambda: scenario.request("session.state", session_id=second)["state"]["running"], timeout=15)
+        code, values = device.invoke("session", "queue", "remove", other, "--item", source[0]["id"], success=False)
+        assert code == 3 and values[-1]["error"]["code"] == "not_found"
+        assert scenario.request("queue.read", session_id=native)["items"] == source
+        assert scenario.request("queue.read", session_id=second)["items"] == []
+        assert device.call("session", "queue", "list", other)["items"] == []
 
 
 @pytest.mark.parametrize(
@@ -593,36 +556,24 @@ def test_native_queue_privileged_next_turn_is_readonly(scenario, paired_device):
     scenario.model.release.set()
 
 
-def test_native_queue_interrupt_retains_all_pending(scenario, paired_device):
-    """Interrupt preserves every accepted item as queued or source-committed, and withdrawal remains explicit."""
-    session=scenario.create()
-    scenario.model.plan(hold=True)
-    scenario.request("start",sessionId=session)
-    assert scenario.model.started.wait(timeout=15)
-    for _ in range(4): scenario.request("queue-add",sessionId=session)
-    before=scenario.request("queue-read",sessionId=session)
-    ids={item["id"] for item in before["items"]}
-    assert len(ids)==4
-    paired_device.sessions(scenario.host)
-    receipt=paired_device.interrupt(session)
-    assert receipt["status"] in ("succeeded","host_accepted")
-    if receipt["status"]=="host_accepted":
-        wait(lambda: paired_device.call("operation", "recover",receipt["request_id"])["status"]=="succeeded",timeout=15)
-    observation=scenario.request("queue-retention-evidence",sessionId=session)
-    assert observation["available"]
-    assert ids.issubset(set(observation["queued"])|set(observation["committed"]))
-    remaining=ids.intersection(observation["queued"])
-    assert remaining
-    target=next(iter(remaining))
-    removed=paired_device.call("session", "queue","remove","--session",session,"--item",target)
-    command=removed["command"]
-    assert command["status"] in ("succeeded","host_accepted")
-    if command["status"] == "host_accepted":
-        wait(lambda: paired_device.call("operation", "recover",command["request_id"])["status"] == "succeeded",timeout=15)
-    after=scenario.request("queue-retention-evidence",sessionId=session)
-    assert target not in after["queued"]
-    assert (ids-{target}).issubset(set(after["queued"])|set(after["committed"]))
-    scenario.model.release.set()
+def test_native_queue_interrupt_retains_all_pending(rust_scenario, rust_paired_device, rust_session_id):
+    """Interrupt preserves all accepted work, and withdrawal targets only one item."""
+    scenario, device, session = rust_scenario, rust_paired_device, rust_session_id
+    messages = tuple(f"synthetic pending turn {index}" for index in range(4))
+    with held_native_queue(scenario, device, session, *messages) as (native, source):
+        identities = {item["id"] for item in source}
+        assert len(identities) == 4
+        assert device.interrupt(session)["status"] == "succeeded"
+        queued, committed = retained_native_queue(scenario, native)
+        assert identities <= queued | committed
+        remaining = identities & queued
+        assert remaining
+        target = next(item["id"] for item in source if item["id"] in remaining)
+        removed = device.call("session", "queue", "remove", session, "--item", target)
+        assert removed["command"]["status"] == "succeeded"
+        queued, committed = retained_native_queue(scenario, native)
+        assert target not in queued | committed
+        assert identities - {target} <= queued | committed
 
 
 def test_native_pending_queue_attachment_remote_replacement(scenario, paired_device):
@@ -741,32 +692,35 @@ def test_native_queue_context_is_readonly(scenario, paired_device):
     scenario.model.release.set()
 
 
-def test_native_queue_targeted_removal(scenario, paired_device):
+def test_native_queue_targeted_removal(rust_scenario, rust_paired_device, rust_session_id):
     """Withdrawing one occurrence keeps other work and committed conversation unchanged."""
-    session = scenario.create()
-    scenario.model.plan(hold=True)
-    scenario.request("start", sessionId=session)
-    assert scenario.model.started.wait(timeout=15)
-    scenario.request("queue-add", sessionId=session)
-    scenario.request("queue-add", sessionId=session)
-    source = scenario.request("queue-read", sessionId=session)
-    identities = [item["id"] for item in source["items"]]
-    assert len(identities) == 2 and len(set(identities)) == 2
-    committed = [kind for kind in scenario.request("events", sessionId=session)["types"] if kind in ("user/message", "assistant/message")]
-    fingerprint = scenario.request("queue-history-fingerprint", sessionId=session)
-    paired_device.sessions(scenario.host)
-    paired_device.observe_history(session)
-    message_ids = scenario.cached(paired_device, session)[1]
-    assert message_ids
-    result = paired_device.call("session", "queue", "remove", "--session", session, "--item", identities[0])
-    assert result["command"]["status"] == "succeeded"
-    after = scenario.request("queue-read", sessionId=session)
-    assert [item["id"] for item in after["items"]] == identities[1:]
-    assert [kind for kind in scenario.request("events", sessionId=session)["types"] if kind in ("user/message", "assistant/message")] == committed
-    paired_device.observe_history(session)
-    assert scenario.cached(paired_device, session)[1] == message_ids
-    assert scenario.request("queue-history-fingerprint", sessionId=session) == fingerprint
-    scenario.model.release.set()
+    scenario, device, session = rust_scenario, rust_paired_device, rust_session_id
+
+    def committed_fingerprint(native):
+        rows = [
+            (event["type"], event["data"])
+            for event in scenario.request("session.history", session_id=native)["events"]
+            if event["type"] in ("user/message", "assistant/message")
+        ]
+        return len(rows), sha256(json.dumps(rows, sort_keys=True).encode()).hexdigest()
+
+    def cached_ids():
+        return [message["message_id"] for message in device.history(session, cache=True)["messages"]]
+
+    # Duplicate content still represents distinct queue items.
+    with held_native_queue(scenario, device, session, "synthetic duplicate", "synthetic duplicate") as (native, source):
+        first, second = [item["id"] for item in source]
+        assert first != second
+        before = committed_fingerprint(native)
+        device.observe_history(session, host=scenario.host)
+        wait(cached_ids, timeout=15)
+        message_ids = cached_ids()
+        result = device.call("session", "queue", "remove", session, "--item", first)
+        assert result["command"]["status"] == "succeeded"
+        assert [item["id"] for item in scenario.request("queue.read", session_id=native)["items"]] == [second]
+        assert committed_fingerprint(native) == before
+        device.observe_history(session, host=scenario.host)
+        assert cached_ids() == message_ids
 
 
 def test_native_steer_during_abort_targets_next_turn(scenario, paired_device):
@@ -935,6 +889,7 @@ def _native_queue_revocation_barrier(scenario, paired_device, phase):
     import sqlite3
     import time
     from concurrent.futures import ThreadPoolExecutor
+from hashlib import sha256
 
     session=scenario.create()
     scenario.model.plan(hold=True)
@@ -1094,6 +1049,7 @@ def test_native_queue_concurrent_replays_and_private_receipts(scenario, paired_d
     import sqlite3
     import uuid
     from concurrent.futures import ThreadPoolExecutor
+from hashlib import sha256
 
     marker = "synthetic-private-" + uuid.uuid4().hex
     session = scenario.create()
