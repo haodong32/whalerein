@@ -179,6 +179,8 @@ def test_native_dsh_advanced_controls(rust_scenario, tmp_path):
         finally:
             watcher.close()
 
+        assert scenario.model.calls == 1
+        calls_before_reload = scenario.model.calls
         facts = scenario.directory / "source" / "model-facts"
         facts.with_suffix(".catalog-only").touch(exist_ok=False)
         scenario.restart_source()
@@ -188,7 +190,7 @@ def test_native_dsh_advanced_controls(rust_scenario, tmp_path):
             code, envelope = client.invoke("session", "model", *args, "--host", scenario.host)
             assert code != 0 and envelope["error"]["code"] == "unsupported_capability"
         assert facts.read_text() == ""
-        assert scenario.model.calls == 2
+        assert scenario.model.calls == calls_before_reload
 
 
 @pytest.mark.source_approval_probe
