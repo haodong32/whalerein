@@ -4273,6 +4273,17 @@ fn map_operation(
                 OperationKind::CreateSession,
                 target,
                 OperationPayload::Create {
+                    preferred_session: create
+                        .preferred_session_id
+                        .as_deref()
+                        .map(PublicSessionId::from_hex)
+                        .transpose()
+                        .map_err(|_| {
+                            (
+                                ErrorCode::InvalidArgument,
+                                "invalid preferred session id".into(),
+                            )
+                        })?,
                     cwd: create.cwd,
                     workspace: create.workspace_id,
                     preset: create.agent_preset,

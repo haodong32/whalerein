@@ -1,0 +1,146 @@
+"""Shared Rust Host and DSH App Server fixture for migrated Linux journeys."""
+
+import json
+import secrets
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import ExitStack
+from pathlib import Path
+from urllib.parse import urlsplit
+from uuid import uuid4
+
+from environment import Device, Process, ROOT, Scenario, wait
+
+
+class RustScenario(Scenario):
+    """Use product APIs for source and owner operations in an isolated case.
+
+    CLI session IDs are opaque Hub IDs. Tests that inspect DSH independently
+    should obtain native IDs from the App Server rather than decode CLI IDs.
+    """
+
+    def __init__(self, directory, start_source, runtime, request, model):
+        super().__init__(directory, f"case_{uuid4().hex}")
+        self._start_source = start_source
+        self._source = ExitStack()
+        self.runtime = runtime
+        self.request = request
+        self.model = model
+        self.host_key = secrets.token_hex(32)
+        self.owner_directory = directory / "owner"
+        self.owner_directory.mkdir(mode=0o700)
+
+    def start_source(self):
+        self._source.enter_context(self._start_source())
+
+    def restart_source(self):
+        # The direct connector used to restart together with DSH. Restart the
+        # Rust Host too so it attaches to the new App Server incarnation.
+        self.plugin.close()
+        self._source.close()
+        self.start_source()
+        self.start_plugin()
+
+    def close(self):
+        try:
+            super().close()
+        finally:
+            self._source.close()
+
+    def start_plugin(self):
+        endpoint = urlsplit(getattr(self, "tls_url", "mqtt://127.0.0.1:1883"))
+        owner = self.owner_directory
+        # A restarted Host must never pick up a file left by a stopped owner.
+        for name in ("owner-command.json", "owner-reply.json", "owner-reply.tmp", "invitation-0.txt"):
+            (owner / name).unlink(missing_ok=True)
+        environment = {
+            "DSH_APP_SERVER_RUN_DIR": self.runtime,
+            "WHALEREIN_HUB_STATE_DIR": str(self.directory / "hub"),
+            "WHALEREIN_HUB_HOST_ID": self.host,
+            "WHALEREIN_HUB_HOST_KEY_HEX": self.host_key,
+            "WHALEREIN_HUB_MQTT": f"{endpoint.hostname}:{endpoint.port}",
+            "WHALEREIN_HUB_MQTT_PASSWORD": self.env["WHALEREIN_HOST_PROVISIONING_TOKEN"],
+            "WHALEREIN_HUB_ACCESS": "http://127.0.0.1:18080",
+            "WHALEREIN_HUB_DSH_HOME": str(self.directory / "source" / "dsh-home"),
+            "WHALEREIN_HUB_DSH_BUNDLE": str(ROOT / "host/plugins/dsh-app-server"),
+            "WHALEREIN_HUB_INVITATION_DIR": str(owner),
+            "WHALEREIN_HUB_FIXTURE_OWNER_DIR": str(owner),
+        }
+        if endpoint.scheme == "mqtts":
+            environment["WHALEREIN_HUB_MQTT_CA_FILE"] = str(self.tls_ca)
+        self.plugin = Process(
+            [str(ROOT / "target/debug/examples/relay_host"), "--invitations=1"],
+            self.directory,
+            environment,
+        )
+        self.processes.append(self.plugin)
+        wait(
+            lambda: "RELAY_READY=1" in Path(self.plugin.output.name).read_text(),
+            timeout=45,
+            process=self.plugin,
+        )
+
+    def owner(self, action, **fields):
+        directory = self.owner_directory
+        reply = directory / "owner-reply.json"
+        if (directory / "owner-command.json").exists() or reply.exists():
+            raise RuntimeError("Previous fixture owner command did not settle")
+        staging = directory / "python-command.tmp"
+        staging.write_text(json.dumps({"action": action, **fields}), encoding="utf-8")
+        staging.replace(directory / "owner-command.json")
+        wait(reply.is_file, timeout=35 if action == "invite" else 15, process=self.plugin)
+        result = json.loads(reply.read_text(encoding="utf-8"))
+        reply.unlink()
+        if not result["ok"]:
+            raise RuntimeError(f"Rust Host rejected fixture owner action {action}")
+        return result["data"]
+
+    def create_invitation(self):
+        initial = self.owner_directory / "invitation-0.txt"
+        if initial.is_file():
+            uri = initial.read_text(encoding="utf-8").strip()
+            initial.unlink()
+            return {"pairingUri": uri}
+        return self.owner("invite")
+
+    def pair(self, namespace="client"):
+        device = Device(self.directory, namespace, ca_certificate=getattr(self, "tls_ca", None))
+        return self.pair_device(device, self.create_invitation()["pairingUri"])
+
+    def pair_device(self, device, invitation):
+        if self.owner("snapshot")["pairing_requests"]:
+            raise AssertionError("Unexpected pending claim before fixture pairing")
+        with ThreadPoolExecutor(max_workers=1) as executor:
+            paired = executor.submit(device.pair, invitation)
+
+            def pending():
+                if paired.done():
+                    paired.result()
+                    raise AssertionError("Pairing completed before the fixture owner decided")
+                return self.owner("snapshot")["pairing_requests"]
+
+            wait(pending, timeout=20, process=self.plugin)
+            requests = self.owner("snapshot")["pairing_requests"]
+            if len(requests) != 1:
+                raise AssertionError("Expected one claim for the isolated pairing")
+            self.owner("decide", claim_id=requests[0]["claim_id"], approve=True)
+            paired.result(timeout=20)
+        return device
+
+    def revoke_from_host(self, device):
+        self.owner("revoke", device_id=device.identity["device_id"])
+
+    def native_sessions(self):
+        return self.request("session.list")["items"]
+
+    def only_native_session(self):
+        sessions = self.native_sessions()
+        assert len(sessions) == 1
+        return sessions[0].get("session_id") or sessions[0]["sessionId"]
+
+    def wait_for_assistant(self, native_id, count=1):
+        def assistant_messages():
+            events = self.request("session.history", session_id=native_id)["events"]
+            return [event for event in events if event["type"] == "assistant/message"]
+
+        wait(lambda: len(assistant_messages()) >= count, timeout=30)
+        return assistant_messages()

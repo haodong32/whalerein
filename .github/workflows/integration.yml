@@ -22,7 +22,20 @@ on:
   workflow_dispatch:
     inputs:
       revision:
-        description: 'Main commit to verify (empty uses the dispatch commit)'
+        description: 'Commit to verify (empty uses the dispatch commit)'
+        type: string
+        default: ''
+      leaf:
+        description: 'Full suite or one focused Linux leaf'
+        type: choice
+        options:
+          - full
+          - chain
+          - transport
+          - native-dsh
+        default: full
+      only:
+        description: 'Required case ID substring for a focused leaf'
         type: string
         default: ''
   workflow_call:
@@ -45,6 +58,7 @@ concurrency:
   group: >-
     ${{ (github.event_name == 'pull_request' && format('integration-pr-{0}', github.event.pull_request.number)) ||
         (github.event_name == 'merge_group' && format('integration-queue-{0}', github.event.merge_group.head_sha)) ||
+        (github.event_name == 'workflow_dispatch' && inputs.leaf != 'full' && format('integration-focus-{0}-{1}', github.sha, inputs.leaf)) ||
         'whalerein-full-integration' }}
   cancel-in-progress: false
 
@@ -67,6 +81,8 @@ jobs:
         env:
           DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
           EVENT: ${{ github.event_name }}
+          LEAF: ${{ inputs.leaf || 'full' }}
+          ONLY: ${{ inputs.only }}
         run: |
           set -euo pipefail
           test "$DEFAULT_BRANCH" = main
@@ -76,6 +92,14 @@ jobs:
           # trees that would land, so they are still the verified revision.
           case "$EVENT" in
             pull_request|merge_group) ;;
+            workflow_dispatch)
+              case "$LEAF" in
+                full)
+                  test -z "$ONLY"
+                  git merge-base --is-ancestor "$revision" origin/main ;;
+                chain|transport|native-dsh) test -n "${ONLY//[[:space:]]/}" ;;
+                *) exit 2 ;;
+              esac ;;
             *) git merge-base --is-ancestor "$revision" origin/main ;;
           esac
           key=$(PYTHONPATH=tools/repo/src python3 -m repo.integration_ci key --revision "$revision")
@@ -148,14 +172,24 @@ jobs:
         if: steps.selection.outputs.run == 'true'
         run: bash tools/repo/prepare-integration-storage.sh
 
-      - name: Run the complete isolated suite
+      - name: Run the selected isolated suite
         if: steps.selection.outputs.run == 'true'
         id: tests
-        run: ./repo test integration --parallel 2 --output .data/runs/integration
+        env:
+          LEAF: ${{ inputs.leaf || 'full' }}
+          ONLY: ${{ inputs.only }}
+        run: |
+          set -euo pipefail
+          if [ "$LEAF" = full ]; then
+            ./repo test integration --parallel 2 --output .data/runs/integration
+          else
+            ./repo test "$LEAF" --only "$ONLY" --output .data/runs/integration
+          fi
 
       - name: Record complete success
         if: >-
           steps.tests.outcome == 'success' &&
+          (!inputs.leaf || inputs.leaf == 'full') &&
           github.event_name != 'pull_request' &&
           github.event_name != 'merge_group'
         env:
@@ -169,6 +203,7 @@ jobs:
       - name: Retain successful baseline
         if: >-
           success() && steps.tests.outcome == 'success' &&
+          (!inputs.leaf || inputs.leaf == 'full') &&
           steps.baseline.outputs.cache-hit != 'true' &&
           github.event_name != 'pull_request' &&
           github.event_name != 'merge_group'
@@ -204,8 +239,9 @@ jobs:
     # merge queue, nightly schedule, manual dispatch and release calls always
     # run it. A skipped job is reported as skipped, never as a pass.
     if: >-
-      github.event_name != 'pull_request' ||
-      (github.event.action == 'labeled' && github.event.label.name == 'run-integration')
+      (github.event_name != 'workflow_dispatch' || !inputs.leaf || inputs.leaf == 'full') &&
+      (github.event_name != 'pull_request' ||
+      (github.event.action == 'labeled' && github.event.label.name == 'run-integration'))
     runs-on: ubuntu-26.04
     timeout-minutes: 75
     env:

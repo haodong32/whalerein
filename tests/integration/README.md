@@ -16,7 +16,7 @@ expanding scope or repeating a run.
 ./repo test protocol-vectors --only observation_artifact
 ./repo test storage --parallel 2
 ./repo test chain --only test_send
-./repo test native-dsh --only test_native_browser
+./repo test native-dsh --only test_native_adapter_creation_concurrency_and_restart
 ./repo test protocol
 ./repo test protocol-vectors --list
 ./repo test integration --integration-timeout 10800
@@ -33,16 +33,20 @@ after collection. An unmatched filter stops before product services start.
 The storage target compiles tagged Go test binaries and publishes the native
 case inventories and authored descriptions before importing its Python module.
 Tests already present in the unit binaries are excluded from the inventory.
-The Rust MQTT receiver is an example executable used by a Go integration case.
-Node's large-message regression is executed by the transport target.
+The transport target builds tagged Go broker tests for MQTT packet boundaries,
+receiver budgets, staged messages, and delivery classes. The Rust Hub fixture
+runs the CLI identity flow against Access and also exercises the Host request
+router against retired epochs and invalid object responses. The identity case
+uses node-local SQLite and the fixture owner approves pairing through the same
+Hub API as the application owner.
 
 ## Isolation and fixtures
 
 PostgreSQL is acquired once per run when required. Each chain case owns a schema,
 Access, plugin state, a file SecretStore, and a separate FakeDSH process. One warm
 Mosquitto line is shared per container by default; transport cases temporarily
-stop it and own a case-scoped broker plus the deferred CONNECT policy callback,
-so those configurations cannot mix. Access's service account authenticates
+stop it and own a case-scoped broker. Cases that connect a Host or Device also
+start the deferred CONNECT policy callback for those principals. Access's service account authenticates
 locally against the plugin password file, so its startup never waits on its own
 HTTP callback. No case depends on a preceding case's pairing, session, or topic
 namespace.
@@ -72,6 +76,17 @@ startup to its own HTTP callback and cannot reuse another case's session. A
 broker that exits between cases is restarted by the fixture supervisor; its
 plugin state and data directory live on the container tmpfs.
 
+Migrated chain, transport and native cases share `rust_scenario`. It runs
+the current Rust Host relay with a real App Server profile, the disposable
+model provider, Access on SQLite and the case broker. Owner commands use
+case-local files. Tests use the CLI for public session IDs and the App Server
+for native session IDs. Transport-only certificate failures can use
+`access_scenario` to start Access against an isolated broker.
+
+The remaining legacy `Scenario` and `NativeScenario` consumers still require
+the retired direct Host fixture. Their case IDs and assertions remain in the
+inventory while the equivalent current-runtime controls are migrated.
+
 `scenario` supplies an unpaired environment without sessions or approvals.
 `session_id` creates a unique session; `pending_approval` explicitly prepares a
 running session and pending approval. `paired_device` pairs through the actual
@@ -95,13 +110,25 @@ implicitly. An unavailable required facility fails setup instead of skipping.
 
 ## Native DSH and browser journeys
 
-`native-dsh` uses the Linux runner with the native tools and browser image. It runs the actual pinned
-DSH `0.2.2-rc.1`, the real WhaleRein connector, CLI/Core and Access, with Playwright
-Chromium for settings and browser ownership checks. Backend and browser cases are
-one group; `--only` selects individual journeys. `--list` discovers them without
-starting DSH, Chromium, PostgreSQL or the broker.
+`native-dsh` uses the Linux runner and pins DSH to `0.2.2-rc.1`. Use
+`--only` to select an individual case. `--list` collects cases without starting
+DSH, Chromium, PostgreSQL or the broker.
 
-Each native case gives the CLI its own explicit default TOML configuration;
+The creation and restart case installs the shipped
+[`@whalerein/dsh-app-server`](../../host/plugins/dsh-app-server/README.md)
+bundle into a disposable Web profile. It checks that two local clients racing
+to create the same preferred session receive one native identity, and that a
+cold DSH restart keeps both the session identity and the profile identity.
+The model cases using the same fixture check that selecting a model from an
+idle or cold session is accepted without starting a model request.
+
+The other native scenarios described below still use the legacy
+`NativeScenario` fixture. It imports the retired `host/dsh` connector and
+expects the retired `host/runtime` tree when checking provenance. Those
+scenarios are collected so their coverage contracts remain visible while the
+fixture is migrated to the current Host and App Server boundaries.
+
+Each legacy native case gives the CLI its own explicit default TOML configuration;
 the DSH connector reads only its profile and never initializes the CLI file.
 Each case owns a fresh DSH home, working directory, native process and loopback
 Messages provider. The provider returns deterministic text or a test-only native
@@ -113,7 +140,7 @@ profile or host DSH installation is used. Runtime networking remains `none`;
 loopback services stay within the container. Image construction needs network to
 install the locked DSH/browser dependencies in `native/package-lock.json`.
 
-The cases cover pairing/revocation, large-message prefix/final consistency,
+The legacy cases cover pairing/revocation, large-message prefix/final consistency,
 fixed-cut history during growth, cold DSH recovery and Access restart, approval
 accept/reject, late resolution after cancellation, stream interruption, settings
 save/reload, read-only connection drafts, browser invitations and device revoke.
@@ -131,12 +158,11 @@ production TLS, external model quality and other DSH versions remain release wor
 ## Inline/reference relay
 
 The `transport` leaf includes the epoch-6 relay, query-lane and live-class
-evidence. `test_relay_transport.py` runs the real Host
-`RelayTransport`/`MqttAccess` against the real broker and asserts the encoded
-PUBLISH boundary, one complete packet per message, a reference only after its
-object is readable, asymmetric hop budgets, retired-epoch rejection (epochs
-0/2/3/4/5), the QoS 0 Device live topic without a preview on the control event
-topic, and the absence of fragment, receipt or device-ACK traffic.
+cases. `test_relay_transport.py` exercises Access packet sizing, staged
+references, asymmetric hop budgets, and QoS behavior through Mosquitto. Its
+Rust Host cases verify retired-epoch rejection and invalid payload references
+at the request router. The CLI identity flow uses the Rust Host across the
+broker and checks reference delivery through Access.
 `test_relay_cutover.py` exercises epoch 6 on the durable command route and
 coordinated cohort quiesce and release. Access unit tests cover the HTTP
 version and representation checks. `test_relay_authorization.py` adds the

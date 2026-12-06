@@ -1,50 +1,25 @@
-import { createTauriBridge, HubBridgeError } from './bridge.native';
-import type { HubBridge } from './bridge.native';
+import { createTauriBridge } from './bridge.native';
+import { HubBridgeError, type HubBridge } from './bridge.types';
 
-export {
-  HUB_WINDOW_CLOSED_EVENT,
-  HubBridgeError,
-  projectDiagnosticsEndpoint,
-  projectRuntimeSnapshot,
-  redact,
-  safeDetail,
-  safeText
-} from './bridge.native';
+export { HUB_WINDOW_CLOSED_EVENT } from './bridge.types';
+export { safeDetail, safeText } from './bridge.project';
 export type {
-  ServiceMode,
   CloudEnvironment,
   PairingState,
-  CloudState,
-  SnapshotSourceState,
-  SourceControlStatus,
-  ChannelState,
-  WatchState,
-  ErrorLayer,
-  RecentError,
-  SnapshotCloud,
   SnapshotSource,
-  SnapshotChannel,
-  SnapshotWatch,
-  BuildInfo,
   RuntimeSnapshot,
   DiagnosticsEndpoint,
   ServiceSettings,
   SignInView,
-  AppServerState,
-  DshAppServerHealth,
-  DshAppServerSetup,
   SourceControl,
-  OwnerClient,
-  OwnerPairedDevice,
   OwnerPairingRequest,
   OwnerSnapshot,
   AgentIncarnation,
   PairingInfo,
   PairingStatus,
   CodexClient,
-  CodexConnection,
-  HubBridge
-} from './bridge.native';
+  CodexConnection
+} from './bridge.types';
 
 declare global {
   interface Window {

@@ -812,11 +812,6 @@ func (m *Metrics) TransportInFlightCount(flow string, inFlight int) {
 	m.TransportInFlightWork.WithLabelValues(flow).Set(float64(inFlight))
 }
 
-// TransportReservations is a retained no-op for source compatibility with
-// callers that still report aggregate reservations. The fragment reassembly
-// path no longer exists, so no series is published.
-func (m *Metrics) TransportReservations(_ int, _ int64) {}
-
 // CleanupCompleted records the completion instant of one cleanup operation.
 func (m *Metrics) CleanupCompleted(operation string) {
 	if m == nil || m.CleanupLastRun == nil {

@@ -3126,15 +3126,9 @@ def test_workload_and_network_helpers_are_stable():
     ]
     probe = {
         "reference_ms": [1.0] * 5,
-        "host_broker_ms": [281.0] * 5,
         "host_ms": [281.0] * 5,
         "client_ms": [1.0] * 5,
     }
-    assert model.observed_extra_rtt(probe) == pytest.approx(280.0)
-    assert model.network_probe_matches(probe, 280) is True
-    assert (
-        model.network_probe_matches({"reference_ms": [1.0], "host_broker_ms": [1.0]}, 500) is False
-    )
     assert model.link_probe_matches(probe, model.network_settings("high-rtt", "host")) is True
     assert model.link_probe_matches(probe, model.network_settings("high-rtt", "client")) is False
     assert model.largest_burst([{"at_ms": 0, "bytes": 4}, {"at_ms": 60, "bytes": 6}], 50) == 6

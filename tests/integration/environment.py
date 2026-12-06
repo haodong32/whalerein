@@ -14,7 +14,6 @@ import urllib.parse
 import urllib.request
 import uuid
 from contextvars import ContextVar
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -1160,74 +1159,3 @@ log:
                 errors.append(error)
         if errors:
             raise ExceptionGroup("Fixture cleanup failed", errors)
-
-
-def _connect_policy(fields):
-    """Render the whalerein/1 policy used by the transport policy stub."""
-    username = fields.get("username", "")
-    if username.startswith("host:"):
-        host = username[5:]
-        if not host or any(character.isspace() for character in host):
-            return "whalerein/1\ndeny unauthorized\n"
-        entries = [
-            ("subscribe", f"whalerein/v1/h/{host}/request"),
-            ("read", f"whalerein/v1/h/{host}/request"),
-            ("subscribe", f"whalerein/v1/h/{host}/presence"),
-            ("read", f"whalerein/v1/h/{host}/presence"),
-            ("write", f"whalerein/v1/h/{host}/result"),
-            ("write", f"whalerein/v1/h/{host}/event"),
-            ("write", f"whalerein/v1/h/{host}/live"),
-        ]
-        lines = [
-            "whalerein/1",
-            "ok",
-            "kind host",
-            f"host {host}",
-            "revision 1",
-            "ready 1",
-        ]
-        lines.extend(f"acl {access} 1 {host} {filter}" for access, filter in entries)
-        return "\n".join(lines) + "\n"
-    return "whalerein/1\ndeny unauthorized\n"
-
-
-def start_connect_policy_stub(port=18081):
-    """Serve the plugin's deferred CONNECT callback for broker-only cases.
-
-    The transport Node.js case exercises the broker without an Access process.
-    The plugin still requires a policy answer for its synthetic host, so the
-    case owns this narrow loopback stub for the duration of its broker.
-    """
-
-    class Handler(BaseHTTPRequestHandler):
-        def do_POST(self):
-            if self.path != "/internal/broker/connect":
-                self.send_error(404)
-                return
-            try:
-                length = int(self.headers.get("Content-Length", "0") or "0")
-            except ValueError:
-                length = 0
-            form = urllib.parse.parse_qs(self.rfile.read(length).decode("utf-8"))
-            fields = {key: value[0] for key, value in form.items() if value}
-            body = _connect_policy(fields).encode("utf-8")
-            self.send_response(200)
-            self.send_header("Content-Type", "text/plain; charset=utf-8")
-            self.send_header("Content-Length", str(len(body)))
-            self.end_headers()
-            self.wfile.write(body)
-
-        def log_message(self, *_args):
-            return
-
-    server = ThreadingHTTPServer(("127.0.0.1", port), Handler)
-    thread = threading.Thread(target=server.serve_forever, daemon=True)
-    thread.start()
-
-    class Stub:
-        def close(self):
-            server.shutdown()
-            server.server_close()
-            thread.join(timeout=5)
-
-    return Stub()

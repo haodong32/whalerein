@@ -995,9 +995,6 @@ let channelQueueBarrier = null
             const result = await ctx.workspaceController.archiveSession({sessionId})
             return {archived:result.archivedSessionIds.includes(sessionId)}
           }
-          if (method === 'create-preferred-race') {
-            return await Promise.all([1, 2].map(() => host().adapter.executeHost({create_session:{preferred_session_id:sessionId}})))
-          }
           if (method === 'create-missing-workspace') {
             try { return {result:await host().adapter.executeHost({create_session:{workspace_id:'fixture-no-such-workspace'}})} }
             catch (error) { return {code:error.code, definitive:error.constructor.name === 'DefinitiveExecutionError'} }

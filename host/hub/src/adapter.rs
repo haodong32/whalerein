@@ -301,6 +301,8 @@ pub struct WatchStream {
 pub struct CreateRequest {
     /// Client-minted identity for correlating the accepted creation.
     pub request_id: String,
+    /// Existing identity already authorized for this source instance.
+    pub preferred_session: Option<NativeSessionId>,
     pub cwd: Option<String>,
     pub workspace: Option<String>,
     pub preset: Option<String>,

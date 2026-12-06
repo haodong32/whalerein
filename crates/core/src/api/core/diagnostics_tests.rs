@@ -1,7 +1,9 @@
 use super::test_support::{authorize_extra_host, core};
 use super::*;
 use crate::api::test_support::FakeAccess;
-use crate::api::{DiagnosticExportMode, DiagnosticExportTarget, PairingDecision, SessionSummary};
+use crate::api::{
+    DiagnosticExportMode, DiagnosticExportTarget, ExportManifest, PairingDecision, SessionSummary,
+};
 
 #[tokio::test]
 async fn doctor_export_omits_process_state() {

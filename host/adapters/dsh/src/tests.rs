@@ -303,6 +303,7 @@ async fn serve_client(socket: impl AsyncRead + AsyncWrite + Unpin, hello: Value)
             "session.create" => {
                 assert_eq!(params["expected_incarnation_id"], hello["incarnation_id"]);
                 assert_eq!(params["cwd"], "/fixture");
+                assert_eq!(params["preferred_session_id"], "native-preferred");
                 json!({"session_id":"created","disposition":"created"})
             }
             "session.send" if params["request_id"] == "disconnect" => break,
@@ -504,6 +505,7 @@ async fn socket_rpc_round_trip_and_mutation_fences() {
     let created = connection
         .create_session(CreateRequest {
             request_id: "create".into(),
+            preferred_session: Some(NativeSessionId("native-preferred".into())),
             cwd: Some("/fixture".into()),
             workspace: None,
             preset: None,

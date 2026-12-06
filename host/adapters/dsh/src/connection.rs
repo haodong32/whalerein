@@ -326,6 +326,10 @@ impl AgentConnection for DshConnection {
     async fn create_session(&self, request: CreateRequest) -> Result<CreatedSession, AdapterError> {
         let mut params = json!({});
         for (name, value) in [
+            (
+                "preferred_session_id",
+                request.preferred_session.map(|id| id.0),
+            ),
             ("cwd", request.cwd),
             ("workspace_id", request.workspace),
             ("preset", request.preset),

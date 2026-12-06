@@ -10,11 +10,14 @@ pytestmark = pytest.mark.chain
 @pytest.mark.description(
     "When the Host goes offline, hosts reports online=false and sessions falls back to the complete cached snapshot with source=cache."
 )
-def test_hosts_offline_presence_and_cached_sessions(scenario, paired_device, session_id):
+def test_hosts_offline_presence_and_cached_sessions(
+    rust_scenario, rust_paired_device, rust_session_id
+):
     """Offline discovery and the non-empty cache fallback are both explicit."""
+    scenario, paired_device = rust_scenario, rust_paired_device
     assert paired_device.call('host', 'list')["hosts"][0]["online"] is True
     online = paired_device.sessions(scenario.host)
-    assert online, "the online listing must contain the fixture session"
+    assert rust_session_id in [row["session_id"] for row in online]
 
     scenario.plugin.close()
     wait(

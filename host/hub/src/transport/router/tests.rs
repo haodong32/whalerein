@@ -1817,6 +1817,92 @@ async fn interrupt_fork_model_and_create_map_into_operations() {
 }
 
 #[tokio::test]
+async fn preferred_create_reuses_the_public_session() {
+    let (hub, router, mut device) = fixture().await;
+    let adapter = Arc::new(crate::synthetic::SyntheticAdapter::new(
+        ["reg-a", "reg-b"]
+            .into_iter()
+            .map(|registration| {
+                crate::synthetic::SyntheticInstanceSpec::new(
+                    registration,
+                    registration,
+                    registration,
+                    crate::StoreKind::Isolated,
+                )
+                .with_create()
+            })
+            .collect(),
+    ));
+    hub.register_adapter(adapter.clone()).unwrap();
+    for registration in ["reg-a", "reg-b"] {
+        let candidate = adapter.candidate(registration).unwrap();
+        let agent = hub.attach_candidate("synthetic", &candidate).await.unwrap();
+        hub.set_checked(&agent.public_id, true).unwrap();
+        hub.refresh_inventory(&agent.public_id).await.unwrap();
+    }
+    establish(&router, &mut device).await;
+    let catalog = query(
+        &router,
+        &mut device,
+        "preferred-catalog",
+        RequestPayload {
+            payload: Some(request_payload::Payload::ListSources(Default::default())),
+        },
+    )
+    .await;
+    let Some(response_payload::Payload::SourceCatalog(catalog)) = catalog.payload else {
+        panic!("source catalog");
+    };
+    let agent_id = catalog.instances[0].agent_id.clone();
+    let mut public_id = None;
+    for request_id in ["create-first", "create-preferred"] {
+        let response = query(
+            &router,
+            &mut device,
+            request_id,
+            RequestPayload {
+                payload: Some(request_payload::Payload::CreateSession(
+                    whalerein_proto::CreateSession {
+                        agent_id: agent_id.clone(),
+                        preferred_session_id: public_id.clone(),
+                        ..Default::default()
+                    },
+                )),
+            },
+        )
+        .await;
+        let Some(response_payload::Payload::LifecycleReceipt(receipt)) = response.payload else {
+            panic!("create receipt: {response:?}");
+        };
+        if let Some(expected) = &public_id {
+            assert_eq!(&receipt.session_id, expected);
+        } else {
+            assert!(!receipt.session_id.is_empty());
+            public_id = Some(receipt.session_id);
+        }
+    }
+    let denied = query_host(
+        &router,
+        &mut device,
+        "create-other-agent",
+        RequestPayload {
+            payload: Some(request_payload::Payload::CreateSession(
+                whalerein_proto::CreateSession {
+                    agent_id: catalog.instances[1].agent_id.clone(),
+                    preferred_session_id: public_id,
+                    ..Default::default()
+                },
+            )),
+        },
+    )
+    .await;
+    assert_eq!(
+        denied.error_code,
+        whalerein_proto::ErrorCode::Forbidden as i32
+    );
+}
+
+#[tokio::test]
 async fn a_confirmed_create_recovers_its_lifecycle_receipt() {
     let (hub, router, mut device) = fixture().await;
     attach_shared(&hub, "reg-a").await;

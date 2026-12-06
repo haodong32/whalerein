@@ -301,10 +301,6 @@ func TestHandleNotificationBindsAdvertisements(t *testing.T) {
 	}
 }
 
-func hostReceiverRoute(hostID string) receiverRoute {
-	return receiverRoute{kind: "host", hostID: hostID}
-}
-
 func hostReadyResult(t *testing.T, hostID string, at time.Time, advertisement *whalereinv1.ReceiveAdvertisement) *whalereinv1.HostResult {
 	t.Helper()
 	body, err := proto.Marshal(&whalereinv1.HostReady{

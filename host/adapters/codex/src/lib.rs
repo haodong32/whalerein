@@ -470,7 +470,7 @@ impl CodexAdapter {
         let parts = wait_for_unix(&socket, self.config.launch_timeout).await?;
         let (rpc, requests) =
             crate::rpc::RpcClient::start(parts.writer, parts.reader, self.config.request_timeout);
-        let init = initialize(&rpc, &self.config).await?;
+        let init = initialize(&rpc).await?;
         let reported_home = canonical_path(Path::new(&init.codex_home));
         let expected_home = canonical_path(&self.data_root);
         if reported_home != expected_home {
@@ -643,7 +643,7 @@ impl CodexAdapter {
         };
         let (rpc, requests) =
             crate::rpc::RpcClient::start(parts.writer, parts.reader, self.config.request_timeout);
-        let init = initialize(&rpc, &self.config).await?;
+        let init = initialize(&rpc).await?;
         let reported_home = canonical_path(Path::new(&init.codex_home));
         let expected_home = canonical_path(&endpoint.data_root);
         if reported_home != expected_home {
@@ -765,10 +765,7 @@ fn canonical_path(path: &Path) -> PathBuf {
     path.canonicalize().unwrap_or_else(|_| path.to_path_buf())
 }
 
-async fn initialize(
-    rpc: &Arc<crate::rpc::RpcClient>,
-    config: &CodexAdapterConfig,
-) -> Result<InitializeResult, AdapterError> {
+async fn initialize(rpc: &Arc<crate::rpc::RpcClient>) -> Result<InitializeResult, AdapterError> {
     let params = serde_json::json!({
         "clientInfo": {
             "name": "whalerein-hub",
@@ -787,7 +784,6 @@ async fn initialize(
     rpc.notify(protocol::method::INITIALIZED, serde_json::json!({}))
         .await
         .map_err(|failure| AdapterError::Transport(failure.detail))?;
-    let _ = config;
     Ok(init)
 }
 

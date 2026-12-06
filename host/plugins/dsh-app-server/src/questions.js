@@ -84,6 +84,8 @@ export function createQuestions(ctx, controller) {
     }
   }
 
+  // Keep the local provider active while a remote client may answer. Removing
+  // the plugin detaches the broker and lets the original local request continue.
   const dispose = ctx.on('user-questions/request', async (request, next) => {
     if (closed || !isRoot(request?.agent) || request.signal?.aborted || !Array.isArray(request.questions)) return next()
     const agent = request.agent

@@ -26,19 +26,11 @@ type fakeStore struct {
 	grantErr     error
 }
 
-// setListErr and setDeviceErr change the failure the store reports. The
-// manager projects device policy on its own goroutine, so a test may not
-// assign the fields directly.
+// setListErr synchronizes updates with policy reads on the manager goroutine.
 func (f *fakeStore) setListErr(err error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.listErr = err
-}
-
-func (f *fakeStore) setDeviceErr(err error) {
-	f.mu.Lock()
-	defer f.mu.Unlock()
-	f.deviceErr = err
 }
 
 func (f *fakeStore) ListAdmissionGrants(context.Context) ([]store.AdmissionGrant, error) {

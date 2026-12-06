@@ -33,7 +33,7 @@ use sha2::{Digest, Sha256};
 use subtle::ConstantTimeEq;
 use tokio::sync::mpsc;
 
-use crate::adapter::{AdapterError, AgentAdapter, AgentCandidate, AttachedInstance, WatchStream};
+use crate::adapter::{AdapterError, AgentAdapter, AgentCandidate, AttachedInstance};
 
 use crate::authority::{AuthorityBinding, AuthorityManager};
 use crate::error::{HubError, HubResult};
@@ -48,12 +48,14 @@ use crate::store::{
 };
 use crate::types::{
     approval_digest_v2, digest_hex, ApprovalRequest, Decision, DeviceId, HistoryCursor,
-    HistoryMessage, Interests, NativeCommand, NativeSessionId, NativeTurnId, OperationKind,
-    PublicApprovalId, PublicQuestionId, PublicSessionId, QuestionAnswer, QuestionRequest,
-    QueueEntry, RejectCode, Rights, ScopeProof, ServiceMode, SessionPage, SessionSummary,
-    SourceEvent, StoreKind, TurnInput, VisibilityGeneration, CURRENT_PROTOCOL_VERSION,
+    HistoryMessage, NativeCommand, NativeSessionId, NativeTurnId, OperationKind, PublicApprovalId,
+    PublicQuestionId, PublicSessionId, QuestionAnswer, QuestionRequest, QueueEntry, RejectCode,
+    Rights, ScopeProof, ServiceMode, SessionPage, SessionSummary, StoreKind, TurnInput,
+    VisibilityGeneration, CURRENT_PROTOCOL_VERSION,
 };
 use crate::util::{now_unix_ms, random_hex};
+
+mod watch;
 
 /// Hub configuration.
 #[derive(Clone, PartialEq, Eq)]
@@ -95,6 +97,8 @@ pub enum OperationTarget {
 pub enum OperationPayload {
     None,
     Create {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        preferred_session: Option<PublicSessionId>,
         cwd: Option<String>,
         workspace: Option<String>,
         preset: Option<String>,
@@ -1906,93 +1910,6 @@ impl Hub {
         Ok(receipt)
     }
 
-    /// Open a scoped watch for one visible session.
-    pub async fn watch(
-        &self,
-        device: &DeviceId,
-        public_session: &PublicSessionId,
-    ) -> HubResult<WatchHandle> {
-        self.ensure_open()?;
-        let binding = self.authority.require()?;
-        let grant = self.grants.authenticate(&binding, device)?;
-        if !grant.rights.allows(crate::types::Right::Watch) {
-            return Err(HubError::RightDenied);
-        }
-        let authority = binding.authority.as_str().to_string();
-        let session = self
-            .store
-            .session_by_public(&authority, public_session.as_str())?
-            .ok_or(HubError::SessionNotFound)?;
-        if !session.active {
-            return Err(HubError::StaleTarget);
-        }
-        let instance = self
-            .store
-            .instance_by_public(&authority, &session.agent_id)?
-            .ok_or(HubError::InstanceNotFound)?;
-        if !instance.checked {
-            return Err(HubError::NotChecked);
-        }
-        if session.incarnation != instance.incarnation {
-            return Err(HubError::StaleTarget);
-        }
-        if !self.inventory.is_visible(&authority, &instance, &session)? {
-            return Err(HubError::ScopeDenied);
-        }
-        if !instance.capabilities.contains(&OperationKind::Watch) {
-            return Err(HubError::Unsupported);
-        }
-        let attached = self.registry.fence(
-            &binding.authority,
-            &instance.public_id,
-            &instance.incarnation,
-            instance.visibility_generation,
-        )?;
-        let watch_permit = self.isolation.begin_watch(&instance.public_id)?;
-        let native = NativeSessionId(session.native_id.clone());
-        let stream = attached
-            .connection
-            .watch(
-                &native,
-                Interests {
-                    conversation: true,
-                    questions: true,
-                    approvals: true,
-                },
-            )
-            .await
-            .map_err(|error| {
-                HubError::Adapter(format!("watch could not start ({})", error_kind(&error)))
-            })?;
-        let (sender, receiver) = mpsc::channel(self.isolation.config().event_buffer.max(1));
-        let authority_changes = self.authority_changes.subscribe();
-        let agent_changes = self.agent_changes.subscribe();
-        if !self.registry.is_publishable(
-            &authority,
-            &instance.public_id,
-            &instance.incarnation,
-            instance.visibility_generation,
-        ) {
-            return Err(HubError::StaleTarget);
-        }
-        let context = WatchContext {
-            store: self.store.clone(),
-            registry: self.registry.clone(),
-            authority,
-            grant_id: grant.grant_id.clone(),
-            instance: instance.public_id.clone(),
-            session: PublicSessionId::from_hex(&session.public_id)?,
-            native: session.native_id.clone(),
-            incarnation: instance.incarnation.clone(),
-            generation: instance.visibility_generation,
-        };
-        tokio::spawn(async move {
-            let _watch_permit = watch_permit;
-            forward_watch(stream, context, authority_changes, agent_changes, sender).await;
-        });
-        Ok(WatchHandle { events: receiver })
-    }
-
     /// Test-only: drop live adapter handles without touching stored instance
     /// availability or session staleness, so a test can simulate an agent
     /// process that vanished between heartbeats.
@@ -2138,7 +2055,20 @@ impl Hub {
                     .store
                     .instance_by_public(authority, public_id)?
                     .ok_or(HubError::InstanceNotFound)?;
-                (instance, None)
+                // The wire prefers a public ID. Resolve it before dispatch so
+                // an adapter never receives an arbitrary native ID from a client.
+                let session = match &operation.payload {
+                    OperationPayload::Create {
+                        preferred_session: Some(preferred),
+                        ..
+                    } => Some(
+                        self.store
+                            .session_by_public(authority, preferred.as_str())?
+                            .ok_or(HubError::SessionNotFound)?,
+                    ),
+                    _ => None,
+                };
+                (instance, session)
             }
             OperationTarget::Auto => {
                 return Err(HubError::InvalidRequest(
@@ -2187,11 +2117,9 @@ impl Hub {
     ) -> HubResult<()> {
         if matches!(
             kind,
-            OperationKind::ListInstances
-                | OperationKind::ListSessions
-                | OperationKind::CreateSession
-                | OperationKind::ListModels
-        ) {
+            OperationKind::ListInstances | OperationKind::ListSessions | OperationKind::ListModels
+        ) || (*kind == OperationKind::CreateSession && resolved.session.is_none())
+        {
             return Ok(());
         }
         let session = resolved.session.as_ref().ok_or_else(|| {
@@ -2207,7 +2135,8 @@ impl Hub {
         {
             return Err(HubError::ScopeDenied);
         }
-        if is_mutating(kind) && !session.verified_target {
+        if (is_mutating(kind) || *kind == OperationKind::CreateSession) && !session.verified_target
+        {
             return Err(HubError::ScopeDenied);
         }
         Ok(())
@@ -2801,11 +2730,16 @@ impl Hub {
                     cwd,
                     workspace,
                     preset,
+                    ..
                 } => (cwd.clone(), workspace.clone(), preset.clone()),
                 _ => (None, None, None),
             };
             let request = crate::CreateRequest {
                 request_id: operation.operation_id.clone(),
+                preferred_session: resolved
+                    .session
+                    .as_ref()
+                    .map(|session| NativeSessionId(session.native_id.clone())),
                 cwd: cwd.clone(),
                 workspace,
                 preset,
@@ -2820,14 +2754,20 @@ impl Hub {
                 StoreKind::Isolated => None,
                 StoreKind::Shared { store_id, .. } => Some(store_id.clone()),
             };
+            // A preferred ID may be ineligible in the source. Only preserve
+            // its metadata when the adapter confirms that exact native ID.
+            let reused = resolved
+                .session
+                .as_ref()
+                .filter(|session| session.native_id == created.native_id.0);
             let summary = SessionSummary {
                 native_id: created.native_id.clone(),
                 title: if created.title.is_empty() {
-                    "New session".to_string()
+                    reused.map_or_else(|| "New session".into(), |session| session.title.clone())
                 } else {
                     created.title
                 },
-                cwd,
+                cwd: reused.map_or(cwd, |session| session.cwd.clone()),
                 updated_at_unix_ms: now_unix_ms(),
                 scope: ScopeProof {
                     store_id: store_scope.clone(),
@@ -3207,311 +3147,6 @@ struct ResolvedTarget {
     instance: InstanceRow,
     session: Option<SessionRow>,
     attachment: Option<AttachmentRow>,
-}
-
-struct WatchContext {
-    store: Arc<Store>,
-    registry: Arc<Registry>,
-    authority: String,
-    grant_id: String,
-    instance: String,
-    session: PublicSessionId,
-    native: String,
-    incarnation: String,
-    generation: u64,
-}
-
-async fn forward_watch(
-    mut stream: WatchStream,
-    context: WatchContext,
-    mut authority_changes: tokio::sync::broadcast::Receiver<()>,
-    mut agent_changes: tokio::sync::broadcast::Receiver<String>,
-    sender: mpsc::Sender<RoutedEvent>,
-) {
-    loop {
-        // The receiver belongs to the transport watch. When it is dropped (a
-        // channel close, an explicit unwatch, a replacement watch, or a
-        // revocation) this task must stop even while the adapter stream is
-        // idle, otherwise the Isolation permit would outlive the watch.
-        let event = tokio::select! {
-            _ = sender.closed() => return,
-            // A switch invalidates every grant and alias captured by this
-            // watch. Report one explicit gap and stop before the adapter can
-            // deliver an event that belongs to the replaced authority.
-            _ = authority_changes.recv() => {
-                let _ = sender
-                    .send(RoutedEvent::Gap {
-                        instance: context.instance.clone(),
-                        reason: "authority_changed".into(),
-                    })
-                    .await;
-                return;
-            }
-            change = agent_changes.recv() => {
-                if matches!(change, Ok(ref agent_id) if agent_id != &context.instance)
-                    || context.registry.is_publishable(
-                        &context.authority, &context.instance, &context.incarnation, context.generation,
-                    )
-                {
-                    continue;
-                }
-                let _ = sender.send(RoutedEvent::Gap {
-                    instance: context.instance.clone(),
-                    reason: "agent_conflict".into(),
-                }).await;
-                return;
-            }
-            event = stream.events.recv() => event,
-        };
-        let Some(event) = event else {
-            return;
-        };
-        let grant_active = matches!(
-            context.store.grant_by_id(&context.authority, &context.grant_id),
-            Ok(Some(grant)) if grant.revoked_at.is_none()
-        );
-        if !grant_active
-            || !context.registry.is_publishable(
-                &context.authority,
-                &context.instance,
-                &context.incarnation,
-                context.generation,
-            )
-        {
-            let reason = if grant_active { "unshared" } else { "revoked" };
-            let _ = sender
-                .send(RoutedEvent::Gap {
-                    instance: context.instance.clone(),
-                    reason: reason.into(),
-                })
-                .await;
-            return;
-        }
-        let Some(routed) = map_event(&context, event) else {
-            continue;
-        };
-        match sender.try_send(routed) {
-            Ok(()) => {}
-            Err(mpsc::error::TrySendError::Full(_)) => {
-                // Bounded buffer: report one scoped gap instead of growing or
-                // replaying. Other instances have independent buffers.
-                if sender
-                    .send(RoutedEvent::Gap {
-                        instance: context.instance.clone(),
-                        reason: "overflow".into(),
-                    })
-                    .await
-                    .is_err()
-                {
-                    return;
-                }
-            }
-            Err(mpsc::error::TrySendError::Closed(_)) => return,
-        }
-    }
-}
-
-fn map_event(context: &WatchContext, event: SourceEvent) -> Option<RoutedEvent> {
-    match event {
-        SourceEvent::SessionUpserted(summary) => {
-            if summary.native_id.0 != context.native {
-                return None;
-            }
-            Some(RoutedEvent::SessionUpserted {
-                instance: context.instance.clone(),
-                session: context.session.clone(),
-                title: summary.title,
-                stale: false,
-            })
-        }
-        SourceEvent::SessionWithdrawn { native_id } => {
-            if native_id.0 != context.native {
-                return None;
-            }
-            Some(RoutedEvent::SessionWithdrawn {
-                instance: context.instance.clone(),
-                session: context.session.clone(),
-            })
-        }
-        SourceEvent::HistoryBatch {
-            session,
-            from,
-            messages,
-            cursor,
-        } => {
-            if session.0 != context.native {
-                return None;
-            }
-            Some(RoutedEvent::HistoryBatch {
-                session: context.session.clone(),
-                from,
-                messages,
-                cursor,
-            })
-        }
-        SourceEvent::HistoryReset { session, reason } => {
-            if session.0 != context.native {
-                return None;
-            }
-            let _ = reason;
-            Some(RoutedEvent::HistoryReset {
-                session: context.session.clone(),
-                reason: "source reset".into(),
-            })
-        }
-        SourceEvent::Live {
-            session,
-            attempt,
-            update,
-        } => {
-            if session.0 != context.native {
-                return None;
-            }
-            Some(RoutedEvent::Live {
-                session: context.session.clone(),
-                attempt,
-                update,
-            })
-        }
-        SourceEvent::ApprovalRequested(request) => {
-            if request.session.0 != context.native {
-                return None;
-            }
-            let alias = context
-                .store
-                .alias_approval(
-                    &context.authority,
-                    &registration_of(context)?,
-                    &context.incarnation,
-                    context.session.as_str(),
-                    &request,
-                )
-                .ok()?;
-            if alias.retired || !alias.active {
-                return None;
-            }
-            let digest = digest_hex(&approval_digest_v2(
-                alias.public_id.as_str(),
-                alias.public_session.as_str(),
-                &alias.tool_name,
-                &alias.call_id,
-                &alias.reason,
-                "",
-                "",
-                "",
-                "",
-                alias.version,
-                alias.expires_at_unix_ms,
-            ));
-            Some(RoutedEvent::ApprovalRequested {
-                instance: context.instance.clone(),
-                approval: RoutedApproval {
-                    approval_id: PublicApprovalId::from_hex(alias.public_id).ok()?,
-                    session: context.session.clone(),
-                    tool_name: alias.tool_name,
-                    call_id: alias.call_id,
-                    reason: alias.reason,
-                    version: alias.version,
-                    expires_at_unix_ms: alias.expires_at_unix_ms,
-                    digest_hex: digest,
-                    instance: context.instance.clone(),
-                    decision: None,
-                },
-            })
-        }
-        SourceEvent::ApprovalResolved { native_id } => {
-            let alias = context
-                .store
-                .approval_by_native(
-                    &context.authority,
-                    &registration_of(context)?,
-                    &context.incarnation,
-                    &native_id,
-                )
-                .ok()??;
-            if alias.retired || !alias.active {
-                return None;
-            }
-            Some(RoutedEvent::ApprovalResolved {
-                approval: PublicApprovalId::from_hex(alias.public_id).ok()?,
-            })
-        }
-        SourceEvent::QuestionRequested(request) => {
-            if request.session.0 != context.native {
-                return None;
-            }
-            let alias = context
-                .store
-                .alias_question(
-                    &context.authority,
-                    &registration_of(context)?,
-                    &context.incarnation,
-                    context.session.as_str(),
-                    &request,
-                )
-                .ok()?;
-            if alias.retired || !alias.active {
-                return None;
-            }
-            let digest = question_digest(&alias.public_id, alias.version);
-            Some(RoutedEvent::QuestionRequested {
-                instance: context.instance.clone(),
-                question: RoutedQuestion {
-                    question_id: PublicQuestionId::from_hex(alias.public_id).ok()?,
-                    session: context.session.clone(),
-                    prompt: alias.prompt,
-                    options: alias.options,
-                    allows_free_text: alias.allows_free_text,
-                    answers: alias.answers,
-                    version: alias.version,
-                    expires_at_unix_ms: alias.expires_at_unix_ms,
-                    instance: context.instance.clone(),
-                    answered: alias.answered,
-                    digest_hex: digest,
-                },
-            })
-        }
-        SourceEvent::QuestionResolved { native_id } => {
-            let row = context
-                .store
-                .question_by_native(
-                    &context.authority,
-                    &registration_of(context)?,
-                    &context.incarnation,
-                    &native_id,
-                )
-                .ok()??;
-            if row.retired || !row.active {
-                return None;
-            }
-            Some(RoutedEvent::QuestionResolved {
-                question: PublicQuestionId::from_hex(row.public_id).ok()?,
-            })
-        }
-        SourceEvent::QueueChanged { session, entries } => {
-            if session.0 != context.native {
-                return None;
-            }
-            Some(RoutedEvent::QueueChanged {
-                session: context.session.clone(),
-                entries,
-            })
-        }
-        SourceEvent::Gap { .. } => Some(RoutedEvent::Gap {
-            instance: context.instance.clone(),
-            reason: "source_gap".into(),
-        }),
-    }
-}
-
-fn registration_of(context: &WatchContext) -> Option<String> {
-    Some(
-        context
-            .store
-            .session_by_public(&context.authority, context.session.as_str())
-            .ok()??
-            .registration,
-    )
 }
 
 /// Native call outcome normalized for journaling.

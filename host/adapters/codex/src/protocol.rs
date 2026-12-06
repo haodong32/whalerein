@@ -303,19 +303,10 @@ pub(crate) enum UserInput {
     Other,
 }
 
+/// Starting, resuming and forking each return a thread with its model settings.
 #[derive(Debug, Default, Deserialize)]
 #[serde(rename_all = "camelCase")]
-pub(crate) struct ThreadResumeResult {
-    pub thread: NativeThread,
-    #[serde(default)]
-    pub model: String,
-    #[serde(default)]
-    pub reasoning_effort: Option<String>,
-}
-
-#[derive(Debug, Default, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub(crate) struct ThreadForkResult {
+pub(crate) struct ThreadMutationResult {
     pub thread: NativeThread,
     #[serde(default)]
     pub model: String,

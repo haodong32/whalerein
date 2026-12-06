@@ -22,21 +22,19 @@ def test_native_nested_attachment_error_never_confirms_wrong_identity(scenario):
     assert scenario.model.calls == 0
 
 
-def test_native_pair_send_revoke(scenario, paired_device):
+def test_native_pair_send_revoke(rust_scenario, rust_paired_device, rust_session_id):
     """When an isolated actual DSH Session receives a CLI prompt, it settles one native reply and revocation denies the old transport credential."""
-    session = scenario.create()
+    scenario, paired_device = rust_scenario, rust_paired_device
     assert any(
-        item["session_id"] == session for item in paired_device.sessions(scenario.host)
+        item["session_id"] == rust_session_id for item in paired_device.sessions(scenario.host)
     )
+    native_id = scenario.only_native_session()
     scenario.model.plan()
-    paired_device.send(session, "native integration fixture", delivery="start-if-idle")
-    scenario.wait_idle(session)
-    assert (
-        scenario.request("events", sessionId=session)["types"].count(
-            "assistant/message"
-        )
-        == 1
+    paired_device.send_confirmed(
+        rust_session_id, "native integration fixture", delivery="start-if-idle"
     )
+    assert len(scenario.wait_for_assistant(native_id)) == 1
+    assert scenario.model.calls == 1
     with scenario.fixture_bearer(paired_device) as bearer:
         paired_device.revoke()
         with pytest.raises(RuntimeError, match=r"HTTP (401|403)"):
@@ -99,25 +97,26 @@ def test_native_stream_prefix_and_fixed_cut(scenario, paired_device):
     )
 
 
-def test_native_cold_restart(scenario, paired_device):
+def test_native_cold_restart(rust_scenario, rust_paired_device, rust_session_id):
     """When the actual DSH process restarts after an idle turn, cold history preserves cursor/message identity and query recovery starts no new model request."""
-    session = scenario.create()
+    scenario, paired_device, session = rust_scenario, rust_paired_device, rust_session_id
+    native_id = scenario.only_native_session()
     scenario.model.plan()
-    paired_device.send(session, "native restart fixture", delivery="start-if-idle")
-    scenario.wait_idle(session)
+    paired_device.send_confirmed(session, "native restart fixture", delivery="start-if-idle")
+    scenario.wait_for_assistant(native_id)
     paired_device.observe_history(session)
-    before = scenario.cached(paired_device, session)
+    before = paired_device.cached_history_state(scenario.host, session)
     calls = scenario.model.calls
-    scenario.native.close()
-    scenario.start_native()
+    scenario.restart_source()
+    assert scenario.only_native_session() == native_id
     paired_device.observe_history(session)
-    assert scenario.cached(paired_device, session) == before
+    assert paired_device.cached_history_state(scenario.host, session) == before
     assert scenario.model.calls == calls
     scenario.model.plan()
-    paired_device.send(session, "native post-restart continuation fixture", delivery="start-if-idle")
-    scenario.wait_idle(session, assistant_count=2)
+    paired_device.send_confirmed(session, "native post-restart continuation fixture", delivery="start-if-idle")
+    scenario.wait_for_assistant(native_id, count=2)
     paired_device.observe_history(session)
-    after = scenario.cached(paired_device, session)
+    after = paired_device.cached_history_state(scenario.host, session)
     assert after[0] != before[0] and after[1][: len(before[1])] == before[1]
     assert len(after[1]) == len(set(after[1])) > len(before[1])
     scenario.access.close()

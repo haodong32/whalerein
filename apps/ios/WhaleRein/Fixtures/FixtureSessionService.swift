@@ -1,5 +1,5 @@
-// Fixture-backed SessionService. Deterministic data, no network. The integration
-// agent replaces this with LiveSessionService implementing the same protocol.
+// Scenario previews and tests use this service to drive the same presentation
+// models as LiveSessionService with deterministic events and no network.
 
 import Foundation
 
@@ -857,7 +857,7 @@ final class FixtureSessionService: SessionService {
 
     func listQuestions(hostId: String, sessionId: String, cursor: String) async throws -> QuestionPage {
         try requirePaired()
-        let batches = questionBatches(hostId: hostId, sessionId: sessionId)
+        let batches = questionBatches(sessionId: sessionId)
         return QuestionPage(
             batches: batches,
             nextCursor: "",
@@ -868,7 +868,7 @@ final class FixtureSessionService: SessionService {
 
     func question(hostId: String, sessionId: String, batchId: String) async throws -> QuestionBatch {
         try requirePaired()
-        guard let batch = questionBatches(hostId: hostId, sessionId: sessionId)
+        guard let batch = questionBatches(sessionId: sessionId)
             .first(where: { $0.batchID == batchId }) else {
             throw SessionServiceError(.unavailable, detail: "question not found")
         }
@@ -885,7 +885,7 @@ final class FixtureSessionService: SessionService {
         guard activeWatch == SessionContext(hostId: hostId, sessionId: sessionId) else {
             throw SessionServiceError(.unavailable, detail: "watch not active")
         }
-        guard let current = questionBatches(hostId: hostId, sessionId: sessionId)
+        guard let current = questionBatches(sessionId: sessionId)
             .first(where: { $0.batchID == batch.batchID }) else {
             throw SessionServiceError(.conflict, detail: "question is no longer pending")
         }
@@ -1121,7 +1121,7 @@ final class FixtureSessionService: SessionService {
     // MARK: - Test helpers
 
     private func emitQuestionsForTesting(hostId: String, sessionId: String) {
-        let batches = questionBatches(hostId: hostId, sessionId: sessionId)
+        let batches = questionBatches(sessionId: sessionId)
         emit(
             .questions(
                 QuestionsState(
@@ -1136,7 +1136,7 @@ final class FixtureSessionService: SessionService {
         )
     }
 
-    private func questionBatches(hostId: String, sessionId: String) -> [QuestionBatch] {
+    private func questionBatches(sessionId: String) -> [QuestionBatch] {
         if let cached = questionBatchesBySession[sessionId] {
             return cached
         }

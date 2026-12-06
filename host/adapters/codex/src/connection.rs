@@ -20,10 +20,10 @@ use crate::identity::now_unix_ms;
 use crate::protocol::{
     method, notification, AgentMessageDeltaParams, CommandApprovalParams, ErrorNotificationParams,
     FileChangeApprovalParams, InitializeResult, ItemNotificationParams, JsonId, ModelListResult,
-    NativeItem, NativeQuestion, NativeThread, ServerRequestResolvedParams, ThreadForkResult,
-    ThreadListResult, ThreadLoadedListResult, ThreadNameUpdatedParams, ThreadReadResult,
-    ThreadResumeResult, ThreadStartedParams, ThreadStatusChangedParams, ToolUserInputParams,
-    TurnNotificationParams, TurnStartResult, TurnSteerResult, TurnsListResult, UserInput,
+    NativeItem, NativeQuestion, NativeThread, ServerRequestResolvedParams, ThreadListResult,
+    ThreadLoadedListResult, ThreadMutationResult, ThreadNameUpdatedParams, ThreadReadResult,
+    ThreadStartedParams, ThreadStatusChangedParams, ToolUserInputParams, TurnNotificationParams,
+    TurnStartResult, TurnSteerResult, TurnsListResult, UserInput,
 };
 use crate::rpc::{RpcClient, RpcFailure, ServerRequest};
 use crate::types::{
@@ -803,7 +803,7 @@ impl CodexConnection {
             .map_err(failure_to_error)?;
         match result {
             Ok(value) => {
-                let resume: ThreadResumeResult = serde_json::from_value(value)
+                let resume: ThreadMutationResult = serde_json::from_value(value)
                     .map_err(|error| AdapterError::Protocol(error.to_string()))?;
                 let summary = self.summarize(&resume.thread);
                 self.cache_thread(&resume.thread, summary).await;
@@ -1027,7 +1027,7 @@ impl crate::AgentConnection for CodexConnection {
             let value = resume
                 .map_err(failure_to_error)?
                 .map_err(rpc_reject_to_error)?;
-            let response: ThreadResumeResult = serde_json::from_value(value)
+            let response: ThreadMutationResult = serde_json::from_value(value)
                 .map_err(|error| AdapterError::Protocol(error.to_string()))?;
             if response.thread.id != session.0 {
                 return Err(AdapterError::Protocol(
@@ -1074,7 +1074,7 @@ impl crate::AgentConnection for CodexConnection {
         &self,
         request: whalerein_hub::CreateRequest,
     ) -> Result<whalerein_hub::CreatedSession, AdapterError> {
-        if self.config.read_only {
+        if self.config.read_only || request.preferred_session.is_some() {
             return Err(AdapterError::Unsupported);
         }
         let mut params = json!({});
@@ -1091,7 +1091,7 @@ impl crate::AgentConnection for CodexConnection {
             .map_err(failure_to_error)?;
         match result {
             Ok(value) => {
-                let start: ThreadResumeResult = serde_json::from_value(value)
+                let start: ThreadMutationResult = serde_json::from_value(value)
                     .map_err(|error| AdapterError::Protocol(error.to_string()))?;
                 if start.thread.id.is_empty() {
                     return Err(AdapterError::Protocol(
@@ -1271,18 +1271,15 @@ impl crate::AgentConnection for CodexConnection {
                 }
             }
             NativeCommand::Fork { session, from_turn } => {
-                let mut params = json!({"threadId": session.0});
-                if let Some(turn) = from_turn {
-                    // The pinned schema has no "from turn" fork boundary; a
-                    // requested boundary is reported as unsupported rather
-                    // than silently forking at the head.
-                    let _ = turn;
+                // The pinned schema cannot represent a "from turn" boundary.
+                // Reject it before dispatch to avoid silently forking at the head.
+                if from_turn.is_some() {
                     return Ok(rejected(
                         RejectCode::Unsupported,
                         "app-server 0.130.0 forks at the persisted head only",
                     ));
                 }
-                params["excludeTurns"] = json!(false);
+                let params = json!({"threadId": session.0, "excludeTurns": false});
                 let result = self
                     .rpc
                     .request(method::THREAD_FORK, params)
@@ -1298,7 +1295,7 @@ impl crate::AgentConnection for CodexConnection {
                 };
                 match result {
                     Ok(value) => {
-                        let response: ThreadForkResult = serde_json::from_value(value)
+                        let response: ThreadMutationResult = serde_json::from_value(value)
                             .map_err(|error| AdapterError::Protocol(error.to_string()))?;
                         if response.thread.id == session.0 {
                             return Ok(rejected(
@@ -1366,7 +1363,7 @@ impl crate::AgentConnection for CodexConnection {
                 };
                 match result {
                     Ok(value) => {
-                        let response: ThreadResumeResult = serde_json::from_value(value)
+                        let response: ThreadMutationResult = serde_json::from_value(value)
                             .map_err(|error| AdapterError::Protocol(error.to_string()))?;
                         if response.model == model {
                             self.cache_selection(&session.0, Some(model.to_owned()), None)

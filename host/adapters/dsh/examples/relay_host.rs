@@ -26,7 +26,8 @@
 //! | --- | --- |
 //! | `WHALEREIN_HUB_STATE_DIR` | Durable Hub state root (created if absent). |
 //! | `WHALEREIN_HUB_HOST_ID` | Host identity used by MQTT topics and pairing. |
-//! | `WHALEREIN_HUB_MQTT` | Broker `host:port` (TLS is not used by this harness). |
+//! | `WHALEREIN_HUB_MQTT` | Broker `host:port`. |
+//! | `WHALEREIN_HUB_MQTT_CA_FILE` | PEM bundle for the TLS broker fixture. Optional. |
 //! | `WHALEREIN_HUB_MQTT_PASSWORD` | Broker credential; empty is allowed by a test broker. |
 //! | `WHALEREIN_DSH_HOME` | Isolated DSH home containing the installed App Server package. |
 //! | `WHALEREIN_DSH_BUNDLE` | Path to `host/plugins/dsh-app-server`. |
@@ -177,6 +178,7 @@ async fn stop_broker(relay: BrokerTask) {
 #[serde(tag = "action", rename_all = "snake_case")]
 enum OwnerCommand {
     Snapshot,
+    Invite,
     Decide { claim_id: String, approve: bool },
     DisconnectAndApprove { claim_id: String },
     ResumeRelay,
@@ -191,6 +193,7 @@ async fn fixture_command(
     config: &MqttConfig,
     relay: &mut Option<BrokerTask>,
     command: OwnerCommand,
+    host: (&str, &HostIdentity),
 ) -> Result<serde_json::Value, Box<dyn std::error::Error>> {
     use OwnerCommand::*;
     match command {
@@ -198,6 +201,14 @@ async fn fixture_command(
             return Ok(serde_json::to_value(
                 router.owner_snapshot(Default::default()),
             )?)
+        }
+        Invite => {
+            let invitation = create_invitation(access, host.0, host.1).await?;
+            return Ok(serde_json::json!({
+                "pairingUri": invitation.pairing_uri,
+                "token": invitation.token,
+                "expiresAtUnixMs": invitation.expires_at_unix_ms,
+            }));
         }
         Decide { claim_id, approve } => router.decide_pairing(&claim_id, approve)?,
         DisconnectAndApprove { claim_id } => {
@@ -223,6 +234,7 @@ async fn run_owner_fixture(
     access: &AccessClient,
     config: &MqttConfig,
     relay: &mut Option<BrokerTask>,
+    host: (&str, &HostIdentity),
 ) -> std::io::Result<()> {
     use std::fs;
     let command = directory.join("owner-command.json");
@@ -238,7 +250,7 @@ async fn run_owner_fixture(
         };
         fs::remove_file(&command)?;
         let result = match serde_json::from_slice(&bytes) {
-            Ok(command) => fixture_command(router, access, config, relay, command).await,
+            Ok(command) => fixture_command(router, access, config, relay, command, host).await,
             Err(error) => Err(error.into()),
         };
         let answer = match result {
@@ -376,7 +388,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         username: format!("host:{host_id}"),
         password: std::env::var("WHALEREIN_HUB_MQTT_PASSWORD").unwrap_or_default(),
         keep_alive: Duration::from_secs(30),
-        tls: None,
+        tls: optional("WHALEREIN_HUB_MQTT_CA_FILE")
+            .map(std::fs::read)
+            .transpose()?
+            .map(mqtt::tls_with_ca),
     };
     let mut relay = Some(start_broker(&router, &config));
     // The MQTT loop connects asynchronously. Invitations retry until Access has
@@ -416,7 +431,14 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         }, if fixture_approves => {}
         result = async {
             if let Some(directory) = owner_directory.as_deref() {
-                run_owner_fixture(Path::new(directory), &router, &access, &config, &mut relay).await?;
+                run_owner_fixture(
+                    Path::new(directory),
+                    &router,
+                    &access,
+                    &config,
+                    &mut relay,
+                    (&host_id, &identity),
+                ).await?;
             }
             Ok::<_, std::io::Error>(())
         }, if owner_directory.is_some() => result?,

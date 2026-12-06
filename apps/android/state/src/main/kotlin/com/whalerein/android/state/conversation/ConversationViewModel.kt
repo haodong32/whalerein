@@ -143,15 +143,7 @@ class ConversationViewModel(
             OlderPageStart.AtEnd -> Unit
             is OlderPageStart.Invalidated -> {
                 pagerState = start.result.state
-                applyReducerEvent(HistoryReplaced(session, state.value.generation, emptyList()))
-                edit {
-                    copy(
-                        items = emptyList(),
-                        history = historyFromPager(),
-                        status = ConversationStatus.Invalidated,
-                    )
-                }
-                loadLatestPage()
+                reloadInvalidatedHistory(session)
             }
 
             is OlderPageStart.Request -> {
@@ -176,17 +168,7 @@ class ConversationViewModel(
                             )
                             pagerState = accepted.state
                             if (pagerState.status is HistoryPagerStatus.Invalidated) {
-                                applyReducerEvent(
-                                    HistoryReplaced(session, state.value.generation, emptyList()),
-                                )
-                                edit {
-                                    copy(
-                                        items = emptyList(),
-                                        history = historyFromPager(),
-                                        status = ConversationStatus.Invalidated,
-                                    )
-                                }
-                                loadLatestPage()
+                                reloadInvalidatedHistory(session)
                                 return@launch
                             }
                             applyReducerEvent(
@@ -228,17 +210,7 @@ class ConversationViewModel(
                     )
                     pagerState = accepted.state
                     if (pagerState.status is HistoryPagerStatus.Invalidated) {
-                        applyReducerEvent(
-                            HistoryReplaced(session, state.value.generation, emptyList()),
-                        )
-                        edit {
-                            copy(
-                                items = emptyList(),
-                                history = historyFromPager(),
-                                status = ConversationStatus.Invalidated,
-                            )
-                        }
-                        loadLatestPage()
+                        reloadInvalidatedHistory(session)
                         return@launch
                     }
                     applyReducerEvent(
@@ -1448,6 +1420,21 @@ class ConversationViewModel(
         announcementToken += 1
         val token = announcementToken
         edit { copy(announcement = milestone, announcementToken = token) }
+    }
+
+    // A stale boundary invalidates the whole window. Clear the reducer and
+    // visible rows before fetching a new baseline so pages from distinct
+    // history windows cannot be rendered as one continuous transcript.
+    private fun reloadInvalidatedHistory(session: SessionRef) {
+        applyReducerEvent(HistoryReplaced(session, state.value.generation, emptyList()))
+        edit {
+            copy(
+                items = emptyList(),
+                history = historyFromPager(),
+                status = ConversationStatus.Invalidated,
+            )
+        }
+        loadLatestPage()
     }
 
     private fun loadLatestPage() {

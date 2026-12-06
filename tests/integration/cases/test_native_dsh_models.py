@@ -6,6 +6,7 @@ import shutil
 import pytest
 
 from environment import Device, http, wait
+from native_app_server import native_app_server
 
 pytestmark = pytest.mark.__getattr__("native-dsh")
 
@@ -313,28 +314,34 @@ def test_model_native_default_save_observed(scenario):
     assert scenario.request("model-read", sessionId=session)["next"]["model"] == selection["model"]
 
 
-def test_model_native_selection_does_not_prompt(scenario):
-    """When selecting an idle native session model, the adapter does not start an assistant model request."""
-    session = scenario.create()
-    group = scenario.request("model-catalog")["groups"][0]
-    selection = {"provider": group["id"], "model": group["models"][0]["id"]}
-    before = scenario.model.calls
-    receipt = scenario.request("model-select", sessionId=session, selection=selection)
-    assert receipt["selected"]["model"] == selection["model"]
-    assert scenario.model.calls == before
-    assert not scenario.request("state", sessionId=session)["running"]
+def first_native_model(request):
+    group = request("model.list")["groups"][0]
+    return {"provider": group["id"], "model": group["models"][0]["id"]}
 
 
-def test_model_native_cold_unknown_queue_selection(scenario):
+def test_model_native_selection_does_not_prompt(native_app_server, tmp_path):
+    """When selecting an idle native session model, the App Server does not start an assistant model request."""
+    start, _, request, model = native_app_server
+    with start():
+        session = request("session.create", cwd=str(tmp_path))["session_id"]
+        selection = first_native_model(request)
+        before = model.calls
+        receipt = request("model.select", session_id=session, **selection)
+        assert receipt["selected"]["model"] == selection["model"]
+        assert model.calls == before
+        assert not request("session.state", session_id=session)["state"]["running"]
+
+
+def test_model_native_cold_unknown_queue_selection(native_app_server, tmp_path):
     """When native cold session state has no live inbox observation, model selection delegates to DSH and returns its acceptance."""
-    session = scenario.create()
-    group = scenario.request("model-catalog")["groups"][0]
-    selection = {"provider": group["id"], "model": group["models"][0]["id"]}
-    scenario.native.close()
-    scenario.start_native()
-    before = scenario.request("state", sessionId=session)
-    assert not before["active"] and before["queueKnown"] is False and before["queueCount"] is None
-    calls = scenario.model.calls
-    receipt = scenario.request("model-select", sessionId=session, selection=selection)
-    assert receipt["selected"]["model"] == selection["model"]
-    assert scenario.model.calls == calls
+    start, _, request, model = native_app_server
+    with start():
+        session = request("session.create", cwd=str(tmp_path))["session_id"]
+        selection = first_native_model(request)
+    with start():
+        before = request("session.state", session_id=session)["state"]
+        assert not before["active"] and before["queue"] is None
+        calls = model.calls
+        receipt = request("model.select", session_id=session, **selection)
+        assert receipt["selected"]["model"] == selection["model"]
+        assert model.calls == calls

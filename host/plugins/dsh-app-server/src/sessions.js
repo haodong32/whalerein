@@ -1,15 +1,14 @@
 import { randomUUID } from 'node:crypto'
 
-import { ERROR, MAX_FRAME_BYTES, rpcError } from './constants.js'
+import { ERROR, rpcError } from './constants.js'
 import { createQuestions } from './questions.js'
+import { createSessionWatches } from './session-watches.js'
 import {
-  addressOf, callSignal, cursorFor, fingerprint, nativeError, normalizeSelection,
+  PAGE_BUDGET, addressOf, callSignal, cursorFor, fingerprint, nativeError, normalizeSelection,
   optionalNumber, readCursor, requiredString, sessionIdOf,
 } from './session-values.js'
 
 const MAX_PAGE = 500
-const PAGE_BUDGET = MAX_FRAME_BYTES - 16 * 1024
-const MAX_WATCHES_PER_CLIENT = 64
 const MODEL_EFFECT = 'session_and_source_default_attempt'
 
 function pageLimit(params) {
@@ -52,13 +51,12 @@ function boundedItems(items, { fromEnd = false } = {}) {
 
 export function createSessions(ctx) {
   const controller = ctx.get?.('sessionController') ?? ctx.sessionController
-  const capabilities = []
   const methods = {}
-  const watches = new WeakMap()
   const waits = new WeakMap()
   const queueOperations = new Map()
-  const watchEpoch = randomUUID()
 
+  // Method presence also determines the advertised capabilities. Bind native
+  // operations only when all of their dependencies are available in this profile.
   function bind(name, requirements, run) {
     if (!requirements.every(method => typeof controller?.[method] === 'function')) return
     methods[name] = async (params, client) => {
@@ -140,6 +138,8 @@ export function createSessions(ctx) {
     const address = addressOf(sessionId)
     let throughSeq
     let beforeSeq
+    // Keep the original native cut on continuation so new events cannot move
+    // older entries between pages while the client is reading backwards.
     if (params.cursor !== undefined) {
       const [kind, owner, through, before] = readCursor(params.cursor)
       if (kind !== 'history' || owner !== sessionId || through === undefined || before === undefined ||
@@ -228,80 +228,11 @@ export function createSessions(ctx) {
     return { outcome: 'cancelled' }
   })
 
-  bind('session.watch', ['follow'], async (params, client) => {
-    const sessionId = sessionIdOf(params)
-    const fromSeq = optionalNumber(params.from_seq, 'from_seq')
-    let subscriptions = watches.get(client)
-    if (!subscriptions) watches.set(client, subscriptions = new Map())
-    if (subscriptions.size >= MAX_WATCHES_PER_CLIENT) {
-      throw rpcError(ERROR.LIMIT_EXCEEDED, 'watch limit exceeded')
-    }
-    const id = randomUUID()
-    const stop = new AbortController()
-    const signal = callSignal(client, stop)
-    const iterator = controller.follow({
-      address: addressOf(sessionId),
-      maxMessages: 100,
-      ...(params.interests?.conversation === false ? {} : { assistantStream: true }),
-    }, signal)[Symbol.asyncIterator]()
-    const close = () => {
-      subscriptions.delete(id)
-      client.cleanups.delete(close)
-      stop.abort()
-    }
-    subscriptions.set(id, close)
-    client.cleanups.add(close)
-    let snapshot
-    try {
-      const opening = await iterator.next()
-      if (opening.done || opening.value?.type !== 'snapshot' || !Number.isSafeInteger(opening.value.cursor)) {
-        throw rpcError(ERROR.UNAVAILABLE, 'native watch opening missing')
-      }
-      snapshot = opening.value
-    } catch (error) {
-      close()
-      await iterator.return?.()
-      throw error
-    }
-    let seq = snapshot.cursor
-    const publish = event => client.notify('session.event', { watch_id: id, session_id: sessionId, seq, event })
-    const gap = reason => client.notify('session.gap', { watch_id: id, session_id: sessionId, reason, latest_seq: seq })
-    // Give the RPC transport the watch ID before emitting a frame for it.
-    setImmediate(async () => {
-      try {
-        if (signal.aborted) return
-        const firstSeq = snapshot.records?.[0]?.event?.seq ?? seq
-        if (fromSeq !== undefined && (fromSeq > seq || (snapshot.hasMore && fromSeq < firstSeq - 1))) {
-          gap('resume_unavailable')
-        }
-        if (Buffer.byteLength(JSON.stringify(snapshot)) > PAGE_BUDGET) {
-          gap('snapshot_too_large')
-        } else {
-          publish(snapshot)
-        }
-        for await (const event of iterator) {
-          if (event.type === 'event') seq = event.event.seq
-          if (Buffer.byteLength(JSON.stringify(event)) > PAGE_BUDGET) {
-            gap('event_too_large')
-          } else {
-            publish(event)
-          }
-        }
-        if (!signal.aborted) gap('native_watch_closed')
-      } catch {
-        if (!signal.aborted) gap('native_watch_unavailable')
-      } finally {
-        close()
-        await iterator.return?.().catch(() => {})
-      }
-    })
-    return { watch_id: id, baseline_seq: seq, live_epoch: watchEpoch }
-  })
-
-  bind('session.unwatch', ['follow'], (params, client) => {
-    watches.get(client)?.get(requiredString(params.watch_id, 'watch_id'))?.()
-    return { ok: true }
-  })
+  if (typeof controller?.follow === 'function') {
+    const { watch, unwatch } = createSessionWatches(controller)
+    bind('session.watch', [], watch)
+    bind('session.unwatch', [], unwatch)
+  }
 
   bind('model.list', ['modelCatalog'], async () => {
     const catalog = await controller.modelCatalog()
@@ -371,6 +302,8 @@ export function createSessions(ctx) {
     const action = op === 'edit'
       ? { kind: 'edit', content: contentParts(params.content, [], { textOnly: true }) }
       : { kind: op === 'promote' ? 'steer' : op }
+    // Serialize the version check, mutation and receipt read across RPC clients
+    // for this session. Native DSH actions can still change the queue independently.
     const previous = queueOperations.get(sessionId) ?? Promise.resolve()
     const operation = previous.catch(() => {}).then(async () => {
       client.signal.throwIfAborted()
@@ -399,9 +332,9 @@ export function createSessions(ctx) {
     bind(name, [], run)
   }
 
-  for (const group of ['session', 'model', 'queue', 'question']) {
-    if (Object.keys(methods).some(method => method.startsWith(`${group}.`))) capabilities.push(group)
-  }
+  const registered = Object.keys(methods)
+  const capabilities = ['session', 'model', 'queue', 'question'].filter(group =>
+    registered.some(method => method.startsWith(`${group}.`)))
   const live = Boolean(methods['session.watch'])
   return {
     methods,

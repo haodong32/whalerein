@@ -2,7 +2,8 @@
 import assert from 'node:assert/strict'
 import { createHash } from 'node:crypto'
 import { once } from 'node:events'
-import { lstat, readdir } from 'node:fs/promises'
+import { readFileSync } from 'node:fs'
+import { lstat, readdir, realpath } from 'node:fs/promises'
 import net from 'node:net'
 import { resolve } from 'node:path'
 import { createInterface } from 'node:readline'
@@ -77,7 +78,7 @@ export async function liveProfiles(directory, profile) {
       assert.ok(Array.isArray(identity.capabilities))
       if (identity.profile !== profile) continue
       if (process.env.DSH_HOME) {
-        assert.equal(resolve(identity.dsh_home), resolve(process.env.DSH_HOME))
+        assert.equal(identity.dsh_home, await realpath(process.env.DSH_HOME))
       }
       const ping = await client.request('ping')
       assert.equal(ping.ok, true)
@@ -186,12 +187,55 @@ async function exercise(endpoint, cwd) {
   }
 }
 
+async function createPreferred(endpoint, preferredSessionId, clientCount) {
+  assert.ok(clientCount === 1 || clientCount === 2)
+  const clients = []
+  try {
+    for (let index = 0; index < clientCount; index++) {
+      clients.push(await connectAppServer(endpoint))
+    }
+    const identities = await Promise.all(clients.map(initialize))
+    const sessionIds = await Promise.all(clients.map(async (client, index) => {
+      const result = await client.request('session.create', {
+        preferred_session_id: preferredSessionId,
+        expected_incarnation_id: identities[index].incarnation_id,
+      })
+      return result.session_id
+    }))
+    const { state } = await clients[0].request('session.state', { session_id: preferredSessionId })
+    assert.equal(state.running, false)
+    const [{ profile_id, incarnation_id }] = identities
+    return { profile_id, incarnation_id, session_ids: sessionIds }
+  } finally {
+    for (const client of clients) client.close()
+  }
+}
+
+async function request(endpoint, method, params) {
+  const client = await connectAppServer(endpoint)
+  try {
+    const identity = await initialize(client)
+    return await client.request(method, { ...params, expected_incarnation_id: identity.incarnation_id })
+  } finally {
+    client.close()
+  }
+}
+
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
   try {
     const results = await liveProfiles(process.env.DSH_APP_SERVER_RUN_DIR, process.argv[2])
     if (process.argv[3] === 'exercise') {
       assert.equal(results.length, 1)
       await exercise(results[0].endpoint, process.argv[4])
+    } else if (process.argv[3] === 'create-preferred') {
+      assert.equal(results.length, 1)
+      const created = await createPreferred(results[0].endpoint, process.argv[4], Number(process.argv[5]))
+      process.stdout.write(JSON.stringify(created) + '\n')
+    } else if (process.argv[3] === 'request') {
+      assert.equal(results.length, 1)
+      const { method, params } = JSON.parse(readFileSync(0, 'utf8'))
+      const result = await request(results[0].endpoint, method, params)
+      process.stdout.write(JSON.stringify(result) + '\n')
     } else if (results.length !== Number(process.argv[3])) {
       process.exitCode = 1
     } else {

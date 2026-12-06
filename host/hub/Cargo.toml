@@ -59,3 +59,7 @@ tempfile = { workspace = true }
 [[example]]
 name = "relay"
 required-features = ["test-support"]
+
+[[example]]
+name = "identity_transport"
+required-features = ["test-support"]

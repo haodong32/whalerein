@@ -1,21 +1,17 @@
 import {
   safeText,
-  type CloudEnvironment,
-  type CloudState,
   type PairingState,
-  type RecentError,
   type RuntimeSnapshot,
-  type ServiceMode,
   type SnapshotSource,
   type SourceControl
 } from './bridge';
 
-export type Tone = 'neutral' | 'info' | 'success' | 'warning' | 'danger';
+type Tone = 'neutral' | 'info' | 'success' | 'warning' | 'danger';
 /**
  * One agent row: identity and switch state come from the control projection,
  * while every status and reason comes from the canonical runtime snapshot.
  */
-export type AgentStatus =
+type AgentStatus =
   | 'ready'
   | 'available'
   | 'connecting'
@@ -40,18 +36,6 @@ export interface Agent {
   profile: string | null;
   clients: number;
   appServer: SourceControl['appServer'];
-}
-
-export function serviceModeLabel(mode: ServiceMode | null): string {
-  if (mode === 'cloud') return 'Cloud';
-  if (mode === 'standalone') return 'Standalone';
-  return 'Not configured';
-}
-
-export function environmentLabel(environment: CloudEnvironment): string {
-  if (environment === 'staging') return 'Staging';
-  if (environment === 'production') return 'Production';
-  return 'Local';
 }
 
 function runtimeStatus(source: SnapshotSource, remoteEnabled: boolean): AgentStatus {
@@ -259,32 +243,6 @@ export function agentStatusLabel(status: AgentStatus): string {
   }
 }
 
-export function agentStatusTone(status: AgentStatus): Tone {
-  switch (status) {
-    case 'ready':
-      return 'success';
-    case 'available':
-      return 'info';
-    case 'connecting':
-    case 'reconnecting':
-    case 'notConnected':
-    case 'identityUnstable':
-      return 'warning';
-    case 'conflict':
-    case 'error':
-      return 'danger';
-    default:
-      return 'neutral';
-  }
-}
-
-/** Offline and unavailable agents stay behind the inactive toggle. */
-export function isAgentActive(agent: Agent): boolean {
-  return (
-    agent.appServer !== null || (agent.status !== 'notRunning' && agent.status !== 'notAvailable')
-  );
-}
-
 function agentRank(status: AgentStatus): number {
   switch (status) {
     case 'ready':
@@ -345,78 +303,6 @@ export function formatUptime(seconds: number | null): string {
   return `${days}d ${hours % 24}h`;
 }
 
-export function openChannelCount(snapshot: RuntimeSnapshot | null): number {
-  return snapshot?.channels.filter((channel) => channel.state === 'open').length ?? 0;
-}
-
-export function activeWatchCount(snapshot: RuntimeSnapshot | null): number {
-  return snapshot?.watches.filter((watch) => watch.state === 'active').length ?? 0;
-}
-
-export function cloudStatusLabel(state: CloudState): string {
-  switch (state) {
-    case 'ready':
-      return 'Connected';
-    case 'connecting':
-      return 'Connecting';
-    case 'degraded':
-      return 'Degraded';
-    case 'stopped':
-      return 'Stopped';
-    default:
-      return 'Off';
-  }
-}
-
-export function cloudStatusTone(state: CloudState): Tone {
-  switch (state) {
-    case 'ready':
-      return 'success';
-    case 'connecting':
-      return 'info';
-    case 'degraded':
-      return 'warning';
-    case 'stopped':
-      return 'danger';
-    default:
-      return 'neutral';
-  }
-}
-
-/** Short, user-facing description of one diagnostic record's layer. */
-export function errorLayerLabel(layer: RecentError['layer']): string {
-  switch (layer) {
-    case 'runtime':
-      return 'Runtime';
-    case 'store':
-      return 'Storage';
-    case 'cloud':
-      return 'Cloud';
-    case 'adapter':
-      return 'Agent';
-    case 'router':
-      return 'Routing';
-    case 'transport':
-      return 'Relay';
-    case 'health':
-      return 'Diagnostics';
-    case 'observe':
-      return 'Observation';
-    default:
-      return 'Other';
-  }
-}
-
-export function formatErrorTime(atUnixMs: number): string {
-  const ms = validTimeMs(atUnixMs);
-  if (ms === null) return 'Not reported';
-  return new Intl.DateTimeFormat(undefined, {
-    hour: '2-digit',
-    minute: '2-digit',
-    second: '2-digit'
-  }).format(new Date(ms));
-}
-
 const PLAIN_REPLACEMENTS: Array<[RegExp, string]> = [
   [/\bDSH plugin\b/gi, 'DSH support'],
   [/\bplugins?\b/gi, 'support'],
@@ -454,26 +340,6 @@ export function plainDetail(value: string | null | undefined, limit = 180): stri
   return result;
 }
 
-function sentenceCount(text: string): number {
-  return (text.match(/[^.!?]+[.!?]+/g) ?? []).length;
-}
-
-/** Errors stay within two sentences and always name a next action. */
-export function withNextAction(value: string, fallback = 'Try again.'): string {
-  const detail = plainDetail(value);
-  if (!detail) return fallback;
-  const text = /[.!?]$/.test(detail) ? detail : `${detail}.`;
-  const capitalized = text.charAt(0).toUpperCase() + text.slice(1);
-  if (sentenceCount(capitalized) >= 2) return capitalized;
-  if (
-    /\b(try again|retry|restart|reopen|check|open|finish|contact|update|wait|refresh)\b/i.test(
-      capitalized
-    )
-  )
-    return capitalized;
-  return `${capitalized} ${fallback}`;
-}
-
 export function pairingLabel(state: PairingState): {
   label: string;
   tone: Tone;
@@ -493,7 +359,7 @@ export function formatFingerprint(fingerprint: string): string {
   return fingerprint;
 }
 
-export function formatInvitation(invitation: string): string {
+function formatInvitation(invitation: string): string {
   const compact = invitation.replace(/\s+/g, '');
   if (compact.length > 32 || !/^[A-Za-z0-9-]+$/.test(compact)) return invitation;
   if (compact.includes('-')) return compact.toUpperCase();

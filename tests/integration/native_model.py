@@ -1,0 +1,309 @@
+"""Deterministic loopback model for real DSH integration fixtures."""
+
+import http.server
+import json
+import threading
+
+
+class Model:
+    def __init__(self):
+        self.kind = "text"
+        self.calls = 0
+        self.epoch = 0
+        self.bulk_calls = 120
+        self.started = threading.Event()
+        self.release = threading.Event()
+        self.release.set()
+        owner = self
+
+        class Handler(http.server.BaseHTTPRequestHandler):
+            def log_message(self, *_args):
+                pass
+
+            def do_POST(self):
+                # Request data is consumed privately and never exported or logged.
+                self.rfile.read(int(self.headers.get("Content-Length", "0")))
+                kind = owner.kind
+                owner.calls += 1
+                call = owner.calls
+                owner.started.set()
+                # A provider failure before any stream frame exercises native
+                # retry scheduling; the second call succeeds deterministically.
+                if kind == "retry" and call == 1:
+                    body = json.dumps(
+                        {"error": {"type": "server_error", "message": "fixture"}}
+                    ).encode()
+                    self.send_response(500)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Content-Length", str(len(body)))
+                    self.end_headers()
+                    self.wfile.write(body)
+                    return
+                # A truncated stream settles one abandoned native Attempt.
+                if kind == "attempt-error" and call == 1:
+                    self.send_response(200)
+                    self.send_header("Content-Type", "text/event-stream")
+                    self.end_headers()
+                    self.wfile.write(
+                        b'event: message_start\ndata: {"type": "message_start", "message": '
+                        b'{"id": "native-fixture", "role": "assistant", "type": "message", '
+                        b'"model": "deepseek-flash", "content": []}}\n\n'
+                        b'event: content_block_start\ndata: {"type": "content_block_start", '
+                        b'"index": 0, "content_block": {"type": "text", "text": ""}}\n\n'
+                        b'event: content_block_delta\ndata: {"type": "content_block_delta", '
+                        b'"index": 0, "delta": {"type": "text_delta", "text": "native partial"}}\n\n'
+                    )
+                    self.wfile.flush()
+                    self.close_connection = True
+                    return
+                self.send_response(200)
+                self.send_header("Content-Type", "text/event-stream")
+                self.end_headers()
+
+                def emit(event, **fields):
+                    frame = {"type": event, **fields}
+                    self.wfile.write(
+                        (f"event: {event}\ndata: {json.dumps(frame)}\n\n").encode()
+                    )
+                    self.wfile.flush()
+
+                try:
+                    emit(
+                        "message_start",
+                        message={
+                            "id": "native-fixture",
+                            "role": "assistant",
+                            "type": "message",
+                            "model": "deepseek-flash",
+                            "content": [],
+                            "usage": {"input_tokens": 10, "output_tokens": 0},
+                        },
+                    )
+                    if kind == "bulk-tools" and call % 2 == 1:
+                        # Many concurrent calls in one step build a long, fully
+                        # native history without synthetic events.
+                        for index in range(owner.bulk_calls):
+                            emit(
+                                "content_block_start",
+                                index=index,
+                                content_block={
+                                    "type": "tool_use",
+                                    "id": f"native-bulk-{call}-{index}",
+                                    "name": "native_fixture_bulk",
+                                    "input": {},
+                                },
+                            )
+                        for index in range(owner.bulk_calls):
+                            emit("content_block_stop", index=index)
+                        emit(
+                            "message_delta",
+                            delta={"stop_reason": "tool_use"},
+                            usage={"output_tokens": 3},
+                        )
+                        emit("message_stop")
+                        return
+                    if kind == "reasoning":
+                        # One reasoning block settles before the visible answer.
+                        emit(
+                            "content_block_start",
+                            index=0,
+                            content_block={"type": "thinking", "thinking": "native reasoning "},
+                        )
+                        emit(
+                            "content_block_delta",
+                            index=0,
+                            delta={"type": "thinking_delta", "thinking": "prefix"},
+                        )
+                        emit("content_block_stop", index=0)
+                        emit(
+                            "content_block_start",
+                            index=1,
+                            content_block={"type": "text", "text": ""},
+                        )
+                        emit(
+                            "content_block_delta",
+                            index=1,
+                            delta={"type": "text_delta", "text": "native fixture response"},
+                        )
+                        emit("content_block_stop", index=1)
+                        emit(
+                            "message_delta",
+                            delta={"stop_reason": "end_turn"},
+                            usage={"output_tokens": 3},
+                        )
+                        emit("message_stop")
+                        return
+                    if kind == "interleaved":
+                        # Reasoning and text indices interleave without losing order.
+                        emit(
+                            "content_block_start",
+                            index=0,
+                            content_block={"type": "thinking", "thinking": ""},
+                        )
+                        emit(
+                            "content_block_start",
+                            index=1,
+                            content_block={"type": "text", "text": ""},
+                        )
+                        emit("content_block_delta", index=0, delta={"type": "thinking_delta", "thinking": "native "})
+                        emit("content_block_delta", index=1, delta={"type": "text_delta", "text": "native "})
+                        emit("content_block_delta", index=0, delta={"type": "thinking_delta", "thinking": "reasoning"})
+                        emit("content_block_delta", index=1, delta={"type": "text_delta", "text": "fixture "})
+                        emit("content_block_stop", index=0)
+                        emit("content_block_delta", index=1, delta={"type": "text_delta", "text": "response"})
+                        emit("content_block_stop", index=1)
+                        emit(
+                            "message_delta",
+                            delta={"stop_reason": "end_turn"},
+                            usage={"output_tokens": 3},
+                        )
+                        emit("message_stop")
+                        return
+                    if kind == "tool-parallel" and call == 1:
+                        # Two calls in one step settle independently and out of order.
+                        emit(
+                            "content_block_start",
+                            index=0,
+                            content_block={
+                                "type": "tool_use",
+                                "id": "native-fixture-parallel-a",
+                                "name": "native_fixture_parallel_a",
+                                "input": {},
+                            },
+                        )
+                        emit(
+                            "content_block_start",
+                            index=1,
+                            content_block={
+                                "type": "tool_use",
+                                "id": "native-fixture-parallel-b",
+                                "name": "native_fixture_parallel_b",
+                                "input": {},
+                            },
+                        )
+                        emit("content_block_stop", index=0)
+                        emit("content_block_stop", index=1)
+                        emit(
+                            "message_delta",
+                            delta={"stop_reason": "tool_use"},
+                            usage={"output_tokens": 3},
+                        )
+                        emit("message_stop")
+                        return
+                    if kind == "tool-attachment" and call == 1:
+                        emit(
+                            "content_block_start",
+                            index=0,
+                            content_block={
+                                "type": "tool_use",
+                                "id": "native-fixture-attachment",
+                                "name": "native_fixture_attachment",
+                                "input": {},
+                            },
+                        )
+                        emit("content_block_stop", index=0)
+                        emit(
+                            "message_delta",
+                            delta={"stop_reason": "tool_use"},
+                            usage={"output_tokens": 3},
+                        )
+                        emit("message_stop")
+                        return
+                    if kind == "max-tokens":
+                        emit(
+                            "content_block_start",
+                            index=0,
+                            content_block={"type": "text", "text": ""},
+                        )
+                        emit(
+                            "content_block_delta",
+                            index=0,
+                            delta={"type": "text_delta", "text": "native fixture partial"},
+                        )
+                        emit("content_block_stop", index=0)
+                        emit(
+                            "message_delta",
+                            delta={"stop_reason": "max_tokens"},
+                            usage={"output_tokens": 3},
+                        )
+                        emit("message_stop")
+                        return
+                    if kind in {"tool", "tool-sensitive", "question", "question-long", "question-multiple"} and call == 1:
+                        emit(
+                            "content_block_start",
+                            index=0,
+                            content_block={
+                                "type": "tool_use",
+                                "id": "native-fixture-call",
+                                "name": "ask_user_question" if kind in {"question", "question-long", "question-multiple"} else "native_fixture",
+                                "input": {},
+                            },
+                        )
+                        emit(
+                            "content_block_delta",
+                            index=0,
+                            delta={"type": "input_json_delta", "partial_json": json.dumps({
+                                "questions": ([{"id": "q1", "question": "Fixture question", "multi_select": True, "options": [{"label": "A"}, {"label": "B"}]}, {"id": "q2", "question": "Second fixture", "options": [{"label": "Yes"}, {"label": "No"}]}] if kind == "question-multiple" else [{"id": "q1", "question": "Fixture question", "options": [{"label": "Yes"}, {"label": "No"}]}]),
+                                "timeout": 3 if kind == "question-long" else 1,
+                            }) if kind in {"question", "question-long", "question-multiple"} else (json.dumps({"note": "fork-synthetic-tool-parameter-b4821"}) if kind == "tool-sensitive" else "{}")},
+                        )
+                        reason = "tool_use"
+                    else:
+                        emit(
+                            "content_block_start",
+                            index=0,
+                            content_block={"type": "text", "text": ""},
+                        )
+                        emit(
+                            "content_block_delta",
+                            index=0,
+                            delta={"type": "text_delta", "text": "native "},
+                        )
+                        if not owner.release.wait(timeout=25):
+                            return
+                        emit(
+                            "content_block_delta",
+                            index=0,
+                            delta={"type": "text_delta", "text": "fixture "},
+                        )
+                        emit(
+                            "content_block_delta",
+                            index=0,
+                            delta={
+                                "type": "text_delta",
+                                "text": "x" * 80000 if kind == "large" else "response",
+                            },
+                        )
+                        reason = "end_turn"
+                    emit("content_block_stop", index=0)
+                    emit(
+                        "message_delta",
+                        delta={"stop_reason": reason},
+                        usage={"output_tokens": 3},
+                    )
+                    emit("message_stop")
+                except (BrokenPipeError, ConnectionError):
+                    pass
+
+        self.server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        self.thread = threading.Thread(target=self.server.serve_forever, daemon=True)
+        self.thread.start()
+
+    def plan(self, kind="text", hold=False, bulk_calls=None):
+        self.kind = kind
+        if bulk_calls is not None:
+            self.bulk_calls = bulk_calls
+        if kind == "bulk-tools":
+            self.epoch += 1
+        self.calls = 0
+        self.epoch = 0
+        self.bulk_calls = 120
+        self.started.clear()
+        self.release.clear() if hold else self.release.set()
+
+    def close(self):
+        self.release.set()
+        self.server.shutdown()
+        self.server.server_close()
+        self.thread.join(timeout=5)
+        assert not self.thread.is_alive(), "Local model server did not stop"

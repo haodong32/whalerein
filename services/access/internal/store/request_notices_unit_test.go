@@ -114,44 +114,6 @@ func TestDeviceSessionContextHelpers(t *testing.T) {
 	}
 }
 
-// genericRow fills a full Request scan with zero-like values. It lets the
-// notice-claim cursor be exercised without a database or column-by-column fake.
-type genericRow struct{ now time.Time }
-
-func (r genericRow) Scan(dest ...any) error {
-	for index, field := range dest {
-		switch value := field.(type) {
-		case *string:
-			if index == 0 {
-				*value = "r1"
-			} else {
-				*value = "value"
-			}
-		case *int32:
-			*value = 0
-		case *int:
-			*value = 0
-		case *int64:
-			*value = 0
-		case *uint64:
-			*value = 0
-		case *bool:
-			*value = false
-		case *[]byte:
-			*value = nil
-		case *time.Time:
-			*value = r.now
-		case **time.Time:
-			*value = nil
-		case *float64:
-			*value = 0
-		default:
-			return context.Canceled
-		}
-	}
-	return nil
-}
-
 func TestListAuthorizedHostsPageValidatesAndPages(t *testing.T) {
 	now := time.Unix(1_700_000_000, 0).UTC()
 	db := &fakeDB{t: t, queryFn: func(context.Context, string, ...any) (pgx.Rows, error) {

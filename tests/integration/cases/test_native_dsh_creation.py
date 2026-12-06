@@ -2,6 +2,8 @@
 
 import pytest
 
+from native_app_server import native_app_server
+
 pytestmark = pytest.mark.__getattr__("native-dsh")
 
 
@@ -30,16 +32,20 @@ def test_native_adapter_workspace_attachment_and_failure(scenario, paired_device
     assert scenario.model.calls == 0
 
 
-def test_native_adapter_creation_concurrency_and_restart(scenario):
-    """Native per-ID ordering preserves one blank identity across concurrent claims and a restart."""
+def test_native_adapter_creation_concurrency_and_restart(native_app_server):
+    """Concurrent App Server clients and a cold restart preserve one blank native session identity."""
+    start, create_preferred, _, model = native_app_server
     preferred = "fixture-preferred-identity"
-    result = scenario.request("create-preferred-race", sessionId=preferred)
-    assert len(result) == 2 and all((item.get("identity") or {}).get("session_id") == preferred for item in result)
-    scenario.native.close()
-    scenario.start_native()
-    recovered = scenario.request("create-preferred", sessionId=preferred)
-    assert (recovered.get("identity") or {}).get("session_id") == preferred
-    assert scenario.model.calls == 0
+    with start():
+        created = create_preferred(preferred, 2)
+        assert created["session_ids"] == [preferred, preferred]
+
+    with start():
+        recovered = create_preferred(preferred, 1)
+    assert recovered["session_ids"] == [preferred]
+    assert recovered["profile_id"] == created["profile_id"]
+    assert recovered["incarnation_id"] != created["incarnation_id"]
+    assert model.calls == 0
 
 
 def test_native_adapter_explicit_directory_and_missing_workspace(scenario, paired_device):
@@ -76,18 +82,21 @@ def test_native_cli_production_entry_points(scenario, paired_device):
     assert forked["operation"] == "fork" and forked["session_id"] != child_source
 
 
-def test_native_remote_session_create_and_reuse(scenario, paired_device):
+def test_native_remote_session_create_and_reuse(rust_scenario, rust_paired_device):
     """An isolated CLI creates and reuses a native session, then sends a distinct first prompt."""
-    assert scenario.request("test-enable-create")["enabled"]
+    scenario, paired_device = rust_scenario, rust_paired_device
+    assert scenario.native_sessions() == []
     created = paired_device.call("session", "create", "--host", scenario.host)["lifecycle_receipt"]
     session = created["session_id"]
     assert created["disposition"] == "READY" and scenario.model.calls == 0
+    native_before = scenario.only_native_session()
     reused = paired_device.call("session", "create", "--host", scenario.host, "--session-id", session)["lifecycle_receipt"]
     assert reused["session_id"] == session
+    assert scenario.only_native_session() == native_before
     assert any(item["session_id"] == session for item in paired_device.sessions(scenario.host))
     scenario.model.plan()
     assert paired_device.send_confirmed(session, "synthetic fixture", delivery="start-if-idle")['status'] == 'succeeded'
-    scenario.wait_idle(session)
+    assert len(scenario.wait_for_assistant(native_before)) == 1
     assert scenario.model.calls == 1
 
 

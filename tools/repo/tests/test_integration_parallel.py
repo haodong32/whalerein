@@ -211,6 +211,12 @@ def test_linux_leaves_are_a_partition_and_require_only_their_products():
     )
     assert "storage-tests" not in selected_artifacts("protocol")
     assert selected_artifacts("storage") == ("storage-tests",)
+    for leaf in ("chain", "transport", "native-dsh"):
+        artifacts = selected_artifacts(leaf)
+        assert "dsh-host" in artifacts
+        assert "target/debug/examples/relay_host" in integration._expected_paths(
+            tuple(artifact for artifact in artifacts if artifact != "node-dependencies")
+        )
 
 
 def test_parallel_has_one_build_and_exact_cover(worktree):

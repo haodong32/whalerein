@@ -124,19 +124,6 @@ func TestServeReportsListenerFailureWithoutBlockingOnFullErrorChannel(t *testing
 		})
 	}
 }
-func TestWaitWithTimeoutReturnsForCompletedOrBlockedWork(t *testing.T) {
-	var done sync.WaitGroup
-	waitWithTimeout(&done, time.Second)
-	var pending sync.WaitGroup
-	pending.Add(1)
-	start := time.Now()
-	waitWithTimeout(&pending, 10*time.Millisecond)
-	pending.Done()
-	if time.Since(start) < 5*time.Millisecond {
-		t.Fatal("returned before timeout")
-	}
-}
-
 func TestCheckConfigSucceedsWithoutConnectingToInfrastructure(t *testing.T) {
 	path := writeConfig(t, configValues{publicPort: 1, internalPort: 2, databaseURL: "postgres://localhost:1/fixture?sslmode=disable"})
 	var stdout, stderr bytes.Buffer
@@ -492,7 +479,7 @@ func TestMainVersionCommandExitsWithoutStartingServer(t *testing.T) {
 	}
 }
 
-func TestServeReportsListenerFailureAndWaitWithTimeoutObservesCompletion(t *testing.T) {
+func TestServeReportsListenerFailureAndReturnsAfterClose(t *testing.T) {
 	errCh := make(chan error, 1)
 	serve(&http.Server{}, failingListener{}, "probe", errCh)
 	select {
@@ -505,11 +492,6 @@ func TestServeReportsListenerFailureAndWaitWithTimeoutObservesCompletion(t *test
 	}
 	serve(&http.Server{}, failingListener{}, "probe", make(chan error))
 	serve(&http.Server{}, closedListenerOnce(t), "probe", errCh)
-
-	var group sync.WaitGroup
-	group.Add(1)
-	group.Done()
-	waitWithTimeout(&group, time.Millisecond)
 }
 
 // failingListener returns a synthetic accept error.

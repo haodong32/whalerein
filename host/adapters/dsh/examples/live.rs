@@ -65,6 +65,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .connection
         .create_session(whalerein_hub::CreateRequest {
             request_id: "live-create".into(),
+            preferred_session: None,
             cwd: Some("/tmp".into()),
             workspace: None,
             preset: None,
