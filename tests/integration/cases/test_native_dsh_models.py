@@ -9,6 +9,7 @@ import pytest
 
 from environment import Device, http, wait
 from native_app_server import native_app_server
+from native_question_helpers import guarded_answer_args, question_tool_result, start_tool_question
 
 pytestmark = pytest.mark.__getattr__("native-dsh")
 
@@ -210,32 +211,33 @@ def test_native_remote_model_revoked_device_cannot_reach_source(
     assert _model_facts(scenario) == before
 
 
-def test_native_remote_model_selection_preserves_open_question(scenario, paired_device):
+@pytest.mark.timed_questions
+@pytest.mark.source_question_probe
+def test_native_remote_model_selection_preserves_open_question(rust_scenario, rust_paired_device, rust_session_id):
     """A remote native model selection preserves a pending question without answering it."""
-    session = scenario.create()
-    assert scenario.request("test-enable-gx")["enabled"]
-    assert scenario.request("question-enable-remote-fixture")["enabled"]
-    assert scenario.request("question-start-remote-fixture", sessionId=session)["started"]
-    paired_device.sessions(scenario.host)
-    before = paired_device.call("session", "question", "list", "--session", session)["batches"]
-    assert len(before) == 1 and before[0]["phase"] == "QUESTION_OPEN"
-    catalog = paired_device.call("session", "models", "--host", scenario.host)
-    group = next(group for group in catalog["groups"] if group["models"])
-    receipt = paired_device.call("session", "model", "set", "--session", session,
-                                 "--provider", group["id"], "--model", group["models"][0]["id"])
-    assert receipt["status"] == "succeeded"
-    after = paired_device.call("session", "question", "list", "--session", session)["batches"]
-    assert len(after) == 1
-    assert (after[0]["batch_id"], after[0]["source_epoch"], after[0]["digest"], after[0]["phase"]) == (
-        before[0]["batch_id"], before[0]["source_epoch"], before[0]["digest"], before[0]["phase"])
-    answer = scenario.directory / "model-question-answer.json"
-    answer.write_text(json.dumps({"answers": [{"id": "q1", "selected": ["Yes"]}]}))
-    batch = after[0]
-    settled = paired_device.call("session", "question", "answer", "--session", session, "--batch", batch["batch_id"],
-        "--epoch", batch["source_epoch"], "--version", str(batch["version"]), "--digest", batch["digest"],
-        "--phase", batch["phase"], "--input", str(answer))
-    assert settled["question_receipt"]["phase"] == "QUESTION_SETTLED"
-    assert scenario.request("question-result-remote-fixture", sessionId=session) == {"selected": "Yes", "pending": False}
+    scenario, device, session = rust_scenario, rust_paired_device, rust_session_id
+    native = scenario.only_native_session()
+    try:
+        before = start_tool_question(scenario, device, session, native, "open")
+        selection = _alternative_native_model(scenario.request)
+        receipt = device.call(
+            "session", "model", "set", session,
+            "--provider", selection["provider"], "--model", selection["model"],
+        )
+        assert receipt["status"] == "succeeded"
+        assert receipt["model_selection"]["selected"]["model"] == selection["model"]
+        after, = device.call("session", "question", "list", session)["batches"]
+        for field in ("batch_id", "source_epoch", "digest", "version", "phase"):
+            assert after[field] == before[field]
+        assert after["answerable"]
+        answer = scenario.directory / "model-question-answer.json"
+        answer.write_text(json.dumps({"answers": [{"id": "q1", "selected": ["Yes"]}]}), encoding="utf-8")
+        settled = device.call(*guarded_answer_args(session, after, answer))
+        assert settled["question_receipt"]["phase"] == "QUESTION_SETTLED"
+        assert question_tool_result(scenario, native)["answers"] == [{"id": "q1", "selected": ["Yes"]}]
+        assert scenario.request("question.list", session_id=native)["items"] == []
+    finally:
+        scenario.model.release.set()
 
 
 @pytest.mark.source_approval_probe

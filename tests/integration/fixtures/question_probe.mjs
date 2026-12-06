@@ -1,7 +1,8 @@
 // Submit native questions with a local provider that stays active until the
 // App Server resolves the question or aborts the original caller.
-import { appendFileSync, existsSync, readFileSync, unlinkSync, writeFileSync } from 'node:fs';
+import { appendFileSync, existsSync, readFileSync, realpathSync, unlinkSync, writeFileSync } from 'node:fs';
 import { setTimeout as delay } from 'node:timers/promises';
+import { createRequire } from 'node:module';
 
 export const name = 'whalerein-question-probe';
 export const inject = ['sessionController', 'agents', 'userQuestions'];
@@ -140,7 +141,29 @@ export function apply(ctx) {
         question.intent = shape === 'approval-custom' ? { kind: 'approval', approve: 'Yes', reject: 'No' } : undefined;
       }
       const request = { agent, signal: stop.signal, questions: prompts ?? [question] };
-      void ctx.userQuestions.ask(request).then(result => complete(result.answers), () => complete());
+      if (kind === 'timed') {
+        // This fixture is the independent caller. Record its native call and
+        // accepted answer so the App Server can require durable settlement.
+        const installed = createRequire(realpathSync(process.argv[1]));
+        const { createUserMessage } = await import(installed.resolve('@deepseek-ai/dsh-llm'));
+        const callId = 'fixture-independent-question';
+        const { turn, step } = agent.phase;
+        agent.session.append('tool/call', {
+          callId, turn, step, name: 'ask_user_question',
+          arguments: JSON.stringify({ questions: request.questions }),
+        });
+        void ctx.userQuestions.askTimed(request, callId, 45_000).then(result => {
+          if (result.answers) {
+            agent.session.append('user/message', createUserMessage({
+              source: { kind: 'user-question-reply', callId, outcome: 'answered' },
+              content: [{ type: 'text', text: JSON.stringify({ answers: result.answers }) }],
+            }));
+          }
+          complete(result.answers);
+        }, () => complete());
+      } else {
+        void ctx.userQuestions.ask(request).then(result => complete(result.answers), () => complete());
+      }
     }
     return state.apply(this, args);
   };

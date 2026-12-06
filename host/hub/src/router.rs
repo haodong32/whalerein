@@ -2000,6 +2000,12 @@ impl Hub {
                 });
             }
         };
+        let pending_interrupt_answers = match (&operation.kind, &session_public) {
+            (OperationKind::Interrupt, Some(session)) => {
+                self.open_answers.in_session(&authority, session)
+            }
+            _ => Vec::new(),
+        };
         let deadline = self.isolation.deadline(operation.deadline_ms);
         let outcome = match (&operation.payload, resolved.session.as_ref()) {
             (OperationPayload::BatchQuestion(answer), Some(session)) => {
@@ -2031,6 +2037,9 @@ impl Hub {
                 }
             }
         };
+        if !pending_interrupt_answers.is_empty() && outcome.state() == JournalState::Confirmed {
+            self.open_answers.cancel_snapshot(pending_interrupt_answers);
+        }
         drop(permit);
         let receipt = self.finish_native(
             &authority,

@@ -31,6 +31,27 @@ impl OpenAnswers {
         self.entries().retain(|key, _| !matches(key));
     }
 
+    /// Snapshot claims submitted before interrupt dispatch so a later answer
+    /// for the same session cannot be cancelled by the earlier interrupt.
+    pub(super) fn in_session(
+        &self,
+        authority: &str,
+        session: &PublicSessionId,
+    ) -> Vec<OpenAnswerKey> {
+        self.entries()
+            .keys()
+            .filter(|key| key.authority == authority && key.session == session.as_str())
+            .cloned()
+            .collect()
+    }
+
+    pub(super) fn cancel_snapshot(&self, keys: Vec<OpenAnswerKey>) {
+        let mut entries = self.entries();
+        for key in keys {
+            entries.remove(&key);
+        }
+    }
+
     fn track(&self, key: OpenAnswerKey) -> (OpenAnswer<'_>, oneshot::Receiver<()>) {
         let (send, receive) = oneshot::channel();
         self.entries().insert(key.clone(), send);
@@ -418,4 +439,36 @@ pub(super) fn question_outcome(
         })
         .expect("serializable question receipt"),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio::sync::oneshot::error::TryRecvError;
+
+    #[test]
+    fn interrupt_snapshot_only_cancels_the_existing_answers_in_its_session() {
+        let answers = OpenAnswers::default();
+        let target = PublicSessionId::generate();
+        let other = PublicSessionId::generate();
+        let key = |authority: &str, session: &PublicSessionId, command: &str| OpenAnswerKey {
+            authority: authority.into(),
+            grant: "grant".into(),
+            session: session.as_str().into(),
+            command: command.into(),
+        };
+
+        let (_open, mut first) = answers.track(key("current", &target, "in-flight"));
+        let (_other, mut other_session) = answers.track(key("current", &other, "outside-session"));
+        let (_external, mut other_authority) =
+            answers.track(key("external", &target, "outside-authority"));
+        let interrupted = answers.in_session("current", &target);
+        let (_late, mut late) = answers.track(key("current", &target, "later"));
+
+        answers.cancel_snapshot(interrupted);
+        assert_eq!(first.try_recv(), Err(TryRecvError::Closed));
+        assert_eq!(late.try_recv(), Err(TryRecvError::Empty));
+        assert_eq!(other_session.try_recv(), Err(TryRecvError::Empty));
+        assert_eq!(other_authority.try_recv(), Err(TryRecvError::Empty));
+    }
 }

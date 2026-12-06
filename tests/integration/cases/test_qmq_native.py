@@ -7,6 +7,7 @@ import subprocess
 import pytest
 
 from environment import ROOT, wait
+from native_question_helpers import guarded_answer_args
 
 pytestmark = pytest.mark.__getattr__("native-dsh")
 
@@ -28,53 +29,53 @@ def _answer_file(scenario, name="qmq-native-answer.json"):
     return path
 
 
+@pytest.mark.timed_questions
+@pytest.mark.source_question_probe
 @pytest.mark.description("A native interrupt during an open answer releases the claim so a later answer settles.")
-def test_native_interrupt_releases_an_open_question_claim(scenario, paired_device):
-    session = scenario.create()
-    paired_device.sessions(scenario.host)
-    assert scenario.request("question-enable-remote-fixture")["enabled"]
-    assert scenario.request("question-start-remote-fixture", sessionId=session)["started"]
-    batch = None
-
-    def capture_open_question():
-        nonlocal batch
-        batches = paired_device.call("session", "question", "list", "--session", session)["batches"]
-        if len(batches) != 1 or batches[0]["phase"] != "QUESTION_OPEN" or not batches[0]["answerable"]:
-            return False
-        if batch is not None and batches[0]["batch_id"] != batch["batch_id"]:
-            return False
-        batch = batches[0]
-        return True
-
-    wait(capture_open_question, timeout=15, process=scenario.native)
-    answer = _answer_file(scenario)
-    # Hold the native claim so the interrupt lands while the answer is in flight.
-    assert scenario.request("gx-hold-question-claim")["armed"]
-    process = _cli(paired_device, "session", "question", "answer", "--session", session, "--batch", batch["batch_id"],
-        "--epoch", batch["source_epoch"], "--version", str(batch["version"]), "--digest", batch["digest"],
-        "--phase", batch["phase"], "--input", str(answer))
+def test_native_interrupt_releases_an_open_question_claim(rust_scenario, rust_paired_device, rust_session_id):
+    scenario, device, session = rust_scenario, rust_paired_device, rust_session_id
+    native = scenario.only_native_session()
+    source = scenario.directory / "source"
+    hold = source / "question-probe.hold-claim"
+    held = source / "question-probe.claim-held"
+    facts = source / "question-probe.facts"
+    scenario.model.plan(hold=True)
+    process = None
     try:
-        wait(lambda: scenario.request("gx-held-question-status")["entered"], timeout=15, process=scenario.native)
-        paired_device.interrupt(session)
-        assert scenario.request("gx-release-question-claim")["released"]
-        assert scenario.request("gx-reset-question-claim")["reset"]
-        output, error = process.communicate(timeout=30)
-        # The interrupted answer is definitive (conflict) or unconfirmed; it
-        # must never look like the question stayed permanently busy.
-        assert process.returncode in (7, 8), (process.returncode, output, error)
-        # The interrupt releases the claim on the original native question.
-        # Re-read its authoritative guard before answering that same batch.
-        wait(capture_open_question, timeout=15, process=scenario.native)
-        receipt = paired_device.call("session", "question", "answer", "--session", session, "--batch", batch["batch_id"],
-            "--epoch", batch["source_epoch"], "--version", str(batch["version"]), "--digest", batch["digest"],
-            "--phase", batch["phase"], "--input", str(answer))
+        device.send_confirmed(session, "synthetic running turn", delivery="start-if-idle")
+        assert scenario.model.started.wait(timeout=15)
+        (source / "question-probe.ask").write_text(json.dumps({
+            "kind": "timed", "prompts": [{"id": "q1", "question": "Fixture", "options": [{"label": "Yes"}]}],
+        }), encoding="utf-8")
+        scenario.request("session.state", session_id=native)
+        wait(lambda: scenario.request("question.list", session_id=native)["items"], timeout=12)
+        batch, = device.call("session", "question", "list", session)["batches"]
+        assert batch["phase"] == "QUESTION_OPEN" and batch["answerable"]
+        answer = _answer_file(scenario)
+        hold.touch(exist_ok=False)
+        process = _cli(device, *guarded_answer_args(session, batch, answer))
+        wait(held.is_file, timeout=15)
+        assert device.interrupt(session)["status"] == "succeeded"
+        # Release must come from interrupt cancellation while the probe still
+        # holds the answer before it can settle normally.
+        wait(lambda: not held.exists(), timeout=15)
+        output, _ = process.communicate(timeout=20)
+        assert process.returncode in (7, 8)
+        assert json.loads(output.splitlines()[-1])["error"]["code"] in {"unknown", "conflict"}
+        assert not facts.exists()
+        hold.unlink()
+        current, = device.call("session", "question", "list", session)["batches"]
+        assert current["batch_id"] == batch["batch_id"] and current["answerable"]
+        receipt = device.call(*guarded_answer_args(session, current, answer))
         assert receipt["question_receipt"]["phase"] == "QUESTION_SETTLED"
-        assert scenario.request("question-result-remote-fixture", sessionId=session) == {"selected": "Yes", "pending": False}
+        wait(facts.is_file, timeout=10)
+        assert json.loads(facts.read_text(encoding="utf-8"))["selected"] == "Yes"
     finally:
-        if process.poll() is None:
+        hold.unlink(missing_ok=True)
+        if process is not None and process.poll() is None:
             process.kill()
-        try: scenario.request("gx-reset-question-claim")
-        except Exception: pass
+            process.communicate(timeout=5)
+        scenario.model.release.set()
 
 
 @pytest.mark.description("The next native turn after model set reports the selected model as used.")
