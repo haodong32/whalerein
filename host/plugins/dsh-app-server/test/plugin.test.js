@@ -33,7 +33,7 @@ async function cordisFixture(t, services = {}) {
     else process.env.DSH_APP_SERVER_RUN_DIR = env
     await dispose?.()
   })
-  return { context, runtime, callbacks, start: () => apply(context), dispose: () => dispose() }
+  return { context, runtime, callbacks, start: config => apply(context, config), dispose: () => dispose() }
 }
 
 async function initialize(runtime) {
@@ -87,4 +87,13 @@ test('waits for Cordis startup and disposes a deferred launch', POSIX, async t =
   ready()
   await delay(10)
   await assert.rejects(readdir(app.runtime), { code: 'ENOENT' })
+})
+
+test('delegates to the local approval chain without an App Server claim', POSIX, async t => {
+  const app = await cordisFixture(t, { approval: { request() {} } })
+  assert.throws(() => app.start({ approvalMode: 'invalid' }), RangeError)
+  await app.start({ approvalMode: 'delegate' })
+  assert.equal(app.callbacks.has('approval/request'), false)
+  const identity = await initialize(app.runtime)
+  assert.ok(identity.capabilities.every(name => !name.startsWith('approval')))
 })

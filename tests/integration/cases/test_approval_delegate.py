@@ -1,48 +1,41 @@
-"""APPR-20: claim versus delegate capability advertisement.
-
-In delegate mode the native approval stays in the local DSH UI, so the Host has
-no remote approval surface to offer. It must not advertise approvals and must
-never claim or forward a remote decision.
-"""
+"""APPR-20: a delegated approval stays with the local DSH approver."""
 
 import pytest
 
-from journey_helpers import restart_plugin, wait_online
+from environment import wait
 
 pytestmark = pytest.mark.chain
 
 
-def _resolve(device, approval, decision="approve"):
-    return device.invoke(
-        "session", "approval", decision,
-        "--request",
-        approval["approval_id"],
-        "--digest",
-        approval["digest"],
-        "--version",
-        str(approval["version"]),
-        success=False,
-    )
-
-
+@pytest.mark.source_approval_probe(delegate=True)
 @pytest.mark.description(
     "In delegate mode the Host advertises no approvals and a remote decision exits 8 without reaching the native approval."
 )
-def test_delegate_mode_withholds_approval_advertisement(scenario, paired_device):
-    restart_plugin(scenario, extra_env={"WHALEREIN_APPROVAL_MODE": "delegate"})
-    wait_online(paired_device, scenario.host)
-    device = paired_device
-    session = scenario.dsh.create_session()
-    row = next(
-        row for row in device.sessions(scenario.host) if row["session_id"] == session
-    )
+def test_delegate_mode_withholds_approval_advertisement(
+    rust_scenario, rust_paired_device, rust_session_id
+):
+    scenario, device, session = rust_scenario, rust_paired_device, rust_session_id
+    native_id = scenario.only_native_session()
+    row, = device.sessions(scenario.host)
+    assert row["session_id"] == session
     assert row["source_capabilities"]["approvals"] is False
 
-    pending = scenario.dsh.request_approval(session)
+    scenario.model.plan("tool")
+    device.send_confirmed(session, "synthetic delegated turn", delivery="start-if-idle")
+    local_pending = scenario.directory / "source" / "local-approval"
+    wait(local_pending.is_file, timeout=15, process=scenario.source_process)
     assert device.approvals(session) == []
-    before = scenario.dsh.process.control("gx_effect_counts")["resolveApproval"]
-    code, values = _resolve(device, pending)
-    assert code == 8
-    assert values[-1]["error"]["code"] == "approval_unavailable"
-    assert scenario.dsh.process.control("gx_effect_counts")["resolveApproval"] == before
-    assert scenario.dsh.approval(pending["approval_id"])["state"] == "pending"
+    # The local approver holds the request and the Host never minted a card.
+    code, values = device.invoke(
+        "session", "approval", "approve", "f" * 32,
+        "--digest", "00" * 32, "--version", "1", success=False,
+    )
+    assert code == 8 and values[-1]["error"]["code"] == "approval_unavailable"
+    assert scenario.approval_facts() == []
+    assert local_pending.is_file()
+    assert scenario.request("session.state", session_id=native_id)["state"]["running"]
+
+    device.interrupt(session)
+    scenario.wait_for_idle(native_id)
+    assert not local_pending.is_file()
+    assert scenario.approval_facts() == [{"decision": "cancelled", "effect": False}]

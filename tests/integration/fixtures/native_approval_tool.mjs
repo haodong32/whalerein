@@ -1,5 +1,5 @@
 // Record only the native decision and whether the protected fixture ran.
-import { appendFileSync, writeFileSync } from 'node:fs';
+import { appendFileSync, rmSync, writeFileSync } from 'node:fs';
 
 export const name = 'whalerein-native-approval-tool';
 export const inject = ['tools', 'approval'];
@@ -7,6 +7,22 @@ export const inject = ['tools', 'approval'];
 export function apply(ctx) {
   const facts = process.env.WHALEREIN_FIXTURE_APPROVAL_FACTS;
   writeFileSync(facts, '', { mode: 0o600 });
+  const local = process.env.WHALEREIN_FIXTURE_LOCAL_APPROVAL;
+  if (local) {
+    // Play only the local approver. The signal keeps this held decision tied
+    // to the actual DSH turn when a test interrupts or stops the source.
+    ctx.on('approval/request', (request, next) => {
+      if (request.toolName !== 'native_fixture') return next();
+      if (request.signal.aborted) return 'cancelled';
+      return new Promise(resolve => {
+        writeFileSync(local, '', { mode: 0o600 });
+        request.signal.addEventListener('abort', () => {
+          rmSync(local, { force: true });
+          resolve('cancelled');
+        }, { once: true });
+      });
+    }, { global: true, prepend: true });
+  }
   return ctx.tools.register({
     name: 'native_fixture',
     description: 'Run the isolated approval fixture.',

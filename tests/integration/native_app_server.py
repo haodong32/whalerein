@@ -72,9 +72,15 @@ def app_server(tmp_path, *, observe_source=False, fork_probe=False, approval_pro
             if approval_probe.get("long_reason"):
                 environment["WHALEREIN_FIXTURE_LONG_APPROVAL_REASON"] = "1"
             add_fixture("whalerein-native-approval-tool", "native_approval_tool.mjs")
+            config = {}
             if ttl_ms := approval_probe.get("ttl_ms"):
+                config["approvalTtlMs"] = ttl_ms
+            if approval_probe.get("delegate"):
+                config["approvalMode"] = "delegate"
+                environment["WHALEREIN_FIXTURE_LOCAL_APPROVAL"] = str(tmp_path / "local-approval")
+            if config:
                 with patch.open("a", encoding="utf-8") as overlay:
-                    overlay.write(f"- id: dsh-app-server\n  config:\n    approvalTtlMs: {ttl_ms}\n")
+                    overlay.write(f"- id: dsh-app-server\n  config: {json.dumps(config)}\n")
         env = {**os.environ, **environment}
         installed = subprocess.run(
             [DSH, "plugin", "--profile", "web", "add", str(BUNDLE)],
