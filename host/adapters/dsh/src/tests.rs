@@ -514,6 +514,17 @@ async fn socket_rpc_round_trip_and_mutation_fences() {
         .unwrap();
     assert_eq!(created.native_id.0, "created");
 
+    assert_eq!(
+        connection
+            .execute(NativeCommand::Fork {
+                session: session.clone(),
+                from_turn: Some(NativeTurnId("2".into())),
+            })
+            .await
+            .unwrap(),
+        whalerein_hub::ExecutionOutcome::Confirmed(whalerein_hub::Receipt::new("forked")),
+    );
+
     let commands = [
         NativeCommand::Send {
             request_id: "send".into(),
@@ -526,10 +537,6 @@ async fn socket_rpc_round_trip_and_mutation_fences() {
         NativeCommand::Interrupt {
             session: session.clone(),
             turn: Some(NativeTurnId("2".into())),
-        },
-        NativeCommand::Fork {
-            session: session.clone(),
-            from_turn: Some(NativeTurnId("2".into())),
         },
         NativeCommand::SetModel {
             session: session.clone(),

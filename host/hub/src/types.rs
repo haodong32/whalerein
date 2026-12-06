@@ -595,6 +595,8 @@ pub enum NativeCommand {
         session: NativeSessionId,
         turn: Option<NativeTurnId>,
     },
+    /// A confirmed fork must return the child's exact native session ID in
+    /// `Receipt::native_receipt` so the Hub can register and route to it.
     Fork {
         session: NativeSessionId,
         from_turn: Option<NativeTurnId>,

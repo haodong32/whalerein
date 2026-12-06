@@ -689,7 +689,7 @@ impl AgentConnection for DshConnection {
         };
         Ok(match method {
             "session.fork" => match required_str(&value, "session_id") {
-                Ok(child) => confirm(format!("fork:{child}")),
+                Ok(child) => confirm(child),
                 Err(_) => uncertain("DSH did not identify the resulting fork"),
             },
             "model.select" => {
