@@ -55,7 +55,6 @@ export function apply(ctx) {
     let gxHeldContinued = null
     let gxStaleWait = null
     let replayCommitCounter
-let channelQueueBarrier = null
     let deliveryPromptReplacement = null
     let deliveryServiceReplacement = null
     let deliveryManifestMutation = null
@@ -1186,23 +1185,6 @@ let channelQueueBarrier = null
             await host().adapter.sendUserMessage(sessionId, 'pending fixture')
             return {accepted:true}
           }
-          if (method === 'arm-channel-queue-barrier') {
-            const adapter=host().adapter
-            const beforeNative=config?.phase === 'pre-native'
-            const key=beforeNative ? 'readPendingQueue' : 'updatePendingQueue'
-            const original=adapter[key].bind(adapter)
-            const barrier={entered:false}
-            barrier.promise=new Promise(resolve=>{barrier.release=resolve})
-            channelQueueBarrier=barrier
-            adapter[key]=async (...args)=>{
-              adapter[key]=original
-              if (!beforeNative) { const result=await original(...args);barrier.entered=true;await barrier.promise;return result }
-              barrier.entered=true;await barrier.promise;return original(...args)
-            }
-            return {armed:true}
-          }
-          if (method === 'channel-queue-barrier') return {entered:channelQueueBarrier?.entered===true}
-          if (method === 'release-channel-queue-barrier') { channelQueueBarrier?.release();return {released:true} }
           if (method === 'gx-fail-session-list') { const a=host().adapter; gxOriginalSessionList=a.listSessions; a.listSessions=async()=>{throw new Error('synthetic source unavailable')}; return {armed:true} }
           if (method === 'gx-restore-session-list') { if(gxOriginalSessionList){host().adapter.listSessions=gxOriginalSessionList;gxOriginalSessionList=null};return {restored:true} }
           if (method === 'gx-enable-multihost-queue') { host().adapter.config.pendingQueueEnabled = true; return {enabled:true} }
@@ -1223,13 +1205,6 @@ let channelQueueBarrier = null
           if (method === 'gx-release-pair-commit-result') { const state=gxHeldPairCommitResult;if(!state)throw new Error('not armed');state.access.publishResult=state.publish;state.release.resolve();gxHeldPairCommitResult=null;return {released:true} }
           if (method === 'gx-revoke-host-grant') { await pairing.revoke(deviceId); return {revoked:true} }
           if (method === 'channel-revoke-peer') { const result=host().security.forgetPairedDevice(deviceId);return {revoked:Boolean(result?.applied?.includes(deviceId))} }
-          if (method === 'arm-queue-receipt-loss') {
-            const adapter=host().adapter
-            const original=adapter.updatePendingQueue.bind(adapter)
-            adapter.updatePendingQueue=async (...args)=>{adapter.updatePendingQueue=original;await original(...args);throw new Error('synthetic receipt loss')}
-            return {armed:true}
-          }
-          if (method === 'queue-native-ids') { const state=await ctx.sessionController.state({sessionId},signal);return {ids:(state.queue ?? []).map(item=>item.id)} }
           if (method === 'queue-context-add') {
             const agent = ctx.agents.get(sessionId)
             if (!agent) throw new Error('agent unavailable')
