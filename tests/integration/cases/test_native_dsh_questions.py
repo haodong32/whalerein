@@ -374,6 +374,9 @@ def test_native_question_open_race_probe(winner, rust_scenario, rust_paired_devi
                 assert winner == "cancel"
                 assert device.interrupt(session)["status"] == "succeeded"
                 scenario.wait_for_idle(native)
+                history = scenario.request("session.history", session_id=native)["events"]
+                [result] = [event["data"] for event in history if event["type"] == "tool/result"]
+                assert result["error"]["code"] == "ASK_ABORTED"
                 code, result = device.invoke(*args, success=False)
                 assert code == 8 and result[-1]["error"]["code"] == "conflict"
 
@@ -384,7 +387,7 @@ def test_native_question_open_race_probe(winner, rust_scenario, rust_paired_devi
         elif winner in {"remote", "disconnect"}:
             assert events == ["acquired", "released"]
         else:
-            assert events.count("acquired") == events.count("released")
+            assert events.count("acquired") == events.count("released") >= 1
         if winner != "expiry":
             assert scenario.request("question.list", session_id=native)["items"] == []
     finally:
