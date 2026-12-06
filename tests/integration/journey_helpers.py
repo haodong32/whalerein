@@ -156,7 +156,7 @@ class PairingInterruption:
     opportunity by discarding each STATUS request before it reaches Access.
     """
 
-    def __init__(self, drop_at=None, listen_port=0, upstream_port=18080):
+    def __init__(self, drop_at=None, listen_port=0, upstream_port=18080, *, observe_request=None):
         self.drop_at = drop_at
         self.upstream_port = upstream_port
         self.lost = threading.Event()
@@ -185,6 +185,8 @@ class PairingInterruption:
                         except ValueError:
                             pass
                     phase = claim.get("phase")
+                    if observe_request is not None:
+                        observe_request(self.command, self.path, body, self.headers)
                     if owner.drop_at == "status" and phase == "PAIRING_PHASE_STATUS":
                         owner.blocked_claim = claim["claimId"]
                         owner.lost.set()

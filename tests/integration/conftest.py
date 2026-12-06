@@ -516,8 +516,20 @@ def rust_scenario(tmp_path, broker_control, shared_broker, request):
 
 
 @pytest.fixture
-def rust_paired_device(rust_scenario):
-    return rust_scenario.pair()
+def rust_paired_device(rust_scenario, request):
+    if request.node.get_closest_marker("capture_delivery_replay") is None:
+        yield rust_scenario.pair()
+        return
+
+    from native_delivery_receipt_helpers import DeliveryReplay
+
+    replay = DeliveryReplay(rust_scenario.host)
+    rust_scenario.delivery_replay = replay
+    try:
+        invitation = replay.proxy.route(rust_scenario.create_invitation()["pairingUri"])
+        yield rust_scenario.pair(invitation=invitation)
+    finally:
+        replay.proxy.close()
 
 
 @pytest.fixture

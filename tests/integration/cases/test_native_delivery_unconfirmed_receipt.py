@@ -6,6 +6,7 @@ from native_delivery_receipt_helpers import assert_unconfirmed_delivery_recovery
 pytestmark = pytest.mark.__getattr__("native-dsh")
 
 
+@pytest.mark.capture_delivery_replay
 @pytest.mark.source_prompt_receipt
 @pytest.mark.parametrize("kind", [
     pytest.param("missing", marks=pytest.mark.description(

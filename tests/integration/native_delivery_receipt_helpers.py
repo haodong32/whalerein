@@ -1,10 +1,43 @@
 """Check that an unconfirmed native admission cannot cause a second prompt."""
 
+import json
 import sqlite3
+import time
 from contextlib import closing
+from threading import Lock
 from uuid import uuid4
 
+from environment import http
+from journey_helpers import PairingInterruption
 from native_queue_helpers import native_user_messages
+
+
+class DeliveryReplay:
+    """Capture the wire envelope in memory so replay uses the paired device credential."""
+
+    def __init__(self, host):
+        self.path = f"/v1/hosts/{host}/requests"
+        self.requests = {}
+        self.lock = Lock()
+        self.proxy = PairingInterruption(observe_request=self._capture)
+
+    def _capture(self, method, path, body, headers):
+        if method != "POST" or path != self.path:
+            return
+        payload = json.loads(body)
+        command = payload.get("commandId")
+        if command:
+            authorization = headers.get("Authorization", "")
+            if not authorization.startswith("Bearer "):
+                raise ValueError("Command replay requires a paired Authorization header")
+            with self.lock:
+                self.requests[command] = (payload, authorization.removeprefix("Bearer "))
+
+    def replay(self, command):
+        with self.lock:
+            original, credential = self.requests[command]
+        copied = {**original, "requestId": uuid4().hex, "expiresAtUnixMs": str(int((time.time() + 60) * 1000))}
+        return http(self.path, copied, credential, return_status=True)
 
 
 def assert_unconfirmed_delivery_recovery(scenario, device, session, kind, *, delivery):
@@ -39,7 +72,7 @@ def assert_unconfirmed_delivery_recovery(scenario, device, session, kind, *, del
     assert_one_native_submission()
     scenario.restart_source()
     assert journal_state() == [("unknown",)]
-    status, replay = scenario.replay_command(device)
+    status, replay = scenario.delivery_replay.replay(command)
     assert status in (200, 202) and replay["commandId"] == command
     code, envelopes = device.invoke("operation", "recover", request, success=False)
     assert code == 7 and envelopes[-1]["error"]["code"] == "unknown"

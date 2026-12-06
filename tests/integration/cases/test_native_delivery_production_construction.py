@@ -40,6 +40,7 @@ def test_native_delivery_production_construction_idle_steer(rust_scenario, rust_
     ]
 
 
+@pytest.mark.capture_delivery_replay
 @pytest.mark.source_prompt_receipt
 @pytest.mark.parametrize("kind", [
     pytest.param("missing", marks=pytest.mark.description(

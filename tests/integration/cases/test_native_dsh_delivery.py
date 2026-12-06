@@ -810,6 +810,7 @@ def test_native_steer_during_abort_targets_next_turn(scenario, paired_device):
     scenario.wait_idle(session)
 
 
+@pytest.mark.capture_delivery_replay
 @pytest.mark.source_prompt_receipt
 def test_native_delivery_unknown_survives_restart(rust_scenario, rust_paired_device, rust_session_id):
     """After native acceptance and a lost reply, restart preserves unknown and does not resubmit."""
@@ -818,6 +819,7 @@ def test_native_delivery_unknown_survives_restart(rust_scenario, rust_paired_dev
     )
 
 
+@pytest.mark.capture_delivery_replay
 def test_native_delivery_receipt_identity_after_restart(rust_scenario, rust_paired_device, rust_session_id):
     """A consumed native request identity and its confirmed Host receipt remain stable after restart."""
     scenario, device, session = rust_scenario, rust_paired_device, rust_session_id
@@ -844,7 +846,7 @@ def test_native_delivery_receipt_identity_after_restart(rust_scenario, rust_pair
     scenario.restart_source()
     assert committed_occurrences() == [occurrence]
     assert journal_receipt() == receipt
-    status, replay = scenario.replay_command(device)
+    status, replay = scenario.delivery_replay.replay(command)
     assert status in (200, 202) and replay["commandId"] == command
     recovered = device.call("operation", "recover", command)["receipt"]
     assert recovered["command_id"] == recovered["delivery_id"] == command
@@ -895,6 +897,7 @@ def test_native_start_if_idle_rejects_local_start_before_observation(rust_scenar
     scenario.wait_for_idle(native)
 
 
+@pytest.mark.capture_delivery_replay
 @pytest.mark.source_prompt_receipt
 def test_native_delivery_unknown_after_completion_race(rust_scenario, rust_paired_device, rust_session_id):
     """A native delivery admitted after completion with a lost receipt remains unknown without replay."""
@@ -928,7 +931,7 @@ def test_native_delivery_unknown_after_completion_race(rust_scenario, rust_paire
         assert first_message["source"]["rpcId"] == first
         command = admitted["source"]["rpcId"]
         assert command != first
-        status, replay = scenario.replay_command(device)
+        status, replay = scenario.delivery_replay.replay(command)
         assert status in (200, 202) and replay["commandId"] == command
         assert [item["source"]["rpcId"] for item in native_user_messages(scenario, native)] == [first, command]
         assert scenario.model.calls == 2
