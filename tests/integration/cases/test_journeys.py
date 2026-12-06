@@ -13,6 +13,7 @@ import time
 import urllib.error
 import urllib.request
 import uuid
+from contextlib import contextmanager
 
 import pytest
 
@@ -20,15 +21,13 @@ from environment import Device, ROOT, wait
 from native_creation_helpers import second_native_host, shared_session_alias
 from native_pairing_helpers import lost_secondary_finish
 from native_question_helpers import native_answer_count, question_tool_result, start_tool_question
-from native_queue_helpers import native_user_messages
+from native_queue_helpers import held_native_queue, native_user_messages
 from native_history_helpers import observe_cached_window, wait_for_cached_window
 
 from journey_helpers import (
     PairingInterruption,
     answer_question,
-    effects,
     host_online,
-    invitation,
     invoke_approval,
     live_grants,
     pending_commands,
@@ -48,10 +47,6 @@ from journey_helpers import (
 )
 
 pytestmark = pytest.mark.chain
-
-
-def _session(scenario):
-    return scenario.dsh.create_session()
 
 
 def _event(value):
@@ -313,123 +308,119 @@ def test_journey_cross_day_cleanup_and_recovery(rust_scenario, rust_paired_devic
 @pytest.mark.description(
     "A plugin upgrade in the middle of a task changes advertised capabilities and still recovers the old command id from the Host journal without replaying it."
 )
-def test_journey_plugin_upgrade_mid_task(scenario, paired_device):
-    """Capabilities change on upgrade; the old command identity is recovered, never replayed."""
-    session = _session(scenario)
-    scenario.dsh.start_running(session)
-    paired_device.send(session, "queued during the long task")
+def test_journey_plugin_upgrade_mid_task(rust_scenario, rust_paired_device, rust_session_id):
+    """A restarted App Server withdraws queue RPCs while the Host keeps the accepted command."""
+    scenario, device, session = rust_scenario, rust_paired_device, rust_session_id
+    command = uuid.uuid4().hex
+    with held_native_queue(scenario, device, session, "queued during the long task") as (native, _):
+        scenario.owner("drop_command_reply", command_id=command)
+        code, values = device.invoke(
+            "session", "send", session, "--detach", "--delivery", "enqueue-after-run",
+            "--operation-id", command, "mid task upgrade command", success=False,
+        )
+        assert code in (0, 7) and values[-1]["data"]["operation_id"] == command
+        wait(lambda: scenario.owner("dropped_command_replies") == 1, timeout=15, process=scenario.plugin)
+        queue = scenario.request("queue.read", session_id=native)
+        assert len(queue["items"]) == 2 and queue["items"][-1]["rpcId"] == command
+        assert any(row["operation_id"] == command for row in device.call("operation", "list")["sends"])
+        # Persist the new source profile while the native task is still held.
+        patch = scenario.directory / "source" / "app-server.yml"
+        with patch.open("a", encoding="utf-8") as settings:
+            settings.write('- id: dsh-app-server\n  config: {"pendingQueueEnabled": false}\n')
 
-    marker = scenario.directory / "plugin" / "gx-drop-terminal"
-    marker.write_text("armed")
-    request_id = uuid.uuid4().hex
-    code, values = paired_device.invoke(
-        "session", "send", session, "--detach", "--operation-id", request_id,
-        "mid task upgrade command", success=False,
-    )
-    assert not marker.exists()
-    assert code in (0, 7)
-    assert values[-1]["data"]["operation_id"] == request_id
-    records = paired_device.call("operation", "list")["sends"]
-    assert any(record["operation_id"] == request_id for record in records)
-    queued_before = scenario.dsh.snapshot(session)["summary"]["queuedPrompts"]
-    assert queued_before == 2
-
-    restart_plugin(scenario, extra_env={"WHALEREIN_PENDING_QUEUE_ENABLED": "false"})
-    wait_online(paired_device, scenario.host)
-
-    listed = next(
-        row for row in paired_device.sessions(scenario.host) if row["session_id"] == session
-    )
-    assert listed["source_capabilities"]["pending_queue_read"] is False
-    code, values = paired_device.invoke(
-        "session", "queue", "list", "--session", session, success=False
-    )
+    scenario.wait_for_idle(native)
+    assert [row["source"]["rpcId"] for row in native_user_messages(scenario, native)].count(command) == 1
+    scenario.restart_source()
+    wait_online(device, scenario.host)
+    session_row, = device.sessions(scenario.host)
+    assert session_row["session_id"] == session
+    assert not session_row["source_capabilities"]["pending_queue_read"]
+    code, values = device.invoke("session", "queue", "list", session, success=False)
     assert code == 9 and values[-1]["error"]["code"] == "unsupported_capability"
 
-    scenario.dsh.process.control("idle", session_id=session)
-    wait(lambda: scenario.dsh.snapshot(session)["summary"]["queuedPrompts"] == 0)
-    queued_before_recovery = scenario.dsh.snapshot(session)["summary"]["queuedPrompts"]
-    before_recovery = effects(scenario, "sendUserMessage")
-    recovered = paired_device.call("operation", "recover", request_id)
-    assert recovered["operation_id"] == request_id
-    assert recovered["receipt"]["command_id"] == request_id
+    before = native_user_messages(scenario, native)
+    recovered = device.call("operation", "recover", command)
+    assert recovered["operation_id"] == recovered["receipt"]["command_id"] == command
     assert recovered["reply"]["state"] == "committed"
-    assert effects(scenario, "sendUserMessage") == before_recovery
-    assert scenario.dsh.snapshot(session)["summary"]["queuedPrompts"] == queued_before_recovery
+    assert native_user_messages(scenario, native) == before
 
 
 # --- JRNY-10 ----------------------------------------------------------------
 
 
+@contextmanager
+def _held_journey_send(scenario, device, session, prompt):
+    """Hold the real DSH prompt before admission so recovery cannot replay it silently."""
+    counters = scenario.directory / "source" / "source-counters"
+    gate = counters.with_suffix(".hold-prompt")
+    gate.touch(exist_ok=False)
+    command = uuid.uuid4().hex
+    process = None
+    try:
+        process = subprocess.Popen(
+            device.args(
+                "session", "send", session, "--delivery", "start-if-idle",
+                "--operation-id", command, "--timeout", "8", prompt,
+            ),
+            cwd=ROOT, env=device.env(), stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE, text=True, start_new_session=True,
+        )
+        wait(lambda: "prompt-held" in counters.read_text().splitlines(), timeout=20, process=scenario.source_process)
+        assert process.poll() is None
+        yield process, command, counters
+    finally:
+        if process is not None and process.poll() is None:
+            process.kill()
+            process.communicate(timeout=5)
+        gate.unlink(missing_ok=True)
+
+
 @pytest.mark.description(
     "An Access upgrade in the middle of pairing and of an in-flight request never leaves a half grant, a false success or a duplicated source call."
 )
-def test_journey_access_upgrade_during_pairing_and_requests(scenario):
-    """An Access restart during pairing or a command is explicit and non-duplicating."""
+@pytest.mark.source_prompt_receipt
+def test_journey_access_upgrade_during_pairing_and_requests(rust_scenario):
+    """The same invitation survives rotation and the interrupted command leaves no native effect."""
+    scenario = rust_scenario
     device = Device(scenario.directory)
     proxy = PairingInterruption(drop_at="hello")
     try:
-        link = invitation(scenario)
-        code, _ = device.invoke("host", "connect", "--invite-stdin", "--yes", stdin_text=proxy.route(link), success=False)
+        link = scenario.create_invitation()["pairingUri"]
+        code, _ = device.invoke(
+            "host", "connect", "--invite-stdin", "--yes", stdin_text=proxy.route(link), success=False,
+        )
         assert code != 0 and proxy.lost.is_set()
         assert row_count(scenario.schema, "grants") == 0
     finally:
         proxy.close()
 
-    # Operator-driven upgrade: rotate the deployment credentials with the restart.
     scenario.env["WHALEREIN_ADMIN_TOKEN"] = uuid.uuid4().hex
     scenario.admin = scenario.env["WHALEREIN_ADMIN_TOKEN"]
     scenario.env["WHALEREIN_HOST_PROVISIONING_TOKEN"] = uuid.uuid4().hex
     restart_access(scenario)
     restart_plugin(scenario)
-
-    # The interrupted invitation was never consumed, so the same link still pairs.
-    device.identity = device.pair(link)
+    scenario.pair_device(device, link)
     assert live_grants(scenario.schema, device.identity["device_id"]) == 1
-    session = _session(scenario)
-    device.sessions(scenario.host)
+    session = device.call("session", "create", "--host", scenario.host)["lifecycle_receipt"]["session_id"]
+    native = scenario.only_native_session()
 
-    scenario.dsh.process.control("hang_next", method_name="sendUserMessage")
-    before = effects(scenario, "sendUserMessage")
-    attempt = subprocess.Popen(
-        [*device.args(),
-            "session", "send", session,
-            "in-flight during upgrade",
-        ],
-        cwd=ROOT,
-        env=device.env(),
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
-        text=True,
-        start_new_session=True,
-    )
-    try:
-        wait(lambda: effects(scenario, "sendUserMessage") == before + 1, timeout=20)
-        # The command reached the Host and is hung at the source; the upgrade starts.
+    with _held_journey_send(scenario, device, session, "in-flight during upgrade") as (attempt, command, counters):
         scenario.access.close()
-        output, _ = attempt.communicate(timeout=40)
+        output, _ = attempt.communicate(timeout=20)
         assert attempt.returncode != 0
-        envelopes = [json.loads(line) for line in output.splitlines() if line.strip()]
-        assert envelopes and envelopes[-1].get("error")
-        assert "reply" not in (envelopes[-1].get("data") or {})
-    finally:
-        if attempt.poll() is None:
-            attempt.kill()
-            attempt.communicate(timeout=5)
+        result = json.loads(output.splitlines()[-1])
+        assert result.get("error") and "reply" not in (result.get("data") or {})
+        scenario.start_access()
+        wait_online(device, scenario.host, timeout=45)
+        scenario.restart_source()
+        wait_online(device, scenario.host)
+        code, values = device.invoke("operation", "recover", command, success=False)
+        assert code == 7 and values[-1]["error"]["code"] == "unknown"
+        assert counters.read_text().splitlines().count("prompt") == 1
+        assert native_user_messages(scenario, native) == []
 
-    assert effects(scenario, "sendUserMessage") == before + 1
-    scenario.start_access()
-    wait_online(device, scenario.host, timeout=45)
-    assert effects(scenario, "sendUserMessage") == before + 1
-    for pending in pending_commands(device):
-        device.invoke("operation", "recover", pending["request_id"], success=False)
-    assert effects(scenario, "sendUserMessage") == before + 1
-
-    # Releasing the hung command requires a Host restart; afterwards a new send works once.
-    restart_plugin(scenario)
-    wait_online(device, scenario.host)
-    device.send_confirmed(session, "after the Access upgrade")
-    assert effects(scenario, "sendUserMessage") == before + 2
+    receipt = device.send_confirmed(session, "after the Access upgrade", delivery="start-if-idle")
+    assert [row["source"]["rpcId"] for row in native_user_messages(scenario, native)] == [receipt["delivery_id"]]
 
 
 # --- JRNY-11 ----------------------------------------------------------------
@@ -554,66 +545,28 @@ def test_journey_overnight_disconnect_and_both_restarts(rust_scenario, rust_pair
 @pytest.mark.description(
     "A CLI killed while its send is in flight is recovered the next day through operation list and operation recover without resending the message."
 )
-def test_journey_cli_crash_then_next_day_recovery(scenario, paired_device):
-    """A crashed CLI leaves a recoverable identity, never a silent resend."""
-    session = _session(scenario)
-    scenario.dsh.process.control("hang_next", method_name="sendUserMessage")
-    before = effects(scenario, "sendUserMessage")
-    attempt = subprocess.Popen(
-        [*paired_device.args(),
-            "session", "send", session,
-            "crashed command fixture",
-        ],
-        cwd=ROOT,
-        env=paired_device.env(),
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
-        text=True,
-        start_new_session=True,
-    )
-    try:
-        wait(lambda: effects(scenario, "sendUserMessage") == before + 1, timeout=20)
-        # The command is hung at the source, so the CLI is still waiting: kill it.
+@pytest.mark.source_prompt_receipt
+def test_journey_cli_crash_then_next_day_recovery(rust_scenario, rust_paired_device, rust_session_id):
+    """A crashed CLI leaves a recoverable identity and never admits a stopped prompt."""
+    scenario, device, session = rust_scenario, rust_paired_device, rust_session_id
+    native = scenario.only_native_session()
+    with _held_journey_send(scenario, device, session, "crashed command fixture") as (attempt, command, counters):
         attempt.kill()
         attempt.communicate(timeout=10)
-    finally:
-        if attempt.poll() is None:
-            attempt.kill()
-            attempt.communicate(timeout=5)
-    assert effects(scenario, "sendUserMessage") == before + 1
+        assert any(row["operation_id"] == command for row in device.call("operation", "list")["sends"])
 
-    pending = pending_commands(paired_device)
-    assert len(pending) == 1
-    request_id = pending[0]["request_id"]
-    command_id = pending[0]["command_id"]
+        rewind_for_next_day(scenario.schema)
+        restart_access(scenario)
+        wait_online(device, scenario.host, timeout=45)
+        scenario.restart_source()
+        wait_online(device, scenario.host)
+        code, values = device.invoke("operation", "recover", command, success=False)
+        assert code == 7 and values[-1]["error"]["code"] == "unknown"
+        assert counters.read_text().splitlines().count("prompt") == 1
+        assert native_user_messages(scenario, native) == []
 
-    # The next day: restart both services and age the retained records.
-    rewind_for_next_day(scenario.schema)
-    restart_access(scenario)
-    wait_online(paired_device, scenario.host, timeout=45)
-    restart_plugin(scenario)
-    wait_online(paired_device, scenario.host)
-    recover_code, recover_values = paired_device.invoke(
-        "operation", "recover", request_id, success=False
-    )
-    if recover_code == 0:
-        # The Host completed the source call before the crash: the recovered
-        # copy is the accepted/terminal outcome and the identity must match.
-        recovered = recover_values[-1]["data"]
-        assert recovered["operation_id"] == request_id
-        assert recovered["receipt"]["command_id"] == command_id
-        assert recovered["reply"]["state"] == "committed"
-    else:
-        # The hung source call was aborted by the Host restart. Its durable
-        # outcome is explicitly unknown; that is never a false success.
-        assert recover_code == 7
-        assert recover_values[-1]["error"]["code"] == "unknown"
-    assert effects(scenario, "sendUserMessage") == before + 1
-    events = scenario.dsh.snapshot(session)["events"]
-    assert all("crashed command fixture" not in json.dumps(event) for event in events)
-
-    paired_device.send_confirmed(session, "after the crash")
-    assert effects(scenario, "sendUserMessage") == before + 2
+    receipt = device.send_confirmed(session, "after the crash", delivery="start-if-idle")
+    assert [row["source"]["rpcId"] for row in native_user_messages(scenario, native)] == [receipt["delivery_id"]]
 
 
 # --- JRNY-16 ----------------------------------------------------------------
