@@ -391,6 +391,11 @@ def test_session_fork_without_complete_turn(rust_scenario, rust_paired_device, r
     assert {item["session_id"] for item in device.sessions(scenario.host)} == before
 
 
+def is_native_user_input(event):
+    # DSH also records runtime, skill and time context as user/message events.
+    return event["type"] == "user/message" and event["data"].get("source", {}).get("kind") == "user"
+
+
 def test_session_fork(rust_scenario, rust_paired_device, rust_session_id):
     """Forking a completed native turn returns separate identities and the same committed conversation."""
     scenario, device, session = rust_scenario, rust_paired_device, rust_session_id
@@ -402,10 +407,11 @@ def test_session_fork(rust_scenario, rust_paired_device, rust_session_id):
     def conversation(native):
         kinds = {"user/message", "assistant/message"}
         events = scenario.request("session.history", session_id=native)["events"]
-        return [(item["type"], item.get("data")) for item in events if item["type"] in kinds]
+        return [item for item in events if item["type"] in kinds]
 
     source = conversation(parent)
-    assert [kind for kind, _ in source] == ["user/message", "assistant/message"]
+    assert sum(map(is_native_user_input, source)) == 1
+    assert sum(item["type"] == "assistant/message" for item in source) == 1
     result = device.call("session", "fork", session)
     receipt = result["lifecycle_receipt"]
     assert receipt["operation"] == "fork" and receipt["parent_session_id"] == session
@@ -413,9 +419,11 @@ def test_session_fork(rust_scenario, rust_paired_device, rust_session_id):
     assert child != session and {session, child} <= {item["session_id"] for item in device.sessions(scenario.host)}
     native_child, = {item["sessionId"] for item in scenario.native_sessions()} - {parent}
     inherited = conversation(native_child)
-    assert [kind for kind, _ in inherited] == [kind for kind, _ in source]
+    assert [item["type"] for item in inherited] == [item["type"] for item in source]
+
     def fingerprint(events):
-        return hashlib.sha256(json.dumps(events, sort_keys=True).encode()).digest()
+        payloads = [(item["type"], item.get("data")) for item in events]
+        return hashlib.sha256(json.dumps(payloads, sort_keys=True).encode()).digest()
 
     assert fingerprint(inherited) == fingerprint(source) == fingerprint(conversation(parent))
     assert not scenario.request("session.state", session_id=native_child)["state"]["running"]
@@ -458,7 +466,7 @@ def test_send(rust_scenario, rust_paired_device, rust_session_id):
     scenario.wait_for_assistant(native)
     scenario.wait_for_idle(native)
     events = scenario.request("session.history", session_id=native)["events"]
-    assert sum(event["type"] == "user/message" for event in events) == 1
+    assert sum(map(is_native_user_input, events)) == 1
 
 
 def test_tail(scenario, paired_device, session_id):
@@ -1132,7 +1140,7 @@ def test_delivery_denied_for_unpaired_and_revoked_devices(rust_scenario, rust_pa
 
     def user_turns():
         return [event["seq"] for event in scenario.request("session.history", session_id=native)["events"]
-                if event["type"] == "user/message"]
+                if is_native_user_input(event)]
 
     before = user_turns()
     stranger = Device(scenario.directory, "unpaired")
@@ -1327,7 +1335,7 @@ def test_delivery_other_paired_device_cannot_replay_another_device_command(
 
     def user_turns():
         return [event["seq"] for event in scenario.request("session.history", session_id=native)["events"]
-                if event["type"] == "user/message"]
+                if is_native_user_input(event)]
 
     device.send_confirmed(session, "synthetic first device delivery", delivery="start-if-idle")
     scenario.wait_for_assistant(native)
