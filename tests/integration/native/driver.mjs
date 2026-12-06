@@ -382,7 +382,7 @@ let channelQueueBarrier = null
         const line = buffer.slice(0, buffer.indexOf('\n'))
         buffer = ''
         Promise.resolve().then(async () => {
-          const { method, sessionId, itemId, deviceId, config, selection, otherSelection, timeoutMs, count, cold, beforeSeq, throughSeq, maxMessages, maxPages, cancel, occurrenceKind, fromSeq, toSeq, bytes, turns, turnOffset, approve, futureField, grant, claimId } = JSON.parse(line)
+          const { method, sessionId, itemId, deviceId, config, selection, timeoutMs, count, cold, beforeSeq, throughSeq, maxMessages, maxPages, cancel, occurrenceKind, fromSeq, toSeq, bytes, turns, turnOffset, approve, futureField, grant, claimId } = JSON.parse(line)
           const signal = AbortSignal.timeout(15000)
           if (method === 'cycle-controller') {
             const raw = ctx.sessionController[Symbol.for('cordis.original')]
@@ -914,15 +914,6 @@ let channelQueueBarrier = null
             const result = await ctx.workspaceController.archiveSession({sessionId})
             return {archived:result.archivedSessionIds.includes(sessionId)}
           }
-          if (method === 'create-missing-workspace') {
-            try { return {result:await host().adapter.executeHost({create_session:{workspace_id:'fixture-no-such-workspace'}})} }
-            catch (error) { return {code:error.code, definitive:error.constructor.name === 'DefinitiveExecutionError'} }
-          }
-          if (method === 'create-explicit-directory') {
-            const cwd = process.cwd() + '/new-created-directory'
-            const result = await host().adapter.executeHost({create_session:{cwd}})
-            return {receipt:result, directory_created:fs.statSync(cwd).isDirectory()}
-          }
           if (method === 'workspace-warning-after-persist') {
             const presets = ctx.get('agentPresets')
             const query = ctx.get('sessionQuery')
@@ -987,70 +978,9 @@ let channelQueueBarrier = null
           if (method === 'create-preferred') return host().adapter.executeHost({create_session:{preferred_session_id:sessionId}})
           if (method === 'create') return ctx.sessionController.create({ cwd: process.cwd() })
           if (method === 'model-catalog') return host().adapter.listModels()
-          if (method === 'test-model-provider-failure-arm') {
-            const llm = ctx.llm
-            const originalProviders = llm.listProviders
-            const originalModels = llm.listModels
-            llm.listProviders = function () { return [...originalProviders.call(this), {id:'fixture-bad-provider',name:'Fixture failure'}] }
-            llm.listModels = function (provider) {
-              if (provider === 'fixture-bad-provider') throw new Error('fixture-provider-private-diagnostic')
-              return originalModels.call(this, provider)
-            }
-            return {armed:true}
-          }
-          if (method === 'model-catalog-provider-failure') {
-            const llm = ctx.llm
-            const originalProviders = llm.listProviders
-            const originalModels = llm.listModels
-            llm.listProviders = function () { return [...originalProviders.call(this), { id: 'fixture-bad-provider', name: 'Fixture failure' }] }
-            llm.listModels = function (provider) {
-              if (provider === 'fixture-bad-provider') throw new Error('fixture-provider-private-diagnostic')
-              return originalModels.call(this, provider)
-            }
-            try { return await host().adapter.listModels() }
-            finally { llm.listProviders = originalProviders; llm.listModels = originalModels }
-          }
           if (method === 'model-read') return host().adapter.readSessionModel(sessionId)
           if (method === 'model-select') return host().adapter.selectSessionModel(sessionId, selection)
-          if (method === 'model-select-outcome') {
-            try { return { accepted: true, receipt: await host().adapter.selectSessionModel(sessionId, selection) } }
-            catch (error) { return { accepted: false, code: error?.code ?? 'internal', definitive: error?.name === 'DefinitiveExecutionError' } }
-          }
           if (method === 'model-select-local') return ctx.sessionController.selectModel({ sessionId, provider: selection.provider, model: selection.model })
-          if (method === 'model-select-concurrent') {
-            const [remote, local] = await Promise.all([
-              host().adapter.selectSessionModel(sessionId, selection),
-              ctx.sessionController.selectModel({ sessionId, provider: otherSelection.provider, model: otherSelection.model }),
-            ])
-            return { remote, local }
-          }
-          if (method === 'model-select-save-observe') {
-            const defaults = ctx.agentDefaultModel
-            const original = defaults.saveSelection
-            let attempts = 0
-            let saved
-            defaults.saveSelection = function (...args) {
-              attempts++
-              saved = original.apply(this, args)
-              return saved
-            }
-            try {
-              const receipt = await host().adapter.selectSessionModel(sessionId, selection)
-              if (!saved) throw new Error('default save not attempted')
-              await saved
-              return { receipt, attempts, persisted: defaults.currentSelection() }
-            } finally { defaults.saveSelection = original }
-          }
-          if (method === 'model-select-save-fails') {
-            const defaults = ctx.agentDefaultModel
-            const original = defaults.saveSelection
-            let attempts = 0
-            defaults.saveSelection = async () => { attempts++; throw new Error('isolated model save failure') }
-            try {
-              const receipt = await host().adapter.selectSessionModel(sessionId, selection)
-              return { receipt, attempts }
-            } finally { defaults.saveSelection = original }
-          }
           if (method === 'test-model-default-failure-arm') {
             const defaults = ctx.agentDefaultModel
             const file = socketPath + '.model-save-attempts'
@@ -1999,26 +1929,6 @@ let channelQueueBarrier = null
           }
           if (method === 'adapter-wait') return host().adapter.waitSession(sessionId, timeoutMs, signal)
           if (method === 'adapter-wait-state') return host().adapter.readWaitState(sessionId, signal)
-          if (method === 'native-silent-input-refresh') {
-            const controller = ctx.sessionController.stateController
-            if (!controller || typeof controller.readState !== 'function') throw new Error('native state seam unavailable')
-            const original = controller.readState
-            const eventsBefore = ctx.sessions.get(sessionId)?.snapshotEvents?.().length
-            let reads = 0, changed = false
-            controller.readState = async (...args) => {
-              const state = await original.apply(controller, args)
-              reads++
-              if (reads === 1) setTimeout(() => { changed = true }, 100)
-              return changed ? { ...state, pendingInput: ['question'] } : state
-            }
-            const started = performance.now()
-            try {
-              const result = await host().adapter.waitSession(sessionId, 3500, signal)
-              return { reason: result.reason, pending: result.state.pendingInput, reads,
-                elapsedMs: performance.now() - started,
-                eventsBefore, eventsAfter: ctx.sessions.get(sessionId)?.snapshotEvents?.().length }
-            } finally { controller.readState = original }
-          }
           if (method === 'wait-remote-question-start') {
             const abort = new AbortController(), gateway = ctx.get('typertGateway')
             const peer = {principal:{kind:'owner'}, interactions:'answer', signal:abort.signal}
@@ -2160,9 +2070,6 @@ let channelQueueBarrier = null
               await ctx.sessionController.wait({ sessionId, timeoutMs: 30000 }, signal)
             }
             return { turns, seq: ctx.sessions.get(sessionId)?.seq ?? null }
-          }
-          if (method === 'send-request-id') {
-            return await host().adapter.sendUserMessage(sessionId, 'native send ownership fixture', 'queue', 'native-fixture-request-id')
           }
           if (method === 'events-shape') {
             const events = (await historyEvents(sessionId, { maxMessages })).events
