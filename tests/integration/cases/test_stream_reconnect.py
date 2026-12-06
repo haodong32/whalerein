@@ -24,10 +24,19 @@ def test_reconnect_does_not_replay_committed_history(rust_scenario, rust_paired_
     device.send_confirmed(session, "baseline history fixture", delivery="start-if-idle")
     scenario.wait_for_assistant(native)
     scenario.wait_for_idle(native)
-    device.call("session", "show", session)
+    def cached_baseline():
+        code, values = device.invoke("session", "history", session, "--cache", success=False)
+        return code == 0 and any(
+            block.get("text") == "baseline history fixture"
+            for message in values[-1]["data"]["messages"] for block in message.get("blocks", [])
+        )
+
     watcher = device.start_watch("session", "watch", session, "--timeout", "60")
     try:
         watcher.wait_for_baseline(session, host=scenario.host)
+        # State can arrive before the history page. Wait for the saved cursor
+        # so this test interrupts an observation that has a repair boundary.
+        wait(cached_baseline, timeout=10)
         scenario.plugin.close()
         wait(lambda: any(
             row["host_id"] == scenario.host and not row["online"] for row in device.hosts()
@@ -36,9 +45,6 @@ def test_reconnect_does_not_replay_committed_history(rust_scenario, rust_paired_
         wait(lambda: any(
             row["host_id"] == scenario.host and row["online"] for row in device.hosts()
         ), timeout=25)
-        # Host presence can recover before the original watch has a new
-        # native observation. Send only after that same CLI sees its baseline.
-        watcher.wait_for_baseline(session, host=scenario.host, timeout=20)
         device.send_confirmed(session, "after reconnect fixture", delivery="start-if-idle")
         scenario.wait_for_assistant(native, count=2)
         try:
