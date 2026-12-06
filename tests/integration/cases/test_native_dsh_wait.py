@@ -2,6 +2,7 @@
 
 import json
 import subprocess
+import time
 
 import pytest
 
@@ -44,21 +45,31 @@ def test_native_wait_probe(scenario):
     assert scenario.model.calls == calls
 
 
-def test_native_wait_refreshes_silent_input(scenario):
+@pytest.mark.source_wait_probe
+def test_native_wait_refreshes_silent_input(rust_scenario, rust_paired_device, rust_session_id):
     """The native wait resamples input without a Session event or Agent interruption."""
-    session = scenario.create()
+    scenario = rust_scenario
+    session = scenario.only_native_session()
     scenario.model.plan(hold=True)
-    scenario.request("start", sessionId=session)
-    assert scenario.model.started.wait(timeout=15)
+    marker = scenario.directory / "source" / "wait-probe"
     try:
-        result = scenario.request("native-silent-input-refresh", sessionId=session)
+        rust_paired_device.send_confirmed(rust_session_id, "synthetic waiting turn", delivery="start-if-idle")
+        assert scenario.model.started.wait(timeout=15)
+        before = scenario.request("session.history", session_id=session, limit=1)["head_seq"]
+        marker.touch(exist_ok=False)
+        started = time.monotonic()
+        result = scenario.request("session.wait", session_id=session, timeout_ms=3_500)
+        elapsed = time.monotonic() - started
         assert result["reason"] == "input-required"
-        assert result["pending"] == ["question"]
-        assert result["reads"] >= 2
-        assert 700 <= result["elapsedMs"] < 3000
-        assert result["eventsBefore"] == result["eventsAfter"]
-        assert scenario.request("state", sessionId=session)["running"]
+        assert result["state"]["pendingInput"] == ["question"]
+        reads = marker.with_suffix(".reads").read_text(encoding="utf-8").splitlines()
+        assert len(reads) >= 2
+        assert 0.7 <= elapsed < 3
+        after = scenario.request("session.history", session_id=session, limit=1)["head_seq"]
+        assert before == after
+        assert scenario.request("session.state", session_id=session)["state"]["running"]
     finally:
+        marker.unlink(missing_ok=True)
         scenario.model.release.set()
 
 

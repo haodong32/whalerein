@@ -723,13 +723,14 @@ impl AgentConnection for DshConnection {
                         };
                         let mut receipt =
                             Receipt::new(format!("model:{}/{}", selected.provider, selected.model));
-                        receipt.model_selection = Some(whalerein_hub::ModelSelectionReceipt {
-                            provider: selected.provider,
-                            model: selected.model,
-                            effort: selected.effort,
-                            effect_scope: scope.into(),
-                            default_persistence: persistence.into(),
-                        });
+                        receipt.model_selection =
+                            Some(Box::new(whalerein_hub::ModelSelectionReceipt {
+                                provider: selected.provider,
+                                model: selected.model,
+                                effort: selected.effort,
+                                effect_scope: scope.into(),
+                                default_persistence: persistence.into(),
+                            }));
                         ExecutionOutcome::Confirmed(receipt)
                     }
                     Err(_) => uncertain("DSH App Server did not report the selected model"),

@@ -111,6 +111,7 @@ pub struct SyntheticInstanceSpec {
     pub sessions: Vec<SessionSummary>,
     pub approvals: Vec<ApprovalRequest>,
     pub questions: Vec<QuestionRequest>,
+    pub model_read: Option<crate::SessionModel>,
     pub history: Vec<HistoryMessage>,
     pub inventory_mode: InventoryMode,
     pub list_gate: Option<Gate>,
@@ -132,6 +133,7 @@ impl SyntheticInstanceSpec {
             sessions: Vec::new(),
             approvals: Vec::new(),
             questions: Vec::new(),
+            model_read: None,
             history: Vec::new(),
             inventory_mode: InventoryMode::Complete,
             list_gate: None,
@@ -702,7 +704,7 @@ impl AgentConnection for SyntheticConnection {
             turn: None,
             selected_model: None,
             selected_effort: None,
-            model_read: None,
+            model_read: self.runtime.spec.model_read.clone(),
         })
     }
 
@@ -802,6 +804,25 @@ impl AgentConnection for SyntheticConnection {
                     "whalerein/synthetic/v1",
                 ),
             ));
+        }
+        if let NativeCommand::SetModel { model, effort, .. } = command {
+            if let Some((provider, model)) = model.split_once('/') {
+                if provider == "unavailable" {
+                    return Ok(ExecutionOutcome::Rejected {
+                        code: crate::RejectCode::InvalidRequest,
+                        detail: "synthetic provider is unavailable".into(),
+                    });
+                }
+                let mut receipt = Receipt::new("synthetic-model-receipt");
+                receipt.model_selection = Some(Box::new(crate::ModelSelectionReceipt {
+                    provider: provider.into(),
+                    model: model.into(),
+                    effort,
+                    effect_scope: "session_and_source_default_attempt".into(),
+                    default_persistence: "unconfirmed".into(),
+                }));
+                return Ok(ExecutionOutcome::Confirmed(receipt));
+            }
         }
         Ok(ExecutionOutcome::Confirmed(Receipt::new(
             "synthetic-receipt",

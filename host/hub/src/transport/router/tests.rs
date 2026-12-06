@@ -1736,41 +1736,76 @@ async fn interrupt_fork_model_and_create_map_into_operations() {
         panic!("sessions");
     };
     let session = sessions.sessions[0].session_id.clone();
-    for (id, payload) in [
-        (
-            "q-interrupt",
-            request_payload::Payload::Interrupt(whalerein_proto::Interrupt {
+    let interrupted = query(
+        &router,
+        &mut device,
+        "q-interrupt",
+        RequestPayload {
+            payload: Some(request_payload::Payload::Interrupt(
+                whalerein_proto::Interrupt {
+                    session_id: session.clone(),
+                },
+            )),
+        },
+    )
+    .await;
+    assert!(matches!(
+        interrupted.payload,
+        Some(response_payload::Payload::CommandAccepted(_))
+    ));
+
+    let select = |provider: &str| RequestPayload {
+        payload: Some(request_payload::Payload::SelectSessionModel(
+            whalerein_proto::SelectSessionModel {
                 session_id: session.clone(),
-            }),
-        ),
-        (
-            "q-model",
-            request_payload::Payload::SelectSessionModel(whalerein_proto::SelectSessionModel {
-                session_id: session.clone(),
-                provider: "p".into(),
+                provider: provider.into(),
                 model: "m".into(),
                 effort: Some("high".into()),
                 instance_id: Some(instance.clone()),
-            }),
-        ),
-    ] {
-        let response = query(
-            &router,
-            &mut device,
-            id,
-            RequestPayload {
-                payload: Some(payload),
             },
-        )
-        .await;
-        assert!(
-            matches!(
-                response.payload,
-                Some(response_payload::Payload::CommandAccepted(_))
-            ),
-            "{id}: {response:?}"
-        );
-    }
+        )),
+    };
+    let selection = query(&router, &mut device, "q-model", select("p")).await;
+    let Some(response_payload::Payload::ModelSelectionReceipt(model)) = &selection.payload else {
+        panic!("model selection receipt");
+    };
+    let choice = model.selected.as_ref().unwrap();
+    assert_eq!(choice.provider, "p");
+    assert_eq!(choice.model, "m");
+    assert_eq!(choice.effort.as_deref(), Some("high"));
+    assert_eq!(model.default_persistence, "unconfirmed");
+    let recovered = query(
+        &router,
+        &mut device,
+        "q-recover-model",
+        RequestPayload {
+            payload: Some(request_payload::Payload::GetCommandResult(
+                whalerein_proto::GetCommandResult {
+                    command_id: "q-model".into(),
+                },
+            )),
+        },
+    )
+    .await;
+    let Some(response_payload::Payload::CommandResult(result)) = recovered.payload else {
+        panic!("command result");
+    };
+    assert_eq!(
+        ResponsePayload::decode(result.result_payload.as_slice()).unwrap(),
+        selection
+    );
+    let rejected = query_host(
+        &router,
+        &mut device,
+        "q-reject-model",
+        select("unavailable"),
+    )
+    .await;
+    assert_eq!(
+        rejected.error_code,
+        whalerein_proto::ErrorCode::InvalidArgument as i32
+    );
+
     let forked = query(
         &router,
         &mut device,
@@ -3373,7 +3408,38 @@ async fn history_reads_return_typed_text_changes() {
 #[tokio::test]
 async fn session_info_and_model_reads_are_served() {
     let (hub, router, mut device) = fixture().await;
-    attach_shared(&hub, "reg-a").await;
+    let mut spec = crate::synthetic::SyntheticInstanceSpec::new(
+        "reg-a",
+        "Fixture",
+        "fp-a",
+        crate::StoreKind::Isolated,
+    )
+    .with_session(crate::synthetic::session(
+        "session-a",
+        "A",
+        true,
+        true,
+        None,
+    ));
+    let choice = |model: &str| crate::ModelChoice {
+        provider: "fixture".into(),
+        model: model.into(),
+        effort: Some("high".into()),
+    };
+    spec.model_read = Some(crate::SessionModel {
+        pending: Some(choice("pending")),
+        last_used: Some(choice("observed")),
+        default_selection: Some(choice("fallback")),
+        next: Some(choice("pending")),
+        default_is_fallback: false,
+        pending_known: true,
+    });
+    let adapter = std::sync::Arc::new(crate::synthetic::SyntheticAdapter::new(vec![spec]));
+    let candidate = adapter.candidate("reg-a").unwrap();
+    hub.register_adapter(adapter).unwrap();
+    let attached = hub.attach_candidate("synthetic", &candidate).await.unwrap();
+    hub.set_checked(&attached.public_id, true).unwrap();
+    hub.refresh_inventory(&attached.public_id).await.unwrap();
     establish(&router, &mut device).await;
     let sessions = query(
         &router,
@@ -3423,10 +3489,15 @@ async fn session_info_and_model_reads_are_served() {
         },
     )
     .await;
-    assert!(matches!(
-        model.payload,
-        Some(response_payload::Payload::SessionModel(_))
-    ));
+    let Some(response_payload::Payload::SessionModel(model)) = model.payload else {
+        panic!("session model");
+    };
+    assert!(model.pending_known);
+    assert!(!model.default_is_fallback);
+    assert_eq!(model.next.as_ref().unwrap().model, "pending");
+    assert_eq!(model.pending, model.next);
+    assert_eq!(model.last_used.unwrap().model, "observed");
+    assert_eq!(model.default_selection.unwrap().model, "fallback");
 
     let missing = query_host(
         &router,

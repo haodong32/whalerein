@@ -687,7 +687,7 @@ pub struct Receipt {
     /// Selection proven at the mutation boundary, before another caller can
     /// change the effective model. Recovery carries this same evidence.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub model_selection: Option<ModelSelectionReceipt>,
+    pub model_selection: Option<Box<ModelSelectionReceipt>>,
 }
 
 impl Receipt {

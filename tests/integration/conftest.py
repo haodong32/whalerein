@@ -472,6 +472,7 @@ def rust_scenario(tmp_path, broker_control, shared_broker, request):
                 fork_probe=fork_probe,
                 approval_probe=approval_probe,
                 model_probe=model_marker.args[0] if model_marker else None,
+                wait_probe=request.node.get_closest_marker("source_wait_probe") is not None,
             )
         )
         value = RustScenario(tmp_path, start_source, runtime, source_request, model)
