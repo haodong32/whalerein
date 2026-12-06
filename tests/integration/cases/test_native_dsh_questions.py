@@ -12,7 +12,7 @@ import pytest
 
 from environment import ROOT, wait
 from native_question_helpers import (
-    continued_question, guarded_answer_args, held_native_answer, native_answer_count,
+    continued_question, guarded_answer_args, held_native_answer, native_answer_count, native_root_facts,
     question_tool_result, start_tool_question,
 )
 
@@ -27,16 +27,12 @@ def test_native_question_root_probe(rust_scenario, rust_paired_device, rust_sess
     device.send_confirmed(session, "synthetic native root", delivery="start-if-idle")
     scenario.wait_for_assistant(native)
     scenario.wait_for_idle(native)
-    source = scenario.directory / "source"
-    (source / "question-probe.root").touch(exist_ok=False)
-    assert scenario.request("session.state", session_id=native)["state"]["active"]
-    facts = source / "question-probe.root-facts"
-    wait(facts.is_file, timeout=5)
-    assert json.loads(facts.read_text()) == {"observed": 1, "answered": True, "absentContinued": False, "stale": "CALLER_NOT_LIVE"}
+    facts = native_root_facts(scenario, native)
+    assert facts == {"observed": 1, "answered": True, "absentContinued": False, "stale": "CALLER_NOT_LIVE"}
     inventory = scenario.request("question.list", session_id=native)
     assert inventory["availability"] == "available" and inventory["items"] == []
     assert device.call("session", "question", "list", session)["batches"] == []
-    assert not (source / "question-probe.claim-events").exists()
+    assert not (scenario.directory / "source" / "question-probe.claim-events").exists()
 
 
 def test_native_question_owned_child_probe(scenario):

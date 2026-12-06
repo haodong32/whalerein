@@ -7,26 +7,29 @@ from pathlib import Path
 
 import pytest
 from environment import ROOT, wait, Device, http
+from native_question_helpers import native_root_facts
 
 pytestmark = pytest.mark.__getattr__("native-dsh")
 
 
-def test_gx05_native_default_open_capabilities_preserve_existing_operations(scenario, paired_device):
-    """Default production advertisement exposes the optional capabilities without weakening send or the local question provider."""
-    session = scenario.create()
-    paired_device.sessions(scenario.host)
-    created = paired_device.call('session', 'create', "--host", scenario.host)["lifecycle_receipt"]
-    assert created["disposition"] == "READY"
-    assert paired_device.call('session', 'models', "--host", scenario.host)["groups"]
-    assert "available" in paired_device.call('session', 'queue', "list", "--session", session)
-    assert "batches" in paired_device.call('session', 'question', 'list', "--session", session)
-    assert paired_device.call('session', 'wait', session, "--timeout", "2")["reason"] in ("idle", "timeout", "input-required")
-    code, values = paired_device.invoke('session', 'fork', session, success=False)
-    assert code != 0 and values[-1]["error"]["code"] != "unsupported_capability"
-    assert scenario.request("question-root-probe", sessionId=session)["answered"]
-    scenario.model.plan()
-    paired_device.send_confirmed(session, "synthetic baseline", delivery="start-if-idle")
-    scenario.wait_idle(session)
+@pytest.mark.source_question_probe
+def test_gx05_native_default_open_capabilities_preserve_existing_operations(rust_scenario, rust_paired_device, rust_session_id):
+    """Default production advertisement preserves send and the local provider alongside optional controls."""
+    scenario, device, session = rust_scenario, rust_paired_device, rust_session_id
+    native = scenario.only_native_session()
+    assert any(row["session_id"] == session for row in device.sessions(scenario.host))
+    created = device.call("session", "create", "--host", scenario.host)["lifecycle_receipt"]
+    assert created["disposition"] == "READY" and created["session_id"] != session
+    assert device.call("session", "models", "--host", scenario.host)["groups"]
+    assert device.call("session", "queue", "list", session)["available"]
+    assert device.call("session", "question", "list", session)["batches"] == []
+    assert device.call("session", "wait", session, "--timeout", "2")["reason"] == "idle"
+    code, values = device.invoke("session", "fork", session, success=False)
+    assert code != 0 and values[-1]["data"]["lifecycle_receipt"]["reason_code"] == "SOURCE_NO_COMPLETE_TURN"
+    device.send_confirmed(session, "synthetic baseline", delivery="start-if-idle")
+    scenario.wait_for_assistant(native)
+    scenario.wait_for_idle(native)
+    assert native_root_facts(scenario, native)["answered"]
     assert scenario.model.calls == 1
 
 

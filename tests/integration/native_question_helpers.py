@@ -26,6 +26,16 @@ def question_tool_result(scenario, native, *, expected_count=1):
     return json.loads(committed[-1]["content"][0]["text"])
 
 
+def native_root_facts(scenario, native):
+    """Observe a local question through the provider owned by this native root."""
+    source = scenario.directory / "source"
+    (source / "question-probe.root").touch(exist_ok=False)
+    assert scenario.request("session.state", session_id=native)["state"]["active"]
+    facts = source / "question-probe.root-facts"
+    wait(facts.is_file, timeout=5)
+    return json.loads(facts.read_text())
+
+
 def continued_question(scenario, native):
     items = scenario.request("question.list", session_id=native)["items"]
     if len(items) == 1 and items[0]["state"] == "continued":
