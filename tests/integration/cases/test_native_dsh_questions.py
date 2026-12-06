@@ -44,55 +44,61 @@ def test_native_question_replaced_root_guard_probe(scenario):
                       "continuedCode": "conflict", "openCode": "conflict", "newAnswerable": True}
 
 
-def test_native_question_remote_open(scenario, paired_device):
-    """A test-gated real DSH open question accepts an explicit encrypted CLI answer once."""
-    session = scenario.create()
-    assert scenario.request("question-enable-remote-fixture")["enabled"]
-    assert scenario.request("question-start-remote-fixture", sessionId=session)["started"]
-    batches = paired_device.call("session", "question", "list", "--session", session)["batches"]
-    assert len(batches) == 1 and batches[0]["answerable"] and batches[0]["phase"] == "QUESTION_OPEN"
-    batch = batches[0]
-    answer = scenario.directory / "answer.json"
-    answer.write_text(json.dumps({"answers": [{"id": "q1", "selected": ["Yes"]}]}))
-    receipt = paired_device.call("session", "question", "answer", "--session", session, "--batch", batch["batch_id"],
-        "--epoch", batch["source_epoch"], "--version", str(batch["version"]), "--digest", batch["digest"],
-        "--phase", batch["phase"], "--input", str(answer), "--command-id", "native-open-fixture")
-    assert receipt["question_receipt"]["phase"] == "QUESTION_SETTLED"
-    assert scenario.request("question-result-remote-fixture", sessionId=session) == {"selected": "Yes", "pending": False}
+@pytest.mark.source_question_probe
+def test_native_question_remote_open(rust_scenario, rust_paired_device, rust_session_id):
+    """A live native open question settles once through an encrypted command."""
+    scenario, device, session = rust_scenario, rust_paired_device, rust_session_id
+    try:
+        facts = scenario.start_question(device, session, simple_open_prompt(), simple_answer())
+        batch, = device.call("session", "question", "list", session)["batches"]
+        assert batch["answerable"] and batch["phase"] == "QUESTION_OPEN"
+        answer = scenario.directory / "answer.json"
+        answer.write_text(json.dumps({"answers": simple_answer()}))
+        result = device.call(*guarded_answer_args(session, batch, answer), "--command-id", "native-open-fixture")
+        assert result["question_receipt"] == {"batch_id": batch["batch_id"], "phase": "QUESTION_SETTLED"}
+        wait(facts.is_file, timeout=5)
+        assert json.loads(facts.read_text())["answersMatch"]
+        assert device.call("session", "question", "list", session)["batches"] == []
+    finally:
+        scenario.model.release.set()
 
 
-def test_native_question_reconnect_keeps_live_handle(scenario, paired_device):
-    """A new authenticated device channel sees the same still-live native question and may answer it."""
-    session = scenario.create()
-    scenario.request("question-enable-remote-fixture")
-    scenario.request("question-start-remote-fixture", sessionId=session)
-    first = paired_device.call("session", "question", "list", "--session", session)["batches"][0]
-    second = paired_device.call("session", "question", "list", "--session", session)["batches"][0]
-    assert (first["batch_id"], first["source_epoch"], first["digest"]) == (second["batch_id"], second["source_epoch"], second["digest"])
-    answer = scenario.directory / "answer.json"
-    answer.write_text(json.dumps({"answers": [{"id": "q1", "selected": ["Yes"]}]}))
-    receipt = paired_device.call("session", "question", "answer", "--session", session, "--batch", second["batch_id"], "--epoch", second["source_epoch"],
-        "--version", str(second["version"]), "--digest", second["digest"], "--phase", second["phase"], "--input", str(answer))
-    assert receipt["question_receipt"]["phase"] == "QUESTION_SETTLED"
-    assert scenario.request("question-result-remote-fixture", sessionId=session)["selected"] == "Yes"
+@pytest.mark.source_question_probe
+def test_native_question_reconnect_keeps_live_handle(rust_scenario, rust_paired_device, rust_session_id):
+    """A restarted Host sees the same native request through a fresh authenticated channel."""
+    scenario, device, session = rust_scenario, rust_paired_device, rust_session_id
+    try:
+        facts = scenario.start_question(device, session, simple_open_prompt(), simple_answer())
+        [old] = device.call("session", "question", "list", session)["batches"]
+        scenario.plugin.close()
+        scenario.start_plugin()
+        [current] = device.call("session", "question", "list", session)["batches"]
+        assert current == old and current["answerable"]
+        answer = scenario.directory / "answer.json"
+        answer.write_text(json.dumps({"answers": simple_answer()}))
+        receipt = device.call(*guarded_answer_args(session, current, answer))["question_receipt"]
+        assert receipt["phase"] == "QUESTION_SETTLED"
+        wait(facts.is_file, timeout=5)
+        assert json.loads(facts.read_text())["answersMatch"]
+    finally:
+        scenario.model.release.set()
 
 
-def test_native_question_restart_does_not_recreate_handle(scenario, paired_device):
-    """After the native source restarts, a vanished open Promise is not reconstructed from cached content."""
-    session = scenario.create()
-    scenario.request("question-enable-remote-fixture")
-    scenario.request("question-start-remote-fixture", sessionId=session)
-    batch = paired_device.call("session", "question", "list", "--session", session)["batches"][0]
-    scenario.native.close()
-    scenario.start_native()
-    scenario.request("question-enable-remote-fixture")
-    assert paired_device.call("session", "question", "list", "--session", session)["batches"] == []
-    answer = scenario.directory / "answer.json"
-    answer.write_text(json.dumps({"answers": [{"id": "q1", "selected": ["Yes"]}]}))
-    code, result = paired_device.invoke("session", "question", "answer", "--session", session, "--batch", batch["batch_id"],
-        "--epoch", batch["source_epoch"], "--version", str(batch["version"]), "--digest", batch["digest"],
-        "--phase", batch["phase"], "--input", str(answer), success=False)
-    assert code != 0 and result[-1]["error"]["code"] == "conflict"
+@pytest.mark.source_question_probe
+def test_native_question_restart_does_not_recreate_handle(rust_scenario, rust_paired_device, rust_session_id):
+    """Restarting the native source retires the open handle and prevents an old answer."""
+    scenario, device, session = rust_scenario, rust_paired_device, rust_session_id
+    try:
+        scenario.start_question(device, session, simple_open_prompt(), simple_answer())
+        [batch] = device.call("session", "question", "list", session)["batches"]
+        scenario.restart_source()
+        assert device.call("session", "question", "list", session)["batches"] == []
+        answer = scenario.directory / "answer.json"
+        answer.write_text(json.dumps({"answers": simple_answer()}))
+        code, result = device.invoke(*guarded_answer_args(session, batch, answer), success=False)
+        assert code == 8 and result[-1]["error"]["code"] == "conflict"
+    finally:
+        scenario.model.release.set()
 
 
 def test_native_question_adapter_reload_does_not_recreate_handle(scenario, paired_device):
@@ -572,6 +578,14 @@ def test_native_question_continued_replaced_root(scenario, paired_device):
     code, result = paired_device.invoke(*args(old), success=False)
     assert code == 8 and result[-1]["error"]["code"] == "conflict"
     assert paired_device.call(*args(new))["question_receipt"]["phase"] == "QUESTION_REPLY_QUEUED"
+
+
+def simple_open_prompt():
+    return [{"id": "q1", "question": "Fixture", "options": [{"label": "Yes"}]}]
+
+
+def simple_answer():
+    return [{"id": "q1", "selected": ["Yes"]}]
 
 
 def guarded_answer_args(session, batch, answer):
