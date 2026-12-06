@@ -27,6 +27,7 @@ def test_reconnect_does_not_replay_committed_history(rust_scenario, rust_paired_
     device.send_confirmed(session, "baseline history fixture", delivery="start-if-idle")
     scenario.wait_for_assistant(native)
     scenario.wait_for_idle(native)
+
     def cached_baseline():
         path = device.data_dir / "cache.sqlite3"
         if not path.is_file():
@@ -43,6 +44,7 @@ def test_reconnect_does_not_replay_committed_history(rust_scenario, rust_paired_
         # State can arrive before the history page. Wait for the saved cursor
         # so this test interrupts an observation that has a repair boundary.
         wait(cached_baseline, timeout=10)
+        before, = scenario.owner("active_watch_heads")
         scenario.plugin.close()
         wait(lambda: any(
             row["host_id"] == scenario.host and not row["online"] for row in device.hosts()
@@ -61,6 +63,15 @@ def test_reconnect_does_not_replay_committed_history(rust_scenario, rust_paired_
                 if value.get("data", {}).get("event", {}).get("type") == "state"
             ]
             roles = {event["role"] for event in _messages(watcher)}
+            active = scenario.owner("active_watch_heads")
+            if not active:
+                pytest.fail("the replacement Host has no registered watch")
+            if any(watch_id == before[0] for watch_id, _ in active):
+                pytest.fail("the watch registration did not change after restart")
+            reply = scenario.wait_for_assistant(native, count=2)[-1]["seq"]
+            if not any(cursor and cursor.startswith("seq:") and int(cursor[4:]) >= reply
+                       for _, cursor in active):
+                pytest.fail("the replacement Host has not forwarded the committed history head")
             if len(baselines) < 2:
                 pytest.fail("watch did not receive a second source baseline")
             if roles == {"USER"}:

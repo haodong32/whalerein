@@ -3,6 +3,19 @@
 use super::*;
 
 impl HostRouter {
+    /// Observe published history positions without exporting event contents.
+    #[cfg(feature = "test-support")]
+    pub fn fixture_active_watch_heads(&self) -> Vec<(String, Option<String>)> {
+        let (_, watches) = self.channel_summaries();
+        watches
+            .into_iter()
+            .map(|entry| {
+                let head = self.channel_registry.watch_history_head(&entry.id);
+                (entry.id, head)
+            })
+            .collect()
+    }
+
     pub(super) async fn watch_session(
         &self,
         request: &HostRequest,

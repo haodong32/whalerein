@@ -193,6 +193,8 @@ enum OwnerCommand {
     #[cfg(feature = "fixture-hooks")]
     ActiveWaits,
     #[cfg(feature = "fixture-hooks")]
+    ActiveWatchHeads,
+    #[cfg(feature = "fixture-hooks")]
     CloseWaitChannel,
     #[cfg(feature = "fixture-hooks")]
     ExpireWaitResult,
@@ -251,6 +253,8 @@ async fn fixture_command(
         ReleaseRevocations => router.set_access(access.clone()),
         #[cfg(feature = "fixture-hooks")]
         ActiveWaits => return Ok(serde_json::to_value(router.fixture_active_waits())?),
+        #[cfg(feature = "fixture-hooks")]
+        ActiveWatchHeads => return Ok(serde_json::to_value(router.fixture_active_watch_heads())?),
         #[cfg(feature = "fixture-hooks")]
         CloseWaitChannel => router.fixture_close_wait_channel()?,
         #[cfg(feature = "fixture-hooks")]
