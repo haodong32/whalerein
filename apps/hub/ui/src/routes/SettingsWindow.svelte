@@ -1,5 +1,6 @@
 <script lang="ts">
-  import brandMark from '../../../../../assets/brand/svg/whalerein-mark-brand.svg';
+  import darkMark from '../../../../../assets/brand/svg/whalerein-mark-dark.svg';
+  import lightMark from '../../../../../assets/brand/svg/whalerein-mark-light.svg';
   import { onMount, tick } from 'svelte';
   import { Button, Notice, toast } from '@whalerein/ui';
   import {
@@ -417,7 +418,10 @@
         </section>
       {:else}
         <section class="inset-group sign-in" aria-labelledby="sign-in-heading">
-          <img src={brandMark} class="sign-in-mark" alt="" width="26" height="26" />
+          <picture>
+            <source media="(prefers-color-scheme: dark)" srcset={lightMark} />
+            <img src={darkMark} class="sign-in-mark" alt="" width="26" height="26" />
+          </picture>
           <h2 id="sign-in-heading">Sign in to WhaleRein</h2>
           <p>Access local DSH and Codex sessions from your phone or CLI.</p>
           {#if signIn?.error}<p class="sign-in-error" role="status">{signIn.error}</p>{/if}

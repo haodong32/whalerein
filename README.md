@@ -1,5 +1,7 @@
 # WhaleRein
 
+<img src="assets/brand/svg/whalerein-icon-rounded.svg" width="96" height="96" alt="">
+
 WhaleRein remotely operates local coding-agent sessions (**DSH** and **Codex**).
 It is not a remote desktop, shell, or file manager: it lets an operator view
 sessions and live output, send messages into an existing session, approve or
