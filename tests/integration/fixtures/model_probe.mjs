@@ -15,7 +15,7 @@ export function apply(ctx) {
     writeFileSync(facts, '', { mode: 0o600 });
     return () => { controller.projections = projections; };
   }
-  if (mode === 'catalog-only') {
+  if (mode === 'catalog-only' || (mode === 'reload-catalog-only' && existsSync(facts + '.catalog-only'))) {
     const controller = ctx.sessionController;
     const projections = controller.projections;
     const select = controller.selectModel;
@@ -26,6 +26,10 @@ export function apply(ctx) {
       controller.projections = projections;
       controller.selectModel = select;
     };
+  }
+  if (mode === 'reload-catalog-only') {
+    writeFileSync(facts, '', { mode: 0o600 });
+    return;
   }
   if (mode === 'counts') {
     const controller = ctx.sessionController;

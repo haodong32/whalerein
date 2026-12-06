@@ -1,9 +1,9 @@
 """The new Standalone client grammar on real DSH and the platform keyring."""
 
 import json
-import select
 import signal
 import subprocess
+from concurrent.futures import ThreadPoolExecutor
 
 import pytest
 
@@ -111,105 +111,83 @@ def test_standalone_pair_restart_and_follow_reply(scenario, platform_keyring):
 
 
 
-def test_native_dsh_advanced_controls(scenario, platform_keyring):
-    """The new CLI creates and forks native sessions and preserves capability guards."""
-    client = CutoverClient(scenario.directory, "advanced-controls", platform_keyring)
-    invitation = scenario.create_invitation()["pairingUri"]
-    client.call("host", "connect", "--invite-stdin", "--yes", input_text=invitation)
-    created = client.call(
-        "session", "create", "--host", scenario.host, "--cwd", str(scenario.work)
-    )
-    receipt = created["lifecycle_receipt"]
-    assert receipt["disposition"] in ("READY", "READY_WITH_WARNING")
-    parent = receipt["session_id"]
-    assert parent
+@pytest.mark.source_model_probe("reload-catalog-only")
+def test_native_dsh_advanced_controls(rust_scenario, tmp_path):
+    """The selected-file CLI creates and forks native sessions and preserves capability guards."""
+    scenario = rust_scenario
+    cwd = scenario.directory / "work"
+    cwd.mkdir()
+    with isolated_keyring(tmp_path) as keyring:
+        client = CutoverClient(scenario.directory, "advanced-controls", keyring)
+        invitation = scenario.create_invitation()["pairingUri"]
+        with ThreadPoolExecutor(max_workers=1) as executor:
+            pairing = executor.submit(client.call, "host", "connect", "--invite-stdin", "--yes", input_text=invitation)
+            scenario.approve_pending_pairing(pairing)
+            pairing.result(timeout=20)
 
-    listing = client.call("session", "list", "--host", scenario.host)
-    assert any(item["session_id"] == parent for item in listing["sessions"])
-    model = client.call(
-        "session", "model", "get", "--session", parent, "--host", scenario.host
-    )
-    native_model = scenario.request("model-read", sessionId=parent)
-    assert model["default_is_fallback"] == native_model["default_is_fallback"]
-    for key in ("next", "default_selection"):
-        actual, expected = model[key], native_model[key]
-        assert (actual is None) == (expected is None)
-        if expected:
-            assert actual["model"] == expected["model"]
-            assert actual["provider"] == expected["provider"]
-    assert model["default_selection"]
-    assert scenario.model.calls == 0
+        created = client.call("session", "create", "--host", scenario.host, "--cwd", str(cwd))["lifecycle_receipt"]
+        assert created["disposition"] in ("READY", "READY_WITH_WARNING")
+        parent = created["session_id"]
+        assert parent
+        native = scenario.only_native_session()
+        listing = client.call("session", "list", "--host", scenario.host)
+        assert any(item["session_id"] == parent for item in listing["sessions"])
 
-    scenario.model.plan()
-    sent = client.call(
-        "session", "send", parent, "Advanced controls fixture", "--timeout", "25"
-    )
-    assert sent["reply"]["state"] == "committed"
-    idle = client.call("session", "wait", parent, "--timeout", "10", "--fail-on-timeout")
-    assert idle["session_id"] == parent and idle["reason"] == "idle"
-    assert idle["state"]["running"] is False
+        model = client.call("session", "model", "get", parent, "--host", scenario.host)
+        native_model = scenario.request("model.read", session_id=native)
+        assert model["default_is_fallback"] == native_model["default_is_fallback"]
+        for key in ("next", "default_selection"):
+            actual, expected = model[key], native_model[key]
+            assert (actual is None) == (expected is None)
+            if expected:
+                assert (actual["provider"], actual["model"]) == (expected["provider"], expected["model"])
+        assert model["default_selection"] and scenario.model.calls == 0
 
-    assert scenario.request("test-enable-fork")["enabled"]
-    fork = client.call("session", "fork", parent, "--host", scenario.host)[
-        "lifecycle_receipt"
-    ]
-    assert fork["disposition"] in ("READY", "READY_WITH_WARNING")
-    child = fork["session_id"]
-    assert child and child != parent
-    assert fork["parent_session_id"] == parent
-    assert scenario.request("same-cwd", sessionId=parent, config={"childId": child})["same"]
-    assert scenario.model.calls == 1
-
-    watcher = subprocess.Popen(
-        client.args(
-            "session", "watch", parent, "--host", scenario.host, "--once", "--timeout", "15"
-        ),
-        cwd=ROOT,
-        env=client.env,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
-        text=True,
-    )
-    try:
-        wait(lambda: scenario.request("watches") > 0, timeout=6)
-        readable, _, _ = select.select([watcher.stdout], [], [], 6)
-        assert readable, "Native watch never emitted its initial scoped event"
-        first = watcher.stdout.readline()
-        assert first, "Native watch stopped before following output"
         scenario.model.plan()
-        scenario.request("start", sessionId=parent)
-        output, _ = watcher.communicate(timeout=20)
-        assert watcher.returncode == 0, "Native one-shot watch did not complete"
-        envelopes = [json.loads(line) for line in (first + output).splitlines()]
-        events = [
-            envelope["data"]["event"]
-            for envelope in envelopes
-            if "event" in envelope.get("data", {})
-        ]
-        assert any(event["type"] in ("message", "preview") for event in events)
-        assert all(
-            event["session"] == {"host_id": scenario.host, "session_id": parent}
-            for event in events
-        )
-        assert all(envelope["schema"] == "whalerein/client/v1" for envelope in envelopes)
-        assert envelopes[-1]["data"]["session_id"] == parent
-        scenario.wait_idle(parent, assistant_count=2)
-    finally:
-        if watcher.poll() is None:
-            watcher.kill()
-            watcher.communicate(timeout=5)
+        sent = client.call("session", "send", parent, "Advanced controls fixture", "--timeout", "25")
+        assert sent["reply"]["state"] == "committed"
+        idle = client.call("session", "wait", parent, "--timeout", "10", "--fail-on-timeout")
+        assert idle["session_id"] == parent and idle["reason"] == "idle"
+        assert idle["state"]["running"] is False
 
-    assert scenario.request("test-model-catalog-only")["enabled"]
-    catalog = client.call("session", "models", "--host", scenario.host)
-    group = next(group for group in catalog["groups"] if group["models"])
-    model_id = group["models"][0]["id"]
-    for args in [
-        ("get", "--session", parent),
-        ("set", "--session", parent, "--provider", group["id"], "--model", model_id),
-    ]:
-        code, envelope = client.invoke("session", "model", *args, "--host", scenario.host)
-        assert code != 0 and envelope["error"]["code"] == "unsupported_capability"
-    assert scenario.request("test-model-catalog-only-counts") == {"read": 0, "select": 0}
+        fork = client.call("session", "fork", parent, "--host", scenario.host)["lifecycle_receipt"]
+        assert fork["disposition"] in ("READY", "READY_WITH_WARNING")
+        assert fork["session_id"] and fork["session_id"] != parent
+        assert fork["parent_session_id"] == parent
+        inventory = {row["sessionId"]: row["cwd"] for row in scenario.native_sessions()}
+        assert native in inventory and len(inventory) == 2
+        assert set(inventory.values()) == {str(cwd)}
+        assert scenario.model.calls == 1
+
+        watcher = client.watch("session", "watch", parent, "--host", scenario.host, "--once", "--timeout", "20")
+        try:
+            watcher.wait_for_baseline(parent, host=scenario.host)
+            scenario.model.plan()
+            receipt = scenario.request("session.send", session_id=native, request_id="fixture-watch-source",
+                                       content="native controls follow-up")
+            assert receipt["outcome"] == "accepted"
+            watcher.wait(lambda envelope: envelope.get("data", {}).get("event", {}).get("type") in ("message", "preview"))
+            summary = watcher.wait(lambda envelope: envelope.get("data", {}).get("session_id") == parent)
+            assert summary["schema"] == "whalerein/client/v1"
+            assert watcher.process.wait(timeout=5) == 0
+            assert all(envelope["schema"] == "whalerein/client/v1" for envelope in watcher.values)
+            visible = [envelope["data"]["event"] for envelope in watcher.values if "event" in envelope.get("data", {})]
+            assert all(event["session"] == {"host_id": scenario.host, "session_id": parent} for event in visible)
+            assert len(scenario.wait_for_assistant(native, count=2)) == 2
+            scenario.wait_for_idle(native)
+        finally:
+            watcher.close()
+
+        facts = scenario.directory / "source" / "model-facts"
+        facts.with_suffix(".catalog-only").touch(exist_ok=False)
+        scenario.restart_source()
+        catalog = client.call("session", "models", "--host", scenario.host)
+        group = next(group for group in catalog["groups"] if group["models"])
+        for args in [("get", parent), ("set", parent, "--provider", group["id"], "--model", group["models"][0]["id"])]:
+            code, envelope = client.invoke("session", "model", *args, "--host", scenario.host)
+            assert code != 0 and envelope["error"]["code"] == "unsupported_capability"
+        assert facts.read_text() == ""
+        assert scenario.model.calls == 2
 
 
 def test_native_dsh_queue_approval_question_and_interrupt(scenario, platform_keyring):
