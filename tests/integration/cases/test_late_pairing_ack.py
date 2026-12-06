@@ -75,6 +75,9 @@ def _recover_late_commit(scenario, device, proxy, address, ack_pending):
                     other.approve_pending_pairing(pairing)
                     wait(lambda: other.owner("held_pair_commit_replies") > 0, timeout=20, process=other.plugin)
                     address["held_at"] = time.monotonic()
+                    initial = commit_state()
+                    assert initial is not None
+                    assert initial[0] in {"received", "host_accepted"}
                     # The approval response proves Access left its transient
                     # wait without a commit acknowledgement. Cut off further
                     # status requests before releasing the original result.
@@ -92,8 +95,12 @@ def _recover_late_commit(scenario, device, proxy, address, ack_pending):
             assert operation_id and pending_host == other.host
             before = commit_state()
             assert before is not None
-            assert before[0] in {"received", "host_accepted"}
             assert not before[1] and not before[2]
+            assert before[0] != "rejected"
+            assert before[0] != "failed"
+            assert before[0] != "unknown"
+            assert before[0] != "host_offline"
+            assert before[0] in {"received", "host_accepted"}
         finally:
             if process.poll() is None:
                 process.kill()
