@@ -7369,3 +7369,56 @@ async fn cancelling_a_native_question_answer_requires_the_submitting_grant_and_s
     assert_eq!(outcome.unwrap().state, crate::ReceiptState::Unknown);
     assert_eq!(adapter.answer_count("batch"), 0);
 }
+
+#[tokio::test]
+async fn a_reply_queued_batch_remains_readable_but_cannot_be_answered() {
+    use crate::question::NativeQuestionPhase;
+    use whalerein_proto::{AnswerQuestion, ListQuestions, QuestionPhase};
+    let (hub, router, mut device) = fixture().await;
+    let mut source = question_batch_fixture();
+    let batch = &mut source.question_inventory.as_mut().unwrap().batches[0];
+    batch.phase = NativeQuestionPhase::ReplyQueued;
+    batch.answerable = false;
+    let adapter = attach_question_fixture(&hub, source).await;
+    establish(&router, &mut device).await;
+    let session = only_session(&router, &mut device).await;
+    let response = query(
+        &router,
+        &mut device,
+        "queued-batch-list",
+        RequestPayload {
+            payload: Some(request_payload::Payload::ListQuestions(ListQuestions {
+                session_id: session.clone(),
+                cursor: String::new(),
+            })),
+        },
+    )
+    .await;
+    let Some(response_payload::Payload::QuestionPage(page)) = response.payload else {
+        panic!("question inventory");
+    };
+    let [batch] = page.batches.as_slice() else {
+        panic!("queued batch")
+    };
+    assert_eq!(batch.phase, QuestionPhase::QuestionReplyQueued as i32);
+    assert!(!batch.answerable);
+    let rejection = query_host(
+        &router,
+        &mut device,
+        "reanswer-queued-batch",
+        RequestPayload {
+            payload: Some(request_payload::Payload::AnswerQuestion(AnswerQuestion {
+                session_id: session,
+                batch_id: batch.batch_id.clone(),
+                source_epoch: batch.source_epoch.clone(),
+                expected_version: batch.version,
+                expected_digest: batch.digest.clone(),
+                expected_phase: QuestionPhase::QuestionContinued as i32,
+                answers: Vec::new(),
+            })),
+        },
+    )
+    .await;
+    assert_eq!(rejection.error_code, ErrorCode::Conflict as i32);
+    assert_eq!(adapter.answer_count("batch"), 0);
+}

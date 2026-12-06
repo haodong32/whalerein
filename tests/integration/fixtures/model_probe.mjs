@@ -1,5 +1,5 @@
 // Exercise the source's catalog and persistence boundaries in a disposable profile.
-import { appendFileSync, writeFileSync } from 'node:fs';
+import { appendFileSync, existsSync, writeFileSync } from 'node:fs';
 
 export const name = 'whalerein-model-probe';
 export const inject = ['llm', 'agentDefaultModel', 'sessionController'];
@@ -8,6 +8,13 @@ export function apply(ctx) {
   const mode = process.env.WHALEREIN_FIXTURE_MODEL_PROBE;
   const facts = process.env.WHALEREIN_FIXTURE_MODEL_FACTS;
   const record = value => appendFileSync(facts, JSON.stringify(value) + '\n');
+  if (mode === 'questions-unavailable') {
+    const controller = ctx.sessionController;
+    const projections = controller.projections;
+    if (!existsSync(facts + '.enable-projections')) controller.projections = undefined;
+    writeFileSync(facts, '', { mode: 0o600 });
+    return () => { controller.projections = projections; };
+  }
   if (mode === 'catalog-only') {
     const controller = ctx.sessionController;
     const projections = controller.projections;

@@ -273,6 +273,10 @@ pub trait AgentConnection: Send + Sync {
         Err(AdapterError::Unsupported)
     }
 
+    fn supports_question_inventory(&self) -> bool {
+        true
+    }
+
     fn supports_question_batches(&self) -> bool {
         false
     }

@@ -823,6 +823,10 @@ impl AgentConnection for DshConnection {
             .collect())
     }
 
+    fn supports_question_inventory(&self) -> bool {
+        self.hello.supports("question.list")
+    }
+
     fn supports_question_batches(&self) -> bool {
         self.hello.supports("question.list_stamp")
             && self.hello.supports("question.answer_admission")

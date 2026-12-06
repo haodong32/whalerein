@@ -141,6 +141,9 @@ impl Hub {
             &instance.incarnation,
             instance.visibility_generation,
         )?;
+        if !attached.connection.supports_question_inventory() {
+            return Err(HubError::Unsupported);
+        }
         if !attached.connection.supports_question_batches() {
             return Ok(None);
         }
@@ -240,8 +243,14 @@ impl Hub {
         }) else {
             return NativeCallOutcome::Rejected(RejectCode::Conflict, "conflict".into());
         };
+        let phase = match batch.phase {
+            NativeQuestionPhase::Open => QuestionAnswerPhase::Settled,
+            NativeQuestionPhase::Continued => QuestionAnswerPhase::ReplyQueued,
+            NativeQuestionPhase::ReplyQueued => {
+                return NativeCallOutcome::Rejected(RejectCode::Conflict, "conflict".into());
+            }
+        };
         if !batch.answerable
-            || batch.phase == NativeQuestionPhase::ReplyQueued
             || batch.source_epoch != answer.source_epoch
             || batch.version != answer.version
             || batch.phase != answer.phase
@@ -265,6 +274,20 @@ impl Hub {
                 "invalid_request".into(),
             );
         }
+        let (_open, cancelled) = if batch.phase == NativeQuestionPhase::Open
+            && attached.connection.supports_question_answer_cancellation()
+        {
+            let key = OpenAnswerKey {
+                authority: binding.authority.as_str().into(),
+                grant: grant.grant_id.clone(),
+                session: session.public_id.clone(),
+                command: command.into(),
+            };
+            let (entry, receiver) = self.open_answers.track(key);
+            (Some(entry), Some(receiver))
+        } else {
+            (None, None)
+        };
         // Reading the source may have overlapped a revocation or replacement.
         // Recheck both fences immediately before handing off the mutation.
         if self.authority.require().ok().as_ref() != Some(binding)
@@ -287,45 +310,12 @@ impl Hub {
         {
             return NativeCallOutcome::Rejected(RejectCode::StaleTarget, "stale_target".into());
         }
-        let (_open, cancelled) = if batch.phase == NativeQuestionPhase::Open
-            && attached.connection.supports_question_answer_cancellation()
-        {
-            let key = OpenAnswerKey {
-                authority: binding.authority.as_str().into(),
-                grant: grant.grant_id.clone(),
-                session: session.public_id.clone(),
-                command: command.into(),
-            };
-            let (entry, receiver) = self.open_answers.track(key);
-            // Close the gap between the first grant check and registration.
-            if self.authority.require().ok().as_ref() != Some(binding)
-                || self
-                    .grants
-                    .authenticate(binding, device)
-                    .ok()
-                    .as_ref()
-                    .map(|current| &current.grant_id)
-                    != Some(&grant.grant_id)
-            {
-                return NativeCallOutcome::Rejected(RejectCode::StaleTarget, "stale_target".into());
-            }
-            (Some(entry), Some(receiver))
-        } else {
-            (None, None)
-        };
         match attached
             .connection
             .answer_question_batch(batch, &answer.answers, cancelled)
             .await
         {
-            Ok(crate::ExecutionOutcome::Confirmed(_)) => {
-                let phase = match batch.phase {
-                    NativeQuestionPhase::Open => QuestionAnswerPhase::Settled,
-                    NativeQuestionPhase::Continued => QuestionAnswerPhase::ReplyQueued,
-                    NativeQuestionPhase::ReplyQueued => QuestionAnswerPhase::ReplyQueued,
-                };
-                question_outcome(&answer.batch_id, phase)
-            }
+            Ok(crate::ExecutionOutcome::Confirmed(_)) => question_outcome(&answer.batch_id, phase),
             Ok(crate::ExecutionOutcome::Rejected { code, .. }) => {
                 NativeCallOutcome::Rejected(code, code.wire_code().into())
             }

@@ -58,19 +58,21 @@ def test_question_pagination_cursor_survives_plugin_restart(scenario, paired_dev
     assert second["batches"][0]["batch_id"] != first["batches"][0]["batch_id"]
 
 
+@pytest.mark.source_model_probe("questions-unavailable")
 @pytest.mark.description("An online Host without question support exits 9 while an offline Host exits 5.")
-def test_question_read_distinguishes_unsupported_from_offline(scenario, paired_device, session_id):
-    paired_device.sessions(scenario.host)
-    assert scenario.dsh.process.control("set_questions_enabled", session_id=session_id, text=False)
-    code, values = paired_device.invoke("session", "question", "list", "--session", session_id, success=False)
-    assert code == 9
-    assert values[-1]["error"]["code"] == "unsupported_capability"
-    # Restoring support proves the previous failure was the capability, not a
-    # connectivity problem.
-    assert scenario.dsh.process.control("set_questions_enabled", session_id=session_id, text=True)
-    assert paired_device.call("session", "question", "list", "--session", session_id)["batches"] == []
-    # An offline Host is a separate, retryable class.
+def test_question_read_distinguishes_unsupported_from_offline(rust_scenario, rust_paired_device, rust_session_id):
+    scenario, device, session = rust_scenario, rust_paired_device, rust_session_id
+    assert device.sessions(scenario.host)
+    args = ("session", "question", "list", session)
+    code, values = device.invoke(*args, success=False)
+    assert code == 9 and values[-1]["error"]["code"] == "unsupported_capability"
+
+    # Reattach the same profile with native projections available. The
+    # restarted App Server now advertises its question methods.
+    (scenario.directory / "source" / "model-facts.enable-projections").touch(exist_ok=False)
+    scenario.restart_source()
+    assert device.call(*args)["batches"] == []
+
     scenario.plugin.close()
-    code, values = paired_device.invoke("session", "question", "list", "--session", session_id, success=False)
-    assert code == 5
-    assert values[-1]["error"]["code"] == "host_offline"
+    code, values = device.invoke(*args, success=False)
+    assert code == 5 and values[-1]["error"]["code"] == "host_offline"
