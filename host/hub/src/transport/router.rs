@@ -1614,6 +1614,14 @@ impl HostRouter {
     /// Handle one inbound `HostRequest`. `None` means the request is dropped
     /// without a result (a malformed self-status or an unknown device).
     pub async fn handle(&self, request: HostRequest) -> Option<HostResult> {
+        self.handle_with_client_lease(request, None).await
+    }
+
+    pub(super) async fn handle_with_client_lease(
+        &self,
+        request: HostRequest,
+        lease: Option<tokio::sync::watch::Receiver<bool>>,
+    ) -> Option<HostResult> {
         self.sync_channel_authority();
         self.ensure_maintenance();
         if validate_id(IdKind::Request, &request.request_id).is_err() {
@@ -1677,7 +1685,7 @@ impl HostRouter {
         }
         match kind {
             RequestKind::Handshake => Some(self.handshake(request).await),
-            RequestKind::Query | RequestKind::Command => Some(self.encrypted(request).await),
+            RequestKind::Query | RequestKind::Command => Some(self.encrypted(request, lease).await),
             RequestKind::HostClients => Some(self.host_clients(&request)),
             RequestKind::Revocation => Some(self.revocation(request)),
             RequestKind::PairingClaim => Some(self.pairing(request).await),
@@ -1812,7 +1820,11 @@ impl HostRouter {
         self.reply_empty(&request, OnlineStatus::Succeeded)
     }
 
-    async fn encrypted(&self, request: HostRequest) -> HostResult {
+    async fn encrypted(
+        &self,
+        request: HostRequest,
+        lease: Option<tokio::sync::watch::Receiver<bool>>,
+    ) -> HostResult {
         if request_is_expired(request.expires_at_unix_ms, crate::util::now_unix_ms()) {
             return self.reply(
                 &request,
@@ -2012,7 +2024,26 @@ impl HostRouter {
             }
         };
         self.persist_device_activity(&request.device_id, crate::util::now_unix_ms());
-        let response = match self.dispatch(&request, &device, payload).await {
+        let answer_pending = matches!(
+            payload.payload,
+            Some(request_payload::Payload::AnswerQuestion(_))
+        );
+        let dispatch = self.dispatch(&request, &device, payload);
+        let response = if let Some(mut lease) = lease.filter(|_| answer_pending) {
+            tokio::select! {
+                biased;
+                _ = lease.wait_for(|expired| *expired) => {
+                    // Drop the open answer so the adapter releases its native
+                    // claim. The admitted journal still fences replay if the
+                    // source committed before its acknowledgement arrived.
+                    return self.reply(&request, OnlineStatus::Unknown, ErrorCode::Unavailable, "client lease expired");
+                }
+                outcome = dispatch => outcome,
+            }
+        } else {
+            dispatch.await
+        };
+        let response = match response {
             Ok(response) => response,
             Err((code, detail)) => {
                 let mut result =

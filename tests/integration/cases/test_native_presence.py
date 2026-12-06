@@ -108,10 +108,13 @@ def test_native_question_heartbeat_prevents_early_release(rust_scenario, rust_pa
     command = "presence-heartbeat"
     with held_native_answer(scenario, device, session, command) as (process, held, _hold, _args, batch, _native):
         initial = _lease(scenario, command)
-        time.sleep(14)
+        # Cross the original 10-second lease while the bounded foreground
+        # command is still polling its result.
+        time.sleep(10.25)
         current = _lease(scenario, command)
         assert current[0] == "live" and current[1] > initial[1]
-        assert held.is_file() and process.poll() is None
+        assert held.is_file()
+        assert process.poll() is None
         started = time.monotonic()
         process.kill()
         process.communicate(timeout=5)
@@ -126,15 +129,17 @@ def test_native_question_reconnect_within_lease_keeps_claim(rust_scenario, rust_
     command = "presence-resumed"
     with held_native_answer(scenario, device, session, command) as (process, held, _hold, _args, batch, _native):
         initial = _lease(scenario, command)
+        entered = time.monotonic()
         process.send_signal(signal.SIGSTOP)
         time.sleep(5)
         paused = _lease(scenario, command)
         assert paused[0] == "live" and held.is_file()
         process.send_signal(signal.SIGCONT)
         wait(lambda: _lease(scenario, command)[1] > max(initial[1], paused[1]), timeout=5)
-        time.sleep(12)
+        time.sleep(max(0, 10.25 - (time.monotonic() - entered)))
         assert _lease(scenario, command)[0] == "live"
-        assert held.is_file() and process.poll() is None
+        assert held.is_file()
+        assert process.poll() is None
         started = time.monotonic()
         process.kill()
         process.communicate(timeout=5)

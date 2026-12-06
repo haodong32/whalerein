@@ -1,22 +1,48 @@
 """A late Host COMMIT acknowledgement survives Access cleanup."""
 
 import json
+import signal
 import sqlite3
 import subprocess
+import threading
+import time
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
 
 import pytest
 
 from environment import ROOT, wait
+from journey_helpers import PairingInterruption
 from native_creation_helpers import second_native_host
 
 pytestmark = pytest.mark.__getattr__("native-dsh")
 
 
-def test_late_pairing_ack_recovers_after_cleanup_without_client_retry(rust_scenario, rust_paired_device):
+def test_late_pairing_ack_recovers_after_cleanup_without_client_retry(rust_scenario):
     """Access stores a late Rust Host COMMIT and recovers it after transient pairing cleanup."""
-    scenario, device = rust_scenario, rust_paired_device
+    scenario = rust_scenario
+    ack_pending = threading.Event()
+    address = {}
+
+    def observe_status(path, status, payload):
+        if path != "/v1/pairing/claims" or status != 200 or "held_at" not in address:
+            return
+        reply = json.loads(payload)
+        if (
+            reply.get("hostId") == address["host"]
+            and reply.get("status") == "PAIRING_CLAIM_STATUS_APPROVED_PENDING_COMMIT"
+            and time.monotonic() - address["held_at"] >= 1.5
+        ):
+            proxy.drop_at = "status"
+            ack_pending.set()
+
+    with closing(PairingInterruption(observe_response=observe_status)) as proxy:
+        uri = scenario.create_invitation()["pairingUri"]
+        device = scenario.pair(invitation=proxy.route(uri))
+        _recover_late_commit(scenario, device, proxy, address, ack_pending)
+
+
+def _recover_late_commit(scenario, device, proxy, address, ack_pending):
     scenario.access.close()
     config = scenario.config.read_text()
     assert "\npairing:\n" not in config
@@ -24,7 +50,8 @@ def test_late_pairing_ack_recovers_after_cleanup_without_client_retry(rust_scena
     scenario.start_access()
 
     with second_native_host(scenario, "late-pairing-secondary") as other:
-        invite = other.create_invitation()["pairingUri"]
+        address["host"] = other.host
+        invite = proxy.route(other.create_invitation()["pairingUri"])
         other.owner("set_pair_commit_reply_hold", enabled=True)
         process = subprocess.Popen(
             device.args("host", "connect", "--invite-stdin", "--yes"), cwd=ROOT, env=device.env(),
@@ -39,14 +66,20 @@ def test_late_pairing_ack_recovers_after_cleanup_without_client_retry(rust_scena
                 try:
                     other.approve_pending_pairing(pairing)
                     wait(lambda: other.owner("held_pair_commit_replies") > 0, timeout=20, process=other.plugin)
-                    assert pairing.result(timeout=40) != 0
+                    address["held_at"] = time.monotonic()
+                    # The approval response proves Access left its transient
+                    # wait without a commit acknowledgement. Cut off further
+                    # status requests before releasing the original result.
+                    assert ack_pending.wait(timeout=15)
+                    assert process.poll() is None
+                    process.send_signal(signal.SIGTERM)
+                    assert pairing.result(timeout=10) != 0
                 finally:
                     if process.poll() is None:
                         process.kill()
             output, stderr = process.communicate(timeout=5)
             leaked = invite in output or invite in stderr
             assert not leaked
-            assert json.loads(output)["error"]["code"] == "unavailable"
             operation_id, pending_host = device.call("operation", "list")["pending_pairing"]
             assert operation_id and pending_host == other.host
         finally:
@@ -71,6 +104,7 @@ def test_late_pairing_ack_recovers_after_cleanup_without_client_retry(rust_scena
                     "UPDATE requests SET request_body = X'', result_body = X'' "
                     "WHERE host_id = ? AND request_id LIKE 'pair-commit-%'", (other.host,),
                 )
+        proxy.drop_at = None
         recovered = device.call("operation", "recover", operation_id)
         assert recovered["operation_id"] == operation_id
         assert recovered["connection"]["host_id"] == other.host

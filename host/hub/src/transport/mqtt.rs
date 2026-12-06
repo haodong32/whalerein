@@ -20,6 +20,9 @@ use crate::observe::logging::{self, LogFields};
 
 use super::router::HostRouter;
 
+mod client_leases;
+use client_leases::ClientLeases;
+
 const RECEIVE_PACKET_BYTES: u32 = 64 * 1024;
 
 fn outgoing_epoch() -> u32 {
@@ -288,6 +291,7 @@ pub async fn run(
         // it while a reconnect mints the next monotonic value.
         let connection_generation = super::router::next_receive_generation();
         let mut ready = false;
+        let mut client_leases = ClientLeases::default();
         let mut presence = tokio::time::interval(Duration::from_millis(1500));
         let mut last_presence = None;
         let mut last_counts = (0, 0);
@@ -400,6 +404,8 @@ pub async fn run(
                             if publish.topic == topics.presence {
                                 if let Some(notice) = PresenceEvent::closed_connection(&publish.payload) {
                                     router.close_device_connection(&notice.device_id, &notice.connection_ref);
+                                } else {
+                                    client_leases.expire(&publish.payload);
                                 }
                                 continue;
                             }
@@ -458,9 +464,14 @@ pub async fn run(
                                 };
                                 #[cfg(feature = "test-support")]
                                 let publish_pair_commit = request.kind == RequestKind::PairingAuthorize as i32;
+                                // Track before spawning so expiry also covers a command
+                                // that is still waiting for a handler permit.
+                                let lease = client_leases.track(&request);
                                 requests.spawn(async move {
-                                    let Some(result) =
-                                        run_with_permit(permits, router.handle(request)).await
+                                    let changed = lease.as_ref().map(|active| active.subscribe());
+                                    let Some(result) = run_with_permit(
+                                        permits, router.handle_with_client_lease(request, changed),
+                                    ).await
                                     else {
                                         return;
                                     };
