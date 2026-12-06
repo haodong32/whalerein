@@ -468,6 +468,7 @@ async fn watch_events_are_sealed_for_the_device_channel() {
             session: session.clone(),
             from: None,
             messages: vec![crate::HistoryMessage {
+                origin_attempt: None,
                 authored_at_unix_ms: 0,
                 message_id: "m1".into(),
                 role: "assistant".into(),

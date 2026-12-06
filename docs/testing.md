@@ -31,7 +31,7 @@ risk:
 - Test cross-cutting middleware (auth/revocation, deduplication, redaction) once
   in middleware/router unit tests plus 1–2 end-to-end smokes; do not copy
   full-stack cases per subcommand.
-- Request `paired_device` / `paired_client` only when used, and avoid long
+- Request `rust_paired_device` only when a case uses its CLI connection, and avoid long
   `time.sleep` waits where a fake clock or short test TTL works.
 
 ## Choose checks for a change

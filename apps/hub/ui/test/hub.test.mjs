@@ -653,3 +653,75 @@ test('Pairing shows a recoverable error when the Host loses connectivity', async
   assert.equal((await calls(page, 'cancel_standalone_pairing')).length, 0);
   await waitForCall(page, 'close_window', { label: 'pairing' });
 });
+
+test('test_native_browser_settings_persist', async (t) => {
+  const page = await windowTest(t, { route: '/advanced', scenario: 'standalone' });
+  const relay = page.getByLabel('Relay address');
+  await relay.fill('relay.example.test:7443');
+  await button(page, 'Apply').click();
+  await waitForCall(page, 'set_standalone_relay', { address: 'relay.example.test:7443' });
+  await expect(button(page, 'Apply')).toBeDisabled();
+
+  // Reopen the settings view so it reads the saved value from the bridge.
+  await page.evaluate(() => {
+    window.location.hash = '#/settings';
+  });
+  await button(page, 'Advanced').click();
+  await expect(relay).toHaveValue('relay.example.test:7443');
+  await expect(page.locator('input[type="password"]')).toHaveCount(0);
+});
+
+test('test_native_browser_bad_draft_is_read_only', async (t) => {
+  const page = await windowTest(t, {
+    route: '/advanced',
+    scenario: 'standalone',
+    owner: 'devices'
+  });
+  const relay = page.getByLabel('Relay address');
+  await expect(relay).toHaveValue('relay.example.test:1883');
+  await relay.fill('invalid relay draft');
+  await button(page, 'Apply').click();
+  await expect(page.getByRole('alert')).toContainText('Enter a valid relay address.');
+  await page.evaluate(() => {
+    window.location.hash = '#/settings';
+  });
+  await expect(page.getByText('Work phone', { exact: true })).toBeVisible();
+  await button(page, 'Advanced').click();
+  await expect(relay).toHaveValue('relay.example.test:1883');
+  assert.equal((await calls(page, 'revoke_device')).length, 0);
+});
+
+test('test_native_settings_advanced_fields_and_network_failure_copy', async (t) => {
+  const settings = await windowTest(t, { route: '/advanced', scenario: 'standalone' });
+  await expect(settings.getByLabel('Relay address')).toHaveValue('relay.example.test:1883');
+  await expect(settings.getByRole('region', { name: 'Diagnostics' })).toBeVisible();
+  const pairing = await windowTest(t, { route: '/pairing', scenario: 'network-error' });
+  await expect(pairing.getByText("Standalone pairing couldn't start")).toBeVisible();
+  await expect(pairing.locator('main')).not.toContainText(/Bearer\s+|token=/i);
+  await pairing.evaluate(() => window.__whaleReinHubMock.setNetwork('ok'));
+  await button(pairing, 'Try again').click();
+  await expect(button(pairing, 'Cancel pairing')).toBeVisible();
+});
+
+test('test_native_settings_narrow_theme_and_keyboard', async (t) => {
+  for (const colorScheme of ['light', 'dark']) {
+    const page = await windowTest(t, { scenario: 'standalone', owner: 'devices', colorScheme });
+    await page.setViewportSize({ width: 390, height: 820 });
+    const revoke = button(page, 'Revoke access for Work phone');
+    await expect(revoke).toBeVisible();
+    assert.equal(await page.evaluate(() => document.documentElement.scrollWidth), 390);
+    assert.equal(
+      await page.locator('html').evaluate((node) => getComputedStyle(node).colorScheme),
+      colorScheme
+    );
+    await page.evaluate(() => window.__whaleReinHubMock.setNativeConfirmation(false));
+    await revoke.focus();
+    await page.keyboard.press('Enter');
+    await waitForCall(page, 'confirm_native', {
+      title: 'Revoke device access?',
+      message: 'Work phone must pair again before it can reconnect.'
+    });
+    assert.equal((await calls(page, 'revoke_device')).length, 0);
+    await expect(revoke).toBeFocused();
+  }
+});

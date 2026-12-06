@@ -54,6 +54,44 @@ export function createSessionWatches(controller) {
     let seq = snapshot.cursor
     const publish = event => client.notify('session.event', { watch_id: id, session_id: sessionId, seq, event })
     const gap = reason => client.notify('session.gap', { watch_id: id, session_id: sessionId, reason, latest_seq: seq })
+    const attempts = new Set()
+    let settlement
+    let settlementTimer
+    function emit(event) {
+      if (signal.aborted) return
+      if (event.type === 'event') seq = event.event.seq
+      if (Buffer.byteLength(JSON.stringify(event)) > PAGE_BUDGET) gap('event_too_large')
+      else publish(event)
+    }
+    function flushSettlement(attemptId) {
+      if (!settlement) return
+      clearTimeout(settlementTimer)
+      const event = settlement
+      settlement = undefined
+      emit(attemptId === undefined ? event : { ...event, attempt_id: attemptId })
+    }
+    function forward(event) {
+      const frame = event.type === 'assistant-stream' ? event.frame : undefined
+      const outcome = frame?.type === 'end' ? frame.outcome : undefined
+      if (settlement) {
+        const sameCommit = outcome?.kind === 'committed' && outcome.eventType === 'assistant/message' &&
+          outcome.seq === settlement.event.seq && attempts.has(frame.attemptId)
+        flushSettlement(sameCommit ? frame.attemptId : undefined)
+      }
+      if (frame?.type === 'chunk') {
+        if (attempts.size >= 64) attempts.clear()
+        attempts.add(frame.attemptId)
+      }
+      if (frame?.type === 'end') attempts.delete(frame.attemptId)
+      if (event.type === 'event' && event.event.type === 'assistant/message' && attempts.size) {
+        // DSH emits the attempt's exact committed cursor after the durable
+        // append. Hold at most one event briefly so Watch can join the two.
+        settlement = event
+        settlementTimer = setTimeout(flushSettlement, 70).unref()
+      } else {
+        emit(event)
+      }
+    }
     // Give the RPC transport the watch ID before emitting a frame for it.
     setImmediate(async () => {
       try {
@@ -67,18 +105,13 @@ export function createSessionWatches(controller) {
         } else {
           publish(snapshot)
         }
-        for await (const event of iterator) {
-          if (event.type === 'event') seq = event.event.seq
-          if (Buffer.byteLength(JSON.stringify(event)) > PAGE_BUDGET) {
-            gap('event_too_large')
-          } else {
-            publish(event)
-          }
-        }
+        for await (const event of iterator) forward(event)
+        flushSettlement()
         if (!signal.aborted) gap('native_watch_closed')
       } catch {
         if (!signal.aborted) gap('native_watch_unavailable')
       } finally {
+        clearTimeout(settlementTimer)
         close()
         await iterator.return?.().catch(() => {})
       }

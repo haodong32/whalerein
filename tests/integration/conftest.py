@@ -288,108 +288,6 @@ def broker(broker_control, shared_broker):
     yield broker_control.url
 
 
-@pytest.fixture
-def scenario(tmp_path, postgres, broker_control, shared_broker, request):
-    schema = "case_" + uuid.uuid4().hex
-    command = [
-        "psql",
-        "-h",
-        "127.0.0.1",
-        "-p",
-        "55432",
-        "-U",
-        "postgres",
-        "-d",
-        "whalerein_test",
-        "-v",
-        "ON_ERROR_STOP=1",
-        "-c",
-    ]
-    subprocess.run(
-        [*command, f"CREATE SCHEMA {schema}"],
-        check=True,
-        capture_output=True,
-        timeout=10,
-    )
-    native = request.node.get_closest_marker("native-dsh") is not None
-    if native:
-        from native_environment import NativeScenario
-
-        value = NativeScenario(tmp_path, schema, timed_questions=request.node.get_closest_marker("timed_questions") is not None, short_approvals=request.node.get_closest_marker("short_approvals") is not None, debug_logging=request.node.get_closest_marker("privacy_debug_logging") is not None, wrapper_launcher=request.node.get_closest_marker("wrapper_launcher") is not None, external_launcher=request.node.get_closest_marker("external_launcher") is not None, reasoning=request.node.get_closest_marker("native_reasoning") is not None, compactable=request.node.get_closest_marker("native_compaction") is not None)
-    else:
-        value = Scenario(tmp_path, schema)
-    relay_marker = request.node.get_closest_marker("relay_directory")
-    if relay_marker is not None:
-        value.configure_relay_directory(**relay_marker.kwargs)
-    access_transport = request.node.get_closest_marker("access_transport")
-    if access_transport is not None and not native:
-        value.configure_access_transport(access_transport.args[0])
-    tls_marker = request.node.get_closest_marker("tls")
-    tls_broker = None
-    if not native and tls_marker is not None:
-        from tls_environment import TlsBroker, certificate
-
-        kind = tls_marker.args[0] if tls_marker.args else "server"
-        value.configure_tls(certificate(kind)["ca"])
-        tls_broker = TlsBroker(tmp_path / "tls-broker", cert=kind)
-    # Journey cases restart the case-owned broker or rotate the case TLS
-    # listener; expose the fixture instances without changing their lifecycle.
-    value.tls_broker = tls_broker
-    if request.node.get_closest_marker("privacy_access_info_logging") is not None:
-        config = value.config.read_text()
-        assert config.count("log:\n  level: error") == 1
-        value.config.write_text(config.replace("log:\n  level: error", "log:\n  level: info", 1))
-    policy = request.node.get_closest_marker("attachment_policy")
-    if policy is not None and not native:
-        value.attachment_policy = dict(policy.kwargs)
-    try:
-        from integration_report import progress
-
-        progress(
-            {
-                "event": "detail",
-                "description": "Preparing native DSH and local model"
-                if native
-                else "Preparing FakeDSH, Access and plugin",
-            }
-        )
-        broker = shared_broker if shared_broker is not None else broker_control
-        value.broker = broker
-        if native:
-            # Access first: its internal callback endpoint must answer the
-            # plugin's deferred CONNECT requests. Waiting for /readyz here
-            # would deadlock until the broker exists.
-            value.start_access_process()
-            broker.ensure_started()
-            value.wait_access_ready()
-            value.start_native()
-        else:
-            value.start_dsh()
-            if tls_broker is not None:
-                tls_broker.start()
-            else:
-                broker.ensure_started()
-            value.start_access_process()
-            value.wait_access_ready()
-            value.start_plugin()
-        yield value
-    finally:
-        from integration_report import progress
-
-        progress({"event": "detail", "description": "Cleaning up case environment"})
-        try:
-            value.close()
-        finally:
-            if tls_broker is not None:
-                tls_broker.close()
-            subprocess.run(
-                [*command, f"DROP SCHEMA {schema} CASCADE"],
-                check=True,
-                capture_output=True,
-                timeout=10,
-            )
-
-
 @pytest.fixture(autouse=True)
 def device_keyring_scope(tmp_path_factory):
     """Give Device instances a lazy, case-owned Linux Secret Service."""
@@ -412,30 +310,6 @@ def device_keyring_scope(tmp_path_factory):
             yield
         finally:
             device_keyring.reset(token)
-
-
-@pytest.fixture
-def paired_device(scenario):
-    return scenario.pair()
-
-
-@pytest.fixture
-def paired_client(scenario):
-    """Connect a fresh CLI instance through the selected Standalone TOML."""
-    from client_environment import CutoverClient, isolated_keyring
-
-    with isolated_keyring(scenario.directory) as keyring:
-        client = CutoverClient(scenario.directory, "selected-client", keyring)
-        invitation = scenario.create_invitation()["pairingUri"]
-        client.identity = client.call(
-            "host", "connect", "--invite-stdin", "--yes", input_text=invitation
-        )
-        yield client
-
-
-@pytest.fixture
-def session_id(scenario):
-    return scenario.dsh.create_session()
 
 
 @pytest.fixture

@@ -3802,11 +3802,24 @@ fn event_batch(
     from: Option<&crate::HistoryCursor>,
     messages: Vec<crate::HistoryMessage>,
     to: &crate::HistoryCursor,
+    live_epoch: &str,
     seal: &dyn Fn(&crate::NativeAttachmentRef) -> String,
 ) -> whalerein_proto::HistoryBatch {
     let changes = messages
         .into_iter()
-        .map(|message| history_change(message, seal))
+        .map(|mut message| {
+            let origin =
+                message
+                    .origin_attempt
+                    .take()
+                    .map(|attempt_id| whalerein_proto::AttemptRef {
+                        live_epoch: live_epoch.into(),
+                        attempt_id,
+                    });
+            let mut change = history_change(message, seal);
+            change.origin = origin;
+            change
+        })
         .collect();
     whalerein_proto::HistoryBatch {
         from_cursor: from
@@ -4044,6 +4057,7 @@ async fn run_watch(
                                     from.as_ref(),
                                     messages,
                                     &cursor,
+                                    &live_epoch,
                                     &|native| {
                                         crate::transport::attachment_handle::seal(
                                             &identity,

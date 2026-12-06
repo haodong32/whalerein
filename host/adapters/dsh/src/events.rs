@@ -64,6 +64,7 @@ impl Projection {
             for id in cancelled {
                 self.retries.remove(&id);
                 out.push(HistoryMessage {
+                    origin_attempt: None,
                     authored_at_unix_ms: event.created_at_unix_ms.max(0),
                     message_id: format!("notice-retry-cancelled-{}", event.seq),
                     role: "notice".into(),
@@ -128,6 +129,7 @@ pub(crate) fn project_one(event: &WireSessionEvent) -> Option<HistoryMessage> {
                 // human. Expose only a fixed safe label, never its body.
                 let label = context_label(source_kind);
                 return Some(HistoryMessage {
+                    origin_attempt: None,
                     authored_at_unix_ms: event.created_at_unix_ms.max(0),
                     message_id: format!("context-{}", event.seq),
                     role: "notice".into(),
@@ -162,6 +164,7 @@ pub(crate) fn project_one(event: &WireSessionEvent) -> Option<HistoryMessage> {
                 return None;
             }
             Some(HistoryMessage {
+                origin_attempt: None,
                 authored_at_unix_ms: event.created_at_unix_ms.max(0),
                 message_id: id,
                 role: "user".into(),
@@ -177,6 +180,7 @@ pub(crate) fn project_one(event: &WireSessionEvent) -> Option<HistoryMessage> {
                 return None;
             }
             Some(HistoryMessage {
+                origin_attempt: None,
                 authored_at_unix_ms: event.created_at_unix_ms.max(0),
                 message_id: id,
                 role: "assistant".into(),
@@ -239,6 +243,7 @@ pub(crate) fn project_one(event: &WireSessionEvent) -> Option<HistoryMessage> {
                 }
             }
             Some(HistoryMessage {
+                origin_attempt: None,
                 authored_at_unix_ms: event.created_at_unix_ms.max(0),
                 message_id: format!("tool-{}", event.seq),
                 role: "tool".into(),
@@ -276,6 +281,7 @@ pub(crate) fn project_one(event: &WireSessionEvent) -> Option<HistoryMessage> {
                 }
             }
             Some(HistoryMessage {
+                origin_attempt: None,
                 authored_at_unix_ms: event.created_at_unix_ms.max(0),
                 message_id: format!("tool-ptc-{}", event.seq),
                 role: "tool".into(),
@@ -317,6 +323,7 @@ pub(crate) fn project_one(event: &WireSessionEvent) -> Option<HistoryMessage> {
             let call_id = data.get("callId").and_then(Value::as_str)?;
             let name = data.get("name").and_then(Value::as_str).unwrap_or("Tool");
             Some(HistoryMessage {
+                origin_attempt: None,
                 authored_at_unix_ms: event.created_at_unix_ms.max(0),
                 message_id: format!("tool-call-{}", event.seq),
                 role: "tool".into(),
@@ -384,6 +391,7 @@ pub(crate) fn project_one(event: &WireSessionEvent) -> Option<HistoryMessage> {
                 }
             };
             Some(HistoryMessage {
+                origin_attempt: None,
                 authored_at_unix_ms: event.created_at_unix_ms.max(0),
                 message_id: format!("notice-{}", event.seq),
                 role: "notice".into(),
@@ -426,6 +434,7 @@ pub(crate) fn project_one(event: &WireSessionEvent) -> Option<HistoryMessage> {
                 ),
             };
             Some(HistoryMessage {
+                origin_attempt: None,
                 authored_at_unix_ms: event.created_at_unix_ms.max(0),
                 message_id: format!("notice-{}", event.seq),
                 role: "notice".into(),

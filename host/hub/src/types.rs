@@ -337,6 +337,9 @@ pub struct HistoryCursor(pub String);
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct HistoryMessage {
     pub message_id: String,
+    /// Native live attempt proven to have committed this exact message.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub origin_attempt: Option<String>,
     pub role: String,
     /// The source's durable authoring time. Older records can omit it.
     #[serde(default)]

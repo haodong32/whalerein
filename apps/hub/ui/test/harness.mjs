@@ -54,7 +54,10 @@ export async function startHarness() {
     if (!address || typeof address === 'string') {
       throw new Error('Vite preview did not expose a TCP address');
     }
-    browser = await chromium.launch({ args: ['--force-color-profile=srgb'] });
+    browser = await chromium.launch({
+      executablePath: process.env.WHALEREIN_CHROMIUM_PATH || undefined,
+      args: ['--force-color-profile=srgb']
+    });
   } catch (error) {
     if (server) await server.close();
     await rm(outDir, { recursive: true, force: true });

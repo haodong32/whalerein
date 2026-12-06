@@ -259,6 +259,35 @@ test('watches provide baselines and isolates resume gaps and disposal to the own
   assert.equal(peerB.cleanups.size, 0)
 })
 
+test('Watch links committed content only to the matching native attempt and sequence', async () => {
+  for (const [settledSequence, attempt] of [[1, 'attempt'], [2, undefined]]) {
+    const frames = []
+    const done = Promise.withResolvers()
+    const controller = {
+      async *follow() {
+        yield { type: 'snapshot', cursor: 0, records: [] }
+        yield { type: 'assistant-stream', frame: { type: 'chunk', attemptId: 'attempt' } }
+        yield event(1, 'assistant/message')
+        yield { type: 'assistant-stream', frame: {
+          type: 'end', attemptId: 'attempt',
+          outcome: { kind: 'committed', eventType: 'assistant/message', seq: settledSequence },
+        } }
+      },
+    }
+    const app = createSessions({ sessionController: controller })
+    await app.methods['session.watch']({ session_id: 'watched' }, client((method, params) => {
+      if (method === 'session.event') frames.push(params.event)
+      if (method === 'session.gap') done.resolve()
+    }))
+    await done.promise
+    assert.equal(frames.length, 4)
+    assert.equal(frames[2].event.type, 'assistant/message')
+    assert.equal(frames[2].attempt_id, attempt)
+    assert.equal(frames[3].frame.type, 'end')
+    app.close()
+  }
+})
+
 test('watch failures create an isolated gap and release their iterator', async () => {
   const { call, controller, session } = makeFixture()
   const frames = []

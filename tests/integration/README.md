@@ -82,37 +82,22 @@ startup to its own HTTP callback and cannot reuse another case's session. A
 broker that exits between cases is restarted by the fixture supervisor; its
 plugin state and data directory live on the container tmpfs.
 
-Migrated chain, transport and native cases share `rust_scenario`. It runs
+Chain, transport and native Host cases share `rust_scenario`. It runs
 the current Rust Host relay with a real App Server profile, the disposable
 model provider, Access on SQLite and the case broker. Owner commands use
 case-local files. Tests use the CLI for public session IDs and the App Server
 for native session IDs. Transport-only certificate failures can use
 `access_scenario` to start Access against an isolated broker.
 
-The remaining legacy `Scenario` and `NativeScenario` consumers still require
-the retired direct Host fixture. Their case IDs and assertions remain in the
-inventory while the equivalent current-runtime controls are migrated.
+`rust_paired_device` pairs through the selected CLI/Core and
+`rust_session_id` creates a real native session. Each case owns its Rust
+Host state, isolated keyring and Access database. The fixture owner approves
+only the pending claim for the case's own invitation. Pairing fault cases can
+hold the final acknowledgement or discard its reply while preserving the
+durable pairing operation.
 
-`scenario` supplies an unpaired environment without sessions or approvals.
-`session_id` creates a unique session; `pending_approval` explicitly prepares a
-running session and pending approval. `paired_device` pairs through the actual
-CLI/Core. Its methods expose business operations such as `send`, `sessions`,
-`resolve`, and `revoke`, hiding arguments, credentials, and envelopes. FakeDSH
-control uses the plugin-owned DshAdapter seam over a private Unix socket. The
-FakeDSH authority survives plugin restart, preserving sessions and credentials.
-Recovery cases retain durable state within their own case only.
-
-Pairing uses the v2 Standalone owner flow. The case-local owner socket asks the
-running Host to sign the invitation. The fixture owner approves only an
-invitation it has armed and only after a proved FINISH reaches the Host. For
-loss and recovery cases, distinguish the pending HTTP reply from a committed
-reply with a Device token. Negative cases can leave an invitation unapproved
-or explicitly reject the pending request through the same owner surface.
-
-Fixtures stop owned processes and drop their schemas in `finally` blocks, including
-partial setup failures. Readiness waits are bounded and detect exited children;
-commands and native drivers have deadlines. Business controls are never retried
-implicitly. An unavailable required facility fails setup instead of skipping.
+Fixtures stop their processes on partial setup failures. A missing required
+facility fails setup, and readiness waits have explicit deadlines.
 
 ## Native DSH and browser journeys
 
@@ -128,38 +113,20 @@ cold DSH restart keeps both the session identity and the profile identity.
 The model cases using the same fixture check that selecting a model from an
 idle or cold session is accepted without starting a model request.
 
-The other native scenarios described below still use the legacy
-`NativeScenario` fixture. It imports the retired `host/dsh` connector and
-expects the retired `host/runtime` tree when checking provenance. Those
-scenarios are collected so their coverage contracts remain visible while the
-fixture is migrated to the current Host and App Server boundaries.
+The browser cases open the real DSH Web profile in headless Linux Chromium.
+They cover the local and remote approval race, including revocation of a
+pending browser request after the remote decision. Hub settings cases run
+the current Hub frontend with its test command bridge. The bridge tests
+cover rendering, keyboard interaction, and which commands the page issues.
+The paired native cases verify the Rust Host grant and DSH session separately.
 
-Each legacy native case gives the CLI its own explicit default TOML configuration;
-the DSH connector reads only its profile and never initializes the CLI file.
-Each case owns a fresh DSH home, working directory, native process and loopback
-Messages provider. The provider returns deterministic text or a test-only native
-tool that asks the real Approval service before incrementing a private counter.
-This controls streaming, decisions and cancellation without a paid model account.
-The native PluginManager installs the local connector bundle; native Settings
-seeds configuration so browser saves exercise actual persistence. No personal DSH
-profile or host DSH installation is used. Runtime networking remains `none`;
-loopback services stay within the container. Image construction needs network to
-install the locked DSH/browser dependencies in `native/package-lock.json`.
+Native logs and launch credentials remain private to the disposable case.
+Browser automation exports bounded stage codes without traces, screenshots,
+raw browser errors, model requests, or launch URLs. The container starts no
+external model or network service during a case.
 
-The legacy cases cover pairing/revocation, large-message prefix/final consistency,
-fixed-cut history during growth, cold DSH recovery and Access restart, approval
-accept/reject, late resolution after cancellation, stream interruption, settings
-save/reload, read-only connection drafts, browser invitations and device revoke.
-Approval tests preserve claim semantics: remote ownership preempts the native UI,
-including when a browser is already observing the Session. They do not introduce
-simultaneous local and remote answers or establish delegated-mode behavior.
-
-Native logs and launch credentials remain private to the disposable case. Browser
-automation exports bounded stage codes only, with no traces, screenshots, raw
-browser errors, model request bodies or launch URLs. Readiness and event waits are
-bounded; no test automatically retries an uncertain control operation. This group
-uses file SecretStore and headless Linux Chromium. Keychain, desktop shell,
-production TLS, external model quality and other DSH versions remain release work.
+Benchmarks and the iOS stack still use separate simulator controls. Those
+fixtures are independent of the native DSH case collection.
 
 ## Inline/reference relay
 

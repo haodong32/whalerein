@@ -9,6 +9,7 @@ from subprocess import CalledProcessError
 import pytest
 
 from environment import http, wait
+from hub_settings_browser import hub_settings_browser
 from native_browser import native_web_url, run_browser
 from native_creation_helpers import arm_creation_fault, native_workspace
 from native_history_helpers import public_cut_facts, public_history_page
@@ -264,24 +265,29 @@ def test_native_interrupt_cancels_approval(rust_scenario, rust_paired_device, ru
     assert scenario.approval_facts() == [{"decision": "cancelled", "effect": False}]
 
 
-def test_native_browser_settings_persist(scenario):
-    """When the real DSH browser opens WhaleRein settings, credentials stay masked, connection testing authenticates, and saved fields survive a page reload."""
-    scenario.browser(
-        "settings", hostToken=scenario.env["WHALEREIN_HOST_PROVISIONING_TOKEN"]
-    )
-    expected = {"service": "standalone"}
-    assert scenario.request("connection-settings") == expected
-    scenario.native.close()
-    scenario.start_native()
-    assert scenario.request("connection-settings") == expected
+def test_native_browser_settings_persist(rust_scenario, rust_paired_device, rust_session_id, hub_settings_browser):
+    """Saved settings survive reopening the Hub view and a DSH restart preserves the grant."""
+    scenario, device = rust_scenario, rust_paired_device
+    device_id = device.identity["device_id"]
+    grant = scenario.active_grant(device_id)
+    assert grant
+    hub_settings_browser("test_native_browser_settings_persist")
+    scenario.restart_source()
+    assert scenario.active_grant(device_id) == grant
+    assert [row["session_id"] for row in device.sessions(scenario.host)] == [rust_session_id]
 
 
-def test_native_browser_bad_draft_is_read_only(scenario):
-    """When a browser connection draft uses a rejected credential, the real host stays online and reload discards the unsaved secret."""
-    scenario.browser(
-        "bad-draft", hostToken=scenario.env["WHALEREIN_HOST_PROVISIONING_TOKEN"]
-    )
-    assert scenario.request("ready")["connected"]
+def test_native_browser_bad_draft_is_read_only(rust_scenario, rust_paired_device, rust_session_id, hub_settings_browser):
+    """Rejected Hub configuration leaves existing settings and DSH delivery working."""
+    scenario, device = rust_scenario, rust_paired_device
+    grant = scenario.active_grant(device.identity["device_id"])
+    assert grant
+    hub_settings_browser("test_native_browser_bad_draft_is_read_only")
+    native = scenario.only_native_session()
+    accepted = device.send_confirmed(rust_session_id, "synthetic delivery after rejected settings", delivery="start-if-idle")
+    assert accepted["status"] == "succeeded"
+    scenario.wait_for_assistant(native)
+    assert scenario.active_grant(device.identity["device_id"]) == grant
 
 
 def test_native_browser_invitation_and_revoke(rust_scenario, rust_paired_device):
@@ -309,7 +315,7 @@ def test_native_browser_claim_ownership(rust_scenario, rust_paired_device):
     native_workspace(scenario)
     source = scenario.source_process
     url = native_web_url(source, source.web_port)
-    files = {name + "File": str(scenario.directory / (name + ".signal")) for name in ("ready", "pending", "checked", "done")}
+    files = {name + "File": str(scenario.directory / (name + ".signal")) for name in ("ready", "pending", "prompt", "checked", "done")}
 
     def stage(name, browser):
         marker = Path(files[name + "File"])
@@ -327,6 +333,7 @@ def test_native_browser_claim_ownership(rust_scenario, rust_paired_device):
             session = row["session_id"]
             card = scenario.start_approval(device, session)
             Path(files["pendingFile"]).touch(mode=0o600)
+            stage("prompt", browser)
             stage("checked", browser)
             assert device.resolve("approve", card)["status"] in {"host_accepted", "succeeded"}
             scenario.wait_for_idle(native)

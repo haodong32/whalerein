@@ -329,6 +329,7 @@ impl CodexConnection {
             session: NativeSessionId(thread_id.to_string()),
             from: None,
             messages: vec![HistoryMessage {
+                origin_attempt: None,
                 authored_at_unix_ms: 0,
                 message_id: format!("notice-{now}"),
                 role: "notice".into(),
@@ -575,6 +576,7 @@ impl CodexConnection {
             session: NativeSessionId(thread.to_string()),
             from: None,
             messages: vec![whalerein_hub::HistoryMessage {
+                origin_attempt: None,
                 authored_at_unix_ms: 0,
                 message_id: format!("tool-start-{id}"),
                 role: "tool".into(),
@@ -1546,6 +1548,7 @@ fn item_to_message(item: &NativeItem) -> Option<HistoryMessage> {
                 .collect::<Vec<_>>()
                 .join("\n");
             Some(HistoryMessage {
+                origin_attempt: None,
                 authored_at_unix_ms: 0,
                 message_id: id.clone(),
                 role: "user".into(),
@@ -1554,6 +1557,7 @@ fn item_to_message(item: &NativeItem) -> Option<HistoryMessage> {
             })
         }
         NativeItem::AgentMessage { id, text } => Some(HistoryMessage {
+            origin_attempt: None,
             authored_at_unix_ms: 0,
             message_id: id.clone(),
             role: "assistant".into(),
@@ -1570,6 +1574,7 @@ fn item_to_message(item: &NativeItem) -> Option<HistoryMessage> {
                 .filter(|output| !output.is_empty())
                 .unwrap_or_else(|| command.clone());
             Some(HistoryMessage {
+                origin_attempt: None,
                 authored_at_unix_ms: 0,
                 message_id: id.clone(),
                 role: "tool".into(),
@@ -1592,6 +1597,7 @@ fn item_to_message(item: &NativeItem) -> Option<HistoryMessage> {
             })
         }
         NativeItem::Plan { id, text } => Some(HistoryMessage {
+            origin_attempt: None,
             authored_at_unix_ms: 0,
             message_id: id.clone(),
             role: "assistant".into(),
@@ -1604,6 +1610,7 @@ fn item_to_message(item: &NativeItem) -> Option<HistoryMessage> {
                 return None;
             }
             Some(HistoryMessage {
+                origin_attempt: None,
                 authored_at_unix_ms: 0,
                 message_id: id.clone(),
                 role: "assistant".into(),
@@ -1916,6 +1923,7 @@ mod tests {
                 session: target.clone(),
                 from: None,
                 messages: vec![HistoryMessage {
+                    origin_attempt: None,
                     authored_at_unix_ms: 0,
                     message_id: "m".into(),
                     role: "user".into(),

@@ -1509,7 +1509,17 @@ impl Watch {
                 else {
                     return vec![self.gap("invalid-native-watch-event")];
                 };
-                let messages = self.projection.messages(&event);
+                let mut messages = self.projection.messages(&event);
+                if event.kind == "assistant/message" {
+                    if let Some(attempt) = frame["attempt_id"].as_str().filter(|id| !id.is_empty())
+                    {
+                        for message in &mut messages {
+                            if message.role == "assistant" {
+                                message.origin_attempt = Some(attempt.into());
+                            }
+                        }
+                    }
+                }
                 if messages.is_empty() {
                     Vec::new()
                 } else {

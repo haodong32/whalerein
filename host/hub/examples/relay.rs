@@ -68,6 +68,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             .with_history(
                 (0..120)
                     .map(|index| whalerein_hub::HistoryMessage {
+                        origin_attempt: None,
                         authored_at_unix_ms: 0,
                         message_id: format!("m{index}"),
                         role: if index % 2 == 0 { "user" } else { "assistant" }.into(),
@@ -105,6 +106,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 session: whalerein_hub::NativeSessionId("native-1".into()),
                 from: Some(whalerein_hub::HistoryCursor("history-end".into())),
                 messages: vec![whalerein_hub::HistoryMessage {
+                    origin_attempt: None,
                     authored_at_unix_ms: 0,
                     message_id: "live-1".into(),
                     role: "assistant".into(),

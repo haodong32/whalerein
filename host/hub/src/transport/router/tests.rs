@@ -3478,6 +3478,7 @@ async fn history_reads_return_typed_text_changes() {
         .with_send()
         .with_history(vec![
             crate::HistoryMessage {
+                origin_attempt: None,
                 authored_at_unix_ms: 0,
                 message_id: "m1".into(),
                 role: "user".into(),
@@ -3485,6 +3486,7 @@ async fn history_reads_return_typed_text_changes() {
                 blocks: Vec::new(),
             },
             crate::HistoryMessage {
+                origin_attempt: None,
                 authored_at_unix_ms: 0,
                 message_id: "m2".into(),
                 role: "system".into(),
@@ -4673,6 +4675,7 @@ async fn a_failed_result_upload_falls_back_to_inline() {
     let (hub, router, mut device) = fixture().await;
     let history = (0..300)
         .map(|index| crate::HistoryMessage {
+            origin_attempt: None,
             authored_at_unix_ms: 0,
             message_id: format!("m{index}"),
             role: "user".into(),
@@ -4856,6 +4859,7 @@ fn source_capabilities_surface_adapter_features() {
 #[test]
 fn rich_history_blocks_map_to_the_wire() {
     let message = crate::HistoryMessage {
+        origin_attempt: None,
         authored_at_unix_ms: 123,
         message_id: "m".into(),
         role: "assistant".into(),

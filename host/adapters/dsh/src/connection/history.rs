@@ -218,6 +218,7 @@ mod tests {
                 (
                     seq,
                     HistoryMessage {
+                        origin_attempt: None,
                         authored_at_unix_ms: 0,
                         message_id: id.into(),
                         role: "assistant".into(),
