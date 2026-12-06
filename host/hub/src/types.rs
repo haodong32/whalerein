@@ -469,6 +469,10 @@ pub struct RuntimeState {
     pub turn: Option<NativeTurnId>,
     pub selected_model: Option<String>,
     pub selected_effort: Option<String>,
+    /// Sources that can distinguish recorded, pending and default choices
+    /// report the projection separately from the effective runtime label.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model_read: Option<SessionModel>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -641,6 +645,18 @@ pub struct ModelChoice {
     pub provider: String,
     pub model: String,
     pub effort: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SessionModel {
+    pub pending: Option<ModelChoice>,
+    pub last_used: Option<ModelChoice>,
+    pub default_selection: Option<ModelChoice>,
+    #[serde(default)]
+    pub default_is_fallback: bool,
+    pub next: Option<ModelChoice>,
+    #[serde(default)]
+    pub pending_known: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]

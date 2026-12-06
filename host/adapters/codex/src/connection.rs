@@ -999,6 +999,7 @@ impl crate::AgentConnection for CodexConnection {
                 .and_then(|meta| meta.model.as_ref())
                 .map(|model| format!("{}/{model}", crate::PRODUCT_KEY)),
             selected_effort: meta.and_then(|meta| meta.effort.clone()),
+            model_read: None,
         })
     }
 

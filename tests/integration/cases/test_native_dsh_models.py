@@ -13,7 +13,7 @@ from native_app_server import native_app_server
 pytestmark = pytest.mark.__getattr__("native-dsh")
 
 
-def test_native_model_selection_adapter(rust_scenario, rust_session_id):
+def test_native_model_selection_adapter(rust_scenario, rust_paired_device, rust_session_id):
     """Read a cold model selection passively and verify the consequences of two selections."""
     scenario = rust_scenario
     session = scenario.only_native_session()
@@ -24,6 +24,10 @@ def test_native_model_selection_adapter(rust_scenario, rust_session_id):
     before = scenario.request("model.read", session_id=session)
     assert before["pending"] is None and before["last_used"] is None
     assert before["default_is_fallback"] is True
+    remote = rust_paired_device.call("session", "model", "get", rust_session_id)
+    assert remote["pending"] is None and remote["last_used"] is None
+    assert remote["default_is_fallback"] is True
+    assert remote["default_selection"]["model"] == before["default_selection"]["model"]
     assert not scenario.request("session.state", session_id=session)["state"]["active"]
 
     receipt = scenario.request("model.select", session_id=session, provider=group["id"], model=first["id"])
@@ -35,6 +39,8 @@ def test_native_model_selection_adapter(rust_scenario, rust_session_id):
     later = scenario.request("model.select", session_id=session, provider=group["id"], model=second["id"])
     assert later["selected"]["model"] == second["id"]
     assert scenario.request("model.read", session_id=session)["pending"]["model"] == second["id"]
+    remote = rust_paired_device.call("session", "model", "get", rust_session_id)
+    assert remote["pending"]["model"] == second["id"] and remote["last_used"] is None
     assert receipt["selected"]["model"] == first["id"]
 
 

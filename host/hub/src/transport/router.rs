@@ -2409,27 +2409,35 @@ impl HostRouter {
         let state: Option<crate::RuntimeState> = receipt
             .result
             .and_then(|value| serde_json::from_value(value).ok());
-        let choice = state.and_then(|state| {
-            state.selected_model.map(|model| {
-                let (provider, model) = model
-                    .split_once('/')
-                    .map(|(provider, model)| (provider.to_string(), model.to_string()))
-                    .unwrap_or_else(|| (String::new(), model));
-                whalerein_proto::ModelChoice {
-                    provider,
-                    model,
-                    effort: state.selected_effort,
-                }
-            })
-        });
-        Ok(ResponsePayload {
-            payload: Some(response_payload::Payload::SessionModel(
-                whalerein_proto::SessionModel {
-                    next: choice,
-                    pending_known: false,
+        let model = match state {
+            Some(state) => match state.model_read {
+                Some(model) => whalerein_proto::SessionModel {
+                    pending: model.pending.map(model_choice),
+                    last_used: model.last_used.map(model_choice),
+                    default_selection: model.default_selection.map(model_choice),
+                    default_is_fallback: model.default_is_fallback,
+                    next: model.next.map(model_choice),
+                    pending_known: model.pending_known,
+                },
+                None => whalerein_proto::SessionModel {
+                    next: state.selected_model.map(|model| {
+                        let (provider, model) = model
+                            .split_once('/')
+                            .map(|(provider, model)| (provider.to_string(), model.to_string()))
+                            .unwrap_or_else(|| (String::new(), model));
+                        whalerein_proto::ModelChoice {
+                            provider,
+                            model,
+                            effort: state.selected_effort,
+                        }
+                    }),
                     ..Default::default()
                 },
-            )),
+            },
+            None => whalerein_proto::SessionModel::default(),
+        };
+        Ok(ResponsePayload {
+            payload: Some(response_payload::Payload::SessionModel(model)),
             ..Default::default()
         })
     }
@@ -3498,16 +3506,18 @@ fn model_selection_payload(result: &serde_json::Value) -> Option<ResponsePayload
     })
 }
 
+fn model_choice(choice: crate::ModelChoice) -> whalerein_proto::ModelChoice {
+    whalerein_proto::ModelChoice {
+        provider: choice.provider,
+        model: choice.model,
+        effort: choice.effort,
+    }
+}
+
 fn model_catalog(catalog: crate::ModelCatalog) -> whalerein_proto::ModelCatalog {
     let complete = catalog.failures.is_empty();
     whalerein_proto::ModelCatalog {
-        default_selection: catalog
-            .default_selection
-            .map(|choice| whalerein_proto::ModelChoice {
-                provider: choice.provider,
-                model: choice.model,
-                effort: choice.effort,
-            }),
+        default_selection: catalog.default_selection.map(model_choice),
         groups: catalog
             .groups
             .into_iter()

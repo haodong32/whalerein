@@ -403,19 +403,8 @@ impl AgentConnection for DshConnection {
         let params = json!({"session_id": session.0});
         let result: Value = self.call("session.state", params.clone()).await?;
         let state: WireSessionState = decode("session.state", result["state"].clone())?;
-        let selection: Option<WireModelSelection> = if self.hello.supports("model.read") {
-            let result: Value = self.call("model.read", params).await?;
-            result
-                .get("next")
-                .filter(|value| !value.is_null())
-                .or_else(|| result.get("last_used").filter(|value| !value.is_null()))
-                .or_else(|| {
-                    result
-                        .get("default_selection")
-                        .filter(|value| !value.is_null())
-                })
-                .map(|value| decode("model.read", value.clone()))
-                .transpose()?
+        let model_read: Option<whalerein_hub::SessionModel> = if self.hello.supports("model.read") {
+            Some(self.call("model.read", params).await?)
         } else {
             None
         };
@@ -426,10 +415,17 @@ impl AgentConnection for DshConnection {
         } else {
             "inactive"
         };
+        let selection = model_read.as_ref().and_then(|model| {
+            model
+                .next
+                .as_ref()
+                .or(model.last_used.as_ref())
+                .or(model.default_selection.as_ref())
+        });
         let (selected_model, selected_effort) = selection.map_or((None, None), |selection| {
             (
                 Some(format!("{}/{}", selection.provider, selection.model)),
-                selection.effort,
+                selection.effort.clone(),
             )
         });
         Ok(RuntimeState {
@@ -438,6 +434,7 @@ impl AgentConnection for DshConnection {
             turn: state.turn_id.map(NativeTurnId),
             selected_model,
             selected_effort,
+            model_read,
         })
     }
 

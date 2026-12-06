@@ -702,6 +702,7 @@ impl AgentConnection for SyntheticConnection {
             turn: None,
             selected_model: None,
             selected_effort: None,
+            model_read: None,
         })
     }
 
