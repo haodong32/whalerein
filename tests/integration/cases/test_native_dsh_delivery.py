@@ -837,57 +837,56 @@ def test_native_delivery_unknown_survives_restart(scenario, paired_device):
     assert scenario.model.calls == 1
 
 
-def test_native_delivery_receipt_identity_after_restart(scenario, paired_device):
+def test_native_delivery_receipt_identity_after_restart(rust_scenario, rust_paired_device, rust_session_id):
     """A consumed native request identity and its confirmed Host receipt remain stable after restart."""
-    import sqlite3
+    scenario, device, session = rust_scenario, rust_paired_device, rust_session_id
+    with held_native_queue(scenario, device, session, "synthetic queue") as (native, [queued]):
+        command = queued["rpcId"]
+        occurrence = queued["id"]
 
-    scenario.request("enable-delivery-for-test")
-    session = scenario.create()
-    scenario.model.plan(hold=True)
-    paired_device.send(session, "synthetic initial")
-    assert scenario.model.started.wait(timeout=15)
-    queued = paired_device.send_confirmed(session, "synthetic queue")
-    wait(
-        lambda: queued["delivery_id"] in scenario.request("inbox-metadata", sessionId=session)["ids"],
-        process=scenario.native,
-    )
-    scenario.model.release.set()
-    scenario.wait_idle(session, assistant_count=2)
-    assert scenario.request("delivery-event-identities", sessionId=session)["ids"].count(queued["delivery_id"]) == 1
-    with sqlite3.connect(scenario.directory / "plugin/state.sqlite") as db:
-        receipt = db.execute("SELECT status, result_payload FROM commands WHERE command_id=?", (queued["command_id"],)).fetchone()
-    assert receipt and receipt[0] == "succeeded" and receipt[1]
-    calls = scenario.model.calls
-    scenario.native.close()
-    scenario.start_native()
-    identities = scenario.request("delivery-event-identities", sessionId=session)["ids"]
-    assert identities.count(queued["delivery_id"]) == 1
-    with sqlite3.connect(scenario.directory / "plugin/state.sqlite") as db:
-        restored = db.execute("SELECT status, result_payload FROM commands WHERE command_id=?", (queued["command_id"],)).fetchone()
-    assert restored == receipt
-    status, replay = scenario.replay_command(paired_device)
-    assert status in (200, 202) and replay["commandId"] == queued["command_id"]
-    assert scenario.model.calls == calls == 2
+    def committed_occurrences():
+        return [item["id"] for item in native_user_messages(scenario, native) if item["source"]["rpcId"] == command]
+
+    def journal_receipt():
+        with closing(sqlite3.connect(scenario.hub_database.as_uri() + "?mode=ro", uri=True)) as db:
+            return db.execute(
+                "SELECT state, result FROM journal WHERE kind = 'send' AND operation_id = ?",
+                (command,),
+            ).fetchone()
+
+    scenario.wait_for_assistant(native, count=2)
+    scenario.wait_for_idle(native)
+    assert committed_occurrences() == [occurrence]
+    receipt = journal_receipt()
+    assert receipt[0] == "confirmed" and receipt[1]
+    assert scenario.model.calls == 2
+    scenario.restart_source()
+    assert committed_occurrences() == [occurrence]
+    assert journal_receipt() == receipt
+    status, replay = scenario.replay_command(device)
+    assert status in (200, 202) and replay["commandId"] == command
+    recovered = device.call("operation", "recover", command)["receipt"]
+    assert recovered["command_id"] == recovered["delivery_id"] == command
+    assert committed_occurrences() == [occurrence]
+    assert scenario.model.calls == 2
 
 
-def test_native_queue_real_receipt_correlation(scenario, paired_device):
+def test_native_queue_real_receipt_correlation(rust_scenario, rust_paired_device, rust_session_id):
     """Native queue identities correlate to remote admission without claiming source origin."""
-    session = scenario.create()
-    scenario.model.plan(hold=True)
-    scenario.request("enable-delivery-for-test")
-    scenario.request("start", sessionId=session)
-    assert scenario.model.started.wait(timeout=15)
-    assert scenario.request("queue-read", sessionId=session)["available"]
-    paired_device.sessions(scenario.host)
-    receipt = paired_device.send_confirmed(session, "synthetic queued", delivery="enqueue-after-run")
-    assert receipt["status"] == "succeeded" and receipt["delivery_id"]
-    queue=paired_device.call("session", "queue","list","--session",session)
-    assert len(queue["items"]) == 1 and queue["items"][0]["delivery_id"] == receipt["delivery_id"]
-    assert queue["items"][0]["item_id"] != receipt["delivery_id"]
-    external=scenario.request("queue-add-external",sessionId=session)
-    queue=paired_device.call("session", "queue","list","--session",session)
-    assert len(queue["items"]) == 2 and queue["items"][1]["delivery_id"] == external["deliveryId"]
-    scenario.model.release.set()
+    scenario, device, session = rust_scenario, rust_paired_device, rust_session_id
+    with held_native_queue(scenario, device, session, "synthetic queued") as (native, [queued]):
+        remote, = device.call("session", "queue", "list", session)["items"]
+        assert remote["delivery_id"] == queued["rpcId"]
+        assert remote["item_id"] == queued["id"] and remote["item_id"] != remote["delivery_id"]
+        local_id = "external-fixture"
+        external = scenario.request("session.send", session_id=native, request_id=local_id, content="synthetic external")
+        assert external == {"outcome": "accepted", "message_id": local_id}
+        native_queue = scenario.request("queue.read", session_id=native)["items"]
+        first, second = device.call("session", "queue", "list", session)["items"]
+        assert (first["item_id"], first["delivery_id"]) == (remote["item_id"], remote["delivery_id"])
+        assert (second["item_id"], second["delivery_id"]) == (native_queue[1]["id"], local_id)
+        assert second["item_id"] != second["delivery_id"]
+    scenario.wait_for_idle(native)
 
 
 def test_native_start_if_idle_rejects_local_start_before_observation(rust_scenario, rust_paired_device, rust_session_id):

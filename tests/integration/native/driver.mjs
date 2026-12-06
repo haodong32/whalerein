@@ -1350,12 +1350,6 @@ let channelQueueBarrier = null
             host().adapter.deliveryModes = ['START_IF_IDLE', 'ENQUEUE_AFTER_RUN', 'STEER']
             return { enabled: true }
           }
-          if (method === 'delivery-event-identities') {
-            const page = await ctx.sessionController.events({address: {kind: 'session', sessionId}, maxMessages: 500}, signal)
-            return {ids: (page.records ?? []).map(item => item.event)
-              .filter(event => event?.type === 'user/message' && event.data?.source?.kind === 'user')
-              .map(event => event.data.source.rpcId).filter(Boolean)}
-          }
           if (method === 'inbox-metadata') {
             const state = await ctx.sessionController.state({ sessionId }, signal)
             return { ids: (state.queue ?? []).map(item => item.rpcId).filter(Boolean) }
@@ -1446,7 +1440,6 @@ let channelQueueBarrier = null
             }
             return {armed:true}
           }
-          if (method === 'queue-add-external') { await ctx.sessionController.prompt({sessionId,requestId:'external-fixture',mode:'queue',content:[{type:'text',text:'synthetic external'}]},signal);return {accepted:true,deliveryId:'external-fixture'} }
           if (method === 'queue-privileged-add') { const agent=ctx.agents.get(sessionId);if (!agent) throw new Error('agent unavailable');const message=createSystemMessage('synthetic privileged content');agent.inbox.append('next-turn',message);return {id:message.id} }
           if (method === 'arm-queue-refresh-failure') {
             const adapter=host().adapter
