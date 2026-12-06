@@ -23,7 +23,9 @@ class DeliveryReplay:
         self.credentials = {}
         self.lock = Lock()
         self.next_command = None
-        self.proxy = PairingInterruption(observe_request=self._capture)
+        self.proxy = PairingInterruption(
+            observe_request=self._capture, observe_response=self._capture_pairing,
+        )
 
     def before_next_command(self, callback):
         """Arm a fault before an encrypted command with a CLI-generated ID is forwarded."""
@@ -35,21 +37,27 @@ class DeliveryReplay:
         if method != "POST" or path != self.path:
             return
         payload = json.loads(body)
-        device, command = payload.get("deviceId"), payload.get("commandId")
-        authorization = headers.get("Authorization", "")
-        if not device or not authorization.startswith("Bearer "):
-            if command:
-                raise ValueError("Command replay requires a paired Authorization header")
+        command = payload.get("commandId")
+        if not command:
             return
-        credential = authorization.removeprefix("Bearer ")
+        authorization = headers.get("Authorization", "")
+        if not authorization.startswith("Bearer "):
+            raise ValueError("Command replay requires a paired Authorization header")
         with self.lock:
-            self.credentials[device] = credential
-            if not command:
-                return
-            self.requests[command] = (payload, credential)
+            self.requests[command] = (payload, authorization.removeprefix("Bearer "))
             callback, self.next_command = self.next_command, None
         if callback is not None:
             callback(command)
+
+    def _capture_pairing(self, path, status, body):
+        # A second paired client may use MQTT for reads. Take its credential
+        # from the real commit response without opening the Access database.
+        if path != "/v1/pairing/claims" or status != 200:
+            return
+        reply = json.loads(body)
+        if reply.get("status") == "PAIRING_CLAIM_STATUS_COMMITTED" and reply.get("deviceToken"):
+            with self.lock:
+                self.credentials[reply["deviceId"]] = reply["deviceToken"]
 
     def read_receipt(self, request, *, as_device):
         with self.lock:

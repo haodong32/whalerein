@@ -156,7 +156,7 @@ class PairingInterruption:
     opportunity by discarding each STATUS request before it reaches Access.
     """
 
-    def __init__(self, drop_at=None, listen_port=0, upstream_port=18080, *, observe_request=None):
+    def __init__(self, drop_at=None, listen_port=0, upstream_port=18080, *, observe_request=None, observe_response=None):
         self.drop_at = drop_at
         self.upstream_port = upstream_port
         self.lost = threading.Event()
@@ -195,6 +195,8 @@ class PairingInterruption:
                     upstream.request(self.command, self.path, body, headers)
                     response = upstream.getresponse()
                     payload = response.read()
+                    if observe_response is not None:
+                        observe_response(self.path, response.status, payload)
                     drops = (
                         response.status == 200
                         and owner.drop_at == "hello"
@@ -221,6 +223,7 @@ class PairingInterruption:
 
             do_POST = forward
             do_GET = forward
+            do_DELETE = forward
 
         self.server = ThreadingHTTPServer(("127.0.0.1", listen_port), Handler)
         self.thread = threading.Thread(target=self.server.serve_forever, daemon=True)
