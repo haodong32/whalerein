@@ -1,6 +1,8 @@
 """Native DSH integration scenarios for questions."""
 
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
+from threading import Barrier
 import json
 import signal
 import subprocess
@@ -10,7 +12,8 @@ import pytest
 
 from environment import ROOT, wait
 from native_question_helpers import (
-    continued_question, guarded_answer_args, held_native_answer, question_tool_result,
+    continued_question, guarded_answer_args, held_native_answer, native_answer_count,
+    question_tool_result, start_tool_question,
 )
 
 pytestmark = pytest.mark.__getattr__("native-dsh")
@@ -570,55 +573,57 @@ def test_native_question_continued_remote_without_projection_override(rust_scena
     wait(lambda: device.call("session", "question", "list", session)["batches"] == [], timeout=15)
 
 
-def test_native_question_two_remote_providers_and_reused_call(scenario, paired_device):
+@pytest.mark.timed_questions
+@pytest.mark.source_question_probe
+def test_native_question_two_remote_providers_and_reused_call(
+    rust_scenario, rust_paired_device, rust_session_id,
+):
     """Two encrypted devices race one native question, then an old guard cannot capture its successor."""
-    from environment import Device, http
-    directory = scenario.directory / "second-question-device"
-    directory.mkdir()
-    second = Device(directory)
-    invitation = scenario.create_invitation()
-    second.pair(invitation["pairingUri"])
-    assert scenario.request("question-enable-remote-fixture")["enabled"]
-    session = scenario.create()
-    paired_device.sessions(scenario.host)
-    second.sessions(scenario.host)
-    assert scenario.request("question-race-encrypted-start", sessionId=session)["started"]
-    batch = paired_device.call("session", "question", "list", "--session", session)["batches"][0]
-    other_batch = second.call("session", "question", "list", "--session", session)["batches"][0]
-    assert other_batch["batch_id"] == batch["batch_id"] and other_batch["digest"] == batch["digest"]
+    scenario, device, session = rust_scenario, rust_paired_device, rust_session_id
+    native = scenario.only_native_session()
+    other = scenario.pair("second-question-device")
+    assert any(row["session_id"] == session for row in other.sessions(scenario.host))
     answer = scenario.directory / "remote-race-answer.json"
-    answer.write_text(json.dumps({"answers": [{"id": "q1", "selected": ["Yes"]}]}))
-    def args(b):
-        return ["session", "question", "answer", "--session", session, "--batch", b["batch_id"], "--epoch", b["source_epoch"],
-                "--version", str(b["version"]), "--digest", b["digest"], "--phase", b["phase"], "--input", str(answer)]
-    processes = []
-    for device in (paired_device, second):
-        process = subprocess.Popen(device.args("--yes", *args(batch)), cwd=ROOT,
-            env=device.env(),
-            stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
-        processes.append(process)
-    results = []
+    answer.write_text(json.dumps({"answers": simple_answer()}))
     try:
-        for process in processes:
-            stdout, _ = process.communicate(timeout=30)
-            results.append((process.returncode, json.loads(stdout.strip())))
+        first = start_tool_question(scenario, device, session, native, "open")
+        source_first, = scenario.request("question.list", session_id=native)["items"]
+        sibling, = other.call("session", "question", "list", session)["batches"]
+        assert sibling == first
+        args = guarded_answer_args(session, first, answer)
+        start = Barrier(2, timeout=10)
+
+        def submit(contender):
+            start.wait()
+            return contender.invoke(*args, success=False)
+
+        with ThreadPoolExecutor(max_workers=2) as executor:
+            outcomes = list(executor.map(submit, (device, other)))
+        successful = [values[-1]["data"] for code, values in outcomes if code == 0]
+        settled, = successful
+        assert settled["question_receipt"] == {"batch_id": first["batch_id"], "phase": "QUESTION_SETTLED"}
+        assert question_tool_result(scenario, native)["answers"] == simple_answer()
+        assert native_answer_count(scenario, "open") == 1
+        scenario.model.release.set()
+        scenario.wait_for_idle(native)
+
+        # The model repeats the tool call ID, so the new broker handle and
+        # guard must still fence a delayed answer to the previous request.
+        fresh = start_tool_question(scenario, device, session, native, "open")
+        source_fresh, = scenario.request("question.list", session_id=native)["items"]
+        assert source_fresh["call_id"] == source_first["call_id"]
+        assert fresh["batch_id"] != first["batch_id"] and fresh["digest"] != first["digest"]
+        code, result = device.invoke(*args, success=False)
+        assert code == 8 and result[-1]["error"]["code"] == "conflict"
+        assert native_answer_count(scenario, "open") == 1
+        second_answer = [{"id": "q1", "selected": ["No"]}]
+        answer.write_text(json.dumps({"answers": second_answer}))
+        final = device.call(*guarded_answer_args(session, fresh, answer))
+        assert final["question_receipt"] == {"batch_id": fresh["batch_id"], "phase": "QUESTION_SETTLED"}
+        assert question_tool_result(scenario, native, expected_count=2)["answers"] == second_answer
+        assert native_answer_count(scenario, "open") == 2
     finally:
-        for process in processes:
-            if process.poll() is None:
-                process.kill(); process.communicate(timeout=5)
-    assert sum(code == 0 for code, _ in results) == 1
-    assert next(value for code, value in results if code == 0)["data"]["question_receipt"]["phase"] == "QUESTION_SETTLED"
-    actual = scenario.request("question-race-encrypted-result", sessionId=session)
-    assert actual == {
-        "selected": "Yes", "pending": False}
-    assert scenario.request("question-race-encrypted-start", sessionId=session)["started"]
-    fresh = paired_device.call("session", "question", "list", "--session", session)["batches"][0]
-    assert fresh["batch_id"] != batch["batch_id"]
-    code, stale = paired_device.invoke(*args(batch), success=False)
-    assert code != 0 and stale[-1]["error"]["code"] in ("conflict", "not_found")
-    assert paired_device.call(*args(fresh))["question_receipt"]["phase"] == "QUESTION_SETTLED"
-    assert scenario.request("question-race-encrypted-result", sessionId=session) == {
-        "selected": "Yes", "pending": False}
+        scenario.model.release.set()
 
 
 @pytest.mark.source_question_probe

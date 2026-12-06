@@ -1055,20 +1055,6 @@ let channelQueueBarrier = null
             await new Promise(resolve => setImmediate(resolve))
             return { started: true }
           }
-          if (method === 'question-race-encrypted-start') {
-            const agent = ctx.agents.get(sessionId)
-            const pending = ctx.userQuestions.askTimed({ agent, questions: [{ id: 'q1', question: 'Fixture',
-              options: [{ label: 'Yes' }, { label: 'No' }] }] }, 'encrypted-race', 30000)
-            pending.catch(() => {})
-            questionRuns.set(sessionId, pending)
-            await new Promise(resolve => setImmediate(resolve))
-            return { started: true }
-          }
-          if (method === 'question-race-encrypted-result') {
-            const result = await questionRuns.get(sessionId)
-            questionRuns.delete(sessionId)
-            return { selected: result?.answers?.[0]?.selected?.[0] ?? '', pending: result?.pending === true }
-          }
           if (method === 'question-reload-adapter-fixture') {
             const adapter = host().adapter
             await adapter.close()

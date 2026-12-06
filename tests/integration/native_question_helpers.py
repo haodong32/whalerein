@@ -15,14 +15,15 @@ def guarded_answer_args(session, batch, answer):
     )
 
 
-def question_tool_result(scenario, native):
+def question_tool_result(scenario, native, *, expected_count=1):
     def results():
         history = scenario.request("session.history", session_id=native)["events"]
         return [event["data"]["message"] for event in history if event["type"] == "tool/result"]
 
-    wait(results, timeout=5)
-    result, = results()
-    return json.loads(result["content"][0]["text"])
+    wait(lambda: len(results()) >= expected_count, timeout=5)
+    committed = results()
+    assert len(committed) == expected_count
+    return json.loads(committed[-1]["content"][0]["text"])
 
 
 def continued_question(scenario, native):

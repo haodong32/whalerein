@@ -82,6 +82,22 @@ test('a remote answer holds a timed claim only through one arbitration and obser
   close()
 })
 
+test('a reused timed call ID verifies the new native settlement', async () => {
+  const { answer, call, capture, close, list, timers, view } = setup()
+  const callId = 'reused-timed-call'
+  view.settled.push({ callId, answers: [{ id: 'choice', selected: ['Two'] }] })
+  const request = capture({ wait: { timed: true, callId } }).then(value => {
+    view.settled.push({ callId, answers: value.answers })
+    return value
+  })
+  const [current] = await list()
+  assert.deepEqual(await call('question.answer', { ...current, answer }), { outcome: 'confirmed' })
+  assert.deepEqual(await request, answer)
+  assert.equal(view.settled.length, 2)
+  assert.equal(timers.claims, 0)
+  close()
+})
+
 test('open cancellation, caller abort, and plugin detachment settle only the owned request', async () => {
   const { answer, call, capture, close, list, scope } = setup()
   const cancelled = assert.rejects(capture({}), { code: 'ASK_CANCELLED' })

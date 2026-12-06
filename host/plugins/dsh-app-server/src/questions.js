@@ -295,6 +295,7 @@ export function createQuestions(ctx, controller) {
       }
       const signal = callSignal(client, claim)
       let iterator
+      let previousSettlements = 0
       record.busy = true
       try {
         if (record.timed) {
@@ -302,6 +303,9 @@ export function createQuestions(ctx, controller) {
           const frame = await iterator.next()
           signal.throwIfAborted()
           if (frame.done) return { outcome: 'already_resolved' }
+          if (!cancel) {
+            previousSettlements = await settledCount(record.item.session_id, record.item.call_id, signal)
+          }
         }
         signal.throwIfAborted()
         if (open.get(id) !== record || !owns(record)) return { outcome: 'already_resolved' }
@@ -321,7 +325,7 @@ export function createQuestions(ctx, controller) {
       }
       if (cancel) return { outcome: 'cancelled' }
       if (!record.timed) return { outcome: 'confirmed' }
-      return verifyAnswer(record.item.session_id, record.item.call_id, answer, client.signal)
+      return verifyAnswer(record.item.session_id, record.item.call_id, answer, previousSettlements, client.signal)
     }
 
     let key
@@ -334,7 +338,9 @@ export function createQuestions(ctx, controller) {
     if (kind !== 'continued' || typeof sessionId !== 'string' || typeof callId !== 'string') {
       throw rpcError(ERROR.INVALID_PARAMS, 'invalid question id')
     }
-    const current = (await listSession(sessionId, client.signal)).find(item => item.question_id === id)
+    const admissionOnly = params.admission_receipt === true
+    const previousSettlements = cancel || admissionOnly ? 0 : await settledCount(sessionId, callId, client.signal)
+    const [current] = await listSession(sessionId, client.signal, false, id)
     if (!current) return { outcome: 'already_resolved' }
     if (guard !== current.guard) throw rpcError(ERROR.GUARD_MISMATCH, 'question guard changed')
     if (cancel) throw rpcError(ERROR.UNSUPPORTED_CAPABILITY, 'continued questions cannot be cancelled')
@@ -348,15 +354,23 @@ export function createQuestions(ctx, controller) {
     if (!await service.answer(agent, callId, answer)) return { outcome: 'already_resolved' }
     // Native admission enqueues the reply; the Agent can commit it later.
     // Clients that need this distinction can request the admission receipt.
-    if (params.admission_receipt === true) return { outcome: 'reply_queued' }
-    return verifyAnswer(sessionId, callId, answer, client.signal)
+    if (admissionOnly) return { outcome: 'reply_queued' }
+    return verifyAnswer(sessionId, callId, answer, previousSettlements, client.signal)
   }
 
-  async function verifyAnswer(sessionId, callId, answer, signal) {
+  async function settledCount(sessionId, callId, signal) {
+    const view = await projected(sessionId, signal)
+    return view.settled.filter(item => item.callId === callId).length
+  }
+
+  async function verifyAnswer(sessionId, callId, answer, previousSettlements, signal) {
     const deadline = Date.now() + 5_000
     do {
       const view = await projected(sessionId, signal)
-      const recorded = view.settled.find(item => item.callId === callId)
+      // Providers may reuse a tool call ID across turns. A matching answer
+      // from a previous turn cannot prove that this call committed.
+      const settlements = view.settled.filter(item => item.callId === callId)
+      const recorded = settlements[previousSettlements]
       if (recorded) {
         const normalize = answers => answers.map(item => [item.id, item.selected, item.custom ?? null])
         return {
