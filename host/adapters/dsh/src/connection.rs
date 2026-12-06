@@ -1588,9 +1588,11 @@ fn queue_entries(items: Vec<WireQueuedItem>, running: bool) -> Vec<QueueEntry> {
                 "context" => QueuePlacement::Context,
                 _ => QueuePlacement::Unspecified,
             };
-            let editable = item.rpc_id.as_deref().is_some_and(|id| !id.is_empty())
-                && matches!(placement, QueuePlacement::Queued | QueuePlacement::Steering);
-            let (actions, blocks) = if editable {
+            let delivery_id = item.rpc_id.filter(|id| {
+                !id.is_empty()
+                    && matches!(placement, QueuePlacement::Queued | QueuePlacement::Steering)
+            });
+            let (actions, blocks) = if delivery_id.is_some() {
                 let mut actions = vec![QueueAction::Edit, QueueAction::Remove];
                 if running && placement == QueuePlacement::Queued {
                     actions.push(QueueAction::Promote);
@@ -1615,6 +1617,7 @@ fn queue_entries(items: Vec<WireQueuedItem>, running: bool) -> Vec<QueueEntry> {
                 .collect();
             QueueEntry {
                 native_id: item.id,
+                delivery_id,
                 position: position as u32,
                 text,
                 placement,
@@ -1694,11 +1697,14 @@ mod tests {
             entries[0].placement,
             whalerein_hub::QueuePlacement::Steering
         );
+        assert_eq!(entries[0].delivery_id.as_deref(), Some("m1"));
         assert_eq!(entries[0].actions.len(), 2);
+        assert_eq!(entries[3].delivery_id.as_deref(), Some("m3"));
         assert!(entries[3]
             .actions
             .contains(&whalerein_hub::QueueAction::Promote));
         assert_eq!(entries[1].placement, whalerein_hub::QueuePlacement::Context);
+        assert!(entries[1].delivery_id.is_none());
         assert!(entries[1].actions.is_empty());
         assert!(entries[1].text.is_empty());
         assert_eq!(entries[1].blocks.len(), 1);

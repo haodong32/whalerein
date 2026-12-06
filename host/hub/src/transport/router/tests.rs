@@ -4940,6 +4940,7 @@ async fn queue_response_carries_blocks_placement_and_actions() {
             "running": true,
             "entries": [{
                 "native_id": "item-1",
+                "delivery_id": "source-receipt",
                 "position": 0,
                 "text": "hello",
                 "placement": "queued",
@@ -4963,6 +4964,7 @@ async fn queue_response_carries_blocks_placement_and_actions() {
     assert!(queue.running);
     assert_eq!(queue.items.len(), 1);
     assert_eq!(queue.items[0].item_id, "item-1");
+    assert_eq!(queue.items[0].delivery_id, "source-receipt");
     assert_eq!(
         queue.items[0].placement,
         whalerein_proto::QueuePlacement::Queued as i32

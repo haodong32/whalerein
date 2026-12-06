@@ -572,6 +572,9 @@ pub struct QueueSnapshot {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct QueueEntry {
     pub native_id: String,
+    /// Correlates a pending occurrence with its source receipt without conveying mutation authority.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub delivery_id: Option<String>,
     pub position: u32,
     pub text: String,
     #[serde(default)]

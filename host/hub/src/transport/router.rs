@@ -2571,7 +2571,7 @@ impl HostRouter {
                             whalerein_proto::QueuePlacement::Unspecified as i32
                         }
                     },
-                    delivery_id: String::new(),
+                    delivery_id: entry.delivery_id.unwrap_or_default(),
                     blocks,
                     actions: entry
                         .actions
