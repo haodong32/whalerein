@@ -1,7 +1,9 @@
 """Recover the same proved Standalone pairing after a pre-COMMIT disconnect."""
 
+import json
 import sqlite3
 import subprocess
+import threading
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
 
@@ -14,20 +16,33 @@ from native_creation_helpers import second_native_host
 pytestmark = pytest.mark.__getattr__("native-dsh")
 
 
-def test_interrupted_commit_leaves_original_grant_and_recovers(rust_scenario, rust_paired_device, rust_session_id):
+def test_interrupted_commit_leaves_original_grant_and_recovers(rust_scenario):
     """A disconnected CLI preserves the prior grant and resumes the same approved claim."""
-    scenario, device = rust_scenario, rust_paired_device
-    device_id = device.identity["device_id"]
+    scenario = rust_scenario
+    allow_status = threading.Event()
+    allow_status.set()
 
-    def grants():
-        return {row[0] for row in scenario.query(
-            f"SELECT host_id FROM grants WHERE device_id='{device_id}' AND revoked_at IS NULL"
-        )}
+    def hold_status(_method, path, body, _headers):
+        if path == "/v1/pairing/claims" and json.loads(body).get("phase") == "PAIRING_PHASE_STATUS":
+            if not allow_status.wait(25):
+                raise OSError("Fixture STATUS gate timed out")
 
     with (
-        closing(PairingInterruption(drop_at="status")) as fault,
+        closing(PairingInterruption(observe_request=hold_status)) as fault,
         second_native_host(scenario, "precommit-secondary") as other,
     ):
+        device = scenario.pair(invitation=fault.route(scenario.create_invitation()["pairingUri"]))
+        device_id = device.identity["device_id"]
+        first_session = device.call("session", "create", "--host", scenario.host)["lifecycle_receipt"]["session_id"]
+
+        def grants():
+            return {row[0] for row in scenario.query(
+                f"SELECT host_id FROM grants WHERE device_id='{device_id}' AND revoked_at IS NULL"
+            )}
+
+        fault.lost.clear()
+        fault.drop_at = "status"
+        allow_status.clear()
         invite = fault.route(other.create_invitation()["pairingUri"])
         process = subprocess.Popen(
             device.args("host", "connect", "--invite-stdin", "--yes"), cwd=ROOT, env=device.env(),
@@ -41,15 +56,17 @@ def test_interrupted_commit_leaves_original_grant_and_recovers(rust_scenario, ru
                 pairing = executor.submit(process.wait)
                 try:
                     other.approve_pending_pairing(pairing)
+                    allow_status.set()
                     assert fault.lost.wait(15), "CLI did not poll the proved FINISH"
                     assert grants() == {scenario.host}
                 finally:
+                    allow_status.set()
                     if process.poll() is None:
                         process.kill()
             process.communicate(timeout=5)
             assert process.returncode != 0
             assert grants() == {scenario.host}
-            assert [row["session_id"] for row in device.sessions(scenario.host)] == [rust_session_id]
+            assert [row["session_id"] for row in device.sessions(scenario.host)] == [first_session]
 
             operation_id, host_id = device.call("operation", "list")["pending_pairing"]
             assert host_id == other.host and operation_id

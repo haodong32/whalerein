@@ -1489,7 +1489,7 @@ def _native_download_file(scenario, device, session, size, seed, name):
 
 
 @pytest.mark.source_transcript_probe
-@pytest.mark.relay_directory
+@pytest.mark.relay_directory(retention="24h")
 def test_attachment_history_and_verified_download(rust_scenario, rust_paired_device, rust_session_id):
     """Native tool and user attachments are discovered and verified across the encrypted download path."""
     scenario, device, session = rust_scenario, rust_paired_device, rust_session_id
@@ -1550,7 +1550,7 @@ def test_attachment_foreign_scope_and_wrong_reference_fail_closed(rust_scenario,
 
 
 @pytest.mark.source_transcript_probe
-@pytest.mark.relay_directory
+@pytest.mark.relay_directory(retention="24h")
 def test_attachment_revocation_fences_in_flight_download_then_regrant_succeeds(rust_scenario, rust_paired_device, rust_session_id):
     """Revoking during a real native file read fences the save and a new grant can read the same occurrence."""
     scenario, device, session = rust_scenario, rust_paired_device, rust_session_id
@@ -1594,7 +1594,7 @@ def test_attachment_revocation_fences_in_flight_download_then_regrant_succeeds(r
 
 @pytest.mark.source_transcript_probe
 @pytest.mark.attachment_policy(total=64 * 1024)
-@pytest.mark.relay_directory
+@pytest.mark.relay_directory(retention="24h")
 def test_attachment_total_budget_rejects_before_save(rust_scenario, rust_paired_device, rust_session_id):
     """The configured Rust Host attachment limit rejects a real DSH file before saving it."""
     scenario, device, session = rust_scenario, rust_paired_device, rust_session_id
@@ -1611,7 +1611,7 @@ def test_attachment_total_budget_rejects_before_save(rust_scenario, rust_paired_
 
 @pytest.mark.source_transcript_probe
 @pytest.mark.attachment_policy(chunk=8192)
-@pytest.mark.relay_directory
+@pytest.mark.relay_directory(retention="24h")
 def test_attachment_configured_chunk_budget_transfers_multipart(rust_scenario, rust_paired_device, rust_session_id):
     """The Rust DSH adapter reads exact bounded parts from the App Server."""
     scenario, device, session = rust_scenario, rust_paired_device, rust_session_id
