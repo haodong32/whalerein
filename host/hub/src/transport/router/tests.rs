@@ -331,6 +331,40 @@ fn aad(device: &Device, id: &str, expires: i64) -> Vec<u8> {
 }
 
 #[tokio::test]
+async fn an_expired_client_lease_fences_an_encrypted_answer_before_dispatch() {
+    let (_hub, router, mut device) = fixture().await;
+    establish(&router, &mut device).await;
+    let expires = crate::util::now_unix_ms() + 30_000;
+    let id = "expired-answer-request";
+    let command = "expired-answer-command";
+    let aad = request_aad(&RequestAad {
+        request_id: id,
+        host_id: "host-1",
+        device_id: &device.id,
+        kind: RequestKind::Command,
+        command_id: command,
+        expires_at_unix_ms: expires,
+    });
+    let payload = RequestPayload {
+        payload: Some(request_payload::Payload::AnswerQuestion(
+            whalerein_proto::AnswerQuestion::default(),
+        )),
+    };
+    let frame = device.seal(&aad, &payload).encode_to_vec();
+    let mut request = request(id, RequestKind::Command, &device, frame);
+    request.command_id = command.into();
+    request.payload_digest = super::sha256_bytes(&request.body).to_vec();
+    request.expires_at_unix_ms = expires;
+    let (_sender, expired) = tokio::sync::watch::channel(true);
+    let reply = router
+        .handle_with_client_lease(request, Some(expired))
+        .await
+        .unwrap();
+    assert_eq!(reply.status, whalerein_proto::OnlineStatus::Unknown as i32);
+    assert_eq!(reply.error_code, ErrorCode::Unavailable as i32);
+}
+
+#[tokio::test]
 async fn handshake_and_ping_round_trip() {
     let (_hub, router, mut device) = fixture().await;
     establish(&router, &mut device).await;
