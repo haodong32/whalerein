@@ -6769,3 +6769,38 @@ async fn native_wait_denial_is_sealed_and_does_not_revoke_the_device() {
     .await;
     assert_eq!(invalid.error_code, ErrorCode::InvalidArgument as i32);
 }
+
+#[tokio::test]
+async fn wait_rejects_expired_requests_and_sources_without_the_wait_capability() {
+    let (hub, router, mut device) = fixture().await;
+    attach_shared(&hub, "observation-without-wait").await;
+    establish(&router, &mut device).await;
+    let session = only_session(&router, &mut device).await;
+    let wait = whalerein_proto::WaitSession {
+        session_id: session,
+        wait_id: "wait".into(),
+        timeout_ms: 20,
+    };
+    let denied = query_host(
+        &router,
+        &mut device,
+        "unsupported-wait",
+        RequestPayload {
+            payload: Some(request_payload::Payload::WaitSession(wait.clone())),
+        },
+    )
+    .await;
+    assert_eq!(denied.error_code, ErrorCode::UnsupportedCapability as i32);
+
+    // A query can cross its deadline after the outer frame passes admission.
+    let expired = HostRequest {
+        expires_at_unix_ms: crate::util::now_unix_ms() - 1,
+        ..Default::default()
+    };
+    let device = DeviceId::parse(PHONE).unwrap();
+    let error = router
+        .wait_session(&expired, &device, wait)
+        .await
+        .unwrap_err();
+    assert_eq!(error.0, ErrorCode::Expired);
+}

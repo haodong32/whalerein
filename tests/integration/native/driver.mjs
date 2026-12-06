@@ -1425,41 +1425,6 @@ let channelQueueBarrier = null
                 claimed: handles.listActive(sessionId).length }
             } finally { broker.close(); intercept(); fallback() }
           }
-          if (method === 'question-context-probe') {
-            const agent = ctx.agents.get(sessionId), handles = new QuestionHandles()
-            const broker = new OpenQuestionBroker({ agents: ctx.agents, userQuestions: ctx.userQuestions, handles })
-            const local = Promise.withResolvers()
-            let localAborted = 0
-            const kind = config?.kind === 'approval' ? 'approval' : 'plan-review'
-            const intent = kind === 'approval' ? { kind, approve: 'Allow', reject: 'Deny', subject: { name: 'Fixture' },
-              display: { question: { en: 'Fixture display' } } } : { kind, approve: 'Allow', callId: 'plan-call' }
-            const question = { id: 'q1', question: 'Fixture', detail: 'Fixture detail', header: 'Fixture header',
-              options: [{ label: 'Allow', description: 'Allow fixture' }, { label: 'Deny', description: 'Deny fixture' }], intent }
-            const fallback = ctx.on('user-questions/request', (request, next) => {
-              if (request.agent !== agent) return next()
-              return new Promise((resolve, reject) => {
-                request.signal?.addEventListener('abort', () => { localAborted++; reject(new Error('local fixture released')) }, { once: true })
-                local.promise.then(resolve, reject)
-              })
-            }, { global: true, prepend: true })
-            const intercept = ctx.on('user-questions/request', (request, next) => request.agent === agent ? broker.capture(request, next) : next(), { global: true, prepend: true })
-            try {
-              const native = ctx.userQuestions.ask({ agent, questions: [question] })
-              await new Promise(resolve => setImmediate(resolve))
-              const [batch] = broker.list(sessionId)
-              if (!batch) throw new Error('no live question')
-              const normalized = batch.questions[0]
-              const receipt = await broker.answer({ session_id: sessionId, batch_id: batch.batch_id,
-                source_epoch: batch.source_epoch, expected_version: batch.version, expected_digest: batch.digest,
-                expected_phase: batch.phase, answers: [{ id: 'q1', selected: ['Deny'] }] })
-              const result = await native
-              local.resolve({ answers: [] })
-              return { kind: normalized.intent.kind, detail: normalized.detail === 'Fixture detail',
-                description: normalized.options[1].description === 'Deny fixture',
-                display: kind !== 'approval' || normalized.intent.display.question.translations.en === 'Fixture display',
-                selected: result.answers[0].selected[0], phase: receipt.phase, claimed: handles.listActive(sessionId).length, localAborted }
-            } finally { broker.close(); intercept(); fallback() }
-          }
           if (method === 'question-projected') {
             const batches = await host().adapter.listProjectedQuestions(sessionId)
             return { count: batches.length, phases: batches.map(batch => batch.phase), answerable: batches.map(batch => batch.answerable) }

@@ -208,15 +208,44 @@ def test_native_question_abrupt_client_exit_releases_by_request_expiry(scenario,
             process.kill(); process.communicate(timeout=5)
 
 
+@pytest.mark.source_question_probe
 @pytest.mark.parametrize("kind", [
     pytest.param("plan-review", marks=pytest.mark.description("A native plan review preserves its detail and exact selected option label.")),
     pytest.param("approval", marks=pytest.mark.description("A blocking native approval without a wait retains decision context and exact selected label.")),
 ])
-def test_native_question_context_probe(scenario, kind):
-    session = scenario.create()
-    result = scenario.request("question-context-probe", sessionId=session, config={"kind": kind})
-    assert result == {"kind": kind, "detail": True, "description": True, "display": True,
-                      "selected": "Deny", "phase": "QUESTION_SETTLED", "claimed": 0, "localAborted": 1}
+def test_native_question_context_probe(rust_scenario, rust_paired_device, rust_session_id, kind):
+    scenario, device = rust_scenario, rust_paired_device
+    native = scenario.only_native_session()
+    source = scenario.directory / "source"
+    scenario.model.plan(hold=True)
+    try:
+        device.send_confirmed(rust_session_id, "synthetic question context", delivery="start-if-idle")
+        assert scenario.model.started.wait(timeout=15)
+        (source / "question-probe.ask").write_text(kind)
+        scenario.request("session.state", session_id=native)
+
+        def questions():
+            return scenario.request("question.list", session_id=native)["items"]
+
+        wait(questions, timeout=10)
+        batch, = questions()
+        question, = batch["questions"]
+        assert question["intent"]["kind"] == kind and batch["state"] == "open"
+        assert question["detail"] == "Fixture detail" and question["header"] == "Fixture header"
+        assert question["options"][1]["description"] == "Deny fixture"
+        if kind == "approval":
+            assert question["intent"]["display"]["question"]["en"] == "Fixture display"
+        reply = scenario.request(
+            "question.answer", question_id=batch["question_id"], guard=batch["guard"],
+            answer={"answers": [{"id": question["id"], "selected": ["Deny"]}]},
+        )
+        assert reply["outcome"] == "confirmed"
+        facts = source / "question-probe.facts"
+        wait(facts.is_file, timeout=5)
+        assert json.loads(facts.read_text()) == {"selected": "Deny", "localCalls": 1, "localAborted": 1, "nativeClaims": 0}
+        assert questions() == []
+    finally:
+        scenario.model.release.set()
 
 
 @pytest.mark.source_wait_probe

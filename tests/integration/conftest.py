@@ -474,6 +474,7 @@ def rust_scenario(tmp_path, broker_control, shared_broker, request):
                 approval_probe=approval_probe,
                 model_probe=model_marker.args[0] if model_marker else None,
                 wait_probe=request.node.get_closest_marker("source_wait_probe") is not None,
+                question_probe=request.node.get_closest_marker("source_question_probe") is not None,
                 queue_disabled=queue_disabled,
             )
         )

@@ -21,7 +21,7 @@ PROBE = ROOT / "tests" / "integration" / "fixtures" / "dsh_app_server.mjs"
 @contextmanager
 def app_server(
     tmp_path, *, observe_source=False, fork_probe=False, approval_probe=None, model_probe=None,
-    wait_probe=False, queue_disabled=False,
+    wait_probe=False, queue_disabled=False, question_probe=False,
 ):
     tmp_path.mkdir(parents=True, exist_ok=True)
     with ExitStack() as cleanup:
@@ -77,6 +77,9 @@ def app_server(
         if wait_probe:
             environment["WHALEREIN_FIXTURE_WAIT_PROBE"] = str(tmp_path / "wait-probe")
             add_fixture("whalerein-wait-probe", "wait_probe.mjs")
+        if question_probe:
+            environment["WHALEREIN_FIXTURE_QUESTION_PROBE"] = str(tmp_path / "question-probe")
+            add_fixture("whalerein-question-probe", "question_probe.mjs")
         config = {"pendingQueueEnabled": False} if queue_disabled else {}
         if approval_probe is not None:
             environment["WHALEREIN_FIXTURE_APPROVAL_FACTS"] = str(tmp_path / "approval-facts")
@@ -133,6 +136,7 @@ def app_server(
                     and (not fork_probe or (tmp_path / "fork-probe.ready").is_file())
                     and (not model_probe or (tmp_path / "model-facts").is_file())
                     and (not wait_probe or (tmp_path / "wait-probe.ready").is_file())
+                    and (not question_probe or (tmp_path / "question-probe.ready").is_file())
                     and (approval_probe is None or (tmp_path / "approval-facts").is_file())
                     and any(Path(runtime).glob("*.sock"))
                     and probe("1", check=False).returncode == 0,
