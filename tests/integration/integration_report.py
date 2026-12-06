@@ -9,6 +9,8 @@ from time import monotonic
 import pytest
 from repo.test_timing import finish_interrupted, record_phase
 
+from fixture_outcomes import FixtureOutcomeError
+
 _RESULTS = {}
 _PHASES = {}
 _COLLECTION_ERRORS = False
@@ -62,6 +64,14 @@ def failure_message(report):
     return "Integration assertion or fixture failed; source location unavailable."
 
 
+@pytest.hookimpl(wrapper=True)
+def pytest_runtest_makereport(item, call):
+    report = yield
+    if call.excinfo is not None and type(call.excinfo.value) is FixtureOutcomeError:
+        report.fixture_outcome = str(call.excinfo.value)
+    return report
+
+
 def pytest_runtest_logreport(report):
     _PHASES.setdefault(report.nodeid, set()).add(report.when)
     record = _RESULTS.setdefault(
@@ -80,12 +90,10 @@ def pytest_runtest_logreport(report):
         record["status"] = "passed"
     if report.failed:
         record["status"] = "failed"
-        record.setdefault("diagnostics", []).append(
-            {
-                "phase": report.when,
-                "message": failure_message(report),
-            }
-        )
+        message = failure_message(report)
+        if outcome := getattr(report, "fixture_outcome", None):
+            message += f" ({outcome})"
+        record.setdefault("diagnostics", []).append({"phase": report.when, "message": message})
     elif report.skipped and record["status"] != "failed":
         record["status"] = "skipped"
 

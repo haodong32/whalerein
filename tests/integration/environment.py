@@ -16,6 +16,8 @@ import uuid
 from contextvars import ContextVar
 from pathlib import Path
 
+from fixture_outcomes import FixtureOutcomeError
+
 ROOT = Path(__file__).resolve().parents[2]
 
 # Shared broker bootstrap credentials. The plugin authenticates the Access
@@ -390,7 +392,7 @@ class Device:
         )
         if success and result.returncode != 0:
             code = values[-1].get("error", {}).get("code", "unknown")
-            raise AssertionError(f"CLI {commands[:2]} failed with exit {result.returncode} ({code})")
+            raise FixtureOutcomeError("cli", code)
         return result.returncode, values
 
     def call(self, *commands, **kwargs):
@@ -506,7 +508,7 @@ class Device:
         )
         if success and result.returncode != 0:
             code = values[-1].get("error", {}).get("code", "unknown")
-            raise AssertionError(f"CLI {commands[:2]} failed with exit {result.returncode} ({code})")
+            raise FixtureOutcomeError("cli", code)
         return result.returncode, values, result.stderr
 
     def history(self, session, *, cache=False, message=None):

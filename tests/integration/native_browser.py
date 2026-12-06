@@ -8,6 +8,7 @@ import signal
 import subprocess
 
 from environment import ROOT
+from fixture_outcomes import FixtureOutcomeError
 
 
 def native_web_url(process, port):
@@ -42,11 +43,6 @@ def run_browser(url, action, **values):
         reply = json.loads(output)
     except ValueError:
         raise AssertionError("Native browser failed during launch") from None
-    assert child.returncode == 0, (
-        "Native browser stage failed: "
-        + str(reply.get("stage", "unknown"))
-        + " "
-        + json.dumps(reply.get("diagnostics", {}))
-    )
-    assert reply.get("ok"), "Native browser assertion failed"
+    if child.returncode != 0 or not reply.get("ok"):
+        raise FixtureOutcomeError("browser", reply.get("stage"))
     return reply
