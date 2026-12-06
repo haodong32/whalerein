@@ -1297,16 +1297,6 @@ let channelQueueBarrier = null
             deliveryPromptReplacement = null
             return {restored: true}
           }
-          if (method === 'arm-delivery-receipt-loss') {
-            const adapter = host().adapter
-            const original = adapter.sendUserMessage.bind(adapter)
-            adapter.sendUserMessage = async (...args) => {
-              adapter.sendUserMessage = original
-              await original(...args)
-              throw new Error('synthetic receipt loss')
-            }
-            return {armed: true}
-          }
           if (method === 'arm-delivery-barrier') {
             const adapter = host().adapter
             const original = adapter.sendUserMessage.bind(adapter)

@@ -84,6 +84,15 @@ export function apply(ctx) {
       if (!existsSync(marker)) return prompt.apply(this, args);
       const kind = readFileSync(marker, 'utf8');
       unlinkSync(marker);
+      const gate = file + '.hold-prompt';
+      if (existsSync(gate)) {
+        appendFileSync(file, 'prompt-held\n');
+        const deadline = Date.now() + 15_000;
+        while (existsSync(gate)) {
+          if (Date.now() >= deadline) throw new Error('Fixture prompt gate timed out');
+          await delay(20, undefined, { signal: args[1] });
+        }
+      }
       // Corrupt only the return value, after the real prompt has entered DSH.
       const receipt = await prompt.apply(this, args);
       if (receipt?.accepted !== true) throw new Error('Fixture expected native prompt admission');
@@ -92,6 +101,7 @@ export function apply(ctx) {
         case 'missing': return undefined;
         case 'negative': return { accepted: false };
         case 'empty': return {};
+        case 'lost': throw new Error('Fixture lost the prompt acknowledgement');
         default: throw new Error('Invalid fixture prompt receipt fault');
       }
     };

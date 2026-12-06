@@ -13,6 +13,7 @@ import time
 import pytest
 
 from environment import wait
+from native_delivery_receipt_helpers import assert_unconfirmed_delivery_recovery
 from native_queue_helpers import held_native_queue, native_user_messages, retained_native_queue
 
 from _native_dsh_support import events
@@ -809,32 +810,12 @@ def test_native_steer_during_abort_targets_next_turn(scenario, paired_device):
     scenario.wait_idle(session)
 
 
-def test_native_delivery_unknown_survives_restart(scenario, paired_device):
+@pytest.mark.source_prompt_receipt
+def test_native_delivery_unknown_survives_restart(rust_scenario, rust_paired_device, rust_session_id):
     """After native acceptance and a lost reply, restart preserves unknown and does not resubmit."""
-    import sqlite3
-
-    scenario.request("enable-delivery-for-test")
-    session = scenario.create()
-    scenario.model.plan()
-    scenario.request("arm-delivery-receipt-loss")
-    text = "synthetic lost reply"
-    code, values = paired_device.invoke("session", "send", "--detach", session, text, success=False)
-    code, outcome = paired_device.settle_detached_delivery(code, values[-1], session, text, None)
-    assert code != 0
-    assert outcome["error"]["code"] == "unknown"
-    scenario.wait_idle(session)
-    assert scenario.model.calls == 1
-    with sqlite3.connect(scenario.directory / "plugin/state.sqlite") as db:
-        row = db.execute("SELECT command_id, status FROM commands ORDER BY created_at DESC LIMIT 1").fetchone()
-    assert row and row[1] == "unknown"
-    scenario.native.close()
-    scenario.start_native()
-    with sqlite3.connect(scenario.directory / "plugin/state.sqlite") as db:
-        recovered = db.execute("SELECT status FROM commands WHERE command_id=?", (row[0],)).fetchone()
-    assert recovered == ("unknown",)
-    status, receipt = scenario.replay_command(paired_device)
-    assert status in (200, 202) and receipt["commandId"] == row[0]
-    assert scenario.model.calls == 1
+    assert_unconfirmed_delivery_recovery(
+        rust_scenario, rust_paired_device, rust_session_id, "lost", delivery=None,
+    )
 
 
 def test_native_delivery_receipt_identity_after_restart(rust_scenario, rust_paired_device, rust_session_id):
@@ -914,35 +895,47 @@ def test_native_start_if_idle_rejects_local_start_before_observation(rust_scenar
     scenario.wait_for_idle(native)
 
 
-def test_native_delivery_unknown_after_completion_race(scenario, paired_device):
+@pytest.mark.source_prompt_receipt
+def test_native_delivery_unknown_after_completion_race(rust_scenario, rust_paired_device, rust_session_id):
     """A native delivery admitted after completion with a lost receipt remains unknown without replay."""
-    scenario.request("enable-delivery-for-test")
-    session = scenario.create()
+    scenario, device, session = rust_scenario, rust_paired_device, rust_session_id
+    native = scenario.only_native_session()
+    counters = scenario.directory / "source" / "source-counters"
+    gate = counters.with_name("source-counters.hold-prompt")
     scenario.model.plan(hold=True)
-    paired_device.send(session, "synthetic running")
-    assert scenario.model.started.wait(timeout=15)
-    scenario.request("arm-delivery-receipt-loss")
-    scenario.request("arm-delivery-barrier")
-    with ThreadPoolExecutor(max_workers=1) as executor:
-        pending = executor.submit(
-            paired_device.invoke, "session", "send", "--detach", session, "synthetic raced unknown", success=False,
-        )
-        try:
-            wait(lambda: scenario.request("delivery-barrier-state")["entered"], timeout=10, process=scenario.native)
-            scenario.model.release.set()
-            scenario.wait_idle(session)
-        finally:
-            scenario.request("release-delivery-barrier")
-        code, values = pending.result(timeout=20)
-    code, outcome = paired_device.settle_detached_delivery(
-        code, values[-1], session, "synthetic raced unknown", None
-    )
-    assert code != 0 and outcome["error"]["code"] == "unknown"
-    scenario.wait_idle(session, assistant_count=2)
-    calls = scenario.model.calls
-    status, _receipt = scenario.replay_command(paired_device)
-    assert status in (200, 202)
-    assert scenario.model.calls == calls == 2
+    prompt = "synthetic raced unknown"
+    try:
+        first = device.send_confirmed(session, "synthetic running")["delivery_id"]
+        assert scenario.model.started.wait(timeout=15)
+        counters.with_name("source-counters.unconfirmed-prompt").write_text("lost", encoding="utf-8")
+        gate.touch(exist_ok=False)
+        with ThreadPoolExecutor(max_workers=1) as executor:
+            pending = executor.submit(device.invoke, "session", "send", "--detach", session, prompt, success=False)
+            try:
+                wait(lambda: "prompt-held" in counters.read_text(encoding="utf-8").splitlines(), timeout=10)
+                scenario.model.release.set()
+                scenario.wait_for_assistant(native)
+                scenario.wait_for_idle(native)
+                assert [item["source"]["rpcId"] for item in native_user_messages(scenario, native)] == [first]
+            finally:
+                gate.unlink(missing_ok=True)
+            code, envelopes = pending.result(timeout=25)
+        code, outcome = device.settle_detached_delivery(code, envelopes[-1], session, prompt, None)
+        assert code == 7 and outcome["error"]["code"] == "unknown"
+        scenario.wait_for_assistant(native, count=2)
+        scenario.wait_for_idle(native)
+        first_message, admitted = native_user_messages(scenario, native)
+        assert first_message["source"]["rpcId"] == first
+        command = admitted["source"]["rpcId"]
+        assert command != first
+        status, replay = scenario.replay_command(device)
+        assert status in (200, 202) and replay["commandId"] == command
+        assert [item["source"]["rpcId"] for item in native_user_messages(scenario, native)] == [first, command]
+        assert scenario.model.calls == 2
+        facts = counters.read_text(encoding="utf-8").splitlines()
+        assert facts.count("prompt") == 2 and facts.count("prompt-admitted") == 1
+    finally:
+        scenario.model.release.set()
 
 
 def _native_queue_revocation_barrier(scenario, paired_device, phase):
