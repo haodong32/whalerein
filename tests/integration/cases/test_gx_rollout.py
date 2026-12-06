@@ -66,13 +66,14 @@ def test_gx05_native_disable_keeps_existing_wait_scoped(rust_scenario, rust_pair
     try:
         wait(lambda: len(scenario.owner("active_waits")) == 1, timeout=10)
         _withdraw_capability(scenario, "Wait")
-        code, values = device.invoke("session", "wait", session, "--timeout", "2", success=False)
-        assert code != 0 and values[-1]["error"]["code"] == "unsupported_capability"
-        assert len(scenario.owner("active_waits")) == 1
+        # A CLI wait is composed of short transport slices. Finish the
+        # admitted slice before another command can occupy its channel.
         scenario.model.release.set()
         output, _ = process.communicate(timeout=20)
         assert process.returncode == 0 and json.loads(output)["data"]["reason"] == "idle"
         assert scenario.owner("active_waits") == []
+        code, values = device.invoke("session", "wait", session, "--timeout", "2", success=False)
+        assert code != 0 and values[-1]["error"]["code"] == "unsupported_capability"
         scenario.wait_for_assistant(native)
     finally:
         scenario.model.release.set()

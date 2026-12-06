@@ -394,9 +394,12 @@ def test_native_question_deadline_after_claim(rust_scenario, rust_paired_device,
     local.write_text(json.dumps({"sessionId": native, "callId": "native-fixture-call"}))
     with held_native_answer(scenario, device, session, "native-claim-deadline", question_timeout=90) as (process, held, _, _, batch, _):
         assert process.poll() is None and held.is_file()
-        hard_deadline = int(scenario.sql(
-            "SELECT expires_at FROM requests WHERE command_id='native-claim-deadline'"
-        ))
+        created, expires = scenario.sql(
+            "SELECT created_at, expires_at FROM requests WHERE command_id='native-claim-deadline'"
+        )
+        # The Host clamps question dispatch to 30 seconds even when Access
+        # allows its receipt to remain live longer.
+        hard_deadline = min(expires, created + 30_000)
         stdout, _ = process.communicate(timeout=50)
         result = json.loads(stdout.splitlines()[-1])
         assert process.returncode != 0
