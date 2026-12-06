@@ -278,8 +278,14 @@ def test_w8_fixed_cut_history_beyond_former_tail(rust_scenario, rust_paired_devi
     first = scenario.request("fixture.history-facts", session_id=native, limit=500)
     cut = first["head"]
     assert first["records"] > 0 and first["newest"] == cut and cut > 5_000
-    cli_first = public_history_page(device, session)
-    assert cli_first["continuation"] and not cli_first["complete"]
+    # The 5,000-event check includes tool and control records. Request fewer
+    # visible messages than there are user turns to force a public continuation.
+    page_messages = 10
+    cli_first = public_history_page(device, session, messages=page_messages)
+    assert cli_first["source"] == "online"
+    assert cli_first["messages"]
+    assert not cli_first["complete"]
+    assert cli_first["continuation"]
 
     for start in (0, 4_990, cut - 9):
         window = scenario.request(
@@ -306,7 +312,7 @@ def test_w8_fixed_cut_history_beyond_former_tail(rust_scenario, rust_paired_devi
     assert moving["complete"] and moving["oldest"] == 0 and moving["newest"] > cut
     assert moving["records"] == moving["newest"] + 1
 
-    identities, prompts = public_cut_facts(device, session, cli_first)
+    identities, prompts = public_cut_facts(device, session, cli_first, messages=page_messages)
     assert identities
     assert {digest(f"{label} {index}") for index in range(30)} <= prompts
     assert digest(later) not in prompts
