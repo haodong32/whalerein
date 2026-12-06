@@ -274,19 +274,27 @@ def test_model_selection(scenario, paired_device, session_id):
     code, values = paired_device.invoke("session", "model", "set", "--session", session_id, "--provider", "invalid", "--model", "invalid", success=False)
     assert code != 0 and values[-1]["error"]["code"] == "invalid_argument"
     assert paired_device.call("session", "model", "get", "--session", session_id)["pending"]["effort"] == "high"
-def test_wait_query(scenario, paired_device, session_id):
-    """When a fake source is idle or running, the CLI reports typed wait observations and both timeout exit policies through the encrypted chain."""
-    idle = paired_device.call("session", "wait", session_id, "--timeout", "3")
+def test_wait_query(rust_scenario, rust_paired_device, rust_session_id):
+    """Native idle and running waits report typed state and both timeout exit policies."""
+    scenario, device, session = rust_scenario, rust_paired_device, rust_session_id
+    idle = device.call("session", "wait", session, "--timeout", "3")
     assert idle["reason"] == "idle" and not idle["state"]["running"]
-    scenario.dsh.start_running(session_id)
-    for strict, expected in [(False, 0), (True, 7)]:
-        args = ["session", "wait", session_id, "--timeout", "2"]
-        if strict:
-            args.append("--fail-on-timeout")
-        exit_code, values = paired_device.invoke(*args, success=False)
-        assert exit_code == expected
-        assert values[-1]["data"]["reason"] == "timeout"
-        assert values[-1]["data"]["state"]["running"]
+    scenario.model.plan(hold=True)
+    try:
+        device.send_confirmed(session, "synthetic running wait", delivery="start-if-idle")
+        assert scenario.model.started.wait(timeout=15)
+        for strict, expected in [(False, 0), (True, 7)]:
+            args = ["session", "wait", session, "--timeout", "2"]
+            if strict:
+                args.append("--fail-on-timeout")
+            exit_code, values = device.invoke(*args, success=False)
+            assert exit_code == expected
+            assert values[-1]["data"]["reason"] == "timeout"
+            assert values[-1]["data"]["state"]["running"]
+    finally:
+        scenario.model.release.set()
+
+
 def test_wait_oversized_result_recovers_over_encrypted_chain(scenario, paired_device, session_id):
     """An oversized source response fails explicitly; the next wait still works."""
     paired_device.sessions(scenario.host)
@@ -1158,112 +1166,59 @@ def test_wait_revocation_aborts_only_observation(scenario, paired_device, sessio
             process.communicate(timeout=5)
 
 
-def test_wait_reconnect_after_host_restart(scenario, paired_device, session_id):
-    """An active read-only wait reconnects after the Host restarts without restarting Agent work or its user deadline."""
-    import json
-    import os
-    import subprocess
+def wait_after_channel_recovery(scenario, device, session, restart):
     import time
-    from pathlib import Path
-    from environment import ROOT
 
-    scenario.dsh.start_running(session_id)
-    observations = scenario.directory / "plugin" / "test-wait-observations.json"
-    process = subprocess.Popen([*paired_device.args(),
-        "session", "wait", session_id, "--timeout", "20",
-    ], cwd=ROOT, env=paired_device.env(),
-        stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+    native = scenario.only_native_session()
+    scenario.model.plan(hold=True)
+    device.send_confirmed(session, "synthetic channel recovery", delivery="start-if-idle")
+    assert scenario.model.started.wait(timeout=15)
+    observations = scenario.directory / "source" / "wait-probe.observations"
+    process = subprocess.Popen(
+        device.args("session", "wait", session, "--timeout", "20"), cwd=ROOT, env=device.env(),
+        stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+    )
     started = time.monotonic()
-    stages = {}
-    def records():
-        return json.loads(observations.read_text())
     try:
-        wait(lambda: any(row["status"] == "active" for row in records()), timeout=10)
-        stages['active'] = round(time.monotonic() - started, 3)
-        stages['before_stop'] = [{key: row[key] for key in ('status', 'timeoutMs')} for row in records()]
-        scenario.plugin.close()
-        stages['stopped'] = round(time.monotonic() - started, 3)
-        stages['after_stop'] = [{key: row[key] for key in ('status', 'timeoutMs')} for row in records()]
-        observations.unlink(missing_ok=True)
-        scenario.start_plugin()
-        stages['restarted'] = round(time.monotonic() - started, 3)
-        wait(lambda: any(row["status"] == "active" for row in records()), timeout=15)
-        scenario.dsh.process.control("idle", session_id=session_id)
+        wait(lambda: len(scenario.owner("active_waits")) == 1, timeout=10)
+        first, = scenario.owner("active_waits")
+        if restart:
+            scenario.plugin.close()
+            scenario.start_plugin()
+        else:
+            scenario.owner("close_wait_channel")
+            wait(lambda: "cancelled" in observations.read_text().splitlines(), timeout=5)
+
+        def replaced():
+            active = scenario.owner("active_waits")
+            return len(active) == 1 and active[0]["channel"] != first["channel"]
+
+        wait(replaced, timeout=12)
+        assert scenario.model.calls == 1
+        assert scenario.request("session.state", session_id=native)["state"]["running"]
+        scenario.model.release.set()
         stdout, _ = process.communicate(timeout=12)
-        envelope = json.loads(stdout)
-        assert process.returncode == 0 and envelope["data"]["reason"] == "idle"
+        assert process.returncode == 0
+        assert json.loads(stdout)["data"]["reason"] == "idle"
         assert time.monotonic() - started < 20
-        assert not any(event["type"] == "session/interrupted" for event in scenario.dsh.snapshot(session_id)["events"])
-    except Exception as error:
-        try:
-            plugin_log = Path(scenario.plugin.output.name).read_text()
-            stages['plugin_failure'] = [token for token in ('lock', 'conflict', 'sqlite', 'ENOENT', 'EADDRINUSE', 'unavailable') if token.lower() in plugin_log.lower()]
-        except (OSError, ValueError):
-            stages['plugin_failure'] = []
-        try:
-            stages['at_failure'] = [{key: row[key] for key in ('status', 'timeoutMs')} for row in records()]
-        except (OSError, ValueError, KeyError):
-            stages['at_failure'] = None
-        try:
-            stdout, _ = process.communicate(timeout=15)
-        except subprocess.TimeoutExpired:
-            process.kill()
-            stdout, _ = process.communicate(timeout=5)
-        rows = subprocess.run(['psql', '-h', '127.0.0.1', '-p', '55432', '-U', 'postgres', '-d', 'whalerein_test', '-t', '-A', '-F', ',', '-c',
-            f'SELECT kind,status,error_code,round(extract(epoch from created_at)*1000),round(extract(epoch from updated_at)*1000) FROM "{scenario.schema}".requests ORDER BY created_at'], capture_output=True, text=True, timeout=5, check=True).stdout.splitlines()
-        Path('/reports/wait-reconnect-diagnostic.json').write_text(json.dumps({'driver': stdout.strip(), 'status': process.returncode, 'elapsed_seconds': round(time.monotonic() - started, 3), 'stages': stages, 'request_states': rows}))
-        raise AssertionError('wait reconnect fixture failed') from error
+        assert scenario.model.calls == 1
     finally:
+        scenario.model.release.set()
         if process.poll() is None:
             process.kill()
             process.communicate(timeout=5)
 
 
+@pytest.mark.source_wait_probe
+def test_wait_reconnect_after_host_restart(rust_scenario, rust_paired_device, rust_session_id):
+    """A wait resumes after the Host restarts without restarting work or its deadline."""
+    wait_after_channel_recovery(rust_scenario, rust_paired_device, rust_session_id, restart=True)
 
 
-def test_wait_recovers_after_its_channel_closes(scenario, paired_device, session_id):
-    """A wait recovers from a verified channel replacement with remaining time and never interrupts the Agent."""
-    import json
-    import os
-    import subprocess
-    import time
-    from pathlib import Path
-    from environment import ROOT
-
-    scenario.dsh.start_running(session_id)
-    observations = scenario.directory / "plugin" / "test-wait-observations.json"
-    process = subprocess.Popen([*paired_device.args(),
-        "session", "wait", session_id, "--timeout", "20",
-    ], cwd=ROOT, env=paired_device.env(),
-        stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
-    started = time.monotonic()
-    def records():
-        return json.loads(observations.read_text())
-    try:
-        wait(lambda: any(row["status"] == "active" for row in records()), timeout=10)
-        (observations.parent / "test-wait-close-channel").touch()
-        wait(lambda: any(row["status"] == "aborted" for row in records())
-             and any(row["status"] == "active" for row in records()), timeout=10)
-        scenario.dsh.process.control("idle", session_id=session_id)
-        stdout, _ = process.communicate(timeout=12)
-        result = json.loads(stdout)
-        assert process.returncode == 0 and result["data"]["reason"] == "idle"
-        assert time.monotonic() - started < 20
-        assert not any(event["type"] == "session/interrupted" for event in scenario.dsh.snapshot(session_id)["events"])
-    except Exception as error:
-        if process.poll() is None:
-            process.kill()
-        stdout, _ = process.communicate(timeout=5)
-        try:
-            statuses = [row['status'] for row in records()]
-        except (OSError, ValueError):
-            statuses = []
-        Path('/reports/wait-replacement-diagnostic.json').write_text(json.dumps({'driver': stdout.strip(), 'status': process.returncode, 'observations': statuses}))
-        raise AssertionError('wait channel replacement fixture failed') from error
-    finally:
-        if process.poll() is None:
-            process.kill()
-            process.communicate(timeout=5)
+@pytest.mark.source_wait_probe
+def test_wait_recovers_after_its_channel_closes(rust_scenario, rust_paired_device, rust_session_id):
+    """The original deadline survives a verified channel replacement."""
+    wait_after_channel_recovery(rust_scenario, rust_paired_device, rust_session_id, restart=False)
 
 
 def test_wait_source_authorization_failure_is_not_retried(scenario, paired_device, session_id):
@@ -1301,16 +1256,17 @@ def test_delivery_other_paired_device_cannot_replay_another_device_command(scena
     assert scenario.dsh.snapshot(session_id)["cursor"] != before
 
 
-def test_wait_offline_is_not_a_cached_observation(scenario, paired_device, session_id):
+def test_wait_offline_is_not_a_cached_observation(rust_scenario, rust_paired_device, rust_session_id):
     """An offline Host cannot turn cached session state into a successful wait."""
-    paired_device.sessions(scenario.host)
+    scenario, device, session = rust_scenario, rust_paired_device, rust_session_id
+    assert any(item["session_id"] == session for item in device.sessions(scenario.host))
     scenario.plugin.close()
-    code, values = paired_device.invoke("session", "wait", session_id, "--timeout", "2", success=False)
+    wait(lambda: any(row["host_id"] == scenario.host and not row["online"] for row in device.hosts()), timeout=40)
+    code, values = device.invoke("session", "wait", session, "--timeout", "2", success=False)
     assert code == 5
-    assert values[-1]["data"] == {"target": {"host_id": scenario.host, "session_id": session_id}}
+    assert values[-1]["data"] == {"target": {"host_id": scenario.host, "session_id": session}}
     assert values[-1]["error"]["code"] in {"host_offline", "unavailable"}
-    assert any(item["session_id"] == session_id for item in paired_device.sessions(scenario.host))
-
+    assert any(item["session_id"] == session for item in device.sessions(scenario.host))
 
 
 def test_question_revoked_device_cannot_query_answer_or_cancel(scenario, paired_device, session_id):
