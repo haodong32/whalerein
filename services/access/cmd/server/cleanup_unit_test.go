@@ -197,7 +197,7 @@ func TestRunServicesCancelsWorkersWhenContextStopsOrListenerFails(t *testing.T) 
 			cleanup := func(ctx context.Context) { <-ctx.Done(); close(cleanupStopped) }
 			result := make(chan error, 1)
 			go func() {
-				result <- runServices(ctx, &http.Server{}, &http.Server{}, public, internal, worker, worker, worker, worker, cleanup, slog.New(slog.NewTextHandler(&bytes.Buffer{}, nil)), time.Second)
+				result <- runServices(ctx, &http.Server{}, &http.Server{}, public, internal, worker, worker, worker, worker, cleanup, slog.New(slog.NewTextHandler(&bytes.Buffer{}, nil)), serviceLifecycle{shutdownTimeout: time.Second})
 			}()
 			for i := 0; i < 4; i++ {
 				select {
@@ -404,7 +404,7 @@ func TestRunServicesRecordsWorkerFailureAndContinuesUntilCancelled(t *testing.T)
 	var logs safeBuffer
 	result := make(chan error, 1)
 	go func() {
-		result <- runServices(ctx, &http.Server{}, &http.Server{}, public, internal, worker, worker, worker, worker, func(ctx context.Context) { <-ctx.Done() }, slog.New(slog.NewTextHandler(&logs, nil)), time.Second)
+		result <- runServices(ctx, &http.Server{}, &http.Server{}, public, internal, worker, worker, worker, worker, func(ctx context.Context) { <-ctx.Done() }, slog.New(slog.NewTextHandler(&logs, nil)), serviceLifecycle{shutdownTimeout: time.Second})
 	}()
 	for i := 0; i < 3; i++ {
 		select {
@@ -442,7 +442,7 @@ func TestRunServicesReportsShutdownDeadlineWhenARequestStaysActive(t *testing.T)
 	worker := func(ctx context.Context) error { <-ctx.Done(); return nil }
 	result := make(chan error, 1)
 	go func() {
-		result <- runServices(ctx, publicServer, internalServer, listener, internal, worker, worker, worker, worker, func(ctx context.Context) { <-ctx.Done() }, slog.New(slog.NewTextHandler(&bytes.Buffer{}, nil)), 100*time.Millisecond)
+		result <- runServices(ctx, publicServer, internalServer, listener, internal, worker, worker, worker, worker, func(ctx context.Context) { <-ctx.Done() }, slog.New(slog.NewTextHandler(&bytes.Buffer{}, nil)), serviceLifecycle{shutdownTimeout: 100 * time.Millisecond})
 	}()
 	clientDone := make(chan struct{})
 	go func() {
