@@ -180,12 +180,25 @@ enum OwnerCommand {
     Snapshot,
     Invite,
     RefreshInventory,
-    Decide { claim_id: String, approve: bool },
-    DisconnectAndApprove { claim_id: String },
+    Decide {
+        claim_id: String,
+        approve: bool,
+    },
+    DisconnectAndApprove {
+        claim_id: String,
+    },
     ResumeRelay,
     HoldRevocations,
     ReleaseRevocations,
-    Revoke { device_id: String },
+    #[cfg(feature = "fixture-hooks")]
+    ActiveWaits,
+    #[cfg(feature = "fixture-hooks")]
+    CloseWaitChannel,
+    #[cfg(feature = "fixture-hooks")]
+    ExpireWaitResult,
+    Revoke {
+        device_id: String,
+    },
 }
 
 async fn fixture_command(
@@ -232,6 +245,12 @@ async fn fixture_command(
         }
         HoldRevocations => router.set_access(AccessClient::new("http://127.0.0.1:0")),
         ReleaseRevocations => router.set_access(access.clone()),
+        #[cfg(feature = "fixture-hooks")]
+        ActiveWaits => return Ok(serde_json::to_value(router.fixture_active_waits())?),
+        #[cfg(feature = "fixture-hooks")]
+        CloseWaitChannel => router.fixture_close_wait_channel()?,
+        #[cfg(feature = "fixture-hooks")]
+        ExpireWaitResult => router.fixture_expire_wait_result()?,
         Revoke { device_id } => router.revoke_device(&device_id)?,
     }
     Ok(serde_json::Value::Null)

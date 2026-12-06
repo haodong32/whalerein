@@ -42,7 +42,7 @@ for artifact in "$@"; do
             cargo_build --example "$example" -p whalerein-core --features protocol-testing
             publish "/cache/target/debug/examples/$example" "target/debug/examples/$example" ;;
         dsh-host)
-            cargo_build --example relay_host -p whalerein-hub-dsh
+            cargo_build --example relay_host -p whalerein-hub-dsh --features fixture-hooks
             publish /cache/target/debug/examples/relay_host target/debug/examples/relay_host ;;
         identity-host)
             cargo_build --example identity_transport -p whalerein-hub --features test-support

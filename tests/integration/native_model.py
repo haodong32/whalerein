@@ -8,7 +8,6 @@ import threading
 class Model:
     def __init__(self):
         self.kind = "text"
-        self.question_timeout = None
         self.question_release = threading.Event()
         self.question_release.set()
         self.calls = 0
@@ -250,7 +249,7 @@ class Model:
                             index=0,
                             delta={"type": "input_json_delta", "partial_json": json.dumps({
                                 "questions": ([{"id": "q1", "question": "Fixture question", "multi_select": True, "options": [{"label": "A"}, {"label": "B"}]}, {"id": "q2", "question": "Second fixture", "options": [{"label": "Yes"}, {"label": "No"}]}] if kind == "question-multiple" else [{"id": "q1", "question": "Fixture question", "options": [{"label": "Yes"}, {"label": "No"}]}]),
-                                "timeout": owner.question_timeout or {"question-long": 3, "question-held": 60}.get(kind, 1),
+                                "timeout": {"question-long": 3, "question-held": 60}.get(kind, 1),
                             }) if question else (json.dumps({"note": "fork-synthetic-tool-parameter-b4821"}) if kind == "tool-sensitive" else "{}")},
                         )
                         reason = "tool_use"
@@ -295,9 +294,8 @@ class Model:
         self.thread = threading.Thread(target=self.server.serve_forever, daemon=True)
         self.thread.start()
 
-    def plan(self, kind="text", hold=False, bulk_calls=None, question_timeout=None, question_gated=False):
+    def plan(self, kind="text", hold=False, bulk_calls=None, question_gated=False):
         self.kind = kind
-        self.question_timeout = question_timeout
         self.question_release.clear() if question_gated else self.question_release.set()
         if bulk_calls is not None:
             self.bulk_calls = bulk_calls

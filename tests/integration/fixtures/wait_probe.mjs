@@ -3,13 +3,14 @@ import { appendFileSync, existsSync, unlinkSync, writeFileSync } from 'node:fs';
 import { setTimeout as delay } from 'node:timers/promises';
 
 export const name = 'whalerein-wait-probe';
-export const inject = ['sessionController', 'agents'];
+export const inject = ['sessionController', 'agents', 'userQuestions'];
 
 export function apply(ctx) {
   const marker = process.env.WHALEREIN_FIXTURE_WAIT_PROBE;
   const controller = ctx.sessionController;
   const state = controller.stateController;
   const readState = state.readState;
+  const sessionState = controller.state;
   const output = state.historyController.assistantOutput;
   const wait = controller.wait;
   const record = (name, value = '') => writeFileSync(marker + '.' + name, JSON.stringify(value), { mode: 0o600 });
@@ -25,9 +26,26 @@ export function apply(ctx) {
       signal.addEventListener('abort', () => reject(signal.reason), { once: true }));
   }
   let firstRead;
+  const stop = new AbortController();
+  controller.state = async function (...args) {
+    if (consume('expiring-question')) {
+      const agent = ctx.agents.get(args[0].sessionId);
+      void ctx.userQuestions.askTimed({
+        agent, signal: stop.signal,
+        questions: [{ id: 'fixture-expiry', question: 'Fixture', options: [{ label: 'Yes' }] }],
+      }, 'fixture-wait-expiry', 6_000).then(
+        result => record('question-expiry', result.pending === true),
+        () => record('question-expiry', false),
+      );
+    }
+    return sessionState.apply(this, args);
+  };
   state.readState = async function (...args) {
     if (existsSync(marker + '.no-state')) return waitForAbort(args[1]);
-    const value = await readState.apply(this, args);
+    let value = await readState.apply(this, args);
+    if (existsSync(marker + '.hide-approval')) {
+      value = { ...value, pendingInput: (value.pendingInput ?? []).filter(input => input !== 'approval') };
+    }
     if (!existsSync(marker)) return value;
     firstRead ??= Date.now();
     appendFileSync(marker + '.reads', 'read\n', { mode: 0o600 });
@@ -82,6 +100,8 @@ export function apply(ctx) {
   };
   writeFileSync(marker + '.ready', '', { mode: 0o600 });
   return () => {
+    stop.abort();
+    controller.state = sessionState;
     state.readState = readState;
     state.historyController.assistantOutput = output;
     controller.wait = wait;

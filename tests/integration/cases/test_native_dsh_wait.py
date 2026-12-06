@@ -118,9 +118,15 @@ def test_native_wait_output_failure_over_encrypted_chain(
 def native_wait_remote_question_over_encrypted_chain(outcome, scenario, device, session):
     """Native question input disappears after an actual answer or native expiry."""
     native_id = scenario.only_native_session()
-    scenario.model.plan("question-held", hold=True, question_timeout=8 if outcome == "expire" else 30)
+    expires = outcome == "expire"
+    scenario.model.plan("text" if expires else "question-held", hold=True)
     try:
         device.send_confirmed(session, "synthetic waiting question", delivery="start-if-idle")
+        assert scenario.model.started.wait(timeout=15)
+        marker = scenario.directory / "source" / "wait-probe"
+        if expires:
+            marker.with_suffix(".expiring-question").touch(exist_ok=False)
+            assert scenario.request("session.state", session_id=native_id)["state"]["running"]
 
         def questions():
             return scenario.request("question.list", session_id=native_id)["items"]
@@ -137,7 +143,12 @@ def native_wait_remote_question_over_encrypted_chain(outcome, scenario, device, 
                 answer={"answers": [{"id": question["questions"][0]["id"], "selected": ["Yes"]}]},
             )
             assert result["outcome"] == "confirmed"
-        wait(lambda: scenario.model.calls >= 2, timeout=18)
+        if expires:
+            result_file = marker.with_suffix(".question-expiry")
+            wait(result_file.is_file, timeout=12)
+            assert json.loads(result_file.read_text()) is True
+        else:
+            wait(lambda: scenario.model.calls >= 2, timeout=18)
         assert all(item["state"] != "open" for item in questions())
         result = device.call("session", "wait", session, "--timeout", "2")
         assert result["reason"] == "timeout" and result["state"]["pending_input"] == []
@@ -152,6 +163,7 @@ def test_native_wait_remote_question_settled(rust_scenario, rust_paired_device, 
     )
 
 
+@pytest.mark.source_wait_probe
 def test_native_wait_remote_question_expired(rust_scenario, rust_paired_device, rust_session_id):
     """An expired native Remote foreground question disappears from encrypted wait state."""
     native_wait_remote_question_over_encrypted_chain(
@@ -210,16 +222,22 @@ def test_native_wait_slices_then_remote_input(rust_scenario, rust_paired_device,
 
 
 @pytest.mark.source_approval_probe
+@pytest.mark.source_wait_probe
 def test_native_wait_claimed_approval_probe(rust_scenario, rust_paired_device, rust_session_id):
     """An App Server approval remains observable over the encrypted wait even when native wait has no input."""
     scenario, device, session = rust_scenario, rust_paired_device, rust_session_id
     native_id = scenario.only_native_session()
     approval = scenario.start_approval(device, session)
+    # A claimed approval can be absent from a passive native snapshot.
+    # Exercise that case while keeping the real arbiter request pending.
+    marker = scenario.directory / "source" / "wait-probe.hide-approval"
+    marker.touch(exist_ok=False)
     native = scenario.request("session.wait", session_id=native_id, timeout_ms=300)
     assert native["reason"] == "timeout"
     assert "approval" not in native["state"]["pendingInput"]
     assert device.approvals(session) == [approval]
     adapted = device.call("session", "wait", session, "--timeout", "3")
     assert adapted["reason"] == "input_required" and adapted["state"]["pending_input"] == ["approval"]
+    marker.unlink()
     device.resolve("reject", approval)
     scenario.wait_for_idle(native_id)

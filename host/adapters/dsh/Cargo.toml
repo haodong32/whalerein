@@ -7,6 +7,9 @@ rust-version = "1.87"
 description = "WhaleRein Hub adapter for DSH App Server"
 publish = false
 
+[features]
+fixture-hooks = ["whalerein-hub/test-support"]
+
 [dependencies]
 whalerein-adapter-jsonrpc = { path = "../jsonrpc" }
 base64 = { workspace = true }

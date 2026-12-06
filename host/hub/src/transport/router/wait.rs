@@ -36,7 +36,15 @@ impl WaitKey {
 
 #[derive(Default)]
 pub(super) struct ScopedWaits {
-    active: Mutex<HashMap<WaitKey, Option<oneshot::Sender<()>>>>,
+    active: Mutex<HashMap<WaitKey, WaitEntry>>,
+}
+
+struct WaitEntry {
+    cancel: Option<oneshot::Sender<()>>,
+    #[cfg(feature = "test-support")]
+    timeout_ms: u64,
+    #[cfg(feature = "test-support")]
+    expire_result: bool,
 }
 
 struct WaitPermit<'a> {
@@ -51,7 +59,7 @@ impl Drop for WaitPermit<'_> {
 }
 
 impl ScopedWaits {
-    fn active(&self) -> MutexGuard<'_, HashMap<WaitKey, Option<oneshot::Sender<()>>>> {
+    fn active(&self) -> MutexGuard<'_, HashMap<WaitKey, WaitEntry>> {
         self.active
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
@@ -60,6 +68,7 @@ impl ScopedWaits {
     fn begin(
         &self,
         key: WaitKey,
+        timeout: Duration,
     ) -> Result<(WaitPermit<'_>, oneshot::Receiver<()>), (ErrorCode, String)> {
         let mut active = self.active();
         if active.len() >= 128 || active.contains_key(&key) {
@@ -69,12 +78,27 @@ impl ScopedWaits {
             ));
         }
         let (cancel, receiver) = oneshot::channel();
-        active.insert(key.clone(), Some(cancel));
+        #[cfg(not(feature = "test-support"))]
+        let _ = timeout;
+        active.insert(
+            key.clone(),
+            WaitEntry {
+                cancel: Some(cancel),
+                #[cfg(feature = "test-support")]
+                timeout_ms: timeout.as_millis() as u64,
+                #[cfg(feature = "test-support")]
+                expire_result: false,
+            },
+        );
         Ok((WaitPermit { waits: self, key }, receiver))
     }
 
     fn cancel(&self, key: &WaitKey) {
-        if let Some(sender) = self.active().get_mut(key).and_then(Option::take) {
+        if let Some(sender) = self
+            .active()
+            .get_mut(key)
+            .and_then(|entry| entry.cancel.take())
+        {
             let _ = sender.send(());
         }
     }
@@ -97,13 +121,30 @@ impl HostRouter {
             return Err((ErrorCode::Expired, "wait request expired".into()));
         }
         let key = WaitKey::new(request, wait.session_id, wait.wait_id)?;
-        let (_permit, cancel) = self.waits.begin(key.clone())?;
         let timeout = Duration::from_millis(u64::from(wait.timeout_ms).min(remaining as u64));
+        let (_permit, cancel) = self.waits.begin(key.clone(), timeout)?;
         let result = self
             .hub
             .wait_session(device, &key.session, timeout, cancel)
-            .await
-            .map_err(hub_error)?;
+            .await;
+        self.channel_registry
+            .channel_for_watch(&key.channel, &key.device)
+            .map_err(|_| {
+                (
+                    ErrorCode::ChannelReplaced,
+                    "wait channel was replaced".into(),
+                )
+            })?;
+        let result = result.map_err(hub_error)?;
+        #[cfg(feature = "test-support")]
+        if self
+            .waits
+            .active()
+            .get(&key)
+            .is_some_and(|entry| entry.expire_result)
+        {
+            return Err((ErrorCode::Expired, "fixture wait result expired".into()));
+        }
         let reason = match result.reason {
             crate::WaitReason::Idle => whalerein_proto::WaitReason::WaitIdle,
             crate::WaitReason::InputRequired => whalerein_proto::WaitReason::WaitInputRequired,
@@ -155,6 +196,45 @@ impl HostRouter {
     }
 }
 
+#[cfg(feature = "test-support")]
+impl HostRouter {
+    /// Inspect active waits in the isolated relay fixture without exposing the
+    /// device identity, public session, or any native input.
+    pub fn fixture_active_waits(&self) -> Vec<serde_json::Value> {
+        self.waits.active().iter().map(|(key, entry)| {
+            serde_json::json!({"channel": key.channel, "timeout_ms": entry.timeout_ms})
+        }).collect()
+    }
+
+    /// Replace the channel carrying the only active wait in the fixture.
+    pub fn fixture_close_wait_channel(&self) -> crate::HubResult<()> {
+        let key = {
+            let active = self.waits.active();
+            if active.len() != 1 {
+                return Err(crate::HubError::Busy);
+            }
+            active.keys().next().cloned().expect("one active wait")
+        };
+        self.channel_registry.close_channel(&key.channel);
+        self.waits.cancel(&key);
+        Ok(())
+    }
+
+    /// Simulate transport expiry of exactly one already-active wait result.
+    pub fn fixture_expire_wait_result(&self) -> crate::HubResult<()> {
+        let mut active = self.waits.active();
+        if active.len() != 1 {
+            return Err(crate::HubError::Busy);
+        }
+        active
+            .values_mut()
+            .next()
+            .expect("one active wait")
+            .expire_result = true;
+        Ok(())
+    }
+}
+
 fn parse_session(id: String) -> Result<crate::PublicSessionId, (ErrorCode, String)> {
     crate::PublicSessionId::from_hex(id)
         .map_err(|_| (ErrorCode::InvalidArgument, "invalid session id".into()))
@@ -190,8 +270,9 @@ mod tests {
             session: crate::PublicSessionId::generate(),
             wait: "wait".into(),
         };
-        let (permit, mut receiver) = waits.begin(key.clone()).unwrap();
-        let duplicate = waits.begin(key.clone());
+        let timeout = Duration::from_secs(1);
+        let (permit, mut receiver) = waits.begin(key.clone(), timeout).unwrap();
+        let duplicate = waits.begin(key.clone(), timeout);
         assert!(matches!(duplicate, Err((ErrorCode::Conflict, _))));
         for update in [
             WaitKey {
@@ -219,8 +300,8 @@ mod tests {
         }
         waits.cancel(&key);
         assert_eq!(receiver.await, Ok(()));
-        assert!(waits.begin(key.clone()).is_err());
+        assert!(waits.begin(key.clone(), timeout).is_err());
         drop(permit);
-        assert!(waits.begin(key).is_ok());
+        assert!(waits.begin(key, timeout).is_ok());
     }
 }

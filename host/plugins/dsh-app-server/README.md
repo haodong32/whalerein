@@ -21,6 +21,11 @@ handshake. Use `session.watch` to receive `session.event` notifications and
 refresh from the source after `session.gap`. An approval can be settled by
 the local UI or any connected, initialized client with its current guard and
 version. See [native service bindings](NATIVE-SERVICES.md) for native behavior.
+
+An App Server advertising `session.wait_ids` accepts independently scoped
+waits through `session.wait`. To stop one observation, call
+`session.cancel_wait` on the same connection with its session and wait IDs.
+Cancellation leaves the native turn running.
 Set `approvalTtlMs` in the plugin configuration to change the decision window
 for the profile. It defaults to 300,000 milliseconds. Set `approvalMode` to
 `delegate` to leave decisions to the local DSH UI and omit the approval RPCs
