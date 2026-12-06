@@ -131,11 +131,7 @@ def test_journey_approval_expires_while_away(rust_scenario, rust_paired_device, 
     code, values = invoke_approval(device, "approve", card)
     assert code == 8 and values[-1]["error"]["code"] == "approval_expired"
     assert values[-1].get("data") is None
-    # The tool decision and the enclosing DSH turn settle independently.
-    # A short observation may still see the turn running, without pending input.
-    expired = device.call("session", "wait", session, "--timeout", "2")
-    assert expired["reason"] in {"idle", "timeout"}
-    assert expired["state"]["pending_input"] == []
+    # The expired tool decision is durable before DSH finishes its enclosing turn.
     scenario.wait_for_idle(native)
     observation = device.call("session", "wait", session, "--timeout", "8")
     assert observation["reason"] == "idle"

@@ -116,6 +116,8 @@ def fixture_secret_username(device, key):
         raise AssertionError("Unexpected fixture Device identity")
     if key == "device-identity":
         key = f"whalerein:pq-v1:identity-seed:{device_id}"
+    elif key == "pending-pairing":
+        key = f"whalerein:pq-v1:pending-pairing:{device_id}"
     else:
         key = f"whalerein:v1:{key}:{device_id}"
     return f"whalerein:instance:{instance_id}:{key}"
