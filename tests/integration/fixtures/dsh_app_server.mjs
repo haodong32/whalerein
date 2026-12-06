@@ -269,7 +269,6 @@ async function historyFacts(client, { session_id, limit, through_seq, pages = 1 
   let newest = null
   let max_page_bytes = 0
   let staged_bytes = 0
-  let min_page_count = limit
   let count = 0
   for (; count < pages; count++) {
     const params = { session_id, limit, through_seq: head, cursor }
@@ -277,7 +276,6 @@ async function historyFacts(client, { session_id, limit, through_seq, pages = 1 
     head ??= page.head_seq
     assert.equal(page.head_seq, head)
     const events = page.events
-    assert.ok(events.length <= limit)
     if (events.length) {
       assert.ok(events.every((event, index) => index === 0 || event.seq === events[index - 1].seq + 1))
       assert.ok(oldest === null || events.at(-1).seq === oldest - 1)
@@ -285,15 +283,17 @@ async function historyFacts(client, { session_id, limit, through_seq, pages = 1 
       oldest = events[0].seq
       records += events.length
     }
-    const bytes = Buffer.byteLength(JSON.stringify(events))
+    // The native limit counts surface messages. A page can also include
+    // intervening control events, so bound staging by encoded frame size.
+    const bytes = Buffer.byteLength(JSON.stringify(page))
+    assert.ok(bytes < 8 * 1024 * 1024)
     staged_bytes += bytes
     max_page_bytes = Math.max(max_page_bytes, bytes)
-    min_page_count = Math.min(min_page_count, events.length)
     cursor = page.next_cursor
     assert.equal(Boolean(cursor), page.has_more)
     if (!page.has_more) break
   }
-  return { head, records, oldest, newest, staged_bytes, max_page_bytes, min_page_count,
+  return { head, records, oldest, newest, staged_bytes, max_page_bytes,
     pages: Math.min(pages, count + 1), complete: !cursor }
 }
 
