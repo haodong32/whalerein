@@ -70,11 +70,13 @@ export function apply(ctx) {
       }
     }
     try {
+      appendFileSync(marker + '.observations', 'started\n', { mode: 0o600 });
       const result = await wait.apply(this, args);
       if (result.reason === 'timeout') appendFileSync(marker + '.timeouts', 'timeout\n', { mode: 0o600 });
       return result;
     } catch (error) {
       if (consume('no-state')) record('state-error', error.code === 'session/wait-timeout');
+      if (args[1]?.aborted) appendFileSync(marker + '.observations', 'cancelled\n', { mode: 0o600 });
       throw error;
     }
   };

@@ -185,7 +185,7 @@ impl TestHome {
             "capabilities": [
                 "session.list", "session.create", "session.history", "session.state", "session.watch",
                 "session.send", "session.cancel", "session.fork", "session.wait", "session.wait_state",
-                "session.cancel_wait", "model.read", "model.list", "model.select", "queue.read",
+                "session.cancel_wait", "session.wait_ids", "model.read", "model.list", "model.select", "queue.read",
                 "queue.update", "question.list", "question.answer", "question.cancel",
                 "approval.list", "approval.subscribe", "approval.decide", "attachment.open",
                 "attachment.pull", "attachment.close"
@@ -327,6 +327,18 @@ async fn serve_client(socket: impl AsyncRead + AsyncWrite + Unpin, hello: Value)
                 assert_eq!(params["at_seq"], 2);
                 json!({"session_id":"forked","parent_session_id":"session"})
             }
+            "session.wait" if params.get("wait_id").is_some() => {
+                assert_eq!(params["expected_incarnation_id"], hello["incarnation_id"]);
+                let idle = params["session_id"] == "wait-idle";
+                let reason = if idle {
+                    "idle"
+                } else if params["session_id"] == "wait-invalid" {
+                    "invalid"
+                } else {
+                    "timeout"
+                };
+                json!({"reason":reason,"state":{"active":true,"running":!idle,"queue":[]},"output":{"ignored":"fixture"}})
+            }
             "session.wait" => {
                 assert_eq!(params["expected_incarnation_id"], hello["incarnation_id"]);
                 json!({"state":{"running":false}})
@@ -363,6 +375,18 @@ async fn serve_client(socket: impl AsyncRead + AsyncWrite + Unpin, hello: Value)
                 ));
                 json!({"outcome":"accepted","items":[],"version":"after"})
             }
+            "approval.list" if params["session_id"] == "wait-approval" => {
+                let mut item = approval();
+                item["session_id"] = json!("wait-approval");
+                json!({"items":[item]})
+            }
+            "approval.list"
+                if params["session_id"]
+                    .as_str()
+                    .is_some_and(|id| id.starts_with("wait-")) =>
+            {
+                json!({"items":[]})
+            }
             "approval.list" => json!({"items":[approval()]}),
             "approval.subscribe" => json!({"subscription_id":"approvals","pending":[approval()]}),
             "approval.decide" if params["guard"] != "guard-v1" => {
@@ -382,6 +406,12 @@ async fn serve_client(socket: impl AsyncRead + AsyncWrite + Unpin, hello: Value)
             }
             "question.list" if params["session_id"] == "unsupported" => {
                 json!({"availability":"unsupported","items":[]})
+            }
+            "question.list" if params["session_id"] == "wait-question" => {
+                json!({"availability":"available","items":[{
+                    "question_id":"test-open","session_id":"wait-question","guard":"fixture-guard","version":1,
+                    "state":"open","questions":[{"id":"q","question":"Fixture"}],
+                }]})
             }
             "question.list" => json!({"availability":"available","items":[{
                 "question_id":"batch","session_id":"session","guard":"question-guard","version":1,
@@ -1157,4 +1187,64 @@ exit /b %errorlevel%
         unavailable.install_plugin("work").await,
         crate::InstallOutcome::Failed { .. }
     ));
+}
+
+#[tokio::test]
+async fn typed_wait_keeps_native_reasons_and_discovers_broker_input() {
+    use whalerein_hub::{WaitInput, WaitReason};
+    let home = TestHome::new();
+    let _server = home.serve(INCARNATION);
+    let adapter = home.adapter();
+    let discovered = adapter.discover().await.unwrap();
+    let connection = adapter.attach(&discovered[0]).await.unwrap().connection;
+    let state = connection
+        .read_wait_state(&NativeSessionId("wait-approval".into()))
+        .await
+        .unwrap();
+    assert!(state.active && state.running);
+    assert_eq!(state.pending_input, [WaitInput::Approval]);
+    for (id, reason, input) in [
+        ("wait-idle", WaitReason::Idle, vec![]),
+        (
+            "wait-question",
+            WaitReason::InputRequired,
+            vec![WaitInput::Question],
+        ),
+        ("wait-running", WaitReason::Timeout, vec![]),
+    ] {
+        let (_keep, cancel) = tokio::sync::oneshot::channel();
+        let observed = connection
+            .wait_session(
+                &NativeSessionId(id.into()),
+                "fixture-wait",
+                Duration::from_millis(25),
+                cancel,
+            )
+            .await
+            .unwrap();
+        assert_eq!(observed.reason, reason);
+        assert_eq!(observed.state.pending_input, input);
+        assert!(observed.state.queue_available);
+    }
+    let (_keep, cancel) = tokio::sync::oneshot::channel();
+    assert!(connection
+        .wait_session(
+            &NativeSessionId("wait-invalid".into()),
+            "fixture-wait",
+            Duration::from_millis(20),
+            cancel,
+        )
+        .await
+        .is_err());
+    let (stop, cancel) = tokio::sync::oneshot::channel();
+    stop.send(()).unwrap();
+    assert!(connection
+        .wait_session(
+            &NativeSessionId("wait-running".into()),
+            "fixture-cancelled",
+            Duration::from_secs(1),
+            cancel,
+        )
+        .await
+        .is_err());
 }

@@ -169,10 +169,16 @@ impl DshConnection {
                 self.approvals(Some(session)),
                 self.question_items(Some(session)),
             )?;
-            if !approvals.is_empty() && !pending_input.contains(&WaitInput::Approval) {
+            if approvals
+                .iter()
+                .any(|approval| &approval.session == session)
+                && !pending_input.contains(&WaitInput::Approval)
+            {
                 pending_input.push(WaitInput::Approval);
             }
-            if questions.iter().any(|question| question.state == "open")
+            if questions
+                .iter()
+                .any(|question| question.session_id == session.0 && question.state == "open")
                 && !pending_input.contains(&WaitInput::Question)
             {
                 pending_input.push(WaitInput::Question);
@@ -201,9 +207,9 @@ impl DshConnection {
             let response: WireWaitResult = self
                 .call(
                     "session.wait",
-                    json!({
+                    self.fenced(json!({
                         "session_id": session.0, "wait_id": wait_id, "timeout_ms": timeout_ms,
-                    }),
+                    })),
                 )
                 .await?;
             if !matches!(
@@ -552,7 +558,7 @@ impl AgentConnection for DshConnection {
             _ = cancel => {
                 let _ = tokio::time::timeout(
                     Duration::from_millis(250),
-                    self.call::<Value>("session.cancel_wait", json!({"session_id": session.0, "wait_id": wait_id})),
+                    self.call::<Value>("session.cancel_wait", self.fenced(json!({"session_id": session.0, "wait_id": wait_id}))),
                 ).await;
                 Err(AdapterError::Transport("source wait cancelled".into()))
             }
@@ -680,14 +686,23 @@ impl AgentConnection for DshConnection {
 
     async fn queue(&self, session: &NativeSessionId) -> Result<QueueSnapshot, AdapterError> {
         let params = json!({"session_id": session.0});
-        let queue: Queue = self.call("queue.read", params.clone()).await?;
         let running = if self.hello.supports("session.state") {
-            let result: Value = self.call("session.state", params).await?;
+            let result: Value = self.call("session.state", params.clone()).await?;
             let state: WireSessionState = decode("session.state", result["state"].clone())?;
+            // A cold session has no observable native inbox. Preserve that
+            // distinction without loading the session just to list its queue.
+            if result["state"].get("queue").is_some_and(Value::is_null) {
+                return Ok(QueueSnapshot {
+                    available: false,
+                    running: state.running,
+                    entries: Vec::new(),
+                });
+            }
             state.running
         } else {
             false
         };
+        let queue: Queue = self.call("queue.read", params).await?;
         Ok(QueueSnapshot {
             available: true,
             running,

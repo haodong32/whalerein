@@ -77,25 +77,34 @@ def test_native_adapter_explicit_directory_and_missing_workspace(rust_scenario, 
     assert scenario.model.calls == 0
 
 
-def test_native_cli_production_entry_points(scenario, paired_device):
-    """Open capability advertisement is reachable through the CLI without test-only switches."""
-    session = scenario.create()
-    paired_device.sessions(scenario.host)
-    catalog = paired_device.call("session", "models", "--host", scenario.host)
+def test_native_cli_production_entry_points(rust_scenario, rust_paired_device, rust_session_id):
+    """The CLI can use catalog, model, queue, wait, create and fork with the shipped capabilities."""
+    scenario, device, session = rust_scenario, rust_paired_device, rust_session_id
+    native_before = scenario.only_native_session()
+    catalog = device.call("session", "models", "--host", scenario.host)
     assert catalog["groups"], "Native model catalog is empty"
-    model = paired_device.call("session", "model", "get", "--session", session)
+    model = device.call("session", "model", "get", session)
     assert model["default_selection"] is not None
-    assert paired_device.call("session", "wait", session, "--timeout", "1")["reason"] in ("idle", "timeout", "input-required")
-    queue_state = paired_device.call("session", "queue", "list", "--session", session)
-    assert "available" in queue_state
-    created = paired_device.call("session", "create", "--host", scenario.host)["lifecycle_receipt"]
+    assert device.call("session", "wait", session, "--timeout", "3")["reason"] == "idle"
+    queue = device.call("session", "queue", "list", session)
+    assert "available" in queue
+    if not queue["available"]:
+        native_state = scenario.request("session.state", session_id=native_before)["state"]
+        assert native_state["queue"] is None
+
+    created = device.call("session", "create", "--host", scenario.host)["lifecycle_receipt"]
     assert created["disposition"] == "READY"
-    child_source = created["session_id"]
+    parent = created["session_id"]
+    assert parent != session
+    native_ids = {row["sessionId"] for row in scenario.native_sessions()}
+    native_parent, = native_ids - {native_before}
     scenario.model.plan()
-    paired_device.send(child_source, "synthetic production entry", delivery="start-if-idle")
-    scenario.wait_idle(child_source)
-    forked = paired_device.call("session", "fork", child_source)["lifecycle_receipt"]
-    assert forked["operation"] == "fork" and forked["session_id"] != child_source
+    device.send_confirmed(parent, "synthetic production entry", delivery="start-if-idle")
+    scenario.wait_for_assistant(native_parent)
+    scenario.wait_for_idle(native_parent)
+    forked = device.call("session", "fork", parent)["lifecycle_receipt"]
+    assert forked["operation"] == "fork" and forked["session_id"] != parent
+    assert forked["parent_session_id"] == parent
 
 
 def test_native_remote_session_create_and_reuse(rust_scenario, rust_paired_device):
