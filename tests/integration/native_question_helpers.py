@@ -37,8 +37,9 @@ def native_answer_count(scenario, phase):
     return calls.read_text().splitlines().count(phase) if calls.exists() else 0
 
 
-def start_tool_question(scenario, device, session, native, phase):
-    scenario.model.plan("question-held" if phase == "open" else "question", hold=True)
+def start_tool_question(scenario, device, session, native, phase, *, question_timeout=None):
+    kind = "question-held" if phase == "open" else "question"
+    scenario.model.plan(kind, hold=True, question_timeout=question_timeout)
     device.send_confirmed(session, "synthetic native question", delivery="start-if-idle")
     if phase == "open":
         wait(lambda: scenario.request("question.list", session_id=native)["items"], timeout=15)
@@ -51,7 +52,7 @@ def start_tool_question(scenario, device, session, native, phase):
 
 
 @contextmanager
-def held_native_answer(scenario, device, session, command_id):
+def held_native_answer(scenario, device, session, command_id, *, question_timeout=None):
     """Start an encrypted answer whose actual native claim stays held."""
     native = scenario.only_native_session()
     process = None
@@ -61,7 +62,9 @@ def held_native_answer(scenario, device, session, command_id):
     try:
         # This asks from the real DSH tool so the native projection can
         # verify the final answer after the remote claim is released.
-        batch = start_tool_question(scenario, device, session, native, "open")
+        batch = start_tool_question(
+            scenario, device, session, native, "open", question_timeout=question_timeout,
+        )
         answer = scenario.directory / "answer.json"
         answer.write_text(json.dumps({"answers": [{"id": "q1", "selected": ["Yes"]}]}))
         args = guarded_answer_args(session, batch, answer)

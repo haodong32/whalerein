@@ -55,7 +55,6 @@ export function apply(ctx) {
     let modelOwnerStream = null
     let modelOwnerAbort = null
     let gxQueueCounterArmed = false
-    let gxQuestionCounterArmed = false
     let gxInterruptCounterArmed = false
     let gxForkCounterArmed = false
     let gxHeldQuestion = null
@@ -602,23 +601,6 @@ let channelQueueBarrier = null
           }
           if (method === 'gx-interrupt-count') {
             const file = socketPath + '.gx-interrupt-count'
-            return {count:fs.existsSync(file) ? Number(fs.readFileSync(file, 'utf8')) : 0}
-          }
-          if (method === 'gx-arm-question-counter') {
-            if (gxQuestionCounterArmed) throw new Error('question counter already armed')
-            const key = config?.phase === 'open' ? 'answerOpenQuestion' : config?.phase === 'continued' ? 'answerContinuedQuestion' : ''
-            if (!key) throw new Error('unknown question phase')
-            gxQuestionCounterArmed = true
-            const adapter = host().adapter, original = adapter[key], file = socketPath + '.gx-question-count'
-            if (!fs.existsSync(file)) fs.writeFileSync(file, '0')
-            adapter[key] = async function(...args) {
-              fs.writeFileSync(file, String(Number(fs.readFileSync(file, 'utf8')) + 1))
-              return original.apply(adapter,args)
-            }
-            return {armed:true}
-          }
-          if (method === 'gx-question-count') {
-            const file = socketPath + '.gx-question-count'
             return {count:fs.existsSync(file) ? Number(fs.readFileSync(file, 'utf8')) : 0}
           }
           if (method === 'gx-arm-queue-counter') {
