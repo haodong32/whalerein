@@ -40,7 +40,6 @@ export function apply(ctx) {
     let restoreAttachWait = null
     let heldQuestionClaims = 0
     let effects = 0
-    let watchBarrier = null
     let gxOriginalSessionList = null
     let creationHistoryFault = null
     let gxHeldPairCommitResult = null
@@ -461,13 +460,6 @@ let channelQueueBarrier = null
             return { ready: true }
           }
           if (method === 'session-count') return { count: (await ctx.sessionController.list({}, signal)).items.length }
-          if (method === 'mark-working-directory') {
-            cuts.set('fixture-workdir', fs.readdirSync(process.cwd()).sort())
-            return { marked: true }
-          }
-          if (method === 'working-directory-unchanged') {
-            return { unchanged: JSON.stringify(cuts.get('fixture-workdir')) === JSON.stringify(fs.readdirSync(process.cwd()).sort()) }
-          }
           if (method === 'test-enable-fork') {
             const adapter = host().adapter
             const describe = adapter.describe.bind(adapter)
@@ -484,26 +476,6 @@ let channelQueueBarrier = null
             workspace.attachSession = async (...args) => { workspace.attachSession = attach; throw new Error('injected fixture fault') }
             return {armed:true}
           }
-          if (method === 'arm-fork-preset-spoof') {
-            const presets = ctx.get('agentPresets')
-            if (!presets) throw new Error('fixture presets unavailable')
-            const resolve = presets.resolve
-            presets.resolve = async function(...args) {
-              presets.resolve = resolve
-              throw new RemoteError('session/workspace-attach-failed', 'synthetic nested fault', {sessionId:config.victimId})
-            }
-            return {armed:true}
-          }
-          if (method === 'arm-fork-postchange-fault') {
-            const adapter = host().adapter
-            const fork = adapter.forkSession
-            adapter.forkSession = async function(...args) {
-              adapter.forkSession = fork
-              await fork.apply(adapter, args)
-              throw new Error('injected post-change fault')
-            }
-            return {armed:true}
-          }
           if (method === 'arm-fork-journal-fault') {
             const store = host().store
             const update = store.setCommandStatus
@@ -513,61 +485,9 @@ let channelQueueBarrier = null
             }
             return {armed:true}
           }
-          if (method === 'fork-with-attach-fault') {
-            const result = await ctx.workspaceController.create({path: process.cwd()})
-            const workspace = ctx.workspaceRegistry.get(result.workspace.workspaceId)
-            if (!workspace) throw new Error('fixture workspace unavailable')
-            await workspace.attachSession(sessionId)
-            const attach = workspace.attachSession
-            workspace.attachSession = async () => { throw new Error('injected fixture fault') }
-            try { const facts = await host().adapter.forkSession(sessionId); facts.rejected = !facts?.identity; return facts }
-            catch (error) { return {rejected:true, code:error.code, definitive:error.name === 'DefinitiveExecutionError'} }
-            finally { workspace.attachSession = attach }
-          }
-          if (method === 'fork-empty-check') {
-            const result = await host().adapter.forkSession(sessionId)
-            if (result?.identity) return { rejected: false }
-            return { rejected: true, code: result?.failure_code ?? 'unknown', definitive: result?.entered === false }
-          }
-          if (method === 'snapshot-prefix-digest') {
-            const snapshot = await host().adapter.getSessionSnapshot(sessionId)
-            const events = snapshot.events.slice(0, config?.count ?? snapshot.events.length).map(event => ({type:event.type,data:event.data}))
-            return { count: events.length, contextCount: events.filter(event => ['system/message','developer/message'].includes(event.type)).length, digest: createHash('sha256').update(JSON.stringify(events)).digest('hex') }
-          }
-          if (method === 'snapshot-content-digest') {
-            const snapshot = await host().adapter.getSessionSnapshot(sessionId)
-            const messages = snapshot.events.filter(event => ['user/message','assistant/message','tool/result'].includes(event.type)).map(event => ({type:event.type,data:event.data}))
-            return { count: messages.length, digest: createHash('sha256').update(JSON.stringify(messages)).digest('hex') }
-          }
-          if (method === 'fork-native-default-probe') {
-            const defaults = ctx.get('agentDefaultModel')
-            const agents = ctx.get('agents')
-            const presets = ctx.get('agentPresets')
-            const parent = agents?.get(sessionId)
-            if (!defaults || !parent || !presets) throw new Error('fixture native services unavailable')
-            const previous = JSON.stringify(parent.model.current())
-            const preset = presets.presetForSession(parent.session)
-            const original = defaults.currentSelection
-            defaults.currentSelection = () => ({provider:'fixture-default-provider',model:'fixture-default-model'})
-            try {
-              const facts = await host().adapter.forkSession(sessionId)
-              const receipt = { session_id: facts.identity?.session_id ?? '' }
-              const child = agents.get(receipt.session_id)
-              const selected = child?.model?.current()
-              return { childId:receipt.session_id, defaultFallback:child?.model?.options?.provider === 'fixture-default-provider' && child?.model?.options?.model === 'fixture-default-model', currentInherited:JSON.stringify(selected) === previous, parentUnchanged:JSON.stringify(parent.model.current()) === previous, inheritedPreset:presets.presetForSession(child.session) === preset }
-            } finally { defaults.currentSelection = original }
-          }
           if (method === 'gx-user-delivery-count') {
             const snapshot = await host().adapter.getSessionSnapshot(sessionId)
             return { count:snapshot.events.filter(event => event.type === 'user/message' && JSON.stringify(event.data).includes('synthetic delivery')).length }
-          }
-          if (method === 'synthetic-tool-marker-present') {
-            const snapshot = await host().adapter.getSessionSnapshot(sessionId)
-            return {present: snapshot.events.some(event => JSON.stringify(event).includes('fork-synthetic-tool-parameter-b4821'))}
-          }
-          if (method === 'snapshot-types') {
-            const snapshot = await host().adapter.getSessionSnapshot(sessionId)
-            return { types: snapshot.events.map(event => event.type) }
           }
           if (method === 'same-cwd') {
             const rows = (await ctx.sessionController.list({}, signal)).items
@@ -575,7 +495,6 @@ let channelQueueBarrier = null
             const right = rows.find(row => row.sessionId === config.childId)
             return { same: !!left && !!right && left.cwd === right.cwd && typeof left.cwd === 'string' }
           }
-          if (method === 'fork-adapter') return host().adapter.forkSession(sessionId)
           if (method === 'test-model-owner-open') {
             const gateway = ctx.get('typertGateway')
             modelOwnerAbort = new AbortController()
@@ -2072,27 +1991,6 @@ let channelQueueBarrier = null
             if (!item) throw new Error('eligible item missing')
             await host().adapter.updatePendingQueue(sessionId,{item_id:item.item_id,action:method === 'queue-edit' ? 'EDIT' : method === 'queue-remove' ? 'REMOVE' : 'PROMOTE',text:'replacement fixture'})
             return {accepted:true,id:item.item_id}
-          }
-          if (method === 'arm-watch-baseline-barrier') {
-            const adapter = host().adapter
-            const original = adapter.readState
-            let release
-            const gate = new Promise(resolve => { release = resolve })
-            watchBarrier = { count: 0, release, adapter, original }
-            adapter.readState = async function(...args) {
-              watchBarrier.count++
-              await gate
-              return original.apply(adapter, args)
-            }
-            return {armed:true}
-          }
-          if (method === 'watch-baseline-barrier-count') return {count:watchBarrier?.count ?? 0}
-          if (method === 'release-watch-baseline-barrier') {
-            const barrier = watchBarrier
-            if (!barrier) throw new Error('barrier not armed')
-            barrier.adapter.readState = barrier.original
-            barrier.release()
-            return {released:true}
           }
           if (method === 'watches') return host().events.describe().watches
           if (method === 'state') {
