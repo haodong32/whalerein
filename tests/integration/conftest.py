@@ -469,6 +469,7 @@ def rust_scenario(tmp_path, broker_control, shared_broker, request):
                     request.node.get_closest_marker(marker) is not None
                     for marker in ("source_create_counter", "source_history_gate")
                 ),
+                fork_probe=request.node.get_closest_marker("source_fork_probe") is not None,
             )
         )
         value = RustScenario(tmp_path, start_source, runtime, source_request, model)
