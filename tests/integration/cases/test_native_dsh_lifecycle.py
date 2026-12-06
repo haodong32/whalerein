@@ -3,11 +3,13 @@
 import hashlib
 import json
 from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
 from subprocess import CalledProcessError
 
 import pytest
 
 from environment import http, wait
+from native_browser import native_web_url, run_browser
 from native_creation_helpers import arm_creation_fault, native_workspace
 from native_history_helpers import public_cut_facts, public_history_page
 
@@ -295,9 +297,40 @@ def test_native_browser_invitation_and_revoke(scenario, paired_device):
             http("/v1/hosts", token=bearer)
 
 
-def test_native_browser_claim_ownership(scenario, paired_device):
-    """When a real browser observes the native Session before a claimed question starts, only remote approval owns it and exactly one native decision/effect settles it."""
-    scenario.browser_claim(paired_device)
+@pytest.mark.source_creation_probe
+@pytest.mark.source_approval_probe
+def test_native_browser_claim_ownership(rust_scenario, rust_paired_device):
+    """A remote decision settles the same request visible to the DSH browser exactly once."""
+    scenario, device = rust_scenario, rust_paired_device
+    native_workspace(scenario)
+    source = scenario.source_process
+    url = native_web_url(source, source.web_port)
+    files = {name + "File": str(scenario.directory / (name + ".signal")) for name in ("ready", "pending", "checked", "done")}
+
+    def stage(name, browser):
+        marker = Path(files[name + "File"])
+        wait(lambda: marker.is_file() or browser.done(), timeout=30)
+        if browser.done():
+            browser.result()
+        assert marker.is_file()
+        return marker
+
+    with ThreadPoolExecutor(max_workers=1) as executor:
+        browser = executor.submit(run_browser, url, "claim-owner", sharedApproval=True, **files)
+        try:
+            native = json.loads(stage("ready", browser).read_text())["sessionId"]
+            row, = device.sessions(scenario.host)
+            session = row["session_id"]
+            card = scenario.start_approval(device, session)
+            Path(files["pendingFile"]).touch(mode=0o600)
+            stage("checked", browser)
+            assert device.resolve("approve", card)["status"] in {"host_accepted", "succeeded"}
+            scenario.wait_for_idle(native)
+            assert device.approvals(session) == []
+            assert scenario.approval_facts() == [{"decision": "allowed-once", "effect": True}]
+        finally:
+            Path(files["doneFile"]).touch(mode=0o600)
+        browser.result(timeout=30)
 
 
 def test_native_interrupt_stream(rust_scenario, rust_paired_device, rust_session_id):

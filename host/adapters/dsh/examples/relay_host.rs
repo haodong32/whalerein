@@ -215,6 +215,12 @@ enum OwnerCommand {
     #[cfg(feature = "fixture-hooks")]
     DroppedAssistantHistory,
     #[cfg(feature = "fixture-hooks")]
+    DropLiveDelta {
+        session: String,
+    },
+    #[cfg(feature = "fixture-hooks")]
+    DroppedLiveDeltas,
+    #[cfg(feature = "fixture-hooks")]
     SetPairCommitReplyDrop {
         enabled: bool,
     },
@@ -293,6 +299,10 @@ async fn fixture_command(
         DropAssistantHistory { session } => router.fixture_drop_assistant_history(session),
         #[cfg(feature = "fixture-hooks")]
         DroppedAssistantHistory => return Ok(router.fixture_dropped_assistant_history().into()),
+        #[cfg(feature = "fixture-hooks")]
+        DropLiveDelta { session } => router.fixture_drop_live_delta(session),
+        #[cfg(feature = "fixture-hooks")]
+        DroppedLiveDeltas => return Ok(router.fixture_dropped_live_deltas().into()),
         #[cfg(feature = "fixture-hooks")]
         SetPairCommitReplyDrop { enabled } => router.fixture_set_pair_commit_reply_drop(enabled),
         #[cfg(feature = "fixture-hooks")]

@@ -167,57 +167,56 @@ def _event_text(event):
 @pytest.mark.description(
     "When an active Watch receives an incomplete live preview, the Host publishes it directly on the Device QoS 0 live topic without Access republishing and without a whalerein-target stamp, the retired Host live topic stays empty, a concurrent HTTPS history read returns committed state, the control event topic carries no preview, and the committed message is still delivered once at QoS 1."
 )
-def test_ac15_live_preview_only_and_committed_authority(scenario, paired_device, session_id):
-    """An incomplete live preview stays on the live class; the committed message supersedes it."""
-    fixture = scenario.dsh.process
+def test_ac15_live_preview_only_and_committed_authority(rust_scenario, rust_paired_device, rust_session_id):
+    """A dropped native live frame never compromises the authoritative final history."""
+    scenario, device, session = rust_scenario, rust_paired_device, rust_session_id
+    native = scenario.only_native_session()
     observer = LiveTopicObserver(scenario)
-    watcher = paired_device.start_watch("session", "watch", session_id, "--timeout", "20")
+    model = scenario.model
+    model.plan("staggered-preview", hold=True, hold_before_output=True)
+    model.settle_release.clear()
+    watcher = device.start_watch("session", "watch", session, "--timeout", "35")
     try:
-        watcher.wait(lambda value: _event(value).get("type") == "state", timeout=15)
+        watcher.wait_for_baseline(session, host=scenario.host)
+        sent = device.send_confirmed(session, "synthetic preview transport fixture", delivery="start-if-idle")
+        assert model.started.wait(timeout=15)
+        watcher.wait(lambda value: _event(value).get("message_id") == sent["delivery_id"])
         baseline = observer.snapshot()
-        fixture.control("preview_start", session_id=session_id)
-        fixture.control("preview_chunk", session_id=session_id, index=0, text="live-preview")
-        wait(lambda: len(observer.snapshot()["device_live"]) > len(baseline["device_live"]), timeout=10)
-        during = observer.snapshot()
-        # `h/{host}/live` is retired: the preview is published directly to the
-        # authorized Device topic and Access never republishes it.
-        assert len(during["live"]) == len(baseline["live"]), "the retired Host live topic must stay empty"
-        device_live_topic = f"whalerein/v1/h/{scenario.host}/d/{paired_device.identity['device_id']}/live"
-        direct = during["device_live"][len(baseline["device_live"]):]
-        assert direct, "the preview must arrive on the Device live topic"
-        assert all(entry["topic"] == device_live_topic for entry in direct), direct
-        assert all(entry["qos"] == 0 for entry in direct), direct
-        # Access stamps whalerein-target when it delivers a preview itself; a
-        # direct Host publication carries no such reserved property.
-        assert all("whalerein-target" not in entry["properties"] for entry in direct), direct
-        assert len(during["event"]) == len(baseline["event"]), "a preview must never appear on the control event topic"
-        assert len(during["device_event"]) == len(baseline["device_event"]), "a preview must never appear on the Device event topic"
-        watcher.wait(
-            lambda value: _event(value).get("type") == "preview"
-            and "live-preview" in _event_text(_event(value)),
-            timeout=15,
-        )
 
-        # A concurrent HTTPS history read must coexist with the live watch.
-        history = paired_device.history(session_id)
-        assert isinstance(history, dict)
-        # Omit a native preview chunk so the preview is incomplete. The
-        # committed message must still arrive and supersede it.
-        fixture.control("preview_chunk", session_id=session_id, index=2, text="gap")
-        fixture.control("preview_final", session_id=session_id, text="committed-after-gap", count=3)
-        watcher.wait(
-            lambda value: _event(value).get("type") == "message"
-            and _event_text(_event(value)) == "committed-after-gap",
-            timeout=20,
-        )
+        model.opening_release.set()
+        watcher.wait(lambda value: _event(value).get("type") == "preview" and _event_text(_event(value)), timeout=15)
+        during = observer.snapshot()
+        assert len(during["live"]) == len(baseline["live"])
+        topic = f"whalerein/v1/h/{scenario.host}/d/{device.identity['device_id']}/live"
+        direct = during["device_live"][len(baseline["device_live"]):]
+        assert direct and all(entry["topic"] == topic and entry["qos"] == 0 for entry in direct)
+        assert all("whalerein-target" not in entry["properties"] for entry in direct)
+        assert len(during["event"]) == len(baseline["event"])
+        assert len(during["device_event"]) == len(baseline["device_event"])
+        assert not any(row.get("role") == "ASSISTANT" for row in device.history(session)["messages"])
+
+        scenario.owner("drop_live_delta", session=session)
+        model.preview_release.set()
+        wait(lambda: scenario.owner("dropped_live_deltas") == 1, timeout=8, process=scenario.plugin)
+        model.release.set()
+        watcher.wait(lambda value: _event(value).get("type") == "preview" and _event(value).get("incomplete"), timeout=10)
+        model.settle_release.set()
+
+        reply, = scenario.wait_for_assistant(native)
+        reply_id = reply["data"]["message"]["id"]
+        watcher.wait(lambda value: _event(value).get("message_id") == reply_id, timeout=15)
+        committed = [_event(value) for value in watcher.values if _event(value).get("message_id") == reply_id]
+        assert len(committed) == 1 and _event_text(committed[0]) == "native fixture response"
         after = observer.snapshot()
-        assert len(after["event"]) > len(baseline["event"]), "the committed message must travel on the control event topic"
-        assert all(entry["qos"] == 1 for entry in after["event"][len(baseline["event"]):]), after["event"]
-        assert all(entry["qos"] == 0 for entry in after["device_live"][len(baseline["device_live"]):]), after["device_live"]
-        assert len(after["live"]) == len(baseline["live"]), "the retired Host live topic must stay empty"
-        assert len(after["device_live"]) >= len(during["device_live"])
-        assert [value for value in watcher.values if _event(value).get("type") == "message"][-1]
+        assert len(after["event"]) > len(baseline["event"])
+        assert all(entry["qos"] == 1 for entry in after["event"][len(baseline["event"]):])
+        assert all(entry["qos"] == 0 for entry in after["device_live"][len(baseline["device_live"]):])
+        assert len(after["live"]) == len(baseline["live"])
     finally:
+        model.opening_release.set()
+        model.preview_release.set()
+        model.release.set()
+        model.settle_release.set()
         watcher.close()
         observer.close()
 

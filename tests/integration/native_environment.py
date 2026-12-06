@@ -3,14 +3,11 @@
 import concurrent.futures
 import hashlib
 import json
-import os
-import signal
-import re
 import socket
-import subprocess
 from pathlib import Path
 
 from environment import ROOT, Process, Scenario, wait
+from native_browser import native_web_url, run_browser
 from native_model import Model
 
 
@@ -313,12 +310,7 @@ class NativeScenario(Scenario):
         return device.cached_history_state(self.host, session)
 
     def web_url(self):
-        text = Path(self.native.output.name).read_text()
-        matches = re.findall(
-            r"https?://(?:localhost|127\.0\.0\.1):3109[^\s\x1b]*", text
-        )
-        assert matches, "Native Web launch URL unavailable"
-        return matches[-1]
+        return native_web_url(self.native, self.http_port)
 
     def browser_claim(self, device):
         self.request("workspace")
@@ -358,38 +350,7 @@ class NativeScenario(Scenario):
         assert self.request("effects")["count"] == 1
 
     def browser(self, action, **values):
-        data = {"action": action, "url": self.web_url(), **values}
-        child = subprocess.Popen(
-            ["node", str(ROOT / "tests/integration/native/browser.mjs")],
-            stdin=subprocess.PIPE,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            text=True,
-            start_new_session=True,
-        )
-        try:
-            output, _ = child.communicate(json.dumps(data), timeout=90)
-        except subprocess.TimeoutExpired:
-            raise AssertionError("Native browser deadline exceeded") from None
-        finally:
-            # Also stop Chromium descendants if the driver timed out or crashed.
-            try:
-                os.killpg(child.pid, signal.SIGKILL)
-            except ProcessLookupError:
-                pass
-            child.communicate(timeout=5)
-        try:
-            reply = json.loads(output)
-        except ValueError:
-            raise AssertionError("Native browser failed during launch") from None
-        assert child.returncode == 0, (
-            "Native browser stage failed: "
-            + str(reply.get("stage", "unknown"))
-            + " "
-            + json.dumps(reply.get("diagnostics", {}))
-        )
-        assert reply.get("ok"), "Native browser assertion failed"
-        return reply
+        return run_browser(self.web_url(), action, **values)
 
     def close(self):
         if self.model is not None:

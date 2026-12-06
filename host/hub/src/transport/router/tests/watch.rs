@@ -446,7 +446,7 @@ async fn watch_events_are_sealed_for_the_device_channel() {
         cancel_rx,
         super::super::WatchContext {
             #[cfg(feature = "test-support")]
-            fixture_history_drop: Arc::default(),
+            fixture_watch_drops: Arc::default(),
             registry: Arc::new(crate::runtime::channel::ChannelRegistry::new()),
             outbox: super::super::Outbox {
                 sender,

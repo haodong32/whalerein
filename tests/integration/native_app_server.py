@@ -197,6 +197,7 @@ def app_server(
                     timeout=30,
                     process=process,
                 )
+                process.web_port = port
                 yield process
             finally:
                 process.close()

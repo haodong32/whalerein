@@ -759,7 +759,7 @@ pub struct HostRouter {
     #[cfg(feature = "test-support")]
     fixture_reply_drop: Mutex<fixture_replies::ReplyDrop>,
     #[cfg(feature = "test-support")]
-    fixture_history_drop: Arc<watch::HistoryDrop>,
+    fixture_watch_drops: Arc<watch::FixtureWatchDrops>,
     channel_authority: Mutex<Option<crate::AuthorityId>>,
     /// Process diagnostics ring, installed by the app runtime. Optional so an
     /// embedded router can run without observation.
@@ -962,7 +962,7 @@ impl HostRouter {
             #[cfg(feature = "test-support")]
             fixture_reply_drop: Mutex::default(),
             #[cfg(feature = "test-support")]
-            fixture_history_drop: Arc::default(),
+            fixture_watch_drops: Arc::default(),
             channel_authority: Mutex::new(channel_authority),
             diagnostics: Mutex::new(None),
             hub_metrics: Mutex::new(None),
@@ -3821,7 +3821,7 @@ fn event_batch(
 
 struct WatchContext {
     #[cfg(feature = "test-support")]
-    fixture_history_drop: Arc<watch::HistoryDrop>,
+    fixture_watch_drops: Arc<watch::FixtureWatchDrops>,
     registry: Arc<ChannelRegistry>,
     outbox: Outbox,
     channel: Arc<SecureChannel>,
@@ -3962,7 +3962,7 @@ async fn run_watch(
 ) {
     let WatchContext {
         #[cfg(feature = "test-support")]
-        fixture_history_drop,
+        fixture_watch_drops,
         registry,
         outbox,
         channel,
@@ -4029,7 +4029,8 @@ async fn run_watch(
                 match event {
                     Some(crate::RoutedEvent::HistoryBatch { from, messages, cursor, .. }) => {
                         #[cfg(feature = "test-support")]
-                        if fixture_history_drop.consume(&session.session_id, &messages) {
+                        if messages.iter().any(|message| message.role == "assistant")
+                            && fixture_watch_drops.history.consume(&session.session_id) {
                             // Model loss after publishing this cursor. The client
                             // lease must still expose the new head for repair.
                             registry.note_watch_history(&watch_id, cursor.0);
@@ -4070,6 +4071,12 @@ async fn run_watch(
                     }
                     Some(crate::RoutedEvent::Live { attempt, update, .. }) => {
                         live_seq += 1;
+                        #[cfg(feature = "test-support")]
+                        if matches!(&update, crate::LiveUpdate::Delta { .. })
+                            && fixture_watch_drops.delta.consume(&session.session_id)
+                        {
+                            continue;
+                        }
                         let attempt = whalerein_proto::AttemptRef {
                             live_epoch: live_epoch.clone(),
                             attempt_id: attempt,

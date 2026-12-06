@@ -19,6 +19,8 @@ class Model:
         self.started = threading.Event()
         self.release = threading.Event()
         self.release.set()
+        self.settle_release = threading.Event()
+        self.settle_release.set()
         self.opening_release = threading.Event()
         self.opening_release.set()
         self.preview_release = threading.Event()
@@ -315,6 +317,8 @@ class Model:
                             },
                         )
                         reason = "end_turn"
+                        if not owner.settle_release.wait(timeout=25):
+                            return
                     emit("content_block_stop", index=0)
                     emit(
                         "message_delta",
@@ -349,6 +353,7 @@ class Model:
         self.release.clear() if hold else self.release.set()
 
     def close(self):
+        self.settle_release.set()
         self.opening_release.set()
         self.release.set()
         self.preview_release.set()

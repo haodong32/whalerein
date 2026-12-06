@@ -4,35 +4,58 @@ use super::*;
 
 #[cfg(feature = "test-support")]
 #[derive(Default)]
-pub(super) struct HistoryDrop {
+pub(super) struct FixtureFrameDrop {
     session: Mutex<Option<String>>,
     dropped: AtomicU64,
 }
 
 #[cfg(feature = "test-support")]
-impl HistoryDrop {
-    pub(super) fn consume(&self, session: &str, messages: &[crate::HistoryMessage]) -> bool {
+impl FixtureFrameDrop {
+    fn arm(&self, session: String) {
+        *self.session.lock().unwrap() = Some(session);
+    }
+
+    pub(super) fn consume(&self, session: &str) -> bool {
         let mut armed = self.session.lock().unwrap();
-        if armed.as_deref() != Some(session)
-            || !messages.iter().any(|message| message.role == "assistant")
-        {
+        if armed.as_deref() != Some(session) {
             return false;
         }
         armed.take();
         self.dropped.fetch_add(1, Ordering::Relaxed);
         true
     }
+
+    fn count(&self) -> u64 {
+        self.dropped.load(Ordering::Relaxed)
+    }
+}
+
+#[cfg(feature = "test-support")]
+#[derive(Default)]
+pub(super) struct FixtureWatchDrops {
+    pub(super) history: FixtureFrameDrop,
+    pub(super) delta: FixtureFrameDrop,
 }
 
 impl HostRouter {
     #[cfg(feature = "test-support")]
     pub fn fixture_drop_assistant_history(&self, session: String) {
-        *self.fixture_history_drop.session.lock().unwrap() = Some(session);
+        self.fixture_watch_drops.history.arm(session);
     }
 
     #[cfg(feature = "test-support")]
     pub fn fixture_dropped_assistant_history(&self) -> u64 {
-        self.fixture_history_drop.dropped.load(Ordering::Relaxed)
+        self.fixture_watch_drops.history.count()
+    }
+
+    #[cfg(feature = "test-support")]
+    pub fn fixture_drop_live_delta(&self, session: String) {
+        self.fixture_watch_drops.delta.arm(session);
+    }
+
+    #[cfg(feature = "test-support")]
+    pub fn fixture_dropped_live_deltas(&self) -> u64 {
+        self.fixture_watch_drops.delta.count()
     }
 
     /// Observe published history positions without exporting event contents.
@@ -178,7 +201,7 @@ impl HostRouter {
         }
         let context = WatchContext {
             #[cfg(feature = "test-support")]
-            fixture_history_drop: Arc::clone(&self.fixture_history_drop),
+            fixture_watch_drops: Arc::clone(&self.fixture_watch_drops),
             registry: Arc::clone(&self.channel_registry),
             outbox,
             channel,
