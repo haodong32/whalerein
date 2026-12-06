@@ -23,32 +23,35 @@ export function apply(ctx) {
   const answer = ctx.userQuestions.answer;
   const stop = new AbortController();
   const requests = new WeakMap();
-  function waitForCancellation(signal) {
-    signal.throwIfAborted();
-    return new Promise((_, reject) => {
-      signal.addEventListener('abort', () => reject(signal.reason), { once: true });
-    });
-  }
-
   ctx.userQuestions.attachWait = function (agent, callId, signal) {
     appendFileSync(marker + '.answer-calls', 'open\n', { mode: 0o600 });
     const facts = requests.get(agent);
     if (facts) facts.nativeClaims++;
     const iterator = attachWait.call(this, agent, callId, signal);
     const held = marker + '.claim-held';
-    if (!existsSync(marker + '.hold-claim')) return iterator;
-    // Hold only after taking the actual native claim, so a cancelled remote
-    // command has to release the source's waiter.
+    const hold = existsSync(marker + '.hold-claim');
+    const events = marker + '.claim-events';
     return (async function* () {
+      let acquired = false;
       try {
         const first = await iterator.next();
         if (first.done) return;
-        writeFileSync(held, '', { mode: 0o600 });
-        await waitForCancellation(signal);
+        acquired = true;
+        appendFileSync(events, 'acquired\n', { mode: 0o600 });
+        if (hold) {
+          // Hold after native acquisition so cancellation has to release
+          // the actual waiter. A race can explicitly let it proceed.
+          writeFileSync(held, '', { mode: 0o600 });
+          while (!existsSync(marker + '.release-claim')) {
+            await delay(20, undefined, { signal });
+          }
+          signal.throwIfAborted();
+        }
         yield first.value;
       } finally {
-        if (existsSync(held)) unlinkSync(held);
         await iterator.return?.();
+        if (acquired) appendFileSync(events, 'released\n', { mode: 0o600 });
+        if (hold && existsSync(held)) unlinkSync(held);
       }
     })();
   };

@@ -319,6 +319,8 @@ def test_native_question_claim_probe(rust_scenario, rust_paired_device, rust_ses
         assert device.call("session", "question", "list", session)["batches"] == []
 
 
+@pytest.mark.timed_questions
+@pytest.mark.source_question_probe
 @pytest.mark.parametrize("winner", [
     pytest.param("local", marks=pytest.mark.description("When the local provider answers first, the native result is local and a late remote answer is rejected.")),
     pytest.param("remote", marks=pytest.mark.description("When the remote provider answers first, the native result settles once and its native wait claim is released.")),
@@ -327,23 +329,103 @@ def test_native_question_claim_probe(rust_scenario, rust_paired_device, rust_ses
     pytest.param("disconnect", marks=pytest.mark.description("When the remote claimant disconnects before submitting, its native claim releases and the local provider can answer.")),
     pytest.param("simultaneous", marks=pytest.mark.description("When two remote submissions race a local provider, at most one native answer is accepted and all claims are released.")),
 ])
-def test_native_question_open_race_probe(scenario, winner):
-    """The actual native waterfall lets the first of local and remote answer once without holding the local provider."""
-    session = scenario.create()
-    result = scenario.request("question-open-race-probe", sessionId=session, config={"winner": winner})
-    assert result["localCalls"] == result["providerHops"] == 1 and result["active"] == result["claimed"] == 0
-    if winner == "local":
-        assert result["selected"] == "No" and result["lateCode"] == "conflict"
-    elif winner == "remote":
-        assert result["selected"] == "Yes" and result["phase"] == "QUESTION_SETTLED"
-    elif winner == "expiry":
-        assert result["pending"] and result["lateCode"] == "conflict"
-    elif winner == "cancel":
-        assert result["code"] == "ASK_ABORTED"
-    elif winner == "disconnect":
-        assert result["selected"] == "No" and result["lateCode"] == "unavailable" and result["actualClaims"] == 0
-    else:
-        assert (result["selected"], result["successes"]) in {("Yes", 1), ("No", 0)}
+def test_native_question_open_race_probe(winner, rust_scenario, rust_paired_device, rust_session_id):
+    """The actual DSH waterfall settles once and releases any native claims."""
+    scenario, device, session = rust_scenario, rust_paired_device, rust_session_id
+    native = scenario.only_native_session()
+    source = scenario.directory / "source"
+    local = source / "question-probe.local-timed"
+    local.write_text(json.dumps({"sessionId": native, "callId": "native-fixture-call"}))
+    release_local = local.with_suffix(".local-timed.release")
+    local_calls = local.with_suffix(".local-timed.calls")
+    claim_events = source / "question-probe.claim-events"
+
+    try:
+        if winner in {"disconnect", "simultaneous"}:
+            verify_held_question_race(scenario, device, session, native, winner, release_local)
+        else:
+            batch = start_tool_question(
+                scenario, device, session, native, "open",
+                question_timeout=8 if winner == "expiry" else None,
+            )
+            answer = scenario.directory / "race-answer.json"
+            answer.write_text(json.dumps({"answers": simple_answer()}))
+            args = guarded_answer_args(session, batch, answer)
+            if winner == "local":
+                release_local.touch(exist_ok=False)
+                assert question_tool_result(scenario, native)["answers"] == [{"id": "q1", "selected": ["No"]}]
+                code, result = device.invoke(*args, success=False)
+                assert code == 8 and result[-1]["error"]["code"] == "conflict"
+            elif winner == "remote":
+                result = device.call(*args)
+                assert result["question_receipt"] == {
+                    "batch_id": batch["batch_id"], "phase": "QUESTION_SETTLED",
+                }
+                assert question_tool_result(scenario, native)["answers"] == simple_answer()
+            elif winner == "expiry":
+                wait(lambda: continued_question(scenario, native), timeout=18)
+                assert question_tool_result(scenario, native)["pending"] is True
+                pending, = device.call("session", "question", "list", session)["batches"]
+                assert pending["phase"] == "QUESTION_CONTINUED" and pending["answerable"]
+                assert pending["batch_id"] != batch["batch_id"]
+                code, result = device.invoke(*args, success=False)
+                assert code == 8 and result[-1]["error"]["code"] == "conflict"
+            else:
+                assert winner == "cancel"
+                assert device.interrupt(session)["status"] == "succeeded"
+                scenario.wait_for_idle(native)
+                code, result = device.invoke(*args, success=False)
+                assert code == 8 and result[-1]["error"]["code"] == "conflict"
+
+        assert local_calls.read_text().splitlines() == ["requested"]
+        events = claim_events.read_text().splitlines() if claim_events.exists() else []
+        if winner in {"local", "expiry", "cancel"}:
+            assert events == []
+        elif winner in {"remote", "disconnect"}:
+            assert events == ["acquired", "released"]
+        else:
+            assert events.count("acquired") == events.count("released")
+        if winner != "expiry":
+            assert scenario.request("question.list", session_id=native)["items"] == []
+    finally:
+        scenario.model.release.set()
+
+
+def verify_held_question_race(scenario, device, session, native, winner, release_local):
+    # Pair the contender before the first remote claim starts so pairing
+    # latency cannot consume the original answer's remaining deadline.
+    other = scenario.pair("competing-provider") if winner == "simultaneous" else None
+    contender = None
+    try:
+        with held_native_answer(scenario, device, session, "native-question-race") as (process, held, _hold, args, _batch, _native):
+            if other is None:
+                process.kill()
+                process.communicate(timeout=5)
+                assert process.returncode == -signal.SIGKILL
+                assert held.is_file()
+                wait(lambda: not held.exists(), timeout=40)
+                release_local.touch(exist_ok=False)
+                assert question_tool_result(scenario, native)["answers"] == [{"id": "q1", "selected": ["No"]}]
+            else:
+                contender = subprocess.Popen(
+                    other.args(*args), cwd=ROOT, env=other.env(),
+                    stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+                )
+                release_local.touch(exist_ok=False)
+                (scenario.directory / "source" / "question-probe.release-claim").touch(exist_ok=False)
+                outcomes = []
+                for candidate in (process, contender):
+                    output, _ = candidate.communicate(timeout=25)
+                    if candidate.returncode == 0:
+                        assert json.loads(output)["data"]["question_receipt"]["phase"] == "QUESTION_SETTLED"
+                    outcomes.append(candidate.returncode)
+                wait(lambda: not held.exists(), timeout=5)
+                [answer] = question_tool_result(scenario, native)["answers"]
+                assert (answer["selected"], outcomes.count(0)) in [(["Yes"], 1), (["No"], 0)]
+    finally:
+        if contender is not None and contender.poll() is None:
+            contender.kill()
+            contender.communicate(timeout=5)
 
 
 def continued_answer_params(batch):
