@@ -36,6 +36,9 @@ def test_reconnect_does_not_replay_committed_history(rust_scenario, rust_paired_
         wait(lambda: any(
             row["host_id"] == scenario.host and row["online"] for row in device.hosts()
         ), timeout=25)
+        # Host presence can recover before the original watch has a new
+        # native observation. Send only after that same CLI sees its baseline.
+        watcher.wait_for_baseline(session, host=scenario.host, timeout=20)
         device.send_confirmed(session, "after reconnect fixture", delivery="start-if-idle")
         scenario.wait_for_assistant(native, count=2)
         try:
