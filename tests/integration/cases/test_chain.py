@@ -1133,6 +1133,7 @@ def test_delivery_denied_for_unpaired_and_revoked_devices(rust_scenario, rust_pa
     assert stranger.send_exit(session) != 0
     assert user_turns() == before
     device.send_confirmed(session, "synthetic authorized fixture", delivery="start-if-idle")
+    scenario.wait_for_assistant(native)
     scenario.wait_for_idle(native)
     accepted = user_turns()
     assert len(accepted) == len(before) + 1
@@ -1323,6 +1324,7 @@ def test_delivery_other_paired_device_cannot_replay_another_device_command(
                 if event["type"] == "user/message"]
 
     device.send_confirmed(session, "synthetic first device delivery", delivery="start-if-idle")
+    scenario.wait_for_assistant(native)
     scenario.wait_for_idle(native)
     before = user_turns()
     assert len(before) == 1
@@ -1330,6 +1332,7 @@ def test_delivery_other_paired_device_cannot_replay_another_device_command(
         scenario.replay_command(device, token_override=bearer)
     assert user_turns() == before
     second.send_confirmed(session, "synthetic second device delivery", delivery="start-if-idle")
+    scenario.wait_for_assistant(native, count=2)
     scenario.wait_for_idle(native)
     assert len(user_turns()) == len(before) + 1
 
