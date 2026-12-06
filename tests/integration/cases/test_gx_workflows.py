@@ -95,9 +95,13 @@ def test_gx02_native_fork_model_and_independent_history(rust_scenario, rust_pair
     def cached(session):
         return device.cached_recent_history_digest(scenario.host, session)
 
-    device.observe_history(parent, host=scenario.host)
-    wait(lambda: cached(parent), timeout=15)
-    parent_before = cached(parent)
+    watch_parent = device.start_watch("session", "watch", parent, "--host", scenario.host, "--timeout", "40")
+    try:
+        watch_parent.wait_for_baseline(parent, host=scenario.host)
+        wait(lambda: cached(parent), timeout=20)
+        parent_before = cached(parent)
+    finally:
+        watch_parent.close()
     calls = scenario.model.calls
 
     receipt = device.call("session", "fork", parent)["lifecycle_receipt"]
@@ -128,7 +132,7 @@ def test_gx02_native_fork_model_and_independent_history(rust_scenario, rust_pair
 
         watcher.wait(committed, timeout=20)
         scenario.wait_for_idle(native_child)
-        assert cached(child) and cached(child) != child_before
+        wait(lambda: (digest := cached(child)) and digest != child_before, timeout=15)
         assert cached(parent) == parent_before
     finally:
         watcher.close()
