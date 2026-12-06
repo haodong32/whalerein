@@ -54,8 +54,6 @@ export function apply(ctx) {
     let modelCatalogCount = 0
     let modelOwnerStream = null
     let modelOwnerAbort = null
-    let gxInterruptCounterArmed = false
-    let gxForkCounterArmed = false
     let gxHeldQuestion = null
     let gxHeldContinued = null
     let gxStaleWait = null
@@ -568,36 +566,6 @@ let channelQueueBarrier = null
             state.adapter.interrupt = state.original
             state.release.resolve()
             return {released:true}
-          }
-          if (method === 'gx-arm-fork-counter') {
-            if (gxForkCounterArmed) throw new Error('fork counter already armed')
-            gxForkCounterArmed = true
-            const controller = ctx.sessionController, original = controller.fork, file = socketPath + '.gx-fork-count'
-            if (!fs.existsSync(file)) fs.writeFileSync(file, '0')
-            controller.fork = async function(...args) {
-              fs.writeFileSync(file, String(Number(fs.readFileSync(file, 'utf8')) + 1))
-              return original.apply(controller,args)
-            }
-            return {armed:true}
-          }
-          if (method === 'gx-fork-count') {
-            const file = socketPath + '.gx-fork-count'
-            return {count:fs.existsSync(file) ? Number(fs.readFileSync(file, 'utf8')) : 0}
-          }
-          if (method === 'gx-arm-interrupt-counter') {
-            if (gxInterruptCounterArmed) throw new Error('interrupt counter already armed')
-            gxInterruptCounterArmed = true
-            const controller = ctx.sessionController, original = controller.cancel, file = socketPath + '.gx-interrupt-count'
-            if (!fs.existsSync(file)) fs.writeFileSync(file, '0')
-            controller.cancel = function(...args) {
-              fs.writeFileSync(file, String(Number(fs.readFileSync(file, 'utf8')) + 1))
-              return original.apply(controller,args)
-            }
-            return {armed:true}
-          }
-          if (method === 'gx-interrupt-count') {
-            const file = socketPath + '.gx-interrupt-count'
-            return {count:fs.existsSync(file) ? Number(fs.readFileSync(file, 'utf8')) : 0}
           }
           if (method === 'gx-arm-model-counter') {
             if (gxModelCounterArmed) throw new Error('counter already armed')

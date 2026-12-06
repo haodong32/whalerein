@@ -11,6 +11,8 @@ export function apply(ctx) {
   ctx.effect(() => {
     const controller = ctx.sessionController;
     const create = controller.create;
+    const fork = controller.fork;
+    const cancel = controller.cancel;
     const list = controller.list;
     const events = controller.events;
     const state = controller.state;
@@ -48,7 +50,17 @@ export function apply(ctx) {
       }
       return page;
     };
+    const observedFork = function (...args) {
+      appendFileSync(file, 'fork\n');
+      return fork.apply(this, args);
+    };
+    const observedCancel = function (...args) {
+      appendFileSync(file, 'cancel\n');
+      return cancel.apply(this, args);
+    };
     controller.create = observedCreate;
+    if (typeof fork === 'function') controller.fork = observedFork;
+    if (typeof cancel === 'function') controller.cancel = observedCancel;
     controller.list = observedList;
     controller.events = observedEvents;
     const observedState = async function (...args) {
@@ -163,6 +175,8 @@ export function apply(ctx) {
     if (typeof updateQueue === 'function') controller.updateQueue = observedUpdate;
     return () => {
       if (controller.create === observedCreate) controller.create = create;
+      if (controller.fork === observedFork) controller.fork = fork;
+      if (controller.cancel === observedCancel) controller.cancel = cancel;
       if (controller.list === observedList) controller.list = list;
       if (controller.events === observedEvents) controller.events = events;
       if (controller.state === observedState) controller.state = state;

@@ -470,6 +470,7 @@ def rust_scenario(tmp_path, broker_control, shared_broker, request):
                     request.node.get_closest_marker(marker) is not None
                     for marker in (
                         "source_create_counter", "source_history_gate", "source_queue_probe", "source_prompt_receipt",
+                        "source_operation_counter",
                     )
                 ),
                 fork_probe=fork_probe,
