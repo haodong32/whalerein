@@ -1027,3 +1027,20 @@ func TestSessionObservationAC27ReadRecoversOutcomeWithoutRenewal(t *testing.T) {
 		t.Fatalf("recorded outcome lost: %+v", &state)
 	}
 }
+
+func TestDedicatedMetricsRemovesTheLegacyApplicationRoute(t *testing.T) {
+	fixture := newAPIFixture(t)
+	deps := fixture.server.deps
+	deps.SeparateMetrics = true
+	server, err := New(deps)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, handler := range []http.Handler{server.PublicHandler(), server.InternalHandler()} {
+		recorder := doRequest(t, handler, http.MethodGet, "/metrics", nil,
+			map[string]string{"Authorization": "Bearer " + fixture.auth.adminToken, InternalHeader: deps.InternalToken})
+		if recorder.Code != http.StatusNotFound {
+			t.Fatalf("metrics exposed on the application or callback listener: %d", recorder.Code)
+		}
+	}
+}

@@ -102,6 +102,10 @@ func runWith(ctx context.Context, args []string, stdout, stderr io.Writer, ops s
 		fmt.Fprintf(stderr, "access: invalid configuration: %v\n", err)
 		return 2
 	}
+	if _, err := metricsAddress(os.Getenv("WHALEREIN_INTERNAL_ADDR")); err != nil {
+		fmt.Fprintf(stderr, "access: invalid configuration: %v\n", err)
+		return 2
+	}
 	if opts.checkConfig {
 		mqttURL, derived := cfg.ResolveMQTTPublicURL()
 		source := "configured"
@@ -211,6 +215,10 @@ func runServer(ctx context.Context, cfg config.Config, logger *slog.Logger) erro
 // runServerWithStore permits deterministic startup failure and cleanup checks.
 func runServerWithStore(ctx context.Context, cfg config.Config, logger *slog.Logger, ops startupStoreOps) (runErr error) {
 	metrics := diagnostics.NewMetrics()
+	metricsAddr, err := metricsAddress(os.Getenv("WHALEREIN_INTERNAL_ADDR"))
+	if err != nil {
+		return err
+	}
 	masker := diagnostics.NewMasker()
 	// One bounded outlet per Access process, shared by every module below. Off
 	// and aggregate mode return a nil sink and create no writer.
@@ -278,6 +286,20 @@ func runServerWithStore(ctx context.Context, cfg config.Config, logger *slog.Log
 		}, func() float64 { return earliestSessionExpiryUnix(db) }))
 	}
 
+	presence := broker.NewPresence(cfg.Presence.CacheTTL.D(), metrics, logger)
+	readiness := diagnostics.NewReadiness()
+
+	releaseVersion := os.Getenv("WHALEREIN_RELEASE_VERSION")
+	if releaseVersion == "" {
+		releaseVersion = version
+	}
+	ring := os.Getenv("WHALEREIN_RELEASE_RING")
+	if ring == "" {
+		ring = "stable"
+	}
+	metrics.RegisterBusinessMetrics(releaseVersion, ring, presence.ServingCounts)
+	load := newMachineLoad()
+
 	// The control client owns no local authority. It only reports metadata
 	// after the local schema exists, so its sequence is durable across a
 	// normal process restart.
@@ -288,6 +310,7 @@ func runServerWithStore(ctx context.Context, cfg config.Config, logger *slog.Log
 			NodeID: cfg.External.NodeID, Incarnation: cfg.External.Incarnation,
 			RegionID: cfg.External.Region, HTTPSURL: cfg.PublicURL,
 			MQTTURL: cfg.External.MQTTURL, Capacity: uint32(cfg.External.NodeCapacity),
+			Snapshot:  nodeSnapshot(readiness, presence.ServingCounts, load, releaseVersion),
 			OnSuccess: func(at time.Time) { metrics.ControlLastSuccess.Set(float64(at.Unix())) },
 		}, logger, db.NextNodeSequence)
 		if err != nil {
@@ -355,8 +378,6 @@ func runServerWithStore(ctx context.Context, cfg config.Config, logger *slog.Log
 		logger.Warn("broker.public_url is not configured; deriving the pairing MQTT URL",
 			"mqtt_public_url", mqttPublicURL)
 	}
-
-	presence := broker.NewPresence(cfg.Presence.CacheTTL.D(), metrics, logger)
 
 	var service *broker.Service
 	connector, err := broker.NewPahoConnectorWithTransport(cfg.Broker, transport, metrics, func(message broker.Message) {
@@ -582,7 +603,6 @@ func runServerWithStore(ctx context.Context, cfg config.Config, logger *slog.Log
 		return err
 	}
 
-	readiness := diagnostics.NewReadiness()
 	// A ping-only check would keep a read-only replica or an exhausted pool in
 	// rotation. The write probe is a no-op transaction that proves writability.
 	readiness.Add("database", diagnostics.DatabaseReadiness(db))
@@ -669,6 +689,7 @@ func runServerWithStore(ctx context.Context, cfg config.Config, logger *slog.Log
 	}
 
 	dependencies := httpapi.Dependencies{
+		SeparateMetrics:          metricsAddr != "",
 		SessionAuthorityRevision: cfg.External.SessionAuthorityRevision,
 		RequireDeviceSession:     cfg.Mode == "external" && cfg.External.RequireDeviceSession,
 		HostPresence:             presence,
@@ -699,7 +720,7 @@ func runServerWithStore(ctx context.Context, cfg config.Config, logger *slog.Log
 		return err
 	}
 
-	logger.Info("access starting", "config", cfg.Redacted(), "version", version)
+	logger.Info("access starting", "config", cfg.Redacted(), "version", releaseVersion)
 
 	publicListener, err := net.Listen("tcp", cfg.Listen)
 	if err != nil {
@@ -709,6 +730,14 @@ func runServerWithStore(ctx context.Context, cfg config.Config, logger *slog.Log
 	if err != nil {
 		_ = publicListener.Close()
 		return fmt.Errorf("listen internal: %w", err)
+	}
+
+	lifecycle := serviceLifecycle{readiness: readiness, readyDelay: time.Second, shutdownTimeout: 120 * time.Second}
+	lifecycle.metrics, lifecycle.metricsListener, err = openMetricsListener(metricsAddr, metrics.Handler())
+	if err != nil {
+		_ = internalListener.Close()
+		_ = publicListener.Close()
+		return fmt.Errorf("listen metrics: %w", err)
 	}
 
 	// A ciphertext upload or fetch may legitimately outlive the default HTTP
@@ -769,7 +798,7 @@ func runServerWithStore(ctx context.Context, cfg config.Config, logger *slog.Log
 			})
 			background.Go(func() { lineManager.RunPairingPolicy(runCtx) })
 			background.Wait()
-		}, logger, 10*time.Second)
+		}, logger, lifecycle)
 }
 
 func runExpirySweep(ctx context.Context, interval time.Duration, sweeps ...func()) {
@@ -872,18 +901,28 @@ func runControlReporter(ctx context.Context, client *control.Client) {
 	client.Run(ctx, control.DefaultInterval)
 }
 
+type serviceLifecycle struct {
+	readiness                   *diagnostics.Readiness
+	readyDelay, shutdownTimeout time.Duration
+	metrics                     *http.Server
+	metricsListener             net.Listener
+}
+
 // runServices owns server and worker shutdown after resources are initialized.
 func runServices(ctx context.Context, publicServer, internalServer *http.Server, publicListener, internalListener net.Listener,
-	runBroker, runForwarder, runNotices, runLineWorker func(context.Context) error, cleanup func(context.Context), logger *slog.Logger, shutdownTimeout time.Duration) error {
-	runCtx, cancel := context.WithCancel(ctx)
+	runBroker, runForwarder, runNotices, runLineWorker func(context.Context) error, cleanup func(context.Context), logger *slog.Logger, lifecycle serviceLifecycle) error {
+	runCtx, cancel := context.WithCancel(context.WithoutCancel(ctx))
 	defer cancel()
 
 	// Start the HTTP listeners before the MQTT loop: the broker plugin posts
 	// CONNECT validation to the internal listener while Access establishes its
 	// own broker connection, so the endpoint must already be serving.
-	errCh := make(chan error, 2)
+	errCh := make(chan error, 3)
 	go serve(publicServer, publicListener, "public", errCh)
 	go serve(internalServer, internalListener, "internal", errCh)
+	if lifecycle.metrics != nil {
+		go serve(lifecycle.metrics, lifecycle.metricsListener, "metrics", errCh)
+	}
 	logger.Info("access listening",
 		"public", publicListener.Addr().String(),
 		"internal", internalListener.Addr().String())
@@ -920,15 +959,34 @@ func runServices(ctx context.Context, publicServer, internalServer *http.Server,
 	select {
 	case <-ctx.Done():
 	case runErr = <-errCh:
-		cancel()
+	}
+	if lifecycle.readiness != nil {
+		lifecycle.readiness.BeginDrain()
+	}
+	if runErr == nil {
+		// Health probes can observe 503 before the listener closes.
+		time.Sleep(lifecycle.readyDelay)
 	}
 
-	shutdownCtx, shutdownCancel := context.WithTimeout(context.Background(), shutdownTimeout)
+	shutdownCtx, shutdownCancel := context.WithTimeout(context.Background(), lifecycle.shutdownTimeout)
 	defer shutdownCancel()
-	shutdownErr := errors.Join(
-		publicServer.Shutdown(shutdownCtx),
-		internalServer.Shutdown(shutdownCtx),
-	)
+	// Keep broker callbacks and workers available to requests draining on
+	// the public listener. Close internal listeners after the drain.
+	shutdownErr := publicServer.Shutdown(shutdownCtx)
+	if shutdownErr != nil {
+		_ = publicServer.Close()
+	}
+	shutdownErr = errors.Join(shutdownErr, internalServer.Shutdown(shutdownCtx))
+	if lifecycle.metrics != nil {
+		shutdownErr = errors.Join(shutdownErr, lifecycle.metrics.Shutdown(shutdownCtx))
+	}
+	if shutdownErr != nil {
+		_ = internalServer.Close()
+		if lifecycle.metrics != nil {
+			_ = lifecycle.metrics.Close()
+		}
+	}
+
 	cancel()
 	workers.Wait()
 	if runErr != nil {

@@ -79,6 +79,7 @@ type SelfStatusService interface {
 
 // Dependencies wires the HTTP server.
 type Dependencies struct {
+	SeparateMetrics          bool
 	RequireDeviceSession     bool
 	SessionAuthorityRevision string
 	Auth                     AuthService
@@ -194,7 +195,9 @@ func (s *Server) publicRoutes() []routeSpec {
 		{method: http.MethodPost, pattern: "/v1/relay/attachments/fence", handler: s.limitControl(s.handleRelayAttachmentFence)},
 		{method: http.MethodGet, pattern: "/healthz", handler: s.handleHealth},
 		{method: http.MethodGet, pattern: "/readyz", handler: s.handleReady},
-		{method: http.MethodGet, pattern: "/metrics", handler: s.handleMetrics},
+	}
+	if !s.deps.SeparateMetrics {
+		routes = append(routes, routeSpec{method: http.MethodGet, pattern: "/metrics", handler: s.handleMetrics})
 	}
 	// External endpoints are registered in every build. A deployment that did
 	// not enable external account mode answers 501 unsupported_capability, so
@@ -280,6 +283,7 @@ func (s *Server) observe(next http.Handler) http.Handler {
 			status := recorder.Status()
 			s.deps.Metrics.ObserveHTTP(duration, meta.errorCode)
 			s.deps.Metrics.ObserveHTTPRoute(meta.route, status, duration)
+			s.deps.Metrics.ObserveBusinessHTTP(r.Method, meta.route, status, duration)
 			attrs := []any{
 				"method", r.Method,
 				"route", meta.route,

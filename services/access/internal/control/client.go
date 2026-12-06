@@ -26,6 +26,8 @@ const DefaultInterval = 10 * time.Second
 
 // Config identifies one node incarnation.
 type Config struct {
+	// Snapshot supplies live metadata for scheduled reports.
+	Snapshot    func(context.Context) (ready bool, hosts uint32, telemetry Telemetry)
 	BaseURL     string
 	Token       string
 	NodeID      string
@@ -147,9 +149,20 @@ func (c *Client) Authority(ctx context.Context, request *whalereinv1.AuthorityRe
 	return response.GetAuthority(), nil
 }
 
+// Telemetry contains the additive load fields in one heartbeat.
+type Telemetry struct {
+	Version                string
+	MQTTConnections        uint32
+	CPUPercent, MemPercent float64
+}
+
 // Report sends one heartbeat. The sequence is strictly increasing for the
 // lifetime of this process; Central ignores stale sequences.
 func (c *Client) Report(ctx context.Context, ready bool, hostCount uint32) error {
+	return c.report(ctx, ready, hostCount, Telemetry{})
+}
+
+func (c *Client) report(ctx context.Context, ready bool, hostCount uint32, telemetry Telemetry) error {
 	sequence := c.seq.Add(1)
 	if c.nextSequence != nil {
 		durable, err := c.nextSequence(ctx)
@@ -162,8 +175,27 @@ func (c *Client) Report(ctx context.Context, ready bool, hostCount uint32) error
 		NodeId: c.config.NodeID, Incarnation: c.config.Incarnation,
 		Sequence: sequence, Ready: ready, Capacity: c.config.Capacity,
 		HostCount: hostCount, ObservedAtUnixMs: c.clock().UnixMilli(),
+		Version: telemetry.Version, MqttConnectionsActive: telemetry.MQTTConnections,
+		CpuPercent: telemetry.CPUPercent, MemPercent: telemetry.MemPercent,
 	}
-	return c.post(ctx, "/api/v1/nodes/reports", message)
+	err := c.post(ctx, "/api/v1/nodes/reports", message)
+	var status *responseError
+	if telemetry != (Telemetry{}) && errors.As(err, &status) && status.status == http.StatusBadRequest {
+		// Older Central slots reject unknown protobuf JSON fields. Retrying the
+		// same heartbeat without extensions keeps mixed releases compatible.
+		message.Version, message.MqttConnectionsActive = "", 0
+		message.CpuPercent, message.MemPercent = 0, 0
+		return c.post(ctx, "/api/v1/nodes/reports", message)
+	}
+	return err
+}
+
+func (c *Client) reportSnapshot(ctx context.Context) error {
+	if c.config.Snapshot == nil {
+		return c.Report(ctx, true, 0)
+	}
+	ready, hosts, telemetry := c.config.Snapshot(ctx)
+	return c.report(ctx, ready, hosts, telemetry)
 }
 
 // Run registers once and then reports until the context ends. A registration
@@ -178,13 +210,13 @@ func (c *Client) Run(ctx context.Context, interval time.Duration) {
 	ticker := time.NewTicker(interval)
 	defer ticker.Stop()
 	for {
-		if err := c.Report(ctx, true, 0); err != nil {
+		if err := c.reportSnapshot(ctx); err != nil {
 			c.logger.Warn("central node report failed", "error", err.Error())
 			// A node that started while Central was down never registered, so
 			// every report would fail forever. Re-register and retry once;
 			// both operations are idempotent for this incarnation.
 			if registerErr := c.Register(ctx); registerErr == nil {
-				if retryErr := c.Report(ctx, true, 0); retryErr != nil {
+				if retryErr := c.reportSnapshot(ctx); retryErr != nil {
 					c.logger.Warn("central node report retry failed", "error", retryErr.Error())
 				}
 			}
@@ -195,6 +227,16 @@ func (c *Client) Run(ctx context.Context, interval time.Duration) {
 		case <-ticker.C:
 		}
 	}
+}
+
+type responseError struct {
+	path   string
+	status int
+	body   string
+}
+
+func (e *responseError) Error() string {
+	return fmt.Sprintf("control: %s returned %d: %s", e.path, e.status, e.body)
 }
 
 func (c *Client) do(ctx context.Context, path string, message proto.Message) ([]byte, error) {
@@ -215,7 +257,7 @@ func (c *Client) do(ctx context.Context, path string, message proto.Message) ([]
 	defer func() { _ = response.Body.Close() }()
 	if response.StatusCode/100 != 2 {
 		body, _ := io.ReadAll(io.LimitReader(response.Body, 512))
-		return nil, fmt.Errorf("control: %s returned %d: %s", path, response.StatusCode, string(body))
+		return nil, &responseError{path: path, status: response.StatusCode, body: string(body)}
 	}
 	body, err := io.ReadAll(io.LimitReader(response.Body, 1<<20))
 	if err != nil {
