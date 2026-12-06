@@ -1,0 +1,41 @@
+"""Source placement and routing helpers for native creation journeys."""
+
+import json
+from contextlib import closing, contextmanager
+
+from native_app_server import app_server
+from rust_environment import RustScenario
+
+
+@contextmanager
+def second_native_host(scenario, name, **source_options):
+    """Start an independent source and Host on the case's Access and broker."""
+    directory = scenario.directory / name
+    with app_server(directory / "source", **source_options) as (start, _, request, model, runtime):
+        with closing(RustScenario(directory, start, runtime, request, model)) as other:
+            other.env["WHALEREIN_HOST_PROVISIONING_TOKEN"] = scenario.env["WHALEREIN_HOST_PROVISIONING_TOKEN"]
+            if hasattr(scenario, "tls_url"):
+                other.tls_url, other.tls_ca = scenario.tls_url, scenario.tls_ca
+            other.start_source()
+            other.start_plugin()
+            yield other
+
+
+def native_workspace(scenario):
+    # A real source list completes the workspace setup before the test creates sessions.
+    scenario.native_sessions()
+    path = scenario.directory / "source" / "creation-probe"
+    return json.loads(path.read_text(encoding="utf-8"))
+
+
+def native_creation_facts(scenario):
+    path = scenario.directory / "source" / "creation-probe.facts"
+    return [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines()]
+
+
+def public_session_ids(device, scenario):
+    return {item["session_id"] for item in device.sessions(scenario.host)}
+
+
+def native_session_ids(scenario):
+    return {item["sessionId"] for item in scenario.native_sessions()}

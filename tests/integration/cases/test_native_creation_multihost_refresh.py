@@ -1,232 +1,245 @@
 """Native creation remains bound to its selected Host across refresh errors."""
 
 import json
-import os
-from pathlib import Path
 import sqlite3
 import subprocess
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import closing
+from pathlib import Path
+from urllib.request import urlopen
 
 import pytest
 
-from environment import ROOT, Device, http, wait
-from native_environment import NativeScenario
+from environment import ROOT, Device, wait
+from native_creation_helpers import (
+    native_creation_facts,
+    native_session_ids,
+    native_workspace,
+    public_session_ids,
+    second_native_host,
+)
 
 pytestmark = pytest.mark.__getattr__("native-dsh")
 
 
-def test_native_creation_refresh_failure_preserves_selected_host(scenario, paired_device):
+def test_native_creation_refresh_failure_preserves_selected_host(rust_scenario, rust_paired_device):
     """A failed secondary Host refresh neither repeats creation nor changes primary sessions."""
-    directory = scenario.directory / "creation-secondary"
-    directory.mkdir()
-    other = NativeScenario(directory, scenario.schema)
-    other.host = "host-creation-secondary"
-    other.http_port = 3110
-    other.env = scenario.env.copy()
-    try:
-        other.start_native()
-        invitation = other.create_invitation()
-        paired_device.pair(invitation["pairingUri"])
-        assert other.request("test-enable-create")["enabled"]
-        primary_before = {item["session_id"] for item in paired_device.sessions(scenario.host)}
-        secondary_before = {item["session_id"] for item in paired_device.sessions(other.host)}
-        receipt = paired_device.call("session", "create", "--host", other.host)["lifecycle_receipt"]
+    scenario, device = rust_scenario, rust_paired_device
+    with second_native_host(scenario, "creation-secondary", observe_source=True) as other:
+        other.pair_device(device, other.create_invitation()["pairingUri"])
+        primary_before = public_session_ids(device, scenario)
+        secondary_before = public_session_ids(device, other)
+        receipt = device.call("session", "create", "--host", other.host)["lifecycle_receipt"]
         session = receipt["session_id"]
         assert receipt["disposition"] == "READY" and session
-        assert other.request("gx-fail-session-list")["armed"]
-        code, _ = paired_device.invoke("session", "list", "--host", other.host, success=False)
-        assert code != 0
-        assert {item["session_id"] for item in paired_device.sessions(scenario.host)} == primary_before
-        assert other.request("gx-restore-session-list")["restored"]
-        secondary_after = {item["session_id"] for item in paired_device.sessions(other.host)}
-        assert secondary_after - secondary_before == {session}
-        assert primary_before == {item["session_id"] for item in paired_device.sessions(scenario.host)}
-        assert scenario.model.calls == other.model.calls == 0
-    finally:
-        other.close()
+        other.fail_next_inventory_read()
+        assert other.owner("refresh_inventory") == {"complete": False, "replaced_membership": False}
+        assert public_session_ids(device, scenario) == primary_before
+        assert other.source_create_calls() == 1
+        assert other.owner("refresh_inventory")["complete"] is True
+        assert public_session_ids(device, other) - secondary_before == {session}
+        assert public_session_ids(device, scenario) == primary_before
+        assert other.source_create_calls() == 1 and scenario.model.calls == other.model.calls == 0
 
 
-def test_native_creation_two_devices_same_workspace(scenario, paired_device):
+@pytest.mark.source_creation_probe
+def test_native_creation_two_devices_same_workspace(rust_scenario, rust_paired_device):
     """Two authorized devices create independent native sessions in one workspace."""
-    assert scenario.request("test-enable-create")["enabled"]
-    other = Device(scenario.directory / "creation-second-device")
-    invitation = scenario.create_invitation()
-    other.pair(invitation["pairingUri"])
-    assert other.identity["device_id"] != paired_device.identity["device_id"]
-    workspace = scenario.request("workspace-id")["workspaceId"]
-    before = {item["session_id"] for item in paired_device.sessions(scenario.host)}
-    first = paired_device.call("session", "create", "--host", scenario.host, "--workspace", workspace)["lifecycle_receipt"]
-    second = other.call("session", "create", "--host", scenario.host, "--workspace", workspace)["lifecycle_receipt"]
-    first_id, second_id = first["session_id"], second["session_id"]
-    assert first["disposition"] == second["disposition"] == "READY"
-    assert first_id and second_id and first_id != second_id
-    assert {item["session_id"] for item in paired_device.sessions(scenario.host)} - before == {first_id, second_id}
-    assert scenario.request("workspace-has-session", sessionId=first_id)["attached"]
-    assert scenario.request("workspace-has-session", sessionId=second_id)["attached"]
+    scenario, device = rust_scenario, rust_paired_device
+    other = scenario.pair("creation-second-device")
+    assert other.identity["device_id"] != device.identity["device_id"]
+    placement = native_workspace(scenario)
+    workspace = placement["workspaceId"]
+    before = public_session_ids(device, scenario)
+    receipts = [
+        client.call("session", "create", "--host", scenario.host, "--workspace", workspace)["lifecycle_receipt"]
+        for client in (device, other)
+    ]
+    identities = {receipt["session_id"] for receipt in receipts}
+    assert len(identities) == 2 and all(identities)
+    assert all(receipt["disposition"] == "READY" for receipt in receipts)
+    assert public_session_ids(device, scenario) - before == identities
+    facts = native_creation_facts(scenario)
+    assert len(facts) == 2 and {fact["sessionId"] for fact in facts} == native_session_ids(scenario)
+    assert all(fact["attached"] for fact in facts)
     assert scenario.model.calls == 0
 
 
-def test_native_remote_reuse_then_started_fallback(scenario, paired_device):
+@pytest.mark.source_create_counter
+def test_native_remote_reuse_then_started_fallback(rust_scenario, rust_paired_device):
     """Remote reuse keeps a blank identity and falls back after the original session starts."""
-    assert scenario.request("test-enable-create")["enabled"]
-    original = paired_device.call("session", "create", "--host", scenario.host)["lifecycle_receipt"]
-    session = original["session_id"]
-    reused = paired_device.call("session", "create", "--host", scenario.host, "--session-id", session)["lifecycle_receipt"]
+    scenario, device = rust_scenario, rust_paired_device
+    session = device.call("session", "create", "--host", scenario.host)["lifecycle_receipt"]["session_id"]
+    native = scenario.only_native_session()
+    args = ("session", "create", "--host", scenario.host, "--session-id", session)
+    reused = device.call(*args)["lifecycle_receipt"]
     assert reused["disposition"] == "READY" and reused["session_id"] == session
+    assert scenario.only_native_session() == native
     scenario.model.plan()
-    paired_device.send_confirmed(session, "synthetic fixture", delivery="start-if-idle")
-    scenario.wait_idle(session)
-    fallback = paired_device.call("session", "create", "--host", scenario.host, "--session-id", session)["lifecycle_receipt"]
+    device.send_confirmed(session, "synthetic fixture", delivery="start-if-idle")
+    scenario.wait_for_assistant(native)
+    scenario.wait_for_idle(native)
+    fallback = device.call(*args)["lifecycle_receipt"]
     assert fallback["disposition"] == "READY" and fallback["session_id"] != session
-    assert {session, fallback["session_id"]} <= {item["session_id"] for item in paired_device.sessions(scenario.host)}
-    assert scenario.model.calls == 1
+    assert {session, fallback["session_id"]} <= public_session_ids(device, scenario)
+    assert len(native_session_ids(scenario)) == 2 and native in native_session_ids(scenario)
+    assert scenario.source_create_calls() == 3 and scenario.model.calls == 1
 
 
-def test_native_remote_uses_host_defaults_not_client_location(scenario, paired_device):
+@pytest.mark.source_creation_probe
+def test_native_remote_uses_host_defaults_not_client_location(rust_scenario, rust_paired_device):
     """Remote omitted-location creation follows native Host cwd and default preset."""
-    assert scenario.request("test-enable-create")["enabled"]
-    assert scenario.work.resolve() != ROOT.resolve()
-    native = scenario.request("create-native-default")
-    remote = paired_device.call("session", "create", "--host", scenario.host)["lifecycle_receipt"]
+    scenario, device = rust_scenario, rust_paired_device
+    assert (scenario.directory / "source").resolve() != ROOT.resolve()
+    placement = native_workspace(scenario)
+    local = scenario.request("session.create")["session_id"]
+    remote = device.call("session", "create", "--host", scenario.host)["lifecycle_receipt"]
     assert remote["disposition"] == "READY"
-    assert scenario.request("same-cwd", sessionId=native["sessionId"], config={"childId": remote["session_id"]})["same"]
-    assert scenario.request("session-has-default-preset", sessionId=remote["session_id"])["matches"]
+    rows = {row["sessionId"]: row for row in scenario.native_sessions()}
+    native_remote, = rows.keys() - {local}
+    assert rows[local]["cwd"] == rows[native_remote]["cwd"]
+    assert Path(rows[native_remote]["cwd"]).resolve() == (scenario.directory / "source").resolve()
+    facts = {fact["sessionId"]: fact for fact in native_creation_facts(scenario)}
+    assert facts[native_remote]["presetId"] == facts[local]["presetId"] == placement["presetId"]
     assert scenario.model.calls == 0
 
 
-def test_native_creation_rejects_revoked_selected_host(scenario, paired_device):
+@pytest.mark.source_create_counter
+def test_native_creation_rejects_revoked_selected_host(rust_scenario, rust_paired_device):
     """A revoked Host selection cannot create a native session or affect another Host."""
-    directory = scenario.directory / "creation-revoked-secondary"
-    directory.mkdir()
-    other = NativeScenario(directory, scenario.schema)
-    other.host = "host-creation-revoked"
-    other.http_port = 3110
-    other.env = scenario.env.copy()
-    try:
-        other.start_native()
-        invitation = other.create_invitation()
-        paired_device.pair(invitation["pairingUri"])
-        assert other.request("test-enable-create")["enabled"]
-        primary_count = scenario.request("session-count")["count"]
-        secondary_count = other.request("session-count")["count"]
-        assert other.request("gx-revoke-host-grant", deviceId=paired_device.identity["device_id"])["revoked"]
-        wait(lambda: other.host not in {row["host_id"] for row in paired_device.hosts()}, timeout=20)
-        code, values = paired_device.invoke("session", "create", "--host", other.host, success=False)
+    scenario, device = rust_scenario, rust_paired_device
+    with second_native_host(scenario, "creation-revoked-secondary", observe_source=True) as other:
+        other.pair_device(device, other.create_invitation()["pairingUri"])
+        primary = native_session_ids(scenario)
+        secondary = native_session_ids(other)
+        other.revoke_from_host(device)
+        wait(lambda: other.host not in {row["host_id"] for row in device.hosts()}, timeout=25)
+        code, values = device.invoke("session", "create", "--host", other.host, success=False)
         assert code != 0
         assert all("lifecycle_receipt" not in value.get("data", {}) for value in values)
-        assert other.request("session-count")["count"] == secondary_count
-        assert scenario.request("session-count")["count"] == primary_count
+        assert native_session_ids(scenario) == primary and native_session_ids(other) == secondary
+        assert scenario.source_create_calls() == other.source_create_calls() == 0
         assert scenario.model.calls == other.model.calls == 0
-    finally:
-        other.close()
 
 
-def test_native_creation_concurrent_command_replay_no_duplicate(scenario, paired_device):
+@pytest.mark.capture_delivery_replay
+@pytest.mark.source_create_counter
+def test_native_creation_concurrent_command_replay_no_duplicate(rust_scenario, rust_paired_device):
     """Concurrent encrypted retries share one native create; a changed digest is rejected."""
-    assert scenario.request("test-enable-create")["enabled"]
-    before = scenario.request("session-count")["count"]
-    assert scenario.request("gx-hold-create")["armed"]
-    process = subprocess.Popen(
-        paired_device.args("session", 'create', "--host", scenario.host),
-        cwd=ROOT,
-        env=paired_device.env(),
-        stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
-    )
-    released = False
-    try:
-        wait(lambda: scenario.request("gx-held-create-status")["entered"], timeout=15)
-        with ThreadPoolExecutor(max_workers=3) as executor:
-            same = [executor.submit(scenario.replay_command, paired_device) for _ in range(2)]
-            changed = executor.submit(scenario.replay_command, paired_device, changed=True)
-            first, second = [result.result(timeout=15) for result in same]
+    scenario, device = rust_scenario, rust_paired_device
+    before = native_session_ids(scenario)
+    counters = scenario.directory / "source" / "source-counters"
+    gate = counters.with_name("source-counters.hold-create")
+    replay = scenario.delivery_replay
+    commands = []
+    replay.before_next_command(commands.append)
+    gate.touch(exist_ok=False)
+    with ThreadPoolExecutor(max_workers=4) as executor:
+        original = executor.submit(device.call, "session", "create", "--host", scenario.host)
+        try:
+            wait(lambda: "create-held" in counters.read_text(encoding="utf-8").splitlines(), timeout=15)
+            command, = commands
+            same = [executor.submit(replay.replay, command) for _ in range(2)]
+            altered = executor.submit(replay.replay, command, change_body=True)
+            first, second = [result.result(timeout=10) for result in same]
             assert first[0] in (200, 202) and second[0] in (200, 202)
             assert first[1]["requestId"] == second[1]["requestId"]
-            assert first[1]["commandId"] == second[1]["commandId"]
-            assert changed.result(timeout=15)[0] == 409
-        assert scenario.request("session-count")["count"] == before
-        assert scenario.request("gx-release-create")["released"]
-        released = True
-        output, _ = process.communicate(timeout=30)
-        assert process.returncode == 0
-        result = json.loads(output)["data"]
-        assert result["request_id"] == first[1]["requestId"]
-        assert result["command_id"] == first[1]["commandId"]
-        assert result["lifecycle_receipt"]["disposition"] == "READY"
-        assert scenario.request("session-count")["count"] == before + 1
-        assert scenario.model.calls == 0
-    finally:
-        if not released:
-            try:
-                scenario.request("gx-release-create")
-            except RuntimeError:
-                pass
-        if process.poll() is None:
-            process.kill()
-            process.communicate(timeout=5)
+            assert first[1]["commandId"] == second[1]["commandId"] == command
+            assert altered.result(timeout=10) == (409, {"code": "payload_digest_mismatch"})
+            assert native_session_ids(scenario) == before
+        finally:
+            gate.unlink(missing_ok=True)
+        result = original.result(timeout=30)
+    assert result["request_id"] == first[1]["requestId"] and result["command_id"] == command
+    assert result["lifecycle_receipt"]["disposition"] == "READY"
+    assert len(native_session_ids(scenario) - before) == 1
+    assert scenario.source_create_calls() == 1 and scenario.model.calls == 0
 
 
-@pytest.mark.privacy_debug_logging
-def test_native_creation_debug_logs_and_receipt_omit_private_location(scenario, paired_device):
-    """Debug diagnostics and persisted creation receipts exclude a synthetic cwd marker."""
-    assert scenario.request("test-enable-create")["enabled"]
-    secret = "creation-synthetic-private-directory-d1438"
-    cwd = scenario.work / secret
-    outputs = [scenario.access.output, scenario.native.output]
-    positions = {stream.name: Path(stream.name).stat().st_size for stream in outputs}
+@pytest.mark.privacy_access_info_logging
+@pytest.mark.host_metrics
+def test_native_creation_debug_logs_and_receipt_omit_private_location(rust_scenario, rust_paired_device):
+    """Diagnostics and persisted creation receipts exclude a synthetic cwd marker."""
+    scenario, device = rust_scenario, rust_paired_device
+    private = "creation-synthetic-private-directory-d1438"
+    cwd = scenario.directory / private
+    logs = [Path(process.output.name) for process in (scenario.access, scenario.plugin, scenario.source_process)]
+    offsets = {path: path.stat().st_size for path in logs}
     result = subprocess.run(
-        paired_device.args("session", 'create', "--host", scenario.host, "--cwd", str(cwd)),
-        cwd=ROOT,
-        env=paired_device.env(),
-        capture_output=True, text=True, timeout=90, check=False,
+        device.args("session", "create", "--host", scenario.host, "--cwd", str(cwd)),
+        cwd=ROOT, env=device.env(), capture_output=True, text=True, timeout=90, check=False,
     )
     assert result.returncode == 0
     data = json.loads(result.stdout)["data"]
     assert data["lifecycle_receipt"]["disposition"] == "READY" and cwd.is_dir()
-    assert all(secret not in output for output in (result.stdout, result.stderr))
-    for stream in outputs:
-        stream.flush()
-        assert secret.encode() not in Path(stream.name).read_bytes()[positions[stream.name]:]
-    native_log = Path(scenario.native.output.name).read_bytes()[positions[scenario.native.output.name]:]
-    assert b"mqtt_publish_started" in native_log
-    with sqlite3.connect(scenario.directory / "plugin/state.sqlite") as db:
-        receipts = db.execute("SELECT result_payload FROM commands WHERE request_id=?", (data["request_id"],)).fetchall()
-    assert len(receipts) == 1 and secret.encode() not in (receipts[0][0] or b"")
+
+    def since_create(path):
+        with path.open("rb") as log:
+            log.seek(offsets[path])
+            return log.read()
+
+    wait(lambda: b"host result stored" in since_create(logs[0]), timeout=10, process=scenario.access)
+    assert b"host request accepted" in since_create(logs[0])
+    with urlopen(f"http://{scenario.metrics_address}/metrics", timeout=5) as response:
+        metrics = response.read()
+    assert b'whalerein_hub_operations_total{kind="create_session",outcome="confirmed"} 1' in metrics
+    with closing(sqlite3.connect(scenario.hub_database.as_uri() + "?mode=ro", uri=True)) as db:
+        state, persisted = db.execute(
+            "SELECT state, result FROM journal WHERE kind='create_session' AND operation_id=?",
+            (data["command_id"],),
+        ).fetchone()
+    assert state == "confirmed"
+    if (
+        private in result.stdout or private in result.stderr or private in persisted
+        or private.encode() in metrics or any(private.encode() in since_create(path) for path in logs)
+    ):
+        pytest.fail("Private creation location appeared in a receipt or diagnostics", pytrace=False)
 
 
-def test_native_creation_history_refresh_failure_recovers_without_recreate(scenario, paired_device):
+@pytest.mark.source_create_counter
+def test_native_creation_history_refresh_failure_recovers_without_recreate(rust_scenario, rust_paired_device):
     """A failed history read preserves the created identity and recovers without creation replay."""
-    assert scenario.request("test-enable-create")["enabled"]
-    before = scenario.request("session-count")["count"]
-    receipt = paired_device.call("session", "create", "--host", scenario.host)["lifecycle_receipt"]
+    scenario, device = rust_scenario, rust_paired_device
+    before = native_session_ids(scenario)
+    receipt = device.call("session", "create", "--host", scenario.host)["lifecycle_receipt"]
     session = receipt["session_id"]
     assert receipt["disposition"] == "READY"
+    native = scenario.only_native_session()
     scenario.model.plan()
-    paired_device.send_confirmed(session, "synthetic fixture", delivery="start-if-idle")
-    scenario.wait_idle(session)
-    cached_before = paired_device.cached_history_state(scenario.host, session)
-    assert scenario.request("creation-hold-history-failure", sessionId=session)["armed"]
+    device.send_confirmed(session, "synthetic fixture", delivery="start-if-idle")
+    scenario.wait_for_assistant(native)
+    scenario.wait_for_idle(native)
+    cached_before = device.cached_recent_history_digest(scenario.host, session)
+    counters = scenario.directory / "source" / "source-counters"
+    fault = counters.with_name("source-counters.fail-history")
+    fault.touch(exist_ok=False)
     try:
-        code, _ = paired_device.invoke("session", "watch", session, "--timeout", "1", success=False)
+        code, _ = device.invoke("session", "watch", session, "--timeout", "2", success=False)
+        assert "history-read-failed" in counters.read_text(encoding="utf-8").splitlines()
+        assert code != 0
+        assert device.cached_recent_history_digest(scenario.host, session) == cached_before
     finally:
-        fault = scenario.request("creation-release-history-failure")
-    assert fault["restored"] and fault["attempts"] > 0
-    assert code != 0
-    assert paired_device.cached_history_state(scenario.host, session) == cached_before
-    assert scenario.request("session-count")["count"] == before + 1
-    result = paired_device.observe_history(session, scenario.host)
-    assert result["session"]["session_id"] == session
-    assert len(paired_device.cached_history_state(scenario.host, session)[1]) >= 2
-    assert scenario.request("session-count")["count"] == before + 1
-    assert scenario.model.calls == 1
+        fault.unlink(missing_ok=True)
+    assert native_session_ids(scenario) - before == {native}
+    watch = device.start_watch("session", "watch", session, "--host", scenario.host, "--timeout", "25")
+    try:
+        result = watch.wait_for_baseline(session, host=scenario.host)
+        assert result["session"]["session_id"] == session
+        wait(lambda: device.cached_recent_history_digest(scenario.host, session), timeout=15)
+    finally:
+        watch.close()
+    assert native_session_ids(scenario) - before == {native}
+    assert scenario.source_create_calls() == 1 and scenario.model.calls == 1
 
 
-def test_native_creation_unpaired_has_no_source_effect(scenario):
+@pytest.mark.source_create_counter
+def test_native_creation_unpaired_has_no_source_effect(rust_scenario):
     """An unpaired CLI cannot create or obtain a session identity from a native Host."""
-    assert scenario.request("test-enable-create")["enabled"]
-    before = scenario.request("session-count")["count"]
+    scenario = rust_scenario
+    before = native_session_ids(scenario)
     stranger = Device(scenario.directory / "creation-unpaired")
     code, values = stranger.invoke("session", "create", "--host", scenario.host, success=False)
     assert code != 0
     assert all("lifecycle_receipt" not in value.get("data", {}) for value in values)
-    assert scenario.request("session-count")["count"] == before
-    assert scenario.model.calls == 0
+    assert native_session_ids(scenario) == before
+    assert scenario.source_create_calls() == 0 and scenario.model.calls == 0

@@ -25,8 +25,17 @@ export function apply(ctx) {
     let refreshFault;
     let preflightPaused = false;
     appendFileSync(file, '', { mode: 0o600 });
-    const observedCreate = function (...args) {
+    const observedCreate = async function (...args) {
       appendFileSync(file, 'create\n');
+      const gate = file + '.hold-create';
+      if (existsSync(gate)) {
+        appendFileSync(file, 'create-held\n');
+        const deadline = Date.now() + 25_000;
+        while (existsSync(gate)) {
+          if (Date.now() >= deadline) throw new Error('Fixture create timed out');
+          await delay(20);
+        }
+      }
       return create.apply(this, args);
     };
     const observedList = function (...args) {
@@ -37,6 +46,10 @@ export function apply(ctx) {
       return list.apply(this, args);
     };
     const observedEvents = async function (query, signal) {
+      if (existsSync(file + '.fail-history')) {
+        appendFileSync(file, 'history-read-failed\n');
+        throw new Error('Fixture history read failed');
+      }
       const page = await events.call(this, query, signal);
       if (query?.throughSeq === undefined || query.beforeSeq !== undefined || !existsSync(holdHistory)) {
         return page;
