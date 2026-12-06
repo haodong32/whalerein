@@ -1558,6 +1558,21 @@ impl HostRouter {
             .clone()
     }
 
+    /// Answer the internal HostClients probe with the Devices that currently
+    /// hold a live Session observation lease. The body is a `HostClients`
+    /// message; an empty body would be decoded as "no observing Device".
+    fn host_clients(&self, request: &HostRequest) -> HostResult {
+        let observing_device_ids = self
+            .channel_registry
+            .observing_device_ids(crate::util::now_unix_ms());
+        let mut result = self.reply_empty(request, OnlineStatus::Succeeded);
+        result.result_body = whalerein_proto::HostClients {
+            observing_device_ids,
+        }
+        .encode_to_vec();
+        result
+    }
+
     fn outbox(&self) -> Option<Outbox> {
         self.outbox
             .lock()
@@ -1648,7 +1663,7 @@ impl HostRouter {
         match kind {
             RequestKind::Handshake => Some(self.handshake(request).await),
             RequestKind::Query | RequestKind::Command => Some(self.encrypted(request).await),
-            RequestKind::HostClients => Some(self.reply_empty(&request, OnlineStatus::Succeeded)),
+            RequestKind::HostClients => Some(self.host_clients(&request)),
             RequestKind::Revocation => Some(self.revocation(request)),
             RequestKind::PairingClaim => Some(self.pairing(request).await),
             RequestKind::PairingAuthorize => Some(self.pairing(request).await),

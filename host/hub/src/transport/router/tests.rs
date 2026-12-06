@@ -1212,6 +1212,40 @@ async fn host_clients_and_capabilities_are_served() {
     );
 
     establish(&router, &mut device).await;
+    let watched = only_session(&router, &mut device).await;
+    let watch_id = open_watch(&router, &mut device, "q-hc-watch", &watched).await;
+    let clients = router
+        .handle(request(
+            "hc-2",
+            RequestKind::HostClients,
+            &device,
+            Vec::new(),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(
+        clients.status,
+        whalerein_proto::OnlineStatus::Succeeded as i32
+    );
+    let clients = whalerein_proto::HostClients::decode(clients.result_body.as_slice()).unwrap();
+    assert_eq!(clients.observing_device_ids, vec![PHONE.to_string()]);
+
+    close_watch(&router, &mut device, "q-hc-unwatch", &watch_id).await;
+    let clients = router
+        .handle(request(
+            "hc-closed",
+            RequestKind::HostClients,
+            &device,
+            Vec::new(),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(
+        clients.status,
+        whalerein_proto::OnlineStatus::Succeeded as i32
+    );
+    let clients = whalerein_proto::HostClients::decode(clients.result_body.as_slice()).unwrap();
+    assert!(clients.observing_device_ids.is_empty());
     let capabilities = query(
         &router,
         &mut device,
