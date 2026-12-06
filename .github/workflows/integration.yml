@@ -58,7 +58,7 @@ concurrency:
   group: >-
     ${{ (github.event_name == 'pull_request' && format('integration-pr-{0}', github.event.pull_request.number)) ||
         (github.event_name == 'merge_group' && format('integration-queue-{0}', github.event.merge_group.head_sha)) ||
-        (github.event_name == 'workflow_dispatch' && inputs.leaf != 'full' && format('integration-focus-{0}-{1}', github.sha, inputs.leaf)) ||
+        (github.event_name == 'workflow_dispatch' && inputs.leaf != 'full' && format('integration-focus-{0}-{1}-{2}', github.sha, inputs.leaf, inputs.only)) ||
         'whalerein-full-integration' }}
   cancel-in-progress: false
 

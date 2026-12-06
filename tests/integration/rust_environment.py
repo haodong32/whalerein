@@ -60,8 +60,8 @@ class RustScenario(Scenario):
             "WHALEREIN_HUB_MQTT": f"{endpoint.hostname}:{endpoint.port}",
             "WHALEREIN_HUB_MQTT_PASSWORD": self.env["WHALEREIN_HOST_PROVISIONING_TOKEN"],
             "WHALEREIN_HUB_ACCESS": "http://127.0.0.1:18080",
-            "WHALEREIN_HUB_DSH_HOME": str(self.directory / "source" / "dsh-home"),
-            "WHALEREIN_HUB_DSH_BUNDLE": str(ROOT / "host/plugins/dsh-app-server"),
+            "WHALEREIN_DSH_HOME": str(self.directory / "source" / "dsh-home"),
+            "WHALEREIN_DSH_BUNDLE": str(ROOT / "host/plugins/dsh-app-server"),
             "WHALEREIN_HUB_INVITATION_DIR": str(owner),
             "WHALEREIN_HUB_FIXTURE_OWNER_DIR": str(owner),
         }
