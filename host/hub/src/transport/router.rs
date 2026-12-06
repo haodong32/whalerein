@@ -3499,8 +3499,15 @@ fn model_selection_payload(result: &serde_json::Value) -> Option<ResponsePayload
 }
 
 fn model_catalog(catalog: crate::ModelCatalog) -> whalerein_proto::ModelCatalog {
+    let complete = catalog.failures.is_empty();
     whalerein_proto::ModelCatalog {
-        default_selection: None,
+        default_selection: catalog
+            .default_selection
+            .map(|choice| whalerein_proto::ModelChoice {
+                provider: choice.provider,
+                model: choice.model,
+                effort: choice.effort,
+            }),
         groups: catalog
             .groups
             .into_iter()
@@ -3526,9 +3533,17 @@ fn model_catalog(catalog: crate::ModelCatalog) -> whalerein_proto::ModelCatalog 
                     .collect(),
             })
             .collect(),
-        failures: Vec::new(),
-        effect_scope: "source".into(),
-        complete: true,
+        failures: catalog
+            .failures
+            .into_iter()
+            .map(|failure| whalerein_proto::ModelProviderFailure {
+                id: failure.id,
+                name: failure.name,
+                code: ErrorCode::Unavailable as i32,
+            })
+            .collect(),
+        effect_scope: catalog.effect_scope.unwrap_or_else(|| "source".into()),
+        complete,
     }
 }
 

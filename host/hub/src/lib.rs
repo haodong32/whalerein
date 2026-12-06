@@ -32,7 +32,7 @@ pub mod util;
 pub use adapter::{
     AdapterError, AgentAdapter, AgentCandidate, AgentConnection, AttachedInstance, CreateRequest,
     CreatedSession, EndpointRef, InstallState, ModelCatalog, ModelGroup, ModelOption,
-    SourceAttachment, SourceAttachmentChunk, SourceFeatures, WatchStream,
+    ModelProviderFailure, SourceAttachment, SourceAttachmentChunk, SourceFeatures, WatchStream,
 };
 pub use authority::{AuthorityBinding, AuthorityManager, AuthorityNamespace};
 pub use error::{HubError, HubResult};

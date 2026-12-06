@@ -183,6 +183,16 @@ pub struct WireQueuedItem {
 pub struct WireModelCatalog {
     #[serde(default)]
     pub groups: Vec<WireModelGroup>,
+    pub default_selection: Option<WireModelSelection>,
+    #[serde(default)]
+    pub failures: Vec<WireModelProviderFailure>,
+    pub effect_scope: Option<String>,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+pub struct WireModelProviderFailure {
+    pub id: String,
+    pub name: String,
 }
 
 #[derive(Clone, Debug, Deserialize)]

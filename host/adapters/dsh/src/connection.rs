@@ -539,7 +539,25 @@ impl AgentConnection for DshConnection {
                     .collect(),
             })
             .collect();
-        Ok(ModelCatalog { groups })
+        Ok(ModelCatalog {
+            groups,
+            default_selection: catalog.default_selection.map(|selection| {
+                whalerein_hub::ModelChoice {
+                    provider: selection.provider,
+                    model: selection.model,
+                    effort: selection.effort,
+                }
+            }),
+            failures: catalog
+                .failures
+                .into_iter()
+                .map(|failure| whalerein_hub::ModelProviderFailure {
+                    id: failure.id,
+                    name: failure.name,
+                })
+                .collect(),
+            effect_scope: catalog.effect_scope,
+        })
     }
 
     async fn queue(&self, session: &NativeSessionId) -> Result<QueueSnapshot, AdapterError> {

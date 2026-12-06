@@ -330,6 +330,20 @@ pub struct CreatedSession {
 #[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct ModelCatalog {
     pub groups: Vec<ModelGroup>,
+    #[serde(default)]
+    pub default_selection: Option<crate::ModelChoice>,
+    #[serde(default)]
+    pub failures: Vec<ModelProviderFailure>,
+    #[serde(default)]
+    pub effect_scope: Option<String>,
+}
+
+/// Only public provider facts cross the adapter boundary. Diagnostics can
+/// contain private connection details and are never returned with a catalog.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct ModelProviderFailure {
+    pub id: String,
+    pub name: String,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]

@@ -730,6 +730,7 @@ impl AgentConnection for SyntheticConnection {
                     default_effort: Some("low".into()),
                 }],
             }],
+            ..Default::default()
         })
     }
 

@@ -83,20 +83,37 @@ def test_native_model_selection_while_approval_waits(rust_scenario, rust_paired_
     assert scenario.approval_facts() == [{"decision": "rejected", "effect": False}]
 
 
-def test_native_model_selection_background_save_failure(scenario):
-    """When isolated DSH default persistence fails, an accepted session selection remains accepted without retry or rollback."""
-    session = scenario.create()
-    catalog = scenario.request("model-catalog")
-    group = catalog["groups"][0]
-    alternative = next(model for model in group["models"] if model["id"] != catalog["default_selection"]["model"])
-    selection = {"provider": group["id"], "model": alternative["id"]}
-    result = scenario.request("model-select-save-fails", sessionId=session, selection=selection)
-    assert result["attempts"] == 1
-    assert result["receipt"]["selected"]["model"] == selection["model"]
-    assert result["receipt"]["default_persistence"] == "unconfirmed"
-    after = scenario.request("model-read", sessionId=session)
-    assert after["next"]["model"] == selection["model"]
-    assert after["default_selection"] == catalog["default_selection"]
+def _alternative_native_model(request):
+    catalog = request("model.list")
+    default = catalog["default_selection"]
+    assert default
+    return next(
+        {"provider": group["id"], "model": model["id"]}
+        for group in catalog["groups"]
+        for model in group["models"]
+        if (group["id"], model["id"]) != (default["provider"], default["model"])
+    )
+
+
+def _model_facts(scenario):
+    path = scenario.directory / "source" / "model-facts"
+    return [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines()]
+
+
+@pytest.mark.source_model_probe("save-failure")
+def test_native_model_selection_background_save_failure(rust_scenario, rust_session_id):
+    """A failed native default save leaves the accepted session selection intact."""
+    scenario = rust_scenario
+    session = scenario.only_native_session()
+    default = scenario.request("model.list")["default_selection"]
+    selection = _alternative_native_model(scenario.request)
+    receipt = scenario.request("model.select", session_id=session, **selection)
+    assert receipt["selected"]["model"] == selection["model"]
+    assert receipt["default_persistence"] == "unconfirmed"
+    observed = scenario.request("model.read", session_id=session)
+    assert observed["next"]["model"] == selection["model"]
+    assert observed["default_selection"] == default
+    assert _model_facts(scenario) == [{"event": "save-attempt"}]
 
 
 def test_native_model_selection_while_user_question_waits(scenario):
@@ -126,11 +143,12 @@ def test_native_remote_model_catalog_only(scenario, paired_device):
     assert scenario.request("test-model-catalog-only-counts") == {"read": 0, "select": 0}
 
 
-def test_native_remote_model_catalog_provider_failure_is_redacted(scenario, paired_device):
-    """A remote catalog preserves healthy native providers and hides an injected provider diagnostic."""
-    assert scenario.request("test-enable-gx")["enabled"]
-    assert scenario.request("test-model-provider-failure-arm")["armed"]
-    code, envelopes = paired_device.invoke("session", "models", "--host", scenario.host, success=False)
+@pytest.mark.source_model_probe("provider-failure")
+def test_native_remote_model_catalog_provider_failure_is_redacted(rust_scenario, rust_paired_device):
+    """A remote catalog preserves healthy providers and redacts a failed provider's diagnostic."""
+    code, envelopes = rust_paired_device.invoke(
+        "session", "models", "--host", rust_scenario.host, success=False,
+    )
     assert code == 0
     catalog = envelopes[-1]["data"]
     assert any(group["models"] for group in catalog["groups"])
@@ -292,13 +310,14 @@ def test_model_extra_native_concurrent_local_change(rust_scenario, rust_session_
     assert scenario.request("model.read", session_id=session)["next"]["model"] in choices
 
 
-def test_model_extra_native_catalog_provider_failure(scenario):
-    """When one injected native model provider fails, healthy routes remain visible and its private error is replaced with a stable availability code."""
-    catalog = scenario.request("model-catalog-provider-failure")
-    assert catalog["groups"] and catalog["groups"][0]["models"]
+@pytest.mark.source_model_probe("provider-failure")
+def test_model_extra_native_catalog_provider_failure(rust_scenario):
+    """The App Server conveys partial catalog availability using public provider facts."""
+    catalog = rust_scenario.request("model.list")
+    assert any(group["models"] for group in catalog["groups"])
     assert catalog["complete"] is False
     assert catalog["failures"] == [{"id": "fixture-bad-provider", "name": "Fixture failure", "code": "unavailable"}]
-    assert "fixture-provider-private-diagnostic" not in str(catalog)
+    assert "fixture-provider-private-diagnostic" not in json.dumps(catalog)
 
 
 def test_model_extra_native_unavailable_route_and_invalid_effort(rust_scenario, rust_session_id):
@@ -318,19 +337,22 @@ def test_model_extra_native_unavailable_route_and_invalid_effort(rust_scenario, 
         assert scenario.model.calls == 0
 
 
-def test_model_native_default_save_observed(scenario):
-    """When isolated DSH persists a changed model default, the session receipt remains unconfirmed while native save completion changes the source default."""
-    session = scenario.create()
-    catalog = scenario.request("model-catalog")
-    group = catalog["groups"][0]
-    alternative = next(model for model in group["models"] if model["id"] != catalog["default_selection"]["model"])
-    selection = {"provider": group["id"], "model": alternative["id"]}
-    result = scenario.request("model-select-save-observe", sessionId=session, selection=selection)
-    assert result["attempts"] == 1
-    assert result["receipt"]["default_persistence"] == "unconfirmed"
-    assert result["persisted"]["provider"] == selection["provider"]
-    assert result["persisted"]["model"] == selection["model"]
-    assert scenario.request("model-read", sessionId=session)["next"]["model"] == selection["model"]
+@pytest.mark.source_model_probe("save-observe")
+def test_model_native_default_save_observed(rust_scenario, rust_session_id):
+    """An unconfirmed selection receipt can precede a proven native default save."""
+    scenario = rust_scenario
+    session = scenario.only_native_session()
+    selection = _alternative_native_model(scenario.request)
+    receipt = scenario.request("model.select", session_id=session, **selection)
+    assert receipt["default_persistence"] == "unconfirmed"
+    wait(lambda: len(_model_facts(scenario)) >= 2, timeout=10)
+    assert _model_facts(scenario) == [
+        {"event": "save-attempt"},
+        {"event": "save-complete", **selection},
+    ]
+    observed = scenario.request("model.read", session_id=session)
+    assert observed["next"]["model"] == selection["model"]
+    assert observed["default_selection"]["model"] == selection["model"]
 
 
 def first_native_model(request):

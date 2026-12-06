@@ -1128,6 +1128,7 @@ impl crate::AgentConnection for CodexConnection {
                 name: "Codex".into(),
                 models: self.catalog().await?,
             }],
+            ..Default::default()
         })
     }
 
