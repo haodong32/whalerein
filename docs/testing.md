@@ -45,6 +45,8 @@ complete affected-project validation from the repository root:
 | Final code validation | `./repo test ID --coverage` for affected projects, plus checks/builds | Run once after the final relevant edit; each affected scope meets coverage. |
 | Documentation only | Review links, command accuracy and `git diff --check` | No product tests unless executable behavior also changed. |
 
+Run `./repo plan` to list the projects and commands affected by the current change set; it is a starting point, not a replacement for the rules below.
+
 Choose integration targets by changed behavior, not directory count:
 
 - Protobuf schema, serialization or cross-language bindings: `./repo check proto` and `./repo test protocol`.

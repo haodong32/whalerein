@@ -12,7 +12,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 from uuid import uuid4
 
-from . import __version__, doctor, proto, targets, testing, toolchain
+from . import __version__, doctor, proto, suggest, targets, testing, toolchain
 from .benchmark import runner as benchmark
 from .diagnostics import sanitize
 from .errors import RepoError, UsageError
@@ -76,6 +76,7 @@ Full reference: tools/repo/README.md""",
     descriptions = {
         "projects": "List registered project IDs, paths, languages and supported operations.",
         "doctor": "Check required tools and versions without installing them.",
+        "plan": "Suggest the smallest check/test commands for the current changes.",
         "fmt": "Format source files in place for applicable projects.",
         "check": "Check formatting and static analysis without modifying source or running tests.",
         "build": "Build applicable projects.",
@@ -89,7 +90,8 @@ Full reference: tools/repo/README.md""",
     }
     examples = {
         "projects": "  ./repo projects\n  ./repo projects --json",
-        "doctor": "  ./repo doctor\n  ./repo doctor integration",
+        "doctor": "  ./repo doctor\n  ./repo doctor integration\n  ./repo doctor --matrix",
+        "plan": "  ./repo plan\n  ./repo plan --base origin/main --json",
         "fmt": "  ./repo fmt\n  ./repo fmt core",
         "check": "  ./repo check\n  ./repo check repo\n  ./repo check proto",
         "build": "  ./repo build\n  ./repo build access",
@@ -147,6 +149,19 @@ Full reference: tools/repo/README.md""",
         )
         if name in ("fmt", "check", "build", "test", "doctor"):
             sub.add_argument("target", nargs="?", metavar="TARGET", help="scope to select")
+        if name == "doctor":
+            sub.add_argument(
+                "--matrix",
+                action="store_true",
+                help="report which ./repo test targets this machine can run",
+            )
+        if name == "plan":
+            sub.add_argument(
+                "--base",
+                default="main",
+                metavar="REF",
+                help="compare against the merge base with REF (default: main)",
+            )
         if name == "proto":
             sub.add_argument(
                 "--update-baseline",
@@ -507,6 +522,22 @@ def dispatch(args, root, runner):
             runner, runner.out, root, check=args.command == "check", rationale=rationale
         ), 0
     projects = load_projects(root)
+    if args.command == "plan":
+        data = suggest.suggest(root, suggest.working_paths(root, args.base))
+        runner.out.info(f"Changed files: {len(data['changed'])}")
+        for title, key in (
+            ("Affected projects", "projects"),
+            ("Iterate with", "iterate"),
+            ("Finish with (once, after the last edit)", "final"),
+            ("Integration targets to consider", "integration"),
+            ("Notes", "notes"),
+        ):
+            if data[key]:
+                runner.out.info(title + ":")
+                for item in data[key]:
+                    why = data["integration_reasons"].get(item) if key == "integration" else None
+                    runner.out.info("  " + item + (f"  # {why}" if why else ""))
+        return data, 0
     if args.command == "projects":
         data = [p.as_dict() for p in projects]
         for p in data:
@@ -519,6 +550,12 @@ def dispatch(args, root, runner):
             raise UsageError("select the test target positionally or with --project, not both")
         args.target = args.project
     target = targets.resolve(args.command, args.target, projects)
+    if args.command == "doctor" and args.matrix:
+        if target is not None:
+            raise UsageError("--matrix cannot combine with a TARGET")
+        data = doctor.run_matrix(runner, list(targets.available("test", projects).values()))
+        runner.out.info(doctor.format_matrix(data))
+        return data, 0
     if args.command == "doctor":
         data = doctor.run_doctor(runner, doctor.specs_for_target(target))
         runner.out.info(doctor.format_doctor(data))

@@ -17,7 +17,8 @@ without executing a task.
 | Command | Behavior |
 |---|---|
 | `projects` | List registered IDs, paths, languages and supported operations. |
-| `doctor [TARGET]` | Probe basic tools or prerequisites for a target. |
+| `plan [--base REF]` | Read-only. List files changed since the merge base with `REF` (default `main`, plus uncommitted and untracked files) and suggest affected projects, iteration commands, final coverage commands and integration targets (`proto`, `storage`, `transport`, `chain`, `native-dsh`, or the leaf owning a changed integration case) with a reason each. Integration hints are candidates, not requirements: iterate with `--only TEXT` and follow [testing policy](../../docs/testing.md#choose-checks-for-a-change). Use `--json` for machine output. |
+| `doctor [TARGET]` | Probe basic tools or prerequisites for a target. `doctor --matrix` reports which `test` targets this machine can run and which tools block the rest. |
 | `fmt [TARGET]` | Write formatting changes. |
 | `check [TARGET]` | Check formatting and run static analysis without modifying source. |
 | `build [TARGET]` | Build applicable projects; Access writes `.data/bin/whalerein-access`. |
