@@ -150,18 +150,20 @@ def test_native_model_selection_while_user_question_waits(
     assert questions() == []
 
 
-def test_native_remote_model_catalog_only(scenario, paired_device):
-    """A catalog-only native Host rejects remote reads and writes before invoking their source methods."""
-    session = scenario.create()
-    assert scenario.request("test-model-catalog-only")["enabled"]
-    paired_device.sessions(scenario.host)
-    catalog = paired_device.call("session", "models", "--host", scenario.host)
+@pytest.mark.source_model_probe("catalog-only")
+def test_native_remote_model_catalog_only(rust_scenario, rust_paired_device, rust_session_id):
+    """A catalog-only native Host refuses model reads and writes at capability admission."""
+    scenario, device, session = rust_scenario, rust_paired_device, rust_session_id
+    catalog = device.call("session", "models", "--host", scenario.host)
     group = next(group for group in catalog["groups"] if group["models"])
-    for args in [("session", "model", "get", "--session", session),
-                 ("session", "model", "set", "--session", session, "--provider", group["id"], "--model", group["models"][0]["id"])]:
-        code, envelopes = paired_device.invoke(*args, success=False)
+    for args in [
+        ("session", "model", "get", session),
+        ("session", "model", "set", session, "--provider", group["id"], "--model", group["models"][0]["id"]),
+    ]:
+        code, envelopes = device.invoke(*args, success=False)
         assert code != 0 and envelopes[-1]["error"]["code"] == "unsupported_capability"
-    assert scenario.request("test-model-catalog-only-counts") == {"read": 0, "select": 0}
+    assert _model_facts(scenario) == []
+    assert scenario.model.calls == 0
 
 
 @pytest.mark.source_model_probe("provider-failure")

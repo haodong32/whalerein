@@ -2120,7 +2120,7 @@ impl HostRouter {
                     payload: Some(response_payload::Payload::HostCapabilities(
                         whalerein_proto::HostCapabilities {
                             model_catalog: operations.contains(&OperationKind::ListModels),
-                            model_read: operations.contains(&OperationKind::ReadState),
+                            model_read: operations.contains(&OperationKind::ReadModel),
                             session_create: operations.contains(&OperationKind::CreateSession),
                             session_fork: operations.contains(&OperationKind::Fork),
                         },
@@ -2389,7 +2389,7 @@ impl HostRouter {
             operation_id: hex::encode(crate::util::random_bytes(16)),
             protocol_version: CURRENT_PROTOCOL_VERSION,
             target: OperationTarget::Session(session),
-            kind: OperationKind::ReadState,
+            kind: OperationKind::ReadModel,
             payload: OperationPayload::None,
             deadline_ms: 30_000,
         };
@@ -4414,7 +4414,8 @@ fn direct_operation_kind(payload: &RequestPayload) -> Option<OperationKind> {
         P::GetRuntimeSnapshot(_) | P::GetSession(_) | P::CheckVersions(_) => {
             Some(OperationKind::ReadState)
         }
-        P::GetCommandResult(_) | P::ReadSessionModel(_) => Some(OperationKind::ReadState),
+        P::GetCommandResult(_) => Some(OperationKind::ReadState),
+        P::ReadSessionModel(_) => Some(OperationKind::ReadModel),
         P::ReadMessageReply(_) => Some(OperationKind::ReadMessageReply),
         P::WatchSession(_) | P::UnwatchSession(_) => Some(OperationKind::Watch),
         P::ListApprovals(_) | P::GetApproval(_) => Some(OperationKind::Approve),

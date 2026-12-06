@@ -378,7 +378,7 @@ pub enum AdapterError {
 /// Default capability advertisement for sources that expose only observation.
 pub fn observation_only() -> CapabilitySet {
     use crate::types::OperationKind::*;
-    [ListSessions, ReadHistory, ReadState, Watch]
+    [ListSessions, ReadHistory, ReadState, ReadModel, Watch]
         .into_iter()
         .collect()
 }

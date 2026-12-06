@@ -179,6 +179,7 @@ pub enum OperationKind {
     ReadHistory,
     ReadMessageReply,
     ReadState,
+    ReadModel,
     Watch,
     Send,
     Interrupt,
@@ -204,7 +205,8 @@ impl OperationKind {
             | Self::ListSessions
             | Self::ReadHistory
             | Self::ReadMessageReply
-            | Self::ReadState => Some(Right::Read),
+            | Self::ReadState
+            | Self::ReadModel => Some(Right::Read),
             Self::CreateSession => Some(Right::Command),
             Self::Watch => Some(Right::Watch),
             Self::Send
@@ -231,6 +233,7 @@ impl OperationKind {
             Self::ReadHistory => "read_history",
             Self::ReadMessageReply => "read_message_reply",
             Self::ReadState => "read_state",
+            Self::ReadModel => "read_model",
             Self::Watch => "watch",
             Self::Send => "send",
             Self::Interrupt => "interrupt",
@@ -1053,6 +1056,7 @@ mod tests {
             (OperationKind::ReadHistory, "read_history"),
             (OperationKind::ReadMessageReply, "read_message_reply"),
             (OperationKind::ReadState, "read_state"),
+            (OperationKind::ReadModel, "read_model"),
             (OperationKind::Watch, "watch"),
             (OperationKind::Send, "send"),
             (OperationKind::Interrupt, "interrupt"),

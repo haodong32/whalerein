@@ -8,6 +8,18 @@ export function apply(ctx) {
   const mode = process.env.WHALEREIN_FIXTURE_MODEL_PROBE;
   const facts = process.env.WHALEREIN_FIXTURE_MODEL_FACTS;
   const record = value => appendFileSync(facts, JSON.stringify(value) + '\n');
+  if (mode === 'catalog-only') {
+    const controller = ctx.sessionController;
+    const projections = controller.projections;
+    const select = controller.selectModel;
+    controller.projections = undefined;
+    controller.selectModel = undefined;
+    writeFileSync(facts, '', { mode: 0o600 });
+    return () => {
+      controller.projections = projections;
+      controller.selectModel = select;
+    };
+  }
   if (mode === 'counts') {
     const controller = ctx.sessionController;
     const projections = controller.projections;

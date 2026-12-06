@@ -148,6 +148,7 @@ impl CodexAdapter {
             crate::types::OperationKind::CreateSession,
             crate::types::OperationKind::ReadHistory,
             crate::types::OperationKind::ReadState,
+            crate::types::OperationKind::ReadModel,
             crate::types::OperationKind::Watch,
             crate::types::OperationKind::Send,
             crate::types::OperationKind::Interrupt,

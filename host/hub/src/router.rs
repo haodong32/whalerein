@@ -3112,7 +3112,7 @@ impl Hub {
                     Ok(Err(error)) => NativeCallOutcome::from_error(error),
                 }
             }
-            OperationKind::ReadState => {
+            OperationKind::ReadState | OperationKind::ReadModel => {
                 let native = NativeSessionId(session.native_id.clone());
                 let call = attached.connection.read_state(&native);
                 match tokio::time::timeout(deadline, call).await {
@@ -3448,6 +3448,7 @@ fn payload_matches(kind: &OperationKind, payload: &OperationPayload) -> bool {
             | (OperationKind::ListModels, OperationPayload::ListModels)
             | (OperationKind::QueueList, OperationPayload::QueueList)
             | (OperationKind::ReadState, OperationPayload::None)
+            | (OperationKind::ReadModel, OperationPayload::None)
             | (OperationKind::ListInstances, OperationPayload::None)
             | (OperationKind::ListSessions, OperationPayload::None)
             | (OperationKind::Watch, OperationPayload::None)

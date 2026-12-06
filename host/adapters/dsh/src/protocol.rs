@@ -50,6 +50,7 @@ impl Initialize {
             ("session.cancel", Interrupt),
             ("session.fork", Fork),
             ("model.list", ListModels),
+            ("model.read", ReadModel),
             ("model.select", SetModel),
             ("approval.decide", Approve),
             ("question.answer", AnswerQuestion),
