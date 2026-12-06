@@ -347,22 +347,63 @@ def test_native_question_continued_probe(rust_scenario, rust_paired_device, rust
 
 
 @pytest.mark.timed_questions
+@pytest.mark.source_question_probe
 @pytest.mark.parametrize("order", [
     pytest.param("legacy-first", marks=pytest.mark.description("A live untimed question followed by a timed question retains native order.")),
     pytest.param("timed-first", marks=pytest.mark.description("A timed continued question followed by a live untimed question retains native order.")),
 ])
-def test_native_question_mixed_order(scenario, order):
-    session = scenario.create()
-    if order == "legacy-first":
-        assert scenario.request("question-mixed-start", sessionId=session)["started"]
-    scenario.model.plan("question")
-    scenario.request("start", sessionId=session)
-    if order == "timed-first":
-        wait(lambda: scenario.request("question-projected", sessionId=session)["phases"] == ["QUESTION_CONTINUED"], timeout=15, process=scenario.native)
-        assert scenario.request("question-mixed-start", sessionId=session)["started"]
-    expected = ["legacy", "q1"] if order == "legacy-first" else ["q1", "legacy"]
-    wait(lambda: scenario.request("question-mixed-observe", sessionId=session)["ids"] == expected, timeout=15, process=scenario.native)
-    assert scenario.request("question-mixed-release", sessionId=session)["released"]
+def test_native_question_mixed_order(order, rust_scenario, rust_paired_device, rust_session_id):
+    scenario, device, session = rust_scenario, rust_paired_device, rust_session_id
+    native = scenario.only_native_session()
+    source = scenario.directory / "source"
+    legacy_first = order == "legacy-first"
+
+    def observed():
+        return scenario.request("question.list", session_id=native)["items"]
+
+    def live_untimed():
+        return any(batch["questions"][0]["id"] == "legacy" and batch["state"] == "open" for batch in observed())
+
+    def continued():
+        return any(batch["questions"][0]["id"] == "q1" and batch["state"] == "continued" for batch in observed())
+
+    scenario.model.plan("question", hold=True, question_gated=legacy_first)
+    try:
+        device.send_confirmed(session, "synthetic mixed question order", delivery="start-if-idle")
+        assert scenario.model.started.wait(timeout=15)
+        if not legacy_first:
+            wait(continued, timeout=15)
+        (source / "question-probe.ask").write_text(json.dumps({
+            "prompts": [{"id": "legacy", "question": "Fixture untimed question"}],
+        }))
+        scenario.request("session.state", session_id=native)
+        wait(live_untimed, timeout=15)
+        scenario.model.question_release.set()
+        wait(continued, timeout=15)
+
+        page = device.call("session", "question", "list", session)
+        batch_order = [(batch["questions"][0]["id"], batch["phase"]) for batch in page["batches"]]
+        expected = [("legacy", "QUESTION_OPEN"), ("q1", "QUESTION_CONTINUED")]
+        assert batch_order == (expected if legacy_first else expected[::-1])
+        assert native_answer_count(scenario, "continued") == 0
+        assert native_answer_count(scenario, "open") == 0
+        untimed = next(batch for batch in page["batches"] if batch["phase"] == "QUESTION_OPEN")
+        answer = scenario.directory / "mixed-order-answer.json"
+        answer.write_text(json.dumps({"answers": [{"id": "legacy", "selected": []}]}))
+        reply = device.call(*guarded_answer_args(session, untimed, answer))
+        assert reply["question_receipt"] == {
+            "batch_id": untimed["batch_id"], "phase": "QUESTION_SETTLED",
+        }
+        facts = source / "question-probe.facts"
+        wait(facts.is_file, timeout=5)
+        assert json.loads(facts.read_text()) == {
+            "selected": None, "localCalls": 1, "localAborted": 1, "nativeClaims": 0,
+        }
+        [remaining] = observed()
+        assert remaining["state"] == "continued"
+    finally:
+        scenario.model.question_release.set()
+        scenario.model.release.set()
 
 
 @pytest.mark.timed_questions

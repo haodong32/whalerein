@@ -1017,32 +1017,6 @@ let channelQueueBarrier = null
             }
             return { enabled: true }
           }
-          if (method === 'question-mixed-start') {
-            const agent = ctx.agents.get(sessionId), local = Promise.withResolvers()
-            const fallback = ctx.on('user-questions/request', (request, next) =>
-              request.agent === agent && request.questions?.[0]?.id === 'legacy' ? local.promise : next(),
-              { global: true, prepend: true })
-            const adapter = host().adapter
-            adapter.config.enableOpenQuestionBroker = true
-            await adapter.open()
-            const pending = ctx.userQuestions.ask({ agent, questions: [{ id: 'legacy', question: 'Fixture legacy' }] })
-            pending.catch(() => {})
-            questionRuns.set(sessionId, { pending, local, fallback })
-            await new Promise(resolve => setImmediate(resolve))
-            return { started: true }
-          }
-          if (method === 'question-mixed-observe') {
-            const page = await host().adapter.listQuestionPage(sessionId)
-            return { ids: page.batches.map(batch => batch.questions?.[0]?.id ?? '') }
-          }
-          if (method === 'question-mixed-release') {
-            const run = questionRuns.get(sessionId)
-            run.local.resolve({ answers: [{ id: 'legacy', selected: [] }] })
-            await run.pending
-            run.fallback()
-            questionRuns.delete(sessionId)
-            return { released: true }
-          }
           if (method === 'question-start-remote-fixture') {
             const agent = ctx.agents.get(sessionId)
             // Cases that must survive the Access request-deadline fallback ask

@@ -60,11 +60,13 @@ export function createQuestions(ctx, controller) {
   }
 
   const open = new Map()
+  const timedOut = new WeakMap()
   const inventories = new Map()
   const pendingAnswers = new WeakMap()
   const owners = new WeakMap()
   const epoch = randomUUID()
   let closed = false
+  let nextOrder = 0
 
   function isRoot(agent) {
     return Boolean(agent && agents.get(agent.id) === agent && agents.roots().includes(agent))
@@ -112,6 +114,7 @@ export function createQuestions(ctx, controller) {
     request.signal = signal ? AbortSignal.any([signal, local.signal]) : local.signal
     const record = {
       agent, session, signal, timed: request.wait?.timed === true,
+      order: ++nextOrder,
       item: item(sessionId, callId, 'open', request.questions, id, id),
       remote, stop, completion, busy: false,
     }
@@ -131,6 +134,13 @@ export function createQuestions(ctx, controller) {
       return result.answer
     } finally {
       open.delete(id)
+      if (record.timed && signal?.reason?.code === 'ASK_TIMED_OUT') {
+        // The foreground handle retires on timeout, but the same native call
+        // keeps its position when the durable projection makes it continuable.
+        let positions = timedOut.get(session)
+        if (!positions) timedOut.set(session, positions = new Map())
+        positions.set(callId, record.order)
+      }
       signal?.removeEventListener('abort', abort)
       local.abort()
     }
@@ -146,27 +156,42 @@ export function createQuestions(ctx, controller) {
   }
 
   async function listSession(sessionId, signal, normalizeAdmission = false, onlyId) {
+    const previousSession = agents.get(sessionId)?.session
+    const observedTimeouts = new Map(timedOut.get(previousSession))
     const view = await projected(sessionId, signal)
     const captures = [...open.values()].filter(record => record.item.session_id === sessionId && owns(record))
     const agent = agents.get(sessionId)
     const owner = ownerId(agent)
+    const positions = timedOut.get(agent?.session)
+    if (positions && agent.session === previousSession) {
+      const activeCalls = new Set(view.active.map(question => question.callId))
+      for (const [callId, order] of observedTimeouts) {
+        if (!activeCalls.has(callId) && positions.get(callId) === order) positions.delete(callId)
+      }
+    }
     const queued = normalizeAdmission && owner !== null
       ? new Set([...agent.inbox.nextTurn, ...agent.inbox.nextStep]
         .filter(message => message.source?.kind === 'user-question-reply')
         .map(message => message.source.callId))
       : new Set()
-    const items = captures.map(record => record.item).filter(item => onlyId === undefined || item.question_id === onlyId)
+    const entries = captures
+      .filter(record => onlyId === undefined || record.item.question_id === onlyId)
+      .map(record => ({ order: record.order, value: record.item }))
     const calls = new Set(captures.map(record => record.item.call_id))
+    // Projection order is already stable. Calls carried into this runtime
+    // have no capture position and precede fresh local captures.
+    let order = 0
     for (const question of view.active) {
       if (calls.has(question.callId)) continue
       if (question.state === 'continued') {
+        order = Math.max(order, positions?.get(question.callId) ?? 0)
         const id = cursorFor(['continued', sessionId, question.callId])
         if (onlyId !== undefined && id !== onlyId) continue
         const state = queued.has(question.callId) ? 'reply_queued' : question.state
-        items.push(item(sessionId, question.callId, state, question.questions, owner, id))
+        entries.push({ order, value: item(sessionId, question.callId, state, question.questions, owner, id) })
       }
     }
-    return items
+    return entries.sort((left, right) => left.order - right.order).map(entry => entry.value)
   }
 
   // An observation stamp tracks the collection. Answer guards still bind
