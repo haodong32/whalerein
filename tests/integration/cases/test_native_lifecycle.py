@@ -26,8 +26,10 @@ def test_native_lifecycle_create_ready_reports_operation_contract(rust_scenario,
     assert scenario.model.calls == 0
 
 
-def test_native_lifecycle_missing_workspace_fails_before_native_call(scenario, paired_device):
+@pytest.mark.source_create_counter
+def test_native_lifecycle_missing_workspace_fails_before_native_call(rust_scenario, rust_paired_device):
     """A missing workspace is a definitive PREFLIGHT failure with no created identity."""
+    scenario, paired_device = rust_scenario, rust_paired_device
     before = len(paired_device.sessions(scenario.host))
     exit_code, envelopes = paired_device.invoke(
         "session", "create", "--host", scenario.host, "--workspace", "fixture-no-such-workspace", success=False
@@ -41,11 +43,14 @@ def test_native_lifecycle_missing_workspace_fails_before_native_call(scenario, p
     assert receipt.get("session_id", "") == ""
     assert len(paired_device.sessions(scenario.host)) == before
     assert "fixture-no-such-workspace" not in json.dumps(receipt)
-    assert scenario.model.calls == 0
+    assert scenario.native_sessions() == []
+    assert scenario.source_create_calls() == scenario.model.calls == 0
 
 
-def test_native_lifecycle_missing_preset_fails_before_native_call(scenario, paired_device):
+@pytest.mark.source_create_counter
+def test_native_lifecycle_missing_preset_fails_before_native_call(rust_scenario, rust_paired_device):
     """A missing preset is a definitive PREFLIGHT failure with no created identity."""
+    scenario, paired_device = rust_scenario, rust_paired_device
     before = len(paired_device.sessions(scenario.host))
     exit_code, envelopes = paired_device.invoke(
         "session", "create", "--host", scenario.host, "--preset", "fixture-nonexistent-preset", success=False
@@ -54,8 +59,12 @@ def test_native_lifecycle_missing_preset_fails_before_native_call(scenario, pair
     receipt = receipt_of(envelopes[-1])
     assert receipt["disposition"] == "FAILED"
     assert receipt["reason_code"] == "PRESET_NOT_FOUND"
+    assert receipt["phase"] == "PREFLIGHT" and receipt["retryable"] is True
     assert receipt.get("session_id", "") == ""
     assert len(paired_device.sessions(scenario.host)) == before
+    assert "fixture-nonexistent-preset" not in json.dumps(receipt)
+    assert scenario.native_sessions() == []
+    assert scenario.source_create_calls() == scenario.model.calls == 0
 
 
 def test_native_lifecycle_attach_failure_keeps_identity_with_warning(scenario, paired_device):

@@ -43,6 +43,8 @@ impl From<RpcFailure> for AdapterError {
             }
             RpcFailure::Remote(remote) if remote.code == -32014 => Self::Unauthorized,
             RpcFailure::Remote(remote) if remote.code == -32015 => Self::ResponseTooLarge,
+            RpcFailure::Remote(remote) if remote.code == -32016 => Self::CreateWorkspaceNotFound,
+            RpcFailure::Remote(remote) if remote.code == -32017 => Self::CreatePresetNotFound,
             RpcFailure::Remote(_) | RpcFailure::FrameLimit => Self::Protocol(error.to_string()),
             RpcFailure::Blocked => Self::AttachmentRejected(error.to_string()),
             _ => Self::Transport(error.to_string()),

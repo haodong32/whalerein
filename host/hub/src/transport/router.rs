@@ -2967,6 +2967,29 @@ impl HostRouter {
             }
         };
         self.record_operation_outcome(&metric_kind, outcome_for_receipt_state(receipt.state));
+        if is_create && receipt.state == ReceiptState::Rejected {
+            let reason = match receipt.detail.as_deref() {
+                Some("create_workspace_not_found") => Some("WORKSPACE_NOT_FOUND"),
+                Some("create_preset_not_found") => Some("PRESET_NOT_FOUND"),
+                _ => None,
+            };
+            if let Some(reason) = reason {
+                return Ok(ResponsePayload {
+                    payload: Some(response_payload::Payload::LifecycleReceipt(
+                        whalerein_proto::LifecycleReceipt {
+                            operation: "create".into(),
+                            disposition: whalerein_proto::LifecycleDisposition::Failed as i32,
+                            operation_id: receipt.operation_id.clone(),
+                            phase: "PREFLIGHT".into(),
+                            reason_code: reason.into(),
+                            retryable: true,
+                            ..Default::default()
+                        },
+                    )),
+                    ..Default::default()
+                });
+            }
+        }
         if is_fork {
             use whalerein_proto::LifecycleDisposition;
             let incomplete = match receipt.state {

@@ -125,7 +125,9 @@ def test_native_stream_prefix_and_fixed_cut(rust_scenario, rust_paired_device, r
     scenario.wait_for_idle(native)
     frozen, _ = public_cut_facts(device, session, first, messages=1)
     assert frozen == before
-    assert before < {item["message_id"] for item in device.history(session)["messages"]}
+    moving = public_history_page(device, session, messages=1)
+    current, _ = public_cut_facts(device, session, moving, messages=1)
+    assert before < current
 
 
 def test_native_cold_restart(rust_scenario, rust_paired_device, rust_session_id):

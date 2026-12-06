@@ -431,6 +431,10 @@ pub enum AdapterError {
     Unauthorized,
     #[error("source does not support this operation")]
     Unsupported,
+    #[error("create preflight could not find the workspace")]
+    CreateWorkspaceNotFound,
+    #[error("create preflight could not find the agent preset")]
+    CreatePresetNotFound,
     #[error("source rejected attachment: {0}")]
     AttachmentRejected(String),
     #[error("adapter failed: {0}")]

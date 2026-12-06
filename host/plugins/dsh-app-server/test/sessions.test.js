@@ -110,6 +110,33 @@ test('inventories sessions with a change-checked cursor and a bounded page', asy
   assert.ok(summary.next_cursor)
 })
 
+test('classifies missing placement only before native create dispatch', async () => {
+  let calls = 0
+  const services = {
+    workspaceRegistry: new Map(),
+    agentPresets: {
+      async resolve(preset) {
+        if (preset !== 'installed') throw Object.assign(new Error('Fixture preset'), { code: 'agent-preset/not-found' })
+      },
+    },
+    sessionController: {
+      async create() {
+        calls++
+        // The same label after the call entered does not prove preflight.
+        throw Object.assign(new Error('Fixture nested error'), { code: 'workspace/not-found' })
+      },
+    },
+  }
+  const api = createSessions({ get: service => services[service] })
+  const create = api.methods['session.create']
+  await assert.rejects(create({ workspace_id: 'missing' }, client()), { code: ERROR.CREATE_WORKSPACE_NOT_FOUND })
+  await assert.rejects(create({ preset: 'missing' }, client()), { code: ERROR.CREATE_PRESET_NOT_FOUND })
+  assert.equal(calls, 0)
+  await assert.rejects(create({ preset: 'installed' }, client()), { code: ERROR.UNAVAILABLE })
+  assert.equal(calls, 1)
+  api.close()
+})
+
 test('binds native create, fork, state, and fixed-cut chronological history', async () => {
   const { call, session, state, trace } = makeFixture()
   assert.deepEqual(await call('session.create', { cwd: '/fixture', preset: 'preset' }), {

@@ -22,6 +22,8 @@ export const ERROR = Object.freeze({
   LIMIT_EXCEEDED: -32013,
   UNAUTHORIZED: -32014,
   RESPONSE_TOO_LARGE: -32015,
+  CREATE_WORKSPACE_NOT_FOUND: -32016,
+  CREATE_PRESET_NOT_FOUND: -32017,
 })
 
 export class RpcError extends Error {

@@ -3418,6 +3418,12 @@ impl NativeCallOutcome {
             AdapterError::Unsupported => {
                 Self::Rejected(RejectCode::Unsupported, "unsupported by source".into())
             }
+            AdapterError::CreateWorkspaceNotFound => {
+                Self::Rejected(RejectCode::NotFound, "create_workspace_not_found".into())
+            }
+            AdapterError::CreatePresetNotFound => {
+                Self::Rejected(RejectCode::NotFound, "create_preset_not_found".into())
+            }
             AdapterError::AttachmentRejected(_) => {
                 Self::Rejected(RejectCode::ScopeDenied, "attachment was rejected".into())
             }
@@ -3857,6 +3863,7 @@ fn valid_answer(
 
 fn error_kind(error: &AdapterError) -> &'static str {
     match error {
+        AdapterError::CreateWorkspaceNotFound | AdapterError::CreatePresetNotFound => "not_found",
         AdapterError::Transport(_) => "transport",
         AdapterError::Protocol(_) => "protocol",
         AdapterError::Unsupported => "unsupported",

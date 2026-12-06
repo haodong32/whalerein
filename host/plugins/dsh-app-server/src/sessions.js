@@ -118,6 +118,23 @@ export function createSessions(ctx, { pendingQueueEnabled = true } = {}) {
     if (request.cwd !== undefined && request.workspaceId !== undefined) {
       throw rpcError(ERROR.INVALID_PARAMS, 'cwd and workspace_id are mutually exclusive')
     }
+    // Classify missing placement before calling create. The same native
+    // errors can occur inside attachment or preset setup after a write.
+    const workspaces = ctx.get?.('workspaceRegistry')
+    if (request.workspaceId !== undefined && typeof workspaces?.get === 'function' && !workspaces.get(request.workspaceId)) {
+      throw rpcError(ERROR.CREATE_WORKSPACE_NOT_FOUND, 'requested workspace not found')
+    }
+    const presets = ctx.get?.('agentPresets')
+    if (request.agentPreset !== undefined && typeof presets?.resolve === 'function') {
+      try {
+        await presets.resolve(request.agentPreset)
+      } catch (error) {
+        if (error?.code === 'agent-preset/not-found') {
+          throw rpcError(ERROR.CREATE_PRESET_NOT_FOUND, 'requested agent preset not found')
+        }
+        throw error
+      }
+    }
     // The controller only returns the chosen identity. Probe the inventory for
     // a preferred ID if visible so creation and reuse are distinguishable.
     const prior = request.sessionId && typeof controller.list === 'function'
