@@ -39,5 +39,5 @@ export function rpcError(code, message, data) {
 export const FENCED_METHODS = new Set([
   'session.create', 'session.fork', 'session.send', 'session.cancel',
   'session.wait', 'session.cancel_wait', 'model.select', 'queue.update',
-  'approval.decide', 'question.answer', 'question.cancel',
+  'approval.decide', 'question.answer', 'question.cancel', 'question.abort_answer',
 ])

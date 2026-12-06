@@ -2183,6 +2183,9 @@ impl HostRouter {
                 self.list_questions(device, list).await
             }
             request_payload::Payload::GetQuestion(get) => self.get_question(device, get).await,
+            request_payload::Payload::CancelQuestionAnswer(cancel) => {
+                self.cancel_question_answer(device, cancel)
+            }
             request_payload::Payload::GetApproval(get) => self.get_approval(device, get),
             other => match other {
                 request_payload::Payload::OpenAttachment(open) => {
@@ -2940,7 +2943,14 @@ impl HostRouter {
             target,
             kind,
             payload,
-            deadline_ms: 30_000,
+            deadline_ms: if is_answer {
+                request
+                    .expires_at_unix_ms
+                    .saturating_sub(crate::util::now_unix_ms())
+                    .clamp(1, 30_000) as u64
+            } else {
+                30_000
+            },
         };
         let receipt = match self.hub.dispatch(device, operation).await {
             Ok(receipt) => receipt,
@@ -4380,7 +4390,9 @@ fn direct_operation_kind(payload: &RequestPayload) -> Option<OperationKind> {
         P::WaitSession(_) => Some(OperationKind::Wait),
         P::ReadWaitState(_) => Some(OperationKind::ReadState),
         P::ListApprovals(_) | P::GetApproval(_) => Some(OperationKind::Approve),
-        P::ListQuestions(_) | P::GetQuestion(_) => Some(OperationKind::AnswerQuestion),
+        P::ListQuestions(_) | P::GetQuestion(_) | P::CancelQuestionAnswer(_) => {
+            Some(OperationKind::AnswerQuestion)
+        }
         P::OpenAttachment(_) => Some(OperationKind::AttachmentOpen),
         _ => None,
     }

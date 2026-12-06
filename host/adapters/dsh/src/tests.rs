@@ -1347,7 +1347,7 @@ async fn native_question_batches_keep_order_and_verify_admission() {
     ];
     assert!(matches!(
         connection
-            .answer_question_batch(batch, &answers)
+            .answer_question_batch(batch, &answers, None)
             .await
             .unwrap(),
         ExecutionOutcome::Confirmed(_)
@@ -1356,7 +1356,7 @@ async fn native_question_batches_keep_order_and_verify_admission() {
     already_queued.phase = NativeQuestionPhase::ReplyQueued;
     assert!(matches!(
         connection
-            .answer_question_batch(&already_queued, &answers)
+            .answer_question_batch(&already_queued, &answers, None)
             .await
             .unwrap(),
         ExecutionOutcome::Rejected {

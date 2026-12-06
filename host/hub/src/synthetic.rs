@@ -847,6 +847,7 @@ impl AgentConnection for SyntheticConnection {
         &self,
         batch: &crate::question::NativeQuestionBatch,
         answers: &[crate::question::BatchAnswerItem],
+        _cancel: Option<tokio::sync::oneshot::Receiver<()>>,
     ) -> Result<ExecutionOutcome, AdapterError> {
         match answers
             .first()

@@ -284,12 +284,17 @@ pub trait AgentConnection: Send + Sync {
         Err(AdapterError::Unsupported)
     }
 
+    fn supports_question_answer_cancellation(&self) -> bool {
+        false
+    }
+
     /// Settle the guarded batch in one source call. A continued reply can
     /// confirm admission without waiting for the Agent to finish its turn.
     async fn answer_question_batch(
         &self,
         _batch: &crate::question::NativeQuestionBatch,
         _answers: &[crate::question::BatchAnswerItem],
+        _cancel: Option<tokio::sync::oneshot::Receiver<()>>,
     ) -> Result<crate::types::ExecutionOutcome, AdapterError> {
         Err(AdapterError::Unsupported)
     }

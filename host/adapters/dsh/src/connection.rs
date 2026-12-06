@@ -42,6 +42,40 @@ pub struct DshConnection {
     attachments: Mutex<HashMap<String, Attachment>>,
 }
 
+/// Dropping a Host command at its deadline must release the native claim
+/// even when its normal cancellation branch can no longer be polled.
+struct OpenAnswerRpc {
+    transport: Arc<Transport>,
+    abort: Option<Value>,
+}
+
+impl OpenAnswerRpc {
+    async fn cancel(&mut self) {
+        if let Some(params) = self.abort.take() {
+            Self::abort_on(&self.transport, params).await;
+        }
+    }
+
+    async fn abort_on(transport: &Transport, params: Value) {
+        let _ = tokio::time::timeout(
+            Duration::from_millis(250),
+            transport.request("question.abort_answer", params),
+        )
+        .await;
+    }
+}
+
+impl Drop for OpenAnswerRpc {
+    fn drop(&mut self) {
+        if let (Some(params), Ok(runtime)) =
+            (self.abort.take(), tokio::runtime::Handle::try_current())
+        {
+            let transport = Arc::clone(&self.transport);
+            runtime.spawn(async move { Self::abort_on(&transport, params).await });
+        }
+    }
+}
+
 impl Drop for DshConnection {
     fn drop(&mut self) {
         self.rpc.close();
@@ -838,10 +872,15 @@ impl AgentConnection for DshConnection {
         Ok(NativeQuestionInventory { stamp, batches })
     }
 
+    fn supports_question_answer_cancellation(&self) -> bool {
+        self.hello.supports("question.abort_answer")
+    }
+
     async fn answer_question_batch(
         &self,
         batch: &NativeQuestionBatch,
         answers: &[BatchAnswerItem],
+        cancel: Option<tokio::sync::oneshot::Receiver<()>>,
     ) -> Result<ExecutionOutcome, AdapterError> {
         let expected = match batch.phase {
             NativeQuestionPhase::Open => "confirmed",
@@ -853,17 +892,35 @@ impl AgentConnection for DshConnection {
                 ))
             }
         };
-        let value = match self
-            .mutate(
-                "question.answer",
-                json!({
-                    "question_id": batch.native_id, "guard": batch.native_guard,
-                    "answer": { "answers": answers }, "admission_receipt": true,
-                "preserve_native_selection": true,
-                }),
-            )
-            .await
-        {
+        let mut params = json!({
+            "question_id": batch.native_id, "guard": batch.native_guard,
+            "answer": { "answers": answers }, "admission_receipt": true,
+            "preserve_native_selection": true,
+        });
+        let result = if let Some(cancel) = cancel {
+            let token = hex::encode(whalerein_hub::util::random_bytes(16));
+            params["answer_id"] = json!(token);
+            let mut active = OpenAnswerRpc {
+                transport: Arc::clone(&self.rpc),
+                abort: Some(self.fenced(json!({ "answer_id": token }))),
+            };
+            tokio::select! {
+                biased;
+                _ = cancel => {
+                    active.cancel().await;
+                    return Ok(uncertain("question answer was cancelled"));
+                }
+                outcome = self.mutate("question.answer", params) => {
+                    if !matches!(outcome, Err(ExecutionOutcome::Unknown { .. })) {
+                        active.abort = None;
+                    }
+                    outcome
+                }
+            }
+        } else {
+            self.mutate("question.answer", params).await
+        };
+        let value = match result {
             Ok(value) => value,
             Err(outcome) => return Ok(outcome),
         };

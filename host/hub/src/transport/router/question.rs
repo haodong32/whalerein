@@ -12,6 +12,32 @@ use whalerein_proto::{
 };
 
 impl HostRouter {
+    pub(super) fn cancel_question_answer(
+        &self,
+        device: &DeviceId,
+        request: whalerein_proto::CancelQuestionAnswer,
+    ) -> Result<ResponsePayload, (ErrorCode, String)> {
+        let session = parse_session(request.session_id)?;
+        if request.command_id.is_empty() || request.command_id.len() > 128 {
+            return Err((
+                ErrorCode::InvalidArgument,
+                "invalid question command id".into(),
+            ));
+        }
+        let cancellation_requested = self
+            .hub
+            .cancel_question_answer(device, &session, &request.command_id)
+            .map_err(hub_error)?;
+        Ok(ResponsePayload {
+            payload: Some(response_payload::Payload::QuestionCancelReceipt(
+                whalerein_proto::QuestionCancelReceipt {
+                    cancellation_requested,
+                },
+            )),
+            ..Default::default()
+        })
+    }
+
     pub(super) async fn list_questions(
         &self,
         device: &DeviceId,

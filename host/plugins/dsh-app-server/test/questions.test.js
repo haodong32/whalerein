@@ -39,7 +39,7 @@ function setup() {
   })
   return {
     ...app, questions, agent, answer, view, controller, timers, scope, userQuestions,
-    call: (method, params = {}) => app.methods[method](params, client),
+    call: (method, params = {}, peer = client) => app.methods[method](params, peer),
     capture: (options, next = () => new Promise(() => {})) => scope.capture({ agent, questions, ...options }, next),
     list: async params => (await app.methods['question.list'](params ?? session, client)).items,
   }
@@ -207,5 +207,41 @@ test('the native selection option preserves ordinary labels and still checks app
   }), { code: ERROR.INVALID_PARAMS })
   await call('question.answer', { ...decision, answer: { answers: [{ id: questions[0].id, selected: ['One'] }] } })
   await approval
+  close()
+})
+
+test('aborting an open answer releases its claim and leaves the original question active', async () => {
+  const { answer, call, capture, close, list, timers, userQuestions, view } = setup()
+  const entered = Promise.withResolvers()
+  const original = userQuestions.attachWait
+  userQuestions.attachWait = async function * (_agent, _callId, signal) {
+    timers.claims++
+    entered.resolve()
+    try {
+      await new Promise((_, reject) => signal.addEventListener('abort', () => reject(signal.reason), { once: true }))
+    } finally {
+      timers.claims--
+    }
+  }
+  const question = capture({ wait: { timed: true, callId: 'held' } }).then(value => {
+    view.settled.push({ callId: 'held', answers: value.answers })
+    return value
+  })
+  const [item] = await list()
+  const params = { ...item, answer, answer_id: 'fixture-answer' }
+  const failed = assert.rejects(call('question.answer', params), { code: ERROR.UNAVAILABLE })
+  await entered.promise
+  assert.equal(timers.claims, 1)
+  const foreign = { signal: new AbortController().signal }
+  assert.deepEqual(await call('question.abort_answer', params, foreign), { outcome: 'not_pending' })
+  assert.deepEqual(await call('question.abort_answer', params), { outcome: 'cancelled' })
+  await failed
+  assert.equal(timers.claims, 0)
+  assert.deepEqual(await list(), [item])
+  assert.deepEqual(await call('question.abort_answer', params), { outcome: 'not_pending' })
+
+  userQuestions.attachWait = original
+  assert.deepEqual(await call('question.answer', params), { outcome: 'confirmed' })
+  assert.deepEqual(await question, answer)
   close()
 })

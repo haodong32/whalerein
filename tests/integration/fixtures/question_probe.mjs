@@ -21,10 +21,33 @@ export function apply(ctx) {
   const attachWait = ctx.userQuestions.attachWait;
   const stop = new AbortController();
   const requests = new WeakMap();
-  ctx.userQuestions.attachWait = function (agent, ...args) {
+  function waitForCancellation(signal) {
+    signal.throwIfAborted();
+    return new Promise((_, reject) => {
+      signal.addEventListener('abort', () => reject(signal.reason), { once: true });
+    });
+  }
+
+  ctx.userQuestions.attachWait = function (agent, callId, signal) {
     const facts = requests.get(agent);
     if (facts) facts.nativeClaims++;
-    return attachWait.call(this, agent, ...args);
+    const iterator = attachWait.call(this, agent, callId, signal);
+    const held = marker + '.claim-held';
+    if (!facts || !existsSync(marker + '.hold-claim')) return iterator;
+    // Hold only after taking the actual native claim, so a cancelled remote
+    // command has to release the source's waiter.
+    return (async function* () {
+      try {
+        const first = await iterator.next();
+        if (first.done) return;
+        writeFileSync(held, '', { mode: 0o600 });
+        await waitForCancellation(signal);
+        yield first.value;
+      } finally {
+        if (existsSync(held)) unlinkSync(held);
+        await iterator.return?.();
+      }
+    })();
   };
   const dispose = ctx.on('user-questions/request', (request, next) => {
     const facts = requests.get(request.agent);
@@ -56,7 +79,7 @@ export function apply(ctx) {
     }
     const kindFile = marker + '.ask';
     if (existsSync(kindFile)) {
-      const { kind, shape, prompts, expected } = JSON.parse(readFileSync(kindFile, 'utf8'));
+      const { kind, shape, prompts, expected, timed } = JSON.parse(readFileSync(kindFile, 'utf8'));
       unlinkSync(kindFile);
       const agent = ctx.agents.get(args[0].sessionId);
       const facts = { shape, firstId: prompts?.[0]?.id ?? 'fixture-context', localCalls: 0, localAborted: 0, nativeClaims: 0 };
@@ -90,10 +113,9 @@ export function apply(ctx) {
         question.options = [{ label: 'Yes' }, { label: 'No' }];
         question.intent = shape === 'approval-custom' ? { kind: 'approval', approve: 'Yes', reject: 'No' } : undefined;
       }
-      void ctx.userQuestions.ask({ agent, signal: stop.signal, questions: prompts ?? [question] }).then(
-        result => complete(result.answers),
-        () => complete(),
-      );
+      const request = { agent, signal: stop.signal, questions: prompts ?? [question] };
+      const pending = timed ? ctx.userQuestions.askTimed(request, 'fixture-timed-answer', 60_000) : ctx.userQuestions.ask(request);
+      void pending.then(result => complete(result.answers), () => complete());
     }
     return state.apply(this, args);
   };

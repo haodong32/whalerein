@@ -450,6 +450,7 @@ pub struct Hub {
     authority_changes: tokio::sync::broadcast::Sender<()>,
     closed: AtomicBool,
     agent_changes: tokio::sync::broadcast::Sender<String>,
+    open_answers: question::OpenAnswers,
 }
 
 impl fmt::Debug for Hub {
@@ -508,6 +509,7 @@ impl Hub {
             authority_changes: tokio::sync::broadcast::channel(1).0,
             closed: AtomicBool::new(false),
             agent_changes: tokio::sync::broadcast::channel(32).0,
+            open_answers: question::OpenAnswers::default(),
         }))
     }
 
@@ -552,6 +554,7 @@ impl Hub {
                 .as_ref()
                 .map(|previous| self.registry.mark_all_offline(&previous.authority))
                 .transpose();
+            self.open_answers.cancel_where(|_| true);
             let _ = self.authority_changes.send(());
             offline?;
         }
@@ -1701,6 +1704,7 @@ impl Hub {
         let binding = self.authority.require()?;
         let revoked = self.grants.revoke(&binding, grant_id, reason)?;
         if revoked {
+            self.open_answers.cancel_where(|key| key.grant == grant_id);
             if let Some(grant) = self
                 .store
                 .grant_by_id(binding.authority.as_str(), grant_id)?
@@ -1998,6 +2002,7 @@ impl Hub {
                     &resolved.instance,
                     session,
                     &attached,
+                    &operation.operation_id,
                     answer,
                 );
                 tokio::time::timeout(deadline, call)
@@ -2035,6 +2040,7 @@ impl Hub {
         if self.closed.swap(true, Ordering::SeqCst) {
             return;
         }
+        self.open_answers.cancel_where(|_| true);
         self.registry.clear_live();
         if let Some(binding) = self.authority.current() {
             let _ = self.registry.mark_all_offline(&binding.authority);

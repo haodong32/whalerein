@@ -58,6 +58,7 @@ export function createQuestions(ctx, controller) {
 
   const open = new Map()
   const inventories = new Map()
+  const pendingAnswers = new WeakMap()
   const owners = new WeakMap()
   const epoch = randomUUID()
   let closed = false
@@ -202,6 +203,20 @@ export function createQuestions(ctx, controller) {
     return { availability: 'available', items, stamp: stamp(JSON.stringify([params.session_id ?? null, normalizeAdmission]), items) }
   }
 
+  function answerToken(params) {
+    const token = requiredString(params.answer_id, 'answer_id')
+    if (Buffer.byteLength(token) > 128) throw rpcError(ERROR.INVALID_PARAMS, 'answer id is too long')
+    return token
+  }
+
+  function abortAnswer(params, client) {
+    const token = answerToken(params)
+    const controller = pendingAnswers.get(client)?.get(token)
+    if (!controller || controller.signal.aborted) return { outcome: 'not_pending' }
+    controller.abort()
+    return { outcome: 'cancelled' }
+  }
+
   async function resolve(params, client, cancel) {
     const id = requiredString(params.question_id, 'question_id')
     const guard = requiredString(params.guard, 'guard')
@@ -215,24 +230,38 @@ export function createQuestions(ctx, controller) {
       if (guard !== record.item.guard) throw rpcError(ERROR.GUARD_MISMATCH, 'question guard changed')
       const answer = cancel ? null : validateAnswer(record.item.questions, params.answer, preserveNativeSelection)
       const claim = new AbortController()
+      const token = params.answer_id === undefined || cancel ? null : answerToken(params)
+      let pending = pendingAnswers.get(client)
+      if (token !== null) {
+        if (!pending) pendingAnswers.set(client, pending = new Map())
+        if (pending.has(token)) throw rpcError(ERROR.GUARD_MISMATCH, 'answer id is already in use')
+        pending.set(token, claim)
+      }
       const signal = callSignal(client, claim)
       let iterator
       record.busy = true
       try {
         if (record.timed) {
           iterator = service.attachWait(record.agent, record.item.call_id, signal)
-          if ((await iterator.next()).done) return { outcome: 'already_resolved' }
+          const frame = await iterator.next()
+          signal.throwIfAborted()
+          if (frame.done) return { outcome: 'already_resolved' }
         }
         signal.throwIfAborted()
         if (open.get(id) !== record || !owns(record)) return { outcome: 'already_resolved' }
+        if (token !== null) pending.delete(token)
         record.remote.resolve(cancel
           ? { kind: 'remote', error: nativeCancellation() }
           : { kind: 'remote', answer })
         if (await record.completion.promise !== 'remote') return { outcome: 'already_resolved' }
       } finally {
         claim.abort()
-        await iterator?.return?.()
-        record.busy = false
+        try {
+          await iterator?.return?.()
+        } finally {
+          record.busy = false
+          if (token !== null && pending.get(token) === claim) pending.delete(token)
+        }
       }
       if (cancel) return { outcome: 'cancelled' }
       if (!record.timed) return { outcome: 'confirmed' }
@@ -289,6 +318,7 @@ export function createQuestions(ctx, controller) {
       'question.list': list,
       'question.answer': (params, client) => resolve(params, client, false),
       'question.cancel': (params, client) => resolve(params, client, true),
+      'question.abort_answer': abortAnswer,
     },
     close() {
       closed = true

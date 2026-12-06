@@ -6,6 +6,48 @@ use crate::question::{
     QuestionAnswerPhase, QuestionCommandReceipt,
 };
 
+use tokio::sync::oneshot;
+
+#[derive(Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub(super) struct OpenAnswerKey {
+    authority: String,
+    pub grant: String,
+    session: String,
+    command: String,
+}
+
+#[derive(Default)]
+pub(super) struct OpenAnswers(Mutex<BTreeMap<OpenAnswerKey, oneshot::Sender<()>>>);
+
+impl OpenAnswers {
+    fn entries(&self) -> std::sync::MutexGuard<'_, BTreeMap<OpenAnswerKey, oneshot::Sender<()>>> {
+        self.0
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    pub fn cancel_where(&self, matches: impl Fn(&OpenAnswerKey) -> bool) {
+        self.entries().retain(|key, _| !matches(key));
+    }
+
+    fn track(&self, key: OpenAnswerKey) -> (OpenAnswer<'_>, oneshot::Receiver<()>) {
+        let (send, receive) = oneshot::channel();
+        self.entries().insert(key.clone(), send);
+        (OpenAnswer { owner: self, key }, receive)
+    }
+}
+
+struct OpenAnswer<'a> {
+    owner: &'a OpenAnswers,
+    key: OpenAnswerKey,
+}
+
+impl Drop for OpenAnswer<'_> {
+    fn drop(&mut self) {
+        self.owner.entries().remove(&self.key);
+    }
+}
+
 pub(crate) struct RoutedQuestionInventory {
     authority: String,
     scope: QuestionScope,
@@ -144,6 +186,27 @@ impl Hub {
 }
 
 impl Hub {
+    pub(crate) fn cancel_question_answer(
+        &self,
+        device: &DeviceId,
+        session: &PublicSessionId,
+        command: &str,
+    ) -> HubResult<bool> {
+        self.ensure_open()?;
+        let binding = self.authority.require()?;
+        let grant = self.grants.authenticate(&binding, device)?;
+        if !grant.rights.allows(crate::types::Right::Approve) {
+            return Err(HubError::RightDenied);
+        }
+        let key = OpenAnswerKey {
+            authority: binding.authority.as_str().into(),
+            grant: grant.grant_id,
+            session: session.as_str().into(),
+            command: command.into(),
+        };
+        Ok(self.open_answers.entries().remove(&key).is_some())
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub(super) async fn answer_batch(
         &self,
@@ -153,6 +216,7 @@ impl Hub {
         instance: &InstanceRow,
         session: &SessionRow,
         attached: &AttachedInstance,
+        command: &str,
         answer: &BatchAnswer,
     ) -> NativeCallOutcome {
         if !attached.connection.supports_question_batches() {
@@ -223,9 +287,35 @@ impl Hub {
         {
             return NativeCallOutcome::Rejected(RejectCode::StaleTarget, "stale_target".into());
         }
+        let (_open, cancelled) = if batch.phase == NativeQuestionPhase::Open
+            && attached.connection.supports_question_answer_cancellation()
+        {
+            let key = OpenAnswerKey {
+                authority: binding.authority.as_str().into(),
+                grant: grant.grant_id.clone(),
+                session: session.public_id.clone(),
+                command: command.into(),
+            };
+            let (entry, receiver) = self.open_answers.track(key);
+            // Close the gap between the first grant check and registration.
+            if self.authority.require().ok().as_ref() != Some(binding)
+                || self
+                    .grants
+                    .authenticate(binding, device)
+                    .ok()
+                    .as_ref()
+                    .map(|current| &current.grant_id)
+                    != Some(&grant.grant_id)
+            {
+                return NativeCallOutcome::Rejected(RejectCode::StaleTarget, "stale_target".into());
+            }
+            (Some(entry), Some(receiver))
+        } else {
+            (None, None)
+        };
         match attached
             .connection
-            .answer_question_batch(batch, &answer.answers)
+            .answer_question_batch(batch, &answer.answers, cancelled)
             .await
         {
             Ok(crate::ExecutionOutcome::Confirmed(_)) => {
