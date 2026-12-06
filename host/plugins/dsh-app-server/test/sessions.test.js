@@ -137,6 +137,20 @@ test('classifies missing placement only before native create dispatch', async ()
   api.close()
 })
 
+test('resumes a reverse projection at an exclusive position without moving its cut', async () => {
+  const { call, session, trace, capabilities } = makeFixture()
+  assert.ok(capabilities.includes('session.history_before_seq'))
+  const params = { ...session, through_seq: 9, before_seq: 8, limit: 1 }
+  const page = await call('session.history', params)
+  assert.equal(page.head_seq, 9)
+  assert.deepEqual(page.events.map(event => event.seq), [7])
+  assert.equal(trace.at(-1)[1].beforeSeq, 8)
+  assert.equal(trace.at(-1)[1].throughSeq, 9)
+  await assert.rejects(call('session.history', { ...session, before_seq: 8 }), { code: ERROR.INVALID_PARAMS })
+  await assert.rejects(call('session.history', { ...params, before_seq: 11 }), { code: ERROR.INVALID_PARAMS })
+  await assert.rejects(call('session.history', { ...params, after_seq: 4 }), { code: ERROR.INVALID_PARAMS })
+})
+
 test('binds native create, fork, state, and fixed-cut chronological history', async () => {
   const { call, session, state, trace } = makeFixture()
   assert.deepEqual(await call('session.create', { cwd: '/fixture', preset: 'preset' }), {

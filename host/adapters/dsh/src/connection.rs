@@ -1,5 +1,6 @@
 //! Map Hub operations onto a single initialized DSH App Server connection.
 
+mod history;
 mod message_reply;
 mod question_content;
 
@@ -31,9 +32,9 @@ use whalerein_hub::question::{
 use crate::discovery::Instance;
 use crate::events::{content_blocks, live_from_native_frame, Projection};
 use crate::protocol::{
-    ApprovalItem, HistoryResult, Initialize, Notification, QuestionItem, WireModelCatalog,
-    WireModelSelection, WireQueuedItem, WireSessionEvent, WireSessionList, WireSessionState,
-    WireSessionSummary, WireWaitResult, WireWaitState,
+    ApprovalItem, Initialize, Notification, QuestionItem, WireModelCatalog, WireModelSelection,
+    WireQueuedItem, WireSessionEvent, WireSessionList, WireSessionState, WireSessionSummary,
+    WireWaitResult, WireWaitState,
 };
 use crate::transport::{RpcFailure, Transport};
 
@@ -561,47 +562,7 @@ impl AgentConnection for DshConnection {
         cut: Option<HistoryCursor>,
         limit: usize,
     ) -> Result<HistoryPage, AdapterError> {
-        let mut params = json!({"session_id": session.0, "limit": limit.clamp(1, 500)});
-        if let Some(cut) =
-            cut.filter(|cut| !matches!(cut.0.as_str(), "history-start" | "history-end"))
-        {
-            let sequence: i64 = cut
-                .0
-                .strip_prefix("seq:")
-                .and_then(|value| value.parse().ok())
-                .ok_or_else(|| AdapterError::Protocol("invalid DSH history cut".into()))?;
-            params["through_seq"] = json!(sequence);
-        }
-        if let Some(cursor) = cursor {
-            let forward = self.hello.supports("session.history_forward");
-            if forward && cursor.0 == "history-start" {
-                params["after_seq"] = json!(-1);
-            } else if forward && cursor.0.starts_with("seq:") {
-                let sequence = cursor.0[4..]
-                    .parse::<i64>()
-                    .map_err(|_| AdapterError::Protocol("invalid DSH history position".into()))?;
-                params["after_seq"] = json!(sequence);
-            } else if !matches!(cursor.0.as_str(), "history-start" | "history-end") {
-                params["cursor"] = json!(cursor.0);
-            }
-        }
-        let page: HistoryResult = self.call("session.history", params).await?;
-        let mut projection = Projection::default();
-        if page.has_more && page.next_cursor.is_none() {
-            return Err(AdapterError::Protocol(
-                "DSH history did not provide a continuation".into(),
-            ));
-        }
-        Ok(HistoryPage {
-            head_cursor: page.head_seq.map(history_cursor),
-            messages: page
-                .events
-                .iter()
-                .flat_map(|event| projection.messages(event))
-                .collect(),
-            next_cursor: page.next_cursor.map(HistoryCursor),
-            complete: !page.has_more,
-        })
+        self.history_at(session, cursor, cut, limit).await
     }
 
     async fn read_message_reply(

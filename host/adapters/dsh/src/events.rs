@@ -52,13 +52,15 @@ impl Projection {
         if event.kind == "step/end" || event.kind == "turn/end" {
             let turn = event.data.get("turn").and_then(Value::as_u64);
             let step = event.data.get("step").and_then(Value::as_u64);
-            let cancelled: Vec<String> = self
+            let mut cancelled: Vec<String> = self
                 .retries
                 .iter()
                 .filter(|(_, retry)| !retry.started && retry.turn == turn)
                 .filter(|(_, retry)| event.kind == "turn/end" || retry.step == step)
                 .map(|(id, _)| id.clone())
                 .collect();
+            // A reverse page can resume within one settlement event.
+            cancelled.sort_unstable();
             for id in cancelled {
                 self.retries.remove(&id);
                 out.push(HistoryMessage {

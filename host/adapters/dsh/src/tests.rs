@@ -184,7 +184,7 @@ impl TestHome {
             "profile": "work", "profile_id": PROFILE_ID, "profile_dir": self.profile,
             "dsh_home": self.home, "incarnation_id": incarnation,
             "capabilities": [
-                "session.list", "session.create", "session.history", "session.history_forward", "session.state", "session.watch",
+                "session.list", "session.create", "session.history", "session.history_forward", "session.history_before_seq", "session.state", "session.watch",
                 "session.send", "session.cancel", "session.fork", "session.wait", "session.wait_state",
                 "session.cancel_wait", "session.wait_ids", "model.read", "model.list", "model.select", "queue.read",
                 "queue.update", "question.list", "question.answer", "question.cancel",
@@ -292,6 +292,22 @@ async fn serve_client(socket: impl AsyncRead + AsyncWrite + Unpin, hello: Value)
                 } else {
                     json!({"state":{"active":true,"running":true,"turnId":"2"}})
                 }
+            }
+            "session.history" if params["session_id"] == "projected-history" => {
+                let all = [
+                    json!({"type":"user/message","seq":1,"data":{"id":"m1","source":{"kind":"user"},"content":[{"type":"text","text":"fixture"}]}}),
+                    json!({"type":"user/message","seq":2,"data":{"source":{"kind":"time-context"}}}),
+                    json!({"type":"assistant/message","seq":3,"data":{"message":{"id":"m3","content":[{"type":"text","text":"fixture"}]}}}),
+                ];
+                let before = params["before_seq"].as_i64().unwrap_or(4);
+                if before < 4 {
+                    assert_eq!(params["through_seq"], 3);
+                }
+                let events: Vec<_> = all
+                    .into_iter()
+                    .filter(|event| event["seq"].as_i64().unwrap() < before)
+                    .collect();
+                json!({"events":events,"head_seq":3,"has_more":false})
             }
             "session.history" if params["session_id"] == "forward-history" => {
                 assert_eq!(params["after_seq"], 1);
@@ -1093,6 +1109,46 @@ async fn recovered_reply_uses_a_fixed_history_continuation() {
             .await,
         Err(AdapterError::Protocol(_))
     ));
+    server.abort();
+}
+
+#[tokio::test]
+async fn projected_history_resumes_before_the_first_retained_row() {
+    let home = TestHome::new();
+    let server = home.serve(INCARNATION);
+    let adapter = home.adapter();
+    let row = adapter.discover().await.unwrap().remove(0);
+    let connection = adapter.attach(&row).await.unwrap().connection;
+    let session = NativeSessionId("projected-history".into());
+    let first = connection.read_history(&session, None, 2).await.unwrap();
+    assert!(!first.complete);
+    assert_eq!(
+        first
+            .messages
+            .iter()
+            .map(|message| message.message_id.as_str())
+            .collect::<Vec<_>>(),
+        ["context-2", "m3"]
+    );
+    let cursor = first.next_cursor.unwrap();
+    assert!(matches!(
+        connection
+            .read_history_at(
+                &session,
+                Some(cursor.clone()),
+                Some(HistoryCursor("seq:4".into())),
+                2
+            )
+            .await,
+        Err(AdapterError::Protocol(_))
+    ));
+    let second = connection
+        .read_history(&session, Some(cursor), 2)
+        .await
+        .unwrap();
+    assert!(second.complete && second.next_cursor.is_none());
+    assert_eq!(second.head_cursor, Some(HistoryCursor("seq:3".into())));
+    assert_eq!(second.messages[0].message_id, "m1");
     server.abort();
 }
 

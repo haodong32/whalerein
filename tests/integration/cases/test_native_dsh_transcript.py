@@ -280,7 +280,7 @@ def test_w8_fixed_cut_history_beyond_former_tail(rust_scenario, rust_paired_devi
     assert first["records"] > 0 and first["newest"] == cut and cut > 5_000
     # The 5,000-event check includes tool and control records. Request fewer
     # visible messages than there are user turns to force a public continuation.
-    page_messages = 10
+    page_messages = 50
     cli_first = public_history_page(device, session, messages=page_messages)
     assert cli_first["source"] == "online"
     assert cli_first["messages"]

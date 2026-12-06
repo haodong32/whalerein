@@ -169,8 +169,8 @@ export function createSessions(ctx, { pendingQueueEnabled = true } = {}) {
     let throughSeq = optionalNumber(params.through_seq, 'history cut', { min: -1 })
     if (params.after_seq !== undefined) {
       const afterSeq = optionalNumber(params.after_seq, 'after_seq', { min: -1 })
-      if (params.cursor !== undefined) {
-        throw rpcError(ERROR.INVALID_PARAMS, 'forward history cannot use an older-page cursor')
+      if (params.cursor !== undefined || params.before_seq !== undefined) {
+        throw rpcError(ERROR.INVALID_PARAMS, 'forward history cannot use an older-page position')
       }
       // Native history reads backwards. Bound the native cut by the number
       // of sequence positions to recover so a dense range cannot omit its
@@ -190,7 +190,10 @@ export function createSessions(ctx, { pendingQueueEnabled = true } = {}) {
         has_more: end < head,
       }
     }
-    let beforeSeq
+    let beforeSeq = optionalNumber(params.before_seq, 'before_seq')
+    if (beforeSeq !== undefined && (params.cursor !== undefined || throughSeq === undefined || beforeSeq > throughSeq + 1)) {
+      throw rpcError(ERROR.INVALID_PARAMS, 'invalid history window')
+    }
     // Keep the original native cut on continuation so new events cannot move
     // older entries between pages while the client is reading backwards.
     if (params.cursor !== undefined) {
@@ -434,7 +437,7 @@ export function createSessions(ctx, { pendingQueueEnabled = true } = {}) {
   const capabilities = ['session', 'model', 'queue', 'question'].filter(group =>
     registered.some(method => method.startsWith(`${group}.`)))
   if (methods['session.wait']) capabilities.push('session.wait_ids')
-  if (methods['session.history']) capabilities.push('session.history_forward')
+  if (methods['session.history']) capabilities.push('session.history_forward', 'session.history_before_seq')
   if (methods['question.answer']) capabilities.push('question.answer_admission', 'question.list_stamp')
   const live = Boolean(methods['session.watch'])
   return {
