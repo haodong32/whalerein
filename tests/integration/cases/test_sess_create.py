@@ -1,6 +1,8 @@
 """Session creation and fork pre-submission contracts and the child location."""
 
 import concurrent.futures
+import json
+from hashlib import sha256
 
 import pytest
 
@@ -37,47 +39,76 @@ def test_fork_reports_the_child_working_directory(scenario, paired_device, sessi
 @pytest.mark.description(
     "When a running source has no completed turn, session-fork reports a non-retryable FAILED lifecycle and creates no child."
 )
-def test_fork_without_a_completed_turn_is_a_proven_failure(scenario, paired_device, session_id):
-    """FAILED is distinguishable from UNKNOWN so an automatic retry stays unsafe."""
-    before = {row["session_id"] for row in paired_device.sessions(scenario.host)}
-    code, values = paired_device.invoke('session', 'fork', session_id, success=False)
-    assert code != 0
-    receipt = values[-1]["data"]["lifecycle_receipt"]
-    assert receipt["operation"] == "fork"
-    assert receipt["disposition"] == "FAILED"
-    assert receipt["reason_code"]
-    assert receipt.get("session_id") in (None, "")
-    assert {row["session_id"] for row in paired_device.sessions(scenario.host)} == before
+def test_fork_without_a_completed_turn_is_a_proven_failure(rust_scenario, rust_paired_device, rust_session_id):
+    """A running native parent with no committed turn cannot be forked."""
+    scenario, device, session = rust_scenario, rust_paired_device, rust_session_id
+    native = scenario.only_native_session()
+    scenario.model.plan(hold=True)
+    try:
+        device.send_confirmed(session, "synthetic unfinished parent", delivery="start-if-idle")
+        assert scenario.model.started.wait(timeout=15)
+        before = {row["session_id"] for row in device.sessions(scenario.host)}
+        code, values = device.invoke("session", "fork", session, success=False)
+        assert code == 8
+        receipt = values[-1]["data"]["lifecycle_receipt"]
+        assert receipt["operation"] == "fork" and receipt["disposition"] == "FAILED"
+        assert receipt["reason_code"] == "SOURCE_NO_COMPLETE_TURN"
+        assert not receipt["retryable"] and not receipt["session_id"]
+        assert {row["session_id"] for row in device.sessions(scenario.host)} == before
+        assert scenario.only_native_session() == native and scenario.model.calls == 1
+        assert scenario.request("session.state", session_id=native)["state"]["running"]
+    finally:
+        scenario.model.release.set()
 
 
 @pytest.mark.description(
     "When two independently paired devices fork the same completed parent concurrently, each gets a distinct child and no fork is replayed."
 )
-def test_two_devices_fork_the_same_parent_concurrently(scenario, paired_device, session_id):
-    """Concurrent forks from separate processes create independent children."""
-    paired_device.send(session_id, "synthetic concurrent fork parent")
-    second = scenario.pair_second()
-    second.sessions(scenario.host)
-    parent_events = [
-        event["type"] for event in scenario.dsh.snapshot(session_id)["events"]
-    ]
-    before = {row["session_id"] for row in paired_device.sessions(scenario.host)}
+@pytest.mark.source_operation_counter
+def test_two_devices_fork_the_same_parent_concurrently(rust_scenario, rust_paired_device, rust_session_id):
+    """Concurrent encrypted forks create independent children with the same native transcript."""
+    scenario, first, session = rust_scenario, rust_paired_device, rust_session_id
+    parent = scenario.only_native_session()
+    second = scenario.pair(namespace="concurrent-fork-peer")
+    assert first.identity["device_id"] != second.identity["device_id"]
+    scenario.model.plan()
+    first.send_confirmed(session, "synthetic concurrent fork parent", delivery="start-if-idle")
+    scenario.wait_for_assistant(parent)
+    scenario.wait_for_idle(parent)
+
+    def transcript(native):
+        rows = scenario.request("session.history", session_id=native)["events"]
+        evidence = []
+        for row in rows:
+            kind = row["type"]
+            data = row["data"]
+            if kind == "user/message" and data.get("source", {}).get("kind") == "user":
+                content = data["content"]
+            elif kind == "assistant/message":
+                content = data["message"]["content"]
+            else:
+                continue
+            evidence.append((kind, sha256(json.dumps(content, sort_keys=True).encode()).hexdigest()))
+        return evidence
+
+    before = {row["session_id"] for row in first.sessions(scenario.host)}
+    assert before == {row["session_id"] for row in second.sessions(scenario.host)} == {session}
+    original = transcript(parent)
+    assert [kind for kind, _ in original] == ["user/message", "assistant/message"]
 
     with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
-        futures = [
-            pool.submit(device.call, "session", "fork", session_id)
-            for device in (paired_device, second)
-        ]
-        results = [future.result() for future in futures]
+        futures = [pool.submit(device.call, "session", "fork", session) for device in (first, second)]
+        receipts = [future.result(timeout=30)["lifecycle_receipt"] for future in futures]
 
-    children = {result["lifecycle_receipt"]["session_id"] for result in results}
-    assert len(children) == 2, "concurrent forks shared one child"
-    assert session_id not in children
-    for result in results:
-        receipt = result["lifecycle_receipt"]
-        assert receipt["disposition"] == "READY"
-        assert receipt["parent_session_id"] == session_id
-        child = scenario.dsh.snapshot(receipt["session_id"])
-        assert [event["type"] for event in child["events"]] == parent_events
-    after = {row["session_id"] for row in paired_device.sessions(scenario.host)}
-    assert {row for row in after - before} == children
+    children = {receipt["session_id"] for receipt in receipts}
+    assert len(children) == 2 and session not in children and all(children)
+    assert all(receipt["disposition"] == "READY" and receipt["parent_session_id"] == session for receipt in receipts)
+    native_children = {row["sessionId"] for row in scenario.native_sessions()} - {parent}
+    assert len(native_children) == 2 and transcript(parent) == original
+    for child in native_children:
+        assert transcript(child) == original
+        assert not scenario.request("session.state", session_id=child)["state"]["running"]
+    for device in (first, second):
+        assert {row["session_id"] for row in device.sessions(scenario.host)} == before | children
+    counters = scenario.directory / "source" / "source-counters"
+    assert counters.read_text().splitlines().count("fork") == 2 and scenario.model.calls == 1

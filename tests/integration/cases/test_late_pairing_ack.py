@@ -89,14 +89,17 @@ def _recover_late_commit(scenario, device, proxy, address, ack_pending):
             other.owner("set_pair_commit_reply_hold", enabled=False)
 
         with closing(sqlite3.connect(scenario.env["WHALEREIN_DATABASE_PATH"])) as access:
-            def commit_stored():
-                row = access.execute(
-                    "SELECT status FROM requests WHERE host_id = ? AND request_id LIKE 'pair-commit-%' "
-                    "ORDER BY created_at DESC LIMIT 1", (other.host,),
+            def commit_state():
+                return access.execute(
+                    "SELECT r.status, o.host_confirmed, o.host_confirmation_verified "
+                    "FROM pairing_outcomes o JOIN requests r ON r.request_id = o.commit_request_id "
+                    "WHERE o.host_id = ?", (other.host,),
                 ).fetchone()
-                return row == ("succeeded",)
 
-            wait(commit_stored, timeout=20, process=scenario.access)
+            assert commit_state() is not None
+            wait(lambda: commit_state()[0] in {"succeeded", "rejected", "failed", "expired"},
+                 timeout=20, process=scenario.access)
+            assert commit_state() == ("succeeded", 1, 1)
             with access:
                 access.execute("DELETE FROM pairing_operations WHERE host_id = ?", (other.host,))
                 access.execute("DELETE FROM pairing_tokens WHERE host_id = ?", (other.host,))

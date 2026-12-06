@@ -27,10 +27,12 @@ def _lease(scenario, command):
 
 
 def _assert_expired_claim(scenario, device, session, command, held, batch, started):
-    wait(lambda: not held.exists(), timeout=15, process=scenario.source_process)
-    assert time.monotonic() - started < 15
-    wait(lambda: (_lease(scenario, command) or (None, None, None))[2], timeout=5)
-    assert _lease(scenario, command)[0] == "expired"
+    deadline = started + 15
+    wait(lambda: _lease(scenario, command)[0] == "expired", timeout=max(0.1, deadline - time.monotonic()),
+         process=scenario.access)
+    wait(lambda: _lease(scenario, command)[2], timeout=max(0.1, deadline - time.monotonic()), process=scenario.access)
+    wait(lambda: not held.exists(), timeout=max(0.1, deadline - time.monotonic()), process=scenario.source_process)
+    assert time.monotonic() < deadline
     claims = scenario.directory / "source" / "question-probe.claim-events"
     assert claims.read_text().splitlines() == ["acquired", "released"]
     assert device.call("session", "question", "list", session)["batches"] == [batch]
