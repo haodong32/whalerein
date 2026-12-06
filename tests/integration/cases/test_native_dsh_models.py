@@ -2,6 +2,8 @@
 
 import json
 import shutil
+from concurrent.futures import ThreadPoolExecutor
+from subprocess import CalledProcessError
 
 import pytest
 
@@ -11,70 +13,74 @@ from native_app_server import native_app_server
 pytestmark = pytest.mark.__getattr__("native-dsh")
 
 
-def test_native_model_selection_adapter(scenario):
-    """Observe model selection through the isolated native DSH controller and adapter."""
-    session = scenario.create()
-    catalog = scenario.request("model-catalog")
-    assert catalog["groups"], "Native model provider catalog is empty"
-    group = catalog["groups"][0]
-    assert len(group["models"]) >= 2, "Native model catalog needs two distinct fixture routes"
-    selection = {"provider": group["id"], "model": group["models"][0]["id"]}
-    later = {"provider": group["id"], "model": group["models"][1]["id"]}
-    scenario.native.close()
-    scenario.start_native()
-    assert not scenario.request("state", sessionId=session)["active"]
-    before = scenario.request("model-read", sessionId=session)
+def test_native_model_selection_adapter(rust_scenario, rust_session_id):
+    """Read a cold model selection passively and verify the consequences of two selections."""
+    scenario = rust_scenario
+    session = scenario.only_native_session()
+    group, *_ = scenario.request("model.list")["groups"]
+    first, second, *_ = group["models"]
+    scenario.restart_source()
+    assert not scenario.request("session.state", session_id=session)["state"]["active"]
+    before = scenario.request("model.read", session_id=session)
     assert before["pending"] is None and before["last_used"] is None
     assert before["default_is_fallback"] is True
-    assert not scenario.request("state", sessionId=session)["active"]
-    receipt = scenario.request("model-select", sessionId=session, selection=selection)
-    assert receipt["selected"]["provider"] == selection["provider"]
-    assert receipt["selected"]["model"] == selection["model"]
+    assert not scenario.request("session.state", session_id=session)["state"]["active"]
+
+    receipt = scenario.request("model.select", session_id=session, provider=group["id"], model=first["id"])
+    assert receipt["selected"]["provider"] == group["id"]
+    assert receipt["selected"]["model"] == first["id"]
     assert receipt["effect_scope"] == "session_and_source_default_attempt"
     assert receipt["default_persistence"] == "unconfirmed"
-    observed = scenario.request("model-read", sessionId=session)
-    assert observed["pending"]["model"] == selection["model"]
-    scenario.request("model-select-local", sessionId=session, selection=later)
-    assert scenario.request("model-read", sessionId=session)["pending"]["model"] == later["model"]
-    assert receipt["selected"]["model"] == selection["model"]
+    assert scenario.request("model.read", session_id=session)["pending"]["model"] == first["id"]
+    later = scenario.request("model.select", session_id=session, provider=group["id"], model=second["id"])
+    assert later["selected"]["model"] == second["id"]
+    assert scenario.request("model.read", session_id=session)["pending"]["model"] == second["id"]
+    assert receipt["selected"]["model"] == first["id"]
 
 
-def test_native_model_selection_running_and_queued(scenario):
-    """When the native model is running with a queued message, selection delegates to DSH without cancelling the run or clearing its queue."""
-    session = scenario.create()
-    group = scenario.request("model-catalog")["groups"][0]
-    selection = {"provider": group["id"], "model": group["models"][0]["id"]}
+def test_native_model_selection_running_and_queued(rust_scenario, rust_paired_device, rust_session_id):
+    """When the native model is running with a queued message, selection leaves the run and queue intact."""
+    scenario = rust_scenario
+    session = scenario.only_native_session()
+    selection = first_native_model(scenario.request)
     scenario.model.plan(hold=True)
-    scenario.request("start", sessionId=session)
-    assert scenario.model.started.wait(timeout=15), "Native fixture model did not start"
-    scenario.request("model-queue", sessionId=session)
-    before = scenario.request("state", sessionId=session)
-    assert before["running"] and before["queueKnown"] and before["queueCount"] >= 1
-    receipt = scenario.request("model-select", sessionId=session, selection=selection)
-    assert receipt["selected"]["model"] == selection["model"]
-    after = scenario.request("state", sessionId=session)
-    assert after["running"] and after["queueCount"] == before["queueCount"]
-    assert not scenario.model.release.is_set()
-    scenario.model.release.set()
-    scenario.wait_idle(session, assistant_count=2)
+    try:
+        rust_paired_device.send_confirmed(rust_session_id, "synthetic running turn", delivery="start-if-idle")
+        assert scenario.model.started.wait(timeout=15), "Native fixture model did not start"
+        queued = scenario.request("session.send", session_id=session, mode="queue", content="synthetic queued turn")
+        assert queued["outcome"] == "accepted"
+
+        def state():
+            return scenario.request("session.state", session_id=session)["state"]
+
+        wait(lambda: bool(state().get("queue")), timeout=10)
+        before = state()
+        assert before["running"] and len(before["queue"]) == 1
+        receipt = scenario.request("model.select", session_id=session, **selection)
+        assert receipt["selected"]["model"] == selection["model"]
+        after = state()
+        assert after["running"] and after["queue"] == before["queue"]
+        assert not scenario.model.release.is_set()
+    finally:
+        scenario.model.release.set()
+    assert len(scenario.wait_for_assistant(session, count=2)) == 2
+    scenario.wait_for_idle(session)
 
 
-def test_native_model_selection_while_approval_waits(scenario, paired_device):
-    """When a native approval is pending, selecting a model preserves the pending approval and does not authorize its protected effect."""
-    session = scenario.create()
-    group = scenario.request("model-catalog")["groups"][0]
-    selection = {"provider": group["id"], "model": group["models"][0]["id"]}
-    scenario.model.plan("tool")
-    paired_device.send(session, "native model approval fixture", delivery="start-if-idle")
-    wait(lambda: bool(paired_device.approvals(session)), process=scenario.native)
-    approval = paired_device.approvals(session)[0]
-    receipt = scenario.request("model-select", sessionId=session, selection=selection)
+@pytest.mark.source_approval_probe
+def test_native_model_selection_while_approval_waits(rust_scenario, rust_paired_device, rust_session_id):
+    """When a native approval is pending, selection leaves its guard and protected effect untouched."""
+    scenario, device = rust_scenario, rust_paired_device
+    session = scenario.only_native_session()
+    approval = scenario.start_approval(device, rust_session_id)
+    selection = first_native_model(scenario.request)
+    receipt = scenario.request("model.select", session_id=session, **selection)
     assert receipt["selected"]["model"] == selection["model"]
-    assert [item["approval_id"] for item in paired_device.approvals(session)] == [approval["approval_id"]]
-    assert scenario.request("effects")["count"] == 0
-    paired_device.resolve("reject", approval)
-    scenario.wait_idle(session)
-    assert scenario.request("effects")["count"] == 0
+    assert device.approvals(rust_session_id) == [approval]
+    assert scenario.approval_facts() == []
+    device.resolve("reject", approval)
+    scenario.wait_for_idle(session)
+    assert scenario.approval_facts() == [{"decision": "rejected", "effect": False}]
 
 
 def test_native_model_selection_background_save_failure(scenario):
@@ -247,29 +253,37 @@ def test_native_remote_model_selection_preserves_gateway_pending_input(scenario,
         scenario.request("test-model-owner-close")
 
 
-def test_model_extra_native_explicit_effort(scenario):
-    """When an advertised native reasoning effort is selected, the adapter preserves that exact effort in the receipt and projection."""
-    session = scenario.create()
-    group = scenario.request("model-catalog")["groups"][0]
-    model = next(model for model in group["models"] if model["efforts"])
-    selection = {"provider": group["id"], "model": model["id"], "effort": model["efforts"][0]["id"]}
-    receipt = scenario.request("model-select", sessionId=session, selection=selection)
+def test_model_extra_native_explicit_effort(rust_scenario, rust_session_id):
+    """An advertised native effort appears in both the selection receipt and the projection."""
+    scenario = rust_scenario
+    session = scenario.only_native_session()
+    group, *_ = scenario.request("model.list")["groups"]
+    model = next(model for model in group["models"] if model.get("reasoning", {}).get("efforts"))
+    selection = {
+        "provider": group["id"],
+        "model": model["id"],
+        "effort": model["reasoning"]["efforts"][0]["id"],
+    }
+    receipt = scenario.request("model.select", session_id=session, **selection)
     assert receipt["selected"]["effort"] == selection["effort"]
-    assert scenario.request("model-read", sessionId=session)["next"]["effort"] == selection["effort"]
+    assert scenario.request("model.read", session_id=session)["next"]["effort"] == selection["effort"]
 
 
-def test_model_extra_native_concurrent_local_change(scenario):
-    """When local and adapter selections race, each native receipt names its own choice and the later observation reflects a native outcome without rollback."""
-    session = scenario.create()
-    group = scenario.request("model-catalog")["groups"][0]
-    assert len(group["models"]) >= 2
-    first = {"provider": group["id"], "model": group["models"][0]["id"]}
-    second = {"provider": group["id"], "model": group["models"][1]["id"]}
-    result = scenario.request("model-select-concurrent", sessionId=session, selection=first, otherSelection=second)
-    assert result["remote"]["selected"]["model"] == first["model"]
-    assert result["local"]["selected"]["model"] == second["model"]
-    observed = scenario.request("model-read", sessionId=session)
-    assert observed["next"]["model"] in {first["model"], second["model"]}
+def test_model_extra_native_concurrent_local_change(rust_scenario, rust_session_id):
+    """Concurrent local App Server clients each receive their own selection receipt."""
+    scenario = rust_scenario
+    session = scenario.only_native_session()
+    group, *_ = scenario.request("model.list")["groups"]
+    first, second, *_ = group["models"]
+    choices = [first["id"], second["id"]]
+
+    def select(model):
+        return scenario.request("model.select", session_id=session, provider=group["id"], model=model)
+
+    with ThreadPoolExecutor(max_workers=2) as executor:
+        receipts = list(executor.map(select, choices))
+    assert [result["selected"]["model"] for result in receipts] == choices
+    assert scenario.request("model.read", session_id=session)["next"]["model"] in choices
 
 
 def test_model_extra_native_catalog_provider_failure(scenario):
@@ -281,22 +295,21 @@ def test_model_extra_native_catalog_provider_failure(scenario):
     assert "fixture-provider-private-diagnostic" not in str(catalog)
 
 
-def test_model_extra_native_unavailable_route_and_invalid_effort(scenario):
-    """When native model selection rejects an unavailable route or invalid effort, the adapter exposes a sanitized uncertain outcome and leaves the observed selection unchanged."""
-    session = scenario.create()
-    group = scenario.request("model-catalog")["groups"][0]
-    model = group["models"][0]
-    before = scenario.request("model-read", sessionId=session)
+def test_model_extra_native_unavailable_route_and_invalid_effort(rust_scenario, rust_session_id):
+    """An unavailable route or invalid effort leaves the previous native selection intact."""
+    scenario = rust_scenario
+    session = scenario.only_native_session()
+    before = scenario.request("model.read", session_id=session)
     selections = [
         {"provider": "fixture-unavailable", "model": "fixture-unavailable"},
-        {"provider": group["id"], "model": model["id"], "effort": "fixture-invalid-effort"},
+        {**first_native_model(scenario.request), "effort": "fixture-invalid-effort"},
     ]
     for selection in selections:
-        result = scenario.request("model-select-outcome", sessionId=session, selection=selection)
-        assert result["accepted"] is False
-        assert result["code"] in {"unavailable", "invalid_argument"}
-        assert result["definitive"] is False
-        assert scenario.request("model-read", sessionId=session)["next"] == before["next"]
+        with pytest.raises(CalledProcessError) as failure:
+            scenario.request("model.select", session_id=session, **selection)
+        assert any(f"probe failed: {code} " in failure.value.stderr for code in (-32012, -32602))
+        assert scenario.request("model.read", session_id=session)["next"] == before["next"]
+        assert scenario.model.calls == 0
 
 
 def test_model_native_default_save_observed(scenario):
