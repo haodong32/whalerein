@@ -158,8 +158,9 @@ impl HostRouter {
             .lock()
             .unwrap_or_else(|error| error.into_inner());
         pending.retain(|_, request| request.device != device_id);
-        self.channel_registry
-            .revoke_devices(&[device_id.to_owned()]);
+        let devices = [device_id.to_owned()];
+        self.channel_registry.revoke_devices(&devices);
+        self.waits.cancel_devices(&devices);
     }
 
     pub fn revoke_device(&self, device_id: &str) -> HubResult<()> {

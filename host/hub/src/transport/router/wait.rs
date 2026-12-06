@@ -102,6 +102,26 @@ impl ScopedWaits {
             let _ = sender.send(());
         }
     }
+
+    pub(super) fn cancel_devices(&self, devices: &[String]) {
+        if !devices.is_empty() {
+            self.cancel_matching(|key| devices.contains(&key.device));
+        }
+    }
+
+    pub(super) fn cancel_all(&self) {
+        self.cancel_matching(|_| true);
+    }
+
+    fn cancel_matching(&self, matches: impl Fn(&WaitKey) -> bool) {
+        for (key, entry) in self.active().iter_mut() {
+            if matches(key) {
+                if let Some(sender) = entry.cancel.take() {
+                    let _ = sender.send(());
+                }
+            }
+        }
+    }
 }
 
 impl HostRouter {
@@ -303,5 +323,28 @@ mod tests {
         assert!(waits.begin(key.clone(), timeout).is_err());
         drop(permit);
         assert!(waits.begin(key, timeout).is_ok());
+    }
+
+    #[tokio::test]
+    async fn revocation_releases_only_waits_owned_by_the_revoked_device() {
+        let waits = ScopedWaits::default();
+        let revoked = WaitKey {
+            device: "revoked".into(),
+            channel: "first".into(),
+            session: crate::PublicSessionId::generate(),
+            wait: "wait".into(),
+        };
+        let remaining = WaitKey {
+            device: "another".into(),
+            channel: "second".into(),
+            ..revoked.clone()
+        };
+        let (_first, cancelled) = waits.begin(revoked, Duration::from_secs(1)).unwrap();
+        let (_second, mut active) = waits.begin(remaining, Duration::from_secs(1)).unwrap();
+        waits.cancel_devices(&["revoked".into()]);
+        assert_eq!(cancelled.await, Ok(()));
+        assert_eq!(active.try_recv(), Err(oneshot::error::TryRecvError::Empty));
+        waits.cancel_all();
+        assert_eq!(active.await, Ok(()));
     }
 }

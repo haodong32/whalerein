@@ -1434,6 +1434,7 @@ impl HostRouter {
             .unwrap_or_else(|error| error.into_inner())
             .clear();
         self.channel_registry.reset();
+        self.waits.cancel_all();
         *active = current;
     }
 
@@ -3286,6 +3287,7 @@ impl HostRouter {
         // Only generations actually revoked may lose their live transport
         // state. A stale replay leaves the repaired channel and watch intact.
         self.channel_registry.revoke_devices(&revoked_devices);
+        self.waits.cancel_devices(&revoked_devices);
         self.forget_session_authorities_for(&revoked_devices);
         // A revoked grant must not keep byte-bearing attachment objects
         // readable. Clean up out of band so the ack stays immediate.

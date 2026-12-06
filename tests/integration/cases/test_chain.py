@@ -1133,34 +1133,35 @@ def test_wait_two_sessions_cancellation_isolation(scenario, paired_device, sessi
             process.communicate(timeout=5)
 
 
-def test_wait_revocation_aborts_only_observation(scenario, paired_device, session_id):
-    """Revoking a device while its encrypted wait is active aborts that observation without interrupting its Agent."""
-    import json
-    import os
-    import subprocess
-    from pathlib import Path
-    from environment import ROOT
-
-    scenario.dsh.start_running(session_id)
-    observations = scenario.directory / "plugin" / "test-wait-observations.json"
-    process = subprocess.Popen([*paired_device.args(),
-        "session", "wait", session_id, "--timeout", "20",
-    ], cwd=ROOT, env=paired_device.env(),
-        stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
-    def records():
-        return json.loads(observations.read_text())
+@pytest.mark.source_wait_probe
+def test_wait_revocation_aborts_only_observation(rust_scenario, rust_paired_device, rust_session_id):
+    """Revocation aborts the encrypted observation without interrupting native work."""
+    scenario, device, session = rust_scenario, rust_paired_device, rust_session_id
+    native = scenario.only_native_session()
+    scenario.model.plan(hold=True)
+    device.send_confirmed(session, "synthetic revoked wait", delivery="start-if-idle")
+    assert scenario.model.started.wait(timeout=15)
+    observations = scenario.directory / "source" / "wait-probe.observations"
+    process = subprocess.Popen(
+        device.args("session", "wait", session, "--timeout", "20"),
+        cwd=ROOT, env=device.env(), stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+    )
     try:
-        wait(lambda: any(row["status"] == "active" for row in records()), timeout=12)
-        paired_device.revoke()
-        wait(lambda: all(row["status"] != "active" for row in records()), timeout=5)
+        wait(lambda: "started" in observations.read_text().splitlines(), timeout=12)
+        device.revoke()
+        wait(lambda: "cancelled" in observations.read_text().splitlines(), timeout=8)
         stdout, _ = process.communicate(timeout=12)
         envelope = json.loads(stdout)
         assert process.returncode != 0 and envelope.get("error")
-        Path('/reports/wait-revocation-diagnostic.json').write_text(json.dumps({'code': envelope['error']['code']}))
-        assert envelope["error"]["code"] in {"revoked", "unauthorized", "forbidden", "not_paired", "unavailable", "expired"}
-        assert any(row["status"] == "aborted" for row in records())
-        assert not any(event["type"] == "session/interrupted" for event in scenario.dsh.snapshot(session_id)["events"])
+        assert envelope["error"]["code"] in {
+            "revoked", "unauthorized", "forbidden", "not_paired", "unavailable", "expired",
+        }
+        Path("/reports/wait-revocation-diagnostic.json").write_text(json.dumps({
+            "code": envelope["error"]["code"],
+        }))
+        assert scenario.request("session.state", session_id=native)["state"]["running"]
     finally:
+        scenario.model.release.set()
         if process.poll() is None:
             process.kill()
             process.communicate(timeout=5)
