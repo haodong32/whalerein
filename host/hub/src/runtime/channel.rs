@@ -519,7 +519,7 @@ impl ChannelRegistry {
     /// Production removal runs through `prune`, `reset` or `revoke_devices`;
     /// tests use this seam to prove that closing one channel is scoped to that
     /// channel.
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-support"))]
     pub(crate) fn close_channel(&self, channel_id: &str) {
         let mut state = self.lock();
         let device = state

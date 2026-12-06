@@ -284,7 +284,11 @@ async fn serve_client(socket: impl AsyncRead + AsyncWrite + Unpin, hello: Value)
                 "next_cursor":"next","complete":true,
             }),
             "session.state" | "session.wait_state" => {
-                json!({"state":{"active":true,"running":true,"turnId":"2"}})
+                if params["session_id"] == "cold-queue" {
+                    json!({"state":{"active":false,"running":false,"queue":null}})
+                } else {
+                    json!({"state":{"active":true,"running":true,"turnId":"2"}})
+                }
             }
             "session.history" if params["session_id"] == "bad-history" => {
                 json!({"events":[event()],"has_more":true})
@@ -364,7 +368,10 @@ async fn serve_client(socket: impl AsyncRead + AsyncWrite + Unpin, hello: Value)
                     "default_persistence":"unconfirmed",
                 })
             }
-            "queue.read" => queue(),
+            "queue.read" => {
+                assert_ne!(params["session_id"], "cold-queue");
+                queue()
+            }
             "queue.update" => {
                 assert_eq!(params["expected_incarnation_id"], hello["incarnation_id"]);
                 assert_eq!(params["expected_version"], "queue-version");
@@ -536,6 +543,12 @@ async fn socket_rpc_round_trip_and_mutation_fences() {
         connection.queue(&session).await.unwrap().entries[0].text,
         "fixture"
     );
+    let cold = connection
+        .queue(&NativeSessionId("cold-queue".into()))
+        .await
+        .unwrap();
+    assert!(!cold.available && !cold.running);
+    assert!(cold.entries.is_empty());
     let created = connection
         .create_session(CreateRequest {
             request_id: "create".into(),

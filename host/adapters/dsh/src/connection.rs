@@ -1436,17 +1436,23 @@ mod tests {
 
     #[test]
     fn queue_context_blocks_stay_visible_without_action_authority() {
-        let items = serde_json::from_value(json!([
+        let items = json!([
             {"id":"native:steering","rpcId":"m1","placement":"steering","content":[{"type":"text","text":"fixture"}]},
             {"id":"native:context","rpcId":"m2","placement":"context","content":[{"type":"text","text":"private fixture"}]},
             {"id":"native:unknown"},
-        ])).unwrap();
-        let entries = queue_entries(items, true);
+            {"id":"native:queued","rpcId":"m3","placement":"queued","content":[{"type":"text","text":"fixture"}]},
+        ]);
+        let idle = queue_entries(serde_json::from_value(items.clone()).unwrap(), false);
+        assert_eq!(idle[3].actions.len(), 2);
+        let entries = queue_entries(serde_json::from_value(items).unwrap(), true);
         assert_eq!(
             entries[0].placement,
             whalerein_hub::QueuePlacement::Steering
         );
-        assert_eq!(entries[0].actions.len(), 3);
+        assert_eq!(entries[0].actions.len(), 2);
+        assert!(entries[3]
+            .actions
+            .contains(&whalerein_hub::QueueAction::Promote));
         assert_eq!(entries[1].placement, whalerein_hub::QueuePlacement::Context);
         assert!(entries[1].actions.is_empty());
         assert!(entries[1].text.is_empty());
