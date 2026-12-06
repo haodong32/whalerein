@@ -250,6 +250,9 @@ fn uncertain(detail: &str) -> ExecutionOutcome {
 fn command_error(method: &str, error: RpcFailure) -> ExecutionOutcome {
     match error {
         RpcFailure::Remote(remote) => {
+            if method == "session.fork" && remote.code == -32005 {
+                return reject(RejectCode::Conflict, "source_no_complete_turn");
+            }
             let code = match remote.code {
                 -32001 | -32601 => RejectCode::Unsupported,
                 -32002 => RejectCode::NotFound,

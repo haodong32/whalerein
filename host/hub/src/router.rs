@@ -3130,7 +3130,7 @@ impl Hub {
                 self.store.close_attachment(authority, handle)?;
             }
         }
-        self.finish(
+        let persisted = self.finish(
             authority,
             grant,
             operation,
@@ -3138,7 +3138,20 @@ impl Hub {
             code,
             Some(&detail),
             result.as_ref(),
-        )?;
+        );
+        if persisted.is_err() && operation.kind == OperationKind::Fork {
+            // The admitted row is the only durable evidence when persisting
+            // the outcome fails. Keep it recoverable without replaying fork.
+            return Ok(OperationReceipt {
+                operation_id: operation.operation_id.clone(),
+                state: ReceiptState::Admitted,
+                instance,
+                session,
+                detail: None,
+                result: None,
+            });
+        }
+        persisted?;
         Ok(OperationReceipt {
             operation_id: operation.operation_id.clone(),
             state: receipt_state(state),

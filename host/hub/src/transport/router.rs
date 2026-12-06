@@ -2954,6 +2954,41 @@ impl HostRouter {
             }
         };
         self.record_operation_outcome(&metric_kind, outcome_for_receipt_state(receipt.state));
+        if is_fork {
+            use whalerein_proto::LifecycleDisposition;
+            let incomplete = match receipt.state {
+                ReceiptState::Rejected
+                    if receipt.detail.as_deref() == Some("source_no_complete_turn") =>
+                {
+                    Some((LifecycleDisposition::Failed, "SOURCE_NO_COMPLETE_TURN"))
+                }
+                ReceiptState::Unknown => {
+                    Some((LifecycleDisposition::Unknown, "NATIVE_OUTCOME_UNCERTAIN"))
+                }
+                _ => None,
+            };
+            if let (Some((disposition, reason)), Some(parent)) =
+                (incomplete, queue_session.as_ref())
+            {
+                // A persisted uncertain result is actionable via its parent.
+                // An admitted operation still needs command-result recovery.
+                return Ok(ResponsePayload {
+                    payload: Some(response_payload::Payload::LifecycleReceipt(
+                        whalerein_proto::LifecycleReceipt {
+                            operation: "fork".into(),
+                            disposition: disposition as i32,
+                            operation_id: receipt.operation_id.clone(),
+                            phase: "NATIVE".into(),
+                            reason_code: reason.into(),
+                            reconcile_mode: "PARENT_SESSION_ID".into(),
+                            reconcile_key: parent.as_str().into(),
+                            ..Default::default()
+                        },
+                    )),
+                    ..Default::default()
+                });
+            }
+        }
         match receipt.state {
             ReceiptState::Confirmed => {
                 if let Some(session) = queue_session.as_ref() {

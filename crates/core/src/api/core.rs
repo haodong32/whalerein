@@ -19,10 +19,11 @@ use super::error::{CoreError, CoreResult};
 use super::instance::{ClientConfig, ClientService, Instance, InstanceSecrets};
 use super::types::{
     ApprovalInfo, CommandHandle, CreateSessionInput, DeliveryMode, HostCapabilities, HostInfo,
-    ModelCatalog, ModelChoice, ModelSelectionReceipt, OnlineStatus, PairingOutcome, PairingPrompt,
-    PendingCommand, PendingQueue, PendingQueueAction, QuestionAnswer, QuestionBatchInfo,
-    QuestionPageInfo, QuestionPhase, RevocationOutcome, RevocationRetention, RuntimeSnapshot,
-    SessionList, SessionModel, SessionSummary, SourceCatalog, SourceInstance,
+    LifecycleReceipt, ModelCatalog, ModelChoice, ModelSelectionReceipt, OnlineStatus,
+    PairingOutcome, PairingPrompt, PendingCommand, PendingQueue, PendingQueueAction,
+    QuestionAnswer, QuestionBatchInfo, QuestionPageInfo, QuestionPhase, RevocationOutcome,
+    RevocationRetention, RuntimeSnapshot, SessionList, SessionModel, SessionSummary, SourceCatalog,
+    SourceInstance,
 };
 use crate::access::{AccessClient, HostDirectoryPreview, MqttSettings};
 use crate::api::{Cancellation, ConnectionSnapshot};
@@ -3256,7 +3257,43 @@ impl Core {
 
     async fn fork_session_receipt(&self, key: &SessionKey) -> CoreResult<CommandHandle> {
         self.authorized_session(key)?;
-        if !self.session_agent_capabilities(key).await?.session_fork {
+        let agent = match self.required_session_agent(key).await {
+            Ok(agent) => agent,
+            Err(error) if error.code() == "not_found" => {
+                // The authorized Host proved the parent is missing before a
+                // command existed. Preserve the lifecycle reason without
+                // minting a request or claiming a child.
+                return Ok(CommandHandle {
+                    request_id: String::new(),
+                    command_id: String::new(),
+                    status: OnlineStatus::Failed,
+                    message_id: None,
+                    delivery_id: None,
+                    model_selection: None,
+                    lifecycle_receipt: Some(LifecycleReceipt {
+                        session_id: String::new(),
+                        parent_session_id: None,
+                        operation: "fork".into(),
+                        disposition: "FAILED".into(),
+                        warning_code: None,
+                        operation_id: None,
+                        phase: Some("PREFLIGHT".into()),
+                        reason_code: Some("SOURCE_NOT_FOUND".into()),
+                        retryable: false,
+                        reconcile_mode: None,
+                        reconcile_key: Some(key.session_id.clone()),
+                        warning_detail: None,
+                    }),
+                    question_receipt: None,
+                });
+            }
+            Err(error) => return Err(error),
+        };
+        if !self
+            .agent_capabilities(&key.host_id, &agent)
+            .await?
+            .session_fork
+        {
             return Err(CoreError::Unsupported);
         }
         let host = key.host_id.as_str();

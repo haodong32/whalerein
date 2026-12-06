@@ -220,32 +220,48 @@ def test_native_remote_fork_safety_workspace_unknown(scenario, paired_device):
         assert receipt.get("session_id") in after
 
 
-def test_native_remote_fork_journal_fault_stays_unknown(scenario, paired_device):
+def test_native_remote_fork_journal_fault_stays_unknown(
+    rust_scenario, rust_paired_device, rust_session_id
+):
     """An uncommitted Host result stays unknown after restart and does not re-execute."""
-    parent = scenario.create()
+    scenario, device, parent = rust_scenario, rust_paired_device, rust_session_id
+    native_parent = scenario.only_native_session()
     scenario.model.plan()
-    paired_device.send(parent, "synthetic turn", delivery="start-if-idle")
-    scenario.wait_idle(parent)
-    assert scenario.request("test-enable-fork")["enabled"]
-    before = {s["session_id"] for s in paired_device.sessions(scenario.host)}
-    assert scenario.request("arm-fork-journal-fault")["armed"]
-    code, envelopes = paired_device.invoke("session", "fork", parent, success=False)
+    device.send_confirmed(parent, "synthetic turn", delivery="start-if-idle")
+    scenario.wait_for_assistant(native_parent)
+    scenario.wait_for_idle(native_parent)
+    before = {row["session_id"] for row in device.sessions(scenario.host)}
+    # Fail just the terminal transaction. SQLite still records the admitted
+    # intent and the native child persists independently of the Hub journal.
+    database = scenario.directory / "hub" / "hub-state.sqlite"
+    with closing(sqlite3.connect(database)) as db:
+        db.execute("""
+            CREATE TRIGGER fixture_fork_commit_fault BEFORE UPDATE OF state ON journal
+            WHEN NEW.kind = 'fork' AND NEW.state = 'confirmed'
+            BEGIN SELECT RAISE(ABORT, 'fixture fork journal failure'); END
+        """)
+        try:
+            code, envelopes = device.invoke("session", "fork", parent, success=False)
+        finally:
+            db.execute("DROP TRIGGER fixture_fork_commit_fault")
+        assert db.execute("SELECT state FROM journal WHERE kind = 'fork'").fetchall() == [
+            ("admitted",),
+        ]
     assert code == 7 and envelopes[-1]["error"]["code"] == "unknown"
-    pending = paired_device.call("operation", "list")["pending_commands"]
+    assert not envelopes[-1].get("data", {}).get("lifecycle_receipt")
+    pending = device.call("operation", "list")["pending_commands"]
     assert len(pending) == 1
-    request = pending[0]["request_id"]
-    after = {s["session_id"] for s in paired_device.sessions(scenario.host)}
-    assert len(after - before) == 1
-    scenario.native.close()
-    scenario.start_native()
-    # The native fork already produced one child and its Host operation record
-    # survived the terminal-write fault, so recovery reports that proven
-    # outcome without forking again.
-    code, envelopes = paired_device.invoke("operation", "recover", request, success=False)
-    # The native child exists but the Host could not persist its terminal
-    # receipt, so recovery must stay conservative and never fork again.
+    request_id = pending[0]["request_id"]
+    after = {row["session_id"] for row in device.sessions(scenario.host)}
+    native_ids = {row["sessionId"] for row in scenario.native_sessions()}
+    assert before < after and len(after - before) == 1
+    assert native_parent in native_ids and len(native_ids) == 2
+
+    scenario.restart_source()
+    code, envelopes = device.invoke("operation", "recover", request_id, success=False)
     assert code == 7 and envelopes[-1]["error"]["code"] == "unknown"
-    assert {s["session_id"] for s in paired_device.sessions(scenario.host)} == after
+    assert {row["session_id"] for row in device.sessions(scenario.host)} == after
+    assert {row["sessionId"] for row in scenario.native_sessions()} == native_ids
 
 
 def _recent_cache_digest(device, host, session):
@@ -314,15 +330,21 @@ def test_native_remote_fork_parent_child_histories_independent(
     assert scenario.wait_for_assistant(native_parent) == parent_replies
 
 
-def test_native_remote_fork_open_empty_source_unknown(scenario, paired_device):
+def test_native_remote_fork_open_empty_source_unknown(
+    rust_scenario, rust_paired_device, rust_session_id
+):
     """An open fork entry rejects an empty source conservatively without adding sessions."""
-    parent = scenario.create()
-    before = {s["session_id"] for s in paired_device.sessions(scenario.host)}
-    code, envelopes = paired_device.invoke("session", "fork", parent, success=False)
+    scenario, device, parent = rust_scenario, rust_paired_device, rust_session_id
+    native_parent = scenario.only_native_session()
+    code, envelopes = device.invoke("session", "fork", parent, success=False)
     assert code != 0
-    receipt = envelopes[-1].get("data", {}).get("lifecycle_receipt") or {}
-    assert receipt.get("disposition") == "FAILED" and not receipt.get("session_id")
-    assert {s["session_id"] for s in paired_device.sessions(scenario.host)} == before
+    receipt = envelopes[-1]["data"]["lifecycle_receipt"]
+    assert receipt["disposition"] == "FAILED" and not receipt["session_id"]
+    assert receipt["reason_code"] == "SOURCE_NO_COMPLETE_TURN"
+    assert receipt["reconcile_key"] == parent
+    assert device.call("operation", "list")["pending_commands"] == []
+    assert {row["session_id"] for row in device.sessions(scenario.host)} == {parent}
+    assert scenario.only_native_session() == native_parent
 
 
 def test_native_remote_fork_new_distinct_commands(rust_scenario, rust_paired_device):
@@ -358,18 +380,21 @@ def test_native_remote_fork_new_distinct_commands(rust_scenario, rust_paired_dev
     assert {entry.name for entry in cwd.iterdir()} == entries
 
 
-def test_native_remote_fork_new_missing_source(scenario, paired_device):
+def test_native_remote_fork_new_missing_source(rust_scenario, rust_paired_device, rust_session_id):
     """A missing source returns not found without creating a new native session."""
-    assert scenario.request("test-enable-fork")["enabled"]
-    before = {s["session_id"] for s in paired_device.sessions(scenario.host)}
-    code, envelopes = paired_device.invoke("session", "fork", "fixture-missing-session", success=False)
-    # A missing source is a proven preflight failure: FAILED with
-    # SOURCE_NOT_FOUND and no native child, never a fabricated identity.
-    assert code != 0
-    receipt = envelopes[-1].get("data", {}).get("lifecycle_receipt") or {}
-    assert receipt.get("disposition") == "FAILED"
-    assert receipt.get("reason_code") == "SOURCE_NOT_FOUND"
-    assert {s["session_id"] for s in paired_device.sessions(scenario.host)} == before
+    scenario, device = rust_scenario, rust_paired_device
+    native_parent = scenario.only_native_session()
+    missing = "f" * 32
+    assert missing != rust_session_id
+    code, envelopes = device.invoke("session", "fork", missing, "--host", scenario.host, success=False)
+    assert code == 3 and envelopes[-1]["error"]["code"] == "not_found"
+    receipt = envelopes[-1]["data"]["lifecycle_receipt"]
+    assert receipt["disposition"] == "FAILED" and not receipt["session_id"]
+    assert receipt["reason_code"] == "SOURCE_NOT_FOUND"
+    assert receipt["phase"] == "PREFLIGHT"
+    assert device.call("operation", "list")["pending_commands"] == []
+    assert {row["session_id"] for row in device.sessions(scenario.host)} == {rust_session_id}
+    assert scenario.only_native_session() == native_parent
 
 
 def test_native_remote_fork_new_postchange_fault(scenario, paired_device):
