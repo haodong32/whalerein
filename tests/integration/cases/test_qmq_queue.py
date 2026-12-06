@@ -52,8 +52,17 @@ def test_queue_edit_round_trips_multibyte_content(rust_scenario, rust_paired_dev
             data = value.encode("utf-8")
             return len(data), sha256(data).hexdigest()
 
-        for content in (text, large):
-            device.call(*args, "--stdin", stdin_text=content)
+        for index, content in enumerate((text, large)):
+            code, values = device.invoke(*args, "--stdin", stdin_text=content, success=False)
+            if code != 0:
+                failure_code = values[-1].get("error", {}).get("code")
+                if index == 0:
+                    pytest.fail("short UTF-8 queue edit failed")
+                if failure_code == "payload_too_large":
+                    pytest.fail("large UTF-8 queue edit exceeded a transport budget")
+                if failure_code == "unknown":
+                    pytest.fail("large UTF-8 queue edit was not confirmed")
+                pytest.fail("large UTF-8 queue edit failed")
             current, = items()
             assert current["item_id"] == item["item_id"]
             assert fingerprint(current["blocks"][0]["text"]) == fingerprint(content)
