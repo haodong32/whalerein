@@ -6684,7 +6684,7 @@ async fn remote_wait_routes_read_state_and_each_native_outcome() {
             RequestPayload {
                 payload: Some(request_payload::Payload::CancelSessionWait(
                     whalerein_proto::CancelSessionWait {
-                        session_id: session,
+                        session_id: session.clone(),
                         wait_id: "test-wait".into(),
                     },
                 )),
@@ -6692,6 +6692,28 @@ async fn remote_wait_routes_read_state_and_each_native_outcome() {
         )
         .await;
         assert!(cancel.payload.is_none());
+
+        if reason == whalerein_proto::WaitReason::WaitTimeout {
+            let wait = whalerein_proto::WaitSession {
+                session_id: session,
+                wait_id: "channel-replaced".into(),
+                timeout_ms: 20,
+            };
+            let request = HostRequest {
+                channel_id: device.channel_id.clone(),
+                device_id: device.id.clone(),
+                expires_at_unix_ms: crate::util::now_unix_ms() + 1_000,
+                ..Default::default()
+            };
+            let device_id = DeviceId::parse(PHONE).unwrap();
+            let replace = async {
+                tokio::task::yield_now().await;
+                router.close_channel_for_test(&device.channel_id);
+            };
+            let (result, ()) =
+                tokio::join!(router.wait_session(&request, &device_id, wait), replace);
+            assert_eq!(result.unwrap_err().0, ErrorCode::ChannelReplaced);
+        }
     }
 }
 

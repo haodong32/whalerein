@@ -286,7 +286,12 @@ def test_model_selection(rust_scenario, rust_paired_device, rust_session_id):
     )
     assert code != 0 and values[-1]["error"]["code"] == "invalid_argument"
     assert device.call("session", "model", "get", "--session", session)["pending"]["model"] == model
-    assert scenario.request("session.history", session_id=native)["events"] == before["events"]
+    # DSH writes model-selection metadata even when no conversation starts.
+    after = scenario.request("session.history", session_id=native)
+    messages = {"user/message", "assistant/message", "turn/start"}
+    assert [event["seq"] for event in after["events"] if event["type"] in messages] == [
+        event["seq"] for event in before["events"] if event["type"] in messages
+    ]
     assert scenario.model.calls == 0
 
 
@@ -348,7 +353,10 @@ def test_session_create(rust_scenario, rust_paired_device):
     identity = receipt["session_id"]
     assert identity and any(item["session_id"] == identity for item in device.sessions(scenario.host))
     history = scenario.request("session.history", session_id=scenario.only_native_session())
-    assert history["events"] == [] and scenario.model.calls == 0
+    assert not {"user/message", "assistant/message", "turn/start"}.intersection(
+        event["type"] for event in history["events"]
+    )
+    assert scenario.model.calls == 0
 
 
 @pytest.mark.source_create_counter
@@ -369,29 +377,48 @@ def test_session_create_offline_is_rejected_without_queueing(rust_scenario, rust
     assert scenario.source_create_calls() == creates
 
 
-def test_session_fork_without_complete_turn(scenario, paired_device, session_id):
-    """A source with no completed turn is rejected without creating a child."""
-    before = {item["session_id"] for item in paired_device.sessions(scenario.host)}
-    code, envelopes = paired_device.invoke("session", "fork", session_id, success=False)
-    # PREFLIGHT_CONFLICT decodes through the wire ErrorCode: conflict is exit 8,
-    # not the generic "unavailable" 5.
+def test_session_fork_without_complete_turn(rust_scenario, rust_paired_device, rust_session_id):
+    """A source with no completed turn rejects a fork without creating a child."""
+    scenario, device, session = rust_scenario, rust_paired_device, rust_session_id
+    native = scenario.only_native_session()
+    before = {item["session_id"] for item in device.sessions(scenario.host)}
+    code, envelopes = device.invoke("session", "fork", session, success=False)
     assert code == 8 and envelopes[-1]["error"]["code"] == "conflict"
-    assert envelopes[-1]["data"]["lifecycle_receipt"]["disposition"] == "FAILED"
-    assert envelopes[-1]["data"]["lifecycle_receipt"]["reason_code"] == "PREFLIGHT_CONFLICT"
-    assert {item["session_id"] for item in paired_device.sessions(scenario.host)} == before
+    receipt = envelopes[-1]["data"]["lifecycle_receipt"]
+    assert receipt["disposition"] == "FAILED"
+    assert receipt["phase"] == "NATIVE" and receipt["reason_code"] == "SOURCE_NO_COMPLETE_TURN"
+    assert receipt["reconcile_key"] == session and scenario.only_native_session() == native
+    assert {item["session_id"] for item in device.sessions(scenario.host)} == before
 
 
-def test_session_fork(scenario, paired_device, session_id):
-    """Forking a completed FakeDSH turn returns independent parent and child identities."""
-    paired_device.send(session_id, "synthetic fork fixture")
-    source = scenario.dsh.snapshot(session_id)
-    result = paired_device.call("session", "fork", session_id)
+def test_session_fork(rust_scenario, rust_paired_device, rust_session_id):
+    """Forking a completed native turn returns separate identities and the same committed conversation."""
+    scenario, device, session = rust_scenario, rust_paired_device, rust_session_id
+    parent = scenario.only_native_session()
+    device.send_confirmed(session, "synthetic fork fixture", delivery="start-if-idle")
+    scenario.wait_for_assistant(parent)
+    scenario.wait_for_idle(parent)
+
+    def conversation(native):
+        kinds = {"user/message", "assistant/message"}
+        events = scenario.request("session.history", session_id=native)["events"]
+        return [(item["type"], item.get("data")) for item in events if item["type"] in kinds]
+
+    source = conversation(parent)
+    assert [kind for kind, _ in source] == ["user/message", "assistant/message"]
+    result = device.call("session", "fork", session)
     receipt = result["lifecycle_receipt"]
-    assert receipt["operation"] == "fork" and receipt["parent_session_id"] == session_id
+    assert receipt["operation"] == "fork" and receipt["parent_session_id"] == session
     child = receipt["session_id"]
-    assert child != session_id
-    assert [event["type"] for event in scenario.dsh.snapshot(child)["events"]] == [event["type"] for event in source["events"]]
-    assert not scenario.dsh.snapshot(child)["summary"]["running"]
+    assert child != session and {session, child} <= {item["session_id"] for item in device.sessions(scenario.host)}
+    native_child, = {item["sessionId"] for item in scenario.native_sessions()} - {parent}
+    inherited = conversation(native_child)
+    assert [kind for kind, _ in inherited] == [kind for kind, _ in source]
+    def fingerprint(events):
+        return hashlib.sha256(json.dumps(events, sort_keys=True).encode()).digest()
+
+    assert fingerprint(inherited) == fingerprint(source) == fingerprint(conversation(parent))
+    assert not scenario.request("session.state", session_id=native_child)["state"]["running"]
 
 
 def test_model_extra_chain_revoked_device_cannot_reach_source(scenario, paired_device, session_id):
