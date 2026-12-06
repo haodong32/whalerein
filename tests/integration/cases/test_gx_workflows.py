@@ -206,7 +206,11 @@ def test_gx03_native_interrupt_acceptance_requires_confirmation(rust_scenario, r
             finally:
                 gate.unlink(missing_ok=True)
             code, values = operation.result(timeout=25)
-        assert code == 0 and values[-1]["data"]["command_id"] == command
+        assert code == 0
+        confirmed = values[-1]["data"]
+        assert confirmed["command_id"] == command and confirmed["status"] in {"host_accepted", "succeeded"}
+        if confirmed["status"] == "succeeded":
+            forget_command_receipt(device, pending["request_id"])
         recovered = device.call("operation", "recover", pending["request_id"])
         assert recovered["status"] == "succeeded" and recovered["command_id"] == command
         assert queued["id"] in set.union(*retained_native_queue(scenario, native))
