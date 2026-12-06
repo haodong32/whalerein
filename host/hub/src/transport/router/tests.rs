@@ -4214,7 +4214,6 @@ async fn resolving_the_same_approval_twice_is_a_typed_refusal() {
 #[tokio::test]
 async fn an_expired_approval_resolve_is_approval_expired() {
     let (hub, router, mut device) = fixture().await;
-    let expires = crate::util::now_unix_ms() + 500;
     let adapter = std::sync::Arc::new(crate::synthetic::SyntheticAdapter::new(vec![
         crate::synthetic::SyntheticInstanceSpec::new(
             "reg-a",
@@ -4222,63 +4221,61 @@ async fn an_expired_approval_resolve_is_approval_expired() {
             "reg-a",
             crate::StoreKind::Isolated,
         )
-        .with_approval(crate::ApprovalRequest {
-            native_id: "approval-1".into(),
-            session: crate::NativeSessionId("native-1".into()),
-            turn: None,
-            tool_name: "shell".into(),
-            call_id: "call-1".into(),
-            reason: "run".into(),
-            version: 1,
-            expires_at_unix_ms: expires,
-            native_guard: "guard".into(),
-        })
         .with_session(crate::synthetic::session(
             "native-1", "One", true, true, None,
         ))
         .with_send(),
     ]));
-    let _ = hub.register_adapter(adapter.clone());
+    hub.register_adapter(adapter.clone()).unwrap();
     let candidate = adapter.candidate("reg-a").unwrap();
     let instance = hub.attach_candidate("synthetic", &candidate).await.unwrap();
     hub.set_checked(&instance.public_id, true).unwrap();
     hub.refresh_inventory(&instance.public_id).await.unwrap();
     establish(&router, &mut device).await;
     let session = only_session(&router, &mut device).await;
-    open_watch(&router, &mut device, "q-exp-watch", &session).await;
-    adapter.emit(
-        "reg-a",
-        crate::SourceEvent::ApprovalRequested(crate::ApprovalRequest {
-            native_id: "approval-1".into(),
-            session: crate::NativeSessionId("native-1".into()),
-            turn: None,
-            tool_name: "shell".into(),
-            call_id: "call-1".into(),
-            reason: "run".into(),
-            version: 1,
-            expires_at_unix_ms: expires,
-            native_guard: "guard".into(),
-        }),
-    );
-    tokio::time::sleep(std::time::Duration::from_millis(20)).await;
-    let list = query(
+    let binding = hub.authority().unwrap();
+    let store = hub.store();
+    let instance = store
+        .instance_by_public(binding.authority.as_str(), &instance.public_id)
+        .unwrap()
+        .unwrap();
+    // Seed the stale card directly. The live list filters it, so this
+    // assertion does not race the wall clock while opening a connection.
+    let alias = store
+        .alias_approval(
+            binding.authority.as_str(),
+            &instance.registration,
+            &instance.incarnation,
+            &session,
+            &crate::ApprovalRequest {
+                native_id: "approval-1".into(),
+                session: crate::NativeSessionId("native-1".into()),
+                turn: None,
+                tool_name: "shell".into(),
+                call_id: "call-1".into(),
+                reason: "fixture".into(),
+                version: 1,
+                expires_at_unix_ms: crate::util::now_unix_ms() - 1,
+                native_guard: "guard".into(),
+            },
+        )
+        .unwrap();
+    let card = query(
         &router,
         &mut device,
-        "q-exp-approvals",
+        "q-exp-card",
         RequestPayload {
-            payload: Some(request_payload::Payload::ListApprovals(
-                whalerein_proto::ListApprovals {
-                    session_id: String::new(),
+            payload: Some(request_payload::Payload::GetApproval(
+                whalerein_proto::GetApproval {
+                    approval_id: alias.public_id,
                 },
             )),
         },
     )
     .await;
-    let response_payload::Payload::ApprovalList(list) = list.payload.unwrap() else {
-        panic!("approvals");
+    let Some(response_payload::Payload::Approval(approval)) = card.payload else {
+        panic!("recorded approval");
     };
-    let approval = list.approvals.first().cloned().expect("pending approval");
-    tokio::time::sleep(std::time::Duration::from_millis(600)).await;
     let result = query_host(
         &router,
         &mut device,
