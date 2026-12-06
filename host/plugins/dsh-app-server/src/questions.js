@@ -11,20 +11,20 @@ function validateAnswer(questions, value) {
   if (!Array.isArray(answers) || answers.length !== questions.length) {
     throw rpcError(ERROR.INVALID_PARAMS, 'answer must cover every question')
   }
-  const decoded = new Map()
-  for (const answer of answers) {
-    if (!answer || typeof answer.id !== 'string' || decoded.has(answer.id) ||
-        !Array.isArray(answer.selected) || !answer.selected.every(label => typeof label === 'string') ||
-        (answer.custom !== undefined && typeof answer.custom !== 'string')) {
-      throw rpcError(ERROR.INVALID_PARAMS, 'invalid question answer')
-    }
-    decoded.set(answer.id, answer)
-  }
+  const byId = new Map(questions.map(question => [question.id, question]))
+  const seen = new Set()
+  // Native consumers receive the submitted batch and label order unchanged.
   return {
-    answers: questions.map(question => {
-      const answer = decoded.get(question.id)
+    answers: answers.map(answer => {
+      const question = byId.get(answer?.id)
+      if (!question || typeof answer.id !== 'string' || seen.has(answer.id) ||
+          !Array.isArray(answer.selected) || !answer.selected.every(label => typeof label === 'string') ||
+          (answer.custom !== undefined && typeof answer.custom !== 'string')) {
+        throw rpcError(ERROR.INVALID_PARAMS, 'invalid question answer')
+      }
+      seen.add(answer.id)
       const offered = new Set((question.options ?? []).map(option => option.label))
-      if (!answer || new Set(answer.selected).size !== answer.selected.length ||
+      if (new Set(answer.selected).size !== answer.selected.length ||
           (question.multiSelect !== true && answer.selected.length > 1) ||
           answer.selected.some(label => !offered.has(label)) ||
           (question.intent?.kind === 'approval' &&
@@ -77,6 +77,8 @@ export function createQuestions(ctx, controller) {
       question_id: questionId,
       session_id: sessionId,
       call_id: callId,
+      source_epoch: epoch,
+      answerable: owner !== null,
       guard: fingerprint([epoch, questionId, state, questions, owner]),
       version: 1,
       state,

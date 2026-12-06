@@ -115,3 +115,23 @@ test('continued answers use the exact live root and report native availability',
   assert.deepEqual(await call('question.list'), { availability: 'unavailable', items: [] })
   close()
 })
+
+test('batch validation leaves the answer order and exact selections with the source', async () => {
+  const { call, capture, close, list, questions } = setup()
+  questions.push({ id: 'multi', question: 'Choose values', multiSelect: true, options: [{ label: 'A' }, { label: 'B' }] })
+  const pending = capture({})
+  const [item] = await list()
+  assert.ok(item.answerable && item.source_epoch)
+  const answer = { answers: [
+    { id: 'multi', selected: ['B', 'A'] },
+    { id: 'choice', selected: [], custom: 'custom choice' },
+  ] }
+  await assert.rejects(
+    call('question.answer', { ...item, answer: { answers: [answer.answers[0]] } }),
+    { code: ERROR.INVALID_PARAMS },
+  )
+  assert.deepEqual(await list(), [item])
+  assert.deepEqual(await call('question.answer', { ...item, answer }), { outcome: 'confirmed' })
+  assert.deepEqual(await pending, answer)
+  close()
+})
