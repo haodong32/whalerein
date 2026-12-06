@@ -5,7 +5,7 @@ import json
 import pytest
 from environment import wait
 
-from native_question_helpers import guarded_answer_args
+from native_question_helpers import continued_page_question, guarded_answer_args, listed_page
 
 pytestmark = pytest.mark.chain
 
@@ -23,34 +23,6 @@ def test_question_unicode_content_round_trips(rust_scenario, rust_paired_device,
         assert len(text.encode("utf-8")) > len(text)
     finally:
         scenario.model.release.set()
-
-
-def continued_page_question(scenario, device, session, native, name, padding=21_000):
-    # Two real projected batches exceed the Host's content budget, while each
-    # one still fits a page and the source RPC response remains below its limit.
-    prompt = f"{name} " + "x" * padding
-    scenario.model.plan("question", question_prompt=prompt, tool_call_id=f"page-fixture-{name}")
-    device.send_confirmed(session, "synthetic question page", delivery="start-if-idle")
-    assert scenario.model.started.wait(timeout=15)
-    wait(
-        lambda: any(
-            item["state"] == "continued" and item["call_id"] == f"page-fixture-{name}"
-            for item in scenario.request("question.list", session_id=native)["items"]
-        ),
-        timeout=15,
-    )
-    scenario.wait_for_idle(native)
-    return prompt
-
-
-def listed_page(device, session, prompt, cursor=None):
-    args = ("session", "question", "list", session)
-    page = device.call(*args, "--cursor", cursor) if cursor else device.call(*args)
-    batch, = page["batches"]
-    question, = batch["questions"]
-    assert batch["phase"] == "QUESTION_CONTINUED" and batch["answerable"]
-    assert question["question"] == prompt
-    return page
 
 
 @pytest.mark.description("Adding or answering a batch mid-pagination never turns a valid cursor into a conflict.")
