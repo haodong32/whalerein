@@ -115,6 +115,7 @@ fn wait_error(error: AdapterError) -> HubError {
     match error {
         AdapterError::Unsupported => HubError::Unsupported,
         AdapterError::Unauthorized => HubError::SourceUnauthorized,
+        AdapterError::ResponseTooLarge => HubError::SourceResponseTooLarge,
         _ => HubError::Adapter("source wait failed".into()),
     }
 }

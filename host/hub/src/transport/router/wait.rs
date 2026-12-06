@@ -160,7 +160,9 @@ impl HostRouter {
                 )
             })?;
         let result = match result {
-            Err(HubError::SourceUnauthorized) => return Ok(source_authorization_error()),
+            Err(error @ (HubError::SourceUnauthorized | HubError::SourceResponseTooLarge)) => {
+                return Ok(sealed_source_error(error));
+            }
             result => result.map_err(hub_error)?,
         };
         #[cfg(feature = "test-support")]
@@ -207,7 +209,9 @@ impl HostRouter {
     ) -> Result<ResponsePayload, (ErrorCode, String)> {
         let session = parse_session(read.session_id)?;
         let state = match self.hub.read_wait_state(device, &session).await {
-            Err(HubError::SourceUnauthorized) => return Ok(source_authorization_error()),
+            Err(error @ (HubError::SourceUnauthorized | HubError::SourceResponseTooLarge)) => {
+                return Ok(sealed_source_error(error));
+            }
             result => result.map_err(hub_error)?,
         };
         Ok(ResponsePayload {
@@ -287,11 +291,13 @@ fn parse_session(id: String) -> Result<crate::PublicSessionId, (ErrorCode, Strin
         .map_err(|_| (ErrorCode::InvalidArgument, "invalid session id".into()))
 }
 
-// A sealed error distinguishes source policy from a device or channel denial.
-fn source_authorization_error() -> ResponsePayload {
+// The encrypted payload identifies a source failure without exposing its
+// diagnostic or treating it as a device or channel denial.
+fn sealed_source_error(error: HubError) -> ResponsePayload {
+    let (code, detail) = hub_error(error);
     ResponsePayload {
-        error_code: ErrorCode::Unauthorized as i32,
-        error_detail: "source authorization failed".into(),
+        error_code: code as i32,
+        error_detail: detail,
         ..Default::default()
     }
 }

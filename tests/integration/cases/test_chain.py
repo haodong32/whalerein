@@ -316,30 +316,21 @@ def test_wait_query(rust_scenario, rust_paired_device, rust_session_id):
         scenario.model.release.set()
 
 
-def test_wait_oversized_result_recovers_over_encrypted_chain(scenario, paired_device, session_id):
-    """An oversized source response fails explicitly; the next wait still works."""
-    paired_device.sessions(scenario.host)
-    (scenario.directory / "plugin" / "test-wait-oversized-result").write_text("1")
-    code, values = paired_device.invoke("session", "wait", session_id, "--timeout", "15", success=False)
-    first = {
-        "exit": code,
-        "code": values[-1].get("error", {}).get("code"),
-        "has_data": values[-1].get("data") is not None,
-    }
-    second = None
-    try:
-        assert code != 0 and values[-1]["error"]["code"] == "payload_too_large"
-        assert values[-1]["data"] == {"target": {"host_id": scenario.host, "session_id": session_id}}
-        # The Host has just sealed and dropped an oversized result; allow it to
-        # settle before bounding the recovery observation. The contract still
-        # requires the next wait to observe idle.
-        second = paired_device.call("session", "wait", session_id, "--timeout", "15")
-        assert second["reason"] == "idle"
-    except AssertionError:
-        Path("/reports/wait-oversized-diagnostic.json").write_text(
-            json.dumps({"first": first, "second_reason": second and second.get("reason")})
-        )
-        raise
+@pytest.mark.source_wait_probe
+def test_wait_oversized_result_recovers_over_encrypted_chain(rust_scenario, rust_paired_device, rust_session_id):
+    """An oversized native response fails explicitly and the next encrypted wait observes idle."""
+    scenario, device, session = rust_scenario, rust_paired_device, rust_session_id
+    native = scenario.only_native_session()
+    device.send_confirmed(session, "synthetic wait output", delivery="start-if-idle")
+    scenario.wait_for_assistant(native)
+    scenario.wait_for_idle(native)
+    marker = scenario.directory / "source" / "wait-probe.oversized-output"
+    marker.touch(exist_ok=False)
+    code, values = device.invoke("session", "wait", session, "--timeout", "15", success=False)
+    assert code != 0 and values[-1]["error"]["code"] == "payload_too_large"
+    assert values[-1]["data"] == {"target": {"host_id": scenario.host, "session_id": session}}
+    assert not marker.exists()
+    assert device.call("session", "wait", session, "--timeout", "15")["reason"] == "idle"
 
 
 def test_session_create(rust_scenario, rust_paired_device):

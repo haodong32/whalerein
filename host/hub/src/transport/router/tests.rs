@@ -6718,7 +6718,26 @@ async fn remote_wait_routes_read_state_and_each_native_outcome() {
 }
 
 #[tokio::test]
-async fn native_wait_denial_is_sealed_and_does_not_revoke_the_device() {
+async fn native_wait_failures_are_sealed_without_revoking_the_device() {
+    assert_sealed_wait_failure(
+        || crate::AdapterError::Unauthorized,
+        ErrorCode::Unauthorized,
+        "source authorization failed",
+    )
+    .await;
+    assert_sealed_wait_failure(
+        || crate::AdapterError::ResponseTooLarge,
+        ErrorCode::PayloadTooLarge,
+        "source response exceeds the transport budget",
+    )
+    .await;
+}
+
+async fn assert_sealed_wait_failure(
+    error: fn() -> crate::AdapterError,
+    expected_code: ErrorCode,
+    expected_detail: &str,
+) {
     let (hub, router, mut device) = fixture().await;
     let mut source = crate::synthetic::SyntheticInstanceSpec::new(
         "restricted",
@@ -6739,7 +6758,7 @@ async fn native_wait_denial_is_sealed_and_does_not_revoke_the_device() {
         queue_available: false,
         pending_input: Vec::new(),
     });
-    source.wait_unauthorized = true;
+    source.wait_error = Some(error);
     let adapter = Arc::new(SyntheticAdapter::new(vec![source]));
     let candidate = adapter.candidate("restricted").unwrap();
     hub.register_adapter(adapter).unwrap();
@@ -6768,8 +6787,8 @@ async fn native_wait_denial_is_sealed_and_does_not_revoke_the_device() {
             },
         )
         .await;
-        assert_eq!(response.error_code, ErrorCode::Unauthorized as i32);
-        assert_eq!(response.error_detail, "source authorization failed");
+        assert_eq!(response.error_code, expected_code as i32);
+        assert_eq!(response.error_detail, expected_detail);
         assert!(response.payload.is_none());
     }
 

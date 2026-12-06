@@ -4484,6 +4484,8 @@ fn channel_error(error: RegistryError) -> (ErrorCode, String) {
 fn hub_error(error: HubError) -> (ErrorCode, String) {
     match error {
         HubError::Unauthorized => (ErrorCode::Unauthorized, "device unauthorized".into()),
+        HubError::SourceUnauthorized => (ErrorCode::Unauthorized, error.to_string()),
+        HubError::SourceResponseTooLarge => (ErrorCode::PayloadTooLarge, error.to_string()),
         HubError::RecoveryRequired => (
             ErrorCode::Unauthorized,
             "device key changed; pair again".into(),

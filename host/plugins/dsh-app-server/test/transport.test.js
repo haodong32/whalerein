@@ -98,7 +98,7 @@ test('gates RPCs by handshake, checks capabilities and removes the socket on shu
   assert.deepEqual((await client.call('session.send', { expected_incarnation_id: IDENTITY.incarnation_id })).result, { sent: 1 })
   assert.deepEqual((await client.call('session.state')).error, { code: ERROR.NOT_FOUND, message: 'not_found' })
   assert.deepEqual((await client.call('session.list')).error, { code: ERROR.UNAVAILABLE, message: 'unavailable' })
-  assert.equal((await client.call('session.history')).error.code, ERROR.LIMIT_EXCEEDED)
+  assert.equal((await client.call('session.history')).error.code, ERROR.RESPONSE_TOO_LARGE)
   await server.close()
   await assert.rejects(lstat(path), { code: 'ENOENT' })
 })

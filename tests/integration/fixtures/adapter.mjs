@@ -1,7 +1,5 @@
 // Test-only DSH Adapter proxy. The FakeDSH authority survives plugin crashes.
 import net from 'node:net'
-import fs from 'node:fs'
-import path from 'node:path'
 import { randomUUID } from 'node:crypto'
 import { createInterface } from 'node:readline'
 import { DshAdapter } from '../../../host/dsh/src/adapter/base.js'
@@ -72,12 +70,6 @@ export class FixtureAdapter extends DshAdapter {
   // semantics are established separately against real DSH.
   async waitSession(sessionId, timeoutMs, signal) {
     const until = performance.now() + timeoutMs
-    const oversized = path.join(process.env.WHALEREIN_STATE_DIR, 'test-wait-oversized-result')
-    if (fs.existsSync(oversized)) {
-      fs.unlinkSync(oversized)
-      return {reason:'input-required', state:{active:true,running:true,queueAvailable:true,
-        pendingInput:Array(16 * 1024 * 1024).fill('approval')}}
-    }
     for (;;) {
       signal.throwIfAborted()
       const state = await this.readWaitState(sessionId, signal)

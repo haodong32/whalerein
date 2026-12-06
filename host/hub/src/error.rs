@@ -84,6 +84,8 @@ pub enum HubError {
     ValueError(#[from] ValueError),
     #[error("io failure: {0}")]
     Io(#[from] std::io::Error),
+    #[error("source response exceeds the transport budget")]
+    SourceResponseTooLarge,
     #[error("source authorization failed")]
     SourceUnauthorized,
     #[error("adapter failure: {0}")]

@@ -62,6 +62,7 @@ export function apply(ctx) {
     return Date.now() - firstRead >= 100 ? { ...value, pendingInput: ['question'] } : value;
   };
   state.historyController.assistantOutput = async function (...args) {
+    if (consume('oversized-output')) return { fixture: "x".repeat(8 * 1024 * 1024) };
     if (consume('fail-output')) {
       throw new Error('synthetic-private-output-marker');
     }
