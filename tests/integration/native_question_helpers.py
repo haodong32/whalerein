@@ -29,7 +29,7 @@ def question_tool_result(scenario, native, *, expected_count=1):
 def native_root_facts(scenario, native):
     """Observe a local question through the provider owned by this native root."""
     source = scenario.directory / "source"
-    (source / "question-probe.root").touch(exist_ok=False)
+    (source / "question-probe.root").write_text(native, encoding="utf-8")
     assert scenario.request("session.state", session_id=native)["state"]["active"]
     facts = source / "question-probe.root-facts"
     wait(facts.is_file, timeout=5)

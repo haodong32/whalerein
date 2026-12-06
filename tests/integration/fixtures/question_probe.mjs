@@ -119,7 +119,7 @@ export function apply(ctx) {
 
   controller.state = async function (...args) {
     const root = marker + '.root';
-    if (existsSync(root)) {
+    if (existsSync(root) && readFileSync(root, 'utf8') === args[0]?.sessionId) {
       unlinkSync(root);
       const facts = await nativeRootFacts(ctx, ctx.agents.get(args[0].sessionId));
       writeFileSync(root + '-facts', JSON.stringify(facts), { mode: 0o600 });
