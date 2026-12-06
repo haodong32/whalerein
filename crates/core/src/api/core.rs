@@ -3959,7 +3959,19 @@ impl Core {
             // ids. Re-read the live approval and verify the public v2 digest
             // against the reviewed facts before any decision is dispatched.
             // The legacy reviewed-facts digest is never accepted here.
-            let current = self.get_approval(host_id, approval_id).await?;
+            let current = match self.get_approval(host_id, approval_id).await {
+                Ok(current) => current,
+                // A route may have been replaced since the card was read.
+                // Treat a missing live target as a refusal, before submitting
+                // a decision that could be mistaken for an uncertain command.
+                Err(error) if error.code() == "not_found" => {
+                    return Err(CoreError::Host {
+                        code: Some(whalerein_proto::ErrorCode::ApprovalUnavailable),
+                        message: "approval is unavailable on this Host".into(),
+                    });
+                }
+                Err(error) => return Err(error),
+            };
             if current.instance_id.is_empty() {
                 return Err(CoreError::ProtocolIncompatible);
             }
