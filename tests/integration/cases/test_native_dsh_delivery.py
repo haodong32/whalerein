@@ -1,10 +1,12 @@
 """Native DSH integration scenarios for delivery."""
 
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import closing
 from hashlib import sha256
 from pathlib import Path
 from threading import Barrier
 import json
+import sqlite3
 import subprocess
 import time
 
@@ -733,32 +735,42 @@ def test_native_queue_targeted_removal(rust_scenario, rust_paired_device, rust_s
         ]
         return len(rows), sha256(json.dumps(rows, sort_keys=True).encode()).hexdigest()
 
-    def cached_ids():
-        return [message["message_id"] for message in device.history(session, cache=True)["messages"]]
+    def recent_digest():
+        # Watch certifies a recent window. The full offline cache has a
+        # separate lifecycle and need not contain this watcher baseline.
+        path = device.data_dir / "cache.sqlite3"
+        if not path.is_file():
+            return None
+        with closing(sqlite3.connect(f"{path.absolute().as_uri()}?mode=ro", uri=True)) as cache:
+            row = cache.execute(
+                "SELECT payload FROM conversation_recent WHERE host_id=? AND session_id=?",
+                (scenario.host, session),
+            ).fetchone()
+        return sha256(row[0]).hexdigest() if row else None
 
-    def observe_cached_ids(expected):
-        watcher = device.start_watch("session", "watch", session, "--host", scenario.host, "--timeout", "20")
-        try:
-            watcher.wait_for_baseline(session, host=scenario.host)
-            # The state baseline can precede the conversation-cache write.
-            wait(lambda: cached_ids() == expected, timeout=15)
-            return cached_ids()
-        finally:
-            watcher.close()
+    def committed_ids():
+        return [message["message_id"] for message in device.history(session)["messages"]]
 
     # Duplicate content still represents distinct queue items.
     with held_native_queue(scenario, device, session, "synthetic duplicate", "synthetic duplicate") as (native, source):
         first, second = [item["id"] for item in source]
         assert first != second
         before = committed_fingerprint(native)
-        expected = [message["message_id"] for message in device.history(session)["messages"]]
-        assert expected
-        message_ids = observe_cached_ids(expected)
-        result = device.call("session", "queue", "remove", session, "--item", first)
-        assert result["command"]["status"] == "succeeded"
-        assert [item["id"] for item in scenario.request("queue.read", session_id=native)["items"]] == [second]
-        assert committed_fingerprint(native) == before
-        assert observe_cached_ids(expected) == message_ids
+        watcher = device.start_watch("session", "watch", session, "--host", scenario.host, "--timeout", "30")
+        try:
+            watcher.wait_for_baseline(session, host=scenario.host)
+            wait(recent_digest, timeout=15)
+            baseline = recent_digest()
+            message_ids = committed_ids()
+            assert baseline and message_ids
+            result = device.call("session", "queue", "remove", session, "--item", first)
+            assert result["command"]["status"] == "succeeded"
+            assert [item["id"] for item in scenario.request("queue.read", session_id=native)["items"]] == [second]
+            assert committed_fingerprint(native) == before
+            assert committed_ids() == message_ids
+            assert recent_digest() == baseline
+        finally:
+            watcher.close()
 
 
 def test_native_steer_during_abort_targets_next_turn(scenario, paired_device):
