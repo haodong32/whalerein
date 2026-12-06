@@ -454,31 +454,26 @@ def test_w8_cold_history_continuations(scenario):
     )
 
 
-def test_w8_send_reply_ownership(scenario):
-    """When a native prompt is submitted with a client operation id, the durable user message keeps that id only as its rpcId while the settled assistant reply is a distinct ordered message with its own identity and provider metadata."""
-    session = scenario.create()
-    receipt = scenario.request("send-request-id", sessionId=session)
-    assert receipt["messageId"] == "native-fixture-request-id"
-    assert receipt["deliveryId"] == "native-fixture-request-id"
-    scenario.wait_idle(session)
-    shape = scenario.request("events-shape", sessionId=session)
-    submitted = [
-        event
-        for event in shape["events"]
-        if event["type"] == "user/message"
-        and event["rpcIdDigest"] == digest("native-fixture-request-id")
+def test_w8_send_reply_ownership(rust_scenario, rust_paired_device, rust_session_id):
+    """An encrypted send keeps its delivery id on the native user message and a separate assistant identity."""
+    scenario, device, session = rust_scenario, rust_paired_device, rust_session_id
+    native_id = scenario.only_native_session()
+    scenario.model.plan()
+    receipt = device.send_confirmed(session, "synthetic reply ownership turn", delivery="start-if-idle")
+    assert receipt["message_id"] == receipt["delivery_id"]
+    delivery_id = receipt["delivery_id"]
+    scenario.wait_for_assistant(native_id)
+    scenario.wait_for_idle(native_id)
+    history = scenario.request("session.history", session_id=native_id)["events"]
+    user, = [
+        event for event in _source_events(history, "user/message")
+        if event["data"].get("source", {}).get("rpcId") == delivery_id
     ]
-    assert submitted
-    user = submitted[-1]
-    assert user["rpcIdPresent"] is True
-    assert user["messageIdDigest"] != digest("native-fixture-request-id")
-    assistant = next(
-        event
-        for event in shape["events"]
-        if event["type"] == "assistant/message" and event["seq"] > user["seq"]
-    )
+    assert user["data"]["id"] and user["data"]["id"] != delivery_id
+    assistant, = _source_events(history, "assistant/message")
     assert assistant["seq"] > user["seq"]
-    assert assistant["messageIdDigest"] not in {"", digest("native-fixture-request-id")}
-    assert assistant["provider"] and assistant["model"]
-    assert isinstance(assistant["turn"], int) and assistant["turn"] >= 1
-    assert isinstance(assistant["step"], int) and assistant["step"] >= 1
+    response = assistant["data"]
+    assert response["message"]["id"] not in {"", delivery_id, user["data"]["id"]}
+    assert response["message"]["source"]["provider"] and response["message"]["source"]["model"]
+    assert isinstance(response["turn"], int) and response["turn"] >= 1
+    assert isinstance(response["step"], int) and response["step"] >= 1
