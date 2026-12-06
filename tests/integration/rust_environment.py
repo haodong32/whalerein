@@ -173,3 +173,20 @@ class RustScenario(Scenario):
             lambda: not self.request("session.state", session_id=native_id)["state"]["running"],
             timeout=30,
         )
+
+    def start_approval(self, device, session_id, *, model="tool"):
+        self.model.plan(model)
+        device.send_confirmed(session_id, "synthetic approval turn", delivery="start-if-idle")
+        cards = []
+
+        def listed():
+            cards[:] = device.approvals(session_id)
+            return cards
+
+        wait(listed, timeout=20, process=self.plugin)
+        approval, = cards
+        return approval
+
+    def approval_facts(self):
+        facts = self.directory / "source" / "approval-facts"
+        return [json.loads(line) for line in facts.read_text(encoding="utf-8").splitlines()]

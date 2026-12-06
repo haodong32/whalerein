@@ -1,7 +1,6 @@
 """Native DSH integration scenarios for lifecycle."""
 
 import hashlib
-import time
 
 import pytest
 
@@ -126,6 +125,7 @@ def test_native_cold_restart(rust_scenario, rust_paired_device, rust_session_id)
     )
 
 
+@pytest.mark.source_approval_probe
 @pytest.mark.parametrize(
     "decision,expected,effects",
     [
@@ -147,98 +147,85 @@ def test_native_cold_restart(rust_scenario, rust_paired_device, rust_session_id)
         ),
     ],
 )
-def test_native_approval(scenario, paired_device, decision, expected, effects):
+def test_native_approval(
+    rust_scenario, rust_paired_device, rust_session_id, decision, expected, effects
+):
     """Native decision and exact fixture effect count agree."""
-    session = scenario.create()
-    scenario.model.plan("tool")
-    paired_device.send(session, "native approval fixture", delivery="start-if-idle")
-    wait(lambda: bool(paired_device.approvals(session)), process=scenario.native)
-    approval = paired_device.approvals(session)[0]
-    paired_device.resolve(decision, approval)
-    scenario.wait_idle(session)
-    assert scenario.request("events", sessionId=session)["decisions"] == [expected]
-    assert scenario.request("effects")["count"] == effects
-    code, _ = paired_device.invoke(
-        "session", "approval", "approve",
-        "--request",
-        approval["approval_id"],
-        "--digest",
-        approval["digest"],
-        "--version",
-        str(approval["version"]),
-        success=False,
+    scenario, device, session = rust_scenario, rust_paired_device, rust_session_id
+    native_id = scenario.only_native_session()
+    approval = scenario.start_approval(device, session)
+    assert approval["session_id"] == session
+    device.resolve(decision, approval)
+    scenario.wait_for_idle(native_id)
+    assert scenario.approval_facts() == [{"decision": expected, "effect": bool(effects)}]
+    assert device.approvals(session) == []
+    code, values = device.invoke(
+        "session", "approval", "approve", approval["approval_id"],
+        "--digest", approval["digest"], "--version", str(approval["version"]), success=False,
     )
-    assert code != 0 and scenario.request("effects")["count"] == effects
+    assert code == 8 and values[-1]["error"]["code"] == "approval_already_resolved"
+    assert scenario.approval_facts() == [{"decision": expected, "effect": bool(effects)}]
 
 
-def test_native_approval_refuses_a_stale_guard(scenario, paired_device):
+@pytest.mark.source_approval_probe
+def test_native_approval_refuses_a_stale_guard(rust_scenario, rust_paired_device, rust_session_id):
     """A wrong digest or version authorizes nothing, and the same approval still resolves with its exact guard."""
-    session = scenario.create()
-    scenario.model.plan("tool")
-    paired_device.send(session, "native stale approval guard fixture", delivery="start-if-idle")
-    wait(lambda: bool(paired_device.approvals(session)), process=scenario.native)
-    approval = paired_device.approvals(session)[0]
-    for digest, version in (
-        ("00" * 32, approval["version"]),
-        (approval["digest"], approval["version"] + 1),
+    scenario, device, session = rust_scenario, rust_paired_device, rust_session_id
+    native_id = scenario.only_native_session()
+    approval = scenario.start_approval(device, session)
+    for digest, version, error in (
+        ("00" * 32, approval["version"], "payload_digest_mismatch"),
+        (approval["digest"], approval["version"] + 1, "approval_version_mismatch"),
     ):
-        code, values = paired_device.invoke(
-            "session", "approval", "approve", "--request", approval["approval_id"], "--digest", digest,
-            "--version", str(version), success=False)
-        # The Host journals a definitive rejection before authorizing the approval.
-        assert code == 8 and values[-1]["error"]["code"] == "approval_version_mismatch"
+        code, values = device.invoke(
+            "session", "approval", "approve", approval["approval_id"],
+            "--digest", digest, "--version", str(version), success=False,
+        )
+        assert code == 8 and values[-1]["error"]["code"] == error
         assert values[-1].get("data") is None
-    assert scenario.request("effects")["count"] == 0
-    paired_device.resolve("approve", approval)
-    scenario.wait_idle(session)
-    assert scenario.request("effects")["count"] == 1
+        assert scenario.approval_facts() == []
+        assert device.approvals(session) == [approval]
+    device.resolve("approve", approval)
+    scenario.wait_for_idle(native_id)
+    assert scenario.approval_facts() == [{"decision": "allowed-once", "effect": True}]
 
 
 @pytest.mark.short_approvals
-def test_native_approval_refuses_an_expired_guard(scenario, paired_device):
+@pytest.mark.source_approval_probe(ttl_ms=8_000)
+def test_native_approval_refuses_an_expired_guard(rust_scenario, rust_paired_device, rust_session_id):
     """An approval past its lifetime authorizes nothing even with its exact digest and version."""
-    session = scenario.create()
-    scenario.model.plan("tool")
-    paired_device.send(session, "native expired approval fixture", delivery="start-if-idle")
-    wait(lambda: bool(paired_device.approvals(session)), process=scenario.native)
-    approval = paired_device.approvals(session)[0]
-    wait(
-        lambda: time.time_ns() // 1_000_000 >= int(approval["expires_at_unix_ms"]),
-        timeout=10,
-        process=scenario.native,
+    scenario, device, session = rust_scenario, rust_paired_device, rust_session_id
+    native_id = scenario.only_native_session()
+    approval = scenario.start_approval(device, session)
+    wait(lambda: bool(scenario.approval_facts()), timeout=20, process=scenario.source_process)
+    assert scenario.approval_facts() == [{"decision": "unavailable", "effect": False}]
+    assert device.approvals(session) == []
+    code, values = device.invoke(
+        "session", "approval", "approve", approval["approval_id"],
+        "--digest", approval["digest"], "--version", str(approval["version"]), success=False,
     )
-    code, values = paired_device.invoke(
-        "session", "approval", "approve", "--request", approval["approval_id"], "--digest", approval["digest"],
-        "--version", str(approval["version"]), success=False)
     assert code == 8 and values[-1]["error"]["code"] == "approval_expired"
     assert values[-1].get("data") is None
-    assert scenario.request("effects")["count"] == 0
+    scenario.wait_for_idle(native_id)
+    assert scenario.approval_facts() == [{"decision": "unavailable", "effect": False}]
 
 
-def test_native_interrupt_cancels_approval(scenario, paired_device):
+@pytest.mark.source_approval_probe
+def test_native_interrupt_cancels_approval(rust_scenario, rust_paired_device, rust_session_id):
     """When interruption cancels an actual native approval, a late remote approval is rejected and the protected fixture effect never executes."""
-    session = scenario.create()
-    scenario.model.plan("tool")
-    paired_device.send(session, "native cancellation fixture", delivery="start-if-idle")
-    wait(lambda: bool(paired_device.approvals(session)), process=scenario.native)
-    approval = paired_device.approvals(session)[0]
-    paired_device.interrupt(session)
-    wait(
-        lambda: not scenario.request("state", sessionId=session)["running"],
-        process=scenario.native,
+    scenario, device, session = rust_scenario, rust_paired_device, rust_session_id
+    native_id = scenario.only_native_session()
+    approval = scenario.start_approval(device, session)
+    device.interrupt(session)
+    scenario.wait_for_idle(native_id)
+    wait(lambda: bool(scenario.approval_facts()), timeout=10, process=scenario.source_process)
+    code, _ = device.invoke(
+        "session", "approval", "approve", approval["approval_id"],
+        "--digest", approval["digest"], "--version", str(approval["version"]), success=False,
     )
-    code, _ = paired_device.invoke(
-        "session", "approval", "approve",
-        "--request",
-        approval["approval_id"],
-        "--digest",
-        approval["digest"],
-        "--version",
-        str(approval["version"]),
-        success=False,
-    )
-    assert code != 0 and scenario.request("effects")["count"] == 0
-    assert scenario.request("events", sessionId=session)["decisions"] == ["cancelled"]
+    assert code != 0
+    assert device.approvals(session) == []
+    assert scenario.approval_facts() == [{"decision": "cancelled", "effect": False}]
 
 
 def test_native_browser_settings_persist(scenario):

@@ -19,7 +19,7 @@ PROBE = ROOT / "tests" / "integration" / "fixtures" / "dsh_app_server.mjs"
 
 
 @contextmanager
-def app_server(tmp_path, *, observe_source=False, fork_probe=False, fork_privacy=False):
+def app_server(tmp_path, *, observe_source=False, fork_probe=False, approval_probe=None):
     tmp_path.mkdir(parents=True, exist_ok=True)
     with ExitStack() as cleanup:
         model = Model()
@@ -67,8 +67,14 @@ def app_server(tmp_path, *, observe_source=False, fork_probe=False, fork_privacy
         if fork_probe:
             environment["WHALEREIN_FIXTURE_FORK_PROBE"] = str(tmp_path / "fork-probe")
             add_fixture("whalerein-fork-probe", "fork_probe.mjs")
-        if fork_privacy:
-            add_fixture("whalerein-fork-privacy-tool", "fork_privacy_tool.mjs")
+        if approval_probe is not None:
+            environment["WHALEREIN_FIXTURE_APPROVAL_FACTS"] = str(tmp_path / "approval-facts")
+            if approval_probe.get("long_reason"):
+                environment["WHALEREIN_FIXTURE_LONG_APPROVAL_REASON"] = "1"
+            add_fixture("whalerein-native-approval-tool", "native_approval_tool.mjs")
+            if ttl_ms := approval_probe.get("ttl_ms"):
+                with patch.open("a", encoding="utf-8") as overlay:
+                    overlay.write(f"- id: dsh-app-server\n  config:\n    approvalTtlMs: {ttl_ms}\n")
         env = {**os.environ, **environment}
         installed = subprocess.run(
             [DSH, "plugin", "--profile", "web", "add", str(BUNDLE)],
@@ -109,6 +115,7 @@ def app_server(tmp_path, *, observe_source=False, fork_probe=False, fork_privacy
                 wait(
                     lambda: (not observe_source or counters.is_file())
                     and (not fork_probe or (tmp_path / "fork-probe.ready").is_file())
+                    and (approval_probe is None or (tmp_path / "approval-facts").is_file())
                     and any(Path(runtime).glob("*.sock"))
                     and probe("1", check=False).returncode == 0,
                     timeout=30,

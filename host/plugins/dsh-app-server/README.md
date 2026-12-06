@@ -21,6 +21,8 @@ handshake. Use `session.watch` to receive `session.event` notifications and
 refresh from the source after `session.gap`. An approval can be settled by
 the local UI or any connected, initialized client with its current guard and
 version. See [native service bindings](NATIVE-SERVICES.md) for native behavior.
+Set `approvalTtlMs` in the plugin configuration to change the decision window
+for the profile. It defaults to 300,000 milliseconds.
 
 On macOS and Linux, an explicit plugin setting of `listen: tcp://127.0.0.1:<port>` uses
 loopback TCP. Obtain the bearer token from the owner-readable `.token` file

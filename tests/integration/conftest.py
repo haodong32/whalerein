@@ -463,6 +463,8 @@ def rust_scenario(tmp_path, broker_control, shared_broker, request):
 
     fork_probe = request.node.get_closest_marker("source_fork_probe") is not None
     fork_privacy = fork_probe and request.node.get_closest_marker("privacy_debug_logging") is not None
+    approval_marker = request.node.get_closest_marker("source_approval_probe")
+    approval_probe = dict(approval_marker.kwargs) if approval_marker else {} if fork_privacy else None
     with ExitStack() as cleanup:
         start_source, _, source_request, model, runtime = cleanup.enter_context(
             app_server(
@@ -472,7 +474,7 @@ def rust_scenario(tmp_path, broker_control, shared_broker, request):
                     for marker in ("source_create_counter", "source_history_gate")
                 ),
                 fork_probe=fork_probe,
-                fork_privacy=fork_privacy,
+                approval_probe=approval_probe,
             )
         )
         value = RustScenario(tmp_path, start_source, runtime, source_request, model)

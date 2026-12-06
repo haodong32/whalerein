@@ -3819,6 +3819,7 @@ async fn referenced_bodies_are_fetched_and_verified() {
 #[tokio::test]
 async fn a_watched_approval_is_listed_with_its_instance() {
     let (hub, router, mut device) = fixture().await;
+    let expires = crate::util::now_unix_ms() + 60_000;
     let adapter = std::sync::Arc::new(crate::synthetic::SyntheticAdapter::new(vec![
         crate::synthetic::SyntheticInstanceSpec::new(
             "reg-a",
@@ -3834,12 +3835,13 @@ async fn a_watched_approval_is_listed_with_its_instance() {
             call_id: "call-1".into(),
             reason: "run".into(),
             version: 1,
-            expires_at_unix_ms: crate::util::now_unix_ms() + 60_000,
+            expires_at_unix_ms: expires,
             native_guard: "guard".into(),
         })
         .with_session(crate::synthetic::session(
             "native-1", "One", true, true, None,
-        )),
+        ))
+        .with_send(),
     ]));
     let _ = hub.register_adapter(adapter.clone());
     let candidate = adapter.candidate("reg-a").unwrap();
@@ -3908,7 +3910,7 @@ async fn a_watched_approval_is_listed_with_its_instance() {
             call_id: "call-1".into(),
             reason: "run".into(),
             version: 1,
-            expires_at_unix_ms: crate::util::now_unix_ms() + 60_000,
+            expires_at_unix_ms: expires,
             native_guard: "guard".into(),
         }),
     );
@@ -4141,6 +4143,7 @@ async fn resolving_the_same_approval_twice_is_a_typed_refusal() {
 #[tokio::test]
 async fn an_expired_approval_resolve_is_approval_expired() {
     let (hub, router, mut device) = fixture().await;
+    let expires = crate::util::now_unix_ms() + 500;
     let adapter = std::sync::Arc::new(crate::synthetic::SyntheticAdapter::new(vec![
         crate::synthetic::SyntheticInstanceSpec::new(
             "reg-a",
@@ -4156,7 +4159,7 @@ async fn an_expired_approval_resolve_is_approval_expired() {
             call_id: "call-1".into(),
             reason: "run".into(),
             version: 1,
-            expires_at_unix_ms: crate::util::now_unix_ms() + 60_000,
+            expires_at_unix_ms: expires,
             native_guard: "guard".into(),
         })
         .with_session(crate::synthetic::session(
@@ -4172,7 +4175,6 @@ async fn an_expired_approval_resolve_is_approval_expired() {
     establish(&router, &mut device).await;
     let session = only_session(&router, &mut device).await;
     open_watch(&router, &mut device, "q-exp-watch", &session).await;
-    let expires = crate::util::now_unix_ms() + 500;
     adapter.emit(
         "reg-a",
         crate::SourceEvent::ApprovalRequested(crate::ApprovalRequest {

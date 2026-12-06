@@ -11,7 +11,7 @@ export function apply(ctx, config = {}) {
   let closed = false
   let transport
   let sessions
-  const approval = createArbiter()
+  const approval = createArbiter({ ttlMs: config.approvalTtlMs })
   ctx.on('approval/request', approval.requestApproval, { global: true, prepend: true })
   let stopReady
   let starting
