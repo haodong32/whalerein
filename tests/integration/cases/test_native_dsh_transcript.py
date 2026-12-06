@@ -50,19 +50,32 @@ def test_w8_reasoning_interleaved_blocks(scenario, paired_device):
     assert "fixture response" not in exported
 
 
-def test_w8_reasoning_disabled_is_text_only(scenario, paired_device):
-    """When the native route disables thinking, the request header records the disabled policy and the committed message carries only a text block."""
-    session = scenario.create()
-    scenario.model.plan()
-    paired_device.send(session, "native disabled reasoning fixture", delivery="start-if-idle")
-    scenario.wait_idle(session)
-    shape = scenario.request("events-shape", sessionId=session)
-    header = [event for event in shape["events"] if event["type"] == "request/header"][-1]
+def _source_turn(scenario, device, session, kind="text"):
+    """Wait for a native turn to commit before inspecting the App Server log."""
+    native_id = scenario.only_native_session()
+    scenario.model.plan(kind)
+    device.send_confirmed(session, "synthetic transcript turn", delivery="start-if-idle")
+
+    def history():
+        return scenario.request("session.history", session_id=native_id)["events"]
+
+    wait(lambda: any(event["type"] == "turn/end" for event in history()), timeout=35)
+    return history()
+
+
+def _source_events(history, kind):
+    return [event for event in history if event["type"] == kind]
+
+
+def test_w8_reasoning_disabled_is_text_only(rust_scenario, rust_paired_device, rust_session_id):
+    """A turn with reasoning disabled commits only a text block."""
+    history = _source_turn(rust_scenario, rust_paired_device, rust_session_id)
+    header = _source_events(history, "request/header")[-1]["data"]["header"]["config"]
     assert header["reasoningEffort"] == "off"
-    assert header["thinking"] is None
-    assistant = [event for event in shape["events"] if event["type"] == "assistant/message"][-1]
-    assert [block["type"] for block in assistant["blocks"]] == ["text"]
-    assert assistant["blocks"][0]["textDigest"] == digest("native fixture response")
+    assert header.get("thinking") is None
+    blocks = _source_events(history, "assistant/message")[-1]["data"]["message"]["content"]
+    assert [block["type"] for block in blocks] == ["text"]
+    assert digest(blocks[0]["text"]) == digest("native fixture response")
 
 
 def test_w8_block_end_correction_is_authoritative(scenario):
@@ -207,39 +220,30 @@ def test_w8_context_authorship_shapes(scenario, paired_device):
     assert all(event["sourceKind"] != "system-prompt" for event in users)
 
 
-def test_w8_max_tokens_turn_notice(scenario, paired_device):
-    """When the provider stops at its output cap, the committed turn records the native max-tokens reason beside the partial assistant message."""
-    session = scenario.create()
-    scenario.model.plan("max-tokens")
-    paired_device.send(session, "native max tokens fixture", delivery="start-if-idle")
-    scenario.wait_idle(session)
-    shape = scenario.request("events-shape", sessionId=session)
-    ends = [event for event in shape["events"] if event["type"] == "turn/end"]
-    assert ends[-1]["reasonKind"] == "max-tokens"
-    assistant = [event for event in shape["events"] if event["type"] == "assistant/message"][-1]
-    assert [block["type"] for block in assistant["blocks"]] == ["text"]
+def test_w8_max_tokens_turn_notice(rust_scenario, rust_paired_device, rust_session_id):
+    """A provider output cap commits the partial response with the native max-tokens reason."""
+    history = _source_turn(rust_scenario, rust_paired_device, rust_session_id, "max-tokens")
+    end = _source_events(history, "turn/end")[-1]["data"]
+    assert end["reason"]["kind"] == "max-tokens"
+    blocks = _source_events(history, "assistant/message")[-1]["data"]["message"]["content"]
+    assert [block["type"] for block in blocks] == ["text"]
+    assert digest(blocks[0]["text"]) == digest("native fixture partial")
 
 
-def test_w8_model_retry_lifecycle(scenario, paired_device):
-    """When the first provider request fails retryably, the durable log records a scheduled retry, its started transition, and the final committed answer."""
-    session = scenario.create()
-    scenario.model.plan("retry")
-    paired_device.send(session, "native retry fixture", delivery="start-if-idle")
-    scenario.wait_idle(session)
-    shape = scenario.request("events-shape", sessionId=session)
-    types = event_types(shape)
-    assert "llm/retry" in types and "llm/retry-started" in types
-    scheduled = [event for event in shape["events"] if event["type"] == "llm/retry"][0]
-    assert scheduled["retry"] == 1
-    assert scheduled["mode"] == "normal" and scheduled["maxRetries"] >= 1
-    assert scheduled["delayMs"] > 0
-    assert scheduled["failureCode"]
-    started = [event for event in shape["events"] if event["type"] == "llm/retry-started"][0]
-    assert started["retry"] == 1 and started["seq"] > scheduled["seq"]
-    assert any(event["type"] == "assistant/message" for event in shape["events"])
-    assert [event for event in shape["events"] if event["type"] == "turn/end"][-1][
-        "reasonKind"
-    ] == "completed"
+def test_w8_model_retry_lifecycle(rust_scenario, rust_paired_device, rust_session_id):
+    """A retryable provider failure records the retry and commits one final assistant response."""
+    history = _source_turn(rust_scenario, rust_paired_device, rust_session_id, "retry")
+    scheduled, = _source_events(history, "llm/retry")
+    started, = _source_events(history, "llm/retry-started")
+    retry = scheduled["data"]
+    assert retry["retry"] == started["data"]["retry"] == 1
+    assert retry["retryId"] == started["data"]["retryId"]
+    assert retry["mode"] == "normal" and retry["maxRetries"] >= 1
+    assert retry["delayMs"] > 0 and retry["failure"]["code"]
+    assert started["seq"] > scheduled["seq"]
+    assistant, = _source_events(history, "assistant/message")
+    assert assistant["seq"] > started["seq"]
+    assert _source_events(history, "turn/end")[-1]["data"]["reason"]["kind"] == "completed"
 
 
 def test_w8_command_lifecycle_and_missing_predecessor(scenario):
@@ -340,48 +344,45 @@ def test_w8_fixed_cut_history_beyond_former_tail(scenario, paired_device):
     assert cold_full["records"] >= total
 
 
-def test_w8_interrupted_prefix_shape(scenario, paired_device):
-    """When a streaming native turn is interrupted mid-answer, the committed assistant message carries only the delivered prefix with the native interrupted marker and no fabricated suffix."""
-    session = scenario.create()
+def test_w8_interrupted_prefix_shape(rust_scenario, rust_paired_device, rust_session_id):
+    """An interrupted turn commits the delivered prefix and an explicit aborted end."""
+    scenario, device, session = rust_scenario, rust_paired_device, rust_session_id
+    native_id = scenario.only_native_session()
     scenario.model.plan(hold=True)
-    paired_device.send(session, "native interrupted prefix fixture", delivery="start-if-idle")
-    assert scenario.model.started.wait(timeout=15)
-    paired_device.interrupt(session)
-    wait(
-        lambda: not scenario.request("state", sessionId=session)["running"],
-        process=scenario.native,
-    )
-    scenario.model.release.set()
-    shape = scenario.request("events-shape", sessionId=session)
-    assistant = [event for event in shape["events"] if event["type"] == "assistant/message"]
-    assert assistant and assistant[-1]["interrupted"] is True
-    assert assistant[-1]["blocks"][0]["textLen"] > 0
-    ends = [event for event in shape["events"] if event["type"] == "turn/end"]
-    assert ends[-1]["reasonKind"] == "aborted"
+    watcher = device.start_watch("session", "watch", session, "--host", scenario.host, "--timeout", "45")
+    try:
+        watcher.wait_for_baseline(session, host=scenario.host)
+        device.send_confirmed(session, "synthetic interrupted turn", delivery="start-if-idle")
+        watcher.wait(lambda value: value.get("data", {}).get("event", {}).get("type") == "preview",
+                     timeout=18)
+        device.interrupt(session)
+        scenario.wait_for_idle(native_id)
+    finally:
+        scenario.model.release.set()
+        watcher.close()
+    history = scenario.request("session.history", session_id=native_id)["events"]
+    assistant = _source_events(history, "assistant/message")[-1]["data"]
+    assert assistant["interrupted"] is True
+    blocks = assistant["message"]["content"]
+    assert [block["type"] for block in blocks] == ["text"]
+    assert digest(blocks[0]["text"].rstrip()) == digest("native")
+    assert _source_events(history, "turn/end")[-1]["data"]["reason"]["kind"] == "aborted"
 
 
-def test_w8_abandoned_attempt_shape(scenario, paired_device):
-    """When the provider stream truncates before settlement, the failed attempt is retained without a fabricated surface message while the turn recovers or ends explicitly."""
-    session = scenario.create()
-    scenario.model.plan("attempt-error")
-    paired_device.send(session, "native abandoned attempt fixture", delivery="start-if-idle")
-    wait(
-        lambda: not scenario.request("state", sessionId=session)["running"],
-        process=scenario.native,
-    )
-    shape = scenario.request("events-shape", sessionId=session)
-    attempts = [event for event in shape["events"] if event["type"] == "assistant/attempt"]
-    assert attempts, "abandoned attempt was not retained"
-    assert attempts[0]["streamTypes"]
-    assert not any(
-        block["type"] == "text"
-        for event in shape["events"]
-        if event["type"] == "assistant/message"
-        for block in event["blocks"]
-        if block["textDigest"] == digest("native partial")
-    )
-    ends = [event for event in shape["events"] if event["type"] == "turn/end"]
-    assert ends[-1]["reasonKind"] in {"completed", "error"}
+def test_w8_abandoned_attempt_shape(rust_scenario, rust_paired_device, rust_session_id):
+    """A truncated stream keeps the failed native attempt without fabricating a committed message."""
+    history = _source_turn(rust_scenario, rust_paired_device, rust_session_id, "attempt-error")
+    attempts = _source_events(history, "assistant/attempt")
+    assert attempts
+    assert attempts[0]["data"]["stream"]
+    hashes = {
+        digest(block["text"])
+        for event in _source_events(history, "assistant/message")
+        for block in event["data"]["message"]["content"]
+        if block["type"] == "text"
+    }
+    assert digest("native partial") not in hashes
+    assert _source_events(history, "turn/end")[-1]["data"]["reason"]["kind"] in {"completed", "error"}
 
 
 @pytest.mark.native_compaction
