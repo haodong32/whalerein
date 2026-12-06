@@ -183,7 +183,7 @@ impl TestHome {
             "profile": "work", "profile_id": PROFILE_ID, "profile_dir": self.profile,
             "dsh_home": self.home, "incarnation_id": incarnation,
             "capabilities": [
-                "session.list", "session.create", "session.history", "session.state", "session.watch",
+                "session.list", "session.create", "session.history", "session.history_forward", "session.state", "session.watch",
                 "session.send", "session.cancel", "session.fork", "session.wait", "session.wait_state",
                 "session.cancel_wait", "session.wait_ids", "model.read", "model.list", "model.select", "queue.read",
                 "queue.update", "question.list", "question.answer", "question.cancel",
@@ -289,6 +289,12 @@ async fn serve_client(socket: impl AsyncRead + AsyncWrite + Unpin, hello: Value)
                 } else {
                     json!({"state":{"active":true,"running":true,"turnId":"2"}})
                 }
+            }
+            "session.history" if params["session_id"] == "forward-history" => {
+                assert_eq!(params["after_seq"], 1);
+                assert_eq!(params["through_seq"], 5);
+                assert!(params["cursor"].is_null());
+                json!({"events":[event()],"head_seq":5,"next_cursor":"seq:3","has_more":true})
             }
             "session.history" if params["session_id"] == "bad-history" => {
                 json!({"events":[event()],"has_more":true})
@@ -959,6 +965,18 @@ async fn opaque_history_continuation_and_model_fallback_round_trip() {
             .await,
         Err(AdapterError::Protocol(_))
     ));
+    let forward = connection
+        .read_history_at(
+            &NativeSessionId("forward-history".into()),
+            Some(HistoryCursor("seq:1".into())),
+            Some(HistoryCursor("seq:5".into())),
+            2,
+        )
+        .await
+        .unwrap();
+    assert_eq!(forward.head_cursor, Some(HistoryCursor("seq:5".into())));
+    assert_eq!(forward.next_cursor, Some(HistoryCursor("seq:3".into())));
+    assert!(!forward.complete);
     let model = connection
         .read_state(&NativeSessionId("no-next-model".into()))
         .await

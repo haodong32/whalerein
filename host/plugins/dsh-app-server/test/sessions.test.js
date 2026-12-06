@@ -278,3 +278,28 @@ test('omits queue RPCs when the profile opts out', () => {
   assert.ok(!methods['queue.read'])
   assert.ok(!methods['queue.update'])
 })
+
+test('history repairs advance from an exclusive sequence to the same fixed head', async () => {
+  const { call, controller, session, capabilities } = makeFixture()
+  assert.ok(capabilities.includes('session.history_forward'))
+  let head = 9
+  controller.events = async ({ throughSeq, maxMessages }) => {
+    const cursor = throughSeq ?? head
+    const start = Math.max(0, cursor - maxMessages + 1)
+    const records = Array.from({ length: cursor - start + 1 }, (_, index) => event(start + index))
+    return { cursor, records, hasMore: start > 0 }
+  }
+  const first = await call('session.history', { ...session, after_seq: 5, limit: 2 })
+  assert.deepEqual(first.events.map(item => item.seq), [6, 7])
+  assert.equal(first.next_cursor, 'seq:7')
+  assert.equal(first.head_seq, 9)
+  assert.equal(first.has_more, true)
+  head = 13
+  const last = await call('session.history', { ...session, after_seq: 7, through_seq: first.head_seq, limit: 2 })
+  assert.deepEqual(last.events.map(item => item.seq), [8, 9])
+  assert.equal(last.head_seq, 9)
+  assert.equal(last.has_more, false)
+  assert.equal(last.next_cursor, undefined)
+  await assert.rejects(call('session.history', { ...session, after_seq: 10, through_seq: 9 }), { code: ERROR.INVALID_PARAMS })
+  await assert.rejects(call('session.history', { ...session, after_seq: 5, cursor: 'older' }), { code: ERROR.INVALID_PARAMS })
+})

@@ -137,7 +137,30 @@ export function createSessions(ctx, { pendingQueueEnabled = true } = {}) {
     const sessionId = sessionIdOf(params)
     const maxMessages = pageLimit(params)
     const address = addressOf(sessionId)
-    let throughSeq = optionalNumber(params.through_seq, 'history cut')
+    let throughSeq = optionalNumber(params.through_seq, 'history cut', { min: -1 })
+    if (params.after_seq !== undefined) {
+      const afterSeq = optionalNumber(params.after_seq, 'after_seq', { min: -1 })
+      if (params.cursor !== undefined) {
+        throw rpcError(ERROR.INVALID_PARAMS, 'forward history cannot use an older-page cursor')
+      }
+      // Native history reads backwards. Bound the native cut by the number
+      // of sequence positions to recover so a dense range cannot omit its
+      // earliest events. Keep the original head fixed across all pages.
+      const atHead = await controller.events({ address, throughSeq, maxMessages: 1 }, client.signal)
+      const head = atHead.cursor
+      if (afterSeq > head) throw rpcError(ERROR.INVALID_PARAMS, 'history position exceeds the cut')
+      const scanEnd = afterSeq + Math.min(maxMessages, head - afterSeq)
+      const page = await controller.events({ address, throughSeq: scanEnd, maxMessages }, client.signal)
+      const events = page.records.map(record => record.event).filter(event => event.seq > afterSeq)
+      const bounded = boundedItems(events)
+      const end = bounded.length === events.length ? scanEnd : bounded.at(-1).seq
+      return {
+        events: bounded,
+        head_seq: head,
+        ...(end < head ? { next_cursor: `seq:${end}` } : {}),
+        has_more: end < head,
+      }
+    }
     let beforeSeq
     // Keep the original native cut on continuation so new events cannot move
     // older entries between pages while the client is reading backwards.
@@ -365,6 +388,7 @@ export function createSessions(ctx, { pendingQueueEnabled = true } = {}) {
   const capabilities = ['session', 'model', 'queue', 'question'].filter(group =>
     registered.some(method => method.startsWith(`${group}.`)))
   if (methods['session.wait']) capabilities.push('session.wait_ids')
+  if (methods['session.history']) capabilities.push('session.history_forward')
   if (methods['question.answer']) capabilities.push('question.answer_admission')
   const live = Boolean(methods['session.watch'])
   return {

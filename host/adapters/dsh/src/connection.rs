@@ -481,10 +481,18 @@ impl AgentConnection for DshConnection {
                 .ok_or_else(|| AdapterError::Protocol("invalid DSH history cut".into()))?;
             params["through_seq"] = json!(sequence);
         }
-        if let Some(cursor) =
-            cursor.filter(|cursor| !matches!(cursor.0.as_str(), "history-start" | "history-end"))
-        {
-            params["cursor"] = json!(cursor.0);
+        if let Some(cursor) = cursor {
+            let forward = self.hello.supports("session.history_forward");
+            if forward && cursor.0 == "history-start" {
+                params["after_seq"] = json!(-1);
+            } else if forward && cursor.0.starts_with("seq:") {
+                let sequence = cursor.0[4..]
+                    .parse::<i64>()
+                    .map_err(|_| AdapterError::Protocol("invalid DSH history position".into()))?;
+                params["after_seq"] = json!(sequence);
+            } else if !matches!(cursor.0.as_str(), "history-start" | "history-end") {
+                params["cursor"] = json!(cursor.0);
+            }
         }
         let page: HistoryResult = self.call("session.history", params).await?;
         let mut projection = Projection::default();

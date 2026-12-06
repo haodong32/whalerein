@@ -1429,14 +1429,6 @@ let channelQueueBarrier = null
             const batches = await host().adapter.listProjectedQuestions(sessionId)
             return { count: batches.length, phases: batches.map(batch => batch.phase), answerable: batches.map(batch => batch.answerable) }
           }
-          if (method === 'question-answer-probe') {
-            const batch = (await host().adapter.listProjectedQuestions(sessionId))[0]
-            if (!batch) throw new Error('question unavailable')
-            const result = await host().adapter.answerContinuedQuestion({ session_id: sessionId, batch_id: batch.batch_id,
-              source_epoch: batch.source_epoch, expected_version: batch.version, expected_digest: batch.digest,
-              expected_phase: batch.phase, answers: [{ id: 'q1', selected: ['Yes'] }] })
-            return { phase: result.phase }
-          }
           if (method === 'question-continued-status') {
             const agent = ctx.agents.get(sessionId)
             const active = ctx.userQuestions.continued(agent)
