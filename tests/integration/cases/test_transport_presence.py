@@ -1,6 +1,5 @@
 """TRAN-04/05/06/15/16/18: presence truth for transport and multi-Host routing."""
 
-import json
 import os
 import select
 import signal

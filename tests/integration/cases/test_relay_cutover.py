@@ -10,7 +10,7 @@ import uuid
 import pytest
 
 from environment import INTERNAL_TOKEN, relay_http, wait
-from journey_helpers import host_online, sql, wait_online
+from journey_helpers import host_online, wait_online
 
 pytestmark = pytest.mark.transport
 
@@ -48,20 +48,12 @@ def command_body(scenario, device):
 
 
 def request_row(scenario, request_id):
-    """Read only the admission identity of one durable request row, if any.
-
-    ``sql`` returns the psql ``SET`` command tag when the statement produces no
-    rows, so the probe always returns exactly one row (empty when absent).
-    """
-    raw = sql(
-        scenario.schema,
-        "SELECT coalesce((SELECT cast(kind as text) || '|' || status || '|' || cast(relay_version as text) "
-        f"FROM requests WHERE request_id = '{request_id}'), 'absent')",
-    )
-    if not raw or raw == "absent":
+    """Read the admission identity of one durable Access request."""
+    row = scenario.sql(f"SELECT kind,status,relay_version FROM requests WHERE request_id='{request_id}'")
+    if not row:
         return None
-    kind, status, relay_version = raw.split("|")
-    return {"kind": int(kind), "status": status, "relay_version": int(relay_version)}
+    kind, status, relay_version = row
+    return {"kind": kind, "status": status, "relay_version": relay_version}
 
 
 def post_request(scenario, token, payload):
@@ -74,8 +66,9 @@ def post_request(scenario, token, payload):
     )
 
 
-def test_command_submission_stays_on_http(scenario, paired_device):
+def test_command_submission_stays_on_http(rust_scenario, rust_paired_device):
     """An epoch-6 COMMAND is admitted on the durable HTTPS route and creates the request row."""
+    scenario, paired_device = rust_scenario, rust_paired_device
     payload = command_body(scenario, paired_device)
     with scenario.fixture_bearer(paired_device) as bearer:
         status, _, body = post_request(scenario, bearer, payload)
@@ -89,15 +82,13 @@ def test_command_submission_stays_on_http(scenario, paired_device):
 @pytest.mark.description(
     "During a coordinated cohort quiesce no dual path admits queries, and matching artifacts resume the retained grant, pinned identity and session history without re-pairing while a retired enrollment stays retired."
 )
-def test_ac08_cohort_quiesce_and_release(scenario, paired_device):
-    session = scenario.dsh.create_session()
-    paired_device.sessions(scenario.host)
+def test_ac08_cohort_quiesce_and_release(rust_scenario, rust_paired_device, rust_session_id):
+    scenario, paired_device, session = rust_scenario, rust_paired_device, rust_session_id
     assert paired_device.hosts()[0]["online"] is True
 
     # Capture readiness and the Broker policy topology before quiescing.
     with urllib.request.urlopen("http://127.0.0.1:18080/readyz", timeout=5) as ready:
         assert ready.status == 200
-        ready_body = ready.read().decode()
     host_token = scenario.env["WHALEREIN_HOST_PROVISIONING_TOKEN"]
     form = urllib.parse.urlencode({
         "clientid": "whalerein-host-" + scenario.host,
@@ -115,7 +106,6 @@ def test_ac08_cohort_quiesce_and_release(scenario, paired_device):
     for topic in ("/request", "/result", "/event", "/presence", "/d/+/live"):
         assert f"whalerein/v1/h/{scenario.host}{topic}" in policy, topic
     assert f"whalerein/v1/h/{scenario.host}/live" not in policy, "the retired Host live topic is still granted"
-    assert len(ready_body) >= 0
 
     # Quiesce: the matching Host stops admitting work before the cutover.
     scenario.plugin.close()

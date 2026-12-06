@@ -10,7 +10,7 @@ from environment import ROOT
 pytestmark = pytest.mark.transport
 
 
-def run_query_peer(scenario, arguments):
+def run_query_peer(arguments):
     """Run one raw MQTT 5 peer and return only its printed routing facts."""
     result = subprocess.run(
         ["node", "tests/integration/drivers/transport/mqtt-query-peer.mjs", *arguments],
@@ -30,23 +30,23 @@ def run_query_peer(scenario, arguments):
     return json.loads(lines[-1])
 
 
-def test_forged_connection_property_is_rejected_by_the_broker(scenario, paired_device):
+def test_forged_connection_property_is_rejected_by_the_broker(rust_scenario, rust_paired_device):
     """A Device-supplied whalerein-connection property is denied at PUBACK while the same query without it is accepted."""
+    scenario, paired_device = rust_scenario, rust_paired_device
     with scenario.fixture_bearer(paired_device) as bearer:
         facts = run_query_peer(
-            scenario,
             ["forge", scenario.host, paired_device.identity["device_id"], bearer],
         )
     assert facts["forgedReason"] is not None and facts["forgedReason"] >= 0x80, facts
     assert facts["acceptedReason"] == 0, facts
 
 
-def test_directed_reply_is_not_delivered_to_a_same_id_replacement(scenario, paired_device):
+def test_directed_reply_is_not_delivered_to_a_same_id_replacement(rust_scenario, rust_paired_device):
     """A reply targeted at a replaced Device connection is dropped, while the same reply targeted at the current connection is delivered."""
+    scenario, paired_device = rust_scenario, rust_paired_device
     access_password = scenario.env["WHALEREIN_BROKER_PASSWORD"]
     with scenario.fixture_bearer(paired_device) as bearer:
         facts = run_query_peer(
-            scenario,
             [
                 "target",
                 scenario.host,
