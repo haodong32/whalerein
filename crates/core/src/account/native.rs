@@ -239,10 +239,8 @@ struct ActiveSession {
 #[serde(rename_all = "camelCase")]
 struct IOSSessionResponse {
     state: String,
-    session_id: String,
-    expires_at: u64,
-    account: AccountIdentity,
-    workspace: AccountWorkspace,
+    #[serde(flatten)]
+    session: ActiveSession,
 }
 
 #[derive(Clone, Serialize, Deserialize, ZeroizeOnDrop)]

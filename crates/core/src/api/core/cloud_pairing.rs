@@ -362,10 +362,10 @@ impl Core {
                     .ok_or_else(|| CoreError::NotFound("pairing operation".into()))?,
             };
         let _host = self.cloud_pairing_lock(&host)?;
-        self.refresh_regional_state()?;
         if let Some(outcome) =
             self.load_cloud_pairing::<PairingOutcome>(&pairing_receipt(operation_id))?
         {
+            self.refresh_regional_state()?;
             self.verify_cloud_receipt(&outcome).await?;
             let _identity = self.identity_lock()?;
             if self

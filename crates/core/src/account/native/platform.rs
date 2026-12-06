@@ -195,18 +195,14 @@ impl AccountClient {
             .await
             .map_err(request_error)?;
         let status = response.status();
-        let active: IOSSessionResponse = match decode_scoped(response).await {
+        let response: IOSSessionResponse = match decode_scoped(response).await {
             Ok(session) => session,
-            Err(error @ (CoreError::Timeout | CoreError::Unavailable(_))) => {
-                // The exchange may have committed the App Session while its
-                // response was lost. Keep the pending material so recovery can
-                // use the original credential and never replay the code.
-                return Err(error);
-            }
-            Err(error) if status.is_success() => {
-                // A successful status with a body this client cannot decode is
-                // not an authoritative rejection; the region may already have
-                // committed the session. Keep the attempt for auth_recover.
+            Err(error)
+                if status.is_success()
+                    || matches!(error, CoreError::Timeout | CoreError::Unavailable(_)) =>
+            {
+                // Cloud may already have committed the session. Keep the
+                // attempt so recovery can use the original credential.
                 return Err(error);
             }
             Err(error) => {
@@ -227,39 +223,21 @@ impl AccountClient {
         };
         let _lock = self.lock("account.lock").await?;
         let mut state = load_state(&self.secrets)?;
+        let active = response.session;
         self.check_native_attempt(&mut state, &attempt, &active.session_id)?;
-        if active.state != "active"
-            || active.expires_at <= unix_now()
-            || !valid_session_id(&active.session_id)
-            || active.account.id.is_empty()
-            || active.account.issuer.is_empty()
-            || active.account.subject.is_empty()
-            || active.workspace.id.is_empty()
-            || Url::parse(&active.account.issuer).is_err()
-        {
+        if response.state != "active" || self.validate_native_session(&active).is_err() {
             state.ios = None;
             self.save(&state)?;
             return Err(CoreError::ProtocolIncompatible);
         }
-        let verified = SignedInAccount {
-            account: active.account,
-            workspace: active.workspace,
-        };
         // The instance manifest is the local scope authority. A response for a
         // different account or workspace cannot replace an existing binding.
-        if let Err(error) = self.instance.bind_account(&verified.scope()) {
+        if let Err(error) = self.instance.bind_account(&active.account.scope()) {
             state.ios = None;
             self.save(&state)?;
             return Err(error);
         }
-        self.install_native_session(
-            &mut state,
-            &mut attempt,
-            active.session_id,
-            active.expires_at,
-            &verified,
-        )?;
-        Ok(verified)
+        self.install_native_session(&mut state, &mut attempt, active)
     }
 
     /// Recover an exchange whose response was lost after Cloud may have
@@ -285,56 +263,39 @@ impl AccountClient {
             .get(self.endpoint("me")?)
             .bearer_auth(&attempt.credential)
             .send()
-            .await;
-        let active: ActiveSession = match response {
-            Ok(response) => match decode_success(response).await {
-                Ok(active) => active,
-                Err(error @ (CoreError::Timeout | CoreError::Unavailable(_))) => {
-                    return Err(error);
-                }
-                // A definitive rejection means no session was committed under
-                // the original attempt credential yet. Keep the attempt so the
-                // callback path can still complete or cancel it.
-                Err(error) => return Err(error),
-            },
-            Err(error) => return Err(request_error(error)),
-        };
-        if active.expires_at <= unix_now()
-            || !valid_session_id(&active.session_id)
-            || active.account.account.id.is_empty()
-            || active.account.account.issuer.is_empty()
-            || active.account.account.subject.is_empty()
-            || active.account.workspace.id.is_empty()
-            || Url::parse(&active.account.account.issuer).is_err()
-        {
-            return Err(CoreError::ProtocolIncompatible);
-        }
+            .await
+            .map_err(request_error)?;
+        let active: ActiveSession = decode_success(response).await?;
+        self.validate_native_session(&active)?;
         let _lock = self.lock("account.lock").await?;
         let mut state = load_state(&self.secrets)?;
         self.check_native_attempt(&mut state, &attempt, &active.session_id)?;
-        let verified = active.account;
-        self.instance.bind_account(&verified.scope())?;
-        self.install_native_session(
-            &mut state,
-            &mut attempt,
-            active.session_id,
-            active.expires_at,
-            &verified,
-        )?;
-        Ok(verified)
+        self.instance.bind_account(&active.account.scope())?;
+        self.install_native_session(&mut state, &mut attempt, active)
+    }
+
+    fn validate_native_session(&self, active: &ActiveSession) -> CoreResult<()> {
+        self.validate_active(active)?;
+        let verified = &active.account;
+        if verified.account.id.is_empty()
+            || verified.account.subject.is_empty()
+            || verified.workspace.id.is_empty()
+            || Url::parse(&verified.account.issuer).is_err()
+        {
+            return Err(CoreError::ProtocolIncompatible);
+        }
+        Ok(())
     }
 
     fn install_native_session(
         &self,
         state: &mut AccountState,
         attempt: &mut IOSAttempt,
-        id: String,
-        expires: u64,
-        verified: &SignedInAccount,
-    ) -> CoreResult<()> {
+        active: ActiveSession,
+    ) -> CoreResult<SignedInAccount> {
         state.ios = None;
         if let Some(mut previous) = state.active.take() {
-            if previous.id != id {
+            if previous.id != active.session_id {
                 state.logouts.push(Logout {
                     id: std::mem::take(&mut previous.id),
                     revocation: std::mem::take(&mut previous.revocation),
@@ -342,15 +303,16 @@ impl AccountClient {
             }
         }
         state.active = Some(Session {
-            id,
+            id: active.session_id,
             credential: std::mem::take(&mut attempt.credential),
             revocation: std::mem::take(&mut attempt.revocation),
-            expires,
-            verified: verified.clone(),
+            expires: active.expires_at,
+            verified: active.account.clone(),
             regional: None,
             proof_key: std::mem::take(&mut attempt.proof_key),
         });
-        self.save(state)
+        self.save(state)?;
+        Ok(active.account)
     }
 
     fn check_native_attempt(
