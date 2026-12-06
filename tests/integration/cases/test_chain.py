@@ -748,7 +748,9 @@ def test_live_preview(json_output, once, visible_text, rust_scenario, rust_paire
     state_line = re.compile(rb"\[state\] [^\n]*\n")
 
     def human_text(raw):
-        return state_line.sub(b"", raw).strip(b"\n")
+        body = state_line.sub(b"", raw)
+        marker = rb"\[(?:preview: answer|snapshot: answer|committed: ASSISTANT)\] ?"
+        return b"".join(re.sub(marker, b"", body).splitlines())
 
     try:
         if json_output:

@@ -64,7 +64,7 @@ try {
     fs.writeFileSync(input.readyFile + '.tmp', JSON.stringify({ sessionId }), { mode: 0o600 })
     fs.renameSync(input.readyFile + '.tmp', input.readyFile)
     await expect.poll(() => fs.existsSync(input.pendingFile), { timeout: 20000 }).toBe(true)
-    await page.getByText('native browser ownership fixture', { exact: true }).first().waitFor()
+    await page.getByText('synthetic approval turn', { exact: true }).first().waitFor()
     await expect(page.locator('[data-approval-key]')).toHaveCount(1)
     fs.writeFileSync(input.checkedFile, 'checked', { mode: 0o600 })
     await expect.poll(() => fs.existsSync(input.doneFile), { timeout: 20000 }).toBe(true)
