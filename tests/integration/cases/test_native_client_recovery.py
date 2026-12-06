@@ -43,7 +43,8 @@ def test_standalone_pair_restart_and_follow_reply(rust_scenario, tmp_path):
                     if child.poll() is None:
                         child.kill()
             stdout, stderr = child.communicate(timeout=5)
-            assert invitation not in stdout and invitation not in stderr
+            leaked_invitation = invitation in stdout or invitation in stderr
+            assert not leaked_invitation
             operation_id, host_id = client.call("operation", "list")["pending_pairing"]
             assert host_id == scenario.host and operation_id
         finally:

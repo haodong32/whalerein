@@ -290,12 +290,16 @@ def test_native_remote_model_selection_preserves_gateway_pending_input(rust_scen
         remote, = device.call("session", "question", "list", session)["batches"]
         assert original["state"] == "open" and remote["phase"] == "QUESTION_OPEN"
 
-        catalog = device.call("session", "models", "--host", scenario.host)
-        group = next(group for group in catalog["groups"] if group["models"])
-        model = group["models"][0]["id"]
-        receipt = device.call("session", "model", "set", session, "--provider", group["id"], "--model", model)
+        selection = _alternative_native_model(scenario.request)
+        receipt = device.call(
+            "session", "model", "set", session,
+            "--provider", selection["provider"], "--model", selection["model"],
+        )
         assert receipt["status"] == "succeeded"
-        assert scenario.request("model.read", session_id=native)["next"]["model"] == model
+        selected = receipt["model_selection"]["selected"]
+        assert {field: selected[field] for field in selection} == selection
+        native_model = scenario.request("model.read", session_id=native)["next"]
+        assert {field: native_model[field] for field in selection} == selection
         assert scenario.request("question.list", session_id=native)["items"] == [original]
         assert device.call("session", "question", "list", session)["batches"] == [remote]
         assert not facts.exists()
