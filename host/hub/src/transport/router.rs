@@ -750,6 +750,8 @@ pub struct HostRouter {
     completed_pairings: Mutex<HashMap<String, CompletedPairing>>,
     channel_registry: Arc<ChannelRegistry>,
     waits: wait::ScopedWaits,
+    #[cfg(feature = "test-support")]
+    fixture_wait_limit_ms: AtomicU64,
     channel_authority: Mutex<Option<crate::AuthorityId>>,
     /// Process diagnostics ring, installed by the app runtime. Optional so an
     /// embedded router can run without observation.
@@ -946,6 +948,8 @@ impl HostRouter {
             completed_pairings: Mutex::new(HashMap::new()),
             channel_registry: Arc::new(ChannelRegistry::new()),
             waits: wait::ScopedWaits::default(),
+            #[cfg(feature = "test-support")]
+            fixture_wait_limit_ms: AtomicU64::new(u64::MAX),
             channel_authority: Mutex::new(channel_authority),
             diagnostics: Mutex::new(None),
             hub_metrics: Mutex::new(None),

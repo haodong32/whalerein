@@ -142,6 +142,10 @@ impl HostRouter {
         }
         let key = WaitKey::new(request, wait.session_id, wait.wait_id)?;
         let timeout = Duration::from_millis(u64::from(wait.timeout_ms).min(remaining as u64));
+        #[cfg(feature = "test-support")]
+        let timeout = timeout.min(Duration::from_millis(
+            self.fixture_wait_limit_ms.load(Ordering::Relaxed),
+        ));
         let (_permit, cancel) = self.waits.begin(key.clone(), timeout)?;
         let result = self
             .hub
@@ -218,6 +222,19 @@ impl HostRouter {
 
 #[cfg(feature = "test-support")]
 impl HostRouter {
+    /// End real source slices sooner in restart scenarios, leaving enough of
+    /// the original client deadline to replace the transport.
+    pub fn fixture_limit_wait_slices(&self, timeout_ms: u64) -> crate::HubResult<()> {
+        if !(1..=60_000).contains(&timeout_ms) {
+            return Err(crate::HubError::InvalidRequest(
+                "invalid fixture wait limit".into(),
+            ));
+        }
+        self.fixture_wait_limit_ms
+            .store(timeout_ms, Ordering::Relaxed);
+        Ok(())
+    }
+
     /// Inspect active waits in the isolated relay fixture without exposing the
     /// device identity, public session, or any native input.
     pub fn fixture_active_waits(&self) -> Vec<serde_json::Value> {

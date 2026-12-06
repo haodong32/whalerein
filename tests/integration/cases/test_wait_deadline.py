@@ -111,6 +111,7 @@ def access_loss_after_valid_slice(scenario, device, session, restore):
     scenario.model.plan(hold=True)
     device.send_confirmed(session, "synthetic running wait", delivery="start-if-idle")
     assert scenario.model.started.wait(timeout=15)
+    scenario.owner("limit_wait_slices", timeout_ms=1_000)
     process = start_wait(device, session)
     started = time.monotonic()
     try:

@@ -884,6 +884,28 @@ async fn wait_recovers_only_the_explicit_channel_replacement_signal() {
 }
 
 #[tokio::test]
+async fn wait_recovers_transport_unavailability_after_a_valid_slice() {
+    let access = FakeAccess::start().await;
+    let dir = tempfile::tempdir().unwrap();
+    let (core, _) = core(dir.path());
+    core.pair(&access.pairing_uri(), |_| PairingDecision::approve())
+        .await
+        .unwrap();
+    core.sessions("host-1").await.unwrap();
+    {
+        let mut host = access.host.lock().unwrap();
+        host.wait_timeouts = 1;
+        host.wait_unavailable_at = 2;
+    }
+    let result = core
+        .wait_session(&key("host-1", "session-1"), 3000)
+        .await
+        .unwrap();
+    assert_eq!(result.reason, crate::api::WaitReason::Idle);
+    assert_eq!(access.host.lock().unwrap().wait_queries, 3);
+}
+
+#[tokio::test]
 async fn wait_preserves_a_source_authorization_error_without_retrying_it() {
     let access = FakeAccess::start().await;
     let dir = tempfile::tempdir().unwrap();

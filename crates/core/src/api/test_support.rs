@@ -460,6 +460,7 @@ pub struct FakeHost {
     forged_source_success: bool,
     foreign_frame_error: bool,
     pub wait_replace_at: usize,
+    pub wait_unavailable_at: usize,
     pub fail_handshake_polls_after_replacement: bool,
     pub fail_handshake_polls: bool,
     /// Error returned for every read-only `CheckVersions` query. Used to prove
@@ -845,6 +846,7 @@ impl FakeHost {
             forged_source_success: false,
             foreign_frame_error: false,
             wait_replace_at: 0,
+            wait_unavailable_at: 0,
             fail_handshake_polls_after_replacement: false,
             fail_handshake_polls: false,
             version_check_error: None,
@@ -2185,6 +2187,9 @@ impl FakeHost {
                     self.channel = None;
                     self.fail_handshake_polls = self.fail_handshake_polls_after_replacement;
                     return Err(ErrorCode::ChannelReplaced);
+                }
+                if self.wait_unavailable_at == self.wait_queries {
+                    return Err(ErrorCode::Unavailable);
                 }
                 if self.wait_source_unauthorized_once {
                     self.wait_source_unauthorized_once = false;
