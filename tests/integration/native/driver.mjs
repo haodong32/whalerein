@@ -35,7 +35,6 @@ export function apply(ctx) {
     try { fs.unlinkSync(socketPath) } catch {}
     const cuts = new Map()
     const questionRuns = new Map()
-    const staleQuestions = new Map()
     const managedRoots = new Map()
     let restoreAttachWait = null
     let heldQuestionClaims = 0
@@ -1061,19 +1060,6 @@ let channelQueueBarrier = null
             run.fallback()
             questionRuns.delete(sessionId)
             return { released: true }
-          }
-          if (method === 'question-transition-capture') {
-            const page = await host().adapter.listQuestionPage(sessionId)
-            const batch = page.batches.find(item => item.phase === 'QUESTION_OPEN' && item.answerable)
-            if (!batch) return { found: false }
-            staleQuestions.set(sessionId, { session_id: sessionId, batch_id: batch.batch_id,
-              source_epoch: batch.source_epoch, expected_version: batch.version, expected_digest: batch.digest,
-              expected_phase: batch.phase, answers: [{ id: 'q1', selected: ['Yes'] }] })
-            return { found: true }
-          }
-          if (method === 'question-transition-answer') {
-            try { await host().adapter.answerOpenQuestion(staleQuestions.get(sessionId)); return { code: 'accepted' } }
-            catch (error) { return { code: error?.code ?? 'internal', definitive: error?.name === 'DefinitiveExecutionError' } }
           }
           if (method === 'question-start-remote-fixture') {
             const agent = ctx.agents.get(sessionId)

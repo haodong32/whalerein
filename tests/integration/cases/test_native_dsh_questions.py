@@ -391,16 +391,29 @@ def test_native_question_mixed_order(scenario, order):
 
 
 @pytest.mark.timed_questions
-def test_native_question_stale_open_after_continuation(scenario):
-    """An open answer captured before native timeout is definitively rejected after continuation."""
-    session = scenario.create()
-    assert scenario.request("question-enable-remote-fixture")["enabled"]
+def test_native_question_stale_open_after_continuation(rust_scenario, rust_paired_device, rust_session_id):
+    """The native timeout retires the open handle while leaving its continuation answerable."""
+    scenario, device = rust_scenario, rust_paired_device
+    native = scenario.only_native_session()
     scenario.model.plan("question-long")
-    scenario.request("start", sessionId=session)
-    wait(lambda: scenario.request("question-transition-capture", sessionId=session)["found"], timeout=10, process=scenario.native)
-    wait(lambda: scenario.request("question-projected", sessionId=session)["phases"] == ["QUESTION_CONTINUED"], timeout=10, process=scenario.native)
-    assert scenario.request("question-transition-answer", sessionId=session) == {"code": "conflict", "definitive": True}
-    assert scenario.request("question-projected", sessionId=session)["phases"] == ["QUESTION_CONTINUED"]
+    device.send_confirmed(rust_session_id, "synthetic question becoming continued", delivery="start-if-idle")
+
+    def open_questions():
+        items = scenario.request("question.list", session_id=native)["items"]
+        return [item for item in items if item["state"] == "open"]
+
+    wait(open_questions, timeout=10)
+    previous, = open_questions()
+    wait(lambda: continued_question(scenario, native), timeout=10)
+    pending = continued_question(scenario, native)
+    assert pending["call_id"] == previous["call_id"] and pending["question_id"] != previous["question_id"]
+    assert pending["guard"] != previous["guard"] and pending["answerable"]
+    reply = scenario.request(
+        "question.answer", question_id=previous["question_id"], guard=previous["guard"],
+        answer={"answers": [{"id": "q1", "selected": ["Yes"]}]},
+    )
+    assert reply["outcome"] == "already_resolved"
+    assert continued_question(scenario, native) == pending
 
 
 @pytest.mark.timed_questions
