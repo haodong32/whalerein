@@ -6630,6 +6630,23 @@ async fn remote_wait_routes_read_state_and_each_native_outcome() {
             invalid.error_code,
             whalerein_proto::ErrorCode::InvalidArgument as i32
         );
+        let missing = query_host(
+            &router,
+            &mut device,
+            "missing-wait-state",
+            RequestPayload {
+                payload: Some(request_payload::Payload::ReadWaitState(
+                    whalerein_proto::ReadWaitState {
+                        session_id: crate::PublicSessionId::generate().as_str().into(),
+                    },
+                )),
+            },
+        )
+        .await;
+        assert_eq!(
+            missing.error_code,
+            whalerein_proto::ErrorCode::NotFound as i32
+        );
         let result = query(&router, &mut device, "valid-wait", request(5)).await;
         let Some(response_payload::Payload::SessionWaitResult(result)) = result.payload else {
             panic!("wait observation");

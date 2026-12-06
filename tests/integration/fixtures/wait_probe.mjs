@@ -38,6 +38,16 @@ export function apply(ctx) {
         () => record('question-expiry', false),
       );
     }
+    if (consume('reused-question')) {
+      const agent = ctx.agents.get(args[0].sessionId);
+      void ctx.userQuestions.ask({
+        agent, signal: stop.signal, wait: { callId: 'fixture-reused-call', timed: false },
+        questions: [{ id: 'fixture-reused-question', question: 'Fixture', options: [{ label: 'Yes' }, { label: 'No' }] }],
+      }).then(
+        result => record('question-answer', result.answers?.[0]?.selected?.[0] ?? null),
+        () => record('question-answer', null),
+      );
+    }
     return sessionState.apply(this, args);
   };
   state.readState = async function (...args) {

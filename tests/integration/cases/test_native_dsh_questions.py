@@ -219,11 +219,55 @@ def test_native_question_context_probe(scenario, kind):
                       "selected": "Deny", "phase": "QUESTION_SETTLED", "claimed": 0, "localAborted": 1}
 
 
-def test_native_question_stale_handle_cannot_capture_later_request(scenario):
-    """A released native handle cannot answer a later question even when the native call ID is reused."""
-    session = scenario.create()
-    result = scenario.request("question-future-request-probe", sessionId=session)
-    assert result == {"distinct": True, "staleCode": "conflict", "selected": "No", "active": 0, "claimed": 0}
+@pytest.mark.source_wait_probe
+def test_native_question_stale_handle_cannot_capture_later_request(
+    rust_scenario, rust_paired_device, rust_session_id,
+):
+    """A stale native handle cannot answer a new request reusing the call ID."""
+    scenario, device, session = rust_scenario, rust_paired_device, rust_session_id
+    native = scenario.only_native_session()
+    source = scenario.directory / "source"
+    pending = source / "wait-probe.reused-question"
+    result = source / "wait-probe.question-answer"
+    scenario.model.plan(hold=True)
+
+    def questions():
+        return scenario.request("question.list", session_id=native)["items"]
+
+    def ask():
+        pending.touch(exist_ok=False)
+        scenario.request("session.state", session_id=native)
+        wait(questions, timeout=10)
+        question, = questions()
+        return question
+
+    def answer(question, label):
+        return scenario.request(
+            "question.answer", question_id=question["question_id"], guard=question["guard"],
+            answer={"answers": [{"id": question["questions"][0]["id"], "selected": [label]}]},
+        )["outcome"]
+
+    try:
+        device.send_confirmed(session, "synthetic question scope turn", delivery="start-if-idle")
+        assert scenario.model.started.wait(timeout=15)
+        first = ask()
+        assert answer(first, "Yes") == "confirmed"
+        wait(result.is_file, timeout=5)
+        assert json.loads(result.read_text()) == "Yes"
+        result.unlink()
+
+        second = ask()
+        assert second["call_id"] == first["call_id"]
+        assert second["question_id"] != first["question_id"]
+        assert second["guard"] != first["guard"]
+        assert answer(first, "Yes") == "already_resolved"
+        assert not result.is_file() and questions() == [second]
+        assert answer(second, "No") == "confirmed"
+        wait(result.is_file, timeout=5)
+        assert json.loads(result.read_text()) == "No"
+        assert questions() == []
+    finally:
+        scenario.model.release.set()
 
 
 def test_native_question_deadline_after_claim(scenario):
