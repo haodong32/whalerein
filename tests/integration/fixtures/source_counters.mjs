@@ -58,9 +58,13 @@ export function apply(ctx) {
       // client is still waiting for the anchored history baseline.
       appendFileSync(file, 'history-held\n');
       const deadline = Date.now() + 15_000;
-      while (existsSync(holdHistory)) {
-        if (Date.now() >= deadline) throw new Error('Fixture history gate timed out');
-        await delay(20, undefined, { signal });
+      try {
+        while (existsSync(holdHistory)) {
+          if (Date.now() >= deadline) throw new Error('Fixture history gate timed out');
+          await delay(20, undefined, { signal });
+        }
+      } finally {
+        if (signal?.aborted) appendFileSync(file, 'history-aborted\n');
       }
       return page;
     };

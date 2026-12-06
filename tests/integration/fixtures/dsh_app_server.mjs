@@ -246,10 +246,81 @@ async function readAttachment(client, { session_id, attachment_ref, chunk_bytes 
   }
 }
 
+async function sourceTurns(client, { session_id, turns, label }) {
+  assert.ok(Number.isInteger(turns) && turns > 0 && turns <= 520)
+  for (let turn = 0; turn < turns; turn++) {
+    const receipt = await client.request('session.send', {
+      session_id, request_id: `fixture-${label}-${turn}`, content: `${label} ${turn}`,
+    })
+    assert.equal(receipt.outcome, 'accepted')
+    const settled = await client.request('session.wait', { session_id, timeout_ms: 9_000, limit: 1 })
+    assert.equal(settled.reason, 'idle')
+    assert.equal(settled.state.running, false)
+  }
+  return { turns }
+}
+
+async function historyFacts(client, { session_id, limit, through_seq, pages = 1 }) {
+  assert.ok(Number.isInteger(pages) && pages > 0 && pages <= 100)
+  let head = through_seq
+  let cursor
+  let records = 0
+  let oldest = null
+  let newest = null
+  let max_page_bytes = 0
+  let staged_bytes = 0
+  let min_page_count = limit
+  let count = 0
+  for (; count < pages; count++) {
+    const params = { session_id, limit, through_seq: head, cursor }
+    const page = await client.request('session.history', params)
+    head ??= page.head_seq
+    assert.equal(page.head_seq, head)
+    const events = page.events
+    assert.ok(events.length <= limit)
+    if (events.length) {
+      assert.ok(events.every((event, index) => index === 0 || event.seq === events[index - 1].seq + 1))
+      assert.ok(oldest === null || events.at(-1).seq === oldest - 1)
+      newest ??= events.at(-1).seq
+      oldest = events[0].seq
+      records += events.length
+    }
+    const bytes = Buffer.byteLength(JSON.stringify(events))
+    staged_bytes += bytes
+    max_page_bytes = Math.max(max_page_bytes, bytes)
+    min_page_count = Math.min(min_page_count, events.length)
+    cursor = page.next_cursor
+    assert.equal(Boolean(cursor), page.has_more)
+    if (!page.has_more) break
+  }
+  return { head, records, oldest, newest, staged_bytes, max_page_bytes, min_page_count,
+    pages: Math.min(pages, count + 1), complete: !cursor }
+}
+
+async function cancelHistory(client, params) {
+  const counters = process.env.WHALEREIN_FIXTURE_SOURCE_COUNTERS
+  const observed = (entry) => readFileSync(counters, 'utf8').split('\n').includes(entry)
+  async function awaitEvent(entry) {
+    for (let retry = 0; !observed(entry); retry++) {
+      assert.ok(retry < 200, 'native history probe did not record its stage')
+      await delay(20)
+    }
+  }
+  const pending = client.beginRequest('session.history', params)
+  await awaitEvent('history-held')
+  client.close()
+  await assert.rejects(pending())
+  await awaitEvent('history-aborted')
+  return { aborted: true }
+}
+
 async function request(endpoint, method, params) {
   const client = await connectAppServer(endpoint)
   try {
     const identity = await initialize(client)
+    if (method === 'fixture.source-turns') return await sourceTurns(client, params)
+    if (method === 'fixture.history-facts') return await historyFacts(client, params)
+    if (method === 'fixture.cancel-history') return await cancelHistory(client, params)
     if (method === 'fixture.read-attachment') return await readAttachment(client, params)
     if (method === 'fixture.cancel-wait') {
       const foreign = await connectAppServer(endpoint)

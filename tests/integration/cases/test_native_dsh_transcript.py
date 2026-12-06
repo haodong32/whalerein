@@ -8,6 +8,7 @@ import json
 import pytest
 
 from environment import wait
+from native_history_helpers import public_cut_facts, public_history_page
 
 pytestmark = pytest.mark.__getattr__("native-dsh")
 
@@ -259,82 +260,56 @@ def test_w8_command_lifecycle_and_missing_predecessor(scenario):
     assert window["types"] == ["command/done"]
 
 
-def test_w8_fixed_cut_history_beyond_former_tail(scenario, paired_device):
-    """When a real native Session holds more than the former 5,000-event tail, exact ranges and passive pages cover the full hot and cold log at a fixed cut, cancellation is explicit, and the adapter snapshot materializes the whole log once."""
-    session = scenario.create()
-    turns = 30
-    for index in range(turns):
-        scenario.model.plan("bulk-tools")
-        paired_device.send(
-            session, f"native long history turn {index}", delivery="start-if-idle"
-        )
-        scenario.wait_idle(session, assistant_count=(index + 1) * 2)
-    shape = scenario.request("events-shape", sessionId=session)
-    total = shape["count"]
-    assert total > 5000
-    materialized = scenario.request("history-materialization", sessionId=session)
-    assert materialized["calls"] == 1
-    assert materialized["materialized"] == materialized["totalEvents"] == total
-    # The adapter no longer truncates the snapshot to the former 5,000-event
-    # tail; it stages the complete passive pages at one pinned cut.
-    assert materialized["complete"] is True
-    assert materialized["normalized"] == total
-    for start in (0, 4990, total - 10):
-        window = scenario.request(
-            "native-range", sessionId=session, fromSeq=start, toSeq=start + 10
-        )
-        assert window["records"] == 10
-        assert window["firstSeq"] == start and window["lastSeq"] == start + 9
-    cancelled = scenario.request(
-        "native-page", sessionId=session, maxMessages=200, cancel=True
-    )
-    assert cancelled["errorCode"] == "aborted"
-    first_page = scenario.request("native-page", sessionId=session, maxMessages=500)
-    assert first_page["records"] > 0
-    cut = first_page["cursor"]
+@pytest.mark.relay_directory
+@pytest.mark.source_transcript_probe
+@pytest.mark.source_history_gate
+def test_w8_fixed_cut_history_beyond_former_tail(rust_scenario, rust_paired_device, rust_session_id):
+    """Native and encrypted history traverse beyond the former 5,000-event tail at a fixed cut."""
+    scenario, device, session = rust_scenario, rust_paired_device, rust_session_id
+    native = scenario.only_native_session()
     scenario.model.plan("bulk-tools")
-    paired_device.send(session, "native long history append", delivery="start-if-idle")
-    scenario.wait_idle(session, assistant_count=(turns + 1) * 2)
-    frozen = scenario.request(
-        "native-page",
-        sessionId=session,
-        maxMessages=500,
-        maxPages=100,
-        throughSeq=cut,
-    )
-    assert frozen["maxSeq"] <= cut and frozen["hasMore"] is False
-    moving = scenario.request("native-page", sessionId=session, maxMessages=500)
-    assert moving["maxSeq"] > cut
-    full = scenario.request(
-        "native-page", sessionId=session, maxMessages=500, maxPages=100
-    )
-    assert full["minSeq"] == 0 and full["hasMore"] is False
-    assert full["records"] >= total and full["stagedBytes"] > 0
-    Path("/reports/w8-fixed-cut.json").write_text(
-        json.dumps(
-            {
-                "total": total,
-                "turns": turns,
-                "materialized": materialized,
-                "first_page": first_page,
-                "frozen": frozen,
-                "moving": moving,
-                "full": full,
-            }
+    label = "native long history turn"
+    assert scenario.request("fixture.source-turns", session_id=native, turns=30, label=label) == {"turns": 30}
+    first = scenario.request("fixture.history-facts", session_id=native, limit=500)
+    cut = first["head"]
+    assert first["records"] > 0 and first["newest"] == cut and cut > 5_000
+    cli_first = public_history_page(device, session)
+    assert cli_first["continuation"] and not cli_first["complete"]
+
+    for start in (0, 4_990, cut - 9):
+        window = scenario.request(
+            "session.history", session_id=native, after_seq=start - 1, through_seq=start + 9, limit=10,
         )
-    )
-    scenario.native.close()
-    scenario.start_native()
-    cold_first = scenario.request("native-page", sessionId=session, maxMessages=500)
-    cold_full = scenario.request(
-        "native-page", sessionId=session, maxMessages=500, maxPages=100
-    )
-    Path("/reports/w8-fixed-cut-cold.json").write_text(
-        json.dumps({"cold_first": cold_first, "cold_full": cold_full})
-    )
-    assert cold_first["records"] > 0
-    assert cold_full["minSeq"] == 0 and cold_full["hasMore"] is False
-    assert cold_full["records"] >= total
+        assert [event["seq"] for event in window["events"]] == list(range(start, start + 10))
+        assert not window["has_more"]
+
+    gate = scenario.hold_history_reads()
+    try:
+        cancelled = scenario.request("fixture.cancel-history", session_id=native, through_seq=cut, limit=200)
+        assert cancelled == {"aborted": True}
+    finally:
+        gate.unlink(missing_ok=True)
+
+    later = "native long history append"
+    device.send_confirmed(session, later, delivery="start-if-idle")
+    scenario.wait_for_assistant(native, count=62)
+    scenario.wait_for_idle(native)
+    frozen = scenario.request("fixture.history-facts", session_id=native, through_seq=cut, limit=500, pages=100)
+    assert frozen["complete"] and frozen["oldest"] == 0 and frozen["newest"] == cut
+    assert frozen["records"] == cut + 1 and frozen["max_page_bytes"] < frozen["staged_bytes"]
+    moving = scenario.request("fixture.history-facts", session_id=native, limit=500, pages=100)
+    assert moving["complete"] and moving["oldest"] == 0 and moving["newest"] > cut
+    assert moving["records"] == moving["newest"] + 1
+
+    identities, prompts = public_cut_facts(device, session, cli_first)
+    assert identities
+    assert {digest(f"{label} {index}") for index in range(30)} <= prompts
+    assert digest(later) not in prompts
+
+    scenario.restart_source()
+    assert not scenario.request("session.state", session_id=native)["state"]["active"]
+    cold = scenario.request("fixture.history-facts", session_id=native, limit=500, pages=100)
+    assert cold == moving
 
 
 def test_w8_interrupted_prefix_shape(rust_scenario, rust_paired_device, rust_session_id):
@@ -420,31 +395,24 @@ def test_w8_compaction_lifecycle_and_missing_summary(scenario, paired_device):
     assert summary_window["types"] == ["compaction/summary"]
 
 
-def test_w8_cold_history_continuations(scenario):
-    """When a cold native session holds more than one message-aligned page, repeated passive pages continue toward older turns with bounded per-page staging and complete coverage."""
-    session = scenario.create()
-    turns = 520
+@pytest.mark.source_transcript_probe
+def test_w8_cold_history_continuations(rust_scenario, rust_session_id):
+    """Cold native history uses bounded continuations with complete coverage."""
+    scenario = rust_scenario
+    native = scenario.only_native_session()
     scenario.model.plan("bulk-tools", bulk_calls=2)
-    scenario.request(
-        "native-prompt-turns", sessionId=session, count=turns, timeout=900
-    )
-    shape = scenario.request("events-shape", sessionId=session)
-    total = shape["count"]
-    assert total > 5000
-    scenario.native.close()
-    scenario.start_native()
-    first = scenario.request("native-page", sessionId=session, maxMessages=500)
-    assert first["records"] > 0 and first["hasMore"] is True
-    rest = scenario.request(
-        "native-page", sessionId=session, maxMessages=500, maxPages=100
-    )
-    assert rest["pages"] >= 2
-    assert rest["minSeq"] == 0 and rest["hasMore"] is False
-    assert rest["records"] == total
-    assert rest["maxPageBytes"] <= rest["stagedBytes"]
-    Path("/reports/w8-cold-continuations.json").write_text(
-        json.dumps({"total": total, "turns": turns, "first": first, "rest": rest})
-    )
+    assert scenario.request(
+        "fixture.source-turns", session_id=native, turns=520, label="native cold continuation turn",
+    ) == {"turns": 520}
+    hot = scenario.request("fixture.history-facts", session_id=native, limit=500, pages=100)
+    assert hot["complete"] and hot["oldest"] == 0 and hot["records"] == hot["newest"] + 1 > 5_000
+    scenario.restart_source()
+    assert not scenario.request("session.state", session_id=native)["state"]["active"]
+    first = scenario.request("fixture.history-facts", session_id=native, limit=500)
+    assert first["records"] > 0 and not first["complete"] and first["head"] == hot["head"]
+    cold = scenario.request("fixture.history-facts", session_id=native, limit=500, pages=100)
+    assert cold == hot and cold["pages"] >= 2
+    assert cold["max_page_bytes"] < cold["staged_bytes"]
 
 
 def test_w8_send_reply_ownership(rust_scenario, rust_paired_device, rust_session_id):

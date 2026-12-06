@@ -15,7 +15,6 @@ class Model:
         self.tool_call_id = "native-fixture-call"
         self.question_timeout = None
         self.calls = 0
-        self.epoch = 0
         self.bulk_calls = 120
         self.started = threading.Event()
         self.release = threading.Event()
@@ -331,13 +330,8 @@ class Model:
         self.tool_call_id = tool_call_id
         self.question_timeout = question_timeout
         self.question_release.clear() if question_gated else self.question_release.set()
-        if bulk_calls is not None:
-            self.bulk_calls = bulk_calls
-        if kind == "bulk-tools":
-            self.epoch += 1
         self.calls = 0
-        self.epoch = 0
-        self.bulk_calls = 120
+        self.bulk_calls = 120 if bulk_calls is None else bulk_calls
         self.started.clear()
         self.release.clear() if hold else self.release.set()
 

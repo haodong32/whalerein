@@ -126,7 +126,7 @@ def app_server(
         )
         assert installed.returncode == 0, "Could not install the local App Server bundle"
 
-        def probe(*args, check, input_data=None):
+        def probe(*args, check, input_data=None, timeout=25):
             return subprocess.run(
                 ["node", str(PROBE), "web", *args],
                 cwd=tmp_path,
@@ -135,7 +135,7 @@ def app_server(
                 input=input_data,
                 check=check,
                 text=True,
-                timeout=25,
+                timeout=timeout,
             )
 
         @contextmanager
@@ -178,6 +178,7 @@ def app_server(
                 "request",
                 check=True,
                 input_data=json.dumps({"method": method, "params": params}),
+                timeout=900 if method == "fixture.source-turns" else 25,
             )
             return json.loads(result.stdout)
 
