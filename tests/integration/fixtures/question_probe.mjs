@@ -33,7 +33,7 @@ export function apply(ctx) {
     if (facts) facts.nativeClaims++;
     const iterator = attachWait.call(this, agent, callId, signal);
     const held = marker + '.claim-held';
-    if (!facts || !existsSync(marker + '.hold-claim')) return iterator;
+    if (!existsSync(marker + '.hold-claim')) return iterator;
     // Hold only after taking the actual native claim, so a cancelled remote
     // command has to release the source's waiter.
     return (async function* () {
@@ -79,7 +79,7 @@ export function apply(ctx) {
     }
     const kindFile = marker + '.ask';
     if (existsSync(kindFile)) {
-      const { kind, shape, prompts, expected, timed } = JSON.parse(readFileSync(kindFile, 'utf8'));
+      const { kind, shape, prompts, expected } = JSON.parse(readFileSync(kindFile, 'utf8'));
       unlinkSync(kindFile);
       const agent = ctx.agents.get(args[0].sessionId);
       const facts = { shape, firstId: prompts?.[0]?.id ?? 'fixture-context', localCalls: 0, localAborted: 0, nativeClaims: 0 };
@@ -114,8 +114,7 @@ export function apply(ctx) {
         question.intent = shape === 'approval-custom' ? { kind: 'approval', approve: 'Yes', reject: 'No' } : undefined;
       }
       const request = { agent, signal: stop.signal, questions: prompts ?? [question] };
-      const pending = timed ? ctx.userQuestions.askTimed(request, 'fixture-timed-answer', 60_000) : ctx.userQuestions.ask(request);
-      void pending.then(result => complete(result.answers), () => complete());
+      void ctx.userQuestions.ask(request).then(result => complete(result.answers), () => complete());
     }
     return state.apply(this, args);
   };

@@ -114,20 +114,21 @@ def test_native_question_adapter_reload_does_not_recreate_handle(scenario, paire
 @contextmanager
 def held_native_answer(scenario, device, session, command_id):
     """Start an encrypted answer whose actual native claim stays held."""
-    values = [{"id": "q1", "selected": ["Yes"]}]
+    native = scenario.only_native_session()
     process = None
     source = scenario.directory / "source"
     hold = source / "question-probe.hold-claim"
     held = source / "question-probe.claim-held"
     try:
-        facts = scenario.start_question(
-            device, session, [{"id": "q1", "question": "Fixture", "options": [{"label": "Yes"}]}],
-            values, timed=True,
-        )
+        # This asks from the real DSH tool so the native projection can
+        # verify the final answer after the remote claim is released.
+        scenario.model.plan("question-held", hold=True)
+        device.send_confirmed(session, "synthetic timed question", delivery="start-if-idle")
+        wait(lambda: scenario.request("question.list", session_id=native)["items"], timeout=10)
         batch, = device.call("session", "question", "list", session)["batches"]
         assert batch["phase"] == "QUESTION_OPEN" and batch["answerable"]
         answer = scenario.directory / "answer.json"
-        answer.write_text(json.dumps({"answers": values}))
+        answer.write_text(json.dumps({"answers": [{"id": "q1", "selected": ["Yes"]}]}))
         args = guarded_answer_args(session, batch, answer)
         hold.touch(exist_ok=False)
         process = subprocess.Popen(
@@ -135,7 +136,7 @@ def held_native_answer(scenario, device, session, command_id):
             cwd=ROOT, env=device.env(), stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
         )
         wait(held.is_file, timeout=15)
-        yield process, held, hold, args, batch, facts
+        yield process, held, hold, args, batch, native
     finally:
         hold.unlink(missing_ok=True)
         if process is not None and process.poll() is None:
@@ -144,27 +145,39 @@ def held_native_answer(scenario, device, session, command_id):
         scenario.model.release.set()
 
 
+def question_tool_result(scenario, native):
+    def results():
+        history = scenario.request("session.history", session_id=native)["events"]
+        return [event["data"]["message"] for event in history if event["type"] == "tool/result"]
+
+    wait(results, timeout=5)
+    result, = results()
+    return json.loads(result["content"][0]["text"])
+
+
+@pytest.mark.timed_questions
 @pytest.mark.source_question_probe
 def test_native_question_remote_cancel_releases_claim(rust_scenario, rust_paired_device, rust_session_id):
     """CLI cancellation releases the native claim while the original question remains open."""
     scenario, device, session = rust_scenario, rust_paired_device, rust_session_id
     command_id = "native-open-cancel-fixture"
-    with held_native_answer(scenario, device, session, command_id) as (process, held, hold, args, batch, facts):
+    with held_native_answer(scenario, device, session, command_id) as (process, held, hold, args, batch, native):
         process.send_signal(signal.SIGINT)
         output, _ = process.communicate(timeout=30)
         result = json.loads(output.strip())
         assert process.returncode == 7 and result["error"]["code"] == "unknown"
         assert command_id in result["error"]["message"]
         wait(lambda: not held.exists(), timeout=5)
-        assert not facts.exists()
+        pending, = scenario.request("question.list", session_id=native)["items"]
+        assert pending["state"] == "open"
         hold.unlink()
         current, = device.call("session", "question", "list", session)["batches"]
         assert current == batch
         assert device.call(*args)["question_receipt"]["phase"] == "QUESTION_SETTLED"
-        wait(facts.is_file, timeout=5)
-        assert json.loads(facts.read_text())["answersMatch"]
+        assert question_tool_result(scenario, native)["answers"] == [{"id": "q1", "selected": ["Yes"]}]
 
 
+@pytest.mark.timed_questions
 @pytest.mark.source_question_probe
 def test_native_question_cancel_scopes_cancellation_to_the_owner(rust_scenario, rust_paired_device, rust_session_id):
     """Only the submitting device can cancel a held answer, even on a fresh channel."""
@@ -174,37 +187,39 @@ def test_native_question_cancel_scopes_cancellation_to_the_owner(rust_scenario, 
     assert second.call("host", "list")["hosts"]
     command_id = "native-cancel-command-fixture"
     cancel = ("session", "question", "cancel", session, "--command", command_id)
-    with held_native_answer(scenario, device, session, command_id) as (process, held, hold, args, batch, facts):
+    with held_native_answer(scenario, device, session, command_id) as (process, held, hold, args, batch, native):
         assert second.call(*cancel)["cancellation_requested"] is False
         assert held.is_file()
         assert device.call(*cancel)["cancellation_requested"] is True
         wait(lambda: not held.exists(), timeout=15)
         output, _ = process.communicate(timeout=30)
         assert process.returncode != 0 and "QUESTION_SETTLED" not in output
-        assert not facts.exists()
+        pending, = scenario.request("question.list", session_id=native)["items"]
+        assert pending["state"] == "open"
         assert device.call(*cancel)["cancellation_requested"] is False
         hold.unlink()
         current, = device.call("session", "question", "list", session)["batches"]
         assert current == batch
         assert device.call(*args, "--command-id", "native-cancel-after")["question_receipt"]["phase"] == "QUESTION_SETTLED"
-        wait(facts.is_file, timeout=5)
-        assert json.loads(facts.read_text())["answersMatch"]
+        assert question_tool_result(scenario, native)["answers"] == [{"id": "q1", "selected": ["Yes"]}]
 
 
+@pytest.mark.timed_questions
 @pytest.mark.source_question_probe
 def test_native_question_abrupt_client_exit_releases_by_request_expiry(
     rust_scenario, rust_paired_device, rust_session_id,
 ):
     """When the CLI cannot cancel explicitly, the request deadline releases its claim."""
     scenario, device, session = rust_scenario, rust_paired_device, rust_session_id
-    with held_native_answer(scenario, device, session, "native-killed-fixture") as (process, held, _hold, _args, batch, facts):
+    with held_native_answer(scenario, device, session, "native-killed-fixture") as (process, held, _hold, _args, batch, native):
         process.kill()
         process.communicate(timeout=5)
         scenario.model.release.set()
         time.sleep(0.25)
         assert held.is_file(), "a lost client must leave the accepted claim with its original deadline"
         wait(lambda: not held.exists(), timeout=35)
-        assert not facts.exists()
+        pending, = scenario.request("question.list", session_id=native)["items"]
+        assert pending["state"] == "open"
         current, = device.call("session", "question", "list", session)["batches"]
         assert current == batch and current["answerable"]
 

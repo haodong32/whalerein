@@ -174,14 +174,14 @@ class RustScenario(Scenario):
             timeout=30,
         )
 
-    def start_question(self, device, session, prompts, expected=None, *, timed=False):
+    def start_question(self, device, session, prompts, expected=None):
         """Start a source-owned question while its native Agent is running."""
         native = self.only_native_session()
         self.model.plan(hold=True)
         device.send_confirmed(session, "synthetic remote question", delivery="start-if-idle")
         assert self.model.started.wait(timeout=15)
         source = self.directory / "source"
-        (source / "question-probe.ask").write_text(json.dumps({"prompts": prompts, "expected": expected, "timed": timed}))
+        (source / "question-probe.ask").write_text(json.dumps({"prompts": prompts, "expected": expected}))
         self.request("session.state", session_id=native)
         return source / "question-probe.facts"
 
