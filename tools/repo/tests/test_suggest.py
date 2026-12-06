@@ -21,6 +21,38 @@ def test_core_change_lists_dependents_and_unit_commands():
     assert "./repo test core --coverage" in result["final"]
 
 
+def test_shared_input_change_collapses_to_bare_commands():
+    result = suggest.suggest(ROOT, [".github/workflows/ci.yml"])
+    assert result["iterate"] == ["./repo check"]
+    assert result["final"] == ["./repo test --coverage"]
+
+
+def test_doctor_matrix_marks_targets_blocked_by_missing_tools(monkeypatch):
+    from types import SimpleNamespace
+
+    from repo import doctor
+
+    def fake_check(runner, spec, timeout=10.0):
+        found = spec.name != "docker"
+        return {"name": spec.name, "required": True, "found": found, "probe_ok": True}
+
+    monkeypatch.setattr(doctor, "check_tool", fake_check)
+    targets = [
+        SimpleNamespace(name="chain", kind="integration"),
+        SimpleNamespace(name="core", kind="unit", project=SimpleNamespace(kind="go")),
+    ]
+    data = doctor.run_matrix(None, targets)
+    assert data["targets"] == [
+        {"target": "chain", "ready": False, "missing": ["docker"]},
+        {"target": "core", "ready": True, "missing": []},
+    ]
+    assert "blocked" in doctor.format_matrix(data)
+
+
+def test_doctor_matrix_command_rejects_a_target(capsys):
+    assert cli.main(["doctor", "core", "--matrix", "--json"]) == 2
+
+
 def test_proto_change_adds_protocol_integration_targets():
     result = suggest.suggest(ROOT, ["proto/v1/WIRE.md"])
     assert result["integration"] == ["./repo check proto", "./repo test protocol"]

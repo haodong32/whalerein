@@ -18,7 +18,7 @@ without executing a task.
 |---|---|
 | `projects` | List registered IDs, paths, languages and supported operations. |
 | `plan [--base REF]` | Read-only. List files changed since the merge base with `REF` (default `main`, plus uncommitted and untracked files) and suggest affected projects, iteration commands, final coverage commands and integration targets. Use `--json` for machine output. |
-| `doctor [TARGET]` | Probe basic tools or prerequisites for a target. |
+| `doctor [TARGET]` | Probe basic tools or prerequisites for a target. `doctor --matrix` reports which `test` targets this machine can run and which tools block the rest. |
 | `fmt [TARGET]` | Write formatting changes. |
 | `check [TARGET]` | Check formatting and run static analysis without modifying source. |
 | `build [TARGET]` | Build applicable projects; Access writes `.data/bin/whalerein-access`. |

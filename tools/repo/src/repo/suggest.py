@@ -42,6 +42,12 @@ def suggest(root: Path, paths: list[str]) -> dict:
     projects = [identity for group in groups for identity in group["projects"]]
     iterate = [f"./repo check {identity}" for identity in projects]
     final = [f"./repo test {identity} --coverage" for identity in projects]
+    shared = {entry["id"] for entry in ci._project_entries(root)} - {ci.ANDROID_STATE}
+    if projects and shared <= set(projects):
+        # Every shared project is affected (e.g. tools/repo or CI inputs); the
+        # JDK-only android-state project is selected only by its own sources.
+        iterate = ["./repo check"]
+        final = ["./repo test --coverage"]
     integration = []
     for prefixes, commands in INTEGRATION_HINTS:
         if any(path.startswith(prefixes) for path in paths):

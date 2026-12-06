@@ -90,7 +90,7 @@ Full reference: tools/repo/README.md""",
     }
     examples = {
         "projects": "  ./repo projects\n  ./repo projects --json",
-        "doctor": "  ./repo doctor\n  ./repo doctor integration",
+        "doctor": "  ./repo doctor\n  ./repo doctor integration\n  ./repo doctor --matrix",
         "plan": "  ./repo plan\n  ./repo plan --base origin/main --json",
         "fmt": "  ./repo fmt\n  ./repo fmt core",
         "check": "  ./repo check\n  ./repo check repo\n  ./repo check proto",
@@ -149,6 +149,12 @@ Full reference: tools/repo/README.md""",
         )
         if name in ("fmt", "check", "build", "test", "doctor"):
             sub.add_argument("target", nargs="?", metavar="TARGET", help="scope to select")
+        if name == "doctor":
+            sub.add_argument(
+                "--matrix",
+                action="store_true",
+                help="report which ./repo test targets this machine can run",
+            )
         if name == "plan":
             sub.add_argument(
                 "--base",
@@ -543,6 +549,12 @@ def dispatch(args, root, runner):
             raise UsageError("select the test target positionally or with --project, not both")
         args.target = args.project
     target = targets.resolve(args.command, args.target, projects)
+    if args.command == "doctor" and args.matrix:
+        if target is not None:
+            raise UsageError("--matrix cannot combine with a TARGET")
+        data = doctor.run_matrix(runner, list(targets.available("test", projects).values()))
+        runner.out.info(doctor.format_matrix(data))
+        return data, 0
     if args.command == "doctor":
         data = doctor.run_doctor(runner, doctor.specs_for_target(target))
         runner.out.info(doctor.format_doctor(data))

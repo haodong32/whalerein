@@ -148,6 +148,33 @@ def run_doctor(runner: Runner, specs: Sequence[ToolSpec] = TOOL_SPECS) -> dict:
     }
 
 
+def run_matrix(runner: Runner, test_targets: Sequence) -> dict:
+    """Report which test targets this machine can run, probing each tool once."""
+    probed: dict[tuple, dict] = {}
+    rows = []
+    for target in test_targets:
+        blocked = []
+        for spec in specs_for_target(target):
+            key = (spec.name, spec.version_args)
+            if key not in probed:
+                probed[key] = check_tool(runner, spec)
+            tool = probed[key]
+            if tool["required"] and (
+                not tool["found"] or not tool["probe_ok"] or not tool.get("version_ok", True)
+            ):
+                blocked.append(spec.name)
+        rows.append({"target": target.name, "ready": not blocked, "missing": sorted(set(blocked))})
+    return {"ok": True, "targets": rows}
+
+
+def format_matrix(data: dict) -> str:
+    lines = [f"{'TARGET':<22} {'STATUS':<8} MISSING", "-" * 60]
+    for row in data["targets"]:
+        status = "ready" if row["ready"] else "blocked"
+        lines.append(f"{row['target']:<22} {status:<8} {', '.join(row['missing'])}")
+    return "\n".join(lines)
+
+
 def format_doctor(data: dict) -> str:
     lines = [f"{'TOOL':<16} {'STATUS':<8} {'VERSION'}", "-" * 72]
     for tool in data["tools"]:
