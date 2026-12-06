@@ -1395,12 +1395,13 @@ def test_question_foreign_session_batch_does_not_settle(rust_scenario, rust_pair
     native = scenario.only_native_session()
     other = device.call("session", "create", "--host", scenario.host)["lifecycle_receipt"]["session_id"]
     assert other != session
+    assert device.call("session", "question", "list", other)["batches"] == []
     try:
         batch = start_tool_question(scenario, device, session, native, "open")
         answer = scenario.directory / "foreign-answer.json"
         answer.write_text(json.dumps({"answers": [{"id": "q1", "selected": ["Yes"]}]}))
         code, response = device.invoke(*guarded_answer_args(other, batch, answer), success=False)
-        assert code != 0 and response[-1]["error"]["code"] == "not_found"
+        assert code == 8 and response[-1]["error"]["code"] == "conflict"
         assert "Fixture question" not in json.dumps(response)
         assert native_answer_count(scenario, "open") == 0
         current, = device.call("session", "question", "list", session)["batches"]
