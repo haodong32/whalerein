@@ -131,6 +131,12 @@ def test_journey_approval_expires_while_away(rust_scenario, rust_paired_device, 
     code, values = invoke_approval(device, "approve", card)
     assert code == 8 and values[-1]["error"]["code"] == "approval_expired"
     assert values[-1].get("data") is None
+    # The tool decision and the enclosing DSH turn settle independently.
+    # A short observation may still see the turn running, without pending input.
+    expired = device.call("session", "wait", session, "--timeout", "2")
+    assert expired["reason"] in {"idle", "timeout"}
+    assert expired["state"]["pending_input"] == []
+    scenario.wait_for_idle(native)
     observation = device.call("session", "wait", session, "--timeout", "8")
     assert observation["reason"] == "idle"
     assert observation["state"]["pending_input"] == [] and not observation["state"]["running"]
@@ -282,11 +288,14 @@ def test_journey_cross_day_cleanup_and_recovery(rust_scenario, rust_paired_devic
     past = time.time_ns() // 1_000_000 - 25 * 60 * 60 * 1_000
     scenario.sql_script(f"UPDATE requests SET expires_at={past}, created_at={past};"
                         f"UPDATE pairing_tokens SET expires_at={past}, created_at={past}")
+    expired_invitations = f"SELECT count(*) FROM pairing_tokens WHERE expires_at <= {past}"
+    assert int(scenario.sql(expired_invitations)) > 0
     restart_access(scenario)
     wait_online(device, scenario.host, timeout=45)
     scenario.restart_source()
     wait_online(device, scenario.host)
-    wait(lambda: scenario.sql("SELECT count(*) FROM pairing_tokens") == "0", timeout=25)
+    # The restarted Rust Host issues a fresh invitation of its own.
+    wait(lambda: scenario.sql(expired_invitations) == "0", timeout=25)
     assert scenario.sql("SELECT count(*) FROM requests WHERE kind=2") == "0"
     assert scenario.sql(f"SELECT count(*) FROM requests WHERE command_id='{command}'") == "1"
     wait(lambda: scenario.sql(f"SELECT bodies_cleared FROM requests WHERE command_id='{command}'") == "1", timeout=20)

@@ -10,19 +10,20 @@ queries it without submitting the command again.
 
 import json
 import threading
+import uuid
 
 import pytest
 
 from environment import wait
 from forwarding_faults import AmbiguousHostRequestProxy, configure_requests
 from journey_helpers import (
-    effects,
     host_online,
     pending_commands,
     restart_access,
-    sql,
     wait_online,
 )
+
+from native_queue_helpers import native_user_messages
 
 pytestmark = pytest.mark.chain
 
@@ -41,12 +42,6 @@ def _command_row(scenario, request_id=None):
         "request_id": row[0], "status": row[1], "forward_state": row[2],
         "attempts": row[3], "published_once": row[4], "error_code": row[5],
     }
-
-
-def _session(scenario, device):
-    session = scenario.dsh.create_session()
-    device.sessions(scenario.host)
-    return session
 
 
 def _retry_due_while_offline(scenario, request_id):
@@ -69,16 +64,17 @@ def _retry_due_while_offline(scenario, request_id):
 @pytest.mark.description(
     "A command published before Access loses its Host receipt is retried after the Host disconnects, and the original terminal outcome is recovered from the authenticated Host journal without a second source invocation."
 )
-def test_published_command_survives_offline_retry(scenario, paired_device):
-    session = _session(scenario, paired_device)
-    before = effects(scenario, "sendUserMessage")
-    marker = scenario.directory / "plugin" / "gx-hold-command-results"
-    marker.write_text("armed")
+def test_published_command_survives_offline_retry(rust_scenario, rust_paired_device, rust_session_id):
+    scenario, paired_device, session = rust_scenario, rust_paired_device, rust_session_id
+    native = scenario.only_native_session()
+    before = len(native_user_messages(scenario, native))
+    command = uuid.uuid4().hex
+    scenario.owner("drop_command_reply", command_id=command)
     outcome = {}
 
     def submit():
         outcome["send"] = paired_device.invoke(
-            "session", "send", session, "--detach",
+            "session", "send", session, "--detach", "--operation-id", command,
             "published before disconnect fixture",
             success=False,
         )
@@ -100,7 +96,8 @@ def test_published_command_survives_offline_retry(scenario, paired_device):
         assert row["status"] == "received"
         assert row["attempts"] == 1
         assert row["error_code"] == 0
-        wait(lambda: effects(scenario, "sendUserMessage") == before + 1, timeout=10)
+        wait(lambda: scenario.owner("dropped_command_replies") == 1, timeout=10, process=scenario.plugin)
+        assert len(native_user_messages(scenario, native)) == before + 1
 
         # The Host disconnects before it can confirm the receipt. Access keeps
         # the published-but-still-received row until its retry becomes due.
@@ -112,7 +109,7 @@ def test_published_command_survives_offline_retry(scenario, paired_device):
         assert closed["forward_state"] == "none"
         assert closed["attempts"] >= 2
         assert closed["published_once"] in (True, 1)
-        assert effects(scenario, "sendUserMessage") == before + 1
+        assert len(native_user_messages(scenario, native)) == before + 1
     finally:
         # A failed assertion must not leave the submitting CLI running.
         sender.join(timeout=90)
@@ -123,17 +120,17 @@ def test_published_command_survives_offline_retry(scenario, paired_device):
     pending = pending_commands(paired_device)
     assert [entry["request_id"] for entry in pending] == [request_id]
     command_id = pending[0]["command_id"]
+    assert command_id == command
 
     # Reconnect and deliver the authenticated original outcome through the real
     # Core command-recovery path; the source is asked only for its journal.
-    marker.unlink(missing_ok=True)
     scenario.start_plugin()
     wait_online(paired_device, scenario.host)
     recovered = paired_device.call("operation", "recover", request_id)["receipt"]
     assert recovered["command_id"] == command_id
     assert recovered["status"] == "succeeded"
     assert recovered.get("message_id")
-    assert effects(scenario, "sendUserMessage") == before + 1
+    assert len(native_user_messages(scenario, native)) == before + 1
     assert pending_commands(paired_device) == []
     # The misleading final Access copy is preserved, not rewritten: recovery
     # established the business result through the authenticated Host journal.
@@ -143,7 +140,9 @@ def test_published_command_survives_offline_retry(scenario, paired_device):
 @pytest.mark.description(
     "A command whose publish return is ambiguous exhausts retries as unknown while its source effect happened once, and the authenticated Host journal still returns the original terminal outcome."
 )
-def test_ambiguous_publish_recovers_authenticated_outcome(scenario, paired_device):
+def test_ambiguous_publish_recovers_authenticated_outcome(rust_scenario, rust_paired_device, rust_session_id):
+    scenario, paired_device, session = rust_scenario, rust_paired_device, rust_session_id
+    native = scenario.only_native_session()
     proxy = AmbiguousHostRequestProxy(scenario.host)
     try:
         configure_requests(
@@ -155,12 +154,11 @@ def test_ambiguous_publish_recovers_authenticated_outcome(scenario, paired_devic
         )
         restart_access(scenario)
         wait_online(paired_device, scenario.host)
-        session = _session(scenario, paired_device)
-        before = effects(scenario, "sendUserMessage")
-        marker = scenario.directory / "plugin" / "gx-hold-command-results"
-        marker.write_text("armed")
+        before = len(native_user_messages(scenario, native))
+        command = uuid.uuid4().hex
+        scenario.owner("drop_command_reply", command_id=command)
         code, values = paired_device.invoke(
-            "session", "send", session, "--detach",
+            "session", "send", session, "--detach", "--operation-id", command,
             "ambiguous publish fixture",
             success=False,
         )
@@ -171,7 +169,7 @@ def test_ambiguous_publish_recovers_authenticated_outcome(scenario, paired_devic
         # losing its acknowledgement, so the source effect really happened.
         # Later retries may fail before reaching the proxy depending on the
         # reconnect timing; the exhausted copy must stay unknown either way.
-        assert effects(scenario, "sendUserMessage") == before + 1
+        assert len(native_user_messages(scenario, native)) == before + 1
         assert proxy.faults >= 1
         # Exhausted retries leave an uncertain copy. The command is never
         # claimed to have had no effect.
@@ -182,14 +180,14 @@ def test_ambiguous_publish_recovers_authenticated_outcome(scenario, paired_devic
         pending = pending_commands(paired_device)
         assert [entry["request_id"] for entry in pending] == [request_id]
         command_id = pending[0]["command_id"]
+        assert command_id == command
 
         proxy.disarm()
-        marker.unlink(missing_ok=True)
         recovered = paired_device.call("operation", "recover", request_id)["receipt"]
         assert recovered["command_id"] == command_id
         assert recovered["status"] == "succeeded"
         assert recovered.get("message_id")
-        assert effects(scenario, "sendUserMessage") == before + 1
+        assert len(native_user_messages(scenario, native)) == before + 1
         assert pending_commands(paired_device) == []
         assert _command_row(scenario, request_id)["status"] == "unknown"
     finally:
@@ -199,11 +197,12 @@ def test_ambiguous_publish_recovers_authenticated_outcome(scenario, paired_devic
 @pytest.mark.description(
     "A never-forwarded request to a Host known to be offline reports host_offline without invoking the source."
 )
-def test_never_forwarded_request_to_offline_host_has_no_source_effect(scenario, paired_device):
-    session = _session(scenario, paired_device)
+def test_never_forwarded_request_to_offline_host_has_no_source_effect(rust_scenario, rust_paired_device, rust_session_id):
+    scenario, paired_device, session = rust_scenario, rust_paired_device, rust_session_id
+    native = scenario.only_native_session()
     scenario.plugin.close()
     wait(lambda: host_online(paired_device, scenario.host) is False, timeout=40)
-    before = effects(scenario, "sendUserMessage")
+    before = len(native_user_messages(scenario, native))
     code, values = paired_device.invoke(
         "session", "send", session, "--detach",
         "known offline fixture",
@@ -211,7 +210,7 @@ def test_never_forwarded_request_to_offline_host_has_no_source_effect(scenario, 
     )
     assert code != 0
     assert values[-1]["error"]["code"] == "host_offline"
-    assert effects(scenario, "sendUserMessage") == before
+    assert len(native_user_messages(scenario, native)) == before
     # Core refused before submitting a command: no command identity exists,
     # so nothing can have been forwarded or executed for it.
     assert _command_row(scenario) is None
