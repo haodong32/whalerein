@@ -13,19 +13,27 @@ from _native_dsh_support import events
 pytestmark = pytest.mark.__getattr__("native-dsh")
 
 
-def test_native_adapter_fork_completed_turn(scenario, paired_device):
+def test_native_adapter_fork_completed_turn(rust_scenario, rust_paired_device, rust_session_id):
     """A native fork delegates boundary selection and creates no automatic child run."""
-    session = scenario.create()
+    scenario, device = rust_scenario, rust_paired_device
+    native_parent = scenario.only_native_session()
     scenario.model.plan()
-    paired_device.send(session, "native integration fixture", delivery="start-if-idle")
-    scenario.wait_idle(session)
+    device.send_confirmed(
+        rust_session_id, "native integration fixture", delivery="start-if-idle"
+    )
+    scenario.wait_for_assistant(native_parent)
     calls = scenario.model.calls
-    receipt = scenario.request("fork-adapter", sessionId=session)
-    child = (receipt.get("identity") or {}).get("session_id", "")
-    assert child and child != session and (receipt.get("identity") or {}).get("parent_session_id") == session
-    assert any(item["session_id"] == child for item in paired_device.sessions(scenario.host))
+
+    before = {row["session_id"] for row in device.sessions(scenario.host)}
+    child = scenario.request("session.fork", session_id=native_parent)
+    native_child = child["session_id"]
+    assert native_child and native_child != native_parent
+    assert child["parent_session_id"] == native_parent
+    assert scenario.owner("refresh_inventory")["complete"]
+    after = {row["session_id"] for row in device.sessions(scenario.host)}
+    assert rust_session_id in before and before < after and len(after - before) == 1
     assert scenario.model.calls == calls
-    assert not scenario.request("state", sessionId=child)["running"]
+    assert not scenario.request("session.state", session_id=native_child)["state"]["running"]
 
 
 def test_native_fork_running_source_with_queued_followup(scenario, paired_device):
@@ -192,30 +200,57 @@ def test_native_remote_fork_journal_fault_stays_unknown(scenario, paired_device)
     assert {s["session_id"] for s in paired_device.sessions(scenario.host)} == after
 
 
-def test_native_remote_fork_parent_child_histories_independent(scenario, paired_device):
+def _cached_history_ids(device, host, session, assistant_count=1):
+    """Read the committed IDs once the current CLI watch caches its recent window."""
+    watcher = device.start_watch("session", "watch", session, "--host", host, "--timeout", "40")
+    try:
+        watcher.wait_for_baseline(session, host=host)
+
+        def ready():
+            code, envelopes = device.invoke("session", "history", session, "--cache", success=False)
+            if code != 0:
+                return False
+            page = envelopes[-1]["data"]
+            return page["source"] == "cache" and sum(
+                message["role"] == "ASSISTANT" for message in page["messages"]
+            ) == assistant_count
+
+        wait(ready, timeout=20)
+        return tuple(row["message_id"] for row in device.history(session, cache=True)["messages"])
+    finally:
+        watcher.close()
+
+
+def test_native_remote_fork_parent_child_histories_independent(
+    rust_scenario, rust_paired_device, rust_session_id
+):
     """A forked child gets an independent cache and subsequent child work leaves its parent intact."""
-    parent = scenario.create()
+    scenario, device, parent = rust_scenario, rust_paired_device, rust_session_id
+    native_parent = scenario.only_native_session()
     scenario.model.plan()
-    paired_device.send(parent, "synthetic parent turn", delivery="start-if-idle")
-    scenario.wait_idle(parent)
-    paired_device.observe_history(parent)
-    before = scenario.cached(paired_device, parent)
-    assert before[0] and before[1]
-    assert scenario.request("test-enable-fork")["enabled"]
-    receipt = paired_device.call("session", "fork", parent)["lifecycle_receipt"]
+    device.send_confirmed(parent, "synthetic parent turn", delivery="start-if-idle")
+    assert len(scenario.wait_for_assistant(native_parent)) == 1
+    parent_before = _cached_history_ids(device, scenario.host, parent)
+    assert parent_before
+
+    receipt = device.call("session", "fork", parent)["lifecycle_receipt"]
     child = receipt["session_id"]
-    paired_device.observe_history(child)
-    child_before = scenario.cached(paired_device, child)
-    assert child_before[0] and child_before[1]
-    assert scenario.cached(paired_device, parent) == before
+    assert child != parent and receipt["parent_session_id"] == parent
+    child_before = _cached_history_ids(device, scenario.host, child)
+    assert child_before
+    assert _cached_history_ids(device, scenario.host, parent) == parent_before
+
+    native_ids = {row["sessionId"] for row in scenario.native_sessions()}
+    assert native_parent in native_ids and len(native_ids) == 2
+    native_child, = native_ids - {native_parent}
     scenario.model.plan()
-    paired_device.send(child, "synthetic child turn", delivery="start-if-idle")
-    scenario.wait_idle(child, assistant_count=2)
-    paired_device.observe_history(child)
-    child_after = scenario.cached(paired_device, child)
-    assert child_after != child_before
-    assert scenario.cached(paired_device, parent) == before
-    assert scenario.request("events", sessionId=parent)["types"].count("assistant/message") == 1
+    device.send_confirmed(child, "synthetic child turn", delivery="start-if-idle")
+    assert len(scenario.wait_for_assistant(native_child, count=2)) == 2
+    child_after = _cached_history_ids(device, scenario.host, child, assistant_count=2)
+    assert child_after[: len(child_before)] == child_before and len(child_after) > len(child_before)
+    assert _cached_history_ids(device, scenario.host, parent) == parent_before
+    parent_events = scenario.request("session.history", session_id=native_parent)["events"]
+    assert sum(event["type"] == "assistant/message" for event in parent_events) == 1
 
 
 def test_native_remote_fork_open_empty_source_unknown(scenario, paired_device):

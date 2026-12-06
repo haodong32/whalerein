@@ -121,8 +121,7 @@ class LiveTopicObserver:
             cwd=ROOT,
             env={
                 **os.environ,
-                "WHALEREIN_MQTT_URL": getattr(scenario, "tls_url", "mqtt://127.0.0.1:1883"),
-                "WHALEREIN_OBSERVER_CA_FILE": str(getattr(scenario, "tls_ca", "")),
+                "WHALEREIN_MQTT_URL": "mqtt://127.0.0.1:1883",
                 "WHALEREIN_TEST_ACCESS_PASSWORD": scenario.env["WHALEREIN_BROKER_PASSWORD"],
                 "WHALEREIN_OBSERVER_HOST_ID": scenario.host,
             },
