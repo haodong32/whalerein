@@ -71,6 +71,12 @@ class RustScenario(Scenario):
             "WHALEREIN_HUB_INVITATION_DIR": str(owner),
             "WHALEREIN_HUB_FIXTURE_OWNER_DIR": str(owner),
         }
+        policy = self.attachment_policy or {}
+        if policy.get("total") is not None:
+            environment["WHALEREIN_ATTACHMENT_MAX_BYTES"] = str(policy["total"])
+        if policy.get("chunk") is not None:
+            environment["WHALEREIN_ATTACHMENT_MAX_CHUNK_BYTES"] = str(policy["chunk"])
+            environment["WHALEREIN_FIXTURE_ATTACHMENT_PULL_COUNTS"] = str(self.directory / "native-attachment-pulls")
         if endpoint.scheme == "mqtts":
             environment["WHALEREIN_HUB_MQTT_CA_FILE"] = str(self.tls_ca)
         if self.metrics_address:

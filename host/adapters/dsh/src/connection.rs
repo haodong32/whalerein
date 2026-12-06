@@ -1300,6 +1300,17 @@ impl AgentConnection for DshConnection {
                 "DSH attachment chunk bounds are invalid".into(),
             ));
         }
+        #[cfg(feature = "fixture-hooks")]
+        if let Some(path) = std::env::var_os("WHALEREIN_FIXTURE_ATTACHMENT_PULL_COUNTS") {
+            use std::io::Write;
+            let mut facts = std::fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(path)
+                .map_err(|error| AdapterError::Internal(error.to_string()))?;
+            writeln!(facts, "{offset} {}", data.len())
+                .map_err(|error| AdapterError::Internal(error.to_string()))?;
+        }
         Ok(SourceAttachmentChunk {
             data,
             offset,

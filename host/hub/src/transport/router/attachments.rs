@@ -253,7 +253,12 @@ impl HostRouter {
             // the last trustworthy source before spooling starts.
             let mut chunk = self
                 .hub
-                .attachment_pull(device, &opened.handle, 0, NATIVE_ATTACHMENT_CHUNK_BYTES)
+                .attachment_pull(
+                    device,
+                    &opened.handle,
+                    0,
+                    self.attachment_native_chunk_bytes,
+                )
                 .await
                 .map_err(hub_error)?;
             let declared = if opened.size > 0 {
@@ -328,7 +333,7 @@ impl HostRouter {
                         device,
                         &opened.handle,
                         offset,
-                        NATIVE_ATTACHMENT_CHUNK_BYTES,
+                        self.attachment_native_chunk_bytes,
                     )
                     .await
                     .map_err(hub_error)?;

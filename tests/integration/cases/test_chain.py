@@ -1,5 +1,6 @@
 """Independent CLI journeys through the real Linux product stack."""
 
+import base64
 import hashlib
 import json
 import os
@@ -1470,196 +1471,153 @@ def _attachment_row(history, name):
     return rows[0]
 
 
-@pytest.mark.relay_directory
-def test_attachment_history_and_verified_download(scenario, paired_device, session_id):
-    """A committed tool-result file and user image are discoverable in history and save exact verified bytes."""
-    file_bytes = _fixture_attachment_bytes(2 * 1024 * 1024 + 12345, 7)
-    file_ref = scenario.dsh.save_attachment(
-        kind="file", size=len(file_bytes), seed=7,
-        media_type="application/octet-stream", name="fixture-report.bin",
-    )
-    scenario.dsh.commit_attachment(
-        session_id, file_ref["attachment"], kind="file", role="tool",
-        text="fixture tool produced a report",
-    )
-    image_bytes = _fixture_attachment_bytes(96 * 1024, 11)
-    image_ref = scenario.dsh.save_attachment(
-        kind="image", size=len(image_bytes), seed=11,
-        media_type="image/png", name="fixture-image.png",
-    )
-    scenario.dsh.commit_attachment(
-        session_id, image_ref["attachment"], kind="image", role="user",
-        text="fixture image",
-    )
-    assert file_ref["sha256"] == hashlib.sha256(file_bytes).hexdigest()
-    assert image_ref["sha256"] == hashlib.sha256(image_bytes).hexdigest()
+def _native_download_file(scenario, device, session, size, seed, name):
+    """Commit deterministic bytes via a tool executed by the actual DSH Agent."""
+    native = scenario.only_native_session()
+    fixture = scenario.directory / "source" / "transcript.download-file"
+    fixture.write_text(json.dumps({"size": size, "seed": seed, "name": name}), encoding="utf-8")
+    scenario.model.plan("tool-attachment")
+    device.send_confirmed(session, "synthetic attachment tool turn", delivery="start-if-idle")
+    scenario.wait_for_assistant(native, count=2)
+    scenario.wait_for_idle(native)
+    return native, _fixture_attachment_bytes(size, seed)
 
-    history = paired_device.history(session_id)
-    file_row = _attachment_row(history, "fixture-report.bin")
-    image_row = _attachment_row(history, "fixture-image.png")
-    assert file_row["name"] == "fixture-report.bin" and file_row["size"] == len(file_bytes)
-    assert image_row["name"] == "fixture-image.png" and image_row["size"] == len(image_bytes)
-    for row in (file_row, image_row):
-        assert row["available"] is True
+
+@pytest.mark.source_transcript_probe
+@pytest.mark.relay_directory
+def test_attachment_history_and_verified_download(rust_scenario, rust_paired_device, rust_session_id):
+    """Native tool and user attachments are discovered and verified across the encrypted download path."""
+    scenario, device, session = rust_scenario, rust_paired_device, rust_session_id
+    file_name, image_name = "fixture-report.bin", "fixture-image.png"
+    native, file_bytes = _native_download_file(scenario, device, session, 2 * 1024 * 1024 + 12345, 7, file_name)
+    image_data = (
+        "iVBORw0KGgoAAAANSUhEUgAAAAIAAAACCAIAAAD91JpzAAAAEElEQVR4nGP4z8AARAwQCgAf7gP9i18U1AAAAABJRU5ErkJggg=="
+    )
+    image_bytes = base64.b64decode(image_data)
+    scenario.model.plan()
+    inserted = scenario.request("session.send", session_id=native, request_id="native-image-upload",
+                                content="fixture image", attachments=[{
+                                    "type": "image", "mediaType": "image/png", "name": image_name, "data": image_data,
+                                }])
+    assert inserted["outcome"] == "accepted"
+    scenario.wait_for_assistant(native, count=3)
+    scenario.wait_for_idle(native)
+    history = device.history(session)
+    file_row = _attachment_row(history, file_name)
+    image_row = _attachment_row(history, image_name)
+    for row, data in ((file_row, file_bytes), (image_row, image_bytes)):
+        assert row["size"] == len(data) and row["available"] is True
         assert row["save_command"].startswith("whalerein session download ")
         assert f"--host {scenario.host}" in row["save_command"]
-        assert f"--session {session_id}" in row["save_command"]
+        assert f"--session {session}" in row["save_command"]
         assert row["reference"] in row["save_command"]
-
-    _download_and_verify(
-        paired_device, file_row["reference"], scenario.directory / "file-download",
-        session_id, scenario.host, file_bytes, "fixture-report.bin", "application/octet-stream",
-    )
-    _download_and_verify(
-        paired_device, image_row["reference"], scenario.directory / "image-download",
-        session_id, scenario.host, image_bytes, "fixture-image.png", "image/png",
-    )
+    _download_and_verify(device, file_row["reference"], scenario.directory / "file-download",
+                         session, scenario.host, file_bytes, file_name, "application/octet-stream")
+    _download_and_verify(device, image_row["reference"], scenario.directory / "image-download",
+                         session, scenario.host, image_bytes, image_name, "image/png")
 
 
-def test_attachment_foreign_scope_and_wrong_reference_fail_closed(scenario, paired_device, session_id):
-    """A second device in another session, a wrong occurrence reference and a foreign host all fail without a file."""
-    data = _fixture_attachment_bytes(256 * 1024, 3)
-    stored = scenario.dsh.save_attachment(
-        kind="file", size=len(data), seed=3,
-        media_type="application/octet-stream", name="scoped-fixture.bin",
-    )
-    scenario.dsh.commit_attachment(
-        session_id, stored["attachment"], kind="file", role="tool",
-        text="scoped fixture",
-    )
-    reference = _attachment_row(paired_device.history(session_id), "scoped-fixture.bin")["reference"]
-    second = scenario.pair_second()
-    other = scenario.dsh.create_session()
+@pytest.mark.source_transcript_probe
+def test_attachment_foreign_scope_and_wrong_reference_fail_closed(rust_scenario, rust_paired_device, rust_session_id):
+    """Native attachment occurrences cannot be reused across device, session or Host scope."""
+    scenario, device, session = rust_scenario, rust_paired_device, rust_session_id
+    _native_download_file(scenario, device, session, 256 * 1024, 3, "scoped-fixture.bin")
+    reference = _attachment_row(device.history(session), "scoped-fixture.bin")["reference"]
+    second = scenario.pair(namespace="foreign-attachment-client")
+    other = device.call("session", "create", "--host", scenario.host)["lifecycle_receipt"]["session_id"]
     foreign_dir = scenario.directory / "foreign-download"
     foreign_dir.mkdir()
-    code, values, _ = second.download(
-        reference, foreign_dir, other,
-        host=scenario.host, success=False,
-    )
+    code, values, _ = second.download(reference, foreign_dir, other, host=scenario.host, success=False)
     assert code == 3 and values[-1]["error"]["code"] == "not_found"
     assert list(foreign_dir.iterdir()) == []
 
     wrong_ref_dir = scenario.directory / "wrong-ref-download"
     wrong_ref_dir.mkdir()
-    code, values, _ = paired_device.download(
-        "0" * 64, wrong_ref_dir, session_id,
-        host=scenario.host, success=False,
-    )
+    code, values, _ = device.download("0" * 64, wrong_ref_dir, session, host=scenario.host, success=False)
     assert code == 3 and values[-1]["error"]["code"] == "not_found"
     assert list(wrong_ref_dir.iterdir()) == []
 
     wrong_host_dir = scenario.directory / "wrong-host-download"
     wrong_host_dir.mkdir()
-    code, values, _ = paired_device.download(
-        reference, wrong_host_dir, session_id,
-        host="host-foreign-scope", success=False,
-    )
-    assert code != 0
-    assert values[-1]["error"]["code"] in {
-        "not_paired", "not_found", "unavailable", "unauthorized",
-    }
+    code, values, _ = device.download(reference, wrong_host_dir, session, host="host-foreign-scope", success=False)
+    assert code != 0 and values[-1]["error"]["code"] in {"not_paired", "not_found", "unavailable", "unauthorized"}
     assert list(wrong_host_dir.iterdir()) == []
 
 
+@pytest.mark.source_transcript_probe
 @pytest.mark.relay_directory
-def test_attachment_revocation_fences_in_flight_download_then_regrant_succeeds(scenario, paired_device, session_id):
-    """Revoking during a held read fences its result, and a fresh grant can save the same occurrence."""
-    data = _fixture_attachment_bytes(512 * 1024, 5)
-    stored = scenario.dsh.save_attachment(
-        kind="file", size=len(data), seed=5,
-        media_type="application/octet-stream", name="fenced-fixture.bin",
-    )
-    scenario.dsh.commit_attachment(
-        session_id, stored["attachment"], kind="file", role="tool",
-        text="fenced fixture",
-    )
-    reference = _attachment_row(paired_device.history(session_id), "fenced-fixture.bin")["reference"]
+def test_attachment_revocation_fences_in_flight_download_then_regrant_succeeds(rust_scenario, rust_paired_device, rust_session_id):
+    """Revoking during a real native file read fences the save and a new grant can read the same occurrence."""
+    scenario, device, session = rust_scenario, rust_paired_device, rust_session_id
+    name = "fenced-fixture.bin"
+    _, expected = _native_download_file(scenario, device, session, 512 * 1024, 5, name)
+    reference = _attachment_row(device.history(session), name)["reference"]
     destination = scenario.directory / "fenced-download"
     destination.mkdir()
-    scenario.dsh.set_attachment_pull_hold(True)
-    process = None
+    source = scenario.directory / "source"
+    gate = source / "transcript.hold-download"
+    gate.touch(exist_ok=False)
+    process = subprocess.Popen(
+        device.args("session", "download", reference, "--to", str(destination), "--host", scenario.host, "--session", session),
+        cwd=ROOT, env=device.env(), stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+    )
     try:
-        process = subprocess.Popen(
-            [*paired_device.args(), "session", "download",
-             reference, "--to", str(destination),
-             "--host", scenario.host, "--session", session_id],
-            cwd=ROOT, env=paired_device.env(),
-            stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
-        )
-        wait(lambda: scenario.dsh.attachment_pull_state()["waiting"], timeout=30)
-        scenario.revoke_from_host(paired_device)
-        scenario.dsh.release_attachment_pull()
-        stdout, _ = process.communicate(timeout=60)
-        assert process.returncode != 0, "revoked transfer reported success"
+        wait((source / "transcript.download").is_file, timeout=30, process=scenario.source_process)
+        scenario.revoke_from_host(device)
+        gate.unlink()
+        stdout, _ = process.communicate(timeout=45)
+        assert process.returncode != 0
         values = [json.loads(line) for line in stdout.splitlines() if line.strip()]
-        assert values and values[-1].get("error"), "revoked transfer must fail explicitly"
-        assert values[-1]["error"]["code"] in {
-            "revoked", "unauthorized", "forbidden", "not_paired",
-            "unavailable", "expired", "channel_replaced",
+        assert values and values[-1]["error"]["code"] in {
+            "revoked", "unauthorized", "forbidden", "not_paired", "unavailable", "expired", "channel_replaced",
         }
-        assert list(destination.iterdir()) == [], "revoked transfer left a file"
+        assert list(destination.iterdir()) == []
     finally:
-        scenario.dsh.set_attachment_pull_hold(False)
-        scenario.dsh.release_attachment_pull()
-        if process is not None and process.poll() is None:
+        gate.unlink(missing_ok=True)
+        if process.poll() is None:
             process.kill()
             process.communicate(timeout=5)
 
     fresh = scenario.pair(namespace="client-regrant")
-    _download_and_verify(
-        fresh, reference, scenario.directory / "regrant-download",
-        session_id, scenario.host, data, "fenced-fixture.bin", "application/octet-stream",
-    )
+    code, envelopes, _ = fresh.download(reference, destination, session, host=scenario.host, success=False)
+    assert code == 3 and envelopes[-1]["error"]["code"] == "not_found"
+    assert list(destination.iterdir()) == []
+    fresh_reference = _attachment_row(fresh.history(session), name)["reference"]
+    _download_and_verify(fresh, fresh_reference, scenario.directory / "regrant-download",
+                         session, scenario.host, expected, name, "application/octet-stream")
 
 
+@pytest.mark.source_transcript_probe
 @pytest.mark.attachment_policy(total=64 * 1024)
-def test_attachment_total_budget_rejects_before_save(scenario, paired_device, session_id):
-    """An attachment above the configured total budget fails explicitly and creates no file."""
-    data = _fixture_attachment_bytes(128 * 1024, 2)
-    stored = scenario.dsh.save_attachment(
-        kind="file", size=len(data), seed=2,
-        media_type="application/octet-stream", name="oversize-fixture.bin",
-    )
-    scenario.dsh.commit_attachment(
-        session_id, stored["attachment"], kind="file", role="tool",
-        text="oversize fixture",
-    )
-    row = _attachment_row(paired_device.history(session_id), "oversize-fixture.bin")
-    assert row["size"] == len(data)
+@pytest.mark.relay_directory
+def test_attachment_total_budget_rejects_before_save(rust_scenario, rust_paired_device, rust_session_id):
+    """The configured Rust Host attachment limit rejects a real DSH file before saving it."""
+    scenario, device, session = rust_scenario, rust_paired_device, rust_session_id
+    name = "oversize-fixture.bin"
+    _, expected = _native_download_file(scenario, device, session, 128 * 1024, 2, name)
+    row = _attachment_row(device.history(session), name)
+    assert row["size"] == len(expected)
     destination = scenario.directory / "oversize-download"
     destination.mkdir()
-    code, values, _ = paired_device.download(
-        row["reference"], destination, session_id,
-        host=scenario.host, success=False,
-    )
-    assert code == 5, "oversize download must use the explicit payload error exit"
-    assert values[-1]["error"]["code"] == "payload_too_large"
+    code, values, _ = device.download(row["reference"], destination, session, host=scenario.host, success=False)
+    assert code == 5 and values[-1]["error"]["code"] == "payload_too_large"
     assert list(destination.iterdir()) == []
 
 
+@pytest.mark.source_transcript_probe
 @pytest.mark.attachment_policy(chunk=8192)
 @pytest.mark.relay_directory
-def test_attachment_configured_chunk_budget_transfers_multipart(scenario, paired_device, session_id):
-    """An attachment larger than one configured chunk completes over bounded parts with exact bytes."""
-    size = 96 * 1024 + 77
-    data = _fixture_attachment_bytes(size, 9)
-    stored = scenario.dsh.save_attachment(
-        kind="file", size=size, seed=9,
-        media_type="application/octet-stream", name="multipart-fixture.bin",
-    )
-    scenario.dsh.commit_attachment(
-        session_id, stored["attachment"], kind="file", role="tool",
-        text="multipart fixture",
-    )
-    reference = _attachment_row(paired_device.history(session_id), "multipart-fixture.bin")["reference"]
-    scenario.dsh.reset_attachment_stats()
-    _download_and_verify(
-        paired_device, reference, scenario.directory / "multipart-download",
-        session_id, scenario.host, data, "multipart-fixture.bin", "application/octet-stream",
-    )
-    stats = scenario.dsh.attachment_pull_state()
-    assert stats["pulls"] >= 12, "configured chunk budget did not bound the transfer"
-    assert stats["bytes"] == size
+def test_attachment_configured_chunk_budget_transfers_multipart(rust_scenario, rust_paired_device, rust_session_id):
+    """The Rust DSH adapter reads exact bounded parts from the App Server."""
+    scenario, device, session = rust_scenario, rust_paired_device, rust_session_id
+    name = "multipart-fixture.bin"
+    _, expected = _native_download_file(scenario, device, session, 96 * 1024 + 77, 9, name)
+    reference = _attachment_row(device.history(session), name)["reference"]
+    _download_and_verify(device, reference, scenario.directory / "multipart-download", session, scenario.host,
+                         expected, name, "application/octet-stream")
+    counts = scenario.directory / "native-attachment-pulls"
+    actual = [tuple(map(int, line.split())) for line in counts.read_text().splitlines()]
+    assert actual == [(offset, min(8192, len(expected) - offset)) for offset in range(0, len(expected), 8192)]
 
 
 @pytest.mark.source_approval_probe

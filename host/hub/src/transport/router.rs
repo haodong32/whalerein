@@ -10,6 +10,7 @@
 //! * `WHALEREIN_ATTACHMENT_MIN_REMAINING_MS`: cache-hit safety margin, default
 //!   5 min; a hit with less lifetime left is re-materialized.
 //! * `WHALEREIN_ATTACHMENT_MAX_BYTES`: plaintext admission limit, default 16 MiB less STREAM framing.
+//! * `WHALEREIN_ATTACHMENT_MAX_CHUNK_BYTES`: lower the native pull limit from its 128 KiB default.
 //! * `WHALEREIN_ATTACHMENT_VERIFY_TTL_MS` / `..._NEGATIVE_TTL_MS`: verify result
 //!   cache lifetimes, default 30 s / 15 s.
 //! * `WHALEREIN_ATTACHMENT_VERIFY_CACHE_ENTRIES`: bounded verify cache, 4096.
@@ -775,6 +776,7 @@ pub struct HostRouter {
     attachment_ttl_ms: i64,
     attachment_min_remaining_ms: i64,
     attachment_max_bytes: AtomicU64,
+    attachment_native_chunk_bytes: u32,
     verify_cache: Arc<crate::transport::attachment_verify_cache::AttachmentVerifyCache>,
     metrics: Arc<AttachmentMetrics>,
     maintenance_started: AtomicBool,
@@ -971,6 +973,13 @@ impl HostRouter {
             attachment_ttl_ms,
             attachment_min_remaining_ms: attachment_min_remaining_ms(attachment_ttl_ms),
             attachment_max_bytes: AtomicU64::new(attachment_max_bytes()),
+            attachment_native_chunk_bytes: std::env::var("WHALEREIN_ATTACHMENT_MAX_CHUNK_BYTES")
+                .ok()
+                .and_then(|value| value.trim().parse::<u32>().ok())
+                .filter(|value| *value > 0)
+                .map_or(NATIVE_ATTACHMENT_CHUNK_BYTES, |value| {
+                    value.min(NATIVE_ATTACHMENT_CHUNK_BYTES)
+                }),
             verify_cache: Arc::new(
                 crate::transport::attachment_verify_cache::AttachmentVerifyCache::new(
                     attachment_verify_positive_ms(),

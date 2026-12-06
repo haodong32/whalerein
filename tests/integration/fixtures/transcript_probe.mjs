@@ -103,15 +103,45 @@ export function apply(ctx) {
     throw new Error('native fixture failure');
   });
   registerInteger('native_fixture_bulk', async () => 1);
+  const readFile = ctx.attachments.readFileStream;
+  const observedFile = async function* (reference, signal) {
+    const gate = target + '.hold-download';
+    if (existsSync(gate)) {
+      record('.download', { entered: true });
+      const deadline = Date.now() + 20_000;
+      while (existsSync(gate)) {
+        if (Date.now() >= deadline) throw new Error('Fixture download hold expired');
+        await delay(20, undefined, { signal });
+      }
+    }
+    yield* readFile.call(this, reference, signal);
+  };
+  ctx.attachments.readFileStream = observedFile;
+  release.push(() => {
+    if (ctx.attachments.readFileStream === observedFile) ctx.attachments.readFileStream = readFile;
+  });
   release.push(ctx.tools.register({
     name: 'native_fixture_attachment',
     description: 'Store a fixture image and exact file.',
     parameters: {},
     output: {
       schema: { type: 'object', additionalProperties: true },
-      render: (_args, { image, file }) => [{ type: 'image', attachment: image }, { type: 'file', attachment: file }],
+      render: (_args, { image, file }) => [
+        ...(image ? [{ type: 'image', attachment: image }] : []), { type: 'file', attachment: file },
+      ],
     },
     async execute() {
+      const description = target + '.download-file';
+      if (existsSync(description)) {
+        const { size, seed, name } = JSON.parse(readFileSync(description, 'utf8'));
+        unlinkSync(description);
+        if (!Number.isSafeInteger(size) || size < 1 || size > 4 * 1024 * 1024) {
+          throw new Error('Fixture file size is outside the requested range');
+        }
+        const data = Buffer.alloc(size);
+        for (let i = 0; i < size; ++i) data[i] = (seed * 131 + i * 17 + ((i >> 8) * 7)) & 255;
+        return { file: await ctx.attachments.saveFile({ data, name }) };
+      }
       return {
         image: await ctx.attachments.saveImage({ data: png, mediaType: 'image/png', name: 'native-fixture.png' }),
         file: await ctx.attachments.saveFile({ data: fileBytes, name: 'native-fixture.bin' }),

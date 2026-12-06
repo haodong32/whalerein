@@ -494,6 +494,8 @@ def rust_scenario(tmp_path, broker_control, shared_broker, request):
             )
         )
         value = RustScenario(tmp_path, start_source, runtime, source_request, model)
+        if policy := request.node.get_closest_marker("attachment_policy"):
+            value.attachment_policy = dict(policy.kwargs)
         if relay := request.node.get_closest_marker("relay_directory"):
             value.configure_relay_directory(**relay.kwargs)
         if request.node.get_closest_marker("host_metrics") is not None:
