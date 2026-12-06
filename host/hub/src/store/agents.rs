@@ -223,10 +223,14 @@ impl Store {
                     params![authority, row.registration],
                 )?;
             }
+            // The Host clears its live instance on restart. A fresh attach
+            // can re-prove the same native incarnation without replacing
+            // the approval guard that was shown to the device.
             tx.execute(
                 "UPDATE approvals SET retired = 1, active = 0
-                 WHERE authority = ?1 AND registration = ?2",
-                params![authority, row.registration],
+                 WHERE authority = ?1 AND registration = ?2
+                   AND (?3 IS NULL OR incarnation <> ?3 OR ?4 = 'conflict')",
+                params![authority, row.registration, incarnation, state.as_str()],
             )?;
             tx.execute(
                 "UPDATE questions SET retired = 1, active = 0
