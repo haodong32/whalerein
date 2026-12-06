@@ -637,6 +637,15 @@ pub enum NativeCommand {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ModelSelectionReceipt {
+    pub provider: String,
+    pub model: String,
+    pub effort: Option<String>,
+    pub effect_scope: String,
+    pub default_persistence: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Receipt {
     pub native_receipt: String,
     /// Native identity of the message this command produced, when the source
@@ -649,6 +658,10 @@ pub struct Receipt {
     /// Content projection that owns the message identity.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub projection_id: Option<String>,
+    /// Selection proven at the mutation boundary, before another caller can
+    /// change the effective model. Recovery carries this same evidence.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model_selection: Option<ModelSelectionReceipt>,
 }
 
 impl Receipt {
@@ -658,6 +671,7 @@ impl Receipt {
             message_id: None,
             source_locator: None,
             projection_id: None,
+            model_selection: None,
         }
     }
 

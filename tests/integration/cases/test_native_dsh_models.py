@@ -196,37 +196,43 @@ def test_native_remote_model_selection_preserves_open_question(scenario, paired_
     assert scenario.request("question-result-remote-fixture", sessionId=session) == {"selected": "Yes", "pending": False}
 
 
-def test_native_remote_model_selection_preserves_pending_approval(scenario, paired_device):
-    """Remote native model selection leaves a running tool approval pending and unauthorized."""
-    session = scenario.create()
-    assert scenario.request("test-enable-gx")["enabled"]
-    scenario.model.plan("tool")
-    paired_device.send(session, "synthetic model approval fixture", delivery="start-if-idle")
-    wait(lambda: bool(paired_device.approvals(session)), process=scenario.native)
-    approval = paired_device.approvals(session)[0]
-    before = scenario.request("state", sessionId=session)
-    current = paired_device.call("session", "model", "get", "--session", session)["next"] or {}
-    effective = (current.get("provider"), current.get("model"))
-    catalog = paired_device.call("session", "models", "--host", scenario.host)
+@pytest.mark.source_approval_probe
+def test_native_remote_model_selection_preserves_pending_approval(
+    rust_scenario, rust_paired_device, rust_session_id
+):
+    """Remote native model selection leaves the running tool approval pending."""
+    scenario, device, session = rust_scenario, rust_paired_device, rust_session_id
+    native_id = scenario.only_native_session()
+    approval = scenario.start_approval(device, session)
+
+    def state():
+        return scenario.request("session.state", session_id=native_id)["state"]
+
+    before = state()
+    assert before["running"]
+    current = device.call("session", "model", "get", session)["next"] or {}
+    catalog = device.call("session", "models", "--host", scenario.host)
     provider, model = next(
         (group["id"], entry["id"])
         for group in catalog["groups"]
         for entry in group["models"]
-        if (group["id"], entry["id"]) != effective
+        if (group["id"], entry["id"]) != (current.get("provider"), current.get("model"))
     )
-    receipt = paired_device.call(
-        "session", "model", "set", "--session", session, "--provider", provider, "--model", model
+    receipt = device.call(
+        "session", "model", "set", session, "--provider", provider, "--model", model
     )
     assert receipt["status"] == "succeeded"
-    selected = receipt["model_selection"]["selected"]
-    assert (selected["provider"], selected["model"]) == (provider, model)
-    after = scenario.request("state", sessionId=session)
-    assert after["pendingInputCount"] == before["pendingInputCount"]
-    assert [item["approval_id"] for item in paired_device.approvals(session)] == [approval["approval_id"]]
-    assert scenario.request("effects")["count"] == 0
-    paired_device.resolve("reject", approval)
-    scenario.wait_idle(session)
-    assert scenario.request("effects")["count"] == 0
+    selection = receipt["model_selection"]
+    assert (selection["selected"]["provider"], selection["selected"]["model"]) == (provider, model)
+    assert selection["default_persistence"] == "unconfirmed"
+    after = state()
+    assert after["running"]
+    assert len(after.get("pendingInput") or []) == len(before.get("pendingInput") or [])
+    assert device.approvals(session) == [approval]
+    assert scenario.approval_facts() == []
+    device.resolve("reject", approval)
+    scenario.wait_for_idle(native_id)
+    assert scenario.approval_facts() == [{"decision": "rejected", "effect": False}]
 
 
 def test_native_remote_model_selection_preserves_gateway_pending_input(scenario, paired_device):

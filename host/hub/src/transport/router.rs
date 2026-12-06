@@ -2250,18 +2250,26 @@ impl HostRouter {
             // A confirmed lifecycle command recovers the same receipt the
             // original reply carried; a generic CommandAccepted would make a
             // successful create/fork look unconfirmed to the caller.
-            lifecycle_result_payload(&row).unwrap_or_else(|| {
-                ResponsePayload {
-                    payload: Some(response_payload::Payload::CommandAccepted(
-                        whalerein_proto::CommandAccepted {
-                            message_id: row.operation_id.clone(),
-                            delivery_id: row.operation_id.clone(),
-                        },
-                    )),
-                    ..Default::default()
-                }
-                .encode_to_vec()
-            })
+            lifecycle_result_payload(&row)
+                .or_else(|| {
+                    if row.kind != OperationKind::SetModel.wire_code() {
+                        return None;
+                    }
+                    let result = serde_json::from_str(row.result.as_deref()?).ok()?;
+                    model_selection_payload(&result).map(|response| response.encode_to_vec())
+                })
+                .unwrap_or_else(|| {
+                    ResponsePayload {
+                        payload: Some(response_payload::Payload::CommandAccepted(
+                            whalerein_proto::CommandAccepted {
+                                message_id: row.operation_id.clone(),
+                                delivery_id: row.operation_id.clone(),
+                            },
+                        )),
+                        ..Default::default()
+                    }
+                    .encode_to_vec()
+                })
         } else {
             Vec::new()
         };
@@ -2930,6 +2938,7 @@ impl HostRouter {
         };
         let is_answer = kind == OperationKind::AnswerQuestion;
         let is_models = kind == OperationKind::ListModels;
+        let is_model_selection = kind == OperationKind::SetModel;
         let is_create = kind == OperationKind::CreateSession;
         let is_fork = kind == OperationKind::Fork;
         let answer_batch = match &payload {
@@ -3064,6 +3073,13 @@ impl HostRouter {
                         ))),
                         ..Default::default()
                     });
+                }
+                if is_model_selection {
+                    if let Some(response) =
+                        receipt.result.as_ref().and_then(model_selection_payload)
+                    {
+                        return Ok(response);
+                    }
                 }
                 Ok(ResponsePayload {
                     payload: Some(response_payload::Payload::CommandAccepted(
@@ -3461,6 +3477,25 @@ impl HostRouter {
     fn reply_empty(&self, request: &HostRequest, status: OnlineStatus) -> HostResult {
         self.reply(request, status, ErrorCode::Unspecified, "")
     }
+}
+
+fn model_selection_payload(result: &serde_json::Value) -> Option<ResponsePayload> {
+    let selection: crate::ModelSelectionReceipt =
+        serde_json::from_value(result.get("model_selection")?.clone()).ok()?;
+    Some(ResponsePayload {
+        payload: Some(response_payload::Payload::ModelSelectionReceipt(
+            whalerein_proto::ModelSelectionReceipt {
+                selected: Some(whalerein_proto::ModelChoice {
+                    provider: selection.provider,
+                    model: selection.model,
+                    effort: selection.effort,
+                }),
+                effect_scope: selection.effect_scope,
+                default_persistence: selection.default_persistence,
+            },
+        )),
+        ..Default::default()
+    })
 }
 
 fn model_catalog(catalog: crate::ModelCatalog) -> whalerein_proto::ModelCatalog {

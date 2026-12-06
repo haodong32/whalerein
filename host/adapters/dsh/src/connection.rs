@@ -698,7 +698,24 @@ impl AgentConnection for DshConnection {
             "model.select" => {
                 match decode::<WireModelSelection>("model.select", value["selected"].clone()) {
                     Ok(selected) => {
-                        confirm(format!("model:{}/{}", selected.provider, selected.model))
+                        let (Ok(scope), Ok(persistence)) = (
+                            required_str(&value, "effect_scope"),
+                            required_str(&value, "default_persistence"),
+                        ) else {
+                            return Ok(uncertain(
+                                "DSH App Server did not describe the selection effect",
+                            ));
+                        };
+                        let mut receipt =
+                            Receipt::new(format!("model:{}/{}", selected.provider, selected.model));
+                        receipt.model_selection = Some(whalerein_hub::ModelSelectionReceipt {
+                            provider: selected.provider,
+                            model: selected.model,
+                            effort: selected.effort,
+                            effect_scope: scope.into(),
+                            default_persistence: persistence.into(),
+                        });
+                        ExecutionOutcome::Confirmed(receipt)
                     }
                     Err(_) => uncertain("DSH App Server did not report the selected model"),
                 }

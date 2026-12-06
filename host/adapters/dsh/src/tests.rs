@@ -346,7 +346,11 @@ async fn serve_client(socket: impl AsyncRead + AsyncWrite + Unpin, hello: Value)
             "model.select" => {
                 assert_eq!(params["expected_incarnation_id"], hello["incarnation_id"]);
                 assert_eq!(params["effort"], "low");
-                json!({"selected":{"provider":"fixture","model":"model","effort":"low"}})
+                json!({
+                    "selected":{"provider":"fixture","model":"model","effort":"low"},
+                    "effect_scope":"session_and_source_default_attempt",
+                    "default_persistence":"unconfirmed",
+                })
             }
             "queue.read" => queue(),
             "queue.update" => {
@@ -525,6 +529,24 @@ async fn socket_rpc_round_trip_and_mutation_fences() {
         whalerein_hub::ExecutionOutcome::Confirmed(whalerein_hub::Receipt::new("forked")),
     );
 
+    let model = connection
+        .execute(NativeCommand::SetModel {
+            session: session.clone(),
+            model: "fixture/model".into(),
+            effort: Some("low".into()),
+        })
+        .await
+        .unwrap();
+    let whalerein_hub::ExecutionOutcome::Confirmed(receipt) = model else {
+        panic!("expected model selection to be confirmed");
+    };
+    let selection = receipt.model_selection.unwrap();
+    assert_eq!(selection.provider, "fixture");
+    assert_eq!(selection.model, "model");
+    assert_eq!(selection.effort.as_deref(), Some("low"));
+    assert_eq!(selection.effect_scope, "session_and_source_default_attempt");
+    assert_eq!(selection.default_persistence, "unconfirmed");
+
     let commands = [
         NativeCommand::Send {
             request_id: "send".into(),
@@ -537,11 +559,6 @@ async fn socket_rpc_round_trip_and_mutation_fences() {
         NativeCommand::Interrupt {
             session: session.clone(),
             turn: Some(NativeTurnId("2".into())),
-        },
-        NativeCommand::SetModel {
-            session: session.clone(),
-            model: "fixture/model".into(),
-            effort: Some("low".into()),
         },
         NativeCommand::QueueEdit {
             session: session.clone(),
