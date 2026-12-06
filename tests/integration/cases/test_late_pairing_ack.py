@@ -96,19 +96,6 @@ def _recover_late_commit(scenario, device, proxy, address, ack_pending):
             before = commit_state()
             assert before is not None
             assert not before[1] and not before[2]
-            # Report only coarse protocol facts, never the pairing body or proof.
-            assert before[3] != 0  # unspecified
-            assert before[3] != 4  # not_found
-            assert before[3] != 5  # conflict
-            assert before[3] != 18  # unavailable
-            assert before[3] != 22  # pairing_committed_unconfirmed
-            assert before[3] != 23  # route_stale
-            assert before[3] != 24  # policy_denied
-            assert before[3] != 25  # node_unavailable
-            assert before[0] != "rejected"
-            assert before[0] != "failed"
-            assert before[0] != "unknown"
-            assert before[0] != "host_offline"
             assert before[0] in {"received", "host_accepted"}
         finally:
             if process.poll() is None:

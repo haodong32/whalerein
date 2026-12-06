@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/sha256"
+	"database/sql"
 	"errors"
 	"github.com/whalerein/whalerein/services/access/pkg/identity"
 	"path/filepath"
@@ -390,7 +391,16 @@ func TestSQLiteExpiresOnlyTheElapsedClientLease(t *testing.T) {
 }
 
 func TestSQLiteLatePairingCommitAcknowledgementSurvivesCleanup(t *testing.T) {
-	data, ctx := openSQLite(t)
+	ctx := context.Background()
+	path := filepath.Join(t.TempDir(), "access.db")
+	data, err := store.Open(ctx, path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer data.Close()
+	if err := data.Migrate(ctx); err != nil {
+		t.Fatal(err)
+	}
 	now := time.Now().UTC().Truncate(time.Millisecond)
 	const host, device, claim, grant = "host", "device", "claim", "approved-grant"
 	if _, err := data.EnsureHost(ctx, host); err != nil {
@@ -405,6 +415,35 @@ func TestSQLiteLatePairingCommitAcknowledgementSurvivesCleanup(t *testing.T) {
 	operation.FinishResponse, _ = proto.Marshal(response)
 	if accepted, err := data.CommitPairing(ctx, operation.TokenHash, host, device, fingerprint, bytes.Repeat([]byte{4}, 32), now, notice, &operation); err != nil || !accepted {
 		t.Fatalf("admit commit: %v %v", accepted, err)
+	}
+	pending, err := data.GetRequest(ctx, notice.RequestId)
+	if err != nil || !bytes.Equal(pending.RequestBody, notice.Body) ||
+		len(pending.BodyReference) != 0 || len(pending.ResultReference) != 0 ||
+		len(pending.ResultBody) != 0 || len(pending.PayloadDigest) != 0 {
+		t.Fatalf("pairing COMMIT must be stored inline: %v", err)
+	}
+	raw, err := sql.Open("sqlite", path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer raw.Close()
+	// Recreate the old SQLite default and the resulting false transport rejection.
+	if _, err := raw.ExecContext(ctx, `UPDATE requests
+		SET status='rejected',error_code=18,body_reference=char(92,120),result_reference=char(92,120)
+		WHERE request_id=?`, notice.RequestId); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := raw.ExecContext(ctx, "DELETE FROM schema_migrations WHERE name='013_pairing_commit_inline.sql'"); err != nil {
+		t.Fatal(err)
+	}
+	if err := data.Migrate(ctx); err != nil {
+		t.Fatal(err)
+	}
+	pending, err = data.GetRequest(ctx, notice.RequestId)
+	if err != nil || pending.Status != whalereinv1.OnlineStatus_received ||
+		pending.ForwardState != store.ForwardPending || len(pending.BodyReference) != 0 ||
+		len(pending.ResultReference) != 0 || !bytes.Equal(pending.RequestBody, notice.Body) {
+		t.Fatalf("legacy inline COMMIT was not recovered: %v", err)
 	}
 	body, err := proto.Marshal(&whalereinv1.PairingClaimResult{Authorized: true, DeviceId: device, GrantId: grant})
 	if err != nil {
