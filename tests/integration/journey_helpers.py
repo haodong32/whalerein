@@ -348,7 +348,6 @@ def effects(scenario, method):
 
 def approval_args(approval):
     return [
-        "--request",
         approval["approval_id"],
         "--digest",
         approval["digest"],

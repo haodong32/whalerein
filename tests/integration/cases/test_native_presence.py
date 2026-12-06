@@ -207,7 +207,9 @@ def test_native_killed_claim_release_keeps_sibling_watch_and_command(rust_scenar
             assert watcher.process.poll() is None
             hold.unlink()
 
-            scenario.model.plan()
+            # Hold the model so --once can prove the user commit arrived
+            # before a reply preview has a chance to close the watch.
+            scenario.model.plan(hold=True)
             prompt = "unrelated sibling watch fixture"
             delivery = device.send_confirmed(watch_session, prompt, delivery="start-if-idle")
             watch_event = watcher.wait(lambda envelope: envelope.get("data", {}).get("event", {}).get("role") == "USER")
@@ -216,6 +218,7 @@ def test_native_killed_claim_release_keeps_sibling_watch_and_command(rust_scenar
             assert event["message_id"] == delivery["delivery_id"]
             assert [block["text"] for block in event["blocks"] if block["type"] == "text"] == [prompt]
             assert watcher.wait_exit(timeout=5) == 0
+            scenario.model.release.set()
             assert len(scenario.wait_for_assistant(watch_native)) == 1
             scenario.wait_for_idle(watch_native)
 

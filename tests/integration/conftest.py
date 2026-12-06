@@ -316,8 +316,6 @@ def scenario(tmp_path, postgres, broker_control, shared_broker, request):
         from native_environment import NativeScenario
 
         value = NativeScenario(tmp_path, schema, timed_questions=request.node.get_closest_marker("timed_questions") is not None, short_approvals=request.node.get_closest_marker("short_approvals") is not None, debug_logging=request.node.get_closest_marker("privacy_debug_logging") is not None, wrapper_launcher=request.node.get_closest_marker("wrapper_launcher") is not None, external_launcher=request.node.get_closest_marker("external_launcher") is not None, reasoning=request.node.get_closest_marker("native_reasoning") is not None, compactable=request.node.get_closest_marker("native_compaction") is not None)
-        if "host_mqtt_relay" in request.fixturenames:
-            value.mqtt_port = request.getfixturevalue("host_mqtt_relay").port
     else:
         value = Scenario(tmp_path, schema)
     relay_marker = request.node.get_closest_marker("relay_directory")
@@ -494,6 +492,8 @@ def rust_scenario(tmp_path, broker_control, shared_broker, request):
             )
         )
         value = RustScenario(tmp_path, start_source, runtime, source_request, model)
+        if "host_mqtt_relay" in request.fixturenames:
+            value.mqtt_port = request.getfixturevalue("host_mqtt_relay").port
         if policy := request.node.get_closest_marker("attachment_policy"):
             value.attachment_policy = dict(policy.kwargs)
         if relay := request.node.get_closest_marker("relay_directory"):

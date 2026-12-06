@@ -28,6 +28,7 @@ class RustScenario(Scenario):
         self.model = model
         self.host_key = secrets.token_hex(32)
         self.metrics_address = None
+        self.mqtt_port = 1883
         self.hub_directory = directory / "hub"
         self.hub_database = self.hub_directory / "host" / "hub-state.sqlite"
         self.owner_directory = directory / "owner"
@@ -51,7 +52,7 @@ class RustScenario(Scenario):
             self._source.close()
 
     def start_plugin(self):
-        endpoint = urlsplit(getattr(self, "tls_url", "mqtt://127.0.0.1:1883"))
+        endpoint = urlsplit(getattr(self, "tls_url", f"mqtt://127.0.0.1:{self.mqtt_port}"))
         owner = self.owner_directory
         # A restarted Host must never pick up a file left by a stopped owner.
         for name in ("owner-command.json", "owner-reply.json", "owner-reply.tmp", "invitation-0.txt"):
