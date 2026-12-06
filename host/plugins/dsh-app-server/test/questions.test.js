@@ -135,3 +135,24 @@ test('batch validation leaves the answer order and exact selections with the sou
   assert.deepEqual(await pending, answer)
   close()
 })
+
+test('a continued reply can confirm queue admission while the native projection stays open', async () => {
+  const { answer, call, close, list, questions, view, userQuestions } = setup()
+  view.active.push({ callId: 'pending-native-call', questions, state: 'continued' })
+  const [item] = await list()
+  let queued
+  userQuestions.answer = (_agent, _callId, value) => {
+    if (queued) throw Object.assign(new Error('private fixture detail'), { code: 'REPLY_QUEUED' })
+    queued = value
+    return true
+  }
+  const params = { ...item, answer, admission_receipt: true }
+  assert.deepEqual(await call('question.answer', params), { outcome: 'reply_queued' })
+  assert.deepEqual(queued, answer)
+  assert.deepEqual(view.settled, [])
+  assert.deepEqual(await list(), [item])
+  await assert.rejects(call('question.answer', params), {
+    code: ERROR.ALREADY_RESOLVED, message: 'native request already resolved',
+  })
+  close()
+})

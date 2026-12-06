@@ -341,23 +341,34 @@ def test_native_question_open_race_probe(scenario, winner):
         assert (result["selected"], result["successes"]) in {("Yes", 1), ("No", 0)}
 
 
+def continued_question(scenario, native):
+    items = scenario.request("question.list", session_id=native)["items"]
+    if len(items) == 1 and items[0]["state"] == "continued":
+        return items[0]
+    return None
+
+
+def continued_answer_params(batch):
+    question, = batch["questions"]
+    assert question["id"] == "q1" and batch["answerable"]
+    return {
+        "question_id": batch["question_id"], "guard": batch["guard"],
+        "answer": {"answers": [{"id": "q1", "selected": ["Yes"]}]},
+        "admission_receipt": True,
+    }
+
+
 @pytest.mark.timed_questions
-def test_native_question_continued_probe(scenario):
+def test_native_question_continued_probe(rust_scenario, rust_paired_device, rust_session_id):
     """A timed native question is discovered from the projection and a guarded answer is queued."""
-    session = scenario.create()
+    scenario, device = rust_scenario, rust_paired_device
+    native = scenario.only_native_session()
     scenario.model.plan("question")
-    scenario.request("start", sessionId=session)
-    try:
-        wait(lambda: scenario.request("question-projected", sessionId=session)["phases"] == ["QUESTION_CONTINUED"], timeout=15, process=scenario.native)
-    except (RuntimeError, TimeoutError):
-        diagnostic = {"model_calls": scenario.model.calls, "event_types": scenario.request("events", sessionId=session)["types"]}
-        try:
-            diagnostic["projection"] = scenario.request("question-projected", sessionId=session)
-        except RuntimeError:
-            diagnostic["projection"] = "unavailable"
-        Path("/reports/question-probe-diagnostic.json").write_text(json.dumps(diagnostic))
-        raise
-    assert scenario.request("question-answer-probe", sessionId=session)["phase"] == "QUESTION_REPLY_QUEUED"
+    device.send_confirmed(rust_session_id, "synthetic continued question", delivery="start-if-idle")
+    wait(lambda: continued_question(scenario, native), timeout=15)
+    batch = continued_question(scenario, native)
+    reply = scenario.request("question.answer", **continued_answer_params(batch))
+    assert reply["outcome"] == "reply_queued"
 
 
 @pytest.mark.timed_questions
@@ -393,18 +404,31 @@ def test_native_question_stale_open_after_continuation(scenario):
 
 
 @pytest.mark.timed_questions
-def test_native_question_continued_admission(scenario):
-    """A continued reply remains queued before native admission and duplicate replies are refused."""
-    session = scenario.create()
+def test_native_question_continued_admission(rust_scenario, rust_paired_device, rust_session_id):
+    """A continued reply stays queued before native admission and duplicate replies are refused."""
+    scenario, device = rust_scenario, rust_paired_device
+    native = scenario.only_native_session()
     scenario.model.plan("question", hold=True)
-    scenario.request("start", sessionId=session)
-    wait(lambda: scenario.model.calls >= 2, timeout=15, process=scenario.native)
-    wait(lambda: scenario.request("question-projected", sessionId=session)["phases"] == ["QUESTION_CONTINUED"], timeout=5, process=scenario.native)
-    assert scenario.request("question-answer-probe", sessionId=session).get("phase") == "QUESTION_REPLY_QUEUED"
-    assert scenario.request("question-continued-status", sessionId=session) == {"continued": 1, "queued": 1}
-    assert scenario.request("question-continued-duplicate", sessionId=session) == {"code": "REPLY_QUEUED"}
-    scenario.model.release.set()
-    wait(lambda: scenario.request("question-projected", sessionId=session)["count"] == 0, timeout=15, process=scenario.native)
+    try:
+        device.send_confirmed(rust_session_id, "synthetic held continued question", delivery="start-if-idle")
+        wait(lambda: scenario.model.calls >= 2, timeout=15)
+        wait(lambda: continued_question(scenario, native), timeout=5)
+        batch = continued_question(scenario, native)
+        params = continued_answer_params(batch)
+        assert scenario.request("question.answer", **params)["outcome"] == "reply_queued"
+        assert continued_question(scenario, native) == batch
+        with pytest.raises(subprocess.CalledProcessError, match="returned non-zero exit status") as error:
+            scenario.request("question.answer", **params)
+        assert "probe failed: -32003 " in error.value.stderr
+        assert continued_question(scenario, native) == batch
+    finally:
+        scenario.model.release.set()
+    wait(lambda: not scenario.request("question.list", session_id=native)["items"], timeout=15)
+    history = scenario.request("session.history", session_id=native)
+    assert sum(
+        event["type"] == "user/message" and event["data"].get("source", {}).get("kind") == "user-question-reply"
+        for event in history["events"]
+    ) == 1
 
 
 @pytest.mark.timed_questions

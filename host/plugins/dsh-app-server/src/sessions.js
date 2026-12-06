@@ -365,6 +365,7 @@ export function createSessions(ctx, { pendingQueueEnabled = true } = {}) {
   const capabilities = ['session', 'model', 'queue', 'question'].filter(group =>
     registered.some(method => method.startsWith(`${group}.`)))
   if (methods['session.wait']) capabilities.push('session.wait_ids')
+  if (methods['question.answer']) capabilities.push('question.answer_admission')
   const live = Boolean(methods['session.watch'])
   return {
     methods,

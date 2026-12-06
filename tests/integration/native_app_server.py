@@ -21,7 +21,7 @@ PROBE = ROOT / "tests" / "integration" / "fixtures" / "dsh_app_server.mjs"
 @contextmanager
 def app_server(
     tmp_path, *, observe_source=False, fork_probe=False, approval_probe=None, model_probe=None,
-    wait_probe=False, queue_disabled=False, question_probe=False,
+    wait_probe=False, queue_disabled=False, question_probe=False, timed_questions=False,
 ):
     tmp_path.mkdir(parents=True, exist_ok=True)
     with ExitStack() as cleanup:
@@ -55,6 +55,19 @@ def app_server(
 """,
             encoding="utf-8",
         )
+        if timed_questions:
+            with patch.open("a", encoding="utf-8") as overlay:
+                overlay.write(
+                    "- id: preset-standard\n"
+                    "  config:\n"
+                    "    id: standard\n"
+                    "    order: 1\n"
+                    "    plugins:\n"
+                    "      - id: tool-ask-user\n"
+                    "        name: '@deepseek-ai/dsh-tool-ask-user'\n"
+                    "        config:\n"
+                    "          mode: timed\n"
+                )
         counters = tmp_path / "source-counters"
         def add_fixture(name, file):
             fixture = ROOT / "tests/integration/fixtures" / file

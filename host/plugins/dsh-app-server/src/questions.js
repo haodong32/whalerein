@@ -175,6 +175,9 @@ export function createQuestions(ctx, controller) {
   async function resolve(params, client, cancel) {
     const id = requiredString(params.question_id, 'question_id')
     const guard = requiredString(params.guard, 'guard')
+    if (params.admission_receipt !== undefined && typeof params.admission_receipt !== 'boolean') {
+      throw rpcError(ERROR.INVALID_PARAMS, 'invalid admission receipt preference')
+    }
     const record = open.get(id)
     if (record) {
       if (!owns(record) || record.busy) return { outcome: 'already_resolved' }
@@ -227,6 +230,9 @@ export function createQuestions(ctx, controller) {
     const answer = validateAnswer(current.questions, params.answer)
     client.signal.throwIfAborted()
     if (!await service.answer(agent, callId, answer)) return { outcome: 'already_resolved' }
+    // Native admission enqueues the reply; the Agent can commit it later.
+    // Clients that need this distinction can request the admission receipt.
+    if (params.admission_receipt === true) return { outcome: 'reply_queued' }
     return verifyAnswer(sessionId, callId, answer, client.signal)
   }
 
