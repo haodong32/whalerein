@@ -37,7 +37,26 @@ def test_reconnect_does_not_replay_committed_history(rust_scenario, rust_paired_
         ), timeout=25)
         device.send_confirmed(session, "after reconnect fixture", delivery="start-if-idle")
         scenario.wait_for_assistant(native, count=2)
-        watcher.wait(lambda _: len(_messages(watcher)) >= 2, timeout=35)
+        try:
+            watcher.wait(lambda _: len(_messages(watcher)) >= 2, timeout=35)
+        except AssertionError:
+            envelope = watcher.values[-1]
+            code = envelope.get("error", {}).get("code")
+            if code == "unauthorized":
+                pytest.fail("reconnecting watch received an authorization denial")
+            if code == "forbidden":
+                pytest.fail("reconnecting watch received a scope denial")
+            if code in ("not_paired", "revoked"):
+                pytest.fail("reconnecting watch lost its pairing")
+            if code == "host_offline":
+                pytest.fail("reconnecting watch treated Host downtime as terminal")
+            if code == "security":
+                pytest.fail("reconnecting watch rejected its source response")
+            if code == "invalid_argument":
+                pytest.fail("reconnecting watch sent an invalid observation request")
+            if code is None:
+                pytest.fail("reconnecting watch exited without a typed error")
+            pytest.fail("reconnecting watch received another typed error")
     finally:
         watcher.close()
 
