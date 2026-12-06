@@ -5,6 +5,7 @@ import urllib.request
 
 import pytest
 from environment import wait
+from test_relay_chain import LiveTopicObserver
 from tls_environment import TLS_DIR, TlsBroker, ca_bundle, certificate
 
 pytestmark = pytest.mark.transport
@@ -95,15 +96,20 @@ def test_tls_transport_carries_pairing_and_messages(rust_scenario, rust_paired_d
     # The same watch must prove its baseline before the send and then carry
     # the committed messages. A separate short-lived watch can race teardown.
     native_id = scenario.only_native_session()
+    observer = LiveTopicObserver(scenario)
     watch = paired_device.start_watch("session", "watch", identity, "--timeout", "60")
     try:
         watch.wait_for_baseline(identity, host=scenario.host)
+        before = observer.snapshot()
         scenario.model.plan()
         paired_device.send_confirmed(identity, "tls fixture message", delivery="start-if-idle")
         assert len(scenario.wait_for_assistant(native_id)) == 1
+        wait(lambda: len(observer.snapshot()["event"]) > len(before["event"]), timeout=10)
+        wait(lambda: len(observer.snapshot()["device_event"]) > len(before["device_event"]), timeout=10)
         watch.wait(lambda value: "ASSISTANT" in _message_roles([value]), timeout=25)
     finally:
         watch.close()
+        observer.close()
     roles = _message_roles(watch.values)
     assert "USER" in roles and "ASSISTANT" in roles, roles
 

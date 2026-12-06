@@ -98,6 +98,12 @@ session is eligible for reuse and can return a new session instead. An
 adapter without preferred-ID support rejects that request before creating
 anything. The transport wire rules are in [Wire contract](../../proto/v1/WIRE.md).
 
+DSH committed events use the Source cut from the opening snapshot and the
+previous delivered batch as their cursor boundaries. History reads at that
+same cut keep the older-page token separate from the committed head. Hub asks
+Core for a fresh snapshot when a forward range cannot be established, so
+recovery does not try to interpret a live cursor as an older-page token.
+
 ## Admission order
 
 For a routed operation, the Host checks:

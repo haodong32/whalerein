@@ -10,6 +10,7 @@
 //   {"op":"snapshot"} -> {"type":"snapshot","live":[...],"event":[...],"device_live":[...],"device_event":[...]}
 //   {"op":"stop"}     -> exits
 
+import { readFileSync } from 'node:fs'
 import { createRequire } from 'node:module'
 import { createInterface } from 'node:readline'
 import { randomBytes } from 'node:crypto'
@@ -19,6 +20,7 @@ const mqtt = require('mqtt')
 
 const url = process.env.WHALEREIN_MQTT_URL ?? 'mqtt://127.0.0.1:1883'
 const password = process.env.WHALEREIN_TEST_ACCESS_PASSWORD
+const ca = process.env.WHALEREIN_OBSERVER_CA_FILE
 const hostId = process.env.WHALEREIN_OBSERVER_HOST_ID
 if (!password || !hostId) {
   console.error('observer requires access credentials and a host id')
@@ -42,6 +44,7 @@ const client = await mqtt.connectAsync(url, {
   clientId: `live-observer-${randomBytes(8).toString('hex')}`,
   username: 'access',
   password,
+  ...(ca ? { ca: readFileSync(ca) } : {}),
   clean: true,
   reconnectPeriod: 0,
   connectTimeout: 5000,
