@@ -24,7 +24,7 @@ export function apply(ctx, config = {}) {
   async function start() {
     const identity = await createIdentity(ctx.get('profileContext'))
     if (closed) return
-    sessions = createSessions(ctx)
+    sessions = createSessions(ctx, { pendingQueueEnabled: config.pendingQueueEnabled })
     const attachments = createAttachments(ctx.get('attachments'))
     const methods = { ...sessions.methods, ...attachments }
     const capabilities = new Set([...sessions.capabilities, ...Object.keys(methods)])

@@ -13,6 +13,8 @@ export function apply(ctx) {
     const create = controller.create;
     const list = controller.list;
     const events = controller.events;
+    const state = controller.state;
+    const updateQueue = controller.updateQueue;
     const failList = file + ".fail-list";
     const holdHistory = file + ".hold-history";
     appendFileSync(file, '', { mode: 0o600 });
@@ -45,10 +47,23 @@ export function apply(ctx) {
     controller.create = observedCreate;
     controller.list = observedList;
     controller.events = observedEvents;
+    const observedState = async function (...args) {
+      appendFileSync(file, 'read-state\n');
+      const value = await state.apply(this, args);
+      return existsSync(file + '.queue-idle') ? { ...value, running: false } : value;
+    };
+    const observedUpdate = function (...args) {
+      appendFileSync(file, 'update-queue\n');
+      return updateQueue.apply(this, args);
+    };
+    if (typeof state === 'function') controller.state = observedState;
+    if (typeof updateQueue === 'function') controller.updateQueue = observedUpdate;
     return () => {
       if (controller.create === observedCreate) controller.create = create;
       if (controller.list === observedList) controller.list = list;
       if (controller.events === observedEvents) controller.events = events;
+      if (controller.state === observedState) controller.state = state;
+      if (controller.updateQueue === observedUpdate) controller.updateQueue = updateQueue;
     };
   });
 }

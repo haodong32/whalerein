@@ -706,7 +706,7 @@ impl AgentConnection for DshConnection {
         Ok(QueueSnapshot {
             available: true,
             running,
-            entries: queue_entries(queue.items),
+            entries: queue_entries(queue.items, running),
         })
     }
 
@@ -1323,7 +1323,7 @@ fn approval(item: ApprovalItem) -> ApprovalRequest {
     }
 }
 
-fn queue_entries(items: Vec<WireQueuedItem>) -> Vec<QueueEntry> {
+fn queue_entries(items: Vec<WireQueuedItem>, running: bool) -> Vec<QueueEntry> {
     use whalerein_hub::{
         HistoryBlock, NoticeCategory, NoticeContent, NoticeState, QueueAction, QueuePlacement,
     };
@@ -1340,10 +1340,11 @@ fn queue_entries(items: Vec<WireQueuedItem>) -> Vec<QueueEntry> {
             let editable = item.rpc_id.as_deref().is_some_and(|id| !id.is_empty())
                 && matches!(placement, QueuePlacement::Queued | QueuePlacement::Steering);
             let (actions, blocks) = if editable {
-                (
-                    vec![QueueAction::Edit, QueueAction::Remove, QueueAction::Promote],
-                    content_blocks(&Value::Array(item.content)),
-                )
+                let mut actions = vec![QueueAction::Edit, QueueAction::Remove];
+                if running && placement == QueuePlacement::Queued {
+                    actions.push(QueueAction::Promote);
+                }
+                (actions, content_blocks(&Value::Array(item.content)))
             } else {
                 (
                     Vec::new(),
@@ -1434,7 +1435,7 @@ mod tests {
             {"id":"native:context","rpcId":"m2","placement":"context","content":[{"type":"text","text":"private fixture"}]},
             {"id":"native:unknown"},
         ])).unwrap();
-        let entries = queue_entries(items);
+        let entries = queue_entries(items, true);
         assert_eq!(
             entries[0].placement,
             whalerein_hub::QueuePlacement::Steering

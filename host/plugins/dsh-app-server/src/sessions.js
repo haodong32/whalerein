@@ -49,7 +49,7 @@ function boundedItems(items, { fromEnd = false } = {}) {
   return fromEnd ? items.slice(items.length - index) : items.slice(0, index)
 }
 
-export function createSessions(ctx) {
+export function createSessions(ctx, { pendingQueueEnabled = true } = {}) {
   const controller = ctx.get?.('sessionController') ?? ctx.sessionController
   const methods = {}
   const waits = new WeakMap()
@@ -58,6 +58,7 @@ export function createSessions(ctx) {
   // Method presence also determines the advertised capabilities. Bind native
   // operations only when all of their dependencies are available in this profile.
   function bind(name, requirements, run) {
+    if (!pendingQueueEnabled && name.startsWith('queue.')) return
     if (!requirements.every(method => typeof controller?.[method] === 'function')) return
     methods[name] = async (params, client) => {
       try {
@@ -304,9 +305,9 @@ export function createSessions(ctx) {
   })
 
   async function readQueue(sessionId, signal) {
-    const { queue } = await nativeState(sessionId, signal)
+    const { queue, running } = await nativeState(sessionId, signal)
     if (!Array.isArray(queue)) throw rpcError(ERROR.UNAVAILABLE, 'session queue is unavailable')
-    return { items: queue, version: fingerprint(queue) }
+    return { items: queue, version: fingerprint(queue), running }
   }
 
   bind('queue.read', ['state', 'updateQueue'], (params, client) => readQueue(sessionIdOf(params), client.signal))
@@ -330,6 +331,9 @@ export function createSessions(ctx) {
       }
       if (!before.items.some(item => item.id === itemId)) {
         throw rpcError(ERROR.NOT_FOUND, 'queue item is no longer pending')
+      }
+      if (op === 'promote' && before.running !== true) {
+        throw rpcError(ERROR.GUARD_MISMATCH, 'queue promotion requires a running turn')
       }
       client.signal.throwIfAborted()
       const value = await controller.updateQueue({ sessionId, itemId, action })

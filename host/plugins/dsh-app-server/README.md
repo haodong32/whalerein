@@ -26,6 +26,8 @@ An App Server advertising `session.wait_ids` accepts independently scoped
 waits through `session.wait`. To stop one observation, call
 `session.cancel_wait` on the same connection with its session and wait IDs.
 Cancellation leaves the native turn running.
+Set `pendingQueueEnabled: false` to omit queue listing and mutation RPCs
+from the profile's App Server without disabling native queue behavior.
 Set `approvalTtlMs` in the plugin configuration to change the decision window
 for the profile. It defaults to 300,000 milliseconds. Set `approvalMode` to
 `delegate` to leave decisions to the local DSH UI and omit the approval RPCs

@@ -65,25 +65,41 @@ def test_queue_edit_round_trips_multibyte_content(rust_scenario, rust_paired_dev
         scenario.model.release.set()
 
 
+@pytest.mark.source_queue_probe
 @pytest.mark.description("Queue promotion availability follows live state and a state flip is a definitive conflict.")
-def test_queue_promotion_follows_live_state(scenario, paired_device):
-    session = "qmq-queue-state"
-    assert scenario.dsh.process.control("create_queue_session", session_id=session)
-    paired_device.sessions(scenario.host)
-    actions = paired_device.call("session", "queue", "list", "--session", session)["items"][0]["actions"]
-    assert "PROMOTE" in actions
-    # The pre-read observes the idle state: promotion is not offered and the
-    # command is a definitive conflict, not an unknown outcome.
-    assert scenario.dsh.process.control("set_queue_idle", session_id=session)
-    assert "PROMOTE" not in paired_device.call("session", "queue", "list", "--session", session)["items"][0]["actions"]
-    code, values = paired_device.invoke("session", "queue", "steer", "--session", session, "--item", "queue-fixture", success=False)
-    assert code == 8
-    assert values[-1]["error"]["code"] == "conflict"
-    # Re-reading after the session starts running makes the same action valid.
-    assert scenario.dsh.process.control("running", session_id=session)
-    assert "PROMOTE" in paired_device.call("session", "queue", "list", "--session", session)["items"][0]["actions"]
-    result = paired_device.call("session", "queue", "steer", "--session", session, "--item", "queue-fixture")
-    assert result["command"]["status"] == "succeeded"
-    refreshed = paired_device.call("session", "queue", "list", "--session", session)
-    assert len(refreshed["items"]) == 1
-    assert refreshed["items"][0]["placement"] == "STEERING"
+def test_queue_promotion_follows_live_state(rust_scenario, rust_paired_device, rust_session_id):
+    scenario, device, session = rust_scenario, rust_paired_device, rust_session_id
+    native = scenario.only_native_session()
+    counters = scenario.directory / "source" / "source-counters"
+    idle = counters.with_suffix(".queue-idle")
+    scenario.model.plan(hold=True)
+    try:
+        device.send_confirmed(session, "synthetic active queue turn", delivery="start-if-idle")
+        assert scenario.model.started.wait(timeout=15)
+        queued = scenario.request("session.send", session_id=native, mode="queue", content="synthetic queued turn")
+        assert queued["outcome"] == "accepted"
+
+        def items():
+            return device.call("session", "queue", "list", session)["items"]
+
+        wait(items, timeout=10)
+        item, = items()
+        assert "PROMOTE" in item["actions"]
+        args = ("session", "queue", "steer", session, "--item", item["item_id"])
+        idle.touch(exist_ok=False)
+        observed, = items()
+        assert observed["item_id"] == item["item_id"] and "PROMOTE" not in observed["actions"]
+        code, values = device.invoke(*args, success=False)
+        assert code == 8 and values[-1]["error"]["code"] == "conflict"
+        assert "update-queue" not in counters.read_text(encoding="utf-8").splitlines()
+        idle.unlink()
+
+        assert "PROMOTE" in items()[0]["actions"]
+        command = device.call(*args)["command"]
+        assert command["status"] == "succeeded"
+        promoted, = items()
+        assert promoted["item_id"] == item["item_id"] and promoted["placement"] == "STEERING"
+        assert counters.read_text(encoding="utf-8").splitlines().count("update-queue") == 1
+    finally:
+        idle.unlink(missing_ok=True)
+        scenario.model.release.set()

@@ -21,7 +21,7 @@ PROBE = ROOT / "tests" / "integration" / "fixtures" / "dsh_app_server.mjs"
 @contextmanager
 def app_server(
     tmp_path, *, observe_source=False, fork_probe=False, approval_probe=None, model_probe=None,
-    wait_probe=False,
+    wait_probe=False, queue_disabled=False,
 ):
     tmp_path.mkdir(parents=True, exist_ok=True)
     with ExitStack() as cleanup:
@@ -77,20 +77,20 @@ def app_server(
         if wait_probe:
             environment["WHALEREIN_FIXTURE_WAIT_PROBE"] = str(tmp_path / "wait-probe")
             add_fixture("whalerein-wait-probe", "wait_probe.mjs")
+        config = {"pendingQueueEnabled": False} if queue_disabled else {}
         if approval_probe is not None:
             environment["WHALEREIN_FIXTURE_APPROVAL_FACTS"] = str(tmp_path / "approval-facts")
             if approval_probe.get("long_reason"):
                 environment["WHALEREIN_FIXTURE_LONG_APPROVAL_REASON"] = "1"
             add_fixture("whalerein-native-approval-tool", "native_approval_tool.mjs")
-            config = {}
             if ttl_ms := approval_probe.get("ttl_ms"):
                 config["approvalTtlMs"] = ttl_ms
             if approval_probe.get("delegate"):
                 config["approvalMode"] = "delegate"
                 environment["WHALEREIN_FIXTURE_LOCAL_APPROVAL"] = str(tmp_path / "local-approval")
-            if config:
-                with patch.open("a", encoding="utf-8") as overlay:
-                    overlay.write(f"- id: dsh-app-server\n  config: {json.dumps(config)}\n")
+        if config:
+            with patch.open("a", encoding="utf-8") as overlay:
+                overlay.write(f"- id: dsh-app-server\n  config: {json.dumps(config)}\n")
         env = {**os.environ, **environment}
         installed = subprocess.run(
             [DSH, "plugin", "--profile", "web", "add", str(BUNDLE)],

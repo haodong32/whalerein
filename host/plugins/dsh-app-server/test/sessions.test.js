@@ -14,7 +14,7 @@ function event(seq, type = 'user/message', data = {}) {
   return { type: 'event', event: { type, seq, data } }
 }
 
-function makeFixture() {
+function makeFixture(options) {
   const trace = []
   const sessionId = 'session-test'
   const rows = [sessionId, 'session-other'].map(sessionId => ({ sessionId }))
@@ -71,7 +71,7 @@ function makeFixture() {
       return { accepted: true }
     },
   }
-  const api = createSessions({ get: key => key === 'sessionController' ? controller : undefined })
+  const api = createSessions({ get: key => key === 'sessionController' ? controller : undefined }, options)
   const session = { session_id: sessionId }
   return {
     ...api, controller, rows, selection, session, state, trace,
@@ -253,6 +253,9 @@ test('queue operations serialize by session and enforce a version before native 
   const stale = call('queue.update', { ...update, op: 'remove' })
   await assert.rejects(stale, { code: ERROR.VERSION_MISMATCH })
   assert.notEqual((await edited).version, version)
+  state.running = false
+  await assert.rejects(call('queue.update', { ...update, expected_version: undefined, op: 'promote' }), { code: ERROR.GUARD_MISMATCH })
+  state.running = true
   await call('queue.update', { ...update, expected_version: undefined, op: 'promote' })
   assert.equal(trace.at(-1)[1].action.kind, 'steer')
   assert.deepEqual((await call('queue.update', { ...update, expected_version: undefined, op: 'remove' })).items, [])
@@ -260,4 +263,12 @@ test('queue operations serialize by session and enforce a version before native 
   await assert.rejects(call('queue.update', { ...update, op: 'move' }), { code: ERROR.INVALID_PARAMS })
   state.queue = null
   await assert.rejects(call('queue.read', session), { code: ERROR.UNAVAILABLE })
+})
+
+
+test('omits queue RPCs when the profile opts out', () => {
+  const { capabilities, methods } = makeFixture({ pendingQueueEnabled: false })
+  assert.ok(!capabilities.includes('queue'))
+  assert.ok(!methods['queue.read'])
+  assert.ok(!methods['queue.update'])
 })

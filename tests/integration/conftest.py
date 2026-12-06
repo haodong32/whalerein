@@ -461,18 +461,20 @@ def rust_scenario(tmp_path, broker_control, shared_broker, request):
     approval_marker = request.node.get_closest_marker("source_approval_probe")
     approval_probe = dict(approval_marker.kwargs) if approval_marker else {} if fork_privacy else None
     model_marker = request.node.get_closest_marker("source_model_probe")
+    queue_disabled = request.node.get_closest_marker("source_queue_disabled") is not None
     with ExitStack() as cleanup:
         start_source, _, source_request, model, runtime = cleanup.enter_context(
             app_server(
                 tmp_path / "source",
-                observe_source=any(
+                observe_source=queue_disabled or any(
                     request.node.get_closest_marker(marker) is not None
-                    for marker in ("source_create_counter", "source_history_gate")
+                    for marker in ("source_create_counter", "source_history_gate", "source_queue_probe")
                 ),
                 fork_probe=fork_probe,
                 approval_probe=approval_probe,
                 model_probe=model_marker.args[0] if model_marker else None,
                 wait_probe=request.node.get_closest_marker("source_wait_probe") is not None,
+                queue_disabled=queue_disabled,
             )
         )
         value = RustScenario(tmp_path, start_source, runtime, source_request, model)

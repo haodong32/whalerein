@@ -3154,6 +3154,12 @@ impl Hub {
                             "invalid_request".into(),
                         )
                     }
+                    Ok(Ok(crate::types::ExecutionOutcome::Rejected {
+                        code: RejectCode::Conflict,
+                        ..
+                    })) if operation.kind == OperationKind::QueuePromote => {
+                        NativeCallOutcome::Rejected(RejectCode::Conflict, "conflict".into())
+                    }
                     Ok(Ok(outcome)) => NativeCallOutcome::from(outcome),
                     Ok(Err(error)) => NativeCallOutcome::from_error(error),
                 }
