@@ -1,6 +1,7 @@
 """Shared Rust Host and DSH App Server fixture for migrated Linux journeys."""
 
 import json
+import platform
 import secrets
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack
@@ -59,6 +60,8 @@ class RustScenario(Scenario):
             "DSH_APP_SERVER_RUN_DIR": self.runtime,
             "WHALEREIN_HUB_STATE_DIR": str(self.hub_directory),
             "WHALEREIN_HUB_HOST_ID": self.host,
+            "WHALEREIN_HUB_DISPLAY_NAME": "WhaleRein integration Host",
+            "WHALEREIN_HUB_OS": platform.system(),
             "WHALEREIN_HUB_HOST_KEY_HEX": self.host_key,
             "WHALEREIN_HUB_MQTT": f"{endpoint.hostname}:{endpoint.port}",
             "WHALEREIN_HUB_MQTT_PASSWORD": self.env["WHALEREIN_HOST_PROVISIONING_TOKEN"],
