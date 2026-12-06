@@ -48,7 +48,6 @@ export function apply(ctx) {
     let gxHeldCreate = null
     let gxHeldInterrupt = null
     let gxHeldNativeOperation = null
-    let gxModelCounterArmed = false
     let modelReadCount = 0
     let modelSelectCount = 0
     let modelCatalogCount = 0
@@ -567,21 +566,6 @@ let channelQueueBarrier = null
             state.release.resolve()
             return {released:true}
           }
-          if (method === 'gx-arm-model-counter') {
-            if (gxModelCounterArmed) throw new Error('counter already armed')
-            gxModelCounterArmed = true
-            const adapter = host().adapter, original = adapter.selectSessionModel, file = socketPath + '.gx-model-count'
-            if (!fs.existsSync(file)) fs.writeFileSync(file, '0')
-            adapter.selectSessionModel = async function(...args) {
-              fs.writeFileSync(file, String(Number(fs.readFileSync(file, 'utf8')) + 1))
-              return original.apply(adapter,args)
-            }
-            return {armed:true}
-          }
-          if (method === 'gx-model-count') {
-            const file = socketPath + '.gx-model-count'
-            return {count:fs.existsSync(file) ? Number(fs.readFileSync(file, 'utf8')) : 0}
-          }
           if (method === 'gx-arm-stale-wait') {
             if (gxStaleWait) throw new Error('stale wait already armed')
             const controller = ctx.sessionController, original = controller.wait, release = Promise.withResolvers()
@@ -892,20 +876,6 @@ let channelQueueBarrier = null
           if (method === 'model-read') return host().adapter.readSessionModel(sessionId)
           if (method === 'model-select') return host().adapter.selectSessionModel(sessionId, selection)
           if (method === 'model-select-local') return ctx.sessionController.selectModel({ sessionId, provider: selection.provider, model: selection.model })
-          if (method === 'test-model-default-failure-arm') {
-            const defaults = ctx.agentDefaultModel
-            const file = socketPath + '.model-save-attempts'
-            defaults.saveSelection = async () => {
-              const attempts = fs.existsSync(file) ? Number(fs.readFileSync(file, 'utf8')) : 0
-              fs.writeFileSync(file, String(attempts + 1))
-              throw new Error('isolated model save failure')
-            }
-            return {armed:true}
-          }
-          if (method === 'test-model-default-failure-count') {
-            const file = socketPath + '.model-save-attempts'
-            return {count:fs.existsSync(file) ? Number(fs.readFileSync(file, 'utf8')) : 0}
-          }
           if (method === 'model-question-start') {
             const agent = ctx.agents.get(sessionId)
             if (!agent || questionState !== 'none') throw new Error('question fixture unavailable')

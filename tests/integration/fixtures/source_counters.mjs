@@ -13,6 +13,7 @@ export function apply(ctx) {
     const create = controller.create;
     const fork = controller.fork;
     const cancel = controller.cancel;
+    const select = controller.selectModel;
     const list = controller.list;
     const events = controller.events;
     const state = controller.state;
@@ -58,9 +59,14 @@ export function apply(ctx) {
       appendFileSync(file, 'cancel\n');
       return cancel.apply(this, args);
     };
+    const observedSelect = function (...args) {
+      appendFileSync(file, 'select-model\n');
+      return select.apply(this, args);
+    };
     controller.create = observedCreate;
     if (typeof fork === 'function') controller.fork = observedFork;
     if (typeof cancel === 'function') controller.cancel = observedCancel;
+    if (typeof select === 'function') controller.selectModel = observedSelect;
     controller.list = observedList;
     controller.events = observedEvents;
     const observedState = async function (...args) {
@@ -177,6 +183,7 @@ export function apply(ctx) {
       if (controller.create === observedCreate) controller.create = create;
       if (controller.fork === observedFork) controller.fork = fork;
       if (controller.cancel === observedCancel) controller.cancel = cancel;
+      if (controller.selectModel === observedSelect) controller.selectModel = select;
       if (controller.list === observedList) controller.list = list;
       if (controller.events === observedEvents) controller.events = events;
       if (controller.state === observedState) controller.state = state;
