@@ -438,15 +438,27 @@ def test_native_question_continued_admission(rust_scenario, rust_paired_device, 
     pytest.param("multiple", marks=pytest.mark.description("Native continued answer is probed with two labels in a single-select question.")),
     pytest.param("custom", marks=pytest.mark.description("Native continued answer is probed with a custom-only response.")),
 ])
-def test_native_question_answer_shape_probe(scenario, shape):
-    session = scenario.create()
+@pytest.mark.source_question_probe
+def test_native_question_answer_shape_probe(rust_scenario, rust_paired_device, rust_session_id, shape):
+    """The native continued-answer service accepts input from the local provider."""
+    scenario, device = rust_scenario, rust_paired_device
+    native = scenario.only_native_session()
+    source = scenario.directory / "source"
     scenario.model.plan("question", hold=True)
-    scenario.request("start", sessionId=session)
-    wait(lambda: scenario.model.calls >= 2, timeout=15, process=scenario.native)
-    wait(lambda: scenario.request("question-projected", sessionId=session)["phases"] == ["QUESTION_CONTINUED"], timeout=5, process=scenario.native)
-    result = scenario.request("question-native-answer-shape", sessionId=session, config={"shape": shape})
-    assert result == {"accepted": True}
-    scenario.model.release.set()
+    try:
+        device.send_confirmed(rust_session_id, "synthetic local continued shape", delivery="start-if-idle")
+        wait(lambda: scenario.model.calls >= 2, timeout=15)
+        wait(lambda: continued_question(scenario, native), timeout=5)
+        pending = continued_question(scenario, native)
+        (source / "question-probe.continued-answer").write_text(shape)
+        scenario.request("session.state", session_id=native)
+        facts = source / "question-probe.continued-facts"
+        wait(facts.is_file, timeout=5)
+        assert json.loads(facts.read_text()) == {"accepted": True}
+        assert continued_question(scenario, native) == pending
+    finally:
+        scenario.model.release.set()
+    wait(lambda: not scenario.request("question.list", session_id=native)["items"], timeout=15)
 
 
 @pytest.mark.parametrize("shape,count,custom", [

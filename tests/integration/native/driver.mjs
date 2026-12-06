@@ -1454,16 +1454,6 @@ let channelQueueBarrier = null
             try { return { accepted: ctx.userQuestions.answer(agent, question.callId, { answers: [{ id: 'q1', selected: ['Yes'] }] }) } }
             catch (error) { return { code: error?.code ?? 'internal' } }
           }
-          if (method === 'question-native-answer-shape') {
-            const agent = ctx.agents.get(sessionId), [question] = ctx.userQuestions.continued(agent)
-            if (!question) throw new Error('continued question unavailable')
-            const value = config?.shape === 'unknown' ? { id: 'q1', selected: ['Unknown'] }
-              : config?.shape === 'duplicate' ? { id: 'q1', selected: ['Yes', 'Yes'] }
-              : config?.shape === 'multiple' ? { id: 'q1', selected: ['Yes', 'No'] }
-              : { id: 'q1', selected: [], custom: 'Fixture custom' }
-            try { return { accepted: ctx.userQuestions.answer(agent, question.callId, { answers: [value] }) } }
-            catch (error) { return { code: error?.code ?? 'internal' } }
-          }
           if (method === 'start') return host().adapter.sendUserMessage(sessionId, 'native integration fixture')
           if (method === 'arm-precheck-running-race') {
             const adapter = host().adapter

@@ -5,6 +5,15 @@ import { existsSync, readFileSync, unlinkSync, writeFileSync } from 'node:fs';
 export const name = 'whalerein-question-probe';
 export const inject = ['sessionController', 'agents', 'userQuestions'];
 
+const custom = { selected: [], custom: 'Fixture custom' };
+const choices = {
+  unknown: { selected: ['Unknown'] },
+  duplicate: { selected: ['Yes', 'Yes'] },
+  multiple: { selected: ['Yes', 'No'] },
+  custom,
+  'approval-custom': custom,
+};
+
 export function apply(ctx) {
   const marker = process.env.WHALEREIN_FIXTURE_QUESTION_PROBE;
   const controller = ctx.sessionController;
@@ -22,12 +31,6 @@ export function apply(ctx) {
     if (!facts || request.questions?.[0]?.id !== 'fixture-context') return next();
     facts.localCalls++;
     if (facts.shape) {
-      const choices = {
-        unknown: { selected: ['Unknown'] },
-        duplicate: { selected: ['Yes', 'Yes'] },
-        multiple: { selected: ['Yes', 'No'] },
-        'approval-custom': { selected: [], custom: 'Fixture custom' },
-      };
       return Promise.resolve({ answers: [{ id: request.questions[0].id, ...choices[facts.shape] }] });
     }
     return new Promise((_, reject) => {
@@ -41,6 +44,16 @@ export function apply(ctx) {
   }, { global: true, prepend: true });
 
   controller.state = async function (...args) {
+    const continuedFile = marker + '.continued-answer';
+    if (existsSync(continuedFile)) {
+      const shape = readFileSync(continuedFile, 'utf8');
+      unlinkSync(continuedFile);
+      const agent = ctx.agents.get(args[0].sessionId);
+      const [question] = ctx.userQuestions.continued(agent);
+      const answer = { answers: [{ id: question.questions[0].id, ...choices[shape] }] };
+      const accepted = ctx.userQuestions.answer(agent, question.callId, answer);
+      writeFileSync(marker + '.continued-facts', JSON.stringify({ accepted }), { mode: 0o600 });
+    }
     const kindFile = marker + '.ask';
     if (existsSync(kindFile)) {
       const { kind, shape } = JSON.parse(readFileSync(kindFile, 'utf8'));
