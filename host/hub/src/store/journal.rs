@@ -49,8 +49,17 @@ pub enum Admission {
     Inserted,
     /// Another attempt already recorded this operation.
     Existing(Box<JournalRow>),
-    /// The approval/question was decided between validation and admission.
+    /// The question could no longer accept an answer at admission.
     DecisionTaken,
+}
+
+/// Result of atomically reserving an approval decision.
+pub enum ApprovalAdmission {
+    Inserted,
+    Existing(Box<JournalRow>),
+    AlreadyResolved,
+    Expired,
+    Unavailable,
 }
 
 /// Durable operation journal row.
@@ -166,7 +175,7 @@ impl Store {
         public_id: &str,
         decision: &str,
         now: i64,
-    ) -> StoreResult<Admission> {
+    ) -> StoreResult<ApprovalAdmission> {
         let mut conn = self.lock();
         let tx = conn.transaction()?;
         let inserted = tx.execute(
@@ -187,12 +196,10 @@ impl Store {
             ],
         )?;
         if inserted == 0 {
-            let row = journal_entry_tx(&tx, authority, entry.grant_id, entry.operation_id)?;
+            let row = journal_entry_tx(&tx, authority, entry.grant_id, entry.operation_id)?
+                .ok_or_else(|| StoreError::Corrupt("approval journal insert was ignored".into()))?;
             tx.commit()?;
-            return Ok(match row {
-                Some(row) => Admission::Existing(Box::new(row)),
-                None => Admission::DecisionTaken,
-            });
+            return Ok(ApprovalAdmission::Existing(Box::new(row)));
         }
         let changed = tx.execute(
             "UPDATE approvals SET decision = ?3, outcome = 'admitted', decided_at = ?4
@@ -201,11 +208,28 @@ impl Store {
             params![authority, public_id, decision, now],
         )?;
         if changed == 0 {
+            // Classify the refusal in the same snapshot as the failed update.
+            let reason = tx
+                .query_row(
+                    "SELECT CASE
+                         WHEN retired != 0 OR active != 1 THEN 'unavailable'
+                         WHEN decision IS NOT NULL THEN 'resolved'
+                         WHEN expires_at <= ?3 THEN 'expired'
+                         ELSE 'unavailable'
+                     END FROM approvals WHERE authority = ?1 AND public_id = ?2",
+                    params![authority, public_id, now],
+                    |row| row.get::<_, String>(0),
+                )
+                .optional()?;
             tx.rollback()?;
-            return Ok(Admission::DecisionTaken);
+            return Ok(match reason.as_deref() {
+                Some("resolved") => ApprovalAdmission::AlreadyResolved,
+                Some("expired") => ApprovalAdmission::Expired,
+                _ => ApprovalAdmission::Unavailable,
+            });
         }
         tx.commit()?;
-        Ok(Admission::Inserted)
+        Ok(ApprovalAdmission::Inserted)
     }
 
     /// Atomically admit a question answer and reserve the only answer.

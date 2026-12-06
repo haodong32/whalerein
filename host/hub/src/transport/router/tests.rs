@@ -1264,12 +1264,128 @@ async fn host_clients_and_capabilities_are_served() {
     assert!(caps.model_catalog);
 }
 
+#[tokio::test]
+async fn an_uncertain_command_outcome_is_published_as_unknown() {
+    let (hub, router, mut device) = fixture().await;
+    let adapter = std::sync::Arc::new(crate::synthetic::SyntheticAdapter::new(vec![
+        crate::synthetic::SyntheticInstanceSpec::new(
+            "reg-a",
+            "reg-a",
+            "reg-a",
+            crate::StoreKind::Isolated,
+        )
+        .with_session(crate::synthetic::session(
+            "native-1", "One", true, true, None,
+        ))
+        .with_send()
+        .disconnect_after_admit(),
+    ]));
+    let _ = hub.register_adapter(adapter.clone());
+    let candidate = adapter.candidate("reg-a").unwrap();
+    let instance = hub.attach_candidate("synthetic", &candidate).await.unwrap();
+    hub.set_checked(&instance.public_id, true).unwrap();
+    hub.refresh_inventory(&instance.public_id).await.unwrap();
+    establish(&router, &mut device).await;
+    let session = only_session(&router, &mut device).await;
+    let result = query_host(
+        &router,
+        &mut device,
+        "q-uncertain-send",
+        RequestPayload {
+            payload: Some(request_payload::Payload::SendMessage(
+                whalerein_proto::SendMessage {
+                    session_id: session,
+                    text: "hello".into(),
+                    delivery_mode: whalerein_proto::DeliveryMode::StartIfIdle as i32,
+                    ..Default::default()
+                },
+            )),
+        },
+    )
+    .await;
+    assert_eq!(
+        result.status,
+        whalerein_proto::OnlineStatus::Unknown as i32,
+        "{result:?}"
+    );
+    assert_eq!(
+        result.error_code,
+        whalerein_proto::ErrorCode::Unavailable as i32,
+        "{result:?}"
+    );
+}
+
 #[test]
 fn a_changed_device_key_is_a_reauth_refusal() {
     assert_eq!(
         hub_error(crate::HubError::RecoveryRequired).0,
         ErrorCode::Unauthorized,
         "a key change requires pairing again, not an internal retry"
+    );
+}
+
+#[tokio::test]
+async fn a_reused_command_id_with_a_different_payload_is_a_digest_mismatch() {
+    let (hub, router, mut device) = fixture().await;
+    attach_shared(&hub, "reg-a").await;
+    establish(&router, &mut device).await;
+    let session = only_session(&router, &mut device).await;
+    let first = query_host(
+        &router,
+        &mut device,
+        "q-dup-1",
+        RequestPayload {
+            payload: Some(request_payload::Payload::SendMessage(
+                whalerein_proto::SendMessage {
+                    session_id: session.clone(),
+                    text: "one".into(),
+                    delivery_mode: whalerein_proto::DeliveryMode::StartIfIdle as i32,
+                    ..Default::default()
+                },
+            )),
+        },
+    )
+    .await;
+    assert_eq!(
+        first.status,
+        whalerein_proto::OnlineStatus::Succeeded as i32,
+        "{first:?}"
+    );
+    let expires = crate::util::now_unix_ms() + 30_000;
+    let aad = request_aad(&RequestAad {
+        request_id: "q-dup-2",
+        host_id: "host-1",
+        device_id: &device.id,
+        kind: RequestKind::Query,
+        command_id: "q-dup-1",
+        expires_at_unix_ms: expires,
+    });
+    let frame = device.seal(
+        &aad,
+        &RequestPayload {
+            payload: Some(request_payload::Payload::SendMessage(
+                whalerein_proto::SendMessage {
+                    session_id: session,
+                    text: "two".into(),
+                    delivery_mode: whalerein_proto::DeliveryMode::StartIfIdle as i32,
+                    ..Default::default()
+                },
+            )),
+        },
+    );
+    let mut duplicate = request(
+        "q-dup-2",
+        RequestKind::Query,
+        &device,
+        frame.encode_to_vec(),
+    );
+    duplicate.command_id = "q-dup-1".into();
+    duplicate.expires_at_unix_ms = expires;
+    let result = router.handle(duplicate).await.unwrap();
+    assert_eq!(
+        result.error_code,
+        whalerein_proto::ErrorCode::PayloadDigestMismatch as i32,
+        "{result:?}"
     );
 }
 
@@ -3718,6 +3834,293 @@ async fn a_watched_approval_is_listed_with_its_instance() {
 }
 
 #[tokio::test]
+async fn a_stale_approval_version_is_a_typed_approval_refusal() {
+    let (hub, router, mut device) = fixture().await;
+    let adapter = std::sync::Arc::new(crate::synthetic::SyntheticAdapter::new(vec![
+        crate::synthetic::SyntheticInstanceSpec::new(
+            "reg-a",
+            "reg-a",
+            "reg-a",
+            crate::StoreKind::Isolated,
+        )
+        .with_approval(crate::ApprovalRequest {
+            native_id: "approval-1".into(),
+            session: crate::NativeSessionId("native-1".into()),
+            turn: None,
+            tool_name: "shell".into(),
+            call_id: "call-1".into(),
+            reason: "run".into(),
+            version: 1,
+            expires_at_unix_ms: crate::util::now_unix_ms() + 60_000,
+            native_guard: "guard".into(),
+        })
+        .with_session(crate::synthetic::session(
+            "native-1", "One", true, true, None,
+        ))
+        .with_send(),
+    ]));
+    let _ = hub.register_adapter(adapter.clone());
+    let candidate = adapter.candidate("reg-a").unwrap();
+    let instance = hub.attach_candidate("synthetic", &candidate).await.unwrap();
+    hub.set_checked(&instance.public_id, true).unwrap();
+    hub.refresh_inventory(&instance.public_id).await.unwrap();
+    establish(&router, &mut device).await;
+    let session = only_session(&router, &mut device).await;
+    open_watch(&router, &mut device, "q-stale-watch", &session).await;
+    adapter.emit(
+        "reg-a",
+        crate::SourceEvent::ApprovalRequested(crate::ApprovalRequest {
+            native_id: "approval-1".into(),
+            session: crate::NativeSessionId("native-1".into()),
+            turn: None,
+            tool_name: "shell".into(),
+            call_id: "call-1".into(),
+            reason: "run".into(),
+            version: 1,
+            expires_at_unix_ms: crate::util::now_unix_ms() + 60_000,
+            native_guard: "guard".into(),
+        }),
+    );
+    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    let list = query(
+        &router,
+        &mut device,
+        "q-stale-approvals",
+        RequestPayload {
+            payload: Some(request_payload::Payload::ListApprovals(
+                whalerein_proto::ListApprovals {
+                    session_id: String::new(),
+                },
+            )),
+        },
+    )
+    .await;
+    let response_payload::Payload::ApprovalList(list) = list.payload.unwrap() else {
+        panic!("approvals");
+    };
+    let approval = list.approvals.first().expect("pending approval").clone();
+    let result = query_host(
+        &router,
+        &mut device,
+        "q-stale-approve",
+        RequestPayload {
+            payload: Some(request_payload::Payload::ResolveApproval(
+                whalerein_proto::ResolveApproval {
+                    approval_id: approval.approval_id,
+                    decision: whalerein_proto::ApprovalDecision::Approve as i32,
+                    expected_digest: approval.digest,
+                    expected_version: approval.version + 1,
+                },
+            )),
+        },
+    )
+    .await;
+    assert_eq!(
+        result.status,
+        whalerein_proto::OnlineStatus::Failed as i32,
+        "{result:?}"
+    );
+    assert_eq!(
+        result.error_code,
+        whalerein_proto::ErrorCode::ApprovalVersionMismatch as i32,
+        "{result:?}"
+    );
+}
+
+#[tokio::test]
+async fn resolving_the_same_approval_twice_is_a_typed_refusal() {
+    let (hub, router, mut device) = fixture().await;
+    let adapter = std::sync::Arc::new(crate::synthetic::SyntheticAdapter::new(vec![
+        crate::synthetic::SyntheticInstanceSpec::new(
+            "reg-a",
+            "reg-a",
+            "reg-a",
+            crate::StoreKind::Isolated,
+        )
+        .with_approval(crate::ApprovalRequest {
+            native_id: "approval-1".into(),
+            session: crate::NativeSessionId("native-1".into()),
+            turn: None,
+            tool_name: "shell".into(),
+            call_id: "call-1".into(),
+            reason: "run".into(),
+            version: 1,
+            expires_at_unix_ms: crate::util::now_unix_ms() + 60_000,
+            native_guard: "guard".into(),
+        })
+        .with_session(crate::synthetic::session(
+            "native-1", "One", true, true, None,
+        ))
+        .with_send(),
+    ]));
+    let _ = hub.register_adapter(adapter.clone());
+    let candidate = adapter.candidate("reg-a").unwrap();
+    let instance = hub.attach_candidate("synthetic", &candidate).await.unwrap();
+    hub.set_checked(&instance.public_id, true).unwrap();
+    hub.refresh_inventory(&instance.public_id).await.unwrap();
+    establish(&router, &mut device).await;
+    let session = only_session(&router, &mut device).await;
+    open_watch(&router, &mut device, "q-twice-watch", &session).await;
+    adapter.emit(
+        "reg-a",
+        crate::SourceEvent::ApprovalRequested(crate::ApprovalRequest {
+            native_id: "approval-1".into(),
+            session: crate::NativeSessionId("native-1".into()),
+            turn: None,
+            tool_name: "shell".into(),
+            call_id: "call-1".into(),
+            reason: "run".into(),
+            version: 1,
+            expires_at_unix_ms: crate::util::now_unix_ms() + 60_000,
+            native_guard: "guard".into(),
+        }),
+    );
+    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    let list = query(
+        &router,
+        &mut device,
+        "q-twice-approvals",
+        RequestPayload {
+            payload: Some(request_payload::Payload::ListApprovals(
+                whalerein_proto::ListApprovals {
+                    session_id: String::new(),
+                },
+            )),
+        },
+    )
+    .await;
+    let response_payload::Payload::ApprovalList(list) = list.payload.unwrap() else {
+        panic!("approvals");
+    };
+    let approval = list.approvals.first().expect("pending approval").clone();
+    let resolve = || whalerein_proto::ResolveApproval {
+        approval_id: approval.approval_id.clone(),
+        decision: whalerein_proto::ApprovalDecision::Approve as i32,
+        expected_digest: approval.digest.clone(),
+        expected_version: approval.version,
+    };
+    let first = query_host(
+        &router,
+        &mut device,
+        "q-twice-first",
+        RequestPayload {
+            payload: Some(request_payload::Payload::ResolveApproval(resolve())),
+        },
+    )
+    .await;
+    assert_eq!(
+        first.status,
+        whalerein_proto::OnlineStatus::Succeeded as i32,
+        "{first:?}"
+    );
+    let second = query_host(
+        &router,
+        &mut device,
+        "q-twice-second",
+        RequestPayload {
+            payload: Some(request_payload::Payload::ResolveApproval(resolve())),
+        },
+    )
+    .await;
+    assert_eq!(
+        second.error_code,
+        whalerein_proto::ErrorCode::ApprovalAlreadyResolved as i32,
+        "{second:?}"
+    );
+}
+
+#[tokio::test]
+async fn an_expired_approval_resolve_is_approval_expired() {
+    let (hub, router, mut device) = fixture().await;
+    let adapter = std::sync::Arc::new(crate::synthetic::SyntheticAdapter::new(vec![
+        crate::synthetic::SyntheticInstanceSpec::new(
+            "reg-a",
+            "reg-a",
+            "reg-a",
+            crate::StoreKind::Isolated,
+        )
+        .with_approval(crate::ApprovalRequest {
+            native_id: "approval-1".into(),
+            session: crate::NativeSessionId("native-1".into()),
+            turn: None,
+            tool_name: "shell".into(),
+            call_id: "call-1".into(),
+            reason: "run".into(),
+            version: 1,
+            expires_at_unix_ms: crate::util::now_unix_ms() + 60_000,
+            native_guard: "guard".into(),
+        })
+        .with_session(crate::synthetic::session(
+            "native-1", "One", true, true, None,
+        ))
+        .with_send(),
+    ]));
+    let _ = hub.register_adapter(adapter.clone());
+    let candidate = adapter.candidate("reg-a").unwrap();
+    let instance = hub.attach_candidate("synthetic", &candidate).await.unwrap();
+    hub.set_checked(&instance.public_id, true).unwrap();
+    hub.refresh_inventory(&instance.public_id).await.unwrap();
+    establish(&router, &mut device).await;
+    let session = only_session(&router, &mut device).await;
+    open_watch(&router, &mut device, "q-exp-watch", &session).await;
+    let expires = crate::util::now_unix_ms() + 500;
+    adapter.emit(
+        "reg-a",
+        crate::SourceEvent::ApprovalRequested(crate::ApprovalRequest {
+            native_id: "approval-1".into(),
+            session: crate::NativeSessionId("native-1".into()),
+            turn: None,
+            tool_name: "shell".into(),
+            call_id: "call-1".into(),
+            reason: "run".into(),
+            version: 1,
+            expires_at_unix_ms: expires,
+            native_guard: "guard".into(),
+        }),
+    );
+    tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    let list = query(
+        &router,
+        &mut device,
+        "q-exp-approvals",
+        RequestPayload {
+            payload: Some(request_payload::Payload::ListApprovals(
+                whalerein_proto::ListApprovals {
+                    session_id: String::new(),
+                },
+            )),
+        },
+    )
+    .await;
+    let response_payload::Payload::ApprovalList(list) = list.payload.unwrap() else {
+        panic!("approvals");
+    };
+    let approval = list.approvals.first().cloned().expect("pending approval");
+    tokio::time::sleep(std::time::Duration::from_millis(600)).await;
+    let result = query_host(
+        &router,
+        &mut device,
+        "q-exp-approve",
+        RequestPayload {
+            payload: Some(request_payload::Payload::ResolveApproval(
+                whalerein_proto::ResolveApproval {
+                    approval_id: approval.approval_id,
+                    decision: whalerein_proto::ApprovalDecision::Approve as i32,
+                    expected_digest: approval.digest,
+                    expected_version: approval.version,
+                },
+            )),
+        },
+    )
+    .await;
+    assert_eq!(
+        result.error_code,
+        whalerein_proto::ErrorCode::ApprovalExpired as i32,
+        "{result:?}"
+    );
+}
+
+#[tokio::test]
 async fn a_watched_question_is_listed_and_answered() {
     let (hub, router, mut device) = fixture().await;
     let request = crate::QuestionRequest {
@@ -3829,26 +4232,25 @@ async fn a_watched_question_is_listed_and_answered() {
     };
     assert_eq!(one.batch_id, batch.batch_id);
 
+    let answer_request = || whalerein_proto::AnswerQuestion {
+        session_id: session.clone(),
+        batch_id: batch.batch_id.clone(),
+        source_epoch: batch.source_epoch.clone(),
+        expected_version: batch.version,
+        expected_digest: batch.digest.clone(),
+        expected_phase: batch.phase,
+        answers: vec![whalerein_proto::QuestionAnswerItem {
+            id: batch.batch_id.clone(),
+            selected: vec!["Alpha".into()],
+            custom: None,
+        }],
+    };
     let answer = query(
         &router,
         &mut device,
         "q-wq-answer",
         RequestPayload {
-            payload: Some(request_payload::Payload::AnswerQuestion(
-                whalerein_proto::AnswerQuestion {
-                    session_id: session,
-                    batch_id: batch.batch_id.clone(),
-                    source_epoch: batch.source_epoch.clone(),
-                    expected_version: batch.version,
-                    expected_digest: batch.digest.clone(),
-                    expected_phase: batch.phase,
-                    answers: vec![whalerein_proto::QuestionAnswerItem {
-                        id: batch.batch_id.clone(),
-                        selected: vec!["Alpha".into()],
-                        custom: None,
-                    }],
-                },
-            )),
+            payload: Some(request_payload::Payload::AnswerQuestion(answer_request())),
         },
     )
     .await;
@@ -3858,6 +4260,20 @@ async fn a_watched_question_is_listed_and_answered() {
     assert_eq!(
         receipt.phase,
         whalerein_proto::QuestionPhase::QuestionSettled as i32
+    );
+    let duplicate = query_host(
+        &router,
+        &mut device,
+        "q-wq-answer-again",
+        RequestPayload {
+            payload: Some(request_payload::Payload::AnswerQuestion(answer_request())),
+        },
+    )
+    .await;
+    assert_eq!(
+        duplicate.error_code,
+        whalerein_proto::ErrorCode::Conflict as i32,
+        "{duplicate:?}"
     );
 }
 
