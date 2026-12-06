@@ -227,7 +227,6 @@ def test_native_pending_queue_concurrent_mutations(rust_scenario, rust_paired_de
 def test_native_pending_queue_local_remote_race(scenario, paired_device):
     """Concurrent local removal and remote edit never recreate the native occurrence."""
     from concurrent.futures import ThreadPoolExecutor
-from hashlib import sha256
 
     session = scenario.create()
     scenario.model.plan(hold=True)
@@ -889,7 +888,6 @@ def _native_queue_revocation_barrier(scenario, paired_device, phase):
     import sqlite3
     import time
     from concurrent.futures import ThreadPoolExecutor
-from hashlib import sha256
 
     session=scenario.create()
     scenario.model.plan(hold=True)
@@ -1049,7 +1047,6 @@ def test_native_queue_concurrent_replays_and_private_receipts(scenario, paired_d
     import sqlite3
     import uuid
     from concurrent.futures import ThreadPoolExecutor
-from hashlib import sha256
 
     marker = "synthetic-private-" + uuid.uuid4().hex
     session = scenario.create()
