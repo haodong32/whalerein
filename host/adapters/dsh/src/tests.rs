@@ -269,6 +269,7 @@ fn event() -> Value {
 async fn serve_client(socket: impl AsyncRead + AsyncWrite + Unpin, hello: Value) {
     let (reader, mut writer) = tokio::io::split(socket);
     let mut lines = BufReader::new(reader).lines();
+    let mut queue_revision = 0;
     while let Ok(Some(line)) = lines.next_line().await {
         let request: Value = serde_json::from_str(&line).unwrap();
         assert_eq!(request["jsonrpc"], "2.0");
@@ -375,6 +376,21 @@ async fn serve_client(socket: impl AsyncRead + AsyncWrite + Unpin, hello: Value)
                     "effect_scope":"session_and_source_default_attempt",
                     "default_persistence":"unconfirmed",
                 })
+            }
+            "queue.read" if params["session_id"] == "queue-race" => {
+                let mut response = queue();
+                response["version"] = json!(queue_revision.to_string());
+                response
+            }
+            "queue.update" if params["session_id"] == "queue-race" => {
+                if params["expected_version"] != queue_revision.to_string() {
+                    send(&mut writer, json!({
+                        "jsonrpc":"2.0","id":request["id"],"error":{"code":-32005,"message":"queue_version_changed"},
+                    })).await;
+                    continue;
+                }
+                queue_revision += 1;
+                json!({"outcome":"accepted"})
             }
             "queue.read" => {
                 assert_ne!(params["session_id"], "cold-queue");
@@ -1353,6 +1369,29 @@ async fn typed_wait_keeps_native_reasons_and_discovers_broker_input() {
         )
         .await
         .is_err());
+}
+
+#[tokio::test]
+async fn concurrent_queue_edits_read_each_native_version_once() {
+    let home = TestHome::new();
+    let server = home.serve(INCARNATION);
+    let adapter = home.adapter();
+    let source = adapter.discover().await.unwrap().remove(0);
+    let connection = adapter.attach(&source).await.unwrap().connection;
+    let edit = |text: &str| {
+        connection.execute(NativeCommand::QueueEdit {
+            session: NativeSessionId("queue-race".into()),
+            item: "queue:one".into(),
+            text: text.into(),
+        })
+    };
+    // Both requests reach the adapter together. The source advances its
+    // version after each edit and rejects any stale expected version.
+    let (first, second) = tokio::join!(edit("first"), edit("second"));
+    for result in [first, second] {
+        assert!(matches!(result.unwrap(), ExecutionOutcome::Confirmed(_)));
+    }
+    server.abort();
 }
 
 #[tokio::test]
