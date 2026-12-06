@@ -46,14 +46,20 @@ def test_creation_wrong_host_route_does_not_replay_source(rust_scenario, rust_pa
     assert receipt['session_id']
 
 
-def test_creation_refresh_failure_does_not_repeat_create(scenario, paired_device):
+@pytest.mark.source_create_counter
+def test_creation_refresh_failure_does_not_repeat_create(rust_scenario, rust_paired_device):
     """A failed session-list refresh keeps the confirmed identity and does not repeat creation."""
-    before = scenario.dsh.process.control('gx_effect_counts')['executeHost']
-    receipt = paired_device.call('session', 'create', '--host', scenario.host)['lifecycle_receipt']
-    identity = receipt['session_id']
-    assert scenario.dsh.process.control('fail_next_session_refresh')
-    code, _ = paired_device.invoke('session', 'list', '--host', scenario.host, success=False)
-    assert code != 0
-    assert scenario.dsh.process.control('gx_effect_counts')['executeHost'] == before + 1
-    assert any(item['session_id'] == identity for item in paired_device.sessions(scenario.host))
-    assert scenario.dsh.process.control('gx_effect_counts')['executeHost'] == before + 1
+    scenario, paired_device = rust_scenario, rust_paired_device
+    before = scenario.source_create_calls()
+    receipt = paired_device.call("session", "create", "--host", scenario.host)["lifecycle_receipt"]
+    identity = receipt["session_id"]
+    assert identity and receipt["disposition"] == "READY"
+    scenario.fail_next_inventory_read()
+    assert scenario.owner("refresh_inventory") == {
+        "complete": False,
+        "replaced_membership": False,
+    }
+    assert scenario.source_create_calls() == before + 1
+    assert scenario.owner("refresh_inventory")["complete"] is True
+    assert any(item["session_id"] == identity for item in paired_device.sessions(scenario.host))
+    assert scenario.source_create_calls() == before + 1

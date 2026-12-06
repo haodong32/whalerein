@@ -129,6 +129,10 @@ class RustScenario(Scenario):
     def revoke_from_host(self, device):
         self.owner("revoke", device_id=device.identity["device_id"])
 
+    def fail_next_inventory_read(self):
+        marker = self.directory / "source" / "source-counters.fail-list"
+        marker.touch(exist_ok=False)
+
     def source_create_calls(self):
         counters = self.directory / "source" / "source-counters"
         return counters.read_text(encoding="utf-8").splitlines().count("create")

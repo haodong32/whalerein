@@ -213,7 +213,11 @@ async fn fixture_command(
             }));
         }
         RefreshInventory => {
-            agent.0.refresh_inventory(agent.1).await?;
+            let refresh = agent.0.refresh_inventory(agent.1).await?;
+            return Ok(serde_json::json!({
+                "complete": refresh.complete,
+                "replaced_membership": refresh.replaced_membership,
+            }));
         }
         Decide { claim_id, approve } => router.decide_pairing(&claim_id, approve)?,
         DisconnectAndApprove { claim_id } => {
