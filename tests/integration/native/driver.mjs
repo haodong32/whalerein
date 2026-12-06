@@ -1529,11 +1529,6 @@ let channelQueueBarrier = null
             agent.inbox.append('next-step',message)
             return {id:message.id}
           }
-          if (method === 'queue-invalid-nontext') {
-            try { await ctx.sessionController.updateQueue({sessionId,itemId,action:{kind:'edit',content:[{type:'image'}]}},signal);return {rejected:false} }
-            catch(error) { return {rejected:error?.code === 'session/attachment-invalid'} }
-          }
-          if (method === 'queue-edit-direct') { await ctx.sessionController.updateQueue({sessionId,itemId,action:{kind:'edit',content:[{type:'text',text:'later fixture'}]}},signal);return {accepted:true} }
           if (method === 'queue-remove-direct') { await ctx.sessionController.updateQueue({sessionId,itemId,action:{kind:'remove'}},signal);return {accepted:true} }
           if (method === 'queue-add-image') {
             await ctx.sessionController.prompt({sessionId, requestId:'queue-image-fixture', mode:'queue', content:[
