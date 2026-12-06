@@ -151,6 +151,14 @@ impl DshConnection {
         }
     }
 
+    async fn request(&self, method: &str, params: Value) -> Result<Value, RpcFailure> {
+        if crate::bulk::supports(&self.hello, method) {
+            crate::bulk::request(&self.rpc, method, params).await
+        } else {
+            self.rpc.request(method, params).await
+        }
+    }
+
     async fn call<T: DeserializeOwned>(
         &self,
         method: &str,
@@ -159,7 +167,7 @@ impl DshConnection {
         if !self.hello.supports(method) {
             return Err(AdapterError::Unsupported);
         }
-        decode(method, self.rpc.request(method, params).await?)
+        decode(method, self.request(method, params).await?)
     }
 
     fn fenced(&self, mut params: Value) -> Value {
@@ -171,8 +179,7 @@ impl DshConnection {
         if !self.hello.supports(method) {
             return Err(reject(RejectCode::Unsupported, "DSH lacks this capability"));
         }
-        self.rpc
-            .request(method, self.fenced(params))
+        self.request(method, self.fenced(params))
             .await
             .map_err(|error| command_error(method, error))
     }

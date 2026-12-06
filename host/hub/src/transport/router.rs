@@ -2114,7 +2114,7 @@ impl HostRouter {
         if sealed_bytes.len() > RESULT_INLINE_LIMIT {
             if let Some(access) = self.access() {
                 let session = String::new();
-                if let Ok(reference) = access
+                match access
                     .upload_result_object(
                         &sealed_bytes,
                         &self.host_id,
@@ -2129,8 +2129,19 @@ impl HostRouter {
                     )
                     .await
                 {
-                    result.result_reference = Some(reference);
-                    return result;
+                    Ok(reference) => {
+                        result.result_reference = Some(reference);
+                        return result;
+                    }
+                    Err(AccessError::Rejected { status: 413 }) => {
+                        return self.reply(
+                            &request,
+                            OnlineStatus::Failed,
+                            ErrorCode::PayloadTooLarge,
+                            "result exceeds the Access object limit",
+                        );
+                    }
+                    Err(_) => {}
                 }
             }
         }

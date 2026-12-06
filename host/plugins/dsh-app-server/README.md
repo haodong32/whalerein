@@ -6,6 +6,14 @@ supports up to 32 simultaneous connections. Frames are limited to 8 MiB
 before the trailing newline, and string request IDs are limited to 256 UTF-8
 bytes.
 
+When initialization advertises `rpc.bulk`, `session.send`, `session.state`,
+`queue.read` and `queue.update` can use bounded transfers on that connection.
+`bulk.open` reserves a JSON request by method and byte size. Send its UTF-8
+bytes in ordered 2 MiB base64 chunks with `bulk.write`, then call `bulk.exec`.
+Small requests can call `bulk.exec` with the method and params directly. A
+large reply supplies an ID and byte size for `bulk.read`. Close the transfer
+with `bulk.close`; disconnect and lease expiry also release its staging.
+
 Install the package in a DSH profile using the profile's plugin manager and
 start that profile. On macOS, discover sockets in `~/.dsh-as/`. On Linux,
 use `$XDG_RUNTIME_DIR/dsh-as/` or `~/.cache/dsh-as/` when

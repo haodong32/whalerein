@@ -332,10 +332,45 @@ async function watchAssistantFacts(client, { session_id, ready }) {
   return { bytes: Buffer.byteLength(text), sha256: createHash('sha256').update(text).digest('hex') }
 }
 
+async function bulkRequest(client, { method, params }) {
+  const chunkSize = 2 * 1024 * 1024
+  const bytes = Buffer.from(JSON.stringify(params))
+  let reply
+  if (bytes.length <= 4 * 1024 * 1024) {
+    reply = await client.request('bulk.exec', { method, params })
+  } else {
+    const { id } = await client.request('bulk.open', { method, size: bytes.length })
+    try {
+      for (let offset = 0; offset < bytes.length; offset += chunkSize) {
+        const chunk = bytes.subarray(offset, offset + chunkSize)
+        const progress = await client.request('bulk.write', { id, offset, data: chunk.toString('base64') })
+        assert.equal(progress.offset, offset + chunk.length)
+      }
+      reply = await client.request('bulk.exec', { id })
+    } finally {
+      await client.request('bulk.close', { id })
+    }
+  }
+  if (Object.hasOwn(reply, 'result')) return reply.result
+  const chunks = []
+  try {
+    for (let offset = 0; offset < reply.size; offset += chunkSize) {
+      const part = await client.request('bulk.read', { id: reply.id, offset })
+      const chunk = Buffer.from(part.data, 'base64')
+      assert.equal(chunk.length, Math.min(chunkSize, reply.size - offset))
+      chunks.push(chunk)
+    }
+    return JSON.parse(Buffer.concat(chunks).toString('utf8'))
+  } finally {
+    await client.request('bulk.close', { id: reply.id })
+  }
+}
+
 async function request(endpoint, method, params) {
   const client = await connectAppServer(endpoint)
   try {
     const identity = await initialize(client)
+    if (method === 'fixture.bulk') return await bulkRequest(client, params)
     if (method === 'fixture.identity') {
       const { pid, dsh_version, server_version } = identity
       return { pid, dsh_version, server_version }

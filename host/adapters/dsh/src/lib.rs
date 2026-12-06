@@ -1,6 +1,7 @@
 //! WhaleRein Hub adapter for the local DSH App Server.
 
 pub mod adapter;
+mod bulk;
 pub mod connection;
 mod discovery;
 mod events;

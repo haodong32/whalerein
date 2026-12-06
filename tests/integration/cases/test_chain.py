@@ -982,82 +982,106 @@ def test_delivery_queue_while_running(rust_scenario, rust_paired_device, rust_se
         assert current["item_id"] == items[0]["id"] and current["delivery_id"] == items[0]["rpcId"]
 
 
-@pytest.mark.relay_directory
-def test_queue_edit_encoded_envelope_budget_and_complete_response(scenario, paired_device):
-    """Queue edit enforces the encrypted request boundary and refuses an oversized complete response without mutating source."""
-    import json
-    import os
-    import subprocess
-    from environment import ROOT
-
-    session="queue-budget-fixture"
-    scenario.dsh.process.control("create_queue_budget_session",session_id=session)
-    paired_device.sessions(scenario.host)
-    queue=paired_device.call("session", "queue","list","--session",session)
-    assert len(queue["items"])==2
-    first,second=[item["item_id"] for item in queue["items"]]
-    estimate=subprocess.run(["node",str(ROOT / "tests/integration/drivers/delivery/budget-size.mjs"),scenario.host,paired_device.identity["device_id"],session,first],cwd=ROOT,capture_output=True,text=True,timeout=60,check=True)
-    budget=json.loads(estimate.stdout)
-    assert budget["sizes"][0] < budget["sizes"][1] <= budget["wire_limit"] < budget["sizes"][2]
-    assert budget["reference_fits_packet"], "a reference must fit one complete packet"
-    assert budget["over"] == budget["sizes"][2]
-    executable=ROOT / "target/debug/examples/delivery_driver"
-    env=paired_device.env()
-    before=scenario.dsh.process.control("gx_effect_counts")["updatePendingQueue"]
-    for offset,expected in [(-1,"succeeded"),(0,"succeeded"),(1,"payload_too_large")]:
-        result=subprocess.run([str(executable),str(paired_device.config_path),scenario.host,session,str(budget["at"]+offset),first],cwd=ROOT,env=env,capture_output=True,text=True,timeout=150,check=False)
-        output=json.loads(result.stdout)
-        assert output.get("status",output.get("error")) == expected
-        assert (result.returncode == 0) == (offset <= 0)
-    assert scenario.dsh.process.control("gx_effect_counts")["updatePendingQueue"] == before+2
-    extra=subprocess.run([str(executable),str(paired_device.config_path),scenario.host,session,str(2*1024*1024),second],cwd=ROOT,env=env,capture_output=True,text=True,timeout=150,check=False)
-    assert extra.returncode == 0 and json.loads(extra.stdout)["status"] == "succeeded"
-    source_before=scenario.dsh.process.control("queue_budget_state",session_id=session)
-    assert [item["length"] for item in source_before] == [budget["at"],2*1024*1024]
-    code,values=paired_device.invoke("session", "queue","list","--session",session,success=False)
-    assert code != 0 and values[-1]["error"]["code"] == "payload_too_large" and values[-1]["data"] == {"target": {"host_id": scenario.host, "session_id": session}}
-    assert scenario.dsh.process.control("queue_budget_state",session_id=session) == source_before
-    assert scenario.dsh.process.control("gx_effect_counts")["updatePendingQueue"] == before+3
+def _budget_at(device, scenario, session, *item):
+    estimate = subprocess.run(
+        ["node", str(ROOT / "tests/integration/drivers/delivery/budget-size.mjs"),
+         scenario.host, device.identity["device_id"], session, *item],
+        cwd=ROOT, capture_output=True, text=True, timeout=60, check=True,
+    )
+    budget = json.loads(estimate.stdout)
+    below, at, above = budget["sizes"]
+    assert below < at == budget["wire_limit"] < above
+    assert budget["reference_fits_packet"] and budget["over"] == above
+    return budget["at"]
 
 
-@pytest.mark.relay_directory
-def test_queue_complete_response_exact_encrypted_boundary(scenario, paired_device):
-    """The full encrypted queue result is accepted through the transport limit without truncation."""
-    import json
+def _run_delivery_driver(device, scenario, session, size, *item):
+    result = subprocess.run(
+        [str(ROOT / "target/debug/examples/delivery_driver"), str(device.config_path),
+         scenario.host, session, str(size), *item],
+        cwd=ROOT, env=device.env(), capture_output=True, text=True, timeout=150, check=False,
+    )
+    return result.returncode, json.loads(result.stdout)
 
-    session = "queue-response-budget-fixture"
-    scenario.dsh.process.control("create_queue_budget_session", session_id=session)
-    paired_device.sessions(scenario.host)
-    marker = scenario.directory / "plugin" / "test-queue-wire-size"
-    marker.touch()
+
+def _read_large_native_queue(scenario, native):
+    result = scenario.request("fixture.bulk", method="queue.read", params={"session_id": native})
+    return [
+        (item["id"], sum(len(block["text"]) for block in item["content"] if block["type"] == "text"))
+        for item in result["items"]
+    ]
+
+
+@pytest.mark.relay_directory(max_object_bytes=16 * 1024 * 1024)
+@pytest.mark.source_queue_probe
+def test_queue_edit_encoded_envelope_budget_and_complete_response(rust_scenario, rust_paired_device, rust_session_id):
+    """The encrypted edit boundary neither repeats a mutation nor truncates a native queue result."""
+    scenario, device, session = rust_scenario, rust_paired_device, rust_session_id
+    with held_native_queue(scenario, device, session, "first fixture", "second fixture") as (native, items):
+        first, second = [item["id"] for item in items]
+        at = _budget_at(device, scenario, session, first)
+        before = queue_update_count(scenario)
+        for delta, expected in ((-1, "succeeded"), (0, "succeeded"), (1, "payload_too_large")):
+            code, result = _run_delivery_driver(device, scenario, session, at + delta, first)
+            assert result.get("status", result.get("error")) == expected
+            assert (code == 0) == (delta <= 0)
+        assert queue_update_count(scenario) == before + 2
+        code, result = _run_delivery_driver(device, scenario, session, 2 * 1024 * 1024, second)
+        assert code == 0 and result["status"] == "succeeded"
+        source = _read_large_native_queue(scenario, native)
+        assert source == [(first, at), (second, 2 * 1024 * 1024)]
+        code, values = device.invoke("session", "queue", "list", session, success=False)
+        assert code != 0 and values[-1]["error"]["code"] == "payload_too_large"
+        assert values[-1]["data"] == {"target": {"host_id": scenario.host, "session_id": session}}
+        assert _read_large_native_queue(scenario, native) == source
+        assert queue_update_count(scenario) == before + 3
+
+
+@pytest.mark.relay_directory(max_object_bytes=16 * 1024 * 1024)
+def test_queue_complete_response_exact_encrypted_boundary(rust_scenario, rust_paired_device, rust_session_id):
+    """A complete native queue result is delivered byte-exactly at the encrypted result limit."""
+    scenario, device, session = rust_scenario, rust_paired_device, rust_session_id
     limit = 16 * 1024 * 1024
+    with held_native_queue(scenario, device, session, "synthetic initial queue") as (native, items):
+        item, = items
 
-    def set_size(size):
-        assert scenario.dsh.process.control("set_queue_budget_size", session_id=session, size=size)
+        def set_size(size):
+            receipt = scenario.request("fixture.bulk", method="queue.update", params={
+                "session_id": native, "item_id": item["id"], "op": "edit", "content": "x" * size,
+            })
+            assert receipt["outcome"] == "accepted"
 
-    def observe():
-        code, result = paired_device.invoke("session", "queue", "list", "--session", session, success=False)
-        wire = json.loads(marker.read_text())
-        return code, result[-1], wire
+        def uploaded_results():
+            return {
+                object_id: count for object_id, count in scenario.query(
+                    "SELECT object_id,length_bytes FROM temporary_ciphertext_objects "
+                    "WHERE purpose='PAYLOAD_PURPOSE_RESULT' AND state='ready'"
+                )
+            }
 
-    probe = limit - 4096
-    set_size(probe)
-    code, result, wire = observe()
-    assert code == 0 and wire["status"] == "succeeded"
-    assert len(result["data"]["items"][0]["blocks"][0]["text"]) == probe
-    exact = limit - (wire["size"] - probe)
-    for delta in (-1, 0, 1):
-        set_size(exact + delta)
-        code, result, wire = observe()
-        source = scenario.dsh.process.control("queue_budget_state", session_id=session)
-        assert source[0]["length"] == exact + delta
-        if delta <= 0:
-            assert code == 0 and wire["status"] == "succeeded" and wire["size"] == limit + delta
-            assert len(result["data"]["items"][0]["blocks"][0]["text"]) == exact + delta
-        else:
-            assert code != 0 and result["error"]["code"] == "payload_too_large"
-            assert result["data"] == {"target": {"host_id": scenario.host, "session_id": session}}
-            assert wire["status"] == "failed" and wire["bodySize"] == 0
+        def observe():
+            before = uploaded_results()
+            code, values = device.invoke("session", "queue", "list", session, success=False)
+            created = {key: length for key, length in uploaded_results().items() if key not in before}
+            return code, values[-1], list(created.values())
+
+        probe = limit - 4096
+        set_size(probe)
+        code, result, lengths = observe()
+        assert code == 0 and len(lengths) == 1
+        assert result["data"]["items"][0]["blocks"][0]["text"] == "x" * probe
+        exact = limit - (lengths[0] - probe)
+        for delta in (-1, 0, 1):
+            set_size(exact + delta)
+            code, result, lengths = observe()
+            assert _read_large_native_queue(scenario, native) == [(item["id"], exact + delta)]
+            if delta <= 0:
+                assert code == 0 and lengths == [limit + delta]
+                assert result["data"]["items"][0]["blocks"][0]["text"] == "x" * (exact + delta)
+            else:
+                assert code != 0 and result["error"]["code"] == "payload_too_large"
+                assert result["data"] == {"target": {"host_id": scenario.host, "session_id": session}}
+                assert lengths == []
 
 
 @pytest.mark.capture_delivery_replay
@@ -1119,39 +1143,21 @@ def test_pending_queue_chain(rust_scenario, rust_paired_device, rust_session_id)
 
 
 @pytest.mark.relay_directory
-def test_delivery_encoded_envelope_budget(scenario, paired_device, session_id):
-    """Encrypted delivery immediately below, at, and above the forwarded envelope budget reaches the source only within budget."""
-    import json
-    import os
-    import subprocess
-    from environment import ROOT
-
-    assert scenario.dsh.process.control("enable_budget_probe") is True
-    paired_device.sessions(scenario.host)
-    estimate = subprocess.run(
-        ["node", str(ROOT / "tests/integration/drivers/delivery/budget-size.mjs"),
-         scenario.host, paired_device.identity["device_id"], session_id],
-        cwd=ROOT, capture_output=True, text=True, timeout=60, check=True,
-    )
-    budget = json.loads(estimate.stdout)
-    assert budget["sizes"][0] < budget["sizes"][1] <= budget["wire_limit"] < budget["sizes"][2]
-    assert budget["reference_fits_packet"], "a reference must fit one complete packet"
-    assert budget["over"] == budget["sizes"][2]
-    executable = ROOT / "target/debug/examples/delivery_driver"
-    env = paired_device.env()
-    for offset, expected in [(-1, "succeeded"), (0, "succeeded"), (1, "payload_too_large")]:
-        result = subprocess.run(
-            [str(executable), str(paired_device.config_path), scenario.host, session_id,
-             str(budget["at"] + offset)],
-            cwd=ROOT, env=env, capture_output=True, text=True, timeout=150, check=False,
-        )
-        output = json.loads(result.stdout)
-        assert output.get("status", output.get("error")) == expected
-        if offset <= 0:
-            assert result.returncode == 0 and output["has_delivery_id"]
-        else:
-            assert result.returncode != 0
-    assert scenario.dsh.process.control("budget_count") == 2
+@pytest.mark.source_prompt_receipt
+def test_delivery_encoded_envelope_budget(rust_scenario, rust_paired_device, rust_session_id):
+    """The complete encrypted request reaches DSH only within its relay budget."""
+    scenario, device, session = rust_scenario, rust_paired_device, rust_session_id
+    with held_native_queue(scenario, device, session) as (native, _):
+        at = _budget_at(device, scenario, session)
+        for delta, expected in ((-1, "succeeded"), (0, "succeeded"), (1, "payload_too_large")):
+            code, result = _run_delivery_driver(device, scenario, session, at + delta)
+            assert result.get("status", result.get("error")) == expected
+            assert (code == 0) == (delta <= 0)
+            if delta <= 0:
+                assert result["has_delivery_id"]
+        assert [size for _, size in _read_large_native_queue(scenario, native)] == [at - 1, at]
+        counters = scenario.directory / "source" / "source-counters"
+        assert counters.read_text().splitlines().count("prompt") == 3
 
 
 def test_delivery_denied_for_unpaired_and_revoked_devices(rust_scenario, rust_paired_device, rust_session_id):
