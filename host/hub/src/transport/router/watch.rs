@@ -184,6 +184,7 @@ impl HostRouter {
     pub(super) fn check_versions(
         &self,
         request: &HostRequest,
+        device: &DeviceId,
         check: whalerein_proto::CheckVersions,
     ) -> Result<ResponsePayload, (ErrorCode, String)> {
         let session = PublicSessionId::from_hex(&check.session_id)
@@ -194,7 +195,12 @@ impl HostRouter {
             session.as_str(),
         );
         let Some(watch_id) = watch else {
-            return Err((ErrorCode::NotFound, "watch is not active".into()));
+            // A Host restart loses observations but keeps sessions. Certify
+            // that this device still has access before asking it to reattach.
+            self.hub
+                .check_watch_access(device, &session)
+                .map_err(hub_error)?;
+            return Err((ErrorCode::Expired, "watch is not active".into()));
         };
         Ok(ResponsePayload {
             payload: Some(response_payload::Payload::VersionChecks(

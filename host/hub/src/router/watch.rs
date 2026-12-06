@@ -14,10 +14,69 @@ use crate::types::{
 };
 
 use super::{
-    error_kind, question_digest, routed_approval, Hub, RoutedEvent, RoutedQuestion, WatchHandle,
+    error_kind, question_digest, routed_approval, AuthorityBinding, Grant, Hub, InstanceRow,
+    RoutedEvent, RoutedQuestion, SessionRow, WatchHandle,
 };
 
+struct WatchTarget {
+    binding: AuthorityBinding,
+    grant: Grant,
+    instance: InstanceRow,
+    session: SessionRow,
+}
+
 impl Hub {
+    pub(crate) fn check_watch_access(
+        &self,
+        device: &DeviceId,
+        session: &PublicSessionId,
+    ) -> HubResult<()> {
+        self.watch_target(device, session).map(|_| ())
+    }
+
+    fn watch_target(
+        &self,
+        device: &DeviceId,
+        public_session: &PublicSessionId,
+    ) -> HubResult<WatchTarget> {
+        self.ensure_open()?;
+        let binding = self.authority.require()?;
+        let grant = self.grants.authenticate(&binding, device)?;
+        if !grant.rights.allows(crate::types::Right::Watch) {
+            return Err(HubError::RightDenied);
+        }
+        let authority = binding.authority.as_str();
+        let session = self
+            .store
+            .session_by_public(authority, public_session.as_str())?
+            .ok_or(HubError::SessionNotFound)?;
+        if !session.active {
+            return Err(HubError::StaleTarget);
+        }
+        let instance = self
+            .store
+            .instance_by_public(authority, &session.agent_id)?
+            .ok_or(HubError::InstanceNotFound)?;
+        if !instance.checked {
+            return Err(HubError::NotChecked);
+        }
+        if session.incarnation != instance.incarnation {
+            return Err(HubError::StaleTarget);
+        }
+        if !self.inventory.is_visible(authority, &instance, &session)? {
+            return Err(HubError::ScopeDenied);
+        }
+        if !instance.capabilities.contains(&OperationKind::Watch) {
+            return Err(HubError::Unsupported);
+        }
+        Ok(WatchTarget {
+            binding,
+            grant,
+            instance,
+            session,
+        })
+    }
+
     /// Open a scoped watch for one visible session.
     ///
     /// The caller owns the watch through its receiver. Drop the receiver to
@@ -28,36 +87,13 @@ impl Hub {
         device: &DeviceId,
         public_session: &PublicSessionId,
     ) -> HubResult<WatchHandle> {
-        self.ensure_open()?;
-        let binding = self.authority.require()?;
-        let grant = self.grants.authenticate(&binding, device)?;
-        if !grant.rights.allows(crate::types::Right::Watch) {
-            return Err(HubError::RightDenied);
-        }
-        let authority = binding.authority.as_str().to_string();
-        let session = self
-            .store
-            .session_by_public(&authority, public_session.as_str())?
-            .ok_or(HubError::SessionNotFound)?;
-        if !session.active {
-            return Err(HubError::StaleTarget);
-        }
-        let instance = self
-            .store
-            .instance_by_public(&authority, &session.agent_id)?
-            .ok_or(HubError::InstanceNotFound)?;
-        if !instance.checked {
-            return Err(HubError::NotChecked);
-        }
-        if session.incarnation != instance.incarnation {
-            return Err(HubError::StaleTarget);
-        }
-        if !self.inventory.is_visible(&authority, &instance, &session)? {
-            return Err(HubError::ScopeDenied);
-        }
-        if !instance.capabilities.contains(&OperationKind::Watch) {
-            return Err(HubError::Unsupported);
-        }
+        let WatchTarget {
+            binding,
+            grant,
+            instance,
+            session,
+        } = self.watch_target(device, public_session)?;
+        let authority = binding.authority.as_str().to_owned();
         let attached = self.registry.fence(
             &binding.authority,
             &instance.public_id,
