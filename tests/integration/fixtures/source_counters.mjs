@@ -1,5 +1,5 @@
 // Observe the native boundary without recording session IDs or request arguments.
-import { appendFileSync, existsSync, unlinkSync } from 'node:fs';
+import { appendFileSync, existsSync, readFileSync, unlinkSync } from 'node:fs';
 import { setTimeout as delay } from 'node:timers/promises';
 
 export const name = 'whalerein-source-counters';
@@ -78,9 +78,22 @@ export function apply(ctx) {
       return updateQueue.apply(this, args);
     };
     if (typeof state === 'function') controller.state = observedState;
-    const observedPrompt = function (...args) {
+    const observedPrompt = async function (...args) {
       appendFileSync(file, 'prompt\n');
-      return prompt.apply(this, args);
+      const marker = file + '.unconfirmed-prompt';
+      if (!existsSync(marker)) return prompt.apply(this, args);
+      const kind = readFileSync(marker, 'utf8');
+      unlinkSync(marker);
+      // Corrupt only the return value, after the real prompt has entered DSH.
+      const receipt = await prompt.apply(this, args);
+      if (receipt?.accepted !== true) throw new Error('Fixture expected native prompt admission');
+      appendFileSync(file, 'prompt-admitted\n');
+      switch (kind) {
+        case 'missing': return undefined;
+        case 'negative': return { accepted: false };
+        case 'empty': return {};
+        default: throw new Error('Invalid fixture prompt receipt fault');
+      }
     };
     if (typeof prompt === 'function') controller.prompt = observedPrompt;
     if (typeof updateQueue === 'function') controller.updateQueue = observedUpdate;

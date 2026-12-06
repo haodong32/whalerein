@@ -227,7 +227,9 @@ export function createSessions(ctx, { pendingQueueEnabled = true } = {}) {
     const content = contentParts(params.content ?? [], params.attachments)
     await assertTurn(sessionId, params.expected_turn, client.signal)
     const value = await controller.prompt({ sessionId, requestId, mode, content }, client.signal)
-    if (value.accepted !== true) return { outcome: 'rejected' }
+    // DSH throws a typed error for a refusal. A missing positive acknowledgement
+    // can follow admission, so keep the mutation uncertain for recovery.
+    if (value?.accepted !== true) return { outcome: 'unknown' }
     return { outcome: 'accepted', message_id: requestId }
   })
 

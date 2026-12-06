@@ -468,7 +468,9 @@ def rust_scenario(tmp_path, broker_control, shared_broker, request):
                 tmp_path / "source",
                 observe_source=queue_disabled or any(
                     request.node.get_closest_marker(marker) is not None
-                    for marker in ("source_create_counter", "source_history_gate", "source_queue_probe")
+                    for marker in (
+                        "source_create_counter", "source_history_gate", "source_queue_probe", "source_prompt_receipt",
+                    )
                 ),
                 fork_probe=fork_probe,
                 approval_probe=approval_probe,

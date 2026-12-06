@@ -184,6 +184,14 @@ test('binds prompt admission, target turn checks, interrupt, and independent wai
   })
 })
 
+test('leaves prompt admission uncertain without a positive acknowledgement', async () => {
+  const { call, controller, session } = makeFixture()
+  for (const receipt of [undefined, { accepted: false }, {}]) {
+    controller.prompt = async () => receipt
+    assert.deepEqual(await call('session.send', { ...session, content: 'fixture' }), { outcome: 'unknown' })
+  }
+})
+
 test('watches provide baselines and isolates resume gaps and disposal to the owning client', async () => {
   const { call, session } = makeFixture()
   const first = []

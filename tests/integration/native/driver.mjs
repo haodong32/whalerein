@@ -1211,22 +1211,6 @@ let channelQueueBarrier = null
             return { continued: active.length, queued: pending.length }
           }
           if (method === 'start') return host().adapter.sendUserMessage(sessionId, 'native integration fixture')
-          if (method === 'arm-native-unconfirmed-after-admission') {
-            // Test-only fault: let the native command enter and alter its receipt.
-            const raw = ctx.sessionController[Symbol.for('cordis.original')]
-            const commands = raw.commands
-            const descriptor = Object.getOwnPropertyDescriptor(commands, 'prompt')
-            const original = commands.prompt.bind(commands)
-            commands.prompt = async (...args) => {
-              if (descriptor) Object.defineProperty(commands, 'prompt', descriptor)
-              else delete commands.prompt
-              await original(...args)
-              if (config?.kind === 'missing') return undefined
-              if (config?.kind === 'negative') return {accepted: false}
-              return {}
-            }
-            return {armed: true}
-          }
           if (method === 'delivery-entrypoint-symlink') {
             try { return {symlink: fs.lstatSync(process.argv[1]).isSymbolicLink()} }
             catch { return {symlink: false} }
@@ -1312,18 +1296,6 @@ let channelQueueBarrier = null
             else delete replacement.raw.prompt
             deliveryPromptReplacement = null
             return {restored: true}
-          }
-          if (method === 'arm-native-unconfirmed-delivery') {
-            const controller = ctx.sessionController
-            const original = controller.prompt.bind(controller)
-            controller.prompt = async (...args) => {
-              controller.prompt = original
-              await original(...args)
-              if (config?.kind === 'missing') return undefined
-              if (config?.kind === 'negative') return {accepted: false}
-              return {}
-            }
-            return {armed: true}
           }
           if (method === 'arm-delivery-receipt-loss') {
             const adapter = host().adapter

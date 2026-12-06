@@ -1,6 +1,7 @@
 """Native delivery capabilities through the ordinary production construction path."""
 
 import pytest
+from native_delivery_receipt_helpers import assert_unconfirmed_delivery_recovery
 from environment import wait
 from native_queue_helpers import held_native_queue, native_user_messages
 
@@ -39,6 +40,7 @@ def test_native_delivery_production_construction_idle_steer(rust_scenario, rust_
     ]
 
 
+@pytest.mark.source_prompt_receipt
 @pytest.mark.parametrize("kind", [
     pytest.param("missing", marks=pytest.mark.description(
         "A missing native queue receipt remains unknown across restart."
@@ -50,37 +52,13 @@ def test_native_delivery_production_construction_idle_steer(rust_scenario, rust_
         "An empty native queue receipt remains unknown across restart."
     )),
 ])
-def test_native_delivery_unconfirmed_receipt_stays_unknown_after_restart(scenario, paired_device, kind):
-    """After native entry, an unconfirmed return cannot create a successful receipt or cause replay."""
-    import sqlite3
-
-    session = scenario.create()
-    paired_device.sessions(scenario.host)
-    baseline = scenario.request("gx-user-delivery-count", sessionId=session)["count"]
-    scenario.model.plan()
-    assert scenario.request("arm-native-unconfirmed-after-admission", config={"kind": kind})["armed"]
-    text = "synthetic delivery"
-    code, values = paired_device.invoke(
-        "session", "send", session, "--detach", "--", text, success=False
+def test_native_delivery_unconfirmed_receipt_stays_unknown_after_restart(
+    rust_scenario, rust_paired_device, rust_session_id, kind
+):
+    """After native entry, an unconfirmed return stays unknown across restart and replay."""
+    assert_unconfirmed_delivery_recovery(
+        rust_scenario, rust_paired_device, rust_session_id, kind, delivery=None,
     )
-    code, result = paired_device.settle_detached_delivery(
-        code, values[-1], session, text, None
-    )
-    assert code != 0 and result["error"]["code"] == "unknown"
-    scenario.wait_idle(session)
-    assert scenario.model.calls == 1
-    assert scenario.request("gx-user-delivery-count", sessionId=session)["count"] == baseline + 1
-    with sqlite3.connect(scenario.directory / "plugin/state.sqlite") as db:
-        row = db.execute("SELECT command_id, status FROM commands ORDER BY created_at DESC LIMIT 1").fetchone()
-    assert row and row[1] == "unknown"
-    scenario.native.close()
-    scenario.start_native()
-    with sqlite3.connect(scenario.directory / "plugin/state.sqlite") as db:
-        assert db.execute("SELECT status FROM commands WHERE command_id=?", (row[0],)).fetchone() == ("unknown",)
-    status, replay = scenario.replay_command(paired_device)
-    assert status in (200, 202) and replay["commandId"] == row[0]
-    assert scenario.request("gx-user-delivery-count", sessionId=session)["count"] == baseline + 1
-    assert scenario.model.calls == 1
 
 
 @pytest.mark.wrapper_launcher
