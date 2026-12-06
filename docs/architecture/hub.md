@@ -235,7 +235,10 @@ windows, refreshed while open and on focus) projects:
   generation fence *before* closing channels and clearing attachment handles,
   then durably retries a `(grant_id, grant_generation)`-signed
   `HostGrantRevocation` to Access so delayed retries never revoke a newly
-  re-paired grant. Host refuses re-pairing while an active local grant exists.
+  re-paired grant. Revocation stops a queue mutation if its adapter is still
+  waiting on preflight. An in-flight mutation interrupted before the Host can
+  record its receipt remains unknown. Host refuses re-pairing while an active
+  local grant exists.
   Standalone has no account recovery; resetting Host state requires re-pairing
   all devices.
 

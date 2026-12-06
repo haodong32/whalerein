@@ -62,11 +62,9 @@ export function apply(ctx) {
     let channelQueueMutationCounter
     let replayCommitCounter
 let channelQueueBarrier = null
-    let deliveryBarrier = null
     let deliveryPromptReplacement = null
     let deliveryServiceReplacement = null
     let deliveryManifestMutation = null
-    let abortSteerObservation = null
     let questionResolve = null
     let questionState = 'none'
     const removeQuestion = ctx.on('user-questions/request', (request, next) => {
@@ -1280,45 +1278,6 @@ let channelQueueBarrier = null
             deliveryPromptReplacement = null
             return {restored: true}
           }
-          if (method === 'arm-delivery-barrier') {
-            const adapter = host().adapter
-            const original = adapter.sendUserMessage.bind(adapter)
-            deliveryBarrier = {entered: false}
-            deliveryBarrier.promise = new Promise(resolve => { deliveryBarrier.release = resolve })
-            adapter.sendUserMessage = async (...args) => {
-              adapter.sendUserMessage = original
-              deliveryBarrier.entered = true
-              await deliveryBarrier.promise
-              return original(...args)
-            }
-            return {armed: true}
-          }
-          if (method === 'delivery-barrier-state') return {entered: deliveryBarrier?.entered === true}
-          if (method === 'release-delivery-barrier') { deliveryBarrier?.release(); return {released: true} }
-          if (method === 'arm-abort-steer-observation') {
-            const agent = ctx.agents.get(sessionId)
-            if (!agent || !deliveryBarrier) throw new Error('agent or barrier unavailable')
-            const cancel = agent.cancel.bind(agent)
-            const steer = agent.steer.bind(agent)
-            abortSteerObservation = null
-            agent.cancel = (...args) => {
-              agent.cancel = cancel
-              const result = cancel(...args)
-              deliveryBarrier.release()
-              return result
-            }
-            agent.steer = message => {
-              agent.steer = steer
-              const phase = agent.phase
-              steer(message)
-              abortSteerObservation = {
-                aborted: phase.kind !== 'idle' && phase.abort.signal.aborted,
-                nextTurn: agent.inbox.nextTurn.some(item => item.id === message.id),
-              }
-            }
-            return {armed: true}
-          }
-          if (method === 'abort-steer-observation') return abortSteerObservation ?? {pending: true}
           if (method === 'enable-delivery-for-test') {
             host().adapter.deliveryModes = ['START_IF_IDLE', 'ENQUEUE_AFTER_RUN', 'STEER']
             return { enabled: true }

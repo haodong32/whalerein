@@ -1,6 +1,7 @@
 // Exercise remote queue controls against the active native inbox.
-import { existsSync, readFileSync, realpathSync, unlinkSync } from 'node:fs';
+import { existsSync, readFileSync, realpathSync, unlinkSync, writeFileSync } from 'node:fs';
 import { createRequire } from 'node:module';
+import { setTimeout as delay } from 'node:timers/promises';
 
 const installed = createRequire(realpathSync(process.argv[1]));
 const { createSystemMessage, createUserMessage } = await import(installed.resolve('@deepseek-ai/dsh-llm'));
@@ -8,6 +9,37 @@ const { RemoteError } = await import(installed.resolve('@deepseek-ai/dsh-typert-
 
 export const name = 'whalerein-queue-context-probe';
 export const inject = ['agents', 'sessionController'];
+
+function observeAbortSteer(agent, marker) {
+  const step = agent.step;
+  agent.step = async function (...args) {
+    agent.step = step;
+    const signal = this.phase.abort.signal;
+    try {
+      return await step.apply(this, args);
+    } finally {
+      if (signal.aborted) {
+        // Keep the cancelled turn open after the real step exits so the
+        // next remote send reaches the native wake-up decision during abort.
+        writeFileSync(marker + '.step-aborted', '', { mode: 0o600 });
+        const deadline = Date.now() + 25_000;
+        while (existsSync(marker + '.hold-abort')) {
+          if (Date.now() >= deadline) throw new Error('Fixture aborted step timed out');
+          await delay(20);
+        }
+      }
+    }
+  };
+  const steer = agent.steer;
+  agent.steer = function (message) {
+    agent.steer = steer;
+    const phase = this.phase;
+    const aborted = phase.kind !== 'idle' && phase.abort.signal.aborted;
+    steer.call(this, message);
+    const nextTurn = this.inbox.nextTurn.some(item => item.id === message.id);
+    writeFileSync(marker + '.steered', JSON.stringify({ aborted, nextTurn }), { mode: 0o600 });
+  };
+}
 
 export function apply(ctx) {
   const marker = process.env.WHALEREIN_FIXTURE_QUEUE_CONTEXT;
@@ -32,7 +64,9 @@ export function apply(ctx) {
         if (!agent) throw new Error('Fixture requires an active Agent');
         const kind = readFileSync(marker, 'utf8');
         unlinkSync(marker);
-        if (kind === 'fail-promotion') {
+        if (kind === 'observe-abort-steer') {
+          observeAbortSteer(agent, marker);
+        } else if (kind === 'fail-promotion') {
           const steer = agent.steer;
           agent.steer = function () {
             agent.steer = steer;

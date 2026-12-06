@@ -726,34 +726,36 @@ def test_native_queue_targeted_removal(rust_scenario, rust_paired_device, rust_s
         assert committed_ids() == message_ids
 
 
-def test_native_steer_during_abort_targets_next_turn(scenario, paired_device):
+@pytest.mark.source_queue_context
+def test_native_steer_during_abort_targets_next_turn(rust_scenario, rust_paired_device, rust_session_id):
     """A steering delivery admitted during native cancellation uses native next-turn placement."""
-    from environment import Device, http
-    other = Device(scenario.directory / "interrupt-device")
-    invitation = scenario.create_invitation()
-    other.pair(invitation["pairingUri"])
-    scenario.request("enable-delivery-for-test")
-    session = scenario.create()
-    other.sessions(scenario.host)
+    scenario, device, session = rust_scenario, rust_paired_device, rust_session_id
+    other = scenario.pair("interrupt-device")
+    assert any(item["session_id"] == session for item in other.sessions(scenario.host))
+    native = scenario.only_native_session()
+    marker = scenario.directory / "source" / "queue-context"
+    gate = marker.with_name("queue-context.hold-abort")
+    marker.write_text("observe-abort-steer", encoding="utf-8")
+    gate.touch(exist_ok=False)
+    scenario.request("session.state", session_id=native)
     scenario.model.plan(hold=True)
-    paired_device.send(session, "synthetic running")
-    assert scenario.model.started.wait(timeout=15)
-    scenario.request("arm-delivery-barrier")
-    scenario.request("arm-abort-steer-observation", sessionId=session)
-    text = "synthetic during abort"
-    with ThreadPoolExecutor(max_workers=1) as executor:
-        pending = executor.submit(paired_device.send, session, text, "steer")
-        try:
-            wait(lambda: scenario.request("delivery-barrier-state")["entered"], timeout=10, process=scenario.native)
-            other.interrupt(session)
-            submission = pending.result(timeout=20)
-        finally:
-            scenario.request("release-delivery-barrier")
-    paired_device.confirm_detached_delivery(submission, session, text, "steer")
-    observation = scenario.request("abort-steer-observation")
-    assert observation == {"aborted": True, "nextTurn": True}
-    scenario.model.release.set()
-    scenario.wait_idle(session)
+    try:
+        first = device.send_confirmed(session, "synthetic running")["delivery_id"]
+        assert scenario.model.started.wait(timeout=15)
+        assert other.interrupt(session)["status"] == "succeeded"
+        wait(marker.with_name("queue-context.step-aborted").is_file, timeout=12)
+        delivery = device.send_confirmed(session, "synthetic during abort", delivery="steer")["delivery_id"]
+        assert delivery and delivery != first
+        facts = json.loads(marker.with_name("queue-context.steered").read_text(encoding="utf-8"))
+        assert facts == {"aborted": True, "nextTurn": True}
+        queued, = scenario.request("queue.read", session_id=native)["items"]
+        assert queued["rpcId"] == delivery and queued["placement"] == "queued"
+    finally:
+        gate.unlink(missing_ok=True)
+        scenario.model.release.set()
+    wait(lambda: scenario.model.calls == 2, timeout=25)
+    scenario.wait_for_idle(native)
+    assert [message["source"]["rpcId"] for message in native_user_messages(scenario, native)] == [first, delivery]
 
 
 @pytest.mark.capture_delivery_replay
