@@ -1163,44 +1163,6 @@ let channelQueueBarrier = null
                 continuedCode, openCode, newAnswerable: after.answerable }
             } finally { local.resolve({ answers: [] }); await pending; broker.close(); await resumed.dispose() }
           }
-          if (method === 'question-claim-probe') {
-            const agent = ctx.agents.get(sessionId)
-            if (!agent || !ctx.agents.roots().includes(agent)) throw new Error('root unavailable')
-            const handles = new QuestionHandles()
-            const events = []
-            handles.subscribe(event => events.push(event.type))
-            const ready = Promise.withResolvers()
-            const release = Promise.withResolvers()
-            let localCalls = 0
-            const local = ctx.on('user-questions/request', (request, next) => {
-              if (request.agent !== agent || request.wait?.callId !== 'fixture-wait') return next()
-              localCalls++
-              return Promise.resolve({ answers: [{ id: 'q1', selected: ['Yes'] }] })
-            }, { global: true, prepend: true })
-            const remote = ctx.on('user-questions/request', async (request, next) => {
-              if (request.agent !== agent || request.wait?.callId !== 'fixture-wait') return next()
-              const claim = new AbortController()
-              const iterator = ctx.userQuestions.attachWait(agent, 'fixture-wait', claim.signal)
-              const frame = await iterator.next()
-              if (frame.done) throw new Error('native wait unavailable')
-              const handle = handles.register(sessionId, request.wait.callId, () => claim.abort())
-              ready.resolve(handle)
-              await release.promise
-              handle.release()
-              await iterator.return()
-              return next()
-            }, { global: true, prepend: true })
-            try {
-              const pending = ctx.userQuestions.askTimed({ agent, questions: [{ id: 'q1', question: 'Fixture', options: [{ label: 'Yes' }] }] }, 'fixture-wait', 5000)
-              const handle = await ready.promise
-              const own = handles.listActive(sessionId).length
-              const other = handles.listActive('unrelated-session').length
-              release.resolve()
-              const answer = await pending
-              return { own, other, after: handles.listActive(sessionId).length, localCalls,
-                events, answered: answer?.answers?.[0]?.selected?.[0] === 'Yes', releasedAgain: handle.release() }
-            } finally { handles.close(); remote(); local() }
-          }
           if (method === 'question-open-race-probe') {
             const agent = ctx.agents.get(sessionId)
             const handles = new QuestionHandles()

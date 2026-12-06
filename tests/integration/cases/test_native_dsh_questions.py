@@ -288,12 +288,35 @@ def test_native_question_deadline_after_claim(scenario):
     assert result == {"code": "expired", "definitive": True, "selected": "No", "nativeClaims": 0, "claimed": 0}
 
 
-def test_native_question_claim_probe(scenario):
+@pytest.mark.timed_questions
+@pytest.mark.source_question_probe
+def test_native_question_claim_probe(rust_scenario, rust_paired_device, rust_session_id):
     """An actual timed wait claim is tracked by source scope and released to the next native provider."""
-    session = scenario.create()
-    result = scenario.request("question-claim-probe", sessionId=session)
-    assert result == {"own": 1, "other": 0, "after": 0, "localCalls": 1,
-                      "events": ["requested", "released"], "answered": True, "releasedAgain": False}
+    scenario, device, session = rust_scenario, rust_paired_device, rust_session_id
+    native = scenario.only_native_session()
+    local = scenario.directory / "source" / "question-probe.local-timed"
+    local.write_text(json.dumps({"sessionId": native, "callId": "native-fixture-call"}))
+    # Create the sibling after starting the held command, while the helper
+    # can still resolve the only native session without guessing its identity.
+    command = "native-claim-scope"
+    with held_native_answer(scenario, device, session, command) as (process, held, _hold, _args, batch, _native):
+        calls = local.with_suffix(".local-timed.calls")
+        wait(calls.exists, timeout=5)
+        assert native_answer_count(scenario, "open") == 1
+        other = device.call("session", "create", "--host", scenario.host)["lifecycle_receipt"]["session_id"]
+        assert not device.call("session", "question", "cancel", other, "--command", command)["cancellation_requested"]
+        assert held.is_file()
+        assert device.call("session", "question", "cancel", session, "--command", command)["cancellation_requested"]
+        output, _ = process.communicate(timeout=20)
+        assert process.returncode == 7 and json.loads(output)["error"]["code"] == "unknown"
+        wait(lambda: not held.exists(), timeout=5)
+        assert not device.call("session", "question", "cancel", session, "--command", command)["cancellation_requested"]
+        assert device.call("session", "question", "list", session)["batches"] == [batch]
+        local.with_suffix(".local-timed.release").touch(exist_ok=False)
+        assert question_tool_result(scenario, native)["answers"] == [{"id": "q1", "selected": ["No"]}]
+        assert calls.read_text().splitlines() == ["requested"]
+        assert native_answer_count(scenario, "open") == 1
+        assert device.call("session", "question", "list", session)["batches"] == []
 
 
 @pytest.mark.parametrize("winner", [

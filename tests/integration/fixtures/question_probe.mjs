@@ -1,6 +1,7 @@
 // Submit native questions with a local provider that stays active until the
 // App Server resolves the question or aborts the original caller.
 import { appendFileSync, existsSync, readFileSync, unlinkSync, writeFileSync } from 'node:fs';
+import { setTimeout as delay } from 'node:timers/promises';
 
 export const name = 'whalerein-question-probe';
 export const inject = ['sessionController', 'agents', 'userQuestions'];
@@ -56,6 +57,22 @@ export function apply(ctx) {
     return answer.apply(this, args);
   };
   const dispose = ctx.on('user-questions/request', (request, next) => {
+    const local = marker + '.local-timed';
+    if (request.wait?.timed && existsSync(local)) {
+      const { sessionId, callId } = JSON.parse(readFileSync(local, 'utf8'));
+      if (String(request.agent.session.id) === sessionId && request.wait.callId === callId) {
+        // A real competing provider remains pending until the test observes
+        // that the cancelled remote command has released the native waiter.
+        appendFileSync(local + '.calls', 'requested\n', { mode: 0o600 });
+        return (async () => {
+          while (!existsSync(local + '.release')) {
+            await delay(20, undefined, { signal: request.signal });
+          }
+          request.signal.throwIfAborted();
+          return { answers: [{ id: request.questions[0].id, selected: ['No'] }] };
+        })();
+      }
+    }
     const facts = requests.get(request.agent);
     if (!facts || request.questions?.[0]?.id !== facts.firstId) return next();
     facts.localCalls++;
