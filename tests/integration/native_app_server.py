@@ -21,7 +21,7 @@ PROBE = ROOT / "tests" / "integration" / "fixtures" / "dsh_app_server.mjs"
 @contextmanager
 def app_server(
     tmp_path, *, observe_source=False, fork_probe=False, approval_probe=None, model_probe=None,
-    wait_probe=False, queue_disabled=False, question_probe=False, timed_questions=False, queue_context=False, creation_probe=False, transcript_probe=False, reasoning=False, compactable=False,
+    wait_probe=False, queue_disabled=False, question_probe=False, timed_questions=False, queue_context=False, creation_probe=False, transcript_probe=False, reasoning=False, compactable=False, launcher=None,
 ):
     tmp_path.mkdir(parents=True, exist_ok=True)
     with ExitStack() as cleanup:
@@ -150,6 +150,19 @@ def app_server(
                 timeout=timeout,
             )
 
+        entry = [DSH]
+        if launcher == "wrapper":
+            wrapper = tmp_path / "wrapped-dsh.mjs"
+            official = Path(DSH).resolve().as_uri()
+            wrapper.write_text(f"const {{ runCli }} = await import({json.dumps(official)}); await runCli()\n")
+            entry = ["node", str(wrapper)]
+        elif launcher == "external":
+            external = tmp_path / "external-bin"
+            external.mkdir()
+            link = external / "dsh"
+            link.symlink_to(DSH)
+            entry = [str(link)]
+
         @contextmanager
         def start():
             with socket.socket() as listener:
@@ -157,7 +170,7 @@ def app_server(
                 port = listener.getsockname()[1]
             process = Process(
                 [
-                    DSH, "--profile", "web", "--patch", str(patch),
+                    *entry, "--profile", "web", "--patch", str(patch),
                     "--no-open", "--port", str(port),
                 ],
                 tmp_path,

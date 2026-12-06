@@ -799,10 +799,6 @@ export function apply(ctx) {
             return { continued: active.length, queued: pending.length }
           }
           if (method === 'start') return host().adapter.sendUserMessage(sessionId, 'native integration fixture')
-          if (method === 'delivery-entrypoint-symlink') {
-            try { return {symlink: fs.lstatSync(process.argv[1]).isSymbolicLink()} }
-            catch { return {symlink: false} }
-          }
           if (method === 'arm-delivery-manifest-mutation') {
             const file = installed.resolve('@deepseek-ai/dsh-api-session-controller/package.json')
             const original = fs.readFileSync(file)

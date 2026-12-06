@@ -1,8 +1,16 @@
 """Native delivery capabilities through the ordinary production construction path."""
 
+import json
+import sqlite3
+import subprocess
+from contextlib import closing
+from pathlib import Path
+from urllib.request import urlopen
+from uuid import uuid4
+
 import pytest
 from native_delivery_receipt_helpers import assert_unconfirmed_delivery_recovery
-from environment import wait
+from environment import ROOT, wait
 from native_queue_helpers import held_native_queue, native_user_messages
 
 pytestmark = pytest.mark.__getattr__("native-dsh")
@@ -62,30 +70,36 @@ def test_native_delivery_unconfirmed_receipt_stays_unknown_after_restart(
     )
 
 
-@pytest.mark.wrapper_launcher
-def test_native_delivery_nonstandard_launcher_open(scenario, paired_device):
-    """Delivery entry points are advertised from the native prompt service, not a launcher allowlist."""
-    session = scenario.create()
-    selected = next(item for item in paired_device.sessions(scenario.host) if item["session_id"] == session)
+def assert_launcher_delivery(scenario, device, session, launcher):
+    command = Path(f"/proc/{scenario.source_process.child.pid}/cmdline").read_bytes().split(b"\0")
+    assert str(launcher).encode() in command
+    selected = next(item for item in device.sessions(scenario.host) if item["session_id"] == session)
     assert selected["source_capabilities"]["delivery_modes"] == ["START_IF_IDLE", "ENQUEUE_AFTER_RUN", "STEER"]
+    native = scenario.only_native_session()
     scenario.model.plan()
-    assert paired_device.send_confirmed(session, "synthetic queued fixture")["delivery_id"]
-    scenario.wait_idle(session)
+    receipt = device.send_confirmed(session, "synthetic launcher delivery")
+    scenario.wait_for_assistant(native)
+    scenario.wait_for_idle(native)
+    assert [message["source"]["rpcId"] for message in native_user_messages(scenario, native)] == [receipt["delivery_id"]]
     assert scenario.model.calls == 1
+
+
+@pytest.mark.wrapper_launcher
+def test_native_delivery_nonstandard_launcher_open(rust_scenario, rust_paired_device, rust_session_id):
+    """Native prompt capabilities are advertised when DSH starts through a custom wrapper."""
+    scenario = rust_scenario
+    wrapper = scenario.directory / "source" / "wrapped-dsh.mjs"
+    assert wrapper.is_file()
+    assert_launcher_delivery(scenario, rust_paired_device, rust_session_id, wrapper)
 
 
 @pytest.mark.external_launcher
-def test_native_delivery_external_official_symlink(scenario, paired_device):
-    """The standard CLI is supported when invoked through an external npm-style symlink."""
-    assert scenario.request("delivery-entrypoint-symlink")["symlink"]
-    session = scenario.create()
-    selected = next(item for item in paired_device.sessions(scenario.host) if item["session_id"] == session)
-    assert selected["source_capabilities"]["delivery_modes"] == ["START_IF_IDLE", "ENQUEUE_AFTER_RUN", "STEER"]
-    scenario.model.plan()
-    receipt = paired_device.send_confirmed(session, "synthetic external symlink")
-    assert receipt["delivery_id"]
-    scenario.wait_idle(session)
-    assert scenario.model.calls == 1
+def test_native_delivery_external_official_symlink(rust_scenario, rust_paired_device, rust_session_id):
+    """The official DSH CLI retains native delivery through an external npm-style symlink."""
+    scenario = rust_scenario
+    link = scenario.directory / "source" / "external-bin" / "dsh"
+    assert link.is_symlink()
+    assert_launcher_delivery(scenario, rust_paired_device, rust_session_id, link)
 
 
 @pytest.mark.source_queue_probe
@@ -113,67 +127,58 @@ def test_native_delivery_precheck_race_rejects_before_source_entry(rust_scenario
     scenario.wait_for_idle(native)
 
 
-@pytest.mark.privacy_debug_logging
 @pytest.mark.privacy_access_info_logging
-def test_native_delivery_debug_cli_and_host_omit_private_message(scenario, paired_device):
-    """Debug CLI and native adapter logs exclude a synthetic delivery body."""
-    import hashlib
-    import json
-    import re
-    import sqlite3
-    import subprocess
-    import uuid
-    from pathlib import Path
-    from environment import ROOT
-
-    session = scenario.create()
-    paired_device.sessions(scenario.host)
+@pytest.mark.capture_delivery_replay
+@pytest.mark.host_metrics
+def test_native_delivery_debug_cli_and_host_omit_private_message(rust_scenario, rust_paired_device, rust_session_id):
+    """Verbose CLI, source, Access and durable Host receipts omit the submitted content and credentials."""
+    scenario, device, session = rust_scenario, rust_paired_device, rust_session_id
+    native = scenario.only_native_session()
     scenario.model.plan()
-    marker = 'synthetic-private-' + uuid.uuid4().hex
-    access_log = Path(scenario.access.output.name)
-    access_offset = access_log.stat().st_size
+    marker = "synthetic-private-" + uuid4().hex
+    access = Path(scenario.access.output.name)
+    access_offset = access.stat().st_size
     result = subprocess.run(
-        paired_device.args("session", 'send', '--detach', session, marker),
-        cwd=ROOT, env=paired_device.env(), capture_output=True, text=True, timeout=90, check=False,
+        device.args("--verbose", "session", "send", "--detach", session, marker),
+        cwd=ROOT, env=device.env(), capture_output=True, text=True, timeout=90, check=False,
     )
     assert result.returncode == 0
-    assert marker not in result.stdout and marker not in result.stderr
-    submission = json.loads(result.stdout.splitlines()[-1])["data"]
-    receipt = paired_device.confirm_detached_delivery(
-        submission, session, marker, None
-    )
-    assert receipt["delivery_id"] and receipt["command_id"]
-    scenario.wait_idle(session)
-    with sqlite3.connect(scenario.directory / 'plugin/state.sqlite') as db:
-        row = db.execute('SELECT result_payload FROM commands WHERE command_id=?', (receipt['command_id'],)).fetchone()
-    assert row and marker.encode() not in (row[0] or b'')
-    wait(lambda: 'host result stored' in access_log.read_text(errors='replace')[access_offset:], timeout=10, process=scenario.access)
-    access_output = access_log.read_text(errors='replace')[access_offset:]
-    assert 'host request accepted' in access_output and 'host result stored' in access_output
-    outputs = [Path(process.output.name).read_text(errors='replace') for process in scenario.processes]
-    assert all(marker not in output for output in outputs)
-    assert any('mqtt_publish_started' in output for output in outputs)
-    device_id = paired_device.identity["device_id"]
-    assert re.fullmatch(r"[A-Za-z0-9_-]+", device_id)
-    assert re.fullmatch(r"[A-Za-z0-9_]+", scenario.schema)
-    hashes = subprocess.run(
-        ["psql", "-h", "127.0.0.1", "-p", "55432", "-U", "postgres",
-         "-d", "whalerein_test", "-Atc",
-         f"SELECT encode(auth_hash,'hex') FROM {scenario.schema}.device_credentials "
-         f"WHERE device_id='{device_id}'"],
-        check=True, capture_output=True, text=True, timeout=5,
-    ).stdout.splitlines()
-    assert hashes
-    host_token = scenario.env["WHALEREIN_HOST_PROVISIONING_TOKEN"]
-    for output in [result.stdout, result.stderr, *outputs]:
-        # Device tokens are 32 random bytes encoded as 43 unpadded base64url characters.
-        # Compare with the Access digest without reading the platform credential.
-        candidates = re.findall(r"(?=([A-Za-z0-9_-]{43}))", output)
-        if host_token in output or any(hashlib.sha256(value.encode()).hexdigest() in hashes for value in candidates):
-            pytest.fail("credential appeared in diagnostic output", pytrace=False)
-    for file in paired_device.data_dir.glob("cache.sqlite3*"):
-        if marker.encode() in file.read_bytes():
-            pytest.fail('message content appeared in local command cache', pytrace=False)
+    sent = json.loads(result.stdout.splitlines()[-1])["data"]
+    receipt = device.confirm_detached_delivery(sent, session, marker, None)
+    assert receipt["delivery_id"] == receipt["command_id"]
+    scenario.wait_for_assistant(native)
+    scenario.wait_for_idle(native)
+
+    with closing(sqlite3.connect(scenario.hub_database.as_uri() + "?mode=ro", uri=True)) as db:
+        state, durable = db.execute(
+            "SELECT state, result FROM journal WHERE kind = 'send' AND operation_id = ?",
+            (receipt["command_id"],),
+        ).fetchone()
+    assert state == "confirmed" and durable
+
+    def access_since_send():
+        with access.open("rb") as stream:
+            stream.seek(access_offset)
+            return stream.read()
+
+    wait(lambda: b"host result stored" in access_since_send(), timeout=10, process=scenario.access)
+    assert b"host request accepted" in access_since_send()
+    with urlopen(f"http://{scenario.metrics_address}/metrics", timeout=5) as response:
+        metrics = response.read()
+    assert b'whalerein_hub_operations_total{kind="send",outcome="confirmed"} 1' in metrics
+
+    # Use the real pairing response captured in memory, without a live Access
+    # database read or an assertion failure that can print either credential.
+    with scenario.delivery_replay.lock:
+        token = scenario.delivery_replay.credentials[device.identity["device_id"]]
+    secrets = [value.encode() for value in (marker, token, scenario.env["WHALEREIN_HOST_PROVISIONING_TOKEN"])]
+    logs = [Path(process.output.name).read_bytes() for process in [*scenario.processes, scenario.source_process]]
+    for output in [result.stdout.encode(), result.stderr.encode(), durable.encode(), metrics, *logs]:
+        if any(secret in output for secret in secrets):
+            pytest.fail("Private delivery content or credentials appeared in diagnostics", pytrace=False)
+    for path in device.data_dir.glob("cache.sqlite3*"):
+        if marker.encode() in path.read_bytes():
+            pytest.fail("Private message content appeared in the local command cache", pytrace=False)
 
 
 def test_native_delivery_controller_lifecycle_reconnect(scenario, paired_device):
