@@ -1,5 +1,6 @@
 // Observe the native boundary without recording session IDs or request arguments.
 import { appendFileSync, existsSync, unlinkSync } from 'node:fs';
+import { setTimeout as delay } from 'node:timers/promises';
 
 export const name = 'whalerein-source-counters';
 export const inject = ['sessionController'];
@@ -11,7 +12,9 @@ export function apply(ctx) {
     const controller = ctx.sessionController;
     const create = controller.create;
     const list = controller.list;
+    const events = controller.events;
     const failList = file + ".fail-list";
+    const holdHistory = file + ".hold-history";
     appendFileSync(file, '', { mode: 0o600 });
     const observedCreate = function (...args) {
       appendFileSync(file, 'create\n');
@@ -24,11 +27,28 @@ export function apply(ctx) {
       }
       return list.apply(this, args);
     };
+    const observedEvents = async function (query, signal) {
+      const page = await events.call(this, query, signal);
+      if (query?.throughSeq === undefined || query.beforeSeq !== undefined || !existsSync(holdHistory)) {
+        return page;
+      }
+      // Hold an already sampled opening page so live work starts while its
+      // client is still waiting for the anchored history baseline.
+      appendFileSync(file, 'history-held\n');
+      const deadline = Date.now() + 15_000;
+      while (existsSync(holdHistory)) {
+        if (Date.now() >= deadline) throw new Error('Fixture history gate timed out');
+        await delay(20, undefined, { signal });
+      }
+      return page;
+    };
     controller.create = observedCreate;
     controller.list = observedList;
+    controller.events = observedEvents;
     return () => {
       if (controller.create === observedCreate) controller.create = create;
       if (controller.list === observedList) controller.list = list;
+      if (controller.events === observedEvents) controller.events = events;
     };
   });
 }

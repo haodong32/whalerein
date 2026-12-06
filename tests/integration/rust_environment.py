@@ -137,6 +137,15 @@ class RustScenario(Scenario):
         counters = self.directory / "source" / "source-counters"
         return counters.read_text(encoding="utf-8").splitlines().count("create")
 
+    def hold_history_reads(self):
+        marker = self.directory / "source" / "source-counters.hold-history"
+        marker.touch(exist_ok=False)
+        return marker
+
+    def held_history_reads(self):
+        counters = self.directory / "source" / "source-counters"
+        return counters.read_text(encoding="utf-8").splitlines().count("history-held")
+
     def native_sessions(self):
         return self.request("session.list")["items"]
 

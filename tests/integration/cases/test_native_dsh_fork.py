@@ -9,7 +9,7 @@ from subprocess import CalledProcessError
 
 import pytest
 
-from environment import Device, http, wait
+from environment import http, wait
 
 from _native_dsh_support import events
 
@@ -570,38 +570,69 @@ def test_native_fork_proven_concurrent_watches(
             assert all(event.get("session") == {"host_id": scenario.host, "session_id": session} for event in visible)
 
 
-def test_native_fork_start_while_watch_baselines_inflight(scenario, paired_device):
+@pytest.mark.source_history_gate
+def test_native_fork_start_while_watch_baselines_inflight(
+    rust_scenario, rust_paired_device, rust_session_id
+):
     """Parent and child live events remain isolated when execution starts before their watch baselines complete."""
-    parent = scenario.create()
+    scenario, device, parent = rust_scenario, rust_paired_device, rust_session_id
+    native_parent = scenario.only_native_session()
     scenario.model.plan()
-    paired_device.send(parent, "synthetic complete turn", delivery="start-if-idle")
-    scenario.wait_idle(parent)
-    child = (scenario.request("fork-adapter", sessionId=parent).get("identity") or {}).get("session_id", "")
-    second_dir = scenario.directory / "second-device"
-    second_dir.mkdir()
-    second = Device(second_dir)
-    invitation = scenario.create_invitation()
-    second.pair(invitation["pairingUri"])
-    scenario.request("arm-watch-baseline-barrier")
-    parent_tail = scenario.tail(paired_device, parent)
-    child_tail = scenario.tail(second, child)
-    wait(lambda: scenario.request("watches") == 2, timeout=8, process=scenario.native)
-    wait(lambda: scenario.request("watch-baseline-barrier-count")["count"] == 2, timeout=8, process=scenario.native)
-    scenario.model.plan(hold=True)
-    scenario.request("start", sessionId=parent)
-    scenario.request("start", sessionId=child)
-    wait(lambda: scenario.model.calls >= 2, timeout=8, process=scenario.native)
-    scenario.request("release-watch-baseline-barrier")
-    wait(lambda: scenario.preview_ready(parent_tail) and scenario.preview_ready(child_tail), timeout=8, process=scenario.native)
-    scenario.model.release.set()
-    parent_events = events(scenario.finish_tail(parent_tail))
-    child_events = events(scenario.finish_tail(child_tail))
-    for stream, expected in [(parent_events, parent), (child_events, child)]:
-        visible = [item for item in stream if item.get("type") in ("preview", "message")]
-        assert visible
-        assert all(item.get("session") == {"host_id":scenario.host, "session_id":expected} for item in visible)
-        assert any(item.get("type") == "preview" for item in visible)
-        assert any(item.get("type") == "message" and item.get("role") == "ASSISTANT" for item in visible)
+    device.send_confirmed(parent, "synthetic complete turn", delivery="start-if-idle")
+    scenario.wait_for_assistant(native_parent)
+    scenario.wait_for_idle(native_parent)
+    child = device.call("session", "fork", parent)["lifecycle_receipt"]["session_id"]
+    assert child and child != parent
+    native_ids = {row["sessionId"] for row in scenario.native_sessions()}
+    assert native_parent in native_ids and len(native_ids) == 2
+    native_child, = native_ids - {native_parent}
+    second = scenario.pair("second-device")
+
+    with ExitStack() as cleanup:
+        gate = scenario.hold_history_reads()
+        cleanup.callback(gate.unlink, missing_ok=True)
+        streams = []
+        for client, session in [(device, parent), (second, child)]:
+            watcher = client.start_watch(
+                "session", "watch", session, "--host", scenario.host, "--timeout", "60"
+            )
+            cleanup.callback(watcher.close)
+            streams.append((watcher, session))
+        wait(lambda: scenario.held_history_reads() == 2, timeout=10)
+        assert sum(client["watches"] for client in scenario.owner("snapshot")["clients"]) == 2
+
+        scenario.model.plan(hold=True)
+        try:
+            for native_id in (native_parent, native_child):
+                assert scenario.request(
+                    "session.send", session_id=native_id, mode="queue", content="synthetic concurrent turn"
+                )["outcome"] == "accepted"
+            wait(lambda: scenario.model.calls == 2, timeout=8)
+            assert _recent_cache_digest(device, scenario.host, parent) is None
+            assert _recent_cache_digest(second, scenario.host, child) is None
+            gate.unlink()
+            for watcher, session in streams:
+                watcher.wait_for_baseline(session, host=scenario.host)
+                watcher.wait(lambda value: events([value])[0].get("type") == "preview", timeout=12)
+        finally:
+            scenario.model.release.set()
+
+        for watcher, session in streams:
+            watcher.wait(
+                lambda value: (event := events([value])[0]).get("type") == "message"
+                and event.get("role") == "ASSISTANT",
+                timeout=20,
+            )
+            visible = [
+                event for event in events(watcher.values)
+                if event.get("type") in ("preview", "message")
+            ]
+            assert all(
+                event.get("session") == {"host_id": scenario.host, "session_id": session}
+                for event in visible
+            )
+        assert _recent_cache_digest(device, scenario.host, parent)
+        assert _recent_cache_digest(second, scenario.host, child)
 
 
 @pytest.mark.privacy_debug_logging
