@@ -476,6 +476,8 @@ def rust_scenario(tmp_path, broker_control, shared_broker, request):
             )
         )
         value = RustScenario(tmp_path, start_source, runtime, source_request, model)
+        if request.node.get_closest_marker("host_metrics") is not None:
+            value.metrics_address = "127.0.0.1:19464"
         if fork_privacy:
             value.metrics_address = "127.0.0.1:19464"
             config = value.config.read_text()

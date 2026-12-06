@@ -14,7 +14,7 @@ use crate::types::{ExecutionOutcome, OperationKind};
 
 /// Operation kinds exposed as the `kind` label. Any future or unknown kind is
 /// folded into `other`.
-pub const OPERATION_KINDS: [&str; 22] = [
+pub const OPERATION_KINDS: [&str; 23] = [
     "list_instances",
     "list_sessions",
     "create_session",
@@ -36,6 +36,7 @@ pub const OPERATION_KINDS: [&str; 22] = [
     "attachment_open",
     "attachment_pull",
     "attachment_close",
+    "wait",
     "other",
 ];
 
@@ -481,7 +482,7 @@ fn operation_index(kind: &OperationKind) -> usize {
         OperationKind::CreateSession => 2,
         OperationKind::ReadHistory => 3,
         OperationKind::ReadMessageReply => 4,
-        OperationKind::ReadState | OperationKind::ReadModel | OperationKind::Wait => 5,
+        OperationKind::ReadState | OperationKind::ReadModel => 5,
         OperationKind::Watch => 6,
         OperationKind::Send => 7,
         OperationKind::Interrupt => 8,
@@ -497,6 +498,7 @@ fn operation_index(kind: &OperationKind) -> usize {
         OperationKind::AttachmentOpen => 18,
         OperationKind::AttachmentPull => 19,
         OperationKind::AttachmentClose => 20,
+        OperationKind::Wait => 21,
         OperationKind::Unknown(_) => OTHER_KIND,
     }
 }

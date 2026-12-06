@@ -4430,6 +4430,8 @@ fn direct_operation_kind(payload: &RequestPayload) -> Option<OperationKind> {
         P::ReadSessionModel(_) => Some(OperationKind::ReadModel),
         P::ReadMessageReply(_) => Some(OperationKind::ReadMessageReply),
         P::WatchSession(_) | P::UnwatchSession(_) => Some(OperationKind::Watch),
+        P::WaitSession(_) => Some(OperationKind::Wait),
+        P::ReadWaitState(_) => Some(OperationKind::ReadState),
         P::ListApprovals(_) | P::GetApproval(_) => Some(OperationKind::Approve),
         P::ListQuestions(_) | P::GetQuestion(_) => Some(OperationKind::AnswerQuestion),
         P::OpenAttachment(_) => Some(OperationKind::AttachmentOpen),

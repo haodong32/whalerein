@@ -4,6 +4,7 @@ import json
 import subprocess
 import time
 from pathlib import Path
+from urllib.request import urlopen
 
 import pytest
 from environment import ROOT, wait
@@ -89,59 +90,69 @@ def test_wait_deadline_transport_expiry_after_valid_slice_is_error(scenario, pai
             process.communicate(timeout=5)
 
 
-def test_wait_deadline_access_loss_after_valid_slice_is_error(scenario, paired_device, session_id):
+def after_first_wait_slice(scenario):
+    # The Host counter advances only after it returns a full encrypted slice,
+    # whereas the source probe also sees shorter internal DSH polls.
+    with urlopen(f"http://{scenario.metrics_address}/metrics", timeout=1) as response:
+        return b'whalerein_hub_operations_total{kind="wait",outcome="confirmed"} 1' in response.read()
+
+
+def access_loss_after_valid_slice(scenario, device, session, restore):
+    native = scenario.only_native_session()
+    scenario.model.plan(hold=True)
+    device.send_confirmed(session, "synthetic running wait", delivery="start-if-idle")
+    assert scenario.model.started.wait(timeout=15)
+    process = start_wait(device, session)
+    started = time.monotonic()
+    try:
+        wait(lambda: after_first_wait_slice(scenario), timeout=7, process=scenario.plugin)
+        assert process.poll() is None
+        scenario.access.close()
+        if restore:
+            time.sleep(0.5)
+            scenario.start_access()
+        stdout, _ = process.communicate(timeout=12)
+        elapsed = time.monotonic() - started
+        return process.returncode, json.loads(stdout), elapsed, native
+    finally:
+        if process.poll() is None:
+            process.kill()
+            process.communicate(timeout=5)
+
+
+@pytest.mark.host_metrics
+def test_wait_deadline_access_loss_after_valid_slice_is_error(
+    rust_scenario, rust_paired_device, rust_session_id,
+):
     """Losing Access after a valid slice remains a transport error, never a successful business timeout."""
-    scenario.dsh.start_running(session_id)
-    directory = scenario.directory / "plugin"
-    records = directory / "test-wait-observations.json"
-    (directory / "test-wait-force-timeout").touch()
-    process = start_wait(paired_device, session_id)
-    started = time.monotonic()
+    scenario, device, session = rust_scenario, rust_paired_device, rust_session_id
     try:
-        wait(lambda: sum(row["status"] == "completed" for row in read_records(records)) >= 1
-             and any(row["status"] == "active" for row in read_records(records)), timeout=5)
-        scenario.access.close()
-        stdout, _ = process.communicate(timeout=12)
-        elapsed = time.monotonic() - started
-        result = json.loads(stdout)
+        code, result, elapsed, native = access_loss_after_valid_slice(scenario, device, session, False)
         Path("/reports/wait-access-loss.json").write_text(json.dumps({
-            "elapsed_seconds": round(elapsed, 3), "exit": process.returncode,
-            "code": result.get("error", {}).get("code"), "reason": result.get("data", {}).get("reason"),
+            "elapsed_seconds": round(elapsed, 3), "exit": code,
+            "code": result.get("error", {}).get("code"),
+            "reason": result.get("data", {}).get("reason"),
         }))
-        assert process.returncode != 0 and "error" in result and result["data"]["target"]["session_id"] == session_id
-        assert not any(event["type"] == "session/interrupted" for event in scenario.dsh.snapshot(session_id)["events"])
+        assert code != 0 and "error" in result and result["data"]["target"]["session_id"] == session
+        assert scenario.request("session.state", session_id=native)["state"]["running"]
     finally:
-        if process.poll() is None:
-            process.kill()
-            process.communicate(timeout=5)
+        scenario.model.release.set()
 
 
-
-
-def test_wait_deadline_transient_access_failure_recovers(scenario, paired_device, session_id):
-    """A temporary Access outage followed by successful polling does not poison a later valid timeout observation."""
-    scenario.dsh.start_running(session_id)
-    directory = scenario.directory / "plugin"
-    records = directory / "test-wait-observations.json"
-    (directory / "test-wait-force-timeout").touch()
-    process = start_wait(paired_device, session_id)
-    started = time.monotonic()
+@pytest.mark.host_metrics
+def test_wait_deadline_transient_access_failure_recovers(
+    rust_scenario, rust_paired_device, rust_session_id,
+):
+    """An Access outage followed by recovery preserves a valid timeout and the original deadline."""
+    scenario, device, session = rust_scenario, rust_paired_device, rust_session_id
     try:
-        wait(lambda: sum(row["status"] == "completed" for row in read_records(records)) >= 1
-             and any(row["status"] == "active" for row in read_records(records)), timeout=5)
-        scenario.access.close()
-        time.sleep(1)
-        scenario.start_access()
-        stdout, _ = process.communicate(timeout=12)
-        elapsed = time.monotonic() - started
-        result = json.loads(stdout)
+        code, result, elapsed, native = access_loss_after_valid_slice(scenario, device, session, True)
         Path("/reports/wait-access-recovered.json").write_text(json.dumps({
-            "elapsed_seconds": round(elapsed, 3), "exit": process.returncode,
-            "code": result.get("error", {}).get("code"), "reason": result.get("data", {}).get("reason"),
+            "elapsed_seconds": round(elapsed, 3), "exit": code,
+            "reason": result.get("data", {}).get("reason"),
         }))
-        assert process.returncode == 0 and result["data"]["reason"] == "timeout"
+        assert code == 0 and result["data"]["reason"] == "timeout"
         assert 7.4 <= elapsed <= 9.0
+        assert scenario.request("session.state", session_id=native)["state"]["running"]
     finally:
-        if process.poll() is None:
-            process.kill()
-            process.communicate(timeout=5)
+        scenario.model.release.set()
