@@ -424,7 +424,7 @@ async fn serve_client(socket: impl AsyncRead + AsyncWrite + Unpin, hello: Value)
             }
             "question.content" => {
                 let detail = br#"[{"id":"q1","question":"fixture"}]"#;
-                assert_eq!(params["session_id"], "batch-questions");
+                assert_eq!(params["session_id"], "deferred-questions");
                 assert_eq!(params["question_id"], "native-batch");
                 let offset = params["offset"].as_u64().unwrap() as usize;
                 let data = &detail[offset..detail.len().min(offset + 9)];
@@ -436,6 +436,32 @@ async fn serve_client(socket: impl AsyncRead + AsyncWrite + Unpin, hello: Value)
                     _ => panic!("unexpected question guard"),
                 };
                 json!({"offset": offset, "data_base64": data, "serialized_bytes": detail.len()})
+            }
+            "question.list" if params["session_id"] == "deferred-questions" => {
+                assert_eq!(params["defer_content"], true);
+                json!({
+                    "availability":"available","stamp":{"observation_epoch":"inventory","revision":3},
+                    "items":[{
+                        "question_id":"native-batch","session_id":"deferred-questions",
+                        "source_epoch":"broker","guard":"guard","version":1,
+                        "answerable":true,"state":"continued",
+                        "content": {
+                            "serialized_bytes": br#"[{"id":"q1","question":"fixture"}]"#.len(),
+                            "minimum_wire_bytes": 7,
+                        }
+                    }]
+                })
+            }
+            "question.list" if params["session_id"] == "inconsistent-question-summary" => {
+                json!({
+                    "availability":"available","stamp":{"observation_epoch":"inventory","revision":3},
+                    "items":[{
+                        "question_id":"native-batch","session_id":"inconsistent-question-summary",
+                        "source_epoch":"broker","guard":"guard","version":1,
+                        "answerable":true,"state":"continued",
+                        "content": {"serialized_bytes": 10, "minimum_wire_bytes": 11}
+                    }]
+                })
             }
             "question.list" if params["session_id"] == "batch-questions" => {
                 assert_eq!(params["normalize_admission"], true);
@@ -1416,15 +1442,13 @@ async fn question_content_reassembles_only_matching_nonempty_chunks() {
     let source = adapter.discover().await.unwrap().remove(0);
     let connection = adapter.attach(&source).await.unwrap().connection;
     let mut batch = connection
-        .question_batches(&NativeSessionId("batch-questions".into()))
+        .question_batches(&NativeSessionId("deferred-questions".into()))
         .await
         .unwrap()
         .batches
         .remove(0);
-    let content = NativeQuestionContent {
-        serialized_bytes: br#"[{"id":"q1","question":"fixture"}]"#.len(),
-        minimum_wire_bytes: 7,
-    };
+    assert!(batch.questions.is_empty());
+    let content = batch.deferred_content.unwrap();
     let questions = connection.question_content(&batch, content).await.unwrap();
     assert_eq!(questions.len(), 1);
     assert_eq!(questions[0].question, "fixture");
@@ -1442,6 +1466,22 @@ async fn question_content_reassembles_only_matching_nonempty_chunks() {
     assert!(matches!(
         connection.question_content(&batch, oversized).await,
         Err(AdapterError::ResponseTooLarge)
+    ));
+    let oversized_encoding = NativeQuestionContent {
+        serialized_bytes: QUESTION_DETAIL_BYTES * 9,
+        ..content
+    };
+    assert!(matches!(
+        connection
+            .question_content(&batch, oversized_encoding)
+            .await,
+        Err(AdapterError::ResponseTooLarge)
+    ));
+    assert!(matches!(
+        connection
+            .question_batches(&NativeSessionId("inconsistent-question-summary".into()))
+            .await,
+        Err(AdapterError::Protocol(_))
     ));
     server.abort();
 }
