@@ -20,8 +20,8 @@ def retained_native_queue(scenario, native):
 
 
 @contextmanager
-def held_native_queue(scenario, device, session, *messages):
-    native = scenario.only_native_session()
+def held_native_queue(scenario, device, session, *messages, native=None):
+    native = native or scenario.only_native_session()
     scenario.model.plan(hold=True)
     try:
         device.send_confirmed(session, "synthetic running turn", delivery="start-if-idle")

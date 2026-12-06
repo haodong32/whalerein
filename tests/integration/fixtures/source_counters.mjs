@@ -55,8 +55,17 @@ export function apply(ctx) {
       appendFileSync(file, 'fork\n');
       return fork.apply(this, args);
     };
-    const observedCancel = function (...args) {
+    const observedCancel = async function (...args) {
       appendFileSync(file, 'cancel\n');
+      const gate = file + '.hold-cancel';
+      if (existsSync(gate)) {
+        appendFileSync(file, 'cancel-held\n');
+        const deadline = Date.now() + 15_000;
+        while (existsSync(gate)) {
+          if (Date.now() >= deadline) throw new Error('Fixture cancel timed out');
+          await delay(20);
+        }
+      }
       return cancel.apply(this, args);
     };
     const observedSelect = function (...args) {

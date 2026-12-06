@@ -45,7 +45,6 @@ export function apply(ctx) {
     let gxOriginal = null
     let gxWaitActive = 0
     let gxHeldCreate = null
-    let gxHeldInterrupt = null
     let gxHeldNativeOperation = null
     let modelReadCount = 0
     let modelSelectCount = 0
@@ -535,22 +534,6 @@ let channelQueueBarrier = null
             // without weakening that production gate.
             adapter.supportedDeliveryModes = () => adapter.deliveryModes
             return {enabled:true}
-          }
-          if (method === 'gx-hold-interrupt') {
-            if (gxHeldInterrupt) throw new Error('interrupt already held')
-            const adapter = host().adapter, original = adapter.interrupt, release = Promise.withResolvers()
-            const state = {entered:false, release, adapter, original}
-            gxHeldInterrupt = state
-            adapter.interrupt = async function(...args) { state.entered = true; await release.promise; return original.apply(adapter, args) }
-            return {armed:true}
-          }
-          if (method === 'gx-held-interrupt-status') return {entered:gxHeldInterrupt?.entered === true}
-          if (method === 'gx-release-interrupt') {
-            if (!gxHeldInterrupt) throw new Error('interrupt not held')
-            const state = gxHeldInterrupt; gxHeldInterrupt = null
-            state.adapter.interrupt = state.original
-            state.release.resolve()
-            return {released:true}
           }
           if (method === 'gx-arm-stale-wait') {
             if (gxStaleWait) throw new Error('stale wait already armed')

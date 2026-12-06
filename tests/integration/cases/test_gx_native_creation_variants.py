@@ -1,7 +1,7 @@
 """GX-01 native creation placement and identity variants through explicit answering."""
 
 import pytest
-from test_gx_workflows import enable, select_model, answer
+from test_gx_workflows import answer, select_model
 
 pytestmark = pytest.mark.__getattr__("native-dsh")
 
@@ -13,7 +13,7 @@ pytestmark = pytest.mark.__getattr__("native-dsh")
 ])
 def test_gx01_native_creation_placement_open_workflow(placement, scenario, paired_device):
     """Carry an actual native session identity through all enabled GX-01 open-answer stages."""
-    enable(scenario)
+    assert scenario.request("test-enable-gx")["enabled"]
     args = ["session", "create", "--host", scenario.host]
     previous = None
     if placement == "cwd":
