@@ -111,7 +111,7 @@ fn context_label(source_kind: &str) -> Option<&'static str> {
 }
 
 /// Extract one normalized message from a durable Session event.
-fn project_one(event: &WireSessionEvent) -> Option<HistoryMessage> {
+pub(crate) fn project_one(event: &WireSessionEvent) -> Option<HistoryMessage> {
     let data = &event.data;
     match event.kind.as_str() {
         "user/message" => {

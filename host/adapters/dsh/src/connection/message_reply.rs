@@ -2,7 +2,7 @@ use serde_json::{json, Value};
 use whalerein_hub::{AdapterError, MessageReplyEvidence, NativeSessionId};
 
 use super::DshConnection;
-use crate::events::message_from_event;
+use crate::events::project_one;
 use crate::protocol::{HistoryResult, WireSessionEvent};
 
 enum ReplyEvent {
@@ -18,7 +18,7 @@ impl ReplyEvent {
                 Self::User(event.data["source"]["rpcId"].as_str().map(str::to_owned))
             }
             "assistant/message" => Self::Assistant {
-                id: message_from_event(event).map(|message| message.message_id),
+                id: project_one(event).map(|message| message.message_id),
                 seq: event.seq,
             },
             "turn/end" | "session/interrupted" => Self::TurnEnd,

@@ -17,8 +17,8 @@ use tokio::net::{UnixListener, UnixStream};
 use tokio::task::JoinHandle;
 use whalerein_hub::{
     AdapterError, AgentAdapter, Completeness, CreateRequest, Decision, ExecutionOutcome,
-    HistoryCursor, InputImage, Interests, NativeAttachmentRef, NativeCommand, NativeSessionId,
-    NativeTurnId, QuestionAnswer, RejectCode, SourceEvent, TurnInput,
+    HistoryCursor, InputImage, Interests, MessageReplyEvidence, NativeAttachmentRef, NativeCommand,
+    NativeSessionId, NativeTurnId, QuestionAnswer, RejectCode, SourceEvent, TurnInput,
 };
 
 use crate::adapter::{AppServerState, DshAdapter, DshConfig};
@@ -298,6 +298,24 @@ async fn serve_client(socket: impl AsyncRead + AsyncWrite + Unpin, hello: Value)
                 assert_eq!(params["through_seq"], 5);
                 assert!(params["cursor"].is_null());
                 json!({"events":[event()],"head_seq":5,"next_cursor":"seq:3","has_more":true})
+            }
+            "session.history"
+                if params["session_id"] == "reply-history" && params["cursor"].is_null() =>
+            {
+                json!({
+                    "events":[
+                        {"type":"user/message","seq":2,"data":{"source":{"kind":"runtime-context"}}},
+                        {"type":"assistant/message","seq":3,"data":{"message":{
+                            "id":"answer","content":[{"type":"text","text":"fixture"}]
+                        }}},
+                        {"type":"turn/end","seq":4}
+                    ],
+                    "next_cursor":"reply-cut","has_more":true,
+                })
+            }
+            "session.history" if params["session_id"] == "reply-history" => {
+                assert_eq!(params["cursor"], "reply-cut");
+                json!({"events":[event()],"has_more":false})
             }
             "session.history" if params["session_id"] == "bad-history" => {
                 json!({"events":[event()],"has_more":true})
@@ -1040,6 +1058,41 @@ async fn passive_wait_and_explicit_cancel_are_on_the_same_rpc_session() {
             .unwrap()["outcome"],
         "cancelled"
     );
+    server.abort();
+}
+
+#[tokio::test]
+async fn recovered_reply_uses_a_fixed_history_continuation() {
+    let home = TestHome::new();
+    let server = home.serve(INCARNATION);
+    let adapter = home.adapter();
+    let row = adapter.discover().await.unwrap().remove(0);
+    let connection = adapter.attach(&row).await.unwrap().connection;
+    let reply = connection
+        .read_message_reply(&NativeSessionId("reply-history".into()), "original")
+        .await
+        .unwrap();
+    assert!(
+        matches!(reply, MessageReplyEvidence::Committed { message_id, .. } if message_id == "answer")
+    );
+    for (session, expected) in [
+        ("session", MessageReplyEvidence::Pending),
+        ("cold-queue", MessageReplyEvidence::Uncertain),
+    ] {
+        assert_eq!(
+            connection
+                .read_message_reply(&NativeSessionId(session.into()), "missing")
+                .await
+                .unwrap(),
+            expected,
+        );
+    }
+    assert!(matches!(
+        connection
+            .read_message_reply(&NativeSessionId("bad-history".into()), "original")
+            .await,
+        Err(AdapterError::Protocol(_))
+    ));
     server.abort();
 }
 
