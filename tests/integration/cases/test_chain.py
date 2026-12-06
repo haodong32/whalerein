@@ -1646,36 +1646,36 @@ def test_attachment_configured_chunk_budget_transfers_multipart(scenario, paired
     assert stats["bytes"] == size
 
 
-def test_send_queued_behind_unrelated_input_never_claims_input(scenario, paired_device, session_id):
-    """A queued send behind another operation's pending approval reports pending or uncertain and never claims the foreign input."""
-    scenario.dsh.start_running(session_id)
-    approval = scenario.dsh.request_approval(session_id)
-    code, values = paired_device.invoke(
-        "session",
-        "send",
-        session_id,
-        "queued behind unrelated input",
-        "--delivery",
-        "enqueue-after-run",
-        "--timeout",
-        "5",
-        success=False,
+@pytest.mark.source_approval_probe
+def test_send_queued_behind_unrelated_input_never_claims_input(rust_scenario, rust_paired_device, rust_session_id):
+    """A queued send cannot claim a different operation's still-pending native approval."""
+    scenario, device, session = rust_scenario, rust_paired_device, rust_session_id
+    native = scenario.only_native_session()
+    approval = scenario.start_approval(device, session)
+    pending, = scenario.request("approval.list", session_id=native)["items"]
+
+    def user_turns():
+        return [event["seq"] for event in scenario.request("session.history", session_id=native)["events"]
+                if is_native_user_input(event)]
+
+    before = user_turns()
+    assert before
+    code, values = device.invoke(
+        "session", "send", session, "queued behind unrelated input",
+        "--delivery", "enqueue-after-run", "--timeout", "5", success=False,
     )
     assert code in (0, 7)
     envelope = values[-1]
     data = envelope.get("data") or {}
     reply = data.get("reply") or {}
     assert reply.get("state") in ("pending", "uncertain") or envelope.get("error", {}).get("code") in (
-        "unknown",
-        "uncertain",
+        "unknown", "uncertain",
     )
     assert not data.get("input_kinds")
     assert not reply.get("input_kinds")
-    assert scenario.dsh.approval(approval["approval_id"])["state"] == "pending"
-    assert not any(
-        event["type"] == "user/message"
-        for event in scenario.dsh.snapshot(session_id)["events"]
-    )
+    assert [item["approval_id"] for item in device.approvals(session)] == [approval["approval_id"]]
+    assert scenario.request("approval.list", session_id=native)["items"] == [pending]
+    assert user_turns() == before
 
 
 def test_history_cache_returns_the_synced_page(scenario, paired_device, session_id):
