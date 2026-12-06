@@ -312,7 +312,7 @@ pub fn approval_digest(approval: &RoutedApproval) -> String {
         "",
         "",
         "",
-        "",
+        "unavailable",
         approval.version,
         approval.expires_at_unix_ms,
     ))

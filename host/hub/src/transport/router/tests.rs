@@ -3863,6 +3863,24 @@ async fn a_watched_approval_is_listed_with_its_instance() {
         panic!("sessions");
     };
     let session = sessions.sessions[0].session_id.clone();
+    let before_watch = query(
+        &router,
+        &mut device,
+        "q-wa-passive",
+        RequestPayload {
+            payload: Some(request_payload::Payload::ListApprovals(
+                whalerein_proto::ListApprovals {
+                    session_id: session.clone(),
+                },
+            )),
+        },
+    )
+    .await;
+    let response_payload::Payload::ApprovalList(before_watch) = before_watch.payload.unwrap()
+    else {
+        panic!("passive approvals");
+    };
+    assert_eq!(before_watch.approvals.len(), 1);
     query(
         &router,
         &mut device,
@@ -3912,6 +3930,11 @@ async fn a_watched_approval_is_listed_with_its_instance() {
         panic!("approvals");
     };
     assert_eq!(list.approvals.len(), 1);
+    assert_eq!(
+        list.approvals[0].approval_id,
+        before_watch.approvals[0].approval_id
+    );
+    assert_eq!(list.approvals[0].digest, before_watch.approvals[0].digest);
     assert_eq!(list.approvals[0].instance_id, instance.public_id);
     assert_eq!(
         list.approvals[0].review_availability,

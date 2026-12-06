@@ -1387,8 +1387,9 @@ impl Hub {
         Ok(grant)
     }
 
-    /// Pending approval facts for one device, optionally scoped to a session.
-    pub fn approvals(
+    /// Read native pending approvals and assign stable public aliases even
+    /// when no device is watching the session.
+    pub async fn approvals(
         &self,
         device: &DeviceId,
         session: Option<&PublicSessionId>,
@@ -1401,21 +1402,99 @@ impl Hub {
         {
             return Err(HubError::RightDenied);
         }
-        let rows = self.store.approvals_for_session(
-            binding.authority.as_str(),
-            session.map(PublicSessionId::as_str),
-        )?;
-        let instances = self.store.instances(binding.authority.as_str())?;
-        rows.into_iter()
-            .map(|row| {
-                let instance = instances
-                    .iter()
-                    .find(|instance| instance.registration == row.registration)
-                    .map(|instance| instance.public_id.clone())
-                    .unwrap_or_default();
-                routed_approval(row, instance)
+        let authority = binding.authority.as_str();
+        let scoped = session
+            .map(|id| {
+                self.store
+                    .session_by_public(authority, id.as_str())?
+                    .ok_or(HubError::SessionNotFound)
             })
-            .collect()
+            .transpose()?;
+        let instances = if let Some(scoped) = &scoped {
+            let instance = self.instance_for_session(&binding.authority, scoped)?;
+            if scoped.stale
+                || scoped.incarnation != instance.incarnation
+                || !self.inventory.is_visible(authority, &instance, scoped)?
+            {
+                return Err(HubError::ScopeDenied);
+            }
+            vec![instance]
+        } else {
+            self.store.instances(authority)?
+        };
+        let native = scoped
+            .as_ref()
+            .map(|row| NativeSessionId(row.native_id.clone()));
+        let deadline = tokio::time::Instant::now() + self.isolation.deadline(0);
+        let mut approvals = BTreeMap::new();
+        for instance in instances {
+            if !instance.checked || !instance.capabilities.contains(&OperationKind::Approve) {
+                continue;
+            }
+            let connection = match self.registry.fence(
+                &binding.authority,
+                &instance.public_id,
+                &instance.incarnation,
+                instance.visibility_generation,
+            ) {
+                Ok(attached) => attached.connection.clone(),
+                Err(HubError::Offline | HubError::AgentConflict) if scoped.is_none() => continue,
+                Err(error) => return Err(error),
+            };
+            let _permit = self.isolation.try_begin_operation(&instance.public_id)?;
+            let pending = tokio::time::timeout_at(deadline, connection.approvals(native.as_ref()))
+                .await
+                .map_err(|_| HubError::Offline)?
+                .map_err(|error| {
+                    HubError::Adapter(format!("approval list failed ({})", error_kind(&error)))
+                })?;
+            if self.authority.require()? != binding
+                || self.grants.authenticate(&binding, device)?.grant_id != grant.grant_id
+                || !self.registry.is_publishable(
+                    authority,
+                    &instance.public_id,
+                    &instance.incarnation,
+                    instance.visibility_generation,
+                )
+            {
+                return Err(HubError::StaleTarget);
+            }
+            for request in pending {
+                if native.as_ref().is_some_and(|id| id != &request.session)
+                    || request.expires_at_unix_ms <= now_unix_ms()
+                {
+                    continue;
+                }
+                let Some(row) = self.store.session_by_native(
+                    authority,
+                    &instance.registration,
+                    &request.session.0,
+                )?
+                else {
+                    continue;
+                };
+                if row.stale
+                    || row.incarnation != instance.incarnation
+                    || !self.inventory.is_visible(authority, &instance, &row)?
+                {
+                    continue;
+                }
+                let alias = self.store.alias_approval(
+                    authority,
+                    &instance.registration,
+                    &instance.incarnation,
+                    &row.public_id,
+                    &request,
+                )?;
+                if alias.decision.is_none() {
+                    let approval = routed_approval(alias, instance.public_id.clone())?;
+                    approvals.insert(approval.approval_id.clone(), approval);
+                }
+            }
+        }
+        let mut rows: Vec<_> = approvals.into_values().collect();
+        rows.sort_by_key(|approval| approval.expires_at_unix_ms);
+        Ok(rows)
     }
 
     /// One pending approval by public id.
@@ -2335,19 +2414,7 @@ impl Hub {
                 Some(&resolved.instance.incarnation),
             );
         }
-        let expected = digest_hex(&approval_digest_v2(
-            alias.public_id.as_str(),
-            alias.public_session.as_str(),
-            &alias.tool_name,
-            &alias.call_id,
-            &alias.reason,
-            "",
-            "",
-            "",
-            "",
-            alias.version,
-            alias.expires_at_unix_ms,
-        ));
+        let expected = approval_row_digest(&alias);
         if supplied_version != alias.version
             || !bool::from(expected.as_bytes().ct_eq(supplied_digest.as_bytes()))
         {
@@ -3632,8 +3699,8 @@ fn routed_question(row: crate::store::QuestionRow, instance: String) -> HubResul
     })
 }
 
-fn routed_approval(row: crate::store::ApprovalRow, instance: String) -> HubResult<RoutedApproval> {
-    let digest = crate::types::approval_digest_v2(
+fn approval_row_digest(row: &crate::store::ApprovalRow) -> String {
+    digest_hex(&approval_digest_v2(
         &row.public_id,
         &row.public_session,
         &row.tool_name,
@@ -3645,7 +3712,11 @@ fn routed_approval(row: crate::store::ApprovalRow, instance: String) -> HubResul
         "unavailable",
         row.version,
         row.expires_at_unix_ms,
-    );
+    ))
+}
+
+fn routed_approval(row: crate::store::ApprovalRow, instance: String) -> HubResult<RoutedApproval> {
+    let digest_hex = approval_row_digest(&row);
     Ok(RoutedApproval {
         approval_id: PublicApprovalId::from_hex(&row.public_id)
             .map_err(|_| crate::StoreError::Corrupt("invalid stored approval ID".into()))?,
@@ -3656,7 +3727,7 @@ fn routed_approval(row: crate::store::ApprovalRow, instance: String) -> HubResul
         reason: row.reason,
         version: row.version,
         expires_at_unix_ms: row.expires_at_unix_ms,
-        digest_hex: hex::encode(digest),
+        digest_hex,
         instance,
         decision: row.decision,
     })

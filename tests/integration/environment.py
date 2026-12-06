@@ -462,13 +462,11 @@ class Device:
         return receipt
 
     def approvals(self, session):
-        return self.call("session", "approval", "list", "--session", session)["approvals"]
+        return self.call("session", "approval", "list", session)["approvals"]
 
     def resolve(self, decision, approval):
         return self.call(
-            "session", "approval", decision,
-            "--request",
-            approval["approval_id"],
+            "session", "approval", decision, approval["approval_id"],
             "--digest",
             approval["digest"],
             "--version",

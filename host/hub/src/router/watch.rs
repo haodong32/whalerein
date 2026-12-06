@@ -9,12 +9,12 @@ use crate::error::{HubError, HubResult};
 use crate::registry::Registry;
 use crate::store::Store;
 use crate::types::{
-    approval_digest_v2, digest_hex, DeviceId, Interests, NativeSessionId, OperationKind,
-    PublicApprovalId, PublicQuestionId, PublicSessionId, SourceEvent,
+    DeviceId, Interests, NativeSessionId, OperationKind, PublicApprovalId, PublicQuestionId,
+    PublicSessionId, SourceEvent,
 };
 
 use super::{
-    error_kind, question_digest, Hub, RoutedApproval, RoutedEvent, RoutedQuestion, WatchHandle,
+    error_kind, question_digest, routed_approval, Hub, RoutedEvent, RoutedQuestion, WatchHandle,
 };
 
 impl Hub {
@@ -296,33 +296,9 @@ fn map_event(context: &WatchContext, event: SourceEvent) -> Option<RoutedEvent> 
             if alias.retired || !alias.active {
                 return None;
             }
-            let digest = digest_hex(&approval_digest_v2(
-                alias.public_id.as_str(),
-                alias.public_session.as_str(),
-                &alias.tool_name,
-                &alias.call_id,
-                &alias.reason,
-                "",
-                "",
-                "",
-                "",
-                alias.version,
-                alias.expires_at_unix_ms,
-            ));
             Some(RoutedEvent::ApprovalRequested {
                 instance: context.instance.clone(),
-                approval: RoutedApproval {
-                    approval_id: PublicApprovalId::from_hex(alias.public_id).ok()?,
-                    session: context.session.clone(),
-                    tool_name: alias.tool_name,
-                    call_id: alias.call_id,
-                    reason: alias.reason,
-                    version: alias.version,
-                    expires_at_unix_ms: alias.expires_at_unix_ms,
-                    digest_hex: digest,
-                    instance: context.instance.clone(),
-                    decision: None,
-                },
+                approval: routed_approval(alias, context.instance.clone()).ok()?,
             })
         }
         SourceEvent::ApprovalResolved { native_id } => {

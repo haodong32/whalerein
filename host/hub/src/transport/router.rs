@@ -2156,7 +2156,9 @@ impl HostRouter {
             request_payload::Payload::ReadSessionModel(read) => {
                 self.read_session_model(device, read).await
             }
-            request_payload::Payload::ListApprovals(list) => self.list_approvals(device, list),
+            request_payload::Payload::ListApprovals(list) => {
+                self.list_approvals(device, list).await
+            }
             request_payload::Payload::ListQuestions(list) => {
                 self.list_questions(device, list).await
             }
@@ -2293,7 +2295,7 @@ impl HostRouter {
         })
     }
 
-    fn list_approvals(
+    async fn list_approvals(
         &self,
         device: &DeviceId,
         request: whalerein_proto::ListApprovals,
@@ -2309,6 +2311,7 @@ impl HostRouter {
         let approvals = self
             .hub
             .approvals(device, session.as_ref())
+            .await
             .map_err(hub_error)?
             .into_iter()
             .map(proto_approval)
