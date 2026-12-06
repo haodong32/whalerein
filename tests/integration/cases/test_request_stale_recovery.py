@@ -14,7 +14,7 @@ pytestmark = pytest.mark.chain
 # HostRequest deadline is 30 seconds. Allow time for the Linux runner to
 # reschedule the source and for Access to reconnect through the fault proxy.
 DEADLINE_MARGIN = 15
-METRICS_ADDRESS = "127.0.0.1:18081"
+METRICS_ADDRESS = "127.0.0.1:18089"
 
 
 def _counter(name):
