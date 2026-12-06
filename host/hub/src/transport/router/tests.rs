@@ -16,11 +16,11 @@ use whalerein_crypto::{
     HYBRID_PUBLIC_KEY_LEN,
 };
 use whalerein_proto::{
-    request_payload, response_payload, ChannelHello, EncryptedFrame, HostRequest, HostResult,
-    ListSessions, Ping, RequestKind, RequestPayload, ResponsePayload,
+    request_payload, response_payload, ChannelHello, EncryptedFrame, ErrorCode, HostRequest,
+    HostResult, ListSessions, Ping, RequestKind, RequestPayload, ResponsePayload,
 };
 
-use super::{HostRouter, APPLICATION_PROTOCOL, RELAY_VERSION, ROUTING_VERSION};
+use super::{hub_error, HostRouter, APPLICATION_PROTOCOL, RELAY_VERSION, ROUTING_VERSION};
 use crate::synthetic::SyntheticAdapter;
 use crate::transport::crypto::{
     channel_prologue, request_aad, ChannelKeys, HostIdentity, RequestAad,
@@ -1262,6 +1262,15 @@ async fn host_clients_and_capabilities_are_served() {
     };
     assert!(caps.session_create);
     assert!(caps.model_catalog);
+}
+
+#[test]
+fn a_changed_device_key_is_a_reauth_refusal() {
+    assert_eq!(
+        hub_error(crate::HubError::RecoveryRequired).0,
+        ErrorCode::Unauthorized,
+        "a key change requires pairing again, not an internal retry"
+    );
 }
 
 #[tokio::test]

@@ -4346,6 +4346,10 @@ fn hub_error(error: HubError) -> (ErrorCode, String) {
         ),
         HubError::Offline | HubError::IdentityUnstable => {
             (ErrorCode::Unavailable, "Agent unavailable".into())
+        HubError::RecoveryRequired => (
+            ErrorCode::Unauthorized,
+            "device key changed; pair again".into(),
+        ),
         }
         HubError::InvalidRequest(detail) => (ErrorCode::InvalidArgument, detail),
         HubError::SessionNotFound => (ErrorCode::NotFound, "session not found".into()),
