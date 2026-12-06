@@ -7119,6 +7119,54 @@ async fn native_question_batch_views_guard_a_single_recoverable_answer() {
     assert_eq!(adapter.answer_count("batch"), 1);
 }
 
+#[tokio::test]
+async fn native_question_pages_keep_whole_batches_and_one_observation_stamp() {
+    let (hub, router, mut device) = fixture().await;
+    let mut source = question_batch_fixture();
+    let inventory = source.question_inventory.as_mut().unwrap();
+    let mut oversized = inventory.batches[0].clone();
+    oversized.native_id = "next-native-batch".into();
+    oversized.questions[0].question = "x".repeat(33 * 1024);
+    let mut last = inventory.batches[0].clone();
+    last.native_id = "last-native-batch".into();
+    inventory.batches.extend([oversized, last]);
+    attach_question_fixture(&hub, source).await;
+    establish(&router, &mut device).await;
+    let session = only_session(&router, &mut device).await;
+    let list = |cursor| RequestPayload {
+        payload: Some(request_payload::Payload::ListQuestions(
+            whalerein_proto::ListQuestions {
+                session_id: session.clone(),
+                cursor,
+            },
+        )),
+    };
+    let mut cursor = String::new();
+    let mut seen = std::collections::HashSet::new();
+    for index in 0..3 {
+        let response = query(
+            &router,
+            &mut device,
+            &format!("question-page-{index}"),
+            list(cursor),
+        )
+        .await;
+        let Some(response_payload::Payload::QuestionPage(page)) = response.payload else {
+            panic!("expected a question page");
+        };
+        let [batch] = page.batches.as_slice() else {
+            panic!("a large batch should occupy its own page");
+        };
+        assert!(seen.insert(batch.batch_id.clone()));
+        assert_eq!(batch.questions.len(), 2);
+        assert_eq!(batch.questions[0].question.len() > 32 * 1024, index == 1);
+        assert_eq!(page.stamp.unwrap().revision, 3);
+        assert_eq!(page.complete, index == 2);
+        assert_eq!(page.next_cursor.is_empty(), index == 2);
+        cursor = page.next_cursor;
+    }
+}
+
 fn question_batch_fixture() -> crate::synthetic::SyntheticInstanceSpec {
     use crate::question::{
         NativeQuestionBatch, NativeQuestionInventory, NativeQuestionPhase, QuestionInventoryStamp,

@@ -462,6 +462,10 @@ pub async fn run(
                                     else {
                                         return;
                                     };
+                                    #[cfg(feature = "test-support")]
+                                    if query_reply.is_none() && router.fixture_suppress_reply(&result) {
+                                        return;
+                                    }
                                     if let Some(query_reply) = query_reply {
                                         if let Some(properties) = query_reply.properties() {
                                             let _ = client

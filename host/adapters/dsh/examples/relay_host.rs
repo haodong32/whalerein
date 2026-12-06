@@ -202,6 +202,12 @@ enum OwnerCommand {
     LimitWaitSlices {
         timeout_ms: u64,
     },
+    #[cfg(feature = "fixture-hooks")]
+    DropCommandReply {
+        command_id: String,
+    },
+    #[cfg(feature = "fixture-hooks")]
+    DroppedCommandReplies,
     Revoke {
         device_id: String,
     },
@@ -261,6 +267,10 @@ async fn fixture_command(
         ExpireWaitResult => router.fixture_expire_wait_result()?,
         #[cfg(feature = "fixture-hooks")]
         LimitWaitSlices { timeout_ms } => router.fixture_limit_wait_slices(timeout_ms)?,
+        #[cfg(feature = "fixture-hooks")]
+        DropCommandReply { command_id } => router.fixture_drop_command_reply(command_id),
+        #[cfg(feature = "fixture-hooks")]
+        DroppedCommandReplies => return Ok(router.fixture_dropped_command_replies().into()),
         Revoke { device_id } => router.revoke_device(&device_id)?,
     }
     Ok(serde_json::Value::Null)

@@ -1,6 +1,6 @@
 // Submit native questions with a local provider that stays active until the
 // App Server resolves the question or aborts the original caller.
-import { existsSync, readFileSync, unlinkSync, writeFileSync } from 'node:fs';
+import { appendFileSync, existsSync, readFileSync, unlinkSync, writeFileSync } from 'node:fs';
 
 export const name = 'whalerein-question-probe';
 export const inject = ['sessionController', 'agents', 'userQuestions'];
@@ -19,6 +19,7 @@ export function apply(ctx) {
   const controller = ctx.sessionController;
   const state = controller.state;
   const attachWait = ctx.userQuestions.attachWait;
+  const answer = ctx.userQuestions.answer;
   const stop = new AbortController();
   const requests = new WeakMap();
   function waitForCancellation(signal) {
@@ -29,6 +30,7 @@ export function apply(ctx) {
   }
 
   ctx.userQuestions.attachWait = function (agent, callId, signal) {
+    appendFileSync(marker + '.answer-calls', 'open\n', { mode: 0o600 });
     const facts = requests.get(agent);
     if (facts) facts.nativeClaims++;
     const iterator = attachWait.call(this, agent, callId, signal);
@@ -48,6 +50,10 @@ export function apply(ctx) {
         await iterator.return?.();
       }
     })();
+  };
+  ctx.userQuestions.answer = function (...args) {
+    appendFileSync(marker + '.answer-calls', 'continued\n', { mode: 0o600 });
+    return answer.apply(this, args);
   };
   const dispose = ctx.on('user-questions/request', (request, next) => {
     const facts = requests.get(request.agent);
@@ -124,5 +130,6 @@ export function apply(ctx) {
     dispose();
     controller.state = state;
     ctx.userQuestions.attachWait = attachWait;
+    ctx.userQuestions.answer = answer;
   };
 }

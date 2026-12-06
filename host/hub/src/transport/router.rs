@@ -16,6 +16,8 @@
 //! * `WHALEREIN_HUB_ATTACHMENT_CONCURRENCY`: request/upload task limit, 8.
 
 mod attachments;
+#[cfg(feature = "test-support")]
+mod fixture_replies;
 mod handshake;
 mod owner;
 mod pairing;
@@ -753,6 +755,8 @@ pub struct HostRouter {
     waits: wait::ScopedWaits,
     #[cfg(feature = "test-support")]
     fixture_wait_limit_ms: AtomicU64,
+    #[cfg(feature = "test-support")]
+    fixture_reply_drop: Mutex<fixture_replies::ReplyDrop>,
     channel_authority: Mutex<Option<crate::AuthorityId>>,
     /// Process diagnostics ring, installed by the app runtime. Optional so an
     /// embedded router can run without observation.
@@ -951,6 +955,8 @@ impl HostRouter {
             waits: wait::ScopedWaits::default(),
             #[cfg(feature = "test-support")]
             fixture_wait_limit_ms: AtomicU64::new(u64::MAX),
+            #[cfg(feature = "test-support")]
+            fixture_reply_drop: Mutex::default(),
             channel_authority: Mutex::new(channel_authority),
             diagnostics: Mutex::new(None),
             hub_metrics: Mutex::new(None),

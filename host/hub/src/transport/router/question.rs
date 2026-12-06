@@ -54,7 +54,7 @@ impl HostRouter {
             .await
             .map_err(hub_error)?
         {
-            native_page(&self.identity, &view, &request.cursor)?
+            native_page(&self.identity, view, &request.cursor)?
         } else {
             if !request.cursor.is_empty() {
                 return Err(cursor::invalid());
@@ -149,13 +149,12 @@ impl HostRouter {
 
 fn native_page(
     identity: &HostIdentity,
-    view: &RoutedQuestionInventory,
+    view: RoutedQuestionInventory,
     continuation: &str,
 ) -> Result<QuestionPage, (ErrorCode, String)> {
     let scope = view.cursor_scope();
     let mut delivered = cursor::Delivered::open(identity, &scope, continuation)?;
     let mut page = QuestionPage {
-        stamp: Some(native_stamp(view.inventory.stamp)),
         complete: true,
         ..Default::default()
     };
@@ -167,7 +166,7 @@ fn native_page(
         if delivered.contains(&key) {
             continue;
         }
-        let batch = native_batch(view, source, id);
+        let batch = native_batch(&view, source, id);
         let encoded = prost::encoding::message::encoded_len(1, &batch);
         // Keep batches whole. A batch larger than the target gets its own page.
         if size > 0 && size + encoded > QUESTION_PAGE_CONTENT_BYTES {
@@ -179,6 +178,7 @@ fn native_page(
         page.batches.push(batch);
         size += encoded;
     }
+    page.stamp = Some(native_stamp(view.inventory.stamp));
     Ok(page)
 }
 

@@ -54,11 +54,14 @@ impl Delivered {
                 },
             )
             .map_err(|_| invalid())?;
-        let (ids, remainder) = plaintext.as_chunks::<ID_BYTES>();
-        if !remainder.is_empty() || ids.len() > MAX_IDS {
+        let ids = plaintext.chunks_exact(ID_BYTES);
+        if !ids.remainder().is_empty() || ids.len() > MAX_IDS {
             return Err(invalid());
         }
-        Ok(Self(ids.iter().copied().collect()))
+        Ok(Self(
+            ids.map(|id| id.try_into().expect("fixed question id size"))
+                .collect(),
+        ))
     }
 
     pub fn contains(&self, id: &[u8; ID_BYTES]) -> bool {
