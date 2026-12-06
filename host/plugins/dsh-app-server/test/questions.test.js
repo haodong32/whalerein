@@ -98,32 +98,37 @@ test('a reused timed call ID verifies the new native settlement', async () => {
   close()
 })
 
-test('a timed-out question keeps its position relative to live untimed questions', async () => {
-  const { capture, close, list, questions, view } = setup()
-  const timeout = new AbortController()
-  const earlier = Promise.withResolvers()
-  const later = Promise.withResolvers()
-  const first = capture({ questions: [{ id: 'earlier', question: 'Earlier' }] }, () => earlier.promise)
-  const timed = assert.rejects(capture({
-    signal: timeout.signal,
-    wait: { timed: true, callId: 'timed' },
-  }), { code: 'ASK_TIMED_OUT' })
-  const last = capture({ questions: [{ id: 'later', question: 'Later' }] }, () => later.promise)
+for (const origin of ['host', 'provider']) {
+  test(`a ${origin} timeout keeps the question's position relative to live untimed questions`, async () => {
+    const { capture, close, list, questions, view } = setup()
+    const timeout = new AbortController()
+    const localTimer = Promise.withResolvers()
+    const earlier = Promise.withResolvers()
+    const later = Promise.withResolvers()
+    const first = capture({ questions: [{ id: 'earlier', question: 'Earlier' }] }, () => earlier.promise)
+    const timed = assert.rejects(capture({
+      signal: timeout.signal,
+      wait: { timed: true, callId: 'timed' },
+    }, () => localTimer.promise), { code: 'ASK_TIMED_OUT' })
+    const last = capture({ questions: [{ id: 'later', question: 'Later' }] }, () => later.promise)
 
-  const ids = async () => (await list()).map(batch => batch.questions[0].id)
-  assert.deepEqual(await ids(), ['earlier', 'choice', 'later'])
-  timeout.abort(Object.assign(new Error('native timeout'), { code: 'ASK_TIMED_OUT' }))
-  await timed
-  view.active.push({ callId: 'timed', questions, state: 'continued' })
-  assert.deepEqual(await ids(), ['earlier', 'choice', 'later'])
-  assert.equal((await list())[1].state, 'continued')
-  view.active.length = 0
-  assert.deepEqual(await ids(), ['earlier', 'later'])
-  earlier.resolve({ answers: [] })
-  later.resolve({ answers: [] })
-  await Promise.all([first, last])
-  close()
-})
+    const ids = async () => (await list()).map(batch => batch.questions[0].id)
+    assert.deepEqual(await ids(), ['earlier', 'choice', 'later'])
+    const expired = Object.assign(new Error('native timeout'), { code: 'ASK_TIMED_OUT' })
+    if (origin === 'host') timeout.abort(expired)
+    else localTimer.reject(expired)
+    await timed
+    view.active.push({ callId: 'timed', questions, state: 'continued' })
+    assert.deepEqual(await ids(), ['earlier', 'choice', 'later'])
+    assert.equal((await list())[1].state, 'continued')
+    view.active.length = 0
+    assert.deepEqual(await ids(), ['earlier', 'later'])
+    earlier.resolve({ answers: [] })
+    later.resolve({ answers: [] })
+    await Promise.all([first, last])
+    close()
+  })
+}
 
 test('open cancellation, caller abort, and plugin detachment settle only the owned request', async () => {
   const { answer, call, capture, close, list, scope } = setup()

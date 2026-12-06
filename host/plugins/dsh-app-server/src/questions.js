@@ -132,15 +132,18 @@ export function createQuestions(ctx, controller) {
       if (result.kind === 'detach') return await runLocal
       if (result.error) throw result.error
       return result.answer
-    } finally {
-      open.delete(id)
-      if (record.timed && signal?.reason?.code === 'ASK_TIMED_OUT') {
+    } catch (error) {
+      const reason = signal?.aborted ? signal.reason : error
+      if (record.timed && reason?.code === 'ASK_TIMED_OUT') {
         // The foreground handle retires on timeout, but the same native call
         // keeps its position when the durable projection makes it continuable.
         let positions = timedOut.get(session)
         if (!positions) timedOut.set(session, positions = new Map())
         positions.set(callId, record.order)
       }
+      throw error
+    } finally {
+      open.delete(id)
       signal?.removeEventListener('abort', abort)
       local.abort()
     }
