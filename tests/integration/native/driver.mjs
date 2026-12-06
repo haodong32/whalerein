@@ -492,45 +492,6 @@ export function apply(ctx) {
             questionRuns.delete(sessionId)
             return { selected: result?.answers?.[0]?.selected?.[0] ?? '', pending: result?.pending === true }
           }
-          if (method === 'question-owned-child-probe') {
-            const parent = ctx.agents.get(sessionId)
-            const childHandle = await ctx.agents.create({ sessionId: `fixture-child-${Date.now()}`,
-              parentAgent: parent, meta: { cwd: process.cwd() } })
-            try {
-              const child = childHandle.agent
-              let code = ''
-              try { await ctx.userQuestions.ask({ agent: child, questions: [{ id: 'q1', question: 'Fixture' }] }) }
-              catch (error) { code = error?.code ?? 'internal' }
-              const broker = new OpenQuestionBroker({ agents: ctx.agents, userQuestions: ctx.userQuestions, handles: new QuestionHandles() })
-              const result = await broker.capture({ agent: child, questions: [{ id: 'q1', question: 'Fixture' }],
-                wait: { callId: 'child-fixture' } }, async () => 'delegated')
-              const active = broker.list(child.id).length
-              let readCode = ''
-              try { await host().adapter.listProjectedQuestions(child.id) } catch (error) { readCode = error?.code ?? 'internal' }
-              broker.close()
-              return { owned: ctx.agents.isOwnedBy(child.id, parent), isRoot: ctx.agents.roots().includes(child), code, result, active, readCode }
-            } finally { await childHandle.dispose() }
-          }
-          if (method === 'question-resumed-root-probe') {
-            const parent = ctx.agents.get(sessionId), childId = `fixture-lineage-${Date.now()}`
-            const first = await ctx.agents.create({ sessionId: childId, parentAgent: parent,
-              meta: { cwd: process.cwd(), parentSession: sessionId, origin: 'subagent' } })
-            await first.dispose()
-            const resumed = await ctx.agents.resume({ resumeSessionId: childId })
-            const agent = resumed.agent
-            const local = ctx.on('user-questions/request', (request, next) => request.agent === agent
-              ? Promise.resolve({ answers: [{ id: 'q1', selected: [] }] }) : next(), { global: true, prepend: true })
-            try {
-              const answer = await ctx.userQuestions.ask({ agent, questions: [{ id: 'q1', question: 'Fixture' }] })
-              const broker = new OpenQuestionBroker({ agents: ctx.agents, userQuestions: ctx.userQuestions, handles: new QuestionHandles() })
-              const pending = Promise.withResolvers()
-              const native = broker.capture({ agent, questions: [{ id: 'q1', question: 'Fixture' }] }, () => pending.promise)
-              const answerable = broker.list(childId).length
-              pending.resolve({ answers: [] }); await native; broker.close()
-              return { isRoot: ctx.agents.roots().includes(agent), hasParent: agent.session.header.parentSession === sessionId,
-                answered: answer.answers[0].id === 'q1', answerable }
-            } finally { local(); await resumed.dispose() }
-          }
           if (method === 'question-replaced-root-guard-probe') {
             const id = `fixture-replaced-${Date.now()}`
             const first = await ctx.agents.create({ sessionId: id, meta: { cwd: process.cwd() } })

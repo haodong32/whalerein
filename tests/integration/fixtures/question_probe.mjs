@@ -3,6 +3,7 @@
 import { appendFileSync, existsSync, readFileSync, realpathSync, unlinkSync, writeFileSync } from 'node:fs';
 import { setTimeout as delay } from 'node:timers/promises';
 import { createRequire } from 'node:module';
+import { randomUUID } from 'node:crypto';
 
 export const name = 'whalerein-question-probe';
 export const inject = ['sessionController', 'agents', 'userQuestions'];
@@ -48,6 +49,31 @@ export function apply(ctx) {
   const answer = ctx.userQuestions.answer;
   const stop = new AbortController();
   const requests = new WeakMap();
+  const retainedAgents = [];
+  async function probeLineage(parent, mode) {
+    const sessionId = `fixture-lineage-${randomUUID()}`;
+    const created = await ctx.agents.create({
+      sessionId, parentAgent: parent,
+      meta: { cwd: process.cwd(), parentSession: String(parent.session.id), origin: 'subagent' },
+    });
+    if (mode === 'resumed') {
+      await created.dispose();
+      const resumed = await ctx.agents.resume({ resumeSessionId: sessionId });
+      retainedAgents.push(resumed);
+      const { agent } = resumed;
+      return { sessionId, isRoot: ctx.agents.roots().includes(agent),
+        hasParent: agent.session.header.parentSession === parent.session.id };
+    }
+    retainedAgents.push(created);
+    const { agent } = created;
+    let code;
+    try {
+      await ctx.userQuestions.ask({ agent, questions: [{ id: 'fixture-owned', question: 'Fixture owned child' }] });
+    } catch (error) {
+      code = error.code;
+    }
+    return { sessionId, owned: ctx.agents.isOwnedBy(agent.id, parent), isRoot: ctx.agents.roots().includes(agent), code };
+  }
   ctx.userQuestions.attachWait = function (agent, callId, signal) {
     appendFileSync(marker + '.answer-calls', 'open\n', { mode: 0o600 });
     const facts = requests.get(agent);
@@ -123,6 +149,15 @@ export function apply(ctx) {
       unlinkSync(root);
       const facts = await nativeRootFacts(ctx, ctx.agents.get(args[0].sessionId));
       writeFileSync(root + '-facts', JSON.stringify(facts), { mode: 0o600 });
+    }
+    const lineage = marker + '.lineage';
+    if (existsSync(lineage)) {
+      const { parent, mode } = JSON.parse(readFileSync(lineage, 'utf8'));
+      if (parent === args[0]?.sessionId) {
+        unlinkSync(lineage);
+        const facts = await probeLineage(ctx.agents.get(parent), mode);
+        writeFileSync(lineage + '-facts', JSON.stringify(facts), { mode: 0o600 });
+      }
     }
     const continuedFile = marker + '.continued-answer';
     if (existsSync(continuedFile)) {
@@ -201,11 +236,12 @@ export function apply(ctx) {
     return state.apply(this, args);
   };
   writeFileSync(marker + '.ready', '', { mode: 0o600 });
-  return () => {
+  return async () => {
     stop.abort();
     dispose();
     controller.state = state;
     ctx.userQuestions.attachWait = attachWait;
     ctx.userQuestions.answer = answer;
+    for (const handle of retainedAgents.reverse()) await handle.dispose();
   };
 }

@@ -35,19 +35,55 @@ def test_native_question_root_probe(rust_scenario, rust_paired_device, rust_sess
     assert not (scenario.directory / "source" / "question-probe.claim-events").exists()
 
 
-def test_native_question_owned_child_probe(scenario):
-    """A live Agent owned by another Agent is delegated and cannot be remotely claimed."""
-    session = scenario.create()
-    result = scenario.request("question-owned-child-probe", sessionId=session)
-    assert result == {"owned": True, "isRoot": False, "code": "DELEGATED_CALLER", "result": "delegated", "active": 0,
-                      "readCode": "unsupported_capability"}
+def _lineage_fixture(scenario, device, session, mode):
+    parent = scenario.only_native_session()
+    device.send_confirmed(session, "synthetic native lineage parent", delivery="start-if-idle")
+    scenario.wait_for_assistant(parent)
+    scenario.wait_for_idle(parent)
+    source = scenario.directory / "source"
+    pending = source / "lineage-probe.tmp"
+    pending.write_text(json.dumps({"parent": parent, "mode": mode}))
+    pending.replace(source / "question-probe.lineage")
+    assert scenario.request("session.state", session_id=parent)["state"]["active"]
+    facts = source / "question-probe.lineage-facts"
+    wait(facts.is_file, timeout=5)
+    return json.loads(facts.read_text())
 
 
-def test_native_question_resumed_root_probe(scenario):
-    """A session with child lineage resumed as a runtime root may ask a question."""
-    session = scenario.create()
-    result = scenario.request("question-resumed-root-probe", sessionId=session)
-    assert result == {"isRoot": True, "hasParent": True, "answered": True, "answerable": 1}
+@pytest.mark.source_question_probe
+def test_native_question_owned_child_probe(rust_scenario, rust_paired_device, rust_session_id):
+    """A live Agent owned by another Agent cannot open an App Server question claim."""
+    scenario, device, session = rust_scenario, rust_paired_device, rust_session_id
+    facts = _lineage_fixture(scenario, device, session, "owned")
+    child = facts.pop("sessionId")
+    assert child
+    assert facts == {"owned": True, "isRoot": False, "code": "DELEGATED_CALLER"}
+    inventory = scenario.request("question.list", session_id=child)
+    assert inventory["items"] == []
+    assert scenario.request("question.list")["items"] == []
+    assert device.call("session", "question", "list", session)["batches"] == []
+    assert not (scenario.directory / "source" / "question-probe.claim-events").exists()
+
+
+@pytest.mark.source_question_probe
+def test_native_question_resumed_root_probe(rust_scenario, rust_paired_device, rust_session_id):
+    """An independently resumed native root can answer a question despite its child lineage."""
+    scenario, device, session = rust_scenario, rust_paired_device, rust_session_id
+    facts = _lineage_fixture(scenario, device, session, "resumed")
+    child = facts.pop("sessionId")
+    assert child and facts == {"isRoot": True, "hasParent": True}
+    source = scenario.directory / "source"
+    (source / "question-probe.ask").write_text(json.dumps({"prompts": simple_open_prompt(), "expected": simple_answer()}))
+    scenario.request("session.state", session_id=child)
+    batch, = scenario.request("question.list", session_id=child)["items"]
+    assert batch["answerable"] and batch["state"] == "open"
+    result = scenario.request("question.answer", question_id=batch["question_id"], guard=batch["guard"],
+                              answer={"answers": simple_answer()})
+    assert result["outcome"] == "confirmed"
+    result_facts = source / "question-probe.facts"
+    wait(result_facts.is_file, timeout=5)
+    assert json.loads(result_facts.read_text())["answersMatch"]
+    assert scenario.request("question.list", session_id=child)["items"] == []
 
 
 def test_native_question_replaced_root_guard_probe(scenario):
