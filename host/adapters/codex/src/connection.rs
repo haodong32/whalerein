@@ -1068,7 +1068,10 @@ impl crate::AgentConnection for CodexConnection {
                 }
             }
         });
-        Ok(WatchStream { events })
+        Ok(WatchStream {
+            baseline: None,
+            events,
+        })
     }
 
     async fn create_session(

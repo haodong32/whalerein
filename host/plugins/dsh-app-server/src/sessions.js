@@ -136,7 +136,7 @@ export function createSessions(ctx) {
     const sessionId = sessionIdOf(params)
     const maxMessages = pageLimit(params)
     const address = addressOf(sessionId)
-    let throughSeq
+    let throughSeq = optionalNumber(params.through_seq, 'history cut')
     let beforeSeq
     // Keep the original native cut on continuation so new events cannot move
     // older entries between pages while the client is reading backwards.
@@ -145,6 +145,9 @@ export function createSessions(ctx) {
       if (kind !== 'history' || owner !== sessionId || through === undefined || before === undefined ||
           optionalNumber(before, 'cursor position') > optionalNumber(through, 'cursor cut')) {
         throw rpcError(ERROR.INVALID_PARAMS, 'invalid history cursor')
+      }
+      if (throughSeq !== undefined && throughSeq !== through) {
+        throw rpcError(ERROR.INVALID_PARAMS, 'history cut does not match continuation')
       }
       throughSeq = through
       beforeSeq = before

@@ -102,11 +102,15 @@ impl Hub {
             incarnation: instance.incarnation.clone(),
             generation: instance.visibility_generation,
         };
+        let baseline = stream.baseline.clone();
         tokio::spawn(async move {
             let _watch_permit = watch_permit;
             forward_watch(stream, context, authority_changes, agent_changes, sender).await;
         });
-        Ok(WatchHandle { events: receiver })
+        Ok(WatchHandle {
+            baseline,
+            events: receiver,
+        })
     }
 }
 

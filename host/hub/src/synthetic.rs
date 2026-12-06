@@ -712,7 +712,10 @@ impl AgentConnection for SyntheticConnection {
     ) -> Result<WatchStream, AdapterError> {
         let (sender, receiver) = mpsc::channel(1024);
         self.runtime.lock().push(sender);
-        Ok(WatchStream { events: receiver })
+        Ok(WatchStream {
+            baseline: None,
+            events: receiver,
+        })
     }
 
     async fn models(&self, _session: &NativeSessionId) -> Result<ModelCatalog, AdapterError> {

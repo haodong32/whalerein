@@ -61,13 +61,13 @@ def failure_message(report):
         message = "Integration failure at " + " -> ".join(locations[-8:])
         # Only explicit counts of known watch outcomes are allowed in the
         # report. Never export trace records, assertion text or stdout.
-        if report.nodeid == "cases/test_transport_tls.py::test_tls_transport_carries_pairing_and_messages":
+        if getattr(report, "nodeid", None) == "cases/test_transport_tls.py::test_tls_transport_carries_pairing_and_messages":
             allowed = {
                 "channel_replaced", "scope_mismatch", "history_gap", "projection_changed",
                 "watch_dequeued", "watch_enqueued", "watch_delivery",
             }
             counts = [
-                f"{name}={value}" for name, value in report.user_properties
+                f"{name}={value}" for name, value in getattr(report, "user_properties", ())
                 if name in allowed and type(value) is int and value >= 0
             ]
             if counts:

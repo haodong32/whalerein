@@ -131,6 +131,27 @@ def test_failure_locations_are_bounded_and_filter_unexpected_paths(reporting):
     assert "test_case.py:20" in diagnostic
 
 
+def test_tls_watch_failure_exports_only_allowlisted_observation_counts(reporting):
+    report = SimpleNamespace(
+        nodeid="cases/test_transport_tls.py::test_tls_transport_carries_pairing_and_messages",
+        longrepr=SimpleNamespace(
+            reprtraceback=SimpleNamespace(
+                reprentries=[
+                    SimpleNamespace(
+                        reprfileloc=SimpleNamespace(path="cases/test_transport_tls.py", lineno=100)
+                    )
+                ]
+            )
+        ),
+        user_properties=[("watch_enqueued", 4), ("history_gap", 2), ("unknown", "private")],
+    )
+    diagnostic = reporting.failure_message(report)
+    assert (
+        diagnostic
+        == "Integration failure at test_transport_tls.py:100 (watch_enqueued=4, history_gap=2)"
+    )
+
+
 def test_missing_teardown_is_not_success(reporting, tmp_path):
     phase(reporting, "setup")
     phase(reporting, "call")

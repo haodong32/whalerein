@@ -351,7 +351,27 @@ impl AgentConnection for DshConnection {
         cursor: Option<HistoryCursor>,
         limit: usize,
     ) -> Result<HistoryPage, AdapterError> {
+        self.read_history_at(session, cursor, None, limit).await
+    }
+
+    async fn read_history_at(
+        &self,
+        session: &NativeSessionId,
+        cursor: Option<HistoryCursor>,
+        cut: Option<HistoryCursor>,
+        limit: usize,
+    ) -> Result<HistoryPage, AdapterError> {
         let mut params = json!({"session_id": session.0, "limit": limit.clamp(1, 500)});
+        if let Some(cut) =
+            cut.filter(|cut| !matches!(cut.0.as_str(), "history-start" | "history-end"))
+        {
+            let sequence: i64 = cut
+                .0
+                .strip_prefix("seq:")
+                .and_then(|value| value.parse().ok())
+                .ok_or_else(|| AdapterError::Protocol("invalid DSH history cut".into()))?;
+            params["through_seq"] = json!(sequence);
+        }
         if let Some(cursor) =
             cursor.filter(|cursor| !matches!(cursor.0.as_str(), "history-start" | "history-end"))
         {
@@ -433,6 +453,7 @@ impl AgentConnection for DshConnection {
                 "conversation": interests.conversation, "questions": interests.questions, "approvals": interests.approvals,
             },
         })).await?;
+        let baseline = reply["baseline_seq"].as_i64().map(history_cursor);
         let mut watch = Watch {
             id: required_str(&reply, "watch_id")?.into(),
             session: session.clone(),
@@ -470,7 +491,7 @@ impl AgentConnection for DshConnection {
         }
         let (sender, events) = mpsc::channel(256);
         tokio::spawn(watch.run(Arc::clone(&self.rpc), notifications, sender, pending));
-        Ok(WatchStream { events })
+        Ok(WatchStream { baseline, events })
     }
 
     async fn models(&self, session: &NativeSessionId) -> Result<ModelCatalog, AdapterError> {

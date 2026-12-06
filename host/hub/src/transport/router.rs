@@ -2705,10 +2705,20 @@ impl HostRouter {
             .head_cursor
             .as_ref()
             .map_or(end, |head| head.0.as_str());
-        let start = if read.after_cursor.is_empty() {
-            "history-start"
+        if page.head_cursor.is_some() && !read.cut_cursor.is_empty() && read.cut_cursor != cut {
+            return Err((
+                ErrorCode::SnapshotRequired,
+                "source history cut changed".into(),
+            ));
+        }
+        let (start, end) = if read.page.is_some() {
+            // A reverse page attests the fixed head, and from_cursor is the
+            // token for the next older page. Forward snapshots stage instead.
+            (continuation.as_deref().unwrap_or("history-start"), cut)
+        } else if read.after_cursor.is_empty() {
+            ("history-start", end)
         } else {
-            read.after_cursor.as_str()
+            (read.after_cursor.as_str(), end)
         };
         let mut response = whalerein_proto::HistoryPage {
             session: Some(session),
@@ -4196,13 +4206,18 @@ fn map_operation(
             } else if !read.continuation.is_empty() {
                 Some(crate::HistoryCursor(read.continuation))
             } else {
-                None
+                read.page
+                    .map(|page| page.before_cursor)
+                    .filter(|cursor| !cursor.is_empty())
+                    .map(crate::HistoryCursor)
             };
             Ok((
                 OperationKind::ReadHistory,
                 target,
                 OperationPayload::ReadHistory {
                     cursor,
+                    cut: (!read.cut_cursor.is_empty())
+                        .then_some(crate::HistoryCursor(read.cut_cursor)),
                     // An exact read needs a page wide enough to contain the
                     // target; the response is filtered back to one message.
                     limit: if read.exact.is_some() || read.max_messages == 0 {

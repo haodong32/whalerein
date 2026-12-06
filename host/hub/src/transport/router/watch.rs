@@ -91,7 +91,10 @@ impl HostRouter {
             session: Some(key.clone()),
             live_epoch: format!("watch:{watch_id}"),
             revision: 0,
-            history_head: "history-start".into(),
+            history_head: handle
+                .baseline
+                .as_ref()
+                .map_or_else(|| "history-start".into(), |cut| cut.0.clone()),
             run_phase: whalerein_proto::RunPhase::Idle as i32,
             questions: None,
             projection_id: WATCH_PROJECTION.into(),
@@ -125,6 +128,9 @@ impl HostRouter {
         // Count only an installed replacement, not a preparation that later
         // aborted or was pruned.
         self.record_watch_replacements(prepared + replaced);
+        if let Some(cut) = handle.baseline {
+            self.channel_registry.note_watch_history(&watch_id, cut.0);
+        }
         let context = WatchContext {
             registry: Arc::clone(&self.channel_registry),
             outbox,

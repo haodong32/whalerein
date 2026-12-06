@@ -5143,6 +5143,19 @@ async fn history_response_keeps_source_cut_separate_from_page_token() {
     assert_eq!(first.cut_cursor, "seq:12");
     assert_eq!(first.continuation, "older");
     assert_eq!(first.batch.unwrap().to_cursor, "older");
+    let reverse = page(
+        &receipt,
+        &whalerein_proto::HistoryRead {
+            page: Some(Default::default()),
+            cut_cursor: "seq:12".into(),
+            ..Default::default()
+        },
+    );
+    let interval = reverse.batch.unwrap();
+    assert_eq!(reverse.cut_cursor, "seq:12");
+    assert_eq!(interval.to_cursor, "seq:12");
+    assert_eq!(interval.from_cursor, "older");
+
     read.after_cursor = first.continuation;
     receipt.result = Some(serde_json::json!({
         "messages": [],

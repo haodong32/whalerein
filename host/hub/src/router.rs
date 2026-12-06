@@ -105,6 +105,8 @@ pub enum OperationPayload {
     },
     ReadHistory {
         cursor: Option<HistoryCursor>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        cut: Option<HistoryCursor>,
         limit: usize,
         exact: Option<String>,
     },
@@ -286,6 +288,7 @@ pub enum RoutedEvent {
 
 /// Stream of routed events for one watch.
 pub struct WatchHandle {
+    pub baseline: Option<HistoryCursor>,
     pub events: mpsc::Receiver<RoutedEvent>,
 }
 
@@ -2921,13 +2924,14 @@ impl Hub {
         };
         match &operation.kind {
             OperationKind::ReadHistory => {
-                let (cursor, limit, exact) = match &operation.payload {
+                let (cursor, cut, limit, exact) = match &operation.payload {
                     OperationPayload::ReadHistory {
                         cursor,
+                        cut,
                         limit,
                         exact,
-                    } => (cursor.clone(), *limit, exact.clone()),
-                    _ => (None, 50, None),
+                    } => (cursor.clone(), cut.clone(), *limit, exact.clone()),
+                    _ => (None, None, 50, None),
                 };
                 let limit = limit.clamp(1, 200);
                 let native = NativeSessionId(session.native_id.clone());
@@ -2951,7 +2955,9 @@ impl Hub {
                         Ok(Err(error)) => return NativeCallOutcome::from_error(error),
                     }
                 }
-                let call = attached.connection.read_history(&native, cursor, limit);
+                let call = attached
+                    .connection
+                    .read_history_at(&native, cursor, cut, limit);
                 match tokio::time::timeout(deadline, call).await {
                     Err(_) => NativeCallOutcome::Unknown("deadline exceeded".into()),
                     Ok(Ok(page)) => NativeCallOutcome::Value(

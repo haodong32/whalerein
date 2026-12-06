@@ -168,6 +168,17 @@ pub trait AgentConnection: Send + Sync {
         limit: usize,
     ) -> Result<HistoryPage, AdapterError>;
 
+    /// Read at an opening watch cut when the source can pin one.
+    async fn read_history_at(
+        &self,
+        session: &NativeSessionId,
+        cursor: Option<HistoryCursor>,
+        _cut: Option<HistoryCursor>,
+        limit: usize,
+    ) -> Result<HistoryPage, AdapterError> {
+        self.read_history(session, cursor, limit).await
+    }
+
     /// Resolve one exact message by its canonical id. The default walks the
     /// paged history with a bounded page budget so every adapter with history
     /// support can answer exact reads without a new protocol surface.
@@ -293,6 +304,8 @@ pub trait AgentConnection: Send + Sync {
 
 /// Events for one attached watch. Dropping the receiver detaches the watch.
 pub struct WatchStream {
+    /// Source cut established by opening this watch.
+    pub baseline: Option<HistoryCursor>,
     pub events: mpsc::Receiver<SourceEvent>,
 }
 
