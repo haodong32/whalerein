@@ -1349,58 +1349,66 @@ def test_wait_offline_is_not_a_cached_observation(rust_scenario, rust_paired_dev
     assert any(item["session_id"] == session for item in device.sessions(scenario.host))
 
 
-def test_question_revoked_device_cannot_query_answer_or_cancel(scenario, paired_device, session_id):
+@pytest.mark.timed_questions
+@pytest.mark.source_question_probe
+def test_question_revoked_device_cannot_query_answer_or_cancel(rust_scenario, rust_paired_device, rust_session_id):
     """A revoked device cannot access a pending question through list, answer or cancellation."""
-    scenario.dsh.process.control("request_question_open", session_id=session_id)
-    batch = paired_device.call("session", "question", "list", "--session", session_id)["batches"][0]
-    answer = scenario.directory / "revoked-answer.json"
-    answer.write_text(json.dumps({"answers": [{"id": "q1", "selected": ["Yes"]}]}))
-    attempts = [
-        ("session", "question", "list", "--session", session_id),
-        ("session", "question", "answer", "--session", session_id, "--batch", batch["batch_id"], "--epoch", batch["source_epoch"],
-         "--version", str(batch["version"]), "--digest", batch["digest"], "--phase", batch["phase"], "--input", str(answer)),
-        ("session", "question", "cancel", "--session", session_id, "--command", "revoked-fixture"),
-    ]
-    devices = []
-    for index in range(len(attempts)):
-        directory = scenario.directory / f"stale-question-device-{index}"
-        directory.mkdir()
-        shutil.copytree(paired_device.instance_dir, directory / "client")
-        stale = Device(directory)
-        stale.identity = paired_device.identity
-        devices.append(stale)
-    before = scenario.dsh.process.control("gx_effect_counts")
-    scenario.revoke_from_host(paired_device)
-    assert paired_device.cli_access_denied()
-    for device, args in zip(devices, attempts, strict=True):
-        code, envelopes = device.invoke(*args, success=False)
-        assert code != 0
-        assert "Fixture question" not in json.dumps(envelopes)
-    after = scenario.dsh.process.control("gx_effect_counts")
-    assert after["answerOpenQuestion"] == before["answerOpenQuestion"]
-    assert after["sendUserMessage"] == before["sendUserMessage"]
+    scenario, device, session = rust_scenario, rust_paired_device, rust_session_id
+    native = scenario.only_native_session()
+    try:
+        batch = start_tool_question(scenario, device, session, native, "open")
+        answer = scenario.directory / "revoked-answer.json"
+        answer.write_text(json.dumps({"answers": [{"id": "q1", "selected": ["Yes"]}]}))
+        attempts = [
+            ("session", "question", "list", session),
+            guarded_answer_args(session, batch, answer),
+            ("session", "question", "cancel", session, "--command", "revoked-fixture"),
+        ]
+        stale_devices = []
+        for index in range(len(attempts)):
+            directory = scenario.directory / f"stale-question-device-{index}"
+            directory.mkdir()
+            shutil.copytree(device.instance_dir, directory / "client")
+            stale = Device(directory)
+            stale.identity = device.identity
+            stale_devices.append(stale)
+        before = scenario.model.calls
+        scenario.revoke_from_host(device)
+        assert device.cli_access_denied()
+        for stale, args in zip(stale_devices, attempts, strict=True):
+            code, envelopes = stale.invoke(*args, success=False)
+            assert code != 0
+            assert "Fixture question" not in json.dumps(envelopes)
+        assert native_answer_count(scenario, "open") == 0
+        assert scenario.model.calls == before
+        pending, = scenario.request("question.list", session_id=native)["items"]
+        assert pending["state"] == "open"
+    finally:
+        scenario.model.release.set()
 
 
-def test_question_foreign_session_batch_does_not_settle(scenario, paired_device, session_id):
+@pytest.mark.timed_questions
+@pytest.mark.source_question_probe
+def test_question_foreign_session_batch_does_not_settle(rust_scenario, rust_paired_device, rust_session_id):
     """A valid guard from another session neither settles nor exposes its original question."""
-    other = "question-foreign-session"
-    scenario.dsh.process.control("create_session", session_id=other)
-    paired_device.sessions(scenario.host)
-    scenario.dsh.process.control("request_question_open", session_id=session_id)
-    batch = paired_device.call("session", "question", "list", "--session", session_id)["batches"][0]
-    answer = scenario.directory / "foreign-answer.json"
-    answer.write_text(json.dumps({"answers": [{"id": "q1", "selected": ["Yes"]}]}))
-    def args(session):
-        return ["session", "question", "answer", "--session", session, "--batch", batch["batch_id"], "--epoch", batch["source_epoch"],
-                "--version", str(batch["version"]), "--digest", batch["digest"], "--phase", batch["phase"], "--input", str(answer)]
-    before = scenario.dsh.process.control("question_answer_calls")
-    code, response = paired_device.invoke(*args(other), success=False)
-    assert code != 0 and "Fixture question" not in json.dumps(response)
-    # A scoped adapter may be invoked, but must not settle the foreign question.
-    current = paired_device.call("session", "question", "list", "--session", session_id)["batches"]
-    assert len(current) == 1 and current[0]["batch_id"] == batch["batch_id"]
-    assert paired_device.call(*args(session_id))["question_receipt"]["phase"] == "QUESTION_SETTLED"
-    assert scenario.dsh.process.control("question_answer_calls") >= before + 1
+    scenario, device, session = rust_scenario, rust_paired_device, rust_session_id
+    native = scenario.only_native_session()
+    other = device.call("session", "create", "--host", scenario.host)["lifecycle_receipt"]["session_id"]
+    assert other != session
+    try:
+        batch = start_tool_question(scenario, device, session, native, "open")
+        answer = scenario.directory / "foreign-answer.json"
+        answer.write_text(json.dumps({"answers": [{"id": "q1", "selected": ["Yes"]}]}))
+        code, response = device.invoke(*guarded_answer_args(other, batch, answer), success=False)
+        assert code != 0 and response[-1]["error"]["code"] == "not_found"
+        assert "Fixture question" not in json.dumps(response)
+        assert native_answer_count(scenario, "open") == 0
+        current, = device.call("session", "question", "list", session)["batches"]
+        assert current == batch
+        assert device.call(*guarded_answer_args(session, batch, answer))["question_receipt"]["phase"] == "QUESTION_SETTLED"
+        assert native_answer_count(scenario, "open") == 1
+    finally:
+        scenario.model.release.set()
 
 
 # Attachment fixture helpers. The authority and this module share one
