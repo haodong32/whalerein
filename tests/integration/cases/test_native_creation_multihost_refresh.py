@@ -214,9 +214,13 @@ def test_native_creation_history_refresh_failure_recovers_without_recreate(rust_
     fault = counters.with_name("source-counters.fail-history")
     fault.touch(exist_ok=False)
     try:
-        code, _ = device.invoke("session", "watch", session, "--timeout", "2", success=False)
-        assert "history-read-failed" in counters.read_text(encoding="utf-8").splitlines()
+        code, _ = device.invoke("session", "history", session, success=False)
         assert code != 0
+        assert "history-read-failed" in counters.read_text(encoding="utf-8").splitlines()
+        _, events = device.invoke("session", "watch", session, "--timeout", "2", success=False)
+        # A bounded watch may time out cleanly. It must not emit a committed
+        # baseline or replace the cache while the source history is unavailable.
+        assert not any(value.get("data", {}).get("event", {}).get("type") == "message" for value in events)
         assert device.cached_recent_history_digest(scenario.host, session) == cached_before
     finally:
         fault.unlink(missing_ok=True)
