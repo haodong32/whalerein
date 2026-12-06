@@ -3,6 +3,8 @@
 import json
 import sqlite3
 import uuid
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import closing
 import pytest
 from environment import wait
 
@@ -120,20 +122,38 @@ def test_gx04_fake_mutation_recovery(operation, source_method, fault, scenario, 
     assert scenario.dsh.process.control("gx_effect_counts")[source_method] == before + 1
 
 
-def test_gx04_fake_lost_create_receipt_recovers_same_identity(scenario, paired_device):
-    """A lost terminal create notification is recovered from the journal without a duplicate native create."""
-    marker = scenario.directory / "plugin" / "gx-drop-terminal"
-    before = scenario.dsh.process.control("gx_effect_counts")["executeHost"]
-    marker.write_text("armed")
-    result = paired_device.call('session', 'create', "--host", scenario.host)
-    assert not marker.exists()
-    identity = result["lifecycle_receipt"]["session_id"]
-    assert result["status"] == "succeeded" and identity
-    assert scenario.dsh.process.control("gx_effect_counts")["executeHost"] == before + 1
-    with sqlite3.connect(paired_device.data_dir / "cache.sqlite3") as db:
+@pytest.mark.source_create_counter
+def test_gx04_fake_lost_create_receipt_recovers_same_identity(rust_scenario, rust_paired_device):
+    """A dropped Rust Host result recovers the same native create receipt without reopening the source."""
+    scenario, device = rust_scenario, rust_paired_device
+    assert scenario.native_sessions() == [] and scenario.source_create_calls() == 0
+    counters = scenario.directory / "source" / "source-counters"
+    gate = counters.with_suffix(".hold-create")
+    gate.touch(exist_ok=False)
+    with ThreadPoolExecutor(max_workers=1) as executor:
+        creation = executor.submit(device.call, "session", "create", "--host", scenario.host)
+        try:
+            wait(lambda: "create-held" in counters.read_text().splitlines(), timeout=15, process=scenario.source_process)
+            with closing(sqlite3.connect(scenario.hub_database.as_uri() + "?mode=ro", uri=True)) as journal:
+                (command,), = journal.execute(
+                    "SELECT operation_id FROM journal WHERE kind = 'create_session' AND state = 'admitted'"
+                ).fetchall()
+            scenario.owner("drop_command_reply", command_id=command)
+        finally:
+            gate.unlink(missing_ok=True)
+        result = creation.result(timeout=40)
+    wait(lambda: scenario.owner("dropped_command_replies") == 1, timeout=15, process=scenario.plugin)
+    receipt = result["lifecycle_receipt"]
+    session = receipt["session_id"]
+    assert result["status"] == "succeeded" and receipt["disposition"] == "READY" and session
+    assert receipt["operation_id"] == command
+    native = scenario.only_native_session()
+    assert scenario.source_create_calls() == 1
+    assert {row["session_id"] for row in device.sessions(scenario.host)} == {session}
+    with closing(sqlite3.connect(device.data_dir / "cache.sqlite3")) as db, db:
         assert db.execute("UPDATE commands SET status='unknown' WHERE request_id=?", (result["request_id"],)).rowcount == 1
-    scenario.plugin.close()
-    scenario.start_plugin()
-    recovered = paired_device.call('operation', 'recover', result["request_id"])
-    assert recovered["lifecycle_receipt"]["session_id"] == identity
-    assert scenario.dsh.process.control("gx_effect_counts")["executeHost"] == before + 1
+    scenario.restart_source()
+    recovered = device.call("operation", "recover", result["request_id"])["lifecycle_receipt"]
+    assert recovered == receipt
+    assert scenario.only_native_session() == native
+    assert scenario.source_create_calls() == 1 and scenario.model.calls == 0
