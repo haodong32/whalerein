@@ -6930,7 +6930,7 @@ async fn native_question_batch_views_guard_a_single_recoverable_answer() {
     let Some(response_payload::Payload::QuestionPage(page)) = response.payload else {
         panic!("native batch collection");
     };
-    assert_eq!(page.stamp.unwrap().revision, 3);
+    assert_eq!(page.stamp.as_ref().unwrap().revision, 3);
     let [batch] = page.batches.as_slice() else {
         panic!("one batch expected")
     };
@@ -6954,6 +6954,27 @@ async fn native_question_batch_views_guard_a_single_recoverable_answer() {
         "Display"
     );
 
+    let ready = query(
+        &router,
+        &mut device,
+        "batch-watch",
+        RequestPayload {
+            payload: Some(request_payload::Payload::WatchSession(
+                whalerein_proto::WatchSession {
+                    session_id: session.clone(),
+                    interests: Some(whalerein_proto::ObservationInterests {
+                        questions: true,
+                        conversation: false,
+                    }),
+                },
+            )),
+        },
+    )
+    .await;
+    let Some(response_payload::Payload::WatchReady(ready)) = ready.payload else {
+        panic!("question watch");
+    };
+    assert_eq!(ready.questions.unwrap().stamp, page.stamp);
     let get = |id: String| RequestPayload {
         payload: Some(request_payload::Payload::GetQuestion(GetQuestion {
             session_id: session.clone(),
@@ -7072,6 +7093,29 @@ async fn native_question_batch_views_guard_a_single_recoverable_answer() {
         restored.payload,
         Some(response_payload::Payload::QuestionReceipt(receipt))
     );
+    let check = query(
+        &router,
+        &mut device,
+        "batch-refresh-watch",
+        RequestPayload {
+            payload: Some(request_payload::Payload::CheckVersions(
+                whalerein_proto::CheckVersions {
+                    session_id: session.clone(),
+                },
+            )),
+        },
+    )
+    .await;
+    let Some(response_payload::Payload::VersionChecks(checks)) = check.payload else {
+        panic!("watch version check");
+    };
+    let [check] = checks.checks.as_slice() else {
+        panic!("expected a scoped watch")
+    };
+    assert_eq!(check.watch_id, ready.watch_id);
+    let stamp = check.questions.as_ref().unwrap().stamp.as_ref().unwrap();
+    assert_eq!(stamp.observation_epoch, "inventory");
+    assert_eq!(stamp.revision, 4);
     assert_eq!(adapter.answer_count("batch"), 1);
 }
 
@@ -7209,6 +7253,13 @@ async fn question_inventory_read_keeps_source_errors_and_scope_distinct() {
         Err(HubError::Unsupported),
     ));
 
+    let unavailable = router.question_descriptor(&device_id, &session).await;
+    assert_eq!(
+        unavailable.availability,
+        whalerein_proto::QuestionAvailability::Unsupported as i32
+    );
+    assert!(unavailable.stamp.is_none());
+
     let errors: [ReadFailure; 3] = [
         (
             || AdapterError::Unsupported,
@@ -7237,7 +7288,15 @@ async fn question_inventory_read_keeps_source_errors_and_scope_distinct() {
             .await
             .err()
             .unwrap();
+        let unavailable = matches!(error, HubError::Offline);
         assert!(matches(error));
+        if unavailable {
+            let descriptor = router.question_descriptor(&device_id, &session).await;
+            assert_eq!(
+                descriptor.availability,
+                whalerein_proto::QuestionAvailability::Unavailable as i32
+            );
+        }
     }
     let (hub, router, mut device) = fixture().await;
     let mut source = question_batch_fixture();

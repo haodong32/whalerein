@@ -844,11 +844,28 @@ impl AgentConnection for SyntheticConnection {
         if let Some(error) = self.runtime.spec.question_read_error {
             return Err(error());
         }
-        self.runtime
+        let mut inventory = self
+            .runtime
             .spec
             .question_inventory
             .clone()
-            .ok_or(AdapterError::Unsupported)
+            .ok_or(AdapterError::Unsupported)?;
+        let answered = self.runtime.answered.lock().unwrap();
+        inventory.batches.retain_mut(|batch| {
+            if !answered.contains(&batch.native_id) {
+                return true;
+            }
+            inventory.stamp.revision += 1;
+            if batch.phase == crate::question::NativeQuestionPhase::Open {
+                return false;
+            }
+            batch.phase = crate::question::NativeQuestionPhase::ReplyQueued;
+            batch.version += 1;
+            batch.native_guard.push_str("-queued");
+            batch.answerable = false;
+            true
+        });
+        Ok(inventory)
     }
 
     #[cfg(test)]

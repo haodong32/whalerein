@@ -2158,7 +2158,7 @@ impl HostRouter {
                 self.unwatch_session(request, &unwatch)
             }
             request_payload::Payload::CheckVersions(check) => {
-                self.check_versions(request, device, check)
+                self.check_versions(request, device, check).await
             }
             request_payload::Payload::GetSession(get) => self.get_session(device, get),
             request_payload::Payload::ReadMessageReply(reply) => {

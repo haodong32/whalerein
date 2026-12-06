@@ -172,15 +172,16 @@ impl HostRouter {
             // removes itself so `CheckVersions` cannot observe a dead watch.
             registry.remove_watch(&cleanup_id, None);
         });
-        let questions = watch
+        let questions = if watch
             .interests
             .as_ref()
-            .filter(|interests| interests.questions)
-            .map(|_| whalerein_proto::QuestionDescriptor {
-                availability: whalerein_proto::QuestionAvailability::Available as i32,
-                unavailable_code: String::new(),
-                stamp: Some(question_stamp(session.as_str())),
-            });
+            .is_some_and(|interests| interests.questions)
+        {
+            self.channel_registry.set_watch_question_interest(&watch_id);
+            Some(self.question_descriptor(device, session).await)
+        } else {
+            None
+        };
         Ok(ResponsePayload {
             payload: Some(response_payload::Payload::WatchReady(
                 whalerein_proto::WatchReady {
@@ -194,7 +195,7 @@ impl HostRouter {
         })
     }
 
-    pub(super) fn check_versions(
+    pub(super) async fn check_versions(
         &self,
         request: &HostRequest,
         device: &DeviceId,
@@ -215,6 +216,20 @@ impl HostRouter {
                 .map_err(hub_error)?;
             return Err((ErrorCode::Expired, "watch is not active".into()));
         };
+        let questions = if self.channel_registry.watch_question_interest(&watch_id) {
+            let descriptor = self.question_descriptor(device, &session).await;
+            if self
+                .channel_registry
+                .watch_for(&request.device_id, &request.channel_id, session.as_str())
+                .as_ref()
+                != Some(&watch_id)
+            {
+                return Err((ErrorCode::Expired, "watch was replaced".into()));
+            }
+            Some(descriptor)
+        } else {
+            None
+        };
         Ok(ResponsePayload {
             payload: Some(response_payload::Payload::VersionChecks(
                 whalerein_proto::VersionChecks {
@@ -228,7 +243,7 @@ impl HostRouter {
                             .watch_history_head(&watch_id)
                             .unwrap_or_else(|| "history-end".into()),
                         projection_id: WATCH_PROJECTION.into(),
-                        questions: None,
+                        questions,
                     }],
                 },
             )),

@@ -1087,22 +1087,6 @@ let channelQueueBarrier = null
             questionRuns.delete(sessionId)
             return { selected: result?.answers?.[0]?.selected?.[0] ?? '', pending: result?.pending === true }
           }
-          if (method === 'question-multiple-native-start') {
-            const agent = ctx.agents.get(sessionId)
-            const pending = ctx.userQuestions.askTimed({ agent, questions: [
-              { id: 'q1', question: 'First fixture', multiSelect: true, options: [{ label: 'A' }, { label: 'B' }, { label: 'C' }] },
-              { id: 'q2', question: 'Second fixture', options: [{ label: 'Yes' }, { label: 'No' }] },
-            ] }, 'multiple-fixture', 30000)
-            questionRuns.set(sessionId, pending)
-            pending.catch(() => {})
-            await new Promise(resolve => setImmediate(resolve))
-            return { started: true }
-          }
-          if (method === 'question-multiple-native-result') {
-            const result = await questionRuns.get(sessionId)
-            questionRuns.delete(sessionId)
-            return { answers: result?.answers ?? [], pending: result?.pending === true }
-          }
           if (method === 'question-reload-adapter-fixture') {
             const adapter = host().adapter
             await adapter.close()
@@ -1146,11 +1130,6 @@ let channelQueueBarrier = null
             const result = await questionRuns.get(sessionId)
             questionRuns.delete(sessionId)
             return { selected: result?.answers?.[0]?.selected?.[0] ?? '', pending: result?.pending === true }
-          }
-          if (method === 'question-result-remote-shape') {
-            const result = await questionRuns.get(sessionId)
-            questionRuns.delete(sessionId)
-            return { selected: result?.answers?.[0]?.selected ?? [], custom: result?.answers?.[0]?.custom ?? null }
           }
           if (method === 'question-root-probe') {
             const agent = ctx.agents.get(sessionId)
@@ -1421,24 +1400,6 @@ let channelQueueBarrier = null
             const pending = [...agent.inbox.nextTurn, ...agent.inbox.nextStep]
               .filter(message => message.source?.kind === 'user-question-reply')
             return { continued: active.length, queued: pending.length }
-          }
-          if (method === 'question-continued-multi-proof') {
-            const agent = ctx.agents.get(sessionId)
-            const messages = [...agent.inbox.nextTurn, ...agent.inbox.nextStep]
-              .filter(message => message.source?.kind === 'user-question-reply')
-            if (messages.length !== 1) return { oneReply: false, answerMatches: false }
-            try {
-              const text = messages[0].content?.find(block => block.type === 'text')?.text
-              const payload = JSON.parse(text)
-              const expected = [{ id: 'q2', selected: ['No'], custom: 'Fixture custom' }, { id: 'q1', selected: ['B', 'A'] }]
-              return { oneReply: true, answerMatches: JSON.stringify(payload.answers) === JSON.stringify(expected) }
-            } catch { return { oneReply: true, answerMatches: false } }
-          }
-          if (method === 'question-continued-duplicate') {
-            const agent = ctx.agents.get(sessionId), [question] = ctx.userQuestions.continued(agent)
-            if (!question) throw new Error('continued question unavailable')
-            try { return { accepted: ctx.userQuestions.answer(agent, question.callId, { answers: [{ id: 'q1', selected: ['Yes'] }] }) } }
-            catch (error) { return { code: error?.code ?? 'internal' } }
           }
           if (method === 'start') return host().adapter.sendUserMessage(sessionId, 'native integration fixture')
           if (method === 'arm-precheck-running-race') {

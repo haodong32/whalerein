@@ -65,6 +65,7 @@ struct Watch {
     /// replacement count reported in snapshots.
     replacements: u64,
     history_head: Option<String>,
+    question_interest: bool,
     cancel: oneshot::Sender<()>,
 }
 
@@ -340,6 +341,7 @@ impl ChannelRegistry {
                 expires_at_unix_ms: now.saturating_add(CHANNEL_IDLE_TTL_MS),
                 replacements,
                 history_head: None,
+                question_interest: false,
                 cancel,
             },
         );
@@ -375,6 +377,19 @@ impl ChannelRegistry {
         if let Some(watch) = self.lock().watches.get_mut(watch_id) {
             watch.history_head = Some(head);
         }
+    }
+
+    pub(crate) fn set_watch_question_interest(&self, watch_id: &str) {
+        if let Some(watch) = self.lock().watches.get_mut(watch_id) {
+            watch.question_interest = true;
+        }
+    }
+
+    pub(crate) fn watch_question_interest(&self, watch_id: &str) -> bool {
+        self.lock()
+            .watches
+            .get(watch_id)
+            .is_some_and(|watch| watch.question_interest)
     }
 
     pub(crate) fn watch_history_head(&self, watch_id: &str) -> Option<String> {

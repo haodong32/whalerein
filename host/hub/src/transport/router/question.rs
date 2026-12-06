@@ -62,10 +62,7 @@ impl HostRouter {
                 .iter()
                 .map(|batch| native_batch(&view, batch))
                 .collect();
-            let stamp = QuestionStamp {
-                observation_epoch: view.inventory.stamp.observation_epoch,
-                revision: view.inventory.stamp.revision,
-            };
+            let stamp = native_stamp(view.inventory.stamp);
             (stamp, batches)
         } else {
             let stamp = question_stamp(session.as_str());
@@ -89,6 +86,37 @@ impl HostRouter {
             )),
             ..Default::default()
         })
+    }
+
+    pub(super) async fn question_descriptor(
+        &self,
+        device: &DeviceId,
+        session: &PublicSessionId,
+    ) -> whalerein_proto::QuestionDescriptor {
+        use whalerein_proto::{QuestionAvailability, QuestionDescriptor};
+        match self.hub.read_question_inventory(device, session).await {
+            Ok(view) => {
+                let stamp = view.map_or_else(
+                    || question_stamp(session.as_str()),
+                    |view| native_stamp(view.inventory.stamp),
+                );
+                QuestionDescriptor {
+                    availability: QuestionAvailability::Available as i32,
+                    stamp: Some(stamp),
+                    ..Default::default()
+                }
+            }
+            Err(HubError::Unsupported) => QuestionDescriptor {
+                availability: QuestionAvailability::Unsupported as i32,
+                unavailable_code: "unsupported_capability".into(),
+                stamp: None,
+            },
+            Err(_) => QuestionDescriptor {
+                availability: QuestionAvailability::Unavailable as i32,
+                unavailable_code: "questions_unavailable".into(),
+                stamp: None,
+            },
+        }
     }
 
     pub(super) async fn get_question(
@@ -124,6 +152,13 @@ impl HostRouter {
             payload: Some(response_payload::Payload::QuestionBatch(batch)),
             ..Default::default()
         })
+    }
+}
+
+fn native_stamp(stamp: crate::question::QuestionInventoryStamp) -> QuestionStamp {
+    QuestionStamp {
+        observation_epoch: stamp.observation_epoch,
+        revision: stamp.revision,
     }
 }
 
