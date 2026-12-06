@@ -536,17 +536,7 @@ class Device:
         scope = ["--host", host] if host is not None else []
         watcher = self.start_watch("session", "watch", session, "--timeout", "20", *scope)
         try:
-            def is_scoped_state(value):
-                event = value.get("data", {}).get("event", {})
-                target = event.get("session", {})
-                return (
-                    event.get("type") == "state"
-                    and target.get("session_id") == session
-                    and bool(target.get("host_id"))
-                    and (host is None or target["host_id"] == host)
-                )
-
-            return watcher.wait(is_scoped_state, timeout=20)["data"]["event"]
+            return watcher.wait_for_baseline(session, host=host)
         finally:
             watcher.close()
 
@@ -662,6 +652,20 @@ class Watcher:
             if predicate(value):
                 return value
         raise TimeoutError("Expected CLI watcher event was not observed")
+
+    def wait_for_baseline(self, session, *, host=None, timeout=20):
+        """Wait for the scoped state emitted after the watch baseline."""
+        def is_scoped_state(value):
+            event = value.get("data", {}).get("event", {})
+            target = event.get("session", {})
+            return (
+                event.get("type") == "state"
+                and target.get("session_id") == session
+                and bool(target.get("host_id"))
+                and (host is None or target.get("host_id") == host)
+            )
+
+        return self.wait(is_scoped_state, timeout=timeout)["data"]["event"]
 
     def wait_exit(self, timeout=15):
         code = self.process.wait(timeout=timeout)

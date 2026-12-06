@@ -98,7 +98,7 @@ def test_tls_transport_carries_pairing_and_messages(rust_scenario, rust_paired_d
     paired_device.observe_history(identity)
     watch = paired_device.start_watch('session', 'watch', identity, "--timeout", "30")
     try:
-        watch.wait(lambda value: _event(value).get("type") == "reset", timeout=20)
+        watch.wait_for_baseline(identity, host=scenario.host)
         scenario.model.plan()
         paired_device.send_confirmed(identity, "tls fixture message", delivery="start-if-idle")
         watch.wait(lambda value: "ASSISTANT" in _message_roles([value]), timeout=25)
@@ -251,7 +251,7 @@ def test_certificate_rotation_fails_closed_then_recovers_without_repairing(
             'session', 'watch', identity, "--timeout", "30"
         )
         try:
-            watch.wait(lambda value: _event(value).get("type") == "reset", timeout=20)
+            watch.wait_for_baseline(identity, host=scenario.host)
             paired_device.send_confirmed(identity, "after CA rotation", delivery="start-if-idle")
             watch.wait(
                 lambda value: "ASSISTANT" in _message_roles([value]), timeout=25
