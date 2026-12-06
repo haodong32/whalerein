@@ -1092,7 +1092,7 @@ def test_wait_two_sessions_cancellation_isolation(rust_scenario, rust_paired_dev
     assert receipt["disposition"] == "READY"
     second = receipt["session_id"]
     assert second != session
-    native = [item["session_id"] for item in scenario.native_sessions()]
+    native = [item["sessionId"] for item in scenario.native_sessions()]
     assert len(native) == 2
     scenario.model.plan(hold=True)
     release = scenario.directory / "release-wait"

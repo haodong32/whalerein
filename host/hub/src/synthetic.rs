@@ -113,6 +113,8 @@ pub struct SyntheticInstanceSpec {
     pub questions: Vec<QuestionRequest>,
     pub model_read: Option<crate::SessionModel>,
     pub wait_state: Option<crate::WaitState>,
+    #[cfg(test)]
+    pub wait_unauthorized: bool,
     pub history: Vec<HistoryMessage>,
     pub inventory_mode: InventoryMode,
     pub list_gate: Option<Gate>,
@@ -136,6 +138,8 @@ impl SyntheticInstanceSpec {
             questions: Vec::new(),
             model_read: None,
             wait_state: None,
+            #[cfg(test)]
+            wait_unauthorized: false,
             history: Vec::new(),
             inventory_mode: InventoryMode::Complete,
             list_gate: None,
@@ -720,6 +724,10 @@ impl AgentConnection for SyntheticConnection {
         &self,
         _session: &NativeSessionId,
     ) -> Result<crate::WaitState, AdapterError> {
+        #[cfg(test)]
+        if self.runtime.spec.wait_unauthorized {
+            return Err(AdapterError::Unauthorized);
+        }
         self.runtime
             .spec
             .wait_state

@@ -6694,3 +6694,78 @@ async fn remote_wait_routes_read_state_and_each_native_outcome() {
         assert!(cancel.payload.is_none());
     }
 }
+
+#[tokio::test]
+async fn native_wait_denial_is_sealed_and_does_not_revoke_the_device() {
+    let (hub, router, mut device) = fixture().await;
+    let mut source = crate::synthetic::SyntheticInstanceSpec::new(
+        "restricted",
+        "Restricted",
+        "restricted",
+        crate::StoreKind::Isolated,
+    )
+    .with_session(crate::synthetic::session(
+        "native-restricted",
+        "Restricted",
+        true,
+        true,
+        None,
+    ))
+    .with_wait_state(crate::WaitState {
+        active: true,
+        running: true,
+        queue_available: false,
+        pending_input: Vec::new(),
+    });
+    source.wait_unauthorized = true;
+    let adapter = Arc::new(SyntheticAdapter::new(vec![source]));
+    let candidate = adapter.candidate("restricted").unwrap();
+    hub.register_adapter(adapter).unwrap();
+    let instance = hub.attach_candidate("synthetic", &candidate).await.unwrap();
+    hub.set_checked(&instance.public_id, true).unwrap();
+    hub.refresh_inventory(&instance.public_id).await.unwrap();
+    establish(&router, &mut device).await;
+    let session = only_session(&router, &mut device).await;
+
+    for payload in [
+        request_payload::Payload::ReadWaitState(whalerein_proto::ReadWaitState {
+            session_id: session.clone(),
+        }),
+        request_payload::Payload::WaitSession(whalerein_proto::WaitSession {
+            session_id: session.clone(),
+            wait_id: "native-denial".into(),
+            timeout_ms: 50,
+        }),
+    ] {
+        let response = query(
+            &router,
+            &mut device,
+            "native-denial",
+            RequestPayload {
+                payload: Some(payload),
+            },
+        )
+        .await;
+        assert_eq!(response.error_code, ErrorCode::Unauthorized as i32);
+        assert_eq!(response.error_detail, "source authorization failed");
+        assert!(response.payload.is_none());
+    }
+
+    assert_eq!(only_session(&router, &mut device).await, session);
+    let invalid = query_host(
+        &router,
+        &mut device,
+        "invalid-wait-id",
+        RequestPayload {
+            payload: Some(request_payload::Payload::WaitSession(
+                whalerein_proto::WaitSession {
+                    session_id: session,
+                    wait_id: String::new(),
+                    timeout_ms: 50,
+                },
+            )),
+        },
+    )
+    .await;
+    assert_eq!(invalid.error_code, ErrorCode::InvalidArgument as i32);
+}
