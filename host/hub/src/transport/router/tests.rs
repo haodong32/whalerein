@@ -7264,6 +7264,36 @@ async fn cancelling_a_native_question_answer_requires_the_submitting_grant_and_s
     )
     .unwrap();
 
+    let read_only = DeviceId::parse("read-only-question-device").unwrap();
+    hub.admit_cloud_device(
+        &read_only,
+        crate::PublicKeyRef::from_public_key(&public),
+        Rights {
+            read: true,
+            ..Rights::NONE
+        },
+    )
+    .unwrap();
+    assert!(matches!(
+        hub.cancel_question_answer(&read_only, &session, "held-open-answer"),
+        Err(crate::HubError::RightDenied)
+    ));
+    let malformed = query_host(
+        &router,
+        &mut device,
+        "cancel-empty",
+        RequestPayload {
+            payload: Some(request_payload::Payload::CancelQuestionAnswer(
+                whalerein_proto::CancelQuestionAnswer {
+                    session_id: session.as_str().into(),
+                    command_id: String::new(),
+                },
+            )),
+        },
+    )
+    .await;
+    assert_eq!(malformed.error_code, ErrorCode::InvalidArgument as i32);
+
     let view = hub
         .read_question_inventory(&owner, &session)
         .await

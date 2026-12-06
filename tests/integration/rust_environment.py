@@ -183,6 +183,7 @@ class RustScenario(Scenario):
         source = self.directory / "source"
         (source / "question-probe.ask").write_text(json.dumps({"prompts": prompts, "expected": expected}))
         self.request("session.state", session_id=native)
+        wait(lambda: self.request("question.list", session_id=native)["items"], timeout=10)
         return source / "question-probe.facts"
 
     def start_approval(self, device, session_id, *, model="tool"):
