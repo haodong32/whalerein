@@ -259,21 +259,37 @@ def test_sessions(scenario, paired_device, session_id):
     )
 
 
-def test_model_selection(scenario, paired_device, session_id):
-    """When a paired CLI selects a FakeDSH model, a fresh read observes it and the receipt reports unconfirmed default persistence."""
-    catalog = paired_device.call("session", "models", "--host", scenario.host)
-    assert catalog["groups"][0]["models"][0]["id"] == "fixture-model"
-    initial = paired_device.call("session", "model", "get", "--session", session_id)
-    assert initial["pending"] is None
-    receipt = paired_device.call("session", "model", "set", "--session", session_id, "--provider", "fixture-provider", "--model", "fixture-model", "--effort", "high")
+def test_model_selection(rust_scenario, rust_paired_device, rust_session_id):
+    """An idle native selection reports unconfirmed default persistence and never prompts the model."""
+    scenario, device, session = rust_scenario, rust_paired_device, rust_session_id
+    native = scenario.only_native_session()
+    catalog = device.call("session", "models", "--host", scenario.host)
+    fallback = catalog["default_selection"]
+    provider, model = next(
+        (group["id"], model["id"])
+        for group in catalog["groups"]
+        for model in group["models"]
+        if (group["id"], model["id"]) != (fallback["provider"], fallback["model"])
+    )
+    before = scenario.request("session.history", session_id=native)
+    assert device.call("session", "model", "get", "--session", session)["pending"] is None
+    receipt = device.call(
+        "session", "model", "set", "--session", session, "--provider", provider, "--model", model,
+    )
     assert receipt["status"] == "succeeded"
     assert receipt["model_selection"]["default_persistence"] == "unconfirmed"
-    observed = paired_device.call("session", "model", "get", "--session", session_id)
-    assert observed["pending"]["effort"] == "high"
-    assert scenario.dsh.snapshot(session_id)["events"] == []
-    code, values = paired_device.invoke("session", "model", "set", "--session", session_id, "--provider", "invalid", "--model", "invalid", success=False)
+    assert device.call("session", "model", "get", "--session", session)["pending"]["model"] == model
+    assert scenario.request("model.read", session_id=native)["pending"]["model"] == model
+    code, values = device.invoke(
+        "session", "model", "set", "--session", session, "--provider", "invalid", "--model", "invalid",
+        success=False,
+    )
     assert code != 0 and values[-1]["error"]["code"] == "invalid_argument"
-    assert paired_device.call("session", "model", "get", "--session", session_id)["pending"]["effort"] == "high"
+    assert device.call("session", "model", "get", "--session", session)["pending"]["model"] == model
+    assert scenario.request("session.history", session_id=native)["events"] == before["events"]
+    assert scenario.model.calls == 0
+
+
 def test_wait_query(rust_scenario, rust_paired_device, rust_session_id):
     """Native idle and running waits report typed state and both timeout exit policies."""
     scenario, device, session = rust_scenario, rust_paired_device, rust_session_id
@@ -321,27 +337,36 @@ def test_wait_oversized_result_recovers_over_encrypted_chain(scenario, paired_de
         raise
 
 
-def test_session_create(scenario, paired_device):
+def test_session_create(rust_scenario, rust_paired_device):
     """A host-scoped create returns its source-owned identity without sending a prompt."""
-    result = paired_device.call("session", "create", "--host", scenario.host)
+    scenario, device = rust_scenario, rust_paired_device
+    assert scenario.native_sessions() == []
+    result = device.call("session", "create", "--host", scenario.host)
     assert result["status"] == "succeeded"
     receipt = result["lifecycle_receipt"]
     assert receipt["operation"] == "create" and receipt["disposition"] == "READY"
     identity = receipt["session_id"]
-    assert identity and any(s["session_id"] == identity for s in paired_device.sessions(scenario.host))
-    assert not scenario.dsh.snapshot(identity)["events"]
+    assert identity and any(item["session_id"] == identity for item in device.sessions(scenario.host))
+    history = scenario.request("session.history", session_id=scenario.only_native_session())
+    assert history["events"] == [] and scenario.model.calls == 0
 
 
-def test_session_create_offline_is_rejected_without_queueing(scenario, paired_device):
+@pytest.mark.source_create_counter
+def test_session_create_offline_is_rejected_without_queueing(rust_scenario, rust_paired_device, rust_session_id):
     """An offline create fails before any native change and leaves the session inventory unchanged."""
-    paired_device.sessions(scenario.host)
-    before = {item["session_id"] for item in paired_device.sessions(scenario.host)}
+    scenario, device = rust_scenario, rust_paired_device
+    before = {item["session_id"] for item in device.sessions(scenario.host)}
+    assert rust_session_id in before
+    source_before = scenario.native_sessions()
+    creates = scenario.source_create_calls()
     scenario.access.close()
-    code, values = paired_device.invoke("session", "create", "--host", scenario.host, success=False)
+    code, values = device.invoke("session", "create", "--host", scenario.host, success=False)
     assert code != 0 and values[-1]["error"]["code"] in ("unavailable", "host_offline", "not_paired")
     scenario.start_access()
-    after = {item["session_id"] for item in paired_device.sessions(scenario.host)}
-    assert after == before
+    wait(lambda: any(row["host_id"] == scenario.host and row["online"] for row in device.hosts()), timeout=25)
+    assert {item["session_id"] for item in device.sessions(scenario.host)} == before
+    assert scenario.native_sessions() == source_before
+    assert scenario.source_create_calls() == creates
 
 
 def test_session_fork_without_complete_turn(scenario, paired_device, session_id):
@@ -1067,21 +1092,28 @@ def test_delivery_encoded_envelope_budget(scenario, paired_device, session_id):
     assert scenario.dsh.process.control("budget_count") == 2
 
 
-def test_delivery_denied_for_unpaired_and_revoked_devices(scenario, paired_device, session_id):
-    """Unpaired and revoked devices cannot deliver a message to the source."""
-    from environment import Device
+def test_delivery_denied_for_unpaired_and_revoked_devices(rust_scenario, rust_paired_device, rust_session_id):
+    """Unpaired and revoked devices cannot deliver a message to the native source."""
+    scenario, device, session = rust_scenario, rust_paired_device, rust_session_id
+    native = scenario.only_native_session()
 
-    before = scenario.dsh.snapshot(session_id)["cursor"]
-    stranger = Device(scenario.directory / "unpaired")
-    assert stranger.send_exit(session_id) != 0
-    assert scenario.dsh.snapshot(session_id)["cursor"] == before
-    paired_device.send(session_id, "synthetic authorized fixture")
-    accepted = scenario.dsh.snapshot(session_id)["cursor"]
-    with scenario.fixture_bearer(paired_device) as bearer:
-        paired_device.revoke()
+    def user_turns():
+        return [event["seq"] for event in scenario.request("session.history", session_id=native)["events"]
+                if event["type"] == "user/message"]
+
+    before = user_turns()
+    stranger = Device(scenario.directory, "unpaired")
+    assert stranger.send_exit(session) != 0
+    assert user_turns() == before
+    device.send_confirmed(session, "synthetic authorized fixture", delivery="start-if-idle")
+    scenario.wait_for_idle(native)
+    accepted = user_turns()
+    assert len(accepted) == len(before) + 1
+    with scenario.fixture_bearer(device) as bearer:
+        device.revoke()
         with pytest.raises(RuntimeError, match="HTTP (401|403)"):
-            scenario.replay_command(paired_device, token_override=bearer)
-    assert scenario.dsh.snapshot(session_id)["cursor"] == accepted
+            scenario.replay_command(device, token_override=bearer)
+    assert user_turns() == accepted
 
 
 @pytest.mark.source_wait_probe
@@ -1250,21 +1282,29 @@ def test_wait_source_authorization_failure_is_not_retried(rust_scenario, rust_pa
         scenario.model.release.set()
 
 
-def test_delivery_other_paired_device_cannot_replay_another_device_command(scenario, paired_device, session_id):
+def test_delivery_other_paired_device_cannot_replay_another_device_command(
+    rust_scenario, rust_paired_device, rust_session_id,
+):
     """A separately paired device cannot replay another device's encrypted delivery."""
-    from environment import Device, http
+    scenario, device, session = rust_scenario, rust_paired_device, rust_session_id
+    native = scenario.only_native_session()
+    second = scenario.pair(namespace="delivery-second-device")
+    assert second.identity["device_id"] != device.identity["device_id"]
 
-    second = Device(scenario.directory / "delivery-second-device")
-    invite = scenario.create_invitation()
-    second.identity = second.pair(invite["pairingUri"])
-    assert second.identity["device_id"] != paired_device.identity["device_id"]
-    paired_device.call("session", "send", session_id, "synthetic first device delivery", "--timeout", "15")
-    before = scenario.dsh.snapshot(session_id)["cursor"]
+    def user_turns():
+        return [event["seq"] for event in scenario.request("session.history", session_id=native)["events"]
+                if event["type"] == "user/message"]
+
+    device.send_confirmed(session, "synthetic first device delivery", delivery="start-if-idle")
+    scenario.wait_for_idle(native)
+    before = user_turns()
+    assert len(before) == 1
     with scenario.fixture_bearer(second) as bearer, pytest.raises(RuntimeError, match="HTTP (401|403)"):
-        scenario.replay_command(paired_device, token_override=bearer)
-    assert scenario.dsh.snapshot(session_id)["cursor"] == before
-    second.call("session", "send", session_id, "synthetic second device delivery", "--timeout", "15")
-    assert scenario.dsh.snapshot(session_id)["cursor"] != before
+        scenario.replay_command(device, token_override=bearer)
+    assert user_turns() == before
+    second.send_confirmed(session, "synthetic second device delivery", delivery="start-if-idle")
+    scenario.wait_for_idle(native)
+    assert len(user_turns()) == len(before) + 1
 
 
 def test_wait_offline_is_not_a_cached_observation(rust_scenario, rust_paired_device, rust_session_id):
