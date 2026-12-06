@@ -3,6 +3,7 @@
 import json
 
 import pytest
+from native_mutation_recovery import check_model_result_recovery
 from environment import wait
 from native_command_recovery_helpers import fault_command_result, forget_command_receipt, source_operation_count
 
@@ -17,44 +18,7 @@ pytestmark = pytest.mark.__getattr__("native-dsh")
 ])
 def test_gx04_native_model_recovery_without_replay(fault, rust_scenario, rust_paired_device, rust_session_id):
     """A native model selection preserves its uncertain or confirmed result across restart without replay."""
-    scenario, device, session = rust_scenario, rust_paired_device, rust_session_id
-    native = scenario.only_native_session()
-    catalog = device.call("session", "models", "--host", scenario.host)
-    group = next(group for group in catalog["groups"] if len(group["models"]) >= 2)
-    first, second = group["models"][:2]
-    selections = source_operation_count(scenario, "select-model")
-    with fault_command_result(scenario, fault, "set_model"):
-        code, envelopes = device.invoke(
-            "session", "model", "set", session, "--provider", group["id"], "--model", first["id"], success=False,
-        )
-    assert source_operation_count(scenario, "select-model") == selections + 1
-    assert scenario.request("model.read", session_id=native)["next"]["model"] == first["id"]
-    if fault == "journal":
-        assert code == 7 and envelopes[-1]["error"]["code"] == "unknown"
-        pending, = device.call("operation", "list")["pending_commands"]
-        request = pending["request_id"]
-    else:
-        assert code == 0
-        submitted = envelopes[-1]["data"]
-        receipt = submitted["model_selection"]
-        assert receipt["selected"]["model"] == first["id"]
-        assert receipt["default_persistence"] == "unconfirmed"
-        request = submitted["request_id"]
-        forget_command_receipt(device, request)
-
-    scenario.restart_source()
-    assert source_operation_count(scenario, "select-model") == selections + 1
-    if fault == "notification":
-        scenario.request("model.select", session_id=native, provider=group["id"], model=second["id"])
-        assert scenario.request("model.read", session_id=native)["next"]["model"] == second["id"]
-    count = source_operation_count(scenario, "select-model")
-    code, envelopes = device.invoke("operation", "recover", request, success=False)
-    if fault == "journal":
-        assert code == 7 and envelopes[-1]["error"]["code"] == "unknown"
-    else:
-        assert code == 0 and envelopes[-1]["data"]["model_selection"] == receipt
-        assert scenario.request("model.read", session_id=native)["next"]["model"] == second["id"]
-    assert source_operation_count(scenario, "select-model") == count
+    check_model_result_recovery(fault, rust_scenario, rust_paired_device, rust_session_id)
 
 
 @pytest.mark.capture_delivery_replay

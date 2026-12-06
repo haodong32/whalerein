@@ -5,8 +5,9 @@ import sqlite3
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
 import pytest
+from native_mutation_recovery import check_creation_journal_failure, check_creation_notification_loss
 from environment import wait
-from native_command_recovery_helpers import fault_command_result, forget_command_receipt, source_operation_count
+from native_command_recovery_helpers import forget_command_receipt, source_operation_count
 from native_question_helpers import continued_question, guarded_answer_args, question_tool_result
 from native_queue_helpers import held_native_queue, native_user_messages, retained_native_queue
 
@@ -138,7 +139,6 @@ def test_gx02_native_fork_model_and_independent_history(rust_scenario, rust_pair
         watcher.close()
 
 
-
 def test_gx03_native_queue_edit_remove_promote_interrupt_and_wait(
     rust_scenario, rust_paired_device, rust_session_id,
 ):
@@ -224,45 +224,11 @@ def test_gx03_native_interrupt_acceptance_requires_confirmation(rust_scenario, r
 @pytest.mark.source_operation_counter
 def test_gx04_native_creation_journal_failure_remains_unknown(rust_scenario, rust_paired_device):
     """A native create with a failed Host journal remains unknown after restart and is never repeated."""
-    scenario, device = rust_scenario, rust_paired_device
-    before = {row["session_id"] for row in device.sessions(scenario.host)}
-    count = source_operation_count(scenario, "create")
-    with fault_command_result(scenario, "journal", "create_session"):
-        code, values = device.invoke("session", "create", "--host", scenario.host, success=False)
-    assert code == 7 and values[-1]["error"]["code"] == "unknown"
-    pending, = device.call("operation", "list")["pending_commands"]
-    after = {row["session_id"] for row in device.sessions(scenario.host)}
-    assert before < after and len(after - before) == 1
-    native = scenario.only_native_session()
-    assert source_operation_count(scenario, "create") == count + 1
-    scenario.restart_source()
-    code, values = device.invoke("operation", "recover", pending["request_id"], success=False)
-    assert code == 7 and values[-1]["error"]["code"] == "unknown"
-    assert {row["session_id"] for row in device.sessions(scenario.host)} == after
-    assert scenario.only_native_session() == native
-    assert source_operation_count(scenario, "create") == count + 1
-    assert scenario.model.calls == 0
+    check_creation_journal_failure(rust_scenario, rust_paired_device)
 
 
 @pytest.mark.capture_delivery_replay
 @pytest.mark.source_operation_counter
 def test_gx04_native_lost_creation_notification_recovers_identity(rust_scenario, rust_paired_device):
     """A dropped native creation notification is recovered with its actual identity and no second session."""
-    scenario, device = rust_scenario, rust_paired_device
-    before = {row["session_id"] for row in device.sessions(scenario.host)}
-    count = source_operation_count(scenario, "create")
-    with fault_command_result(scenario, "notification", "create_session"):
-        result = device.call("session", "create", "--host", scenario.host)
-    session = result["lifecycle_receipt"]["session_id"]
-    after = {row["session_id"] for row in device.sessions(scenario.host)}
-    assert before < after and after - before == {session}
-    native = scenario.only_native_session()
-    assert source_operation_count(scenario, "create") == count + 1
-    forget_command_receipt(device, result["request_id"])
-    scenario.restart_source()
-    recovered = device.call("operation", "recover", result["request_id"])
-    assert recovered["lifecycle_receipt"] == result["lifecycle_receipt"]
-    assert {row["session_id"] for row in device.sessions(scenario.host)} == after
-    assert scenario.only_native_session() == native
-    assert source_operation_count(scenario, "create") == count + 1
-    assert scenario.model.calls == 0
+    check_creation_notification_loss(rust_scenario, rust_paired_device)
