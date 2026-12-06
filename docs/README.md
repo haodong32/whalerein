@@ -4,13 +4,13 @@
 |---|---|
 | Architecture | [Overview](architecture.md), [Hub](architecture/hub.md), [DSH App Server](../host/plugins/dsh-app-server/README.md), [UI](../ui/README.md), [Core](architecture/core.md), [CLI](architecture/cli.md), [Access](architecture/access.md), [Mosquitto line](architecture/mosquitto.md), [DSH plugin](architecture/dsh-plugin.md), [Harness contract](architecture/harness-contract.md), [Latency observation](architecture/latency-observation.md), [Client environment contract](../contracts/client-environment/README.md) |
 | Domain language | [Conversation glossary](glossary.md) |
-| Repository tasks | [Commands and architecture](../tools/repo/README.md), [Agent skill](../.agents/skills/whalerein-repo/SKILL.md), [commit rules](commits.md), [pull request rules](pull-requests.md) |
+| Repository tasks | [Commands and architecture](../tools/repo/README.md) (start with `./repo plan`), [Agent skill](../.agents/skills/whalerein-repo/SKILL.md), module rules in the nearest `AGENTS.md`, [commit rules](commits.md), [pull request rules](pull-requests.md) |
 | Validation | [Testing policy](testing.md), [integration environment](../tests/integration/README.md) |
-| iOS client | [Architecture](architecture/ios.md), [build, test plans and limits](ios.md) |
+| iOS client | [Architecture](architecture/ios.md), [build, test plans and limits](ios.md), [behavior and contracts](ios-behavior.md) |
 | Troubleshooting | [Failure diagnosis](troubleshooting.md) |
 | Security | [Trust, credentials, revocation](security.md) |
 | Protocol | [Binding layout](../proto/README.md), [wire contract](../proto/v1/WIRE.md), [protocol integration cases](../tests/integration/README.md#protocol) |
-| Deployment | [Server](../deploy/README.md), [Host](../host/README.md), [attachment objects](operations/attachments.md), [attachment drills](operations/attachment-drills.md) |
+| Deployment | [Server](../deploy/README.md), [Host](../host/README.md), [operations runbook](operations/access-runbook.md), [attachment objects](operations/attachments.md), [attachment drills](operations/attachment-drills.md) |
 | Brand assets | [Logo, icons, and geometry spec](../assets/brand/README.md) |
 
 - [Live conversation streaming](streaming.md): preview ownership, history budgets and recovery.
