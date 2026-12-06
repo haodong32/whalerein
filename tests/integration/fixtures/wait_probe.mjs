@@ -77,6 +77,27 @@ export function apply(ctx) {
     return output.apply(this, args);
   };
   controller.wait = async function (...args) {
+    if (consume('late-idle')) {
+      const [request, signal] = args;
+      const original = await sessionState.call(this, { sessionId: request.sessionId }, signal);
+      const aborted = () => record('late-aborted');
+      signal.addEventListener('abort', aborted, { once: true });
+      if (signal.aborted) aborted();
+      record('late-entered');
+      try {
+        const deadline = Date.now() + 15_000;
+        // Let this old native invocation return idle even after its abort.
+        // The replacement channel must continue waiting for the real state.
+        while (!existsSync(marker + '.late-release')) {
+          if (Date.now() >= deadline) throw new Error('Late wait fixture was not released');
+          await delay(20, undefined, { signal: stop.signal });
+        }
+        record('late-returned');
+        return { reason: 'idle', state: { ...original, running: false }, output: { records: [] } };
+      } finally {
+        signal.removeEventListener('abort', aborted);
+      }
+    }
     if (consume('maintenance')) {
       const { sessionId } = args[0];
       const agent = ctx.agents.get(sessionId);

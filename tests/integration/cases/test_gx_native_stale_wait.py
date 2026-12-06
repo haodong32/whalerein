@@ -1,63 +1,57 @@
 """GX-04 stale observation after an encrypted channel replacement."""
 
 import json
-import os
 import subprocess
 import time
-from pathlib import Path
 
 import pytest
+
 from environment import ROOT, wait
 
 pytestmark = pytest.mark.__getattr__("native-dsh")
 
 
-def test_gx04_native_stale_wait_does_not_complete_new_channel(scenario, paired_device):
-    """A deliberately late old-channel idle cannot end a new-channel wait while native work runs."""
-    def stage(value, **fields):
-        Path("/reports/gx04-stale-wait.json").write_text(json.dumps({"stage":value, **fields}))
-    stage("enable")
-    assert scenario.request("test-enable-gx")["enabled"]
-    session = scenario.create()
-    paired_device.sessions(scenario.host)
+@pytest.mark.source_wait_probe
+def test_gx04_native_stale_wait_does_not_complete_new_channel(rust_scenario, rust_paired_device, rust_session_id):
+    """A late native idle result from the old channel cannot complete the replacement wait."""
+    scenario, device, session = rust_scenario, rust_paired_device, rust_session_id
+    native = scenario.only_native_session()
+    probe = scenario.directory / "source" / "wait-probe"
+    release = probe.with_suffix(".late-release")
     scenario.model.plan(hold=True)
-    scenario.request("start", sessionId=session)
+    device.send_confirmed(session, "synthetic stale wait", delivery="start-if-idle")
     assert scenario.model.started.wait(timeout=15)
-    assert scenario.request("gx-arm-stale-wait")["armed"]
-    process = subprocess.Popen(paired_device.args("session", 'wait', session, "--timeout", "12"), cwd=ROOT, env=paired_device.env(), stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+    probe.with_suffix(".late-idle").touch(exist_ok=False)
+    process = subprocess.Popen(
+        device.args("session", "wait", session, "--timeout", "12", "--fail-on-timeout"),
+        cwd=ROOT, env=device.env(), stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+    )
     started = time.monotonic()
     try:
-        stage("await-entry")
-        wait(lambda: scenario.request("gx-stale-wait-status")["entered"], timeout=10)
-        stage("replace-channel")
-        assert scenario.request("gx-close-stale-wait-channel")["closed"]
-        wait(lambda: scenario.request("gx-stale-wait-status")["aborted"], timeout=10)
-        assert scenario.request("gx-release-stale-wait")["released"]
-        wait(lambda: scenario.request("gx-stale-wait-status")["lateReturned"], timeout=5)
-        time.sleep(0.2)
-        alive = process.poll() is None
-        native_running = scenario.request("state",sessionId=session)["running"]
-        stage("late-returned", process_alive=alive, native_running=native_running, elapsed_seconds=round(time.monotonic()-started,3))
-        if not alive:
-            early_output, _ = process.communicate(timeout=5)
-            try:
-                early = json.loads(early_output)
-                stage("early-exit", exit=process.returncode, error_code=early.get("error",{}).get("code"), reason=early.get("data",{}).get("reason"), elapsed_seconds=round(time.monotonic()-started,3))
-            except ValueError:
-                stage("early-exit", exit=process.returncode, error_code="invalid-json", elapsed_seconds=round(time.monotonic()-started,3))
-        assert alive and native_running
+        wait(probe.with_suffix(".late-entered").is_file, timeout=6, process=scenario.source_process)
+        original, = scenario.owner("active_waits")
+        scenario.owner("close_wait_channel")
+        wait(probe.with_suffix(".late-aborted").is_file, timeout=5, process=scenario.source_process)
+
+        def replacement():
+            active = scenario.owner("active_waits")
+            return len(active) == 1 and active[0]["channel"] != original["channel"]
+
+        wait(replacement, timeout=6, process=scenario.plugin)
+        release.touch(exist_ok=False)
+        wait(probe.with_suffix(".late-returned").is_file, timeout=5, process=scenario.source_process)
+        with pytest.raises(subprocess.TimeoutExpired):
+            process.wait(timeout=0.3)
+        assert replacement()
+        assert scenario.request("session.state", session_id=native)["state"]["running"]
         scenario.model.release.set()
-        output, _ = process.communicate(timeout=15)
-        result = json.loads(output)
-        elapsed = time.monotonic() - started
-        stage("complete", exit=process.returncode, reason=result.get("data",{}).get("reason"), elapsed_seconds=round(elapsed,3))
-        assert process.returncode == 0 and result["data"]["reason"] == "idle"
-        assert elapsed < 15 and scenario.model.calls == 1
-        stage("done")
+        stdout, _ = process.communicate(timeout=13)
+        assert process.returncode == 0
+        assert json.loads(stdout)["data"]["reason"] == "idle"
+        assert time.monotonic() - started < 15 and scenario.model.calls == 1
     finally:
+        release.touch(exist_ok=True)
         scenario.model.release.set()
-        try: scenario.request("gx-reset-stale-wait")
-        except RuntimeError: pass
         if process.poll() is None:
             process.kill()
             process.communicate(timeout=5)

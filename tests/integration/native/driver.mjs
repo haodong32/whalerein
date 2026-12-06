@@ -46,7 +46,6 @@ export function apply(ctx) {
     let gxHeldNativeOperation = null
     let gxHeldQuestion = null
     let gxHeldContinued = null
-    let gxStaleWait = null
     let replayCommitCounter
     let deliveryPromptReplacement = null
     let deliveryServiceReplacement = null
@@ -281,42 +280,6 @@ export function apply(ctx) {
             // without weakening that production gate.
             adapter.supportedDeliveryModes = () => adapter.deliveryModes
             return {enabled:true}
-          }
-          if (method === 'gx-arm-stale-wait') {
-            if (gxStaleWait) throw new Error('stale wait already armed')
-            const controller = ctx.sessionController, original = controller.wait, release = Promise.withResolvers()
-            const state = {calls:0,entered:false,aborted:false,lateReturned:false,controller,original,release}
-            gxStaleWait = state
-            controller.wait = async function(request, nativeSignal) {
-              state.calls++
-              if (state.calls > 1) return original.call(controller,request,nativeSignal)
-              state.channelId = host().security.listChannels().at(-1)?.channelId
-              state.entered = true
-              nativeSignal.addEventListener('abort', () => { state.aborted = true }, {once:true})
-              if (nativeSignal.aborted) state.aborted = true
-              await release.promise
-              state.lateReturned = true
-              return {reason:'idle',state:{active:true,running:false,queue:[],pendingInput:[]}}
-            }
-            return {armed:true}
-          }
-          if (method === 'gx-stale-wait-status') return {entered:gxStaleWait?.entered === true, aborted:gxStaleWait?.aborted === true, lateReturned:gxStaleWait?.lateReturned === true, calls:gxStaleWait?.calls ?? 0}
-          if (method === 'gx-close-stale-wait-channel') {
-            if (!gxStaleWait?.channelId) throw new Error('stale wait channel missing')
-            host().security.closeChannel(gxStaleWait.channelId)
-            return {closed:true}
-          }
-          if (method === 'gx-release-stale-wait') {
-            if (!gxStaleWait) throw new Error('stale wait not armed')
-            gxStaleWait.release.resolve()
-            return {released:true}
-          }
-          if (method === 'gx-reset-stale-wait') {
-            if (gxStaleWait) {
-              const state = gxStaleWait; gxStaleWait = null
-              state.release.resolve(); state.controller.wait = state.original
-            }
-            return {reset:true}
           }
           if (method === 'gx-hold-continued-answer') {
             if (gxHeldContinued) throw new Error('continued answer already held')
