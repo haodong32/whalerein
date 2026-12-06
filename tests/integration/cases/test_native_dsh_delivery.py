@@ -2,6 +2,7 @@
 
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
+from threading import Barrier
 import json
 import subprocess
 import time
@@ -9,6 +10,7 @@ import time
 import pytest
 
 from environment import wait
+from native_queue_helpers import held_native_queue
 
 from _native_dsh_support import events
 
@@ -127,54 +129,50 @@ def test_native_start_if_idle_after_local_start_race(scenario, paired_device):
     scenario.wait_idle(session, assistant_count=2)
 
 
-def test_native_pending_queue_source(scenario):
-    """A live native inbox can be passively read, edited and withdrawn; cold state is unavailable."""
-    session = scenario.create()
-    scenario.model.plan(hold=True)
-    scenario.request("start", sessionId=session)
-    assert scenario.model.started.wait(timeout=15)
-    scenario.request("queue-add", sessionId=session)
-    first = scenario.request("queue-read", sessionId=session)
-    assert first["available"] and first["running"] and len(first["items"]) == 1
-    identity = first["items"][0]["id"]
-    assert first["items"][0]["placement"] == "QUEUED"
-    assert set(first["items"][0]["actions"]) == {"EDIT", "REMOVE", "PROMOTE"}
-    assert scenario.request("queue-edit", sessionId=session)["id"] == identity
-    changed = scenario.request("queue-read", sessionId=session)
-    assert changed["items"][0]["id"] == identity and changed["items"][0]["fixtureText"]
-    assert scenario.request("queue-promote", sessionId=session)["id"] == identity
-    promoted = scenario.request("queue-read", sessionId=session)
-    assert len(promoted["items"]) == 1 and promoted["items"][0]["id"] == identity
-    assert promoted["items"][0]["placement"] == "STEERING"
-    assert scenario.request("queue-remove", sessionId=session)["id"] == identity
-    assert not scenario.request("queue-read", sessionId=session)["items"]
-    scenario.model.release.set()
-    scenario.wait_idle(session)
-    scenario.native.close()
-    scenario.start_native()
-    assert scenario.request("queue-read", sessionId=session)["available"] is False
+def test_native_pending_queue_source(rust_scenario, rust_paired_device, rust_session_id):
+    """A live native inbox can be read, edited and withdrawn. A cold queue is unavailable."""
+    scenario, device, session = rust_scenario, rust_paired_device, rust_session_id
+    with held_native_queue(scenario, device, session, "synthetic queued item") as (native, [first]):
+        identity = first["id"]
+        assert first["placement"] == "queued"
+        [advertised] = device.call("session", "queue", "list", session)["items"]
+        assert advertised["item_id"] == identity
+        assert set(advertised["actions"]) == {"EDIT", "REMOVE", "PROMOTE"}
+
+        edit = scenario.request("queue.update", session_id=native, item_id=identity, op="edit", content="replacement fixture")
+        assert edit["outcome"] == "accepted"
+        [changed] = edit["items"]
+        assert changed["id"] == identity and changed["content"] == [{"type": "text", "text": "replacement fixture"}]
+        promoted = scenario.request("queue.update", session_id=native, item_id=identity, op="promote")
+        assert promoted["outcome"] == "accepted"
+        [item] = promoted["items"]
+        assert item["id"] == identity and item["placement"] == "steering"
+        removed = scenario.request("queue.update", session_id=native, item_id=identity, op="remove")
+        assert removed["outcome"] == "accepted" and removed["items"] == []
+    scenario.wait_for_idle(native)
+    scenario.restart_source()
+    assert scenario.request("session.state", session_id=native)["state"]["queue"] is None
+    queue = device.call("session", "queue", "list", session)
+    assert not queue["available"] and queue["items"] == []
 
 
-def test_native_pending_queue_remote(scenario, paired_device):
-    """An isolated native inbox accepts explicitly gated CLI reads and mutations through encryption."""
-    session = scenario.create()
-    scenario.model.plan(hold=True)
-    scenario.request("start", sessionId=session)
-    assert scenario.model.started.wait(timeout=15)
-    scenario.request("queue-add", sessionId=session)
-    # This fixture-only toggle is not part of the production configuration.
-    assert scenario.request("queue-read", sessionId=session)["available"]
-    paired_device.sessions(scenario.host)
-    initial = paired_device.call("session", "queue", "list", "--session", session)
-    assert initial["available"] and len(initial["items"]) == 1
-    identity = initial["items"][0]["item_id"]
-    edited = paired_device.call("session", "queue", "edit", "--session", session, "--item", identity, "replacement fixture")
-    assert edited["command"]["status"] == "succeeded" and edited["refresh"] == "current"
-    assert scenario.request("queue-read", sessionId=session)["items"][0]["fixtureText"]
-    removed = paired_device.call("session", "queue", "remove", "--session", session, "--item", identity)
-    assert removed["command"]["status"] == "succeeded"
-    assert not scenario.request("queue-read", sessionId=session)["items"]
-    scenario.model.release.set()
+def test_native_pending_queue_remote(rust_scenario, rust_paired_device, rust_session_id):
+    """CLI reads and mutations reach the live native inbox over the encrypted path."""
+    scenario, device, session = rust_scenario, rust_paired_device, rust_session_id
+    with held_native_queue(scenario, device, session, "synthetic queued item") as (native, [source]):
+        initial = device.call("session", "queue", "list", session)
+        assert initial["available"]
+        [item] = initial["items"]
+        identity = item["item_id"]
+        assert identity == source["id"]
+        edited = device.call("session", "queue", "edit", session, "--item", identity, "replacement fixture")
+        assert edited["command"]["status"] == "succeeded" and edited["refresh"] == "current"
+        [current] = scenario.request("queue.read", session_id=native)["items"]
+        assert current["id"] == identity
+        assert current["content"] == [{"type": "text", "text": "replacement fixture"}]
+        removed = device.call("session", "queue", "remove", session, "--item", identity)
+        assert removed["command"]["status"] == "succeeded"
+        assert scenario.request("queue.read", session_id=native)["items"] == []
 
 
 def test_native_pending_queue_attachment_replacement(scenario):
@@ -200,38 +198,33 @@ def test_native_pending_queue_attachment_replacement(scenario):
     scenario.model.release.set()
 
 
-def test_native_pending_queue_concurrent_mutations(scenario, paired_device):
-    """Concurrent remote edits follow DSH order; removal never recreates a consumed item."""
-    from concurrent.futures import ThreadPoolExecutor
-    from environment import Device, http
-
-    other_dir = scenario.directory / "queue-second-device"
-    other_dir.mkdir()
-    other = Device(other_dir)
-    invitation = scenario.create_invitation()
-    other.pair(invitation["pairingUri"])
-    session = scenario.create()
-    scenario.model.plan(hold=True)
-    scenario.request("start", sessionId=session)
-    assert scenario.model.started.wait(timeout=15)
-    scenario.request("queue-add", sessionId=session)
-    assert scenario.request("queue-read", sessionId=session)["available"]
-    paired_device.sessions(scenario.host)
+def test_native_pending_queue_concurrent_mutations(rust_scenario, rust_paired_device, rust_session_id):
+    """Concurrent edits both succeed in native order. An edit cannot recreate a removed item."""
+    scenario, device, session = rust_scenario, rust_paired_device, rust_session_id
+    other = scenario.pair("queue-second-device")
     other.sessions(scenario.host)
-    item = paired_device.call("session", "queue", "list", "--session", session)["items"][0]["item_id"]
-    with ThreadPoolExecutor(max_workers=2) as executor:
-        edits = [executor.submit(device.invoke, "session", "queue", "edit", "--session", session, "--item", item, value, success=False) for device, value in ((paired_device, "edit first fixture"), (other, "edit second fixture"))]
-        results = [future.result() for future in edits]
-    assert all(code == 0 for code, _ in results)
-    current = paired_device.call("session", "queue", "list", "--session", session)
-    assert len(current["items"]) == 1 and current["items"][0]["item_id"] == item
-    final_text = current["items"][0]["blocks"][0]["text"]
-    assert final_text in ("edit first fixture", "edit second fixture")
-    assert paired_device.call("session", "queue", "remove", "--session", session, "--item", item)["command"]["status"] == "succeeded"
-    code, results = paired_device.invoke("session", "queue", "edit", "--session", session, "--item", item, "late fixture", success=False)
-    assert code != 0 and results[-1]["error"]["code"] == "not_found"
-    assert paired_device.call("session", "queue", "list", "--session", session)["items"] == []
-    scenario.model.release.set()
+    with held_native_queue(scenario, device, session, "synthetic queue contender") as (native, [item]):
+        identity = item["id"]
+        args = ("session", "queue", "edit", session, "--item", identity)
+        texts = ("first fixture edit", "second fixture edit")
+        barrier = Barrier(2, timeout=10)
+
+        def edit(contender, text):
+            barrier.wait()
+            return contender.call(*args, text)["command"]["status"]
+
+        with ThreadPoolExecutor(max_workers=2) as executor:
+            results = [executor.submit(edit, contender, text) for contender, text in zip((device, other), texts, strict=True)]
+            assert [result.result() for result in results] == ["succeeded", "succeeded"]
+        [current] = device.call("session", "queue", "list", session)["items"]
+        [observed] = scenario.request("queue.read", session_id=native)["items"]
+        assert current["item_id"] == observed["id"] == identity
+        assert current["blocks"][0]["text"] == observed["content"][0]["text"]
+        assert observed["content"][0]["text"] in texts
+        assert device.call("session", "queue", "remove", session, "--item", identity)["command"]["status"] == "succeeded"
+        code, values = device.invoke(*args, "late fixture edit", success=False)
+        assert code == 3 and values[-1]["error"]["code"] == "not_found"
+        assert scenario.request("queue.read", session_id=native)["items"] == []
 
 
 def test_native_pending_queue_local_remote_race(scenario, paired_device):
@@ -256,68 +249,58 @@ def test_native_pending_queue_local_remote_race(scenario, paired_device):
     scenario.model.release.set()
 
 
-def test_native_queue_replay_and_digest(scenario, paired_device):
-    """A replayed queue edit does not overwrite a later native edit; changed digest is rejected."""
-    session = scenario.create()
-    scenario.model.plan(hold=True)
-    scenario.request("start", sessionId=session)
-    assert scenario.model.started.wait(timeout=15)
-    scenario.request("queue-add", sessionId=session)
-    assert scenario.request("queue-read", sessionId=session)["available"]
-    paired_device.sessions(scenario.host)
-    item = paired_device.call("session", "queue", "list", "--session", session)["items"][0]["item_id"]
-    receipt = paired_device.call("session", "queue", "edit", "--session", session, "--item", item, "replacement fixture")
-    assert receipt["command"]["status"] == "succeeded"
-    assert scenario.request("queue-edit-direct", sessionId=session, itemId=item)["accepted"]
-    status, replay = scenario.replay_command(paired_device)
-    assert status in (200, 202) and replay["commandId"] == receipt["command"]["command_id"]
-    assert scenario.request("queue-read", sessionId=session)["items"][0]["laterText"]
-    status, conflict = scenario.replay_command(paired_device, changed=True, include_conflict_code=True)
-    assert status == 409 and conflict["code"] == "payload_digest_mismatch"
-    assert scenario.request("queue-read", sessionId=session)["items"][0]["laterText"]
-    scenario.model.release.set()
+def test_native_queue_replay_and_digest(rust_scenario, rust_paired_device, rust_session_id):
+    """A replay cannot overwrite a later local edit. A changed digest is rejected."""
+    scenario, device, session = rust_scenario, rust_paired_device, rust_session_id
+    with held_native_queue(scenario, device, session, "synthetic queued item") as (native, [item]):
+        identity = item["id"]
+        receipt = device.call("session", "queue", "edit", session, "--item", identity, "first fixture edit")
+        assert receipt["command"]["status"] == "succeeded"
+        later = scenario.request(
+            "queue.update", session_id=native, item_id=identity, op="edit", content="later fixture edit",
+        )
+        assert later["outcome"] == "accepted"
+        expected = later["items"]
+        assert expected[0]["content"] == [{"type": "text", "text": "later fixture edit"}]
+        status, replay = scenario.replay_command(device)
+        assert status in (200, 202) and replay["commandId"] == receipt["command"]["command_id"]
+        assert scenario.request("queue.read", session_id=native)["items"] == expected
+        status, conflict = scenario.replay_command(device, changed=True, include_conflict_code=True)
+        assert status == 409 and conflict["code"] == "payload_digest_mismatch"
+        assert scenario.request("queue.read", session_id=native)["items"] == expected
 
 
-def test_native_queue_revocation(scenario, paired_device):
-    """Revocation prevents queue read and mutation, leaving the native pending item unchanged."""
-    session = scenario.create()
-    scenario.model.plan(hold=True)
-    scenario.request("start", sessionId=session)
-    assert scenario.model.started.wait(timeout=15)
-    scenario.request("queue-add", sessionId=session)
-    native = scenario.request("queue-read", sessionId=session)
-    assert native["available"] and len(native["items"]) == 1
-    item = native["items"][0]["id"]
-    paired_device.sessions(scenario.host)
-    assert paired_device.call("session", "queue", "list", "--session", session)["items"][0]["item_id"] == item
-    paired_device.revoke()
-    read_code, _ = paired_device.invoke("session", "queue", "list", "--session", session, success=False)
-    edit_code, _ = paired_device.invoke("session", "queue", "remove", "--session", session, "--item", item, success=False)
-    assert read_code != 0 and edit_code != 0
-    assert scenario.request("queue-read", sessionId=session)["items"][0]["id"] == item
-    scenario.model.release.set()
+def test_native_queue_revocation(rust_scenario, rust_paired_device, rust_session_id):
+    """Revocation blocks reads and mutation while leaving native pending work unchanged."""
+    scenario, device, session = rust_scenario, rust_paired_device, rust_session_id
+    with held_native_queue(scenario, device, session, "synthetic queued item") as (native, source):
+        [item] = device.call("session", "queue", "list", session)["items"]
+        assert item["item_id"] == source[0]["id"]
+        device.revoke()
+        wait(device.cli_access_denied, timeout=25)
+        read_code, _ = device.invoke("session", "queue", "list", session, success=False)
+        update_code, _ = device.invoke("session", "queue", "remove", session, "--item", item["item_id"], success=False)
+        assert read_code != 0 and update_code != 0
+        assert scenario.request("queue.read", session_id=native)["items"] == source
 
 
-def test_native_queue_consumed_item_cannot_return(scenario, paired_device):
-    """Once DSH asynchronously consumes a queued turn, a late remote edit cannot recreate it."""
-    session = scenario.create()
-    scenario.model.plan(hold=True)
-    scenario.request("start", sessionId=session)
-    assert scenario.model.started.wait(timeout=15)
-    scenario.request("queue-add", sessionId=session)
-    initial = scenario.request("queue-read", sessionId=session)
-    item = initial["items"][0]["id"]
-    paired_device.sessions(scenario.host)
-    scenario.model.release.set()
-    scenario.wait_idle(session, assistant_count=2)
-    before = scenario.request("events", sessionId=session)["types"].count("user/message")
-    assert before >= 2
-    code, result = paired_device.invoke("session", "queue", "edit", "--session", session, "--item", item, "late fixture", success=False)
-    assert code != 0 and result[-1]["error"]["code"] == "not_found"
-    code, result = paired_device.invoke("session", "queue", "remove", "--session", session, "--item", item, success=False)
-    assert code != 0 and result[-1]["error"]["code"] == "not_found"
-    assert scenario.request("events", sessionId=session)["types"].count("user/message") == before
-    assert paired_device.call("session", "queue", "list", "--session", session)["items"] == []
+def test_native_queue_consumed_item_cannot_return(rust_scenario, rust_paired_device, rust_session_id):
+    """Once DSH consumes a queued turn, a late remote mutation cannot recreate it."""
+    scenario, device, session = rust_scenario, rust_paired_device, rust_session_id
+    with held_native_queue(scenario, device, session, "synthetic queued second turn") as (native, [item]):
+        identity = item["id"]
+    scenario.wait_for_assistant(native, count=2)
+    scenario.wait_for_idle(native)
+    before = scenario.request("session.history", session_id=native)["head_seq"]
+    commands = (
+        ("edit", session, "--item", identity, "late fixture edit"),
+        ("remove", session, "--item", identity),
+    )
+    for args in commands:
+        code, values = device.invoke("session", "queue", *args, success=False)
+        assert code == 3 and values[-1]["error"]["code"] == "not_found"
+    assert scenario.request("session.history", session_id=native)["head_seq"] == before
+    assert device.call("session", "queue", "list", session)["items"] == []
 
 
 def test_native_queue_interrupt_retention(scenario, paired_device):
@@ -464,71 +447,53 @@ def test_native_delivery_completion_race(scenario, paired_device, mode):
     assert scenario.model.calls == 2
 
 
-def test_native_queue_cold_reconnect_and_receipt_recovery(scenario, paired_device):
-    """After DSH restart, cold queue is unavailable and a confirmed receipt is never replayed."""
-    session = scenario.create()
-    scenario.model.plan(hold=True)
-    scenario.request("start", sessionId=session)
-    assert scenario.model.started.wait(timeout=15)
-    scenario.request("queue-add", sessionId=session)
-    source = scenario.request("queue-read", sessionId=session)
-    item = source["items"][0]["id"]
-    paired_device.sessions(scenario.host)
-    receipt = paired_device.call("session", "queue", "edit", "--session", session, "--item", item, "replacement fixture")
-    assert receipt["command"]["status"] == "succeeded"
-    calls = scenario.model.calls
-    scenario.native.close()
-    scenario.start_native()
-    source = scenario.request("queue-read", sessionId=session)
-    assert not source["available"]
-    paired_device.sessions(scenario.host)
-    current = paired_device.call("session", "queue", "list", "--session", session)
-    assert not current["available"] and current["items"] == []
-    status, replay = scenario.replay_command(paired_device)
-    assert status in (200, 202) and replay["commandId"] == receipt["command"]["command_id"]
-    assert not scenario.request("queue-read", sessionId=session)["available"]
-    assert scenario.model.calls == calls
-    scenario.model.release.set()
+def test_native_queue_cold_reconnect_and_receipt_recovery(rust_scenario, rust_paired_device, rust_session_id):
+    """A DSH restart makes the queue cold without replaying a confirmed receipt."""
+    scenario, device, session = rust_scenario, rust_paired_device, rust_session_id
+    with held_native_queue(scenario, device, session, "synthetic queued item") as (native, [item]):
+        receipt = device.call("session", "queue", "edit", session, "--item", item["id"], "replacement fixture")
+        assert receipt["command"]["status"] == "succeeded"
+        calls = scenario.model.calls
+        scenario.restart_source()
+        assert scenario.request("session.state", session_id=native)["state"]["queue"] is None
+        current = device.call("session", "queue", "list", session)
+        assert not current["available"] and current["items"] == []
+        status, replay = scenario.replay_command(device)
+        assert status in (200, 202) and replay["commandId"] == receipt["command"]["command_id"]
+        assert scenario.request("session.state", session_id=native)["state"]["queue"] is None
+        assert scenario.model.calls == calls
 
 
-def test_native_queue_invalid_edit_preserves_item(scenario, paired_device):
-    """Whitespace and non-text queue replacements are rejected without changing source work."""
-    session = scenario.create()
-    scenario.model.plan(hold=True)
-    scenario.request("start", sessionId=session)
-    assert scenario.model.started.wait(timeout=15)
-    scenario.request("queue-add", sessionId=session)
-    source = scenario.request("queue-read", sessionId=session)
-    item = source["items"][0]["id"]
-    paired_device.sessions(scenario.host)
-    code, outcome = paired_device.invoke("session", "queue", "edit", "--session", session, "--item", item, "  ", success=False)
-    assert code != 0 and outcome[-1]["error"]["code"] == "invalid_argument"
-    assert scenario.request("queue-invalid-nontext", sessionId=session, itemId=item)["rejected"]
-    after = scenario.request("queue-read", sessionId=session)
-    assert len(after["items"]) == 1 and after["items"][0]["id"] == item
-    scenario.model.release.set()
+def test_native_queue_invalid_edit_preserves_item(rust_scenario, rust_paired_device, rust_session_id):
+    """Whitespace and non-text queue replacements leave pending native work unchanged."""
+    scenario, device, session = rust_scenario, rust_paired_device, rust_session_id
+    with held_native_queue(scenario, device, session, "synthetic queued item") as (native, source):
+        identity = source[0]["id"]
+        code, values = device.invoke("session", "queue", "edit", session, "--item", identity, "  ", success=False)
+        assert code == 2 and values[-1]["error"]["code"] == "invalid_argument"
+        with pytest.raises(subprocess.CalledProcessError) as failure:
+            scenario.request(
+                "queue.update", session_id=native, item_id=identity, op="edit",
+                content=[{"type": "image", "mediaType": "image/png", "data": "AA=="}],
+            )
+        assert "probe failed: -32602 " in failure.value.stderr
+        assert scenario.request("queue.read", session_id=native)["items"] == source
 
 
-def test_native_queue_capability_open_by_default(scenario, paired_device):
-    """Queue reads and mutations are available to the CLI without a test-only capability switch."""
-    session = scenario.create()
-    scenario.model.plan(hold=True)
-    scenario.request("start", sessionId=session)
-    assert scenario.model.started.wait(timeout=15)
-    scenario.request("queue-add", sessionId=session)
-    ids = scenario.request("queue-native-ids", sessionId=session)["ids"]
-    assert len(ids) == 1
-    paired_device.sessions(scenario.host)
-    listed = paired_device.call("session", "queue", "list", "--session", session)
-    assert listed["available"] and listed["items"][0]["item_id"] == ids[0]
-    edited = paired_device.call("session", "queue", "edit", "--session", session, "--item", ids[0], "replacement fixture")
-    assert edited["command"]["status"] == "succeeded"
-    after_edit = scenario.request("queue-native-ids", sessionId=session)["ids"]
-    assert after_edit == ids
-    removed = paired_device.call("session", "queue", "remove", "--session", session, "--item", ids[0])
-    assert removed["command"]["status"] == "succeeded"
-    assert scenario.request("queue-native-ids", sessionId=session)["ids"] == []
-    scenario.model.release.set()
+def test_native_queue_capability_open_by_default(rust_scenario, rust_paired_device, rust_session_id):
+    """Queue reads and mutations work with the default App Server capabilities."""
+    scenario, device, session = rust_scenario, rust_paired_device, rust_session_id
+    with held_native_queue(scenario, device, session, "synthetic queued item") as (native, [item]):
+        identity = item["id"]
+        listed = device.call("session", "queue", "list", session)
+        assert listed["available"]
+        assert [entry["item_id"] for entry in listed["items"]] == [identity]
+        edited = device.call("session", "queue", "edit", session, "--item", identity, "replacement fixture")
+        assert edited["command"]["status"] == "succeeded"
+        assert [entry["id"] for entry in scenario.request("queue.read", session_id=native)["items"]] == [identity]
+        removed = device.call("session", "queue", "remove", session, "--item", identity)
+        assert removed["command"]["status"] == "succeeded"
+        assert scenario.request("queue.read", session_id=native)["items"] == []
 
 
 def test_native_queue_promote_after_remove_failure_is_unknown(scenario, paired_device):

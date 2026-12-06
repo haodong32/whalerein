@@ -3,7 +3,7 @@
 mod question_content;
 
 use std::collections::HashMap;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, Weak};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use async_trait::async_trait;
@@ -36,12 +36,15 @@ use crate::protocol::{
 };
 use crate::transport::{RpcFailure, Transport};
 
+type QueueUpdateLock = tokio::sync::Mutex<()>;
+
 pub struct DshConnection {
     identity: InstanceIdentity,
     capabilities: CapabilitySet,
     hello: Initialize,
     rpc: Arc<Transport>,
     attachments: Mutex<HashMap<String, Attachment>>,
+    queue_updates: Mutex<HashMap<String, Weak<QueueUpdateLock>>>,
 }
 
 /// Dropping a Host command at its deadline must release the native claim
@@ -142,6 +145,7 @@ impl DshConnection {
             hello: instance.hello,
             rpc: instance.rpc,
             attachments: Mutex::new(HashMap::new()),
+            queue_updates: Mutex::default(),
         }
     }
 
@@ -304,6 +308,22 @@ impl DshConnection {
         op: &str,
         content: Option<String>,
     ) -> Result<ExecutionOutcome, AdapterError> {
+        // Keep one Host mutation at a time between the native version read
+        // and its guarded update. A separate DSH client can still invalidate
+        // that version, so the source CAS remains necessary.
+        let operation = {
+            let mut pending = self.queue_updates.lock().unwrap();
+            pending.retain(|_, lock| lock.strong_count() > 0);
+            pending
+                .get(&session.0)
+                .and_then(Weak::upgrade)
+                .unwrap_or_else(|| {
+                    let lock = Arc::new(QueueUpdateLock::new(()));
+                    pending.insert(session.0.clone(), Arc::downgrade(&lock));
+                    lock
+                })
+        };
+        let _guard = operation.lock().await;
         let queue: Queue = self
             .call("queue.read", json!({"session_id": session.0}))
             .await?;
