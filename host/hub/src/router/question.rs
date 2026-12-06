@@ -50,6 +50,7 @@ impl Drop for OpenAnswer<'_> {
 
 pub(crate) struct RoutedQuestionInventory {
     authority: String,
+    grant: String,
     scope: QuestionScope,
     pub inventory: NativeQuestionInventory,
 }
@@ -97,6 +98,21 @@ impl RoutedQuestionInventory {
 
     pub fn batch_id(&self, batch: &NativeQuestionBatch) -> PublicQuestionId {
         self.scope.batch_id(&self.authority, batch)
+    }
+
+    pub fn cursor_scope(&self) -> [u8; 32] {
+        let mut scope = Sha256::new();
+        for field in [
+            self.authority.as_str(),
+            self.grant.as_str(),
+            self.scope.instance.as_str(),
+            self.scope.incarnation.as_str(),
+            self.scope.session.as_str(),
+        ] {
+            scope.update((field.len() as u64).to_be_bytes());
+            scope.update(field.as_bytes());
+        }
+        scope.finalize().into()
     }
 }
 
@@ -182,6 +198,7 @@ impl Hub {
         )?;
         Ok(Some(RoutedQuestionInventory {
             authority,
+            grant: grant.grant_id,
             scope: QuestionScope::new(id.clone(), &instance),
             inventory,
         }))

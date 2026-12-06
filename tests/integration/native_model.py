@@ -11,6 +11,8 @@ class Model:
         self.hold_before_output = False
         self.question_release = threading.Event()
         self.question_release.set()
+        self.question_prompt = "Fixture question"
+        self.tool_call_id = "native-fixture-call"
         self.calls = 0
         self.epoch = 0
         self.bulk_calls = 120
@@ -240,7 +242,7 @@ class Model:
                             index=0,
                             content_block={
                                 "type": "tool_use",
-                                "id": "native-fixture-call",
+                                "id": owner.tool_call_id,
                                 "name": "ask_user_question" if question else "native_fixture",
                                 "input": {},
                             },
@@ -249,7 +251,7 @@ class Model:
                             "content_block_delta",
                             index=0,
                             delta={"type": "input_json_delta", "partial_json": json.dumps({
-                                "questions": ([{"id": "q1", "question": "Fixture question", "multi_select": True, "options": [{"label": "A"}, {"label": "B"}]}, {"id": "q2", "question": "Second fixture", "options": [{"label": "Yes"}, {"label": "No"}]}] if kind == "question-multiple" else [{"id": "q1", "question": "Fixture question", "options": [{"label": "Yes"}, {"label": "No"}]}]),
+                                "questions": ([{"id": "q1", "question": "Fixture question", "multi_select": True, "options": [{"label": "A"}, {"label": "B"}]}, {"id": "q2", "question": "Second fixture", "options": [{"label": "Yes"}, {"label": "No"}]}] if kind == "question-multiple" else [{"id": "q1", "question": owner.question_prompt, "options": [{"label": "Yes"}, {"label": "No"}]}]),
                                 "timeout": {"question-long": 3, "question-held": 60}.get(kind, 1),
                             }) if question else (json.dumps({"note": "fork-synthetic-tool-parameter-b4821"}) if kind == "tool-sensitive" else "{}")},
                         )
@@ -297,9 +299,13 @@ class Model:
         self.thread = threading.Thread(target=self.server.serve_forever, daemon=True)
         self.thread.start()
 
-    def plan(self, kind="text", hold=False, bulk_calls=None, question_gated=False, hold_before_output=False):
+    def plan(self, kind="text", hold=False, bulk_calls=None, question_gated=False,
+             hold_before_output=False, *, question_prompt="Fixture question",
+             tool_call_id="native-fixture-call"):
         self.kind = kind
         self.hold_before_output = hold_before_output
+        self.question_prompt = question_prompt
+        self.tool_call_id = tool_call_id
         self.question_release.clear() if question_gated else self.question_release.set()
         if bulk_calls is not None:
             self.bulk_calls = bulk_calls

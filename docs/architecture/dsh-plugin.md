@@ -104,12 +104,14 @@ participate even without a committed Message, and native question insertion,
 removal, phase/local resolution and root replacement invalidate the inventory.
 A question page certifies the complete inventory it was sampled from and is
 complete only on its final page; the stamp is not answer authority.
-Question list cursors are authenticated by device and session, persist a per-Host
-key in the Host state store, and resume from the last delivered batch identity
-rather than from a whole-snapshot fingerprint. Adding, answering or removing a
-batch between pages therefore changes the continuation point, not the cursor
-validity; a cursor from a lost key generation is reported as `snapshot_required`
-(restart from the first page) instead of a misleading conflict.
+The Host seals question list cursors with a key derived from its durable identity
+and binds each continuation to the grant and source session. Each page skips
+already delivered batch IDs, including when an answer removed the last batch
+from the previous page. If the inventory changes between reads, the new page
+carries the current stamp so a watch can restart its staged read. A cursor from
+an older Host key yields `snapshot_required` and the reader starts from page one.
+The Host keeps each batch whole, dedicating a page to any batch larger than the
+page content target.
 
 Model selection is a session mutation with the same command deadline as queue and
 answer controls. Re-selecting the session's effective model is a no-op at the CLI

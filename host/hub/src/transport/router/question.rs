@@ -1,5 +1,7 @@
 //! Encode passive question views and durable answer receipts.
 
+mod cursor;
+
 use super::*;
 use crate::question::{
     BatchAnswer, BatchAnswerItem, NativeQuestionBatch, NativeQuestionDisplay, NativeQuestionPhase,
@@ -8,8 +10,10 @@ use crate::question::{
 use crate::router::{question_guard, RoutedQuestionInventory};
 use whalerein_proto::{
     QuestionBatch, QuestionDisplay, QuestionIntent, QuestionItem, QuestionLocalizedText,
-    QuestionOption, QuestionPhase, QuestionReceipt, QuestionStamp, QuestionSubject,
+    QuestionOption, QuestionPage, QuestionPhase, QuestionReceipt, QuestionStamp, QuestionSubject,
 };
+
+const QUESTION_PAGE_CONTENT_BYTES: usize = 32 * 1024;
 
 impl HostRouter {
     pub(super) fn cancel_question_answer(
@@ -44,27 +48,17 @@ impl HostRouter {
         request: whalerein_proto::ListQuestions,
     ) -> Result<ResponsePayload, (ErrorCode, String)> {
         let session = parse_session(request.session_id)?;
-        if !request.cursor.is_empty() {
-            return Err((
-                ErrorCode::InvalidArgument,
-                "invalid question continuation".into(),
-            ));
-        }
-        let (stamp, batches) = if let Some(view) = self
+        let page = if let Some(view) = self
             .hub
             .read_question_inventory(device, &session)
             .await
             .map_err(hub_error)?
         {
-            let batches = view
-                .inventory
-                .batches
-                .iter()
-                .map(|batch| native_batch(&view, batch))
-                .collect();
-            let stamp = native_stamp(view.inventory.stamp);
-            (stamp, batches)
+            native_page(&self.identity, &view, &request.cursor)?
         } else {
+            if !request.cursor.is_empty() {
+                return Err(cursor::invalid());
+            }
             let stamp = question_stamp(session.as_str());
             let batches = self
                 .hub
@@ -73,17 +67,15 @@ impl HostRouter {
                 .into_iter()
                 .map(|question| question_batch(question, &stamp))
                 .collect();
-            (stamp, batches)
+            QuestionPage {
+                batches,
+                stamp: Some(stamp),
+                complete: true,
+                ..Default::default()
+            }
         };
         Ok(ResponsePayload {
-            payload: Some(response_payload::Payload::QuestionPage(
-                whalerein_proto::QuestionPage {
-                    batches,
-                    stamp: Some(stamp),
-                    complete: true,
-                    ..Default::default()
-                },
-            )),
+            payload: Some(response_payload::Payload::QuestionPage(page)),
             ..Default::default()
         })
     }
@@ -140,7 +132,7 @@ impl HostRouter {
                 .iter()
                 .find(|item| view.batch_id(item) == id)
                 .ok_or_else(unavailable)?;
-            native_batch(&view, source)
+            native_batch(&view, source, id)
         } else {
             let question = self.hub.question(device, &id).map_err(hub_error)?;
             if question.session != session {
@@ -153,6 +145,41 @@ impl HostRouter {
             ..Default::default()
         })
     }
+}
+
+fn native_page(
+    identity: &HostIdentity,
+    view: &RoutedQuestionInventory,
+    continuation: &str,
+) -> Result<QuestionPage, (ErrorCode, String)> {
+    let scope = view.cursor_scope();
+    let mut delivered = cursor::Delivered::open(identity, &scope, continuation)?;
+    let mut page = QuestionPage {
+        stamp: Some(native_stamp(view.inventory.stamp)),
+        complete: true,
+        ..Default::default()
+    };
+    let mut size = 0;
+    for source in &view.inventory.batches {
+        let id = view.batch_id(source);
+        let mut key = [0; 16];
+        hex::decode_to_slice(id.as_str(), &mut key).expect("valid public question id");
+        if delivered.contains(&key) {
+            continue;
+        }
+        let batch = native_batch(view, source, id);
+        let encoded = prost::encoding::message::encoded_len(1, &batch);
+        // Keep batches whole. A batch larger than the target gets its own page.
+        if size > 0 && size + encoded > QUESTION_PAGE_CONTENT_BYTES {
+            page.next_cursor = delivered.seal(identity, &scope)?;
+            page.complete = false;
+            break;
+        }
+        delivered.insert(key);
+        page.batches.push(batch);
+        size += encoded;
+    }
+    Ok(page)
 }
 
 fn native_stamp(stamp: crate::question::QuestionInventoryStamp) -> QuestionStamp {
@@ -210,7 +237,11 @@ pub(super) fn receipt_payload(result: &serde_json::Value) -> Option<ResponsePayl
     })
 }
 
-fn native_batch(view: &RoutedQuestionInventory, batch: &NativeQuestionBatch) -> QuestionBatch {
+fn native_batch(
+    view: &RoutedQuestionInventory,
+    batch: &NativeQuestionBatch,
+    id: PublicQuestionId,
+) -> QuestionBatch {
     let phase = match batch.phase {
         NativeQuestionPhase::Open => QuestionPhase::QuestionOpen,
         NativeQuestionPhase::Continued => QuestionPhase::QuestionContinued,
@@ -218,7 +249,7 @@ fn native_batch(view: &RoutedQuestionInventory, batch: &NativeQuestionBatch) -> 
     };
     QuestionBatch {
         session_id: view.public_session().as_str().to_owned(),
-        batch_id: view.batch_id(batch).as_str().to_owned(),
+        batch_id: id.as_str().to_owned(),
         source_epoch: batch.source_epoch.clone(),
         version: batch.version,
         digest: question_guard(batch),
