@@ -679,25 +679,33 @@ def test_native_question_two_remote_providers_and_reused_call(scenario, paired_d
         "selected": "Yes", "pending": False}
 
 
-def test_native_question_invalid_remote_answers_do_not_settle(scenario, paired_device):
-    """Invalid question IDs and value types never settle a real native open request."""
-    assert scenario.request("question-enable-remote-fixture")["enabled"]
-    session = scenario.create()
-    assert scenario.request("question-start-remote-fixture", sessionId=session)["started"]
-    batch = paired_device.call("session", "question", "list", "--session", session)["batches"][0]
-    answer = scenario.directory / "invalid-question-answer.json"
-    args = ["session", "question", "answer", "--session", session, "--batch", batch["batch_id"], "--epoch", batch["source_epoch"],
-            "--version", str(batch["version"]), "--digest", batch["digest"], "--phase", batch["phase"], "--input", str(answer)]
-    for answers in [[], [{"id": "other", "selected": []}], [{"id": "q1", "selected": []}, {"id": "q1", "selected": []}],
-                    [{"id": "q1", "selected": [123]}], [{"id": "q1", "selected": [], "custom": 123}]]:
-        answer.write_text(json.dumps({"answers": answers}))
-        code, result = paired_device.invoke(*args, success=False)
-        assert code != 0 and result[-1]["error"]["code"] == "invalid_argument"
-        current = paired_device.call("session", "question", "list", "--session", session)["batches"]
-        assert len(current) == 1 and current[0]["batch_id"] == batch["batch_id"] and current[0]["answerable"]
-    answer.write_text(json.dumps({"answers": [{"id": "q1", "selected": ["Yes"]}]}))
-    assert paired_device.call(*args)["question_receipt"]["phase"] == "QUESTION_SETTLED"
-    assert scenario.request("question-result-remote-fixture", sessionId=session) == {"selected": "Yes", "pending": False}
+@pytest.mark.source_question_probe
+def test_native_question_invalid_remote_answers_do_not_settle(rust_scenario, rust_paired_device, rust_session_id):
+    """Malformed and misaddressed requests leave a real native open question untouched."""
+    scenario, device, session = rust_scenario, rust_paired_device, rust_session_id
+    try:
+        facts = scenario.start_question(device, session, simple_open_prompt(), simple_answer())
+        batch, = device.call("session", "question", "list", session)["batches"]
+        answer = scenario.directory / "invalid-question-answer.json"
+        args = guarded_answer_args(session, batch, answer)
+        for answers in [
+            [],
+            [{"id": "other", "selected": []}],
+            [{"id": "q1", "selected": []}, {"id": "q1", "selected": []}],
+            [{"id": "q1", "selected": [123]}],
+            [{"id": "q1", "selected": [], "custom": 123}],
+        ]:
+            answer.write_text(json.dumps({"answers": answers}))
+            code, result = device.invoke(*args, success=False)
+            assert code != 0 and result[-1]["error"]["code"] == "invalid_argument"
+            current, = device.call("session", "question", "list", session)["batches"]
+            assert current == batch and current["answerable"] and not facts.exists()
+        answer.write_text(json.dumps({"answers": simple_answer()}))
+        assert device.call(*args)["question_receipt"]["phase"] == "QUESTION_SETTLED"
+        wait(facts.is_file, timeout=5)
+        assert json.loads(facts.read_text())["answersMatch"]
+    finally:
+        scenario.model.release.set()
 
 
 @pytest.mark.source_question_probe
