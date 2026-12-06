@@ -250,18 +250,17 @@ def test_native_question_context_probe(rust_scenario, rust_paired_device, rust_s
             return scenario.request("question.list", session_id=native)["items"]
 
         wait(questions, timeout=10)
-        batch, = questions()
+        batch, = device.call("session", "question", "list", rust_session_id)["batches"]
         question, = batch["questions"]
-        assert question["intent"]["kind"] == kind and batch["state"] == "open"
+        assert question["intent"]["kind"] == kind and batch["phase"] == "QUESTION_OPEN"
         assert question["detail"] == "Fixture detail" and question["header"] == "Fixture header"
         assert question["options"][1]["description"] == "Deny fixture"
         if kind == "approval":
             assert question["intent"]["display"]["question"]["en"] == "Fixture display"
-        reply = scenario.request(
-            "question.answer", question_id=batch["question_id"], guard=batch["guard"],
-            answer={"answers": [{"id": question["id"], "selected": ["Deny"]}]},
-        )
-        assert reply["outcome"] == "confirmed"
+        answer = scenario.directory / "context-answer.json"
+        answer.write_text(json.dumps({"answers": [{"id": question["id"], "selected": ["Deny"]}]}))
+        receipt = device.call(*guarded_answer_args(rust_session_id, batch, answer))["question_receipt"]
+        assert receipt["phase"] == "QUESTION_SETTLED"
         facts = source / "question-probe.facts"
         wait(facts.is_file, timeout=5)
         assert json.loads(facts.read_text()) == {"selected": "Deny", "localCalls": 1, "localAborted": 1, "nativeClaims": 0}
