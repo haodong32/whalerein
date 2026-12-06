@@ -39,6 +39,13 @@ with `question.answer` when the server advertises
 `question.answer_admission`. The `reply_queued` outcome confirms that DSH
 queued the complete reply. The question stays in the projection until the
 Agent admits it. Omitting the option retains settlement verification.
+A client can supply an `answer_id` on an open `question.answer`, then send
+`question.abort_answer` with that ID on the same initialized connection.
+This releases that command's native claim and leaves the original question
+available. The `question.list_stamp` capability supplies a collection stamp
+independent of each batch's answer guard. Passing `normalize_admission: true`
+projects native queued replies as non-answerable while preserving the
+underlying continued question.
 
 Set `pendingQueueEnabled: false` to omit queue listing and mutation RPCs
 from the profile's App Server without disabling native queue behavior.

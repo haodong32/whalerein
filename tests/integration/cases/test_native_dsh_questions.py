@@ -746,7 +746,7 @@ def test_native_question_multiple_answers_are_atomic_and_preserve_labels(rust_sc
     values = [{"id": "q2", "selected": ["No"], "custom": "Fixture custom"}, {"id": "q1", "selected": ["C", "A"]}]
     try:
         facts = scenario.start_question(device, session, prompts, values)
-        batch, = device.call("session", "question", "list", "--session", session)["batches"]
+        batch, = device.call("session", "question", "list", session)["batches"]
         assert [(q["id"], q["multi_select"]) for q in batch["questions"]] == [("q1", True), ("q2", False)]
         answer = scenario.directory / "multiple-native-answer.json"
         args = guarded_answer_args(session, batch, answer)
@@ -758,13 +758,13 @@ def test_native_question_multiple_answers_are_atomic_and_preserve_labels(rust_sc
             answer.write_text(json.dumps({"answers": rejected}))
             code, result = device.invoke(*args, success=False)
             assert code != 0 and result[-1]["error"]["code"] == "invalid_argument"
-            current, = device.call("session", "question", "list", "--session", session)["batches"]
+            current, = device.call("session", "question", "list", session)["batches"]
             assert current == batch and not facts.exists()
         answer.write_text(json.dumps({"answers": values}))
         assert device.call(*args)["question_receipt"]["phase"] == "QUESTION_SETTLED"
         wait(facts.is_file, timeout=5)
         assert json.loads(facts.read_text())["answersMatch"]
-        assert device.call("session", "question", "list", "--session", session)["batches"] == []
+        assert device.call("session", "question", "list", session)["batches"] == []
     finally:
         scenario.model.release.set()
 

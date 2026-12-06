@@ -115,6 +115,8 @@ pub struct SyntheticInstanceSpec {
     pub question_inventory: Option<crate::question::NativeQuestionInventory>,
     #[cfg(test)]
     pub question_read_error: Option<fn() -> AdapterError>,
+    #[cfg(test)]
+    pub question_read_unsupported: bool,
     pub model_read: Option<crate::SessionModel>,
     pub wait_state: Option<crate::WaitState>,
     #[cfg(test)]
@@ -144,6 +146,8 @@ impl SyntheticInstanceSpec {
             question_inventory: None,
             #[cfg(test)]
             question_read_error: None,
+            #[cfg(test)]
+            question_read_unsupported: false,
             model_read: None,
             wait_state: None,
             #[cfg(test)]
@@ -816,6 +820,11 @@ impl AgentConnection for SyntheticConnection {
         _session: Option<&NativeSessionId>,
     ) -> Result<Vec<QuestionRequest>, AdapterError> {
         Ok(self.runtime.spec.questions.clone())
+    }
+
+    #[cfg(test)]
+    fn supports_question_inventory(&self) -> bool {
+        !self.runtime.spec.question_read_unsupported
     }
 
     #[cfg(test)]

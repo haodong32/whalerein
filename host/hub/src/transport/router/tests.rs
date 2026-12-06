@@ -7196,6 +7196,19 @@ async fn a_revocation_during_native_question_resolution_prevents_mutation() {
 async fn question_inventory_read_keeps_source_errors_and_scope_distinct() {
     use crate::{AdapterError, HubError, NativeSessionId};
     type ReadFailure = (fn() -> AdapterError, fn(HubError) -> bool);
+    let (hub, router, mut device) = fixture().await;
+    let mut source = question_batch_fixture();
+    source.question_read_unsupported = true;
+    attach_question_fixture(&hub, source).await;
+    establish(&router, &mut device).await;
+    let session =
+        crate::PublicSessionId::from_hex(only_session(&router, &mut device).await).unwrap();
+    let device_id = DeviceId::parse(PHONE).unwrap();
+    assert!(matches!(
+        hub.read_question_inventory(&device_id, &session).await,
+        Err(HubError::Unsupported),
+    ));
+
     let errors: [ReadFailure; 3] = [
         (
             || AdapterError::Unsupported,
