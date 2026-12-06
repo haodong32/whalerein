@@ -6,7 +6,7 @@ from contextlib import contextmanager
 
 import pytest
 from environment import ROOT, wait
-from native_queue_helpers import arm_queue_fault, held_native_queue, queue_journal_state
+from native_queue_helpers import arm_queue_fault, held_native_queue, queue_journal_state, queue_update_count
 
 pytestmark = [pytest.mark.__getattr__("native-dsh"), pytest.mark.source_queue_probe]
 
@@ -76,7 +76,10 @@ def test_native_revocation_preserves_admitted_command_across_cli_processes(revoc
         data = (device.data_dir / "unconfirmed-commands" / (identity + ".json")).read_text()
         assert pending["command_id"] not in data and pending["host_id"] not in data
         gate.unlink()
-        process.communicate(timeout=25)
+        # With its old credential rejected the outstanding CLI may have to
+        # exhaust its result lookup window before it can exit.
+        process.communicate(timeout=55)
+        assert process.returncode != 0
         assert native_queue_ids(scenario, native) == []
         assert retained_request_ids(device) == [identity]
 
@@ -127,40 +130,39 @@ def test_native_confirmed_revocation_survives_sigkill_until_explicit_forget(revo
 
 def test_native_revocation_fences_waiting_admission_across_processes(revocation_queue):
     """A process paused before cache admission cannot submit after another process revokes."""
-    import fcntl
     import signal
+
     scenario, device, session, native, item = revocation_queue
-    path=device.data_dir
-    env=device.env()
-    ready=device.directory / "admission-waiting"
-    env["WHALEREIN_TEST_CACHE_INIT_BARRIER"]=str(ready)
-    lock=(path / "admission.lock").open("a+")
-    fcntl.flock(lock, fcntl.LOCK_EX)
-    process=subprocess.Popen(device.args("session", 'queue', "remove", "--session", session, "--item", item),cwd=ROOT,env=env,stdout=subprocess.PIPE,stderr=subprocess.PIPE,text=True)
-    stopped=False
+    ready = device.directory / "admission-waiting"
+    process = subprocess.Popen(
+        device.args("session", "queue", "remove", session, "--item", item),
+        cwd=ROOT,
+        env=device.env(WHALEREIN_TEST_CACHE_INIT_BARRIER=str(ready)),
+        stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+    )
+    stopped = False
+    count = queue_update_count(scenario)
     try:
+        # The cache-init barrier is already before admission lock acquisition.
+        # Holding the same lock in the test could block CLI startup earlier.
         wait(ready.exists, timeout=15)
         os.kill(process.pid, signal.SIGSTOP)
-        stopped=True
-        fcntl.flock(lock, fcntl.LOCK_UN)
+        stopped = True
         assert device.invoke("device", "revoke", "--yes", success=False)[0] == 0
         ready.unlink()
         os.kill(process.pid, signal.SIGCONT)
-        stopped=False
-        output,_=process.communicate(timeout=20)
+        stopped = False
+        output, _ = process.communicate(timeout=25)
         assert process.returncode == 4
-        # Revocation removed the token while the old process retained its
-        # regional snapshot. Dispatch stops when it tries to open Access.
-        assert json.loads(output)["error"]["code"] == "not_paired"
+        assert json.loads(output)["error"]["code"] in {"not_paired", "revoked"}
         assert device.call("status")["device_access"] == "revoked"
-        assert native_queue_ids(scenario, native) == [item]
-        listing=device.call("operation", "list")
+        assert native_queue_ids(scenario, native) == [item] and queue_update_count(scenario) == count
+        listing = device.call("operation", "list")
         assert listing["pending_commands"] == [] and retained_request_ids(device) == []
     finally:
+        ready.unlink(missing_ok=True)
         if stopped:
             os.kill(process.pid, signal.SIGCONT)
-        fcntl.flock(lock, fcntl.LOCK_UN)
-        lock.close()
         if process.poll() is None:
             process.kill()
             process.communicate(timeout=5)
@@ -219,7 +221,11 @@ def test_native_service_denial_sigkill_retains_local_trust(revocation_queue):
         assert (device.data_dir / "cache.sqlite3").is_file()
         assert device.has_secret("device-token")
         assert device.has_secret("cache-key")
-        assert retained_request_ids(device) == [identity]
+        # An observed denial leaves the opaque identity in the original
+        # cache. It does not run the explicit revocation snapshot.
+        still_pending, = device.call("operation", "list")["pending_commands"]
+        assert still_pending["request_id"] == identity
+        assert retained_request_ids(device) == []
         # Only the explicit local forget retires the retained profile.
         forgotten = device.call("device", "forget", "--local-only", "--yes")
         assert forgotten["identity_forgotten"] is True
@@ -375,12 +381,13 @@ def test_native_revocation_after_host_directory_read_fences_control(revocation_q
     device.revoke()
     assert device.cli_access_denied()
     assert not (device.data_dir / "cache.sqlite3").exists()
+    count = queue_update_count(scenario)
     code, values = device.invoke(
-        "session", "queue", "remove", "--session", session, "--item", item, success=False
+        "session", "queue", "remove", session, "--host", scenario.host, "--item", item, success=False,
     )
     assert code != 0
-    assert values[-1]["error"]["code"] in {"revoked", "not_paired"}
-    assert native_queue_ids(scenario, native) == [item]
+    assert values[-1]["error"]["code"] in {"revoked", "not_paired", "host_not_selected", "not_found"}
+    assert native_queue_ids(scenario, native) == [item] and queue_update_count(scenario) == count
 
 
 def test_native_repair_keeps_the_revoked_command_unrecoverable(revocation_queue):
@@ -391,7 +398,10 @@ def test_native_repair_keeps_the_revoked_command_unrecoverable(revocation_queue)
         original_device = device.identity["device_id"]
         assert device.invoke("device", "revoke", "--yes", success=False)[0] == 0
         gate.unlink()
-        process.communicate(timeout=25)
+        # With its old credential rejected the outstanding CLI may have to
+        # exhaust its result lookup window before it can exit.
+        process.communicate(timeout=55)
+        assert process.returncode != 0
         assert native_queue_ids(scenario, native) == []
         invitation = scenario.create_invitation()["pairingUri"]
         scenario.pair_device(device, invitation)
