@@ -1,6 +1,6 @@
 """Native DSH integration scenarios for fork."""
 
-from contextlib import closing
+from contextlib import ExitStack, closing
 from hashlib import sha256
 from pathlib import Path
 import json
@@ -525,35 +525,49 @@ def test_native_fork_proven_wrong_host_route(rust_scenario, rust_paired_device, 
     assert {row["sessionId"] for row in scenario.native_sessions()} == before
 
 
-def test_native_fork_proven_concurrent_watches(scenario, paired_device):
+def test_native_fork_proven_concurrent_watches(
+    rust_scenario, rust_paired_device, rust_session_id
+):
     """Two devices watch parent and child concurrently without crossing native live events."""
-    parent = scenario.create()
+    scenario, device, parent = rust_scenario, rust_paired_device, rust_session_id
+    native_parent = scenario.only_native_session()
     scenario.model.plan()
-    paired_device.send(parent, "synthetic complete turn", delivery="start-if-idle")
-    scenario.wait_idle(parent)
-    child = (scenario.request("fork-adapter", sessionId=parent).get("identity") or {}).get("session_id", "")
-    second_dir = scenario.directory / "second-device"
-    second_dir.mkdir()
-    second = Device(second_dir)
-    invitation = scenario.create_invitation()
-    second.pair(invitation["pairingUri"])
-    parent_tail = scenario.tail(paired_device, parent, baseline=True)
-    child_tail = scenario.tail(second, child, baseline=True)
-    wait(lambda: scenario.request("watches") == 2, timeout=8, process=scenario.native)
-    scenario.model.plan(hold=True)
-    scenario.request("start", sessionId=parent)
-    scenario.request("start", sessionId=child)
-    wait(lambda: scenario.model.calls >= 2, timeout=8, process=scenario.native)
-    wait(lambda: scenario.preview_ready(parent_tail) and scenario.preview_ready(child_tail), timeout=8, process=scenario.native)
-    scenario.model.release.set()
-    parent_events = events(scenario.finish_tail(parent_tail))
-    child_events = events(scenario.finish_tail(child_tail))
-    for stream, expected in [(parent_events, parent), (child_events, child)]:
-        visible = [item for item in stream if item.get("type") in ("preview", "message")]
-        assert visible
-        assert all(item.get("session") == {"host_id":scenario.host, "session_id":expected} for item in visible)
-        assert any(item.get("type") == "preview" for item in visible)
-        assert any(item.get("type") == "message" and item.get("role") == "ASSISTANT" for item in visible)
+    device.send_confirmed(parent, "synthetic complete turn", delivery="start-if-idle")
+    scenario.wait_for_assistant(native_parent)
+    scenario.wait_for_idle(native_parent)
+    child = device.call("session", "fork", parent)["lifecycle_receipt"]["session_id"]
+    assert child and child != parent
+    second = scenario.pair("second-device")
+
+    with ExitStack() as cleanup:
+        streams = []
+        for client, session in [(device, parent), (second, child)]:
+            watcher = client.start_watch(
+                "session", "watch", session, "--host", scenario.host, "--timeout", "60"
+            )
+            cleanup.callback(watcher.close)
+            watcher.wait_for_baseline(session, host=scenario.host)
+            streams.append((watcher, session))
+        assert sum(client["watches"] for client in scenario.owner("snapshot")["clients"]) == 2
+
+        scenario.model.plan(hold=True)
+        try:
+            device.send_confirmed(parent, "synthetic parent turn", delivery="start-if-idle")
+            second.send_confirmed(child, "synthetic child turn", delivery="start-if-idle")
+            wait(lambda: scenario.model.calls == 2, timeout=12)
+            for watcher, _ in streams:
+                watcher.wait(lambda value: events([value])[0].get("type") == "preview", timeout=12)
+        finally:
+            scenario.model.release.set()
+
+        for watcher, session in streams:
+            watcher.wait(
+                lambda value: (event := events([value])[0]).get("type") == "message"
+                and event.get("role") == "ASSISTANT",
+                timeout=20,
+            )
+            visible = [event for event in events(watcher.values) if event.get("type") in ("preview", "message")]
+            assert all(event.get("session") == {"host_id": scenario.host, "session_id": session} for event in visible)
 
 
 def test_native_fork_start_while_watch_baselines_inflight(scenario, paired_device):
