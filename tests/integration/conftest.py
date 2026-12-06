@@ -441,11 +441,6 @@ def session_id(scenario):
 
 
 @pytest.fixture
-def pending_approval(scenario, session_id):
-    return scenario.dsh.request_approval(session_id)
-
-
-@pytest.fixture
 def access_scenario(tmp_path):
     """Own an Access configuration without starting a Host or source."""
     value = Scenario(tmp_path, "case_" + uuid.uuid4().hex)

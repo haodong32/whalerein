@@ -435,34 +435,36 @@ def test_tail(scenario, paired_device, session_id):
     assert set(ids).issubset(cached_ids), "Visible committed Messages were not persisted"
 
 
+@pytest.mark.source_approval_probe
 @pytest.mark.parametrize(
     "decision",
     [
         pytest.param(
             "approve",
             marks=pytest.mark.description(
-                "When a valid pending approval is approved, FakeDSH records the approved decision and removes it from pending approvals."
+                "When a valid pending approval is approved, DSH records the approved decision and removes it from pending approvals."
             ),
         ),
         pytest.param(
             "reject",
             marks=pytest.mark.description(
-                "When a valid pending approval is rejected, FakeDSH records the rejected decision and removes it from pending approvals."
+                "When a valid pending approval is rejected, DSH records the rejected decision and removes it from pending approvals."
             ),
         ),
     ],
 )
-def test_approval(decision, scenario, paired_device, session_id, pending_approval):
+def test_approval(decision, rust_scenario, rust_paired_device, rust_session_id):
     """Resolves the pending approval to the requested decision."""
-    approval = paired_device.approvals(session_id)[0]
-    assert approval["approval_id"] == pending_approval["approval_id"]
-    assert paired_device.resolve(decision, approval)["status"] in (
-        "host_accepted",
-        "succeeded",
-    )
-    expected = "approved" if decision == "approve" else "rejected"
-    wait(lambda: scenario.dsh.approval(approval["approval_id"])["state"] == expected)
-    assert not paired_device.approvals(session_id)
+    scenario, device, session = rust_scenario, rust_paired_device, rust_session_id
+    native = scenario.only_native_session()
+    approval = scenario.start_approval(device, session)
+    assert device.approvals(session) == [approval]
+    assert approval["session_id"] == session
+    assert device.resolve(decision, approval)["status"] in ("host_accepted", "succeeded")
+    scenario.wait_for_idle(native)
+    expected = "allowed-once" if decision == "approve" else "rejected"
+    assert scenario.approval_facts() == [{"decision": expected, "effect": decision == "approve"}]
+    assert device.approvals(session) == []
 
 
 def test_interrupt(scenario, paired_device, session_id):
