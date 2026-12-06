@@ -723,19 +723,20 @@ mod tests {
 
     #[test]
     fn committed_history_keeps_the_source_authoring_time() {
-        let event: WireSessionEvent = serde_json::from_value(serde_json::json!({
-            "type": "assistant/message", "seq": 19, "createdAt": 1_725_000_000_123_i64,
+        let mut record = serde_json::json!({
+            "type": "assistant/message", "seq": 19,
             "data": { "message": { "id": "message", "content": [{"type": "text", "text": "fixture"}] } }
-        })).unwrap();
-        assert_eq!(
-            project_one(&event).unwrap().authored_at_unix_ms,
-            1_725_000_000_123
-        );
-        let legacy = WireSessionEvent {
-            created_at_unix_ms: 0,
-            ..event
-        };
-        assert_eq!(project_one(&legacy).unwrap().authored_at_unix_ms, 0);
+        });
+        let unstamped: WireSessionEvent = serde_json::from_value(record.clone()).unwrap();
+        assert_eq!(project_one(&unstamped).unwrap().authored_at_unix_ms, 0);
+
+        for name in ["time", "createdAt"] {
+            let stamp = 1_725_000_000_123_i64;
+            record[name] = serde_json::json!(stamp);
+            let event: WireSessionEvent = serde_json::from_value(record.clone()).unwrap();
+            assert_eq!(project_one(&event).unwrap().authored_at_unix_ms, stamp);
+            record.as_object_mut().unwrap().remove(name);
+        }
     }
 
     fn event(kind: &str, data: Value) -> WireSessionEvent {

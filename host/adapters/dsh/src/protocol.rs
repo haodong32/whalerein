@@ -160,7 +160,9 @@ pub struct WireSessionList {
 pub struct WireSessionEvent {
     #[serde(rename = "type")]
     pub kind: String,
-    #[serde(default, rename = "createdAt")]
+    // DSH journals use `time` for the append timestamp. Keep reading
+    // records from connectors that emitted the earlier field spelling.
+    #[serde(default, rename = "time", alias = "createdAt")]
     pub created_at_unix_ms: i64,
     #[serde(default)]
     pub seq: i64,

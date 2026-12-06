@@ -178,7 +178,7 @@ def test_native_killed_claim_release_keeps_sibling_watch_and_command(rust_scenar
             device.args("session", "wait", command_session, "--host", scenario.host, "--timeout", "30", "--fail-on-timeout"),
             cwd=ROOT, env=device.env(), stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
         )
-        watcher = device.start_watch("session", "watch", watch_session, "--host", scenario.host, "--once", "--timeout", "35")
+        watcher = device.start_watch("session", "watch", watch_session, "--host", scenario.host, "--timeout", "40")
         try:
             wait(lambda: len(scenario.owner("active_waits")) == 1, timeout=8, process=scenario.plugin)
             watcher.wait_for_baseline(watch_session, host=scenario.host)
@@ -207,8 +207,8 @@ def test_native_killed_claim_release_keeps_sibling_watch_and_command(rust_scenar
             assert watcher.process.poll() is None
             hold.unlink()
 
-            # Hold the model so --once can prove the user commit arrived
-            # before a reply preview has a chance to close the watch.
+            # Keep the sibling watch attached through any context notices so
+            # the assertion can identify its own committed user message.
             scenario.model.plan(hold=True)
             prompt = "unrelated sibling watch fixture"
             delivery = device.send_confirmed(watch_session, prompt, delivery="start-if-idle")
@@ -217,7 +217,7 @@ def test_native_killed_claim_release_keeps_sibling_watch_and_command(rust_scenar
             assert event["session"] == {"host_id": scenario.host, "session_id": watch_session}
             assert event["message_id"] == delivery["delivery_id"]
             assert [block["text"] for block in event["blocks"] if block["type"] == "text"] == [prompt]
-            assert watcher.wait_exit(timeout=5) == 0
+            assert watcher.process.poll() is None
             scenario.model.release.set()
             assert len(scenario.wait_for_assistant(watch_native)) == 1
             scenario.wait_for_idle(watch_native)

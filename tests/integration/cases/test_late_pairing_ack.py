@@ -96,6 +96,16 @@ def _recover_late_commit(scenario, device, proxy, address, ack_pending):
             before = commit_state()
             assert before is not None
             assert not before[1] and not before[2]
+            # Report only coarse protocol facts, never the pairing body or proof.
+            assert before[3] != 1  # invalid_argument
+            assert before[3] != 2  # unauthorized
+            assert before[3] != 3  # forbidden
+            assert before[3] != 6  # expired
+            assert before[3] != 8  # protocol_version_incompatible
+            assert before[3] != 15  # revocations_pending
+            assert before[3] != 17  # internal
+            assert before[3] != 20  # pairing_fenced
+            assert before[3] != 21  # pairing_committed_unavailable
             assert before[0] != "rejected"
             assert before[0] != "failed"
             assert before[0] != "unknown"

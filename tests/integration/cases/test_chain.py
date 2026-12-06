@@ -486,11 +486,11 @@ def test_tail(rust_scenario, rust_paired_device, rust_session_id):
         committed = [event for event in messages if event.get("type") == "message" and event.get("role") in {"USER", "ASSISTANT"}]
         assert [message["message_id"] for message in committed] == list(ids)
         assert [message["role"] for message in committed] == ["USER", "ASSISTANT"]
-        assert user["createdAt"] > 0 and assistant["createdAt"] > 0
+        assert user["time"] > 0 and assistant["time"] > 0
         assert committed[0]["authored_at_unix_ms"] > 0
-        assert committed[0]["authored_at_unix_ms"] == user["createdAt"]
+        assert committed[0]["authored_at_unix_ms"] == user["time"]
         assert committed[1]["authored_at_unix_ms"] > 0
-        assert committed[1]["authored_at_unix_ms"] == assistant["createdAt"]
+        assert committed[1]["authored_at_unix_ms"] == assistant["time"]
         expected_contents = (user["data"]["content"], assistant["data"]["message"]["content"])
         for event, content in zip(committed, expected_contents, strict=True):
             assert event["session"] == {"host_id": scenario.host, "session_id": session}
