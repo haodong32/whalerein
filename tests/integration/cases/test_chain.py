@@ -421,37 +421,43 @@ def test_session_fork(rust_scenario, rust_paired_device, rust_session_id):
     assert not scenario.request("session.state", session_id=native_child)["state"]["running"]
 
 
-def test_model_extra_chain_revoked_device_cannot_reach_source(scenario, paired_device, session_id):
-    """When an old device is revoked, catalog, session-model reads and selection are denied before the fake source is invoked."""
-    paired_device.sessions(scenario.host)
-    before = scenario.dsh.process.control("model_counts")
+@pytest.mark.source_model_probe("counts")
+def test_model_extra_chain_revoked_device_cannot_reach_source(rust_scenario, rust_paired_device, rust_session_id):
+    """A Host-revoked device cannot reach its source's catalog, reads or selection."""
+    scenario, device, session = rust_scenario, rust_paired_device, rust_session_id
+    catalog = device.call("session", "models", "--host", scenario.host)
+    group = next(group for group in catalog["groups"] if group["models"])
+    facts = scenario.directory / "source" / "model-facts"
+    before = facts.read_bytes()
     attempts = [
         ("session", "models", "--host", scenario.host),
-        ("session", "model", "get", "--session", session_id),
-        ("session", "model", "set", "--session", session_id, "--provider", "fixture-provider", "--model", "fixture-model"),
+        ("session", "model", "get", "--session", session),
+        ("session", "model", "set", "--session", session, "--provider", group["id"], "--model", group["models"][0]["id"]),
     ]
     stale_devices = []
     for index in range(len(attempts)):
-        stale_directory = scenario.directory / f"stale-model-device-{index}"
-        stale_directory.mkdir()
-        shutil.copytree(paired_device.instance_dir, stale_directory / "client")
-        stale = Device(stale_directory)
-        stale.identity = paired_device.identity
+        stale = Device(scenario.directory / f"stale-model-device-{index}")
+        shutil.copytree(device.instance_dir, stale.instance_dir)
+        stale.identity = device.identity
         stale_devices.append(stale)
-    scenario.revoke_from_host(paired_device)
-    assert paired_device.cli_access_denied()
+    scenario.revoke_from_host(device)
+    wait(device.cli_access_denied, timeout=25)
     for stale, args in zip(stale_devices, attempts, strict=True):
         code, _ = stale.invoke(*args, success=False)
         assert code != 0
-    assert scenario.dsh.process.control("model_counts") == before
+    assert facts.read_bytes() == before
 
 
-def test_send(scenario, paired_device, session_id):
-    """When a message is sent to an available session, the CLI succeeds and FakeDSH records
-    exactly one user-message event.
-    """
-    assert paired_device.send(session_id, "fixture message")["receipt"]["status"] in ("received", "host_accepted", "succeeded")
-    events = scenario.dsh.snapshot(session_id)["events"]
+def test_send(rust_scenario, rust_paired_device, rust_session_id):
+    """A detached CLI send eventually records one user message in the native session."""
+    scenario, device, session = rust_scenario, rust_paired_device, rust_session_id
+    native = scenario.only_native_session()
+    submission = device.send(session, "synthetic detached fixture")
+    assert submission["receipt"]["status"] in ("received", "host_accepted", "succeeded")
+    device.confirm_detached_delivery(submission, session, "synthetic detached fixture", None)
+    scenario.wait_for_assistant(native)
+    scenario.wait_for_idle(native)
+    events = scenario.request("session.history", session_id=native)["events"]
     assert sum(event["type"] == "user/message" for event in events) == 1
 
 
