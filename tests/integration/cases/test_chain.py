@@ -5,6 +5,7 @@ import hashlib
 import json
 import os
 import re
+import shlex
 import signal
 import shutil
 import subprocess
@@ -1511,10 +1512,10 @@ def test_attachment_history_and_verified_download(rust_scenario, rust_paired_dev
     image_row = _attachment_row(history, image_name)
     for row, data in ((file_row, file_bytes), (image_row, image_bytes)):
         assert row["size"] == len(data) and row["available"] is True
-        assert row["save_command"].startswith("whalerein session download ")
-        assert f"--host {scenario.host}" in row["save_command"]
-        assert f"--session {session}" in row["save_command"]
-        assert row["reference"] in row["save_command"]
+        command = shlex.split(row["save_command"])
+        assert command[:7] == [
+            "whalerein", "session", "download", session, row["reference"], "--host", scenario.host,
+        ]
     _download_and_verify(device, file_row["reference"], scenario.directory / "file-download",
                          session, scenario.host, file_bytes, file_name, "application/octet-stream")
     _download_and_verify(device, image_row["reference"], scenario.directory / "image-download",
@@ -1562,7 +1563,7 @@ def test_attachment_revocation_fences_in_flight_download_then_regrant_succeeds(r
     gate = source / "transcript.hold-download"
     gate.touch(exist_ok=False)
     process = subprocess.Popen(
-        device.args("session", "download", reference, "--to", str(destination), "--host", scenario.host, "--session", session),
+        device.args("session", "download", session, reference, "--to", str(destination), "--host", scenario.host),
         cwd=ROOT, env=device.env(), stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
     )
     try:

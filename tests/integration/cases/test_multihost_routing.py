@@ -75,5 +75,8 @@ def test_two_native_hosts_colliding_session_ids_require_explicit_routing(rust_sc
         other.revoke_from_host(device)
         wait(lambda: other.host not in {row["host_id"] for row in device.hosts()}, timeout=20)
         code, values = device.invoke("session", "interrupt", shared, "--host", other.host, success=False)
-        assert code == 4 and values[-1]["error"]["code"] == "forbidden"
+        # A fresh inventory can hide the removed Host before a stale routing
+        # entry reaches Access and gets a grant denial.
+        assert (code, values[-1]["error"]["code"]) in {(3, "not_found"), (4, "forbidden")}
+        assert not other.active_grant(device.identity["device_id"])
         assert device.send_confirmed(shared, "synthetic route after scoped revoke", delivery="start-if-idle")["status"] == "succeeded"

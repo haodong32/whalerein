@@ -17,6 +17,7 @@ import uuid
 import pytest
 
 from environment import Device, ROOT, wait
+from native_pairing_helpers import lost_secondary_finish
 from native_queue_helpers import native_user_messages
 from native_history_helpers import observe_cached_window, wait_for_cached_window
 
@@ -32,7 +33,6 @@ from journey_helpers import (
     live_grants,
     pending_commands,
     request_approval,
-    relocate_access,
     restart_access,
     restart_broker,
     restart_plugin,
@@ -616,12 +616,13 @@ def test_journey_cli_crash_then_next_day_recovery(scenario, paired_device):
 @pytest.mark.description(
     "A first pairing interrupted before any commit consumes no invitation and no grant, and retrying the same link pairs exactly once."
 )
-def test_journey_pairing_interrupted_before_commit(scenario):
+def test_journey_pairing_interrupted_before_commit(rust_scenario):
     """A pre-commit interruption is retryable with the same invitation."""
+    scenario = rust_scenario
     device = Device(scenario.directory)
     proxy = PairingInterruption(drop_at="hello")
     try:
-        link = invitation(scenario)
+        link = scenario.create_invitation()["pairingUri"]
         code, _ = device.invoke("host", "connect", "--invite-stdin", "--yes", stdin_text=proxy.route(link), success=False)
         assert code != 0 and proxy.lost.is_set()
         assert row_count(scenario.schema, "grants") == 0
@@ -629,44 +630,32 @@ def test_journey_pairing_interrupted_before_commit(scenario):
     finally:
         proxy.close()
 
-    device.identity = device.pair(link)
+    scenario.pair_device(device, link)
     assert live_grants(scenario.schema, device.identity["device_id"]) == 1
-    assert scenario.host_peer_exists(device.identity["device_id"])
+    assert scenario.active_grant(device.identity["device_id"])
     assert device.sessions(scenario.host) == []
 
 
 @pytest.mark.description(
     "A second-Host pairing interrupted after Access committed resumes from the retained FINISH into exactly one new grant and no pending command."
 )
-def test_journey_pairing_interrupted_after_commit_resumes(scenario, paired_device):
+def test_journey_pairing_interrupted_after_commit_resumes(rust_scenario):
     """The retained FINISH completes without a second grant."""
-    other = SecondHost(scenario)
-    link = invitation(scenario, other.host)
-    upstream_port = relocate_access(scenario)
-    # The proxy owns the public URL so the already-paired client accepts the
-    # invitation; Access moves behind it and keeps the same advertised address.
-    proxy = PairingInterruption(
-        drop_at="finish", listen_port=18080, upstream_port=upstream_port
-    )
-    try:
-        scenario.start_access(listener_port=upstream_port)
-        code, values = paired_device.invoke("host", "connect", "--invite-stdin", "--yes", stdin_text=proxy.route(link), success=False)
-        assert code != 0 and proxy.lost.is_set()
-        assert live_grants(scenario.schema, paired_device.identity["device_id"]) == 2
-        proxy.drop_at = None
-        resumed = paired_device.call("operation", "recover", values[-1]["data"]["operation_id"])["connection"]
+    scenario = rust_scenario
+    with lost_secondary_finish(scenario, "journey-lost-finish") as (device, other, fault):
+        device_id = device.identity["device_id"]
+        initial = other.active_grant(device_id)
+        assert initial
+        assert live_grants(scenario.schema, device_id) == 2
+        fault.drop_at = None
+        operation_id, pending_host = device.call("operation", "list")["pending_pairing"]
+        assert pending_host == other.host
+        resumed = device.call("operation", "recover", operation_id)["connection"]
         assert resumed["host_id"] == other.host
-        assert live_grants(scenario.schema, paired_device.identity["device_id"]) == 2
-        assert paired_device.call("operation", "list")["pending_commands"] == []
-        wait(
-            lambda: other.peer_exists(paired_device.identity["device_id"]),
-            timeout=15,
-            process=other.plugin,
-        )
-        assert paired_device.sessions(other.host) == []
-    finally:
-        proxy.close()
-        other.close()
+        assert other.active_grant(device_id) == initial
+        assert live_grants(scenario.schema, device_id) == 2
+        assert device.call("operation", "list")["pending_commands"] == []
+        assert device.sessions(other.host) == []
 
 
 # --- JRNY-17 ----------------------------------------------------------------

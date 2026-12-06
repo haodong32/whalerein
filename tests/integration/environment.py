@@ -519,8 +519,7 @@ class Device:
 
     def download(self, reference, destination, session, *, host=None, force=False,
                  name=None, timeout=None, success=True):
-        args = ["session", "download", reference, "--to", str(destination),
-                "--session", session]
+        args = ["session", "download", session, reference, "--to", str(destination)]
         if host is not None:
             args.extend(["--host", host])
         if force:
