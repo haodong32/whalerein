@@ -66,10 +66,11 @@ def test_native_interrupt_releases_an_open_question_claim(rust_scenario, rust_pa
         hold.unlink()
         current, = device.call("session", "question", "list", session)["batches"]
         assert current["batch_id"] == batch["batch_id"] and current["answerable"]
-        receipt = device.call(*guarded_answer_args(session, current, answer))
-        assert receipt["question_receipt"]["phase"] == "QUESTION_SETTLED"
+        code, envelopes = device.invoke(*guarded_answer_args(session, current, answer), success=False)
         wait(facts.is_file, timeout=10)
         assert json.loads(facts.read_text(encoding="utf-8"))["selected"] == "Yes"
+        assert code == 0
+        assert envelopes[-1]["data"]["question_receipt"]["phase"] == "QUESTION_SETTLED"
     finally:
         hold.unlink(missing_ok=True)
         if process is not None and process.poll() is None:

@@ -160,10 +160,10 @@ export function apply(ctx) {
             agent.session.append('user/message', createUserMessage({
               source: { kind: 'user-question-reply', callId, outcome: 'answered' },
               content: [{ type: 'text', text: JSON.stringify({ answers: result.answers }) }],
-            }));
+            }), { surfaceOp: 'append' });
           }
           complete(result.answers);
-        }, () => complete());
+        }).catch(() => complete());
       } else {
         void ctx.userQuestions.ask(request).then(result => complete(result.answers), () => complete());
       }
