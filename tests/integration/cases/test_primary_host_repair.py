@@ -7,7 +7,7 @@ import pytest
 from environment import wait
 from journey_helpers import PairingInterruption
 from native_creation_helpers import second_native_host
-from native_pairing_helpers import connect_with_owner
+from native_pairing_helpers import connect_with_owner, interrupt_lost_finish
 
 pytestmark = pytest.mark.__getattr__("native-dsh")
 
@@ -32,19 +32,16 @@ def test_primary_host_repair_preserves_other_grant(drop_finish, rust_scenario):
         assert not scenario.active_grant(device_id)
 
         if drop_finish:
-            fault.drop_at = "finish"
-        code, values = connect_with_owner(
-            scenario, device, fault.route(scenario.create_invitation()["pairingUri"]), success=False,
-        )
-        if drop_finish:
-            assert fault.lost.is_set() and code != 0
+            interrupt_lost_finish(scenario, device, fault)
             assert other.host in {row["host_id"] for row in device.hosts()}
             fault.drop_at = None
             operation_id, host = device.call("operation", "list")["pending_pairing"]
             assert host == scenario.host
             outcome = device.call("operation", "recover", operation_id)["connection"]
         else:
-            assert code == 0
+            _, values = connect_with_owner(
+                scenario, device, fault.route(scenario.create_invitation()["pairingUri"]),
+            )
             outcome = values[-1]["data"]
         assert outcome["host_id"] == scenario.host
         assert {scenario.host, other.host} <= {row["host_id"] for row in device.hosts()}

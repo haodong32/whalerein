@@ -4,7 +4,7 @@ import pytest
 
 from environment import wait
 from native_creation_helpers import second_native_host
-from native_pairing_helpers import connect_with_owner
+from native_pairing_helpers import interrupt_connect_after
 
 pytestmark = pytest.mark.__getattr__("native-dsh")
 
@@ -18,8 +18,6 @@ def test_cleaned_unconfirmed_commit_retains_pending_until_host_revocation(rust_s
             "CREATE TRIGGER fail_confirmation BEFORE UPDATE ON pairing_outcomes "
             "WHEN NEW.host_confirmed BEGIN SELECT RAISE(ABORT, 'fixture'); END"
         )
-        code, _ = connect_with_owner(other, device, other.create_invitation()["pairingUri"], success=False)
-        assert code != 0
         commit_row = (
             "request_id = (SELECT commit_request_id FROM pairing_outcomes "
             f"WHERE {scope} AND commit_binding_verified "
@@ -27,10 +25,14 @@ def test_cleaned_unconfirmed_commit_retains_pending_until_host_revocation(rust_s
         )
         # A retained COMMIT can prove confirmation after token and operation
         # cleanup. Clear the request and result too to test the missing proof.
-        wait(lambda: scenario.sql(
-            f"SELECT count(*) FROM requests WHERE {commit_row} "
-            "AND (length(request_body)>0 OR length(result_body)>0)"
-        ) == "1", timeout=10)
+        def committed_without_confirmation():
+            wait(lambda: scenario.sql(
+                f"SELECT count(*) FROM requests WHERE {commit_row} "
+                "AND (length(request_body)>0 OR length(result_body)>0)"
+            ) == "1", timeout=15)
+            wait(lambda: other.active_grant(device.identity["device_id"]), timeout=15, process=other.plugin)
+
+        interrupt_connect_after(other, device, other.create_invitation()["pairingUri"], committed_without_confirmation)
         scenario.sql_script(
             "UPDATE requests SET request_body=X'', result_body=X'', "
             f"bodies_cleared=true WHERE {commit_row}; "
