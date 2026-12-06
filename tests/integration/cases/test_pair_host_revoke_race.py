@@ -24,14 +24,14 @@ def test_delayed_grant_revocation_cannot_fence_repair(timing, rust_scenario):
     scenario = rust_scenario
     entered, release, armed = threading.Event(), threading.Event(), threading.Event()
 
-    def hold_finish(_method, path, body, _headers):
-        if armed.is_set() and path == "/v1/pairing/claims" and json.loads(body).get("phase") == "PAIRING_PHASE_FINISH":
+    def hold_status(_method, path, body, _headers):
+        if armed.is_set() and path == "/v1/pairing/claims" and json.loads(body).get("phase") == "PAIRING_PHASE_STATUS":
             entered.set()
             if not release.wait(30):
-                raise OSError("Fixture FINISH gate timed out")
+                raise OSError("Fixture STATUS gate timed out")
 
     with (
-        closing(PairingInterruption(observe_request=hold_finish)) as fault,
+        closing(PairingInterruption(observe_request=hold_status)) as fault,
         second_native_host(scenario, "delayed-grant-revoke") as other,
     ):
         device = scenario.pair(invitation=fault.route(scenario.create_invitation()["pairingUri"]))
@@ -46,6 +46,14 @@ def test_delayed_grant_revocation_cannot_fence_repair(timing, rust_scenario):
         other.revoke_from_host(device)
         wait(lambda: scenario.sql(active) == "1", timeout=20)
 
+        def outbox_drained():
+            with closing(sqlite3.connect(other.hub_database)) as state:
+                return state.execute(
+                    "SELECT 1 FROM owner_revocations WHERE grant_id=?", (old_grant,),
+                ).fetchone() is None
+
+        wait(outbox_drained, timeout=20, process=other.plugin)
+
         def replay_original():
             with closing(sqlite3.connect(other.hub_database)) as state, state:
                 # Restore the original outbox entry. The Host signs and sends
@@ -58,26 +66,20 @@ def test_delayed_grant_revocation_cannot_fence_repair(timing, rust_scenario):
                 )
                 assert changed.rowcount == 1
 
-            def sent():
-                with closing(sqlite3.connect(other.hub_database)) as state:
-                    return state.execute(
-                        "SELECT 1 FROM owner_revocations WHERE grant_id=?", (old_grant,),
-                    ).fetchone() is None
-
-            wait(sent, timeout=20, process=other.plugin)
+            wait(outbox_drained, timeout=20, process=other.plugin)
 
         invite = fault.route(other.create_invitation()["pairingUri"])
         armed.set()
         with ThreadPoolExecutor(max_workers=1) as executor:
             pairing = executor.submit(device.pair, invite)
             try:
+                other.approve_pending_pairing(pairing)
                 assert entered.wait(20)
                 if timing == "before-commit":
                     replay_original()
                     assert scenario.sql(active) == "1"
             finally:
                 release.set()
-            other.approve_pending_pairing(pairing)
             assert pairing.result(timeout=25)["host_id"] == other.host
 
         replacement = other.active_grant(device_id)

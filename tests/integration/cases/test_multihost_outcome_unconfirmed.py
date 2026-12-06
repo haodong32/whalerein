@@ -35,7 +35,7 @@ def test_cleaned_unconfirmed_commit_retains_pending_until_host_revocation(rust_s
         interrupt_connect_after(other, device, other.create_invitation()["pairingUri"], committed_without_confirmation)
         scenario.sql_script(
             "UPDATE requests SET request_body=X'', result_body=X'', "
-            f"bodies_cleared=true WHERE {commit_row}; "
+            f"expires_at=unixepoch()*1000-1000,bodies_cleared=true WHERE {commit_row}; "
             "DROP TRIGGER fail_confirmation; "
             f"DELETE FROM pairing_operations WHERE {scope}; "
             f"DELETE FROM pairing_tokens WHERE host_id='{other.host}'"
@@ -48,7 +48,13 @@ def test_cleaned_unconfirmed_commit_retains_pending_until_host_revocation(rust_s
             operation_id, host = device.call("operation", "list")["pending_pairing"]
             assert host == other.host
             code, result = device.invoke("operation", "recover", operation_id, success=False)
-            assert code != 0 and result[-1]["error"]["code"] == "pairing_committed_unconfirmed"
+            assert code != 0
+            stage = result[-1]["error"]["code"]
+            assert stage != "pairing_committed_unavailable"
+            assert stage != "unauthorized"
+            assert stage != "not_found"
+            assert stage != "internal"
+            assert stage == "pairing_committed_unconfirmed"
         history, = device.call("operation", "list")["pairing_history"]
         assert history["status"] == "committed_host_confirmation_unknown"
 

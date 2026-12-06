@@ -9,17 +9,13 @@ import json
 import os
 import select
 import subprocess
+from contextlib import contextmanager
 
 import pytest
 from environment import ROOT, wait
+from native_queue_helpers import native_user_messages
 
 pytestmark = pytest.mark.chain
-
-
-def psql(schema, query):
-    from journey_helpers import sql
-
-    return str(sql(schema, query.replace(f"{schema}.", "")))
 
 
 def compact_device(device):
@@ -30,86 +26,76 @@ def compact_device(device):
     config.write_text(text.rstrip("\n") + '\n[transport]\nprofile = "compact"\n')
 
 
-def add_queue_item(scenario, size):
-    session = "relay-chain-fixture"
-    scenario.dsh.process.control("create_queue_budget_session", session_id=session)
-    assert scenario.dsh.process.control("set_queue_budget_size", session_id=session, size=size)
-    state = scenario.dsh.process.control("queue_budget_state", session_id=session)
-    assert state[0]["length"] == size
-    return session
+@contextmanager
+def native_queue_item(scenario, device, size):
+    """Populate the native inbox without creating any encrypted CLI request rows."""
+    created = scenario.request("session.create")
+    native = created["session_id"]
+    public, = device.sessions(scenario.host)
+    session = public["session_id"]
+    scenario.model.plan(hold=True)
+    try:
+        running = scenario.request(
+            "session.send", session_id=native, request_id="fixture-running-relay-turn",
+            content="synthetic relay turn",
+        )
+        assert running["outcome"] == "accepted" and scenario.model.started.wait(timeout=15)
+        queued = scenario.request(
+            "session.send", session_id=native, request_id="fixture-relay-item",
+            content="x" * size, mode="queue",
+        )
+        assert queued["outcome"] == "accepted"
+        wait(lambda: bool(scenario.request("queue.read", session_id=native)["items"]), timeout=10)
+        yield session
+    finally:
+        scenario.model.release.set()
 
 
 @pytest.mark.relay_directory
-def test_ac02_inline_result_stays_inline(scenario, paired_device):
+def test_ac02_inline_result_stays_inline(rust_scenario, rust_paired_device):
     """A small queue result is read inline and leaves no temporary ciphertext reference."""
-    session = add_queue_item(scenario, 512)
-    paired_device.sessions(scenario.host)
-    result = paired_device.call("session", "queue", "list", "--session", session)
-    text = result["items"][0]["blocks"][0]["text"]
-    assert len(text) == 512 and text == "x" * 512
-    # Epoch-5 session reads are transient query-lane operations: no durable
-    # request row and no result object exist for an inline reply.
-    objects = psql(
-        scenario.schema,
-        f"SELECT count(*) FROM {scenario.schema}.temporary_ciphertext_objects "
-        "WHERE purpose='PAYLOAD_PURPOSE_RESULT'",
-    )
-    assert int(objects) == 0, "an inline result must not create a reference"
-    rows = psql(
-        scenario.schema,
-        f"SELECT count(*) FROM {scenario.schema}.requests "
-        f"WHERE device_id='{paired_device.identity['device_id']}' AND kind IN (1,2,3)",
-    )
-    assert rows.strip() in ("", "0"), "an epoch-6 query must not create a durable request row"
+    scenario, device = rust_scenario, rust_paired_device
+    with native_queue_item(scenario, device, 512) as session:
+        result = device.call("session", "queue", "list", session)
+        item, = result["items"]
+        assert item["blocks"][0]["text"] == "x" * 512
+        assert scenario.sql(
+            "SELECT count(*) FROM temporary_ciphertext_objects WHERE purpose='PAYLOAD_PURPOSE_RESULT'"
+        ) == "0"
+        assert scenario.sql(
+            f"SELECT count(*) FROM requests WHERE device_id='{device.identity['device_id']}' AND kind IN (1,2,3)"
+        ) == "0"
 
 
 @pytest.mark.relay_directory
-def test_ac01_above_result_uses_the_access_directory(scenario, paired_device):
+def test_ac01_above_result_uses_the_access_directory(rust_scenario, rust_paired_device):
     """A result above the Host packet budget is uploaded before its reference, then resolves to exact bytes."""
-    compact_device(paired_device)
-    session = add_queue_item(scenario, 100 * 1024)
-    paired_device.sessions(scenario.host)
-    result = paired_device.call("session", "queue", "list", "--session", session)
-    text = result["items"][0]["blocks"][0]["text"]
-    assert len(text) == 100 * 1024 and text == "x" * (100 * 1024)
-    # The query result carries a reference, but the query itself is transient:
-    # the exact bytes live in the temporary object, not in a durable row.
-    rows = psql(
-        scenario.schema,
-        f"SELECT count(*) FROM {scenario.schema}.requests "
-        f"WHERE device_id='{paired_device.identity['device_id']}' AND kind IN (1,2,3)",
-    )
-    assert rows.strip() in ("", "0"), "an epoch-6 query must not create a durable request row"
-    # The directory is real: the case root contains one ready RESULT object.
-    objects = psql(
-        scenario.schema,
-        f"SELECT count(*) FROM {scenario.schema}.temporary_ciphertext_objects "
-        "WHERE purpose='PAYLOAD_PURPOSE_RESULT'",
-    )
-    assert int(objects) >= 1, "the Host must have uploaded the result ciphertext"
-    incorrectly_scoped = psql(
-        scenario.schema,
-        f"SELECT count(*) FROM {scenario.schema}.temporary_ciphertext_objects "
-        "WHERE purpose='PAYLOAD_PURPOSE_RESULT' AND app_session_id <> ''",
-    )
-    assert int(incorrectly_scoped) == 0, "a standalone result acquired a managed login session"
-
+    scenario, device = rust_scenario, rust_paired_device
+    compact_device(device)
+    with native_queue_item(scenario, device, 100 * 1024) as session:
+        result = device.call("session", "queue", "list", session)
+        item, = result["items"]
+        assert item["blocks"][0]["text"] == "x" * (100 * 1024)
+        assert scenario.sql(
+            f"SELECT count(*) FROM requests WHERE device_id='{device.identity['device_id']}' AND kind IN (1,2,3)"
+        ) == "0"
+        # The standalone query's exact bytes are in the temporary object.
+        scope = "FROM temporary_ciphertext_objects WHERE purpose='PAYLOAD_PURPOSE_RESULT'"
+        assert int(scenario.sql(f"SELECT count(*) {scope}")) >= 1
+        assert scenario.sql(f"SELECT count(*) {scope} AND app_session_id <> ''") == "0"
 
 
 @pytest.mark.relay_directory
-def test_ac02_duplicate_result_read_is_harmless(scenario, paired_device):
-    """Reading the same terminal result twice returns identical content and does not create a second outcome."""
-    session = add_queue_item(scenario, 4096)
-    paired_device.sessions(scenario.host)
-    first = paired_device.call("session", "queue", "list", "--session", session)
-    second = paired_device.call("session", "queue", "list", "--session", session)
-    assert first["items"][0]["blocks"][0]["text"] == second["items"][0]["blocks"][0]["text"]
-    rows = psql(
-        scenario.schema,
-        f"SELECT count(*) FROM {scenario.schema}.requests WHERE kind=2 "
-        f"AND device_id='{paired_device.identity['device_id']}'",
-    )
-    assert int(rows) == 0, "epoch-6 queries are transient and create no durable row"
+def test_ac02_duplicate_result_read_is_harmless(rust_scenario, rust_paired_device):
+    """Reading the result twice preserves its exact content and creates no durable query row."""
+    scenario, device = rust_scenario, rust_paired_device
+    with native_queue_item(scenario, device, 4096) as session:
+        first = device.call("session", "queue", "list", session)
+        second = device.call("session", "queue", "list", session)
+        assert first["items"][0]["blocks"][0]["text"] == second["items"][0]["blocks"][0]["text"] == "x" * 4096
+        assert scenario.sql(
+            f"SELECT count(*) FROM requests WHERE kind=2 AND device_id='{device.identity['device_id']}'"
+        ) == "0"
 
 
 class LiveTopicObserver:
@@ -239,24 +225,27 @@ def test_ac15_live_preview_only_and_committed_authority(scenario, paired_device,
 @pytest.mark.description(
     "When the live Watch receiver is disconnected, a foreground send on the same Device still completes through the control path."
 )
-def test_ac16_disconnected_live_delivery_does_not_block_control(scenario, paired_device, session_id):
-    """A disconnected live receiver drops previews; the same Device still sends and commits."""
-    fixture = scenario.dsh.process
-    watcher = paired_device.start_watch("session", "watch", session_id, "--timeout", "20")
+def test_ac16_disconnected_live_delivery_does_not_block_control(rust_scenario, rust_paired_device, rust_session_id):
+    """A disconnected live receiver drops previews while the same Device keeps sending."""
+    scenario, device, session = rust_scenario, rust_paired_device, rust_session_id
+    native = scenario.only_native_session()
+    watcher = device.start_watch("session", "watch", session, "--timeout", "25")
+    scenario.model.plan(hold=True)
     try:
-        watcher.wait(lambda value: _event(value).get("type") == "state", timeout=15)
-        fixture.control("preview_start", session_id=session_id)
-        fixture.control("preview_chunk", session_id=session_id, index=0, text="live-before-disconnect")
-        watcher.wait(
-            lambda value: _event(value).get("type") == "preview"
-            and "live-before-disconnect" in _event_text(_event(value)),
-            timeout=15,
-        )
-    finally:
+        watcher.wait_for_baseline(session, host=scenario.host)
+        device.send_confirmed(session, "synthetic live before disconnect", delivery="start-if-idle")
+        watcher.wait(lambda value: _event(value).get("type") == "preview", timeout=15)
         watcher.close()
-
-    receipt = paired_device.send_confirmed(
-        session_id, "control after live disconnect", delivery="start-if-idle"
-    )
-    assert receipt["status"] == "succeeded"
-    assert receipt["message_id"]
+        assert scenario.request("session.state", session_id=native)["state"]["running"]
+        receipt = device.send_confirmed(session, "control after live disconnect", delivery="enqueue-after-run")
+        assert receipt["status"] == "succeeded" and receipt["delivery_id"]
+        queued, = scenario.request("queue.read", session_id=native)["items"]
+        assert queued["rpcId"] == receipt["delivery_id"]
+        scenario.model.release.set()
+        scenario.wait_for_assistant(native, count=2)
+        scenario.wait_for_idle(native)
+        delivered = [row["source"]["rpcId"] for row in native_user_messages(scenario, native)]
+        assert delivered.count(receipt["delivery_id"]) == 1
+    finally:
+        scenario.model.release.set()
+        watcher.close()
