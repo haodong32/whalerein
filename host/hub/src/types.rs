@@ -607,12 +607,24 @@ pub struct InputImage {
     pub data: Vec<u8>,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum DeliveryMode {
+    StartIfIdle,
+    EnqueueAfterRun,
+    Steer,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum TurnInput {
     Text(String),
     WithImages {
         text: String,
         images: Vec<InputImage>,
+    },
+    Deliver {
+        text: String,
+        images: Vec<InputImage>,
+        mode: DeliveryMode,
     },
     Steer {
         turn: NativeTurnId,

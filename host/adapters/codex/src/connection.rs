@@ -1172,7 +1172,17 @@ impl crate::AgentConnection for CodexConnection {
                             "input": [{"type": "text", "text": text}],
                         }),
                     ),
-                    TurnInput::WithImages { text, images } => {
+                    TurnInput::Deliver {
+                        mode: whalerein_hub::DeliveryMode::Steer,
+                        ..
+                    } => {
+                        return Ok(rejected(
+                            RejectCode::Unsupported,
+                            "steering requires a native turn target",
+                        ));
+                    }
+                    TurnInput::WithImages { text, images }
+                    | TurnInput::Deliver { text, images, .. } => {
                         use base64::Engine as _;
                         let mut input = vec![serde_json::json!({"type": "text", "text": text})];
                         for image in images {

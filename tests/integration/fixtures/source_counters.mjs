@@ -14,6 +14,7 @@ export function apply(ctx) {
     const list = controller.list;
     const events = controller.events;
     const state = controller.state;
+    const prompt = controller.prompt;
     const updateQueue = controller.updateQueue;
     const failList = file + ".fail-list";
     const holdHistory = file + ".hold-history";
@@ -50,6 +51,17 @@ export function apply(ctx) {
     const observedState = async function (...args) {
       appendFileSync(file, 'read-state\n');
       const value = await state.apply(this, args);
+      const idleSample = file + '.hold-idle-sample';
+      if (value.running === false && existsSync(idleSample)) {
+        // The delivery adapter already sampled idle. Let a native prompt
+        // start while that sample is in flight and before its send.
+        appendFileSync(file, 'idle-sample-held\n');
+        const deadline = Date.now() + 15_000;
+        while (existsSync(idleSample)) {
+          if (Date.now() >= deadline) throw new Error('Fixture idle sample gate timed out');
+          await delay(20, undefined, { signal: args[1] });
+        }
+      }
       return existsSync(file + '.queue-idle') ? { ...value, running: false } : value;
     };
     const observedUpdate = async function (...args) {
@@ -66,12 +78,18 @@ export function apply(ctx) {
       return updateQueue.apply(this, args);
     };
     if (typeof state === 'function') controller.state = observedState;
+    const observedPrompt = function (...args) {
+      appendFileSync(file, 'prompt\n');
+      return prompt.apply(this, args);
+    };
+    if (typeof prompt === 'function') controller.prompt = observedPrompt;
     if (typeof updateQueue === 'function') controller.updateQueue = observedUpdate;
     return () => {
       if (controller.create === observedCreate) controller.create = create;
       if (controller.list === observedList) controller.list = list;
       if (controller.events === observedEvents) controller.events = events;
       if (controller.state === observedState) controller.state = state;
+      if (controller.prompt === observedPrompt) controller.prompt = prompt;
       if (controller.updateQueue === observedUpdate) controller.updateQueue = updateQueue;
     };
   });

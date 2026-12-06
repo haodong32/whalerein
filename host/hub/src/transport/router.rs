@@ -4205,13 +4205,21 @@ fn map_operation(
                 ));
             }
             let target = session(&send.session_id)?;
-            // Delivery mode is an adapter concern: the operation is one send
-            // and a capable source decides whether it starts, steers or queues.
+            let mode = match whalerein_proto::DeliveryMode::try_from(send.delivery_mode) {
+                Ok(whalerein_proto::DeliveryMode::StartIfIdle) => crate::DeliveryMode::StartIfIdle,
+                Ok(whalerein_proto::DeliveryMode::Steer) => crate::DeliveryMode::Steer,
+                Ok(
+                    whalerein_proto::DeliveryMode::EnqueueAfterRun
+                    | whalerein_proto::DeliveryMode::Unspecified,
+                ) => crate::DeliveryMode::EnqueueAfterRun,
+                Err(_) => return Err((ErrorCode::InvalidArgument, "invalid delivery mode".into())),
+            };
             Ok((
                 OperationKind::Send,
                 target,
-                OperationPayload::SendText {
+                OperationPayload::Deliver {
                     text: send.text,
+                    mode,
                     images: send
                         .images
                         .into_iter()

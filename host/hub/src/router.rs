@@ -120,6 +120,11 @@ pub enum OperationPayload {
         text: String,
         images: Vec<crate::InputImage>,
     },
+    Deliver {
+        text: String,
+        images: Vec<crate::InputImage>,
+        mode: crate::DeliveryMode,
+    },
     Steer {
         turn: String,
         text: String,
@@ -3435,6 +3440,15 @@ fn native_command(operation: &RoutedOperation, session: &SessionRow) -> HubResul
                 }
             },
         },
+        OperationPayload::Deliver { text, images, mode } => NativeCommand::Send {
+            request_id: operation.operation_id.clone(),
+            session: session_id,
+            input: TurnInput::Deliver {
+                text: text.clone(),
+                images: images.clone(),
+                mode: *mode,
+            },
+        },
         OperationPayload::Steer { turn, text } => NativeCommand::Send {
             request_id: operation.operation_id.clone(),
             session: session_id,
@@ -3505,8 +3519,10 @@ fn payload_matches(kind: &OperationKind, payload: &OperationPayload) -> bool {
         ) | (
             OperationKind::CreateSession,
             OperationPayload::Create { .. }
-        ) | (OperationKind::Send, OperationPayload::SendText { .. })
-            | (OperationKind::Send, OperationPayload::Steer { .. })
+        ) | (
+            OperationKind::Send,
+            OperationPayload::SendText { .. } | OperationPayload::Deliver { .. }
+        ) | (OperationKind::Send, OperationPayload::Steer { .. })
             | (OperationKind::Interrupt, OperationPayload::Interrupt { .. })
             | (OperationKind::Fork, OperationPayload::Fork { .. })
             | (OperationKind::SetModel, OperationPayload::SetModel { .. })
@@ -3563,6 +3579,13 @@ fn is_mutating(kind: &OperationKind) -> bool {
 }
 
 fn operation_digest(operation: &RoutedOperation) -> HubResult<String> {
+    digest_with_payload(operation, &operation.payload)
+}
+
+fn digest_with_payload(
+    operation: &RoutedOperation,
+    payload: &OperationPayload,
+) -> HubResult<String> {
     #[derive(Serialize)]
     struct Canonical<'a> {
         protocol_version: u32,
@@ -3574,7 +3597,7 @@ fn operation_digest(operation: &RoutedOperation) -> HubResult<String> {
         protocol_version: operation.protocol_version,
         target: &operation.target,
         kind: &operation.kind,
-        payload: &operation.payload,
+        payload,
     };
     let encoded = serde_json::to_vec(&canonical)
         .map_err(|error| HubError::InvalidRequest(error.to_string()))?;
@@ -3591,7 +3614,21 @@ fn duplicate_receipt(
     digest: &str,
 ) -> HubResult<OperationReceipt> {
     if row.digest != digest {
-        return Err(HubError::OperationConflict(operation.operation_id.clone()));
+        // Earlier wire sends were journaled without a delivery mode. An
+        // exact legacy match may recover its old receipt without dispatch.
+        let legacy = match &operation.payload {
+            OperationPayload::Deliver { text, images, .. } => digest_with_payload(
+                operation,
+                &OperationPayload::SendText {
+                    text: text.clone(),
+                    images: images.clone(),
+                },
+            )?,
+            _ => return Err(HubError::OperationConflict(operation.operation_id.clone())),
+        };
+        if row.digest != legacy {
+            return Err(HubError::OperationConflict(operation.operation_id.clone()));
+        }
     }
     Ok(receipt_from_journal(row))
 }
@@ -3843,6 +3880,59 @@ mod tests {
 
     use crate::adapter::{EndpointRef, InstallState};
     use crate::synthetic::{session, SyntheticAdapter, SyntheticInstanceSpec};
+
+    #[test]
+    fn delivery_mode_is_part_of_new_receipts_and_legacy_sends_remain_recoverable() {
+        use crate::DeliveryMode;
+        let mut operation = RoutedOperation {
+            operation_id: "delivery".into(),
+            protocol_version: 1,
+            target: OperationTarget::Session(PublicSessionId::from_hex("01".repeat(16)).unwrap()),
+            kind: OperationKind::Send,
+            payload: OperationPayload::SendText {
+                text: "fixture".into(),
+                images: Vec::new(),
+            },
+            deadline_ms: 1000,
+        };
+        let legacy_digest = operation_digest(&operation).unwrap();
+        let mut recorded = JournalRow {
+            grant_id: "grant".into(),
+            operation_id: operation.operation_id.clone(),
+            digest: legacy_digest,
+            kind: "send".into(),
+            instance_public: None,
+            public_session: None,
+            incarnation: None,
+            state: JournalState::Confirmed,
+            code: None,
+            detail: None,
+            result: None,
+        };
+        operation.payload = OperationPayload::Deliver {
+            text: "fixture".into(),
+            images: Vec::new(),
+            mode: DeliveryMode::EnqueueAfterRun,
+        };
+        let enqueue = operation_digest(&operation).unwrap();
+        assert_eq!(
+            duplicate_receipt(&operation, &recorded, &enqueue)
+                .unwrap()
+                .state,
+            ReceiptState::Confirmed,
+        );
+        recorded.digest = enqueue;
+        operation.payload = OperationPayload::Deliver {
+            text: "fixture".into(),
+            images: Vec::new(),
+            mode: DeliveryMode::Steer,
+        };
+        let steer = operation_digest(&operation).unwrap();
+        assert!(matches!(
+            duplicate_receipt(&operation, &recorded, &steer),
+            Err(HubError::OperationConflict(_))
+        ));
+    }
 
     struct StaticCandidateAdapter {
         product: &'static str,

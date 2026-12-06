@@ -163,6 +163,12 @@ callable. The exact-runtime check is no longer an advertisement condition and
 does not select a fallback delivery mode; the adapter advertises the modes the
 native source actually provides.
 
+The Host preserves the requested delivery mode in its operation journal.
+`start-if-idle` samples native state before sending and rejects a turn already
+observed running. If native work starts after that sample, DSH can queue the
+prompt. `steer` uses DSH steering placement and can wake an idle session.
+Completed sends are recovered by their original command identity.
+
 Model selection still uses the native controller and returns its selected value
 with the source-default save attempt marked unconfirmed. The Host journals
 command results and never retries a possibly executed selection as a new action.

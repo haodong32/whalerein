@@ -964,7 +964,7 @@ impl AgentConnection for SyntheticConnection {
         {
             let text = match input {
                 TurnInput::Text(text) => text,
-                TurnInput::WithImages { text, .. } => text,
+                TurnInput::WithImages { text, .. } | TurnInput::Deliver { text, .. } => text,
                 // Steering updates an existing turn; it is not a new user
                 // message and must not change history identity.
                 TurnInput::Steer { .. } => {

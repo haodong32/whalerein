@@ -14,12 +14,12 @@ use serde_json::{json, Value};
 use tokio::sync::{broadcast, mpsc};
 use whalerein_hub::{
     AdapterError, AgentConnection, ApprovalRequest, CapabilitySet, Completeness, CreateRequest,
-    CreatedSession, Decision, ExecutionOutcome, HistoryCursor, HistoryPage, InstanceIdentity,
-    Interests, ModelCatalog, ModelGroup, ModelOption, NativeAttachmentRef, NativeCommand,
-    NativeSessionId, NativeTurnId, QuestionAnswer, QuestionOption, QuestionRequest, QueueEntry,
-    QueueSnapshot, Receipt, RejectCode, RuntimeState, ScopeProof, SessionPage, SessionSummary,
-    SourceAttachment, SourceAttachmentChunk, SourceEvent, TurnInput, WaitInput, WaitObservation,
-    WaitReason, WaitState, WatchStream,
+    CreatedSession, Decision, DeliveryMode, ExecutionOutcome, HistoryCursor, HistoryPage,
+    InstanceIdentity, Interests, ModelCatalog, ModelGroup, ModelOption, NativeAttachmentRef,
+    NativeCommand, NativeSessionId, NativeTurnId, QuestionAnswer, QuestionOption, QuestionRequest,
+    QueueEntry, QueueSnapshot, Receipt, RejectCode, RuntimeState, ScopeProof, SessionPage,
+    SessionSummary, SourceAttachment, SourceAttachmentChunk, SourceEvent, TurnInput, WaitInput,
+    WaitObservation, WaitReason, WaitState, WatchStream,
 };
 
 use whalerein_hub::question::{
@@ -173,6 +173,16 @@ impl DshConnection {
             .request(method, self.fenced(params))
             .await
             .map_err(|error| command_error(method, error))
+    }
+
+    async fn session_state(
+        &self,
+        session: &NativeSessionId,
+    ) -> Result<WireSessionState, AdapterError> {
+        let result: Value = self
+            .call("session.state", session_filter(Some(session)))
+            .await?;
+        decode("session.state", result["state"].clone())
     }
 
     async fn question_items(
@@ -595,8 +605,7 @@ impl AgentConnection for DshConnection {
 
     async fn read_state(&self, session: &NativeSessionId) -> Result<RuntimeState, AdapterError> {
         let params = json!({"session_id": session.0});
-        let result: Value = self.call("session.state", params.clone()).await?;
-        let state: WireSessionState = decode("session.state", result["state"].clone())?;
+        let state = self.session_state(session).await?;
         let model_read: Option<whalerein_hub::SessionModel> = if self.hello.supports("model.read") {
             Some(self.call("model.read", params).await?)
         } else {
@@ -990,22 +999,39 @@ impl AgentConnection for DshConnection {
                 input,
             } => {
                 let mut params = json!({"session_id": session.0, "request_id": request_id});
-                match input {
-                    TurnInput::Text(text) => params["content"] = json!(text),
+                let (text, images) = match input {
+                    TurnInput::Text(text) => (text, Vec::new()),
                     TurnInput::Steer { turn, text } => {
                         params["mode"] = json!("steer");
-                        params["content"] = json!(text);
                         params["expected_turn"] = json!(turn.0);
+                        (text, Vec::new())
                     }
-                    TurnInput::WithImages { text, images } => {
-                        params["content"] = json!(text);
-                        params["attachments"] = Value::Array(images.into_iter().map(|image| {
+                    TurnInput::WithImages { text, images } => (text, images),
+                    TurnInput::Deliver { text, images, mode } => {
+                        if mode == DeliveryMode::StartIfIdle
+                            && self.session_state(&session).await?.running
+                        {
+                            return Ok(reject(
+                                RejectCode::Conflict,
+                                "session already has a running turn",
+                            ));
+                        }
+                        // A turn may start after the precheck. Use native
+                        // queue placement instead of replacing that work.
+                        if mode == DeliveryMode::Steer {
+                            params["mode"] = json!("steer");
+                        }
+                        (text, images)
+                    }
+                };
+                params["content"] = json!(text);
+                if !images.is_empty() {
+                    params["attachments"] = Value::Array(images.into_iter().map(|image| {
                             json!({
                                 "type": "image", "mediaType": image.media_type, "name": image.name,
                                 "data": STANDARD.encode(image.data),
                             })
-                        }).collect());
-                    }
+                    }).collect());
                 }
                 ("session.send", params, request_id)
             }

@@ -18,59 +18,64 @@ from _native_dsh_support import events
 pytestmark = pytest.mark.__getattr__("native-dsh")
 
 
-def test_native_delivery_queue_and_steer(scenario, paired_device):
-    """Exercise native queue and steer over the encrypted path in an isolated test profile."""
-    scenario.request("enable-delivery-for-test")
-    session = scenario.create()
-    scenario.model.plan(hold=True)
-    first = paired_device.send_confirmed(session, "synthetic initial", delivery="start-if-idle")
-    assert first["delivery_id"]
-    assert scenario.model.started.wait(timeout=15)
-    queued = paired_device.send_confirmed(session, "synthetic queued")
-    assert queued["delivery_id"] and queued["delivery_id"] != first["delivery_id"]
-    wait(
-        lambda: queued["delivery_id"] in scenario.request("inbox-metadata", sessionId=session)["ids"],
-        process=scenario.native,
-    )
-    steered = paired_device.send_confirmed(session, "synthetic steer", delivery="steer")
-    assert steered["delivery_id"] not in (first["delivery_id"], queued["delivery_id"])
-    scenario.model.release.set()
-    scenario.wait_idle(session, assistant_count=2)
-    paired_device.observe_history(session)
-    _, message_ids = scenario.cached(paired_device, session)
-    assert message_ids
-    assert all(receipt["delivery_id"] not in message_ids for receipt in (first, queued, steered))
-    assert all(receipt["delivery_id"] != receipt["command_id"] for receipt in (first, queued, steered))
+def test_native_delivery_queue_and_steer(rust_scenario, rust_paired_device, rust_session_id):
+    """Queued and steering deliveries preserve distinct identities and native placement."""
+    scenario, device, session = rust_scenario, rust_paired_device, rust_session_id
+    with held_native_queue(scenario, device, session, "synthetic queued delivery") as (native, [queued]):
+        receipt = device.send_confirmed(session, "synthetic steering delivery", delivery="steer")
+        steer_id = receipt["delivery_id"]
+        assert steer_id != queued["rpcId"]
+        assert steer_id != receipt["command_id"]
+        pending = scenario.request("queue.read", session_id=native)["items"]
+        by_rpc_id = {item["rpcId"]: item for item in pending}
+        assert by_rpc_id[queued["rpcId"]] == queued
+        assert by_rpc_id[steer_id]["placement"] == "steering"
+        assert by_rpc_id[steer_id]["id"] != queued["id"]
+        expected = {queued["rpcId"], steer_id}
+        assert expected.isdisjoint({message["source"].get("rpcId") for message in native_user_messages(scenario, native)})
+    wait(lambda: expected <= {message["source"].get("rpcId") for message in native_user_messages(scenario, native)}, timeout=30)
+    scenario.wait_for_idle(native)
+    committed = [message for message in native_user_messages(scenario, native) if message["source"].get("rpcId") in expected]
+    assert len(committed) == 2 and len({message["id"] for message in committed}) == 2
+    assert all(message["id"] != message["source"]["rpcId"] for message in committed)
 
 
-def test_native_idle_steer(scenario, paired_device):
-    """Native steering can wake an idle agent and returns an acceptance identity."""
-    scenario.request("enable-delivery-for-test")
-    session = scenario.create()
-    scenario.model.plan()
-    paired_device.send_confirmed(session, "synthetic idle steer", delivery="steer")
-    scenario.wait_idle(session)
+def test_native_idle_steer(rust_scenario, rust_paired_device, rust_session_id):
+    """Native steering wakes an idle agent and returns an acceptance identity."""
+    scenario, device, session = rust_scenario, rust_paired_device, rust_session_id
+    native = scenario.only_native_session()
+    assert not scenario.request("session.state", session_id=native)["state"]["running"]
+    receipt = device.send_confirmed(session, "synthetic idle steer", delivery="steer")
+    assert receipt["delivery_id"]
+    scenario.wait_for_assistant(native)
+    scenario.wait_for_idle(native)
+    assert [message["source"].get("rpcId") for message in native_user_messages(scenario, native)] == [
+        receipt["delivery_id"],
+    ]
 
 
-def test_native_start_if_idle_busy(scenario, paired_device):
+def test_native_start_if_idle_busy(rust_scenario, rust_paired_device, rust_session_id):
     """A sampled running state rejects explicit start-if-idle before native submission."""
-    session = scenario.create()
+    scenario, device, session = rust_scenario, rust_paired_device, rust_session_id
+    native = scenario.only_native_session()
     scenario.model.plan(hold=True)
-    paired_device.send(session, "synthetic initial", delivery="start-if-idle")
-    assert scenario.model.started.wait(timeout=15)
-    text = "synthetic busy"
-    code, values = paired_device.invoke(
-        "session", "send", session, "--detach", "--delivery", "start-if-idle", "--", text,
-        success=False,
-    )
-    code, result = paired_device.settle_detached_delivery(
-        code, values[-1], session, text, "start-if-idle"
-    )
-    assert code == 8
-    assert result["error"]["code"] == "conflict"
-    assert scenario.model.calls == 1
-    scenario.model.release.set()
-    scenario.wait_idle(session)
+    try:
+        device.send_confirmed(session, "synthetic running turn", delivery="start-if-idle")
+        assert scenario.model.started.wait(timeout=15)
+        before = [message["id"] for message in native_user_messages(scenario, native)]
+        text = "synthetic busy delivery"
+        code, values = device.invoke(
+            "session", "send", session, "--detach", "--delivery", "start-if-idle", "--", text,
+            success=False,
+        )
+        code, result = device.settle_detached_delivery(code, values[-1], session, text, "start-if-idle")
+        assert code == 8 and result["error"]["code"] == "conflict"
+        assert scenario.model.calls == 1
+        assert scenario.request("queue.read", session_id=native)["items"] == []
+        assert [message["id"] for message in native_user_messages(scenario, native)] == before
+    finally:
+        scenario.model.release.set()
+    scenario.wait_for_idle(native)
 
 
 def test_native_interrupt_keeps_queued_delivery(rust_scenario, rust_paired_device, rust_session_id):
@@ -91,39 +96,58 @@ def test_native_interrupt_keeps_queued_delivery(rust_scenario, rust_paired_devic
     assert [message["source"].get("rpcId") for message in committed].count(item["rpcId"]) == 1
 
 
-def test_native_steer_after_interrupt(scenario, paired_device):
-    """Steering after interruption follows native wakeup without an added idle-state conflict."""
-    scenario.request("enable-delivery-for-test")
-    session = scenario.create()
+def test_native_steer_after_interrupt(rust_scenario, rust_paired_device, rust_session_id):
+    """Steering after interruption wakes the native agent without an idle-state conflict."""
+    scenario, device, session = rust_scenario, rust_paired_device, rust_session_id
+    native = scenario.only_native_session()
     scenario.model.plan(hold=True)
-    paired_device.send(session, "synthetic running", delivery="start-if-idle")
-    assert scenario.model.started.wait(timeout=15)
-    paired_device.interrupt(session)
-    receipt = paired_device.send_confirmed(session, "synthetic after interrupt", delivery="steer")
-    assert receipt["delivery_id"]
-    scenario.model.release.set()
-    wait(
-        lambda: scenario.request("events", sessionId=session)["types"].count("user/message") >= 2,
-        timeout=30,
-        process=scenario.native,
-    )
-    scenario.wait_idle(session)
+    try:
+        first = device.send_confirmed(session, "synthetic running turn", delivery="start-if-idle")
+        assert scenario.model.started.wait(timeout=15)
+        assert device.interrupt(session)["status"] == "succeeded"
+        scenario.wait_for_idle(native)
+        steer = device.send_confirmed(session, "synthetic steer after interruption", delivery="steer")
+        assert steer["delivery_id"] != first["delivery_id"]
+    finally:
+        scenario.model.release.set()
+    scenario.wait_for_assistant(native)
+    scenario.wait_for_idle(native)
+    assert [message["source"].get("rpcId") for message in native_user_messages(scenario, native)] == [
+        first["delivery_id"], steer["delivery_id"],
+    ]
 
 
-def test_native_start_if_idle_after_local_start_race(scenario, paired_device):
+@pytest.mark.source_queue_probe
+def test_native_start_if_idle_after_local_start_race(rust_scenario, rust_paired_device, rust_session_id):
     """A local start after the remote precheck follows native queue rather than inventing a conflict."""
-    session = scenario.create()
+    scenario, device, session = rust_scenario, rust_paired_device, rust_session_id
+    native = scenario.only_native_session()
+    counters = scenario.directory / "source" / "source-counters"
+    hold = counters.with_suffix(".hold-idle-sample")
+    local_id = "synthetic-local-race"
     scenario.model.plan(hold=True)
-    scenario.request("arm-start-if-idle-race")
-    receipt = paired_device.send_confirmed(session, "synthetic remote race", delivery="start-if-idle")
-    assert receipt["delivery_id"]
-    assert scenario.model.started.wait(timeout=15)
-    wait(
-        lambda: receipt["delivery_id"] in scenario.request("inbox-metadata", sessionId=session)["ids"],
-        process=scenario.native,
-    )
-    scenario.model.release.set()
-    scenario.wait_idle(session, assistant_count=2)
+    hold.touch(exist_ok=False)
+    with ThreadPoolExecutor(max_workers=1) as executor:
+        pending = executor.submit(device.send_confirmed, session, "synthetic remote race", "start-if-idle")
+        try:
+            wait(lambda: "idle-sample-held" in counters.read_text().splitlines(), timeout=10)
+            local = scenario.request(
+                "session.send", session_id=native, request_id=local_id, content="synthetic local race",
+            )
+            assert local["outcome"] == "accepted"
+            assert scenario.model.started.wait(timeout=10)
+            hold.unlink()
+            receipt = pending.result(timeout=20)
+            queued, = scenario.request("queue.read", session_id=native)["items"]
+            assert queued["rpcId"] == receipt["delivery_id"]
+        finally:
+            hold.unlink(missing_ok=True)
+            scenario.model.release.set()
+    scenario.wait_for_assistant(native, count=2)
+    scenario.wait_for_idle(native)
+    assert [message["source"].get("rpcId") for message in native_user_messages(scenario, native)] == [
+        local_id, receipt["delivery_id"],
+    ]
 
 
 def test_native_pending_queue_source(rust_scenario, rust_paired_device, rust_session_id):
@@ -833,23 +857,29 @@ def test_native_queue_real_receipt_correlation(scenario, paired_device):
     scenario.model.release.set()
 
 
-def test_native_start_if_idle_rejects_local_start_before_observation(scenario, paired_device):
+def test_native_start_if_idle_rejects_local_start_before_observation(rust_scenario, rust_paired_device, rust_session_id):
     """A local start before the idle precheck is observed rejects before native remote submission."""
-    session = scenario.create()
+    scenario, device, session = rust_scenario, rust_paired_device, rust_session_id
+    native = scenario.only_native_session()
+    local_id = "synthetic-local-first"
     scenario.model.plan(hold=True)
-    scenario.request("arm-precheck-running-race")
-    text = "synthetic remote attempt"
-    code, output = paired_device.invoke(
-        "session", "send", "--detach", session, "--delivery", "start-if-idle", text, success=False,
-    )
-    code, outcome = paired_device.settle_detached_delivery(
-        code, output[-1], session, text, "start-if-idle"
-    )
-    assert code == 8 and outcome["error"]["code"] == "conflict"
-    assert scenario.model.started.wait(timeout=15)
-    assert scenario.model.calls == 1
-    scenario.model.release.set()
-    scenario.wait_idle(session)
+    try:
+        local = scenario.request(
+            "session.send", session_id=native, request_id=local_id, content="synthetic local first",
+        )
+        assert local["outcome"] == "accepted" and scenario.model.started.wait(timeout=15)
+        text = "synthetic remote attempt"
+        code, output = device.invoke(
+            "session", "send", "--detach", session, "--delivery", "start-if-idle", text, success=False,
+        )
+        code, outcome = device.settle_detached_delivery(code, output[-1], session, text, "start-if-idle")
+        assert code == 8 and outcome["error"]["code"] == "conflict"
+        assert scenario.model.calls == 1
+        assert scenario.request("queue.read", session_id=native)["items"] == []
+        assert [message["source"].get("rpcId") for message in native_user_messages(scenario, native)] == [local_id]
+    finally:
+        scenario.model.release.set()
+    scenario.wait_for_idle(native)
 
 
 def test_native_delivery_unknown_after_completion_race(scenario, paired_device):

@@ -1211,39 +1211,6 @@ let channelQueueBarrier = null
             return { continued: active.length, queued: pending.length }
           }
           if (method === 'start') return host().adapter.sendUserMessage(sessionId, 'native integration fixture')
-          if (method === 'arm-precheck-running-race') {
-            const adapter = host().adapter
-            const original = adapter.getSession.bind(adapter)
-            adapter.getSession = async id => {
-              adapter.getSession = original
-              const raceSignal = AbortSignal.timeout(15000)
-              await ctx.sessionController.prompt({requestId: 'fixture-local-before-precheck', sessionId: id, mode: 'queue',
-                content: [{type: 'text', text: 'synthetic local start before observation'}]}, raceSignal)
-              for (let attempt = 0; attempt < 100; attempt++) {
-                if ((await ctx.sessionController.state({sessionId: id}, raceSignal)).running) return original(id)
-                await new Promise(resolve => setTimeout(resolve, 20))
-              }
-              throw new Error('local race did not start')
-            }
-            return {armed: true}
-          }
-          if (method === 'arm-start-if-idle-race') {
-            const adapter = host().adapter
-            const original = adapter.getSession.bind(adapter)
-            adapter.getSession = async id => {
-              adapter.getSession = original
-              const sampled = await original(id)
-              const raceSignal = AbortSignal.timeout(15000)
-              await ctx.sessionController.prompt({requestId: 'fixture-local-race', sessionId: id, mode: 'queue',
-                content: [{type: 'text', text: 'synthetic concurrent local start'}]}, raceSignal)
-              for (let attempt = 0; attempt < 100; attempt++) {
-                if ((await ctx.sessionController.state({sessionId: id}, raceSignal)).running) return sampled
-                await new Promise(resolve => setTimeout(resolve, 20))
-              }
-              throw new Error('local race did not start')
-            }
-            return { armed: true }
-          }
           if (method === 'arm-native-unconfirmed-after-admission') {
             // Test-only fault: let the native command enter and alter its receipt.
             const raw = ctx.sessionController[Symbol.for('cordis.original')]

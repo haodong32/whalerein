@@ -320,6 +320,16 @@ async fn serve_client(socket: impl AsyncRead + AsyncWrite + Unpin, hello: Value)
                 json!({"session_id":"created","disposition":"created"})
             }
             "session.send" if params["request_id"] == "disconnect" => break,
+            "session.send" if params["request_id"] == "start-idle" => {
+                assert_eq!(params["session_id"], "cold-queue");
+                assert!(params["mode"].is_null());
+                json!({"outcome":"accepted"})
+            }
+            "session.send" if params["request_id"] == "steer-without-turn" => {
+                assert_eq!(params["mode"], "steer");
+                assert!(params["expected_turn"].is_null());
+                json!({"outcome":"accepted"})
+            }
             "session.send" if params["request_id"] == "with-image" => {
                 assert_eq!(params["expected_incarnation_id"], hello["incarnation_id"]);
                 assert_eq!(
@@ -1372,6 +1382,47 @@ async fn typed_wait_keeps_native_reasons_and_discovers_broker_input() {
         )
         .await
         .is_err());
+}
+
+#[tokio::test]
+async fn explicit_delivery_preserves_native_start_and_steer_semantics() {
+    use whalerein_hub::DeliveryMode;
+    let home = TestHome::new();
+    let server = home.serve(INCARNATION);
+    let adapter = home.adapter();
+    let source = adapter.discover().await.unwrap().remove(0);
+    let connection = adapter.attach(&source).await.unwrap().connection;
+    let send = |request_id: &str, session: &str, mode| {
+        connection.execute(NativeCommand::Send {
+            request_id: request_id.into(),
+            session: NativeSessionId(session.into()),
+            input: TurnInput::Deliver {
+                text: "fixture".into(),
+                images: Vec::new(),
+                mode,
+            },
+        })
+    };
+    let busy = send("must-not-dispatch", "session", DeliveryMode::StartIfIdle)
+        .await
+        .unwrap();
+    assert!(matches!(
+        busy,
+        ExecutionOutcome::Rejected {
+            code: RejectCode::Conflict,
+            ..
+        }
+    ));
+    for (id, mode) in [
+        ("start-idle", DeliveryMode::StartIfIdle),
+        ("steer-without-turn", DeliveryMode::Steer),
+    ] {
+        assert!(matches!(
+            send(id, "cold-queue", mode).await.unwrap(),
+            ExecutionOutcome::Confirmed(_)
+        ));
+    }
+    server.abort();
 }
 
 #[tokio::test]

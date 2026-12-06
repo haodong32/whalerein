@@ -5106,6 +5106,37 @@ fn invalid_queue_arguments_are_typed() {
 }
 
 #[test]
+fn explicit_delivery_modes_survive_wire_mapping() {
+    use whalerein_proto::DeliveryMode as WireMode;
+
+    let map = |mode| {
+        super::map_operation(request_payload::Payload::SendMessage(
+            whalerein_proto::SendMessage {
+                session_id: "01".repeat(16),
+                delivery_mode: mode,
+                text: "fixture".into(),
+                ..Default::default()
+            },
+        ))
+    };
+    for (wire, expected) in [
+        (WireMode::StartIfIdle, crate::DeliveryMode::StartIfIdle),
+        (WireMode::Steer, crate::DeliveryMode::Steer),
+        (
+            WireMode::EnqueueAfterRun,
+            crate::DeliveryMode::EnqueueAfterRun,
+        ),
+        (WireMode::Unspecified, crate::DeliveryMode::EnqueueAfterRun),
+    ] {
+        assert!(matches!(
+            map(wire as i32).unwrap().2,
+            crate::OperationPayload::Deliver { mode, .. } if mode == expected
+        ));
+    }
+    assert_eq!(map(-1).unwrap_err().0, ErrorCode::InvalidArgument);
+}
+
+#[test]
 fn delivery_modes_follow_the_native_queue_surface() {
     let with_queue = super::source_capabilities(&["read_history".into(), "queue_list".into()]);
     assert_eq!(with_queue.delivery_modes.len(), 3);

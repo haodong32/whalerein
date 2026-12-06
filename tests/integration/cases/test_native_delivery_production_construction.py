@@ -2,37 +2,41 @@
 
 import pytest
 from environment import wait
+from native_queue_helpers import held_native_queue, native_user_messages
 
 pytestmark = pytest.mark.__getattr__("native-dsh")
 
 
-def test_native_delivery_production_construction_queue_and_steer(scenario, paired_device):
-    """Without test enablement, default native queue and running steer return acceptance receipts."""
-    session = scenario.create()
-    sessions = paired_device.sessions(scenario.host)
-    selected = next(item for item in sessions if item["session_id"] == session)
+def test_native_delivery_production_construction_queue_and_steer(rust_scenario, rust_paired_device, rust_session_id):
+    """Default production capabilities accept a queued prompt and a steering prompt."""
+    scenario, device, session = rust_scenario, rust_paired_device, rust_session_id
+    selected = next(item for item in device.sessions(scenario.host) if item["session_id"] == session)
     assert selected["source_capabilities"]["delivery_modes"] == ["START_IF_IDLE", "ENQUEUE_AFTER_RUN", "STEER"]
-    scenario.model.plan(hold=True)
-    first = paired_device.send_confirmed(session, "synthetic initial")
-    assert first["delivery_id"]
-    assert scenario.model.started.wait(timeout=15)
-    queued = paired_device.send_confirmed(session, "synthetic queued")
-    steered = paired_device.send_confirmed(session, "synthetic steer", "steer")
-    assert len({first["delivery_id"], queued["delivery_id"], steered["delivery_id"]}) == 3
-    wait(lambda: queued["delivery_id"] in scenario.request("inbox-metadata", sessionId=session)["ids"], process=scenario.native)
-    scenario.model.release.set()
-    scenario.wait_idle(session, assistant_count=2)
+    with held_native_queue(scenario, device, session, "synthetic queued mode") as (native, [queued]):
+        steer = device.send_confirmed(session, "synthetic steering mode", delivery="steer")
+        pending = scenario.request("queue.read", session_id=native)["items"]
+        placement = {item["rpcId"]: item["placement"] for item in pending}
+        assert placement == {queued["rpcId"]: "queued", steer["delivery_id"]: "steering"}
+    ids = set(placement)
+    wait(lambda: ids <= {item["source"].get("rpcId") for item in native_user_messages(scenario, native)}, timeout=30)
+    scenario.wait_for_idle(native)
+    committed = native_user_messages(scenario, native)
+    assert len(committed) == 3
+    assert len({item["source"].get("rpcId") for item in committed}) == 3
 
 
-def test_native_delivery_production_construction_idle_steer(scenario, paired_device):
+def test_native_delivery_production_construction_idle_steer(rust_scenario, rust_paired_device, rust_session_id):
     """Without test enablement, native steer on an idle agent may wake it."""
-    session = scenario.create()
-    paired_device.sessions(scenario.host)
-    scenario.model.plan()
-    receipt = paired_device.send_confirmed(session, "synthetic idle steer", "steer")
-    assert receipt["delivery_id"]
-    scenario.wait_idle(session)
+    scenario, device, session = rust_scenario, rust_paired_device, rust_session_id
+    native = scenario.only_native_session()
+    assert not scenario.request("session.state", session_id=native)["state"]["running"]
+    receipt = device.send_confirmed(session, "synthetic production idle steer", delivery="steer")
+    scenario.wait_for_assistant(native)
+    scenario.wait_for_idle(native)
     assert scenario.model.calls == 1
+    assert [item["source"].get("rpcId") for item in native_user_messages(scenario, native)] == [
+        receipt["delivery_id"],
+    ]
 
 
 @pytest.mark.parametrize("kind", [
@@ -105,30 +109,29 @@ def test_native_delivery_external_official_symlink(scenario, paired_device):
     assert scenario.model.calls == 1
 
 
-def test_native_delivery_precheck_race_rejects_before_source_entry(scenario, paired_device):
+@pytest.mark.source_queue_probe
+def test_native_delivery_precheck_race_rejects_before_source_entry(rust_scenario, rust_paired_device, rust_session_id):
     """A local start observed by the precheck rejects before the remote native send is entered."""
-    session = scenario.create()
-    paired_device.sessions(scenario.host)
+    scenario, device, session = rust_scenario, rust_paired_device, rust_session_id
+    native = scenario.only_native_session()
+    counters = scenario.directory / "source" / "source-counters"
     scenario.model.plan(hold=True)
-    assert scenario.request("arm-delivery-barrier")["armed"]
-    assert scenario.request("arm-precheck-running-race")["armed"]
-    text = "synthetic remote attempt"
     try:
-        code, values = paired_device.invoke(
-            "session", "send", session, "--detach", "--delivery", "start-if-idle", "--", text,
-            success=False,
+        local = scenario.request(
+            "session.send", session_id=native, request_id="synthetic-local-turn", content="synthetic local turn",
         )
-        code, result = paired_device.settle_detached_delivery(
-            code, values[-1], session, text, "start-if-idle"
+        assert local["outcome"] == "accepted" and scenario.model.started.wait(timeout=15)
+        text = "synthetic remote attempt"
+        code, values = device.invoke(
+            "session", "send", session, "--detach", "--delivery", "start-if-idle", text, success=False,
         )
+        code, result = device.settle_detached_delivery(code, values[-1], session, text, "start-if-idle")
         assert code == 8 and result["error"]["code"] == "conflict"
-        assert scenario.model.started.wait(timeout=15)
-        assert not scenario.request("delivery-barrier-state")["entered"]
+        assert counters.read_text().splitlines().count("prompt") == 1
         assert scenario.model.calls == 1
     finally:
-        scenario.request("release-delivery-barrier")
         scenario.model.release.set()
-    scenario.wait_idle(session)
+    scenario.wait_for_idle(native)
 
 
 @pytest.mark.privacy_debug_logging
