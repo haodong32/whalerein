@@ -20,6 +20,7 @@ export const ERROR = Object.freeze({
   PROTOCOL_MISMATCH: -32011,
   UNAVAILABLE: -32012,
   LIMIT_EXCEEDED: -32013,
+  UNAUTHORIZED: -32014,
 })
 
 export class RpcError extends Error {

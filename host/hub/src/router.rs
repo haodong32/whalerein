@@ -3284,6 +3284,10 @@ impl NativeCallOutcome {
             AdapterError::AttachmentRejected(_) => {
                 Self::Rejected(RejectCode::ScopeDenied, "attachment was rejected".into())
             }
+            AdapterError::Unauthorized => Self::Rejected(
+                RejectCode::ScopeDenied,
+                "source authorization failed".into(),
+            ),
             AdapterError::Transport(_) | AdapterError::Protocol(_) | AdapterError::Internal(_) => {
                 Self::Unknown("native outcome is uncertain".into())
             }
@@ -3686,6 +3690,7 @@ fn error_kind(error: &AdapterError) -> &'static str {
         AdapterError::Transport(_) => "transport",
         AdapterError::Protocol(_) => "protocol",
         AdapterError::Unsupported => "unsupported",
+        AdapterError::Unauthorized => "unauthorized",
         AdapterError::AttachmentRejected(_) => "attachment",
         AdapterError::Internal(_) => "internal",
     }

@@ -159,7 +159,10 @@ impl HostRouter {
                     "wait channel was replaced".into(),
                 )
             })?;
-        let result = result.map_err(hub_error)?;
+        let result = match result {
+            Err(HubError::SourceUnauthorized) => return Ok(source_authorization_error()),
+            result => result.map_err(hub_error)?,
+        };
         #[cfg(feature = "test-support")]
         if self
             .waits
@@ -203,11 +206,10 @@ impl HostRouter {
         read: ReadWaitState,
     ) -> Result<ResponsePayload, (ErrorCode, String)> {
         let session = parse_session(read.session_id)?;
-        let state = self
-            .hub
-            .read_wait_state(device, &session)
-            .await
-            .map_err(hub_error)?;
+        let state = match self.hub.read_wait_state(device, &session).await {
+            Err(HubError::SourceUnauthorized) => return Ok(source_authorization_error()),
+            result => result.map_err(hub_error)?,
+        };
         Ok(ResponsePayload {
             payload: Some(response_payload::Payload::SessionWaitStateResult(
                 SessionWaitStateResult {
@@ -283,6 +285,15 @@ impl HostRouter {
 fn parse_session(id: String) -> Result<crate::PublicSessionId, (ErrorCode, String)> {
     crate::PublicSessionId::from_hex(id)
         .map_err(|_| (ErrorCode::InvalidArgument, "invalid session id".into()))
+}
+
+// A sealed error distinguishes source policy from a device or channel denial.
+fn source_authorization_error() -> ResponsePayload {
+    ResponsePayload {
+        error_code: ErrorCode::Unauthorized as i32,
+        error_detail: "source authorization failed".into(),
+        ..Default::default()
+    }
 }
 
 fn wire_state(state: crate::WaitState) -> SessionWaitState {

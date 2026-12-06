@@ -59,6 +59,7 @@ export function normalizeSelection(selection) {
 
 const nativeErrors = new Map([
   ['gateway/bad-request', ERROR.INVALID_PARAMS],
+  ['gateway/unauthorized', ERROR.UNAUTHORIZED],
   ['session/attachment-invalid', ERROR.INVALID_PARAMS],
   ['session/invalid-time-zone', ERROR.INVALID_PARAMS],
   ['session/fork-unavailable', ERROR.GUARD_MISMATCH],
@@ -80,6 +81,7 @@ export function nativeError(error) {
     [ERROR.GUARD_MISMATCH]: 'native target changed',
     [ERROR.ALREADY_RESOLVED]: 'native request already resolved',
     [ERROR.UNAVAILABLE]: 'native service unavailable',
+    [ERROR.UNAUTHORIZED]: 'native authorization failed',
   }
   return rpcError(code, messages[code])
 }

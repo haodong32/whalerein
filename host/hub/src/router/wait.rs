@@ -114,6 +114,7 @@ impl WaitTarget {
 fn wait_error(error: AdapterError) -> HubError {
     match error {
         AdapterError::Unsupported => HubError::Unsupported,
+        AdapterError::Unauthorized => HubError::SourceUnauthorized,
         _ => HubError::Adapter("source wait failed".into()),
     }
 }

@@ -99,6 +99,11 @@ export function apply(ctx) {
     }
     try {
       appendFileSync(marker + '.observations', 'started\n', { mode: 0o600 });
+      if (consume('source-unauthorized')) {
+        const error = new Error('private fixture detail');
+        error.code = 'gateway/unauthorized';
+        throw error;
+      }
       const result = await wait.apply(this, args);
       if (result.reason === 'timeout') appendFileSync(marker + '.timeouts', 'timeout\n', { mode: 0o600 });
       return result;

@@ -385,6 +385,8 @@ pub enum AdapterError {
     Transport(String),
     #[error("protocol violation: {0}")]
     Protocol(String),
+    #[error("source authorization failed")]
+    Unauthorized,
     #[error("source does not support this operation")]
     Unsupported,
     #[error("source rejected attachment: {0}")]

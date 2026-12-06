@@ -84,6 +84,8 @@ pub enum HubError {
     ValueError(#[from] ValueError),
     #[error("io failure: {0}")]
     Io(#[from] std::io::Error),
+    #[error("source authorization failed")]
+    SourceUnauthorized,
     #[error("adapter failure: {0}")]
     Adapter(String),
     #[error("on-disk state was written by a newer Hub version")]

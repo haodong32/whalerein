@@ -1224,22 +1224,30 @@ def test_wait_recovers_after_its_channel_closes(rust_scenario, rust_paired_devic
     wait_after_channel_recovery(rust_scenario, rust_paired_device, rust_session_id, restart=False)
 
 
-def test_wait_source_authorization_failure_is_not_retried(scenario, paired_device, session_id):
-    """An authenticated source authorization failure is returned once without treating the device as revoked."""
-    import json
-
-    scenario.dsh.start_running(session_id)
-    marker = scenario.directory / "plugin" / "test-wait-source-unauthorized"
-    observations = scenario.directory / "plugin" / "test-wait-observations.json"
-    marker.touch()
-    code, values = paired_device.invoke("session", "wait", session_id, "--timeout", "3", success=False)
-    error = values[-1]["error"]
-    assert code == 4 and error["code"] == "unauthorized" and error["layer"] == "source"
-    assert "private fixture detail" not in json.dumps(values)
-    assert not marker.exists()
-    assert len(json.loads(observations.read_text())) == 1
-    assert any(row["session_id"] == session_id for row in paired_device.sessions(scenario.host))
-    assert not any(event["type"] == "session/interrupted" for event in scenario.dsh.snapshot(session_id)["events"])
+@pytest.mark.source_wait_probe
+def test_wait_source_authorization_failure_is_not_retried(rust_scenario, rust_paired_device, rust_session_id):
+    """An authenticated source denial is terminal and leaves the paired device authorized."""
+    scenario, device, session = rust_scenario, rust_paired_device, rust_session_id
+    native = scenario.only_native_session()
+    scenario.model.plan(hold=True)
+    device.send_confirmed(session, "synthetic source authorization", delivery="start-if-idle")
+    marker = scenario.directory / "source" / "wait-probe.source-unauthorized"
+    observations = scenario.directory / "source" / "wait-probe.observations"
+    try:
+        assert scenario.model.started.wait(timeout=15)
+        marker.touch(exist_ok=False)
+        code, values = device.invoke("session", "wait", session, "--timeout", "3", success=False)
+        error = values[-1]["error"]
+        assert code == 4 and error["code"] == "unauthorized" and error["layer"] == "source"
+        assert "private fixture detail" not in json.dumps(values)
+        assert not marker.exists()
+        assert observations.read_text().splitlines() == ["started"]
+        assert any(row["session_id"] == session for row in device.sessions(scenario.host))
+        assert scenario.request("session.state", session_id=native)["state"]["running"]
+        history = scenario.request("session.history", session_id=native)
+        assert not any(event["type"] == "session/interrupted" for event in history["events"])
+    finally:
+        scenario.model.release.set()
 
 
 def test_delivery_other_paired_device_cannot_replay_another_device_command(scenario, paired_device, session_id):
