@@ -9,6 +9,8 @@ import pytest
 
 from client_environment import CutoverClient, isolated_keyring
 from environment import ROOT, wait
+from native_question_helpers import guarded_answer_args, question_tool_result
+from native_queue_helpers import native_user_messages
 
 pytestmark = pytest.mark.__getattr__("native-dsh")
 
@@ -111,6 +113,26 @@ def test_standalone_pair_restart_and_follow_reply(scenario, platform_keyring):
 
 
 
+def pair_selected_client(scenario, instance, keyring):
+    """Use the real selected-file CLI and owner to finish a fresh pairing."""
+    client = CutoverClient(scenario.directory, instance, keyring)
+    invitation = scenario.create_invitation()["pairingUri"]
+    with ThreadPoolExecutor(max_workers=1) as executor:
+        pairing = executor.submit(client.call, "host", "connect", "--invite-stdin", "--yes", input_text=invitation)
+        scenario.approve_pending_pairing(pairing)
+        pairing.result(timeout=20)
+    return client
+
+
+def create_control_session(scenario, client):
+    """Observe the new native identity independently of its public receipt."""
+    before = {row["sessionId"] for row in scenario.native_sessions()}
+    receipt = client.call("session", "create", "--host", scenario.host)["lifecycle_receipt"]
+    assert receipt["disposition"] == "READY"
+    native, = {row["sessionId"] for row in scenario.native_sessions()} - before
+    return receipt["session_id"], native
+
+
 @pytest.mark.source_model_probe("reload-catalog-only")
 def test_native_dsh_advanced_controls(rust_scenario, tmp_path):
     """The selected-file CLI creates and forks native sessions and preserves capability guards."""
@@ -118,12 +140,7 @@ def test_native_dsh_advanced_controls(rust_scenario, tmp_path):
     cwd = scenario.directory / "work"
     cwd.mkdir()
     with isolated_keyring(tmp_path) as keyring:
-        client = CutoverClient(scenario.directory, "advanced-controls", keyring)
-        invitation = scenario.create_invitation()["pairingUri"]
-        with ThreadPoolExecutor(max_workers=1) as executor:
-            pairing = executor.submit(client.call, "host", "connect", "--invite-stdin", "--yes", input_text=invitation)
-            scenario.approve_pending_pairing(pairing)
-            pairing.result(timeout=20)
+        client = pair_selected_client(scenario, "advanced-controls", keyring)
 
         created = client.call("session", "create", "--host", scenario.host, "--cwd", str(cwd))["lifecycle_receipt"]
         assert created["disposition"] in ("READY", "READY_WITH_WARNING")
@@ -190,124 +207,103 @@ def test_native_dsh_advanced_controls(rust_scenario, tmp_path):
         assert scenario.model.calls == 2
 
 
-def test_native_dsh_queue_approval_question_and_interrupt(scenario, platform_keyring):
-    """Exercise native pending work and guarded user input through the new CLI."""
-    client = CutoverClient(scenario.directory, "guarded-controls", platform_keyring)
-    invitation = scenario.create_invitation()["pairingUri"]
-    client.call("host", "connect", "--invite-stdin", "--yes", input_text=invitation)
+@pytest.mark.source_approval_probe
+def test_native_dsh_queue_approval_question_and_interrupt(rust_scenario, tmp_path):
+    """The selected-file CLI controls a native inbox and guarded inputs across fresh sessions."""
+    scenario = rust_scenario
+    with isolated_keyring(tmp_path) as keyring:
+        client = pair_selected_client(scenario, "guarded-controls", keyring)
+        queue_session, queue_native = create_control_session(scenario, client)
+        scenario.model.plan(hold=True)
+        try:
+            started = scenario.request("session.send", session_id=queue_native,
+                                       request_id="fixture-queue-first", content="native running turn")
+            assert started["outcome"] == "accepted"
+            assert scenario.model.started.wait(timeout=15)
+            queued = client.call("session", "send", queue_session, "Queued controls fixture", "--detach",
+                                 "--delivery", "enqueue-after-run")
+            delivery_id = queued["receipt"]["delivery_id"]
+            assert delivery_id
 
-    queue_session = scenario.create()
-    scenario.request("enable-delivery-for-test")
-    scenario.model.plan(hold=True)
-    try:
-        scenario.request("start", sessionId=queue_session)
-        assert scenario.model.started.wait(timeout=15)
-        queued = client.call(
-            "session", "send", queue_session, "Queued controls fixture", "--detach",
-            "--delivery", "enqueue-after-run",
-        )
-        delivery_id = queued["receipt"]["delivery_id"]
-        assert delivery_id
+            def queued_item():
+                result = client.call("session", "queue", "list", queue_session)
+                assert result["available"] and result["running"]
+                return next((item for item in result["items"] if item["delivery_id"] == delivery_id), None)
 
-        def queued_item():
-            result = client.call("session", "queue", "list", "--session", queue_session)
-            assert result["available"] and result["running"]
-            return next(
-                (item for item in result["items"] if item["delivery_id"] == delivery_id), None
-            )
+            wait(queued_item, timeout=12, process=scenario.plugin)
+            item_id = queued_item()["item_id"]
+            assert item_id and item_id != delivery_id
+            item, = scenario.request("queue.read", session_id=queue_native)["items"]
+            assert item["id"] == item_id and item["rpcId"] == delivery_id
+            client.call("session", "queue", "remove", queue_session, "--item", item_id)
+            wait(lambda: queued_item() is None, timeout=10, process=scenario.plugin)
+            assert scenario.request("queue.read", session_id=queue_native)["items"] == []
+        finally:
+            scenario.model.release.set()
+        scenario.wait_for_idle(queue_native)
+        assert [row["source"]["rpcId"] for row in native_user_messages(scenario, queue_native)] == [started["message_id"]]
 
-        wait(queued_item, timeout=12, process=scenario.native)
-        item_id = queued_item()["item_id"]
-        assert item_id and item_id != delivery_id
-        client.call("session", "queue", "remove", "--session", queue_session, "--item", item_id)
-        wait(lambda: queued_item() is None, timeout=10, process=scenario.native)
-    finally:
-        scenario.model.release.set()
-    scenario.wait_idle(queue_session)
+        def approvals(session):
+            return client.call("session", "approval", "list", session)["approvals"]
 
-    approval_session = scenario.create()
-    scenario.model.plan("tool")
-    client.call(
-        "session", "send", approval_session, "Approval guard fixture", "--detach",
-        "--delivery", "start-if-idle",
-    )
+        def start_approval():
+            session, native = create_control_session(scenario, client)
+            scenario.model.plan("tool")
+            client.call("session", "send", session, "Approval guard fixture", "--detach", "--delivery", "start-if-idle")
+            wait(lambda: approvals(session), timeout=15, process=scenario.plugin)
+            approval, = approvals(session)
+            return session, native, approval
 
-    def pending_approvals():
-        return client.call("session", "approval", "list", "--session", approval_session)["approvals"]
+        approval_session, approval_native, approval = start_approval()
+        bad_digest = ("0" if approval["digest"][0] != "0" else "1") + approval["digest"][1:]
+        for digest, version, error in (
+            (bad_digest, approval["version"], "payload_digest_mismatch"),
+            (approval["digest"], approval["version"] + 1, "approval_version_mismatch"),
+        ):
+            code, result = client.invoke("session", "approval", "approve", approval["approval_id"],
+                                         "--digest", digest, "--version", str(version))
+            assert code != 0 and result["error"]["code"] == error
+        assert approvals(approval_session) == [approval] and scenario.approval_facts() == []
+        client.call("session", "interrupt", approval_session)
+        scenario.wait_for_idle(approval_native)
+        assert approvals(approval_session) == []
+        settled = [{"decision": "cancelled", "effect": False}]
+        assert scenario.approval_facts() == settled
 
-    wait(pending_approvals, timeout=15, process=scenario.native)
-    approval = pending_approvals()[0]
-    bad_digest = ("0" if approval["digest"][0] != "0" else "1") + approval["digest"][1:]
-    for digest, version in (
-        (bad_digest, approval["version"]),
-        (approval["digest"], approval["version"] + 1),
-    ):
-        code, result = client.invoke(
-            "session", "approval", "approve", "--request", approval["approval_id"],
-            "--digest", digest, "--version", str(version),
-        )
-        assert code != 0
-        assert result["error"]["code"] in {"unknown", "conflict", "approval_version_mismatch", "payload_digest_mismatch"}
-    assert pending_approvals()[0]["approval_id"] == approval["approval_id"]
-    assert scenario.request("effects")["count"] == 0
-    client.call("session", "interrupt", approval_session)
-    wait(
-        lambda: not scenario.request("state", sessionId=approval_session)["running"],
-        process=scenario.native,
-    )
-    assert pending_approvals() == []
-    assert scenario.request("events", sessionId=approval_session)["decisions"] == ["cancelled"]
-    assert scenario.request("effects")["count"] == 0
+        for decision, native_outcome, effect in (("approve", "allowed-once", True), ("reject", "rejected", False)):
+            approval_session, approval_native, approval = start_approval()
+            client.call("session", "approval", decision, approval["approval_id"],
+                        "--digest", approval["digest"], "--version", str(approval["version"]))
+            scenario.wait_for_idle(approval_native)
+            assert approvals(approval_session) == []
+            settled.append({"decision": native_outcome, "effect": effect})
+            assert scenario.approval_facts() == settled
 
-    for decision, native_outcome in (("approve", "allowed-once"), ("reject", "rejected")):
-        approval_session = scenario.create()
-        scenario.model.plan("tool")
-        client.call(
-            "session", "send", approval_session, "Exact approval fixture", "--detach",
-            "--delivery", "start-if-idle",
-        )
-        wait(pending_approvals, timeout=15, process=scenario.native)
-        approval = pending_approvals()[0]
-        client.call(
-            "session", "approval", decision, "--request", approval["approval_id"],
-            "--digest", approval["digest"], "--version", str(approval["version"]),
-        )
-        scenario.wait_idle(approval_session)
-        decisions = scenario.request("events", sessionId=approval_session)["decisions"]
-        assert decisions == [native_outcome]
-        assert scenario.request("effects")["count"] == 1
+        question_session, question_native = create_control_session(scenario, client)
+        scenario.model.plan("question-held")
+        client.call("session", "send", question_session, "Question guard fixture", "--detach", "--delivery", "start-if-idle")
 
-    question_session = scenario.create()
-    assert scenario.request("question-enable-remote-fixture")["enabled"]
-    assert scenario.request("question-start-remote-fixture", sessionId=question_session)["started"]
+        def current_questions():
+            return client.call("session", "question", "list", question_session)["batches"]
 
-    def current_questions():
-        return client.call("session", "question", "list", "--session", question_session)["batches"]
-
-    batch, = current_questions()
-    assert batch["answerable"] and batch["phase"] == "QUESTION_OPEN"
-    answer = json.dumps({"answers": [{"id": "q1", "selected": ["Yes"]}]})
-
-    def question_args(guard):
-        return (
-            "session", "question", "answer", "--session", question_session,
-            "--batch", guard["batch_id"], "--epoch", guard["source_epoch"],
-            "--version", str(guard["version"]), "--digest", guard["digest"],
-            "--phase", guard["phase"], "--input", "-",
-        )
-
-    bad_digest = ("0" if batch["digest"][0] != "0" else "1") + batch["digest"][1:]
-    for changes in (
-        {"source_epoch": "stale-epoch"},
-        {"version": batch["version"] + 1},
-        {"digest": bad_digest},
-    ):
-        code, failure = client.invoke(*question_args({**batch, **changes}), input_text=answer)
-        assert code != 0 and failure["error"]["code"] == "conflict"
-        current, = current_questions()
-        assert current["batch_id"] == batch["batch_id"] and current["answerable"]
-    result = client.call(*question_args(batch), input_text=answer)
-    assert result["question_receipt"]["phase"] == "QUESTION_SETTLED"
-    assert scenario.request("question-result-remote-fixture", sessionId=question_session) == {
-        "selected": "Yes", "pending": False,
-    }
+        wait(current_questions, timeout=15, process=scenario.plugin)
+        batch, = current_questions()
+        assert batch["answerable"] and batch["phase"] == "QUESTION_OPEN"
+        native_question, = scenario.request("question.list", session_id=question_native)["items"]
+        answer = {"answers": [{"id": "q1", "selected": ["Yes"]}]}
+        answer_json = json.dumps(answer)
+        bad_digest = ("0" if batch["digest"][0] != "0" else "1") + batch["digest"][1:]
+        for changes in (
+            {"source_epoch": "stale-epoch"},
+            {"version": batch["version"] + 1},
+            {"digest": bad_digest},
+        ):
+            code, failure = client.invoke(*guarded_answer_args(question_session, {**batch, **changes}, "-"), input_text=answer_json)
+            assert code != 0 and failure["error"]["code"] == "conflict"
+            assert current_questions() == [batch]
+            assert scenario.request("question.list", session_id=question_native)["items"] == [native_question]
+        result = client.call(*guarded_answer_args(question_session, batch, "-"), input_text=answer_json)
+        assert result["question_receipt"]["phase"] == "QUESTION_SETTLED"
+        assert question_tool_result(scenario, question_native)["answers"] == answer["answers"]
+        scenario.wait_for_idle(question_native)
+        assert current_questions() == []

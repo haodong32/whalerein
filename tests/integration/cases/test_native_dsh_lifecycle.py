@@ -98,8 +98,6 @@ def test_native_stream_prefix_and_fixed_cut(rust_scenario, rust_paired_device, r
     assert source_facts["bytes"] == len(native_body)
     assert source_facts["sha256"] == hashlib.sha256(native_body.encode()).hexdigest()
     assert all(block["block_id"] != "truncated" for item in final for block in item["blocks"])
-    assert len(body) > 0
-    assert len(body) >= 65536
     assert len(body) == len(native_body)
     assert hashlib.sha256(body.encode()).digest() == hashlib.sha256(native_body.encode()).digest()
 

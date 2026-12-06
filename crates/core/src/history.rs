@@ -499,10 +499,16 @@ impl Core {
         self.authorized_session(&request.session)?;
         let (max_messages, max_bytes) = bounded(request.max_messages, request.max_bytes);
         let result = match request.mode {
-            HistoryMode::Source => self
-                .history_page_online(request, max_messages, max_bytes, None)
-                .await
-                .map(|(page, _)| page),
+            HistoryMode::Source => {
+                let max_bytes = if request.continuation.is_none() {
+                    max_bytes.min(self.first_page_inline_bytes(&request.session.host_id))
+                } else {
+                    max_bytes
+                };
+                self.history_page_online(request, max_messages, max_bytes, None)
+                    .await
+                    .map(|(page, _)| page)
+            }
             HistoryMode::Cache => self.history_page_cache(request, max_messages, max_bytes),
         };
         match &result {
@@ -553,6 +559,8 @@ impl Core {
 
     /// Read the first reverse page at the exact forward position established
     /// by WatchReady. The Source validates and echoes that opaque position.
+    /// Keep the observation budget here because a replacement page may be
+    /// the first delivery of a committed message after an interrupted watch.
     pub(crate) async fn history_page_at(
         &self,
         request: &HistoryPageRequest,
@@ -576,11 +584,6 @@ impl Core {
         max_bytes: u32,
         watch_cut: Option<(&str, &str)>,
     ) -> CoreResult<(HistoryPage, whalerein_proto::HistoryPage)> {
-        let max_bytes = if request.continuation.is_none() {
-            max_bytes.min(self.first_page_inline_bytes(&request.session.host_id))
-        } else {
-            max_bytes
-        };
         let binding = match &request.continuation {
             Some(continuation) => Some(self.continuation_from_token(
                 continuation,
