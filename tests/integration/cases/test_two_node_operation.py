@@ -144,10 +144,13 @@ def assert_refused(status, body, payload):
 def test_second_node_serves_the_operation_recorded_by_the_first(rust_scenario, rust_paired_device, rust_session_id):
     """A request admitted through one node reports the same status through the other."""
     scenario, device = rust_scenario, rust_paired_device
+    # The first node admits the command. Start its peer before comparing
+    # the same durable receipt through the two independent HTTP listeners.
+    request_id = device.send_confirmed(
+        rust_session_id, "synthetic two-node command", delivery="start-if-idle",
+    )["request_id"]
     node = second_node(scenario)
     await_ready(node)
-    # A detached send creates a durable command through the first node.
-    request_id = device.send_confirmed(rust_session_id, 'synthetic two-node command')['request_id']
     with scenario.fixture_bearer(device) as token:
         status, hosts = read_at(NODE_B, '/v1/hosts', token)
     assert status == 200
@@ -162,8 +165,20 @@ def test_second_node_serves_the_operation_recorded_by_the_first(rust_scenario, r
 def test_pairing_through_the_second_node_consumes_the_invitation_once(rust_scenario):
     """An invitation created on one node is claimed and consumed on the other."""
     scenario = rust_scenario
+    observer = scenario.pair("second-node-observer")
     node = second_node(scenario)
     await_ready(node)
+
+    def route_is_ready():
+        with scenario.fixture_bearer(observer) as token:
+            _, hosts = read_at(NODE_B, "/v1/hosts", token)
+            return any(row["hostId"] == scenario.host and row["online"] for row in hosts["hosts"])
+
+    # Give the newly joined Access process an actual HostReady edge before
+    # testing its pairing endpoint. The observer uses a separate invitation.
+    scenario.plugin.close()
+    scenario.start_plugin()
+    wait(route_is_ready, timeout=30)
     device = Device(scenario.directory)
     invitation = scenario.create_invitation()
     uri = rewrite_invitation(invitation['pairingUri'], f'http://127.0.0.1:{NODE_B}')
@@ -286,6 +301,9 @@ def test_two_node_ac09_peer_cleanup_keeps_owner_object(rust_scenario, rust_paire
 def test_two_node_ac09_owner_loss_history(rust_scenario, rust_paired_device, rust_session_id):
     """After the owner Access stops, another node refuses the owner route and Host history stays readable."""
     scenario, device = rust_scenario, rust_paired_device
+    request_id = device.send_confirmed(
+        rust_session_id, "synthetic owner-loss command", delivery="start-if-idle",
+    )["request_id"]
     node = second_node(scenario, owner=NODE_B_OWNER)
     await_ready(node)
     payload = ciphertext(32 * 1024, 5)
@@ -310,7 +328,6 @@ def test_two_node_ac09_owner_loss_history(rust_scenario, rust_paired_device, rus
         assert_refused(status, body, payload)
 
         # Host authority and the admitted request stay readable through B.
-        request_id = device.send_confirmed(rust_session_id, 'synthetic owner-loss command')['request_id']
         status, before = read_at(NODE_B, f'/v1/requests/{request_id}', token)
         assert status == 200
 
@@ -389,7 +406,7 @@ def test_two_node_ac09_attachment_part_round_trips(rust_scenario, rust_paired_de
 
 @pytest.mark.storage
 @pytest.mark.relay_directory(
-    retention="3s", upload_timeout="2s", read_timeout="5s",
+    upload_timeout="2s", read_timeout="5s",
     cleanup_interval="1s", max_objects=1, max_active_uploads=1,
 )
 def test_two_node_ac09_expired_object_is_terminal_and_reclaimed(rust_scenario, rust_paired_device):
@@ -446,14 +463,14 @@ def test_two_node_ac09_expired_object_is_terminal_and_reclaimed(rust_scenario, r
 def test_two_node_ac09_unadmitted_and_admitted(rust_scenario, rust_paired_device):
     """An unpaired Device and an unfinished object are refused; a finished object is admitted and cleanable."""
     scenario, device = rust_scenario, rust_paired_device
+    # A paired Device whose grant was withdrawn is no longer admitted.
+    unpaired = scenario.pair("unadmitted-second-peer")
+    unpaired.revoke()
     node = second_node(scenario, owner=NODE_B_OWNER)
     await_ready(node)
     payload = ciphertext(8192, 13)
     first = directory_at(18080)
     second = directory_at(NODE_B)
-    # A paired Device whose grant was withdrawn is no longer admitted.
-    unpaired = scenario.pair_second()
-    unpaired.revoke()
     with scenario.fixture_bearer(unpaired) as token:
         status, _, body = reserve_at(
             first, token, scenario, unpaired, payload,
