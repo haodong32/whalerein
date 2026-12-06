@@ -181,20 +181,31 @@ def test_native_delivery_debug_cli_and_host_omit_private_message(rust_scenario, 
             pytest.fail("Private message content appeared in the local command cache", pytrace=False)
 
 
-def test_native_delivery_controller_lifecycle_reconnect(scenario, paired_device):
-    """A real Cordis controller reload restarts the host and restores default queue."""
-    session = scenario.create()
-    assert scenario.request("cycle-controller")["armed"]
-    marker = scenario.socket.with_suffix(".sock.controller-cycle")
-    wait(lambda: marker.exists() and marker.read_text() in ("recreated", "failed"), timeout=30, process=scenario.native)
-    assert marker.read_text() == "recreated"
-    wait(lambda: scenario.request("cycle-status") == {"newController": True, "newHost": True}, timeout=45, process=scenario.native)
-    wait(lambda: scenario.request("ready").get("connected"), timeout=45, process=scenario.native)
-    wait(lambda: any(item["session_id"] == session and "ENQUEUE_AFTER_RUN" in item["source_capabilities"]["delivery_modes"] for item in paired_device.sessions(scenario.host)), timeout=45, process=scenario.native)
-    scenario.model.plan(hold=True)
-    assert paired_device.send_confirmed(session, "synthetic after controller lifecycle")["delivery_id"]
-    assert scenario.model.started.wait(timeout=15)
-    queued = paired_device.send_confirmed(session, "synthetic queue after controller lifecycle")
-    wait(lambda: queued["delivery_id"] in scenario.request("inbox-metadata", sessionId=session)["ids"], process=scenario.native)
-    scenario.model.release.set()
-    scenario.wait_idle(session, assistant_count=2)
+def test_native_delivery_controller_lifecycle_reconnect(rust_scenario, rust_paired_device, rust_session_id):
+    """A fresh native controller and Rust Host recover the same session and default queue."""
+    scenario, device, session = rust_scenario, rust_paired_device, rust_session_id
+    native = scenario.only_native_session()
+    stopped_host = scenario.plugin.child
+    stopped_source = scenario.source_process.child
+    scenario.restart_source()
+    assert stopped_host.poll() is not None and stopped_source.poll() is not None
+    assert scenario.plugin.child.pid != stopped_host.pid
+    assert scenario.source_process.child.pid != stopped_source.pid
+    assert scenario.only_native_session() == native
+
+    def queue_available():
+        return any(
+            item["session_id"] == session
+            and "ENQUEUE_AFTER_RUN" in item["source_capabilities"]["delivery_modes"]
+            for item in device.sessions(scenario.host)
+        )
+
+    wait(queue_available, timeout=45, process=scenario.plugin)
+    with held_native_queue(scenario, device, session, "synthetic queue after controller lifecycle", native=native) as (_, [queued]):
+        inbox = scenario.request("queue.read", session_id=native)["items"]
+        assert [item["rpcId"] for item in inbox] == [queued["rpcId"]]
+    scenario.wait_for_assistant(native, count=2)
+    scenario.wait_for_idle(native)
+    committed = native_user_messages(scenario, native)
+    assert len(committed) == 2
+    assert committed[-1]["source"]["rpcId"] == queued["rpcId"]
