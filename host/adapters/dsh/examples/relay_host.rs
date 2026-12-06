@@ -214,6 +214,12 @@ enum OwnerCommand {
     },
     #[cfg(feature = "fixture-hooks")]
     DroppedPairCommitReplies,
+    #[cfg(feature = "fixture-hooks")]
+    SetPairCommitReplyHold {
+        enabled: bool,
+    },
+    #[cfg(feature = "fixture-hooks")]
+    HeldPairCommitReplies,
     Revoke {
         device_id: String,
     },
@@ -281,6 +287,10 @@ async fn fixture_command(
         SetPairCommitReplyDrop { enabled } => router.fixture_set_pair_commit_reply_drop(enabled),
         #[cfg(feature = "fixture-hooks")]
         DroppedPairCommitReplies => return Ok(router.fixture_dropped_pair_commit_replies().into()),
+        #[cfg(feature = "fixture-hooks")]
+        SetPairCommitReplyHold { enabled } => router.fixture_set_pair_commit_reply_hold(enabled),
+        #[cfg(feature = "fixture-hooks")]
+        HeldPairCommitReplies => return Ok(router.fixture_held_pair_commit_replies().into()),
         Revoke { device_id } => router.revoke_device(&device_id)?,
     }
     Ok(serde_json::Value::Null)

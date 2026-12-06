@@ -2078,6 +2078,50 @@ async fn a_confirmed_create_recovers_its_lifecycle_receipt() {
 }
 
 #[tokio::test]
+async fn pairing_reply_fixture_holds_only_successful_commit_results() {
+    let (_hub, router, _device) = fixture().await;
+    let reply = HostResult {
+        request_id: "pair-commit-fixture".into(),
+        status: whalerein_proto::OnlineStatus::Succeeded as i32,
+        ..Default::default()
+    };
+    router.fixture_set_pair_commit_reply_hold(true);
+    let unrelated = HostResult {
+        request_id: "other".into(),
+        ..reply.clone()
+    };
+    router.fixture_hold_pair_commit_reply(&unrelated).await;
+    let failure = HostResult {
+        status: whalerein_proto::OnlineStatus::Rejected as i32,
+        ..reply.clone()
+    };
+    router.fixture_hold_pair_commit_reply(&failure).await;
+    assert_eq!(router.fixture_held_pair_commit_replies(), 0);
+
+    let waiting = router.fixture_hold_pair_commit_reply(&reply);
+    tokio::pin!(waiting);
+    assert!(
+        tokio::time::timeout(Duration::from_millis(10), &mut waiting)
+            .await
+            .is_err()
+    );
+    assert_eq!(router.fixture_held_pair_commit_replies(), 1);
+    router.fixture_set_pair_commit_reply_hold(false);
+    tokio::time::timeout(Duration::from_secs(1), waiting)
+        .await
+        .unwrap();
+    router.fixture_hold_pair_commit_reply(&reply).await;
+    assert_eq!(router.fixture_held_pair_commit_replies(), 1);
+
+    router.fixture_set_pair_commit_reply_drop(true);
+    assert!(!router.fixture_suppress_reply(&unrelated));
+    assert!(router.fixture_suppress_reply(&reply));
+    assert_eq!(router.fixture_dropped_pair_commit_replies(), 1);
+    router.fixture_set_pair_commit_reply_drop(false);
+    assert!(!router.fixture_suppress_reply(&reply));
+}
+
+#[tokio::test]
 async fn a_managed_pairing_claim_creates_the_host_grant() {
     use whalerein_proto::{
         PairingClaim, PairingClaimResult, PairingFinish, PairingHello, PairingHelloReply,

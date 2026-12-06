@@ -456,6 +456,8 @@ pub async fn run(
                                 } else {
                                     None
                                 };
+                                #[cfg(feature = "test-support")]
+                                let publish_pair_commit = request.kind == RequestKind::PairingAuthorize as i32;
                                 requests.spawn(async move {
                                     let Some(result) =
                                         run_with_permit(permits, router.handle(request)).await
@@ -463,8 +465,13 @@ pub async fn run(
                                         return;
                                     };
                                     #[cfg(feature = "test-support")]
-                                    if query_reply.is_none() && router.fixture_suppress_reply(&result) {
-                                        return;
+                                    if query_reply.is_none() {
+                                        if router.fixture_suppress_reply(&result) {
+                                            return;
+                                        }
+                                        if publish_pair_commit {
+                                            router.fixture_hold_pair_commit_reply(&result).await;
+                                        }
                                     }
                                     if let Some(query_reply) = query_reply {
                                         if let Some(properties) = query_reply.properties() {

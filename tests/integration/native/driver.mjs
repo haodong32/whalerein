@@ -35,11 +35,8 @@ export function apply(ctx) {
     const cuts = new Map()
     const questionRuns = new Map()
     const managedRoots = new Map()
-    let restoreAttachWait = null
-    let heldQuestionClaims = 0
     let effects = 0
     let gxOriginalSessionList = null
-    let gxHeldPairCommitResult = null
     let gxOriginal = null
     let gxWaitActive = 0
     let gxHeldCreate = null
@@ -490,39 +487,6 @@ export function apply(ctx) {
             await new Promise(resolve => setImmediate(resolve))
             return { started: true }
           }
-          if (method === 'question-hold-native-claim') {
-            const service = ctx.userQuestions
-            const original = service.attachWait
-            const bound = original.bind(service)
-            service.attachWait = (agent, callId, abortSignal) => (async function* () {
-              const iterator = bound(agent, callId, abortSignal)
-              let held = false
-              try {
-                const opening = await iterator.next()
-                if (opening.done) return
-                held = true; heldQuestionClaims++
-                await new Promise((_, reject) => {
-                  if (abortSignal.aborted) return reject(abortSignal.reason)
-                  abortSignal.addEventListener('abort', () => reject(abortSignal.reason), { once: true })
-                })
-                yield opening.value
-              } finally {
-                if (held) heldQuestionClaims--
-                await iterator.return()
-              }
-            })()
-            restoreAttachWait = () => { service.attachWait = original; restoreAttachWait = null }
-            return { installed: true }
-          }
-          if (method === 'presence-event-count') return { count: host().presenceEvents ?? 0 }
-          if (method === 'simulate-device-offline') {
-            const target = config?.deviceId ?? deviceId
-            if (typeof target !== 'string' || !target) throw new Error('deviceId required')
-            host().notifyPresence({ event: 'device_offline', device_id: target, reason: 'fixture' })
-            return { simulated: true }
-          }
-          if (method === 'question-native-claim-status') return { held: heldQuestionClaims }
-          if (method === 'question-restore-native-claim') { restoreAttachWait?.(); return { restored: true } }
           if (method === 'question-result-remote-fixture') {
             const result = await questionRuns.get(sessionId)
             questionRuns.delete(sessionId)
@@ -749,14 +713,6 @@ export function apply(ctx) {
             return {armed:true}
           }
           if (method === 'pair-commit-replay-count') return {calls:replayCommitCounter?.calls ?? 0}
-          if (method === 'gx-hold-pair-commit-result') {
-            const access=host().access, publish=access.publishResult, protocol=codec(), release=Promise.withResolvers()
-            const state={entered:false,access,publish,release};gxHeldPairCommitResult=state
-            access.publishResult=async function(bytes) { const value=protocol.decode('whalerein.v1.HostResult',bytes); if(value.request_id?.startsWith('pair-commit-') && value.status==='succeeded'){state.entered=true;await release.promise};return publish.call(access,bytes) }
-            return {armed:true}
-          }
-          if (method === 'gx-held-pair-commit-result') return {entered:gxHeldPairCommitResult?.entered===true}
-          if (method === 'gx-release-pair-commit-result') { const state=gxHeldPairCommitResult;if(!state)throw new Error('not armed');state.access.publishResult=state.publish;state.release.resolve();gxHeldPairCommitResult=null;return {released:true} }
           if (method === 'gx-revoke-host-grant') { await pairing.revoke(deviceId); return {revoked:true} }
           if (method === 'channel-revoke-peer') { const result=host().security.forgetPairedDevice(deviceId);return {revoked:Boolean(result?.applied?.includes(deviceId))} }
           if (method === 'queue-read') {
