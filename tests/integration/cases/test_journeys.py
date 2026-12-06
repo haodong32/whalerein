@@ -17,6 +17,8 @@ import uuid
 import pytest
 
 from environment import Device, ROOT, wait
+from native_queue_helpers import native_user_messages
+from native_history_helpers import observe_cached_window, wait_for_cached_window
 
 from journey_helpers import (
     PairingInterruption,
@@ -89,6 +91,7 @@ def test_journey_first_self_hosted_message(rust_scenario):
     watch = device.start_watch("session", "watch", session, "--host", scenario.host, "--timeout", "30")
     try:
         watch.wait_for_baseline(session, host=scenario.host)
+        wait_for_cached_window(device, scenario.host, session)
         delivered = device.send_confirmed(session, "first self-hosted message", delivery="start-if-idle")
         assistant, = scenario.wait_for_assistant(native)
         reply_id = assistant["data"]["message"]["id"]
@@ -193,9 +196,11 @@ def test_journey_two_watchers_baseline_and_live_boundary(rust_scenario, rust_pai
     other = None
     try:
         first.wait_for_baseline(session, host=scenario.host)
+        wait_for_cached_window(device, scenario.host, session, baseline)
         second = scenario.pair(namespace="second-watcher")
         other = second.start_watch("session", "watch", session, "--host", scenario.host, "--timeout", "60")
         other.wait_for_baseline(session, host=scenario.host)
+        wait_for_cached_window(second, scenario.host, session, baseline)
         assert len(scenario.owner("active_watch_heads")) == 2
 
         sent = device.send_confirmed(session, "live boundary fixture", delivery="start-if-idle")
@@ -248,80 +253,54 @@ def test_journey_stale_approval_card_after_a_second_operator(rust_scenario, rust
 @pytest.mark.description(
     "Across a simulated day boundary the 24 hour sweep removes expired invitations and clears aged request bodies while the uncertain command identity, its recovery and last night's cached history survive; epoch-6 queries leave no durable row to sweep."
 )
-def test_journey_cross_day_cleanup_and_recovery(scenario, paired_device):
-    """Retention cleans expired records but never the recovery identity."""
-    session = _session(scenario)
-    paired_device.send(session, "last night fixture")
-    paired_device.observe_history(session)
+def test_journey_cross_day_cleanup_and_recovery(rust_scenario, rust_paired_device, rust_session_id):
+    """Access retention clears bodies while native history and the command identity remain recoverable."""
+    scenario, device, session = rust_scenario, rust_paired_device, rust_session_id
+    native = scenario.only_native_session()
+    first = device.send_confirmed(session, "last night fixture", delivery="start-if-idle")
+    reply, = scenario.wait_for_assistant(native)
+    scenario.wait_for_idle(native)
+    observe_cached_window(device, scenario.host, session, (first["delivery_id"], reply["data"]["message"]["id"]))
     assert invitation(scenario)
 
-    marker = scenario.directory / "plugin" / "gx-drop-terminal"
-    marker.write_text("armed")
-    request_id = uuid.uuid4().hex
-    code, values = paired_device.invoke(
-        "session", "send", session, "--detach", "--operation-id", request_id,
-        "uncertain command fixture", success=False,
+    command = uuid.uuid4().hex
+    scenario.owner("drop_command_reply", command_id=command)
+    prompt = "uncertain command fixture"
+    code, values = device.invoke(
+        "session", "send", session, "--detach", "--delivery", "start-if-idle",
+        "--operation-id", command, "--", prompt, success=False,
     )
-    assert not marker.exists()
-    assert code in (0, 7)
-    assert values[-1]["data"]["operation_id"] == request_id
-    records = paired_device.call("operation", "list")["sends"]
-    assert any(record["operation_id"] == request_id for record in records)
-    restart_plugin(scenario)
-    wait_online(paired_device, scenario.host)
-    assert any(record["operation_id"] == request_id for record in paired_device.call("operation", "list")["sends"])
+    assert code in (0, 7) and values[-1]["data"]["operation_id"] == command
+    wait(lambda: scenario.owner("dropped_command_replies") == 1, timeout=15, process=scenario.plugin)
+    assert len(scenario.wait_for_assistant(native, count=2)) == 2
+    scenario.wait_for_idle(native)
+    assert any(row["operation_id"] == command for row in device.call("operation", "list")["sends"])
+    assert scenario.sql("SELECT count(*) FROM requests WHERE kind=2") == "0"
 
-    # Epoch 5 moved read-only queries onto the transient MQTT lane, so a
-    # session read must not create a durable request row for the sweep.
-    assert int(
-        sql(scenario.schema, "SELECT count(*) FROM requests WHERE kind=2")
-    ) == 0, "epoch-6 queries must not leave a durable row"
-
-    # The next day: every retained timestamp is more than a day old.
-    rewind_for_next_day(scenario.schema)
+    # Age only this isolated Access database. Its cleanup worker owns removal
+    # of expired invitations and retained request bodies after restart.
+    past = time.time_ns() // 1_000_000 - 25 * 60 * 60 * 1_000
+    scenario.sql_script(f"UPDATE requests SET expires_at={past}, created_at={past};"
+                        f"UPDATE pairing_tokens SET expires_at={past}, created_at={past}")
     restart_access(scenario)
-    wait_online(paired_device, scenario.host, timeout=45)
-    restart_plugin(scenario)
-    wait_online(paired_device, scenario.host)
+    wait_online(device, scenario.host, timeout=45)
+    scenario.restart_source()
+    wait_online(device, scenario.host)
+    wait(lambda: scenario.sql("SELECT count(*) FROM pairing_tokens") == "0", timeout=25)
+    assert scenario.sql("SELECT count(*) FROM requests WHERE kind=2") == "0"
+    assert scenario.sql(f"SELECT count(*) FROM requests WHERE command_id='{command}'") == "1"
+    wait(lambda: scenario.sql(f"SELECT bodies_cleared FROM requests WHERE command_id='{command}'") == "1", timeout=20)
+    assert any(row["operation_id"] == command for row in device.call("operation", "list")["sends"])
 
-    # The sweep ran: expired invitations are gone and the transient query
-    # boundary still holds.
-    deadline = time.monotonic() + 20
-    while time.monotonic() < deadline:
-        if row_count(scenario.schema, "pairing_tokens") == 0:
-            break
-        time.sleep(0.5)
-    assert row_count(scenario.schema, "pairing_tokens") == 0
-    assert int(sql(scenario.schema, "SELECT count(*) FROM requests WHERE kind=2")) == 0
-
-    # The control identity and its terminal outcome are retained.
-    assert int(
-        sql(
-            scenario.schema,
-            f"SELECT count(*) FROM requests WHERE request_id='{request_id}'",
-        )
-    ) == 1
-    assert sql(
-        scenario.schema,
-        f"SELECT bodies_cleared FROM requests WHERE request_id='{request_id}'",
-    ) in ("1", "t")
-
-    before = effects(scenario, "sendUserMessage")
-    recovered = paired_device.call("operation", "recover", request_id)
-    assert recovered["operation_id"] == request_id
-    assert recovered["receipt"]["command_id"] == request_id
-    assert recovered["reply"]["state"] == "committed"
-    assert effects(scenario, "sendUserMessage") == before
-
-    assert any(row["session_id"] == session for row in paired_device.sessions(scenario.host))
-    cursor, messages = paired_device.cached_history_state(scenario.host, session)
-    assert cursor is not None and len(messages) >= 2
-    snapshot = scenario.dsh.snapshot(session)
-    assert sum(
-        "last night fixture" in json.dumps(event)
-        for event in snapshot["events"]
-        if event["type"] == "user/message"
-    ) == 1
+    before = native_user_messages(scenario, native)
+    recovered = device.call("operation", "recover", command)
+    assert recovered["operation_id"] == command and recovered["receipt"]["command_id"] == command
+    assert recovered["reply"]["state"] == "committed" and recovered["read_error"] is None
+    assert native_user_messages(scenario, native) == before
+    assert [message["source"]["rpcId"] for message in before] == [first["delivery_id"], command]
+    cached = device.call("session", "history", session, "--cache")
+    assert cached["source"] == "cache"
+    assert first["delivery_id"] in {row["message_id"] for row in cached["messages"]}
 
 
 # --- JRNY-09 ----------------------------------------------------------------
@@ -492,38 +471,28 @@ def test_journey_host_identity_loss_guidance(scenario, paired_device):
 @pytest.mark.description(
     "An approval click while the Host is offline is not applied, the approval stays pending after reconnect, and exactly one later decision settles it."
 )
-def test_journey_approval_click_while_host_offline(scenario, paired_device):
-    """An offline approval click cannot be mistaken for an approval."""
-    session = _session(scenario)
-    request_approval(scenario, session)
-    card = paired_device.approvals(session)[0]
+@pytest.mark.source_approval_probe
+def test_journey_approval_click_while_host_offline(rust_scenario, rust_paired_device, rust_session_id):
+    """The offline click has no native effect and an explicit retry settles the original card."""
+    scenario, device, session = rust_scenario, rust_paired_device, rust_session_id
+    native = scenario.only_native_session()
+    card = scenario.start_approval(device, session)
     scenario.plugin.close()
-    wait_online(paired_device, scenario.host, online=False, timeout=30)
+    wait_online(device, scenario.host, online=False, timeout=35)
+    offline_code, offline = invoke_approval(device, "approve", card)
+    assert offline_code != 0 and (offline[-1].get("data") or {}).get("status") != "succeeded"
+    assert scenario.approval_facts() == []
 
-    offline_code, offline_values = invoke_approval(paired_device, "approve", card)
-    offline_status = (offline_values[-1].get("data") or {}).get("status")
-
-    restart_plugin(scenario)
-    wait_online(paired_device, scenario.host)
-    still_pending = paired_device.approvals(session)
-    assert [item["approval_id"] for item in still_pending] == [card["approval_id"]]
-
-    decided = paired_device.resolve("approve", still_pending[0])
-    assert decided["status"] in {"host_accepted", "succeeded"}
-    wait(
-        lambda: scenario.dsh.approval(card["approval_id"])["state"] == "approved",
-        timeout=15,
-    )
-    assert effects(scenario, "resolveApproval") == 1
-    code, values = invoke_approval(paired_device, "approve", card)
+    scenario.start_plugin()
+    wait_online(device, scenario.host)
+    assert device.approvals(session) == [card]
+    assert device.resolve("approve", card)["status"] in {"host_accepted", "succeeded"}
+    scenario.wait_for_idle(native)
+    settled = [{"decision": "allowed-once", "effect": True}]
+    assert scenario.approval_facts() == settled
+    code, values = invoke_approval(device, "approve", card)
     assert code == 8 and values[-1]["error"]["code"] == "approval_already_resolved"
-    assert effects(scenario, "resolveApproval") == 1
-
-    assert offline_code != 0, (
-        "an approval click while the Host is offline must not exit 0; "
-        f"it exited {offline_code} with status {offline_status!r}"
-    )
-    assert offline_status != "succeeded"
+    assert scenario.approval_facts() == settled and device.approvals(session) == []
 
 
 # --- JRNY-14 ----------------------------------------------------------------
@@ -532,53 +501,45 @@ def test_journey_approval_click_while_host_offline(scenario, paired_device):
 @pytest.mark.description(
     "After an overnight disconnect with both Access and the plugin restarted, a previously committed message appears once, the pending approval resolves once and a new send works."
 )
-def test_journey_overnight_disconnect_and_both_restarts(scenario, paired_device):
-    """Both control-plane restarts preserve one decision and one copy of history."""
-    session = _session(scenario)
-    paired_device.send(session, "before the overnight gap")
-    scenario.dsh.start_running(session)
-    request_approval(scenario, session)
-    approval = paired_device.approvals(session)[0]
-    before = effects(scenario, "sendUserMessage")
+@pytest.mark.source_approval_probe
+def test_journey_overnight_disconnect_and_both_restarts(rust_scenario, rust_paired_device, rust_session_id):
+    """Access and Host restart preserve native history and a single pending approval."""
+    scenario, device, session = rust_scenario, rust_paired_device, rust_session_id
+    native = scenario.only_native_session()
+    first = device.send_confirmed(session, "before the overnight gap", delivery="start-if-idle")
+    scenario.wait_for_assistant(native)
+    scenario.wait_for_idle(native)
+    card = scenario.start_approval(device, session)
+    before = native_user_messages(scenario, native)
 
     scenario.plugin.close()
     scenario.access.close()
-    time.sleep(2)
-    code, values = paired_device.invoke(
-        "session", "send", session, "--detach", "during the gap", success=False
-    )
+    code, values = device.invoke("session", "send", session, "--detach", "during the gap", success=False)
     assert code in {5, 7}
     assert values[-1]["data"]["target"] == {"host_id": scenario.host, "session_id": session}
     assert "reply" not in values[-1]["data"]
-    assert effects(scenario, "sendUserMessage") == before
+    assert native_user_messages(scenario, native) == before
+    assert scenario.approval_facts() == []
 
     scenario.start_access()
     scenario.start_plugin()
-    wait_online(paired_device, scenario.host, timeout=45)
-    pending = paired_device.approvals(session)
-    assert [item["approval_id"] for item in pending] == [approval["approval_id"]]
-    decided = paired_device.resolve("approve", pending[0])
-    # The same non-terminal ack can be returned right after both services
-    # restart; the native approval must still settle exactly once.
-    assert decided["status"] in {"host_accepted", "succeeded"}
-    wait(
-        lambda: scenario.dsh.approval(approval["approval_id"])["state"] == "approved",
-        timeout=15,
-    )
-    assert effects(scenario, "resolveApproval") == 1
-    code, values = invoke_approval(paired_device, "approve", approval)
+    wait_online(device, scenario.host, timeout=45)
+    assert device.approvals(session) == [card]
+    assert device.resolve("approve", card)["status"] in {"host_accepted", "succeeded"}
+    scenario.wait_for_idle(native)
+    settled = [{"decision": "allowed-once", "effect": True}]
+    assert scenario.approval_facts() == settled
+    code, values = invoke_approval(device, "approve", card)
     assert code == 8 and values[-1]["error"]["code"] == "approval_already_resolved"
-    assert effects(scenario, "resolveApproval") == 1
+    assert scenario.approval_facts() == settled
 
-    scenario.dsh.process.control("idle", session_id=session)
-    paired_device.send_confirmed(session, "after the gap")
-    events = scenario.dsh.snapshot(session)["events"]
-    for text in ("before the overnight gap", "after the gap"):
-        assert sum(
-            text in json.dumps(event)
-            for event in events
-            if event["type"] == "user/message"
-        ) == 1, text
+    scenario.model.plan()
+    last = device.send_confirmed(session, "after the gap", delivery="start-if-idle")
+    scenario.wait_for_idle(native)
+    committed = native_user_messages(scenario, native)
+    assert committed[:-1] == before
+    identities = [row["source"]["rpcId"] for row in committed]
+    assert identities.count(first["delivery_id"]) == identities.count(last["delivery_id"]) == 1
 
 
 # --- JRNY-15 ----------------------------------------------------------------

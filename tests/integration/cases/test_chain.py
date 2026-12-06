@@ -12,6 +12,7 @@ import pytest
 
 from environment import Device, ROOT, wait
 from journey_helpers import PairingInterruption
+from native_history_helpers import observe_cached_window, wait_for_cached_window
 from native_question_helpers import (
     continued_page_question, guarded_answer_args, held_native_answer, native_answer_count,
     question_tool_result, start_tool_question,
@@ -457,14 +458,15 @@ def test_tail(rust_scenario, rust_paired_device, rust_session_id):
     """A native watch delivers only new scoped messages with the original authorship metadata."""
     scenario, device, session = rust_scenario, rust_paired_device, rust_session_id
     native = scenario.only_native_session()
-    device.send_confirmed(session, "stale fixture message", delivery="start-if-idle")
-    scenario.wait_for_assistant(native)
+    stale = device.send_confirmed(session, "stale fixture message", delivery="start-if-idle")
+    stale_reply, = scenario.wait_for_assistant(native)
     scenario.wait_for_idle(native)
     other = device.call("session", "create", "--host", scenario.host)["lifecycle_receipt"]["session_id"]
     sibling, = {row["sessionId"] for row in scenario.native_sessions()} - {native}
     watcher = device.start_watch("session", "watch", session, "--host", scenario.host, "--timeout", "40")
     try:
         watcher.wait_for_baseline(session, host=scenario.host)
+        wait_for_cached_window(device, scenario.host, session, (stale["delivery_id"], stale_reply["data"]["message"]["id"]))
         device.send_confirmed(other, "other session fixture message", delivery="start-if-idle")
         scenario.wait_for_assistant(sibling)
         scenario.wait_for_idle(sibling)
@@ -559,22 +561,23 @@ def test_sync(rust_scenario, rust_paired_device, rust_session_id):
     def cached(session_id):
         return device.call("session", "history", session_id, "--cache", "--host", host)
 
-    device.observe_history(session, host)
-    device.observe_history(other, host)
+    _, blank = observe_cached_window(device, host, session)
+    _, other_blank = observe_cached_window(device, host, other)
     before = device.cached_recent_history_digest(host, session)
     other_before = device.cached_recent_history_digest(host, other)
     assert before and other_before
-    assert cached(session)["messages"] == cached(other)["messages"] == []
+    assert blank["messages"] == other_blank["messages"] == []
 
+    expected = {}
     for public, source, text in ((other, other_native, "unselected fixture message"),
                                  (session, native, "selected sync fixture message")):
-        device.send_confirmed(public, text, delivery="start-if-idle")
-        assert len(scenario.wait_for_assistant(source)) == 1
+        sent = device.send_confirmed(public, text, delivery="start-if-idle")
+        reply, = scenario.wait_for_assistant(source)
+        expected[public] = (sent["delivery_id"], reply["data"]["message"]["id"])
         scenario.wait_for_idle(source)
 
-    result = device.observe_history(session, host)
+    result, installed = observe_cached_window(device, host, session, expected[session])
     assert result["session"] == {"host_id": host, "session_id": session}
-    installed = cached(session)
     assert installed["source"] == "cache" and installed["projection"]
     assert device.cached_recent_history_digest(host, session) != before
     selected = [row for row in installed["messages"] if row["role"] in {"USER", "ASSISTANT"}]
@@ -582,11 +585,10 @@ def test_sync(rust_scenario, rust_paired_device, rust_session_id):
     assert len({row["message_id"] for row in selected}) == 2
     assert device.cached_recent_history_digest(host, other) == other_before
     assert cached(other)["messages"] == []
-    repeated = device.observe_history(session, host)
-    assert repeated["session"] == result["session"]
-    assert cached(session) == installed
-    device.observe_history(other, host)
-    unselected = [row for row in cached(other)["messages"] if row["role"] in {"USER", "ASSISTANT"}]
+    repeated, unchanged = observe_cached_window(device, host, session, expected[session])
+    assert repeated["session"] == result["session"] and unchanged == installed
+    _, other_window = observe_cached_window(device, host, other, expected[other])
+    unselected = [row for row in other_window["messages"] if row["role"] in {"USER", "ASSISTANT"}]
     assert len(unselected) == 2
     assert {row["message_id"] for row in unselected}.isdisjoint(row["message_id"] for row in selected)
 
@@ -1699,12 +1701,12 @@ def test_history_cache_returns_the_synced_page(rust_scenario, rust_paired_device
     receipt = device.send_confirmed(session, "cache fixture message", delivery="start-if-idle")
     assistant, = scenario.wait_for_assistant(native)
     scenario.wait_for_idle(native)
-    device.observe_history(session, scenario.host)
+    expected = {receipt["delivery_id"], assistant["data"]["message"]["id"]}
+    observe_cached_window(device, scenario.host, session, expected)
     online = device.history(session)
     page = device.call("session", "history", session, "--cache", "--host", scenario.host)
     assert page["source"] == "cache" and page["projection"] == online["projection"]
     assert page["messages"] == online["messages"]
-    expected = {receipt["delivery_id"], assistant["data"]["message"]["id"]}
     messages = {message["message_id"]: message for message in page["messages"]}
     assert expected <= messages.keys()
     assert any(block.get("text") == "cache fixture message" for block in messages[receipt["delivery_id"]]["blocks"])

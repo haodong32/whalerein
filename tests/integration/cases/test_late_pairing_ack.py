@@ -53,6 +53,14 @@ def _recover_late_commit(scenario, device, proxy, address, ack_pending):
         address["host"] = other.host
         invite = proxy.route(other.create_invitation()["pairingUri"])
         other.owner("set_pair_commit_reply_hold", enabled=True)
+        def commit_state():
+            with closing(sqlite3.connect(scenario.env["WHALEREIN_DATABASE_PATH"])) as access:
+                return access.execute(
+                    "SELECT r.status, o.host_confirmed, o.host_confirmation_verified, r.error_code "
+                    "FROM pairing_outcomes o JOIN requests r ON r.request_id = o.commit_request_id "
+                    "WHERE o.host_id = ?", (other.host,),
+                ).fetchone()
+
         process = subprocess.Popen(
             device.args("host", "connect", "--invite-stdin", "--yes"), cwd=ROOT, env=device.env(),
             stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
@@ -82,27 +90,25 @@ def _recover_late_commit(scenario, device, proxy, address, ack_pending):
             assert not leaked
             operation_id, pending_host = device.call("operation", "list")["pending_pairing"]
             assert operation_id and pending_host == other.host
+            before = commit_state()
+            assert before is not None
+            assert before[0] in {"received", "host_accepted"}
+            assert not before[1] and not before[2]
         finally:
             if process.poll() is None:
                 process.kill()
                 process.communicate(timeout=5)
             other.owner("set_pair_commit_reply_hold", enabled=False)
 
+        wait(lambda: commit_state()[0] in {"succeeded", "rejected", "failed", "expired"},
+             timeout=20, process=scenario.access)
+        status, confirmed, verified, error = commit_state()
+        assert status != "expired"
+        assert status != "rejected", f"The late COMMIT was rejected with code {error}"
+        assert status == "succeeded"
+        assert confirmed == 1
+        assert verified == 1
         with closing(sqlite3.connect(scenario.env["WHALEREIN_DATABASE_PATH"])) as access:
-            def commit_state():
-                return access.execute(
-                    "SELECT r.status, o.host_confirmed, o.host_confirmation_verified "
-                    "FROM pairing_outcomes o JOIN requests r ON r.request_id = o.commit_request_id "
-                    "WHERE o.host_id = ?", (other.host,),
-                ).fetchone()
-
-            assert commit_state() is not None
-            wait(lambda: commit_state()[0] in {"succeeded", "rejected", "failed", "expired"},
-                 timeout=20, process=scenario.access)
-            status, confirmed, verified = commit_state()
-            assert status == "succeeded", f"The late COMMIT reached terminal status {status}"
-            assert confirmed == 1
-            assert verified == 1
             with access:
                 access.execute("DELETE FROM pairing_operations WHERE host_id = ?", (other.host,))
                 access.execute("DELETE FROM pairing_tokens WHERE host_id = ?", (other.host,))
