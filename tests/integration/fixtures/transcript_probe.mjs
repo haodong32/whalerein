@@ -5,10 +5,10 @@ import { createRequire } from 'node:module';
 import { setTimeout as delay } from 'node:timers/promises';
 
 const installed = createRequire(realpathSync(process.argv[1]));
-const { BlockAssembler } = await import(installed.resolve('@deepseek-ai/dsh-llm'));
+const { BlockAssembler, createUserMessage, createAssistantMessage } = await import(installed.resolve('@deepseek-ai/dsh-llm'));
 
 export const name = 'whalerein-transcript-probe';
-export const inject = ['tools', 'attachments', 'sessionController'];
+export const inject = ['tools', 'attachments', 'sessionController', 'agents', 'sessions'];
 
 const digest = text => createHash('sha256').update(text).digest('hex');
 const png = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAIAAAACCAIAAAD91JpzAAAAEElEQVR4nGP4z8AARAwQCgAf7gP9i18U1AAAAABJRU5ErkJggg==', 'base64');
@@ -30,6 +30,40 @@ function assemblerFacts() {
   ordered.push({ type: 'block-end', index: 0, block: { type: 'reasoning', text: 'native reasoning' } });
   const shape = ({ type, text }) => ({ type, textDigest: digest(text) });
   return { corrected: corrected.blocks().map(shape), ordered: ordered.blocks().map(shape) };
+}
+
+async function seedCompactionHistory(ctx, session, turns) {
+  const boundary = session.snapshotEvents().filter(event => event.type === 'turn/start').at(-1)
+  const base = (boundary?.data.turn ?? 0) + 1
+  for (let index = 0; index < turns; index++) {
+    const turn = base + index
+    session.append('turn/start', { turn })
+    session.append('step/start', { turn, step: 1 })
+    session.append('user/message', createUserMessage({
+      content: [{ type: 'text', text: `native history fixture ${index}` }], source: { kind: 'user' },
+    }), { surfaceOp: 'append' })
+    session.append('assistant/message', {
+      turn, step: 1, stream: [],
+      message: createAssistantMessage({
+        content: [{ type: 'text', text: 'native history reply' }],
+        source: { provider: 'deepseek', model: 'deepseek-flash' },
+      }),
+    }, { surfaceOp: 'append' })
+    session.append('step/end', { turn, step: 1 })
+    session.append('turn/end', { turn, reason: { kind: 'completed' } })
+  }
+  await ctx.sessions.flush(session)
+  return turns * 6
+}
+
+async function runCompaction(ctx, agent, turns) {
+  const commands = ctx.get('commands')
+  if (!agent || typeof commands?.execute !== 'function') throw new Error('Native command service is unavailable')
+  const seeded = await seedCompactionHistory(ctx, agent.session, turns)
+  const before = agent.session.seq - 1
+  const invalid = await commands.execute(agent, '/compact unexpected-fixture-argument', [], AbortSignal.timeout(60_000))
+  const valid = await commands.execute(agent, '/compact', [], AbortSignal.timeout(60_000))
+  return { before, seeded, failure: invalid?.result?.kind, success: valid?.result?.kind }
 }
 
 export function apply(ctx) {
@@ -87,9 +121,9 @@ export function apply(ctx) {
   const controller = ctx.sessionController;
   const originalState = controller.state;
   const observedState = async function (...args) {
-    const action = target + '.attachment-action';
+    const action = target + '.action';
     if (existsSync(action)) {
-      const { kind, image, file } = JSON.parse(readFileSync(action, 'utf8'));
+      const { kind, image, file, turns } = JSON.parse(readFileSync(action, 'utf8'));
       unlinkSync(action);
       if (kind === 'store') {
         const empty = await ctx.attachments.saveFile({ data: Buffer.alloc(0), name: 'empty.bin' });
@@ -101,8 +135,27 @@ export function apply(ctx) {
         unlinkSync(ctx.attachments.imageHostPath(image));
         unlinkSync(ctx.attachments.fileHostPath(file));
         record('.removed', { image: true, file: true });
+      } else if (kind === 'context-inbox') {
+        const agent = ctx.agents.get(args[0].sessionId);
+        agent.inbox.append('next-step', createUserMessage({
+          content: [{ type: 'text', text: 'synthetic time context' }],
+          source: { kind: 'time-context', form: 'snapshot', sections: [{ name: 'time-context', text: 'synthetic time context' }] },
+        }));
+      } else if (kind === 'context-history') {
+        const agent = ctx.agents.get(args[0].sessionId);
+        for (const source of [{ kind: 'fixture-unknown-context', form: 'notice' }, {}]) {
+          agent.session.append('user/message', createUserMessage({
+            content: [{ type: 'text', text: 'synthetic unclassified context' }], source,
+          }), { surfaceOp: 'append' });
+        }
+      } else if (kind === 'compact') {
+        const agent = ctx.agents.get(args[0].sessionId);
+        void runCompaction(ctx, agent, turns ?? 0).then(
+          result => record('.commands', result),
+          () => record('.commands', { failed: true }),
+        );
       } else {
-        throw new Error('Unknown fixture attachment action');
+        throw new Error('Unknown fixture transcript action');
       }
     }
     return originalState.apply(this, args);

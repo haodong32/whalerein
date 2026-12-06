@@ -86,7 +86,7 @@ pub fn message_from_event(event: &WireSessionEvent) -> Option<HistoryMessage> {
 
 fn context_label(source_kind: &str) -> Option<&'static str> {
     Some(match source_kind {
-        "runtime-context" => "Runtime context updated",
+        "runtime-context" | "time-context" => "Runtime context updated",
         "skill-invocation" => "Skill catalog updated",
         "system-prompt" => "System prompt context updated",
         "model-selection" => "Model selection context updated",
@@ -119,7 +119,7 @@ pub(crate) fn project_one(event: &WireSessionEvent) -> Option<HistoryMessage> {
                 .get("source")
                 .and_then(|source| source.get("kind"))
                 .and_then(Value::as_str)
-                .unwrap_or("user");
+                .unwrap_or_default();
             if source_kind != "user" {
                 // Injected context is model-visible but not authored by the
                 // human. Expose only a fixed safe label, never its body.
@@ -748,6 +748,24 @@ mod tests {
                 if notice.category == whalerein_hub::NoticeCategory::Omission
         ));
         assert!(!notice.text.contains("secret context"));
+
+        let unknown_author = event(
+            "user/message",
+            serde_json::json!({
+                "id": "m3",
+                "role": "user",
+                "source": {},
+                "content": [{"type": "text", "text": "private unidentified context"}],
+            }),
+        );
+        let notice = message_from_event(&unknown_author).unwrap();
+        assert_eq!(notice.role, "notice");
+        assert!(notice.text.is_empty());
+        assert!(matches!(
+            &notice.blocks[0],
+            whalerein_hub::HistoryBlock::Notice(omission)
+                if omission.category == whalerein_hub::NoticeCategory::Omission
+        ));
     }
 
     #[test]

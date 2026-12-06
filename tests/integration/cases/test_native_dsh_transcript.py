@@ -1,6 +1,5 @@
 """Native DSH integration scenarios for transcript."""
 
-from pathlib import Path
 from subprocess import CalledProcessError
 import hashlib
 import json
@@ -15,10 +14,6 @@ pytestmark = pytest.mark.__getattr__("native-dsh")
 
 def digest(text):
     return hashlib.sha256(text.encode()).hexdigest()
-
-
-def event_types(shape):
-    return [event["type"] for event in shape["events"]]
 
 
 def _facts(scenario, kind):
@@ -122,9 +117,9 @@ def _attachment_read(scenario, native, reference):
     return scenario.request("fixture.read-attachment", session_id=native, attachment_ref=reference)
 
 
-def _attachment_action(scenario, native, kind, **references):
-    marker = scenario.directory / "source" / "transcript.attachment-action"
-    marker.write_text(json.dumps({"kind": kind, **references}), encoding="utf-8")
+def _transcript_action(scenario, native, kind, **fields):
+    marker = scenario.directory / "source" / "transcript.action"
+    marker.write_text(json.dumps({"kind": kind, **fields}), encoding="utf-8")
     scenario.request("session.state", session_id=native)
 
 
@@ -154,7 +149,7 @@ def test_w8_attachment_empty_and_exact_file(rust_scenario, rust_session_id):
     """A native empty file has no nonempty chunks; another file reads back byte-identical."""
     scenario = rust_scenario
     native = scenario.only_native_session()
-    _attachment_action(scenario, native, "store")
+    _transcript_action(scenario, native, "store")
     refs, = _facts(scenario, "stored")
     empty = _attachment_read(scenario, native, refs["empty"])
     assert refs["empty"]["bytes"] == empty["bytes"] == empty["chunks"] == 0
@@ -172,7 +167,7 @@ def test_w8_attachment_deleted_source_fails_closed(rust_scenario, rust_paired_de
     refs = _attachment_refs(_source_turn(scenario, rust_paired_device, rust_session_id, "tool-attachment"))
     assert set(refs) == {"image", "file"}
     assert all(_attachment_read(scenario, native, ref)["bytes"] > 0 for ref in refs.values())
-    _attachment_action(scenario, native, "remove", **refs)
+    _transcript_action(scenario, native, "remove", **refs)
     assert _facts(scenario, "removed") == [{"image": True, "file": True}]
     assert _attachment_refs(scenario.request("session.history", session_id=native)["events"]) == refs
     for reference in refs.values():
@@ -181,37 +176,30 @@ def test_w8_attachment_deleted_source_fails_closed(rust_scenario, rust_paired_de
         assert "probe failed: -32002 " in failure.value.stderr
 
 
-def test_w8_context_authorship_shapes(scenario, paired_device):
-    """When native injected context and an unknown plugin source join the surface, their user-role records keep a non-user source classification and a missing source is rejected."""
-    session = scenario.create()
-    scenario.model.plan()
-    paired_device.send(session, "native authorship fixture", delivery="start-if-idle")
-    scenario.wait_idle(session)
-    scenario.request("queue-context-add", sessionId=session)
-    scenario.model.plan()
-    paired_device.send(session, "native authorship follow-up", delivery="start-if-idle")
-    scenario.wait_idle(session, assistant_count=2)
-    probe = scenario.request("synthetic-source-probe", sessionId=session)
-    assert probe["unknown"]["accepted"] is True
-    # Live append accepts an empty source; classification must treat it as missing.
-    assert probe["missing"]["accepted"] is True
-    shape = scenario.request("events-shape", sessionId=session)
-    users = [event for event in shape["events"] if event["type"] == "user/message"]
-    assert any(event["sourceKind"] == "user" for event in users)
-    assert any(event["sourceKind"] is None for event in users)
-    injected = [
-        event
-        for event in users
-        if event["sourceKind"] in {"time-context", "fixture-unknown-context"}
-    ]
-    assert {event["sourceKind"] for event in injected} == {
-        "time-context",
-        "fixture-unknown-context",
-    }
-    assert any(event["sourceForm"] == "snapshot" for event in injected)
-    systems = [event for event in shape["events"] if event["type"] == "system/message"]
-    assert systems and systems[0]["sourceKind"] == "system-prompt"
-    assert all(event["sourceKind"] != "system-prompt" for event in users)
+@pytest.mark.source_transcript_probe
+def test_w8_context_authorship_shapes(rust_scenario, rust_paired_device, rust_session_id):
+    """Native context retains its source metadata and never becomes publicly authored text."""
+    scenario, device, session = rust_scenario, rust_paired_device, rust_session_id
+    native = scenario.only_native_session()
+    _source_turn(scenario, device, session)
+    _transcript_action(scenario, native, "context-inbox")
+    device.send_confirmed(session, "synthetic follow-up", delivery="start-if-idle")
+    scenario.wait_for_assistant(native, count=2)
+    scenario.wait_for_idle(native)
+    _transcript_action(scenario, native, "context-history")
+    history = scenario.request("session.history", session_id=native)["events"]
+    authors = [event["data"].get("source", {}) for event in _source_events(history, "user/message")]
+    assert {"user", "fixture-unknown-context", None} <= {author.get("kind") for author in authors}
+    assert any(author.get("kind") == "time-context" and author.get("form") == "snapshot" for author in authors)
+    systems = _source_events(history, "system/message")
+    assert systems and systems[0]["data"]["message"]["source"]["kind"] == "system-prompt"
+    assert all(author.get("kind") != "system-prompt" for author in authors)
+
+    public = device.history(session)["messages"]
+    omissions = [block for message in public if message["role"] == "NOTICE" for block in message["blocks"]]
+    assert omissions
+    if "synthetic unclassified context" in json.dumps(public) or "synthetic time context" in json.dumps(public):
+        pytest.fail("Unauthored native content escaped the public transcript", pytrace=False)
 
 
 def test_w8_max_tokens_turn_notice(rust_scenario, rust_paired_device, rust_session_id):
@@ -240,24 +228,41 @@ def test_w8_model_retry_lifecycle(rust_scenario, rust_paired_device, rust_sessio
     assert _source_events(history, "turn/end")[-1]["data"]["reason"]["kind"] == "completed"
 
 
-def test_w8_command_lifecycle_and_missing_predecessor(scenario):
-    """When slash commands execute natively, each run and settlement pair is logged, failure and success stay distinct, and an exact window can exclude the run."""
-    session = scenario.create()
-    result = scenario.request("command-probe", sessionId=session)
-    assert result["available"] is True
-    assert result["failureKind"] == "error" and result["successKind"] == "success"
-    types = [event["type"] for event in result["added"]]
-    assert types.count("command/run") == 2 and types.count("command/done") == 2
-    runs = [event for event in result["added"] if event["type"] == "command/run"]
-    assert {run["name"] for run in runs} == {"compact"}
-    done = [event for event in result["added"] if event["type"] == "command/done"][0]
-    window = scenario.request(
-        "native-range",
-        sessionId=session,
-        fromSeq=done["seq"],
-        toSeq=done["seq"] + 1,
+def _command_history(scenario, native, *, turns=0):
+    facts_file = scenario.directory / "source" / "transcript.commands"
+    _transcript_action(scenario, native, "compact", turns=turns)
+    wait(facts_file.is_file, timeout=95, process=scenario.source_process)
+    facts, = _facts(scenario, "commands")
+    assert facts["seeded"] == turns * 6 and facts["failure"] == "error" and facts["success"] == "success"
+    page = scenario.request("session.history", session_id=native, after_seq=facts["before"], limit=100)
+    assert not page["has_more"]
+    records = page["events"]
+    runs = _source_events(records, "command/run")
+    finished = _source_events(records, "command/done")
+    assert [event["data"]["name"] for event in runs] == ["compact", "compact"]
+    assert len(finished) == 2
+    assert runs[0]["seq"] < finished[0]["seq"] < runs[1]["seq"] < finished[1]["seq"]
+    return records
+
+
+def _exact_native_event(scenario, native, sequence):
+    page = scenario.request(
+        "session.history", session_id=native, after_seq=sequence - 1, through_seq=sequence, limit=1,
     )
-    assert window["types"] == ["command/done"]
+    assert not page["has_more"]
+    event, = page["events"]
+    assert event["seq"] == sequence
+    return event
+
+
+@pytest.mark.source_transcript_probe
+def test_w8_command_lifecycle_and_missing_predecessor(rust_scenario, rust_session_id):
+    """Native slash-command settlement can be read without its preceding run."""
+    scenario = rust_scenario
+    native = scenario.only_native_session()
+    history = _command_history(scenario, native)
+    done, *_ = _source_events(history, "command/done")
+    assert _exact_native_event(scenario, native, done["seq"])["type"] == "command/done"
 
 
 @pytest.mark.relay_directory
@@ -354,45 +359,24 @@ def test_w8_abandoned_attempt_shape(rust_scenario, rust_paired_device, rust_sess
 
 
 @pytest.mark.native_compaction
-def test_w8_compaction_lifecycle_and_missing_summary(scenario, paired_device):
-    """When manual compaction runs over a long native history, the durable compaction lifecycle lands next to its replacement surface message and an exact window can exclude the summary."""
-    session = scenario.create()
-    scenario.model.plan()
-    paired_device.send(session, "native compaction fixture", delivery="start-if-idle")
-    scenario.wait_idle(session)
-    bulk = scenario.request("bulk-append", sessionId=session, count=400, turns=True)
-    assert bulk["events"] == 2400
-    result = scenario.request("command-probe", sessionId=session)
-    assert result["available"] is True
-    assert result["failureKind"] == "error" and result["successKind"] == "success"
-    types = [event["type"] for event in result["added"]]
-    assert types.count("command/run") == 2 and types.count("command/done") == 2
-    assert "compaction/start" in types and "compaction/summary" in types
-    assert "compaction/end" in types
-    summary = next(
-        event for event in result["added"] if event["type"] == "compaction/summary"
-    )
-    assert summary["summaryPresent"] is True and summary["blockTypes"]
-    assert summary["shadowedCount"] and summary["shadowedCount"] > 0
-    replacement = next(
-        event
-        for event in result["added"]
-        if event["type"] == "user/message" and event["surface"] == "replace"
-    )
-    window = scenario.request(
-        "native-range",
-        sessionId=session,
-        fromSeq=replacement["seq"],
-        toSeq=replacement["seq"] + 1,
-    )
-    assert window["types"] == ["user/message"]
-    summary_window = scenario.request(
-        "native-range",
-        sessionId=session,
-        fromSeq=summary["seq"],
-        toSeq=summary["seq"] + 1,
-    )
-    assert summary_window["types"] == ["compaction/summary"]
+@pytest.mark.source_transcript_probe
+def test_w8_compaction_lifecycle_and_missing_summary(rust_scenario, rust_paired_device, rust_session_id):
+    """Native compaction logs its lifecycle and replacement, with exact reads for each."""
+    scenario = rust_scenario
+    native = scenario.only_native_session()
+    _source_turn(scenario, rust_paired_device, rust_session_id)
+    records = _command_history(scenario, native, turns=400)
+    started, = _source_events(records, "compaction/start")
+    summary, = _source_events(records, "compaction/summary")
+    ended, = _source_events(records, "compaction/end")
+    assert started["seq"] < summary["seq"] < ended["seq"]
+    assert summary["data"]["summary"] and summary["data"]["shadowedSeqs"]
+    replacement, = [
+        event for event in _source_events(records, "user/message")
+        if isinstance(event.get("surfaceOp"), dict) and event["surfaceOp"].get("op") == "replace"
+    ]
+    assert _exact_native_event(scenario, native, replacement["seq"])["type"] == "user/message"
+    assert _exact_native_event(scenario, native, summary["seq"])["type"] == "compaction/summary"
 
 
 @pytest.mark.source_transcript_probe
