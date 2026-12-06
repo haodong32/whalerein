@@ -27,6 +27,8 @@ class RustScenario(Scenario):
         self.model = model
         self.host_key = secrets.token_hex(32)
         self.metrics_address = None
+        self.hub_directory = directory / "hub"
+        self.hub_database = self.hub_directory / "host" / "hub-state.sqlite"
         self.owner_directory = directory / "owner"
         self.owner_directory.mkdir(mode=0o700)
 
@@ -55,7 +57,7 @@ class RustScenario(Scenario):
             (owner / name).unlink(missing_ok=True)
         environment = {
             "DSH_APP_SERVER_RUN_DIR": self.runtime,
-            "WHALEREIN_HUB_STATE_DIR": str(self.directory / "hub"),
+            "WHALEREIN_HUB_STATE_DIR": str(self.hub_directory),
             "WHALEREIN_HUB_HOST_ID": self.host,
             "WHALEREIN_HUB_HOST_KEY_HEX": self.host_key,
             "WHALEREIN_HUB_MQTT": f"{endpoint.hostname}:{endpoint.port}",

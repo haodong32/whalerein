@@ -254,8 +254,7 @@ def test_native_remote_fork_journal_fault_stays_unknown(
     before = {row["session_id"] for row in device.sessions(scenario.host)}
     # Fail just the terminal transaction. SQLite still records the admitted
     # intent and the native child persists independently of the Hub journal.
-    database = scenario.directory / "hub" / "hub-state.sqlite"
-    with closing(sqlite3.connect(database)) as db:
+    with closing(sqlite3.connect(scenario.hub_database.as_uri() + "?mode=rw", uri=True)) as db:
         db.execute("""
             CREATE TRIGGER fixture_fork_commit_fault BEFORE UPDATE OF state ON journal
             WHEN NEW.kind = 'fork' AND NEW.state = 'confirmed'
@@ -723,8 +722,7 @@ def test_native_remote_fork_privacy_in_cli_access_dsh_logs(
     assert all(marker.encode() not in metrics for marker in markers)
     assert all(marker.encode() not in log_since_fork(path) for path in logs for marker in markers)
 
-    database = scenario.directory / "hub" / "hub-state.sqlite"
-    with closing(sqlite3.connect(database)) as db:
+    with closing(sqlite3.connect(scenario.hub_database.as_uri() + "?mode=ro", uri=True)) as db:
         state, durable_receipt = db.execute(
             "SELECT state, result FROM journal WHERE kind = 'fork' AND operation_id = ?",
             (command["command_id"],),
