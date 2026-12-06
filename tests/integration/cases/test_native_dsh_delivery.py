@@ -16,6 +16,7 @@ from environment import wait
 from native_delivery_receipt_helpers import assert_unconfirmed_delivery_recovery
 from native_queue_helpers import (
     arm_queue_fault,
+    assert_readonly_queue_entry,
     held_native_queue,
     native_user_messages,
     queue_journal_state,
@@ -567,28 +568,12 @@ def test_native_queue_unknown_survives_restart(rust_scenario, rust_paired_device
         assert scenario.model.calls == calls
 
 
-def test_native_queue_privileged_next_turn_is_readonly(scenario, paired_device):
+@pytest.mark.source_queue_context
+def test_native_queue_privileged_next_turn_is_readonly(rust_scenario, rust_paired_device, rust_session_id):
     """A native system prompt in next-turn is redacted and cannot be changed remotely."""
-    session=scenario.create()
-    scenario.model.plan(hold=True)
-    scenario.request("start",sessionId=session)
-    assert scenario.model.started.wait(timeout=15)
-    item=scenario.request("queue-privileged-add",sessionId=session)["id"]
-    observed=scenario.request("queue-read",sessionId=session)
-    entry=next(value for value in observed["items"] if value["id"]==item)
-    assert entry["placement"] == "QUEUED" and entry["actions"] == []
-    paired_device.sessions(scenario.host)
-    queue=paired_device.call("session", "queue","list","--session",session)
-    remote=next(value for value in queue["items"] if value["item_id"]==item)
-    assert remote["actions"] == [] and remote["delivery_id"] is None
-    assert "synthetic privileged content" not in str(remote)
-    for action in ("remove","steer"):
-        code, values=paired_device.invoke("session", "queue",action,"--session",session,"--item",item,success=False)
-        assert code != 0 and values[-1]["error"]["code"] == "conflict"
-    code, values=paired_device.invoke("session", "queue","edit","--session",session,"--item",item,"replacement fixture",success=False)
-    assert code != 0 and values[-1]["error"]["code"] == "conflict"
-    assert any(value["id"]==item for value in scenario.request("queue-read",sessionId=session)["items"])
-    scenario.model.release.set()
+    assert_readonly_queue_entry(
+        rust_scenario, rust_paired_device, rust_session_id, kind="system", actions=("remove", "steer", "edit"),
+    )
 
 
 def test_native_queue_interrupt_retains_all_pending(rust_scenario, rust_paired_device, rust_session_id):
@@ -679,47 +664,20 @@ def test_native_queue_live_empty_and_cold_passive(rust_scenario, rust_paired_dev
     assert scenario.model.calls == 1
 
 
-def test_native_queue_context_rejects_every_mutation(scenario, paired_device):
+@pytest.mark.source_queue_context
+def test_native_queue_context_rejects_every_mutation(rust_scenario, rust_paired_device, rust_session_id):
     """All remote queue actions refuse a native context item without revealing its contents."""
-    session = scenario.create()
-    scenario.model.plan(hold=True)
-    scenario.request("start", sessionId=session)
-    assert scenario.model.started.wait(timeout=15)
-    context = scenario.request("queue-context-add", sessionId=session)["id"]
-    source = scenario.request("queue-read", sessionId=session)
-    assert source["items"][0]["id"] == context and source["items"][0]["placement"] == "CONTEXT"
-    assert source["items"][0]["actions"] == []
-    paired_device.sessions(scenario.host)
-    visible = paired_device.call("session", "queue", "list", "--session", session)
-    assert visible["items"][0]["item_id"] == context and visible["items"][0]["actions"] == []
-    assert "synthetic hidden context" not in str(visible)
-    for action in ("edit", "remove", "steer"):
-        args=["session", "queue",action,"--session",session,"--item",context]
-        if action == "edit": args.append("replacement fixture")
-        code, outcome = paired_device.invoke(*args,success=False)
-        assert code != 0 and outcome[-1]["error"]["code"] == "conflict"
-    assert scenario.request("queue-read", sessionId=session)["items"][0]["id"] == context
-    scenario.model.release.set()
+    assert_readonly_queue_entry(
+        rust_scenario, rust_paired_device, rust_session_id, kind="context", actions=("edit", "remove", "steer"),
+    )
 
 
-def test_native_queue_context_is_readonly(scenario, paired_device):
+@pytest.mark.source_queue_context
+def test_native_queue_context_is_readonly(rust_scenario, rust_paired_device, rust_session_id):
     """Native producer context remains redacted and cannot be remotely mutated."""
-    session = scenario.create()
-    scenario.model.plan(hold=True)
-    scenario.request("start", sessionId=session)
-    assert scenario.model.started.wait(timeout=15)
-    context = scenario.request("queue-context-add", sessionId=session)["id"]
-    source = scenario.request("queue-read", sessionId=session)
-    assert source["items"][0]["id"] == context and source["items"][0]["placement"] == "CONTEXT"
-    assert source["items"][0]["actions"] == []
-    paired_device.sessions(scenario.host)
-    visible = paired_device.call("session", "queue", "list", "--session", session)
-    assert visible["items"][0]["item_id"] == context and visible["items"][0]["actions"] == []
-    assert "synthetic hidden context" not in str(visible)
-    code, outcome = paired_device.invoke("session", "queue", "remove", "--session", session, "--item", context, success=False)
-    assert code != 0 and outcome[-1]["error"]["code"] == "conflict"
-    assert scenario.request("queue-read", sessionId=session)["items"][0]["id"] == context
-    scenario.model.release.set()
+    assert_readonly_queue_entry(
+        rust_scenario, rust_paired_device, rust_session_id, kind="context", actions=("remove",),
+    )
 
 
 def test_native_queue_targeted_removal(rust_scenario, rust_paired_device, rust_session_id):

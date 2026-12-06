@@ -479,6 +479,7 @@ def rust_scenario(tmp_path, broker_control, shared_broker, request):
                 question_probe=request.node.get_closest_marker("source_question_probe") is not None,
                 timed_questions=request.node.get_closest_marker("timed_questions") is not None,
                 queue_disabled=queue_disabled,
+                queue_context=request.node.get_closest_marker("source_queue_context") is not None,
             )
         )
         value = RustScenario(tmp_path, start_source, runtime, source_request, model)

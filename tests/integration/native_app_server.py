@@ -21,7 +21,7 @@ PROBE = ROOT / "tests" / "integration" / "fixtures" / "dsh_app_server.mjs"
 @contextmanager
 def app_server(
     tmp_path, *, observe_source=False, fork_probe=False, approval_probe=None, model_probe=None,
-    wait_probe=False, queue_disabled=False, question_probe=False, timed_questions=False,
+    wait_probe=False, queue_disabled=False, question_probe=False, timed_questions=False, queue_context=False,
 ):
     tmp_path.mkdir(parents=True, exist_ok=True)
     with ExitStack() as cleanup:
@@ -90,6 +90,9 @@ def app_server(
         if wait_probe:
             environment["WHALEREIN_FIXTURE_WAIT_PROBE"] = str(tmp_path / "wait-probe")
             add_fixture("whalerein-wait-probe", "wait_probe.mjs")
+        if queue_context:
+            environment["WHALEREIN_FIXTURE_QUEUE_CONTEXT"] = str(tmp_path / "queue-context")
+            add_fixture("whalerein-queue-context-probe", "queue_context_probe.mjs")
         if question_probe:
             environment["WHALEREIN_FIXTURE_QUESTION_PROBE"] = str(tmp_path / "question-probe")
             add_fixture("whalerein-question-probe", "question_probe.mjs")

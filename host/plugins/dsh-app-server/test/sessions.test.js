@@ -19,7 +19,7 @@ function makeFixture(options) {
   const sessionId = 'session-test'
   const rows = [sessionId, 'session-other'].map(sessionId => ({ sessionId }))
   const selection = { provider: 'test-provider', model: 'test-model', reasoningEffort: 'high' }
-  const pending = { id: 'item', content: [{ type: 'text', text: 'fixture' }], placement: 'queued' }
+  const pending = { id: 'item', rpcId: 'receipt', content: [{ type: 'text', text: 'fixture' }], placement: 'queued' }
   const state = { cursor: 9, active: true, running: true, queue: [pending], pendingInput: [] }
   const controller = {
     list: async () => ({ items: rows }),
@@ -284,6 +284,22 @@ test('queue operations serialize by session and enforce a version before native 
   await assert.rejects(call('queue.read', session), { code: ERROR.UNAVAILABLE })
 })
 
+
+test('refuses queue mutations without a source user submission', async () => {
+  const { call, session, state, trace } = makeFixture()
+  state.queue = [
+    { id: 'system', placement: 'queued', content: [] },
+    { id: 'context', placement: 'context', rpcId: 'source', content: [] },
+  ]
+  for (const item of state.queue) {
+    for (const op of ['edit', 'remove', 'promote']) {
+      await assert.rejects(call('queue.update', {
+        ...session, item_id: item.id, op, content: 'fixture',
+      }), { code: ERROR.GUARD_MISMATCH })
+    }
+  }
+  assert.deepEqual(trace, [])
+})
 
 test('omits queue RPCs when the profile opts out', () => {
   const { capabilities, methods } = makeFixture({ pendingQueueEnabled: false })

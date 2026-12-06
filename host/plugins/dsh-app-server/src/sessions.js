@@ -374,8 +374,12 @@ export function createSessions(ctx, { pendingQueueEnabled = true } = {}) {
       if (params.expected_version !== undefined && params.expected_version !== before.version) {
         throw rpcError(ERROR.VERSION_MISMATCH, 'queue version changed')
       }
-      if (!before.items.some(item => item.id === itemId)) {
-        throw rpcError(ERROR.NOT_FOUND, 'queue item is no longer pending')
+      const item = before.items.find(item => item.id === itemId)
+      if (!item) throw rpcError(ERROR.NOT_FOUND, 'queue item is no longer pending')
+      // DSH's local mutation service can edit system and producer context.
+      // Remote queue controls are authorized only for submitted user prompts.
+      if (typeof item.rpcId !== 'string' || !item.rpcId || !['queued', 'steering'].includes(item.placement)) {
+        throw rpcError(ERROR.GUARD_MISMATCH, 'queue item is read-only')
       }
       if (op === 'promote' && before.running !== true) {
         throw rpcError(ERROR.GUARD_MISMATCH, 'queue promotion requires a running turn')

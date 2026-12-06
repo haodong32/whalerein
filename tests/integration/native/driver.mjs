@@ -11,7 +11,7 @@ import { codec } from '../drivers/support/protocol.mjs'
 const installed = createRequire('/opt/native/node_modules/@deepseek-ai/dsh/package.json')
 const { defineTool } = await import(installed.resolve('@deepseek-ai/dsh-tools'))
 const { installModelSelection } = await import(installed.resolve('@deepseek-ai/dsh-agent'))
-const { createUserMessage, createSystemMessage, createAssistantMessage, BlockAssembler } = await import(installed.resolve('@deepseek-ai/dsh-llm'))
+const { createUserMessage, createAssistantMessage, BlockAssembler } = await import(installed.resolve('@deepseek-ai/dsh-llm'))
 const { RemoteError } = await import(installed.resolve('@deepseek-ai/dsh-typert-protocol'))
 const { OpenQuestionBroker, QuestionHandles } = await import('/workspace/host/dsh/src/adapter/questions.js')
 const { RealDshAdapter } = await import('/workspace/host/dsh/src/adapter/real.js')
@@ -1403,7 +1403,6 @@ let channelQueueBarrier = null
             }
             return {armed:true}
           }
-          if (method === 'queue-privileged-add') { const agent=ctx.agents.get(sessionId);if (!agent) throw new Error('agent unavailable');const message=createSystemMessage('synthetic privileged content');agent.inbox.append('next-turn',message);return {id:message.id} }
           if (method === 'queue-context-add') {
             const agent = ctx.agents.get(sessionId)
             if (!agent) throw new Error('agent unavailable')

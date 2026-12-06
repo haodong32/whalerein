@@ -56,3 +56,34 @@ def arm_queue_fault(scenario, kind):
     marker = scenario.directory / "source" / "source-counters.queue-fault"
     with marker.open("x", encoding="utf-8") as fault:
         fault.write(kind)
+
+
+def assert_readonly_queue_entry(scenario, device, session, *, kind, actions):
+    placement, private = {
+        "context": ("context", "synthetic hidden context"),
+        "system": ("queued", "synthetic privileged content"),
+    }[kind]
+    native = scenario.only_native_session()
+    scenario.model.plan(hold=True)
+    try:
+        device.send_confirmed(session, "synthetic running turn", delivery="start-if-idle")
+        assert scenario.model.started.wait(timeout=15)
+        marker = scenario.directory / "source" / "queue-context"
+        marker.write_text(kind, encoding="utf-8")
+        original, = scenario.request("queue.read", session_id=native)["items"]
+        assert original["placement"] == placement and "rpcId" not in original
+
+        current = device.call("session", "queue", "list", session)
+        visible, = current["items"]
+        assert visible["item_id"] == original["id"] and visible["placement"] == placement.upper()
+        assert visible["actions"] == [] and visible["delivery_id"] is None
+        assert private not in str(visible)
+        for action in actions:
+            options = ("replacement fixture",) if action == "edit" else ()
+            code, envelopes = device.invoke(
+                "session", "queue", action, session, "--item", original["id"], *options, success=False,
+            )
+            assert code == 8 and envelopes[-1]["error"]["code"] == "conflict"
+        assert scenario.request("queue.read", session_id=native)["items"] == [original]
+    finally:
+        scenario.model.release.set()
