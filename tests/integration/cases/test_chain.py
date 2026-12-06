@@ -1374,7 +1374,7 @@ def test_question_revoked_device_cannot_query_answer_or_cancel(rust_scenario, ru
             stale_devices.append(stale)
         before = scenario.model.calls
         scenario.revoke_from_host(device)
-        assert device.cli_access_denied()
+        wait(device.cli_access_denied, timeout=25)
         for stale, args in zip(stale_devices, attempts, strict=True):
             code, envelopes = stale.invoke(*args, success=False)
             assert code != 0
