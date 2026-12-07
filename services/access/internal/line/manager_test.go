@@ -35,12 +35,6 @@ func (f *fakeStore) setListErr(err error) {
 	f.listErr = err
 }
 
-func (f *fakeStore) setDeviceErr(err error) {
-	f.mu.Lock()
-	defer f.mu.Unlock()
-	f.deviceErr = err
-}
-
 func (f *fakeStore) ListAdmissionGrants(context.Context) ([]store.AdmissionGrant, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()

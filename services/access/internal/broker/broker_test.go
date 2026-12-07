@@ -478,8 +478,7 @@ func TestHostReadyRegistersHostAndUpdatesPresence(t *testing.T) {
 		return nil
 	})
 	key := bytes.Repeat([]byte{7}, 1984)
-	body := mustMarshalHostReady(t, "h1")
-	body, _ = proto.Marshal(&whalereinv1.HostReady{HostId: "h1", IdentityEd25519PublicKey: key[:32], IdentityPqPublicKey: key[32:], Receive: testAdvertisement(1), RelayVersion: RelayEpoch})
+	body, _ := proto.Marshal(&whalereinv1.HostReady{HostId: "h1", IdentityEd25519PublicKey: key[:32], IdentityPqPublicKey: key[32:], Receive: testAdvertisement(1), RelayVersion: RelayEpoch})
 	result, _ := proto.Marshal(&whalereinv1.HostResult{ProtocolVersion: config.MinSupportedProtocolVersion, RequestId: "", HostId: "h1", Status: whalereinv1.OnlineStatus_succeeded, ResultBody: body, RelayVersion: RelayEpoch})
 	service.HandleMessage(Message{Topic: ResultTopic("h1"), Payload: result})
 	select {

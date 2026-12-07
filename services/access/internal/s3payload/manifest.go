@@ -55,7 +55,7 @@ func decodePartManifest(raw []byte) (versionedPartManifest, error) {
 	}
 	intents := make([]PartIntent, len(manifest.Parts))
 	for index, part := range manifest.Parts {
-		intents[index] = PartIntent{Number: part.Number, Bytes: part.Bytes, MD5: part.MD5}
+		intents[index] = PartIntent(part)
 	}
 	if err := validateParts(intents, manifest.Total); err != nil {
 		return versionedPartManifest{}, fmt.Errorf("%w: frozen part manifest is invalid", ErrConflict)

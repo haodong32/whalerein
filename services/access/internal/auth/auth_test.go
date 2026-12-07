@@ -1033,7 +1033,8 @@ func TestReplayPendingRevocationsWaitsForAcknowledgement(t *testing.T) {
 }
 
 func TestOpaqueIDAndHostRevocationRequestRejectInvalidSignatures(t *testing.T) {
-	if opaqueID() == opaqueID() || len(opaqueID()) < 20 {
+	first, second := opaqueID(), opaqueID()
+	if first == second || len(first) < 20 {
 		t.Fatal("opaque id")
 	}
 	notice := &whalereinv1.RevocationNotice{ReplayId: "r", DeviceIds: []string{"d"}}

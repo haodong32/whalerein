@@ -213,7 +213,7 @@ func frozenManifest(t *testing.T, parts []PartIntent, total int64) []byte {
 	}
 	rows := make([]manifestPart, 0, len(parts))
 	for _, part := range parts {
-		rows = append(rows, manifestPart{Number: part.Number, Bytes: part.Bytes, MD5: part.MD5})
+		rows = append(rows, manifestPart(part))
 	}
 	raw, err := json.Marshal(struct {
 		Version int            `json:"version"`

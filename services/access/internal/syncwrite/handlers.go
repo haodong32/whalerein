@@ -10,7 +10,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"time"
 
 	whalereinv1 "github.com/whalerein/whalerein/proto/v1/bindings/go"
 	"github.com/whalerein/whalerein/services/access/internal/external"
@@ -36,19 +35,8 @@ const (
 // implements it; the interface keeps the handlers independent of store
 // construction.
 type Service interface {
-	RevokeDeviceGrant(context.Context, string, string, string) error
-}
-
-// HostRemover is the scoped durable removal contract. It is optional so a
-// build that has not adopted it can still apply the legacy bodyless disable.
-type HostRemover interface {
 	RemoveHost(context.Context, string, external.RemovalRequest) (external.RemovalReceipt, error)
-}
-
-// LegacyHostDisabler is the bodyless removal contract. It carries no durable
-// removal operation or frozen target, so it is used only for an empty target.
-type LegacyHostDisabler interface {
-	DisableHost(context.Context, string) (time.Time, error)
+	RevokeDeviceGrant(context.Context, string, string, string) error
 }
 
 // DeviceSessions is the signed session-permit write surface. *external.Service
@@ -123,40 +111,20 @@ type removalTargetJSON struct {
 //
 // The node-sync payload has no removal-receipt case yet, so an accepted write
 // returns an empty receipt; Cloud observes the applied state through the
-// enrollment status query. A service that only implements the legacy bodyless
-// disable is used only when the command carries no frozen target.
+// enrollment status query.
 func (h *Handlers) HostRemoval(ctx context.Context, command accesssync.Command) (accesssync.Receipt, error) {
 	payload := command.Payload.GetHostRemoval()
 	if payload == nil {
 		return accesssync.Receipt{}, errors.New("syncwrite: host_removal command payload is required")
 	}
-	operationID := payload.GetOperationId()
-	if operationID == "" {
+	if payload.GetOperationId() == "" {
 		return accesssync.Receipt{}, errors.New("syncwrite: host_removal command requires an operation id")
 	}
 	hostID, request, err := removalRequest(payload)
 	if err != nil {
 		return accesssync.Receipt{}, err
 	}
-	if remover, ok := h.service.(HostRemover); ok {
-		// The frozen target wins; the command fields are only a fallback for
-		// an older Cloud payload that predates target_json.
-		if request.Target == nil {
-			request.Target = commandRemovalTarget(payload)
-		}
-		if _, err := remover.RemoveHost(ctx, hostID, request); err != nil && !isNotFound(err) {
-			return accesssync.Receipt{}, err
-		}
-		return accesssync.Receipt{}, nil
-	}
-	if request.Target != nil {
-		return accesssync.Receipt{}, errors.New("syncwrite: host_removal target requires the scoped removal contract")
-	}
-	disabler, ok := h.service.(LegacyHostDisabler)
-	if !ok {
-		return accesssync.Receipt{}, errors.New("syncwrite: external service does not implement host removal")
-	}
-	if _, err := disabler.DisableHost(ctx, hostID); err != nil && !isNotFound(err) {
+	if _, err := h.service.RemoveHost(ctx, hostID, request); err != nil && !isNotFound(err) {
 		return accesssync.Receipt{}, err
 	}
 	return accesssync.Receipt{}, nil
@@ -188,18 +156,6 @@ func removalRequest(payload *whalereinv1.HostRemovalCommand) (string, external.R
 		return "", external.RemovalRequest{}, errors.New("syncwrite: host_removal command requires a host id")
 	}
 	return hostID, request, nil
-}
-
-// commandRemovalTarget is the pre-target_json fallback. A command without any
-// of those fields is a bodyless removal.
-func commandRemovalTarget(payload *whalereinv1.HostRemovalCommand) *external.RemovalTarget {
-	if payload.GetWorkspaceId() == "" && payload.GetEnrollmentRevision() == "" {
-		return nil
-	}
-	return &external.RemovalTarget{
-		WorkspaceID:        payload.GetWorkspaceId(),
-		EnrollmentRevision: payload.GetEnrollmentRevision(),
-	}
 }
 
 // DeviceRevocation revokes one Device grant. A missing grant, or an enrollment

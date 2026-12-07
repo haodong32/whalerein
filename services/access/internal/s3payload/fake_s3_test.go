@@ -720,10 +720,7 @@ func (f *fakeS3) verifyAuth(r *http.Request) bool {
 			signature = strings.TrimPrefix(field, "Signature=")
 		}
 	}
-	if len(signature) != 64 {
-		return false
-	}
-	return true
+	return len(signature) == 64
 }
 
 // verifyPresign validates the SigV4 query signature exactly as a provider
@@ -776,7 +773,7 @@ func (f *fakeS3) checkPresign(r *http.Request) bool {
 		case "content-length":
 			value = strconv.FormatInt(r.ContentLength, 10)
 		default:
-			value = r.Header.Get(http.CanonicalHeaderKey(name))
+			value = r.Header.Get(name)
 		}
 		canonicalHeaders.WriteString(name)
 		canonicalHeaders.WriteString(":")

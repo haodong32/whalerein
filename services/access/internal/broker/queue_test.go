@@ -52,12 +52,6 @@ func (b *blockingPublisher) payloadOrder() []byte {
 	return append([]byte(nil), b.payloads...)
 }
 
-func (b *blockingPublisher) order() []string {
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	return append([]string(nil), b.published...)
-}
-
 func TestOrderedPublisherPreservesPerFlowOrder(t *testing.T) {
 	gate := make(chan struct{})
 	publisher := &blockingPublisher{blocked: map[string]chan struct{}{RequestTopic("h1"): gate}, started: make(chan string, 8)}

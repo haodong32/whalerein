@@ -2,7 +2,6 @@ package storetest
 
 import (
 	"context"
-	"os"
 	"strings"
 	"testing"
 )
@@ -23,13 +22,6 @@ func TestDSNHelpersPreserveOptionsAndRedactCredentials(t *testing.T) {
 	if got := redactDSN("://bad"); got != "configured database" {
 		t.Fatalf("bad redact = %q", got)
 	}
-}
-
-func defaultDSNForTest() string {
-	if value := os.Getenv("WHALEREIN_TEST_DATABASE_URL"); value != "" {
-		return value
-	}
-	return defaultDSN
 }
 
 func TestNewSQLiteCreatesAnIsolatedReopenableStore(t *testing.T) {

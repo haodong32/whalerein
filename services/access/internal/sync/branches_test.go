@@ -95,11 +95,7 @@ func TestSnapshotWithoutHandlerOrWithFailureDoesNotAdvance(t *testing.T) {
 	}
 	startClient(t, client)
 	waitFor(t, "snapshot processed", func() bool {
-		requests := cloud.snapshot()
-		if len(requests) < 2 {
-			return false
-		}
-		return true
+		return len(cloud.snapshot()) >= 2
 	})
 	if _, ok, err := db.NodeSyncAppliedRevision(context.Background(), "unknown_kind", "a"); err != nil || ok {
 		t.Fatalf("unhandled snapshot advanced state: ok=%v err=%v", ok, err)

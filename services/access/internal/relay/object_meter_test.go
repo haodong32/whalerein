@@ -292,7 +292,7 @@ func TestAccessHTTPStreamsAreAttributedToRelayNotObject(t *testing.T) {
 	payloads := &fakePayloads{}
 	quota := newFakeObjectQuota()
 	meter := &fakeTrafficMeter{}
-	service, authority, metadata := newObjectBackendService(t, &fakeBackend{mode: BackendAccessHTTP}, quota, meter, &now)
+	_, authority, metadata := newObjectBackendService(t, &fakeBackend{mode: BackendAccessHTTP}, quota, meter, &now)
 	// Build an access-http service explicitly so the fake payload service is
 	// used instead of the backend adapter.
 	service, err := New(Dependencies{
