@@ -21,6 +21,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -1492,4 +1493,444 @@ acl write 7 host1 whalerein/v1/h/host1/d/dev1/ready
 			t.Fatal("revoked connection still publishes")
 		}
 	})
+}
+
+// usageLine is one metered connection in a `event usage` broker message.
+type usageLine struct {
+	kind   string
+	host   string
+	device string
+	conn   uint64
+	ref    string
+	in     uint64
+	out    uint64
+	seq    uint64
+}
+
+type usageEvent struct {
+	raw   []byte
+	epoch string
+	flush uint64
+	count int
+	lines []usageLine
+}
+
+func parseUsageEvent(t *testing.T, payload []byte) usageEvent {
+	t.Helper()
+	event := usageEvent{raw: payload}
+	lines := strings.Split(strings.TrimSuffix(string(payload), "\n"), "\n")
+	if len(lines) < 4 || lines[0] != "whalerein/1" {
+		t.Fatalf("malformed usage event: %q", payload)
+	}
+	for _, line := range lines[1:] {
+		key, value, ok := strings.Cut(line, " ")
+		if !ok {
+			t.Fatalf("malformed usage field %q", line)
+		}
+		switch key {
+		case "event":
+			if value != "usage" {
+				t.Fatalf("usage event type %q", value)
+			}
+		case "epoch":
+			event.epoch = value
+		case "flush":
+			var err error
+			event.flush, err = strconv.ParseUint(value, 10, 64)
+			if err != nil || event.flush == 0 {
+				t.Fatalf("usage flush %q: %v", value, err)
+			}
+		case "count":
+			var err error
+			event.count, err = strconv.Atoi(value)
+			if err != nil {
+				t.Fatalf("usage count %q: %v", value, err)
+			}
+		case "meter":
+			fields := strings.Split(value, " ")
+			if len(fields) != 8 {
+				t.Fatalf("meter line has %d fields: %q", len(fields), line)
+			}
+			var metered usageLine
+			metered.kind = fields[0]
+			metered.host = fields[1]
+			metered.device = fields[2]
+			var err error
+			if metered.conn, err = strconv.ParseUint(fields[3], 10, 64); err != nil {
+				t.Fatalf("meter conn %q: %v", fields[3], err)
+			}
+			metered.ref = fields[4]
+			if metered.in, err = strconv.ParseUint(fields[5], 10, 64); err != nil {
+				t.Fatalf("meter in %q: %v", fields[5], err)
+			}
+			if metered.out, err = strconv.ParseUint(fields[6], 10, 64); err != nil {
+				t.Fatalf("meter out %q: %v", fields[6], err)
+			}
+			if metered.seq, err = strconv.ParseUint(fields[7], 10, 64); err != nil || metered.seq == 0 {
+				t.Fatalf("meter sequence %q: %v", fields[7], err)
+			}
+			if metered.kind != "host" && metered.kind != "device" {
+				t.Fatalf("meter kind %q", metered.kind)
+			}
+			event.lines = append(event.lines, metered)
+		default:
+			t.Fatalf("unexpected usage field %q", line)
+		}
+	}
+	if event.epoch == "" || event.flush == 0 {
+		t.Fatalf("usage event lacks epoch or flush: %q", payload)
+	}
+	if event.count != len(event.lines) {
+		t.Fatalf("usage count %d != %d meter lines", event.count, len(event.lines))
+	}
+	for _, line := range event.lines {
+		epoch, conn, ok := strings.Cut(line.ref, ":")
+		if !ok || epoch != event.epoch || conn != strconv.FormatUint(line.conn, 10) {
+			t.Fatalf("meter ref %q does not match epoch %q and conn %d", line.ref, event.epoch, line.conn)
+		}
+	}
+	return event
+}
+
+// nextUsageEvent consumes control events until one is a usage flush.
+func nextUsageEvent(t *testing.T, control *client) usageEvent {
+	t.Helper()
+	deadline := time.After(5 * time.Second)
+	for {
+		select {
+		case received := <-control.msgs:
+			if received.Packet.Topic != "whalerein/v1/control/events" {
+				continue
+			}
+			if !strings.Contains(string(received.Packet.Payload), "\nevent usage\n") {
+				continue
+			}
+			return parseUsageEvent(t, received.Packet.Payload)
+		case <-deadline:
+			t.Fatal("no usage event")
+		}
+	}
+}
+
+// nextUsageLine consumes usage events until one lists the given connection
+// reference.
+func nextUsageLine(t *testing.T, control *client, ref string) (usageEvent, usageLine) {
+	t.Helper()
+	deadline := time.Now().Add(10 * time.Second)
+	for time.Now().Before(deadline) {
+		event := nextUsageEvent(t, control)
+		for _, line := range event.lines {
+			if line.ref == ref {
+				return event, line
+			}
+		}
+	}
+	t.Fatalf("no usage line for %q", ref)
+	return usageEvent{}, usageLine{}
+}
+
+func TestNativeBrokerUsageCounterFlush(t *testing.T) {
+	if _, err := exec.LookPath("cc"); err != nil {
+		t.Skip("C compiler not available")
+	}
+	policy := newAuthPolicy()
+	auth := httptest.NewServer(policy)
+	t.Cleanup(auth.Close)
+	policy.set("host:host1", hostPolicy(1))
+	policy.set("device:dev1", devicePolicy(1))
+
+	b := startBroker(t, freePort(t), auth.URL+"/internal/broker/connect", 30*time.Second)
+	control := controlClient(t, b)
+	epoch := sendControl(t, control, "usage-snapshot", "snapshot", "")["epoch"]
+	if epoch == "" {
+		t.Fatal("snapshot has no broker epoch")
+	}
+
+	host, _, err := dial(t, b.address, "whalerein-host-host1", "host:host1", "host-token")
+	if err != nil {
+		t.Fatalf("host connect: %v", err)
+	}
+	defer host.close()
+	hostRef, hostConn := nextConnectionIdentity(t, control, "whalerein-host-host1")
+
+	const resultTopic = "whalerein/v1/h/host1/result"
+	payload := []byte("hello")
+	if err := host.publish(t, resultTopic, payload); err != nil {
+		t.Fatalf("host publish: %v", err)
+	}
+	event, line := nextUsageLine(t, control, hostRef)
+	if event.epoch != epoch {
+		t.Fatalf("usage epoch %q, want %q", event.epoch, epoch)
+	}
+	if line.kind != "host" || line.host != "host1" || line.device != "-" {
+		t.Fatalf("host usage identity: %+v", line)
+	}
+	if line.conn != mustUint(t, hostConn) || line.ref != epoch+":"+hostConn {
+		t.Fatalf("usage ref %q conn %d, want %s:%s", line.ref, line.conn, epoch, hostConn)
+	}
+	if want := uint64(len(resultTopic) + len(payload)); line.in != want || line.out != 0 {
+		t.Fatalf("host usage in/out = %d/%d, want %d/0", line.in, line.out, want)
+	}
+	if line.seq != 1 {
+		t.Fatalf("first host flush sequence = %d", line.seq)
+	}
+
+	// Cumulative counters only grow, and each flush advances the sequence.
+	if err := host.publish(t, resultTopic, []byte("more")); err != nil {
+		t.Fatalf("second host publish: %v", err)
+	}
+	_, second := nextUsageLine(t, control, hostRef)
+	if second.out != 0 || second.in <= line.in {
+		t.Fatalf("host cumulative counters %d -> %d (out %d)", line.in, second.in, second.out)
+	}
+	if second.seq != line.seq+1 {
+		t.Fatalf("host flush sequence %d -> %d", line.seq, second.seq)
+	}
+
+	device, _, err := dial(t, b.address, "whalerein-device-dev1", "device:dev1", "device-token")
+	if err != nil {
+		t.Fatalf("device connect: %v", err)
+	}
+	defer device.close()
+	const eventTopic = "whalerein/v1/h/host1/d/dev1/event"
+	if err := device.subscribe(t, eventTopic); err != nil {
+		t.Fatalf("device subscribe: %v", err)
+	}
+	deviceRef, deviceConn := nextConnectionIdentity(t, control, "whalerein-device-dev1")
+
+	delivered := []byte("payload")
+	if err := control.publish(t, eventTopic, delivered); err != nil {
+		t.Fatalf("event publish: %v", err)
+	}
+	if got := string(device.next(t, eventTopic)); got != string(delivered) {
+		t.Fatalf("delivered %q", got)
+	}
+	_, deviceLine := nextUsageLine(t, control, deviceRef)
+	if deviceLine.kind != "device" || deviceLine.host != "-" || deviceLine.device != "dev1" {
+		t.Fatalf("device usage identity: %+v", deviceLine)
+	}
+	if deviceLine.conn != mustUint(t, deviceConn) {
+		t.Fatalf("device usage conn %d, want %s", deviceLine.conn, deviceConn)
+	}
+	// Ingress from the Access control identity is not attributed to a Host or
+	// Device, so only delivery appears on the device connection.
+	if want := uint64(len(eventTopic) + len(delivered)); deviceLine.out != want || deviceLine.in != 0 {
+		t.Fatalf("device usage in/out = %d/%d, want 0/%d", deviceLine.in, deviceLine.out, want)
+	}
+}
+
+func mustUint(t *testing.T, value string) uint64 {
+	t.Helper()
+	parsed, err := strconv.ParseUint(value, 10, 64)
+	if err != nil {
+		t.Fatalf("parse %q: %v", value, err)
+	}
+	return parsed
+}
+
+func TestNativeBrokerUsageFlushIsBounded(t *testing.T) {
+	if _, err := exec.LookPath("cc"); err != nil {
+		t.Skip("C compiler not available")
+	}
+	policy := newAuthPolicy()
+	auth := httptest.NewServer(policy)
+	t.Cleanup(auth.Close)
+	policy.set("device:dev1", devicePolicy(1))
+
+	b := startBroker(t, freePort(t), auth.URL+"/internal/broker/connect", 60*time.Second)
+	control := controlClient(t, b)
+	const readyTopic = "whalerein/v1/h/host1/d/dev1/ready"
+
+	// The plugin emits at most 128 connections per usage event. More dirty
+	// connections than that must arrive in several bounded events.
+	const connections = 130
+	clients := make([]*client, 0, connections)
+	for index := 0; index < connections; index++ {
+		opened, _, err := dial(t, b.address,
+			fmt.Sprintf("whalerein-device-bounded-%03d", index), "device:dev1", "device-token")
+		if err != nil {
+			t.Fatalf("connect %d: %v", index, err)
+		}
+		clients = append(clients, opened)
+		t.Cleanup(opened.close)
+	}
+	// Synchronize on a flush boundary with one connection, then publish from
+	// every connection inside one flush interval.
+	if err := clients[0].publish(t, readyTopic, []byte("x")); err != nil {
+		t.Fatalf("sentinel publish: %v", err)
+	}
+	sentinel := nextUsageEvent(t, control)
+	if len(sentinel.lines) != 1 {
+		t.Fatalf("sentinel flush lists %d connections, want only the changed one", len(sentinel.lines))
+	}
+
+	var wait sync.WaitGroup
+	errs := make(chan error, connections)
+	for _, opened := range clients {
+		wait.Add(1)
+		go func(c *client) {
+			defer wait.Done()
+			if err := c.publish(t, readyTopic, []byte("y")); err != nil {
+				errs <- err
+			}
+		}(opened)
+	}
+	wait.Wait()
+	close(errs)
+	for err := range errs {
+		t.Fatalf("burst publish: %v", err)
+	}
+
+	seen := map[string]bool{}
+	events := 0
+	deadline := time.After(15 * time.Second)
+	for len(seen) < connections {
+		var event usageEvent
+		select {
+		case received := <-control.msgs:
+			if received.Packet.Topic != "whalerein/v1/control/events" ||
+				!strings.Contains(string(received.Packet.Payload), "\nevent usage\n") {
+				continue
+			}
+			event = parseUsageEvent(t, received.Packet.Payload)
+		case <-deadline:
+			t.Fatalf("only %d of %d connections flushed", len(seen), connections)
+		}
+		events++
+		if len(event.lines) > 128 {
+			t.Fatalf("usage event carries %d lines, want at most 128", len(event.lines))
+		}
+		if len(event.raw) > 16384 {
+			t.Fatalf("usage event is %d bytes, want at most 16384", len(event.raw))
+		}
+		for _, line := range event.lines {
+			seen[line.ref] = true
+		}
+		if events == 1 && len(event.lines) != 128 {
+			t.Fatalf("first burst flush carries %d lines, want the 128-line bound", len(event.lines))
+		}
+	}
+	if events < 2 {
+		t.Fatalf("%d connections flushed in %d event, want a bounded split", connections, events)
+	}
+}
+
+func TestNativeBrokerBlockedPrincipals(t *testing.T) {
+	if _, err := exec.LookPath("cc"); err != nil {
+		t.Skip("C compiler not available")
+	}
+	policy := newAuthPolicy()
+	auth := httptest.NewServer(policy)
+	t.Cleanup(auth.Close)
+	policy.set("host:host1", hostPolicy(1))
+	policy.set("device:dev1", devicePolicy(1))
+
+	b := startBroker(t, freePort(t), auth.URL+"/internal/broker/connect", 30*time.Second)
+	control := controlClient(t, b)
+	sendControl(t, control, "block-ping", "ping", "revision 0\n")
+
+	before := policy.count()
+	until := time.Now().Add(700 * time.Millisecond).UnixMilli()
+	fields := sendControl(t, control, "block-set", "block set",
+		fmt.Sprintf("principal device dev1 %d 5\n", until))
+	if fields["applied"] != "1" || fields["entries"] != "1" || fields["revision"] != "5" {
+		t.Fatalf("block set reply: %v", fields)
+	}
+	// A blocked principal is refused synchronously with CONNACK 0x89 and never
+	// reaches the Access authentication endpoint.
+	_, connack, _ := dial(t, b.address, "whalerein-device-dev1", "device:dev1", "device-token")
+	if connack == nil || connack.ReasonCode != 0x89 {
+		t.Fatalf("blocked device connack = %+v", connack)
+	}
+	if delta := policy.count() - before; delta != 0 {
+		t.Fatalf("blocked CONNECT made %d Access authentication request(s)", delta)
+	}
+	// Another principal is unaffected.
+	host, _, err := dial(t, b.address, "whalerein-host-host1", "host:host1", "host-token")
+	if err != nil {
+		t.Fatalf("host connect while device is blocked: %v", err)
+	}
+	host.close()
+
+	// A stale revision cannot extend the block past its switch deadline.
+	later := time.Now().Add(time.Hour).UnixMilli()
+	fields = sendControl(t, control, "block-stale", "block set",
+		fmt.Sprintf("principal device dev1 %d 4\n", later))
+	if fields["applied"] != "0" {
+		t.Fatalf("stale block set applied: %v", fields)
+	}
+	time.Sleep(time.Until(time.UnixMilli(until)) + 300*time.Millisecond)
+	if _, _, err := dial(t, b.address, "whalerein-device-dev1", "device:dev1", "device-token"); err != nil {
+		t.Fatalf("expired block still denies CONNECT: %v", err)
+	}
+	fields = sendControl(t, control, "block-purge", "block clear", "")
+	if fields["entries"] != "0" || fields["applied"] != "0" {
+		t.Fatalf("expired block was not purged: %v", fields)
+	}
+
+	// A stale clear cannot revoke a newer block; a matching revision can.
+	fields = sendControl(t, control, "block-newer", "block set",
+		fmt.Sprintf("principal device dev1 %d 6\n", later))
+	if fields["applied"] != "1" {
+		t.Fatalf("newer block set: %v", fields)
+	}
+	fields = sendControl(t, control, "block-clear-stale", "block clear",
+		"principal device dev1 0 5\n")
+	if fields["applied"] != "0" || fields["entries"] != "1" {
+		t.Fatalf("stale clear removed a newer block: %v", fields)
+	}
+	if _, connack, _ = dial(t, b.address, "whalerein-device-dev1", "device:dev1", "device-token"); connack == nil || connack.ReasonCode != 0x89 {
+		t.Fatalf("newer block connack = %+v", connack)
+	}
+	fields = sendControl(t, control, "block-clear-current", "block clear",
+		"principal device dev1 0 6\n")
+	if fields["applied"] != "1" || fields["entries"] != "0" {
+		t.Fatalf("current clear reply: %v", fields)
+	}
+	if _, _, err := dial(t, b.address, "whalerein-device-dev1", "device:dev1", "device-token"); err != nil {
+		t.Fatalf("cleared device still denied: %v", err)
+	}
+
+	// `block clear` without entries drops the whole set.
+	fields = sendControl(t, control, "block-host", "block set",
+		fmt.Sprintf("principal host host1 %d 7\n", later))
+	if fields["entries"] != "1" {
+		t.Fatalf("host block set: %v", fields)
+	}
+	if _, connack, _ = dial(t, b.address, "whalerein-host-host1", "host:host1", "host-token"); connack == nil || connack.ReasonCode != 0x89 {
+		t.Fatalf("blocked host connack = %+v", connack)
+	}
+
+	// A managed session has no Device id in its username. Access pushes the
+	// session principal itself so the synchronous gate can deny it before
+	// deferred auth would answer 0x87.
+	sessionBody := strings.Replace(devicePolicy(1), "revision 1\n",
+		fmt.Sprintf("session sess1 1 %d\nrevision 1\n", time.Now().Add(time.Hour).UnixMilli()), 1)
+	policy.set("session:sess1", sessionBody)
+	session, _, err := dial(t, b.address, "whalerein-session-sess1", "session:sess1", "session-token")
+	if err != nil {
+		t.Fatalf("unblocked session connect: %v", err)
+	}
+	session.close()
+	fields = sendControl(t, control, "block-session", "block set",
+		fmt.Sprintf("principal session sess1 %d 8\n", later))
+	if fields["applied"] != "1" || fields["entries"] != "2" {
+		t.Fatalf("session block set: %v", fields)
+	}
+	if _, connack, _ = dial(t, b.address, "whalerein-session-sess1", "session:sess1", "session-token"); connack == nil || connack.ReasonCode != 0x89 {
+		t.Fatalf("blocked session connack = %+v", connack)
+	}
+
+	fields = sendControl(t, control, "block-clear-all", "block clear", "")
+	if fields["applied"] != "2" || fields["entries"] != "0" {
+		t.Fatalf("clear all reply: %v", fields)
+	}
+	host, _, err = dial(t, b.address, "whalerein-host-host1", "host:host1", "host-token")
+	if err != nil {
+		t.Fatalf("host connect after clear: %v", err)
+	}
+	host.close()
+	if _, _, err := dial(t, b.address, "whalerein-session-sess1", "session:sess1", "session-token"); err != nil {
+		t.Fatalf("session connect after clear: %v", err)
+	}
 }

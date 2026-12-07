@@ -10,7 +10,7 @@ presence and failure contract.
 | File | Purpose |
 |---|---|
 | `mosquitto.conf` | Listener, plugin options, policy validity window |
-| `plugin/` | Native plugin: deferred CONNECT validation, local ACLs, `$CONTROL` management, snapshot/notifications, targeted disconnect |
+| `plugin/` | Native plugin: deferred CONNECT validation, local ACLs, usage counters and blocked principals, `$CONTROL` management, snapshot/notifications, targeted disconnect |
 | `plugin/Makefile` | Local build against the pinned broker headers |
 | `patches/loop-tick-schedule.patch` | Broker-local tick scheduling fix applied by both deployment images |
 | `plugin/*.so` | Build output (Git-ignored) |
@@ -54,6 +54,74 @@ Access sends every policy update with a revision and TTL. The broker keeps the
 last acknowledged revision per connection and refuses older revisions. When no
 `ping` arrives within `policy_ttl_ms`, ACL checks fail closed and new external
 connections are denied until Access confirms freshness.
+
+## Metering and blocks
+
+The plugin counts topic plus payload bytes for every accepted Host and Device
+PUBLISH, at ingress and at each delivery. Counting is cumulative per connection
+reference and **in+out is not a rate limit**: the plugin never throttles a
+publish and adds no connection cap. Access computes deltas; no acknowledgement
+is needed.
+
+Every second the plugin flushes at most one bounded usage event to
+`whalerein/v1/control/events`. Connections whose counters did not change are
+omitted; the event is limited to 128 `meter` lines and 16 KiB and never contains
+topics or payload content.
+
+```text
+whalerein/1
+event usage
+epoch <broker epoch, 16 hexadecimal characters>
+flush <broker-global flush sequence>
+meter <host|device> <host id|-> <device id|-> <conn id> <epoch:conn id> <in bytes> <out bytes> <connection flush sequence>
+...
+count <meter line count>
+```
+
+`-` means the scope is absent. The connection flush sequence starts at 1 and
+advances per emitted line, so a stale or repeated line can be discarded.
+`in bytes` and `out bytes` are cumulative for that exact reference; a broker
+restart changes the epoch and old references never resume. Access and probe
+connections are not metered.
+
+Access manages a blocked-principal set over `$CONTROL/whalerein/v1`:
+
+```text
+whalerein/1
+id <request id>
+op block set
+principal <host|device|session> <id> <until-unix-ms> <revision>
+...
+
+whalerein/1
+id <request id>
+op block clear
+principal <host|device|session> <id> <until-unix-ms> <revision>
+...
+```
+
+`block set` upserts the listed principals, ignoring a line whose revision is
+older than the stored one; an otherwise-applied line with an expired `until`
+removes the entry. `block clear` without principal lines clears the whole set,
+while with lines it removes only principals whose stored revision is not newer
+than the line. The reply reports `applied`, `entries` and the highest
+`revision`.
+
+A blocked Host or Device CONNECT is refused synchronously with
+`MOSQ_ERR_SERVER_BUSY`, i.e. CONNACK 0x89, without calling Access. It
+deliberately avoids the deferred path, whose failure is reported as 0x87 (a
+credential rejection). `until` is absolute; expired entries are ignored
+immediately and purged every second, so a block cannot outlive its cycle when
+Access is down. The set holds at most 4096 principals. Managed `session:`
+connections carry no device id in the username, so their quota enforcement stays
+with Access admission/revocation.
+
+The native fixture covers both behaviors:
+
+```bash
+MOSQUITTO_INCLUDE=$(brew --prefix)/include \
+  go test -tags mosquitto ./deploy/mosquitto/test -run 'Usage|Blocked' -v
+```
 
 ## Readiness
 

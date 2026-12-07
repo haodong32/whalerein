@@ -26,6 +26,7 @@ provides the required hooks directly:
 | Private management | `MOSQ_EVT_CONTROL` on `$CONTROL/whalerein/v1` |
 | Targeted disconnect | `mosquitto_kick_client_by_clientid()` and `mosquitto_kick_client_by_username()` |
 | Snapshot | Plugin-maintained connection registry indexed by a monotonic sequence |
+| Usage metering | `MOSQ_EVT_MESSAGE_IN`/`MOSQ_EVT_MESSAGE_OUT` byte counters, flushed from `MOSQ_EVT_TICK` |
 | Completion scheduling | `MOSQ_EVT_TICK` |
 
 ## Connection admission and policy
@@ -74,11 +75,45 @@ Control requests and replies use the same versioned line protocol.
 | `deny` | `device`, `generation`, optional `host`, optional `conn`, optional `kick` | Fences a device-wide or Host-scoped revocation, removes superseded ACL entries and optionally disconnects matching clients. With `conn`, a delayed scope cannot fence a replacement that already holds newer authority. |
 | `kick` | `client` (optional `conn`) or `username` | Disconnects the current connection. With `conn`, a delayed kick is reported absent instead of closing a same-ID replacement. |
 | `snapshot` | none | Returns the current connection registry with its sequence boundary. |
+| `block set` | `principal <host\|device\|session> <id> <until-unix-ms> <revision>` entries | Adds or updates blocked principals. A line older than the stored revision is ignored; otherwise the entry is upserted, or removed when `until` has already passed. |
+| `block clear` | optional `principal <host\|device\|session> <id> <until-unix-ms> <revision>` entries | With no entries, clears the whole blocked set. With entries, removes only principals whose stored revision is not newer than the line's revision. |
 
 Replies are published to `whalerein/v1/control/reply` and presence notifications
 to `whalerein/v1/control/events`. Both topics are denied to every principal
 except the Access identity. A reply carries the request id, `ok` or `error`, and
 the applied sequence/revision.
+
+### Blocked principals
+
+Access pushes the quota block set over the same request topic:
+
+```text
+whalerein/1
+id <request id>
+op block set
+principal <host|device|session> <id> <until-unix-ms> <revision>
+...
+```
+
+`block set` upserts each listed principal. A line older than the stored
+revision is ignored; otherwise the entry is upserted, or removed when its `until`
+has already passed. Principals not listed are left unchanged. `op block clear`
+with no `principal` lines clears the whole set; with lines it removes only
+principals whose stored revision is not newer than the line's revision, so a
+delayed clear cannot revoke a newer block. The reply carries `applied`,
+`entries` and the highest `revision` in the request.
+
+The set is checked synchronously in `basic_auth_callback` by principal kind and
+id. A blocked Host or Device CONNECT returns `MOSQ_ERR_SERVER_BUSY`, which
+Mosquitto maps to CONNACK 0x89. This deliberately does not use the deferred
+completion path, which answers 0x87 and would be read by clients as a rejected
+credential. `until` is an absolute Unix millisecond deadline: an expired entry is
+ignored by the check and purged on `MOSQ_EVT_TICK`, so a block cannot outlive its
+quota cycle while Access is unreachable. Access also pushes one `session`
+principal for each live managed session of a blocked Device, so a `session:`
+CONNECT is denied synchronously as well; the session's username carries no
+Device id, so a Device entry alone cannot match it. Access keeps the targeted
+kick as the path for sessions that are already connected.
 
 ## Connection identity
 
@@ -122,11 +157,54 @@ connection instance it replaced. Host `HostReady` confirms the request
 subscription before a Host is treated as online. There is no HTTP/REST presence
 fallback.
 
+## Usage metering
+
+The plugin counts topic plus payload bytes for every accepted Host and Device
+PUBLISH at `MOSQ_EVT_MESSAGE_IN` ingress and at each `MOSQ_EVT_MESSAGE_OUT`
+delivery. Counters are cumulative for one connection reference
+(`<broker-epoch>:<conn-id>`) and are reset when a new reference replaces it; a
+same-client-id takeover reports the superseded reference's remaining counters
+before rebinding. Ingress and delivery both count, so one relayed message counts
+twice (matching node NIC in+out). This is metering only: the plugin does not
+rate-limit publishes and adds no connection cap. Access and probe connections
+are not metered.
+
+Once per second `MOSQ_EVT_TICK` emits at most one bounded usage event on
+`whalerein/v1/control/events`. Connections whose counters did not change since
+the previous flush are omitted and anything that does not fit waits for a later
+flush. The message carries no topic or payload content.
+
+```text
+whalerein/1
+event usage
+epoch <broker epoch, 16 hexadecimal characters>
+flush <broker-global flush sequence>
+meter <host|device> <host id|-> <device id|-> <conn id> <epoch:conn id> <in bytes> <out bytes> <connection flush sequence>
+...
+count <meter line count>
+```
+
+- `-` means that scope is absent for the connection.
+- `in bytes` and `out bytes` are cumulative for the exact `<epoch:conn id>`
+  reference; a line reports only the matching principal's Host/Device
+  connection.
+- `connection flush sequence` starts at 1 and advances by one for every emitted
+  line of that reference, so Access can discard a stale or repeated line.
+- `flush` is a broker-process-wide sequence for the event message.
+
+Access computes deltas from the cumulative values and needs no acknowledgement.
+A broker restart generates a new epoch, so references from the old process are
+never resumed. Counters not flushed before the broker process exits are lost
+with it; the loss is bounded by one flush interval. The event is intentionally
+distinct from presence: Access ignores it as a lifecycle notification, and a
+metering failure never changes presence or authorization.
+
 ## Bounds and failure behavior
 
-- Connection policy and presence state are session-bound and in memory. A
-  broker restart drops all of it; Access rebuilds policy from its local store before
-  external traffic is reopened.
+- Connection policy, presence state, usage counters and the blocked-principal
+  set are session-bound and in memory. A broker restart drops all of it; Access
+  rebuilds policy and the block set from its local store before external traffic
+  is reopened.
 - The policy validity window (`policy_ttl_ms`, 15 s by default) is refreshed by
   Access `ping` messages. When Access cannot confirm freshness, affected ACL
   checks fail closed and new external connections are denied.
@@ -145,6 +223,9 @@ fallback.
   frames), which distorted the 100 ms and 20 ms cadence profiles.
 - Control replies are bounded to one MQTT message; a connection policy is
   limited to 1024 ACL entries and a control request body to 128 KiB.
+- A usage event carries at most 128 `meter` lines and 16 KiB; a blocked set
+  holds at most 4096 principals. A `block set` that would exceed the cap is
+  refused instead of silently dropping an entry.
 - Notification loss while Access is disconnected is repaired by the next
   snapshot; the broker never invents current state.
 

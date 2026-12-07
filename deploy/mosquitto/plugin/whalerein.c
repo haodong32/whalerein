@@ -17,11 +17,13 @@
  *
  *   whalerein/1
  *   id <request id>
- *   op <ping|set|remove|deny|kick|snapshot>
+ *   op <ping|set|remove|deny|kick|snapshot|block set|block clear|...>
  *   ... operation fields, repeated lines for list values
  *
- * Replies are published to whalerein/v1/control/reply and presence
- * notifications to whalerein/v1/control/events.
+ * Replies are published to whalerein/v1/control/reply and presence/usage
+ * notifications to whalerein/v1/control/events. A periodic `event usage`
+ * message carries cumulative per-connection byte counters; it never carries
+ * topics or payload content.
  */
 
 #include <arpa/inet.h>
@@ -66,6 +68,10 @@
 
 #define MAX_INFLIGHT 256
 #define EVENT_BUFFER 4096
+#define USAGE_EVENT_BUFFER 16384
+#define USAGE_FLUSH_MAX 128
+#define USAGE_FLUSH_INTERVAL_MS 1000
+#define USAGE_LINE_MAX (MAX_LINE * 2 + 256)
 #define WILL_GRACE_MS 30000
 #define DEFAULT_TIMEOUT_MS 500
 #define DEFAULT_WORKERS 8
@@ -92,6 +98,17 @@ struct session_fence {
 	struct session_fence *next;
 	char session_id[SESSION_ID_SIZE];
 	int64_t retained_until_ms;
+};
+
+/* One Access-pushed blocked principal. `until_ms` is an absolute Unix
+ * millisecond deadline, so an entry cannot outlive its quota cycle even when
+ * Access is unreachable. */
+struct blocked_principal {
+	struct blocked_principal *next;
+	enum principal_kind kind;
+	char *id;
+	int64_t until_ms;
+	uint64_t revision;
 };
 
 struct auth_result {
@@ -142,6 +159,8 @@ static pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
 /* Guarded by `lock`. */
 static struct fence *fences = NULL;
 static struct session_fence *session_fences = NULL;
+static struct blocked_principal *blocked_principals = NULL;
+static size_t blocked_principal_count = 0;
 static struct auth_result *completed = NULL;
 static struct auth_job *jobs_head = NULL;
 static struct auth_job *jobs_tail = NULL;
@@ -149,6 +168,7 @@ static size_t inflight = 0;
 static uint64_t next_conn_id = 1;
 static char broker_epoch[EPOCH_LEN + 1];
 static uint64_t next_seq = 1;
+static uint64_t next_usage_flush = 1;
 static uint64_t next_fence_order = 1;
 static time_t policy_fresh_until_ms = 0;
 /* True once Access confirmed the policy validity window in this broker
@@ -479,6 +499,205 @@ static int acl_decide_locked(struct wclient *client, int access, const char *top
 		}
 	}
 	return MOSQ_ERR_ACL_DENIED;
+}
+
+/* ------------------------------------------------------------------ */
+/* usage counters and blocked principals                              */
+/* ------------------------------------------------------------------ */
+
+/* Topic plus payload bytes, saturating instead of wrapping. */
+static void meter_add(uint64_t *counter, size_t topic_len, size_t payload_len)
+{
+	uint64_t amount = (uint64_t)topic_len + (uint64_t)payload_len;
+
+	if (UINT64_MAX - *counter < amount) {
+		*counter = UINT64_MAX;
+	} else {
+		*counter += amount;
+	}
+}
+
+static void blocked_principals_purge_locked(int64_t now)
+{
+	struct blocked_principal **link = &blocked_principals;
+	struct blocked_principal *entry;
+
+	while ((entry = *link) != NULL) {
+		if (entry->until_ms <= now) {
+			*link = entry->next;
+			safe_free(&entry->id);
+			free(entry);
+			blocked_principal_count--;
+			continue;
+		}
+		link = &entry->next;
+	}
+}
+
+static void blocked_principals_free_all_locked(void)
+{
+	while (blocked_principals) {
+		struct blocked_principal *entry = blocked_principals;
+
+		blocked_principals = entry->next;
+		safe_free(&entry->id);
+		free(entry);
+	}
+	blocked_principal_count = 0;
+}
+
+static struct blocked_principal *blocked_principal_find_locked(enum principal_kind kind,
+							       const char *id)
+{
+	struct blocked_principal *entry;
+
+	for (entry = blocked_principals; entry; entry = entry->next) {
+		if (entry->kind == kind && strcmp(entry->id, id) == 0) {
+			return entry;
+		}
+	}
+	return NULL;
+}
+
+static bool blocked_principal_remove_locked(enum principal_kind kind, const char *id)
+{
+	struct blocked_principal **link = &blocked_principals;
+	struct blocked_principal *entry;
+
+	while ((entry = *link) != NULL) {
+		if (entry->kind == kind && strcmp(entry->id, id) == 0) {
+			*link = entry->next;
+			safe_free(&entry->id);
+			free(entry);
+			blocked_principal_count--;
+			return true;
+		}
+		link = &entry->next;
+	}
+	return false;
+}
+
+/* Synchronous CONNECT gate. Expired entries are ignored even before the next
+ * TICK purge, so a block never outlives its absolute deadline. */
+static bool blocked_principal_active_locked(enum principal_kind kind, const char *id)
+{
+	struct blocked_principal *entry;
+
+	if (kind != KIND_HOST && kind != KIND_DEVICE && kind != KIND_SESSION) {
+		return false;
+	}
+	for (entry = blocked_principals; entry; entry = entry->next) {
+		if (entry->kind == kind && strcmp(entry->id, id) == 0) {
+			return entry->until_ms > now_ms();
+		}
+	}
+	return false;
+}
+
+/*
+ * One bounded usage event, flushed from TICK:
+ *
+ *   whalerein/1
+ *   event usage
+ *   epoch <broker epoch>
+ *   flush <monotonic flush sequence>
+ *   meter <host|device> <host id|-> <device id|-> <conn id> <epoch:conn id> \
+ *         <in bytes> <out bytes> <per-connection sequence>
+ *   ...
+ *   count <meter line count>
+ *
+ * Only connections whose cumulative counters changed since the previous flush
+ * are listed. The line count and the payload are bounded; any remaining dirty
+ * connection is emitted by a later flush. Topics and payload content are never
+ * included.
+ */
+static void flush_usage_locked(int64_t now)
+{
+	char *payload;
+	char line[USAGE_LINE_MAX];
+	size_t used;
+	size_t lines = 0;
+	struct wclient *flushed[USAGE_FLUSH_MAX];
+	struct wclient *client;
+	int len;
+
+	UNUSED(now);
+
+	payload = malloc(USAGE_EVENT_BUFFER);
+	if (!payload) {
+		return;
+	}
+	len = snprintf(payload, USAGE_EVENT_BUFFER,
+		       "whalerein/1\n"
+		       "event usage\n"
+		       "epoch %s\n"
+		       "flush %llu\n",
+		       broker_epoch, (unsigned long long)next_usage_flush);
+	if (len <= 0 || (size_t)len >= USAGE_EVENT_BUFFER) {
+		free(payload);
+		return;
+	}
+	used = (size_t)len;
+	for (client = clients; client && lines < USAGE_FLUSH_MAX; client = client->next) {
+		char ref[CONN_REF_LEN];
+		size_t line_len;
+
+		if (client->kind != KIND_HOST && client->kind != KIND_DEVICE) {
+			continue;
+		}
+		if (client->usage_in == client->usage_reported_in &&
+		    client->usage_out == client->usage_reported_out) {
+			continue;
+		}
+		connection_ref(client, ref, sizeof(ref));
+		line_len = (size_t)snprintf(line, sizeof(line),
+					    "meter %s %s %s %llu %s %llu %llu %llu\n",
+					    client->kind == KIND_HOST ? "host" : "device",
+					    client->host_id && client->host_id[0] ? client->host_id : "-",
+					    client->device_id && client->device_id[0] ? client->device_id : "-",
+					    (unsigned long long)client->conn_id, ref,
+					    (unsigned long long)client->usage_in,
+					    (unsigned long long)client->usage_out,
+					    (unsigned long long)(client->usage_sequence + 1));
+		if (line_len >= sizeof(line)) {
+			mosquitto_log_printf(MOSQ_LOG_WARNING,
+					     "whalerein: usage line exceeds bound for %s", client->client_id);
+			continue;
+		}
+		/* Reserve room for the trailing count line. */
+		if (used + line_len + 32 > USAGE_EVENT_BUFFER) {
+			break;
+		}
+		memcpy(payload + used, line, line_len);
+		used += line_len;
+		flushed[lines++] = client;
+	}
+	if (lines == 0) {
+		free(payload);
+		return;
+	}
+	len = snprintf(payload + used, USAGE_EVENT_BUFFER - used, "count %zu\n", lines);
+	if (len <= 0 || (size_t)len >= USAGE_EVENT_BUFFER - used) {
+		free(payload);
+		return;
+	}
+	used += (size_t)len;
+	if (mosquitto_broker_publish_copy(NULL, CONTROL_EVENT_TOPIC, (int)used, payload, 1, false, NULL) !=
+	    MOSQ_ERR_SUCCESS) {
+		/* Leave the counters dirty so the next TICK retries the same bytes
+		 * under a fresh flush sequence. Losing a publish must not silently
+		 * drop metered traffic. */
+		mosquitto_log_printf(MOSQ_LOG_ERR, "whalerein: usage event publish failed; counters kept for retry");
+		free(payload);
+		return;
+	}
+	next_usage_flush++;
+	for (size_t i = 0; i < lines; i++) {
+		flushed[i]->usage_sequence++;
+		flushed[i]->usage_reported_in = flushed[i]->usage_in;
+		flushed[i]->usage_reported_out = flushed[i]->usage_out;
+	}
+	free(payload);
 }
 
 /* ------------------------------------------------------------------ */
@@ -848,6 +1067,145 @@ static void handle_deny(struct request *request, char *body, size_t body_len)
 		 (unsigned long long)matched, (unsigned long long)next_seq);
 }
 
+/* Counts entries that would add a new principal, ignoring duplicates in the
+ * request and principals already present. Only used when the cheap upper bound
+ * says the set could exceed its cap. */
+static size_t block_entries_new_count(const struct block_entry *entries, size_t count, int64_t now)
+{
+	size_t new_count = 0;
+	size_t i;
+	size_t j;
+
+	for (i = 0; i < count; i++) {
+		bool duplicate = false;
+
+		if (entries[i].until_ms <= now ||
+		    blocked_principal_find_locked(entries[i].kind, entries[i].id)) {
+			continue;
+		}
+		for (j = 0; j < i; j++) {
+			if (entries[j].kind == entries[i].kind &&
+			    strcmp(entries[j].id, entries[i].id) == 0) {
+				duplicate = true;
+				break;
+			}
+		}
+		if (!duplicate) {
+			new_count++;
+		}
+	}
+	return new_count;
+}
+
+/*
+ * Applies `op block set` / `op block clear`.
+ *
+ * `set` upserts each principal whose revision is not older than the stored
+ * revision; an entry whose `until` has already passed removes the stored
+ * entry. `clear` without principal lines removes the whole set; with lines it
+ * removes only principals whose stored revision is not newer than the line's
+ * revision. Absent lines are never touched by `set`.
+ */
+static void handle_block(struct request *request, char *body, size_t body_len, bool clear)
+{
+	struct block_entry *entries;
+	size_t count = 0;
+	size_t applied = 0;
+	size_t i;
+	uint64_t revision = 0;
+	int64_t now = now_ms();
+
+	entries = calloc(MAX_BLOCKED, sizeof(*entries));
+	if (!entries) {
+		set_reply_error(body, body_len, "internal", "out of memory");
+		return;
+	}
+	if (!parse_block_lines(request, entries, &count)) {
+		clear_parsed_blocks(entries, count);
+		free(entries);
+		set_reply_error(body, body_len, "invalid_argument", "invalid principal entry");
+		return;
+	}
+	pthread_mutex_lock(&lock);
+	blocked_principals_purge_locked(now);
+	if (clear) {
+		if (count == 0) {
+			applied = blocked_principal_count;
+			blocked_principals_free_all_locked();
+		} else {
+			for (i = 0; i < count; i++) {
+				struct blocked_principal *stored;
+
+				if (entries[i].revision > revision) {
+					revision = entries[i].revision;
+				}
+				stored = blocked_principal_find_locked(entries[i].kind, entries[i].id);
+				/* A stale clear cannot revoke a newer block. */
+				if (!stored || stored->revision > entries[i].revision) {
+					continue;
+				}
+				if (blocked_principal_remove_locked(entries[i].kind, entries[i].id)) {
+					applied++;
+				}
+			}
+		}
+	} else {
+		if (blocked_principal_count + count > MAX_BLOCKED &&
+		    blocked_principal_count + block_entries_new_count(entries, count, now) > MAX_BLOCKED) {
+			pthread_mutex_unlock(&lock);
+			clear_parsed_blocks(entries, count);
+			free(entries);
+			set_reply_error(body, body_len, "unavailable", "blocked set is full");
+			return;
+		}
+		for (i = 0; i < count; i++) {
+			struct blocked_principal *stored;
+
+			if (entries[i].revision > revision) {
+				revision = entries[i].revision;
+			}
+			stored = blocked_principal_find_locked(entries[i].kind, entries[i].id);
+			if (entries[i].until_ms <= now) {
+				/* An expired entry is an idempotent unblock request. */
+				if (stored && stored->revision <= entries[i].revision &&
+				    blocked_principal_remove_locked(entries[i].kind, entries[i].id)) {
+					applied++;
+				}
+				continue;
+			}
+			if (stored) {
+				if (entries[i].revision < stored->revision) {
+					continue;
+				}
+				stored->until_ms = entries[i].until_ms;
+				stored->revision = entries[i].revision;
+				applied++;
+				continue;
+			}
+			stored = calloc(1, sizeof(*stored));
+			if (!stored) {
+				set_reply_error(body, body_len, "internal", "out of memory");
+				goto done;
+			}
+			stored->id = entries[i].id;
+			entries[i].id = NULL;
+			stored->kind = entries[i].kind;
+			stored->until_ms = entries[i].until_ms;
+			stored->revision = entries[i].revision;
+			stored->next = blocked_principals;
+			blocked_principals = stored;
+			blocked_principal_count++;
+			applied++;
+		}
+	}
+	snprintf(body, body_len, "ok\napplied %zu\nentries %zu\nrevision %llu\n",
+		 applied, blocked_principal_count, (unsigned long long)revision);
+done:
+	pthread_mutex_unlock(&lock);
+	clear_parsed_blocks(entries, count);
+	free(entries);
+}
+
 static void handle_kick(struct request *request, char *body, size_t body_len)
 {
 	char client_id[MAX_LINE];
@@ -1086,6 +1444,10 @@ static void handle_control(const struct mosquitto_evt_control *ed)
 		handle_end_session(&request, body, AUTH_RESPONSE_MAX, false);
 	} else if (strcmp(op, "renew_session") == 0) {
 		handle_renew_session(&request, body, AUTH_RESPONSE_MAX);
+	} else if (strcmp(op, "block set") == 0) {
+		handle_block(&request, body, AUTH_RESPONSE_MAX, false);
+	} else if (strcmp(op, "block clear") == 0) {
+		handle_block(&request, body, AUTH_RESPONSE_MAX, true);
 	} else {
 		set_reply_error(body, AUTH_RESPONSE_MAX, "invalid_argument", "unknown op");
 	}
@@ -1464,11 +1826,31 @@ static int basic_auth_callback(int event, void *event_data, void *userdata)
 		return MOSQ_ERR_AUTH;
 	}
 	{
+		const char *principal_id = strchr(username, ':');
+		enum principal_kind block_kind = local_kind;
+		bool blocked;
 		bool stale;
 
+		principal_id = principal_id ? principal_id + 1 : "";
+		/* A managed session has no Device id in its username. Access pushes
+		 * the session's own principal so the synchronous gate can deny it;
+		 * deferred auth would answer 0x87 and clients would treat that as a
+		 * rejected credential. */
+		if (strncmp(username, "session:", 8) == 0) {
+			block_kind = KIND_SESSION;
+		}
 		pthread_mutex_lock(&lock);
+		blocked = blocked_principal_active_locked(block_kind, principal_id);
 		stale = policy_confirmed && !policy_fresh_locked();
 		pthread_mutex_unlock(&lock);
+		if (blocked) {
+			/* A quota block is not a credential decision. Server-busy maps
+			 * to CONNACK 0x89 here because the synchronous callback keeps
+			 * the reason; deferred auth would answer 0x87. */
+			mosquitto_log_printf(MOSQ_LOG_WARNING,
+					     "whalerein: external CONNECT refused for a blocked principal");
+			return MOSQ_ERR_SERVER_BUSY;
+		}
 		if (stale) {
 			/* Access has not confirmed policy within the validity window.
 			 * Fail closed and report server-unavailable rather than
@@ -1602,8 +1984,19 @@ static int connect_callback(int event, void *event_data, void *userdata)
 	}
 	safe_free(&client->username);
 	client->username = dup_string(result->username ? result->username : mosquitto_client_username(ed->client));
+	/* Report the superseded connection's remaining bytes before its counters
+	 * are re-bound to the new connection reference. */
+	if (client->usage_in != client->usage_reported_in ||
+	    client->usage_out != client->usage_reported_out) {
+		flush_usage_locked(now_ms());
+	}
 	client->handle = ed->client;
 	client->conn_id = next_conn_id++;
+	client->usage_in = 0;
+	client->usage_out = 0;
+	client->usage_reported_in = 0;
+	client->usage_reported_out = 0;
+	client->usage_sequence = 0;
 	client->seq = next_seq++;
 	client->connected = true;
 	client->connected_at_ms = now_ms();
@@ -1778,6 +2171,10 @@ static int message_in_callback(int event, void *event_data, void *userdata)
 		pthread_mutex_unlock(&lock);
 		return MOSQ_ERR_ACL_DENIED;
 	}
+	/* Count topic plus payload bytes after every admission check passed. */
+	if (client->kind == KIND_HOST || client->kind == KIND_DEVICE) {
+		meter_add(&client->usage_in, strlen(ed->topic), ed->payloadlen);
+	}
 	connection_ref(client, ref, sizeof(ref));
 	if (mosquitto_property_add_string_pair(&ed->properties, MQTT_PROP_USER_PROPERTY,
 					       PROP_CONNECTION, ref) != MOSQ_ERR_SUCCESS) {
@@ -1825,6 +2222,11 @@ static int message_out_callback(int event, void *event_data, void *userdata)
 			pthread_mutex_unlock(&lock);
 			return MOSQ_ERR_ACL_DENIED;
 		}
+	}
+	/* Count a delivery only after the connection, policy and target fences
+	 * all passed. */
+	if (client->kind == KIND_HOST || client->kind == KIND_DEVICE) {
+		meter_add(&client->usage_out, strlen(ed->topic), ed->payloadlen);
 	}
 	pthread_mutex_unlock(&lock);
 	return MOSQ_ERR_SUCCESS;
@@ -1876,11 +2278,19 @@ static int tick_callback(int event, void *event_data, void *userdata)
 	struct wclient **link;
 	time_t now;
 	static int64_t next_session_scan_ms;
+	static int64_t next_usage_scan_ms;
 
 	UNUSED(event);
 	UNUSED(userdata);
 
 	now = now_ms();
+	if (now >= next_usage_scan_ms) {
+		pthread_mutex_lock(&lock);
+		blocked_principals_purge_locked(now);
+		flush_usage_locked(now);
+		next_usage_scan_ms = now + USAGE_FLUSH_INTERVAL_MS;
+		pthread_mutex_unlock(&lock);
+	}
 	if (now >= next_session_scan_ms) {
 		close_expired_session_clients(now);
 		next_session_scan_ms = now + SESSION_SCAN_INTERVAL_MS;
@@ -2157,6 +2567,7 @@ int mosquitto_plugin_cleanup(void *user_data, struct mosquitto_opt *opts, int op
 		session_fences = fence->next;
 		free(fence);
 	}
+	blocked_principals_free_all_locked();
 	clients_free_all_locked();
 	pthread_mutex_unlock(&lock);
 

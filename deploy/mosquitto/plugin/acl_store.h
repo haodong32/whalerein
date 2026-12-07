@@ -16,6 +16,11 @@ enum principal_kind {
 	KIND_HOST,
 	KIND_DEVICE,
 	KIND_PROBE,
+	/* Block-set kind for a managed `session:` CONNECT. The connection itself
+	 * stays KIND_DEVICE for policy and presence; this kind only lets Access
+	 * synchronously deny a session principal whose Device workspace is over
+	 * quota before deferred auth would answer 0x87. */
+	KIND_SESSION,
 };
 
 enum acl_access {
@@ -46,6 +51,14 @@ struct wclient {
 	uint64_t conn_id;
 	uint64_t seq;
 	uint64_t revision;
+	/* Cumulative topic plus payload bytes for this connection instance. The
+	 * reported copies let a TICK flush emit only connections whose counters
+	 * changed. */
+	uint64_t usage_in;
+	uint64_t usage_out;
+	uint64_t usage_reported_in;
+	uint64_t usage_reported_out;
+	uint64_t usage_sequence;
 	bool connected;
 	time_t valid_until_ms;
 	uint64_t connected_at_ms;
