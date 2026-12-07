@@ -1585,8 +1585,8 @@ func TestCleanedPairingOutcomeAuthenticatesExactFinishAndDistinguishesState(t *t
 	}
 	changed = proto.Clone(finish).(*whalereinv1.PairingClaimRequest)
 	changed.DeviceId = "other-device"
-	if _, err := f.service.Claim(context.Background(), changed); errors.Is(err, ErrPairingCommittedUnavailable) || errors.Is(err, ErrPairingCommittedUnconfirmed) {
-		t.Fatal("different device obtained proof")
+	if _, err := f.service.Claim(context.Background(), changed); !errors.Is(err, ErrClaimRequired) {
+		t.Fatalf("different device obtained proof: %v", err)
 	}
 	f.store.outcomeErr = errors.New("fixture storage failure")
 	if _, err := f.service.Claim(context.Background(), finish); !errors.Is(err, ErrInternal) {

@@ -1870,10 +1870,31 @@ fn login_prompt(expires_at: u64) -> LoginPrompt {
 }
 
 #[tokio::test]
-async fn login_upgrades_a_legacy_proof_key_without_restarting_the_prompt() {
-    let server = MockServer::start(Arc::new(|request| match request.path.as_str() {
-        "/api/v1/client/login/poll" => MockResponse::empty(401),
-        _ => MockResponse::empty(404),
+async fn login_restarts_a_legacy_attempt_without_a_bound_proof_key() {
+    // A pre-proof-key attempt was created without `proofPublicKey`, so Cloud
+    // can never bind a key to the session it creates. Resuming it would install
+    // a session whose local key is unknown to Cloud; the attempt must be
+    // restarted instead.
+    let starts = Arc::new(std::sync::Mutex::new(None::<serde_json::Value>));
+    let recorded = starts.clone();
+    let server = MockServer::start(Arc::new(move |request| {
+        let origin = format!("http://{}", request.headers["host"]);
+        match (request.method.as_str(), request.path.as_str()) {
+            ("POST", "/api/v1/client/login") => {
+                *recorded.lock().unwrap() = Some(serde_json::from_slice(&request.body).unwrap());
+                MockResponse::json(
+                    200,
+                    &json!({
+                        "verificationUri": format!("{origin}/device"),
+                        "userCode": "NEW1",
+                        "expiresAt": unix_now() + 60,
+                        "intervalSeconds": 1,
+                    }),
+                )
+            }
+            ("POST", "/api/v1/client/login/poll") => MockResponse::empty(401),
+            _ => MockResponse::empty(404),
+        }
     }))
     .await;
     let directory = tempfile::tempdir().unwrap();
@@ -1896,8 +1917,17 @@ async fn login_upgrades_a_legacy_proof_key_without_restarting_the_prompt() {
             .await
     });
     let shown = prompt.await.unwrap();
-    assert_eq!(shown.user_code, "ABCD");
+    assert_eq!(shown.user_code, "NEW1");
     assert!(matches!(login.await.unwrap(), Err(CoreError::Unauthorized)));
+    let start = starts
+        .lock()
+        .unwrap()
+        .clone()
+        .expect("a fresh start request");
+    let public_key = start["proofPublicKey"]
+        .as_str()
+        .expect("the restarted attempt binds a proof key");
+    assert_eq!(URL_SAFE_NO_PAD.decode(public_key).unwrap().len(), 32);
     let after = load_state(&secrets).unwrap();
     assert!(after.attempt.is_none());
     assert!(after.active.is_none());

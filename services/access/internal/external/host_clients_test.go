@@ -208,6 +208,21 @@ func (s proofSessionStore) DeviceSessionPairingStatus(context.Context, store.Dev
 	return "", nil
 }
 
+// TestSessionProofInputMatchesTheCoreVector pins Access's canonical session
+// proof text to the vector Core independently signs and publishes. Signing and
+// verifying with sessionProofInput alone would let the two services drift while
+// every Access-side test stayed green and every real Core proof was rejected.
+func TestSessionProofInputMatchesTheCoreVector(t *testing.T) {
+	proof := &whalereinv1.SessionProof{
+		SessionId: "session-1", HostId: "host-1", DeviceId: "device-1", ChannelId: "channel-1",
+		TranscriptHash: make([]byte, 32), IssuedAtUnixMs: 1700000000000, ExpiresAtUnixMs: 1700000030000,
+	}
+	const want = "whalerein/v1/session-proof|session-1|host-1|device-1|channel-1|AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA|1700000000000|1700000030000"
+	if got := string(sessionProofInput(proof)); got != want {
+		t.Fatalf("session proof canonicalization drifted from Core:\n got %q\nwant %q", got, want)
+	}
+}
+
 func TestRegisterSessionProofChecksTheBearerSessionThenRelaysTheExactProof(t *testing.T) {
 	now := time.Unix(1_700_000_000, 0)
 	proof := &whalereinv1.SessionProof{

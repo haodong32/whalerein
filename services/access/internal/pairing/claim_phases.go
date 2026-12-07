@@ -47,7 +47,10 @@ func (s *Service) committedOutcome(ctx context.Context, request *whalereinv1.Pai
 	if outcome.CommitBindingUnproven {
 		return nil, ErrPairingCommittedUnconfirmed
 	}
-	if !outcome.HostConfirmed || len(outcome.DevicePublicKey) != identity.PublicKeySize || outcome.GrantID == "" || outcome.ProtocolVersion != request.ProtocolVersion {
+	// An old Host that predates Host-owned grant identities commits with an
+	// empty GrantID; that is a supported durable outcome, not missing
+	// confirmation. The Host acknowledgement and commit binding are the gates.
+	if !outcome.HostConfirmed || len(outcome.DevicePublicKey) != identity.PublicKeySize || outcome.ProtocolVersion != request.ProtocolVersion {
 		return nil, ErrPairingCommittedUnconfirmed
 	}
 	if err := s.policy.ApplyPairing(ctx, outcome.HostID, outcome.DeviceID); err != nil {

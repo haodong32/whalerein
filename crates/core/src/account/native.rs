@@ -706,11 +706,16 @@ impl AccountClient {
         let mut attempt = {
             let _lock = self.lock("account.lock").await?;
             let mut state = load_state(&self.secrets)?;
+            // An attempt persisted before per-session proof keys has no key
+            // Cloud can bind at session creation. Reusing it would install a
+            // session whose local key Cloud never saw, so restart the attempt
+            // with fresh material and a key instead.
             if state.attempt.as_ref().is_none_or(|attempt| {
-                attempt
-                    .prompt
-                    .as_ref()
-                    .is_some_and(|prompt| prompt.expires_at <= unix_now())
+                attempt.proof_key.is_empty()
+                    || attempt
+                        .prompt
+                        .as_ref()
+                        .is_some_and(|prompt| prompt.expires_at <= unix_now())
             }) {
                 state.attempt = Some(LoginAttempt {
                     credential: new_token(),
@@ -723,18 +728,6 @@ impl AccountClient {
             }
             state.attempt.expect("login attempt allocated")
         };
-        if attempt.proof_key.is_empty() {
-            // Upgrade an attempt persisted before per-session proof keys.
-            attempt.proof_key = new_proof_key();
-            let _lock = self.lock("account.lock").await?;
-            let mut state = load_state(&self.secrets)?;
-            if let Some(pending) = state.attempt.as_mut() {
-                if pending.token == attempt.token {
-                    pending.proof_key = attempt.proof_key.clone();
-                }
-            }
-            self.save(&state)?;
-        }
         if attempt.prompt.is_none() {
             #[derive(Serialize)]
             #[serde(rename_all = "camelCase")]

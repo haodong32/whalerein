@@ -49,6 +49,8 @@ impl From<HubError> for CommandError {
             Store(error) if error.is_busy() => {
                 ("busy", Some("The Hub database is busy. Try again."))
             }
+            SourceResponseTooLarge => ("payload_too_large", None),
+            SourceUnauthorized => ("forbidden", None),
             Store(_) | Io(_) | Adapter(_) => {
                 ("internal", Some("The Hub could not complete the request."))
             }
@@ -1683,6 +1685,8 @@ mod command_tests {
                 HubError::Io(std::io::Error::other("private details")),
                 "internal",
             ),
+            (HubError::SourceResponseTooLarge, "payload_too_large"),
+            (HubError::SourceUnauthorized, "forbidden"),
         ];
         for (error, code) in cases {
             let view = CommandError::from(error);
