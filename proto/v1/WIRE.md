@@ -1054,8 +1054,9 @@ bodies are the messages above; `POST /requests` returns `RequestReceipt`.
 
 `ErrorResponse.reason` carries a stable authority reason for a denied
 long-lived observation. A non-empty reason is terminal: a client must not
-reconnect, and must surface it instead of retrying. The values are protocol
-constants, never free text:
+reconnect, and must surface it instead of retrying. The one exception is
+`quota_exhausted`, which is terminal only until the response's `resetAt`
+instant. The values are protocol constants, never free text:
 
 | Reason | Meaning |
 | --- | --- |
@@ -1064,6 +1065,7 @@ constants, never free text:
 | `host_removed` | The Host enrollment no longer exists. |
 | `host_disabled` | The Host enrollment was disabled. |
 | `authority_unavailable` | Authority could not be proven; the observation is closed rather than extended on stale state. |
+| `quota_exhausted` | The workspace's monthly `relay` traffic is used up. `meter` and `resetAt` (RFC 3339) accompany the reason; the client keeps its pairing and retries after the reset, not immediately. |
 
 A Host-authored terminal close uses `EventPayload.watch_closed` with
 `{watch_id, session, reason}`. The reason is stable (`session_deleted`,
