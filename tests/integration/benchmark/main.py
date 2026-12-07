@@ -178,6 +178,8 @@ def main():
         run.fail("run_interrupted", state="incomplete")
     except Exception:  # noqa: BLE001 - any setup failure still publishes what it knows
         run.fail("setup_failed")
+        if fixture is not None:
+            run.fail(f"setup_{fixture.stage}")
         print("benchmark setup failed", file=sys.stderr)
         traceback.print_exc(limit=3, file=sys.stderr)
     finally:
@@ -247,19 +249,17 @@ class Fixture:
         self.scenario = None
         self.broker = None
         self.source = ExitStack()
-        self.lifetimes = {
-            "dsh": "dsh-" + uuid.uuid4().hex[:16],
-            "host": "host-" + uuid.uuid4().hex[:16],
-            "access": "acc-" + uuid.uuid4().hex[:16],
-        }
+        self.stage = "network"
+        self.access_lifetime = "acc-" + uuid.uuid4().hex[:16]
 
     def start(self):
         network.configure(NETWORK)
         directory = REPORTS / "fixture"
         directory.mkdir(exist_ok=True)
+        self.stage = "source"
         start, _, request, model, runtime = self.source.enter_context(app_server(
             directory / "source", control_probe=True,
-            extra_env=self.run.capture.environment("dsh", self.lifetimes["dsh"]),
+            extra_env={"WHALEREIN_BENCH_MODE": MODE},
         ))
         self.scenario = RustScenario(directory, start, runtime, request, model)
         # The shared Access/broker fabric stays on the reference address. Both
@@ -294,7 +294,7 @@ class Fixture:
             outlet=None,
         )
         self.scenario.env.update(
-            self.run.capture.environment("access", self.lifetimes["access"])
+            self.run.capture.environment("access", self.access_lifetime)
         )
         self.scenario.start_source()
         self.register(
@@ -303,27 +303,37 @@ class Fixture:
             reading=lambda: int(source_control(self.scenario.runtime, "bench_clock_ns")),
             outlet=None,
         )
+        self.stage = "broker"
         self.start_broker()
+        self.stage = "network_probe"
         self.run.network_probe = network.probe()
         if not model.link_probe_matches(self.run.network_probe, NETWORK):
             raise RuntimeError(
                 "TCP RTT probes did not match the selected network link and profile"
             )
-        self.scenario.start_access(wildcard=True)
+        self.stage = "access"
+        self.scenario.start_access_process()
+        try:
+            self.scenario.wait_access_ready(wildcard=True)
+        except (AssertionError, TimeoutError):
+            if self.scenario.access.child.poll() is not None:
+                self.stage = "access_process_exited"
+            elif self.scenario.access_url and http("/readyz"):
+                self.stage = "access_listener_identity"
+            raise
         self.register(
             "access",
             self.scenario.access.child.pid,
-            outlet=self.run.capture.outlet_path("access", self.lifetimes["access"]),
+            outlet=self.run.capture.outlet_path("access", self.access_lifetime),
         )
+        self.stage = "host"
         self.scenario.start_plugin(
             broker_url=f"mqtt://{network.HOST_BROKER_ADDRESS}:{network.BROKER_PORT}",
-
         )
-        self.register(
-            "host",
-            self.scenario.plugin.child.pid,
-            reading=clock_module.monotonic_ns,
-        )
+        # The Rust Host has no producer clock sample. Record the actual
+        # process membership without using a Python reading as Host evidence.
+        self.register("host", self.scenario.plugin.child.pid)
+        self.stage = "measurement"
         self.start_sampler()
         # Give the hosted connection time to finish its first subscriptions
         # before the first attempt starts; this is setup, never measured.
@@ -334,10 +344,8 @@ class Fixture:
     def register(self, producer, pid, reading=None, outlet=None):
         before_ns = clock_module.monotonic_ns()
         value = reading() if callable(reading) else reading
-        if value is None:
-            value = clock_module.monotonic_ns()
         entry = self.run.clock.register(
-            producer, pid=pid, reading=int(value), before_ns=before_ns
+            producer, pid=pid, reading=int(value) if value is not None else None, before_ns=before_ns
         )
         if (
             outlet is not None
@@ -352,16 +360,17 @@ class Fixture:
                     "after_ns": None,
                 }
             )
-        self.run.emit(
-            "fixture_clock_check",
-            producer=producer,
-            reading_ns=int(value),
-            before_ns=int(before_ns),
-            after_ns=int(clock_module.monotonic_ns()),
-            clock_source=clock_module.CLOCK_SOURCE,
-            ok=bool(entry.get("verified")),
-            reason=entry.get("reason") or "",
-        )
+        if value is not None:
+            self.run.emit(
+                "fixture_clock_check",
+                producer=producer,
+                reading_ns=int(value),
+                before_ns=int(before_ns),
+                after_ns=int(clock_module.monotonic_ns()),
+                clock_source=clock_module.CLOCK_SOURCE,
+                ok=bool(entry.get("verified")),
+                reason=entry.get("reason") or "",
+            )
         return entry
 
     def start_sampler(self):

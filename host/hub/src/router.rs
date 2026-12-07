@@ -4112,6 +4112,21 @@ mod tests {
         assert_eq!(status.protocol_version, CURRENT_PROTOCOL_VERSION);
         assert!(status.enrolled);
 
+        let instance = &owner[0].public_id;
+        assert!(matches!(
+            hub.owner_session_for_native(instance, "native-1"),
+            Err(HubError::SessionNotFound)
+        ));
+        hub.set_checked(instance, true).unwrap();
+        hub.refresh_inventory(instance).await.unwrap();
+        let visible = hub.owner_sessions(instance).unwrap();
+        let alias = hub.owner_session_for_native(instance, "native-1").unwrap();
+        assert_eq!(alias, visible.sessions[0].session_id);
+        assert!(matches!(
+            hub.owner_session_for_native(instance, "missing"),
+            Err(HubError::SessionNotFound)
+        ));
+
         // A device path without a grant discloses nothing.
         let device = DeviceId::parse("phone").expect("device");
         assert!(matches!(hub.catalog(&device), Err(HubError::Unauthorized)));
