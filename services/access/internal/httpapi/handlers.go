@@ -16,7 +16,6 @@ import (
 
 	whalereinv1 "github.com/whalerein/whalerein/proto/v1/bindings/go"
 	"github.com/whalerein/whalerein/services/access/internal/auth"
-	"github.com/whalerein/whalerein/services/access/internal/control"
 	"github.com/whalerein/whalerein/services/access/internal/diagnostics"
 	"github.com/whalerein/whalerein/services/access/internal/pairing"
 	"github.com/whalerein/whalerein/services/access/internal/policy"
@@ -193,7 +192,7 @@ func (s *Server) handleHosts(w http.ResponseWriter, r *http.Request, _ map[strin
 			AgentCount:              view.AgentCount,
 			ConnectedClients:        view.ConnectedClients,
 			SummaryObservedAtUnixMs: view.SummaryObservedAtUnixMs,
-			SummaryStale:            routeproof.Stale(time.UnixMilli(view.SummaryObservedAtUnixMs), time.Now(), control.DefaultInterval),
+			SummaryStale:            routeproof.Stale(time.UnixMilli(view.SummaryObservedAtUnixMs), time.Now(), routeproof.DefaultHeartbeat),
 		})
 	}
 	// The wire message has no page fields, so the response stays bounded and

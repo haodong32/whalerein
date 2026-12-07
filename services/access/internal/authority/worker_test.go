@@ -5,16 +5,12 @@ import (
 	"context"
 	"io"
 	"log/slog"
-	"net/http"
-	"net/http/httptest"
 	"strings"
 	"testing"
 	"time"
 
 	whalereinv1 "github.com/whalerein/whalerein/proto/v1/bindings/go"
-	"github.com/whalerein/whalerein/services/access/internal/control"
 	"github.com/whalerein/whalerein/services/access/internal/store"
-	"google.golang.org/protobuf/encoding/protojson"
 )
 
 type scopeFake struct{ scopes []store.AuthorityScope }
@@ -41,28 +37,25 @@ func (f routeFake) Route(hostID string) (*whalereinv1.HostRoute, bool) {
 	return route, ok
 }
 
+type issuerFake struct {
+	request *whalereinv1.AuthorityRenewalRequest
+	permit  *whalereinv1.ScopedAuthority
+	err     error
+	calls   int
+}
+
+func (f *issuerFake) Authority(_ context.Context, request *whalereinv1.AuthorityRenewalRequest) (*whalereinv1.ScopedAuthority, error) {
+	f.calls++
+	f.request = request
+	return f.permit, f.err
+}
+
 func TestRenewRequestsTheExactScopeAndCachesThePermit(t *testing.T) {
 	proof := make([]byte, 32)
-	var received *whalereinv1.AuthorityRenewalRequest
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		received = &whalereinv1.AuthorityRenewalRequest{}
-		raw, _ := io.ReadAll(r.Body)
-		if err := protojson.Unmarshal(raw, received); err != nil {
-			t.Errorf("decode request: %v", err)
-		}
-		raw, _ = protojson.Marshal(&whalereinv1.AuthorityRenewalResponse{Authority: &whalereinv1.ScopedAuthority{
-			AuthorityId: "authority-1", SessionId: received.GetSessionId(),
-			HostId: received.GetHostId(), DeviceId: received.GetDeviceId(),
-			RouteGeneration: received.GetRouteGeneration(), ServingNodeId: "node-a",
-		}})
-		w.Header().Set("Content-Type", "application/json")
-		_, _ = w.Write(raw)
-	}))
-	defer server.Close()
-	client, err := control.New(control.Config{BaseURL: server.URL, Token: "token", NodeID: "node-a", Incarnation: "inc-1"}, nil)
-	if err != nil {
-		t.Fatal(err)
-	}
+	issuer := &issuerFake{permit: &whalereinv1.ScopedAuthority{
+		AuthorityId: "authority-1", SessionId: "session", HostId: "host",
+		DeviceId: "device", RouteGeneration: 4, ServingNodeId: "node-a",
+	}}
 	worker := &Worker{
 		Scopes: scopeFake{scopes: []store.AuthorityScope{{
 			HostID: "host", DeviceID: "device", SessionID: "session",
@@ -72,13 +65,14 @@ func TestRenewRequestsTheExactScopeAndCachesThePermit(t *testing.T) {
 			HostId: "host", NodeId: "node-a", Incarnation: "inc-1", Generation: 4,
 			State: whalereinv1.RouteState_ROUTE_OPEN,
 		}},
-		Control: client, NodeID: "node-a", Incarnation: "inc-1", Environment: "test",
+		Control: issuer, NodeID: "node-a", Incarnation: "inc-1", Environment: "test",
 	}
 	publisher := &publisherFake{}
 	worker.Publisher = publisher
 	if err := worker.Renew(context.Background()); err != nil {
 		t.Fatal(err)
 	}
+	received := issuer.request
 	if received.GetHostId() != "host" || received.GetSessionId() != "session" ||
 		received.GetGrantGeneration() != 2 || received.GetRouteGeneration() != 4 ||
 		string(received.GetSessionProofPublicKey()) != string(proof) {
@@ -96,7 +90,7 @@ func TestRenewSkipsSessionsWithoutACurrentRoute(t *testing.T) {
 			ProofPublicKey: make([]byte, 32),
 		}}},
 		Routes: routeFake{}, NodeID: "node-a", Incarnation: "inc-1",
-		Publisher: &publisherFake{},
+		Control: &issuerFake{}, Publisher: &publisherFake{},
 	}
 	if err := worker.Renew(context.Background()); err != nil {
 		t.Fatal(err)
@@ -112,16 +106,8 @@ func TestWorkerFailsClosedAndStopsWithContext(t *testing.T) {
 		t.Fatal(err)
 	}
 	empty.Run(context.Background())
-	worker := &Worker{Scopes: scopeFake{}, NodeID: "node-a"}
+	worker := &Worker{Scopes: scopeFake{}, NodeID: "node-a", Control: &issuerFake{}}
 	if err := worker.Renew(context.Background()); err != nil {
-		t.Fatal(err)
-	}
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-		http.Error(w, "unavailable for stable-session-fixture", http.StatusServiceUnavailable)
-	}))
-	defer server.Close()
-	client, err := control.New(control.Config{BaseURL: server.URL, Token: "token", NodeID: "node-a", Incarnation: "inc-1"}, nil)
-	if err != nil {
 		t.Fatal(err)
 	}
 	var log bytes.Buffer
@@ -131,7 +117,8 @@ func TestWorkerFailsClosedAndStopsWithContext(t *testing.T) {
 			GrantGeneration: 1, ProofPublicKey: make([]byte, 32),
 		}}},
 		Routes:  routeFake{"host": {HostId: "host", NodeId: "node-a", Incarnation: "inc-1", Generation: 1}},
-		Control: client, NodeID: "node-a", Incarnation: "inc-1", Environment: "test",
+		Control: &issuerFake{err: context.DeadlineExceeded},
+		NodeID:  "node-a", Incarnation: "inc-1", Environment: "test",
 		Publisher: &publisherFake{},
 		Logger:    slog.New(slog.NewTextHandler(&log, nil)),
 	}
@@ -161,7 +148,7 @@ func TestWorkerRenewsOnDemandBeforeTheNextTick(t *testing.T) {
 	calls := make(chan struct{}, 2)
 	tracker := NewTracker()
 	worker := &Worker{
-		Scopes: wakeScopeSource{calls: calls}, Control: &control.Client{},
+		Scopes: wakeScopeSource{calls: calls}, Control: &issuerFake{},
 		Publications: tracker, Interval: time.Hour,
 	}
 	ctx, cancel := context.WithCancel(context.Background())
@@ -193,7 +180,7 @@ func (scopeError) AuthorityScopes(context.Context, time.Time) ([]store.Authority
 }
 
 func TestWorkerReportsScopeErrorsAndSkipsForeignRoutes(t *testing.T) {
-	worker := &Worker{Scopes: scopeError{}, Control: &control.Client{}, NodeID: "node-a", Incarnation: "inc-1"}
+	worker := &Worker{Scopes: scopeError{}, Control: &issuerFake{}, NodeID: "node-a", Incarnation: "inc-1"}
 	if err := worker.Renew(context.Background()); err == nil {
 		t.Fatal("scope error was hidden")
 	}
@@ -202,8 +189,8 @@ func TestWorkerReportsScopeErrorsAndSkipsForeignRoutes(t *testing.T) {
 			HostID: "host", DeviceID: "device", SessionID: "session",
 			GrantGeneration: 1, ProofPublicKey: make([]byte, 32),
 		}}},
-		Routes: routeFake{"host": {HostId: "host", NodeId: "node-b", Incarnation: "inc-1", Generation: 1}},
-		NodeID: "node-a", Incarnation: "inc-1", Publisher: &publisherFake{},
+		Routes:  routeFake{"host": {HostId: "host", NodeId: "node-b", Incarnation: "inc-1", Generation: 1}},
+		Control: &issuerFake{}, NodeID: "node-a", Incarnation: "inc-1", Publisher: &publisherFake{},
 	}
 	if err := worker.Renew(context.Background()); err != nil {
 		t.Fatal(err)
@@ -214,25 +201,16 @@ func TestWorkerReportsScopeErrorsAndSkipsForeignRoutes(t *testing.T) {
 }
 
 func TestWorkerReportsPermitDeliveryFailureAfterCaching(t *testing.T) {
-	proof := make([]byte, 32)
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-		raw, _ := protojson.Marshal(&whalereinv1.AuthorityRenewalResponse{Authority: &whalereinv1.ScopedAuthority{
-			AuthorityId: "authority-1", SessionId: "session", HostId: "host", DeviceId: "device",
-		}})
-		_, _ = w.Write(raw)
-	}))
-	defer server.Close()
-	client, err := control.New(control.Config{BaseURL: server.URL, Token: "token", NodeID: "node-a", Incarnation: "inc-1"}, nil)
-	if err != nil {
-		t.Fatal(err)
-	}
+	issuer := &issuerFake{permit: &whalereinv1.ScopedAuthority{
+		AuthorityId: "authority-1", SessionId: "session", HostId: "host", DeviceId: "device",
+	}}
 	worker := &Worker{
 		Scopes: scopeFake{scopes: []store.AuthorityScope{{
 			HostID: "host", DeviceID: "device", SessionID: "session",
-			GrantGeneration: 1, ProofPublicKey: proof,
+			GrantGeneration: 1, ProofPublicKey: make([]byte, 32),
 		}}},
 		Routes:  routeFake{"host": {HostId: "host", NodeId: "node-a", Incarnation: "inc-1", Generation: 1}},
-		Control: client, Publisher: &publisherFake{err: context.DeadlineExceeded},
+		Control: issuer, Publisher: &publisherFake{err: context.DeadlineExceeded},
 		NodeID: "node-a", Incarnation: "inc-1", Environment: "test",
 		Logger: slog.New(slog.NewTextHandler(io.Discard, nil)),
 	}
@@ -251,7 +229,7 @@ func TestRenewWithoutRoutesOrClockIsANoOp(t *testing.T) {
 			HostID: "host", DeviceID: "device", SessionID: "session",
 			GrantGeneration: 1, ProofPublicKey: make([]byte, 32),
 		}}},
-		Control: &control.Client{}, Publisher: publisher,
+		Control: &issuerFake{}, Publisher: publisher,
 		Now: func() time.Time { return time.Unix(1, 0) },
 	}
 	if err := worker.Renew(context.Background()); err != nil {
@@ -265,25 +243,9 @@ func TestRenewWithoutRoutesOrClockIsANoOp(t *testing.T) {
 // The publication pipeline exposes a delivered record only after the Host
 // accepted the exact authority.
 func TestRenewRecordsDeliveredAuthorityState(t *testing.T) {
-	var received *whalereinv1.AuthorityRenewalRequest
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		received = &whalereinv1.AuthorityRenewalRequest{}
-		raw, _ := io.ReadAll(r.Body)
-		if err := protojson.Unmarshal(raw, received); err != nil {
-			t.Errorf("decode request: %v", err)
-		}
-		raw, _ = protojson.Marshal(&whalereinv1.AuthorityRenewalResponse{Authority: &whalereinv1.ScopedAuthority{
-			AuthorityId: "authority-1", SessionId: received.GetSessionId(),
-			HostId: received.GetHostId(), DeviceId: received.GetDeviceId(),
-		}})
-		w.Header().Set("Content-Type", "application/json")
-		_, _ = w.Write(raw)
-	}))
-	defer server.Close()
-	client, err := control.New(control.Config{BaseURL: server.URL, Token: "token", NodeID: "node-a", Incarnation: "inc-1"}, nil)
-	if err != nil {
-		t.Fatal(err)
-	}
+	issuer := &issuerFake{permit: &whalereinv1.ScopedAuthority{
+		AuthorityId: "authority-1", SessionId: "session", HostId: "host", DeviceId: "device",
+	}}
 	tracker := NewTracker()
 	worker := &Worker{
 		Scopes: scopeFake{scopes: []store.AuthorityScope{{
@@ -291,7 +253,7 @@ func TestRenewRecordsDeliveredAuthorityState(t *testing.T) {
 			GrantGeneration: 7, ProofPublicKey: make([]byte, 32),
 		}}},
 		Routes:       routeFake{"host": {HostId: "host", NodeId: "node-a", Incarnation: "inc-1", Generation: 2}},
-		Control:      client,
+		Control:      issuer,
 		Publisher:    &publisherFake{},
 		Publications: tracker,
 		NodeID:       "node-a", Incarnation: "inc-1", Environment: "test",
@@ -309,17 +271,9 @@ func TestRenewRecordsDeliveredAuthorityState(t *testing.T) {
 // A delivery failure is visible with its reason and never becomes delivered,
 // so a managed policy cannot silently authorize from the same scope.
 func TestRenewRecordsFailedAuthorityAndKeepsItVisible(t *testing.T) {
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-		raw, _ := protojson.Marshal(&whalereinv1.AuthorityRenewalResponse{Authority: &whalereinv1.ScopedAuthority{
-			AuthorityId: "authority-1", SessionId: "session", HostId: "host", DeviceId: "device",
-		}})
-		_, _ = w.Write(raw)
-	}))
-	defer server.Close()
-	client, err := control.New(control.Config{BaseURL: server.URL, Token: "token", NodeID: "node-a", Incarnation: "inc-1"}, nil)
-	if err != nil {
-		t.Fatal(err)
-	}
+	issuer := &issuerFake{permit: &whalereinv1.ScopedAuthority{
+		AuthorityId: "authority-1", SessionId: "session", HostId: "host", DeviceId: "device",
+	}}
 	tracker := NewTracker()
 	worker := &Worker{
 		Scopes: scopeFake{scopes: []store.AuthorityScope{{
@@ -327,10 +281,10 @@ func TestRenewRecordsFailedAuthorityAndKeepsItVisible(t *testing.T) {
 			GrantGeneration: 1, ProofPublicKey: make([]byte, 32),
 		}}},
 		Routes:       routeFake{"host": {HostId: "host", NodeId: "node-a", Incarnation: "inc-1", Generation: 1}},
-		Control:      client,
+		Control:      issuer,
 		Publisher:    &publisherFake{err: context.DeadlineExceeded},
 		Publications: tracker,
-		NodeID:       "node-a", Incarnation: "inc-1", Environment: "test",
+		NodeID:       "node-a", Incarnation: "inc-1",
 		Logger: slog.New(slog.NewTextHandler(io.Discard, nil)),
 	}
 	if err := worker.Renew(context.Background()); err == nil {
@@ -353,7 +307,7 @@ func TestRenewFailsClosedWhenTheHostRouteIsGone(t *testing.T) {
 	tracker.Delivered(scope, "authority-1", time.Now().UTC())
 	worker := &Worker{
 		Scopes: scopeFake{scopes: []store.AuthorityScope{scope}},
-		Routes: routeFake{}, Control: &control.Client{}, Publications: tracker,
+		Routes: routeFake{}, Control: &issuerFake{}, Publications: tracker,
 		NodeID: "node-a", Incarnation: "inc-1",
 	}
 	if err := worker.Renew(context.Background()); err != nil {

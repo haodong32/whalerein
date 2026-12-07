@@ -29,7 +29,6 @@ import (
 
 	whalereinv1 "github.com/whalerein/whalerein/proto/v1/bindings/go"
 	"github.com/whalerein/whalerein/services/access/internal/config"
-	"github.com/whalerein/whalerein/services/access/internal/control"
 	"github.com/whalerein/whalerein/services/access/internal/diagnostics"
 	"github.com/whalerein/whalerein/services/access/internal/external"
 	"github.com/whalerein/whalerein/services/access/internal/httpapi"
@@ -284,28 +283,15 @@ func runServerWithStore(ctx context.Context, cfg config.Config, logger *slog.Log
 		}, func() float64 { return earliestSessionExpiryUnix(db) }))
 	}
 
-	// The control client owns no local authority. It only reports metadata
-	// after the local schema exists, so its sequence is durable across a
-	// normal process restart.
-	var controlClient *control.Client
-	if cfg.External.ControlURL != "" {
-		controlClient, err = control.NewWithSequence(control.Config{
-			BaseURL: cfg.External.ControlURL, Token: cfg.External.NodeToken,
-			NodeID: cfg.External.NodeID, Incarnation: cfg.External.Incarnation,
-			RegionID: cfg.External.Region, HTTPSURL: cfg.PublicURL,
-			MQTTURL: cfg.External.MQTTURL, Capacity: uint32(cfg.External.NodeCapacity),
-			OnSuccess: func(at time.Time) { metrics.ControlLastSuccess.Set(float64(at.Unix())) },
-		}, logger, db.NextNodeSequence)
-		if err != nil {
-			return fmt.Errorf("central node client: %w", err)
-		}
-	}
-
-	// The durable sync channel is the replacement transport for node control
-	// flows. It starts only when the node identity and credential exist; the
-	// legacy control client, route reconciler and authority worker above stay
-	// running until their flows are migrated. Health carries the host NIC
-	// counters Cloud uses for node-level cost reconciliation.
+	// The durable sync channel is the sole node-initiated Access -> Cloud
+	// transport: route attach/close/inventory and authority renewal use it
+	// directly. Health carries the host NIC counters Cloud uses for node-level
+	// cost reconciliation. Cloud -> Access admin flows stay on the HTTP
+	// adapter for this milestone.
+	// No operator drain setting exists yet, so the sync hello advertises the
+	// current fixed operational state (ready). Add a drain source here when one
+	// is introduced; a State callback returning "draining" is advertised with
+	// the next hello.
 	nicReader := meter.NewNICReader(cfg.External.Meter.NICInterface)
 	healthProvider := func(context.Context) accesssync.Health {
 		counters := nicReader.Read()
@@ -701,8 +687,16 @@ func runServerWithStore(ctx context.Context, cfg config.Config, logger *slog.Log
 	// HostReady is the only readiness source that advances an external
 	// enrollment. A probe principal cannot publish a Result, so it never
 	// reaches this handler, and the auth replay keeps its existing behavior.
+	var routeControl route.ControlClient
+	if syncClient != nil {
+		routeControl = &route.SyncControl{Client: syncClient}
+	}
+	var authorityIssuer authority.AuthorityIssuer
+	if syncClient != nil {
+		authorityIssuer = &authority.SyncIssuer{Client: syncClient}
+	}
 	routeService = &route.Service{
-		Enrollments: db, Control: controlClient,
+		Enrollments: db, Control: routeControl,
 		NodeID: cfg.External.NodeID, Incarnation: cfg.External.Incarnation,
 		Observe: func(operation string, ok bool) { observeRoute(metrics, operation, ok) },
 		Pending: db, Summary: db.SetHostSummary,
@@ -822,7 +816,6 @@ func runServerWithStore(ctx context.Context, cfg config.Config, logger *slog.Log
 		},
 		func(runCtx context.Context) {
 			var background sync.WaitGroup
-			background.Go(func() { runControlReporter(runCtx, controlClient) })
 			if syncClient != nil {
 				background.Go(func() { _ = syncClient.Run(runCtx) })
 			}
@@ -838,7 +831,7 @@ func runServerWithStore(ctx context.Context, cfg config.Config, logger *slog.Log
 				publisher = externalService
 			}
 			background.Go(func() {
-				runAuthorityWorker(runCtx, controlClient, db, routeService, publisher, authorityPublications, cfg, logger)
+				runAuthorityWorker(runCtx, authorityIssuer, db, routeService, publisher, authorityPublications, cfg, logger)
 			})
 			if storageEnabled {
 				background.Go(func() {
@@ -893,7 +886,7 @@ func authorityPublicKey(trust external.Trust) []byte {
 	return trust.Keys[0].PublicKey
 }
 
-func runAuthorityWorker(ctx context.Context, client *control.Client, db *store.Store,
+func runAuthorityWorker(ctx context.Context, client authority.AuthorityIssuer, db *store.Store,
 	routes *route.Service, publisher authority.Publisher, publications *authority.Tracker,
 	cfg config.Config, logger *slog.Logger) {
 	if client == nil || cfg.External.SessionEnvironment == "" {
@@ -961,14 +954,6 @@ func processHostReady(ctx context.Context, hostID string, ready *whalereinv1.Hos
 	routeErr := routes.Attach(ctx, hostID, ready)
 	enrollmentErr := handleEnrollment(ctx, hostID)
 	return errors.Join(revocationErr, enrollmentErr, routeErr)
-}
-
-// runControlReporter reports the node heartbeat until cancellation.
-func runControlReporter(ctx context.Context, client *control.Client) {
-	if client == nil {
-		return
-	}
-	client.Run(ctx, control.DefaultInterval)
 }
 
 // runServices owns server and worker shutdown after resources are initialized.

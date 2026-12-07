@@ -68,6 +68,7 @@ func TestRunServerWithStoreStartsTheSyncChannel(t *testing.T) {
 	cfg.External.Incarnation = "inc-1"
 	cfg.External.SessionEnvironment = "fixture"
 	cfg.External.SessionAuthorityRevision = "1"
+	cfg.External.Meter.Enabled = true
 	cfg.External.Sync = config.Default().External.Sync
 	cfg.DatabasePath = "fixture"
 	cfg.PublicURL = "https://access.example.com"

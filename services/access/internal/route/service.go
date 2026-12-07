@@ -14,12 +14,24 @@ import (
 	"time"
 
 	whalereinv1 "github.com/whalerein/whalerein/proto/v1/bindings/go"
-	"github.com/whalerein/whalerein/services/access/internal/control"
 	"github.com/whalerein/whalerein/services/access/internal/store"
 	"github.com/whalerein/whalerein/services/access/pkg/identity"
 	"github.com/whalerein/whalerein/services/access/pkg/routeproof"
 	"google.golang.org/protobuf/encoding/protojson"
 )
+
+// ErrRouteAttachRefused means Central definitively refused the proved route.
+var ErrRouteAttachRefused = errors.New("route: attach refused")
+
+// ControlClient is the route authority seam. Register is a no-op on the sync
+// channel because the hello registers the incarnation; it remains so the
+// early-attach bootstrap retry keeps its existing shape.
+type ControlClient interface {
+	Attach(context.Context, *whalereinv1.HostRouteAttach) error
+	Close(context.Context, *whalereinv1.HostRouteClose) error
+	Inventory(context.Context, string, string, []*whalereinv1.HostRoute) (*whalereinv1.NodeInventoryAck, error)
+	Register(context.Context) error
+}
 
 // EnrollmentReader resolves the enrolled Host keys for a ready Host.
 type EnrollmentReader interface {
@@ -36,7 +48,7 @@ type PendingStore interface {
 // Service verifies and forwards route attachments.
 type Service struct {
 	Enrollments EnrollmentReader
-	Control     *control.Client
+	Control     ControlClient
 	NodeID      string
 	Incarnation string
 	Now         func() time.Time
@@ -185,15 +197,15 @@ func (s *Service) Attach(ctx context.Context, hostID string, ready *whalereinv1.
 		SummaryAtUnixMs: summary.AtUnixMs, SummaryReceivedAtUnixMs: now.UnixMilli(),
 	}
 	if err := s.Control.Attach(ctx, attach); err != nil {
-		if errors.Is(err, control.ErrRouteAttachRefused) {
+		if errors.Is(err, ErrRouteAttachRefused) {
 			return err
 		}
-		// A Host can publish HostReady before the first heartbeat bootstrap
-		// reaches Central. Registration is idempotent for this incarnation, so
-		// make one bootstrap attempt and retry the exact attach.
+		// The sync hello registers the incarnation implicitly, but a push can
+		// still race connection setup. Register is a no-op, so retry the exact
+		// attach once before falling back to the durable pending queue.
 		if registerErr := s.Control.Register(ctx); registerErr == nil {
 			if retryErr := s.Control.Attach(ctx, attach); retryErr != nil {
-				if !errors.Is(retryErr, control.ErrRouteAttachRefused) {
+				if !errors.Is(retryErr, ErrRouteAttachRefused) {
 					s.queueAttach(attach)
 				}
 				s.observe("attach", false)
@@ -484,12 +496,12 @@ func (s *Service) Reconcile(ctx context.Context) error {
 	var errs []error
 	for _, attach := range attaches {
 		receivedAt := time.UnixMilli(attach.GetSummaryReceivedAtUnixMs())
-		if !routeproof.Stale(receivedAt, s.clock(), control.DefaultInterval) {
+		if !routeproof.Stale(receivedAt, s.clock(), routeproof.DefaultHeartbeat) {
 			err := s.Control.Attach(ctx, attach)
 			switch {
 			case err == nil:
 				s.rememberRoute(attach)
-			case !errors.Is(err, control.ErrRouteAttachRefused):
+			case !errors.Is(err, ErrRouteAttachRefused):
 				errs = append(errs, err)
 				continue
 			}

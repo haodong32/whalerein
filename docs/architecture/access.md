@@ -25,7 +25,7 @@ validation. See [the deployment and identity design](access-evolution.md).
 | `internal/broker/` | MQTT, readiness, presence, disconnect and opaque event routing. |
 | `internal/query/`, `internal/selfstatus/` | Transient query correlation and bounded self-status relay. |
 | `internal/admission/`, `internal/line/`, `internal/policy/` | Grant admission, broker reconciliation and connection policy projection. |
-| `internal/external/`, `internal/route/`, `internal/control/`, `internal/authority/` | Managed enrollment, regional routing, node heartbeat and App-session permits. |
+| `internal/external/`, `internal/route/`, `internal/sync/`, `internal/authority/` | Managed enrollment, regional routing, the durable node sync channel and App-session permits. |
 | `internal/observation/` | Redacted protocol and latency observations. |
 | `internal/payload/` | Node-local temporary ciphertext admission, staged write, hard expiry, reader leases, reconciliation and cleanup. |
 | `internal/relay/`, `internal/s3payload/` | Deployment-fixed object-backend seam: authorization, part manifest, signed S3 upload/download plans, Complete/Abort and bounded cleanup. |
@@ -45,6 +45,18 @@ broker -> local Mosquitto plugin
 Handlers use services for state and MQTT operations. `cmd/server` installs the
 broker callback set once after creating the services. The broker receives a
 narrow admission interface for event routing.
+
+## Node sync channel
+
+In external mode, Access -> Cloud control traffic uses the durable node sync
+channel in `internal/sync`. Route attach/close/inventory are push events and
+authority renewal is a synchronous request; the long-poll carries commands,
+health and hints. The hello registers the incarnation, so there is no separate
+register call. Cloud -> Access admin flows still use the existing HTTP adapter.
+
+The hello advertises `ready` because this milestone has no operator drain
+setting. When a drain flag is introduced it must supply `sync.Config.State` so
+the next hello carries `draining`.
 
 ## Client address
 

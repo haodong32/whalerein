@@ -10,9 +10,14 @@ import (
 	"time"
 
 	whalereinv1 "github.com/whalerein/whalerein/proto/v1/bindings/go"
-	"github.com/whalerein/whalerein/services/access/internal/control"
 	"github.com/whalerein/whalerein/services/access/internal/store"
 )
+
+// AuthorityIssuer asks Cloud to sign one App-session permit. Cloud remains the
+// only signer; a refusal is definitive for this renewal attempt.
+type AuthorityIssuer interface {
+	Authority(context.Context, *whalereinv1.AuthorityRenewalRequest) (*whalereinv1.ScopedAuthority, error)
+}
 
 // ScopeSource lists live sessions eligible for a permit.
 type ScopeSource interface {
@@ -35,7 +40,7 @@ type RouteSource interface {
 type Worker struct {
 	Scopes       ScopeSource
 	Routes       RouteSource
-	Control      *control.Client
+	Control      AuthorityIssuer
 	Publisher    Publisher
 	Publications *Tracker
 	NodeID       string

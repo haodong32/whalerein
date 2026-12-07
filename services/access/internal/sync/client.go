@@ -45,6 +45,25 @@ const (
 	maxBatch = 100
 	// maxResponseBytes bounds one Cloud response.
 	maxResponseBytes = 4 << 20
+
+	// KindHostRouteAttach carries one verified Host route proof.
+	KindHostRouteAttach = "host_route_attach"
+	// KindHostRouteClose carries one terminal Host route close.
+	KindHostRouteClose = "host_route_close"
+	// KindRouteInventory reconciles terminal routes observed by this node.
+	KindRouteInventory = "route_inventory"
+	// KindAuthorityRenewal asks Cloud to sign an App-session permit batch.
+	KindAuthorityRenewal = "authority_renewal"
+
+	// EventResultApplied means Cloud committed the event.
+	EventResultApplied = "applied"
+	// EventResultRefused means Cloud definitively refused the event.
+	EventResultRefused = "refused"
+	// EventResultStale means the carried generation is already superseded.
+	EventResultStale = "stale"
+	// EventResultConflict means the carried generation conflicts with current
+	// state.
+	EventResultConflict = "conflict"
 )
 
 // ErrRequestDeadline reports that a synchronous request received no response
@@ -268,6 +287,67 @@ func (c *Client) EnqueueEvent(ctx context.Context, kind string, payload *whalere
 	}
 	c.kickPush()
 	return eventID, nil
+}
+
+// PushTimeout returns the configured bound for one push round trip.
+func (c *Client) PushTimeout() time.Duration {
+	if c == nil || c.config.PushTimeout <= 0 {
+		return DefaultPushTimeout
+	}
+	return c.config.PushTimeout
+}
+
+// RequestTimeout returns the configured bound for one synchronous request.
+func (c *Client) RequestTimeout() time.Duration {
+	if c == nil || c.config.RequestTimeout <= 0 {
+		return DefaultRequestTimeout
+	}
+	return c.config.RequestTimeout
+}
+
+// PushEvent durably enqueues one event under a stable key, sends one push
+// request containing exactly that event and waits for its event_result. A
+// transport error or timeout returns an error and leaves the durable event in
+// the outbox for the push worker to retry with the same id; the caller must not
+// treat that error as a definitive refusal. An event_result is terminal, so a
+// refusal or stale answer also settles the durable row.
+func (c *Client) PushEvent(ctx context.Context, kind string, payload *whalereinv1.NodeSyncPayload, key string, timeout time.Duration) (*whalereinv1.NodeSyncEventResult, error) {
+	if c == nil || c.store == nil {
+		return nil, errors.New("sync: client is not configured")
+	}
+	if kind == "" {
+		return nil, errors.New("sync: event kind is required")
+	}
+	eventID, err := c.EnqueueEvent(ctx, kind, payload, key)
+	if err != nil {
+		return nil, err
+	}
+	if timeout <= 0 {
+		timeout = c.PushTimeout()
+	}
+	request := &whalereinv1.NodeSyncRequest{
+		NodeId: c.config.NodeID, Incarnation: c.config.Incarnation,
+		Health: c.health(ctx), Push: true,
+		Events: []*whalereinv1.NodeSyncEvent{{
+			EventId: eventID, Kind: kind, Payload: payload,
+		}},
+	}
+	response, err := c.post(ctx, request, timeout)
+	if err != nil {
+		return nil, err
+	}
+	for _, result := range response.GetEventResults() {
+		if result.GetEventId() != eventID {
+			continue
+		}
+		if err := c.store.AckNodeSyncOutbox(ctx, []string{eventID}); err != nil {
+			c.logger.Warn("node sync event ack failed", "error", err.Error())
+		}
+		return result, nil
+	}
+	// Cloud accepted the request without a result for this event. Keep the
+	// durable row so the push worker retries it with the same id.
+	return nil, fmt.Errorf("sync: push event %q received no event result", eventID)
 }
 
 // Request persists one node request, wakes the push worker and waits for
