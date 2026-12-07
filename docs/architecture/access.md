@@ -205,11 +205,13 @@ remaining presign TTL after a block appears; Access only refuses new plans.
 The `object` window counts the stored ciphertext length once per `(object,
 device)` inside the presign TTL. `object_download_charges` keeps that idempotent
 key; a repeated plan inside the TTL is not charged and an expired row may be
-replaced. Uploads (`Reserve`/`Finish`) are observed and logged but never
-charged. Access enforces `external.meter.max_inflight_objects` (default 8,
-1..1024) per workspace in `Reserve`: the durable live-reservation count is
-serialized per workspace, a reservation leaves it on `Finish` or `Cancel`, and
-an elapsed reservation is excluded at expiry. A full cap is an explicit
+replaced. The meter's hourly retention ticker prunes expired rows in bounded
+batches, never on the charging path. Uploads (`Reserve`/`Finish`) are observed
+and logged but never charged. Access enforces
+`external.meter.max_inflight_objects` (default 8, 1..1024) per workspace in
+`Reserve`: the durable live-reservation count is serialized per workspace, a
+reservation leaves it on `Finish` or `Cancel`, and an elapsed reservation is
+excluded at expiry. A full cap is an explicit
 `429` with reason `too_many_inflight_objects`, never a silently dropped
 reservation.
 

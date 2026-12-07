@@ -3,8 +3,11 @@ package store
 import (
 	"context"
 	"errors"
+	"fmt"
 	"testing"
 	"time"
+
+	"github.com/jackc/pgx/v5/pgconn"
 )
 
 func insertTestPayload(t *testing.T, db *Store, objectID, hostID, deviceID, state string, expiresAt time.Time) {
@@ -97,6 +100,9 @@ func TestChargeObjectDownloadRejectsMalformedInput(t *testing.T) {
 	if _, err := nilStore.CountActiveWorkspaceObjects(ctx, "workspace-1", now); !errors.Is(err, ErrUnavailable) {
 		t.Fatalf("nil store count err = %v", err)
 	}
+	if count, err := nilStore.PruneObjectDownloadCharges(ctx, now); count != 0 || !errors.Is(err, ErrUnavailable) {
+		t.Fatalf("nil store prune = %d, %v", count, err)
+	}
 }
 
 func TestCountActiveWorkspaceObjectsTracksReservationLifecycle(t *testing.T) {
@@ -130,5 +136,92 @@ func TestCountActiveWorkspaceObjectsTracksReservationLifecycle(t *testing.T) {
 	}
 	if count, err := db.CountActiveWorkspaceObjects(ctx, "workspace-1", now); err != nil || count != 0 {
 		t.Fatalf("count after cancel = %d, %v", count, err)
+	}
+}
+
+const insertTestChargeSQL = `INSERT INTO object_download_charges (object_id, device_id, expires_at) VALUES ($1, $2, $3)`
+
+func insertTestCharge(t *testing.T, db *Store, objectID, deviceID string, expiresAt time.Time) {
+	t.Helper()
+	if _, err := db.db.Exec(context.Background(), insertTestChargeSQL, objectID, deviceID, expiresAt); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestPruneObjectDownloadChargesDeletesOnlyExpiredRows(t *testing.T) {
+	db := openWorkspaceStore(t)
+	ctx := context.Background()
+	now := time.Now().UTC().Truncate(time.Millisecond)
+
+	if count, err := db.PruneObjectDownloadCharges(ctx, now); count != 0 || err != nil {
+		t.Fatalf("empty store prune = %d, %v", count, err)
+	}
+
+	insertTestCharge(t, db, "object-expired", "device-1", now.Add(-time.Minute))
+	insertTestCharge(t, db, "object-boundary", "device-1", now)
+	insertTestCharge(t, db, "object-live", "device-1", now.Add(time.Minute))
+
+	// The cutoff is inclusive: the row expiring exactly at now is removed,
+	// while a row with any remaining TTL still suppresses a new charge.
+	count, err := db.PruneObjectDownloadCharges(ctx, now)
+	if err != nil || count != 2 {
+		t.Fatalf("prune = %d, %v", count, err)
+	}
+	var stored string
+	if err := db.db.QueryRow(ctx, `SELECT object_id FROM object_download_charges`).Scan(&stored); err != nil {
+		t.Fatal(err)
+	}
+	if stored != "object-live" {
+		t.Fatalf("surviving charge = %q", stored)
+	}
+
+	// The same cutoff is a no-op: idempotent for a retried cleanup tick.
+	count, err = db.PruneObjectDownloadCharges(ctx, now)
+	if err != nil || count != 0 {
+		t.Fatalf("second prune = %d, %v", count, err)
+	}
+	if err := db.db.QueryRow(ctx, `SELECT object_id FROM object_download_charges`).Scan(&stored); err != nil || stored != "object-live" {
+		t.Fatalf("surviving charge after replay = %q, %v", stored, err)
+	}
+}
+
+func TestPruneObjectDownloadChargesDeletesOneBoundedBatch(t *testing.T) {
+	db := openWorkspaceStore(t)
+	ctx := context.Background()
+	now := time.Now().UTC().Truncate(time.Millisecond)
+
+	tx, err := db.db.Begin(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for index := 0; index < ObjectDownloadChargePruneBatch+1; index++ {
+		if _, err := tx.Exec(ctx, insertTestChargeSQL, fmt.Sprintf("object-%04d", index), "device-1", now.Add(-time.Minute)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := tx.Commit(ctx); err != nil {
+		t.Fatal(err)
+	}
+
+	count, err := db.PruneObjectDownloadCharges(ctx, now)
+	if err != nil || count != ObjectDownloadChargePruneBatch {
+		t.Fatalf("first prune = %d, %v", count, err)
+	}
+	count, err = db.PruneObjectDownloadCharges(ctx, now)
+	if err != nil || count != 1 {
+		t.Fatalf("second prune = %d, %v", count, err)
+	}
+	if count, err := db.PruneObjectDownloadCharges(ctx, now); err != nil || count != 0 {
+		t.Fatalf("drained prune = %d, %v", count, err)
+	}
+}
+
+func TestPruneObjectDownloadChargesPropagatesStorageFailure(t *testing.T) {
+	db := &fakeDB{t: t, execFn: func(context.Context, string, ...any) (pgconn.CommandTag, error) {
+		return pgconn.CommandTag{}, errStoreUnit
+	}}
+	count, err := newStore(db).PruneObjectDownloadCharges(context.Background(), time.Now())
+	if count != 0 || !errors.Is(err, errStoreUnit) {
+		t.Fatalf("prune = %d, %v", count, err)
 	}
 }

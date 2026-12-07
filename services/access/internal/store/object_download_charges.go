@@ -43,6 +43,34 @@ func (s *Store) ChargeObjectDownload(ctx context.Context, objectID, deviceID str
 	return tag.RowsAffected() > 0, nil
 }
 
+// ObjectDownloadChargePruneBatch bounds one expired-charge delete. The meter
+// repeats a prune call while it returns a full batch, so a long pause cannot
+// turn one hourly tick into an unbounded write lock.
+const ObjectDownloadChargePruneBatch = 1000
+
+// PruneObjectDownloadCharges deletes one bounded batch of charge rows whose
+// expiry has passed and returns the number deleted. The cutoff is inclusive: a
+// row expiring exactly at now is deleted. An expired row no longer suppresses
+// a new plan (ChargeObjectDownload may replace it), so pruning only reclaims
+// space; a second pass over the same cutoff is a no-op.
+func (s *Store) PruneObjectDownloadCharges(ctx context.Context, now time.Time) (int64, error) {
+	if s == nil || s.db == nil {
+		return 0, ErrUnavailable
+	}
+	cmd, err := s.db.Exec(ctx, `
+		DELETE FROM object_download_charges
+		WHERE rowid IN (
+			SELECT rowid FROM object_download_charges
+			WHERE expires_at <= $1
+			ORDER BY expires_at
+			LIMIT $2)`,
+		now.UTC().UnixMilli(), ObjectDownloadChargePruneBatch)
+	if err != nil {
+		return 0, fmt.Errorf("prune object download charges: %w", err)
+	}
+	return cmd.RowsAffected(), nil
+}
+
 // CountActiveWorkspaceObjects counts live reservations whose Host/Device grant
 // still resolves to workspaceID. It is the durable initialization for the
 // relay's per-workspace in-flight cap: a reservation leaves the count at

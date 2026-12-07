@@ -41,6 +41,12 @@ const (
 	defaultRefIdleTimeout    = 10 * time.Minute
 	defaultTick              = time.Second
 	defaultIngestBuffer      = 64
+	// defaultChargePruneInterval keeps expired object download charge rows on
+	// a slow retention cadence, never on the report cadence or the hot path.
+	defaultChargePruneInterval = time.Hour
+	// defaultChargePruneRounds bounds one tick's catch-up work so a long pause
+	// cannot hold the node-local write lock indefinitely.
+	defaultChargePruneRounds = 100
 )
 
 // WorkspaceResolver is the narrow read surface the meter needs. The store
@@ -48,6 +54,13 @@ const (
 type WorkspaceResolver interface {
 	Enrollment(ctx context.Context, hostID string) (store.ExternalEnrollment, error)
 	WorkspaceForDevice(ctx context.Context, hostID, deviceID string) (string, error)
+}
+
+// ObjectDownloadChargePruner is the optional retention surface of the meter's
+// store seam. The node store implements it; a read-only resolver may omit it,
+// in which case the meter never prunes.
+type ObjectDownloadChargePruner interface {
+	PruneObjectDownloadCharges(ctx context.Context, now time.Time) (int64, error)
 }
 
 // Reporter is the node sync surface the meter reports through.
@@ -92,11 +105,13 @@ func (c Config) withDefaults() Config {
 // windows. All state stays in memory: a restart loses at most one report
 // interval, which the plan accepts.
 type Meter struct {
-	cfg      Config
-	resolver WorkspaceResolver
-	reporter Reporter
-	metrics  *diagnostics.Metrics
-	logger   *slog.Logger
+	cfg        Config
+	resolver   WorkspaceResolver
+	reporter   Reporter
+	pruner     ObjectDownloadChargePruner
+	pruneEvery time.Duration
+	metrics    *diagnostics.Metrics
+	logger     *slog.Logger
 
 	now   func() time.Time
 	newID func() (string, error)
@@ -149,17 +164,22 @@ func New(cfg Config, resolver WorkspaceResolver, reporter Reporter, metrics *dia
 	if logger == nil {
 		logger = slog.Default()
 	}
+	// Retention is optional: a resolver that cannot delete rows still provides
+	// attribution, and the meter must keep reporting usage for it.
+	pruner, _ := resolver.(ObjectDownloadChargePruner)
 	return &Meter{
-		cfg:      cfg.withDefaults(),
-		resolver: resolver,
-		reporter: reporter,
-		metrics:  metrics,
-		logger:   logger,
-		now:      func() time.Time { return time.Now().UTC() },
-		newID:    newBatchID,
-		ingest:   make(chan []byte, defaultIngestBuffer),
-		refs:     map[string]*refState{},
-		windows:  map[windowKey]*window{},
+		cfg:        cfg.withDefaults(),
+		resolver:   resolver,
+		reporter:   reporter,
+		pruner:     pruner,
+		pruneEvery: defaultChargePruneInterval,
+		metrics:    metrics,
+		logger:     logger,
+		now:        func() time.Time { return time.Now().UTC() },
+		newID:      newBatchID,
+		ingest:     make(chan []byte, defaultIngestBuffer),
+		refs:       map[string]*refState{},
+		windows:    map[windowKey]*window{},
 	}, nil
 }
 
@@ -185,6 +205,11 @@ func (m *Meter) Run(ctx context.Context) error {
 	}
 	ticker := time.NewTicker(defaultTick)
 	defer ticker.Stop()
+	// Charge retention runs on its own slow cadence so a full table cannot add
+	// work to every report tick. The first pass waits one interval: expired
+	// rows are harmless until the next tick and startup stays cheap.
+	pruneTicker := time.NewTicker(m.chargePruneInterval())
+	defer pruneTicker.Stop()
 	lastReport := m.now()
 	for {
 		select {
@@ -192,6 +217,8 @@ func (m *Meter) Run(ctx context.Context) error {
 			return nil
 		case payload := <-m.ingest:
 			m.handle(ctx, payload)
+		case <-pruneTicker.C:
+			m.pruneObjectDownloadCharges(ctx, m.now())
 		case <-ticker.C:
 			now := m.now()
 			m.expire(now)
@@ -204,6 +231,44 @@ func (m *Meter) Run(ctx context.Context) error {
 				lastReport = now
 			}
 		}
+	}
+}
+
+func (m *Meter) chargePruneInterval() time.Duration {
+	if m.pruneEvery <= 0 {
+		return defaultChargePruneInterval
+	}
+	return m.pruneEvery
+}
+
+// pruneObjectDownloadCharges discards expired object download charge rows in
+// bounded batches. Only the retention ticker triggers it, never a download
+// plan. Store errors are logged and retried on the next cadence, while a
+// nonzero total is logged once per tick.
+func (m *Meter) pruneObjectDownloadCharges(ctx context.Context, now time.Time) {
+	if m.pruner == nil {
+		return
+	}
+	var pruned int64
+	for round := 0; round < defaultChargePruneRounds; round++ {
+		if ctx.Err() != nil {
+			break
+		}
+		count, err := m.pruner.PruneObjectDownloadCharges(ctx, now)
+		if err != nil {
+			m.logger.Warn("object download charge pruning failed", "error", err.Error())
+			break
+		}
+		pruned += count
+		if count < store.ObjectDownloadChargePruneBatch {
+			break
+		}
+		if round == defaultChargePruneRounds-1 {
+			m.logger.Warn("object download charge pruning reached its round limit", "pruned", pruned)
+		}
+	}
+	if pruned > 0 {
+		m.logger.Info("expired object download charges pruned", "count", pruned)
 	}
 }
 

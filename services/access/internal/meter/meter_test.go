@@ -106,7 +106,7 @@ func deviceSample(host, device string, conn uint64, in, out, seq uint64) Sample 
 	return Sample{Kind: KindDevice, HostID: host, DeviceID: device, ConnID: conn, InBytes: in, OutBytes: out, ConnSeq: seq}
 }
 
-func testMeter(t *testing.T, cfg Config, resolver *fakeResolver, reporter *fakeReporter) (*Meter, *diagnostics.Metrics) {
+func testMeter(t *testing.T, cfg Config, resolver WorkspaceResolver, reporter *fakeReporter) (*Meter, *diagnostics.Metrics) {
 	t.Helper()
 	metrics := diagnostics.NewMetrics()
 	m, err := New(cfg, resolver, reporter, metrics, slog.New(slog.DiscardHandler))
