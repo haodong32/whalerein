@@ -13,6 +13,8 @@ struct SessionsState: Equatable, Sendable {
     var showingCached = false
     /// Host the session list currently belongs to.
     var hostId = ""
+    var agentsByHost: [String: [SessionAgentChoice]] = [:]
+    var selectedAgentId: String?
 
     var hostList: [HostSummary] { hosts.value ?? [] }
     var sessionList: [SessionSummary] { sessions.value ?? [] }

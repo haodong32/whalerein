@@ -4443,6 +4443,22 @@
         }
       }
     },
+    "sessions.allAgents": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "All Agents"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "所有智能体"
+          }
+        }
+      }
+    },
     "sessions.create.agent": {
       "localizations": {
         "en": {

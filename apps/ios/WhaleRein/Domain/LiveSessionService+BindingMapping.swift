@@ -132,7 +132,8 @@ extension LiveSessionService {
             updatedAtUnixMs: view.updatedAtUnixMs,
             cwd: view.cwd,
             running: view.running,
-            archived: view.archived
+            archived: view.archived,
+            agentId: view.instanceId.isEmpty ? nil : view.instanceId
         )
     }
 

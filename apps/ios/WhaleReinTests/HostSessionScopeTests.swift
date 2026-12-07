@@ -63,6 +63,45 @@ struct HostSessionScopeTests {
         #expect(model.continueSession == nil)
     }
 
+    @Test("the Agent filter keeps session ownership and Host scope")
+    func filtersSessionsByAgent() async {
+        let service = StubSessionService()
+        let codex = SessionAgentChoice(id: "agent-a", name: "Codex")
+        let dsh = SessionAgentChoice(id: "agent-b", name: "DSH")
+        let first = SessionSummary(
+            sessionId: "s-1", title: "First", updatedAtUnixMs: 300, cwd: "/work", agentId: codex.id
+        )
+        let second = SessionSummary(
+            sessionId: "s-2", title: "Second", updatedAtUnixMs: 200, cwd: "/work", agentId: dsh.id
+        )
+        let legacy = SessionSummary(sessionId: "old", title: "Old", updatedAtUnixMs: 100, cwd: "/work")
+        service.sessionsHandler = { _ in [first, second, legacy] }
+        service.sessionAgentsHandler = { hostId in hostId == "studio-mac" ? [dsh, codex] : [] }
+        let model = SessionListModel(service: service, preferences: makePreferences())
+
+        await model.load(hostId: "studio-mac")
+        await model.loadAgents(hostId: "studio-mac")
+        #expect(model.agentChoices == [codex, dsh])
+        #expect(model.agentName(for: second) == "DSH")
+        #expect(model.visibleSessions == [first, second, legacy])
+        model.selectedAgentId = dsh.id
+        #expect(model.workspaceGroups.flatMap(\.sessions) == [second])
+
+        await model.load(hostId: "travel-laptop")
+        await model.loadAgents(hostId: "travel-laptop")
+        #expect(model.selectedAgentId == nil)
+        #expect(model.agentName(for: second) == nil)
+        #expect(model.visibleSessions == [first, second, legacy])
+
+        await model.load(hostId: "studio-mac")
+        #expect(model.selectedAgentId == nil)
+        model.selectedAgentId = dsh.id
+        service.sessionAgentsHandler = { _ in [codex] }
+        await model.loadAgents(hostId: "studio-mac")
+        #expect(model.selectedAgentId == nil)
+        #expect(model.visibleSessions == [first, second, legacy])
+    }
+
     @Test("archived sessions stay hidden until the archived view is requested")
     func archivedSessions() async {
         let service = StubSessionService()

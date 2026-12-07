@@ -32,6 +32,7 @@ protocol SessionService: AnyObject {
     // Hosts and sessions
     func hosts() async throws -> [HostSummary]
     func sessions(hostId: String) async throws -> [SessionSummary]
+    func sessionAgents(hostId: String) async throws -> [SessionAgentChoice]
     func cachedSessions(hostId: String) async throws -> [SessionSummary]
     func capabilities(hostId: String, sessionId: String) async throws -> SessionCapabilities
 
@@ -113,6 +114,8 @@ protocol SessionService: AnyObject {
 
 
 extension SessionService {
+    func sessionAgents(hostId: String) async throws -> [SessionAgentChoice] { [] }
+
     func acceptsWatchEvent(_ envelope: SessionEventEnvelope) -> Bool { true }
 
     /// Local-only decoration for the capture's anonymous Host labels.

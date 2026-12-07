@@ -33,6 +33,7 @@ enum L10nKey: String, CaseIterable, Sendable {
     case pairingConfirm = "pairing.confirm"
     case pairingOwnerApproval = "pairing.ownerApproval"
     case sessionsCreateAgent = "sessions.create.agent"
+    case sessionsAllAgents = "sessions.allAgents"
     case sessionsChooseAgent = "sessions.create.chooseAgent"
     case pairingDecline = "pairing.decline"
     case pairingExpiryNote = "pairing.expiryNote"

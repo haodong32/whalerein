@@ -466,6 +466,11 @@ final class LiveSessionService: SessionService {
         }
     }
 
+    func sessionAgents(hostId: String) async throws -> [SessionAgentChoice] {
+        let agents = try await call { core in try core.sessionAgents(hostId: hostId) }
+        return agents.map { SessionAgentChoice(id: $0.agentId, name: $0.name) }
+    }
+
     func cachedSessions(hostId: String) async throws -> [SessionSummary] {
         let sessions = try await call { core in try core.cachedSessions(hostId: hostId) }
         return sessions.map(Self.map(session:))
