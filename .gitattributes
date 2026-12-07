@@ -40,3 +40,6 @@
 # Client-environment contract fixtures are byte-level input. Keep LF
 # on every OS so consumers normalize identically.
 contracts/client-environment/** text eol=lf
+
+# Unified diff context lines include a leading space, even when blank.
+deploy/mosquitto/patches/*.patch whitespace=-blank-at-eol,-space-before-tab

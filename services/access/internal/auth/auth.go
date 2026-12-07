@@ -496,7 +496,10 @@ func (s *Service) AuthenticateBroker(ctx context.Context, clientID, username, pa
 	case KindDevice:
 		if identity.SessionID != "" {
 			signedIn, err := s.AuthenticateDeviceToken(ctx, password)
-			if err != nil || signedIn.SessionID != identity.SessionID {
+			if err != nil {
+				return BrokerIdentity{}, err
+			}
+			if signedIn.SessionID != identity.SessionID {
 				return BrokerIdentity{}, ErrUnauthorized
 			}
 			identity.DeviceID = signedIn.DeviceID

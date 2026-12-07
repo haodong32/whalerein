@@ -727,6 +727,9 @@ func (c Config) Validate() error {
 		c.Line.HeartbeatInterval.D() <= 0 || c.Line.OperationTimeout.D() <= 0 {
 		problems = append(problems, "line durations must be positive")
 	}
+	if c.Line.PolicyTTL.D() < time.Second || c.Line.PolicyTTL.D() > 120*time.Second {
+		problems = append(problems, "line.policy_ttl must be between 1s and 120s")
+	}
 	if c.Line.HeartbeatInterval.D() >= c.Line.PolicyTTL.D() {
 		problems = append(problems, "line.heartbeat_interval must be shorter than line.policy_ttl")
 	}

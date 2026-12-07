@@ -137,20 +137,17 @@ func runExpirySweep(ctx context.Context, interval time.Duration, sweeps ...func(
 	}
 }
 
-// runLine keeps the broker policy validity window fresh and periodically
-// reconciles durable policy. A failed pass keeps the previous policy and the
-// broker fails closed when the validity window elapses.
+// runLine refreshes policy and reconciles grants in one pass. Preserve the
+// shorter configured interval now that both timers do the same work.
 func runLine(ctx context.Context, manager *line.Manager, cfg config.Config, logger *slog.Logger) error {
-	heartbeat := time.NewTicker(cfg.Line.HeartbeatInterval.D())
-	defer heartbeat.Stop()
-	reconcile := time.NewTicker(cfg.Line.ReconcileInterval.D())
-	defer reconcile.Stop()
+	ticker := time.NewTicker(min(cfg.Line.HeartbeatInterval.D(), cfg.Line.ReconcileInterval.D()))
+	defer ticker.Stop()
 	failures := 0
 	for {
 		select {
 		case <-ctx.Done():
 			return nil
-		case <-heartbeat.C:
+		case <-ticker.C:
 			if err := manager.Heartbeat(ctx); err != nil {
 				failures++
 				if failures == 1 || failures%20 == 0 {
@@ -159,9 +156,23 @@ func runLine(ctx context.Context, manager *line.Manager, cfg config.Config, logg
 			} else {
 				failures = 0
 			}
-		case <-reconcile.C:
-			if err := manager.Reconcile(ctx); err != nil {
-				logger.Warn("line policy reconcile failed", "error", err.Error())
+		}
+	}
+}
+
+// runManagedPolicies keeps grant projection off the global heartbeat loop.
+// Waiting for a Host acknowledgement must not prevent that Host from reconnecting.
+func runManagedPolicies(ctx context.Context, manager *line.Manager, interval time.Duration, logger *slog.Logger) {
+	defer manager.WaitManaged()
+	ticker := time.NewTicker(interval)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+			if err := manager.ReconcileManaged(ctx); err != nil {
+				logger.Warn("managed session policy reconcile failed", "error", err.Error())
 			}
 		}
 	}

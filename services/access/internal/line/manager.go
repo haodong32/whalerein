@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"log/slog"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -45,6 +46,8 @@ type Config struct {
 type SessionPolicy func(context.Context, string, string) policy.ManagedResult
 
 // Manager owns broker policy projection and reconciliation.
+type managedScope struct{ device, session string }
+
 type Manager struct {
 	sessionPolicy SessionPolicy
 	store         Store
@@ -59,6 +62,9 @@ type Manager struct {
 	appliedMu       sync.Mutex
 	applied         map[string]uint64
 	pairingPolicies chan string
+	managedMu       sync.Mutex
+	managedJobs     map[managedScope]bool
+	managedWork     sync.WaitGroup
 }
 
 // Dependencies wires a line manager.
@@ -104,6 +110,7 @@ func New(deps Dependencies) (*Manager, error) {
 		logger:          deps.Logger,
 		applied:         map[string]uint64{},
 		pairingPolicies: make(chan string, 32),
+		managedJobs:     make(map[managedScope]bool),
 	}, nil
 }
 
@@ -127,20 +134,52 @@ func (m *Manager) request(ctx context.Context, op string, fields ...string) (*br
 	return m.control.Request(requestCtx, op, fields)
 }
 
-// Reconcile applies the broker snapshot, refreshes the policy validity window
-// and projects current durable policy. It must succeed before external traffic
-// is admitted.
+func (m *Manager) snapshot(ctx context.Context, op string) (*broker.ControlReply, error) {
+	var snapshot *broker.ControlReply
+	var fields []string
+	var previous uint64
+	for {
+		page, err := m.request(ctx, op, fields...)
+		if err != nil {
+			return nil, fmt.Errorf("line: broker %s: %w", op, err)
+		}
+		if page.Epoch == "" {
+			return nil, errors.New("line: broker does not report a process epoch")
+		}
+		if snapshot == nil {
+			// Keep the first page's sequence as the lower boundary. Presence
+			// events observed after that boundary still win over snapshot rows.
+			snapshot = page
+			if m.sessionPolicy != nil && (page.Fields["session_capability"] != "1" ||
+				page.Fields["managed_policy_lease"] != "1") {
+				return nil, errors.New("line: broker does not support independent managed session policy leases")
+			}
+		} else {
+			if page.Epoch != snapshot.Epoch {
+				return nil, errors.New("line: broker epoch changed during snapshot")
+			}
+			snapshot.Clients = append(snapshot.Clients, page.Clients...)
+		}
+		cursor := page.Fields["before"]
+		if cursor == "" {
+			return snapshot, nil
+		}
+		next, err := strconv.ParseUint(cursor, 10, 64)
+		if err != nil || next == 0 || (previous != 0 && next >= previous) {
+			return nil, errors.New("line: broker snapshot did not advance")
+		}
+		previous = next
+		fields = []string{"before " + cursor}
+	}
+}
+
+// Reconcile verifies the broker epoch and durable grants before making the
+// line available. Managed sessions have their own policy leases.
 func (m *Manager) Reconcile(ctx context.Context) error {
-	snapshot, err := m.request(ctx, "snapshot")
+	snapshot, err := m.snapshot(ctx, "snapshot")
 	if err != nil {
 		m.metrics.AdmissionReconcileErrors.Inc()
-		return fmt.Errorf("line: broker snapshot: %w", err)
-	}
-	if m.sessionPolicy != nil && snapshot.Fields["session_capability"] != "1" {
-		return errors.New("line: broker does not support managed device sessions")
-	}
-	if snapshot.Epoch == "" {
-		return errors.New("line: broker does not report a process epoch")
+		return err
 	}
 	m.presence.SetBrokerEpoch(snapshot.Epoch)
 	m.presence.ApplySnapshot(snapshot.Clients, snapshot.Sequence)
@@ -166,45 +205,9 @@ func (m *Manager) Reconcile(ctx context.Context) error {
 		}
 	}
 	projected := 0
-	renewed := make(map[string]bool)
 	for _, client := range snapshot.Clients {
-		if client.Kind != policy.KindDevice || client.State != "connected" || client.DeviceID == "" {
-			continue
-		}
-		if client.SessionID != "" {
-			if m.sessionPolicy == nil {
-				return errors.New("line: managed connection without a session policy source")
-			}
-			result := m.sessionPolicy(ctx, client.SessionID, client.DeviceID)
-			switch result.Outcome {
-			case policy.ManagedAuthorized:
-			case policy.ManagedDenied:
-				if _, err := m.request(ctx, "session_absent", "session "+client.SessionID); err != nil {
-					return err
-				}
-				continue
-			case policy.ManagedUnavailable:
-				return fmt.Errorf("line: managed session authority unavailable: %s", result.Reason)
-			default:
-				return fmt.Errorf("line: unknown managed session outcome %q", result.Outcome)
-			}
-			connection := result.Connection
-			if connection.SessionID == "" {
-				return errors.New("line: authorized managed policy has no session identity")
-			}
-			if !renewed[client.SessionID] {
-				if _, err := m.request(ctx, "renew_session", "session "+client.SessionID,
-					fmt.Sprintf("session_revision %d", connection.SessionRevision),
-					fmt.Sprintf("deadline_ms %d", connection.SessionExpiresAt)); err != nil {
-					return err
-				}
-				renewed[client.SessionID] = true
-			}
-			if connection.Revision > client.Revision {
-				if _, err := m.request(ctx, "set", policy.ControlMessages(connection, client.ClientID, int(m.cfg.PolicyTTL.Milliseconds()))...); err != nil && !isNotConnected(err) {
-					return err
-				}
-			}
+		if client.Kind != policy.KindDevice || client.State != "connected" ||
+			client.DeviceID == "" || client.SessionID != "" {
 			continue
 		}
 		deviceGrants := grouped[client.DeviceID]
@@ -232,12 +235,88 @@ func (m *Manager) Reconcile(ctx context.Context) error {
 		m.recordApplied(client.DeviceID, connection.Revision)
 		projected++
 	}
-	if _, err := m.request(ctx, "ping", fmt.Sprintf("revision %d", revision), fmt.Sprintf("ttl %d", m.cfg.PolicyTTL.Milliseconds())); err != nil {
+	if _, err := m.request(ctx, "ping", "epoch "+snapshot.Epoch, fmt.Sprintf("revision %d", revision)); err != nil {
 		m.metrics.AdmissionReconcileErrors.Inc()
 		return fmt.Errorf("line: ping: %w", err)
 	}
 	m.logger.Info("line policy reconciled", "connected_devices", len(snapshot.Clients), "projected", projected, "revision", revision)
 	return nil
+}
+
+// ReconcileManaged schedules at most one renewal per managed session.
+// Slow policy reads cannot hold up another session's renewal or the next scan.
+func (m *Manager) ReconcileManaged(ctx context.Context) error {
+	if m.sessionPolicy == nil {
+		return nil
+	}
+	snapshot, err := m.snapshot(ctx, "managed_snapshot")
+	if err != nil {
+		return err
+	}
+	sessions := make(map[managedScope][]broker.SnapshotClient)
+	for _, client := range snapshot.Clients {
+		if client.Kind == policy.KindDevice && client.State == "connected" &&
+			client.DeviceID != "" && client.SessionID != "" {
+			key := managedScope{client.DeviceID, client.SessionID}
+			sessions[key] = append(sessions[key], client)
+		}
+	}
+	for key, clients := range sessions {
+		m.managedMu.Lock()
+		if ctx.Err() != nil || m.managedJobs[key] {
+			m.managedMu.Unlock()
+			continue
+		}
+		m.managedJobs[key] = true
+		m.managedMu.Unlock()
+		m.managedWork.Go(func() {
+			defer func() {
+				m.managedMu.Lock()
+				delete(m.managedJobs, key)
+				m.managedMu.Unlock()
+			}()
+			if err := m.reconcileManagedSession(ctx, key.device, key.session, clients); err != nil {
+				m.metrics.AdmissionReconcileErrors.Inc()
+				m.logger.Warn("managed session policy renewal failed", "error", err.Error())
+			}
+		})
+	}
+	return nil
+}
+
+// WaitManaged waits for in-flight renewals after the scan loop has stopped.
+func (m *Manager) WaitManaged() { m.managedWork.Wait() }
+
+func (m *Manager) reconcileManagedSession(ctx context.Context, deviceID, sessionID string, clients []broker.SnapshotClient) error {
+	projectionCtx, cancel := context.WithTimeout(ctx, m.cfg.Timeout)
+	decision := m.sessionPolicy(projectionCtx, sessionID, deviceID)
+	cancel()
+	connection := decision.Connection
+	authorized := decision.Outcome == policy.ManagedAuthorized && connection.Kind == policy.KindDevice &&
+		connection.SessionID == sessionID && connection.DeviceID == deviceID
+	var result error
+	for _, client := range clients {
+		ref := broker.ConnectionRef{Epoch: client.Epoch, ID: client.ConnID}
+		if !ref.Valid() {
+			result = errors.Join(result, errors.New("line: managed connection is missing a valid reference"))
+			continue
+		}
+		if !authorized {
+			// Reconnect must reauthenticate. A delayed reconcile decision must
+			// never close a replacement; durable logout has its own session fence.
+			_, err := m.request(ctx, "remove", "client "+client.ClientID, "ref "+ref.String(), "kick 1")
+			result = errors.Join(result, err)
+			continue
+		}
+		fields := append(policy.ControlMessages(connection, client.ClientID, int(m.cfg.PolicyTTL.Milliseconds())),
+			"ref "+ref.String(), "session "+connection.SessionID,
+			fmt.Sprintf("session_revision %d", connection.SessionRevision),
+			fmt.Sprintf("policy_sequence %d", client.PolicySequence),
+			fmt.Sprintf("deadline_ms %d", connection.SessionExpiresAt))
+		_, err := m.request(ctx, "set", fields...)
+		result = errors.Join(result, err)
+	}
+	return result
 }
 
 func (m *Manager) currentlyApplied(deviceID string, revision uint64) bool {
@@ -274,11 +353,7 @@ func (m *Manager) forget(deviceID string) {
 // the snapshot reconcile loop is stalled.
 func (m *Manager) Heartbeat(ctx context.Context) error {
 	m.presence.Sweep()
-	if m.sessionPolicy != nil {
-		return m.Reconcile(ctx)
-	}
-	_, err := m.request(ctx, "ping", "ttl "+fmt.Sprint(m.cfg.PolicyTTL.Milliseconds()))
-	return err
+	return m.Reconcile(ctx)
 }
 
 // ApplyPairing installs the confirmed grant into local admission before the

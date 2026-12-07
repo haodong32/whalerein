@@ -1,8 +1,7 @@
 # Builds the WhaleRein Mosquitto line image.
 #
 # Mosquitto is built from the pinned upstream release so the deployment can
-# carry the broker-local tick scheduling fix required by deferred CONNECT
-# authentication. The plugin is compiled against the matching headers. Only the
+# carry the broker-local fixes for deferred CONNECT and queued delivery. The plugin is compiled against the matching headers. Only the
 # broker, its libraries and the plugin are copied into the runtime image.
 # syntax=docker/dockerfile:1
 FROM alpine:3.24.4@sha256:f59abe656b692d901e184be3445e084786602108599d2a51d229c0f5a48c71bf AS build
@@ -20,6 +19,8 @@ RUN curl -fsSLo mosquitto.tar.gz \
 COPY deploy/mosquitto/patches /src/patches
 RUN cd "/src/mosquitto-${MOSQUITTO_VERSION}" && \
     patch -p0 < /src/patches/loop-tick-schedule.patch && \
+    patch -p1 < /src/patches/drop-denied-outgoing.patch && \
+    patch -p1 < /src/patches/deferred-auth-unavailable.patch && \
     make WITH_TLS=yes WITH_WEBSOCKETS=no WITH_DOCS=no WITH_HTTP_API=no && \
     make WITH_TLS=yes WITH_WEBSOCKETS=no WITH_DOCS=no WITH_HTTP_API=no install
 

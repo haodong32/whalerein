@@ -3,6 +3,7 @@ package line
 import (
 	"context"
 	"errors"
+	"fmt"
 	"io"
 	"log/slog"
 	"strings"
@@ -159,7 +160,7 @@ func newTestControl(t *testing.T, respond func(request recordedRequest) (extra s
 		if err != nil {
 			return err
 		}
-		if request.op == "snapshot" && !strings.Contains(extra, "epoch ") {
+		if (request.op == "snapshot" || request.op == "managed_snapshot") && !strings.Contains(extra, "epoch ") {
 			extra = "epoch test-broker-epoch\n" + extra
 		}
 		reply := "whalerein/1\nid " + request.id + "\nok\n" + extra
@@ -958,66 +959,167 @@ func TestScopedRevocationSwallowsAnUnreachableBrokerForAbsentScopes(t *testing.T
 	}
 }
 
-// A managed broker heartbeat verifies capability, renews a live session once
-// and removes a different session without replacing its ordinary Device ACLs.
-func TestManagedHeartbeatRefreshesOnlyCurrentSessionPolicies(t *testing.T) {
-	var capability bool
-	var projectionError error
+func TestManagedSessionDoesNotBlockGlobalHeartbeat(t *testing.T) {
 	control, recorded := newTestControl(t, func(request recordedRequest) (string, error) {
-		if request.op != "snapshot" {
+		if request.op == "snapshot" {
+			return "seq 50\nsession_capability 1\nmanaged_policy_lease 1\n" +
+				"client waiting device - d1 1 1 connected 50 1000 pending\n", nil
+		}
+		return "", nil
+	})
+	manager := newTestManager(t, &fakeStore{}, control, &fakeApplier{}, testPresence(t))
+	manager.SetSessionPolicy(func(context.Context, string, string) policy.ManagedResult {
+		return policy.ManagedUnavailableResult("Host acknowledgement pending")
+	})
+	if err := manager.Heartbeat(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	got := recorded.snapshot()
+	if len(got) != 2 || got[0].op != "snapshot" || got[1].op != "ping" {
+		t.Fatalf("global control operations = %+v", got)
+	}
+}
+
+func TestSlowManagedProjectionDoesNotBlockOtherScopes(t *testing.T) {
+	healthySet := make(chan struct{}, 1)
+	ping := make(chan struct{}, 1)
+	control, _ := newTestControl(t, func(request recordedRequest) (string, error) {
+		switch request.op {
+		case "snapshot":
+			return "seq 50\nsession_capability 1\nmanaged_policy_lease 1\n", nil
+		case "managed_snapshot":
+			if strings.Contains(strings.Join(request.fields, "\n"), "before 9") {
+				return "session_capability 1\nmanaged_policy_lease 1\nclient healthy device - d2 9 1 connected 50 1000 live\n", nil
+			}
+			var page strings.Builder
+			page.WriteString("session_capability 1\nmanaged_policy_lease 1\n")
+			for index := 1; index <= 8; index++ {
+				fmt.Fprintf(&page, "client waiting%d device - d1 %d 1 connected 50 1000 pending%d\n",
+					index, index, index)
+			}
+			page.WriteString("before 9\n")
+			return page.String(), nil
+		case "set":
+			healthySet <- struct{}{}
+		case "ping":
+			ping <- struct{}{}
+		}
+		return "", nil
+	})
+	manager := newTestManager(t, &fakeStore{}, control, &fakeApplier{}, testPresence(t))
+	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+	defer cancel()
+	pending := make(chan struct{}, 8)
+	release := make(chan struct{})
+	manager.SetSessionPolicy(func(ctx context.Context, session, device string) policy.ManagedResult {
+		if strings.HasPrefix(session, "pending") {
+			pending <- struct{}{}
+			select {
+			case <-ctx.Done():
+			case <-release:
+			}
+			return policy.ManagedUnavailableResult("Host acknowledgement pending")
+		}
+		return policy.ManagedAuthorizedResult(policy.Connection{Kind: policy.KindDevice, DeviceID: device,
+			SessionID: session, SessionRevision: 1, SessionExpiresAt: 2000, Revision: 1})
+	})
+	defer func() { cancel(); manager.WaitManaged() }()
+	if err := manager.ReconcileManaged(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if ctx.Err() != nil {
+		t.Fatal("the scan waited for the slow workers")
+	}
+	for range 8 {
+		select {
+		case <-pending:
+		case <-ctx.Done():
+			t.Fatal("a slow scope did not start")
+		}
+	}
+	select {
+	case <-healthySet:
+	case <-ctx.Done():
+		t.Fatal("healthy policy on the second page was blocked by slow sessions")
+	}
+	if err := manager.Heartbeat(ctx); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-ping:
+	default:
+		t.Fatal("line heartbeat did not complete")
+	}
+	close(release)
+}
+
+func TestManagedReconcileIsolatesPendingSessionsAndFencesConnection(t *testing.T) {
+	var capability bool
+	var recovered bool
+	control, recorded := newTestControl(t, func(request recordedRequest) (string, error) {
+		if request.op != "snapshot" && request.op != "managed_snapshot" {
 			return "", nil
 		}
 		if !capability {
-			return "seq 50\n", nil
+			return "seq 50\nsession_capability 1\n", nil
 		}
-		return "seq 50\nsession_capability 1\n" +
-			"client whalerein-session-old device - d1 1 1 connected 50 1000 old\n" +
-			"client whalerein-session-new device - d1 2 1 connected 50 1000 new\n" +
-			"client whalerein-session-new-watch device - d1 3 2 connected 50 1000 new\n", nil
+		pending := "client waiting device - d1 2 1 connected 50 1000 pending\n"
+		if recovered {
+			pending = "client waiting device - d1 4 1 connected 50 1000 pending\n"
+		}
+		return "seq 50\nsession_capability 1\nmanaged_policy_lease 1\n" +
+			"client ended device - d1 1 1 connected 50 1000 old\n" + pending +
+			"client healthy device - d1 3 2 connected 50 1000 new\n", nil
 	})
 	manager := newTestManager(t, &fakeStore{}, control, &fakeApplier{}, testPresence(t))
 	manager.SetSessionPolicy(func(_ context.Context, id, deviceID string) policy.ManagedResult {
-		if deviceID != "d1" {
-			t.Fatal("wrong Device identity")
-		}
-		if projectionError != nil {
-			return policy.ManagedUnavailableResult(projectionError.Error())
-		}
-		if id == "old" {
+		switch id {
+		case "old":
 			return policy.ManagedDeniedResult("session is not current")
+		case "pending":
+			if !recovered {
+				return policy.ManagedUnavailableResult("Host acknowledgement pending")
+			}
 		}
 		return policy.ManagedAuthorizedResult(policy.Connection{Kind: policy.KindDevice, DeviceID: deviceID,
 			SessionID: id, SessionRevision: 3, SessionExpiresAt: 2000, Revision: 2})
 	})
 	ctx := context.Background()
 	if err := manager.Heartbeat(ctx); err == nil || len(recorded.snapshot()) != 1 {
-		t.Fatalf("missing capability should be fail-closed: %+v %v", recorded.snapshot(), err)
+		t.Fatalf("missing lease capability must fail closed: %+v %v", recorded.snapshot(), err)
 	}
 	capability = true
-	projectionError = errors.New("no current regional state")
-	if err := manager.Heartbeat(ctx); err == nil || !strings.Contains(err.Error(), projectionError.Error()) ||
-		len(recorded.snapshot()) != 2 {
-		t.Fatalf("failed projection must not refresh the policy: %+v %v", recorded.snapshot(), err)
-	}
-	projectionError = nil
-	if err := manager.Heartbeat(ctx); err != nil {
+	if err := manager.ReconcileManaged(ctx); err != nil {
 		t.Fatal(err)
 	}
-	got := recorded.from(2)
-	want := []string{"snapshot", "session_absent", "renew_session", "set", "ping"}
-	if len(got) != len(want) {
+	manager.WaitManaged()
+	got := recorded.from(1)
+	if len(got) != 4 || got[0].op != "managed_snapshot" {
 		t.Fatalf("operations = %+v", got)
 	}
-	for i, op := range want {
-		if got[i].op != op {
-			t.Fatalf("operation %d = %s, want %s", i, got[i].op, op)
+	requireRequest := func(requests []recordedRequest, op, fields string) {
+		t.Helper()
+		for _, request := range requests {
+			if request.op == op && strings.Contains(strings.Join(request.fields, "\n"), fields) {
+				return
+			}
 		}
+		t.Fatalf("missing %s with %q in %+v", op, fields, requests)
 	}
-	if !strings.Contains(strings.Join(got[1].fields, "\n"), "session old") ||
-		!strings.Contains(strings.Join(got[2].fields, "\n"), "session new\nsession_revision 3\ndeadline_ms 2000") ||
-		!strings.Contains(strings.Join(got[3].fields, "\n"), "client whalerein-session-new\n") {
-		t.Fatalf("unexpected policy scope: %+v", got)
+	requireRequest(got, "remove", "client ended\nref test-broker-epoch:1\nkick 1")
+	requireRequest(got, "remove", "client waiting\nref test-broker-epoch:2\nkick 1")
+	requireRequest(got, "set", "ref test-broker-epoch:3\nsession new\nsession_revision 3\npolicy_sequence 0\ndeadline_ms 2000")
+
+	recovered = true
+	if err := manager.ReconcileManaged(ctx); err != nil {
+		t.Fatal(err)
 	}
+	manager.WaitManaged()
+	got = recorded.from(5)
+	if len(got) != 4 {
+		t.Fatalf("recovered operations = %+v", got)
+	}
+	requireRequest(got, "set", "ref test-broker-epoch:4\nsession pending")
 }
 
 // External mode cannot start without the managed broker policy publisher: a

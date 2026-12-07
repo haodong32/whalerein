@@ -33,16 +33,17 @@ type ControlReply struct {
 
 // SnapshotClient is one broker connection at the snapshot boundary.
 type SnapshotClient struct {
-	SessionID string
-	ClientID  string
-	Kind      string
-	HostID    string
-	DeviceID  string
-	ConnID    uint64
-	Revision  uint64
-	State     string
-	Sequence  uint64
-	Connected int64
+	SessionID      string
+	ClientID       string
+	Kind           string
+	HostID         string
+	DeviceID       string
+	ConnID         uint64
+	Revision       uint64
+	PolicySequence uint64
+	State          string
+	Sequence       uint64
+	Connected      int64
 	// Epoch is the broker-process epoch of this connection; with ConnID it
 	// forms the Broker-issued connection reference.
 	Epoch string
@@ -215,6 +216,9 @@ func (c *Control) handleReply(payload []byte) {
 				client.Epoch = ref.Epoch
 				client.ConnID = ref.ID
 			}
+		}
+		if len(parts) > 11 {
+			client.PolicySequence, _ = strconv.ParseUint(parts[11], 10, 64)
 		}
 		if client.Epoch == "" {
 			client.Epoch = reply.Epoch

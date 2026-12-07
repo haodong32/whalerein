@@ -6,6 +6,7 @@
 
 struct wclient *clients;
 static struct wclient *client_buckets[CLIENT_BUCKETS];
+static struct wclient *managed_buckets[CLIENT_BUCKETS];
 
 static size_t client_bucket(const char *client_id)
 {
@@ -40,6 +41,36 @@ void client_add_locked(struct wclient *client)
 	client_buckets[bucket] = client;
 }
 
+struct wclient *managed_find_locked(uint64_t conn_id)
+{
+	struct wclient *client;
+	for (client = managed_buckets[conn_id % CLIENT_BUCKETS]; client; client = client->managed_next) {
+		if (client->conn_id == conn_id) {
+			return client;
+		}
+	}
+	return NULL;
+}
+
+void managed_add_locked(struct wclient *client)
+{
+	struct wclient **bucket = &managed_buckets[client->conn_id % CLIENT_BUCKETS];
+	client->managed_next = *bucket;
+	*bucket = client;
+}
+
+void managed_remove_locked(struct wclient *client)
+{
+	struct wclient **bucket = &managed_buckets[client->conn_id % CLIENT_BUCKETS];
+	while (*bucket && *bucket != client) {
+		bucket = &(*bucket)->managed_next;
+	}
+	if (*bucket) {
+		*bucket = client->managed_next;
+	}
+	client->managed_next = NULL;
+}
+
 void clear_parsed_acls(struct acl_entry *entries, size_t count)
 {
 	size_t i;
@@ -66,6 +97,7 @@ void client_remove_locked(struct wclient **link)
 	while (*bucket_link != client) {
 		bucket_link = &(*bucket_link)->bucket_next;
 	}
+	managed_remove_locked(client);
 	*bucket_link = client->bucket_next;
 	*link = client->next;
 	client_clear_acls(client);
