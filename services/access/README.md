@@ -265,6 +265,17 @@ defaults and must be replaced for a shared deployment.
 
 ### Node metrics
 
+Set `WHALEREIN_INTERNAL_ADDR` to a literal loopback address with a port, such as
+`127.0.0.1:9080`, to provide Prometheus `GET /metrics` on a dedicated listener.
+Requests on this listener need no bearer token. The application listener removes
+its legacy authenticated metrics route when the dedicated listener is enabled.
+The broker callback listener and token are configured separately.
+
+Hosted deployments can set `WHALEREIN_RELEASE_VERSION` and
+`WHALEREIN_RELEASE_RING` for the `whalerein_access_info` gauge. The dedicated
+listener also reports broker-derived online Hosts, live MQTT connections, HTTP
+response counts by method, route and status, and latency in seconds.
+
 The Access metrics endpoint exports bounded operational signals, including
 `access_control_last_success_unix_seconds` for Central control freshness and
 `access_route_attach_total{outcome}` / `access_route_close_total{outcome}` for
@@ -311,7 +322,7 @@ Endpoints:
 ```text
 GET    /healthz     process liveness, always 200 while serving
 GET    /readyz      database ping plus write probe and established MQTT session
-GET    /metrics     Prometheus text exposition (admin bearer)
+GET    /metrics     Legacy Prometheus exposition (admin bearer; dedicated listener disables this route)
 POST   /v1/pairing/invitations
 POST   /v1/pairing/claims
 GET    /v1/hosts
@@ -577,7 +588,7 @@ is stored verbatim while the row has not expired. A late result may still advanc
 - `/readyz`: database ping plus an established, subscribed MQTT session; when
   temporary storage is enabled it also requires a writable quota directory and
   free space above the configured reserve.
-- `/metrics` requires the Access admin bearer and exposes `http_request_duration_ms`, `http_request_errors_total{code}`,
+- The legacy application `/metrics` route requires the Access admin bearer and exposes `http_request_duration_ms`, `http_request_errors_total{code}`,
   `host_request_duration_ms`, `host_request_errors_total`,
   `mqtt_route_errors_total`, `event_route_dropped_total`, `connected_hosts`,
   `connected_devices`, `revocation_latency_ms`,
@@ -627,8 +638,7 @@ environment flags or host service setup are needed. See the
 [integration guide](../../tests/integration/README.md).
 
 Production TLS listeners, reverse-proxy ALPN and live broker administration
-require deployment smoke tests. Package and FakeDSH integration results do not
-establish those behaviors; see [testing policy](../../docs/testing.md).
+require deployment smoke tests in the target environment; see [testing policy](../../docs/testing.md).
 
 ### Request and revocation diagnostics
 

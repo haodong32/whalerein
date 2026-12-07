@@ -430,12 +430,18 @@ impl From<crate::security::SecretError> for CoreError {
 impl From<CacheError> for CoreError {
     fn from(error: CacheError) -> Self {
         if matches!(error, CacheError::HistoryBudget) {
-            return Self::Api {
-                code: Some(ErrorCode::PayloadTooLarge),
-                message: error.to_string(),
-            };
+            return Self::payload_too_large(error.to_string());
         }
         Self::Cache(error.to_string())
+    }
+}
+
+impl CoreError {
+    pub fn payload_too_large(message: impl Into<String>) -> Self {
+        Self::Api {
+            code: Some(ErrorCode::PayloadTooLarge),
+            message: message.into(),
+        }
     }
 }
 

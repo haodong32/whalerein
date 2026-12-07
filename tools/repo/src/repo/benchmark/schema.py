@@ -561,15 +561,12 @@ def source_sizes(scenario):
     return [len(chunk.encode()) for chunk in scenario["workload"]["updates"]]
 
 
-def observed_extra_rtt(probe):
-    return median(probe["host_broker_ms"]) - median(probe["reference_ms"])
-
-
-def network_probe_matches(probe, expected):
-    return abs(observed_extra_rtt(probe) - expected) <= max(10, expected * 0.10)
-
-
 def link_probe_matches(probe, network):
+    """Check both routes against the same unshaped reference.
+
+    A healthy shaped route alone cannot detect a fixture that applied
+    latency to the other route as well.
+    """
     reference = median(probe["reference_ms"])
     for link in ("host", "client"):
         shaped = link in shaped_links(network)

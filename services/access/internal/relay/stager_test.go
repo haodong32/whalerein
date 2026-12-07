@@ -49,6 +49,12 @@ type stagerPayloads struct {
 
 func (p *stagerPayloads) Reserve(_ context.Context, input payload.ReserveInput) (payload.Object, error) {
 	p.inputs = append(p.inputs, input)
+	// The real payload service admits exactly one parent identity
+	// (payload.validateReserve); encode that contract here so a stager that
+	// supplies two parents cannot pass through this seam.
+	if count := boolInt(input.RequestID != "") + boolInt(input.MessageID != "") + boolInt(input.EventID != ""); count != 1 {
+		return payload.Object{}, payload.ErrInvalid
+	}
 	if p.reserveErr != nil {
 		return payload.Object{}, p.reserveErr
 	}
@@ -95,6 +101,13 @@ func (p *stagerPayloads) Open(context.Context, payload.Ref) (io.ReadCloser, payl
 	return io.NopCloser(strings.NewReader("body")), payload.Object{}, nil
 }
 
+func boolInt(value bool) int {
+	if value {
+		return 1
+	}
+	return 0
+}
+
 func stagerFixture(t *testing.T) (*Stager, *stagerStore, *stagerPayloads) {
 	t.Helper()
 	request := store.Request{
@@ -138,6 +151,11 @@ func TestStagerStagesRequestWithDurableScope(t *testing.T) {
 		t.Fatal("reserve not called")
 	}
 	input := payloads.inputs[0]
+	// One parent identity only: the real payload service rejects a reservation
+	// that names both a request and a message (payload.validateReserve).
+	if input.MessageID != "" {
+		t.Fatalf("request staging carried a second parent identity: %+v", input)
+	}
 	if input.AppSession != "s1" || input.RequestID != "r1" || input.ChannelID != "c1" ||
 		input.GrantGeneration == nil || *input.GrantGeneration != 7 || !input.ParentDeadline.Equal(storeRequestDeadline()) {
 		t.Fatalf("staged scope = %+v", input)
@@ -367,5 +385,27 @@ func TestNewStagerValidatesEnabledConfiguration(t *testing.T) {
 	}
 	if _, err := NewStagerWithBackend(state, NewAccessHTTPBackend(payloads), StagerConfig{Enabled: true, NodeID: "n", Retention: time.Hour, OwnerID: "owner"}); err != nil {
 		t.Fatal(err)
+	}
+}
+
+func TestStagerMapsS3ReserveRefusalToTheMessageBudget(t *testing.T) {
+	state := &stagerStore{grant: store.AdmissionGrant{
+		HostID: "h1", DeviceID: "d1", Active: true,
+		GrantGeneration: 7, RevocationGeneration: 3, DeviceRevocationGeneration: 2,
+	}}
+	backend := &fakeBackend{mode: BackendS3, reserveErr: ErrQuota}
+	service, err := NewStagerWithBackend(state, backend, StagerConfig{
+		Enabled: true, Backend: string(BackendS3), NodeID: "node-1", Retention: time.Hour,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	service.now = func() time.Time { return time.UnixMilli(1_700_000_000_000) }
+	_, err = service.Stage(context.Background(), broker.StageRequest{
+		HostID: "h1", DeviceID: "d1", ChannelID: "c1", MessageID: "event-1",
+		Purpose: whalereinv1.PayloadPurpose_PAYLOAD_PURPOSE_EVENT, Ciphertext: []byte("sealed event"),
+	})
+	if !errors.Is(err, broker.ErrMessageBudget) {
+		t.Fatalf("s3 quota refusal = %v, want ErrMessageBudget", err)
 	}
 }

@@ -5,7 +5,7 @@ package acceptance
 import (
 	"bytes"
 	"context"
-	"crypto/rand"
+	"crypto/ed25519"
 	"crypto/sha256"
 	"database/sql"
 	"encoding/json"
@@ -16,7 +16,7 @@ import (
 
 	whalereinv1 "github.com/whalerein/whalerein/proto/v1/bindings/go"
 	"github.com/whalerein/whalerein/services/access/pkg/identity"
-	"google.golang.org/protobuf/proto"
+	"github.com/whalerein/whalerein/services/access/pkg/identity/testfixture"
 )
 
 // TestCoordinatedCutoverPreservesRetainedState is the V06/AC-15 fixture. It
@@ -44,10 +44,9 @@ func TestCoordinatedCutoverPreservesRetainedState(t *testing.T) {
 	uncertainCommand := uniqueID("cutover-uncertain-command")
 	uncertainRequest := uniqueID("cutover-uncertain-request")
 
-	hostPin := make([]byte, identity.PublicKeySize)
-	if _, err := rand.Read(hostPin); err != nil {
-		t.Fatalf("generate retained host pin: %v", err)
-	}
+	signingKey := newHostSigningKey(t)
+	signingPublicKey := signingKey.Public().(ed25519.PublicKey)
+	hostPin := identity.PublicKey(signingPublicKey, testfixture.PQKey(signingPublicKey))
 	invitationHash := sha256.Sum256([]byte(invitation))
 	snapshotPath := filepath.Join(t.TempDir(), "cutover-snapshot.db")
 	s.withStoppedDatabase(t, func(db *sql.DB) {
@@ -114,12 +113,9 @@ func TestCoordinatedCutoverPreservesRetainedState(t *testing.T) {
 	})
 
 	t.Run("Host pin is retained and not replaced by the new artifact", func(t *testing.T) {
-		replacement := make([]byte, identity.PublicKeySize)
-		if _, err := rand.Read(replacement); err != nil {
-			t.Fatalf("generate replacement pin: %v", err)
-		}
-		retainedHostReady(t, runtime, host, hostID, replacement)
-		retainedHostReady(t, runtime, host, hostID, hostPin)
+		replacement := newHostSigningKey(t)
+		runtime.publishHostResult(t, host, hostID, hostReadyResult(t, hostID, replacement))
+		runtime.publishHostResult(t, host, hostID, hostReadyResult(t, hostID, signingKey))
 		waitFor(t, 20*time.Second, "rebuilt Host presence", func() bool {
 			status, body := runtime.request(t, http.MethodGet, "/v1/hosts", token, nil)
 			if status != http.StatusOK {
@@ -294,29 +290,5 @@ func TestCoordinatedCutoverPreservesRetainedState(t *testing.T) {
 		if !delivered {
 			t.Fatal("cutover runtime never forwarded the fresh version-one positive control")
 		}
-	})
-}
-
-// retainedHostReady publishes the documented HostReady handshake from the new
-// Host artifact with the given packed hybrid authorization key.
-func retainedHostReady(t *testing.T, runtime *restoredRuntime, host *mqttClient, hostID string, authorizationKey []byte) {
-	t.Helper()
-	ed25519, pq := identity.Split(authorizationKey)
-	ready, err := proto.Marshal(&whalereinv1.HostReady{
-		HostId:                   hostID,
-		IdentityEd25519PublicKey: ed25519,
-		IdentityPqPublicKey:      pq,
-		Receive:                  acceptanceAdvertisement(1),
-		RelayVersion:             relayEpochV6,
-	})
-	if err != nil {
-		t.Fatalf("encode retained HostReady: %v", err)
-	}
-	runtime.publishHostResult(t, host, hostID, &whalereinv1.HostResult{
-		Status:            whalereinv1.OnlineStatus_succeeded,
-		ResultBody:        ready,
-		CompletedAtUnixMs: time.Now().UnixMilli(),
-		ProtocolVersion:   1,
-		RelayVersion:      relayEpochV6,
 	})
 }

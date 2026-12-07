@@ -15,16 +15,27 @@ after(async () => {
   await harness?.close();
 });
 
+async function fixturePage(t, options) {
+  const { context, page } = await openPage(harness.browser, options);
+  t.after(async () => {
+    try {
+      await harness.coverage?.collect(page);
+    } finally {
+      await context.close();
+    }
+  });
+  return page;
+}
+
 async function windowTest(
   t,
   { route = '/settings', colorScheme = 'light', owner, scenario, debug, pairing } = {}
 ) {
-  const { context, page } = await openPage(harness.browser, {
+  const page = await fixturePage(t, {
     colorScheme,
     viewport: { width: 520, height: 544 },
     permissions: ['clipboard-read', 'clipboard-write']
   });
-  t.after(() => context.close());
   const params = new URLSearchParams();
   if (scenario) params.set('scenario', scenario);
   if (owner) params.set('owner', owner);
@@ -433,4 +444,284 @@ test('Pairing exposes verified FINISH for local owner approval', async (t) => {
   await request.getByRole('button', { name: 'Approve', exact: true }).click();
   await waitForCall(page, 'decide_pairing', { claimId: 'claim-1', approve: true });
   await expect(page.locator('main')).toHaveAttribute('data-phase', 'paired');
+});
+
+test('Native Hub bridge projects wire snapshots and keeps RPC identities intact', async (t) => {
+  const page = await fixturePage(t);
+  // Load just the real bridge with a Tauri IPC double. The ordinary UI
+  // fixtures deliberately bypass this boundary with a mock HubBridge.
+  await page.route('**/bridge-contract', (route) =>
+    route.fulfill({ contentType: 'text/html', body: '' })
+  );
+  await page.goto(harness.baseURL + '/bridge-contract');
+  const result = await page.evaluate(async (moduleUrl) => {
+    const source = { id: 'source-1', remoteEnabled: true, appServer: { state: 'ready' } };
+    const replies = {
+      runtime_snapshot: {
+        schema_version: 2,
+        schemaVersion: 1,
+        cloud: { state: 'ready' },
+        sources: [null, {}, { name: 'Example source', state: 'attached' }],
+        channels: [null, {}, { id: 'channel-1', state: 'open' }],
+        watches: [null, {}, { id: 'watch-1', state: 'active', replacements: 3 }],
+        recent_errors: [null, {}, { trace_id: 'trace-1', layer: 'unknown-kind' }]
+      },
+      owner_snapshot: {
+        clients: [
+          { device_id: 'invalid id' },
+          { device_id: 'device-1', agents: [{ agent_id: 'agent-1' }, { agent_id: 'invalid id' }] }
+        ],
+        paired_devices: [{ device_id: 'device-1', connected: true }, { device_id: null }],
+        pairing_requests: [
+          { claim_id: 'claim-1', device_id: 'device-2', key_fingerprint: 'aa:bb:cc' },
+          { claim_id: 'claim-2', device_id: 'device-2', key_fingerprint: 'invalid' }
+        ]
+      },
+      owner_agent_incarnation: { current_instance_id: 'instance-1', started_at_unix_ms: 42 },
+      diagnostics_endpoint: { endpoint: '[::1]:31234' },
+      service_settings: { mode: 'standalone', standaloneRelay: 'relay.example.invalid:8080' },
+      sign_in_status: { state: 'waiting', url: 'https://example.invalid/login' },
+      list_sources: [null, {}, source],
+      apply_dsh_app_server: { sources: [source], restartRequired: true },
+      connect_codex: { state: 'connected', sources: [source] },
+      set_source_remote_enabled: [source],
+      begin_standalone_pairing: { invitation: 'fixture id', expiresAtUnixMs: 42 },
+      pairing_status: { state: 'waiting' },
+      confirm_native: true,
+      export_diagnostics: true
+    };
+    const invocations = [];
+    const listeners = [];
+    window.__TAURI_INTERNALS__ = {
+      transformCallback(callback) {
+        listeners.push(callback);
+        return listeners.length;
+      },
+      async invoke(command, args) {
+        invocations.push([command, args]);
+        if (command === 'plugin:event|listen') return listeners.length;
+        return replies[command];
+      }
+    };
+    const { bridge } = await import(moduleUrl);
+    const selected = [];
+    await bridge.onConnectCodex((payload) => selected.push(payload));
+    let refreshes = 0;
+    await bridge.onStateChanged(() => refreshes++);
+    for (const payload of [null, '', 'x'.repeat(257), 'source-1']) listeners[0]({ payload });
+    listeners[1]({});
+
+    const snapshot = await bridge.runtimeSnapshot();
+    const owner = await bridge.ownerSnapshot();
+    const incarnation = await bridge.ownerAgentIncarnation('agent-1');
+    const diagnostics = await bridge.diagnosticsEndpoint();
+    const settings = await bridge.serviceSettings();
+    const signIn = await bridge.signInStatus();
+    const sources = await bridge.listSources();
+    const setup = await bridge.applyDshAppServer('source-1');
+    const codex = await bridge.connectCodex('source-1');
+    const shared = await bridge.setSourceRemoteEnabled('source-1', true);
+    const invitation = await bridge.beginStandalonePairing();
+    const pairing = await bridge.pairingStatus();
+    await bridge.disconnectDevice('device-1');
+    await bridge.revokeDevice('device-1');
+    await bridge.decidePairing('claim-1', true);
+    await bridge.switchServiceMode('cloud', 'production');
+    await bridge.setStandaloneRelay('relay.example.invalid:8080');
+    await bridge.beginCloudSignIn();
+    await bridge.cancelCloudSignIn();
+    await bridge.signOutCloud();
+    const confirmed = await bridge.confirmNative('Fixture', 'Confirm fixture request');
+    await bridge.openAdvancedWindow();
+    const exported = await bridge.exportDiagnostics();
+    await bridge.openLogsFolder();
+    await bridge.openExternalUrl('https://example.invalid/');
+    await bridge.restartCodexClient('source-1', 'cli');
+    await bridge.cancelStandalonePairing();
+    await bridge.openPairingWindow();
+    await bridge.closeWindow();
+    return {
+      snapshot,
+      owner,
+      incarnation,
+      diagnostics,
+      settings,
+      signIn,
+      sources,
+      setup,
+      codex,
+      shared,
+      invitation,
+      pairing,
+      confirmed,
+      exported,
+      selected,
+      refreshes,
+      invocations
+    };
+  }, '/' + harness.bridgeModule);
+
+  assert.equal(result.snapshot.schemaVersion, 2);
+  assert.deepEqual(
+    result.snapshot.sources.map((item) => item.label),
+    ['Example source']
+  );
+  assert.deepEqual(
+    result.snapshot.channels.map((item) => item.id),
+    ['channel-1']
+  );
+  assert.deepEqual(
+    result.snapshot.watches.map((item) => item.replacements),
+    [3]
+  );
+  assert.deepEqual(
+    result.snapshot.recentErrors.map((item) => item.layer),
+    ['other']
+  );
+  assert.deepEqual(
+    result.owner.clients.map((item) => item.deviceId),
+    ['device-1']
+  );
+  assert.deepEqual(result.owner.clients[0].agents, [{ agentId: 'agent-1', name: 'Unnamed Agent' }]);
+  assert.deepEqual(
+    result.owner.pairedDevices.map((item) => item.connected),
+    [true]
+  );
+  assert.deepEqual(
+    result.owner.pairingRequests.map((item) => item.claimId),
+    ['claim-1']
+  );
+  assert.equal(result.incarnation.currentInstanceId, 'instance-1');
+  assert.equal(result.diagnostics.endpoint, '[::1]:31234');
+  assert.equal(result.settings.standaloneRelay, 'relay.example.invalid:8080');
+  assert.equal(result.signIn.url, 'https://example.invalid/login');
+  assert.deepEqual(
+    result.sources.map((item) => item.appServer.state),
+    ['ready']
+  );
+  assert.deepEqual(result.setup, { sources: result.sources, restartRequired: true });
+  assert.deepEqual(result.codex, { state: 'connected', sources: result.sources });
+  assert.deepEqual(result.shared, result.sources);
+  assert.equal(result.invitation.invitation, 'fixtureid');
+  assert.equal(result.pairing.state, 'waiting');
+  assert.equal(result.confirmed, true);
+  assert.equal(result.exported, true);
+  assert.deepEqual(result.selected, ['source-1']);
+  assert.equal(result.refreshes, 1);
+  assert.deepEqual(result.invocations.slice(-17), [
+    ['disconnect_device', { deviceId: 'device-1' }],
+    ['revoke_device', { deviceId: 'device-1' }],
+    ['decide_pairing', { claimId: 'claim-1', approve: true }],
+    ['switch_service_mode', { mode: 'cloud', cloudEnvironment: 'production' }],
+    ['set_standalone_relay', { address: 'relay.example.invalid:8080' }],
+    ['begin_cloud_sign_in', {}],
+    ['cancel_cloud_sign_in', {}],
+    ['sign_out_cloud', {}],
+    ['confirm_native', { title: 'Fixture', message: 'Confirm fixture request' }],
+    ['open_advanced_window', {}],
+    ['export_diagnostics', {}],
+    ['open_logs_folder', {}],
+    ['open_external_url', { url: 'https://example.invalid/' }],
+    ['restart_codex_client', { id: 'source-1', client: 'cli' }],
+    ['cancel_standalone_pairing', {}],
+    ['open_pairing_window', {}],
+    ['close_window', { label: 'settings' }]
+  ]);
+});
+
+test('An expired pairing invitation can be replaced and cancelled with the keyboard', async (t) => {
+  const page = await windowTest(t, { route: '/pairing', pairing: 'expired' });
+  await expect(page.getByText('Invitation expired', { exact: true })).toBeVisible();
+  await button(page, 'Create a new invitation').click();
+  await expect(button(page, 'Cancel pairing')).toBeVisible();
+  assert.equal((await calls(page, 'begin_standalone_pairing')).length, 2);
+  await page.evaluate(() => window.__whaleReinHubMock.setNativeConfirmation(true));
+  await page.keyboard.press('Escape');
+  await expect.poll(async () => (await calls(page, 'cancel_standalone_pairing')).length).toBe(1);
+  await waitForCall(page, 'close_window', { label: 'pairing' });
+});
+
+test('Pairing shows a recoverable error when the Host loses connectivity', async (t) => {
+  const page = await windowTest(t, { route: '/pairing', scenario: 'network-error' });
+  await expect(page.getByText("Standalone pairing couldn't start", { exact: true })).toBeVisible();
+  await page.evaluate(() => window.__whaleReinHubMock.setNetwork('ok'));
+  await button(page, 'Try again').click();
+  await expect(button(page, 'Cancel pairing')).toBeVisible();
+  await page.evaluate(() => window.__whaleReinHubMock.setNetwork('error'));
+  await expect(page.getByText('Pairing stopped', { exact: true })).toBeVisible();
+  await page.keyboard.press('Escape');
+  assert.equal((await calls(page, 'cancel_standalone_pairing')).length, 0);
+  await waitForCall(page, 'close_window', { label: 'pairing' });
+});
+
+test('test_native_browser_settings_persist', async (t) => {
+  const page = await windowTest(t, { route: '/advanced', scenario: 'standalone' });
+  const relay = page.getByLabel('Relay address');
+  await relay.fill('relay.example.test:7443');
+  await button(page, 'Apply').click();
+  await waitForCall(page, 'set_standalone_relay', { address: 'relay.example.test:7443' });
+  await expect(button(page, 'Apply')).toBeDisabled();
+
+  // Reopen the settings view so it reads the saved value from the bridge.
+  await page.evaluate(() => {
+    window.location.hash = '#/settings';
+  });
+  await button(page, 'Advanced').click();
+  await expect(relay).toHaveValue('relay.example.test:7443');
+  await expect(page.locator('input[type="password"]')).toHaveCount(0);
+});
+
+test('test_native_browser_bad_draft_is_read_only', async (t) => {
+  const page = await windowTest(t, {
+    route: '/advanced',
+    scenario: 'standalone',
+    owner: 'devices'
+  });
+  const relay = page.getByLabel('Relay address');
+  await expect(relay).toHaveValue('relay.example.test:1883');
+  await relay.fill('invalid relay draft');
+  await button(page, 'Apply').click();
+  await expect(page.getByRole('alert')).toContainText('Enter a valid relay address.');
+  await page.evaluate(() => {
+    window.location.hash = '#/settings';
+  });
+  await expect(page.getByText('Work phone', { exact: true })).toBeVisible();
+  await button(page, 'Advanced').click();
+  await expect(relay).toHaveValue('relay.example.test:1883');
+  assert.equal((await calls(page, 'revoke_device')).length, 0);
+});
+
+test('test_native_settings_advanced_fields_and_network_failure_copy', async (t) => {
+  const settings = await windowTest(t, { route: '/advanced', scenario: 'standalone' });
+  await expect(settings.getByLabel('Relay address')).toHaveValue('relay.example.test:1883');
+  await expect(settings.getByRole('region', { name: 'Diagnostics' })).toBeVisible();
+  const pairing = await windowTest(t, { route: '/pairing', scenario: 'network-error' });
+  await expect(pairing.getByText("Standalone pairing couldn't start")).toBeVisible();
+  await expect(pairing.locator('main')).not.toContainText(/Bearer\s+|token=/i);
+  await pairing.evaluate(() => window.__whaleReinHubMock.setNetwork('ok'));
+  await button(pairing, 'Try again').click();
+  await expect(button(pairing, 'Cancel pairing')).toBeVisible();
+});
+
+test('test_native_settings_narrow_theme_and_keyboard', async (t) => {
+  for (const colorScheme of ['light', 'dark']) {
+    const page = await windowTest(t, { scenario: 'standalone', owner: 'devices', colorScheme });
+    await page.setViewportSize({ width: 390, height: 820 });
+    const revoke = button(page, 'Revoke access for Work phone');
+    await expect(revoke).toBeVisible();
+    assert.equal(await page.evaluate(() => document.documentElement.scrollWidth), 390);
+    assert.equal(
+      await page.locator('html').evaluate((node) => getComputedStyle(node).colorScheme),
+      colorScheme
+    );
+    await page.evaluate(() => window.__whaleReinHubMock.setNativeConfirmation(false));
+    await revoke.focus();
+    await page.keyboard.press('Enter');
+    await waitForCall(page, 'confirm_native', {
+      title: 'Revoke device access?',
+      message: 'Work phone must pair again before it can reconnect.'
+    });
+    assert.equal((await calls(page, 'revoke_device')).length, 0);
+    await expect(revoke).toBeFocused();
+  }
 });

@@ -7,7 +7,7 @@ The stack runs the real components over loopback on one macOS host:
 - A node-local Access SQLite database in the disposable run directory.
 - Mosquitto 2.1.4 with the repository broker plugin in a disposable Docker
   container (the pinned `whalerein-mosquitto:local` image).
-- The repository FakeDSH fixture and the real Host plugin runtime (Node.js).
+- The Rust relay Host and pinned DSH with the shipped App Server bundle.
 
 Commands:
 
@@ -31,7 +31,6 @@ import hashlib
 import hmac
 import json
 import os
-import queue
 import shlex
 import shutil
 import signal
@@ -43,10 +42,15 @@ import time
 import urllib.error
 import urllib.request
 import uuid
+from contextlib import ExitStack
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(ROOT / "tests" / "integration"))
+from native_app_server import BUNDLE, app_server
+from native_fixture_control import OwnerControl, source_control
+
 DATA_DIR = ROOT / ".data" / "ios-stack"
 BIN_DIR = DATA_DIR / "bin"
 CURRENT_DIR = DATA_DIR / "current"
@@ -54,6 +58,9 @@ RUN_MARKER_ARG = "--ios-stack-run"
 
 ACCESS_BIN = BIN_DIR / "whalerein-access"
 ACCESS_SOURCE = "services/access/cmd/server"
+HOST_BIN = ROOT / "target/debug/examples/relay_host"
+NATIVE_TOOLS = ROOT / "tests/integration/native"
+DSH_BIN = NATIVE_TOOLS / "node_modules/.bin/dsh"
 
 MOSQUITTO_IMAGE = os.environ.get("WHALEREIN_IOS_BROKER_IMAGE", "whalerein-mosquitto:local")
 MOSQUITTO_DOCKERFILE = ROOT / "deploy" / "docker" / "mosquitto.Dockerfile"
@@ -67,7 +74,6 @@ LABEL_RUN = "com.whalerein.ios-stack.run"
 LABEL_WORKTREE = "com.whalerein.ios-stack.worktree"
 
 SCHEMA = "whalerein/ios-stack/v1"
-FIXTURE_SESSION_ID = "session-ios-1"
 INITIAL_TRANSCRIPT = ("fixture output", "fixture output")
 STREAM_PREVIEW_TEXT = "x"
 STREAM_FINAL_TEXT = "xy"
@@ -245,14 +251,13 @@ class Child:
         *,
         env: dict[str, str],
         log_path: Path,
-        control: bool = False,
+        quiet_stdout: bool = False,
+        cwd: Path = ROOT,
     ):
         self.name = name
         self.argv = argv
-        self.control = control
         self.log_path = log_path
         self._log = None
-        self._lines: queue.Queue | None = None
         materialized = [str(value) for value in argv]
         materialized[0] = shutil.which(materialized[0]) or materialized[0]
         self.argv = materialized
@@ -261,65 +266,22 @@ class Child:
             "a",
             encoding="utf-8",
         )
-        stdout = subprocess.PIPE if control else self._log
+        stdout = subprocess.DEVNULL if quiet_stdout else self._log
         self.process = subprocess.Popen(
             self.argv,
-            cwd=str(ROOT),
+            cwd=str(cwd),
             env=env,
-            stdin=subprocess.PIPE if control else subprocess.DEVNULL,
+            stdin=subprocess.DEVNULL,
             stdout=stdout,
             stderr=self._log,
             text=True,
             start_new_session=True,
             bufsize=1,
         )
-        if control:
-            self._lines = queue.Queue()
-            self._reader = threading.Thread(target=self._read_lines, daemon=True)
-            self._reader.start()
-
-    def _read_lines(self) -> None:
-        assert self.process.stdout is not None
-        for line in self.process.stdout:
-            stripped = line.strip()
-            if not stripped:
-                continue
-            try:
-                value = json.loads(stripped)
-            except ValueError:
-                self._lines.put({"error": "non-json fixture output"})
-                continue
-            self._lines.put(value)
+        self.child = self.process
 
     def alive(self) -> bool:
         return self.process.poll() is None
-
-    def call(self, method: str, timeout: float = CONTROL_TIMEOUT, **fields):
-        if not self.control or self._lines is None or self.process.stdin is None:
-            raise StackError("internal", f"{self.name} is not a control process")
-        if not self.alive():
-            raise StackError("process_exited", f"{self.name} exited before control {method}")
-        identity = uuid.uuid4().hex
-        payload = json.dumps({"id": identity, "method": method, **fields}) + "\n"
-        self.process.stdin.write(payload)
-        self.process.stdin.flush()
-        deadline = time.monotonic() + timeout
-        while True:
-            remaining = deadline - time.monotonic()
-            if remaining <= 0:
-                raise StackError("timeout", f"{self.name} control {method} timed out")
-            try:
-                value = self._lines.get(timeout=remaining)
-            except queue.Empty as error:
-                raise StackError("timeout", f"{self.name} control {method} timed out") from error
-            if "error" in value:
-                raise StackError(
-                    "fixture_control_failed",
-                    f"{self.name} control {method} failed: {value.get('error')}",
-                )
-            if value.get("id") != identity:
-                continue
-            return value.get("value")
 
     def close(self, grace: float = 8.0) -> None:
         try:
@@ -369,11 +331,16 @@ class Supervisor:
         self.last_approval: dict | None = None
         self.access: Child | None = None
         self.dsh: Child | None = None
+        self.source = ExitStack()
+        self.native_session = None
+        self.session_id = None
+        self.owner_thread: threading.Thread | None = None
+        self.owner_dir = directory / "owner"
+        self.owner = OwnerControl(self.owner_dir)
         self.plugin: Child | None = None
         self.ready = False
         self.stopping = threading.Event()
         self.lock = threading.RLock()
-        self.startup_error: str | None = None
         self.state: dict | None = None
 
     # ---- configuration and secrets -------------------------------------
@@ -388,6 +355,7 @@ class Supervisor:
         for name in (
             "admin-token",
             "host-token",
+            "host-key",
             "broker-password",
             "internal-token",
             "control-token",
@@ -564,70 +532,78 @@ plugin_opt_policy_ttl_ms 15000
             raise StackError("access_failed", f"{error.message}: {self.access.tail()}") from error
         log_line(self.directory, "access ready")
 
-    def _fixture_environment(self) -> dict[str, str]:
-        return {
-            **os.environ,
-            "WHALEREIN_DSH_SOCKET": str(self.directory / "dsh.sock"),
-            "WHALEREIN_MQTT_URL": f"mqtt://127.0.0.1:{self.ports['mqtt']}",
-            "WHALEREIN_HOST_ID": self.host_id,
-            "WHALEREIN_HOST_TOKEN": self.secrets["host-token"],
-            "WHALEREIN_STATE_DIR": str(self.directory / "plugin"),
-            "WHALEREIN_ALLOW_INSECURE_MQTT": "1",
-            "WHALEREIN_LOG_LEVEL": "warn",
-        }
-
     def start_fixture(self) -> None:
-        socket_path = self.directory / "dsh.sock"
-        try:
-            socket_path.unlink()
-        except FileNotFoundError:
-            pass
-        self.dsh = Child(
-            "dsh",
-            [
-                "node",
-                str(ROOT / "tests/integration/fixtures/dsh.mjs"),
-                RUN_MARKER_ARG,
-                self.run_id,
-                "--ios-stack-state",
-                str(self.directory),
-            ],
-            env=self._fixture_environment(),
-            log_path=self.directory / "dsh.log",
-            control=True,
+        def launch(argv, cwd, environment):
+            child = Child("dsh", argv, cwd=cwd, env={**os.environ, **environment},
+                          log_path=self.directory / "dsh.log", quiet_stdout=True)
+            self.dsh = child
+            self._write_pids()
+            return child
+
+        work = (self.directory / "source").resolve()
+        start, _, self.source_request, self.model, self.runtime = self.source.enter_context(
+            app_server(work, executable=DSH_BIN, control_probe=True, approval_probe={}, process_factory=launch)
         )
-        self._write_pids()
-        wait_until("FakeDSH control socket", socket_path.exists, READY_TIMEOUT, child=self.dsh.process)
-        self.dsh.call("create_session", session_id=FIXTURE_SESSION_ID)
+        self.source.enter_context(start())
+        self.native_session = self.source_request("session.create", cwd=str(work))["session_id"]
         for _ in INITIAL_TRANSCRIPT:
-            self.dsh.call("emit", session_id=FIXTURE_SESSION_ID)
-        log_line(self.directory, "fixture session seeded")
+            self._source_control("emit")
+        log_line(self.directory, "native fixture session seeded")
+
+    def _source_control(self, method):
+        return source_control(self.runtime, method, session_id=self.native_session)
+
+    def _native_call(self, method, **fields):
+        return self.source_request(method, session_id=self.native_session, **fields)
 
     def start_plugin(self) -> None:
+        self.owner_dir.mkdir(mode=0o700)
         self.plugin = Child(
             "plugin",
-            [
-                "node",
-                str(ROOT / "tests/integration/fixtures/plugin.mjs"),
-                RUN_MARKER_ARG,
-                self.run_id,
-                "--ios-stack-state",
-                str(self.directory),
-            ],
-            env=self._fixture_environment(),
+            [str(HOST_BIN), "--invitations=0", RUN_MARKER_ARG, self.run_id],
+            env={
+                **os.environ,
+                "DSH_APP_SERVER_RUN_DIR": self.runtime,
+                "WHALEREIN_DSH_HOME": str((self.directory / "source/dsh-home").resolve()),
+                "WHALEREIN_DSH_BUNDLE": str(BUNDLE),
+                "WHALEREIN_HUB_HOST_ID": self.host_id,
+                "WHALEREIN_HUB_HOST_KEY_HEX": self.secrets["host-key"],
+                "WHALEREIN_HUB_DISPLAY_NAME": "WhaleRein iOS fixture",
+                "WHALEREIN_HUB_STATE_DIR": str(self.directory / "plugin"),
+                "WHALEREIN_HUB_MQTT": f"127.0.0.1:{self.ports['mqtt']}",
+                "WHALEREIN_HUB_MQTT_PASSWORD": self.secrets["host-token"],
+                "WHALEREIN_HUB_ACCESS": f"http://127.0.0.1:{self.ports['access']}",
+                "WHALEREIN_HUB_INVITATION_DIR": str(self.owner_dir),
+                "WHALEREIN_HUB_FIXTURE_OWNER_DIR": str(self.owner_dir),
+            },
             log_path=self.directory / "plugin.log",
         )
         self._write_pids()
-        log_path = self.directory / "plugin.log"
+        wait_until(
+            "Rust Host readiness",
+            lambda: "RELAY_READY=1" in self.plugin.log_path.read_text(encoding="utf-8"),
+            PLUGIN_READY_TIMEOUT,
+            child=self.plugin.process,
+        )
+        self.session_id = self.owner.call("resolve_session", native_id=self.native_session)["session_id"]
+        self.owner_thread = threading.Thread(target=self._approve_fixture_pairings, daemon=True)
+        self.owner_thread.start()
+        log_line(self.directory, "Rust Host ready")
 
-        def ready() -> bool:
-            return "plugin ready" in log_path.read_text(encoding="utf-8", errors="replace")
-
-        try:
-            wait_until("Host plugin readiness", ready, PLUGIN_READY_TIMEOUT, child=self.plugin.process)
-        except StackError as error:
-            raise StackError("host_failed", f"{error.message}: {self.plugin.tail()}") from error
-        log_line(self.directory, "host plugin ready")
+    def _approve_fixture_pairings(self) -> None:
+        # The disposable loopback stack owns both the invitation and the
+        # approval mailbox. Keep the owner decision off the simulator API.
+        decided = set()
+        while not self.stopping.wait(0.15) and self.plugin.alive():
+            try:
+                current = self.owner.call("snapshot")["pairing_requests"]
+                pending = {claim["claim_id"] for claim in current}
+                for claim_id in pending - decided:
+                    self.owner.call("decide", claim_id=claim_id, approve=True)
+                decided = pending
+            except (OSError, RuntimeError, TimeoutError):
+                if not self.stopping.is_set():
+                    log_line(self.directory, "fixture owner decision unavailable")
 
     # ---- invitation and contract ---------------------------------------
 
@@ -638,29 +614,8 @@ plugin_opt_policy_ttl_ms 15000
         except (urllib.error.URLError, OSError, ValueError):
             return 0
 
-    def _post_invitation(self) -> dict:
-        body = json.dumps({"hostId": self.host_id}).encode("utf-8")
-        request = urllib.request.Request(
-            f"http://127.0.0.1:{self.ports['access']}/v1/pairing/invitations",
-            data=body,
-            headers={
-                "Content-Type": "application/json",
-                "Authorization": "Bearer " + self.secrets["admin-token"],
-            },
-        )
-        try:
-            with urllib.request.urlopen(request, timeout=10) as response:
-                return json.load(response)
-        except urllib.error.HTTPError as error:
-            raise StackError(
-                "invitation_failed",
-                f"Access rejected the invitation with HTTP {error.code}",
-            ) from error
-        except (urllib.error.URLError, OSError, ValueError) as error:
-            raise StackError("invitation_failed", "Access invitation request failed") from error
-
     def create_invitation(self) -> None:
-        value = self._post_invitation()
+        value = self.owner.call("invite")
         uri = value.get("pairingUri")
         if not uri:
             raise StackError("invitation_failed", "Access returned no pairing URI")
@@ -786,7 +741,7 @@ plugin_opt_policy_ttl_ms 15000
             "control_url": f"http://127.0.0.1:{self.control_port}",
             "control_token": self.secrets["control-token"],
             "host_id": self.host_id,
-            "session_id": FIXTURE_SESSION_ID,
+            "session_id": self.session_id,
             "expected_transcript": list(self.expected),
             "expected_transcript_detail": expected,
             "expected_message_count": len(self.expected),
@@ -812,7 +767,7 @@ plugin_opt_policy_ttl_ms 15000
             "known_limitations": [
                 "Loopback plaintext HTTP and MQTT only; no TLS listener.",
                 "Docker Desktop (or host-gateway support) is required for the pinned broker image.",
-                "The fixture is FakeDSH, not real DSH; it does not certify native persistence.",
+                "The DSH profile uses a deterministic local provider and disposable state.",
                 "Only one ios-stack instance is active at a time.",
                 "A physical device cannot reach this host loopback stack.",
             ],
@@ -897,23 +852,18 @@ plugin_opt_policy_ttl_ms 15000
         fixture = None
         if self.dsh is not None and self.dsh.alive():
             try:
-                snapshot = self.dsh.call("snapshot", session_id=FIXTURE_SESSION_ID)
-                fixture = {
-                    "running": bool(snapshot.get("summary", {}).get("running")),
-                    "history_events": len(snapshot.get("events", [])),
-                }
-            except StackError as error:
-                fixture = {"error": error.code}
+                fixture = self._source_control("snapshot")
+                fixture["running"] = bool(self._native_call("session.state")["state"]["running"])
+            except (OSError, RuntimeError, subprocess.SubprocessError):
+                fixture = {"error": "fixture_control_failed"}
         pending_approval = None
         if self.last_approval and self.dsh is not None and self.dsh.alive():
             try:
-                current = self.dsh.call(
-                    "approval", approval_id=self.last_approval["approval_id"]
-                )
-            except StackError:
-                current = None
-            if current is not None and current.get("state") == "pending":
-                pending_approval = self.last_approval
+                approvals = self._native_call("approval.list")["items"]
+                if any(item["approval_id"] == self.last_approval["approval_id"] for item in approvals):
+                    pending_approval = self.last_approval
+            except (OSError, RuntimeError, subprocess.SubprocessError):
+                pass
         broker = container_info(MOSQUITTO_CONTAINER)
         containers = {"broker": None if broker is None else broker["state"].get("Status")}
         artifacts = {} if broker is None else {"broker": broker["image"]}
@@ -929,7 +879,7 @@ plugin_opt_policy_ttl_ms 15000
             "mqtt_url": f"mqtt://127.0.0.1:{self.ports.get('mqtt')}",
             "control_url": f"http://127.0.0.1:{self.control_port}",
             "host_id": self.host_id,
-            "session_id": FIXTURE_SESSION_ID,
+            "session_id": self.session_id,
             "teardown_marker": self.run_id,
             "processes": {
                 "access": bool(self.access and self.access.alive()),
@@ -949,52 +899,48 @@ plugin_opt_policy_ttl_ms 15000
     def seed_event(self, kind: str) -> dict:
         if self.dsh is None:
             raise StackError("not_ready", "the fixture is not running")
-        session = FIXTURE_SESSION_ID
         result: dict = {"kind": kind}
         if kind == "output":
-            value = self.dsh.call("emit", session_id=session)
-            self.expected.append("fixture output")
+            result["seq"] = self._source_control("emit")["seq"]
             result["appended_message"] = "fixture output"
-            result["seq"] = value.get("seq") if isinstance(value, dict) else None
-        elif kind == "stream":
-            self.dsh.call("preview_start", session_id=session)
-            self.dsh.call("preview_chunk", session_id=session)
-            # Hold the provisional preview long enough for a live watch to
-            # observe it before the committed final message arrives.
-            try:
-                preview_pause_ms = int(os.environ.get("WHALEREIN_IOS_STACK_PREVIEW_PAUSE_MS", "600"))
-            except ValueError:
-                preview_pause_ms = 600
-            time.sleep(max(0, min(preview_pause_ms, 5000)) / 1000)
-            self.dsh.call("preview_final", session_id=session)
-            self.expected.append(STREAM_FINAL_TEXT)
-            result["appended_message"] = STREAM_FINAL_TEXT
-            result["preview_text"] = STREAM_PREVIEW_TEXT
-        elif kind == "preview":
-            # Split streaming: emit the provisional preview only, so a test can
-            # observe it before the committed final message exists.
-            self.dsh.call("preview_start", session_id=session)
-            self.dsh.call("preview_chunk", session_id=session)
-            result["preview_text"] = STREAM_PREVIEW_TEXT
-        elif kind == "final":
-            self.dsh.call("preview_final", session_id=session)
-            self.expected.append(STREAM_FINAL_TEXT)
-            result["appended_message"] = STREAM_FINAL_TEXT
+            self.expected.append("fixture output")
+        elif kind in {"stream", "preview", "final"}:
+            if kind != "final":
+                self._source_control("preview")
+                result["preview_text"] = STREAM_PREVIEW_TEXT
+            if kind == "stream":
+                try:
+                    pause = int(os.environ.get("WHALEREIN_IOS_STACK_PREVIEW_PAUSE_MS", "600"))
+                except ValueError:
+                    pause = 600
+                time.sleep(max(0, min(pause, 5000)) / 1000)
+            if kind != "preview":
+                self._source_control("final")
+                self.expected.append(STREAM_FINAL_TEXT)
+                result["appended_message"] = STREAM_FINAL_TEXT
         elif kind == "approval":
-            value = self.dsh.call("request_approval", session_id=session)
-            approval = {
-                "approval_id": value.get("approvalId"),
-                "version": value.get("version"),
-                "tool_name": value.get("toolName"),
-                "expires_at_unix_ms": value.get("expiresAt"),
+            self._make_idle()
+            self.model.plan("tool")
+            self._native_call("session.send", content="Synthetic simulator approval")
+            items = []
+            def approval_pending():
+                items[:] = self._native_call("approval.list")["items"]
+                return len(items) == 1
+            wait_until("native approval", approval_pending, CONTROL_TIMEOUT, child=self.dsh.process)
+            item = items[0]
+            self.last_approval = {
+                "approval_id": item["approval_id"], "version": item["version"],
+                "tool_name": item["tool_name"], "expires_at_unix_ms": item["expires_at_unix_ms"],
             }
-            self.last_approval = approval
-            result["approval"] = approval
+            result["approval"] = self.last_approval
         elif kind == "running":
-            self.dsh.call("running", session_id=session)
+            self._make_idle()
+            self.model.plan(hold=True, hold_before_output=True, hold_timeout=120)
+            self._native_call("session.send", content="Synthetic simulator running turn")
+            wait_until("native running state", self._is_running, CONTROL_TIMEOUT, child=self.dsh.process)
             result["session_running"] = True
         elif kind == "idle":
-            self.dsh.call("idle", session_id=session)
+            self._make_idle()
             result["session_running"] = False
         else:
             raise StackError("invalid_argument", f"unknown seed event {kind}")
@@ -1002,6 +948,15 @@ plugin_opt_policy_ttl_ms 15000
         result["expected_transcript"] = list(self.expected)
         log_line(self.directory, f"seed event {kind}")
         return result
+
+    def _is_running(self):
+        return bool(self._native_call("session.state")["state"]["running"])
+
+    def _make_idle(self):
+        if self._is_running():
+            self._native_call("session.cancel")
+            self.model.release.set()
+            wait_until("native idle state", lambda: not self._is_running(), CONTROL_TIMEOUT, child=self.dsh.process)
 
     def refresh_invitation(self) -> dict:
         self.create_invitation()
@@ -1064,6 +1019,9 @@ plugin_opt_policy_ttl_ms 15000
 
     def shutdown(self) -> dict:
         errors: list[str] = []
+        self.stopping.set()
+        if self.owner_thread is not None:
+            self.owner_thread.join(timeout=2)
         if self.http_server is not None:
             try:
                 self.http_server.shutdown()
@@ -1072,13 +1030,17 @@ plugin_opt_policy_ttl_ms 15000
                 errors.append(f"http control: {error}")
             self.http_server = None
         removed: list[str] = []
-        for child in (self.plugin, self.dsh, self.access):
+        for child in (self.plugin, self.access):
             if child is None:
                 continue
             try:
                 child.close()
             except OSError as error:
                 errors.append(f"{child.name}: {error}")
+        try:
+            self.source.close()
+        except OSError:
+            errors.append("DSH fixture cleanup failed")
         for name in (MOSQUITTO_CONTAINER, LEGACY_POSTGRES_CONTAINER):
             try:
                 if remove_owned_container(name, self.run_id):
@@ -1209,7 +1171,6 @@ def supervise(directory: Path) -> int:
     try:
         supervisor.start()
     except Exception as error:  # noqa: BLE001 - startup must always clean up
-        supervisor.startup_error = str(error)
         message = error.message if isinstance(error, StackError) else str(error)
         code = error.code if isinstance(error, StackError) else "internal"
         atomic_write_json(
@@ -1338,6 +1299,7 @@ def find_owned_pids(directory: Path, run_id: str | None) -> list[int]:
             f"{RUN_MARKER_ARG} {run_id}" if run_id else "",
             f"--ios-stack-state {directory}",
             f"--config {directory / 'access.yaml'}",
+            f"--patch {directory / 'source/app-server.yml'}",
         ]
         if any(marker and marker in command for marker in markers):
             found.append(pid)
@@ -1362,6 +1324,7 @@ def cleanup_run(directory: Path, state: dict | None = None) -> dict:
         f"{RUN_MARKER_ARG} {run_id}" if run_id else "",
         f"--ios-stack-state {directory}",
         f"--config {directory / 'access.yaml'}",
+        f"--patch {directory / 'source/app-server.yml'}",
     ]
     supervisor_pid = pids.get("supervisor")
     starts = pids.get("starts", {})
@@ -1428,8 +1391,10 @@ def ensure_access_binary() -> None:
 def ensure_dependencies() -> None:
     if shutil.which("docker") is None:
         raise StackError("missing_command", "docker is required for Mosquitto")
-    if shutil.which("node") is None:
-        raise StackError("missing_command", "node is required for the fixture Host")
+    if shutil.which("node") is None or shutil.which("npm") is None:
+        raise StackError("missing_command", "Node and npm are required for the pinned DSH fixture")
+    run(["npm", "ci", "--prefix", str(NATIVE_TOOLS), "--ignore-scripts", "--no-audit", "--no-fund"], timeout=300)
+    run(["cargo", "build", "-p", "whalerein-hub-dsh", "--example", "relay_host"], timeout=900)
     if docker("info", timeout=30, check=False).returncode != 0:
         raise StackError("docker_unavailable", "the Docker engine is not reachable")
     if docker("image", "inspect", MOSQUITTO_IMAGE, check=False).returncode != 0:
@@ -1697,7 +1662,7 @@ def build_parser() -> argparse.ArgumentParser:
     add_state(seed)
     seed.add_argument(
         "kind",
-        choices=["output", "stream", "approval", "running", "idle"],
+        choices=["output", "stream", "preview", "final", "approval", "running", "idle"],
         help="fixture event to produce",
     )
     seed.set_defaults(handler=cmd_seed)

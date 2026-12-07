@@ -49,6 +49,8 @@ impl From<HubError> for CommandError {
             Store(error) if error.is_busy() => {
                 ("busy", Some("The Hub database is busy. Try again."))
             }
+            SourceResponseTooLarge => ("payload_too_large", None),
+            SourceUnauthorized => ("forbidden", None),
             Store(_) | Io(_) | Adapter(_) => {
                 ("internal", Some("The Hub could not complete the request."))
             }
@@ -916,15 +918,26 @@ pub async fn begin_standalone_pairing<R: tauri::Runtime>(
     app: tauri::AppHandle<R>,
     state: State<'_, AppState>,
 ) -> Result<PairingView, CommandError> {
+    let access = std::env::var("WHALEREIN_HUB_ACCESS")
+        .ok()
+        .map(|url| (url, std::env::var("WHALEREIN_HUB_HOST_ID").ok()));
+    begin_pairing(app, state, access).await
+}
+
+async fn begin_pairing<R: tauri::Runtime>(
+    app: tauri::AppHandle<R>,
+    state: State<'_, AppState>,
+    access: Option<(String, Option<String>)>,
+) -> Result<PairingView, CommandError> {
     let hub = state.hub()?;
     let status = hub.service_status();
     if status.mode != Some(whalerein_hub::ServiceMode::Standalone) {
         return Err("Standalone pairing requires Standalone mode".into());
     }
-    if let Ok(access_url) = std::env::var("WHALEREIN_HUB_ACCESS") {
+    if let Some((access_url, host_id)) = access {
         state.runtime()?.router()?;
-        let host_id = std::env::var("WHALEREIN_HUB_HOST_ID")
-            .map_err(|_| "WHALEREIN_HUB_HOST_ID is required for Access pairing".to_string())?;
+        let host_id = host_id
+            .ok_or_else(|| "WHALEREIN_HUB_HOST_ID is required for Access pairing".to_string())?;
         let identity = state
             .identity()
             .ok_or_else(|| "the Host identity is unavailable".to_string())?;
@@ -1672,6 +1685,8 @@ mod command_tests {
                 HubError::Io(std::io::Error::other("private details")),
                 "internal",
             ),
+            (HubError::SourceResponseTooLarge, "payload_too_large"),
+            (HubError::SourceUnauthorized, "forbidden"),
         ];
         for (error, code) in cases {
             let view = CommandError::from(error);
@@ -1814,13 +1829,14 @@ mod command_tests {
         status: &'static str,
         body: &'static str,
     ) -> (String, tokio::task::JoinHandle<()>) {
-        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+        use tokio::io::AsyncWriteExt as _;
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap();
         let task = tokio::spawn(async move {
             let (mut stream, _) = listener.accept().await.unwrap();
-            let mut buffer = [0u8; 4096];
-            let _ = stream.read(&mut buffer).await;
+            crate::test_support::http::read_http_request(&mut stream)
+                .await
+                .expect("complete request");
             let response = format!(
                 "HTTP/1.1 {status}\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
                 body.len()
@@ -1845,16 +1861,13 @@ mod command_tests {
             r#"{"token":"t","hostId":"access-host","pairingUri":"whalerein://pair?invitation=abc","expiresAtUnixMs":9999999999999}"#,
         )
         .await;
-        {
-            let _guard = crate::test_support::env_lock();
-            std::env::set_var("WHALEREIN_HUB_ACCESS", &origin);
-            std::env::set_var("WHALEREIN_HUB_HOST_ID", "access-host");
-        }
-        let view = super::begin_standalone_pairing(app.handle(), state.clone())
-            .await
-            .expect("access invitation");
-        std::env::remove_var("WHALEREIN_HUB_ACCESS");
-        std::env::remove_var("WHALEREIN_HUB_HOST_ID");
+        let view = super::begin_pairing(
+            app.handle(),
+            state.clone(),
+            Some((origin, Some("access-host".into()))),
+        )
+        .await
+        .expect("access invitation");
         assert_eq!(view.invitation, "whalerein://pair?invitation=abc");
         assert_eq!(view.expires_at_unix_ms, Some(9999999999999));
         assert_eq!(
@@ -1876,31 +1889,28 @@ mod command_tests {
             .reconfigure(crate::test_support::INSTALLATION, None, Some("127.0.0.1:1"))
             .await
             .unwrap();
-        {
-            let _guard = crate::test_support::env_lock();
-            std::env::set_var("WHALEREIN_HUB_ACCESS", "http://127.0.0.1:1");
-        }
-        let error = super::begin_standalone_pairing(app.handle(), state.clone())
-            .await
-            .map(|_| ())
-            .expect_err("missing host id");
+        let error = super::begin_pairing(
+            app.handle(),
+            state.clone(),
+            Some(("http://127.0.0.1:1".into(), None)),
+        )
+        .await
+        .map(|_| ())
+        .expect_err("missing host id");
         assert_eq!(
             error.message,
             "WHALEREIN_HUB_HOST_ID is required for Access pairing"
         );
 
         let (origin, server) = access_server("500 Internal Server Error", "{}").await;
-        {
-            let _guard = crate::test_support::env_lock();
-            std::env::set_var("WHALEREIN_HUB_ACCESS", &origin);
-            std::env::set_var("WHALEREIN_HUB_HOST_ID", "access-host");
-        }
-        let error = super::begin_standalone_pairing(app.handle(), state)
-            .await
-            .map(|_| ())
-            .expect_err("access rejected");
-        std::env::remove_var("WHALEREIN_HUB_ACCESS");
-        std::env::remove_var("WHALEREIN_HUB_HOST_ID");
+        let error = super::begin_pairing(
+            app.handle(),
+            state,
+            Some((origin, Some("access-host".into()))),
+        )
+        .await
+        .map(|_| ())
+        .expect_err("access rejected");
         assert_eq!(error.code, "unavailable");
         assert_eq!(
             error.message,
@@ -1915,7 +1925,7 @@ mod command_tests {
         let state = app.state();
         assert_eq!(super::pairing_status(state.clone()).state, "idle");
 
-        let view = super::begin_standalone_pairing(app.handle(), state.clone())
+        let view = super::begin_pairing(app.handle(), state.clone(), None)
             .await
             .expect("pairing invitation");
         assert!(view.invitation.starts_with("whalerein://pair?invitation="));

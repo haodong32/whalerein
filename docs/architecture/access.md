@@ -528,7 +528,12 @@ delivery decisions never call Access. Presence comes from ordered broker
 connection notifications plus a sequence-bounded snapshot carrying the broker
 epoch, with HostReady as the readiness gate. A device Will is not a presence or
 revocation source. Active disconnect uses the private
-`$CONTROL/whalerein/v1` interface. See [Mosquitto line](mosquitto.md).
+`$CONTROL/whalerein/v1` interface. The line heartbeat verifies the broker snapshot and durable
+grants independently of managed session projection. A managed session whose
+authority is pending cannot renew its connection lease and is disconnected
+by its exact broker reference. An affected Host can reconnect on the healthy
+line to receive pending authority; the device then authenticates again.
+See [Mosquitto line](mosquitto.md).
 
 Standalone connection-test clients use username `probe:<host_id>` and a random client ID
 `whalerein-probe-<32 lowercase hex digits>`. Access validates the same provisioning

@@ -1045,6 +1045,7 @@ async fn create_session_rejects_empty_ids_and_native_failures() {
     let error = connection
         .create_session(whalerein_hub::CreateRequest {
             request_id: "create-1".into(),
+            preferred_session: None,
             cwd: None,
             workspace: None,
             preset: Some("careful".into()),
@@ -1062,6 +1063,7 @@ async fn create_session_rejects_empty_ids_and_native_failures() {
     let error = connection
         .create_session(whalerein_hub::CreateRequest {
             request_id: "create-2".into(),
+            preferred_session: None,
             cwd: Some("/tmp/project".into()),
             workspace: None,
             preset: None,
@@ -1609,6 +1611,7 @@ async fn managed_attach_launches_reuses_and_reports_an_isolated_store() {
         .connection
         .create_session(whalerein_hub::CreateRequest {
             request_id: "managed-create".into(),
+            preferred_session: None,
             cwd: Some("/tmp/project".into()),
             workspace: None,
             preset: None,

@@ -114,8 +114,9 @@ def prepared_workspace(tmp_path, monkeypatch):
         "fixture",
     )
 
-    def prepare(context, docker, requirements):
-        assert requirements == ("access", "broker-plugin", "node-dependencies", "cli")
+    def prepare(context, docker, requirements, *, native):
+        assert native is True
+        assert requirements == ("access", "broker-plugin", "node-dependencies", "cli", "dsh-host")
         if docker.missing_buildx:
             raise VerificationError("docker-unavailable", 3)
         if docker.build_code:

@@ -19,14 +19,14 @@ struct SessionSwitcherContent: View {
             .modifier(SwitcherListStyle(style: style))
             .refreshable {
                 await actions.refresh()
-                await loadManagementSupport()
+                await loadSwitcherMetadata()
             }
             .task(id: models.hosts.selectedHostId) {
                 if models.hosts.loadState == .idle || models.sessions.loadState == .idle {
                     await actions.refresh()
                 }
                 guard !Task.isCancelled else { return }
-                await loadManagementSupport()
+                await loadSwitcherMetadata()
             }
             .sheet(item: $managementSheet) { sheet in
                 Group {
@@ -77,9 +77,12 @@ struct SessionSwitcherContent: View {
         .listSectionSpacing(.compact)
     }
 
-    private func loadManagementSupport() async {
+    private func loadSwitcherMetadata() async {
         guard let host = models.currentHost else { return }
+        let sessionList = models.sessions
+        async let agents: Void = sessionList.loadAgents(hostId: host.hostId)
         await models.management.loadCreateSupport(hostId: host.hostId)
+        await agents
     }
     // MARK: - Sessions
 
@@ -198,6 +201,8 @@ struct SessionSwitcherContent: View {
     private func row(for session: SessionSummary) -> some View {
         let hostId = models.sessions.hostId
         let cached = models.sessions.isShowingCached
+        let showsAgent = models.sessions.agentChoices.count > 1 && models.sessions.selectedAgentId == nil
+        let agentName = showsAgent ? models.sessions.agentName(for: session) : nil
         return HStack(spacing: 8) {
             Button {
                 actions.selectSession(session)
@@ -205,6 +210,7 @@ struct SessionSwitcherContent: View {
                 SwitcherSessionRow(
                     session: session,
                     hostId: hostId,
+                    agentName: agentName,
                     isCurrent: models.currentConversation?.hostId == hostId
                         && models.currentConversation?.sessionId == session.sessionId
                 )

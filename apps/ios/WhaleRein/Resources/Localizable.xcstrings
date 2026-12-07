@@ -2539,6 +2539,22 @@
         }
       }
     },
+    "conversation.readOnly": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "This conversation is shared read-only."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "此会话以只读方式共享"
+          }
+        }
+      }
+    },
     "conversation.sendUncertain": {
       "extractionState": "manual",
       "localizations": {
@@ -4456,6 +4472,22 @@
           "stringUnit": {
             "state": "translated",
             "value": "正在等待 Hub 所有者批准此设备。"
+          }
+        }
+      }
+    },
+    "sessions.allAgents": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "All Agents"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "所有智能体"
           }
         }
       }

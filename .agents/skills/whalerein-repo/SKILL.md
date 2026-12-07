@@ -18,6 +18,7 @@ Use `./repo COMMAND --help` to find the exact target for an operation.
 
 | Intent | Entry point |
 |---|---|
+| List affected projects and suggested commands for the current change | `./repo plan` (`--json` for machines) |
 | Check the affected project | `./repo check ID` |
 | Format or build the affected project | `./repo fmt ID` / `./repo build ID` |
 | Final affected-project unit tests / coverage | `./repo test ID` / `./repo test ID --coverage` |

@@ -26,7 +26,8 @@
 //! | --- | --- |
 //! | `WHALEREIN_HUB_STATE_DIR` | Durable Hub state root (created if absent). |
 //! | `WHALEREIN_HUB_HOST_ID` | Host identity used by MQTT topics and pairing. |
-//! | `WHALEREIN_HUB_MQTT` | Broker `host:port` (TLS is not used by this harness). |
+//! | `WHALEREIN_HUB_MQTT` | Broker `host:port`. |
+//! | `WHALEREIN_HUB_MQTT_CA_FILE` | PEM bundle for the TLS broker fixture. Optional. |
 //! | `WHALEREIN_HUB_MQTT_PASSWORD` | Broker credential; empty is allowed by a test broker. |
 //! | `WHALEREIN_DSH_HOME` | Isolated DSH home containing the installed App Server package. |
 //! | `WHALEREIN_DSH_BUNDLE` | Path to `host/plugins/dsh-app-server`. |
@@ -177,12 +178,74 @@ async fn stop_broker(relay: BrokerTask) {
 #[serde(tag = "action", rename_all = "snake_case")]
 enum OwnerCommand {
     Snapshot,
-    Decide { claim_id: String, approve: bool },
-    DisconnectAndApprove { claim_id: String },
+    #[cfg(all(feature = "fixture-hooks", target_os = "linux"))]
+    BenchmarkPreviewClock,
+    #[cfg(all(feature = "fixture-hooks", target_os = "linux"))]
+    DrainBenchmarkPreview,
+    Invite,
+    RefreshInventory,
+    ResolveSession {
+        native_id: String,
+    },
+    Decide {
+        claim_id: String,
+        approve: bool,
+    },
+    DisconnectAndApprove {
+        claim_id: String,
+    },
     ResumeRelay,
     HoldRevocations,
     ReleaseRevocations,
-    Revoke { device_id: String },
+    #[cfg(feature = "fixture-hooks")]
+    ActiveWaits,
+    #[cfg(feature = "fixture-hooks")]
+    ActiveWatchHeads,
+    #[cfg(feature = "fixture-hooks")]
+    CloseWaitChannel,
+    #[cfg(feature = "fixture-hooks")]
+    ExpireWaitResult,
+    #[cfg(feature = "fixture-hooks")]
+    LimitWaitSlices {
+        timeout_ms: u64,
+    },
+    #[cfg(feature = "fixture-hooks")]
+    LimitAnswerDeadline {
+        timeout_ms: u64,
+    },
+    #[cfg(feature = "fixture-hooks")]
+    DropCommandReply {
+        command_id: String,
+    },
+    #[cfg(feature = "fixture-hooks")]
+    DroppedCommandReplies,
+    #[cfg(feature = "fixture-hooks")]
+    DropAssistantHistory {
+        session: String,
+    },
+    #[cfg(feature = "fixture-hooks")]
+    DroppedAssistantHistory,
+    #[cfg(feature = "fixture-hooks")]
+    DropLiveDelta {
+        session: String,
+    },
+    #[cfg(feature = "fixture-hooks")]
+    DroppedLiveDeltas,
+    #[cfg(feature = "fixture-hooks")]
+    SetPairCommitReplyDrop {
+        enabled: bool,
+    },
+    #[cfg(feature = "fixture-hooks")]
+    DroppedPairCommitReplies,
+    #[cfg(feature = "fixture-hooks")]
+    SetPairCommitReplyHold {
+        enabled: bool,
+    },
+    #[cfg(feature = "fixture-hooks")]
+    HeldPairCommitReplies,
+    Revoke {
+        device_id: String,
+    },
 }
 
 async fn fixture_command(
@@ -191,6 +254,8 @@ async fn fixture_command(
     config: &MqttConfig,
     relay: &mut Option<BrokerTask>,
     command: OwnerCommand,
+    host: (&str, &HostIdentity),
+    agent: (&Hub, &str),
 ) -> Result<serde_json::Value, Box<dyn std::error::Error>> {
     use OwnerCommand::*;
     match command {
@@ -198,6 +263,37 @@ async fn fixture_command(
             return Ok(serde_json::to_value(
                 router.owner_snapshot(Default::default()),
             )?)
+        }
+        #[cfg(all(feature = "fixture-hooks", target_os = "linux"))]
+        BenchmarkPreviewClock => return Ok(router.fixture_preview_clock_ns().into()),
+        #[cfg(all(feature = "fixture-hooks", target_os = "linux"))]
+        DrainBenchmarkPreview => {
+            return router
+                .drain_fixture_preview_trace()
+                .ok_or_else(|| "fixture preview trace is disabled".into());
+        }
+        Invite => {
+            let invitation = create_invitation(access, host.0, host.1).await?;
+            return Ok(serde_json::json!({
+                "pairingUri": invitation.pairing_uri,
+                "token": invitation.token,
+                "expiresAtUnixMs": invitation.expires_at_unix_ms,
+            }));
+        }
+        RefreshInventory => {
+            let refresh = agent.0.refresh_inventory(agent.1).await?;
+            return Ok(serde_json::json!({
+                "complete": refresh.complete,
+                "replaced_membership": refresh.replaced_membership,
+            }));
+        }
+        ResolveSession { native_id } => {
+            // Benchmarks and the simulator seed through DSH, then need the
+            // public alias issued by the same Host that serves remote readers.
+            let (hub, instance) = agent;
+            hub.refresh_inventory(instance).await?;
+            let session_id = hub.owner_session_for_native(instance, &native_id)?;
+            return Ok(serde_json::json!({ "session_id": session_id.as_str() }));
         }
         Decide { claim_id, approve } => router.decide_pairing(&claim_id, approve)?,
         DisconnectAndApprove { claim_id } => {
@@ -212,6 +308,38 @@ async fn fixture_command(
         }
         HoldRevocations => router.set_access(AccessClient::new("http://127.0.0.1:0")),
         ReleaseRevocations => router.set_access(access.clone()),
+        #[cfg(feature = "fixture-hooks")]
+        ActiveWaits => return Ok(serde_json::to_value(router.fixture_active_waits())?),
+        #[cfg(feature = "fixture-hooks")]
+        ActiveWatchHeads => return Ok(serde_json::to_value(router.fixture_active_watch_heads())?),
+        #[cfg(feature = "fixture-hooks")]
+        CloseWaitChannel => router.fixture_close_wait_channel()?,
+        #[cfg(feature = "fixture-hooks")]
+        ExpireWaitResult => router.fixture_expire_wait_result()?,
+        #[cfg(feature = "fixture-hooks")]
+        LimitWaitSlices { timeout_ms } => router.fixture_limit_wait_slices(timeout_ms)?,
+        #[cfg(feature = "fixture-hooks")]
+        LimitAnswerDeadline { timeout_ms } => router.fixture_limit_answer_deadline(timeout_ms)?,
+        #[cfg(feature = "fixture-hooks")]
+        DropCommandReply { command_id } => router.fixture_drop_command_reply(command_id),
+        #[cfg(feature = "fixture-hooks")]
+        DroppedCommandReplies => return Ok(router.fixture_dropped_command_replies().into()),
+        #[cfg(feature = "fixture-hooks")]
+        DropAssistantHistory { session } => router.fixture_drop_assistant_history(session),
+        #[cfg(feature = "fixture-hooks")]
+        DroppedAssistantHistory => return Ok(router.fixture_dropped_assistant_history().into()),
+        #[cfg(feature = "fixture-hooks")]
+        DropLiveDelta { session } => router.fixture_drop_live_delta(session),
+        #[cfg(feature = "fixture-hooks")]
+        DroppedLiveDeltas => return Ok(router.fixture_dropped_live_deltas().into()),
+        #[cfg(feature = "fixture-hooks")]
+        SetPairCommitReplyDrop { enabled } => router.fixture_set_pair_commit_reply_drop(enabled),
+        #[cfg(feature = "fixture-hooks")]
+        DroppedPairCommitReplies => return Ok(router.fixture_dropped_pair_commit_replies().into()),
+        #[cfg(feature = "fixture-hooks")]
+        SetPairCommitReplyHold { enabled } => router.fixture_set_pair_commit_reply_hold(enabled),
+        #[cfg(feature = "fixture-hooks")]
+        HeldPairCommitReplies => return Ok(router.fixture_held_pair_commit_replies().into()),
         Revoke { device_id } => router.revoke_device(&device_id)?,
     }
     Ok(serde_json::Value::Null)
@@ -223,6 +351,8 @@ async fn run_owner_fixture(
     access: &AccessClient,
     config: &MqttConfig,
     relay: &mut Option<BrokerTask>,
+    host: (&str, &HostIdentity),
+    agent: (&Hub, &str),
 ) -> std::io::Result<()> {
     use std::fs;
     let command = directory.join("owner-command.json");
@@ -238,7 +368,9 @@ async fn run_owner_fixture(
         };
         fs::remove_file(&command)?;
         let result = match serde_json::from_slice(&bytes) {
-            Ok(command) => fixture_command(router, access, config, relay, command).await,
+            Ok(command) => {
+                fixture_command(router, access, config, relay, command, host, agent).await
+            }
             Err(error) => Err(error.into()),
         };
         let answer = match result {
@@ -358,6 +490,14 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         &host_id,
         identity.clone(),
     ));
+    #[cfg(all(feature = "fixture-hooks", target_os = "linux"))]
+    if optional("WHALEREIN_BENCH_MODE").as_deref() == Some("trace") {
+        let key = hex::decode(required("WHALEREIN_BENCH_CAPTURE_KEY")?)
+            .ok()
+            .and_then(|decoded| decoded.try_into().ok())
+            .ok_or("benchmark trace capture key must be 32 bytes in hex")?;
+        router.enable_fixture_preview_trace(key);
+    }
     let access = AccessClient::new(&access_url);
     router.set_access(access.clone());
     // The harness is the Host runtime here, so it owns the loopback listener.
@@ -376,7 +516,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         username: format!("host:{host_id}"),
         password: std::env::var("WHALEREIN_HUB_MQTT_PASSWORD").unwrap_or_default(),
         keep_alive: Duration::from_secs(30),
-        tls: None,
+        tls: optional("WHALEREIN_HUB_MQTT_CA_FILE")
+            .map(std::fs::read)
+            .transpose()?
+            .map(mqtt::tls_with_ca),
     };
     let mut relay = Some(start_broker(&router, &config));
     // The MQTT loop connects asynchronously. Invitations retry until Access has
@@ -416,7 +559,15 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         }, if fixture_approves => {}
         result = async {
             if let Some(directory) = owner_directory.as_deref() {
-                run_owner_fixture(Path::new(directory), &router, &access, &config, &mut relay).await?;
+                run_owner_fixture(
+                    Path::new(directory),
+                    &router,
+                    &access,
+                    &config,
+                    &mut relay,
+                    (&host_id, &identity),
+                    (&hub, &instance.public_id),
+                ).await?;
             }
             Ok::<_, std::io::Error>(())
         }, if owner_directory.is_some() => result?,

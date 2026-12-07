@@ -685,3 +685,41 @@ def test_go_redaction_collision_does_not_merge_native_outcomes_or_expose_values(
     assert scope["errors"] == ["Go case IDs collide after redaction"]
     assert scope["tests"] == [{"id": "p::TestCases", "status": "passed"}]
     assert "private-first" not in json.dumps(scope) and "private-second" not in json.dumps(scope)
+
+
+@pytest.mark.parametrize(
+    ("counts", "expected"),
+    [
+        ({"totalLineCount": 20, "coveredLineCount": 18}, True),
+        ({"totalLineCount": 20, "coveredLineCount": 15}, False),
+        ({"totalLineCount": 0, "coveredLineCount": 0}, False),
+        (None, False),
+    ],
+)
+def test_node_browser_coverage_requires_measured_lines(tmp_path, counts, expected):
+    """Collect browser counts separately from the test runner's Node process."""
+    from conftest import ok
+
+    from repo.projects import Project
+    from repo.runners.node import collect as collect_node
+
+    directory = tmp_path / "test"
+    directory.mkdir()
+    (directory / "sample.test.js").touch()
+    project = Project(
+        "sample", "node", tmp_path, tmp_path / "package.json", tmp_path, coverage_source="browser"
+    )
+
+    class BrowserRunner:
+        def run(self, argv, cwd, *, env, **_kwargs):
+            assert "--experimental-test-coverage" not in argv
+            if counts is not None:
+                Path(env["WHALEREIN_BROWSER_COVERAGE"]).write_text(json.dumps(counts))
+            return ok()
+
+    coverage = collect_node(project, BrowserRunner(), True, coverage=True)["coverage"][0]
+    assert coverage["ok"] == expected
+    assert coverage["total"] == (counts["totalLineCount"] if counts else 0)
+    if not coverage["total"]:
+        assert coverage["percent"] is None
+        assert coverage["error"] == "Missing or empty browser line coverage"

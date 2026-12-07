@@ -1,6 +1,7 @@
 use super::coverage_tests::Fixture;
+use super::send::{send_followup_data, send_followup_human};
 use super::*;
-use whalerein_core::api::SendOperation;
+use whalerein_core::api::{InputKind, SendFollowUp, SendOperation, SendReply};
 use whalerein_core::conversation::ConversationMessage;
 use whalerein_core::history::MessageReference;
 

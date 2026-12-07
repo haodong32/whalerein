@@ -62,14 +62,20 @@ func dialWithRetainedWill(t *testing.T, address, id, username, password, willTop
 
 func dialWith(t *testing.T, address, id, username, password string, will *paho.WillMessage) (*client, *paho.Connack, error) {
 	t.Helper()
+	return dialWithSettings(t, address, id, username, password, will, false)
+}
+
+func dialWithSettings(t *testing.T, address, id, username, password string, will *paho.WillMessage, manualAck bool) (*client, *paho.Connack, error) {
+	t.Helper()
 	conn, err := net.DialTimeout("tcp", address, 5*time.Second)
 	if err != nil {
 		return nil, nil, err
 	}
 	c := &client{id: id, conn: conn, msgs: make(chan paho.PublishReceived, 64), closed: make(chan struct{})}
 	c.paho = paho.NewClient(paho.ClientConfig{
-		ClientID: id,
-		Conn:     packets.NewThreadSafeConn(conn),
+		ClientID:                   id,
+		Conn:                       packets.NewThreadSafeConn(conn),
+		EnableManualAcknowledgment: manualAck,
 		OnPublishReceived: []func(paho.PublishReceived) (bool, error){
 			func(received paho.PublishReceived) (bool, error) {
 				select {
@@ -83,7 +89,7 @@ func dialWith(t *testing.T, address, id, username, password string, will *paho.W
 	})
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
-	connack, err := c.paho.Connect(ctx, &paho.Connect{
+	connect := &paho.Connect{
 		ClientID:     id,
 		CleanStart:   true,
 		KeepAlive:    30,
@@ -92,7 +98,12 @@ func dialWith(t *testing.T, address, id, username, password string, will *paho.W
 		PasswordFlag: password != "",
 		Password:     []byte(password),
 		WillMessage:  will,
-	})
+	}
+	if manualAck {
+		maximum := uint16(1)
+		connect.Properties = &paho.ConnectProperties{ReceiveMaximum: &maximum}
+	}
+	connack, err := c.paho.Connect(ctx, connect)
 	if err != nil {
 		c.close()
 		return c, connack, err
@@ -246,6 +257,15 @@ func (b *broker) stop() {
 }
 
 func startBroker(t *testing.T, port int, authURL string, ttl time.Duration) *broker {
+	t.Helper()
+	b := startBrokerWithoutPolicy(t, port, authURL, ttl)
+	control := controlClientID(t, b, "whalerein-access-bootstrap")
+	sendControl(t, control, "bootstrap", "ping", "")
+	control.close()
+	return b
+}
+
+func startBrokerWithoutPolicy(t *testing.T, port int, authURL string, ttl time.Duration) *broker {
 	t.Helper()
 	binary := os.Getenv("MOSQUITTO_BIN")
 	if binary == "" {
@@ -1190,6 +1210,151 @@ func TestNativeBrokerManagedSessionExpiryRenewalAndScopedLogout(t *testing.T) {
 	}
 }
 
+// The global lease stays fresh while one managed connection is fenced, a
+// Host reconnects, and the pending session installs a fresh policy on reconnect.
+func TestNativeBrokerSeparatesGlobalAndManagedPolicyLeases(t *testing.T) {
+	policy := newAuthPolicy()
+	policy.set("host:host1", hostPolicy(1))
+	auth := httptest.NewServer(policy)
+	t.Cleanup(auth.Close)
+	b := startBrokerWithoutPolicy(t, freePort(t), auth.URL+"/internal/broker/connect", 2*time.Second)
+	if _, ack, _ := dial(t, b.address, "whalerein-host-host1", "host:host1", "host-token"); ack == nil || ack.ReasonCode < 0x80 || policy.count() != 0 {
+		t.Fatalf("external Host admitted before global policy confirmation: %+v", ack)
+	}
+	control := controlClient(t, b)
+	sendControl(t, control, "fresh", "ping", "")
+	capability := sendControl(t, control, "capability", "snapshot", "")
+	if capability["managed_policy_lease"] != "1" {
+		t.Fatal("broker must advertise independent managed policy leases")
+	}
+
+	const topic = "whalerein/v1/h/host1/request"
+	deadline := time.Now().Add(time.Minute).UnixMilli()
+	open := func(session string) (*client, string) {
+		t.Helper()
+		policy.set("session:"+session, fmt.Sprintf(
+			"whalerein/1\nok\nkind device\ndevice dev1\nrevision 1\nready 1\nsession %s 1 %d\nacl write 1 host1 %s\n",
+			session, deadline, topic))
+		id := "whalerein-session-" + session
+		conn, _, err := dial(t, b.address, id, "session:"+session, "fixture-token")
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(conn.close)
+		return conn, nextConnectionRef(t, control, id)
+	}
+	renew := func(session, ref string, revision int) map[string]string {
+		t.Helper()
+		return sendControl(t, control, "renew-"+session, "set", fmt.Sprintf(
+			"client whalerein-session-%s\nref %s\nkind device\ndevice dev1\nrevision %d\nttl 6000\nsession %s\nsession_revision 1\npolicy_sequence 0\ndeadline_ms %d\nacl write %d host1 %s\n",
+			session, ref, revision, session, deadline, revision, topic))
+	}
+
+	pending, oldRef := open("pending")
+	healthy, healthyRef := open("healthy")
+	renew("healthy", healthyRef, 1)
+	receiver, _, err := dialWithSettings(t, b.address, "whalerein-host-host1", "host:host1", "host-token", nil, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer receiver.close()
+	if err := receiver.subscribe(t, topic); err != nil {
+		t.Fatal(err)
+	}
+	next := func() *paho.Publish {
+		t.Helper()
+		select {
+		case message := <-receiver.msgs:
+			return message.Packet
+		case <-time.After(time.Second):
+			t.Fatal("Host did not receive the next authorized message")
+			return nil
+		}
+	}
+	if err := pending.publish(t, topic, []byte("hold")); err != nil {
+		t.Fatal(err)
+	}
+	first := next()
+	if string(first.Payload) != "hold" {
+		t.Fatal("unexpected initial message")
+	}
+	// The Host still owes the only permitted PUBACK, so this publish queues.
+	if err := pending.publish(t, topic, []byte("queued before suspension")); err != nil {
+		t.Fatal(err)
+	}
+	sendControl(t, control, "pause-pending", "remove",
+		"client whalerein-session-pending\nref "+oldRef+"\nkick 1\n")
+	select {
+	case <-pending.closed:
+	case <-time.After(time.Second):
+		t.Fatal("pending managed connection was not closed")
+	}
+	sendControl(t, control, "still-fresh", "ping", "")
+	// Queue a healthy message behind the one we just fenced, then release
+	// the Host's only in-flight slot. The broker must drop the denied head
+	// and advance to the healthy message without another publish.
+	if err := healthy.publish(t, topic, []byte("healthy")); err != nil {
+		t.Fatal(err)
+	}
+	if err := receiver.paho.Ack(first); err != nil {
+		t.Fatal(err)
+	}
+	if string(next().Payload) != "healthy" {
+		t.Fatal("the suspended publisher's queued message reached the Host")
+	}
+	receiver.close()
+	host, _, err := dial(t, b.address, "whalerein-host-host1", "host:host1", "host-token")
+	if err != nil {
+		t.Fatalf("pending session prevented Host reconnect: %v", err)
+	}
+	t.Cleanup(host.close)
+	if err := healthy.publish(t, topic, []byte("fixture")); err != nil {
+		t.Fatalf("sibling connection was interrupted: %v", err)
+	}
+
+	policy.set("session:pending", "whalerein/1\ndeny unavailable\n")
+	if _, ack, _ := dial(t, b.address, "whalerein-session-pending", "session:pending", "fixture-token"); ack == nil || ack.ReasonCode != 0x88 {
+		t.Fatalf("pending authority must ask the client to retry: %+v", ack)
+	}
+	policy.set("session:pending", "whalerein/1\ndeny unauthorized\n")
+	if _, ack, _ := dial(t, b.address, "whalerein-session-pending", "session:pending", "fixture-token"); ack == nil || ack.ReasonCode != 0x87 {
+		t.Fatalf("invalid session must still be rejected as unauthorized: %+v", ack)
+	}
+	replacement, replacementRef := open("pending")
+	if replacementRef == oldRef {
+		t.Fatal("reconnect reused the suspended connection reference")
+	}
+	if fields := renew("pending", oldRef, 2); fields["absent"] != "1" {
+		t.Fatal("late policy application did not fence its old connection")
+	}
+	if fields := sendControl(t, control, "late-pause", "remove",
+		"client whalerein-session-pending\nref "+oldRef+"\nkick 1\n"); fields["absent"] != "1" {
+		t.Fatal("late suspension was applied to a replacement")
+	}
+	renew("pending", replacementRef, 1)
+	if err := replacement.publish(t, topic, []byte("fixture")); err != nil {
+		t.Fatalf("fresh authenticated replacement did not recover: %v", err)
+	}
+
+	expiring, _ := open("expiring")
+	ticker := time.NewTicker(300 * time.Millisecond)
+	defer ticker.Stop()
+	timeout := time.After(4 * time.Second)
+	for {
+		select {
+		case <-expiring.closed:
+			if err := healthy.publish(t, topic, []byte("fixture")); err != nil {
+				t.Fatalf("healthy explicitly renewed lease did not survive: %v", err)
+			}
+			return
+		case <-ticker.C:
+			sendControl(t, control, "keep-line-fresh", "ping", "")
+		case <-timeout:
+			t.Fatal("global pings renewed the unverified session policy lease")
+		}
+	}
+}
+
 func (c *client) publishWith(t *testing.T, topic string, qos byte, properties *paho.PublishProperties, payload []byte) error {
 	t.Helper()
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
@@ -1932,5 +2097,129 @@ func TestNativeBrokerBlockedPrincipals(t *testing.T) {
 	host.close()
 	if _, _, err := dial(t, b.address, "whalerein-session-sess1", "session:sess1", "session-token"); err != nil {
 		t.Fatalf("session connect after clear: %v", err)
+	}
+}
+
+func TestNativeBrokerRejectsDeferredConnectFromBeforeSuspension(t *testing.T) {
+	policy := newAuthPolicy()
+	captured := make(chan struct{})
+	release := make(chan struct{})
+	auth := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if err := r.ParseForm(); err != nil {
+			http.Error(w, "invalid form", 400)
+			return
+		}
+		if r.Form.Get("clientid") == "whalerein-session-pending-replacement" {
+			policy.mu.Lock()
+			oldBody := policy.bodies[r.Form.Get("username")]
+			policy.mu.Unlock()
+			close(captured)
+			<-release
+			fmt.Fprint(w, oldBody)
+			return
+		}
+		policy.ServeHTTP(w, r)
+	}))
+	defer auth.Close()
+	defer close(release)
+	b := startBroker(t, freePort(t), auth.URL+"/internal/broker/connect", 5*time.Second)
+	control := controlClient(t, b)
+	topic := "whalerein/v1/h/host1/request"
+	policy.set("session:pending", fmt.Sprintf("whalerein/1\nok\nkind device\ndevice dev1\nrevision 1\nready 1\nsession pending 1 %d\nacl write 1 host1 %s\n", time.Now().Add(time.Minute).UnixMilli(), topic))
+	old, _, err := dial(t, b.address, "whalerein-session-pending", "session:pending", "fixture-token")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer old.close()
+	ref := nextConnectionRef(t, control, "whalerein-session-pending")
+	type result struct {
+		c   *client
+		ack *paho.Connack
+		err error
+	}
+	resultCh := make(chan result, 1)
+	go func() {
+		replacement, ack, connectErr := dial(t, b.address, "whalerein-session-pending-replacement", "session:pending", "fixture-token")
+		resultCh <- result{replacement, ack, connectErr}
+	}()
+	select {
+	case <-captured:
+	case <-time.After(time.Second):
+		t.Fatal("did not capture old authorization")
+	}
+	policy.set("session:pending", "whalerein/1\ndeny unavailable\n")
+	sendControl(t, control, "pause", "remove", "client whalerein-session-pending\nref "+ref+"\nkick 1\n")
+	go func() { release <- struct{}{} }()
+	r := <-resultCh
+	if r.err == nil {
+		r.c.close()
+		t.Fatal("deferred authorization from before suspension was accepted")
+	}
+	if r.ack == nil || r.ack.ReasonCode != 0x88 {
+		t.Fatalf("suspension returned an unexpected CONNACK: %v", r.ack)
+	}
+	policy.set("session:pending", fmt.Sprintf("whalerein/1\nok\nkind device\ndevice dev1\nrevision 1\nready 1\nsession pending 1 %d\nacl write 1 host1 %s\n", time.Now().Add(time.Minute).UnixMilli(), topic))
+	fresh, _, err := dial(t, b.address, "whalerein-session-pending-fresh", "session:pending", "fixture-token")
+	if err != nil {
+		t.Fatalf("fresh authorized reconnect failed: %v", err)
+	}
+	fresh.close()
+}
+
+func TestNativeBrokerRenewsRemainingHostAfterScopedRevocation(t *testing.T) {
+	fixture := newAuthPolicy()
+	auth := httptest.NewServer(fixture)
+	defer auth.Close()
+	b := startBroker(t, freePort(t), auth.URL+"/internal/broker/connect", 5*time.Second)
+	access := controlClient(t, b)
+	expiry := time.Now().Add(time.Minute).UnixMilli()
+	fixture.set("session:fixture", fmt.Sprintf("whalerein/1\nok\nkind device\ndevice dev1\nrevision 8\nready 1\nsession fixture 2 %d\nacl write 8 host1 whalerein/v1/h/host1/request\nacl write 3 host2 whalerein/v1/h/host2/request\n", expiry))
+	c, _, err := dial(t, b.address, "whalerein-session-fixture", "session:fixture", "fixture-token")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.close()
+	ref := nextConnectionRef(t, access, "whalerein-session-fixture")
+	sendControl(t, access, "deny-host1", "deny", "device dev1\ngeneration 8\nhost host1\nkick 1\n")
+	if err := c.publish(t, "whalerein/v1/h/host2/request", []byte("fixture")); err != nil {
+		t.Fatalf("unaffected scope inaccessible before lease expires: %v", err)
+	}
+	reply := sendControl(t, access, "renew-retained-host2", "set", fmt.Sprintf("client whalerein-session-fixture\nref %s\nkind device\ndevice dev1\nrevision 3\nttl 6000\nsession fixture\nsession_revision 2\npolicy_sequence 0\ndeadline_ms %d\nacl write 3 host2 whalerein/v1/h/host2/request\n", ref, expiry))
+	if reply["stale"] == "1" {
+		t.Fatal("valid remaining scope rejected as stale; its lease was not renewed")
+	}
+}
+
+func TestNativeBrokerPagesManagedConnectionsBeyondFirstPage(t *testing.T) {
+	fixture := newAuthPolicy()
+	auth := httptest.NewServer(fixture)
+	t.Cleanup(auth.Close)
+	b := startBroker(t, freePort(t), auth.URL+"/internal/broker/connect", 30*time.Second)
+	control := controlClient(t, b)
+	expiry := time.Now().Add(time.Minute).UnixMilli()
+	var oldestRef string
+	for index := range 65 {
+		session := fmt.Sprintf("page-%02d", index)
+		id := "whalerein-session-" + session
+		fixture.set("session:"+session, fmt.Sprintf(
+			"whalerein/1\nok\nkind device\ndevice dev1\nrevision 1\nready 1\nsession %s 1 %d\n",
+			session, expiry))
+		conn, _, err := dial(t, b.address, id, "session:"+session, "fixture-token")
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(conn.close)
+		ref := nextConnectionRef(t, control, id)
+		if index == 0 {
+			oldestRef = ref
+		}
+	}
+	first := sendControl(t, control, "first", "managed_snapshot", "")
+	if first["before"] == "" {
+		t.Fatal("managed snapshot did not advertise the next page")
+	}
+	second := sendControl(t, control, "second", "managed_snapshot", "before "+first["before"]+"\n")
+	if second["before"] != "" || !strings.Contains(second["client"], " "+oldestRef+" ") {
+		t.Fatal("managed snapshot did not include the oldest live connection on the final page")
 	}
 }

@@ -151,28 +151,6 @@ func (f *fakeStore) MarkEnrollmentReady(_ context.Context, hostID string, at tim
 	return enrollment, true, nil
 }
 
-func (f *fakeStore) DisableEnrollment(_ context.Context, hostID string, at time.Time) (store.DisabledEnrollment, error) {
-	enrollment, ok := f.enrollments[hostID]
-	if !ok {
-		return store.DisabledEnrollment{}, store.ErrNotFound
-	}
-	disabledAt, repeated := f.disabled[hostID]
-	if !repeated {
-		disabledAt = at
-		f.disabled[hostID] = at
-	}
-	enrollment.DisabledAt = &disabledAt
-	enrollment.State = "enrollment_disabled"
-	f.enrollments[hostID] = enrollment
-	revocations := map[string]uint64{}
-	if !repeated {
-		for deviceID, generation := range f.revocations {
-			revocations[deviceID] = generation
-		}
-	}
-	return store.DisabledEnrollment{HostID: hostID, DisabledAt: disabledAt, Revocations: revocations}, nil
-}
-
 func (f *fakeStore) ReplaceHostCredential(_ context.Context, operation store.ExternalOperation) (store.ExternalEnrollment, string, error) {
 	if recorded, ok := f.byPayload[operation.AuthorizationID]; ok && recorded.Outcome == "committed" {
 		return store.ExternalEnrollment{}, "", store.ErrOperationConflict
@@ -229,11 +207,7 @@ func (f *fakeStore) DisableEnrollmentWithTarget(_ context.Context, hostID, remov
 	return recorded, nil
 }
 
-func (f *fakeStore) MarkRemovalEnforcedAt(ctx context.Context, removalOperationID string, _ *store.ConnectionRef, at time.Time) error {
-	return f.MarkRemovalEnforced(ctx, removalOperationID, at)
-}
-
-func (f *fakeStore) MarkRemovalEnforced(_ context.Context, removalOperationID string, at time.Time) error {
+func (f *fakeStore) MarkRemovalEnforcedAt(_ context.Context, removalOperationID string, _ *store.ConnectionRef, at time.Time) error {
 	recorded, ok := f.removals[removalOperationID]
 	if !ok {
 		return store.ErrNotFound

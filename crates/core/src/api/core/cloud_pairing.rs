@@ -4,10 +4,11 @@ use std::collections::BTreeMap;
 
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
-use whalerein_proto::{ExternalAuthorization, PairingClaimRequest, PairingPhase};
+use whalerein_proto::{ErrorCode, ExternalAuthorization, PairingClaimRequest, PairingPhase};
 
 use super::*;
 use crate::{
+    access::{http::CloudPairingState, AccessError, AccessErrorKind},
     account::native::AccountClient,
     pairing::{PairingReplay, PairingUri},
     security::device::DeviceIdentity,
@@ -217,6 +218,42 @@ impl Core {
                 .is_some())
     }
 
+    fn cloud_pairing_identity_locked(
+        &self,
+        guard: &crate::security::device::ProfileLock,
+        operation: &CloudPairing,
+    ) -> CoreResult<Arc<DeviceIdentity>> {
+        let identity = self.device_identity_locked(guard)?;
+        if identity.device_id == operation.device || self.current_config().is_some() {
+            return Ok(identity);
+        }
+        let region = AccountClient::local_regional_session(&self.options.secrets, None)?;
+        if operation.session_id.as_ref().is_none_or(String::is_empty)
+            || region.is_some_and(|region| region.device_id != operation.device)
+        {
+            return Ok(identity);
+        }
+        let admission =
+            crate::security::device::ProfileLock::acquire_admission_waiting(self.data_dir())
+                .map_err(pairing_recovery::pairing_admission_error)?;
+        if revoked_commands::marker_in(admission.directory())? != operation.marker
+            || revoked_commands::pairing_epoch_in(admission.directory())? != operation.epoch
+        {
+            return Err(CoreError::PairingFenced);
+        }
+        // An app-container move can change the path-keyed profile slot even
+        // across sign-in. The instance binds the account, the retained
+        // operation pins the device key, and a bound session cannot change devices.
+        let restored = Arc::new(crate::security::device::restore_pairing_identity(
+            &self.options.secrets,
+            self.data_dir(),
+            &operation.device,
+            &operation.device_public_key,
+        )?);
+        *self.identity.lock().expect("identity mutex") = Some(restored.clone());
+        Ok(restored)
+    }
+
     /// Connect an explicitly selected Cloud Host using the verified account.
     pub async fn connect_cloud(&self, host_id: &str) -> CoreResult<PairingOutcome> {
         if host_id.is_empty() {
@@ -228,10 +265,12 @@ impl Core {
         let (identity, existing) = {
             let guard = self.identity_lock()?;
             self.refresh_regional_state()?;
-            (
-                self.device_identity_locked(&guard)?,
-                self.load_pending_cloud_pairing(host_id)?,
-            )
+            let existing = self.load_pending_cloud_pairing(host_id)?;
+            let identity = match existing.as_ref() {
+                Some(operation) => self.cloud_pairing_identity_locked(&guard, operation)?,
+                None => self.device_identity_locked(&guard)?,
+            };
+            (identity, existing)
         };
         if let Some(operation) = existing {
             let client = self.account_client(false).await?;
@@ -323,10 +362,10 @@ impl Core {
                     .ok_or_else(|| CoreError::NotFound("pairing operation".into()))?,
             };
         let _host = self.cloud_pairing_lock(&host)?;
-        self.refresh_regional_state()?;
         if let Some(outcome) =
             self.load_cloud_pairing::<PairingOutcome>(&pairing_receipt(operation_id))?
         {
+            self.refresh_regional_state()?;
             self.verify_cloud_receipt(&outcome).await?;
             let _identity = self.identity_lock()?;
             if self
@@ -337,11 +376,16 @@ impl Core {
             }
             return Ok(outcome);
         }
-        let operation = self
-            .load_pending_cloud_pairing(&host)?
-            .filter(|operation| operation.id == operation_id)
-            .ok_or_else(|| CoreError::NotFound("pairing operation".into()))?;
-        let identity = self.device_identity()?;
+        let (operation, identity) = {
+            let guard = self.identity_lock()?;
+            self.refresh_regional_state()?;
+            let operation = self
+                .load_pending_cloud_pairing(&host)?
+                .filter(|operation| operation.id == operation_id)
+                .ok_or_else(|| CoreError::NotFound("pairing operation".into()))?;
+            let identity = self.cloud_pairing_identity_locked(&guard, &operation)?;
+            (operation, identity)
+        };
         let client = self.account_client(false).await?;
         self.run_cloud_pairing(&client, &identity, operation).await
     }
@@ -661,10 +705,24 @@ impl Core {
                     device_token: &operation.device_token,
                 },
             )?;
-            let hello_reply = access
+            let hello_reply = match access
                 .pair_cloud_claim(&authorization.authorization, &hello)
                 .await
-                .map_err(CoreError::from_pairing_hello_access)?;
+            {
+                Ok(reply) => reply,
+                Err(error)
+                    if error.kind == AccessErrorKind::Http
+                        && error.status == Some(410)
+                        && error.code == Some(ErrorCode::Expired) =>
+                {
+                    // FINISH is persisted before sending it. Without it this
+                    // expired attempt cannot have created a grant.
+                    let _identity = self.identity_lock()?;
+                    self.clear_pending_cloud_pairing(&operation.host)?;
+                    return Err(CoreError::PairingFenced);
+                }
+                Err(error) => return Err(CoreError::from_pairing_hello_access(error)),
+            };
             let confirmation = session.accept_hello(&hello_reply)?;
             if confirmation.fingerprint != expected_fingerprint {
                 return Err(CoreError::Security(
@@ -733,19 +791,32 @@ impl Core {
             ));
         }
         let access = self.regional_access(route.access.clone(), region)?;
-        match access
+        let state = match access
             .cloud_pairing_outcome(&operation.host, &operation.id)
-            .await?
+            .await
         {
-            crate::access::http::CloudPairingState::Pending => Err(CoreError::Conflict(
+            Err(AccessError {
+                kind: AccessErrorKind::Http,
+                status: Some(404),
+                code: Some(ErrorCode::NotFound),
+                ..
+            }) if operation.finish.is_none() => {
+                // A failed HELLO may leave no Access record. With no retained
+                // FINISH there is no grant whose outcome we need to recover.
+                CloudPairingState::Terminal
+            }
+            outcome => outcome?,
+        };
+        match state {
+            CloudPairingState::Pending => Err(CoreError::Conflict(
                 "Previous connection attempt is still being reconciled".into(),
             )),
-            crate::access::http::CloudPairingState::Terminal => {
+            CloudPairingState::Terminal => {
                 let _identity = self.identity_lock()?;
                 self.clear_pending_cloud_pairing(&operation.host)?;
                 Err(CoreError::PairingFenced)
             }
-            crate::access::http::CloudPairingState::Ready => {
+            CloudPairingState::Ready => {
                 let hosts = access.list_hosts().await?;
                 if !hosts.iter().any(|host| {
                     host.host_id == operation.host && host.fingerprint == route.host_fingerprint

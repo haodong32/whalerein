@@ -5,11 +5,11 @@
 | Scope | Covers | Environment |
 |---|---|---|
 | Unit | Module behavior, validation, state transitions and errors. | Native toolchains and isolated fixtures. |
-| Integration | Protocol compatibility, PostgreSQL, broker transport, CLI-to-FakeDSH and pinned native DSH/browser journeys. | Independent Linux Docker container. |
+| Integration | Protocol compatibility, PostgreSQL, broker transport, CLI-to-Rust-Host journeys and pinned DSH/browser tests. | Independent Linux Docker container. |
 | Release | Target DSH versions/configurations, platform SecretStore, production TLS and deployment. | Actual target environments. |
 
-FakeDSH does not verify real DSH APIs or browser behavior, and pinned Linux
-`native-dsh` checks are not release validation. See the
+Pinned Linux integration covers the repository's test profiles. Release
+validation covers the target versions, platform credentials and deployment. See the
 [integration guide](../tests/integration/README.md) for container, fixture and
 provenance details.
 
@@ -25,13 +25,13 @@ risk:
 | Unit (default) | Validation, exit/error codes, HTTP contracts (`httptest`), quotas/expiry (fake clock), local SQLite cache recovery, state transitions, redaction, codec budgets. | Valid primary evidence for acceptance criteria; do not duplicate in integration. |
 | `protocol-vectors` | Cross-language Protobuf/SIGMA-I wire vectors and schema compatibility. | Offline; no services. |
 | `storage` / `transport` | Real PostgreSQL transactions/migrations; real Mosquitto broker, TLS and broker-plugin enforcement. | Single infrastructure boundary. |
-| `chain` | Multi-process CLI ↔ Access ↔ Broker ↔ Host flows, multi-node, restart/disconnect/race recovery on FakeDSH. | Never use `native-dsh` when FakeDSH suffices. |
+| `chain` | Multi-process CLI ↔ Access ↔ Broker ↔ Rust Host flows, multi-node operations, restart/disconnect/race recovery. | Use for product journeys whose primary behavior is the CLI, transport or Host. |
 | `native-dsh` | Real DSH adapter contracts, real DSH streaming/approval/recovery, Playwright browser UI, bundle provenance. | Highest cost; do not duplicate generic protocol, pairing, revocation or state-machine matrices here. |
 
 - Test cross-cutting middleware (auth/revocation, deduplication, redaction) once
   in middleware/router unit tests plus 1–2 end-to-end smokes; do not copy
   full-stack cases per subcommand.
-- Request `paired_device` / `paired_client` only when used, and avoid long
+- Request `rust_paired_device` only when a case uses its CLI connection, and avoid long
   `time.sleep` waits where a fake clock or short test TTL works.
 
 ## Choose checks for a change
@@ -44,6 +44,8 @@ complete affected-project validation from the repository root:
 | Iteration | `./repo check ID` and `./repo test ID --only TEXT` | Changed behavior and regression cases pass; coverage deferred. |
 | Final code validation | `./repo test ID --coverage` for affected projects, plus checks/builds | Run once after the final relevant edit; each affected scope meets coverage. |
 | Documentation only | Review links, command accuracy and `git diff --check` | No product tests unless executable behavior also changed. |
+
+Run `./repo plan` to list the projects and commands affected by the current change set; it is a starting point, not a replacement for the rules below.
 
 Choose integration targets by changed behavior, not directory count:
 

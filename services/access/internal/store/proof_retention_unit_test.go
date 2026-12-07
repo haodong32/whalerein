@@ -3,10 +3,11 @@ package store
 import (
 	"context"
 	"errors"
-	"github.com/whalerein/whalerein/services/access/pkg/identity"
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/whalerein/whalerein/services/access/pkg/identity"
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"

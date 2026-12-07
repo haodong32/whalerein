@@ -6,6 +6,9 @@
 use std::collections::HashMap;
 use std::sync::Mutex;
 
+#[cfg(all(feature = "keyring", windows))]
+mod windows;
+
 /// Secret storage boundary. This is the only externally injected capability.
 pub trait SecretStore: Send + Sync {
     fn load(&self, key: &str) -> Result<Option<Vec<u8>>, SecretError>;
@@ -199,11 +202,13 @@ impl SecretStore for FileSecretStore {
     }
 }
 
-/// OS keyring implementation. Compiled in with the default `keyring` feature.
+/// OS-protected secret storage. Compiled in with the default `keyring` feature.
 #[cfg(feature = "keyring")]
 #[derive(Debug, Clone)]
 pub struct KeyringSecretStore {
     service: String,
+    #[cfg(all(windows, test))]
+    directory: Option<std::path::PathBuf>,
 }
 
 #[cfg(feature = "keyring")]
@@ -211,6 +216,8 @@ impl KeyringSecretStore {
     pub fn new(service: impl Into<String>) -> Self {
         Self {
             service: service.into(),
+            #[cfg(all(windows, test))]
+            directory: None,
         }
     }
 
@@ -231,6 +238,10 @@ fn map_keyring_error(error: keyring::Error) -> SecretError {
 #[cfg(feature = "keyring")]
 impl SecretStore for KeyringSecretStore {
     fn load(&self, key: &str) -> Result<Option<Vec<u8>>, SecretError> {
+        #[cfg(windows)]
+        if let Some(value) = windows::load(self, key)? {
+            return Ok(Some(value));
+        }
         match self.entry(key)?.get_secret() {
             Ok(value) => Ok(Some(value)),
             Err(keyring::Error::NoEntry) => Ok(None),
@@ -239,6 +250,11 @@ impl SecretStore for KeyringSecretStore {
     }
 
     fn save(&self, key: &str, value: &[u8]) -> Result<(), SecretError> {
+        #[cfg(windows)]
+        {
+            windows::save(self, key, value)
+        }
+        #[cfg(not(windows))]
         self.entry(key)?
             .set_secret(value)
             .map_err(map_keyring_error)
@@ -246,9 +262,12 @@ impl SecretStore for KeyringSecretStore {
 
     fn delete(&self, key: &str) -> Result<(), SecretError> {
         match self.entry(key)?.delete_credential() {
-            Ok(()) | Err(keyring::Error::NoEntry) => Ok(()),
-            Err(error) => Err(map_keyring_error(error)),
+            Ok(()) | Err(keyring::Error::NoEntry) => {}
+            Err(error) => return Err(map_keyring_error(error)),
         }
+        #[cfg(windows)]
+        windows::delete(self, key)?;
+        Ok(())
     }
 }
 

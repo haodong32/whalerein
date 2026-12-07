@@ -1,16 +1,21 @@
+#[path = "../../../tests/fixtures/http.rs"]
+mod http;
+use http::read_http_request;
+
 use whalerein_hub::transport::access::AccessClient;
 use whalerein_hub::transport::crypto::HostIdentity;
 
 #[tokio::test]
 async fn attachment_upload_uses_http_object() {
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::io::AsyncWriteExt;
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = listener.local_addr().unwrap();
     tokio::spawn(async move {
         for index in 0..3 {
             let (mut stream, _) = listener.accept().await.unwrap();
-            let mut buffer = vec![0u8; 65536];
-            let _ = stream.read(&mut buffer).await.unwrap();
+            read_http_request(&mut stream)
+                .await
+                .expect("complete request");
             let response = match index {
                 0 => {
                     let body = r#"{"objectId":"0123456789abcdef0123456789abcdef","ownerNodeId":"access","uploadPath":"/v1/relay/objects/0123456789abcdef0123456789abcdef"}"#;
@@ -75,7 +80,7 @@ async fn upload_spooled_file(
 
 #[tokio::test]
 async fn attachment_file_upload_streams_presigned_s3_parts() {
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::io::AsyncWriteExt;
     let (_dir, path) = spooled_file(b"hello");
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = listener.local_addr().unwrap();
@@ -84,9 +89,10 @@ async fn attachment_file_upload_streams_presigned_s3_parts() {
         let mut requests = Vec::new();
         for index in 0..3 {
             let (mut stream, _) = listener.accept().await.unwrap();
-            let mut buffer = vec![0u8; 65536];
-            let read = stream.read(&mut buffer).await.unwrap();
-            requests.push(String::from_utf8_lossy(&buffer[..read]).to_string());
+            let request = read_http_request(&mut stream)
+                .await
+                .expect("complete request");
+            requests.push(String::from_utf8_lossy(&request).into_owned());
             let response = match index {
                 0 => {
                     let body = format!(
@@ -128,7 +134,7 @@ async fn attachment_file_upload_streams_presigned_s3_parts() {
 
 #[tokio::test]
 async fn attachment_file_upload_retries_without_parts_and_reports_rejection() {
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::io::AsyncWriteExt;
     let (_dir, path) = spooled_file(b"hello");
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = listener.local_addr().unwrap();
@@ -136,9 +142,10 @@ async fn attachment_file_upload_retries_without_parts_and_reports_rejection() {
         let mut bodies = Vec::new();
         for _ in 0..2 {
             let (mut stream, _) = listener.accept().await.unwrap();
-            let mut buffer = vec![0u8; 65536];
-            let read = stream.read(&mut buffer).await.unwrap();
-            let request = String::from_utf8_lossy(&buffer[..read]).to_string();
+            let raw = read_http_request(&mut stream)
+                .await
+                .expect("complete request");
+            let request = String::from_utf8_lossy(&raw);
             bodies.push(request[request.find("\r\n\r\n").unwrap() + 4..].to_string());
             stream
                 .write_all(
@@ -195,7 +202,7 @@ async fn serve_scripted<F>(build: F) -> (String, tokio::task::JoinHandle<Vec<Str
 where
     F: FnOnce(std::net::SocketAddr) -> Vec<String> + Send + 'static,
 {
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::io::AsyncWriteExt;
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = listener.local_addr().unwrap();
     let responses = build(address);
@@ -203,9 +210,10 @@ where
         let mut requests = Vec::new();
         for response in responses {
             let (mut stream, _) = listener.accept().await.unwrap();
-            let mut buffer = vec![0u8; 65536];
-            let read = stream.read(&mut buffer).await.unwrap();
-            requests.push(String::from_utf8_lossy(&buffer[..read]).to_string());
+            let request = read_http_request(&mut stream)
+                .await
+                .expect("complete request");
+            requests.push(String::from_utf8_lossy(&request).into_owned());
             stream.write_all(response.as_bytes()).await.unwrap();
             stream.shutdown().await.unwrap();
         }

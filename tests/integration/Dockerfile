@@ -53,6 +53,16 @@ COPY package.json pnpm-workspace.yaml pnpm-lock.yaml ./
 RUN --mount=type=cache,id=whalerein-integration-pnpm,target=/cache/pnpm,sharing=locked \
     pnpm install --prod --frozen-lockfile --store-dir /cache/pnpm
 
+# Keep browser test dependencies pinned while staging the current UI sources
+# separately from the read-only integration worktree.
+FROM node-dependencies AS hub-ui-dependencies
+WORKDIR /opt/whalerein-hub-test
+COPY package.json pnpm-workspace.yaml pnpm-lock.yaml ./
+COPY apps/hub/ui/package.json ./apps/hub/ui/package.json
+COPY ui/package.json ./ui/package.json
+RUN --mount=type=cache,id=whalerein-integration-pnpm,target=/cache/pnpm,sharing=locked \
+    pnpm --filter @whalerein/hub-ui... install --frozen-lockfile --store-dir /cache/pnpm
+
 # Test-only DSH/browser tools are pinned independently of application packages.
 FROM node AS native-tools
 WORKDIR /opt/native
@@ -88,6 +98,7 @@ WORKDIR /workspace
 ENTRYPOINT []
 
 FROM services AS native
+COPY --from=hub-ui-dependencies /opt/whalerein-hub-test /opt/whalerein-hub-test
 COPY --from=native-tools /opt/native /opt/native
 ENV WHALEREIN_CHROMIUM_PATH=/usr/bin/chromium
 ENV PATH=/opt/native/node_modules/.bin:$PATH

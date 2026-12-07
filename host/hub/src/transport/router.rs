@@ -10,15 +10,20 @@
 //! * `WHALEREIN_ATTACHMENT_MIN_REMAINING_MS`: cache-hit safety margin, default
 //!   5 min; a hit with less lifetime left is re-materialized.
 //! * `WHALEREIN_ATTACHMENT_MAX_BYTES`: plaintext admission limit, default 16 MiB less STREAM framing.
+//! * `WHALEREIN_ATTACHMENT_MAX_CHUNK_BYTES`: lower the native pull limit from its 128 KiB default.
 //! * `WHALEREIN_ATTACHMENT_VERIFY_TTL_MS` / `..._NEGATIVE_TTL_MS`: verify result
 //!   cache lifetimes, default 30 s / 15 s.
 //! * `WHALEREIN_ATTACHMENT_VERIFY_CACHE_ENTRIES`: bounded verify cache, 4096.
 //! * `WHALEREIN_HUB_ATTACHMENT_CONCURRENCY`: request/upload task limit, 8.
 
 mod attachments;
+#[cfg(feature = "test-support")]
+mod fixture_replies;
 mod handshake;
 mod owner;
 mod pairing;
+mod question;
+mod wait;
 mod watch;
 
 pub use owner::OwnerSnapshot;
@@ -45,6 +50,8 @@ use super::attachment_metrics::{AttachmentMetrics, UploadFailureReason};
 use super::crypto::{
     channel_prologue, request_aad, CryptoError, HostIdentity, RequestAad, SecureChannel,
 };
+#[cfg(all(feature = "benchmark-trace", target_os = "linux"))]
+use super::preview_trace;
 use crate::observe::health::{HealthProbe, HealthServer};
 use crate::observe::logging::{self, LogFields};
 use crate::observe::metrics::{HubMetrics, OperationOutcome};
@@ -126,6 +133,8 @@ pub enum Outbound {
     Live {
         device_id: String,
         envelope: whalerein_proto::EventEnvelope,
+        #[cfg(all(feature = "benchmark-trace", target_os = "linux"))]
+        preview: Option<preview_trace::Preview>,
     },
 }
 
@@ -133,13 +142,27 @@ pub enum Outbound {
 struct Outbox {
     sender: mpsc::Sender<Outbound>,
     overflow: Arc<tokio::sync::Notify>,
+    #[cfg(all(feature = "benchmark-trace", target_os = "linux"))]
+    preview_trace: Option<Arc<preview_trace::Queue>>,
 }
 
 impl Outbox {
-    fn send(&self, outbound: Outbound) -> Result<bool, ()> {
+    #[allow(unused_mut)] // The trace path consumes the optional preview metadata.
+    fn send(&self, mut outbound: Outbound) -> Result<bool, ()> {
         let live = matches!(outbound, Outbound::Live { .. });
+        #[cfg(all(feature = "benchmark-trace", target_os = "linux"))]
+        let admission = self
+            .preview_trace
+            .as_ref()
+            .map(|trace| trace.admission(&mut outbound));
         match self.sender.try_send(outbound) {
-            Ok(()) => Ok(true),
+            Ok(()) => {
+                #[cfg(all(feature = "benchmark-trace", target_os = "linux"))]
+                if let Some(admission) = admission {
+                    admission.accepted();
+                }
+                Ok(true)
+            }
             Err(mpsc::error::TrySendError::Full(_)) if live => Ok(false),
             Err(mpsc::error::TrySendError::Full(_)) => {
                 // Control delivery is authoritative. Reconnect so clients
@@ -401,33 +424,42 @@ fn lifecycle_result_payload(row: &crate::store::JournalRow) -> Option<Vec<u8>> {
         _ => return None,
     };
     let result: serde_json::Value = serde_json::from_str(row.result.as_deref()?).ok()?;
-    let session_id = result
-        .get("session_id")
-        .and_then(|value| value.as_str())
-        .filter(|value| !value.is_empty())?
-        .to_string();
-    let parent_session_id = result
-        .get("parent_session_id")
-        .and_then(|value| value.as_str())
-        .unwrap_or_default()
-        .to_string();
-    Some(
-        ResponsePayload {
-            payload: Some(response_payload::Payload::LifecycleReceipt(
-                whalerein_proto::LifecycleReceipt {
-                    session_id,
-                    operation: operation.into(),
-                    disposition: whalerein_proto::LifecycleDisposition::Ready as i32,
-                    phase: "COMPLETE".into(),
-                    parent_session_id,
-                    operation_id: row.operation_id.clone(),
-                    ..Default::default()
-                },
-            )),
-            ..Default::default()
-        }
-        .encode_to_vec(),
-    )
+    Some(lifecycle_response(operation, &row.operation_id, &result)?.encode_to_vec())
+}
+
+fn lifecycle_response(
+    operation: &str,
+    operation_id: &str,
+    result: &serde_json::Value,
+) -> Option<ResponsePayload> {
+    use whalerein_proto::LifecycleDisposition;
+
+    let session_id = result["session_id"]
+        .as_str()
+        .filter(|value| !value.is_empty())?;
+    let warning = result["warning"].as_str().unwrap_or_default();
+    let (disposition, phase) = match warning {
+        "workspace_attach_failed" => (LifecycleDisposition::ReadyWithWarning, "ATTACH"),
+        _ => (LifecycleDisposition::Ready, "COMPLETE"),
+    };
+    Some(ResponsePayload {
+        payload: Some(response_payload::Payload::LifecycleReceipt(
+            whalerein_proto::LifecycleReceipt {
+                session_id: session_id.into(),
+                operation: operation.into(),
+                disposition: disposition as i32,
+                phase: phase.into(),
+                warning_code: warning.into(),
+                parent_session_id: result["parent_session_id"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .into(),
+                operation_id: operation_id.into(),
+                ..Default::default()
+            },
+        )),
+        ..Default::default()
+    })
 }
 
 fn sha256_bytes(bytes: &[u8]) -> [u8; 32] {
@@ -748,6 +780,15 @@ pub struct HostRouter {
     pairing_pending: Mutex<HashMap<String, PairingPending>>,
     completed_pairings: Mutex<HashMap<String, CompletedPairing>>,
     channel_registry: Arc<ChannelRegistry>,
+    waits: wait::ScopedWaits,
+    #[cfg(feature = "test-support")]
+    fixture_wait_limit_ms: AtomicU64,
+    #[cfg(feature = "test-support")]
+    fixture_answer_limit_ms: AtomicU64,
+    #[cfg(feature = "test-support")]
+    fixture_reply_drop: Mutex<fixture_replies::ReplyDrop>,
+    #[cfg(feature = "test-support")]
+    fixture_watch_drops: Arc<watch::FixtureWatchDrops>,
     channel_authority: Mutex<Option<crate::AuthorityId>>,
     /// Process diagnostics ring, installed by the app runtime. Optional so an
     /// embedded router can run without observation.
@@ -760,12 +801,15 @@ pub struct HostRouter {
     cloud_route: Mutex<Option<CloudRoute>>,
     route_challenge: String,
     outbox: Mutex<Option<Outbox>>,
+    #[cfg(all(feature = "benchmark-trace", target_os = "linux"))]
+    preview_trace: std::sync::OnceLock<Arc<preview_trace::Capture>>,
     access: Arc<Mutex<Option<crate::transport::access::AccessClient>>>,
     attachment_flights: Mutex<HashMap<String, Arc<AttachmentFlight>>>,
     spool_dir: std::path::PathBuf,
     attachment_ttl_ms: i64,
     attachment_min_remaining_ms: i64,
     attachment_max_bytes: AtomicU64,
+    attachment_native_chunk_bytes: u32,
     verify_cache: Arc<crate::transport::attachment_verify_cache::AttachmentVerifyCache>,
     metrics: Arc<AttachmentMetrics>,
     maintenance_started: AtomicBool,
@@ -946,6 +990,15 @@ impl HostRouter {
             pairing_pending: Mutex::new(HashMap::new()),
             completed_pairings: Mutex::new(HashMap::new()),
             channel_registry: Arc::new(ChannelRegistry::new()),
+            waits: wait::ScopedWaits::default(),
+            #[cfg(feature = "test-support")]
+            fixture_wait_limit_ms: AtomicU64::new(u64::MAX),
+            #[cfg(feature = "test-support")]
+            fixture_answer_limit_ms: AtomicU64::new(30_000),
+            #[cfg(feature = "test-support")]
+            fixture_reply_drop: Mutex::default(),
+            #[cfg(feature = "test-support")]
+            fixture_watch_drops: Arc::default(),
             channel_authority: Mutex::new(channel_authority),
             diagnostics: Mutex::new(None),
             hub_metrics: Mutex::new(None),
@@ -954,12 +1007,21 @@ impl HostRouter {
             cloud_route: Mutex::new(None),
             route_challenge: crate::util::random_hex(16),
             outbox: Mutex::new(None),
+            #[cfg(all(feature = "benchmark-trace", target_os = "linux"))]
+            preview_trace: std::sync::OnceLock::new(),
             access: Arc::new(Mutex::new(None)),
             attachment_flights: Mutex::new(HashMap::new()),
             spool_dir,
             attachment_ttl_ms,
             attachment_min_remaining_ms: attachment_min_remaining_ms(attachment_ttl_ms),
             attachment_max_bytes: AtomicU64::new(attachment_max_bytes()),
+            attachment_native_chunk_bytes: std::env::var("WHALEREIN_ATTACHMENT_MAX_CHUNK_BYTES")
+                .ok()
+                .and_then(|value| value.trim().parse::<u32>().ok())
+                .filter(|value| *value > 0)
+                .map_or(NATIVE_ATTACHMENT_CHUNK_BYTES, |value| {
+                    value.min(NATIVE_ATTACHMENT_CHUNK_BYTES)
+                }),
             verify_cache: Arc::new(
                 crate::transport::attachment_verify_cache::AttachmentVerifyCache::new(
                     attachment_verify_positive_ms(),
@@ -1450,6 +1512,7 @@ impl HostRouter {
             .unwrap_or_else(|error| error.into_inner())
             .clear();
         self.channel_registry.reset();
+        self.waits.cancel_all();
         *active = current;
     }
 
@@ -1555,10 +1618,40 @@ impl HostRouter {
         sender: mpsc::Sender<Outbound>,
         overflow: Arc<tokio::sync::Notify>,
     ) {
+        let outbox = Outbox {
+            sender,
+            overflow,
+            #[cfg(all(feature = "benchmark-trace", target_os = "linux"))]
+            preview_trace: self
+                .preview_trace
+                .get()
+                .map(|capture| Arc::new(preview_trace::Queue::new(capture.clone()))),
+        };
         *self
             .outbox
             .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(Outbox { sender, overflow });
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(outbox);
+    }
+
+    #[cfg(all(feature = "benchmark-trace", target_os = "linux"))]
+    pub(super) fn fixture_outbox_preview_trace(&self) -> Option<Arc<preview_trace::Queue>> {
+        self.outbox().and_then(|outbox| outbox.preview_trace)
+    }
+
+    #[cfg(all(feature = "benchmark-trace", target_os = "linux"))]
+    pub fn enable_fixture_preview_trace(&self, key: [u8; 32]) {
+        self.preview_trace
+            .get_or_init(|| Arc::new(preview_trace::Capture::new(key)));
+    }
+
+    #[cfg(all(feature = "benchmark-trace", target_os = "linux"))]
+    pub fn drain_fixture_preview_trace(&self) -> Option<serde_json::Value> {
+        self.preview_trace.get().map(|capture| capture.drain())
+    }
+
+    #[cfg(all(feature = "benchmark-trace", target_os = "linux"))]
+    pub fn fixture_preview_clock_ns(&self) -> u64 {
+        preview_trace::monotonic_ns()
     }
 
     /// Attach the Access client used to resolve referenced request bodies.
@@ -1575,6 +1668,21 @@ impl HostRouter {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .clone()
+    }
+
+    /// Answer the internal HostClients probe with the Devices that currently
+    /// hold a live Session observation lease. The body is a `HostClients`
+    /// message; an empty body would be decoded as "no observing Device".
+    fn host_clients(&self, request: &HostRequest) -> HostResult {
+        let observing_device_ids = self
+            .channel_registry
+            .observing_device_ids(crate::util::now_unix_ms());
+        let mut result = self.reply_empty(request, OnlineStatus::Succeeded);
+        result.result_body = whalerein_proto::HostClients {
+            observing_device_ids,
+        }
+        .encode_to_vec();
+        result
     }
 
     fn outbox(&self) -> Option<Outbox> {
@@ -1603,6 +1711,14 @@ impl HostRouter {
     /// Handle one inbound `HostRequest`. `None` means the request is dropped
     /// without a result (a malformed self-status or an unknown device).
     pub async fn handle(&self, request: HostRequest) -> Option<HostResult> {
+        self.handle_with_client_lease(request, None).await
+    }
+
+    pub(super) async fn handle_with_client_lease(
+        &self,
+        request: HostRequest,
+        lease: Option<tokio::sync::watch::Receiver<bool>>,
+    ) -> Option<HostResult> {
         self.sync_channel_authority();
         self.ensure_maintenance();
         if validate_id(IdKind::Request, &request.request_id).is_err() {
@@ -1666,8 +1782,8 @@ impl HostRouter {
         }
         match kind {
             RequestKind::Handshake => Some(self.handshake(request).await),
-            RequestKind::Query | RequestKind::Command => Some(self.encrypted(request).await),
-            RequestKind::HostClients => Some(self.reply_empty(&request, OnlineStatus::Succeeded)),
+            RequestKind::Query | RequestKind::Command => Some(self.encrypted(request, lease).await),
+            RequestKind::HostClients => Some(self.host_clients(&request)),
             RequestKind::Revocation => Some(self.revocation(request)),
             RequestKind::PairingClaim => Some(self.pairing(request).await),
             RequestKind::PairingAuthorize => Some(self.pairing(request).await),
@@ -1801,7 +1917,11 @@ impl HostRouter {
         self.reply_empty(&request, OnlineStatus::Succeeded)
     }
 
-    async fn encrypted(&self, request: HostRequest) -> HostResult {
+    async fn encrypted(
+        &self,
+        request: HostRequest,
+        lease: Option<tokio::sync::watch::Receiver<bool>>,
+    ) -> HostResult {
         if request_is_expired(request.expires_at_unix_ms, crate::util::now_unix_ms()) {
             return self.reply(
                 &request,
@@ -2001,7 +2121,26 @@ impl HostRouter {
             }
         };
         self.persist_device_activity(&request.device_id, crate::util::now_unix_ms());
-        let response = match self.dispatch(&request, &device, payload).await {
+        let answer_pending = matches!(
+            payload.payload,
+            Some(request_payload::Payload::AnswerQuestion(_))
+        );
+        let dispatch = self.dispatch(&request, &device, payload);
+        let response = if let Some(mut lease) = lease.filter(|_| answer_pending) {
+            tokio::select! {
+                biased;
+                _ = lease.wait_for(|expired| *expired) => {
+                    // Drop the open answer so the adapter releases its native
+                    // claim. The admitted journal still fences replay if the
+                    // source committed before its acknowledgement arrived.
+                    return self.reply(&request, OnlineStatus::Unknown, ErrorCode::Unavailable, "client lease expired");
+                }
+                outcome = dispatch => outcome,
+            }
+        } else {
+            dispatch.await
+        };
+        let response = match response {
             Ok(response) => response,
             Err((code, detail)) => {
                 let mut result =
@@ -2029,12 +2168,28 @@ impl HostRouter {
                 )
             }
         };
-        let mut result = self.reply_empty(&request, OnlineStatus::Succeeded);
+        // An admitted or uncertain execution is not a confirmed success. The
+        // sealed payload already carries `unavailable`; the outer status must
+        // also say `unknown` so Access records the unconfirmed outcome instead
+        // of persisting it as succeeded.
+        let uncertain =
+            response.error_code == ErrorCode::Unavailable as i32 && response.payload.is_none();
+        let mut result = self.reply_empty(
+            &request,
+            if uncertain {
+                OnlineStatus::Unknown
+            } else {
+                OnlineStatus::Succeeded
+            },
+        );
+        if uncertain {
+            result.error_code = response.error_code;
+        }
         let sealed_bytes = sealed.encode_to_vec();
         if sealed_bytes.len() > RESULT_INLINE_LIMIT {
             if let Some(access) = self.access() {
                 let session = String::new();
-                if let Ok(reference) = access
+                match access
                     .upload_result_object(
                         &sealed_bytes,
                         &self.host_id,
@@ -2049,8 +2204,19 @@ impl HostRouter {
                     )
                     .await
                 {
-                    result.result_reference = Some(reference);
-                    return result;
+                    Ok(reference) => {
+                        result.result_reference = Some(reference);
+                        return result;
+                    }
+                    Err(AccessError::Rejected { status: 413 }) => {
+                        return self.reply(
+                            &request,
+                            OnlineStatus::Failed,
+                            ErrorCode::PayloadTooLarge,
+                            "result exceeds the Access object limit",
+                        );
+                    }
+                    Err(_) => {}
                 }
             }
         }
@@ -2108,7 +2274,7 @@ impl HostRouter {
                     payload: Some(response_payload::Payload::HostCapabilities(
                         whalerein_proto::HostCapabilities {
                             model_catalog: operations.contains(&OperationKind::ListModels),
-                            model_read: operations.contains(&OperationKind::ReadState),
+                            model_read: operations.contains(&OperationKind::ReadModel),
                             session_create: operations.contains(&OperationKind::CreateSession),
                             session_fork: operations.contains(&OperationKind::Fork),
                         },
@@ -2124,10 +2290,21 @@ impl HostRouter {
             request_payload::Payload::WatchSession(watch) => {
                 self.watch_session(request, device, watch).await
             }
+            request_payload::Payload::WaitSession(wait) => {
+                self.wait_session(request, device, wait).await
+            }
+            request_payload::Payload::ReadWaitState(read) => {
+                self.read_wait_state(device, read).await
+            }
+            request_payload::Payload::CancelSessionWait(cancel) => {
+                self.cancel_session_wait(request, cancel)
+            }
             request_payload::Payload::UnwatchSession(unwatch) => {
                 self.unwatch_session(request, &unwatch)
             }
-            request_payload::Payload::CheckVersions(check) => self.check_versions(request, check),
+            request_payload::Payload::CheckVersions(check) => {
+                self.check_versions(request, device, check).await
+            }
             request_payload::Payload::GetSession(get) => self.get_session(device, get),
             request_payload::Payload::ReadMessageReply(reply) => {
                 self.read_message_reply(device, reply).await
@@ -2137,9 +2314,6 @@ impl HostRouter {
                     request,
                     device,
                     request_payload::Payload::ReadPendingQueue(read),
-                    false,
-                    100,
-                    0,
                 )
                 .await
             }
@@ -2147,66 +2321,25 @@ impl HostRouter {
             request_payload::Payload::ReadSessionModel(read) => {
                 self.read_session_model(device, read).await
             }
-            request_payload::Payload::ListApprovals(list) => self.list_approvals(device, list),
+            request_payload::Payload::ListApprovals(list) => {
+                self.list_approvals(device, list).await
+            }
             request_payload::Payload::ListQuestions(list) => {
                 self.list_questions(device, list).await
             }
-            request_payload::Payload::GetQuestion(get) => self.get_question(device, get),
-            request_payload::Payload::GetApproval(get) => self.get_approval(device, get),
-            other => {
-                let (snapshot, limit, max_bytes) = match &other {
-                    request_payload::Payload::ReadHistory(read) => (
-                        read.snapshot,
-                        if read.max_messages == 0 {
-                            100
-                        } else {
-                            read.max_messages as usize
-                        },
-                        read.max_bytes as usize,
-                    ),
-                    _ => (false, 100, 0),
-                };
-                match other {
-                    request_payload::Payload::OpenAttachment(open) => {
-                        self.attachment_open(device, &request.channel_id, &request.trace_id, open)
-                            .await
-                    }
-                    other => {
-                        self.operation(request, device, other, snapshot, limit, max_bytes)
-                            .await
-                    }
-                }
+            request_payload::Payload::GetQuestion(get) => self.get_question(device, get).await,
+            request_payload::Payload::CancelQuestionAnswer(cancel) => {
+                self.cancel_question_answer(device, cancel)
             }
+            request_payload::Payload::GetApproval(get) => self.get_approval(device, get),
+            other => match other {
+                request_payload::Payload::OpenAttachment(open) => {
+                    self.attachment_open(device, &request.channel_id, &request.trace_id, open)
+                        .await
+                }
+                other => self.operation(request, device, other).await,
+            },
         }
-    }
-
-    async fn list_questions(
-        &self,
-        device: &DeviceId,
-        request: whalerein_proto::ListQuestions,
-    ) -> Result<ResponsePayload, (ErrorCode, String)> {
-        let session = PublicSessionId::from_hex(&request.session_id)
-            .map_err(|_| (ErrorCode::InvalidArgument, "invalid session id".into()))?;
-        let questions = self
-            .hub
-            .questions(device, Some(&session))
-            .map_err(hub_error)?;
-        let stamp = question_stamp(session.as_str());
-        let batches = questions
-            .into_iter()
-            .map(|question| question_batch(question, &stamp))
-            .collect();
-        Ok(ResponsePayload {
-            payload: Some(response_payload::Payload::QuestionPage(
-                whalerein_proto::QuestionPage {
-                    batches,
-                    next_cursor: String::new(),
-                    stamp: Some(stamp),
-                    complete: true,
-                },
-            )),
-            ..Default::default()
-        })
     }
 
     fn get_command_result(
@@ -2256,18 +2389,33 @@ impl HostRouter {
             // A confirmed lifecycle command recovers the same receipt the
             // original reply carried; a generic CommandAccepted would make a
             // successful create/fork look unconfirmed to the caller.
-            lifecycle_result_payload(&row).unwrap_or_else(|| {
-                ResponsePayload {
-                    payload: Some(response_payload::Payload::CommandAccepted(
-                        whalerein_proto::CommandAccepted {
-                            message_id: row.operation_id.clone(),
-                            delivery_id: row.operation_id.clone(),
-                        },
-                    )),
-                    ..Default::default()
-                }
-                .encode_to_vec()
-            })
+            lifecycle_result_payload(&row)
+                .or_else(|| {
+                    if row.kind != OperationKind::AnswerQuestion.wire_code() {
+                        return None;
+                    }
+                    let result = serde_json::from_str(row.result.as_deref()?).ok()?;
+                    question::receipt_payload(&result).map(|response| response.encode_to_vec())
+                })
+                .or_else(|| {
+                    if row.kind != OperationKind::SetModel.wire_code() {
+                        return None;
+                    }
+                    let result = serde_json::from_str(row.result.as_deref()?).ok()?;
+                    model_selection_payload(&result).map(|response| response.encode_to_vec())
+                })
+                .unwrap_or_else(|| {
+                    ResponsePayload {
+                        payload: Some(response_payload::Payload::CommandAccepted(
+                            whalerein_proto::CommandAccepted {
+                                message_id: row.operation_id.clone(),
+                                delivery_id: row.operation_id.clone(),
+                            },
+                        )),
+                        ..Default::default()
+                    }
+                    .encode_to_vec()
+                })
         } else {
             Vec::new()
         };
@@ -2284,24 +2432,7 @@ impl HostRouter {
         })
     }
 
-    fn get_question(
-        &self,
-        device: &DeviceId,
-        request: whalerein_proto::GetQuestion,
-    ) -> Result<ResponsePayload, (ErrorCode, String)> {
-        let id = PublicQuestionId::from_hex(&request.batch_id)
-            .map_err(|_| (ErrorCode::InvalidArgument, "invalid question id".into()))?;
-        let question = self.hub.question(device, &id).map_err(hub_error)?;
-        let stamp = question_stamp(&request.session_id);
-        Ok(ResponsePayload {
-            payload: Some(response_payload::Payload::QuestionBatch(question_batch(
-                question, &stamp,
-            ))),
-            ..Default::default()
-        })
-    }
-
-    fn list_approvals(
+    async fn list_approvals(
         &self,
         device: &DeviceId,
         request: whalerein_proto::ListApprovals,
@@ -2317,6 +2448,7 @@ impl HostRouter {
         let approvals = self
             .hub
             .approvals(device, session.as_ref())
+            .await
             .map_err(hub_error)?
             .into_iter()
             .map(proto_approval)
@@ -2386,7 +2518,7 @@ impl HostRouter {
             operation_id: hex::encode(crate::util::random_bytes(16)),
             protocol_version: CURRENT_PROTOCOL_VERSION,
             target: OperationTarget::Session(session),
-            kind: OperationKind::ReadState,
+            kind: OperationKind::ReadModel,
             payload: OperationPayload::None,
             deadline_ms: 30_000,
         };
@@ -2406,27 +2538,35 @@ impl HostRouter {
         let state: Option<crate::RuntimeState> = receipt
             .result
             .and_then(|value| serde_json::from_value(value).ok());
-        let choice = state.and_then(|state| {
-            state.selected_model.map(|model| {
-                let (provider, model) = model
-                    .split_once('/')
-                    .map(|(provider, model)| (provider.to_string(), model.to_string()))
-                    .unwrap_or_else(|| (String::new(), model));
-                whalerein_proto::ModelChoice {
-                    provider,
-                    model,
-                    effort: state.selected_effort,
-                }
-            })
-        });
-        Ok(ResponsePayload {
-            payload: Some(response_payload::Payload::SessionModel(
-                whalerein_proto::SessionModel {
-                    next: choice,
-                    pending_known: false,
+        let model = match state {
+            Some(state) => match state.model_read {
+                Some(model) => whalerein_proto::SessionModel {
+                    pending: model.pending.map(model_choice),
+                    last_used: model.last_used.map(model_choice),
+                    default_selection: model.default_selection.map(model_choice),
+                    default_is_fallback: model.default_is_fallback,
+                    next: model.next.map(model_choice),
+                    pending_known: model.pending_known,
+                },
+                None => whalerein_proto::SessionModel {
+                    next: state.selected_model.map(|model| {
+                        let (provider, model) = model
+                            .split_once('/')
+                            .map(|(provider, model)| (provider.to_string(), model.to_string()))
+                            .unwrap_or_else(|| (String::new(), model));
+                        whalerein_proto::ModelChoice {
+                            provider,
+                            model,
+                            effort: state.selected_effort,
+                        }
+                    }),
                     ..Default::default()
                 },
-            )),
+            },
+            None => whalerein_proto::SessionModel::default(),
+        };
+        Ok(ResponsePayload {
+            payload: Some(response_payload::Payload::SessionModel(model)),
             ..Default::default()
         })
     }
@@ -2477,7 +2617,7 @@ impl HostRouter {
             crate::types::MessageReplyEvidence::Committed {
                 message_id,
                 source_locator,
-                projection_id,
+                ..
             } => {
                 committed = Some(whalerein_proto::CommittedMessageRef {
                     session: Some(whalerein_proto::SessionKey {
@@ -2486,7 +2626,9 @@ impl HostRouter {
                     }),
                     message_id,
                     source_locator,
-                    projection_id,
+                    // Exact history is served from the Hub projection. The
+                    // source locator is evidence, but its projection is local.
+                    projection_id: WATCH_PROJECTION.into(),
                 });
                 whalerein_proto::MessageReplyState::MessageReplyCommitted
             }
@@ -2545,15 +2687,9 @@ impl HostRouter {
             .entries
             .into_iter()
             .map(|entry| {
-                let blocks = history_blocks(
-                    crate::HistoryMessage {
-                        message_id: entry.native_id.clone(),
-                        role: "user".into(),
-                        text: entry.text,
-                        blocks: entry.blocks,
-                    },
-                    &|native| self.seal_attachment(&scope, native),
-                );
+                let blocks = history_blocks(entry.text, entry.blocks, &|native| {
+                    self.seal_attachment(&scope, native)
+                });
                 whalerein_proto::PendingQueueItem {
                     item_id: entry.native_id,
                     placement: match entry.placement {
@@ -2570,7 +2706,7 @@ impl HostRouter {
                             whalerein_proto::QueuePlacement::Unspecified as i32
                         }
                     },
-                    delivery_id: String::new(),
+                    delivery_id: entry.delivery_id.unwrap_or_default(),
                     blocks,
                     actions: entry
                         .actions
@@ -2650,10 +2786,7 @@ impl HostRouter {
         &self,
         receipt: &crate::OperationReceipt,
         device: &str,
-        snapshot: bool,
-        history_limit: usize,
-        max_bytes: usize,
-        exact: Option<&str>,
+        read: &whalerein_proto::HistoryRead,
     ) -> Result<ResponsePayload, (ErrorCode, String)> {
         let value = receipt
             .result
@@ -2661,13 +2794,18 @@ impl HostRouter {
             .ok_or((ErrorCode::Internal, "history result missing".into()))?;
         let mut page: crate::HistoryPage = serde_json::from_value(value)
             .map_err(|_| (ErrorCode::Internal, "history result invalid".into()))?;
-        if let Some(exact) = exact {
-            page.messages.retain(|message| message.message_id == exact);
+        if let Some(exact) = &read.exact {
+            page.messages
+                .retain(|message| message.message_id == exact.message_id);
             if page.messages.is_empty() {
                 return Err((ErrorCode::NotFound, "message is not committed".into()));
             }
         } else {
-            page.messages.truncate(history_limit.max(1));
+            page.messages.truncate(if read.max_messages == 0 {
+                100
+            } else {
+                read.max_messages as usize
+            });
         }
         let session_id = receipt
             .session
@@ -2686,45 +2824,54 @@ impl HostRouter {
         let changes = page
             .messages
             .into_iter()
-            .map(|message| {
-                let blocks = history_blocks(message.clone(), &|native| {
-                    self.seal_attachment(&scope, native)
-                });
-                whalerein_proto::MessageUpsert {
-                    message: Some(whalerein_proto::ConversationMessage {
-                        message_id: message.message_id,
-                        role: role_code(&message.role),
-                        blocks,
-                        authored_at_unix_ms: 0,
-                        delivery_id: String::new(),
-                    }),
-                    origin: None,
-                }
-            })
+            .map(|message| history_change(message, &|native| self.seal_attachment(&scope, native)))
             .collect::<Vec<_>>();
-        let from = page
-            .next_cursor
+        let continuation = page.next_cursor.map(|cursor| cursor.0);
+        let end = continuation
+            .as_deref()
+            .or(page.head_cursor.as_ref().map(|head| head.0.as_str()))
+            .unwrap_or("history-end");
+        let cut = page
+            .head_cursor
             .as_ref()
-            .map(|cursor| cursor.0.clone())
-            .unwrap_or_else(|| "history-end".to_string());
-        let start = "history-start".to_string();
+            .map_or(end, |head| head.0.as_str());
+        if page.head_cursor.is_some() && !read.cut_cursor.is_empty() && read.cut_cursor != cut {
+            return Err((
+                ErrorCode::SnapshotRequired,
+                "source history cut changed".into(),
+            ));
+        }
+        let (start, end) = if read.page.is_some() {
+            // A reverse page attests the fixed head, and from_cursor is the
+            // token for the next older page. Forward snapshots stage instead.
+            (continuation.as_deref().unwrap_or("history-start"), cut)
+        } else if read.after_cursor.is_empty() {
+            ("history-start", end)
+        } else {
+            (read.after_cursor.as_str(), end)
+        };
         let mut response = whalerein_proto::HistoryPage {
             session: Some(session),
             batch: Some(whalerein_proto::HistoryBatch {
-                from_cursor: start,
-                to_cursor: from.clone(),
+                from_cursor: start.into(),
+                to_cursor: end.into(),
                 batch_id: receipt.operation_id.clone(),
                 changes,
-                projection_id: "whalerein/hub/v1".into(),
+                projection_id: WATCH_PROJECTION.into(),
             }),
-            cut_cursor: from.clone(),
+            cut_cursor: cut.into(),
             complete: page.complete,
-            snapshot,
-            continuation: from,
-            projection_id: "whalerein/hub/v1".into(),
+            snapshot: read.snapshot,
+            continuation: continuation.unwrap_or_default(),
+            projection_id: WATCH_PROJECTION.into(),
             source: whalerein_proto::HistorySource::Online as i32,
         };
-        fit_history_page(&mut response, max_bytes);
+        if fit_history_page(&mut response, read.max_bytes as usize) {
+            return Err((
+                ErrorCode::PayloadTooLarge,
+                "history page exceeds max_bytes without dropping a message".into(),
+            ));
+        }
         Ok(ResponsePayload {
             payload: Some(response_payload::Payload::HistoryPage(response)),
             ..Default::default()
@@ -2883,35 +3030,53 @@ impl HostRouter {
         })
     }
 
+    #[cfg(feature = "test-support")]
+    pub fn fixture_limit_answer_deadline(&self, timeout_ms: u64) -> crate::HubResult<()> {
+        if !(1..=30_000).contains(&timeout_ms) {
+            return Err(crate::HubError::InvalidRequest(
+                "invalid fixture answer deadline".into(),
+            ));
+        }
+        self.fixture_answer_limit_ms
+            .store(timeout_ms, Ordering::Relaxed);
+        Ok(())
+    }
+
     async fn operation(
         &self,
         request: &HostRequest,
         device: &DeviceId,
         payload: request_payload::Payload,
-        snapshot: bool,
-        history_limit: usize,
-        max_bytes: usize,
     ) -> Result<ResponsePayload, (ErrorCode, String)> {
+        let history = match &payload {
+            request_payload::Payload::ReadHistory(read) => Some(read.clone()),
+            _ => None,
+        };
         let (kind, target, payload) = map_operation(payload)?;
+        if let Some(read) = &history {
+            if !read.snapshot && !read.after_cursor.is_empty() {
+                // Adapter history reads are recent/backward pages, not deltas.
+                // A guessed predecessor would silently bridge a missing range.
+                self.hub
+                    .session_instance(device.as_str(), &read.session_id)
+                    .map_err(hub_error)?;
+                return Err((
+                    ErrorCode::SnapshotRequired,
+                    "forward history requires a fresh snapshot".into(),
+                ));
+            }
+        }
         let metric_kind = kind.clone();
-        let is_history = kind == OperationKind::ReadHistory;
         let is_queue_list = kind == OperationKind::QueueList;
         let queue_session = match &target {
             OperationTarget::Session(session) => Some(session.clone()),
             _ => None,
         };
-        let exact = match &payload {
-            OperationPayload::ReadHistory { exact, .. } => exact.clone(),
-            _ => None,
-        };
         let is_answer = kind == OperationKind::AnswerQuestion;
         let is_models = kind == OperationKind::ListModels;
+        let is_model_selection = kind == OperationKind::SetModel;
         let is_create = kind == OperationKind::CreateSession;
         let is_fork = kind == OperationKind::Fork;
-        let answer_batch = match &payload {
-            OperationPayload::Question { public_id, .. } => Some(public_id.as_str().to_string()),
-            _ => None,
-        };
         let operation = RoutedOperation {
             operation_id: if request.command_id.is_empty() {
                 request.request_id.clone()
@@ -2922,7 +3087,17 @@ impl HostRouter {
             target,
             kind,
             payload,
-            deadline_ms: 30_000,
+            deadline_ms: if is_answer {
+                let deadline = request
+                    .expires_at_unix_ms
+                    .saturating_sub(crate::util::now_unix_ms())
+                    .clamp(1, 30_000) as u64;
+                #[cfg(feature = "test-support")]
+                let deadline = deadline.min(self.fixture_answer_limit_ms.load(Ordering::Relaxed));
+                deadline
+            } else {
+                30_000
+            },
         };
         let receipt = match self.hub.dispatch(device, operation).await {
             Ok(receipt) => receipt,
@@ -2933,6 +3108,64 @@ impl HostRouter {
             }
         };
         self.record_operation_outcome(&metric_kind, outcome_for_receipt_state(receipt.state));
+        if is_create && receipt.state == ReceiptState::Rejected {
+            let reason = match receipt.detail.as_deref() {
+                Some("create_workspace_not_found") => Some("WORKSPACE_NOT_FOUND"),
+                Some("create_preset_not_found") => Some("PRESET_NOT_FOUND"),
+                _ => None,
+            };
+            if let Some(reason) = reason {
+                return Ok(ResponsePayload {
+                    payload: Some(response_payload::Payload::LifecycleReceipt(
+                        whalerein_proto::LifecycleReceipt {
+                            operation: "create".into(),
+                            disposition: whalerein_proto::LifecycleDisposition::Failed as i32,
+                            operation_id: receipt.operation_id.clone(),
+                            phase: "PREFLIGHT".into(),
+                            reason_code: reason.into(),
+                            retryable: true,
+                            ..Default::default()
+                        },
+                    )),
+                    ..Default::default()
+                });
+            }
+        }
+        if is_fork {
+            use whalerein_proto::LifecycleDisposition;
+            let incomplete = match receipt.state {
+                ReceiptState::Rejected
+                    if receipt.detail.as_deref() == Some("source_no_complete_turn") =>
+                {
+                    Some((LifecycleDisposition::Failed, "SOURCE_NO_COMPLETE_TURN"))
+                }
+                ReceiptState::Unknown => {
+                    Some((LifecycleDisposition::Unknown, "NATIVE_OUTCOME_UNCERTAIN"))
+                }
+                _ => None,
+            };
+            if let (Some((disposition, reason)), Some(parent)) =
+                (incomplete, queue_session.as_ref())
+            {
+                // A persisted uncertain result is actionable via its parent.
+                // An admitted operation still needs command-result recovery.
+                return Ok(ResponsePayload {
+                    payload: Some(response_payload::Payload::LifecycleReceipt(
+                        whalerein_proto::LifecycleReceipt {
+                            operation: "fork".into(),
+                            disposition: disposition as i32,
+                            operation_id: receipt.operation_id.clone(),
+                            phase: "NATIVE".into(),
+                            reason_code: reason.into(),
+                            reconcile_mode: "PARENT_SESSION_ID".into(),
+                            reconcile_key: parent.as_str().into(),
+                            ..Default::default()
+                        },
+                    )),
+                    ..Default::default()
+                });
+            }
+        }
         match receipt.state {
             ReceiptState::Confirmed => {
                 if let Some(session) = queue_session.as_ref() {
@@ -2947,58 +3180,25 @@ impl HostRouter {
                 if is_queue_list {
                     return self.queue_response(&receipt, device.as_str(), queue_session.as_ref());
                 }
-                if is_history {
-                    return self.history_response(
-                        &receipt,
-                        device.as_str(),
-                        snapshot,
-                        history_limit,
-                        max_bytes,
-                        exact.as_deref(),
-                    );
+                if let Some(read) = &history {
+                    return self.history_response(&receipt, device.as_str(), read);
                 }
                 if is_answer {
-                    if let Some(batch_id) = answer_batch {
-                        return Ok(ResponsePayload {
-                            payload: Some(response_payload::Payload::QuestionReceipt(
-                                whalerein_proto::QuestionReceipt {
-                                    batch_id,
-                                    phase: whalerein_proto::QuestionPhase::QuestionSettled as i32,
-                                },
-                            )),
-                            ..Default::default()
-                        });
+                    if let Some(response) =
+                        receipt.result.as_ref().and_then(question::receipt_payload)
+                    {
+                        return Ok(response);
                     }
                 }
                 if is_create || is_fork {
-                    let session_id = receipt
+                    let operation = if is_fork { "fork" } else { "create" };
+                    return receipt
                         .result
                         .as_ref()
-                        .and_then(|value| value.get("session_id"))
-                        .and_then(|value| value.as_str())
-                        .unwrap_or_default()
-                        .to_string();
-                    let parent_session_id = receipt
-                        .result
-                        .as_ref()
-                        .and_then(|value| value.get("parent_session_id"))
-                        .and_then(|value| value.as_str())
-                        .unwrap_or_default()
-                        .to_string();
-                    return Ok(ResponsePayload {
-                        payload: Some(response_payload::Payload::LifecycleReceipt(
-                            whalerein_proto::LifecycleReceipt {
-                                session_id,
-                                operation: if is_fork { "fork" } else { "create" }.into(),
-                                disposition: whalerein_proto::LifecycleDisposition::Ready as i32,
-                                phase: "COMPLETE".into(),
-                                parent_session_id,
-                                operation_id: receipt.operation_id.clone(),
-                                ..Default::default()
-                            },
-                        )),
-                        ..Default::default()
-                    });
+                        .and_then(|result| {
+                            lifecycle_response(operation, &receipt.operation_id, result)
+                        })
+                        .ok_or((ErrorCode::Internal, "missing lifecycle receipt".into()));
                 }
                 if is_models {
                     let catalog: crate::ModelCatalog = receipt
@@ -3012,6 +3212,13 @@ impl HostRouter {
                         ))),
                         ..Default::default()
                     });
+                }
+                if is_model_selection {
+                    if let Some(response) =
+                        receipt.result.as_ref().and_then(model_selection_payload)
+                    {
+                        return Ok(response);
+                    }
                 }
                 Ok(ResponsePayload {
                     payload: Some(response_payload::Payload::CommandAccepted(
@@ -3198,6 +3405,7 @@ impl HostRouter {
         // Only generations actually revoked may lose their live transport
         // state. A stale replay leaves the repaired channel and watch intact.
         self.channel_registry.revoke_devices(&revoked_devices);
+        self.waits.cancel_devices(&revoked_devices);
         self.forget_session_authorities_for(&revoked_devices);
         // A revoked grant must not keep byte-bearing attachment objects
         // readable. Clean up out of band so the ack stays immediate.
@@ -3411,9 +3619,37 @@ impl HostRouter {
     }
 }
 
+fn model_selection_payload(result: &serde_json::Value) -> Option<ResponsePayload> {
+    let selection: crate::ModelSelectionReceipt =
+        serde_json::from_value(result.get("model_selection")?.clone()).ok()?;
+    Some(ResponsePayload {
+        payload: Some(response_payload::Payload::ModelSelectionReceipt(
+            whalerein_proto::ModelSelectionReceipt {
+                selected: Some(whalerein_proto::ModelChoice {
+                    provider: selection.provider,
+                    model: selection.model,
+                    effort: selection.effort,
+                }),
+                effect_scope: selection.effect_scope,
+                default_persistence: selection.default_persistence,
+            },
+        )),
+        ..Default::default()
+    })
+}
+
+fn model_choice(choice: crate::ModelChoice) -> whalerein_proto::ModelChoice {
+    whalerein_proto::ModelChoice {
+        provider: choice.provider,
+        model: choice.model,
+        effort: choice.effort,
+    }
+}
+
 fn model_catalog(catalog: crate::ModelCatalog) -> whalerein_proto::ModelCatalog {
+    let complete = catalog.failures.is_empty();
     whalerein_proto::ModelCatalog {
-        default_selection: None,
+        default_selection: catalog.default_selection.map(model_choice),
         groups: catalog
             .groups
             .into_iter()
@@ -3439,9 +3675,17 @@ fn model_catalog(catalog: crate::ModelCatalog) -> whalerein_proto::ModelCatalog 
                     .collect(),
             })
             .collect(),
-        failures: Vec::new(),
-        effect_scope: "source".into(),
-        complete: true,
+        failures: catalog
+            .failures
+            .into_iter()
+            .map(|failure| whalerein_proto::ModelProviderFailure {
+                id: failure.id,
+                name: failure.name,
+                code: ErrorCode::Unavailable as i32,
+            })
+            .collect(),
+        effect_scope: catalog.effect_scope.unwrap_or_else(|| "source".into()),
+        complete,
     }
 }
 
@@ -3484,9 +3728,17 @@ fn proto_session(
     operations: &[String],
     session: crate::VisibleSession,
 ) -> whalerein_proto::SessionSummary {
+    let origin = if session.parent_session_id.is_some() {
+        "fork"
+    } else {
+        ""
+    };
     whalerein_proto::SessionSummary {
         session_id: session.session_id.as_str().to_string(),
         title: session.title,
+        cwd: session.cwd.unwrap_or_default(),
+        parent_session_id: session.parent_session_id.unwrap_or_default(),
+        origin: origin.into(),
         created_at_unix_ms: 0,
         updated_at_unix_ms: session.updated_at_unix_ms,
         instance_id: instance_id.to_string(),
@@ -3495,35 +3747,44 @@ fn proto_session(
     }
 }
 
-fn history_blocks(
+fn history_change(
     message: crate::HistoryMessage,
+    seal: &dyn Fn(&crate::NativeAttachmentRef) -> String,
+) -> whalerein_proto::MessageUpsert {
+    whalerein_proto::MessageUpsert {
+        message: Some(whalerein_proto::ConversationMessage {
+            message_id: message.message_id,
+            role: role_code(&message.role),
+            blocks: history_blocks(message.text, message.blocks, seal),
+            authored_at_unix_ms: message.authored_at_unix_ms,
+            delivery_id: String::new(),
+        }),
+        origin: None,
+    }
+}
+
+fn history_blocks(
+    text: String,
+    mut blocks: Vec<crate::HistoryBlock>,
     seal: &dyn Fn(&crate::NativeAttachmentRef) -> String,
 ) -> Vec<whalerein_proto::ContentBlock> {
     use whalerein_proto::content_block::Content;
-    let fallback = crate::HistoryMessage {
-        message_id: message.message_id.clone(),
-        role: message.role.clone(),
-        text: message.text.clone(),
-        blocks: Vec::new(),
-    };
-    let blocks = if message.blocks.is_empty() {
-        vec![crate::HistoryBlock::Text {
-            text: fallback.text,
-        }]
-    } else {
-        message.blocks
-    };
+    if blocks.is_empty() {
+        blocks.push(crate::HistoryBlock::Text { text });
+    }
     blocks
         .into_iter()
-        .map(|block| whalerein_proto::ContentBlock {
+        .enumerate()
+        .map(|(index, block)| whalerein_proto::ContentBlock {
+            // A settled message uses the same block identity as its native
+            // attempt, so clients can reconcile the exact preview prefix.
             block_id: match &block {
-                crate::HistoryBlock::Text { .. } => "text",
-                crate::HistoryBlock::Reasoning { .. } => "reasoning",
-                crate::HistoryBlock::ToolActivity(activity) => &activity.call_id,
-                crate::HistoryBlock::Notice(_) => "notice",
-                crate::HistoryBlock::Attachment(_) => "attachment",
-            }
-            .into(),
+                crate::HistoryBlock::Text { .. } => format!("text-{index}"),
+                crate::HistoryBlock::Reasoning { .. } => format!("reasoning-{index}"),
+                crate::HistoryBlock::ToolActivity(activity) => activity.call_id.clone(),
+                crate::HistoryBlock::Notice(_) => "notice".into(),
+                crate::HistoryBlock::Attachment(_) => "attachment".into(),
+            },
             content: Some(match block {
                 crate::HistoryBlock::Text { text } => {
                     Content::Text(whalerein_proto::TextContent { text })
@@ -3595,29 +3856,30 @@ fn history_blocks(
         .collect()
 }
 
-fn fit_history_page(page: &mut whalerein_proto::HistoryPage, max_bytes: usize) {
+fn fit_history_page(page: &mut whalerein_proto::HistoryPage, max_bytes: usize) -> bool {
     if max_bytes == 0 || page.encoded_len() <= max_bytes {
-        return;
+        return false;
     }
     let Some(batch) = page.batch.as_mut() else {
-        return;
+        return false;
     };
-    // Keep the page valid while dropping the largest trailing content. The
-    // retained prefix is marked so clients know the page was bounded.
     while batch.encoded_len() > max_bytes {
         let Some(change) = batch.changes.last_mut() else {
             break;
         };
-        let Some(message) = change.message.as_mut() else {
+        if change.message.is_none() {
             batch.changes.pop();
             continue;
-        };
+        }
+        let message = change.message.as_mut().expect("checked above");
         if message.blocks.len() > 1 {
             message.blocks.pop();
         } else if !message.blocks.is_empty() {
             message.blocks.clear();
         } else {
-            batch.changes.pop();
+            // Dropping this change would lose a committed message. The caller
+            // must report the page as too large instead.
+            return true;
         }
     }
     if let Some(change) = batch.changes.last_mut() {
@@ -3632,28 +3894,32 @@ fn fit_history_page(page: &mut whalerein_proto::HistoryPage, max_bytes: usize) {
             });
         }
     }
+    // The marker itself must fit; without it the client cannot tell that the
+    // retained content was bounded, so report the page as too large instead.
+    batch.encoded_len() > max_bytes
 }
 
 fn event_batch(
     from: Option<&crate::HistoryCursor>,
     messages: Vec<crate::HistoryMessage>,
     to: &crate::HistoryCursor,
+    live_epoch: &str,
     seal: &dyn Fn(&crate::NativeAttachmentRef) -> String,
 ) -> whalerein_proto::HistoryBatch {
     let changes = messages
         .into_iter()
-        .map(|message| {
-            let blocks = history_blocks(message.clone(), seal);
-            whalerein_proto::MessageUpsert {
-                message: Some(whalerein_proto::ConversationMessage {
-                    message_id: message.message_id,
-                    role: role_code(&message.role),
-                    blocks,
-                    authored_at_unix_ms: 0,
-                    delivery_id: String::new(),
-                }),
-                origin: None,
-            }
+        .map(|mut message| {
+            let origin =
+                message
+                    .origin_attempt
+                    .take()
+                    .map(|attempt_id| whalerein_proto::AttemptRef {
+                        live_epoch: live_epoch.into(),
+                        attempt_id,
+                    });
+            let mut change = history_change(message, seal);
+            change.origin = origin;
+            change
         })
         .collect();
     whalerein_proto::HistoryBatch {
@@ -3668,6 +3934,8 @@ fn event_batch(
 }
 
 struct WatchContext {
+    #[cfg(feature = "test-support")]
+    fixture_watch_drops: Arc<watch::FixtureWatchDrops>,
     registry: Arc<ChannelRegistry>,
     outbox: Outbox,
     channel: Arc<SecureChannel>,
@@ -3807,6 +4075,8 @@ async fn run_watch(
     context: WatchContext,
 ) {
     let WatchContext {
+        #[cfg(feature = "test-support")]
+        fixture_watch_drops,
         registry,
         outbox,
         channel,
@@ -3850,6 +4120,11 @@ async fn run_watch(
             Outbound::Live {
                 device_id: device_id.clone(),
                 envelope,
+                #[cfg(all(feature = "benchmark-trace", target_os = "linux"))]
+                preview: outbox
+                    .preview_trace
+                    .as_ref()
+                    .and_then(|trace| trace.capture.preview(&payload)),
             }
         } else {
             Outbound::Event {
@@ -3872,6 +4147,14 @@ async fn run_watch(
             event = events.recv() => {
                 match event {
                     Some(crate::RoutedEvent::HistoryBatch { from, messages, cursor, .. }) => {
+                        #[cfg(feature = "test-support")]
+                        if messages.iter().any(|message| message.role == "assistant")
+                            && fixture_watch_drops.history.consume(&session.session_id) {
+                            // Model loss after publishing this cursor. The client
+                            // lease must still expose the new head for repair.
+                            registry.note_watch_history(&watch_id, cursor.0);
+                            continue;
+                        }
                         let update = whalerein_proto::SessionUpdate {
                             watch_id: watch_id.clone(),
                             session: Some(session.clone()),
@@ -3880,6 +4163,7 @@ async fn run_watch(
                                     from.as_ref(),
                                     messages,
                                     &cursor,
+                                    &live_epoch,
                                     &|native| {
                                         crate::transport::attachment_handle::seal(
                                             &identity,
@@ -3903,9 +4187,16 @@ async fn run_watch(
                         }, false) {
                             return;
                         }
+                        registry.note_watch_history(&watch_id, cursor.0);
                     }
                     Some(crate::RoutedEvent::Live { attempt, update, .. }) => {
                         live_seq += 1;
+                        #[cfg(feature = "test-support")]
+                        if matches!(&update, crate::LiveUpdate::Delta { .. })
+                            && fixture_watch_drops.delta.consume(&session.session_id)
+                        {
+                            continue;
+                        }
                         let attempt = whalerein_proto::AttemptRef {
                             live_epoch: live_epoch.clone(),
                             attempt_id: attempt,
@@ -3961,7 +4252,7 @@ async fn run_watch(
                             watch_closed: Some(whalerein_proto::WatchClosed {
                                 watch_id: watch_id.clone(),
                                 session: Some(session.clone()),
-                                reason: "session_withdrawn".into(),
+                                reason: "session_deleted".into(),
                             }),
                         }, false);
                         return;
@@ -4104,13 +4395,21 @@ fn map_operation(
                 ));
             }
             let target = session(&send.session_id)?;
-            // Delivery mode is an adapter concern: the operation is one send
-            // and a capable source decides whether it starts, steers or queues.
+            let mode = match whalerein_proto::DeliveryMode::try_from(send.delivery_mode) {
+                Ok(whalerein_proto::DeliveryMode::StartIfIdle) => crate::DeliveryMode::StartIfIdle,
+                Ok(whalerein_proto::DeliveryMode::Steer) => crate::DeliveryMode::Steer,
+                Ok(
+                    whalerein_proto::DeliveryMode::EnqueueAfterRun
+                    | whalerein_proto::DeliveryMode::Unspecified,
+                ) => crate::DeliveryMode::EnqueueAfterRun,
+                Err(_) => return Err((ErrorCode::InvalidArgument, "invalid delivery mode".into())),
+            };
             Ok((
                 OperationKind::Send,
                 target,
-                OperationPayload::SendText {
+                OperationPayload::Deliver {
                     text: send.text,
+                    mode,
                     images: send
                         .images
                         .into_iter()
@@ -4191,13 +4490,18 @@ fn map_operation(
             } else if !read.continuation.is_empty() {
                 Some(crate::HistoryCursor(read.continuation))
             } else {
-                None
+                read.page
+                    .map(|page| page.before_cursor)
+                    .filter(|cursor| !cursor.is_empty())
+                    .map(crate::HistoryCursor)
             };
             Ok((
                 OperationKind::ReadHistory,
                 target,
                 OperationPayload::ReadHistory {
                     cursor,
+                    cut: (!read.cut_cursor.is_empty())
+                        .then_some(crate::HistoryCursor(read.cut_cursor)),
                     // An exact read needs a page wide enough to contain the
                     // target; the response is filtered back to one message.
                     limit: if read.exact.is_some() || read.max_messages == 0 {
@@ -4210,24 +4514,11 @@ fn map_operation(
             ))
         }
         P::AnswerQuestion(answer) => {
-            let id = PublicQuestionId::from_hex(&answer.batch_id)
-                .map_err(|_| (ErrorCode::InvalidArgument, "invalid question id".into()))?;
-            let selected = answer
-                .answers
-                .first()
-                .map(|item| item.selected.clone())
-                .unwrap_or_default();
-            let free_text = answer.answers.first().and_then(|item| item.custom.clone());
+            let target = session(&answer.session_id)?;
             Ok((
                 OperationKind::AnswerQuestion,
-                session(&answer.session_id)?,
-                OperationPayload::Question {
-                    public_id: id,
-                    answer: crate::QuestionAnswer {
-                        selected,
-                        free_text,
-                    },
-                },
+                target,
+                OperationPayload::BatchQuestion(question::parse_answer(answer)?),
             ))
         }
         P::ListModels(models) => Ok((
@@ -4261,6 +4552,17 @@ fn map_operation(
                 OperationKind::CreateSession,
                 target,
                 OperationPayload::Create {
+                    preferred_session: create
+                        .preferred_session_id
+                        .as_deref()
+                        .map(PublicSessionId::from_hex)
+                        .transpose()
+                        .map_err(|_| {
+                            (
+                                ErrorCode::InvalidArgument,
+                                "invalid preferred session id".into(),
+                            )
+                        })?,
                     cwd: create.cwd,
                     workspace: create.workspace_id,
                     preset: create.agent_preset,
@@ -4285,11 +4587,16 @@ fn direct_operation_kind(payload: &RequestPayload) -> Option<OperationKind> {
         P::GetRuntimeSnapshot(_) | P::GetSession(_) | P::CheckVersions(_) => {
             Some(OperationKind::ReadState)
         }
-        P::GetCommandResult(_) | P::ReadSessionModel(_) => Some(OperationKind::ReadState),
+        P::GetCommandResult(_) => Some(OperationKind::ReadState),
+        P::ReadSessionModel(_) => Some(OperationKind::ReadModel),
         P::ReadMessageReply(_) => Some(OperationKind::ReadMessageReply),
         P::WatchSession(_) | P::UnwatchSession(_) => Some(OperationKind::Watch),
+        P::WaitSession(_) => Some(OperationKind::Wait),
+        P::ReadWaitState(_) => Some(OperationKind::ReadState),
         P::ListApprovals(_) | P::GetApproval(_) => Some(OperationKind::Approve),
-        P::ListQuestions(_) | P::GetQuestion(_) => Some(OperationKind::AnswerQuestion),
+        P::ListQuestions(_) | P::GetQuestion(_) | P::CancelQuestionAnswer(_) => {
+            Some(OperationKind::AnswerQuestion)
+        }
         P::OpenAttachment(_) => Some(OperationKind::AttachmentOpen),
         _ => None,
     }
@@ -4331,9 +4638,20 @@ fn channel_error(error: RegistryError) -> (ErrorCode, String) {
     }
 }
 
+fn parse_session(id: String) -> Result<crate::PublicSessionId, (ErrorCode, String)> {
+    crate::PublicSessionId::from_hex(id)
+        .map_err(|_| (ErrorCode::InvalidArgument, "invalid session id".into()))
+}
+
 fn hub_error(error: HubError) -> (ErrorCode, String) {
     match error {
         HubError::Unauthorized => (ErrorCode::Unauthorized, "device unauthorized".into()),
+        HubError::SourceUnauthorized => (ErrorCode::Unauthorized, error.to_string()),
+        HubError::SourceResponseTooLarge => (ErrorCode::PayloadTooLarge, error.to_string()),
+        HubError::RecoveryRequired => (
+            ErrorCode::Unauthorized,
+            "device key changed; pair again".into(),
+        ),
         HubError::Revoked => (ErrorCode::Forbidden, "device grant revoked".into()),
         HubError::RightDenied => (ErrorCode::Forbidden, "right denied".into()),
         HubError::NotChecked => (ErrorCode::Forbidden, "instance not checked".into()),
@@ -4357,6 +4675,10 @@ fn hub_error(error: HubError) -> (ErrorCode, String) {
         HubError::QuestionNotFound => (ErrorCode::NotFound, "question not found".into()),
         HubError::ApprovalGuardMismatch => (ErrorCode::Conflict, "approval guard mismatch".into()),
         HubError::StaleTarget => (ErrorCode::Conflict, "stale target".into()),
+        HubError::OperationConflict(_) => (
+            ErrorCode::PayloadDigestMismatch,
+            "operation id was reused with a different payload".into(),
+        ),
         HubError::Expired => (ErrorCode::Expired, "expired".into()),
         HubError::Unsupported => (ErrorCode::UnsupportedCapability, "unsupported".into()),
         HubError::Busy => (ErrorCode::Conflict, "busy".into()),
@@ -4370,12 +4692,24 @@ fn error_code_for(detail: Option<&str>) -> ErrorCode {
         Some("instance_unavailable") => ErrorCode::InstanceUnavailable,
         Some("instance_offline") => ErrorCode::Unavailable,
         Some("agent_conflict") => ErrorCode::Conflict,
+        Some("conflict") => ErrorCode::Conflict,
         Some("invalid_request") => ErrorCode::InvalidArgument,
-        Some("capability_missing") => ErrorCode::UnsupportedCapability,
+        Some("payload_too_large") => ErrorCode::PayloadTooLarge,
+        Some("capability_missing" | "unsupported") => ErrorCode::UnsupportedCapability,
         Some("instance_not_checked") | Some("scope_denied") | Some("right_denied") => {
             ErrorCode::Forbidden
         }
+        // A command whose grant was revoked is an authorization outcome: the
+        // Device must re-authenticate, not retry an internal failure.
+        Some("grant_revoked") => ErrorCode::Forbidden,
         Some("protocol_mismatch") => ErrorCode::ProtocolVersionIncompatible,
+        Some("approval_guard_mismatch") => ErrorCode::ApprovalVersionMismatch,
+        // A second decision on a question is a state conflict, not an internal
+        // failure. Approval resolves use the dedicated code above instead.
+        Some("already_decided") | Some("already_answered") => ErrorCode::Conflict,
+        Some("approval_expired") => ErrorCode::ApprovalExpired,
+        Some("approval_already_resolved") => ErrorCode::ApprovalAlreadyResolved,
+        Some("approval_unavailable") => ErrorCode::ApprovalUnavailable,
         Some("approval_not_found")
         | Some("question_not_found")
         | Some("session_not_found")
@@ -4395,7 +4729,9 @@ fn source_capabilities(operations: &[String]) -> whalerein_proto::SourceCapabili
         live_text: has("live_text"),
         interrupt: has("interrupt"),
         approvals: has("approve"),
-        delivery_modes: if has("queue_list") {
+        delivery_modes: if !has("send") {
+            Vec::new()
+        } else if has("queue_list") {
             vec![
                 whalerein_proto::DeliveryMode::StartIfIdle as i32,
                 whalerein_proto::DeliveryMode::EnqueueAfterRun as i32,

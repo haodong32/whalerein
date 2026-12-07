@@ -78,6 +78,8 @@ struct SessionSummary: Identifiable, Hashable, Codable, Sendable {
     /// The source's own default listing hides this session. The switcher hides
     /// archived rows unless the user asks to see them.
     var archived: Bool = false
+    /// Stable Host-owned Agent ID. Older snapshots may lack this field.
+    var agentId: String? = nil
 
     var id: String { sessionId }
 
@@ -88,6 +90,8 @@ struct SessionCapabilities: Hashable, Sendable {
     var running: Bool
     var supportsSteer: Bool
     var supportsQueue: Bool
+    var supportsStartIfIdle: Bool = true
+    var supportsSending: Bool { supportsStartIfIdle || supportsQueue || supportsSteer }
     /// True only when the Source reports interrupt support. Stop is additionally
     /// gated by `running`.
     var supportsInterrupt: Bool = false

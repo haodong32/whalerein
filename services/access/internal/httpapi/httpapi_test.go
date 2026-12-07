@@ -649,7 +649,19 @@ func TestInternalBrokerConnectReturnsPolicyTextAndDeniesBadCredentials(t *testin
 	if !strings.Contains(recorder.Body.String(), "deny unavailable") {
 		t.Fatalf("policy failure = %q", recorder.Body.String())
 	}
+	f.auth.policyErr = auth.ErrUnauthorized
+	recorder = doRequest(t, f.server.InternalHandler(), http.MethodPost, "/internal/broker/connect", device, map[string]string{InternalHeader: "internal-token"})
+	if recorder.Body.String() != "whalerein/1\ndeny unauthorized\n" {
+		t.Fatalf("revocation during projection = %q", recorder.Body.String())
+	}
 	f.auth.policyErr = nil
+
+	f.auth.brokerErr = auth.ErrUnavailable
+	recorder = doRequest(t, f.server.InternalHandler(), http.MethodPost, "/internal/broker/connect", device, map[string]string{InternalHeader: "internal-token"})
+	if recorder.Body.String() != "whalerein/1\ndeny unavailable\n" {
+		t.Fatalf("transient authentication failure = %q", recorder.Body.String())
+	}
+	f.auth.brokerErr = nil
 
 	// Malformed form bodies are denied.
 	recorder = doRequest(t, f.server.InternalHandler(), http.MethodPost, "/internal/broker/connect", []byte("clientid=%zz"), map[string]string{InternalHeader: "internal-token"})
@@ -1027,5 +1039,22 @@ func TestSessionObservationAC27ReadRecoversOutcomeWithoutRenewal(t *testing.T) {
 	}
 	if state.GetRequestId() != "r1" || string(state.GetResultBody()) != "result" {
 		t.Fatalf("recorded outcome lost: %+v", &state)
+	}
+}
+
+func TestDedicatedMetricsRemovesTheLegacyApplicationRoute(t *testing.T) {
+	fixture := newAPIFixture(t)
+	deps := fixture.server.deps
+	deps.SeparateMetrics = true
+	server, err := New(deps)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, handler := range []http.Handler{server.PublicHandler(), server.InternalHandler()} {
+		recorder := doRequest(t, handler, http.MethodGet, "/metrics", nil,
+			map[string]string{"Authorization": "Bearer " + fixture.auth.adminToken, InternalHeader: deps.InternalToken})
+		if recorder.Code != http.StatusNotFound {
+			t.Fatalf("metrics exposed on the application or callback listener: %d", recorder.Code)
+		}
 	}
 }

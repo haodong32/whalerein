@@ -237,12 +237,10 @@ impl QueryWaiters {
 
     /// Fail every waiter, for example because the broker session ended. Safe
     /// reads may reissue with their remaining caller deadline.
-    fn fail_all(&self, detail: &'static str) {
+    fn fail_all(&self, failure: &impl Fn() -> CoreError) {
         let entries = std::mem::take(&mut *self.entries.lock().expect("query waiters"));
         for (_, waiter) in entries {
-            let _ = waiter
-                .sender
-                .send(Err(CoreError::Unavailable(detail.into())));
+            let _ = waiter.sender.send(Err(failure()));
         }
     }
 
@@ -648,19 +646,16 @@ impl HostConnection {
         )
     }
 
-    fn interrupt_subscribers(&self, detail: &'static str) {
-        self.queries.fail_all(detail);
+    fn interrupt_subscribers(&self, failure: impl Fn() -> CoreError) {
+        self.queries.fail_all(&failure);
         for subscriber in self
             .subscribers
             .lock()
             .expect("connection subscribers")
             .iter()
         {
+            *subscriber.error.lock().expect("subscriber error") = Some(failure());
             subscriber.interrupted.store(true, Ordering::SeqCst);
-            // An interruption is transient by construction: the transport is
-            // retrying, and a terminal failure is reported by the next attach.
-            *subscriber.error.lock().expect("subscriber error") =
-                Some(CoreError::Unavailable(detail.into()));
         }
     }
 
@@ -750,7 +745,9 @@ impl HostConnection {
         if let Some(task) = task.take() {
             task.abort();
         }
-        self.interrupt_subscribers("the host connection was stopped");
+        self.interrupt_subscribers(|| {
+            CoreError::Unavailable("the host connection was stopped".into())
+        });
         self.set_state(ConnectionState::Disconnected);
         self.running.store(false, Ordering::SeqCst);
     }
@@ -817,7 +814,9 @@ impl HostConnection {
                             owner.set_state(ConnectionState::Connected);
                         }
                         MqttConnectionEvent::Disconnected => {
-                            owner.interrupt_subscribers("device connection was interrupted");
+                            owner.interrupt_subscribers(|| {
+                                CoreError::Unavailable("device connection was interrupted".into())
+                            });
                             owner.set_state(ConnectionState::Reconnecting);
                         }
                     });
@@ -826,12 +825,17 @@ impl HostConnection {
             )
             .await;
         Self::while_active(&owner, |owner| {
-            owner.interrupt_subscribers("the host connection closed");
             match result {
-                Ok(()) => owner.set_state(ConnectionState::Offline),
+                Ok(()) => {
+                    owner.interrupt_subscribers(|| {
+                        CoreError::Unavailable("the host connection closed".into())
+                    });
+                    owner.set_state(ConnectionState::Offline);
+                }
                 Err(error) => {
                     let error = CoreError::from(error);
                     let code = error.code();
+                    owner.interrupt_subscribers(|| terminal_error(Some(code)));
                     let _ = owner
                         .runtime
                         .set_state(&owner.host_id, ConnectionState::Offline);

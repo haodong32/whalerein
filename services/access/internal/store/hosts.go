@@ -752,7 +752,14 @@ func commitPairing(ctx context.Context, begin func(context.Context) (pgx.Tx, err
 		if err != nil {
 			return false, err
 		}
-		_, err = tx.Exec(ctx, `INSERT INTO requests (request_id,host_id,device_id,kind,protocol_version,status,request_body,expires_at,trace_id,forward_after,created_at,updated_at) VALUES ($1,$2,$3,$4,$5,'received',$6,$7,$8,$9,$9,$9)`, notice.RequestId, hostID, deviceID, notice.Kind, notice.ProtocolVersion, committedBody, time.UnixMilli(notice.ExpiresAtUnixMs), notice.TraceId, at)
+		// A pairing COMMIT is always inline. Bind empty bytes explicitly
+		// because older SQLite schemas used a text literal as a BLOB default.
+		_, err = tx.Exec(ctx, `INSERT INTO requests (
+			request_id,host_id,device_id,kind,protocol_version,status,request_body,expires_at,
+			trace_id,forward_after,created_at,updated_at,payload_digest,result_body,body_reference,result_reference
+		) VALUES ($1,$2,$3,$4,$5,'received',$6,$7,$8,$9,$9,$9,$10,$10,$10,$10)`,
+			notice.RequestId, hostID, deviceID, notice.Kind, notice.ProtocolVersion,
+			committedBody, time.UnixMilli(notice.ExpiresAtUnixMs), notice.TraceId, at, []byte{})
 		if err != nil {
 			return false, err
 		}

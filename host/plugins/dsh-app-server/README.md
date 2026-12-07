@@ -6,6 +6,14 @@ supports up to 32 simultaneous connections. Frames are limited to 8 MiB
 before the trailing newline, and string request IDs are limited to 256 UTF-8
 bytes.
 
+When initialization advertises `rpc.bulk`, `session.send`, `session.state`,
+`queue.read` and `queue.update` can use bounded transfers on that connection.
+`bulk.open` reserves a JSON request by method and byte size. Send its UTF-8
+bytes in ordered 2 MiB base64 chunks with `bulk.write`, then call `bulk.exec`.
+Small requests can call `bulk.exec` with the method and params directly. A
+large reply supplies an ID and byte size for `bulk.read`. Close the transfer
+with `bulk.close`; disconnect and lease expiry also release its staging.
+
 Install the package in a DSH profile using the profile's plugin manager and
 start that profile. On macOS, discover sockets in `~/.dsh-as/`. On Linux,
 use `$XDG_RUNTIME_DIR/dsh-as/` or `~/.cache/dsh-as/` when
@@ -21,6 +29,48 @@ handshake. Use `session.watch` to receive `session.event` notifications and
 refresh from the source after `session.gap`. An approval can be settled by
 the local UI or any connected, initialized client with its current guard and
 version. See [native service bindings](NATIVE-SERVICES.md) for native behavior.
+
+An App Server advertising `session.wait_ids` accepts independently scoped
+waits through `session.wait`. To stop one observation, call
+`session.cancel_wait` on the same connection with its session and wait IDs.
+Cancellation leaves the native turn running.
+
+A client recovering a missing history interval can use `session.history`
+with `after_seq` when the server advertises `session.history_forward`.
+Preserve the returned `head_seq` as `through_seq` for every continuation.
+A forward `next_cursor` has the form `seq:<number>`. Pass that sequence as
+`after_seq` on the next call. The normal `cursor` parameter is for older
+pages.
+
+A client that handles continued questions can send `admission_receipt: true`
+with `question.answer` when the server advertises
+`question.answer_admission`. The `reply_queued` outcome confirms that DSH
+queued the complete reply. The question stays in the projection until the
+Agent admits it. Omitting the option retains settlement verification.
+A client can supply an `answer_id` on an open `question.answer`, then send
+`question.abort_answer` with that ID on the same initialized connection.
+This releases that command's native claim and leaves the original question
+available. The `question.list_stamp` capability supplies a collection stamp
+independent of each batch's answer guard. Passing `normalize_admission: true`
+projects native queued replies as non-answerable while preserving the
+underlying continued question.
+
+If the server advertises `question.content`, send `defer_content: true` on
+`question.list` to keep large details out of the inventory frame. An item
+with `content.serialized_bytes` carries a summary. To fetch its JSON question
+array, send the same `session_id`, `question_id` and `guard` to
+`question.content` with `offset: 0`. Decode each `data_base64` chunk, then
+advance the byte offset until it reaches `serialized_bytes`. If the guard
+changes, discard the partial read and refresh the list. Directory clients can
+request `summary_only: true` on `session.list` for identity, location, update
+time and title without the projection payload.
+
+Set `pendingQueueEnabled: false` to omit queue listing and mutation RPCs
+from the profile's App Server without disabling native queue behavior.
+Set `approvalTtlMs` in the plugin configuration to change the decision window
+for the profile. It defaults to 300,000 milliseconds. Set `approvalMode` to
+`delegate` to leave decisions to the local DSH UI and omit the approval RPCs
+from the advertised capabilities. The default mode is `claim`.
 
 On macOS and Linux, an explicit plugin setting of `listen: tcp://127.0.0.1:<port>` uses
 loopback TCP. Obtain the bearer token from the owner-readable `.token` file

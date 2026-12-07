@@ -223,6 +223,17 @@ def _event_attempt(event, index):
     return matches[0] if len(matches) == 1 else None
 
 
+def events_observed_by_attempt(events):
+    """Group typed facts through the same identity joins used by the timeline."""
+    index = _join_index(events)
+    result = {}
+    for event in events:
+        attempt = _event_attempt(event, index)
+        if attempt:
+            result.setdefault(attempt, set()).add(event["event"])
+    return result
+
+
 def _transport_summary(events):
     """Access broker forwarding facts. They carry no stream/sequence identity,
     so they describe client-bound transport cost without pretending to join a

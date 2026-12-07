@@ -460,10 +460,6 @@ class EnvironmentSampler:
             result["exporter_cpu_ms"] = exporter_cpu_ms
         return result
 
-    @property
-    def overhead_ms(self):
-        return round(self._overhead_ms, 3)
-
 
 def _close_windows(entries, now_ms):
     """Give each sampled runtime/access window an explicit end boundary."""

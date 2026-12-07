@@ -36,6 +36,7 @@ var accessOutcomes = []string{"ok", "error", "expired", "late", "timeout", "fail
 // Metrics is the complete first-version metric set. Labels never contain
 // host, device, session, request or trace identifiers.
 type Metrics struct {
+	business    *businessMetrics
 	Registry    *prometheus.Registry
 	HostResults *prometheus.CounterVec
 
@@ -838,11 +839,6 @@ func (m *Metrics) TransportInFlightCount(flow string, inFlight int) {
 	}
 	m.TransportInFlightWork.WithLabelValues(flow).Set(float64(inFlight))
 }
-
-// TransportReservations is a retained no-op for source compatibility with
-// callers that still report aggregate reservations. The fragment reassembly
-// path no longer exists, so no series is published.
-func (m *Metrics) TransportReservations(_ int, _ int64) {}
 
 // CleanupCompleted records the completion instant of one cleanup operation.
 func (m *Metrics) CleanupCompleted(operation string) {

@@ -9,6 +9,7 @@ struct RegionalFixture {
     drop_finish_reply: bool,
     outcome: &'static str,
     original_operation: Option<String>,
+    failed_hello: Option<(String, u16)>,
 }
 
 impl RegionalFixture {
@@ -43,6 +44,11 @@ impl RegionalFixture {
             );
             let finishing = claim.phase == PairingPhase::Finish as i32;
             let id = claim.claim_id.clone();
+            if let Some((operation, status)) = &self.failed_hello {
+                if !finishing && operation == &id {
+                    return MockResponse::empty(*status);
+                }
+            }
             let original_host = std::mem::replace(&mut self.host.host_id, scope.host_id);
             let response = self.host.cloud_pair_claim(claim, &hash);
             self.host.host_id = original_host;
@@ -63,7 +69,22 @@ impl RegionalFixture {
                 request.path.rsplit('/').next(),
                 self.original_operation.as_deref()
             );
+            if self.outcome == "missing" {
+                return MockResponse::empty(404);
+            }
             return MockResponse::json(200, &json!({"state": self.outcome}));
+        }
+        if request
+            .path
+            .starts_with("/v1/external/hosts/host-2/pairings/")
+        {
+            assert_eq!(
+                request.path.rsplit('/').next(),
+                self.failed_hello
+                    .as_ref()
+                    .map(|(operation, _)| operation.as_str())
+            );
+            return MockResponse::empty(404);
         }
         self.host.handle(request)
     }
@@ -220,6 +241,7 @@ async fn cloud_session_connect_recovers_original_pairing_after_logout_and_route_
         drop_finish_reply: true,
         outcome: "pending",
         original_operation: None,
+        failed_hello: None,
     }));
     let host_key = regional.lock().unwrap().host.identity.public_key().to_vec();
     let first_region = regional.clone();
@@ -249,32 +271,38 @@ async fn cloud_session_connect_recovers_original_pairing_after_logout_and_route_
     cloud_ca.extend(standby_ca);
 
     let directory = tempfile::tempdir().unwrap();
-    let path = directory.path().join("cloud.toml");
+    let initial_container = directory.path().join("initial-container");
+    std::fs::create_dir(&initial_container).unwrap();
+    let path = initial_container.join("cloud.toml");
     Core::write_config(
         &path,
         &ClientConfig::new(ClientService::WhaleReinCloud, "instance"),
     )
     .unwrap();
-    let mut instance = Instance::open(&path).unwrap();
-    let definition = &mut instance.cloud.as_mut().unwrap().definition;
+    let backend = Arc::new(crate::api::MemorySecretStore::new());
+    let mut initial_instance = Instance::open(&path).unwrap();
+    let definition = &mut initial_instance.cloud.as_mut().unwrap().definition;
     definition.api_origin = Some(account.url().to_string());
     definition.issuer = Some(account.url().join("oidc").unwrap().to_string());
-    instance.ca_pem = Some(cloud_ca);
-    let instance = Arc::new(instance);
-    let secrets = Arc::new(InstanceSecrets {
-        backend: Arc::new(crate::api::MemorySecretStore::new()),
-        instance: instance.clone(),
-    });
-    let core = Core::from_parts(
-        CoreOptions {
-            data_dir: instance.runtime_dir(),
-            secrets,
-        },
-        None,
-        Some(instance),
-        Arc::default(),
-        None,
-    );
+    initial_instance.ca_pem = Some(cloud_ca);
+    let open = |instance: Instance| {
+        let instance = Arc::new(instance);
+        let secrets = Arc::new(InstanceSecrets {
+            backend: backend.clone(),
+            instance: instance.clone(),
+        });
+        Core::from_parts(
+            CoreOptions {
+                data_dir: instance.runtime_dir(),
+                secrets,
+            },
+            None,
+            Some(instance),
+            Arc::default(),
+            None,
+        )
+    };
+    let core = open(initial_instance.clone());
 
     assert!(matches!(
         core.status().await.unwrap().device_access,
@@ -299,6 +327,46 @@ async fn cloud_session_connect_recovers_original_pairing_after_logout_and_route_
         core.connect_cloud("host-2").await,
         Err(CoreError::Unavailable(_))
     ));
+    let pending_before_move = core.pending_cloud_pairings().unwrap();
+    regional.lock().unwrap().failed_hello = Some((pending_before_move[0].0.clone(), 503));
+    cloud.lock().unwrap().host_unavailable = false;
+    assert!(matches!(
+        core.connect_cloud("host-2").await,
+        Err(CoreError::Api {
+            code: Some(whalerein_proto::ErrorCode::Unavailable),
+            ..
+        })
+    ));
+    cloud.lock().unwrap().host_unavailable = true;
+    let session_before_move = core.cloud_session_id().unwrap();
+    let device_before_move = core.device_identity().unwrap().device_id.clone();
+    drop(core);
+    let moved_container = directory.path().join("moved-container");
+    std::fs::rename(&initial_container, &moved_container).unwrap();
+    let mut moved_instance = initial_instance;
+    moved_instance.config_path = moved_container.join("cloud.toml");
+    moved_instance.root = moved_container.join("instance");
+    let core = open(moved_instance);
+    // A build without recovery may already have created an unpaired identity
+    // in the new container while the account still names the original device.
+    assert_ne!(
+        core.device_identity().unwrap().device_id,
+        device_before_move
+    );
+    assert!(!core.logout().await.unwrap());
+    core.login(|_| {}).await.unwrap();
+    assert_ne!(core.cloud_session_id().unwrap(), session_before_move);
+    assert!(matches!(
+        core.connect_cloud("host-2").await,
+        Err(CoreError::Unavailable(_))
+    ));
+    let pending_after_move = core.pending_cloud_pairings().unwrap();
+    assert_eq!(pending_after_move.len(), 1);
+    assert_ne!(pending_after_move[0].0, pending_before_move[0].0);
+    assert_eq!(
+        core.device_identity().unwrap().device_id,
+        device_before_move
+    );
     assert!(core.connect_cloud("host-1").await.is_err());
     let pending = core.pending_cloud_pairings().unwrap();
     assert_eq!(pending.len(), 2);
@@ -309,10 +377,20 @@ async fn cloud_session_connect_recovers_original_pairing_after_logout_and_route_
     );
     let session = core.cloud_session_id().unwrap().unwrap();
 
-    assert!(!core.logout().await.unwrap());
+    core.logout().await.unwrap();
     assert!(core.account_status().unwrap().is_none());
     core.login(|_| {}).await.unwrap();
     assert_ne!(core.cloud_session_id().unwrap().as_ref(), Some(&session));
+    regional.lock().unwrap().outcome = "missing";
+    assert!(matches!(
+        core.recover_cloud_pairing(partial).await,
+        Err(CoreError::Api {
+            code: Some(whalerein_proto::ErrorCode::NotFound),
+            ..
+        })
+    ));
+    assert_eq!(core.pending_cloud_pairings().unwrap(), pending);
+    regional.lock().unwrap().outcome = "pending";
     assert!(matches!(
         core.recover_cloud_pairing(partial).await,
         Err(CoreError::Conflict(_))
@@ -357,10 +435,28 @@ async fn cloud_session_connect_recovers_original_pairing_after_logout_and_route_
     );
 
     let retry = core.pending_cloud_pairings().unwrap().remove(0).0;
-    regional.lock().unwrap().drop_finish_reply = false;
+    {
+        let mut region = regional.lock().unwrap();
+        region.drop_finish_reply = false;
+        region.failed_hello = Some((retry.clone(), 503));
+    }
     cloud.lock().unwrap().host_unavailable = false;
+    let active_session = core.cloud_session_id().unwrap();
+    assert!(matches!(
+        core.connect_cloud("host-2").await,
+        Err(CoreError::Api {
+            code: Some(whalerein_proto::ErrorCode::Unavailable),
+            ..
+        })
+    ));
+    assert_eq!(
+        core.pending_cloud_pairings().unwrap(),
+        vec![(retry.clone(), "host-2".into())]
+    );
+    regional.lock().unwrap().failed_hello = Some((retry.clone(), 410));
     let second = core.connect_cloud("host-2").await.unwrap();
-    assert_eq!(second.operation_id.as_deref(), Some(retry.as_str()));
+    assert_ne!(second.operation_id.as_ref().unwrap(), &retry);
+    assert_eq!(core.cloud_session_id().unwrap(), active_session);
     assert_eq!(second.device_id, recovered.device_id);
     assert!(core.pending_cloud_pairings().unwrap().is_empty());
     let revoked = core.revoke_cloud("host-2").await.unwrap();

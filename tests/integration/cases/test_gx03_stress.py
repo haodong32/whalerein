@@ -3,16 +3,17 @@ import json
 from pathlib import Path
 
 import pytest
-from test_gx_workflows import test_gx03_native_queue_edit_remove_promote_interrupt_and_wait as run_gx03
+from test_gx_workflows import run_gx03_queue_workflow
 
 pytestmark = pytest.mark.__getattr__("native-dsh")
 
 
-def test_gx03_native_repeated_same_fixture(scenario, paired_device):
+def test_gx03_native_repeated_same_fixture(rust_scenario, rust_paired_device):
     """Repeat the GX-03 native chain with stage and status-only diagnostics."""
+    scenario, device = rust_scenario, rust_paired_device
     events = []
     report = Path("/reports/gx03-stress.json")
-    original = paired_device.invoke
+    original = device.invoke
 
     def persist():
         report.write_text(json.dumps({"events":events[-100:], "count":len(events)}))
@@ -29,17 +30,22 @@ def test_gx03_native_repeated_same_fixture(scenario, paired_device):
             raise AssertionError("GX-03 fixture command returned a failure status")
         return result
 
-    paired_device.invoke = traced
-    for iteration in range(12):
-        events.append({"kind":"iteration_start", "iteration":iteration})
-        persist()
-        try:
-            run_gx03(scenario, paired_device)
-        except Exception as error:
-            stage_file = Path("/reports/gx03-stage.json")
-            stage = json.loads(stage_file.read_text())["stage"] if stage_file.exists() else "before_stage"
-            events.append({"kind":"failure", "iteration":iteration, "stage":stage, "error_type":type(error).__name__})
+    device.invoke = traced
+    try:
+        for iteration in range(12):
+            events.append({"kind": "iteration_start", "iteration": iteration})
             persist()
-            raise
-        events.append({"kind":"iteration_pass", "iteration":iteration})
-        persist()
+            try:
+                before = {item["sessionId"] for item in scenario.native_sessions()}
+                created = device.call("session", "create", "--host", scenario.host)["lifecycle_receipt"]
+                assert created["disposition"] == "READY"
+                native, = {item["sessionId"] for item in scenario.native_sessions()} - before
+                run_gx03_queue_workflow(scenario, device, created["session_id"], native)
+            except Exception as error:
+                events.append({"kind": "failure", "iteration": iteration, "error_type": type(error).__name__})
+                persist()
+                raise
+            events.append({"kind": "iteration_pass", "iteration": iteration})
+            persist()
+    finally:
+        device.invoke = original

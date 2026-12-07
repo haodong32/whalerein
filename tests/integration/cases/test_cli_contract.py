@@ -4,11 +4,13 @@ import json
 import os
 import select
 import signal
+import sqlite3
 import subprocess
+from contextlib import closing
 
 import pytest
 from environment import ROOT, wait
-from journey_helpers import sql
+from native_queue_helpers import native_user_messages
 
 pytestmark = pytest.mark.chain
 
@@ -21,23 +23,19 @@ def _texts(event):
     return [block.get("text", "") for block in event.get("blocks", [])]
 
 
-def _attached(watcher):
-    return watcher.wait(lambda value: _event(value).get("type") == "state", timeout=20)
-
-
 def _assert_no_panic(watcher):
     stderr = "".join(watcher.stderr)
-    assert "panicked" not in stderr, stderr[-500:]
-    assert "failed printing to stdout" not in stderr, stderr[-500:]
+    assert "panicked" not in stderr
+    assert "failed printing to stdout" not in stderr
 
 
 @pytest.mark.description(
     "SIGTERM on an attached session watch returns exit 2 with a cancelled envelope and no panic."
 )
-def test_sigterm_on_session_watch_is_a_cancelled_envelope(paired_client, session_id):
-    watcher = paired_client.watch("session", "watch", session_id, "--timeout", "30")
+def test_sigterm_on_session_watch_is_a_cancelled_envelope(rust_scenario, rust_paired_device, rust_session_id):
+    watcher = rust_paired_device.start_watch("session", "watch", rust_session_id, "--timeout", "30")
     try:
-        _attached(watcher)
+        watcher.wait_for_baseline(rust_session_id, host=rust_scenario.host)
         watcher.process.send_signal(signal.SIGTERM)
         assert watcher.wait_exit(timeout=10) == 2
         envelope = watcher.values[-1]
@@ -53,11 +51,12 @@ def test_sigterm_on_session_watch_is_a_cancelled_envelope(paired_client, session
 @pytest.mark.description(
     "A second session watch conflicts while a third process sends successfully and the attached watch still delivers committed text."
 )
-def test_second_session_watch_conflicts_while_send_succeeds(paired_client, session_id):
-    first = paired_client.watch("session", "watch", session_id, "--timeout", "30")
+def test_second_session_watch_conflicts_while_send_succeeds(rust_scenario, rust_paired_device, rust_session_id):
+    scenario, device, session_id = rust_scenario, rust_paired_device, rust_session_id
+    first = device.start_watch("session", "watch", session_id, "--timeout", "30")
     try:
-        _attached(first)
-        second = paired_client.watch("session", "watch", session_id, "--timeout", "10")
+        first.wait_for_baseline(session_id, host=scenario.host)
+        second = device.start_watch("session", "watch", session_id, "--timeout", "10")
         try:
             assert second.wait_exit(timeout=15) == 8
             assert second.values[-1]["error"]["code"] == "conflict"
@@ -65,13 +64,13 @@ def test_second_session_watch_conflicts_while_send_succeeds(paired_client, sessi
         finally:
             second.close()
 
-        sent = paired_client.call(
+        sent = device.call(
             "session", "send", session_id, "concurrent send fixture", "--detach"
         )
         assert sent["state"] == "submission"
         assert sent["operation_id"]
         assert sent["target"] == {
-            "host_id": paired_client.identity["host_id"],
+            "host_id": scenario.host,
             "session_id": session_id,
         }
         first.wait(
@@ -85,68 +84,62 @@ def test_second_session_watch_conflicts_while_send_succeeds(paired_client, sessi
         assert first.values[-1]["error"]["code"] == "cancelled"
         _assert_no_panic(first)
 
-        recovered = paired_client.call("operation", "recover", sent["operation_id"])
+        recovered = device.call("operation", "recover", sent["operation_id"])
         assert recovered["operation_id"] == sent["operation_id"]
         assert recovered["target"] == sent["target"]
         assert recovered["receipt"]["status"] == "succeeded"
-        assert recovered["receipt"]["message_id"]
+        assert recovered["receipt"]["message_id"] and recovered["reply"]["state"] == "committed"
+        assert scenario.model.calls == 1
     finally:
         first.close()
 
 
-def test_watch_streams_while_same_device_send_follows_reply(scenario, paired_client, session_id):
-    """An attached watch receives two live deltas before an ordinary send can finish."""
-    fixture = scenario.dsh.process
-    fixture.control("suppress_message_echo", session_id=session_id)
-    watcher = paired_client.watch("session", "watch", session_id, "--timeout", "40")
+def test_watch_streams_while_same_device_send_follows_reply(rust_scenario, rust_paired_device, rust_session_id):
+    """An attached watch receives two actual model deltas while the same Device follows its send."""
+    scenario, device, session = rust_scenario, rust_paired_device, rust_session_id
+    native = scenario.only_native_session()
+    scenario.model.plan("staggered-preview", hold=True)
+    watcher = device.start_watch("session", "watch", session, "--timeout", "40")
+    sender = None
     try:
-        _attached(watcher)
-        resets_before_send = sum(_event(value).get("type") == "reset" for value in watcher.values)
-        # Keep the fixture turn open until preview_final so the sibling send
-        # cannot settle before the coexistence window is exercised.
-        fixture.control("hold_next_send_turn", session_id=session_id)
-        sender = paired_client.watch("session", "send", session_id, "fixture", "--timeout", "30")
-        try:
-            def admitted_message():
-                for event in scenario.dsh.snapshot(session_id)["events"]:
-                    if event["type"] == "user/message" and event["data"].get("id"):
-                        return event["data"]["id"]
-                return None
+        watcher.wait_for_baseline(session, host=scenario.host)
+        resets = sum(_event(value).get("type") == "reset" for value in watcher.values)
+        sender = device.start_watch("session", "send", session, "fixture", "--timeout", "30")
+        assert scenario.model.started.wait(timeout=15)
+        wait(lambda: native_user_messages(scenario, native), timeout=5, process=scenario.source_process)
+        assert len(native_user_messages(scenario, native)) == 1
+        first = watcher.wait(lambda value: _event(value).get("type") == "preview" and _event(value).get("text") == "native ")
+        assert sender.process.poll() is None
+        scenario.model.preview_release.set()
+        second = watcher.wait(lambda value: _event(value).get("type") == "preview" and _event(value).get("text") == "fixture ")
+        assert sender.process.poll() is None
+        assert _event(first)["attempt_id"] == _event(second)["attempt_id"]
+        assert sum(_event(value).get("type") == "reset" for value in watcher.values) == resets
 
-            wait(admitted_message, timeout=10)
-            message_id = admitted_message()
-            assert message_id
-            fixture.control("preview_start", session_id=session_id)
-            for index, text in enumerate(("x", "y")):
-                fixture.control("preview_chunk", session_id=session_id, index=index, text=text)
-                watcher.wait(
-                    lambda value: _event(value).get("type") == "preview" and _event(value).get("text") == text,
-                    timeout=8,
-                )
-                assert sender.process.poll() is None
-
-            assert sum(_event(value).get("type") == "reset" for value in watcher.values) == resets_before_send
-            fixture.control("preview_final", session_id=session_id, message_id=message_id, count=2)
-            assert sender.process.poll() is None, "sibling send exited before the fixture turn ended"
-            fixture.control("finish_send_turn", session_id=session_id)
-            assert sender.wait_exit(timeout=10) == 0
-            assert sender.values[-1]["data"]["reply"]["state"] == "committed"
-        finally:
-            sender.close()
+        scenario.model.release.set()
+        assert sender.wait_exit(timeout=15) == 0
+        delivered = sender.values[-1]["data"]
+        assert delivered["reply"]["state"] == "committed" and delivered["read_error"] is None
+        native_message, = scenario.wait_for_assistant(native)
+        assert delivered["message"]["message_id"] == native_message["data"]["message"]["id"]
+        assert scenario.model.calls == 1
     finally:
+        scenario.model.preview_release.set()
+        scenario.model.release.set()
+        if sender is not None:
+            sender.close()
         watcher.close()
 
 
 @pytest.mark.description(
     "Revoking the Device during a session watch returns exit 4 and removes the persisted regional credential hash."
 )
-def test_revoke_during_session_watch_ends_with_authorization_error(
-    scenario, paired_client, session_id
-):
-    watcher = paired_client.watch("session", "watch", session_id, "--timeout", "20")
+def test_revoke_during_session_watch_ends_with_authorization_error(rust_scenario, rust_paired_device, rust_session_id):
+    scenario, device, session_id = rust_scenario, rust_paired_device, rust_session_id
+    watcher = device.start_watch("session", "watch", session_id, "--timeout", "20")
     try:
-        _attached(watcher)
-        assert paired_client.call("device", "revoke", "--yes")["revoked"]
+        watcher.wait_for_baseline(session_id, host=scenario.host)
+        assert device.revoke()["revoked"]
         assert watcher.wait_exit(timeout=30) == 4
         envelope = watcher.values[-1]
         assert envelope["schema"] == "whalerein/client/v1"
@@ -163,13 +156,10 @@ def test_revoke_during_session_watch_ends_with_authorization_error(
 
 
 def _durable_requests(scenario, request_id):
-    """Count durable request rows for one lowercase-hex query correlation id."""
-    return int(
-        sql(
-            scenario.schema,
-            f"SELECT count(*) FROM requests WHERE request_id = '{request_id}'",
-        )
-    )
+    """Count durable request rows for the observed query correlation."""
+    with closing(sqlite3.connect(scenario.env["WHALEREIN_DATABASE_PATH"])) as connection:
+        count, = connection.execute("SELECT count(*) FROM requests WHERE request_id = ?", (request_id,)).fetchone()
+    return count
 
 
 class QueryLaneObserver:
@@ -229,20 +219,21 @@ class QueryLaneObserver:
 @pytest.mark.description(
     "Session list, history and watch run over the MQTT 5 query lane: every Device query is admitted with the fixed reply topic, forwarded to the Host, answered by a Host result, and delivered back as a correlated reply with whalerein-target and Message Expiry, while no durable request row is created."
 )
-def test_cli_session_queries_use_the_mqtt_query_lane(scenario, paired_client, session_id):
+def test_cli_session_queries_use_the_mqtt_query_lane(rust_scenario, rust_paired_device, rust_session_id):
     """A CLI session query traverses query -> request -> result -> reply with exact MQTT 5 properties and no durable row."""
+    scenario, device, session_id = rust_scenario, rust_paired_device, rust_session_id
     observer = QueryLaneObserver(scenario)
     try:
         baseline = observer.snapshot()
-        paired_client.call("session", "list", "--host", scenario.host)
-        paired_client.call("session", "history", session_id)
+        device.call("session", "list", "--host", scenario.host)
+        device.call("session", "history", session_id)
         wait(
             lambda: len(observer.snapshot()["request"]) >= len(baseline["request"]) + 2,
             timeout=25,
         )
         # A watch is also a query-lane operation; its periodic CheckVersions
         # adds another bounded query without a durable request row.
-        watcher = paired_client.watch("session", "watch", session_id, "--timeout", "20")
+        watcher = device.start_watch("session", "watch", session_id, "--timeout", "20")
         try:
             watcher.wait(
                 lambda value: value.get("data", {}).get("event", {}).get("type") == "state",
@@ -256,7 +247,7 @@ def test_cli_session_queries_use_the_mqtt_query_lane(scenario, paired_client, se
     finally:
         observer.close()
 
-    device_id = paired_client.identity["device_id"]
+    device_id = device.identity["device_id"]
     query_topic = f"whalerein/v1/h/{scenario.host}/d/{device_id}/query"
     reply_topic = f"whalerein/v1/h/{scenario.host}/d/{device_id}/reply"
     result_topic = f"whalerein/v1/h/{scenario.host}/result"
@@ -317,68 +308,39 @@ def test_cli_session_queries_use_the_mqtt_query_lane(scenario, paired_client, se
 @pytest.mark.description(
     "An in-flight command is submitted and heartbeated over the durable HTTPS route: the request row is a COMMAND with a moving client lease, and the command request id never appears on the MQTT query ingress."
 )
-def test_command_submission_and_heartbeat_stay_on_https(scenario, paired_client, session_id):
-    """A hold-open send renews its exact HTTP lease without using the MQTT query lane."""
-    fixture = scenario.dsh.process
+@pytest.mark.source_prompt_receipt
+def test_command_submission_and_heartbeat_stay_on_https(rust_scenario, rust_paired_device, rust_session_id):
+    """A held native prompt renews its exact HTTP lease without using MQTT query ingress."""
+    scenario, device, session = rust_scenario, rust_paired_device, rust_session_id
     observer = QueryLaneObserver(scenario)
+    counters = scenario.directory / "source" / "source-counters"
+    gate = counters.with_suffix(".hold-prompt")
+    gate.touch(exist_ok=False)
+    sender = device.start_watch("session", "send", session, "https command fixture", "--timeout", "30")
     try:
-        fixture.control("hold_next_send_turn", session_id=session_id)
-        sender = paired_client.watch(
-            "session", "send", session_id, "https command fixture", "--timeout", "30"
-        )
-        try:
-            def row():
-                rows = scenario.query(
-                    "SELECT request_id,kind,status,relay_version,client_lease_until,expires_at "
-                    "FROM requests WHERE command_id <> '' "
-                    "ORDER BY created_at DESC LIMIT 1"
-                )
-                if not rows:
-                    return None
-                request_id, kind, status, relay_version, lease, expires = rows[0]
-                return {
-                    "request_id": request_id,
-                    "kind": int(kind),
-                    "status": status,
-                    "relay_version": int(relay_version),
-                    "lease": float(lease) / 1000.0 if lease is not None else None,
-                    "expires": float(expires) / 1000.0,
-                }
+        def row():
+            rows = scenario.query(
+                "SELECT request_id,kind,status,relay_version,client_lease_until,expires_at "
+                "FROM requests WHERE command_id <> '' ORDER BY created_at DESC LIMIT 1"
+            )
+            return rows[0] if rows else None
 
-            wait(lambda: row() is not None, timeout=20)
-            admitted = row()
-            assert admitted["kind"] == 3, admitted
-            assert admitted["relay_version"] == 6, admitted
-            first_lease = admitted["lease"]
-            assert first_lease is not None
-            # The fixture normally holds the send turn so the lease must move.
-            # If the Source answers immediately, completion legitimately stops
-            # renewal; the command response then proves the lane instead.
-            current = row() or {}
-            # A lease already at the request expiry cannot move: the renewal is
-            # capped by expires_at. Otherwise the held send must renew.
-            if current.get("status") != "succeeded" and first_lease < current.get("expires", 0) - 0.5:
-                # The command may complete while we wait; completion legitimately
-                # stops renewal. Stop waiting on either a moved lease or a
-                # terminal result so this is not a race.
-                wait(
-                    lambda: (r := row()) is not None
-                    and (r.get("status") == "succeeded" or (r.get("lease") or 0) > first_lease),
-                    timeout=15,
-                )
-        finally:
-            fixture.control("finish_send_turn", session_id=session_id)
-            assert sender.wait_exit(timeout=15) == 0
-            sender.close()
-
+        wait(lambda: "prompt-held" in counters.read_text().splitlines(), timeout=12, process=scenario.source_process)
+        admitted = row()
+        assert admitted[1] == 3 and admitted[3] == 6
+        assert admitted[4] is not None and admitted[4] < admitted[5]
+        assert sender.process.poll() is None
+        wait(lambda: row()[4] > admitted[4], timeout=8, process=scenario.access)
+        assert row()[2] != "succeeded"
         during = observer.snapshot()
-        command_queries = [
-            entry for entry in during["query"] if entry["correlation"] == admitted["request_id"]
-        ]
-        assert not command_queries, "the command request id must never use the MQTT query ingress"
+        assert all(entry["correlation"] != admitted[0] for entry in during["query"])
+        gate.unlink()
+        assert sender.wait_exit(timeout=15) == 0
+        delivered = sender.values[-1]["data"]
+        assert delivered["reply"]["state"] == "committed"
+        assert delivered["receipt"]["request_id"] == admitted[0]
+        assert row()[2] == "succeeded" and scenario.model.calls == 1
     finally:
+        gate.unlink(missing_ok=True)
+        sender.close()
         observer.close()
-
-    wait(lambda: (row() or {}).get("status") == "succeeded", timeout=15)
-    completed = row()
-    assert completed["status"] == "succeeded", completed

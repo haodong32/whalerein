@@ -39,6 +39,7 @@ struct acl_entry {
 struct wclient {
 	struct wclient *next;
 	struct wclient *bucket_next;
+	struct wclient *managed_next;
 	struct mosquitto *handle; /* Current broker connection identity. */
 	char *client_id;
 	char *username;
@@ -49,6 +50,8 @@ struct wclient {
 	uint64_t session_revision;
 	int64_t session_deadline_ms;
 	uint64_t conn_id;
+	uint64_t registry_id;
+	uint64_t policy_sequence;
 	uint64_t seq;
 	uint64_t revision;
 	/* Cumulative topic plus payload bytes for this connection instance. The
@@ -60,7 +63,7 @@ struct wclient {
 	uint64_t usage_reported_out;
 	uint64_t usage_sequence;
 	bool connected;
-	time_t valid_until_ms;
+	time_t managed_policy_until_ms;
 	uint64_t connected_at_ms;
 	struct acl_entry *acls;
 	size_t acl_count;
@@ -76,6 +79,9 @@ static inline void safe_free(char **value)
 extern struct wclient *clients;
 struct wclient *client_find_locked(const char *client_id);
 void client_add_locked(struct wclient *client);
+struct wclient *managed_find_locked(uint64_t conn_id);
+void managed_add_locked(struct wclient *client);
+void managed_remove_locked(struct wclient *client);
 void client_clear_acls(struct wclient *client);
 void client_remove_locked(struct wclient **link);
 void clients_free_all_locked(void);

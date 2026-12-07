@@ -6,6 +6,9 @@ running agent instances through one Host identity. It is a Rust workspace:
 service, and `host/adapters/*` own the product connectors. The Svelte
 windows consume the public `ui` package.
 
+Build and debug commands live in the
+[Hub application README](../../apps/hub/README.md).
+
 ## Boundaries
 
 | Component | Owns |
@@ -91,8 +94,19 @@ Clients send `agent_id` on `CreateSession`, `ListModels`, and
 `GetHostCapabilities`. An empty Agent ID returns `invalid_argument`, an
 unknown one returns `not_found`, a conflicted Agent returns `conflict`, and
 an offline Agent returns `unavailable`. Queries and creation stay scoped to
-the named Agent. The transport wire rules are in
-[Wire contract](../../proto/v1/WIRE.md).
+the named Agent. A preferred session for creation is an existing public ID
+on that Agent. Hub checks it against the current visible inventory before
+passing its native ID to the adapter. DSH decides whether the existing
+session is eligible for reuse and can return a new session instead. An
+adapter without preferred-ID support rejects that request before creating
+anything. The transport wire rules are in [Wire contract](../../proto/v1/WIRE.md).
+
+DSH committed events use the Source cut from the opening snapshot and the
+previous delivered batch as their cursor boundaries. The watch publishes
+its opening cut in `WatchReady`. A reverse history read at that cut echoes
+the same position and returns a separate token for the next older page. Hub asks
+Core for a fresh snapshot when a forward range cannot be established, so
+recovery does not try to interpret a live cursor as an older-page token.
 
 ## Admission order
 
@@ -224,7 +238,10 @@ windows, refreshed while open and on focus) projects:
   generation fence *before* closing channels and clearing attachment handles,
   then durably retries a `(grant_id, grant_generation)`-signed
   `HostGrantRevocation` to Access so delayed retries never revoke a newly
-  re-paired grant. Host refuses re-pairing while an active local grant exists.
+  re-paired grant. Revocation stops a queue mutation if its adapter is still
+  waiting on preflight. An in-flight mutation interrupted before the Host can
+  record its receipt remains unknown. Host refuses re-pairing while an active
+  local grant exists.
   Standalone has no account recovery; resetting Host state requires re-pairing
   all devices.
 

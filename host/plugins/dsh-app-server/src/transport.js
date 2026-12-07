@@ -6,11 +6,12 @@ import { homedir } from 'node:os'
 import { join, resolve } from 'node:path'
 import { ERROR, FENCED_METHODS, MAX_CONNECTIONS, MAX_FRAME_BYTES, PROTOCOL_VERSION, RpcError, SERVER_VERSION, rpcError } from './constants.js'
 import { profileHash } from './identity.js'
+import { bulkMethods, bulkQuota } from './bulk.js'
 
 const KNOWN_METHODS = new Set([
   'session.list', 'session.state', 'session.history', 'session.watch', 'session.unwatch',
   'session.wait_state', 'model.list', 'model.read', 'queue.read', 'approval.list',
-  'approval.subscribe', 'approval.unsubscribe', 'question.list', 'attachment.open',
+  'approval.subscribe', 'approval.unsubscribe', 'question.list', 'question.content', 'attachment.open',
   'attachment.pull', 'attachment.close', ...FENCED_METHODS,
 ])
 const MAX_PENDING_BYTES = 2 * MAX_FRAME_BYTES
@@ -44,6 +45,8 @@ export async function startTransport({
   identity, methods, capabilities, features, listen, directory = runtimeDirectory(),
   initTimeoutMs = 5000, watchLimit = 256,
 }) {
+  const quota = bulkQuota()
+  capabilities = [...capabilities, 'rpc.bulk']
   const prefix = `${profileHash(identity.profile_dir).slice(0, 8)}-${identity.incarnation_id.slice(0, 8)}`
   if (process.platform === 'win32') {
     if (listen !== undefined) throw new Error('DSH App Server on Windows requires the private named pipe')
@@ -51,7 +54,7 @@ export async function startTransport({
     return startWindowsPipe({
       directory, id: prefix, incarnation: identity.incarnation_id,
       accept(socket) {
-        serve(socket, { identity, methods, capabilities, features, token: null, initTimeoutMs, watchLimit })
+        serve(socket, { identity, methods, capabilities, features, token: null, initTimeoutMs, watchLimit, quota })
       },
     })
   }
@@ -74,7 +77,7 @@ export async function startTransport({
     }
     sockets.add(socket)
     socket.once('close', () => sockets.delete(socket))
-    serve(socket, { identity, methods, capabilities, features, token, initTimeoutMs, watchLimit })
+    serve(socket, { identity, methods, capabilities, features, token, initTimeoutMs, watchLimit, quota })
   })
   let closed
   function close() {
@@ -115,7 +118,7 @@ function frame(value) {
   return Buffer.from(`${JSON.stringify({ jsonrpc: '2.0', ...value })}\n`)
 }
 
-function serve(socket, { identity, methods, capabilities, features, token, initTimeoutMs, watchLimit }) {
+function serve(socket, { identity, methods, capabilities, features, token, initTimeoutMs, watchLimit, quota }) {
   const controller = new AbortController()
   const cleanups = new Set()
   const decoder = new TextDecoder('utf-8', { fatal: true })
@@ -158,7 +161,11 @@ function serve(socket, { identity, methods, capabilities, features, token, initT
     }
     if (entry.gap) gaps.delete(entry.gap)
     writing = true
-    socket.write(entry.line, () => {
+    // Use the socket submission time only for frames whose write succeeds.
+    // An evicted watch frame never reaches this boundary.
+    const submitted = entry.onWrite ? process.hrtime.bigint() : undefined
+    socket.write(entry.line, error => {
+      if (!error) entry.onWrite?.(submitted)
       writing = false
       pump()
     })
@@ -211,7 +218,7 @@ function serve(socket, { identity, methods, capabilities, features, token, initT
     pump()
   }
 
-  function notify(method, params) {
+  function notify(method, params, onWrite) {
     if (socket.destroyed || closing) return
     const line = frame({ method, params })
     if (method !== 'session.event') {
@@ -233,7 +240,7 @@ function serve(socket, { identity, methods, capabilities, features, token, initT
       return
     }
     watchCounts.set(watch, (watchCounts.get(watch) ?? 0) + 1)
-    enqueue({ line, watch, session_id: params.session_id, seq: params.seq })
+    enqueue({ line, watch, session_id: params.session_id, seq: params.seq, onWrite })
   }
 
   const client = { notify, cleanups, signal: controller.signal }
@@ -246,8 +253,22 @@ function serve(socket, { identity, methods, capabilities, features, token, initT
     // The ID is already bounded, so this fixed error fits and keeps correlation.
     enqueue({ line: line.length <= MAX_FRAME_BYTES + 1
       ? line
-      : frame({ id, error: { code: ERROR.LIMIT_EXCEEDED, message: 'limit_exceeded' } }),
+      : frame({ id, error: { code: ERROR.RESPONSE_TOO_LARGE, message: 'response_too_large' } }),
     })
+  }
+
+  const bulk = bulkMethods(client, quota, (method, params) => {
+    const handler = Object.hasOwn(methods, method) ? methods[method] : undefined
+    if (typeof handler !== 'function') throw rpcError(ERROR.UNSUPPORTED_CAPABILITY, 'unsupported_capability')
+    checkIncarnation(method, params)
+    return handler(params, client)
+  })
+
+  function checkIncarnation(method, params) {
+    if (FENCED_METHODS.has(method) && params.expected_incarnation_id !== undefined &&
+        params.expected_incarnation_id !== identity.incarnation_id) {
+      throw rpcError(ERROR.INCARNATION_MISMATCH, 'incarnation_mismatch')
+    }
   }
 
   function initialize(params) {
@@ -309,16 +330,18 @@ function serve(socket, { identity, methods, capabilities, features, token, initT
       if (hasId) respond(id, null, rpcError(ERROR.INVALID_REQUEST, 'invalid_request'))
       return
     }
-    if (FENCED_METHODS.has(method) && params.expected_incarnation_id !== undefined
-        && params.expected_incarnation_id !== identity.incarnation_id) {
-      if (hasId) respond(id, null, rpcError(ERROR.INCARNATION_MISMATCH, 'incarnation_mismatch'))
+    try {
+      checkIncarnation(method, params)
+    } catch (error) {
+      if (hasId) respond(id, null, error)
       return
     }
     if (method === 'ping') {
       if (hasId) respond(id, { ok: true, incarnation_id: identity.incarnation_id, uptime_ms: Date.now() - identity.started_at_unix_ms })
       return
     }
-    const handler = Object.hasOwn(methods, method) ? methods[method] : undefined
+    const handler = Object.hasOwn(bulk, method) ? bulk[method]
+      : Object.hasOwn(methods, method) ? methods[method] : undefined
     if (typeof handler !== 'function') {
       const error = KNOWN_METHODS.has(method)
         ? rpcError(ERROR.UNSUPPORTED_CAPABILITY, 'unsupported_capability')

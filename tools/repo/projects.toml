@@ -90,6 +90,7 @@ id = "hub-ui"
 depends_on = ["ui"]
 path = "apps/hub/ui"
 kind = "node"
+coverage_source = "browser"
 
 [[projects]]
 id = "access"

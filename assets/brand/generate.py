@@ -259,11 +259,11 @@ def write_svgs(m: dict) -> None:
         )
         (SVG_DIR / name).write_text(svg, encoding="utf-8")
 
-    # 2. Primary Default (Light / White background) full-bleed App Icon (Penpot color.action.accent #426DA8)
+    # 2. Default full-bleed App Icon: dark mark on white.
     svg_light = f'''{COPYRIGHT_COMMENT}
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1024 1024" width="1024" height="1024">
   <rect width="1024" height="1024" fill="#FFFFFF"/>
-  <g fill="#426DA8">
+  <g fill="#202020">
     <path d="{d_stub}"/>
     <path d="{d_main}"/>
   </g>
@@ -271,11 +271,11 @@ def write_svgs(m: dict) -> None:
 '''
     (SVG_DIR / "whalerein-icon.svg").write_text(svg_light, encoding="utf-8")
 
-    # 3. Dark Mode full-bleed App Icon (Penpot ref.dark.canvas #101010 + ref.dark.accent #9EC5FF)
+    # 3. Dark full-bleed App Icon: white mark on near-black.
     svg_dark = f'''{COPYRIGHT_COMMENT}
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1024 1024" width="1024" height="1024">
   <rect width="1024" height="1024" fill="#101010"/>
-  <g fill="#9EC5FF">
+  <g fill="#FFFFFF">
     <path d="{d_stub}"/>
     <path d="{d_main}"/>
   </g>
@@ -283,11 +283,11 @@ def write_svgs(m: dict) -> None:
 '''
     (SVG_DIR / "whalerein-icon-dark.svg").write_text(svg_dark, encoding="utf-8")
 
-    # 4. Rounded display variant for README / docs (flat white with subtle border, same #426DA8 mark)
+    # 4. Rounded display variant: dark mark on white with a subtle border.
     svg_rounded = f'''{COPYRIGHT_COMMENT}
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1024 1024" width="1024" height="1024">
   <rect x="8" y="8" width="1008" height="1008" rx="224" fill="#FFFFFF" stroke="#E5E5E5" stroke-width="12"/>
-  <g fill="#426DA8">
+  <g fill="#202020">
     <path d="{d_stub}"/>
     <path d="{d_main}"/>
   </g>
@@ -408,7 +408,7 @@ def downsample_mask(hi_mask: list[list[int]], out_size: int) -> list[list[float]
 def render_icon_png(alpha_grid: list[list[float]], path: Path, dark_mode: bool) -> None:
     size = len(alpha_grid)
     bg = (16, 16, 16) if dark_mode else (255, 255, 255)
-    fg = (158, 197, 255) if dark_mode else (66, 109, 168)  # Penpot ref.dark.accent #9EC5FF / color.action.accent #426DA8
+    fg = (255, 255, 255) if dark_mode else (32, 32, 32)
     rows = []
     for y in range(size):
         row = bytearray(size * 3)

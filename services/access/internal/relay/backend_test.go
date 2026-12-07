@@ -340,11 +340,11 @@ func TestFinishPartContract(t *testing.T) {
 			CiphertextBytes: uint64(object.Length), SHA256: object.Digest,
 			CompletedParts: []PartResult{{Number: 1, ETag: "etag", Bytes: 4}},
 		})
-		if !errors.Is(err, ErrContractMismatch) {
-			t.Fatalf("got %v, want ErrContractMismatch", err)
+		if !errors.Is(err, ErrBackendMismatch) {
+			t.Fatalf("got %v, want ErrBackendMismatch", err)
 		}
 		if backend.finishCalls != 0 {
-			t.Fatal("contract mismatch reached the backend")
+			t.Fatal("backend mismatch reached the backend")
 		}
 	})
 

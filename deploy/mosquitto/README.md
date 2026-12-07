@@ -53,7 +53,10 @@ Broker wire limits come from the mounted `mosquitto.conf`, not a plugin option:
 Access sends every policy update with a revision and TTL. The broker keeps the
 last acknowledged revision per connection and refuses older revisions. When no
 `ping` arrives within `policy_ttl_ms`, ACL checks fail closed and new external
-connections are denied until Access confirms freshness.
+connections are denied until Access confirms freshness. Managed session policy
+uses a separate short lease on the exact broker connection. Only an authorized
+`set` can renew it; a line `ping` cannot. Managed deployments must use matching
+Access and broker builds that support `managed_policy_lease`.
 
 ## Metering and blocks
 

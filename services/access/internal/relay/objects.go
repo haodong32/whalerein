@@ -168,7 +168,10 @@ func (s *Service) Finish(ctx context.Context, req FinishRequest) (Object, error)
 func (s *Service) validateFinishParts(object store.PayloadObject, parts []PartResult) error {
 	if s.mode != BackendS3 {
 		if len(parts) != 0 {
-			return fmt.Errorf("%w: completed parts are only valid for the s3 backend", ErrContractMismatch)
+			// WIRE: a shape that does not match the configured deployment is
+			// a backend mismatch; contract_mismatch is reserved for a part
+			// list that disagrees with the frozen manifest.
+			return fmt.Errorf("%w: completed parts are only valid for the s3 backend", ErrBackendMismatch)
 		}
 		return nil
 	}

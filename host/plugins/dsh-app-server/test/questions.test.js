@@ -39,7 +39,7 @@ function setup() {
   })
   return {
     ...app, questions, agent, answer, view, controller, timers, scope, userQuestions,
-    call: (method, params = {}) => app.methods[method](params, client),
+    call: (method, params = {}, peer = client) => app.methods[method](params, peer),
     capture: (options, next = () => new Promise(() => {})) => scope.capture({ agent, questions, ...options }, next),
     list: async params => (await app.methods['question.list'](params ?? session, client)).items,
   }
@@ -82,6 +82,54 @@ test('a remote answer holds a timed claim only through one arbitration and obser
   close()
 })
 
+test('a reused timed call ID verifies the new native settlement', async () => {
+  const { answer, call, capture, close, list, timers, view } = setup()
+  const callId = 'reused-timed-call'
+  view.settled.push({ callId, answers: [{ id: 'choice', selected: ['Two'] }] })
+  const request = capture({ wait: { timed: true, callId } }).then(value => {
+    view.settled.push({ callId, answers: value.answers })
+    return value
+  })
+  const [current] = await list()
+  assert.deepEqual(await call('question.answer', { ...current, answer }), { outcome: 'confirmed' })
+  assert.deepEqual(await request, answer)
+  assert.equal(view.settled.length, 2)
+  assert.equal(timers.claims, 0)
+  close()
+})
+
+for (const origin of ['host', 'provider']) {
+  test(`a ${origin} timeout keeps the question's position relative to live untimed questions`, async () => {
+    const { capture, close, list, questions, view } = setup()
+    const timeout = new AbortController()
+    const localTimer = Promise.withResolvers()
+    const earlier = Promise.withResolvers()
+    const later = Promise.withResolvers()
+    const first = capture({ questions: [{ id: 'earlier', question: 'Earlier' }] }, () => earlier.promise)
+    const timed = assert.rejects(capture({
+      signal: timeout.signal,
+      wait: { timed: true, callId: 'timed' },
+    }, () => localTimer.promise), { code: 'ASK_TIMED_OUT' })
+    const last = capture({ questions: [{ id: 'later', question: 'Later' }] }, () => later.promise)
+
+    const ids = async () => (await list()).map(batch => batch.questions[0].id)
+    assert.deepEqual(await ids(), ['earlier', 'choice', 'later'])
+    const expired = Object.assign(new Error('native timeout'), { code: 'ASK_TIMED_OUT' })
+    if (origin === 'host') timeout.abort(expired)
+    else localTimer.reject(expired)
+    await timed
+    view.active.push({ callId: 'timed', questions, state: 'continued' })
+    assert.deepEqual(await ids(), ['earlier', 'choice', 'later'])
+    assert.equal((await list())[1].state, 'continued')
+    view.active.length = 0
+    assert.deepEqual(await ids(), ['earlier', 'later'])
+    earlier.resolve({ answers: [] })
+    later.resolve({ answers: [] })
+    await Promise.all([first, last])
+    close()
+  })
+}
+
 test('open cancellation, caller abort, and plugin detachment settle only the owned request', async () => {
   const { answer, call, capture, close, list, scope } = setup()
   const cancelled = assert.rejects(capture({}), { code: 'ASK_CANCELLED' })
@@ -113,5 +161,164 @@ test('continued answers use the exact live root and report native availability',
   await assert.rejects(call('question.list', { session_id: 'absent' }), { code: ERROR.NOT_FOUND })
   controller.projections = async () => ({ kind: 'cached' })
   assert.deepEqual(await call('question.list'), { availability: 'unavailable', items: [] })
+  close()
+})
+
+test('large detail is deferred without changing the inventory stamp or native guard', async () => {
+  const { agent, call, close, questions, view, timers } = setup()
+  agent.inbox = { nextTurn: [], nextStep: [] }
+  questions[0].question = 'é'.repeat(3 * 1024 * 1024)
+  view.active.push({ callId: 'large', questions, state: 'continued' })
+  const params = { session_id: 'fixture', normalize_admission: true, defer_content: true }
+  const { items: [summary], stamp } = await call('question.list', params)
+  assert.equal(summary.questions, undefined)
+  assert.equal(summary.content.minimum_wire_bytes, 6 * 1024 * 1024)
+  assert.deepEqual((await call('question.list', params)).stamp, stamp)
+
+  const target = { session_id: params.session_id, question_id: summary.question_id, guard: summary.guard }
+  const first = await call('question.content', { ...target, offset: 0 })
+  const prefix = Buffer.from(first.data_base64, 'base64')
+  assert.equal(first.serialized_bytes, summary.content.serialized_bytes)
+  assert.equal(prefix.length, 4 * 1024 * 1024)
+  const rest = await call('question.content', { ...target, offset: prefix.length })
+  assert.equal(rest.offset, prefix.length)
+  const detail = Buffer.concat([prefix, Buffer.from(rest.data_base64, 'base64')])
+  assert.equal(detail.length, summary.content.serialized_bytes)
+  assert.equal(JSON.stringify(JSON.parse(detail)) === JSON.stringify(questions), true)
+  await assert.rejects(call('question.content', { ...target, offset: detail.length }), { code: ERROR.INVALID_PARAMS })
+  await assert.rejects(call('question.content', { ...target, offset: -1 }), { code: ERROR.INVALID_PARAMS })
+  questions[0].question = 'replacement'
+  await assert.rejects(call('question.content', { ...target, offset: prefix.length }), { code: ERROR.GUARD_MISMATCH })
+  assert.equal(timers.claims, 0)
+  close()
+})
+
+test('batch validation leaves the answer order and exact selections with the source', async () => {
+  const { call, capture, close, list, questions } = setup()
+  questions.push({ id: 'multi', question: 'Choose values', multiSelect: true, options: [{ label: 'A' }, { label: 'B' }] })
+  const pending = capture({})
+  const [item] = await list()
+  assert.ok(item.answerable && item.source_epoch)
+  const answer = { answers: [
+    { id: 'multi', selected: ['B', 'A'] },
+    { id: 'choice', selected: [], custom: 'custom choice' },
+  ] }
+  await assert.rejects(
+    call('question.answer', { ...item, answer: { answers: [answer.answers[0]] } }),
+    { code: ERROR.INVALID_PARAMS },
+  )
+  assert.deepEqual(await list(), [item])
+  assert.deepEqual(await call('question.answer', { ...item, answer }), { outcome: 'confirmed' })
+  assert.deepEqual(await pending, answer)
+  close()
+})
+
+test('a continued reply can confirm queue admission while the native projection stays open', async () => {
+  const { agent, answer, call, close, list, questions, view, userQuestions } = setup()
+  view.active.push({ callId: 'pending-native-call', questions, state: 'continued' })
+  agent.inbox = { nextTurn: [], nextStep: [] }
+  const read = () => call('question.list', { session_id: 'fixture', normalize_admission: true })
+  const before = await read()
+  const [item] = before.items
+  let queued
+  userQuestions.answer = (_agent, _callId, value) => {
+    if (queued) throw Object.assign(new Error('private fixture detail'), { code: 'REPLY_QUEUED' })
+    queued = value
+    agent.inbox.nextStep.push({ source: { kind: 'user-question-reply', callId: 'pending-native-call' } })
+    return true
+  }
+  const params = { ...item, answer, admission_receipt: true }
+  assert.deepEqual(await call('question.answer', params), { outcome: 'reply_queued' })
+  assert.deepEqual(queued, answer)
+  assert.deepEqual(view.settled, [])
+  assert.deepEqual(await list(), [item])
+  const after = await read()
+  const [admitted] = after.items
+  assert.equal(after.stamp.revision, before.stamp.revision + 1)
+  assert.equal(admitted.question_id, item.question_id)
+  assert.equal(admitted.state, 'reply_queued')
+  assert.equal(admitted.answerable, false)
+  assert.ok(admitted.version > item.version)
+  assert.notEqual(admitted.guard, item.guard)
+  await assert.rejects(call('question.answer', params), {
+    code: ERROR.ALREADY_RESOLVED, message: 'native request already resolved',
+  })
+  close()
+})
+
+test('question inventory stamps are scoped to a stable collection and advance on mutation', async () => {
+  const { answer, call, capture, close } = setup()
+  const read = () => call('question.list', { session_id: 'fixture' })
+  const initial = await read()
+  assert.deepEqual(await read(), initial)
+  const question = capture({})
+  const current = await read()
+  assert.equal(current.stamp.observation_epoch, initial.stamp.observation_epoch)
+  assert.equal(current.stamp.revision, initial.stamp.revision + 1)
+  assert.notEqual(current.stamp.observation_epoch, current.items[0].source_epoch)
+  const aggregate = await call('question.list')
+  assert.notEqual(aggregate.stamp.observation_epoch, current.stamp.observation_epoch)
+  assert.deepEqual(await read(), current)
+  await call('question.answer', { ...current.items[0], answer })
+  await question
+  const resolved = await read()
+  assert.deepEqual(resolved.items, [])
+  assert.equal(resolved.stamp.observation_epoch, current.stamp.observation_epoch)
+  assert.equal(resolved.stamp.revision, current.stamp.revision + 1)
+  close()
+})
+
+test('the native selection option preserves ordinary labels and still checks approval choices', async () => {
+  const { call, capture, close, list, questions } = setup()
+  const pending = capture({})
+  const [item] = await list()
+  const answer = { answers: [{ id: questions[0].id, selected: ['Two', 'Missing', 'Two'] }] }
+  await assert.rejects(call('question.answer', { ...item, answer }), { code: ERROR.INVALID_PARAMS })
+  assert.deepEqual(await call('question.answer', { ...item, answer, preserve_native_selection: true }), { outcome: 'confirmed' })
+  assert.deepEqual(await pending, answer)
+
+  const approval = capture({ questions: [{ ...questions[0], intent: { kind: 'approval' } }] })
+  const [decision] = await list()
+  await assert.rejects(call('question.answer', {
+    ...decision, answer, preserve_native_selection: true,
+  }), { code: ERROR.INVALID_PARAMS })
+  await call('question.answer', { ...decision, answer: { answers: [{ id: questions[0].id, selected: ['One'] }] } })
+  await approval
+  close()
+})
+
+test('aborting an open answer releases its claim and leaves the original question active', async () => {
+  const { answer, call, capture, close, list, timers, userQuestions, view } = setup()
+  const entered = Promise.withResolvers()
+  const original = userQuestions.attachWait
+  userQuestions.attachWait = async function * (_agent, _callId, signal) {
+    timers.claims++
+    entered.resolve()
+    try {
+      await new Promise((_, reject) => signal.addEventListener('abort', () => reject(signal.reason), { once: true }))
+    } finally {
+      timers.claims--
+    }
+  }
+  const question = capture({ wait: { timed: true, callId: 'held' } }).then(value => {
+    view.settled.push({ callId: 'held', answers: value.answers })
+    return value
+  })
+  const [item] = await list()
+  const params = { ...item, answer, answer_id: 'fixture-answer' }
+  const failed = assert.rejects(call('question.answer', params), { code: ERROR.UNAVAILABLE })
+  await entered.promise
+  assert.equal(timers.claims, 1)
+  const foreign = { signal: new AbortController().signal }
+  assert.deepEqual(await call('question.abort_answer', params, foreign), { outcome: 'not_pending' })
+  assert.deepEqual(await call('question.abort_answer', params), { outcome: 'cancelled' })
+  await failed
+  assert.equal(timers.claims, 0)
+  assert.deepEqual(await list(), [item])
+  assert.deepEqual(await call('question.abort_answer', params), { outcome: 'not_pending' })
+
+  userQuestions.attachWait = original
+  assert.deepEqual(await call('question.answer', params), { outcome: 'confirmed' })
+  assert.deepEqual(await question, answer)
   close()
 })

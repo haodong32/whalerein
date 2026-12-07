@@ -102,11 +102,12 @@ final class StateGalleryUITests: WhaleReinUITestCase {
         tap(scrollTo("settings.developer"))
         tap(scrollTo("developer.resetFixture"))
         tap(waitFor("developer.resetFixture.confirm"))
-        XCTAssertTrue(waitFor("conversation.settings", timeout: 20).exists)
+        XCTAssertTrue(waitForDisappearance("developer.resetFixture.confirm", timeout: 20))
         // The rebuilt runtime shields the screen while it restores; the debug
         // chip only returns after the shield clears.
         XCTAssertTrue(waitForDisappearance("privacy.shield", timeout: 20))
-        XCTAssertTrue(waitFor("developer.fixture").exists)
+        waitFor("conversation.settings", timeout: 20)
+        waitFor("developer.fixture")
     }
 
     func testStagingCanBeSelectedBeforeSignIn() {
@@ -257,10 +258,10 @@ final class StateGalleryUITests: WhaleReinUITestCase {
         tap(waitFor("developer.open", timeout: 30))
         tap(waitFor("developer.gallery"))
         tap(waitFor("gallery.scenario.onboarding.paired"))
-        XCTAssertTrue(waitFor("conversation.settings", timeout: 20).exists)
+        waitFor("conversation.settings", timeout: 20)
         tap(waitFor("developer.exitFixture"))
-        XCTAssertTrue(waitFor("developer.open", timeout: 30).exists)
-        XCTAssertFalse(element("developer.fixture").exists)
+        waitFor("developer.open", timeout: 30)
+        XCTAssertTrue(element("developer.fixture").waitForNonExistence(timeout: 10))
     }
 
     func testColdLaunchAfterFixtureTerminationReturnsToLiveContext() {

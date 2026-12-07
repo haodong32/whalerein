@@ -13,6 +13,7 @@ import (
 	"regexp"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 	"unicode"
 )
@@ -114,9 +115,10 @@ func NewLogger(level string, w io.Writer) *slog.Logger {
 // Readiness aggregates named checks that decide whether Access may accept
 // traffic.
 type Readiness struct {
-	mu     sync.RWMutex
-	checks map[string]func(context.Context) error
-	order  []string
+	draining atomic.Bool
+	mu       sync.RWMutex
+	checks   map[string]func(context.Context) error
+	order    []string
 }
 
 // NewReadiness creates an empty readiness registry.
@@ -134,8 +136,14 @@ func (r *Readiness) Add(name string, check func(context.Context) error) {
 	r.checks[name] = check
 }
 
+// BeginDrain marks the process unready without a dependency probe.
+func (r *Readiness) BeginDrain() { r.draining.Store(true) }
+
 // Check runs every registered check and returns the failures.
 func (r *Readiness) Check(ctx context.Context) map[string]string {
+	if r.draining.Load() {
+		return map[string]string{"shutdown": "draining"}
+	}
 	r.mu.RLock()
 	order := append([]string(nil), r.order...)
 	checks := make(map[string]func(context.Context) error, len(r.checks))

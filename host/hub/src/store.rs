@@ -44,7 +44,7 @@ pub use agents::{Availability, InstanceRow};
 pub use attachments::{AttachmentObjectRow, AttachmentRow};
 use grants::mode_key;
 pub use grants::{GrantRow, InvitationRow};
-pub use journal::{Admission, JournalRow, JournalState, NewJournal};
+pub use journal::{Admission, ApprovalAdmission, JournalRow, JournalState, NewJournal};
 use migrations::sqlite_sidecar;
 pub use migrations::SCHEMA_VERSION;
 pub use sessions::{ApprovalRow, QuestionRow, SessionRow};

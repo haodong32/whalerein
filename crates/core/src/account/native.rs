@@ -239,10 +239,8 @@ struct ActiveSession {
 #[serde(rename_all = "camelCase")]
 struct IOSSessionResponse {
     state: String,
-    session_id: String,
-    expires_at: u64,
-    account: AccountIdentity,
-    workspace: AccountWorkspace,
+    #[serde(flatten)]
+    session: ActiveSession,
 }
 
 #[derive(Clone, Serialize, Deserialize, ZeroizeOnDrop)]
@@ -263,7 +261,7 @@ struct Session {
 pub(crate) struct RegionalSession {
     pub id: String,
     pub token: String,
-    device_id: String,
+    pub(crate) device_id: String,
     #[zeroize(skip)]
     pub permission: Option<RegionalPermission>,
 }
@@ -313,6 +311,8 @@ struct IOSAttempt {
     challenge: String,
     state: String,
     expires: u64,
+    #[serde(default)]
+    proof_key: String,
     #[serde(default)]
     #[zeroize(skip)]
     platform: CloudAuthPlatform,
@@ -423,7 +423,7 @@ impl AccountClient {
         let Some(session) = load_state(secrets)?.active else {
             return Ok(None);
         };
-        if session.expires <= unix_now() {
+        if session.expires <= unix_now() || session.proof_key.is_empty() {
             return Ok(None);
         }
         let account = session.verified.clone();
@@ -472,7 +472,7 @@ impl AccountClient {
                 .active
                 .as_mut()
                 .ok_or(CoreError::AuthenticationRequired)?;
-            if active.expires <= unix_now() {
+            if active.expires <= unix_now() || active.proof_key.is_empty() {
                 return Err(CoreError::AuthenticationRequired);
             }
             verify_bound_scope(&self.instance, &active.verified)?;
@@ -706,11 +706,16 @@ impl AccountClient {
         let mut attempt = {
             let _lock = self.lock("account.lock").await?;
             let mut state = load_state(&self.secrets)?;
+            // An attempt persisted before per-session proof keys has no key
+            // Cloud can bind at session creation. Reusing it would install a
+            // session whose local key Cloud never saw, so restart the attempt
+            // with fresh material and a key instead.
             if state.attempt.as_ref().is_none_or(|attempt| {
-                attempt
-                    .prompt
-                    .as_ref()
-                    .is_some_and(|prompt| prompt.expires_at <= unix_now())
+                attempt.proof_key.is_empty()
+                    || attempt
+                        .prompt
+                        .as_ref()
+                        .is_some_and(|prompt| prompt.expires_at <= unix_now())
             }) {
                 state.attempt = Some(LoginAttempt {
                     credential: new_token(),
@@ -723,18 +728,6 @@ impl AccountClient {
             }
             state.attempt.expect("login attempt allocated")
         };
-        if attempt.proof_key.is_empty() {
-            // Upgrade an attempt persisted before per-session proof keys.
-            attempt.proof_key = new_proof_key();
-            let _lock = self.lock("account.lock").await?;
-            let mut state = load_state(&self.secrets)?;
-            if let Some(pending) = state.attempt.as_mut() {
-                if pending.token == attempt.token {
-                    pending.proof_key = attempt.proof_key.clone();
-                }
-            }
-            self.save(&state)?;
-        }
         if attempt.prompt.is_none() {
             #[derive(Serialize)]
             #[serde(rename_all = "camelCase")]
@@ -848,6 +841,9 @@ impl AccountClient {
         let session = load_state(&self.secrets)?
             .active
             .ok_or(CoreError::Unauthorized)?;
+        if session.proof_key.is_empty() {
+            return Err(CoreError::AuthenticationRequired);
+        }
         let active: ActiveSession = self
             .get("api/v1/client/me", Some(&session.credential))
             .await?;
@@ -1191,7 +1187,7 @@ fn new_proof_key() -> String {
 }
 
 fn session_proof_public_key(proof_key: &str) -> Option<String> {
-    let document = URL_SAFE_NO_PAD.decode(proof_key).ok()?;
+    let document = Zeroizing::new(URL_SAFE_NO_PAD.decode(proof_key).ok()?);
     let pair = Ed25519KeyPair::from_pkcs8(&document).ok()?;
     Some(URL_SAFE_NO_PAD.encode(pair.public_key().as_ref()))
 }

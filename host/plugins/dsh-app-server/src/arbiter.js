@@ -15,6 +15,9 @@ function text(value, limit) {
 }
 
 export function createArbiter({ ttlMs = 300_000 } = {}) {
+  if (!Number.isSafeInteger(ttlMs) || ttlMs < 1 || ttlMs > 2_147_483_647) {
+    throw new RangeError('approvalTtlMs must fit a positive Node.js timer')
+  }
   const pending = new Map()
   const recent = new Map()
   const subscriptions = new Map()
@@ -62,6 +65,7 @@ export function createArbiter({ ttlMs = 300_000 } = {}) {
     if (!pending.delete(entry.item.approval_id)) return
     clearTimeout(entry.timer)
     entry.signal?.removeEventListener('abort', entry.abort)
+    entry.local.abort()
     const receipt = {
       winner,
       decision: outcome === 'allowed-once' || outcome === 'allowed-always' ? 'approve' : 'reject',
@@ -121,16 +125,24 @@ export function createArbiter({ ttlMs = 300_000 } = {}) {
       expires_at_unix_ms: created + ttlMs,
     }
     const { promise, resolve } = Promise.withResolvers()
-    const entry = { item, resolve, signal: request.signal }
+    const signal = request.signal
+    const local = new AbortController()
+    // Match the question broker: when the remote decision wins or expires,
+    // cancel the downstream local waiter without aborting the native tool.
+    const forwardedSignal = signal ? AbortSignal.any([signal, local.signal]) : local.signal
+    request.signal = forwardedSignal
+    const entry = { item, resolve, signal, local }
     entry.abort = () => finish(entry, 'cancelled', 'cancelled', null)
     entry.timer = setTimeout(() => finish(entry, 'expired', 'unavailable', null), ttlMs).unref()
-    request.signal?.addEventListener('abort', entry.abort, { once: true })
+    signal?.addEventListener('abort', entry.abort, { once: true })
     pending.set(item.approval_id, entry)
     notify(entry, 'asked')
-    void Promise.resolve().then(next).then(outcome => {
+    void Promise.resolve().then(() => local.signal.aborted ? undefined : next()).then(outcome => {
       if (LOCAL_OUTCOMES.has(outcome)) finish(entry, outcome === 'cancelled' ? 'cancelled' : 'resolved', outcome, 'local')
     }).catch(() => {
       // The remote decision window stays open if no local answerer succeeds.
+    }).finally(() => {
+      if (request.signal === forwardedSignal) request.signal = signal
     })
     return promise
   }

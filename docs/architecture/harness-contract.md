@@ -139,5 +139,5 @@ Resource limits and exact fragmentation rules are defined in the
 [wire contract](../../proto/v1/WIRE.md); streaming semantics are in
 [Conversation streaming and history](../streaming.md). Validate with typed
 contract fixtures, cross-language protocol checks, isolated integration cases and
-separate real-DSH tests. FakeDSH does not certify native persistence, credentials,
-approval races or reload behavior.
+pinned native DSH tests. Deployment validation covers the target profile,
+credentials and reload behavior.

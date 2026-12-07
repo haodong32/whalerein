@@ -122,6 +122,12 @@ or repeat the exact FINISH. An operation begun under an earlier Cloud session
 is reconciled through Access using current authorization. Connecting to
 another Host remains available while an earlier operation is unresolved.
 
+The iOS and Android authorization-code attempts generate an App-session
+proof key before contacting Cloud. Core keeps the private key in SecretStore
+through callback completion or lost-response recovery. Cloud binds the public
+key at session creation. A legacy session without a proof key needs fresh
+sign-in and keeps its existing device identity and Host grants.
+
 ## Routed source instances
 
 A Host may share several source instances through one authority. Core advertises

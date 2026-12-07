@@ -5,6 +5,9 @@
 //! the real plugins, a temp state directory and an initialized Hub runtime so
 //! that glue can be driven the way the WebViews drive it.
 
+#[path = "../../../tests/fixtures/http.rs"]
+pub(crate) mod http;
+
 use std::path::PathBuf;
 use std::sync::Arc;
 

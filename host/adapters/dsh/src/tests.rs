@@ -1,22 +1,31 @@
-#![cfg(unix)]
+#![cfg(any(unix, windows))]
 
+#[cfg(unix)]
 use std::os::unix::fs::PermissionsExt;
-use std::path::{Path, PathBuf};
+#[cfg(unix)]
+use std::path::Path;
+use std::path::PathBuf;
 use std::time::Duration;
 
+use base64::{engine::general_purpose::STANDARD, Engine as _};
 use serde_json::{json, Value};
-use tokio::io::{AsyncBufReadExt, AsyncWrite, AsyncWriteExt, BufReader};
+use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncWrite, AsyncWriteExt, BufReader};
+#[cfg(windows)]
+use tokio::net::windows::named_pipe::NamedPipeServer;
+#[cfg(unix)]
 use tokio::net::{UnixListener, UnixStream};
 use tokio::task::JoinHandle;
 use whalerein_hub::{
     AdapterError, AgentAdapter, Completeness, CreateRequest, Decision, ExecutionOutcome,
-    HistoryCursor, InputImage, Interests, NativeAttachmentRef, NativeCommand, NativeSessionId,
-    NativeTurnId, QuestionAnswer, RejectCode, SourceEvent, TurnInput,
+    HistoryCursor, InputImage, Interests, MessageReplyEvidence, NativeAttachmentRef, NativeCommand,
+    NativeSessionId, NativeTurnId, QuestionAnswer, RejectCode, SourceEvent, TurnInput,
 };
 
 use crate::adapter::{AppServerState, DshAdapter, DshConfig};
 use crate::connection::DshConnection;
-use crate::discovery::{connect, instances};
+use crate::discovery::connect;
+#[cfg(unix)]
+use crate::discovery::instances;
 use crate::paths::PLUGIN_PACKAGE;
 use crate::protocol::MAX_FRAME_BYTES;
 
@@ -34,14 +43,25 @@ struct TestHome {
 impl TestHome {
     fn new() -> Self {
         // Match the production short-directory requirement regardless of TMPDIR.
+        #[cfg(unix)]
         let temp = tempfile::Builder::new()
             .prefix("wr-dsh-")
             .tempdir_in("/tmp")
             .unwrap();
-        let base = temp.path().canonicalize().unwrap();
+        #[cfg(windows)]
+        let temp = tempfile::tempdir().unwrap();
+        let base = crate::paths::canonical_profile_path(temp.path()).unwrap();
         let run = base.join("run");
-        std::fs::create_dir(&run).unwrap();
-        permissions(&run, 0o700);
+        #[cfg(unix)]
+        {
+            std::fs::create_dir(&run).unwrap();
+            permissions(&run, 0o700);
+        }
+        #[cfg(windows)]
+        dsh_app_server_pipe::OwnerAccess::current()
+            .unwrap()
+            .ensure_directory(&run)
+            .unwrap();
         let home = base.join("dsh").join("custom");
         let profile = home.join("profiles").join("work");
         std::fs::create_dir_all(profile.join("run")).unwrap();
@@ -67,9 +87,62 @@ impl TestHome {
         DshAdapter::with_runtime(self.config(), Some(self.run.clone())).unwrap()
     }
 
-    fn socket_path(&self, incarnation: &str) -> PathBuf {
+    #[cfg(unix)]
+    fn endpoint_id(&self, incarnation: &str) -> String {
+        format!("12345678-{}", &incarnation[..8])
+    }
+
+    #[cfg(windows)]
+    fn endpoint_id(&self, incarnation: &str) -> String {
+        use sha2::{Digest, Sha256};
+
+        let scope = hex::encode(Sha256::digest(self.run.as_os_str().as_encoded_bytes()));
+        format!("{}-{}", &scope[..8], &incarnation[..8])
+    }
+
+    #[cfg(unix)]
+    fn endpoint_path(&self, incarnation: &str) -> PathBuf {
         self.run
-            .join(format!("12345678-{}.sock", &incarnation[..8]))
+            .join(format!("{}.sock", self.endpoint_id(incarnation)))
+    }
+
+    #[cfg(windows)]
+    fn endpoint_path(&self, incarnation: &str) -> PathBuf {
+        self.run
+            .join(format!("{}.pipe", self.endpoint_id(incarnation)))
+    }
+
+    #[cfg(unix)]
+    fn endpoint(&self, incarnation: &str) -> String {
+        format!("unix://{}", self.endpoint_path(incarnation).display())
+    }
+
+    #[cfg(windows)]
+    fn endpoint(&self, incarnation: &str) -> String {
+        format!("pipe://{}", self.endpoint_id(incarnation))
+    }
+
+    #[cfg(unix)]
+    fn listen(&self, incarnation: &str) -> FixtureListener {
+        let path = self.endpoint_path(incarnation);
+        let listener = UnixListener::bind(&path).unwrap();
+        permissions(&path, 0o600);
+        FixtureListener(listener)
+    }
+
+    #[cfg(windows)]
+    fn listen(&self, incarnation: &str) -> FixtureListener {
+        let name = format!(
+            "{}{}",
+            dsh_app_server_pipe::PIPE_BASE,
+            self.endpoint_id(incarnation)
+        );
+        let owner = dsh_app_server_pipe::OwnerAccess::current().unwrap();
+        let listener = owner.create_pipe(&name, true).unwrap();
+        owner
+            .publish_pointer(&self.endpoint_path(incarnation), &name)
+            .unwrap();
+        FixtureListener { listener, name }
     }
 
     fn previous_installed(&self) {
@@ -79,6 +152,19 @@ impl TestHome {
             .join("@whalerein")
             .join(concat!("hub-dsh", "-bridge"));
         std::fs::create_dir_all(path).unwrap();
+    }
+
+    fn dsh_script(&self, unix: &str, windows: &str) -> PathBuf {
+        let (name, source) = if cfg!(windows) {
+            ("fixture-dsh.cmd", windows.replace('\n', "\r\n"))
+        } else {
+            ("fixture-dsh", unix.to_owned())
+        };
+        let path = self.home.join(name);
+        std::fs::write(&path, source).unwrap();
+        #[cfg(unix)]
+        permissions(&path, 0o700);
+        path
     }
 
     fn package_installed(&self) {
@@ -92,18 +178,17 @@ impl TestHome {
     }
 
     fn serve(&self, incarnation: &'static str) -> JoinHandle<()> {
-        let path = self.socket_path(incarnation);
-        let listener = UnixListener::bind(&path).unwrap();
-        permissions(&path, 0o600);
+        let mut listener = self.listen(incarnation);
         let hello = json!({
             "protocol_version": 1, "server_version": "9.8.7", "dsh_version": "fixture",
             "profile": "work", "profile_id": PROFILE_ID, "profile_dir": self.profile,
             "dsh_home": self.home, "incarnation_id": incarnation,
             "capabilities": [
-                "session.list", "session.create", "session.history", "session.state", "session.watch",
+                "session.list", "session.create", "session.history", "session.history_forward", "session.history_before_seq", "session.state", "session.watch",
                 "session.send", "session.cancel", "session.fork", "session.wait", "session.wait_state",
-                "session.cancel_wait", "model.read", "model.list", "model.select", "queue.read",
+                "session.cancel_wait", "session.wait_ids", "model.read", "model.list", "model.select", "queue.read",
                 "queue.update", "question.list", "question.answer", "question.cancel",
+                "question.answer_admission", "question.list_stamp", "question.abort_answer", "question.content",
                 "approval.list", "approval.subscribe", "approval.decide", "attachment.open",
                 "attachment.pull", "attachment.close"
             ],
@@ -113,13 +198,42 @@ impl TestHome {
             }
         });
         tokio::spawn(async move {
-            while let Ok((socket, _)) = listener.accept().await {
+            while let Some(socket) = listener.accept().await {
                 tokio::spawn(serve_client(socket, hello.clone()));
             }
         })
     }
 }
 
+#[cfg(unix)]
+struct FixtureListener(UnixListener);
+
+#[cfg(unix)]
+impl FixtureListener {
+    async fn accept(&mut self) -> Option<UnixStream> {
+        self.0.accept().await.ok().map(|(socket, _)| socket)
+    }
+}
+
+#[cfg(windows)]
+struct FixtureListener {
+    listener: NamedPipeServer,
+    name: String,
+}
+
+#[cfg(windows)]
+impl FixtureListener {
+    async fn accept(&mut self) -> Option<NamedPipeServer> {
+        self.listener.connect().await.ok()?;
+        let next = dsh_app_server_pipe::OwnerAccess::current()
+            .unwrap()
+            .create_pipe(&self.name, false)
+            .unwrap();
+        Some(std::mem::replace(&mut self.listener, next))
+    }
+}
+
+#[cfg(unix)]
 fn permissions(path: &Path, mode: u32) {
     std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).unwrap();
 }
@@ -152,9 +266,10 @@ fn event() -> Value {
     })
 }
 
-async fn serve_client(socket: UnixStream, hello: Value) {
-    let (reader, mut writer) = socket.into_split();
+async fn serve_client(socket: impl AsyncRead + AsyncWrite + Unpin, hello: Value) {
+    let (reader, mut writer) = tokio::io::split(socket);
     let mut lines = BufReader::new(reader).lines();
+    let mut queue_revision = 0;
     while let Ok(Some(line)) = lines.next_line().await {
         let request: Value = serde_json::from_str(&line).unwrap();
         assert_eq!(request["jsonrpc"], "2.0");
@@ -172,7 +287,51 @@ async fn serve_client(socket: UnixStream, hello: Value) {
                 "next_cursor":"next","complete":true,
             }),
             "session.state" | "session.wait_state" => {
-                json!({"state":{"active":true,"running":true,"turnId":"2"}})
+                if params["session_id"] == "cold-queue" {
+                    json!({"state":{"active":false,"running":false,"queue":null}})
+                } else {
+                    json!({"state":{"active":true,"running":true,"turnId":"2"}})
+                }
+            }
+            "session.history" if params["session_id"] == "projected-history" => {
+                let all = [
+                    json!({"type":"user/message","seq":1,"data":{"id":"m1","source":{"kind":"user"},"content":[{"type":"text","text":"fixture"}]}}),
+                    json!({"type":"user/message","seq":2,"data":{"source":{"kind":"time-context"}}}),
+                    json!({"type":"assistant/message","seq":3,"data":{"message":{"id":"m3","content":[{"type":"text","text":"fixture"}]}}}),
+                ];
+                let before = params["before_seq"].as_i64().unwrap_or(4);
+                if before < 4 {
+                    assert_eq!(params["through_seq"], 3);
+                }
+                let events: Vec<_> = all
+                    .into_iter()
+                    .filter(|event| event["seq"].as_i64().unwrap() < before)
+                    .collect();
+                json!({"events":events,"head_seq":3,"has_more":false})
+            }
+            "session.history" if params["session_id"] == "forward-history" => {
+                assert_eq!(params["after_seq"], 1);
+                assert_eq!(params["through_seq"], 5);
+                assert!(params["cursor"].is_null());
+                json!({"events":[event()],"head_seq":5,"next_cursor":"seq:3","has_more":true})
+            }
+            "session.history"
+                if params["session_id"] == "reply-history" && params["cursor"].is_null() =>
+            {
+                json!({
+                    "events":[
+                        {"type":"user/message","seq":2,"data":{"source":{"kind":"runtime-context"}}},
+                        {"type":"assistant/message","seq":3,"data":{"message":{
+                            "id":"answer","content":[{"type":"text","text":"fixture"}]
+                        }}},
+                        {"type":"turn/end","seq":4}
+                    ],
+                    "next_cursor":"reply-cut","has_more":true,
+                })
+            }
+            "session.history" if params["session_id"] == "reply-history" => {
+                assert_eq!(params["cursor"], "reply-cut");
+                json!({"events":[event()],"has_more":false})
             }
             "session.history" if params["session_id"] == "bad-history" => {
                 json!({"events":[event()],"has_more":true})
@@ -191,9 +350,20 @@ async fn serve_client(socket: UnixStream, hello: Value) {
             "session.create" => {
                 assert_eq!(params["expected_incarnation_id"], hello["incarnation_id"]);
                 assert_eq!(params["cwd"], "/fixture");
+                assert_eq!(params["preferred_session_id"], "native-preferred");
                 json!({"session_id":"created","disposition":"created"})
             }
             "session.send" if params["request_id"] == "disconnect" => break,
+            "session.send" if params["request_id"] == "start-idle" => {
+                assert_eq!(params["session_id"], "cold-queue");
+                assert!(params["mode"].is_null());
+                json!({"outcome":"accepted"})
+            }
+            "session.send" if params["request_id"] == "steer-without-turn" => {
+                assert_eq!(params["mode"], "steer");
+                assert!(params["expected_turn"].is_null());
+                json!({"outcome":"accepted"})
+            }
             "session.send" if params["request_id"] == "with-image" => {
                 assert_eq!(params["expected_incarnation_id"], hello["incarnation_id"]);
                 assert_eq!(
@@ -214,6 +384,18 @@ async fn serve_client(socket: UnixStream, hello: Value) {
                 assert_eq!(params["at_seq"], 2);
                 json!({"session_id":"forked","parent_session_id":"session"})
             }
+            "session.wait" if params.get("wait_id").is_some() => {
+                assert_eq!(params["expected_incarnation_id"], hello["incarnation_id"]);
+                let idle = params["session_id"] == "wait-idle";
+                let reason = if idle {
+                    "idle"
+                } else if params["session_id"] == "wait-invalid" {
+                    "invalid"
+                } else {
+                    "timeout"
+                };
+                json!({"reason":reason,"state":{"active":true,"running":!idle,"queue":[]},"output":{"ignored":"fixture"}})
+            }
             "session.wait" => {
                 assert_eq!(params["expected_incarnation_id"], hello["incarnation_id"]);
                 json!({"state":{"running":false}})
@@ -233,9 +415,34 @@ async fn serve_client(socket: UnixStream, hello: Value) {
             "model.select" => {
                 assert_eq!(params["expected_incarnation_id"], hello["incarnation_id"]);
                 assert_eq!(params["effort"], "low");
-                json!({"selected":{"provider":"fixture","model":"model","effort":"low"}})
+                json!({
+                    "selected":{"provider":"fixture","model":"model","effort":"low"},
+                    "effect_scope":"session_and_source_default_attempt",
+                    "default_persistence":"unconfirmed",
+                })
             }
-            "queue.read" => queue(),
+            "queue.read" if params["session_id"] == "queue-race" => {
+                let mut response = queue();
+                response["version"] = json!(queue_revision.to_string());
+                response
+            }
+            "queue.update" if params["session_id"] == "queue-race" => {
+                let requested = params["expected_version"]
+                    .as_str()
+                    .and_then(|version| version.parse::<u64>().ok());
+                if requested != Some(queue_revision) {
+                    send(&mut writer, json!({
+                        "jsonrpc":"2.0","id":request["id"],"error":{"code":-32005,"message":"queue_version_changed"},
+                    })).await;
+                    continue;
+                }
+                queue_revision += 1;
+                json!({"outcome":"accepted"})
+            }
+            "queue.read" => {
+                assert_ne!(params["session_id"], "cold-queue");
+                queue()
+            }
             "queue.update" => {
                 assert_eq!(params["expected_incarnation_id"], hello["incarnation_id"]);
                 assert_eq!(params["expected_version"], "queue-version");
@@ -245,6 +452,18 @@ async fn serve_client(socket: UnixStream, hello: Value) {
                     Some("edit" | "remove" | "promote")
                 ));
                 json!({"outcome":"accepted","items":[],"version":"after"})
+            }
+            "approval.list" if params["session_id"] == "wait-approval" => {
+                let mut item = approval();
+                item["session_id"] = json!("wait-approval");
+                json!({"items":[item]})
+            }
+            "approval.list"
+                if params["session_id"]
+                    .as_str()
+                    .is_some_and(|id| id.starts_with("wait-")) =>
+            {
+                json!({"items":[]})
             }
             "approval.list" => json!({"items":[approval()]}),
             "approval.subscribe" => json!({"subscription_id":"approvals","pending":[approval()]}),
@@ -266,10 +485,89 @@ async fn serve_client(socket: UnixStream, hello: Value) {
             "question.list" if params["session_id"] == "unsupported" => {
                 json!({"availability":"unsupported","items":[]})
             }
+            "question.content" => {
+                let detail = br#"[{"id":"q1","question":"fixture"}]"#;
+                assert_eq!(params["session_id"], "deferred-questions");
+                assert_eq!(params["question_id"], "native-batch");
+                let offset = params["offset"].as_u64().unwrap() as usize;
+                let data = &detail[offset..detail.len().min(offset + 9)];
+                let (offset, data) = match params["guard"].as_str().unwrap() {
+                    "wrong-offset" => (offset + 1, STANDARD.encode(data)),
+                    "bad-base64" => (offset, "!".into()),
+                    "empty-chunk" => (offset, String::new()),
+                    "guard" => (offset, STANDARD.encode(data)),
+                    _ => panic!("unexpected question guard"),
+                };
+                json!({"offset": offset, "data_base64": data, "serialized_bytes": detail.len()})
+            }
+            "question.list" if params["session_id"] == "deferred-questions" => {
+                assert_eq!(params["defer_content"], true);
+                json!({
+                    "availability":"available","stamp":{"observation_epoch":"inventory","revision":3},
+                    "items":[{
+                        "question_id":"native-batch","session_id":"deferred-questions",
+                        "source_epoch":"broker","guard":"guard","version":1,
+                        "answerable":true,"state":"continued",
+                        "content": {
+                            "serialized_bytes": br#"[{"id":"q1","question":"fixture"}]"#.len(),
+                            "minimum_wire_bytes": 7,
+                        }
+                    }]
+                })
+            }
+            "question.list" if params["session_id"] == "inconsistent-question-summary" => {
+                json!({
+                    "availability":"available","stamp":{"observation_epoch":"inventory","revision":3},
+                    "items":[{
+                        "question_id":"native-batch","session_id":"inconsistent-question-summary",
+                        "source_epoch":"broker","guard":"guard","version":1,
+                        "answerable":true,"state":"continued",
+                        "content": {"serialized_bytes": 10, "minimum_wire_bytes": 11}
+                    }]
+                })
+            }
+            "question.list" if params["session_id"] == "batch-questions" => {
+                assert_eq!(params["normalize_admission"], true);
+                assert_eq!(params["defer_content"], true);
+                json!({
+                    "availability":"available","stamp":{"observation_epoch":"inventory","revision":3},
+                    "items":[{
+                        "question_id":"native-batch","session_id":"batch-questions",
+                        "source_epoch":"broker","guard":"guard","version":1,
+                        "answerable":true,"state":"continued",
+                        "questions":[{"id":"q1","question":"First"},
+                                     {"id":"q2","question":"Second","multiSelect":true}]
+                    }]
+                })
+            }
+            "question.list" if params["session_id"] == "wait-question" => {
+                json!({"availability":"available","items":[{
+                    "question_id":"test-open","session_id":"wait-question","guard":"fixture-guard","version":1,
+                    "state":"open","questions":[{"id":"q","question":"Fixture"}],
+                }]})
+            }
             "question.list" => json!({"availability":"available","items":[{
                 "question_id":"batch","session_id":"session","guard":"question-guard","version":1,
                 "questions":[{"id":"q","question":"Fixture","options":[{"label":"Yes"}]},{"id":"q2","question":"Optional"}]
             }]}),
+            "question.abort_answer" => {
+                assert_eq!(params["expected_incarnation_id"], hello["incarnation_id"]);
+                assert_eq!(params["answer_id"].as_str().unwrap().len(), 32);
+                json!({"outcome":"not_pending"})
+            }
+            "question.answer" if params["question_id"] == "native-batch" => {
+                assert_eq!(params["expected_incarnation_id"], hello["incarnation_id"]);
+                assert_eq!(params["admission_receipt"], true);
+                assert_eq!(params["preserve_native_selection"], true);
+                assert_eq!(params["guard"], "guard");
+                assert_eq!(
+                    params["answer"],
+                    json!({"answers": [
+                        {"id":"q2","selected":["B","A"]}, {"id":"q1","selected":[],"custom":"fixture"}
+                    ]})
+                );
+                json!({"outcome":"reply_queued"})
+            }
             "question.answer" => {
                 assert_eq!(params["expected_incarnation_id"], hello["incarnation_id"]);
                 assert_eq!(params["question_id"], "batch");
@@ -389,9 +687,16 @@ async fn socket_rpc_round_trip_and_mutation_fences() {
         connection.queue(&session).await.unwrap().entries[0].text,
         "fixture"
     );
+    let cold = connection
+        .queue(&NativeSessionId("cold-queue".into()))
+        .await
+        .unwrap();
+    assert!(!cold.available && !cold.running);
+    assert!(cold.entries.is_empty());
     let created = connection
         .create_session(CreateRequest {
             request_id: "create".into(),
+            preferred_session: Some(NativeSessionId("native-preferred".into())),
             cwd: Some("/fixture".into()),
             workspace: None,
             preset: None,
@@ -399,6 +704,35 @@ async fn socket_rpc_round_trip_and_mutation_fences() {
         .await
         .unwrap();
     assert_eq!(created.native_id.0, "created");
+
+    assert_eq!(
+        connection
+            .execute(NativeCommand::Fork {
+                session: session.clone(),
+                from_turn: Some(NativeTurnId("2".into())),
+            })
+            .await
+            .unwrap(),
+        whalerein_hub::ExecutionOutcome::Confirmed(whalerein_hub::Receipt::new("forked")),
+    );
+
+    let model = connection
+        .execute(NativeCommand::SetModel {
+            session: session.clone(),
+            model: "fixture/model".into(),
+            effort: Some("low".into()),
+        })
+        .await
+        .unwrap();
+    let whalerein_hub::ExecutionOutcome::Confirmed(receipt) = model else {
+        panic!("expected model selection to be confirmed");
+    };
+    let selection = receipt.model_selection.unwrap();
+    assert_eq!(selection.provider, "fixture");
+    assert_eq!(selection.model, "model");
+    assert_eq!(selection.effort.as_deref(), Some("low"));
+    assert_eq!(selection.effect_scope, "session_and_source_default_attempt");
+    assert_eq!(selection.default_persistence, "unconfirmed");
 
     let commands = [
         NativeCommand::Send {
@@ -412,15 +746,6 @@ async fn socket_rpc_round_trip_and_mutation_fences() {
         NativeCommand::Interrupt {
             session: session.clone(),
             turn: Some(NativeTurnId("2".into())),
-        },
-        NativeCommand::Fork {
-            session: session.clone(),
-            from_turn: Some(NativeTurnId("2".into())),
-        },
-        NativeCommand::SetModel {
-            session: session.clone(),
-            model: "fixture/model".into(),
-            effort: Some("low".into()),
         },
         NativeCommand::QueueEdit {
             session: session.clone(),
@@ -558,13 +883,13 @@ async fn socket_rpc_round_trip_and_mutation_fences() {
 }
 
 #[tokio::test]
-async fn discovery_ignores_stale_sockets_and_reports_two_incarnations() {
+async fn discovery_ignores_stale_endpoints_and_reports_two_incarnations() {
     let home = TestHome::new();
     home.package_installed();
     let initial = home.serve(INCARNATION);
-    let stale_path = home.run.join("old.sock");
-    drop(UnixListener::bind(&stale_path).unwrap());
-    permissions(&stale_path, 0o600);
+    let stale = "44444444444444444444444444444444";
+    drop(home.listen(stale));
+    let stale_path = home.endpoint_path(stale);
     let adapter = home.adapter();
     assert_eq!(adapter.discover().await.unwrap().len(), 1);
     let second = home.serve(SECOND);
@@ -587,7 +912,7 @@ async fn discovery_ignores_stale_sockets_and_reports_two_incarnations() {
     assert!(initial.await.unwrap_err().is_cancelled());
     assert!(second.await.unwrap_err().is_cancelled());
 
-    assert!(home.socket_path(INCARNATION).exists());
+    assert!(home.endpoint_path(INCARNATION).exists());
     let stopped = adapter
         .app_server_healths(&[&rows[0], &rows[1]])
         .await
@@ -600,7 +925,7 @@ async fn discovery_ignores_stale_sockets_and_reports_two_incarnations() {
 }
 
 #[tokio::test]
-async fn discovery_fails_closed_on_previous_plugin_and_untrusted_paths() {
+async fn discovery_fails_closed_on_previous_plugin() {
     let home = TestHome::new();
     let adapter = home.adapter();
     home.previous_installed();
@@ -616,13 +941,21 @@ async fn discovery_fails_closed_on_previous_plugin_and_untrusted_paths() {
     let health = adapter.app_server_health(&rows[0]).await.unwrap();
     assert_eq!(health.state, AppServerState::Conflict);
     assert!(health.repairable);
+    server.abort();
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn discovery_fails_closed_on_untrusted_unix_paths() {
+    let home = TestHome::new();
+    let server = home.serve(INCARNATION);
     permissions(&home.run, 0o755);
     assert!(instances(Some(&home.run)).await.is_err());
     permissions(&home.run, 0o700);
     let link = home.home.join("run-link");
     std::os::unix::fs::symlink(&home.run, &link).unwrap();
     assert!(instances(Some(&link)).await.is_err());
-    permissions(&home.socket_path(INCARNATION), 0o660);
+    permissions(&home.endpoint_path(INCARNATION), 0o660);
     assert!(instances(Some(&home.run)).await.unwrap().is_empty());
     server.abort();
 }
@@ -630,12 +963,10 @@ async fn discovery_fails_closed_on_previous_plugin_and_untrusted_paths() {
 #[tokio::test]
 async fn rejects_incompatible_handshake_and_oversize_response() {
     let home = TestHome::new();
-    let path = home.socket_path(INCARNATION);
-    let listener = UnixListener::bind(&path).unwrap();
-    permissions(&path, 0o600);
+    let mut listener = home.listen(INCARNATION);
     let server = tokio::spawn(async move {
-        let (socket, _) = listener.accept().await.unwrap();
-        let (reader, mut writer) = socket.into_split();
+        let socket = listener.accept().await.unwrap();
+        let (reader, mut writer) = tokio::io::split(socket);
         let _ = BufReader::new(reader).lines().next_line().await.unwrap();
         send(
             &mut writer,
@@ -643,12 +974,12 @@ async fn rejects_incompatible_handshake_and_oversize_response() {
         )
         .await;
 
-        let (socket, _) = listener.accept().await.unwrap();
-        let (reader, mut writer) = socket.into_split();
+        let socket = listener.accept().await.unwrap();
+        let (reader, mut writer) = tokio::io::split(socket);
         let _ = BufReader::new(reader).lines().next_line().await.unwrap();
         let _ = writer.write_all(&vec![b' '; MAX_FRAME_BYTES + 2]).await;
     });
-    let endpoint = format!("unix://{}", path.display());
+    let endpoint = home.endpoint(INCARNATION);
     assert!(connect(&home.run, &endpoint).await.is_err());
     assert!(connect(&home.run, &endpoint).await.is_err());
     server.await.unwrap();
@@ -659,9 +990,7 @@ async fn apply_dual_plugin_repair_requires_a_new_incarnation() {
     let home = TestHome::new();
     home.package_installed();
     let old = home.serve(INCARNATION);
-    let runner = home.home.join("fixture-dsh");
-    std::fs::write(
-        &runner,
+    let runner = home.dsh_script(
         r#"#!/bin/sh
 set -eu
 test "$1" = plugin
@@ -670,9 +999,16 @@ test "$3" = work
 test "$4" = remove
 rmdir "$DSH_HOME/profiles/$3/node_modules/$5"
 "#,
-    )
-    .unwrap();
-    permissions(&runner, 0o700);
+        r#"@echo off
+setlocal
+if not "%~1"=="plugin" exit /b 2
+if not "%~2"=="--profile" exit /b 2
+if not "%~3"=="work" exit /b 2
+if not "%~4"=="remove" exit /b 2
+rmdir "%DSH_HOME%\profiles\%~3\node_modules\%~5"
+exit /b %errorlevel%
+"#,
+    );
     let config = home.config().with_dsh_bin(runner.to_str().unwrap());
     let adapter = DshAdapter::with_runtime(config.clone(), Some(home.run.clone())).unwrap();
     let initial = adapter.discover().await.unwrap().remove(0);
@@ -742,6 +1078,81 @@ async fn passive_wait_and_explicit_cancel_are_on_the_same_rpc_session() {
 }
 
 #[tokio::test]
+async fn recovered_reply_uses_a_fixed_history_continuation() {
+    let home = TestHome::new();
+    let server = home.serve(INCARNATION);
+    let adapter = home.adapter();
+    let row = adapter.discover().await.unwrap().remove(0);
+    let connection = adapter.attach(&row).await.unwrap().connection;
+    let reply = connection
+        .read_message_reply(&NativeSessionId("reply-history".into()), "original")
+        .await
+        .unwrap();
+    assert!(
+        matches!(reply, MessageReplyEvidence::Committed { message_id, .. } if message_id == "answer")
+    );
+    for (session, expected) in [
+        ("session", MessageReplyEvidence::Pending),
+        ("cold-queue", MessageReplyEvidence::Uncertain),
+    ] {
+        assert_eq!(
+            connection
+                .read_message_reply(&NativeSessionId(session.into()), "missing")
+                .await
+                .unwrap(),
+            expected,
+        );
+    }
+    assert!(matches!(
+        connection
+            .read_message_reply(&NativeSessionId("bad-history".into()), "original")
+            .await,
+        Err(AdapterError::Protocol(_))
+    ));
+    server.abort();
+}
+
+#[tokio::test]
+async fn projected_history_resumes_before_the_first_retained_row() {
+    let home = TestHome::new();
+    let server = home.serve(INCARNATION);
+    let adapter = home.adapter();
+    let row = adapter.discover().await.unwrap().remove(0);
+    let connection = adapter.attach(&row).await.unwrap().connection;
+    let session = NativeSessionId("projected-history".into());
+    let first = connection.read_history(&session, None, 2).await.unwrap();
+    assert!(!first.complete);
+    assert_eq!(
+        first
+            .messages
+            .iter()
+            .map(|message| message.message_id.as_str())
+            .collect::<Vec<_>>(),
+        ["context-2", "m3"]
+    );
+    let cursor = first.next_cursor.unwrap();
+    assert!(matches!(
+        connection
+            .read_history_at(
+                &session,
+                Some(cursor.clone()),
+                Some(HistoryCursor("seq:4".into())),
+                2
+            )
+            .await,
+        Err(AdapterError::Protocol(_))
+    ));
+    let second = connection
+        .read_history(&session, Some(cursor), 2)
+        .await
+        .unwrap();
+    assert!(second.complete && second.next_cursor.is_none());
+    assert_eq!(second.head_cursor, Some(HistoryCursor("seq:3".into())));
+    assert_eq!(second.messages[0].message_id, "m1");
+    server.abort();
+}
+
+#[tokio::test]
 async fn opaque_history_continuation_and_model_fallback_round_trip() {
     let home = TestHome::new();
     let server = home.serve(INCARNATION);
@@ -767,6 +1178,18 @@ async fn opaque_history_continuation_and_model_fallback_round_trip() {
             .await,
         Err(AdapterError::Protocol(_))
     ));
+    let forward = connection
+        .read_history_at(
+            &NativeSessionId("forward-history".into()),
+            Some(HistoryCursor("seq:1".into())),
+            Some(HistoryCursor("seq:5".into())),
+            2,
+        )
+        .await
+        .unwrap();
+    assert_eq!(forward.head_cursor, Some(HistoryCursor("seq:5".into())));
+    assert_eq!(forward.next_cursor, Some(HistoryCursor("seq:3".into())));
+    assert!(!forward.complete);
     let model = connection
         .read_state(&NativeSessionId("no-next-model".into()))
         .await
@@ -912,9 +1335,7 @@ async fn malformed_attachment_results_cannot_escape_handle_and_chunk_bounds() {
 async fn offline_profile_setup_reports_missing_incompatible_and_unreadable_packages() {
     let home = TestHome::new();
     std::fs::remove_file(home.profile.join("run/profile-id")).unwrap();
-    let runner = home.home.join("fixture-dsh");
-    std::fs::write(
-        &runner,
+    let runner = home.dsh_script(
         r#"#!/bin/sh
 set -eu
 test "$1" = plugin
@@ -931,9 +1352,22 @@ case "$4" in
   *) exit 1 ;;
 esac
 "#,
-    )
-    .unwrap();
-    permissions(&runner, 0o700);
+        r#"@echo off
+setlocal
+if not "%~1"=="plugin" exit /b 2
+if not "%~2"=="--profile" exit /b 2
+if not "%~3"=="work" exit /b 2
+set "target=%DSH_HOME%\profiles\%~3\node_modules\@whalerein\dsh-app-server"
+if "%~4"=="remove" goto remove
+if not "%~4"=="add" exit /b 2
+if exist "%target%" rmdir /s /q "%target%"
+xcopy "%~5\*" "%target%\" /e /i /y >nul
+exit /b %errorlevel%
+:remove
+rmdir /s /q "%target%"
+exit /b %errorlevel%
+"#,
+    );
     let config = home.config().with_dsh_bin(runner.to_str().unwrap());
     let adapter = DshAdapter::with_runtime(config.clone(), Some(home.run.clone())).unwrap();
     let row = adapter.discover().await.unwrap().remove(0);
@@ -997,4 +1431,259 @@ esac
         unavailable.install_plugin("work").await,
         crate::InstallOutcome::Failed { .. }
     ));
+}
+
+#[tokio::test]
+async fn typed_wait_keeps_native_reasons_and_discovers_broker_input() {
+    use whalerein_hub::{WaitInput, WaitReason};
+    let home = TestHome::new();
+    let _server = home.serve(INCARNATION);
+    let adapter = home.adapter();
+    let discovered = adapter.discover().await.unwrap();
+    let connection = adapter.attach(&discovered[0]).await.unwrap().connection;
+    let state = connection
+        .read_wait_state(&NativeSessionId("wait-approval".into()))
+        .await
+        .unwrap();
+    assert!(state.active && state.running);
+    assert_eq!(state.pending_input, [WaitInput::Approval]);
+    for (id, reason, input) in [
+        ("wait-idle", WaitReason::Idle, vec![]),
+        (
+            "wait-question",
+            WaitReason::InputRequired,
+            vec![WaitInput::Question],
+        ),
+        ("wait-running", WaitReason::Timeout, vec![]),
+    ] {
+        let (_keep, cancel) = tokio::sync::oneshot::channel();
+        let observed = connection
+            .wait_session(
+                &NativeSessionId(id.into()),
+                "fixture-wait",
+                Duration::from_millis(25),
+                cancel,
+            )
+            .await
+            .unwrap();
+        assert_eq!(observed.reason, reason);
+        assert_eq!(observed.state.pending_input, input);
+        assert!(observed.state.queue_available);
+    }
+    let (_keep, cancel) = tokio::sync::oneshot::channel();
+    assert!(connection
+        .wait_session(
+            &NativeSessionId("wait-invalid".into()),
+            "fixture-wait",
+            Duration::from_millis(20),
+            cancel,
+        )
+        .await
+        .is_err());
+    let (stop, cancel) = tokio::sync::oneshot::channel();
+    stop.send(()).unwrap();
+    assert!(connection
+        .wait_session(
+            &NativeSessionId("wait-running".into()),
+            "fixture-cancelled",
+            Duration::from_secs(1),
+            cancel,
+        )
+        .await
+        .is_err());
+}
+
+#[tokio::test]
+async fn explicit_delivery_preserves_native_start_and_steer_semantics() {
+    use whalerein_hub::DeliveryMode;
+    let home = TestHome::new();
+    let server = home.serve(INCARNATION);
+    let adapter = home.adapter();
+    let source = adapter.discover().await.unwrap().remove(0);
+    let connection = adapter.attach(&source).await.unwrap().connection;
+    let send = |request_id: &str, session: &str, mode| {
+        connection.execute(NativeCommand::Send {
+            request_id: request_id.into(),
+            session: NativeSessionId(session.into()),
+            input: TurnInput::Deliver {
+                text: "fixture".into(),
+                images: Vec::new(),
+                mode,
+            },
+        })
+    };
+    let busy = send("must-not-dispatch", "session", DeliveryMode::StartIfIdle)
+        .await
+        .unwrap();
+    assert!(matches!(
+        busy,
+        ExecutionOutcome::Rejected {
+            code: RejectCode::Conflict,
+            ..
+        }
+    ));
+    for (id, mode) in [
+        ("start-idle", DeliveryMode::StartIfIdle),
+        ("steer-without-turn", DeliveryMode::Steer),
+    ] {
+        assert!(matches!(
+            send(id, "cold-queue", mode).await.unwrap(),
+            ExecutionOutcome::Confirmed(_)
+        ));
+    }
+    server.abort();
+}
+
+#[tokio::test]
+async fn concurrent_queue_edits_read_each_native_version_once() {
+    let home = TestHome::new();
+    let server = home.serve(INCARNATION);
+    let adapter = home.adapter();
+    let source = adapter.discover().await.unwrap().remove(0);
+    let connection = adapter.attach(&source).await.unwrap().connection;
+    let edit = |text: &str| {
+        connection.execute(NativeCommand::QueueEdit {
+            session: NativeSessionId("queue-race".into()),
+            item: "queue:one".into(),
+            text: text.into(),
+        })
+    };
+    // Both requests reach the adapter together. The source advances its
+    // version after each edit and rejects any stale expected version.
+    let (first, second) = tokio::join!(edit("first"), edit("second"));
+    for result in [first, second] {
+        assert!(matches!(result.unwrap(), ExecutionOutcome::Confirmed(_)));
+    }
+    server.abort();
+}
+
+#[tokio::test]
+async fn native_question_batches_keep_order_and_verify_admission() {
+    use whalerein_hub::question::{BatchAnswerItem, NativeQuestionPhase};
+    let home = TestHome::new();
+    let server = home.serve(INCARNATION);
+    let adapter = home.adapter();
+    let row = adapter.discover().await.unwrap().remove(0);
+    let connection = adapter.attach(&row).await.unwrap().connection;
+    assert!(connection.supports_question_batches());
+    let fetched = connection
+        .question_batches(&NativeSessionId("batch-questions".into()))
+        .await
+        .unwrap();
+    assert_eq!(fetched.stamp.revision, 3);
+    let [batch] = fetched.batches.as_slice() else {
+        panic!("expected one native batch")
+    };
+    assert_eq!(batch.phase, NativeQuestionPhase::Continued);
+    assert_eq!(
+        batch
+            .questions
+            .iter()
+            .map(|item| (&*item.id, item.multi_select))
+            .collect::<Vec<_>>(),
+        [("q1", false), ("q2", true)]
+    );
+    let answers = [
+        BatchAnswerItem {
+            id: "q2".into(),
+            selected: vec!["B".into(), "A".into()],
+            custom: None,
+        },
+        BatchAnswerItem {
+            id: "q1".into(),
+            selected: vec![],
+            custom: Some("fixture".into()),
+        },
+    ];
+    assert!(matches!(
+        connection
+            .answer_question_batch(batch, &answers, None)
+            .await
+            .unwrap(),
+        ExecutionOutcome::Confirmed(_)
+    ));
+    let mut already_queued = batch.clone();
+    already_queued.phase = NativeQuestionPhase::ReplyQueued;
+    assert!(matches!(
+        connection
+            .answer_question_batch(&already_queued, &answers, None)
+            .await
+            .unwrap(),
+        ExecutionOutcome::Rejected {
+            code: RejectCode::Conflict,
+            ..
+        }
+    ));
+    assert!(matches!(
+        connection
+            .question_batches(&NativeSessionId("session".into()))
+            .await,
+        Err(AdapterError::Protocol(_))
+    ));
+    let mut open = batch.clone();
+    open.phase = NativeQuestionPhase::Open;
+    let (cancel, receiver) = tokio::sync::oneshot::channel();
+    drop(cancel);
+    assert!(matches!(
+        connection
+            .answer_question_batch(&open, &answers, Some(receiver))
+            .await
+            .unwrap(),
+        ExecutionOutcome::Unknown { .. }
+    ));
+    server.abort();
+}
+
+#[tokio::test]
+async fn question_content_reassembles_only_matching_nonempty_chunks() {
+    use whalerein_hub::question::{NativeQuestionContent, QUESTION_DETAIL_BYTES};
+
+    let home = TestHome::new();
+    let server = home.serve(INCARNATION);
+    let adapter = home.adapter();
+    let source = adapter.discover().await.unwrap().remove(0);
+    let connection = adapter.attach(&source).await.unwrap().connection;
+    let mut batch = connection
+        .question_batches(&NativeSessionId("deferred-questions".into()))
+        .await
+        .unwrap()
+        .batches
+        .remove(0);
+    assert!(batch.questions.is_empty());
+    let content = batch.deferred_content.unwrap();
+    let questions = connection.question_content(&batch, content).await.unwrap();
+    assert_eq!(questions.len(), 1);
+    assert_eq!(questions[0].question, "fixture");
+    for guard in ["wrong-offset", "bad-base64", "empty-chunk"] {
+        batch.native_guard = guard.into();
+        assert!(matches!(
+            connection.question_content(&batch, content).await,
+            Err(AdapterError::Protocol(_))
+        ));
+    }
+    let oversized = NativeQuestionContent {
+        minimum_wire_bytes: QUESTION_DETAIL_BYTES + 1,
+        ..content
+    };
+    assert!(matches!(
+        connection.question_content(&batch, oversized).await,
+        Err(AdapterError::ResponseTooLarge)
+    ));
+    let oversized_encoding = NativeQuestionContent {
+        serialized_bytes: QUESTION_DETAIL_BYTES * 9,
+        ..content
+    };
+    assert!(matches!(
+        connection
+            .question_content(&batch, oversized_encoding)
+            .await,
+        Err(AdapterError::ResponseTooLarge)
+    ));
+    assert!(matches!(
+        connection
+            .question_batches(&NativeSessionId("inconsistent-question-summary".into()))
+            .await,
+        Err(AdapterError::Protocol(_))
+    ));
+    server.abort();
 }

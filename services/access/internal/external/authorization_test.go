@@ -276,6 +276,59 @@ func TestDigestBindsBothKeys(t *testing.T) {
 	}
 }
 
+// TestCanonicalInputMatchesTheCloudVector pins Access's canonical enrollment
+// authorization text to the exact value Cloud publishes in
+// adapters/authorization/authorization_test.go. Signing with CanonicalInput
+// alone would let the two services drift while every Access-side test stayed
+// green and every Cloud-signed authorization failed.
+func TestCanonicalInputMatchesTheCloudVector(t *testing.T) {
+	auth := &whalereinv1.ExternalAuthorization{
+		AuthVersion:        "whalerein/v1/ext-auth-v1",
+		AuthorizationId:    "auth-1",
+		Issuer:             "https://console.example",
+		Audience:           "https://access.example",
+		Purpose:            "host_enrollment",
+		WorkspaceId:        "ws-1",
+		RegionId:           "region-a",
+		OperationId:        "op-1",
+		EnrollmentRevision: "2",
+		Precondition:       "",
+		ExpectedRevision:   "1",
+		HostId:             "host-1",
+		HostPublicKeys:     [][]byte{[]byte("key-b"), []byte("key-a")},
+		DeviceId:           "",
+		DevicePublicKeys:   nil,
+		IssuedAtUnixMs:     1700000000000,
+		ExpiresAtUnixMs:    1700000900000,
+		Nonce:              []byte{1, 2, 3, 4},
+		KeyId:              "issuer-1",
+	}
+	want := strings.Join([]string{
+		"whalerein/v1/ext-auth-v1",
+		"|auth-1",
+		"|https://console.example",
+		"|https://access.example",
+		"|host_enrollment",
+		"|ws-1",
+		"|region-a",
+		"|op-1",
+		"|2",
+		"|",
+		"|1",
+		"|host-1",
+		"|" + HashKeys([][]byte{[]byte("key-a"), []byte("key-b")}),
+		"|",
+		"|" + HashKeys(nil),
+		"|1700000000000",
+		"|1700000900000",
+		"|AQIDBA",
+		"|",
+	}, "\n")
+	if got := CanonicalInput(auth); got != want {
+		t.Fatalf("canonical authorization drifted from Cloud:\n got %q\nwant %q", got, want)
+	}
+}
+
 func TestCanonicalInputBindsEveryScopeField(t *testing.T) {
 	base := baseAuth("fixture://issuer/a")
 	reference := CanonicalInput(base)
@@ -294,6 +347,20 @@ func TestCanonicalInputBindsEveryScopeField(t *testing.T) {
 				t.Fatalf("changing the %s must change the signing input", name)
 			}
 		})
+	}
+}
+
+// TestHashKeysMatchesTheIndependentVector pins the exact key-set digest, not
+// just its order-independence and length-prefix properties. The values were
+// computed independently (SHA-256 over sorted, 4-byte big-endian
+// length-prefixed keys). A change to the prefix width or ordering would keep
+// the property test green but break every cross-service enrollment signature.
+func TestHashKeysMatchesTheIndependentVector(t *testing.T) {
+	if got := HashKeys([][]byte{[]byte("key-b"), []byte("key-a")}); got != "MdkpFxJm6M3pcUnhZxIF3dJ5y0tUpx2ysK0jUVyKzPg" {
+		t.Fatalf("key-set digest changed: %s", got)
+	}
+	if got := HashKeys([][]byte{[]byte("ab"), []byte("c")}); got != "8pOfkDAW5bspseSmHNvTdiIMoDokGAs5mV8tUPLgpkc" {
+		t.Fatalf("length-prefix digest changed: %s", got)
 	}
 }
 

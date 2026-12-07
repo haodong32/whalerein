@@ -6457,6 +6457,7 @@ dependencies = [
  "webpki-roots",
  "whalerein-crypto",
  "whalerein-proto",
+ "windows-sys 0.61.2",
  "zeroize",
 ]
 
@@ -6489,12 +6490,14 @@ dependencies = [
  "ed25519-dalek",
  "fs4",
  "hex",
+ "hmac",
  "md-5",
  "prost",
  "rand 0.9.5",
  "reqwest 0.12.28",
  "rumqttc",
  "rusqlite",
+ "rustix",
  "rustls",
  "rustls-native-certs",
  "rustls-pemfile",

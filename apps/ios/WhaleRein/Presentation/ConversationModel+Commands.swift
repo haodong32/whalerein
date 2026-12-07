@@ -6,9 +6,19 @@ import Foundation
 extension ConversationModel {
     // MARK: - Commands
 
+    /// Keep the original draft recoverable until its receipt settles, while
+    /// the matching edit is represented by its outgoing bubble.
+    var composerDraft: String {
+        let isRepresented = optimisticMessages.values.contains {
+            $0.draftEditID == draftEditID && $0.displayStatus != .failed
+        }
+        return isRepresented ? "" : draft
+    }
+
     func send() async {
         let text = draft.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !text.isEmpty, inFlightSend == nil, pendingSubmission == nil, !watchEnded else { return }
+        guard capabilities.supportsSending, !text.isEmpty, inFlightSend == nil,
+              pendingSubmission == nil, !watchEnded else { return }
         let command = PendingCommand(
             id: UUID().uuidString,
             kind: .send(text: text),
@@ -80,6 +90,9 @@ extension ConversationModel {
                 state = ConversationReduce.reduce(state, .commandSettled(command, receipt))
                 inFlightDraftSubmission = nil
             }
+            if receipt.status == .accepted || receipt.status == .confirmed {
+                hideSubmittedDraft(editID: submittedEditID)
+            }
             settlePendingSend(command, receipt: receipt)
             if admitted, submissionEpoch == authoritativeRunEpoch,
                choice == .send || (choice == .queue && !capabilities.running) {
@@ -92,11 +105,7 @@ extension ConversationModel {
                 // until the original request is reconciled.
                 await persistDraftNow()
             } else if admitted {
-                if draftSubmission == nil, draftEditID == submittedEditID {
-                    draft = ""
-                } else {
-                    await settleSubmittedDraft(draftSubmission)
-                }
+                await settleSubmittedDraft(draftSubmission)
             }
         } catch {
             let localID = "local-\(command.id)"

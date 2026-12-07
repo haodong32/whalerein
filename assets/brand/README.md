@@ -41,12 +41,12 @@ render cleanly in Xcode, Apple Icon Composer, Figma, browsers, and print.
 
 ## Color tokens
 
-Aligned with the WhaleRein Penpot design system tokens:
+Use neutral marks by default for official product surfaces. Use the dark mark on light surfaces and the white mark on dark surfaces. The blue mark is available as a separate brand accent.
 
 | Role | Light (Default) | Dark | Penpot token |
 | --- | --- | --- | --- |
 | Background (flat) | `#FFFFFF` | `#101010` | `color.surface.solid` / `ref.dark.canvas` |
-| Icon mark (flat brand color) | `#426DA8` | `#9EC5FF` | `color.action.primary` / `ref.dark.accent` |
+| App icon mark | `#202020` | `#FFFFFF` | — |
 | Standalone monochrome mark | `#202020` | `#FFFFFF` | `color.text.primary` / `color.surface.solid` |
 
 ## Geometry specification

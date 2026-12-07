@@ -26,12 +26,17 @@ final class ConversationRegressionUITests: WhaleReinUITestCase {
     func testShortHistoryOffersRetryThenContinueUntilExhausted() {
         launchAndOpenConversation(scenario: "conversation.short-history-retry")
         let original = waitFor("message.short-3")
-        let field = waitFor("composer.field")
-        tap(field)
-        field.typeText("Fixture draft")
-        let viewport = waitFor("conversation.scroll")
         let retry = waitFor("history.continueLoading")
-        _ = waitFor("history.error")
+        waitFor("history.error")
+        let field = waitFor("composer.field")
+        let keyboard = app.keyboards.firstMatch
+        tap(field)
+        if !keyboard.waitForExistence(timeout: 3) {
+            tap(waitFor("composer.field"))
+        }
+        XCTAssertTrue(keyboard.waitForExistence(timeout: 10))
+        waitFor("composer.field").typeText("Fixture draft")
+        let viewport = waitFor("conversation.scroll")
         XCTAssertTrue(original.exists)
         let initialOffset = original.frame.minY - viewport.frame.minY
 

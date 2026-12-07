@@ -671,14 +671,13 @@ func (s *Server) handleBrokerConnect(w http.ResponseWriter, r *http.Request, _ m
 	will := form.Get("will")
 	identity, err := s.deps.Auth.AuthenticateBroker(r.Context(), clientID, username, password)
 	if err != nil {
-		s.deps.Logger.Debug("broker authentication denied")
-		writeBrokerPolicy(w, []byte("whalerein/1\ndeny unauthorized\n"))
+		writeBrokerConnectFailure(w, err)
 		return
 	}
 	connection, err := s.deps.Auth.BrokerPolicy(r.Context(), identity)
 	if err != nil {
-		s.deps.Logger.Warn("broker policy projection failed", "error", err.Error())
-		writeBrokerPolicy(w, []byte("whalerein/1\ndeny unavailable\n"))
+		s.deps.Logger.Warn("broker policy projection failed")
+		writeBrokerConnectFailure(w, err)
 		return
 	}
 	if !connection.WillAllowed(will) {
@@ -686,6 +685,15 @@ func (s *Server) handleBrokerConnect(w http.ResponseWriter, r *http.Request, _ m
 		return
 	}
 	writeBrokerPolicy(w, policy.Format(connection))
+}
+
+func writeBrokerConnectFailure(w http.ResponseWriter, err error) {
+	if errors.Is(err, auth.ErrUnauthorized) || errors.Is(err, auth.ErrForbidden) ||
+		errors.Is(err, auth.ErrBadRequest) || errors.Is(err, auth.ErrNotFound) {
+		writeBrokerPolicy(w, []byte("whalerein/1\ndeny unauthorized\n"))
+		return
+	}
+	writeBrokerPolicy(w, []byte("whalerein/1\ndeny unavailable\n"))
 }
 
 func writeBrokerPolicy(w http.ResponseWriter, body []byte) {

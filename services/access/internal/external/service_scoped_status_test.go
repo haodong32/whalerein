@@ -77,13 +77,6 @@ func (h *hookStore) MarkRemovalEnforcedAt(ctx context.Context, removalOperationI
 	return h.fakeStore.MarkRemovalEnforcedAt(ctx, removalOperationID, applied, at)
 }
 
-func (h *hookStore) MarkRemovalEnforced(ctx context.Context, removalOperationID string, at time.Time) error {
-	if h.markEnforcedHook != nil {
-		return h.markEnforcedHook(ctx, removalOperationID, at)
-	}
-	return h.fakeStore.MarkRemovalEnforced(ctx, removalOperationID, at)
-}
-
 func (h *hookStore) ConsumeHostProofNonce(ctx context.Context, nonceHash []byte, purpose string, at time.Time) (bool, error) {
 	if h.nonceHook != nil {
 		return h.nonceHook(ctx, nonceHash, purpose, at)

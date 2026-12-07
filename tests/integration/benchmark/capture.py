@@ -81,22 +81,3 @@ class Capture:
     # Bounds are declared once so every producer uses the same handoff limit.
     outlet_capacity = 4096
     outlet_bytes = 32 << 20
-
-    def redact(self, text):
-        """Return ``text`` with capture secrets removed (defence in depth)."""
-        if not isinstance(text, str):
-            return text
-        return (
-            text.replace(self.key.hex(), "[capture-key]")
-            .replace(self.key.hex().upper(), "[capture-key]")
-            .replace(self.run_id, "[run]")
-        )
-
-    def leaks(self, text):
-        """Stable reasons when a secret appears in published text."""
-        reasons = []
-        if self.key.hex() in text or self.key.hex().upper() in text:
-            reasons.append("capture_key_leak")
-        if self.run_id in text:
-            reasons.append("run_id_leak")
-        return reasons

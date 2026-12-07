@@ -12,7 +12,7 @@ import json
 
 import pytest
 
-from repo.benchmark import analysis, model
+from repo.benchmark import analysis, model, trace_join
 from repo.errors import RepoError
 
 # ---------------------------------------------------------------------------
@@ -3126,15 +3126,9 @@ def test_workload_and_network_helpers_are_stable():
     ]
     probe = {
         "reference_ms": [1.0] * 5,
-        "host_broker_ms": [281.0] * 5,
         "host_ms": [281.0] * 5,
         "client_ms": [1.0] * 5,
     }
-    assert model.observed_extra_rtt(probe) == pytest.approx(280.0)
-    assert model.network_probe_matches(probe, 280) is True
-    assert (
-        model.network_probe_matches({"reference_ms": [1.0], "host_broker_ms": [1.0]}, 500) is False
-    )
     assert model.link_probe_matches(probe, model.network_settings("high-rtt", "host")) is True
     assert model.link_probe_matches(probe, model.network_settings("high-rtt", "client")) is False
     assert model.largest_burst([{"at_ms": 0, "bytes": 4}, {"at_ms": 60, "bytes": 6}], 50) == 6
@@ -3358,6 +3352,28 @@ def test_pending_evidence_uses_absolute_cutoff_and_sequence_range():
     assert row["last_evidenced_owner"] == "fixture"
     assert row["pending_range"]["seq_start"] == 0
     assert row["pending_range"]["seq_end"] == 4
+
+
+def test_trace_coverage_joins_producer_facts_to_the_attempt_stream():
+    facts = [
+        {"event": "fixture_emit", "data": {"stream": "stream-1", "attempt": "attempt-1"}},
+        {"event": "host_enqueue", "data": {"stream": "stream-1"}},
+        {"event": "host_dequeue", "data": {"stream": "stream-1"}},
+        {"event": "host_publish", "data": {"stream": "stream-1", "attempt": 1}},
+        {"event": "core_receipt", "data": {"stream": "stream-1", "frame": "frame-1"}},
+        {"event": "core_dequeue", "data": {"frame": "frame-1"}},
+        {"event": "host_publish", "data": {"stream": "unrelated", "attempt": 1}},
+    ]
+    assert trace_join.events_observed_by_attempt(facts) == {
+        "attempt-1": {
+            "fixture_emit",
+            "host_enqueue",
+            "host_dequeue",
+            "host_publish",
+            "core_receipt",
+            "core_dequeue",
+        },
+    }
 
 
 def test_attribution_reports_reversed_boundaries_and_no_events():

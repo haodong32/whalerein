@@ -9,7 +9,7 @@ use super::{presence, Store, StoreError, StoreResult};
 use crate::state_acl::secure_state_file;
 
 /// Latest schema understood by this build.
-pub const SCHEMA_VERSION: i64 = 10;
+pub const SCHEMA_VERSION: i64 = 11;
 
 pub(super) const SCHEMA_V1: &str = r#"
 CREATE TABLE meta (
@@ -368,6 +368,24 @@ impl Store {
             }
             if found < 10 {
                 presence::migrate_hybrid_claims(&tx)?;
+            }
+            if found < 11 {
+                tx.execute_batch(r#"
+                    ALTER TABLE sessions ADD COLUMN parent_session_id TEXT;
+                    WITH forks AS (
+                        SELECT authority, public_session AS parent,
+                            json_extract(CASE WHEN json_valid(result) THEN result ELSE '{}' END, '$.session_id') AS child,
+                            created_at
+                        FROM journal WHERE kind = 'fork' AND state = 'confirmed'
+                    )
+                    UPDATE sessions AS child SET parent_session_id = (
+                        SELECT parent.public_id FROM forks
+                        JOIN sessions AS parent ON parent.authority = forks.authority AND parent.public_id = forks.parent
+                        WHERE forks.authority = child.authority AND forks.child = child.public_id
+                            AND parent.registration = child.registration AND parent.public_id <> child.public_id
+                        ORDER BY forks.created_at LIMIT 1
+                    ) WHERE (child.authority, child.public_id) IN (SELECT authority, child FROM forks);
+                "#)?;
             }
             tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
             tx.commit()?;

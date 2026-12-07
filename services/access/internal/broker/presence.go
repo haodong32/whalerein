@@ -781,23 +781,39 @@ func (p *Presence) Sweep() int { return p.Expire(p.now()) }
 // ConnectedCounts returns the last broker-derived online counts, excluding
 // observations that outlived cache_ttl.
 func (p *Presence) ConnectedCounts() (hosts, devices int) {
+	hosts, devices, _ = p.connectionCounts()
+	return
+}
+
+// ServingCounts returns online Hosts and authenticated live MQTT connections.
+// Several connections from the same Device count separately.
+func (p *Presence) ServingCounts() (hosts, connections int) {
+	hosts, _, connections = p.connectionCounts()
+	return
+}
+
+func (p *Presence) connectionCounts() (hosts, devices, connections int) {
 	p.mu.RLock()
 	defer p.mu.RUnlock()
 	if !p.available {
-		return 0, 0
+		return 0, 0, 0
 	}
 	now := p.now()
 	for _, entry := range p.hosts {
-		if entry.online && entry.ready && !p.stale(entry, now) {
-			hosts++
+		if entry.online && !p.stale(entry, now) {
+			connections++
+			if entry.ready {
+				hosts++
+			}
 		}
 	}
 	for _, entry := range p.devices {
 		if entry.online && !p.stale(entry, now) {
 			devices++
+			connections += max(1, len(entry.connections))
 		}
 	}
-	return hosts, devices
+	return hosts, devices, connections
 }
 
 func (p *Presence) publishCounts() {

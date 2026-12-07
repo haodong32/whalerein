@@ -10,6 +10,8 @@ enum SessionsEvent: Equatable, Sendable {
     case sessionsLoadStarted(hostId: String)
     case sessionsLoaded([SessionSummary], cached: Bool)
     case sessionsFailed(AppErrorCode)
+    case agentsLoaded(hostId: String, agents: [SessionAgentChoice])
+    case agentSelected(String?)
     case reset
 }
 
@@ -38,6 +40,7 @@ enum SessionsReduce {
             state.selectedHostId = hostId
 
         case .sessionsLoadStarted(let hostId):
+            if state.hostId != hostId { state.selectedAgentId = nil }
             state.hostId = hostId
             state.sessions = .loading
             state.showingCached = false
@@ -49,6 +52,16 @@ enum SessionsReduce {
         case .sessionsFailed(let code):
             state.sessions = .failed(code)
             state.showingCached = false
+
+        case .agentsLoaded(let hostId, let agents):
+            state.agentsByHost[hostId] = agents
+            if state.hostId == hostId, let selected = state.selectedAgentId,
+               agents.count <= 1 || !agents.contains(where: { $0.id == selected }) {
+                state.selectedAgentId = nil
+            }
+
+        case .agentSelected(let agentId):
+            state.selectedAgentId = agentId
 
         case .reset:
             state = SessionsState()

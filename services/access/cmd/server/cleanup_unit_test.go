@@ -124,19 +124,6 @@ func TestServeReportsListenerFailureWithoutBlockingOnFullErrorChannel(t *testing
 		})
 	}
 }
-func TestWaitWithTimeoutReturnsForCompletedOrBlockedWork(t *testing.T) {
-	var done sync.WaitGroup
-	waitWithTimeout(&done, time.Second)
-	var pending sync.WaitGroup
-	pending.Add(1)
-	start := time.Now()
-	waitWithTimeout(&pending, 10*time.Millisecond)
-	pending.Done()
-	if time.Since(start) < 5*time.Millisecond {
-		t.Fatal("returned before timeout")
-	}
-}
-
 func TestCheckConfigSucceedsWithoutConnectingToInfrastructure(t *testing.T) {
 	path := writeConfig(t, configValues{publicPort: 1, internalPort: 2, databaseURL: "postgres://localhost:1/fixture?sslmode=disable"})
 	var stdout, stderr bytes.Buffer
@@ -197,7 +184,7 @@ func TestRunServicesCancelsWorkersWhenContextStopsOrListenerFails(t *testing.T) 
 			cleanup := func(ctx context.Context) { <-ctx.Done(); close(cleanupStopped) }
 			result := make(chan error, 1)
 			go func() {
-				result <- runServices(ctx, &http.Server{}, &http.Server{}, public, internal, worker, worker, worker, worker, cleanup, slog.New(slog.NewTextHandler(&bytes.Buffer{}, nil)), time.Second)
+				result <- runServices(ctx, &http.Server{}, &http.Server{}, public, internal, worker, worker, worker, worker, cleanup, slog.New(slog.NewTextHandler(&bytes.Buffer{}, nil)), serviceLifecycle{shutdownTimeout: time.Second})
 			}()
 			for i := 0; i < 4; i++ {
 				select {
@@ -404,7 +391,7 @@ func TestRunServicesRecordsWorkerFailureAndContinuesUntilCancelled(t *testing.T)
 	var logs safeBuffer
 	result := make(chan error, 1)
 	go func() {
-		result <- runServices(ctx, &http.Server{}, &http.Server{}, public, internal, worker, worker, worker, worker, func(ctx context.Context) { <-ctx.Done() }, slog.New(slog.NewTextHandler(&logs, nil)), time.Second)
+		result <- runServices(ctx, &http.Server{}, &http.Server{}, public, internal, worker, worker, worker, worker, func(ctx context.Context) { <-ctx.Done() }, slog.New(slog.NewTextHandler(&logs, nil)), serviceLifecycle{shutdownTimeout: time.Second})
 	}()
 	for i := 0; i < 3; i++ {
 		select {
@@ -442,7 +429,7 @@ func TestRunServicesReportsShutdownDeadlineWhenARequestStaysActive(t *testing.T)
 	worker := func(ctx context.Context) error { <-ctx.Done(); return nil }
 	result := make(chan error, 1)
 	go func() {
-		result <- runServices(ctx, publicServer, internalServer, listener, internal, worker, worker, worker, worker, func(ctx context.Context) { <-ctx.Done() }, slog.New(slog.NewTextHandler(&bytes.Buffer{}, nil)), 100*time.Millisecond)
+		result <- runServices(ctx, publicServer, internalServer, listener, internal, worker, worker, worker, worker, func(ctx context.Context) { <-ctx.Done() }, slog.New(slog.NewTextHandler(&bytes.Buffer{}, nil)), serviceLifecycle{shutdownTimeout: 100 * time.Millisecond})
 	}()
 	clientDone := make(chan struct{})
 	go func() {
@@ -492,7 +479,7 @@ func TestMainVersionCommandExitsWithoutStartingServer(t *testing.T) {
 	}
 }
 
-func TestServeReportsListenerFailureAndWaitWithTimeoutObservesCompletion(t *testing.T) {
+func TestServeReportsListenerFailureAndReturnsAfterClose(t *testing.T) {
 	errCh := make(chan error, 1)
 	serve(&http.Server{}, failingListener{}, "probe", errCh)
 	select {
@@ -505,11 +492,6 @@ func TestServeReportsListenerFailureAndWaitWithTimeoutObservesCompletion(t *test
 	}
 	serve(&http.Server{}, failingListener{}, "probe", make(chan error))
 	serve(&http.Server{}, closedListenerOnce(t), "probe", errCh)
-
-	var group sync.WaitGroup
-	group.Add(1)
-	group.Done()
-	waitWithTimeout(&group, time.Millisecond)
 }
 
 // failingListener returns a synthetic accept error.

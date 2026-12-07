@@ -27,52 +27,12 @@ struct ComposerView: View {
                     showsOptions = true
                 }
             }
-            HStack(alignment: .center, spacing: 12) {
-                Button {
-                    showsAttachments = true
-                } label: {
-                    Image(systemName: "plus")
-                        .font(.system(size: 19, weight: .medium))
-                        .foregroundStyle(Color(.label))
-                        .frame(width: 38, height: 36)
-                        .liquidGlass(in: Capsule())
-                }
-                .buttonStyle(.plain)
-                .accessibilityLabel(Text("composer.attachments"))
-                .confirmationDialog(Text("composer.attachments"), isPresented: $showsAttachments) {
-                    Button("composer.file") {}.disabled(true)
-                    Button("composer.photo") {}.disabled(true)
-                    Button("composer.camera") {}.disabled(true)
-                } message: {
-                    Text("composer.attachmentsUnavailable")
-                }
-
-                HStack(spacing: 8) {
-                    TextField(
-                        L10n.conversationDraftPlaceholder.key,
-                        text: Binding(
-                            get: { model.draft },
-                            set: { newValue in
-                                model.draft = newValue
-                                model.draftChanged()
-                            }
-                        ),
-                        axis: .vertical
-                    )
-                    .lineLimit(1...6)
-                    .focused($focused)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .frame(minHeight: 24)
-                    .accessibilityIdentifier("composer.field")
-                    .accessibilityLabel(L10n.conversationDraftPlaceholder.key)
-                    sendButton
-                }
-                .padding(.leading, 12)
-                .padding(.trailing, 6)
-                .padding(.vertical, 6)
-                .liquidGlass(in: RoundedRectangle(cornerRadius: 18))
+            if model.capabilities.supportsSending {
+                messageInput
+            } else {
+                statusLabel(L10nKey.conversationReadOnly.key, systemImage: "eye", color: .secondary)
+                    .accessibilityIdentifier("composer.readOnly")
             }
-            .font(.subheadline)
         }
         .sheet(isPresented: $showsOptions) {
             if let management {
@@ -85,6 +45,55 @@ struct ComposerView: View {
         .padding(.horizontal, 12)
         .padding(.top, 4)
         .padding(.bottom, 8)
+    }
+
+    private var messageInput: some View {
+        HStack(alignment: .center, spacing: 12) {
+            Button {
+                showsAttachments = true
+            } label: {
+                Image(systemName: "plus")
+                    .font(.system(size: 19, weight: .medium))
+                    .foregroundStyle(Color(.label))
+                    .frame(width: 38, height: 36)
+                    .liquidGlass(in: Capsule())
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel(Text("composer.attachments"))
+            .confirmationDialog(Text("composer.attachments"), isPresented: $showsAttachments) {
+                Button("composer.file") {}.disabled(true)
+                Button("composer.photo") {}.disabled(true)
+                Button("composer.camera") {}.disabled(true)
+            } message: {
+                Text("composer.attachmentsUnavailable")
+            }
+
+            HStack(spacing: 8) {
+                TextField(
+                    L10n.conversationDraftPlaceholder.key,
+                    text: Binding(
+                        get: { model.composerDraft },
+                        set: { newValue in
+                            model.draft = newValue
+                            model.draftChanged()
+                        }
+                    ),
+                    axis: .vertical
+                )
+                .lineLimit(1...6)
+                .focused($focused)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .frame(minHeight: 24)
+                .accessibilityIdentifier("composer.field")
+                .accessibilityLabel(L10n.conversationDraftPlaceholder.key)
+                sendButton
+            }
+            .padding(.leading, 12)
+            .padding(.trailing, 6)
+            .padding(.vertical, 6)
+            .liquidGlass(in: RoundedRectangle(cornerRadius: 18))
+        }
+        .font(.subheadline)
     }
 
     /// Session-scoped exceptions only. The authoritative Host connection lives

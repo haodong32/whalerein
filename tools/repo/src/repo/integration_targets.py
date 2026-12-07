@@ -33,7 +33,7 @@ LEAVES = {
             "transport_presence",
             "transport_tls",
         ),
-        (*CLI, "mqtt-driver", "broker-tests", "server-tests"),
+        (*CLI, "mqtt-driver", "broker-tests", "server-tests", "identity-host", "dsh-host"),
     ),
     "chain": Leaf(
         (
@@ -73,7 +73,7 @@ LEAVES = {
             "two_node_operation",
             "wait_deadline",
         ),
-        (*CLI, "delivery-driver", "wait-driver"),
+        (*CLI, "delivery-driver", "wait-driver", "dsh-host"),
     ),
     "native-dsh": Leaf(
         (
@@ -119,7 +119,7 @@ LEAVES = {
             "qmq_multihost",
             "qmq_native",
         ),
-        CLI,
+        (*CLI, "dsh-host"),
     ),
 }
 TARGETS = tuple(LEAVES)

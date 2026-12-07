@@ -112,8 +112,9 @@ impl ApprovalRegistry {
     pub(crate) async fn insert(&self, request: ApprovalRequest, json_id: JsonId) {
         let mut state = self.state.lock().await;
         let id = request.native_id.clone();
-        if let Some(previous) = state.pending.remove(&id) {
-            let _ = previous;
+        // A recycled request ID must never allow an old review to approve
+        // the replacement request.
+        if state.pending.remove(&id).is_some() {
             state.retired.insert(id.clone());
         }
         state.settling.remove(&id);

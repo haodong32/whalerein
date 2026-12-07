@@ -64,6 +64,8 @@ struct Watch {
     /// Watches this entry superseded when it was installed. Matches the
     /// replacement count reported in snapshots.
     replacements: u64,
+    history_head: Option<String>,
+    question_interest: bool,
     cancel: oneshot::Sender<()>,
 }
 
@@ -338,6 +340,8 @@ impl ChannelRegistry {
                 started_unix_ms: now,
                 expires_at_unix_ms: now.saturating_add(CHANNEL_IDLE_TTL_MS),
                 replacements,
+                history_head: None,
+                question_interest: false,
                 cancel,
             },
         );
@@ -369,6 +373,29 @@ impl ChannelRegistry {
         }
     }
 
+    pub(crate) fn note_watch_history(&self, watch_id: &str, head: String) {
+        if let Some(watch) = self.lock().watches.get_mut(watch_id) {
+            watch.history_head = Some(head);
+        }
+    }
+
+    pub(crate) fn set_watch_question_interest(&self, watch_id: &str) {
+        if let Some(watch) = self.lock().watches.get_mut(watch_id) {
+            watch.question_interest = true;
+        }
+    }
+
+    pub(crate) fn watch_question_interest(&self, watch_id: &str) -> bool {
+        self.lock()
+            .watches
+            .get(watch_id)
+            .is_some_and(|watch| watch.question_interest)
+    }
+
+    pub(crate) fn watch_history_head(&self, watch_id: &str) -> Option<String> {
+        self.lock().watches.get(watch_id)?.history_head.clone()
+    }
+
     pub(crate) fn connected_client_count(&self) -> usize {
         self.lock()
             .channels
@@ -386,6 +413,19 @@ impl ChannelRegistry {
             }
         }
         counts
+    }
+
+    /// Devices with an unexpired Session observation lease.
+    pub(crate) fn observing_device_ids(&self, now: i64) -> Vec<String> {
+        self.lock()
+            .watches
+            .values()
+            .filter(|watch| watch.expires_at_unix_ms > now)
+            .map(|watch| watch.device.as_str())
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .map(str::to_owned)
+            .collect()
     }
 
     pub(crate) fn client_presence(&self) -> BTreeMap<String, ClientPresence> {
@@ -494,7 +534,7 @@ impl ChannelRegistry {
     /// Production removal runs through `prune`, `reset` or `revoke_devices`;
     /// tests use this seam to prove that closing one channel is scoped to that
     /// channel.
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-support"))]
     pub(crate) fn close_channel(&self, channel_id: &str) {
         let mut state = self.lock();
         let device = state
@@ -943,6 +983,9 @@ mod tests {
         let registry = ChannelRegistry::new();
         install(&registry, "a", "phone", 100);
         let mut cancelled = watch(&registry, "w", "a", "phone", "s1", 100);
+        let expiry = 100 + CHANNEL_IDLE_TTL_MS;
+        assert_eq!(registry.observing_device_ids(expiry - 1), ["phone"]);
+        assert!(registry.observing_device_ids(expiry).is_empty());
         registry.expire_channel_for_test("a", 100 + CHANNEL_IDLE_TTL_MS);
 
         registry.prune(100 + CHANNEL_IDLE_TTL_MS);

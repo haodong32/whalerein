@@ -5,6 +5,15 @@ to the same Rust Core as the CLI through a dedicated UniFFI binding. Access and
 the Host remain unchanged: the app pairs through a Standalone invitation and
 operates existing sessions over the existing encrypted transport.
 
+| To do | Read |
+| --- | --- |
+| Build or generate the project | [Build](#build) |
+| Run or select tests | [Test plans](#test-plans), [Local integration stack](#local-integration-stack) |
+| Understand CI coverage | [CI](#ci) |
+| Change launch, navigation, configuration, composer, diagnostics or questions | [iOS client behavior](ios-behavior.md) |
+| Check what is unverified | [Known limitations](#known-limitations) |
+| Follow layering rules | [`apps/ios/AGENTS.md`](../apps/ios/AGENTS.md) |
+
 | Layer | Path | Responsibility |
 | --- | --- | --- |
 | App | `apps/ios/` | SwiftUI screens, conversation presentation, composer, approvals, diagnostics, Keychain adapter, localization, accessibility, test plans. |
@@ -64,7 +73,7 @@ CommandLineTools-only selection cannot build or test the app.
 ```bash
 # iPad
 xcodebuild build -project apps/ios/WhaleRein.xcodeproj -scheme WhaleRein \
-  -destination 'platform=iOS Simulator,name=iPad Pro 13-inch (M5),OS=26.4.1' \
+  -destination 'platform=iOS Simulator,name=<installed iPad simulator>' \
   -derivedDataPath .data/ios-derived/ipad CODE_SIGNING_ALLOWED=NO
 
 # Mac Catalyst (compile/link only; no signing identity required)
@@ -72,56 +81,6 @@ xcodebuild build -project apps/ios/WhaleRein.xcodeproj -scheme WhaleRein \
   -destination 'platform=macOS,variant=Mac Catalyst' \
   -derivedDataPath .data/ios-derived/catalyst CODE_SIGNING_ALLOWED=NO
 ```
-
-## Launch and navigation
-
-A paired launch is conversation-first: the runtime triggers launch restore,
-which loads the authorized Hosts, picks the remembered `lastHostId` when it is still
-authorized (otherwise the first authorized Host, preferring an online one),
-loads that Host's sessions from the service or its cached sessions while
-offline, and opens `lastSessionId` when it is still present. A missing session
-falls back to the most recent session and is persisted as the new last session.
-The root shows an explicit restoring, no-Host, no-session or error state instead
-of a Host list; no-session and error states offer "Choose session" or retry.
-
-Host and session switching is adaptive. Below 720 pt of available width the app
-keeps the bottom-sheet switcher opened from the conversation toolbar
-(`conversation.switcher`, medium/large presentation detents). At 720 pt and
-wider it shows a persistent 300 pt left sidebar (`session.sidebar`) beside the
-conversation in an `HStack`, separated by a `Divider`, and hides the toolbar
-button. The breakpoint helper lives in `AdaptiveLayout`; iPhone portrait widths
-stay compact, iPhone landscape, iPad, and wide Mac Catalyst windows show the
-sidebar, and narrower Catalyst windows fall back to the sheet.
-
-The sheet and sidebar share `SessionSwitcherContent`, so both list authorized
-Hosts and the selected Host's sessions with the same states, selection
-checkmarks and actions. The switcher is sessions-first: the current Host is a
-compact `Menu` picker row above the list; sessions are grouped by workspace
-(`cwd` basename, skipped when a Host has only one workspace) with one-line rows
-showing running state, title and relative/short last-active time. During the
-current app run, the switcher retains the last Host list and each visited Host's
-sessions, so reopening it or returning to a Host displays those lists
-immediately. Pull to refresh requests current data; when refresh fails, the
-previous list remains visible with an error and retry. Tapping a session
-replaces the root conversation (and dismisses the sheet when open). The sheet
-toolbar and sidebar header offer a new-session button when the selected Host
-supports creation. Adding a Host remains available in Settings. The compact
-switcher uses a plain list with a Close control; the wide sidebar uses a native
-sidebar list over `.regularMaterial` without Close. Settings
-(`conversation.settings`) is available from the toolbar, and diagnostics is
-available in Settings.
-Forget and revoke return to the invitation flow and clear the conversation and
-switcher state.
-
-The composer displays a pending queue above the input only while it has items.
-Outgoing messages enter the transcript when submitted; sending, failed, and
-unconfirmed states appear with their own message, while accepted messages have
-no success label. A running session retains a Stop action near the composer.
-
-Orientations: iPhone supports portrait, landscape left and landscape right
-(upside-down remains disabled); iPad supports all four. The app keeps automatic
-light/dark appearance. Mac Catalyst windows resize freely, including across the
-720 pt breakpoint; no hard minimum window size is imposed.
 
 ## Test plans
 
@@ -190,101 +149,6 @@ self-hosted runner configuration (`WHALEREIN_IOS_STACK_RUNNER`). Live contract
 comparison lives in `WhaleReinIntegrationTests` (`ContractParityTests/testLocalStackParity`
 stays skipped in the Unit plan).
 
-## Client configuration
-
-The app has one authoritative TOML at
-`Application Support/WhaleRein/client/app.toml`. Its `[app]` section stores the
-committed `active_instance` and `reasoning_visible`; each `[instances.<id>]`
-table uses the typed Core `ClientConfig` fields with paths relative to the app
-document. The binding creates a fresh document containing `cloud-production`
-and `standalone` only when absent. Legacy root `preferences.json`/`core/` files
-are never read, migrated or deleted.
-
-Per-instance materialized Core configuration lives at
-`client/instances/<id>/instance.toml`, Core state under
-`client/instances/<id>/data`, and an imported Standalone private CA at
-`client/instances/<id>/ca.pem`. All document writes are atomic; activation
-writes and validates the materialized instance before committing
-`app.active_instance`, so a failed write keeps the previous selection.
-Cloud instances without an imported CA use the iOS platform verifier for both
-HTTPS and MQTT; an imported CA replaces that trust for the instance.
-
-The welcome screen and Settings offer Cloud production and Standalone service
-selection. Debug Developer Tools also offers Staging and Local. Local requires
-the desktop mkcert root and iOS trust for that root.
-Switching requires explicit confirmation, prepares the destination, rebuilds
-`AppModel` and the service for the new instance, and fences callbacks and
-events from the previous activation with a generation counter. Each instance
-has its own data directory, draft/cache state and Keychain service
-`com.whalerein.ios.secrets.<instanceId>` (staging
-`com.whalerein.ios.staging.secrets.<instanceId>`). A failed switch returns an
-error and keeps the old runtime.
-
-Debug fixture scenarios use the deterministic `FixtureSessionService` with an
-in-memory app configuration. `-integration-fixtures` and a normal launch compose `LiveSessionService` from
-the active instance's materialized `config_path`. If Core cannot initialize,
-the app shows the localized unavailable state instead of crashing.
-
-A Cloud instance shows the official hosted sign-in as the primary welcome
-action and keeps self-hosted invitation pairing as the secondary path. Swift
-opens the URL returned by Core in `ASWebAuthenticationSession` with callback
-scheme `whalerein`; it never renders credential fields, and Passkey/email are
-handled by the hosted page. Core owns the attempt ID, PKCE S256 verifier,
-Cloud-issued state, local credential/revocation material and exchange, all
-outside the Swift boundary. Cancellation, expiry, replay, a mismatched state,
-a wrong account/workspace scope and a callback for a replaced activation or
-instance never establish a session. After sign-in the app shows the account
-computer directory with empty, authorized-online, authorized-offline, eligible
-connect and unavailable states; a session opens only after Core confirms the
-computer grant. The account is restored on launch, Settings shows local
-sign-out plus a pending remote sign-out, and `-ui-cloud-signed-in`,
-`-ui-cloud-empty` and `-ui-cloud-unavailable` drive the deterministic Cloud
-fixtures. Live Staging, Passkey, email and signed-iPhone behavior is not
-verified in this environment.
-
-`LiveSessionService` restores the encrypted local transcript with
-`MobileCore.cachedMessages` on each watch reset, deduplicates committed message
-ids against live updates, maps Source `deliveryModes`
-(`start_if_idle`/`steer`/`enqueue_after_run`) and `interrupt` without inventing
-support, and treats Core's authoritative `state` event as the online signal.
-
-## Composer submissions
-
-Send and Stop each represent one user intent per submission. While a Send or
-Stop submission is pending, that pending state is set synchronously before the
-service call, the affordance (`canSend`/`canStop`) is disabled, and repeated
-taps are coalesced so they never issue a second command. A definite failure
-clears the pending state and permits retry; an accepted or uncertain receipt
-stays recoverable through the existing command reconciliation, and a late
-settlement of a failed submission never re-arms or acts on a newer intent.
-
-## Diagnostics visibility
-
-Core produces one immutable, redacted capture per explicit request. The iOS
-screen (`DiagnosticsModel`) renders three views of those exact bytes: a grouped
-summary, an always-available expandable full report, and the file offered to the
-system share sheet. Swift does not filter, re-serialize or re-redact the
-document, and no path uploads it. "New capture" is the only way to replace the
-inspected snapshot; loading or previewing writes no file. A capture failure
-clears the snapshot and offers no share action.
-
-Tapping Share once stages a unique app-private temporary copy with file
-protection, opens the system destination picker once (no intervening in-app
-confirmation) and deletes the copy after completion or dismissal. A staging
-failure opens no picker. Cancelling the system sheet sends nothing from the app.
-
-Authorized local rows may show the selected profile's confirmed directory name
-and OS family as decoration resolved from the verified Host binding. This
-decoration lives only in the view model: the anonymous Host labels, the full
-report, the shared file, logs and metrics never contain directory names, OS
-families or the join key. A missing, ambiguous, switched-profile or
-unauthorized binding falls back to the anonymous label.
-
-The diagnostics entry point in the conversation toolbar is compiled only in
-`DEBUG` builds. Release builds reach the same screen through the explicit
-Settings support entry (`Settings > Diagnostics`), so support tooling does not
-depend on a debug-only shortcut.
-
 ## CI
 
 `.github/workflows/ios.yml` reports a lightweight `iOS gate` on ordinary PRs
@@ -329,26 +193,6 @@ with semantic dynamic colors, neutral labels on Liquid Glass, primary label +
 checkmark for selection-list options, and the app accent color reserved for
 primary/standalone actions (Send, Reload).
 
-## Session questions
-
-`MobileCore.startWatch` opens one Core observation selecting Conversation and
-Questions on the same device transport. Each queued event retains its producer
-Host/session, Core observation identity and binding generation; replacing the
-watch drops only output from the replaced watch while pairing and command events
-survive. Questions are `loading`, `current`, `stale`, `unavailable` or
-`unsupported`, and only a complete current collection can mean that no pending
-questions exist. A batch carries its session, source epoch, version, digest,
-phase and answerable/content-unavailable flags; edits survive an unchanged guard
-and are discarded when the guard changes. The UI requires an explicit review
-before submitting and Core revalidates the guard at invocation. The answer task
-is independent of the visible observation, so closing or replacing a view does
-not cancel it, and there is no discovery polling loop.
-
-One-shot `listQuestions`/`getQuestion` and guarded `answerQuestion`/
-`cancelQuestionAnswer` are flat binding APIs; no wire or native DTO crosses into
-Swift. The question fixture appears only when the app is launched with
-`-ui-questions`.
-
 ## Known limitations
 
 - Physical-iPhone acceptance, Keychain backup behavior, native MQTT TLS/ALPN on
@@ -359,8 +203,9 @@ Swift. The question fixture appears only when the app is launched with
   runtime. There is no physical iPad or iPhone evidence.
 - Mac Catalyst builds and runs with signing disabled, but `Unit`/`UI` CI plans
   run on the iOS Simulator and no signed Mac distribution exists.
-- The loopback stack is plaintext HTTP/MQTT with a FakeDSH fixture and one
-  session. It does not establish TLS, multi-Host or real source persistence.
+- The loopback stack uses plaintext HTTP/MQTT, the Rust Host and a pinned DSH
+  App Server profile with one seeded session. Deployment TLS and multi-Host
+  behavior have separate validation.
 - Textual is not adopted in the first baseline. Committed assistant text uses
   native `AttributedString` inline Markdown plus a native block renderer for
   headings, paragraphs, ordered and unordered lists, block quotes, rules and

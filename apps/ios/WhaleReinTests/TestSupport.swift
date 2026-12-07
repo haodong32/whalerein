@@ -206,6 +206,7 @@ class StubSessionService: SessionService {
     var pairingDecideHandler: ((Bool, String?) async throws -> Void)?
     var hostsHandler: (() async throws -> [HostSummary])?
     var sessionsHandler: ((String) async throws -> [SessionSummary])?
+    var sessionAgentsHandler: ((String) async throws -> [SessionAgentChoice])?
     var cachedSessionsHandler: ((String) async throws -> [SessionSummary])?
     var capabilitiesHandler: ((String, String) async throws -> SessionCapabilities)?
     var startWatchHandler: ((String, String) async throws -> Void)?
@@ -365,6 +366,10 @@ class StubSessionService: SessionService {
         sessionsFetchCount += 1
         guard let sessionsHandler else { return FixtureCatalog.sessions(hostId: hostId) }
         return try await sessionsHandler(hostId)
+    }
+
+    func sessionAgents(hostId: String) async throws -> [SessionAgentChoice] {
+        try await sessionAgentsHandler?(hostId) ?? []
     }
 
     func cachedSessions(hostId: String) async throws -> [SessionSummary] {
@@ -572,7 +577,10 @@ class StubSessionService: SessionService {
         savedDrafts[AppStorageLocations.sessionKey(hostId: hostId, sessionId: sessionId)]
     }
 
+    var clearDraftHandler: (() async throws -> Void)?
+
     func clearDraft(hostId: String, sessionId: String) async throws {
+        try await clearDraftHandler?()
         let key = AppStorageLocations.sessionKey(hostId: hostId, sessionId: sessionId)
         clearedDraftKeys.append(key)
         savedDrafts.removeValue(forKey: key)

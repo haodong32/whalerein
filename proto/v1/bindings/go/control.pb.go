@@ -395,6 +395,10 @@ type NodeReport struct {
 	// Policy revisions installed from Central. Content-free.
 	AppliedPolicyRevisions []string `protobuf:"bytes,7,rep,name=applied_policy_revisions,json=appliedPolicyRevisions,proto3" json:"applied_policy_revisions,omitempty"`
 	ObservedAtUnixMs       int64    `protobuf:"varint,8,opt,name=observed_at_unix_ms,json=observedAtUnixMs,proto3" json:"observed_at_unix_ms,omitempty"`
+	Version                string   `protobuf:"bytes,9,opt,name=version,proto3" json:"version,omitempty"`
+	MqttConnectionsActive  uint32   `protobuf:"varint,10,opt,name=mqtt_connections_active,json=mqttConnectionsActive,proto3" json:"mqtt_connections_active,omitempty"`
+	CpuPercent             float64  `protobuf:"fixed64,11,opt,name=cpu_percent,json=cpuPercent,proto3" json:"cpu_percent,omitempty"`
+	MemPercent             float64  `protobuf:"fixed64,12,opt,name=mem_percent,json=memPercent,proto3" json:"mem_percent,omitempty"`
 	unknownFields          protoimpl.UnknownFields
 	sizeCache              protoimpl.SizeCache
 }
@@ -481,6 +485,34 @@ func (x *NodeReport) GetAppliedPolicyRevisions() []string {
 func (x *NodeReport) GetObservedAtUnixMs() int64 {
 	if x != nil {
 		return x.ObservedAtUnixMs
+	}
+	return 0
+}
+
+func (x *NodeReport) GetVersion() string {
+	if x != nil {
+		return x.Version
+	}
+	return ""
+}
+
+func (x *NodeReport) GetMqttConnectionsActive() uint32 {
+	if x != nil {
+		return x.MqttConnectionsActive
+	}
+	return 0
+}
+
+func (x *NodeReport) GetCpuPercent() float64 {
+	if x != nil {
+		return x.CpuPercent
+	}
+	return 0
+}
+
+func (x *NodeReport) GetMemPercent() float64 {
+	if x != nil {
+		return x.MemPercent
 	}
 	return 0
 }
@@ -2880,7 +2912,7 @@ const file_control_proto_rawDesc = "" +
 	"\thttps_url\x18\x04 \x01(\tR\bhttpsUrl\x12\x19\n" +
 	"\bmqtt_url\x18\x05 \x01(\tR\amqttUrl\x12\x1a\n" +
 	"\bcapacity\x18\x06 \x01(\rR\bcapacity\x121\n" +
-	"\x15registered_at_unix_ms\x18\a \x01(\x03R\x12registeredAtUnixMs\"\x9d\x02\n" +
+	"\x15registered_at_unix_ms\x18\a \x01(\x03R\x12registeredAtUnixMs\"\xb1\x03\n" +
 	"\n" +
 	"NodeReport\x12\x17\n" +
 	"\anode_id\x18\x01 \x01(\tR\x06nodeId\x12 \n" +
@@ -2891,7 +2923,14 @@ const file_control_proto_rawDesc = "" +
 	"\n" +
 	"host_count\x18\x06 \x01(\rR\thostCount\x128\n" +
 	"\x18applied_policy_revisions\x18\a \x03(\tR\x16appliedPolicyRevisions\x12-\n" +
-	"\x13observed_at_unix_ms\x18\b \x01(\x03R\x10observedAtUnixMs\"\x98\x01\n" +
+	"\x13observed_at_unix_ms\x18\b \x01(\x03R\x10observedAtUnixMs\x12\x18\n" +
+	"\aversion\x18\t \x01(\tR\aversion\x126\n" +
+	"\x17mqtt_connections_active\x18\n" +
+	" \x01(\rR\x15mqttConnectionsActive\x12\x1f\n" +
+	"\vcpu_percent\x18\v \x01(\x01R\n" +
+	"cpuPercent\x12\x1f\n" +
+	"\vmem_percent\x18\f \x01(\x01R\n" +
+	"memPercent\"\x98\x01\n" +
 	"\rNodeReportAck\x12-\n" +
 	"\x13received_at_unix_ms\x18\x01 \x01(\x03R\x10receivedAtUnixMs\x12-\n" +
 	"\x12placement_eligible\x18\x02 \x01(\bR\x11placementEligible\x12)\n" +

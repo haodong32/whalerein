@@ -62,6 +62,7 @@
 #define CONTROL_EVENT_TOPIC "whalerein/v1/control/events"
 
 #define PROP_CONNECTION "whalerein-connection"
+#define PROP_MANAGED_ORIGIN "whalerein-managed-origin"
 #define PROP_TARGET "whalerein-target"
 #define EPOCH_LEN 16
 #define CONN_REF_LEN (EPOCH_LEN + 1 + 20)
@@ -98,6 +99,8 @@ struct session_fence {
 	struct session_fence *next;
 	char session_id[SESSION_ID_SIZE];
 	int64_t retained_until_ms;
+	uint64_t auth_through;
+	bool terminal;
 };
 
 /* One Access-pushed blocked principal. `until_ms` is an absolute Unix
@@ -126,6 +129,7 @@ struct auth_result {
 	bool ready;
 	bool completed_auth;
 	int64_t queued_ms;
+	uint64_t auth_order;
 	bool will_allowed;
 	char *will_topic;
 	struct acl_entry *acls;
@@ -134,6 +138,7 @@ struct auth_result {
 };
 
 struct auth_job {
+	uint64_t auth_order;
 	struct auth_job *next;
 	char *client_id;
 	char *username;
@@ -166,17 +171,12 @@ static struct auth_job *jobs_head = NULL;
 static struct auth_job *jobs_tail = NULL;
 static size_t inflight = 0;
 static uint64_t next_conn_id = 1;
+static uint64_t auth_order = 0;
 static char broker_epoch[EPOCH_LEN + 1];
 static uint64_t next_seq = 1;
 static uint64_t next_usage_flush = 1;
 static uint64_t next_fence_order = 1;
 static time_t policy_fresh_until_ms = 0;
-/* True once Access confirmed the policy validity window in this broker
- * lifetime. After that, an expired window fails new external connections
- * closed even if the Access HTTP listener still answers, so a client cannot
- * bootstrap policy that Access never reconciled. */
-static bool policy_confirmed = false;
-static bool access_ready = false;
 static uint64_t applied_revision = 0;
 
 static pthread_t worker_ids[DEFAULT_WORKERS];
@@ -250,6 +250,13 @@ static void connection_ref(const struct wclient *client, char *out, size_t out_l
 	}
 	snprintf(out, out_len, "%s:%llu", broker_epoch,
 		 (unsigned long long)client->conn_id);
+}
+
+static bool same_connection(const struct wclient *client, const char *ref)
+{
+	char expected[CONN_REF_LEN];
+	connection_ref(client, expected, sizeof(expected));
+	return strcmp(ref, expected) == 0;
 }
 
 static bool property_name_is(const mosquitto_property *property, const char *name)
@@ -410,16 +417,37 @@ static struct fence *fence_find_locked(const char *device_id, const char *host_i
 	return NULL;
 }
 
-static bool session_fenced_locked(const char *id)
+static struct session_fence *session_fence_locked(const char *id)
 {
 	struct session_fence *fence;
 
 	for (fence = session_fences; fence; fence = fence->next) {
 		if (strcmp(fence->session_id, id) == 0) {
-			return true;
+			return fence;
 		}
 	}
-	return false;
+	return NULL;
+}
+
+static bool session_fenced_locked(const char *id)
+{
+	struct session_fence *fence = session_fence_locked(id);
+	return fence && fence->terminal;
+}
+
+static struct session_fence *ensure_session_fence_locked(const char *id)
+{
+	struct session_fence *fence = session_fence_locked(id);
+	if (fence) {
+		return fence;
+	}
+	fence = calloc(1, sizeof(*fence));
+	if (fence) {
+		snprintf(fence->session_id, sizeof(fence->session_id), "%s", id);
+		fence->next = session_fences;
+		session_fences = fence;
+	}
+	return fence;
 }
 
 static bool session_valid_locked(const char *id, int64_t deadline_ms)
@@ -470,8 +498,9 @@ static int acl_decide_locked(struct wclient *client, int access, const char *top
 	if (!policy_fresh_locked()) {
 		return MOSQ_ERR_ACL_DENIED;
 	}
-	if (client->valid_until_ms <= now_ms() ||
-	    !session_valid_locked(client->session_id, client->session_deadline_ms)) {
+	if (client->session_id[0] &&
+	    (client->managed_policy_until_ms <= now_ms() ||
+	     !session_valid_locked(client->session_id, client->session_deadline_ms))) {
 		return MOSQ_ERR_ACL_DENIED;
 	}
 	/* Control topics are reserved for the internal Access identity. */
@@ -786,6 +815,10 @@ static void handle_set(struct request *request, char *body, size_t body_len)
 	char kind[32];
 	char host_id[MAX_LINE];
 	char device_id[MAX_LINE];
+	char ref[CONN_REF_LEN];
+	char session[SESSION_ID_SIZE];
+	uint64_t session_revision = 0, deadline = 0, policy_sequence = 0;
+	bool have_ref, managed;
 	uint64_t revision = 0;
 	uint64_t ttl = 0;
 	struct acl_entry acls[MAX_ACL];
@@ -839,15 +872,45 @@ static void handle_set(struct request *request, char *body, size_t body_len)
 		return;
 	}
 
+	have_ref = line_value(request, "ref", ref, sizeof(ref));
 	pthread_mutex_lock(&lock);
 	client = client_find_locked(client_id);
-	if (!client) {
+	if (!client || !client->connected || (have_ref && !same_connection(client, ref))) {
 		clear_parsed_acls(acls, acl_count);
 		pthread_mutex_unlock(&lock);
-		set_reply_error(body, body_len, "not_found", "client not connected");
+		if (have_ref) {
+			snprintf(body, body_len, "ok\nabsent 1\nseq %llu\n", (unsigned long long)next_seq);
+		} else {
+			set_reply_error(body, body_len, "not_found", "client not connected");
+		}
 		return;
 	}
-	if (revision <= client->revision) {
+	managed = client->session_id[0] != '\0';
+	if (managed && (!have_ref || parsed_kind != KIND_DEVICE || client->kind != KIND_DEVICE ||
+	    !client->device_id || strcmp(device_id, client->device_id) != 0 ||
+	    !line_value(request, "session", session, sizeof(session)) ||
+	    strcmp(session, client->session_id) != 0 ||
+	    !line_uint(request, "session_revision", &session_revision, true) ||
+	    !line_uint(request, "policy_sequence", &policy_sequence, true) ||
+	    !line_uint(request, "deadline_ms", &deadline, true) ||
+	    deadline <= (uint64_t)now_ms() || deadline > (uint64_t)(now_ms() + MAX_SESSION_MS + 30000))) {
+		clear_parsed_acls(acls, acl_count);
+		pthread_mutex_unlock(&lock);
+		set_reply_error(body, body_len, "invalid_argument", "invalid managed policy scope or deadline");
+		return;
+	}
+	if (managed && (policy_sequence != client->policy_sequence ||
+	    client->managed_policy_until_ms <= now_ms() ||
+	    !session_valid_locked(client->session_id, client->session_deadline_ms) ||
+	    session_revision < client->session_revision ||
+	    (session_revision == client->session_revision &&
+	     deadline < (uint64_t)client->session_deadline_ms))) {
+		clear_parsed_acls(acls, acl_count);
+		pthread_mutex_unlock(&lock);
+		snprintf(body, body_len, "ok\nstale 1\nseq %llu\n", (unsigned long long)next_seq);
+		return;
+	}
+	if (!managed && revision <= client->revision) {
 		clear_parsed_acls(acls, acl_count);
 		pthread_mutex_unlock(&lock);
 		snprintf(body, body_len, "ok\nstale 1\nseq %llu\n",
@@ -879,7 +942,12 @@ static void handle_set(struct request *request, char *body, size_t body_len)
 	client->host_id = host_id[0] ? dup_string(host_id) : NULL;
 	client->device_id = device_id[0] ? dup_string(device_id) : NULL;
 	client->revision = revision;
-	client->valid_until_ms = now_ms() + (time_t)ttl;
+	if (managed) {
+		client->session_revision = session_revision;
+		client->session_deadline_ms = (int64_t)deadline;
+		client->managed_policy_until_ms = now_ms() + (time_t)ttl;
+		client->policy_sequence++;
+	}
 	if (revision > applied_revision) {
 		applied_revision = revision;
 	}
@@ -892,6 +960,8 @@ static void handle_remove(struct request *request, char *body, size_t body_len)
 {
 	char client_id[MAX_LINE];
 	char kick[16];
+	char ref[CONN_REF_LEN];
+	bool have_ref;
 	struct wclient *client;
 	uint64_t conn_id = 0;
 	uint64_t fence_conn = 0;
@@ -910,18 +980,35 @@ static void handle_remove(struct request *request, char *body, size_t body_len)
 		have_conn = line_value(request, "conn", conn_value, sizeof(conn_value)) &&
 			    line_uint(request, "conn", &fence_conn, true);
 	}
+	have_ref = line_value(request, "ref", ref, sizeof(ref));
 	pthread_mutex_lock(&lock);
 	client = client_find_locked(client_id);
-	if (!client || (have_conn && client->conn_id != fence_conn)) {
+	if (!client || (have_conn && client->conn_id != fence_conn) ||
+	    (have_ref && !same_connection(client, ref))) {
 		pthread_mutex_unlock(&lock);
 		snprintf(body, body_len, "ok\nabsent 1\nseq %llu\n", (unsigned long long)next_seq);
 		return;
+	}
+	if (client->session_id[0] && have_ref) {
+		struct session_fence *fence = ensure_session_fence_locked(client->session_id);
+		if (!fence) {
+			pthread_mutex_unlock(&lock);
+			set_reply_error(body, body_len, "internal", "cannot fence pending authentication");
+			return;
+		}
+		/* The authorization of an already queued CONNECT can be older than
+		 * this suspension. New CONNECTs still get a fresh policy decision. */
+		fence->auth_through = auth_order;
+		int64_t expiry = now_ms() + (int64_t)MAX_INFLIGHT * cfg.timeout_ms + 30000;
+		if (expiry > fence->retained_until_ms) {
+			fence->retained_until_ms = expiry;
+		}
 	}
 	conn_id = client->conn_id;
 	client_clear_acls(client);
 	client->revision = 0;
 	client->kind = KIND_NONE;
-	client->valid_until_ms = 0;
+	client->managed_policy_until_ms = 0;
 	pthread_mutex_unlock(&lock);
 	if (strcmp(kick, "1") == 0) {
 		mosquitto_kick_client_by_clientid(client_id, false);
@@ -1248,7 +1335,7 @@ static void handle_kick(struct request *request, char *body, size_t body_len)
 
 /* Session controls never act on a Device username. A terminal fence is
  * retained long enough to cover any queued authentication and its permit. */
-static void handle_end_session(struct request *request, char *body, size_t body_len, bool terminal)
+static void handle_end_session(struct request *request, char *body, size_t body_len)
 {
 	char id[SESSION_ID_SIZE];
 	char username[SESSION_ID_SIZE + 8];
@@ -1260,17 +1347,18 @@ static void handle_end_session(struct request *request, char *body, size_t body_
 		return;
 	}
 	pthread_mutex_lock(&lock);
-	if (terminal && !session_fenced_locked(id)) {
-		fence = calloc(1, sizeof(*fence));
+	if (!session_fenced_locked(id)) {
+		fence = ensure_session_fence_locked(id);
 		if (!fence) {
 			pthread_mutex_unlock(&lock);
 			set_reply_error(body, body_len, "internal", "out of memory");
 			return;
 		}
-		snprintf(fence->session_id, sizeof(fence->session_id), "%s", id);
-		fence->retained_until_ms = now_ms() + MAX_SESSION_MS + 30000;
-		fence->next = session_fences;
-		session_fences = fence;
+		fence->terminal = true;
+		int64_t expiry = now_ms() + MAX_SESSION_MS + 30000;
+		if (expiry > fence->retained_until_ms) {
+			fence->retained_until_ms = expiry;
+		}
 	}
 	pthread_mutex_unlock(&lock);
 	snprintf(username, sizeof(username), "session:%s", id);
@@ -1322,7 +1410,7 @@ static size_t snapshot_line(char *out, size_t out_len, const struct wclient *cli
 
 	connection_ref(client, ref, sizeof(ref));
 	return (size_t)snprintf(out, out_len,
-				"client %s %s %s %s %llu %llu %s %llu %lld %s %s\n",
+				"client %s %s %s %s %llu %llu %s %llu %lld %s %s %llu\n",
 				client->client_id,
 				client->kind == KIND_HOST ? "host" :
 				client->kind == KIND_DEVICE ? "device" :
@@ -1335,54 +1423,61 @@ static size_t snapshot_line(char *out, size_t out_len, const struct wclient *cli
 				(unsigned long long)seq,
 				(long long)client->connected_at_ms,
 				client->session_id[0] ? client->session_id : "-",
-				ref);
+				ref, (unsigned long long)client->policy_sequence);
 }
 
-static char *handle_snapshot(char *body, size_t body_len)
+/* Registry order is independent of the connection reference. Reconnects
+ * therefore do not move entries between pages. */
+static void handle_snapshot(struct request *request, char *body, size_t body_len, bool managed)
 {
 	struct wclient *client;
-	size_t used;
+	uint64_t before = UINT64_MAX, last = 0;
+	size_t used, count = 0;
+	size_t room = body_len - 64;
 	uint64_t seq;
 
+	if (!line_uint(request, "before", &before, false) || before == 0) {
+		set_reply_error(body, body_len, "invalid_argument", "invalid snapshot cursor");
+		return;
+	}
 	pthread_mutex_lock(&lock);
-	/* The boundary is the last sequence already assigned. Notifications that
-	 * follow carry a strictly greater sequence, so Access can discard only
-	 * events the snapshot supersedes. */
-	seq = next_seq > 0 ? next_seq - 1 : 0;
+	seq = next_seq - 1;
 	used = (size_t)snprintf(body, body_len,
-				 "ok\nseq %llu\nepoch %s\nrevision %llu\nsession_capability 1\n",
-				 (unsigned long long)seq, broker_epoch,
-				 (unsigned long long)applied_revision);
-	for (client = clients; client && used < body_len - 1; client = client->next) {
-		size_t written = snapshot_line(body + used, body_len - used, client, seq);
-
+		"ok\nseq %llu\nepoch %s\nrevision %llu\nsession_capability 1\nmanaged_policy_lease 1\n",
+		(unsigned long long)seq, broker_epoch, (unsigned long long)applied_revision);
+	for (client = clients; client; client = client->next) {
+		size_t written;
+		if (!client->connected || client->registry_id >= before ||
+		    (managed && !client->session_id[0])) {
+			continue;
+		}
+		written = count < 64 ? snapshot_line(body + used, room - used, client, seq) : room;
+		if (written >= room - used) {
+			if (last) {
+				snprintf(body + used, body_len - used, "before %llu\n", (unsigned long long)last);
+			} else {
+				set_reply_error(body, body_len, "unavailable", "snapshot row exceeds reply budget");
+			}
+			break;
+		}
 		used += written;
+		last = client->registry_id;
+		count++;
 	}
 	pthread_mutex_unlock(&lock);
-	return body;
 }
 
 static void handle_ping(struct request *request, char *body, size_t body_len)
 {
 	uint64_t revision = 0;
-	char valid[32];
-	struct wclient *client;
-	time_t deadline;
-
+	char epoch[EPOCH_LEN + 1];
+	if (line_value(request, "epoch", epoch, sizeof(epoch)) && strcmp(epoch, broker_epoch) != 0) {
+		set_reply_error(body, body_len, "unavailable", "broker epoch changed");
+		return;
+	}
 	line_uint(request, "revision", &revision, false);
-	if (!line_value(request, "ttl", valid, sizeof(valid))) {
-		snprintf(valid, sizeof(valid), "%d", cfg.ttl_ms);
-	}
-	deadline = now_ms() + cfg.ttl_ms;
 	pthread_mutex_lock(&lock);
-	policy_fresh_until_ms = deadline;
-	policy_confirmed = true;
-	access_ready = true;
-	for (client = clients; client; client = client->next) {
-		if (client->connected && client->kind != KIND_ACCESS) {
-			client->valid_until_ms = deadline;
-		}
-	}
+	policy_fresh_until_ms = now_ms() + cfg.ttl_ms;
 	if (revision > applied_revision) {
 		applied_revision = revision;
 	}
@@ -1427,7 +1522,9 @@ static void handle_control(const struct mosquitto_evt_control *ed)
 		return;
 	}
 	if (strcmp(op, "snapshot") == 0) {
-		handle_snapshot(body, AUTH_RESPONSE_MAX);
+		handle_snapshot(&request, body, AUTH_RESPONSE_MAX, false);
+	} else if (strcmp(op, "managed_snapshot") == 0) {
+		handle_snapshot(&request, body, AUTH_RESPONSE_MAX, true);
 	} else if (strcmp(op, "ping") == 0) {
 		handle_ping(&request, body, AUTH_RESPONSE_MAX);
 	} else if (strcmp(op, "set") == 0) {
@@ -1439,9 +1536,7 @@ static void handle_control(const struct mosquitto_evt_control *ed)
 	} else if (strcmp(op, "kick") == 0) {
 		handle_kick(&request, body, AUTH_RESPONSE_MAX);
 	} else if (strcmp(op, "end_session") == 0) {
-		handle_end_session(&request, body, AUTH_RESPONSE_MAX, true);
-	} else if (strcmp(op, "session_absent") == 0) {
-		handle_end_session(&request, body, AUTH_RESPONSE_MAX, false);
+		handle_end_session(&request, body, AUTH_RESPONSE_MAX);
 	} else if (strcmp(op, "renew_session") == 0) {
 		handle_renew_session(&request, body, AUTH_RESPONSE_MAX);
 	} else if (strcmp(op, "block set") == 0) {
@@ -1525,13 +1620,9 @@ static struct auth_result *result_parse(const char *client_id, const char *body,
 			result->rc = MOSQ_ERR_AUTH;
 			snprintf(result->error, sizeof(result->error), "%.*s",
 				 (int)strcspn(line + 4, " "), line + 4);
-			/* Access distinguishes a policy projection outage ("unavailable")
-			 * from a credential decision ("unauthorized"). Mosquitto 2.1.4's
-			 * deferred completion collapses every non-success result to
-			 * not-authorized, so this only takes effect if that broker path
-			 * preserves the reason. The synchronous stale-policy gate in
-			 * basic_auth_callback is the path that does reach CONNACK 0x88. */
-			if (line[4] == ' ' && strncmp(line + 5, "unavailable", 11) == 0) {
+			/* Preserve retryable policy failure as server unavailable.
+			 * The broker build also preserves it for deferred CONNECT. */
+			if (line[4] == ' ' && strcmp(line + 5, "unavailable") == 0) {
 				result->rc = MOSQ_ERR_SERVER_UNAVAILABLE;
 			}
 		} else if (strncmp(line, "kind ", 5) == 0) {
@@ -1687,6 +1778,7 @@ static void *worker_main(void *arg)
 			result->username = job->username;
 			job->username = NULL;
 			result->queued_ms = now_ms();
+			result->auth_order = job->auth_order;
 			result->next = completed;
 			completed = result;
 		}
@@ -1841,7 +1933,7 @@ static int basic_auth_callback(int event, void *event_data, void *userdata)
 		}
 		pthread_mutex_lock(&lock);
 		blocked = blocked_principal_active_locked(block_kind, principal_id);
-		stale = policy_confirmed && !policy_fresh_locked();
+		stale = !policy_fresh_locked();
 		pthread_mutex_unlock(&lock);
 		if (blocked) {
 			/* A quota block is not a credential decision. Server-busy maps
@@ -1886,6 +1978,7 @@ static int basic_auth_callback(int event, void *event_data, void *userdata)
 		return MOSQ_ERR_AUTH;
 	}
 	inflight++;
+	job->auth_order = ++auth_order;
 	job->next = NULL;
 	if (jobs_tail) {
 		jobs_tail->next = job;
@@ -1927,7 +2020,7 @@ static void install_policy_locked(struct wclient *client, struct auth_result *re
 	}
 	result->acl_count = 0;
 	client->revision = result->revision;
-	client->valid_until_ms = now_ms() + cfg.ttl_ms;
+	client->managed_policy_until_ms = client->session_id[0] ? now_ms() + cfg.ttl_ms : 0;
 	if (result->revision > applied_revision) {
 		applied_revision = result->revision;
 	}
@@ -1991,22 +2084,23 @@ static int connect_callback(int event, void *event_data, void *userdata)
 		flush_usage_locked(now_ms());
 	}
 	client->handle = ed->client;
+	managed_remove_locked(client);
 	client->conn_id = next_conn_id++;
 	client->usage_in = 0;
 	client->usage_out = 0;
 	client->usage_reported_in = 0;
 	client->usage_reported_out = 0;
 	client->usage_sequence = 0;
+	if (client->registry_id == 0) {
+		client->registry_id = client->conn_id;
+	}
+	client->policy_sequence = 0;
 	client->seq = next_seq++;
 	client->connected = true;
 	client->connected_at_ms = now_ms();
 	install_policy_locked(client, result);
-	if (client->kind != KIND_ACCESS) {
-		time_t deadline = now_ms() + cfg.ttl_ms;
-
-		if (deadline > policy_fresh_until_ms) {
-			policy_fresh_until_ms = deadline;
-		}
+	if (client->session_id[0]) {
+		managed_add_locked(client);
 	}
 	seq = client->seq;
 	publish_event_locked(seq, "connected", client, client->client_id,
@@ -2051,6 +2145,7 @@ static int disconnect_callback(int event, void *event_data, void *userdata)
 		pthread_mutex_unlock(&lock);
 		return MOSQ_ERR_SUCCESS;
 	}
+	managed_remove_locked(client);
 	client->connected = false;
 	client->seq = next_seq++;
 	seq = client->seq;
@@ -2158,7 +2253,8 @@ static int message_in_callback(int event, void *event_data, void *userdata)
 	}
 	if (client->kind != KIND_ACCESS &&
 	    (user_property_present(ed->properties, PROP_CONNECTION) ||
-	     user_property_present(ed->properties, PROP_TARGET))) {
+	     user_property_present(ed->properties, PROP_TARGET) ||
+	     user_property_present(ed->properties, PROP_MANAGED_ORIGIN))) {
 		mosquitto_log_printf(MOSQ_LOG_WARNING, "whalerein: message-in reserved property from %s", client_id);
 		pthread_mutex_unlock(&lock);
 		return MOSQ_ERR_ACL_DENIED;
@@ -2179,9 +2275,30 @@ static int message_in_callback(int event, void *event_data, void *userdata)
 	if (mosquitto_property_add_string_pair(&ed->properties, MQTT_PROP_USER_PROPERTY,
 					       PROP_CONNECTION, ref) != MOSQ_ERR_SUCCESS) {
 		rc = MOSQ_ERR_NOMEM;
+	} else if (client->session_id[0] &&
+		   mosquitto_property_add_string_pair(&ed->properties, MQTT_PROP_USER_PROPERTY,
+						     PROP_MANAGED_ORIGIN, ref) != MOSQ_ERR_SUCCESS) {
+		rc = MOSQ_ERR_NOMEM;
 	}
 	pthread_mutex_unlock(&lock);
 	return rc;
+}
+
+/* Revalidate the original managed publisher after broker queueing. */
+static bool managed_origin_allowed_locked(const mosquitto_property *properties, const char *topic)
+{
+	char ref[CONN_REF_LEN];
+	struct wclient *source;
+
+	if (!user_property_value(properties, PROP_MANAGED_ORIGIN, ref, sizeof(ref))) {
+		return true;
+	}
+	if (strlen(ref) <= EPOCH_LEN + 1 || ref[EPOCH_LEN] != ':') {
+		return false;
+	}
+	source = managed_find_locked(strtoull(ref + EPOCH_LEN + 1, NULL, 10));
+	return source && source->connected && same_connection(source, ref) &&
+	       acl_decide_locked(source, ACL_WRITE, topic) == MOSQ_ERR_SUCCESS;
 }
 
 /* Re-check the receiving connection and its current policy at the final
@@ -2211,7 +2328,8 @@ static int message_out_callback(int event, void *event_data, void *userdata)
 		pthread_mutex_unlock(&lock);
 		return MOSQ_ERR_ACL_DENIED;
 	}
-	if (acl_decide_locked(client, ACL_READ, ed->topic) != MOSQ_ERR_SUCCESS) {
+	if (acl_decide_locked(client, ACL_READ, ed->topic) != MOSQ_ERR_SUCCESS ||
+	    !managed_origin_allowed_locked(ed->properties, ed->topic)) {
 		pthread_mutex_unlock(&lock);
 		return MOSQ_ERR_ACL_DENIED;
 	}
@@ -2260,7 +2378,8 @@ static void close_expired_session_clients(int64_t now)
 	}
 	for (client = clients; client && count < 256; client = client->next) {
 		if (client->connected && client->session_id[0] &&
-		    !session_valid_locked(client->session_id, client->session_deadline_ms)) {
+		    (client->managed_policy_until_ms <= now ||
+		     !session_valid_locked(client->session_id, client->session_deadline_ms))) {
 			snprintf(clients_to_close[count++], sizeof(clients_to_close[0]), "%s", client->client_id);
 		}
 	}
@@ -2309,6 +2428,13 @@ static int tick_callback(int event, void *event_data, void *userdata)
 
 			if (result->completed_auth) {
 				continue;
+			}
+			struct session_fence *fence = result->session_id[0] ?
+				session_fence_locked(result->session_id) : NULL;
+			if (rc == MOSQ_ERR_SUCCESS && result->kind != KIND_ACCESS &&
+			    (!policy_fresh_locked() ||
+			     (fence && !fence->terminal && result->auth_order <= fence->auth_through))) {
+				rc = MOSQ_ERR_SERVER_UNAVAILABLE;
 			}
 			if (rc == MOSQ_ERR_SUCCESS && (!result->ready || result->kind == KIND_NONE ||
 			    !session_valid_locked(result->session_id, result->session_deadline_ms) ||
@@ -2475,7 +2601,7 @@ int mosquitto_plugin_init(mosquitto_plugin_id_t *identifier, void **user_data,
 		return MOSQ_ERR_INVAL;
 	}
 	sock_timeout_ms = cfg.timeout_ms;
-	policy_fresh_until_ms = now_ms() + cfg.ttl_ms;
+	policy_fresh_until_ms = 0;
 	generate_broker_epoch();
 
 	rc = mosquitto_callback_register(mosq_pid, MOSQ_EVT_BASIC_AUTH, basic_auth_callback, NULL, NULL);

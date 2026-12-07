@@ -214,6 +214,16 @@ impl PagedHistory {
                 .await;
         };
         let replaced = repair.is_none();
+        let trailing = if replaced && self.established && !self.invalidated {
+            let previous = self.recent.as_ref().and_then(|page| page.batch.as_ref());
+            let next = recent.batch.as_ref();
+            match (previous, next) {
+                (Some(previous), Some(next)) => overlapping_tail(previous, next),
+                _ => &[],
+            }
+        } else {
+            &[]
+        };
         if let Some(repair) = repair {
             self.apply_repair(core, conversation, repair, sink).await?;
         }
@@ -221,9 +231,11 @@ impl PagedHistory {
             conversation.clear_history_projection();
             self.seen.clear();
         }
-        for row in &page.messages {
+        let visible_prefix = page.messages.len() - trailing.len();
+        for row in &page.messages[..visible_prefix] {
             conversation.mark_delivered_id(&row.message_id);
         }
+        publish_changes(conversation, trailing, sink).await?;
         self.position = Some(Position {
             projection: recent.projection_id.clone(),
             cursor: recent.cut_cursor.clone(),
@@ -350,19 +362,7 @@ impl PagedHistory {
             );
             self.persist(core);
         }
-        for change in &batch.changes {
-            if let Some(update) = conversation.committed_once(change)? {
-                if !sink.emit(&update).await {
-                    break;
-                }
-            }
-            for activity in conversation.take_activity_updates() {
-                if !sink.emit(&activity).await {
-                    break;
-                }
-            }
-        }
-        Ok(())
+        publish_changes(conversation, &batch.changes, sink).await
     }
 
     fn persist(&self, core: &Core) {
@@ -378,6 +378,63 @@ impl PagedHistory {
                 .record_stage("core", "recent_history_cache", "failed", error.code());
         }
     }
+}
+
+/// A replacement can recover missed output only when it contains the old
+/// committed tail in the same projection. A matching multi-message overlap
+/// also establishes the order of that tail. An unanchored replacement is
+/// still useful as history but must not become new CLI output.
+fn overlapping_tail<'a>(previous: &HistoryBatch, next: &'a HistoryBatch) -> &'a [MessageUpsert] {
+    if previous.projection_id != next.projection_id {
+        return &[];
+    }
+    let Some(anchor) = previous.changes.last().map(message_id) else {
+        return &[];
+    };
+    let Some(end) = next
+        .changes
+        .iter()
+        .position(|entry| message_id(entry) == anchor)
+    else {
+        return &[];
+    };
+    let overlap = previous.changes.len().min(end + 1);
+    let earlier = &previous.changes[previous.changes.len() - overlap..];
+    let current = &next.changes[end + 1 - overlap..=end];
+    let tail = &next.changes[end + 1..];
+    let previous_ids: HashSet<_> = previous.changes.iter().map(message_id).collect();
+    if earlier
+        .iter()
+        .map(message_id)
+        .eq(current.iter().map(message_id))
+        && tail
+            .iter()
+            .all(|entry| !previous_ids.contains(message_id(entry)))
+    {
+        tail
+    } else {
+        &[]
+    }
+}
+
+async fn publish_changes(
+    conversation: &mut Conversation,
+    changes: &[MessageUpsert],
+    sink: &mut EventSink<'_>,
+) -> CoreResult<()> {
+    for change in changes {
+        if let Some(update) = conversation.committed_once(change)? {
+            if !sink.emit(&update).await {
+                return Ok(());
+            }
+        }
+        for activity in conversation.take_activity_updates() {
+            if !sink.emit(&activity).await {
+                return Ok(());
+            }
+        }
+    }
+    Ok(())
 }
 
 fn fold_recent(recent: &mut WirePage, incoming: &HistoryBatch, count: u32, budget: u32) {

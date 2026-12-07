@@ -363,6 +363,34 @@ fn invalid_frames_and_message_content_fail_closed() {
     assert!(state.committed(&invalid).is_err());
 }
 #[test]
+fn identical_native_settlement_advances_the_attempt_without_reprinting() {
+    let mut fold = Conversation::default();
+    fold.reset("epoch");
+    fold.live(&frame(1, Payload::Started(AttemptStarted {})))
+        .unwrap();
+    fold.live(&delta(2, WireBlockKind::Text, "x")).unwrap();
+    assert!(fold
+        .live(&reset(3, WireBlockKind::Text, "x"))
+        .unwrap()
+        .is_none());
+    let next = fold.live(&delta(4, WireBlockKind::Text, "y")).unwrap();
+    assert!(matches!(
+        next,
+        Some(ViewUpdate::Preview {
+            incomplete: false,
+            ..
+        })
+    ));
+    assert!(matches!(
+        fold.committed(&message()).unwrap(),
+        ViewUpdate::Message {
+            preview_prefix: Some(PreviewPrefix { text_bytes: 2, .. }),
+            ..
+        }
+    ));
+}
+
+#[test]
 fn block_level_resets_keep_other_blocks_and_the_commit_prefix() {
     fn block_frame(seq: u64, block: &str, kind: BlockKind, text: &str, replace: bool) -> LiveFrame {
         let payload = if replace {

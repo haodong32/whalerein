@@ -141,7 +141,7 @@ func TestCloudDevicePairingValidatesScopeBeforeNoise(t *testing.T) {
 		!bytes.Equal(scope.DeviceKey, a.DevicePublicKeys[0]) {
 		t.Fatal("Noise scope lost identity bindings")
 	}
-	if _, err := h.data.DisableEnrollment(ctx, req.HostId, issued); err != nil {
+	if _, err := h.data.DisableEnrollmentWithTarget(ctx, req.HostId, "", nil, issued); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := h.service.PairDevice(ctx, a, claim); !errors.Is(err, ErrEnrollmentDisabled) {

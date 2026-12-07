@@ -1,5 +1,7 @@
 //! Live Codex App Server connection and thread/turn/item mapping.
 
+mod shared_history;
+
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicI64, Ordering};
@@ -20,10 +22,10 @@ use crate::identity::now_unix_ms;
 use crate::protocol::{
     method, notification, AgentMessageDeltaParams, CommandApprovalParams, ErrorNotificationParams,
     FileChangeApprovalParams, InitializeResult, ItemNotificationParams, JsonId, ModelListResult,
-    NativeItem, NativeQuestion, NativeThread, ServerRequestResolvedParams, ThreadForkResult,
-    ThreadListResult, ThreadLoadedListResult, ThreadNameUpdatedParams, ThreadReadResult,
-    ThreadResumeResult, ThreadStartedParams, ThreadStatusChangedParams, ToolUserInputParams,
-    TurnNotificationParams, TurnStartResult, TurnSteerResult, TurnsListResult, UserInput,
+    NativeItem, NativeQuestion, NativeThread, ServerRequestResolvedParams, ThreadListResult,
+    ThreadLoadedListResult, ThreadMutationResult, ThreadNameUpdatedParams, ThreadReadResult,
+    ThreadStartedParams, ThreadStatusChangedParams, ToolUserInputParams, TurnNotificationParams,
+    TurnStartResult, TurnSteerResult, TurnsListResult, UserInput,
 };
 use crate::rpc::{RpcClient, RpcFailure, ServerRequest};
 use crate::types::{
@@ -329,6 +331,8 @@ impl CodexConnection {
             session: NativeSessionId(thread_id.to_string()),
             from: None,
             messages: vec![HistoryMessage {
+                origin_attempt: None,
+                authored_at_unix_ms: 0,
                 message_id: format!("notice-{now}"),
                 role: "notice".into(),
                 blocks: vec![whalerein_hub::HistoryBlock::Notice(crate::NoticeContent {
@@ -574,6 +578,8 @@ impl CodexConnection {
             session: NativeSessionId(thread.to_string()),
             from: None,
             messages: vec![whalerein_hub::HistoryMessage {
+                origin_attempt: None,
+                authored_at_unix_ms: 0,
                 message_id: format!("tool-start-{id}"),
                 role: "tool".into(),
                 blocks: vec![whalerein_hub::HistoryBlock::ToolActivity(
@@ -803,7 +809,7 @@ impl CodexConnection {
             .map_err(failure_to_error)?;
         match result {
             Ok(value) => {
-                let resume: ThreadResumeResult = serde_json::from_value(value)
+                let resume: ThreadMutationResult = serde_json::from_value(value)
                     .map_err(|error| AdapterError::Protocol(error.to_string()))?;
                 let summary = self.summarize(&resume.thread);
                 self.cache_thread(&resume.thread, summary).await;
@@ -966,6 +972,7 @@ impl crate::AgentConnection for CodexConnection {
             Err(error) => {
                 if error.message.contains("not materialized") {
                     return Ok(HistoryPage {
+                        head_cursor: None,
                         messages: Vec::new(),
                         next_cursor: None,
                         complete: true,
@@ -977,6 +984,24 @@ impl crate::AgentConnection for CodexConnection {
                 Err(rpc_reject_to_error(error))
             }
         }
+    }
+
+    async fn read_history_at(
+        &self,
+        session: &NativeSessionId,
+        cursor: Option<HistoryCursor>,
+        cut: Option<HistoryCursor>,
+        limit: usize,
+    ) -> Result<HistoryPage, AdapterError> {
+        if self.config.read_only
+            && [cut.as_ref(), cursor.as_ref()]
+                .into_iter()
+                .flatten()
+                .any(shared_history::is_position)
+        {
+            return shared_history::history(&self.rpc, session, cursor.as_ref(), cut, limit).await;
+        }
+        self.read_history(session, cursor, limit).await
     }
 
     async fn read_state(&self, session: &NativeSessionId) -> Result<RuntimeState, AdapterError> {
@@ -998,6 +1023,7 @@ impl crate::AgentConnection for CodexConnection {
                 .and_then(|meta| meta.model.as_ref())
                 .map(|model| format!("{}/{model}", crate::PRODUCT_KEY)),
             selected_effort: meta.and_then(|meta| meta.effort.clone()),
+            model_read: None,
         })
     }
 
@@ -1012,31 +1038,17 @@ impl crate::AgentConnection for CodexConnection {
         {
             return Err(AdapterError::Unsupported);
         }
+        if self.config.read_only {
+            return shared_history::watch(Arc::clone(&self.rpc), session.clone()).await;
+        }
         let mut receiver = self.state.events.subscribe();
-        let resume = self
+        let _ = self
             .rpc
             .request(
                 method::THREAD_RESUME,
                 json!({"threadId": session.0, "excludeTurns": true}),
             )
             .await;
-        if self.config.read_only {
-            // This connection observes a thread owned by the same server.
-            // Report a failed subscription instead of acknowledging a watch
-            // that cannot receive any events.
-            let value = resume
-                .map_err(failure_to_error)?
-                .map_err(rpc_reject_to_error)?;
-            let response: ThreadResumeResult = serde_json::from_value(value)
-                .map_err(|error| AdapterError::Protocol(error.to_string()))?;
-            if response.thread.id != session.0 {
-                return Err(AdapterError::Protocol(
-                    "resume returned another thread".into(),
-                ));
-            }
-            let summary = self.summarize(&response.thread);
-            self.cache_thread(&response.thread, summary).await;
-        }
         let (sender, events) = mpsc::channel(256);
         let session = session.clone();
         tokio::spawn(async move {
@@ -1067,14 +1079,17 @@ impl crate::AgentConnection for CodexConnection {
                 }
             }
         });
-        Ok(WatchStream { events })
+        Ok(WatchStream {
+            baseline: None,
+            events,
+        })
     }
 
     async fn create_session(
         &self,
         request: whalerein_hub::CreateRequest,
     ) -> Result<whalerein_hub::CreatedSession, AdapterError> {
-        if self.config.read_only {
+        if self.config.read_only || request.preferred_session.is_some() {
             return Err(AdapterError::Unsupported);
         }
         let mut params = json!({});
@@ -1091,7 +1106,7 @@ impl crate::AgentConnection for CodexConnection {
             .map_err(failure_to_error)?;
         match result {
             Ok(value) => {
-                let start: ThreadResumeResult = serde_json::from_value(value)
+                let start: ThreadMutationResult = serde_json::from_value(value)
                     .map_err(|error| AdapterError::Protocol(error.to_string()))?;
                 if start.thread.id.is_empty() {
                     return Err(AdapterError::Protocol(
@@ -1111,6 +1126,7 @@ impl crate::AgentConnection for CodexConnection {
                 Ok(whalerein_hub::CreatedSession {
                     native_id: NativeSessionId(start.thread.id),
                     title,
+                    warning: None,
                 })
             }
             Err(error) => Err(AdapterError::Protocol(error.message)),
@@ -1124,6 +1140,7 @@ impl crate::AgentConnection for CodexConnection {
                 name: "Codex".into(),
                 models: self.catalog().await?,
             }],
+            ..Default::default()
         })
     }
 
@@ -1166,7 +1183,17 @@ impl crate::AgentConnection for CodexConnection {
                             "input": [{"type": "text", "text": text}],
                         }),
                     ),
-                    TurnInput::WithImages { text, images } => {
+                    TurnInput::Deliver {
+                        mode: whalerein_hub::DeliveryMode::Steer,
+                        ..
+                    } => {
+                        return Ok(rejected(
+                            RejectCode::Unsupported,
+                            "steering requires a native turn target",
+                        ));
+                    }
+                    TurnInput::WithImages { text, images }
+                    | TurnInput::Deliver { text, images, .. } => {
                         use base64::Engine as _;
                         let mut input = vec![serde_json::json!({"type": "text", "text": text})];
                         for image in images {
@@ -1271,18 +1298,15 @@ impl crate::AgentConnection for CodexConnection {
                 }
             }
             NativeCommand::Fork { session, from_turn } => {
-                let mut params = json!({"threadId": session.0});
-                if let Some(turn) = from_turn {
-                    // The pinned schema has no "from turn" fork boundary; a
-                    // requested boundary is reported as unsupported rather
-                    // than silently forking at the head.
-                    let _ = turn;
+                // The pinned schema cannot represent a "from turn" boundary.
+                // Reject it before dispatch to avoid silently forking at the head.
+                if from_turn.is_some() {
                     return Ok(rejected(
                         RejectCode::Unsupported,
                         "app-server 0.130.0 forks at the persisted head only",
                     ));
                 }
-                params["excludeTurns"] = json!(false);
+                let params = json!({"threadId": session.0, "excludeTurns": false});
                 let result = self
                     .rpc
                     .request(method::THREAD_FORK, params)
@@ -1298,7 +1322,7 @@ impl crate::AgentConnection for CodexConnection {
                 };
                 match result {
                     Ok(value) => {
-                        let response: ThreadForkResult = serde_json::from_value(value)
+                        let response: ThreadMutationResult = serde_json::from_value(value)
                             .map_err(|error| AdapterError::Protocol(error.to_string()))?;
                         if response.thread.id == session.0 {
                             return Ok(rejected(
@@ -1366,7 +1390,7 @@ impl crate::AgentConnection for CodexConnection {
                 };
                 match result {
                     Ok(value) => {
-                        let response: ThreadResumeResult = serde_json::from_value(value)
+                        let response: ThreadMutationResult = serde_json::from_value(value)
                             .map_err(|error| AdapterError::Protocol(error.to_string()))?;
                         if response.model == model {
                             self.cache_selection(&session.0, Some(model.to_owned()), None)
@@ -1492,6 +1516,7 @@ impl CodexConnection {
             .to_vec();
         let next = (end < total).then(|| HistoryCursor(format!("read:{end}")));
         Ok(HistoryPage {
+            head_cursor: None,
             messages: page_messages,
             complete: next.is_none(),
             next_cursor: next,
@@ -1510,6 +1535,7 @@ fn history_page(page: TurnsListResult) -> HistoryPage {
     }
     let next_cursor = page.next_cursor.map(HistoryCursor);
     HistoryPage {
+        head_cursor: None,
         messages,
         complete: next_cursor.is_none(),
         next_cursor,
@@ -1528,6 +1554,8 @@ fn item_to_message(item: &NativeItem) -> Option<HistoryMessage> {
                 .collect::<Vec<_>>()
                 .join("\n");
             Some(HistoryMessage {
+                origin_attempt: None,
+                authored_at_unix_ms: 0,
                 message_id: id.clone(),
                 role: "user".into(),
                 blocks: vec![whalerein_hub::HistoryBlock::Text { text: text.clone() }],
@@ -1535,6 +1563,8 @@ fn item_to_message(item: &NativeItem) -> Option<HistoryMessage> {
             })
         }
         NativeItem::AgentMessage { id, text } => Some(HistoryMessage {
+            origin_attempt: None,
+            authored_at_unix_ms: 0,
             message_id: id.clone(),
             role: "assistant".into(),
             blocks: vec![whalerein_hub::HistoryBlock::Text { text: text.clone() }],
@@ -1550,6 +1580,8 @@ fn item_to_message(item: &NativeItem) -> Option<HistoryMessage> {
                 .filter(|output| !output.is_empty())
                 .unwrap_or_else(|| command.clone());
             Some(HistoryMessage {
+                origin_attempt: None,
+                authored_at_unix_ms: 0,
                 message_id: id.clone(),
                 role: "tool".into(),
                 blocks: vec![whalerein_hub::HistoryBlock::ToolActivity(
@@ -1571,6 +1603,8 @@ fn item_to_message(item: &NativeItem) -> Option<HistoryMessage> {
             })
         }
         NativeItem::Plan { id, text } => Some(HistoryMessage {
+            origin_attempt: None,
+            authored_at_unix_ms: 0,
             message_id: id.clone(),
             role: "assistant".into(),
             blocks: vec![whalerein_hub::HistoryBlock::Text { text: text.clone() }],
@@ -1582,6 +1616,8 @@ fn item_to_message(item: &NativeItem) -> Option<HistoryMessage> {
                 return None;
             }
             Some(HistoryMessage {
+                origin_attempt: None,
+                authored_at_unix_ms: 0,
                 message_id: id.clone(),
                 role: "assistant".into(),
                 blocks: vec![whalerein_hub::HistoryBlock::Reasoning { text: text.clone() }],
@@ -1893,6 +1929,8 @@ mod tests {
                 session: target.clone(),
                 from: None,
                 messages: vec![HistoryMessage {
+                    origin_attempt: None,
+                    authored_at_unix_ms: 0,
                     message_id: "m".into(),
                     role: "user".into(),
                     text: "t".into(),

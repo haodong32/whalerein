@@ -527,8 +527,7 @@ impl AccessClient {
     }
 
     /// Prove possession of the App-session key, bound to the exact Noise
-    /// transcript, and let Access relay it to the Host. A missing proof key
-    /// (legacy/iOS/Android sessions) is a no-op until those flows mint one.
+    /// transcript, and let Access relay it to the Host.
     pub async fn submit_session_proof(
         &self,
         host_id: &str,

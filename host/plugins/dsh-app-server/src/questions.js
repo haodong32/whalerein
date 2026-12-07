@@ -6,29 +6,36 @@ import {
   callSignal, cursorFor, fingerprint, readCursor, requiredString, sessionIdOf,
 } from './session-values.js'
 
-function validateAnswer(questions, value) {
+const INLINE_DETAIL_BYTES = 2 * 1024 * 1024
+const DETAIL_CHUNK_BYTES = 4 * 1024 * 1024
+
+function validateAnswer(questions, value, preserveNativeSelection) {
   const answers = value?.answers
   if (!Array.isArray(answers) || answers.length !== questions.length) {
     throw rpcError(ERROR.INVALID_PARAMS, 'answer must cover every question')
   }
-  const decoded = new Map()
-  for (const answer of answers) {
-    if (!answer || typeof answer.id !== 'string' || decoded.has(answer.id) ||
-        !Array.isArray(answer.selected) || !answer.selected.every(label => typeof label === 'string') ||
-        (answer.custom !== undefined && typeof answer.custom !== 'string')) {
-      throw rpcError(ERROR.INVALID_PARAMS, 'invalid question answer')
-    }
-    decoded.set(answer.id, answer)
-  }
+  const byId = new Map(questions.map(question => [question.id, question]))
+  const seen = new Set()
+  // Native consumers receive the submitted batch and label order unchanged.
   return {
-    answers: questions.map(question => {
-      const answer = decoded.get(question.id)
+    answers: answers.map(answer => {
+      const question = byId.get(answer?.id)
+      if (!question || typeof answer.id !== 'string' || seen.has(answer.id) ||
+          !Array.isArray(answer.selected) || !answer.selected.every(label => typeof label === 'string') ||
+          (answer.custom !== undefined && typeof answer.custom !== 'string')) {
+        throw rpcError(ERROR.INVALID_PARAMS, 'invalid question answer')
+      }
+      seen.add(answer.id)
       const offered = new Set((question.options ?? []).map(option => option.label))
-      if (!answer || new Set(answer.selected).size !== answer.selected.length ||
-          (question.multiSelect !== true && answer.selected.length > 1) ||
-          answer.selected.some(label => !offered.has(label)) ||
-          (question.intent?.kind === 'approval' &&
-            (answer.selected.length !== 1 || answer.custom !== undefined))) {
+      const approval = question.intent?.kind === 'approval'
+      const invalidSelection = new Set(answer.selected).size !== answer.selected.length ||
+        (question.multiSelect !== true && answer.selected.length > 1) ||
+        answer.selected.some(label => !offered.has(label))
+      // The Host retains the native provider's selection semantics for
+      // ordinary questions. Approval decisions still require one offered
+      // label and must never substitute free text for an explicit choice.
+      if (((!preserveNativeSelection || approval) && invalidSelection) ||
+          (approval && (answer.selected.length !== 1 || answer.custom !== undefined))) {
         throw rpcError(ERROR.INVALID_PARAMS, 'invalid question selection')
       }
       return { id: answer.id, selected: answer.selected, ...(answer.custom === undefined ? {} : { custom: answer.custom }) }
@@ -53,9 +60,14 @@ export function createQuestions(ctx, controller) {
   }
 
   const open = new Map()
+  const timedOut = new WeakMap()
+  const inventories = new Map()
+  const pendingAnswers = new WeakMap()
   const owners = new WeakMap()
+  let nextOwnerVersion = 1
   const epoch = randomUUID()
   let closed = false
+  let nextOrder = 0
 
   function isRoot(agent) {
     return Boolean(agent && agents.get(agent.id) === agent && agents.roots().includes(agent))
@@ -63,7 +75,10 @@ export function createQuestions(ctx, controller) {
 
   function ownerId(agent) {
     if (!isRoot(agent)) return null
-    if (!owners.has(agent)) owners.set(agent, randomUUID())
+    if (!owners.has(agent)) {
+      owners.set(agent, { guard: randomUUID(), version: nextOwnerVersion })
+      nextOwnerVersion += 2
+    }
     return owners.get(agent)
   }
 
@@ -77,13 +92,19 @@ export function createQuestions(ctx, controller) {
       question_id: questionId,
       session_id: sessionId,
       call_id: callId,
+      source_epoch: epoch,
+      answerable: owner !== null && state !== 'reply_queued',
       guard: fingerprint([epoch, questionId, state, questions, owner]),
-      version: 1,
+      // A continued question retains its public ID across native root
+      // replacement. Reserve both phases before allocating the next owner.
+      version: (owner?.version ?? 1) + Number(state === 'reply_queued'),
       state,
       questions,
     }
   }
 
+  // Keep the local provider active while a remote client may answer. Removing
+  // the plugin detaches the broker and lets the original local request continue.
   const dispose = ctx.on('user-questions/request', async (request, next) => {
     if (closed || !isRoot(request?.agent) || request.signal?.aborted || !Array.isArray(request.questions)) return next()
     const agent = request.agent
@@ -99,6 +120,7 @@ export function createQuestions(ctx, controller) {
     request.signal = signal ? AbortSignal.any([signal, local.signal]) : local.signal
     const record = {
       agent, session, signal, timed: request.wait?.timed === true,
+      order: ++nextOrder,
       item: item(sessionId, callId, 'open', request.questions, id, id),
       remote, stop, completion, busy: false,
     }
@@ -116,6 +138,16 @@ export function createQuestions(ctx, controller) {
       if (result.kind === 'detach') return await runLocal
       if (result.error) throw result.error
       return result.answer
+    } catch (error) {
+      const reason = signal?.aborted ? signal.reason : error
+      if (record.timed && reason?.code === 'ASK_TIMED_OUT') {
+        // The foreground handle retires on timeout, but the same native call
+        // keeps its position when the durable projection makes it continuable.
+        let positions = timedOut.get(session)
+        if (!positions) timedOut.set(session, positions = new Map())
+        positions.set(callId, record.order)
+      }
+      throw error
     } finally {
       open.delete(id)
       signal?.removeEventListener('abort', abort)
@@ -132,22 +164,64 @@ export function createQuestions(ctx, controller) {
     return value.values.userQuestions
   }
 
-  async function listSession(sessionId, signal) {
+  async function listSession(sessionId, signal, normalizeAdmission = false, onlyId) {
+    const previousSession = agents.get(sessionId)?.session
+    const observedTimeouts = new Map(timedOut.get(previousSession))
     const view = await projected(sessionId, signal)
     const captures = [...open.values()].filter(record => record.item.session_id === sessionId && owns(record))
-    const owner = ownerId(agents.get(sessionId))
-    const items = captures.map(record => record.item)
-    const calls = new Set(items.map(item => item.call_id))
+    const agent = agents.get(sessionId)
+    const owner = ownerId(agent)
+    const positions = timedOut.get(agent?.session)
+    if (positions && agent.session === previousSession) {
+      const activeCalls = new Set(view.active.map(question => question.callId))
+      for (const [callId, order] of observedTimeouts) {
+        if (!activeCalls.has(callId) && positions.get(callId) === order) positions.delete(callId)
+      }
+    }
+    const queued = normalizeAdmission && owner !== null
+      ? new Set([...agent.inbox.nextTurn, ...agent.inbox.nextStep]
+        .filter(message => message.source?.kind === 'user-question-reply')
+        .map(message => message.source.callId))
+      : new Set()
+    const entries = captures
+      .filter(record => onlyId === undefined || record.item.question_id === onlyId)
+      .map(record => ({ order: record.order, value: record.item }))
+    const calls = new Set(captures.map(record => record.item.call_id))
+    // Projection order is already stable. Calls carried into this runtime
+    // have no capture position and precede fresh local captures.
+    let order = 0
     for (const question of view.active) {
       if (calls.has(question.callId)) continue
       if (question.state === 'continued') {
-        items.push(item(sessionId, question.callId, question.state, question.questions, owner))
+        order = Math.max(order, positions?.get(question.callId) ?? 0)
+        const id = cursorFor(['continued', sessionId, question.callId])
+        if (onlyId !== undefined && id !== onlyId) continue
+        const state = queued.has(question.callId) ? 'reply_queued' : question.state
+        entries.push({ order, value: item(sessionId, question.callId, state, question.questions, owner, id) })
       }
     }
-    return items
+    return entries.sort((left, right) => left.order - right.order).map(entry => entry.value)
+  }
+
+  // An observation stamp tracks the collection. Answer guards still bind
+  // each batch to its live native owner. Retiring an idle collection entry
+  // gives its next observation a new epoch so revisions cannot go backwards.
+  function stamp(sessionId, items) {
+    const signature = fingerprint(items.map(item => [item.question_id, item.guard, item.answerable]))
+    const previous = inventories.get(sessionId)
+    const current = previous ?? { epoch: randomUUID(), revision: 0, signature: null }
+    if (current.signature !== signature) {
+      current.revision++
+      current.signature = signature
+    }
+    inventories.delete(sessionId)
+    inventories.set(sessionId, current)
+    if (inventories.size > 512) inventories.delete(inventories.keys().next().value)
+    return { observation_epoch: current.epoch, revision: current.revision }
   }
 
   async function list(params, client) {
+    const normalizeAdmission = params.normalize_admission === true
     let sessionIds
     if (params.session_id !== undefined) {
       sessionIds = [sessionIdOf(params)]
@@ -159,46 +233,133 @@ export function createQuestions(ctx, controller) {
     const items = []
     for (const sessionId of new Set(sessionIds)) {
       try {
-        items.push(...await listSession(sessionId, client.signal))
+        items.push(...await listSession(sessionId, client.signal, normalizeAdmission))
       } catch (error) {
         if (error?.code === ERROR.NOT_FOUND && params.session_id !== undefined) throw error
         return { availability: 'unavailable', items }
       }
     }
-    return { availability: 'available', items }
+    const observed = stamp(JSON.stringify([params.session_id ?? null, normalizeAdmission]), items)
+    return {
+      availability: 'available',
+      items: params.defer_content === true ? deferContent(items) : items,
+      stamp: observed,
+    }
+  }
+
+  // Chunk only the detail. The ordered inventory and its stamp remain one
+  // observation, even when the fields would exceed the local RPC frame.
+  function deferContent(items) {
+    let remaining = INLINE_DETAIL_BYTES
+    return items.map(item => {
+      const { questions, ...summary } = item
+      const bytes = Buffer.byteLength(JSON.stringify(questions))
+      if (bytes <= remaining) {
+        remaining -= bytes
+        return item
+      }
+      return {
+        ...summary,
+        content: {
+          serialized_bytes: bytes,
+          // Only count bytes guaranteed to appear in the remote protobuf.
+          minimum_wire_bytes: questions.reduce((sum, question) =>
+            sum + Buffer.byteLength(question.question), 0),
+        },
+      }
+    })
+  }
+
+  async function content(params, client) {
+    const sessionId = sessionIdOf(params)
+    const id = requiredString(params.question_id, 'question_id')
+    const guard = requiredString(params.guard, 'guard')
+    const offset = params.offset
+    if (!Number.isSafeInteger(offset) || offset < 0) {
+      throw rpcError(ERROR.INVALID_PARAMS, 'invalid question content offset')
+    }
+    // Recheck the exact native guard on each chunk. An answer or owner
+    // replacement must never splice detail from two source observations.
+    const [current] = await listSession(sessionId, client.signal, true, id)
+    if (!current || current.guard !== guard) {
+      throw rpcError(ERROR.GUARD_MISMATCH, 'question guard changed')
+    }
+    const bytes = Buffer.from(JSON.stringify(current.questions))
+    if (offset >= bytes.length) throw rpcError(ERROR.INVALID_PARAMS, 'invalid question content offset')
+    return {
+      offset,
+      serialized_bytes: bytes.length,
+      data_base64: bytes.subarray(offset, offset + DETAIL_CHUNK_BYTES).toString('base64'),
+    }
+  }
+
+  function answerToken(params) {
+    const token = requiredString(params.answer_id, 'answer_id')
+    if (Buffer.byteLength(token) > 128) throw rpcError(ERROR.INVALID_PARAMS, 'answer id is too long')
+    return token
+  }
+
+  function abortAnswer(params, client) {
+    const token = answerToken(params)
+    const controller = pendingAnswers.get(client)?.get(token)
+    if (!controller || controller.signal.aborted) return { outcome: 'not_pending' }
+    controller.abort()
+    return { outcome: 'cancelled' }
   }
 
   async function resolve(params, client, cancel) {
     const id = requiredString(params.question_id, 'question_id')
     const guard = requiredString(params.guard, 'guard')
+    if (params.admission_receipt !== undefined && typeof params.admission_receipt !== 'boolean') {
+      throw rpcError(ERROR.INVALID_PARAMS, 'invalid admission receipt preference')
+    }
+    const preserveNativeSelection = params.preserve_native_selection === true
     const record = open.get(id)
     if (record) {
       if (!owns(record) || record.busy) return { outcome: 'already_resolved' }
       if (guard !== record.item.guard) throw rpcError(ERROR.GUARD_MISMATCH, 'question guard changed')
-      const answer = cancel ? null : validateAnswer(record.item.questions, params.answer)
+      const answer = cancel ? null : validateAnswer(record.item.questions, params.answer, preserveNativeSelection)
       const claim = new AbortController()
+      const token = params.answer_id === undefined || cancel ? null : answerToken(params)
+      let pending = pendingAnswers.get(client)
+      if (token !== null) {
+        if (!pending) pendingAnswers.set(client, pending = new Map())
+        if (pending.has(token)) throw rpcError(ERROR.GUARD_MISMATCH, 'answer id is already in use')
+        pending.set(token, claim)
+      }
       const signal = callSignal(client, claim)
       let iterator
+      let previousSettlements = 0
       record.busy = true
       try {
         if (record.timed) {
           iterator = service.attachWait(record.agent, record.item.call_id, signal)
-          if ((await iterator.next()).done) return { outcome: 'already_resolved' }
+          const frame = await iterator.next()
+          signal.throwIfAborted()
+          if (frame.done) return { outcome: 'already_resolved' }
+          if (!cancel) {
+            previousSettlements = await settledCount(record.item.session_id, record.item.call_id, signal)
+          }
         }
         signal.throwIfAborted()
         if (open.get(id) !== record || !owns(record)) return { outcome: 'already_resolved' }
+        if (token !== null) pending.delete(token)
         record.remote.resolve(cancel
           ? { kind: 'remote', error: nativeCancellation() }
           : { kind: 'remote', answer })
         if (await record.completion.promise !== 'remote') return { outcome: 'already_resolved' }
       } finally {
         claim.abort()
-        await iterator?.return?.()
-        record.busy = false
+        try {
+          await iterator?.return?.()
+        } finally {
+          record.busy = false
+          if (token !== null && pending.get(token) === claim) pending.delete(token)
+        }
       }
       if (cancel) return { outcome: 'cancelled' }
       if (!record.timed) return { outcome: 'confirmed' }
-      return verifyAnswer(record.item.session_id, record.item.call_id, answer, client.signal)
+      return verifyAnswer(record.item.session_id, record.item.call_id, answer, previousSettlements, client.signal)
     }
 
     let key
@@ -211,7 +372,9 @@ export function createQuestions(ctx, controller) {
     if (kind !== 'continued' || typeof sessionId !== 'string' || typeof callId !== 'string') {
       throw rpcError(ERROR.INVALID_PARAMS, 'invalid question id')
     }
-    const current = (await listSession(sessionId, client.signal)).find(item => item.question_id === id)
+    const admissionOnly = params.admission_receipt === true
+    const previousSettlements = cancel || admissionOnly ? 0 : await settledCount(sessionId, callId, client.signal)
+    const [current] = await listSession(sessionId, client.signal, false, id)
     if (!current) return { outcome: 'already_resolved' }
     if (guard !== current.guard) throw rpcError(ERROR.GUARD_MISMATCH, 'question guard changed')
     if (cancel) throw rpcError(ERROR.UNSUPPORTED_CAPABILITY, 'continued questions cannot be cancelled')
@@ -220,17 +383,28 @@ export function createQuestions(ctx, controller) {
     if (owner === null) throw rpcError(ERROR.UNAVAILABLE, 'continued question has no live agent')
     const owned = item(sessionId, callId, current.state, current.questions, owner)
     if (owned.guard !== guard) throw rpcError(ERROR.GUARD_MISMATCH, 'question agent changed')
-    const answer = validateAnswer(current.questions, params.answer)
+    const answer = validateAnswer(current.questions, params.answer, preserveNativeSelection)
     client.signal.throwIfAborted()
     if (!await service.answer(agent, callId, answer)) return { outcome: 'already_resolved' }
-    return verifyAnswer(sessionId, callId, answer, client.signal)
+    // Native admission enqueues the reply; the Agent can commit it later.
+    // Clients that need this distinction can request the admission receipt.
+    if (admissionOnly) return { outcome: 'reply_queued' }
+    return verifyAnswer(sessionId, callId, answer, previousSettlements, client.signal)
   }
 
-  async function verifyAnswer(sessionId, callId, answer, signal) {
+  async function settledCount(sessionId, callId, signal) {
+    const view = await projected(sessionId, signal)
+    return view.settled.filter(item => item.callId === callId).length
+  }
+
+  async function verifyAnswer(sessionId, callId, answer, previousSettlements, signal) {
     const deadline = Date.now() + 5_000
     do {
       const view = await projected(sessionId, signal)
-      const recorded = view.settled.find(item => item.callId === callId)
+      // Providers may reuse a tool call ID across turns. A matching answer
+      // from a previous turn cannot prove that this call committed.
+      const settlements = view.settled.filter(item => item.callId === callId)
+      const recorded = settlements[previousSettlements]
       if (recorded) {
         const normalize = answers => answers.map(item => [item.id, item.selected, item.custom ?? null])
         return {
@@ -246,8 +420,10 @@ export function createQuestions(ctx, controller) {
   return {
     methods: {
       'question.list': list,
+      'question.content': content,
       'question.answer': (params, client) => resolve(params, client, false),
       'question.cancel': (params, client) => resolve(params, client, true),
+      'question.abort_answer': abortAnswer,
     },
     close() {
       closed = true

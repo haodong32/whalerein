@@ -49,8 +49,7 @@ class AdaptiveLayoutTest {
             diagnostics = dependencies.diagnosticSink,
             queue = dependencies.modelsQueue,
         )
-        viewModel.open(TEST_SESSION)
-        viewModel.updateDraft("draft survives layout changes")
+        rule.runOnUiThread { viewModel.open(TEST_SESSION) }
         val wide = mutableStateOf(false)
         rule.setContent {
             WhaleReinTheme {
@@ -60,13 +59,12 @@ class AdaptiveLayoutTest {
                 )
             }
         }
+        rule.runOnIdle { viewModel.updateDraft("draft survives layout changes") }
         rule.onNodeWithText("draft survives layout changes").assertIsDisplayed()
-        wide.value = true
-        rule.waitForIdle()
+        rule.runOnIdle { wide.value = true }
         rule.onNodeWithText("session-list-pane").assertIsDisplayed()
         rule.onNodeWithText("draft survives layout changes").assertIsDisplayed()
-        wide.value = false
-        rule.waitForIdle()
+        rule.runOnIdle { wide.value = false }
         rule.onNodeWithText("draft survives layout changes").assertIsDisplayed()
     }
 }

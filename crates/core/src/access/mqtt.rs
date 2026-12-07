@@ -932,6 +932,37 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn query_publisher_checks_deadline_packet_budget_and_transport() {
+        use crate::access::AccessErrorKind;
+
+        let (client, eventloop) = AsyncClient::new(MqttOptions::new("test", "127.0.0.1", 1883), 1);
+        let publisher = QueryPublisher {
+            client,
+            query_topic: device_query_topic("host", "device"),
+            reply_topic: device_reply_topic("host", "device"),
+            packet_bytes: 256,
+        };
+        let deadline = crate::util::now_unix_ms() + 30_000;
+        let mut request = HostRequest {
+            request_id: "query-1".into(),
+            ..Default::default()
+        };
+        let expired = publisher.publish(&request).await.unwrap_err();
+        assert_eq!(expired.kind, AccessErrorKind::Timeout);
+
+        request.expires_at_unix_ms = deadline;
+        request.body = vec![0; 256];
+        let oversized = publisher.publish(&request).await.unwrap_err();
+        assert_eq!(oversized.kind, AccessErrorKind::Protocol);
+        assert_eq!(oversized.message, "query exceeds the MQTT packet budget");
+
+        request.body.clear();
+        drop(eventloop);
+        let disconnected = publisher.publish(&request).await.unwrap_err();
+        assert_eq!(disconnected.kind, AccessErrorKind::Transport);
+    }
+
+    #[tokio::test]
     async fn run_stops_after_a_connection_failure() {
         let settings = MqttSettings::parse("mqtt://127.0.0.1:1").unwrap();
         let client = DeviceMqttClient::new(settings, "h-1", "d-1", "token");

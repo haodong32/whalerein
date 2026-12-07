@@ -41,6 +41,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     .connection
                     .create_session(whalerein_hub::adapter::CreateRequest {
                         request_id: format!("probe-{}", std::process::id()),
+                        preferred_session: None,
                         cwd: Some("/tmp/wr-codex-live/workspace".into()),
                         workspace: None,
                         preset: None,

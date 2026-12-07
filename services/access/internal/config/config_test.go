@@ -176,6 +176,13 @@ func TestValidateRejectsInvalidConfigurationValues(t *testing.T) {
 		{"rejects invalid reference window", func(c *Config) { c.HTTP.ClientReference.Window = "weekly" }, "client_reference.window"},
 		{"rejects invalid reference key", func(c *Config) { c.HTTP.ClientReference.Key = "not-base64!" }, "client_reference.key"},
 		{"rejects nonpositive line policy TTL", func(c *Config) { c.Line.PolicyTTL = 0 }, "line durations"},
+		{"rejects line policy TTL below broker minimum", func(c *Config) {
+			c.Line.PolicyTTL = Duration(500 * time.Millisecond)
+			c.Line.HeartbeatInterval = Duration(250 * time.Millisecond)
+		}, "line.policy_ttl must be between 1s and 120s"},
+		{"rejects line policy TTL above broker maximum", func(c *Config) {
+			c.Line.PolicyTTL = Duration(121 * time.Second)
+		}, "line.policy_ttl must be between 1s and 120s"},
 		{"rejects nonpositive line reconcile interval", func(c *Config) { c.Line.ReconcileInterval = 0 }, "line durations"},
 		{"rejects heartbeat not shorter than policy TTL", func(c *Config) { c.Line.HeartbeatInterval = c.Line.PolicyTTL }, "heartbeat_interval must be shorter"},
 		{"rejects nonpositive admission entries", func(c *Config) { c.Admission.MaxEntries = 0 }, "admission tunables"},

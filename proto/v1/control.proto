@@ -48,6 +48,10 @@ message NodeReport {
   // Policy revisions installed from Central. Content-free.
   repeated string applied_policy_revisions = 7;
   int64 observed_at_unix_ms = 8;
+  string version = 9;
+  uint32 mqtt_connections_active = 10;
+  double cpu_percent = 11;
+  double mem_percent = 12;
 }
 
 message NodeReportAck {

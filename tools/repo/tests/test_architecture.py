@@ -28,7 +28,7 @@ path = "access"
 kind = "go"
 [[projects]]
 id = "dsh"
-path = "host/dsh"
+path = "host/plugins/dsh-app-server"
 kind = "node"
 [[projects]]
 id = "repo"
@@ -462,6 +462,29 @@ def test_rust_coverage_uses_an_empty_build_directory(tmp_path):
     assert first != second
     assert not first.exists()
     assert not second.exists()
+
+
+@pytest.mark.parametrize(
+    "platform,package,disable_wrapper",
+    [
+        ("win32", "whalerein-hub-app", True),
+        ("win32", "whalerein-hub", False),
+        ("darwin", "whalerein-hub-app", False),
+        ("linux", "whalerein-hub-app", False),
+    ],
+)
+def test_rust_coverage_instruments_windows_hub_app_response_files(
+    tmp_path, monkeypatch, platform, package, disable_wrapper
+):
+    monkeypatch.setattr(rust, "sys", SimpleNamespace(platform=platform))
+    project = Project(package, "rust", tmp_path, tmp_path / "Cargo.toml", tmp_path, "sample")
+    summary = '{"data":[{"totals":{"lines":{"covered":9,"count":10,"percent":90}}}]}'
+    runner = FakeRunner(responses=[ok(), ok(summary)])
+
+    measured = rust.measure(project, runner)
+
+    assert measured.ok
+    assert ("--no-rustc-wrapper" in runner.calls[1][0]) == disable_wrapper
 
 
 @pytest.mark.parametrize(

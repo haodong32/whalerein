@@ -14,6 +14,7 @@ import (
 	"github.com/whalerein/whalerein/services/access/internal/config"
 	"github.com/whalerein/whalerein/services/access/internal/diagnostics"
 	"github.com/whalerein/whalerein/services/access/internal/line"
+	"github.com/whalerein/whalerein/services/access/internal/policy"
 	"github.com/whalerein/whalerein/services/access/internal/store"
 )
 
@@ -53,7 +54,7 @@ func lineControl(t *testing.T, publishErr error, ops chan<- string) *broker.Cont
 		if ops != nil {
 			ops <- op
 		}
-		control.HandleMessage(broker.ControlReplyFilter, []byte("whalerein/1\nid "+id+"\nok\nseq 1\n"))
+		control.HandleMessage(broker.ControlReplyFilter, []byte("whalerein/1\nid "+id+"\nok\nseq 1\nepoch test-broker\nsession_capability 1\nmanaged_policy_lease 1\n"))
 		return nil
 	})
 	if err != nil {
@@ -115,7 +116,45 @@ func TestRunLineRefreshesPolicyAndLogsFailures(t *testing.T) {
 	if err := <-done; err != nil {
 		t.Fatal(err)
 	}
-	if !strings.Contains(logs.String(), "line policy heartbeat failed") || !strings.Contains(logs.String(), "line policy reconcile failed") {
+	if !strings.Contains(logs.String(), "line policy heartbeat failed") {
 		t.Fatalf("logs = %s", logs.String())
+	}
+}
+
+func TestRunManagedPoliciesRetriesWithoutRefreshingLine(t *testing.T) {
+	project := func(context.Context, string, string) policy.ManagedResult {
+		return policy.ManagedUnavailableResult("fixture pending authority")
+	}
+	ops := make(chan string, 4)
+	manager := testLineManager(t, lineControl(t, nil, ops))
+	manager.SetSessionPolicy(project)
+	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+	defer cancel()
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		runManagedPolicies(ctx, manager, 10*time.Millisecond, slog.New(slog.NewTextHandler(io.Discard, nil)))
+	}()
+	for range 2 {
+		select {
+		case op := <-ops:
+			if op != "managed_snapshot" {
+				t.Fatalf("managed worker sent unexpected control request %q", op)
+			}
+		case <-ctx.Done():
+			t.Fatal("managed worker did not reconcile again")
+		}
+	}
+	cancel()
+	<-done
+
+	failing := testLineManager(t, lineControl(t, errors.New("fixture broker unavailable"), nil))
+	failing.SetSessionPolicy(project)
+	var logs bytes.Buffer
+	ctx, cancel = context.WithTimeout(context.Background(), 50*time.Millisecond)
+	defer cancel()
+	runManagedPolicies(ctx, failing, 10*time.Millisecond, slog.New(slog.NewTextHandler(&logs, nil)))
+	if !strings.Contains(logs.String(), "managed session policy reconcile failed") {
+		t.Fatalf("missing failure diagnostic: %s", logs.String())
 	}
 }

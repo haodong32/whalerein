@@ -5,11 +5,12 @@
 //! session identity is missing.
 
 use super::coverage_tests::Fixture;
+use super::send::{send_followup_data, send_followup_human, send_input_commands};
 use super::*;
 use clap::Parser;
 use whalerein_core::api::test_support::wire as whalerein_proto;
-use whalerein_core::api::MemorySecretStore;
 use whalerein_core::api::{ClientConfig, ClientService, PairingDecision, SecretStore};
+use whalerein_core::api::{InputKind, MemorySecretStore};
 
 fn command(args: &[&str]) -> Command {
     Cli::try_parse_from(std::iter::once("whalerein").chain(args.iter().copied()))

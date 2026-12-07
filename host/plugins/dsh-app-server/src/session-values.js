@@ -1,6 +1,9 @@
 import { createHash } from 'node:crypto'
 
-import { ERROR, RpcError, rpcError } from './constants.js'
+import { ERROR, MAX_FRAME_BYTES, RpcError, rpcError } from './constants.js'
+
+// Allow space for the JSON-RPC response or event envelope around the payload.
+export const PAGE_BUDGET = MAX_FRAME_BYTES - 16 * 1024
 
 export const addressOf = sessionId => ({ kind: 'session', sessionId })
 export const fingerprint = value => createHash('sha256').update(JSON.stringify(value)).digest('hex')
@@ -27,6 +30,10 @@ export function cursorFor(value) {
   return Buffer.from(JSON.stringify(value)).toString('base64url')
 }
 
+/**
+ * Decode the canonical cursor representation. Callers still validate its kind,
+ * owner and position against the native session or inventory.
+ */
 export function readCursor(value) {
   try {
     const decoded = JSON.parse(Buffer.from(value, 'base64url').toString())
@@ -52,6 +59,7 @@ export function normalizeSelection(selection) {
 
 const nativeErrors = new Map([
   ['gateway/bad-request', ERROR.INVALID_PARAMS],
+  ['gateway/unauthorized', ERROR.UNAUTHORIZED],
   ['session/attachment-invalid', ERROR.INVALID_PARAMS],
   ['session/invalid-time-zone', ERROR.INVALID_PARAMS],
   ['session/fork-unavailable', ERROR.GUARD_MISMATCH],
@@ -73,6 +81,7 @@ export function nativeError(error) {
     [ERROR.GUARD_MISMATCH]: 'native target changed',
     [ERROR.ALREADY_RESOLVED]: 'native request already resolved',
     [ERROR.UNAVAILABLE]: 'native service unavailable',
+    [ERROR.UNAUTHORIZED]: 'native authorization failed',
   }
   return rpcError(code, messages[code])
 }

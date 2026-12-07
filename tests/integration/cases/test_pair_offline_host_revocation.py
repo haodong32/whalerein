@@ -2,51 +2,19 @@
 import select
 import socket
 import socketserver
-import subprocess
 import threading
 
 import pytest
 from environment import http, wait
+from journey_helpers import wait_online
 
 pytestmark = pytest.mark.__getattr__("native-dsh")
 
 
-def scalar(schema, statement):
-    result = subprocess.run(
-        [
-            "psql",
-            "-h",
-            "127.0.0.1",
-            "-p",
-            "55432",
-            "-U",
-            "postgres",
-            "-d",
-            "whalerein_test",
-            "-tAc",
-            f"SET search_path TO {schema}; {statement}",
-        ],
-        check=True,
-        capture_output=True,
-        text=True,
-        timeout=5,
-    )
-    lines = [line.strip() for line in result.stdout.splitlines() if line.strip()]
-    return lines[-1] if lines else ""
-
-
-def pending_replays(schema, device_id):
-    return scalar(
-        schema,
-        f"SELECT count(*) FROM grants WHERE device_id='{device_id}' "
-        "AND revoked_at IS NOT NULL AND replayed_at IS NULL",
-    )
-
-
-def live_grants(schema, device_id):
-    return scalar(
-        schema,
-        f"SELECT count(*) FROM grants WHERE device_id='{device_id}' AND revoked_at IS NULL",
+def grant_state(scenario, device_id):
+    return scenario.sql(
+        f"SELECT revoked_at IS NULL, replayed_at IS NOT NULL FROM grants "
+        f"WHERE host_id='{scenario.host}' AND device_id='{device_id}'"
     )
 
 
@@ -129,49 +97,40 @@ def host_mqtt_relay():
         relay.close()
 
 
+def revoke_while_offline(scenario, device, relay, revoke):
+    device_id = device.identity["device_id"]
+    observer = scenario.pair("revocation-observer")
+    source, host = scenario.source_process, scenario.plugin
+    with scenario.fixture_bearer(device) as token:
+        assert grant_state(scenario, device_id) == (1, 0)
+        assert scenario.active_grant(device_id)
+        relay.set_online(False)
+        try:
+            wait_online(observer, scenario.host, online=False, timeout=30)
+            assert http("/readyz")
+            revoke()
+            wait(lambda: grant_state(scenario, device_id) == (0, 0), timeout=30)
+            revoked_token_is_rejected(token)
+            assert source.child.poll() is None and host.child.poll() is None
+        finally:
+            relay.set_online(True)
+
+        wait_online(observer, scenario.host, timeout=60)
+        wait(lambda: grant_state(scenario, device_id) == (0, 1), timeout=60)
+        wait(lambda: not scenario.active_grant(device_id), timeout=30)
+        assert scenario.source_process is source and scenario.plugin is host
+        assert source.child.poll() is None and host.child.poll() is None
+        revoked_token_is_rejected(token)
+
+
 @pytest.mark.description(
     "A device revocation committed while the Host is offline replays on reconnect, "
     "clears the Host peer and leaves the old token rejected"
 )
 def test_device_revocation_while_host_offline_replays_on_reconnect(
-    scenario, paired_device, host_mqtt_relay
+    rust_scenario, rust_paired_device, host_mqtt_relay
 ):
-    device = paired_device
-    device_id = device.identity["device_id"]
-    with scenario.fixture_bearer(device) as token:
-        assert scenario.request("ready")["connected"]
-        assert scenario.host_peer_exists(device_id)
-
-        native = scenario.native
-        assert live_grants(scenario.schema, device_id) == "1"
-        host_mqtt_relay.set_online(False)
-        wait(lambda: not scenario.request("ready")["connected"], timeout=20)
-        assert scenario.native is native and native.child.poll() is None
-        assert http("/readyz")
-        wait(
-            lambda: any(
-                row["host_id"] == scenario.host and not row["online"]
-                for row in device.hosts()
-            ),
-            timeout=30,
-        )
-        device.revoke()
-        assert live_grants(scenario.schema, device_id) == "0"
-        assert pending_replays(scenario.schema, device_id) == "1"
-        assert scenario.request("ready")["connected"] is False
-
-        assert http("/readyz")
-        host_mqtt_relay.set_online(True)
-        wait(lambda: scenario.request("ready")["connected"], timeout=60)
-        wait(
-            lambda: pending_replays(scenario.schema, device_id) == "0",
-            timeout=60,
-        )
-        wait(lambda: not scenario.host_peer_exists(device_id), timeout=30)
-        wait(lambda: scenario.request("ready")["replayPending"] is False, timeout=30)
-        assert scenario.native is native and native.child.poll() is None
-        assert live_grants(scenario.schema, device_id) == "0"
-        revoked_token_is_rejected(token)
+    revoke_while_offline(rust_scenario, rust_paired_device, host_mqtt_relay, rust_paired_device.revoke)
 
 
 @pytest.mark.description(
@@ -179,40 +138,9 @@ def test_device_revocation_while_host_offline_replays_on_reconnect(
     "accepted, queued and replayed when the Host reconnects"
 )
 def test_host_signed_revocation_while_disconnected_is_queued(
-    scenario, paired_device, host_mqtt_relay
+    rust_scenario, rust_paired_device, host_mqtt_relay
 ):
-    device = paired_device
-    device_id = device.identity["device_id"]
-    with scenario.fixture_bearer(device) as token:
-        assert scenario.request("ready")["connected"]
-        assert scenario.host_peer_exists(device_id)
-
-        native = scenario.native
-        assert live_grants(scenario.schema, device_id) == "1"
-        host_mqtt_relay.set_online(False)
-        wait(lambda: not scenario.request("ready")["connected"], timeout=20)
-        assert scenario.native is native and native.child.poll() is None
-        assert http("/readyz")
-        wait(
-            lambda: any(
-                row["host_id"] == scenario.host and not row["online"]
-                for row in device.hosts()
-            ),
-            timeout=30,
-        )
-        assert scenario.request("gx-revoke-host-grant", deviceId=device_id)["revoked"]
-        assert live_grants(scenario.schema, device_id) == "0"
-        assert pending_replays(scenario.schema, device_id) == "1"
-
-        assert http("/readyz")
-        host_mqtt_relay.set_online(True)
-        wait(lambda: scenario.request("ready")["connected"], timeout=60)
-        wait(
-            lambda: pending_replays(scenario.schema, device_id) == "0",
-            timeout=60,
-        )
-        wait(lambda: not scenario.host_peer_exists(device_id), timeout=30)
-        wait(lambda: scenario.request("ready")["replayPending"] is False, timeout=30)
-        assert scenario.native is native and native.child.poll() is None
-        assert live_grants(scenario.schema, device_id) == "0"
-        revoked_token_is_rejected(token)
+    revoke_while_offline(
+        rust_scenario, rust_paired_device, host_mqtt_relay,
+        lambda: rust_scenario.revoke_from_host(rust_paired_device),
+    )
