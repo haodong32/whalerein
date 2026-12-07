@@ -1,0 +1,418 @@
+//! Read-only observation of a Codex thread owned by another client.
+
+use super::{
+    failure_to_error, item_to_message, method, rpc_reject_to_error, AdapterError, Duration,
+    HistoryCursor, HistoryMessage, HistoryPage, NativeItem, NativeSessionId, RpcClient,
+    SourceEvent, TurnsListResult, WatchStream,
+};
+use serde::Deserialize;
+use serde_json::{json, Value};
+use std::{collections::VecDeque, sync::Arc};
+use tokio::sync::mpsc;
+
+const EMPTY: &str = "codex-empty";
+const ITEM: &str = "codex-item:";
+const BEFORE: &str = "codex-before:";
+const POLL_INTERVAL: Duration = Duration::from_secs(5);
+const UPDATE_MESSAGES: usize = 20;
+
+pub(super) fn is_position(cursor: &HistoryCursor) -> bool {
+    cursor.0 == EMPTY || cursor.0.starts_with(ITEM) || cursor.0.starts_with(BEFORE)
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ItemsPage {
+    data: Vec<ItemEntry>,
+    next_cursor: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct ItemEntry {
+    item: NativeItem,
+}
+
+async fn query<T: serde::de::DeserializeOwned>(
+    rpc: &RpcClient,
+    method: &str,
+    params: Value,
+) -> Result<T, AdapterError> {
+    let value = rpc
+        .request(method, params)
+        .await
+        .map_err(failure_to_error)?
+        .map_err(rpc_reject_to_error)?;
+    serde_json::from_value(value).map_err(|error| AdapterError::Protocol(error.to_string()))
+}
+
+/// Walk committed items newest first, retaining only the caller's window.
+/// One full item per request bounds even a turn with many tool outputs.
+async fn scan(
+    rpc: &RpcClient,
+    session: &NativeSessionId,
+    mut visit: impl FnMut(HistoryMessage) -> bool,
+) -> Result<(), AdapterError> {
+    let mut turn_cursor: Option<String> = None;
+    loop {
+        let turns: TurnsListResult = query(
+            rpc,
+            method::THREAD_TURNS_LIST,
+            json!({
+                "threadId": session.0, "cursor": turn_cursor, "limit": 8,
+                "sortDirection": "desc", "itemsView": "notLoaded",
+            }),
+        )
+        .await?;
+        for turn in turns.data.iter().filter(|turn| turn.status != "inProgress") {
+            let mut item_cursor: Option<String> = None;
+            loop {
+                let items: ItemsPage = query(
+                    rpc,
+                    "thread/items/list",
+                    json!({
+                        "threadId": session.0, "turnId": turn.id, "cursor": item_cursor,
+                        "limit": 1, "sortDirection": "desc",
+                    }),
+                )
+                .await?;
+                for message in items
+                    .data
+                    .iter()
+                    .filter_map(|entry| item_to_message(&entry.item))
+                {
+                    if !visit(message) {
+                        return Ok(());
+                    }
+                }
+                let Some(next) = items.next_cursor else { break };
+                if item_cursor.as_deref() == Some(next.as_str()) {
+                    return Err(AdapterError::Protocol("Codex item cursor stalled".into()));
+                }
+                item_cursor = Some(next);
+            }
+        }
+        let Some(next) = turns.next_cursor else {
+            return Ok(());
+        };
+        if turn_cursor.as_deref() == Some(next.as_str()) {
+            return Err(AdapterError::Protocol("Codex turn cursor stalled".into()));
+        }
+        turn_cursor = Some(next);
+    }
+}
+
+fn item_cursor(message: &HistoryMessage) -> HistoryCursor {
+    HistoryCursor(format!("{ITEM}{}", message.message_id))
+}
+
+struct Window<'a> {
+    cut: Option<HistoryCursor>,
+    reached_cut: bool,
+    anchor: Option<&'a str>,
+    found_anchor: bool,
+    forward: bool,
+    messages: VecDeque<HistoryMessage>,
+    limit: usize,
+    more: bool,
+}
+
+impl<'a> Window<'a> {
+    fn new(cursor: Option<&'a HistoryCursor>, cut: Option<HistoryCursor>, limit: usize) -> Self {
+        let value = cursor.map(|cursor| cursor.0.as_str());
+        let forward = value.is_some_and(|value| value == EMPTY || value.starts_with(ITEM));
+        let anchor = value.and_then(|value| {
+            value
+                .strip_prefix(ITEM)
+                .or_else(|| value.strip_prefix(BEFORE))
+        });
+        Self {
+            reached_cut: cut.is_none(),
+            cut,
+            anchor,
+            found_anchor: anchor.is_none(),
+            forward,
+            messages: VecDeque::new(),
+            limit: limit.max(1),
+            more: false,
+        }
+    }
+
+    fn push(&mut self, message: HistoryMessage) -> bool {
+        if !self.reached_cut {
+            self.reached_cut = self.cut.as_ref().and_then(|cut| cut.0.strip_prefix(ITEM))
+                == Some(message.message_id.as_str());
+            if !self.reached_cut {
+                return true;
+            }
+        }
+        if self.cut.is_none() {
+            self.cut = Some(item_cursor(&message));
+        }
+        if self.anchor == Some(message.message_id.as_str()) {
+            self.found_anchor = true;
+            return !self.forward;
+        }
+        if !self.forward && !self.found_anchor {
+            return true;
+        }
+        if self.messages.len() == self.limit {
+            self.more = true;
+            if !self.forward {
+                return false;
+            }
+            self.messages.pop_front();
+        }
+        self.messages.push_back(message);
+        true
+    }
+
+    fn finish(self) -> Option<HistoryPage> {
+        if !self.reached_cut || !self.found_anchor {
+            return None;
+        }
+        let next_cursor = if self.more {
+            if self.forward {
+                self.messages.front().map(item_cursor)
+            } else {
+                self.messages
+                    .back()
+                    .map(|row| HistoryCursor(format!("{BEFORE}{}", row.message_id)))
+            }
+        } else {
+            None
+        };
+        Some(HistoryPage {
+            messages: self.messages.into_iter().rev().collect(),
+            head_cursor: Some(self.cut.unwrap_or_else(|| HistoryCursor(EMPTY.into()))),
+            complete: next_cursor.is_none(),
+            next_cursor,
+        })
+    }
+}
+
+async fn window(
+    rpc: &RpcClient,
+    session: &NativeSessionId,
+    cursor: Option<&HistoryCursor>,
+    cut: Option<HistoryCursor>,
+    limit: usize,
+) -> Result<Option<HistoryPage>, AdapterError> {
+    let mut window = Window::new(cursor, cut, limit);
+    if window.cut.as_ref().is_some_and(|cut| cut.0 == EMPTY) {
+        window.reached_cut = true;
+    } else {
+        scan(rpc, session, |message| window.push(message)).await?;
+    }
+    Ok(window.finish())
+}
+
+pub(super) async fn history(
+    rpc: &RpcClient,
+    session: &NativeSessionId,
+    cursor: Option<&HistoryCursor>,
+    cut: Option<HistoryCursor>,
+    limit: usize,
+) -> Result<HistoryPage, AdapterError> {
+    window(rpc, session, cursor, cut, limit)
+        .await?
+        .ok_or_else(|| AdapterError::Protocol("Codex history position no longer exists".into()))
+}
+
+pub(super) async fn watch(
+    rpc: Arc<RpcClient>,
+    session: NativeSessionId,
+) -> Result<WatchStream, AdapterError> {
+    let baseline = history(&rpc, &session, None, None, 1)
+        .await?
+        .head_cursor
+        .expect("every shared history page has a head");
+    let mut cursor = baseline.clone();
+    let (sender, events) = mpsc::channel(4);
+    tokio::spawn(async move {
+        let reset_reason = loop {
+            let result = tokio::select! {
+                _ = sender.closed() => return,
+                result = async {
+                    tokio::time::sleep(POLL_INTERVAL).await;
+                    window(&rpc, &session, Some(&cursor), None, UPDATE_MESSAGES).await
+                } => result,
+            };
+            let page = match result {
+                Ok(Some(page)) => page,
+                Ok(None) => break "history_position_changed",
+                Err(_) if rpc.is_alive() => continue,
+                Err(_) => break "source_disconnected",
+            };
+            if let Some(last) = page.messages.last() {
+                let next = item_cursor(last);
+                let event = SourceEvent::HistoryBatch {
+                    session: session.clone(),
+                    from: Some(cursor),
+                    messages: page.messages,
+                    cursor: next.clone(),
+                };
+                if sender.send(event).await.is_err() {
+                    return;
+                }
+                cursor = next;
+            }
+        };
+        let _ = sender
+            .send(SourceEvent::HistoryReset {
+                session,
+                reason: reset_reason.into(),
+            })
+            .await;
+        sender.closed().await;
+    });
+    Ok(WatchStream {
+        baseline: Some(baseline),
+        events,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct Reader(mpsc::UnboundedReceiver<serde_json::Value>);
+
+    #[async_trait::async_trait]
+    impl crate::transport::JsonReader for Reader {
+        async fn read(
+            &mut self,
+        ) -> Result<Option<serde_json::Value>, crate::transport::TransportError> {
+            Ok(self.0.recv().await)
+        }
+    }
+
+    struct Writer(mpsc::UnboundedSender<serde_json::Value>, usize);
+
+    #[async_trait::async_trait]
+    impl crate::transport::JsonWriter for Writer {
+        async fn write(
+            &mut self,
+            request: serde_json::Value,
+        ) -> Result<(), crate::transport::TransportError> {
+            let result = match request["method"].as_str() {
+                Some("thread/turns/list") => {
+                    assert_eq!(request["params"]["itemsView"], "notLoaded");
+                    self.1 += 1;
+                    if self.1 == 3 {
+                        self.0.send(json!({
+                            "id": request["id"],
+                            "error": {"code": -32000, "message": "temporary history read failure"}
+                        })).unwrap();
+                        return Ok(());
+                    }
+                    let active = if self.1 < 3 {
+                        "inProgress"
+                    } else {
+                        "completed"
+                    };
+                    json!({"data": [{"id": "later", "status": active}, {"id": "earlier", "status": "completed"}]})
+                }
+                Some("thread/items/list") => {
+                    assert_eq!(request["params"]["limit"], 1);
+                    let id = if request["params"]["turnId"] == "earlier" {
+                        "one"
+                    } else {
+                        "two"
+                    };
+                    json!({"data": [{"item": {"type": "userMessage", "id": id}}]})
+                }
+                _ => panic!("expected a bounded native history request"),
+            };
+            self.0
+                .send(json!({"id": request["id"], "result": result}))
+                .unwrap();
+            Ok(())
+        }
+
+        async fn close(&mut self) {}
+    }
+
+    #[tokio::test]
+    async fn shared_history_watch_reads_without_taking_over_the_writer() {
+        let (sender, receiver) = mpsc::unbounded_channel();
+        let (rpc, _requests) = RpcClient::start(
+            Box::new(Writer(sender, 0)),
+            Box::new(Reader(receiver)),
+            Duration::from_secs(1),
+        );
+        let session = NativeSessionId("thread".into());
+        let mut observation = watch(Arc::clone(&rpc), session.clone()).await.unwrap();
+        let baseline = observation.baseline.take().unwrap();
+        let first = history(&rpc, &session, None, Some(baseline.clone()), 20)
+            .await
+            .unwrap();
+        assert_eq!(first.messages.len(), 1);
+        assert_eq!(first.messages[0].message_id, "one");
+        let update = tokio::time::timeout(
+            POLL_INTERVAL * 2 + Duration::from_secs(3),
+            observation.events.recv(),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        let SourceEvent::HistoryBatch {
+            from,
+            messages,
+            cursor,
+            ..
+        } = update
+        else {
+            panic!("expected a committed history batch");
+        };
+        assert_eq!(from, Some(baseline));
+        assert_eq!(messages[0].message_id, "two");
+        assert_eq!(cursor, item_cursor(&messages[0]));
+    }
+
+    fn page(cursor: Option<&HistoryCursor>, cut: HistoryCursor, limit: usize) -> HistoryPage {
+        let mut window = Window::new(cursor, Some(cut), limit);
+        for id in ["new", "three", "two", "one"] {
+            if !window.push(HistoryMessage {
+                message_id: id.into(),
+                role: "user".into(),
+                text: String::new(),
+                origin_attempt: None,
+                authored_at_unix_ms: 0,
+                blocks: Vec::new(),
+            }) {
+                break;
+            }
+        }
+        window.finish().unwrap()
+    }
+
+    #[test]
+    fn shared_history_keeps_the_same_cut_when_paging_older() {
+        let cut = HistoryCursor(format!("{ITEM}three"));
+        let first = page(None, cut.clone(), 2);
+        assert_eq!(first.head_cursor.as_ref(), Some(&cut));
+        assert_eq!(
+            first
+                .messages
+                .iter()
+                .map(|row| row.message_id.as_str())
+                .collect::<Vec<_>>(),
+            ["two", "three"]
+        );
+        let older = page(first.next_cursor.as_ref(), cut.clone(), 2);
+        assert_eq!(older.head_cursor, Some(cut));
+        assert_eq!(older.messages[0].message_id, "one");
+        assert!(older.complete);
+    }
+
+    #[test]
+    fn shared_history_repairs_forward_without_including_the_anchor() {
+        let anchor = HistoryCursor(format!("{ITEM}one"));
+        let cut = HistoryCursor(format!("{ITEM}three"));
+        let first = page(Some(&anchor), cut.clone(), 1);
+        assert_eq!(first.messages[0].message_id, "two");
+        let final_page = page(first.next_cursor.as_ref(), cut, 2);
+        assert_eq!(final_page.messages[0].message_id, "three");
+        assert!(final_page.complete);
+    }
+}

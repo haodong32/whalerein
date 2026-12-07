@@ -1,5 +1,7 @@
 //! Live Codex App Server connection and thread/turn/item mapping.
 
+mod shared_history;
+
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicI64, Ordering};
@@ -984,6 +986,24 @@ impl crate::AgentConnection for CodexConnection {
         }
     }
 
+    async fn read_history_at(
+        &self,
+        session: &NativeSessionId,
+        cursor: Option<HistoryCursor>,
+        cut: Option<HistoryCursor>,
+        limit: usize,
+    ) -> Result<HistoryPage, AdapterError> {
+        if self.config.read_only
+            && [cut.as_ref(), cursor.as_ref()]
+                .into_iter()
+                .flatten()
+                .any(shared_history::is_position)
+        {
+            return shared_history::history(&self.rpc, session, cursor.as_ref(), cut, limit).await;
+        }
+        self.read_history(session, cursor, limit).await
+    }
+
     async fn read_state(&self, session: &NativeSessionId) -> Result<RuntimeState, AdapterError> {
         if self.config.read_only {
             return Err(AdapterError::Unsupported);
@@ -1018,31 +1038,17 @@ impl crate::AgentConnection for CodexConnection {
         {
             return Err(AdapterError::Unsupported);
         }
+        if self.config.read_only {
+            return shared_history::watch(Arc::clone(&self.rpc), session.clone()).await;
+        }
         let mut receiver = self.state.events.subscribe();
-        let resume = self
+        let _ = self
             .rpc
             .request(
                 method::THREAD_RESUME,
                 json!({"threadId": session.0, "excludeTurns": true}),
             )
             .await;
-        if self.config.read_only {
-            // This connection observes a thread owned by the same server.
-            // Report a failed subscription instead of acknowledging a watch
-            // that cannot receive any events.
-            let value = resume
-                .map_err(failure_to_error)?
-                .map_err(rpc_reject_to_error)?;
-            let response: ThreadMutationResult = serde_json::from_value(value)
-                .map_err(|error| AdapterError::Protocol(error.to_string()))?;
-            if response.thread.id != session.0 {
-                return Err(AdapterError::Protocol(
-                    "resume returned another thread".into(),
-                ));
-            }
-            let summary = self.summarize(&response.thread);
-            self.cache_thread(&response.thread, summary).await;
-        }
         let (sender, events) = mpsc::channel(256);
         let session = session.clone();
         tokio::spawn(async move {

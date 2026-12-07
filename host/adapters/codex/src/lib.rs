@@ -725,7 +725,7 @@ impl CodexAdapter {
                 identity,
                 capabilities: connection.capabilities().clone(),
                 features: whalerein_hub::SourceFeatures {
-                    live_text: local,
+                    live_text: false,
                     live_reasoning: false,
                     tool_activity: !local,
                     conversation_notices: false,
