@@ -194,8 +194,11 @@ func (c *Client) buildRequest(ctx context.Context, push bool, acks []store.NodeS
 			DeadlineUnixMs: item.Deadline.UnixMilli(),
 		})
 	}
+	// Hello is idempotent for the process lifetime and can be the first
+	// request after start; include it on push requests too so a request
+	// cannot be refused as an unregistered incarnation before the first poll.
+	request.Hello = c.nextHello()
 	if !push {
-		request.Hello = c.nextHello()
 		applied, err := c.store.NodeSyncAppliedEntries(ctx)
 		if err != nil {
 			return nil, err
