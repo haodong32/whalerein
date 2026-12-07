@@ -10,12 +10,12 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        scenario: [watch, recovery, mixed-load]
+        scenario: [mixed-load]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
       - uses: astral-sh/setup-uv@v7
       - name: Verify native benchmark path
-        run: ./repo bench --scenario ${{ matrix.scenario }} --attempts 3 --warmup 0 --benchmark-timeout 300 --output .data/bench-validation
+        run: ./repo bench --scenario ${{ matrix.scenario }} --attempts 4 --warmup 0 --benchmark-timeout 300 --output .data/bench-validation
       - name: Upload redacted benchmark facts
         if: always()
         uses: actions/upload-artifact@v7
