@@ -211,6 +211,7 @@ extension LiveSessionService {
             running: running,
             supportsSteer: modes.contains("steer"),
             supportsQueue: modes.contains("enqueue_after_run") || modes.contains("queue"),
+            supportsStartIfIdle: modes.contains("start_if_idle"),
             supportsInterrupt: view.interrupt,
             supportsQueueRead: view.pendingQueueRead,
             supportsQueueEdit: view.pendingQueueEdit,

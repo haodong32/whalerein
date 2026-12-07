@@ -2539,6 +2539,22 @@
         }
       }
     },
+    "conversation.readOnly": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "This conversation is shared read-only."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "此会话以只读方式共享"
+          }
+        }
+      }
+    },
     "conversation.sendUncertain": {
       "extractionState": "manual",
       "localizations": {

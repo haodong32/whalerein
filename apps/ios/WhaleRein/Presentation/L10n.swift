@@ -106,6 +106,7 @@ enum L10nKey: String, CaseIterable, Sendable {
     case conversationDeliveryQueue = "conversation.delivery.queue"
     case conversationDeliveryUnsupported = "conversation.deliveryUnsupported"
     case conversationDraftPlaceholder = "conversation.draftPlaceholder"
+    case conversationReadOnly = "conversation.readOnly"
     case conversationDraftStorageWarning = "conversation.draftStorageWarning"
     case conversationEmpty = "conversation.empty"
     case conversationToolResult = "conversation.toolResult"

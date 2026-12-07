@@ -171,14 +171,7 @@ extension ConversationModel {
         let submission = inFlightDraftSubmission
         inFlightDraftSubmission = nil
         guard let submission, receipt.status == .confirmed || receipt.status == .accepted else { return nil }
-        if !isClosed, draftEditID == submission.editID {
-            // The composer settles with the confirmation. Keep the ticket
-            // until storage acknowledges it or the reader types a new edit.
-            draftSaveTask?.cancel()
-            draftSaveTask = nil
-            draft = ""
-            draftEditID = submission.editID
-        }
+        hideSubmittedDraft(editID: submission.editID)
         return Task { await settleSubmittedDraft(submission) }
     }
 
@@ -249,6 +242,16 @@ extension ConversationModel {
     func takeEarlyCommandStatus(for commandId: String) -> CommandReceipt? {
         earlyCommandStatusOrder.removeAll { $0 == commandId }
         return earlyCommandStatuses.removeValue(forKey: commandId)
+    }
+
+    func hideSubmittedDraft(editID: UUID) {
+        guard !isClosed, draftEditID == editID else { return }
+        // Storage still uses the original edit ID until it acknowledges
+        // the clear. A new edit gets a different ID and survives it.
+        draftSaveTask?.cancel()
+        draftSaveTask = nil
+        draft = ""
+        draftEditID = editID
     }
 
     func settleSubmittedDraft(_ submission: DraftService.Submission?) async {

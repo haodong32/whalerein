@@ -577,7 +577,10 @@ class StubSessionService: SessionService {
         savedDrafts[AppStorageLocations.sessionKey(hostId: hostId, sessionId: sessionId)]
     }
 
+    var clearDraftHandler: (() async throws -> Void)?
+
     func clearDraft(hostId: String, sessionId: String) async throws {
+        try await clearDraftHandler?()
         let key = AppStorageLocations.sessionKey(hostId: hostId, sessionId: sessionId)
         clearedDraftKeys.append(key)
         savedDrafts.removeValue(forKey: key)

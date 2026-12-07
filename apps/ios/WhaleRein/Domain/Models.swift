@@ -90,6 +90,8 @@ struct SessionCapabilities: Hashable, Sendable {
     var running: Bool
     var supportsSteer: Bool
     var supportsQueue: Bool
+    var supportsStartIfIdle: Bool = true
+    var supportsSending: Bool { supportsStartIfIdle || supportsQueue || supportsSteer }
     /// True only when the Source reports interrupt support. Stop is additionally
     /// gated by `running`.
     var supportsInterrupt: Bool = false

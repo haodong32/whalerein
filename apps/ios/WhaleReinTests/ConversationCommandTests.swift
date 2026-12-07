@@ -98,6 +98,7 @@ struct ConversationCommandTests {
         #expect(model.lastSendStatus == .rejected)
         #expect(model.pendingSubmission == nil)
         #expect(model.draft == "keep me")
+        #expect(model.composerDraft == "keep me")
         #expect(model.canSend)
         let failed = try #require(model.messages.first)
         #expect(model.optimisticMessages[failed.messageId]?.displayStatus == .failed)
@@ -120,6 +121,34 @@ struct ConversationCommandTests {
         #expect(model.messages.count == 1, "Retrying the unchanged draft must not duplicate its failed bubble")
         #expect(model.lastSendStatus == .accepted)
         #expect(model.pendingSubmission == nil)
+    }
+
+    @Test("a committed echo cannot redisplay an accepted draft during storage clear")
+    func acceptedDraftStaysHiddenDuringClear() async {
+        let service = StubSessionService()
+        let clear = SuspendedResponse<Bool>()
+        service.clearDraftHandler = { _ = try await clear.wait() }
+        service.sendHandler = { _, _, _, delivery in
+            CommandReceipt(
+                commandId: "accepted", requestId: "accepted", status: .accepted,
+                delivery: delivery, messageId: "committed"
+            )
+        }
+        let model = await makeStartedConversation(service: service)
+        model.draft = "a draft"
+        await model.persistDraftNow()
+
+        let sending = Task { await model.send() }
+        await clear.waitUntilStarted()
+        model.reconcileUserEcho(ConversationMessage(
+            messageId: "committed", role: .user, blocks: [], createdAtUnixMs: 0
+        ))
+        #expect(model.composerDraft.isEmpty)
+        #expect(!model.canSend)
+        model.draft = "a newer draft"
+        clear.resume(with: true)
+        await sending.value
+        #expect(model.composerDraft == "a newer draft")
     }
 
     @Test("an uncertain send keeps the draft until the original request settles")
@@ -389,6 +418,24 @@ struct ConversationCommandTests {
         #expect(try await first.value == 7)
     }
 
+    @Test("read-only history does not allow a send or create a local bubble")
+    func readOnlyDoesNotSend() async {
+        let service = StubSessionService()
+        let model = await makeStartedConversation(service: service)
+        model.applyCapabilities(SessionCapabilities(
+            running: false, supportsSteer: false, supportsQueue: false, supportsStartIfIdle: false
+        ))
+        model.draft = "saved draft"
+        let initialMessageCount = model.messages.count
+
+        #expect(!model.canSend)
+        #expect(model.deliveryChoices.isEmpty)
+        await model.send()
+        #expect(service.sendCalls.isEmpty)
+        #expect(model.messages.count == initialMessageCount)
+        #expect(model.draft == "saved draft")
+    }
+
     @Test("a repeated Send while the first submission is pending issues one command")
     func repeatedSendWhilePendingIsCoalesced() async {
         let service = StubSessionService()
@@ -403,6 +450,7 @@ struct ConversationCommandTests {
         #expect(!model.canSend)
         #expect(service.sendCalls.count == 1)
         #expect(model.draft == "one intent")
+        #expect(model.composerDraft.isEmpty)
 
         // A second tap in the submission window is coalesced even though the
         // composer text changed, so it issues no command.
@@ -425,6 +473,7 @@ struct ConversationCommandTests {
         #expect(model.lastSendStatus == .accepted)
         // Only the submitted text was consumed; the newer draft survives.
         #expect(model.draft == "second thought")
+        #expect(model.composerDraft == "second thought")
         #expect(model.canSend)
     }
 

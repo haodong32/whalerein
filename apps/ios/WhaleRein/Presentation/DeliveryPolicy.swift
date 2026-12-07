@@ -14,7 +14,7 @@ enum DeliveryPolicy {
             result.append(.queue)
         }
         // Start-if-idle is meaningful only while no turn is running.
-        if !capabilities.running {
+        if capabilities.supportsStartIfIdle && !capabilities.running {
             result.append(.send)
         }
         if capabilities.supportsSteer {
