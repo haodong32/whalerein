@@ -548,6 +548,8 @@ fn protocol_with_code(message: impl Into<String>, code: ErrorCode) -> AccessErro
         code: Some(code),
         message: message.into(),
         reason: String::new(),
+        meter: None,
+        reset_at: None,
     }
 }
 
@@ -645,6 +647,8 @@ fn relay_object_part_intents(body: &[u8]) -> Result<Vec<RelayObjectPartIntent>, 
             code: Some(ErrorCode::PayloadTooLarge),
             message: "relay object exceeds the maximum part count".into(),
             reason: String::new(),
+            meter: None,
+            reset_at: None,
         });
     }
     let mut parts = Vec::with_capacity(count);

@@ -85,6 +85,10 @@ fn watch_fatal(error: &CoreError) -> bool {
         CoreError::Revoked
             | CoreError::RevokedRetentionUnverified
             | CoreError::AuthorityClosed(_)
+            // A quota block is terminal until its reset instant. Reconnecting
+            // now would only repeat the same refusal, so end the watch and
+            // report the reset instead of entering the retry loop.
+            | CoreError::QuotaExhausted { .. }
             | CoreError::NotPaired
             | CoreError::FingerprintMismatch { .. }
             | CoreError::Unsupported

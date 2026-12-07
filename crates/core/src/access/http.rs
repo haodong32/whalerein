@@ -13,8 +13,8 @@ use ring::signature::Ed25519KeyPair;
 use serde::de::DeserializeOwned;
 use url::Url;
 use whalerein_proto::{
-    ErrorCode, ErrorResponse, HostDirectory, HostInfo, HostList, HostRequest, OnlineStatus,
-    PairingClaimRequest, PairingClaimResponse, RequestKind, RequestReceipt, RequestState,
+    ErrorCode, HostDirectory, HostInfo, HostList, HostRequest, OnlineStatus, PairingClaimRequest,
+    PairingClaimResponse, RequestKind, RequestReceipt, RequestState,
 };
 
 use crate::access::transport::{TransportBudget, RELAY_EPOCH_V6};
@@ -74,6 +74,10 @@ pub enum AccessErrorKind {
     Timeout,
 }
 
+/// Stable authority reason for a workspace whose traffic quota is used up.
+/// It is the one documented non-credential terminal reason.
+pub const QUOTA_EXHAUSTED_REASON: &str = "quota_exhausted";
+
 #[derive(Debug, Clone)]
 pub struct AccessError {
     pub kind: AccessErrorKind,
@@ -85,6 +89,12 @@ pub struct AccessError {
     /// Stable authority reason from Access. A non-empty reason is terminal for
     /// a long-lived observation; an empty reason keeps the ErrorCode behavior.
     pub reason: String,
+    /// Meter named by a `quota_exhausted` refusal (`relay` or `object`).
+    pub meter: Option<String>,
+    /// Absolute RFC 3339 reset instant named by a `quota_exhausted` refusal.
+    /// The raw value is preserved even when it cannot be parsed, so a caller
+    /// can still report the quota state instead of retrying.
+    pub reset_at: Option<String>,
 }
 
 impl AccessError {
@@ -95,6 +105,8 @@ impl AccessError {
             code: None,
             message: message.into(),
             reason: String::new(),
+            meter: None,
+            reset_at: None,
         }
     }
 
@@ -105,6 +117,8 @@ impl AccessError {
             code: None,
             message: "Access connection failed".into(),
             reason: String::new(),
+            meter: None,
+            reset_at: None,
         }
     }
 
@@ -119,6 +133,8 @@ impl AccessError {
             code: None,
             message: message.into(),
             reason: String::new(),
+            meter: None,
+            reset_at: None,
         }
     }
 
@@ -129,6 +145,8 @@ impl AccessError {
             code: None,
             message: "request timed out".into(),
             reason: String::new(),
+            meter: None,
+            reset_at: None,
         }
     }
 
@@ -139,11 +157,20 @@ impl AccessError {
         ) && self.status.is_none()
     }
 
+    /// Whether Access reported a workspace traffic-quota block. This is a
+    /// cost-control state, not a credential or authorization rejection.
+    pub fn quota_exhausted(&self) -> bool {
+        self.reason == QUOTA_EXHAUSTED_REASON
+    }
+
     /// Reason that must close a long-lived observation because authority
     /// ended. Object-transport reasons are scoped to one request and keep the
     /// numeric error code instead of masquerading as an authorization end.
+    /// `quota_exhausted` is excluded because it keeps the pairing and resumes
+    /// at its reset time instead of ending authority.
     pub(crate) fn terminal_authority_reason(&self) -> Option<&str> {
         if self.reason.is_empty()
+            || self.reason == QUOTA_EXHAUSTED_REASON
             || matches!(
                 self.reason.as_str(),
                 "backend_mismatch" | "contract_mismatch" | "provider_unavailable"
@@ -356,6 +383,8 @@ impl AccessClient {
                 code: None,
                 message: "Cloud App session ended".into(),
                 reason: "session_revoked".into(),
+                meter: None,
+                reset_at: None,
             });
         };
         if current
@@ -996,6 +1025,8 @@ fn response_too_large() -> AccessError {
         code: Some(ErrorCode::PayloadTooLarge),
         message: "Access response exceeds the configured transport budget".into(),
         reason: String::new(),
+        meter: None,
+        reset_at: None,
     }
 }
 
@@ -1037,22 +1068,80 @@ async fn parse_response<T: DeserializeOwned>(
 async fn parse_error_response(response: reqwest::Response, limit: usize) -> AccessError {
     let status = response.status();
     let bytes = read_bounded(response, limit).await.unwrap_or_default();
-    let parsed = serde_json::from_slice::<ErrorResponse>(&bytes).ok();
-    let (code, message, reason) = match parsed {
-        Some(error) => (
-            ErrorCode::try_from(error.code).ok(),
-            sanitize_message(error.message),
-            error.reason,
-        ),
-        None => (None, default_status_message(status), String::new()),
+    parse_error_body(status, &bytes)
+}
+
+/// Forgiving proto3 JSON error body.
+///
+/// Access may add fields next to the documented `ErrorResponse` (the quota
+/// refusal carries `meter` and `resetAt`), and a quota reason has no
+/// `ErrorCode` numeric value. Deserializing the strict protobuf JSON type would
+/// discard the whole body, so each stable field is read independently. A
+/// malformed field is ignored, never fatal: the caller still receives one
+/// HTTP-shaped Access error instead of a protocol failure.
+fn parse_error_body(status: StatusCode, bytes: &[u8]) -> AccessError {
+    let body = serde_json::from_slice::<serde_json::Value>(bytes)
+        .ok()
+        .filter(serde_json::Value::is_object);
+    let field = |name: &str| body.as_ref().and_then(|body| body.get(name));
+    let string_field = |name: &str| field(name).and_then(serde_json::Value::as_str);
+    let code = field("code").and_then(json_error_code);
+    let message = string_field("message").unwrap_or_default();
+    let reason = string_field("reason").unwrap_or_default().to_owned();
+    let meter = bounded_protocol_field(string_field("meter"));
+    let reset_at = bounded_protocol_field(string_field("resetAt"));
+    let message = if message.is_empty() {
+        if body.is_some() {
+            sanitize_message(String::new())
+        } else {
+            default_status_message(status)
+        }
+    } else {
+        sanitize_message(message.to_owned())
+    };
+    // `quota_exhausted` has no ErrorCode in v1. Keep the code absent instead of
+    // collapsing to the 429 fallback, so diagnostics do not report a generic
+    // rate limit for a quota block.
+    let code = if reason == QUOTA_EXHAUSTED_REASON {
+        code
+    } else {
+        code.or_else(|| status_to_error_code(status))
     };
     AccessError {
         kind: AccessErrorKind::Http,
         status: Some(status.as_u16()),
-        code: code.or_else(|| status_to_error_code(status)),
+        code,
         message,
         reason,
+        meter,
+        reset_at,
     }
+}
+
+/// A proto3 JSON enum may arrive as its stable name; older peers may send the
+/// numeric value. An unknown name (for example `quota_exhausted`) is not an
+/// error here: the status fallback and the separate `reason` remain available.
+fn json_error_code(value: &serde_json::Value) -> Option<ErrorCode> {
+    match value {
+        serde_json::Value::String(name) => ErrorCode::from_str_name(&name.to_ascii_lowercase()),
+        serde_json::Value::Number(number) => number
+            .as_i64()
+            .and_then(|number| i32::try_from(number).ok())
+            .and_then(|number| ErrorCode::try_from(number).ok()),
+        _ => None,
+    }
+}
+
+/// Bound a protocol-supplied display field without interpreting it. The reset
+/// instant is kept verbatim so an unparsable value still reaches the caller.
+fn bounded_protocol_field(value: Option<&str>) -> Option<String> {
+    value
+        .filter(|text| {
+            !text.is_empty()
+                && text.len() <= 200
+                && !text.chars().any(|character| character.is_control())
+        })
+        .map(str::to_owned)
 }
 
 fn sanitize_message(message: String) -> String {
