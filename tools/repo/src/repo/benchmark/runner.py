@@ -437,7 +437,7 @@ def _prepare(context, runner):
         context.sources = capture_sources(
             context.invocation.sources, context.run_directory / "sources"
         )
-    return prepare(context, runner, CLI)
+    return prepare(context, runner, (*CLI, "dsh-host"), native=True)
 
 
 def _run_in_directory(root, runner, request, directory, prepared):

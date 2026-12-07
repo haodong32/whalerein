@@ -9,6 +9,7 @@ publish = false
 
 [features]
 test-support = []
+benchmark-trace = ["test-support", "dep:hmac", "dep:rustix"]
 
 [dependencies]
 whalerein-crypto.workspace = true
@@ -40,6 +41,10 @@ time = "0.3"
 tracing-appender = { workspace = true }
 tracing-subscriber = { workspace = true }
 uuid = { version = "1", features = ["v7"] }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+hmac = { version = "0.12", optional = true }
+rustix = { version = "1", features = ["time"], optional = true }
 
 [target.'cfg(target_os = "windows")'.dependencies]
 windows-sys = { version = "0.61", features = [

@@ -61,7 +61,7 @@ function sessionSummary(row) {
   }
 }
 
-export function createSessions(ctx, { pendingQueueEnabled = true } = {}) {
+export function createSessions(ctx, { pendingQueueEnabled = true, previewTrace } = {}) {
   const controller = ctx.get?.('sessionController') ?? ctx.sessionController
   const methods = {}
   const lifecycle = observeLifecycle(ctx)
@@ -302,7 +302,7 @@ export function createSessions(ctx, { pendingQueueEnabled = true } = {}) {
   })
 
   if (typeof controller?.follow === 'function') {
-    const { watch, unwatch } = createSessionWatches(controller)
+    const { watch, unwatch } = createSessionWatches(controller, previewTrace)
     bind('session.watch', [], watch)
     bind('session.unwatch', [], unwatch)
   }

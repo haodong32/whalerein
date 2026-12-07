@@ -198,6 +198,7 @@ test('evicts queued watch events before dropping control responses', POSIX, asyn
 
 test('isolates watch overflow and runs each client cleanup on disconnect', POSIX, async t => {
   const watch = new Map()
+  const slowHandoffs = []
   const closed = Promise.withResolvers()
   const server = await fixture(t, {
     watchLimit: 1,
@@ -222,15 +223,20 @@ test('isolates watch overflow and runs each client cleanup on disconnect', POSIX
   for (let seq = 1; seq <= 3; seq++) {
     watch.get('slow').notify('session.event', {
       watch_id: 'slow', session_id: 's', seq, event: 'v'.repeat(500_000),
-    })
-    watch.get('fast').notify('session.event', { watch_id: 'fast', session_id: 's', seq, event: 'v' })
+    }, () => slowHandoffs.push(seq))
+    const written = Promise.withResolvers()
+    watch.get('fast').notify('session.event', {
+      watch_id: 'fast', session_id: 's', seq, event: 'v',
+    }, written.resolve)
     assert.equal((await fast.read()).params.seq, seq)
+    assert.equal(typeof await written.promise, 'bigint')
   }
   slow.socket.resume()
   assert.equal((await slow.read()).method, 'session.event')
   const gap = await slow.read()
   assert.equal(gap.method, 'session.gap')
   assert.equal(gap.params.latest_seq, 3)
+  assert.deepEqual(slowHandoffs, [1])
   slow.socket.destroy()
   await closed.promise
   assert.equal(watch.has('slow'), false)

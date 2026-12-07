@@ -3,6 +3,7 @@ import { createAttachments } from './src/attachments.js'
 import { createIdentity } from './src/identity.js'
 import { createSessions } from './src/sessions.js'
 import { startTransport } from './src/transport.js'
+import { createPreviewTrace } from './src/preview-trace.js'
 
 export const name = 'dsh-app-server'
 export const inject = ['profileContext']
@@ -11,6 +12,7 @@ export function apply(ctx, config = {}) {
   let closed = false
   let transport
   let sessions
+  let previewTrace
   const mode = config.approvalMode ?? 'claim'
   if (mode !== 'claim' && mode !== 'delegate') throw new RangeError('invalid approvalMode')
   // Delegated approvals stay entirely in the local DSH approval chain.
@@ -24,7 +26,8 @@ export function apply(ctx, config = {}) {
   async function start() {
     const identity = await createIdentity(ctx.get('profileContext'))
     if (closed) return
-    sessions = createSessions(ctx, { pendingQueueEnabled: config.pendingQueueEnabled })
+    previewTrace = createPreviewTrace()
+    sessions = createSessions(ctx, { pendingQueueEnabled: config.pendingQueueEnabled, previewTrace })
     const attachments = createAttachments(ctx.get('attachments'))
     const methods = { ...sessions.methods, ...attachments }
     const capabilities = new Set([...sessions.capabilities, ...Object.keys(methods)])
@@ -52,6 +55,7 @@ export function apply(ctx, config = {}) {
     approval?.close()
     sessions?.close()
     await transport?.close()
+    await previewTrace?.close()
   })
   const ready = ctx.get('appReady')
   if (ready) {

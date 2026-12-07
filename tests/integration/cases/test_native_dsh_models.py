@@ -8,7 +8,6 @@ from subprocess import CalledProcessError
 import pytest
 
 from environment import Device, http, wait
-from native_app_server import native_app_server
 from native_question_helpers import guarded_answer_args, question_tool_result, start_tool_question
 
 pytestmark = pytest.mark.__getattr__("native-dsh")

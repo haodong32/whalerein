@@ -140,15 +140,7 @@ log:
             1,
         )
         self.config.write_text(text)
-        self.access_url = "http://127.0.0.1:18080"
         self.relay_directory = RelayDirectory()
-
-    def configure_access_transport(self, profile):
-        """Select one packaged transport profile for the Access hop."""
-        assert profile in {"default", "compact", "roomy"}
-        text = self.config.read_text().rstrip("\n")
-        assert "\ntransport:\n" not in text
-        self.config.write_text(text + f"\ntransport:\n  profile: {profile}\n")
 
     def configure_tls(self, ca_file, broker_url="mqtts://127.0.0.1:8883"):
         """Point Access and future connections at the case TLS listener.

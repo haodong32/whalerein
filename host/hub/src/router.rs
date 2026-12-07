@@ -957,6 +957,28 @@ impl Hub {
         self.session_list_for(&binding, instance)
     }
 
+    /// Resolve a native session within one checked owner's source instance.
+    ///
+    /// Local fixture producers use this after seeding a session through DSH.
+    /// The public alias remains tied to the selected runtime incarnation.
+    pub fn owner_session_for_native(
+        &self,
+        instance: &str,
+        native_id: &str,
+    ) -> HubResult<PublicSessionId> {
+        self.ensure_open()?;
+        let binding = self.authority.require()?;
+        let row = self.registry.instance_row(&binding.authority, instance)?;
+        let session = self
+            .store()
+            .session_by_native(binding.authority.as_str(), &row.registration, native_id)?
+            .filter(|session| {
+                row.checked && session.active && session.incarnation == row.incarnation
+            })
+            .ok_or(HubError::SessionNotFound)?;
+        Ok(PublicSessionId::from_hex(session.public_id)?)
+    }
+
     /// Display-safe service status for the tray. No secrets or paths.
     pub fn service_status(&self) -> ServiceStatus {
         let binding = self.authority.current();
@@ -4089,6 +4111,21 @@ mod tests {
         assert_eq!(status.mode, Some(ServiceMode::Cloud));
         assert_eq!(status.protocol_version, CURRENT_PROTOCOL_VERSION);
         assert!(status.enrolled);
+
+        let instance = &owner[0].public_id;
+        assert!(matches!(
+            hub.owner_session_for_native(instance, "native-1"),
+            Err(HubError::SessionNotFound)
+        ));
+        hub.set_checked(instance, true).unwrap();
+        hub.refresh_inventory(instance).await.unwrap();
+        let visible = hub.owner_sessions(instance).unwrap();
+        let alias = hub.owner_session_for_native(instance, "native-1").unwrap();
+        assert_eq!(alias, visible.sessions[0].session_id);
+        assert!(matches!(
+            hub.owner_session_for_native(instance, "missing"),
+            Err(HubError::SessionNotFound)
+        ));
 
         // A device path without a grant discloses nothing.
         let device = DeviceId::parse("phone").expect("device");

@@ -203,8 +203,9 @@ primary/standalone actions (Send, Reload).
   runtime. There is no physical iPad or iPhone evidence.
 - Mac Catalyst builds and runs with signing disabled, but `Unit`/`UI` CI plans
   run on the iOS Simulator and no signed Mac distribution exists.
-- The loopback stack is plaintext HTTP/MQTT with a FakeDSH fixture and one
-  session. It does not establish TLS, multi-Host or real source persistence.
+- The loopback stack uses plaintext HTTP/MQTT, the Rust Host and a pinned DSH
+  App Server profile with one seeded session. Deployment TLS and multi-Host
+  behavior have separate validation.
 - Textual is not adopted in the first baseline. Committed assistant text uses
   native `AttributedString` inline Markdown plus a native block renderer for
   headings, paragraphs, ordered and unordered lists, block quotes, rules and

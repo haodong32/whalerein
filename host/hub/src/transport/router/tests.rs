@@ -1573,6 +1573,8 @@ async fn outbox_drops_only_preview_frames_under_pressure() {
     let outbox = super::Outbox {
         sender,
         overflow: overflow.clone(),
+        #[cfg(all(feature = "benchmark-trace", target_os = "linux"))]
+        preview_trace: None,
     };
     let control = || super::Outbound::Event {
         device_id: "device".into(),
@@ -1581,6 +1583,8 @@ async fn outbox_drops_only_preview_frames_under_pressure() {
     let live = super::Outbound::Live {
         device_id: "device".into(),
         envelope: Default::default(),
+        #[cfg(all(feature = "benchmark-trace", target_os = "linux"))]
+        preview: None,
     };
 
     assert_eq!(outbox.send(control()), Ok(true));

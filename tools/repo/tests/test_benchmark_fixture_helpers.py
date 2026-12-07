@@ -613,7 +613,7 @@ def test_synthetic_fixture_document_matches_the_model_contract():
         started_at="2026-01-01T00:00:00Z",
         fingerprint={
             "build": {"revision": "synthetic", "fingerprint": "sha256:synthetic"},
-            "fixture": {"name": "FakeDSH", "fingerprint": "sha256:fixture"},
+            "fixture": {"name": "DSH App Server fixture", "fingerprint": "sha256:fixture"},
             "schemas": {"case": 2, "event": 1, "workload": 8},
             "platform": {"os": "linux", "arch": "x86_64", "kernel": "test"},
             "limits": {"cpus": 1, "memory_bytes": 1024},
@@ -625,7 +625,7 @@ def test_synthetic_fixture_document_matches_the_model_contract():
         artifacts={"cli": "sha256:cli"},
         limits={"cpus": 1, "memory_bytes": 1024},
         versions={"python": "3.13"},
-        fixture={"name": "FakeDSH", "fingerprint": "sha256:fixture"},
+        fixture={"name": "DSH App Server fixture", "fingerprint": "sha256:fixture"},
         clock={
             "source": "CLOCK_MONOTONIC",
             "unit": "ns",

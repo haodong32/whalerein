@@ -48,8 +48,9 @@ Hub API as the application owner.
 
 ## Isolation and fixtures
 
-PostgreSQL is acquired once per run when required. Each chain case owns a schema,
-Access, plugin state, a file SecretStore, and a separate FakeDSH process. One warm
+PostgreSQL is acquired once per run for cases that need it. Each DSH-backed
+chain case owns a node-local Access SQLite database, Rust Host state, an isolated
+CLI keyring and a pinned DSH App Server profile. One warm
 Mosquitto line is shared per container by default; transport cases temporarily
 stop it and own a case-scoped broker. Cases that connect a Host or Device also
 start the deferred CONNECT policy callback for those principals. Access's service account authenticates

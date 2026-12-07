@@ -104,7 +104,12 @@ def test_android_device_filter_tracks_shared_native_inputs(path):
 
 
 @pytest.mark.parametrize(
-    "path", ["docs/testing.md", "apps/ios/WhaleRein/App/WhaleReinApp.swift", "host/dsh/client.js"]
+    "path",
+    [
+        "docs/testing.md",
+        "apps/ios/WhaleRein/App/WhaleReinApp.swift",
+        "host/plugins/dsh-app-server/src/sessions.js",
+    ],
 )
 def test_android_device_filter_ignores_unrelated_inputs(path):
     assert not ci.android_device_selected(ROOT, [path])
@@ -154,7 +159,7 @@ def test_ios_build_filter_tracks_app_binding_and_shared_inputs(path):
 
 
 @pytest.mark.parametrize(
-    "path", ["docs/testing.md", "apps/android/app/build.gradle.kts", "host/runtime/src/host.js"]
+    "path", ["docs/testing.md", "apps/android/app/build.gradle.kts", "host/hub/src/router.rs"]
 )
 def test_ios_build_filter_ignores_unrelated_inputs(path):
     assert not ci.ios_build_selected(ROOT, [path])

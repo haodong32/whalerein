@@ -71,9 +71,11 @@ def make_project_tree(root: Path) -> Path:
     )
     (root / "access").mkdir()
     (root / "access" / "go.mod").write_text("module github.com/whalerein/access\n\ngo 1.25\n")
-    (root / "host" / "dsh").mkdir(parents=True)
-    (root / "host" / "dsh" / "package.json").write_text(
-        '{"name":"whalerein-dsh","version":"0.1.0","scripts":{"test":"node --test test/"}}'
+    app_server = root / "host" / "plugins" / "dsh-app-server"
+    app_server.mkdir(parents=True)
+    (app_server / "package.json").write_text(
+        '{"name":"@whalerein/dsh-app-server","version":"0.1.0",'
+        '"scripts":{"test":"node --test test/"}}'
     )
     return root
 

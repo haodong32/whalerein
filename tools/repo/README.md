@@ -223,8 +223,8 @@ specialized options that the repository interface does not expose.
 
 ## Link performance benchmark
 
-`./repo bench` measures delivery through the real Host plugin, broker, Access
-and CLI in an isolated Linux container. Each Watch attaches before FakeDSH
+`./repo bench` measures delivery through the Rust Host, broker, Access
+and CLI in an isolated Linux container. Each Watch attaches before the native DSH fixture
 emits a fixed 32-increment reply at an independent cadence. The first actual
 source emission starts the clock. The fixture checks for zero native sends.
 
@@ -245,7 +245,15 @@ only. Retired and future case, suite, event and comparison documents are
 rejected with an explicit unsupported-version error; there are no legacy
 readers, version branches or fallback decoding. Keep older reports as
 historical artifacts and start new baselines from identical current-format
-conditions.
+conditions. The DSH App Server and Rust Host change the measured runtime, so
+start a new benchmark baseline after migrating from the legacy fixture.
+Trace mode captures fixture emissions, the App Server's native Watch callback
+and successful socket write, Rust Host queue admission and removal, MQTT client
+publication, Core receipt and delivery, and CLI output. Preview joins use
+run-local stream and block tokens plus the exact frame range. Host publication
+records MQTT client acceptance, while Core receipt proves arrival at the
+receiver. Capture completeness measures recorded data and stage coverage
+measures the instrumented boundaries.
 
 The raw fixture checkpoint is `benchmark.json`. `repo.benchmark.model`
 validates it and derives every business row, deadline snapshot, denominator,

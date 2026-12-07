@@ -386,8 +386,9 @@ Tools also provides a shortcut to the same diagnostics view.
 - The system share sheet is presented but the UI plan cancels the confirmation
   instead of completing a share; export content is verified by unit and
   integration tests.
-- The local stack is loopback plaintext HTTP/MQTT with FakeDSH and one fixture
-  session. It does not establish TLS, multi-Host or real DSH persistence.
+- The local stack uses plaintext loopback HTTP/MQTT and one seeded session
+  served by the Rust Host and DSH App Server. Deployment TLS and multi-Host
+  behavior have separate validation.
   Cross-session watch switching cannot be exercised with one session; the watch
   replacement/ordering variant is covered by this suite and the cross-session
   variant by Core and UI fixture evidence.
