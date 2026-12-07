@@ -355,7 +355,10 @@ func (c *Client) PushEvent(ctx context.Context, kind string, payload *whalereinv
 	}
 	request := &whalereinv1.NodeSyncRequest{
 		NodeId: c.config.NodeID, Incarnation: c.config.Incarnation,
-		Health: c.health(ctx), Push: true,
+		// A push can be the first request after process start, before the poll
+		// loop has sent hello. Including it makes attach/inventory usable
+		// immediately; nextHello is idempotent for the process lifetime.
+		Hello: c.nextHello(), Health: c.health(ctx), Push: true,
 		Events: []*whalereinv1.NodeSyncEvent{{
 			EventId: eventID, Kind: kind, Payload: payload,
 		}},
