@@ -686,10 +686,10 @@ func runServerWithStore(ctx context.Context, cfg config.Config, logger *slog.Log
 		logger.Info("external account mode enabled", "issuer", trust.Issuer, "region", trust.Region)
 	}
 	// Cloud reads enrollment status, Device grant state and Host clients over
-	// the node-sync query lane and sends Host removal and Device revocation
-	// over the command lane. Registration only happens when both the external
-	// service and the sync channel exist; every other deployment keeps the old
-	// admin HTTP endpoints unchanged.
+	// the node-sync query lane and sends Host removal, Device revocation and
+	// Device session permits over the command lane. Registration only happens
+	// when both the external service and the sync channel exist; every other
+	// deployment keeps the old admin HTTP endpoints unchanged.
 	if syncClient != nil && externalService != nil {
 		queries, err := syncquery.New(syncquery.Dependencies{
 			Service:  externalService,
@@ -701,7 +701,10 @@ func runServerWithStore(ctx context.Context, cfg config.Config, logger *slog.Log
 		if err := queries.Register(syncClient); err != nil {
 			return fmt.Errorf("register node sync query handlers: %w", err)
 		}
-		writes, err := syncwrite.New(syncwrite.Dependencies{Service: externalService})
+		writes, err := syncwrite.New(syncwrite.Dependencies{
+			Service:        externalService,
+			DeviceSessions: externalService,
+		})
 		if err != nil {
 			return fmt.Errorf("node sync write handlers: %w", err)
 		}

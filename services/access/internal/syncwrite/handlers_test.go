@@ -24,6 +24,34 @@ type revokeCall struct {
 	deviceID    string
 }
 
+type sessionInstallCall struct {
+	sessionID     string
+	authorization *whalereinv1.ExternalAuthorization
+}
+
+type sessionRevokeCall struct {
+	sessionID string
+	revision  int64
+}
+
+// fakeDeviceSessions records the Device session permit writes.
+type fakeDeviceSessions struct {
+	installCalls []sessionInstallCall
+	installErr   error
+	revokeCalls  []sessionRevokeCall
+	revokeErr    error
+}
+
+func (f *fakeDeviceSessions) InstallDeviceSession(_ context.Context, sessionID string, authorization *whalereinv1.ExternalAuthorization) error {
+	f.installCalls = append(f.installCalls, sessionInstallCall{sessionID: sessionID, authorization: authorization})
+	return f.installErr
+}
+
+func (f *fakeDeviceSessions) RevokeDeviceSession(_ context.Context, sessionID string, revision int64) error {
+	f.revokeCalls = append(f.revokeCalls, sessionRevokeCall{sessionID: sessionID, revision: revision})
+	return f.revokeErr
+}
+
 type fakeService struct {
 	removeCalls  []removeCall
 	removeErr    error
@@ -75,7 +103,12 @@ func (f *deviceOnlyService) RevokeDeviceGrant(context.Context, string, string, s
 
 func newHandlers(t *testing.T, service Service) *Handlers {
 	t.Helper()
-	handlers, err := New(Dependencies{Service: service})
+	return newHandlersWith(t, service, &fakeDeviceSessions{})
+}
+
+func newHandlersWith(t *testing.T, service Service, sessions DeviceSessions) *Handlers {
+	t.Helper()
+	handlers, err := New(Dependencies{Service: service, DeviceSessions: sessions})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -120,9 +153,21 @@ func revocationPayload(payload *whalereinv1.DeviceRevocationCommand) accesssync.
 	}
 }
 
+func sessionPermitPayload(payload *whalereinv1.SessionPermitCommand) accesssync.Command {
+	return accesssync.Command{
+		Kind: KindSessionPermit,
+		Payload: &whalereinv1.NodeSyncPayload{
+			Body: &whalereinv1.NodeSyncPayload_SessionPermit{SessionPermit: payload},
+		},
+	}
+}
+
 func TestNewAndRegisterValidateDependencies(t *testing.T) {
 	if _, err := New(Dependencies{}); err == nil {
 		t.Fatal("missing external service was accepted")
+	}
+	if _, err := New(Dependencies{Service: &fakeService{}}); err == nil {
+		t.Fatal("missing external device sessions were accepted")
 	}
 	handlers := newHandlers(t, &fakeService{})
 	if err := handlers.Register(nil); err == nil {
@@ -134,6 +179,14 @@ func TestNewAndRegisterValidateDependencies(t *testing.T) {
 	}
 	if err := handlers.Register(client); err == nil {
 		t.Fatal("duplicate command kinds were accepted")
+	}
+	for _, kind := range []string{KindHostRemoval, KindDeviceRevocation, KindSessionPermit} {
+		if err := client.RegisterCommand(kind, accesssync.HandlerFunc(
+			func(context.Context, accesssync.Command) (accesssync.Receipt, error) {
+				return accesssync.Receipt{}, nil
+			})); err == nil {
+			t.Fatalf("command kind %q was not registered", kind)
+		}
 	}
 }
 
@@ -411,6 +464,113 @@ func TestDeviceRevocationRejectsInvalidCommands(t *testing.T) {
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			if _, err := handlers.DeviceRevocation(context.Background(), revocationPayload(tc.payload)); err == nil {
+				t.Fatal("invalid command was accepted")
+			}
+		})
+	}
+}
+
+func TestSessionPermitInstallCallsTheService(t *testing.T) {
+	sessions := &fakeDeviceSessions{}
+	handlers := newHandlersWith(t, &fakeService{}, sessions)
+	authorization := &whalereinv1.ExternalAuthorization{
+		AuthorizationId: "auth-1", OperationId: "session-1", WorkspaceId: "workspace-1",
+	}
+	receipt, err := handlers.SessionPermit(context.Background(), sessionPermitPayload(
+		&whalereinv1.SessionPermitCommand{
+			Action: SessionPermitInstall, SessionId: "session-1", Revision: 3,
+			Authorization: authorization,
+		}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if receipt.Payload != nil {
+		t.Fatalf("unexpected receipt payload %+v", receipt.Payload)
+	}
+	if len(sessions.installCalls) != 1 {
+		t.Fatalf("install calls = %+v", sessions.installCalls)
+	}
+	call := sessions.installCalls[0]
+	if call.sessionID != "session-1" || call.authorization != authorization {
+		t.Fatalf("install call = %+v", call)
+	}
+	if len(sessions.revokeCalls) != 0 {
+		t.Fatalf("unexpected revoke calls %+v", sessions.revokeCalls)
+	}
+}
+
+func TestSessionPermitRevokeCallsTheService(t *testing.T) {
+	sessions := &fakeDeviceSessions{}
+	handlers := newHandlersWith(t, &fakeService{}, sessions)
+	receipt, err := handlers.SessionPermit(context.Background(), sessionPermitPayload(
+		&whalereinv1.SessionPermitCommand{
+			Action: SessionPermitRevoke, SessionId: "session-1", Revision: 4,
+		}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if receipt.Payload != nil {
+		t.Fatalf("unexpected receipt payload %+v", receipt.Payload)
+	}
+	if len(sessions.revokeCalls) != 1 || sessions.revokeCalls[0] != (sessionRevokeCall{
+		sessionID: "session-1", revision: 4,
+	}) {
+		t.Fatalf("revoke calls = %+v", sessions.revokeCalls)
+	}
+	if len(sessions.installCalls) != 0 {
+		t.Fatalf("unexpected install calls %+v", sessions.installCalls)
+	}
+}
+
+func TestSessionPermitPropagatesTransientErrors(t *testing.T) {
+	transient := errors.New("store unavailable")
+	installer := &fakeDeviceSessions{installErr: transient}
+	_, err := newHandlersWith(t, &fakeService{}, installer).SessionPermit(context.Background(),
+		sessionPermitPayload(&whalereinv1.SessionPermitCommand{
+			Action: SessionPermitInstall, SessionId: "session-1",
+			Authorization: &whalereinv1.ExternalAuthorization{AuthorizationId: "auth-1"},
+		}))
+	if !errors.Is(err, transient) {
+		t.Fatalf("install error = %v", err)
+	}
+	revoker := &fakeDeviceSessions{revokeErr: transient}
+	_, err = newHandlersWith(t, &fakeService{}, revoker).SessionPermit(context.Background(),
+		sessionPermitPayload(&whalereinv1.SessionPermitCommand{
+			Action: SessionPermitRevoke, SessionId: "session-1", Revision: 2,
+		}))
+	if !errors.Is(err, transient) {
+		t.Fatalf("revoke error = %v", err)
+	}
+}
+
+func TestSessionPermitRejectsInvalidCommands(t *testing.T) {
+	handlers := newHandlers(t, &fakeService{})
+	if _, err := handlers.SessionPermit(context.Background(), accesssync.Command{}); err == nil {
+		t.Fatal("missing payload was accepted")
+	}
+	authorization := &whalereinv1.ExternalAuthorization{AuthorizationId: "auth-1"}
+	cases := []struct {
+		name    string
+		payload *whalereinv1.SessionPermitCommand
+	}{
+		{"missing action", &whalereinv1.SessionPermitCommand{SessionId: "session-1", Revision: 1}},
+		{"unknown action", &whalereinv1.SessionPermitCommand{Action: "delete", SessionId: "session-1", Revision: 1}},
+		{"missing session", &whalereinv1.SessionPermitCommand{
+			Action: SessionPermitInstall, Authorization: authorization,
+		}},
+		{"install without authorization", &whalereinv1.SessionPermitCommand{
+			Action: SessionPermitInstall, SessionId: "session-1",
+		}},
+		{"revoke without revision", &whalereinv1.SessionPermitCommand{
+			Action: SessionPermitRevoke, SessionId: "session-1",
+		}},
+		{"revoke with negative revision", &whalereinv1.SessionPermitCommand{
+			Action: SessionPermitRevoke, SessionId: "session-1", Revision: -1,
+		}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if _, err := handlers.SessionPermit(context.Background(), sessionPermitPayload(tc.payload)); err == nil {
 				t.Fatal("invalid command was accepted")
 			}
 		})

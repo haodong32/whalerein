@@ -23,6 +23,13 @@ import (
 const (
 	KindHostRemoval      = "host_removal"
 	KindDeviceRevocation = "device_revocation"
+	KindSessionPermit    = "session_permit"
+)
+
+// Session permit actions accepted by SessionPermit.
+const (
+	SessionPermitInstall = "install"
+	SessionPermitRevoke  = "revoke"
 )
 
 // Service is the write surface used by the handlers. *external.Service
@@ -44,15 +51,27 @@ type LegacyHostDisabler interface {
 	DisableHost(context.Context, string) (time.Time, error)
 }
 
+// DeviceSessions is the signed session-permit write surface. *external.Service
+// implements it: install verifies Cloud's authorization per node, and revoke is
+// an idempotent durable fence.
+type DeviceSessions interface {
+	InstallDeviceSession(context.Context, string, *whalereinv1.ExternalAuthorization) error
+	RevokeDeviceSession(context.Context, string, int64) error
+}
+
 // Dependencies wires the write handlers.
 type Dependencies struct {
 	// Service is the external account write surface. It is required.
 	Service Service
+	// DeviceSessions installs and revokes Device session permits. It is
+	// required when the sync channel is enabled.
+	DeviceSessions DeviceSessions
 }
 
 // Handlers applies the node-sync write commands.
 type Handlers struct {
-	service Service
+	service        Service
+	deviceSessions DeviceSessions
 }
 
 // New validates the write handler dependencies.
@@ -60,7 +79,10 @@ func New(deps Dependencies) (*Handlers, error) {
 	if deps.Service == nil {
 		return nil, errors.New("syncwrite: external service is required")
 	}
-	return &Handlers{service: deps.Service}, nil
+	if deps.DeviceSessions == nil {
+		return nil, errors.New("syncwrite: external device sessions are required")
+	}
+	return &Handlers{service: deps.Service, deviceSessions: deps.DeviceSessions}, nil
 }
 
 // Register installs every write handler on the sync client. A duplicate kind
@@ -75,6 +97,7 @@ func (h *Handlers) Register(client *accesssync.Client) error {
 	}{
 		{KindHostRemoval, accesssync.HandlerFunc(h.HostRemoval)},
 		{KindDeviceRevocation, accesssync.HandlerFunc(h.DeviceRevocation)},
+		{KindSessionPermit, accesssync.HandlerFunc(h.SessionPermit)},
 	}
 	for _, registration := range registrations {
 		if err := client.RegisterCommand(registration.kind, registration.handler); err != nil {
@@ -195,6 +218,41 @@ func (h *Handlers) DeviceRevocation(ctx context.Context, command accesssync.Comm
 			return accesssync.Receipt{}, nil
 		}
 		return accesssync.Receipt{}, err
+	}
+	return accesssync.Receipt{}, nil
+}
+
+// SessionPermit installs or revokes one Device session permit. Install is
+// authority-verified per node, so applying the broadcast everywhere is safe;
+// revoke is an idempotent durable fence. An unsupported action or shape is
+// refused instead of being guessed.
+func (h *Handlers) SessionPermit(ctx context.Context, command accesssync.Command) (accesssync.Receipt, error) {
+	payload := command.Payload.GetSessionPermit()
+	if payload == nil {
+		return accesssync.Receipt{}, errors.New("syncwrite: session_permit command payload is required")
+	}
+	sessionID := payload.GetSessionId()
+	if sessionID == "" {
+		return accesssync.Receipt{}, errors.New("syncwrite: session_permit command requires a session id")
+	}
+	switch payload.GetAction() {
+	case SessionPermitInstall:
+		authorization := payload.GetAuthorization()
+		if authorization == nil {
+			return accesssync.Receipt{}, errors.New("syncwrite: session_permit install requires an authorization")
+		}
+		if err := h.deviceSessions.InstallDeviceSession(ctx, sessionID, authorization); err != nil {
+			return accesssync.Receipt{}, err
+		}
+	case SessionPermitRevoke:
+		if payload.GetRevision() <= 0 {
+			return accesssync.Receipt{}, errors.New("syncwrite: session_permit revoke requires a positive revision")
+		}
+		if err := h.deviceSessions.RevokeDeviceSession(ctx, sessionID, payload.GetRevision()); err != nil {
+			return accesssync.Receipt{}, err
+		}
+	default:
+		return accesssync.Receipt{}, fmt.Errorf("syncwrite: unsupported session_permit action %q", payload.GetAction())
 	}
 	return accesssync.Receipt{}, nil
 }
