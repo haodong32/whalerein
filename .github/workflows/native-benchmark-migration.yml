@@ -1,6 +1,8 @@
 name: Native Benchmark Migration
 on:
   workflow_dispatch:
+  push:
+    branches: [codex/dsh-benchmark-native-validation-20261207]
 jobs:
   benchmark:
     runs-on: ubuntu-26.04
