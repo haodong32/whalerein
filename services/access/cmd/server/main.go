@@ -46,6 +46,7 @@ import (
 	"github.com/whalerein/whalerein/services/access/internal/store"
 	accesssync "github.com/whalerein/whalerein/services/access/internal/sync"
 	"github.com/whalerein/whalerein/services/access/internal/syncquery"
+	"github.com/whalerein/whalerein/services/access/internal/syncwrite"
 	"github.com/whalerein/whalerein/services/access/pkg/identity"
 )
 
@@ -685,7 +686,8 @@ func runServerWithStore(ctx context.Context, cfg config.Config, logger *slog.Log
 		logger.Info("external account mode enabled", "issuer", trust.Issuer, "region", trust.Region)
 	}
 	// Cloud reads enrollment status, Device grant state and Host clients over
-	// the node-sync query lane. Registration only happens when both the external
+	// the node-sync query lane and sends Host removal and Device revocation
+	// over the command lane. Registration only happens when both the external
 	// service and the sync channel exist; every other deployment keeps the old
 	// admin HTTP endpoints unchanged.
 	if syncClient != nil && externalService != nil {
@@ -698,6 +700,13 @@ func runServerWithStore(ctx context.Context, cfg config.Config, logger *slog.Log
 		}
 		if err := queries.Register(syncClient); err != nil {
 			return fmt.Errorf("register node sync query handlers: %w", err)
+		}
+		writes, err := syncwrite.New(syncwrite.Dependencies{Service: externalService})
+		if err != nil {
+			return fmt.Errorf("node sync write handlers: %w", err)
+		}
+		if err := writes.Register(syncClient); err != nil {
+			return fmt.Errorf("register node sync write handlers: %w", err)
 		}
 	}
 
