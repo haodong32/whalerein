@@ -550,22 +550,32 @@ fn attachment_block(block: &Value) -> Option<whalerein_hub::HistoryBlock> {
     ))
 }
 
-fn bound_text(text: String, truncated: &mut bool) -> String {
-    // Keep a large committed block intact within the default 256 KiB
-    // history-page budget without accepting an unbounded source frame.
-    const MAX_BLOCK_BYTES: usize = 128 * 1024;
-    if text.len() <= MAX_BLOCK_BYTES {
-        return text;
-    }
+fn bound_text(text: &str, max_bytes: Option<usize>, truncated: &mut bool) -> String {
+    let Some(mut end) = max_bytes.filter(|&limit| text.len() > limit) else {
+        return text.to_owned();
+    };
     *truncated = true;
-    let mut end = MAX_BLOCK_BYTES;
     while end > 0 && !text.is_char_boundary(end) {
         end -= 1;
     }
-    text[..end].to_string()
+    text[..end].to_owned()
 }
 
 pub(crate) fn content_blocks(content: &Value) -> Vec<whalerein_hub::HistoryBlock> {
+    // History pages bound individual blocks to keep the cursor recoverable.
+    decode_content_blocks(content, Some(128 * 1024))
+}
+
+pub(crate) fn queue_content_blocks(content: &Value) -> Vec<whalerein_hub::HistoryBlock> {
+    // Queue reads are complete snapshots. The encrypted result limit applies
+    // to the full snapshot, so truncating a block would hide an oversized reply.
+    decode_content_blocks(content, None)
+}
+
+fn decode_content_blocks(
+    content: &Value,
+    max_bytes: Option<usize>,
+) -> Vec<whalerein_hub::HistoryBlock> {
     use whalerein_hub::{HistoryBlock, ToolActivity, ToolOutcome, ToolStage};
     let Some(blocks) = content.as_array() else {
         return Vec::new();
@@ -577,14 +587,14 @@ pub(crate) fn content_blocks(content: &Value) -> Vec<whalerein_hub::HistoryBlock
             Some("text") => {
                 if let Some(text) = block.get("text").and_then(Value::as_str) {
                     out.push(HistoryBlock::Text {
-                        text: bound_text(text.to_string(), &mut truncated),
+                        text: bound_text(text, max_bytes, &mut truncated),
                     });
                 }
             }
             Some("reasoning") => {
                 if let Some(text) = block.get("text").and_then(Value::as_str) {
                     out.push(HistoryBlock::Reasoning {
-                        text: bound_text(text.to_string(), &mut truncated),
+                        text: bound_text(text, max_bytes, &mut truncated),
                     });
                 }
             }
@@ -868,6 +878,25 @@ mod tests {
                             && native.bytes == Some(5)
                             && native.name.as_deref() == Some("note.txt")
                     })
+        ));
+    }
+
+    #[test]
+    fn queue_text_remains_complete_while_history_blocks_stay_bounded() {
+        let text = "x".repeat(128 * 1024) + "界";
+        let content = serde_json::json!([{ "type": "text", "text": text }]);
+
+        let queue = queue_content_blocks(&content);
+        assert!(matches!(
+            queue.as_slice(),
+            [whalerein_hub::HistoryBlock::Text { text: complete }] if complete == &text
+        ));
+
+        let history = content_blocks(&content);
+        assert!(matches!(
+            history.as_slice(),
+            [whalerein_hub::HistoryBlock::Text { text: bounded }, whalerein_hub::HistoryBlock::Notice(_)]
+                if bounded == &text[..128 * 1024]
         ));
     }
 

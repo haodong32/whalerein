@@ -13,8 +13,20 @@ BROWSER_STAGES = frozenset({
 })
 
 
+PAIRING_PHASES = {
+    "PAIRING_PHASE_HELLO": "hello", "PAIRING_PHASE_FINISH": "finish", "PAIRING_PHASE_STATUS": "status",
+}
+
+
 class FixtureOutcomeError(AssertionError):
-    def __init__(self, surface, outcome):
+    def __init__(self, surface, outcome, *, pairing_stages=()):
         allowed = {"cli": CLI_CODES, "browser": BROWSER_STAGES}[surface]
         detail = outcome if isinstance(outcome, str) and outcome in allowed else "unclassified"
-        super().__init__(f"{surface} fixture failed ({detail})")
+        self.outcome = detail
+        stages = ", ".join(
+            f"{PAIRING_PHASES[phase]}={status}"
+            for phase, status in pairing_stages
+            if phase in PAIRING_PHASES and type(status) is int and 100 <= status <= 599
+        )
+        summary = f"{surface} fixture failed ({detail})"
+        super().__init__(f"{summary}, pairing HTTP stages: {stages}" if stages else summary)

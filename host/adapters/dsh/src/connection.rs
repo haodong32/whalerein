@@ -30,7 +30,7 @@ use whalerein_hub::question::{
 };
 
 use crate::discovery::Instance;
-use crate::events::{content_blocks, live_from_native_frame, Projection};
+use crate::events::{live_from_native_frame, queue_content_blocks, Projection};
 use crate::protocol::{
     ApprovalItem, Initialize, Notification, QuestionItem, WireModelCatalog, WireModelSelection,
     WireQueuedItem, WireSessionEvent, WireSessionList, WireSessionState, WireSessionSummary,
@@ -1605,7 +1605,7 @@ fn queue_entries(items: Vec<WireQueuedItem>, running: bool) -> Vec<QueueEntry> {
                 if running && placement == QueuePlacement::Queued {
                     actions.push(QueueAction::Promote);
                 }
-                (actions, content_blocks(&Value::Array(item.content)))
+                (actions, queue_content_blocks(&Value::Array(item.content)))
             } else {
                 (
                     Vec::new(),

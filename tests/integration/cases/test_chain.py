@@ -782,8 +782,22 @@ def test_live_preview(json_output, once, visible_text, rust_scenario, rust_paire
             if not visible_text:
                 assert not any(event["type"] in {"preview", "message"} for event in events(bytes(buffered)))
         model.opening_release.set()
-        model.preview_release.set()
-        model.release.set()
+        if not json_output and not once:
+            # Observe both remaining QoS 0 deltas before letting DSH commit.
+            # The relay loss case separately covers an incomplete attempt.
+            model.settle_release.clear()
+            model.preview_release.set()
+            read_until(lambda raw: human_text(raw) == b"native fixture ")
+            model.release.set()
+            read_until(lambda raw: human_text(raw) == b"native fixture response")
+            assert not any(
+                event["type"] == "assistant/message"
+                for event in scenario.request("session.history", session_id=native)["events"]
+            )
+            model.settle_release.set()
+        else:
+            model.preview_release.set()
+            model.release.set()
         reply, = scenario.wait_for_assistant(native)
         scenario.wait_for_idle(native)
         reply_id = reply["data"]["message"]["id"]
@@ -791,12 +805,13 @@ def test_live_preview(json_output, once, visible_text, rust_scenario, rust_paire
             if json_output:
                 read_until(lambda raw: any(event.get("message_id") == reply_id for event in events(raw)))
             else:
-                read_until(lambda raw: human_text(raw).endswith(b"native fixture response"))
-                assert human_text(bytes(buffered)).count(b"native ") == 1
+                read_until(lambda raw: b"[committed: ASSISTANT]" in raw)
+                assert human_text(bytes(buffered)) == b"native fixture response"
     finally:
         model.opening_release.set()
         model.preview_release.set()
         model.release.set()
+        model.settle_release.set()
         live.close()
 
     # Force the next process to rebuild its cache from committed Source history.

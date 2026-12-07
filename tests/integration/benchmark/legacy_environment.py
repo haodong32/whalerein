@@ -18,6 +18,28 @@ class FakeDsh:
         self.process.control("create_session", session_id=session_id)
         return session_id
 
+    def save_attachment(self, *, kind="file", size=0, seed=0, media_type="", name=""):
+        """Store deterministic bytes in the authority and return the native ref."""
+        return self.process.control(
+            "save_attachment",
+            attachment_kind=kind,
+            size=int(size),
+            seed=int(seed),
+            media_type=media_type,
+            name=name,
+        )
+
+    def commit_attachment(self, session_id, attachment, *, kind="file", role="user", text=""):
+        """Emit one committed message carrying the occurrence."""
+        return self.process.control(
+            "commit_attachment",
+            session_id=session_id,
+            attachment=attachment,
+            attachment_kind=kind,
+            role=role,
+            text=text,
+        )
+
 
 class BenchmarkEnvironment(AccessEnvironment):
     def __init__(self, directory, schema):

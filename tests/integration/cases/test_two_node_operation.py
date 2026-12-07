@@ -7,7 +7,8 @@ import urllib.error
 import urllib.request
 import pytest
 from environment import Device, Process, RelayDirectory, wait
-from journey_helpers import rewrite_invitation
+from fixture_outcomes import FixtureOutcomeError
+from journey_helpers import PairingInterruption, rewrite_invitation
 
 pytestmark = pytest.mark.chain
 
@@ -181,8 +182,15 @@ def test_pairing_through_the_second_node_consumes_the_invitation_once(rust_scena
     wait(route_is_ready, timeout=30)
     device = Device(scenario.directory)
     invitation = scenario.create_invitation()
-    uri = rewrite_invitation(invitation['pairingUri'], f'http://127.0.0.1:{NODE_B}')
-    scenario.pair_device(device, uri)
+    # Record status codes from node B so a failure identifies the affected
+    # pairing phase without exposing the opaque pairing claim.
+    proxy = PairingInterruption(upstream_port=NODE_B)
+    try:
+        scenario.pair_device(device, proxy.route(invitation['pairingUri']))
+    except FixtureOutcomeError as exc:
+        raise FixtureOutcomeError("cli", exc.outcome, pairing_stages=proxy.claim_responses.items()) from None
+    finally:
+        proxy.close()
     assert device.identity['host_id'] == scenario.host
     with scenario.fixture_bearer(device) as token:
         status, hosts = read_at(18080, '/v1/hosts', token)

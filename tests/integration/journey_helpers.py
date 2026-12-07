@@ -146,6 +146,7 @@ class PairingInterruption:
         self.lost = threading.Event()
         self.errors = []
         self.blocked_claim = None
+        self.claim_responses = {}
         owner = self
 
         class Handler(BaseHTTPRequestHandler):
@@ -179,6 +180,8 @@ class PairingInterruption:
                     upstream.request(self.command, self.path, body, headers)
                     response = upstream.getresponse()
                     payload = response.read()
+                    if phase:
+                        owner.claim_responses[phase] = response.status
                     if observe_response is not None:
                         observe_response(self.path, response.status, payload)
                     drops = (
