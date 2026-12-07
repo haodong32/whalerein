@@ -425,7 +425,7 @@ func TestEnrollmentReturnsAStoredRowWithItsRemovalState(t *testing.T) {
 	if enrollment.HostID != "host-1" || enrollment.EnrollmentRevision != "3" ||
 		enrollment.DisabledAt == nil || enrollment.CredentialGeneration != 2 ||
 		enrollment.RemovalState != "enforced" || enrollment.RemovalOperationID != "rem-1" ||
-		enrollment.RemovalEnforcedAt == nil {
+		enrollment.RemovalEnforcedAt == nil || enrollment.RevocationCount != 1 {
 		t.Fatalf("unexpected enrollment %+v", enrollment)
 	}
 }

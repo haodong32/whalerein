@@ -45,6 +45,7 @@ import (
 	"github.com/whalerein/whalerein/services/access/internal/selfstatus"
 	"github.com/whalerein/whalerein/services/access/internal/store"
 	accesssync "github.com/whalerein/whalerein/services/access/internal/sync"
+	"github.com/whalerein/whalerein/services/access/internal/syncquery"
 	"github.com/whalerein/whalerein/services/access/pkg/identity"
 )
 
@@ -682,6 +683,22 @@ func runServerWithStore(ctx context.Context, cfg config.Config, logger *slog.Log
 			return fmt.Errorf("external service: %w", err)
 		}
 		logger.Info("external account mode enabled", "issuer", trust.Issuer, "region", trust.Region)
+	}
+	// Cloud reads enrollment status, Device grant state and Host clients over
+	// the node-sync query lane. Registration only happens when both the external
+	// service and the sync channel exist; every other deployment keeps the old
+	// admin HTTP endpoints unchanged.
+	if syncClient != nil && externalService != nil {
+		queries, err := syncquery.New(syncquery.Dependencies{
+			Service:  externalService,
+			Presence: presence,
+		})
+		if err != nil {
+			return fmt.Errorf("node sync query handlers: %w", err)
+		}
+		if err := queries.Register(syncClient); err != nil {
+			return fmt.Errorf("register node sync query handlers: %w", err)
+		}
 	}
 
 	// HostReady is the only readiness source that advances an external

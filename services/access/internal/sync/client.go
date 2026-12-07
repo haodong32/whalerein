@@ -151,6 +151,10 @@ type Client struct {
 
 	handlersMu sync.RWMutex
 	handlers   map[string]Handler
+	queries    map[string]QueryHandler
+
+	queryResultsMu sync.Mutex
+	queryResults   []*whalereinv1.NodeSyncQueryResult
 
 	waitersMu sync.Mutex
 	waiters   map[string]chan requestOutcome
@@ -222,6 +226,7 @@ func New(config Config, db *store.Store, logger *slog.Logger) (*Client, error) {
 		http:           &http.Client{},
 		clock:          func() time.Time { return time.Now().UTC() },
 		handlers:       map[string]Handler{},
+		queries:        map[string]QueryHandler{},
 		waiters:        map[string]chan requestOutcome{},
 		wake:           make(chan struct{}, 1),
 		hold:           config.Hold,

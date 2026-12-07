@@ -73,6 +73,7 @@ func (c *Client) pollLoop(ctx context.Context) {
 		response, err := c.post(ctx, request, c.pollTimeout())
 		if err != nil {
 			c.releaseOutbox(events)
+			c.restoreQueryResults(request.GetQueryResults())
 			if ctx.Err() != nil {
 				return
 			}
@@ -139,6 +140,7 @@ func (c *Client) pushLoop(ctx context.Context) {
 			response, err := c.post(ctx, request, c.config.PushTimeout)
 			if err != nil {
 				c.releaseOutbox(items)
+				c.restoreQueryResults(request.GetQueryResults())
 				if ctx.Err() != nil {
 					return
 				}
@@ -220,6 +222,10 @@ func (c *Client) buildRequest(ctx context.Context, push bool, acks []store.NodeS
 			request.WaitMs = uint32(c.Hold().Milliseconds())
 		}
 	}
+	// Query results are ephemeral: they are drained here so the next request,
+	// poll or push, answers every query exactly once. A failed request restores
+	// them for the retry.
+	request.QueryResults = c.takeQueryResults()
 	return request, nil
 }
 
@@ -230,6 +236,9 @@ func (c *Client) handleResponse(ctx context.Context, response *whalereinv1.NodeS
 	if !push {
 		c.handleCommands(ctx, response.Commands)
 	}
+	// Queries are ephemeral reads. They are applied here and answered in the
+	// next request; pushing or polling later cannot change the outcome.
+	c.handleQueries(ctx, response.GetQueries())
 	for _, snapshot := range response.Snapshots {
 		c.handleSnapshot(ctx, snapshot)
 	}
@@ -303,6 +312,65 @@ func (c *Client) acceptCommand(ctx context.Context, command *whalereinv1.NodeSyn
 		item.Revision, store.NodeSyncCommandApplied, receiptRaw, "")
 }
 
+// handleQueries applies every query in one response and queues its answer.
+// A query without an id cannot be answered; an unknown kind and a handler
+// error are both reported as an error result so Cloud never waits silently.
+func (c *Client) handleQueries(ctx context.Context, queries []*whalereinv1.NodeSyncQuery) {
+	for _, query := range queries {
+		if query.GetQueryId() == "" {
+			continue
+		}
+		result := &whalereinv1.NodeSyncQueryResult{QueryId: query.GetQueryId()}
+		handler, ok := c.queryHandlerFor(query.GetKind())
+		if !ok {
+			result.Error = boundedError(ErrUnknownQueryKind)
+			c.queueQueryResult(result)
+			continue
+		}
+		receipt, err := handler.Apply(ctx, Command{
+			Kind: query.GetKind(), Payload: query.GetPayload(),
+		})
+		if err != nil {
+			result.Error = boundedError(err)
+		} else {
+			result.Payload = receipt.Payload
+		}
+		c.queueQueryResult(result)
+	}
+}
+
+func (c *Client) queueQueryResult(result *whalereinv1.NodeSyncQueryResult) {
+	if result == nil {
+		return
+	}
+	c.queryResultsMu.Lock()
+	c.queryResults = append(c.queryResults, result)
+	c.queryResultsMu.Unlock()
+}
+
+func (c *Client) takeQueryResults() []*whalereinv1.NodeSyncQueryResult {
+	c.queryResultsMu.Lock()
+	defer c.queryResultsMu.Unlock()
+	results := c.queryResults
+	c.queryResults = nil
+	return results
+}
+
+func (c *Client) restoreQueryResults(results []*whalereinv1.NodeSyncQueryResult) {
+	if len(results) == 0 {
+		return
+	}
+	c.queryResultsMu.Lock()
+	c.queryResults = append(results, c.queryResults...)
+	c.queryResultsMu.Unlock()
+}
+
+func (c *Client) hasQueryResults() bool {
+	c.queryResultsMu.Lock()
+	defer c.queryResultsMu.Unlock()
+	return len(c.queryResults) > 0
+}
+
 func (c *Client) handleSnapshot(ctx context.Context, snapshot *whalereinv1.NodeSyncSnapshot) {
 	if snapshot.GetKind() == "" {
 		return
@@ -367,6 +435,11 @@ func (c *Client) applyHints(hints *whalereinv1.NodeSyncHints) {
 		delay := time.Duration(hints.GetNextSyncAfterMs()) * time.Millisecond
 		if delay > MaxHold {
 			delay = MaxHold
+		}
+		// A pending query answer must leave with the next request, so it
+		// overrides a Cloud hint to wait before polling again.
+		if c.hasQueryResults() {
+			delay = 0
 		}
 		c.nextSyncAfter = delay
 	}
