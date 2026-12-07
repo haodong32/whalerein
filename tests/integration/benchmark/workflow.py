@@ -13,12 +13,12 @@ import shutil
 import subprocess
 import tempfile
 import time
-from native_fixture_control import source_control
 from dataclasses import dataclass
 from pathlib import Path
 
 from client_environment import CutoverClient
 from environment import ROOT
+from native_fixture_control import source_control
 from repo.benchmark import model
 
 from benchmark import history, network, source
@@ -201,11 +201,10 @@ class AttachmentLoad:
                     self.reader.args(
                         "session",
                         "download",
+                        self.session,
                         self.reference,
                         "--to",
                         str(directory),
-                        "--session",
-                        self.session,
                         "--host",
                         self.host,
                         "--name",
