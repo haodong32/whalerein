@@ -513,6 +513,7 @@ async fn watch_events_are_sealed_for_the_device_channel() {
     assert_eq!(batch.projection_id, "whalerein/hub/v1");
     let message = batch.changes[0].message.as_ref().unwrap();
     assert_eq!(message.role, whalerein_proto::MessageRole::Assistant as i32);
+    assert_eq!(message.blocks[0].block_id, "text-0");
     assert!(matches!(
         message.blocks[0].content,
         Some(whalerein_proto::content_block::Content::Text(_))

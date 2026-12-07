@@ -3698,15 +3698,17 @@ fn history_blocks(
     }
     blocks
         .into_iter()
-        .map(|block| whalerein_proto::ContentBlock {
+        .enumerate()
+        .map(|(index, block)| whalerein_proto::ContentBlock {
+            // A settled message uses the same block identity as its native
+            // attempt, so clients can reconcile the exact preview prefix.
             block_id: match &block {
-                crate::HistoryBlock::Text { .. } => "text",
-                crate::HistoryBlock::Reasoning { .. } => "reasoning",
-                crate::HistoryBlock::ToolActivity(activity) => &activity.call_id,
-                crate::HistoryBlock::Notice(_) => "notice",
-                crate::HistoryBlock::Attachment(_) => "attachment",
-            }
-            .into(),
+                crate::HistoryBlock::Text { .. } => format!("text-{index}"),
+                crate::HistoryBlock::Reasoning { .. } => format!("reasoning-{index}"),
+                crate::HistoryBlock::ToolActivity(activity) => activity.call_id.clone(),
+                crate::HistoryBlock::Notice(_) => "notice".into(),
+                crate::HistoryBlock::Attachment(_) => "attachment".into(),
+            },
             content: Some(match block {
                 crate::HistoryBlock::Text { text } => {
                     Content::Text(whalerein_proto::TextContent { text })

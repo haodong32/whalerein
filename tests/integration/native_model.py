@@ -14,6 +14,7 @@ class Model:
         self.question_prompt = "Fixture question"
         self.tool_call_id = "native-fixture-call"
         self.question_timeout = None
+        self.hold_timeout = 25
         self.calls = 0
         self.bulk_calls = 120
         self.started = threading.Event()
@@ -291,7 +292,7 @@ class Model:
                             content_block={"type": "text", "text": ""},
                         )
                         opening_gate = owner.opening_release if kind == "staggered-preview" else owner.release
-                        if owner.hold_before_output and not opening_gate.wait(timeout=25):
+                        if owner.hold_before_output and not opening_gate.wait(timeout=owner.hold_timeout):
                             return
                         emit(
                             "content_block_delta",
@@ -299,14 +300,14 @@ class Model:
                             delta={"type": "text_delta", "text": "native "},
                         )
                         preview_gate = owner.preview_release if kind == "staggered-preview" else owner.release
-                        if not preview_gate.wait(timeout=25):
+                        if not preview_gate.wait(timeout=owner.hold_timeout):
                             return
                         emit(
                             "content_block_delta",
                             index=0,
                             delta={"type": "text_delta", "text": "fixture "},
                         )
-                        if not owner.release.wait(timeout=25):
+                        if not owner.release.wait(timeout=owner.hold_timeout):
                             return
                         emit(
                             "content_block_delta",
@@ -335,9 +336,10 @@ class Model:
 
     def plan(self, kind="text", hold=False, bulk_calls=None, question_gated=False,
              hold_before_output=False, *, question_prompt="Fixture question",
-             tool_call_id="native-fixture-call", question_timeout=None):
+             tool_call_id="native-fixture-call", question_timeout=None, hold_timeout=25):
         self.kind = kind
         self.hold_before_output = hold_before_output
+        self.hold_timeout = hold_timeout
         self.question_prompt = question_prompt
         self.tool_call_id = tool_call_id
         self.question_timeout = question_timeout

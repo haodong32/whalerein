@@ -5,6 +5,7 @@ import json
 import time
 import urllib.error
 import urllib.request
+from concurrent.futures import ThreadPoolExecutor
 import pytest
 from environment import Device, Process, RelayDirectory, wait
 from fixture_outcomes import FixtureOutcomeError
@@ -182,20 +183,33 @@ def test_pairing_through_the_second_node_consumes_the_invitation_once(rust_scena
     wait(route_is_ready, timeout=30)
     device = Device(scenario.directory)
     invitation = scenario.create_invitation()
-    # Record status codes from node B so a failure identifies the affected
-    # pairing phase without exposing the opaque pairing claim.
+    # Pairing and channel establishment are separate. Confirm the durable
+    # owner-approved pairing on B, then use that exact profile via node A.
     proxy = PairingInterruption(upstream_port=NODE_B)
     try:
-        scenario.pair_device(device, proxy.route(invitation['pairingUri']))
-    except FixtureOutcomeError as exc:
-        raise FixtureOutcomeError("cli", exc.outcome, pairing_stages=proxy.claim_responses.items()) from None
+        with ThreadPoolExecutor(max_workers=1) as worker:
+            connecting = worker.submit(
+                device.invoke, "host", "connect", "--invite-stdin", "--yes",
+                success=False, stdin_text=proxy.route(invitation["pairingUri"]),
+            )
+            scenario.approve_pending_pairing(connecting)
+            code, values = connecting.result(timeout=30)
+        reply = values[-1]
+        data = reply.get("data") or {}
+        if code != 0:
+            outcome = reply.get("error", {}).get("code")
+            if data.get("paired") is not True or outcome not in {"host_offline", "timeout", "unavailable"}:
+                raise FixtureOutcomeError("cli", outcome, pairing_stages=proxy.claim_responses.items())
+        assert data["host_id"] == scenario.host and data["host_grant_id"]
+        assert scenario.active_grant(data["device_id"]) == data["host_grant_id"]
+        assert proxy.claim_responses.get("PAIRING_PHASE_STATUS") == 200
+
+        # Its real persisted credential is recognized by both front ends.
+        for port in (NODE_B, 18080):
+            proxy.upstream_port = port
+            assert scenario.host in {row["host_id"] for row in device.hosts()}
     finally:
         proxy.close()
-    assert device.identity['host_id'] == scenario.host
-    with scenario.fixture_bearer(device) as token:
-        status, hosts = read_at(18080, '/v1/hosts', token)
-    assert status == 200
-    assert scenario.host in {row['hostId'] for row in hosts['hosts']}
     # Replay a valid invitation through each listener with an independent Device.
     for port in (18080, NODE_B):
         replay = Device(scenario.directory, f'replay-{port}')

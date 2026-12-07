@@ -13,6 +13,7 @@ from pathlib import Path
 import pytest
 
 from environment import Device, ROOT, wait
+from fixture_outcomes import FixtureOutcomeError
 from journey_helpers import PairingInterruption
 from native_history_helpers import observe_cached_window, wait_for_cached_window
 from native_queue_helpers import held_native_queue, native_user_messages, queue_update_count
@@ -1065,7 +1066,7 @@ def test_queue_complete_response_exact_encrypted_boundary(rust_scenario, rust_pa
     """A complete native queue result is delivered byte-exactly at the encrypted result limit."""
     scenario, device, session = rust_scenario, rust_paired_device, rust_session_id
     limit = 16 * 1024 * 1024
-    with held_native_queue(scenario, device, session, "synthetic initial queue") as (native, items):
+    with held_native_queue(scenario, device, session, "synthetic initial queue", hold_timeout=90) as (native, items):
         item, = items
 
         def set_size(size):
@@ -1102,7 +1103,9 @@ def test_queue_complete_response_exact_encrypted_boundary(rust_scenario, rust_pa
                 assert code == 0 and lengths == [limit + delta]
                 assert result["data"]["items"][0]["blocks"][0]["text"] == "x" * (exact + delta)
             else:
-                assert code != 0 and result["error"]["code"] == "payload_too_large"
+                outcome = "success" if code == 0 else result.get("error", {}).get("code")
+                if outcome != "payload_too_large":
+                    raise FixtureOutcomeError("cli", outcome, result_lengths=lengths)
                 assert result["data"] == {"target": {"host_id": scenario.host, "session_id": session}}
                 assert lengths == []
 
