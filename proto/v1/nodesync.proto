@@ -1,0 +1,334 @@
+syntax = "proto3";
+
+package whalerein.v1;
+
+option go_package = "github.com/whalerein/whalerein/proto/v1/bindings/go;whalereinv1";
+
+import "control.proto";
+import "common.proto";
+
+// ---------------------------------------------------------------------------
+// Node sync channel (contract v1)
+//
+// One node-initiated, long-polled HTTPS channel between an Access node and its
+// account service. Cloud owns desired state (commands), the node reports
+// applied state, events and usage. Every item is revisioned, idempotent and
+// acknowledged. The channel never carries conversation content, request bodies
+// or temporary ciphertext.
+//
+// Two request modes share one endpoint, `POST /api/v1/nodes/sync`:
+//   - poll: the node parks one request (hold up to `hints.hold_ms`) and Cloud
+//     answers as soon as it has desired state. This is the sole downlink.
+//   - push: a short request with no hold that returns only `responses` and
+//     `event_results`; it never drains the node outbox. It preserves the
+//     synchronous semantics of route attach/close and authority renewal.
+// ---------------------------------------------------------------------------
+
+// NodeSyncHello is reported on the first request of an incarnation and
+// whenever the advertised facts change. Cloud registers the incarnation
+// implicitly; there is no separate register call.
+message NodeSyncHello {
+  string version = 1;
+  string region_id = 2;
+  string https_url = 3;
+  string mqtt_url = 4;
+  // Advertised capacity in whole Host slots. Zero means no new placements.
+  uint32 capacity = 5;
+  // ready | draining. `draining` is the operator-visible drain state.
+  string state = 6;
+  // host | container. Cloud ignores `container` for cost purposes because a
+  // container namespace counter is not the provider-billed host counter.
+  string nic_scope = 7;
+  int64 registered_at_unix_ms = 8;
+}
+
+// NodeSyncApplied reports the durable revision a node holds for one resource.
+message NodeSyncApplied {
+  string kind = 1;
+  string resource_id = 2;
+  uint64 revision = 3;
+}
+
+// NodeSyncAck acknowledges one command after its durable apply.
+message NodeSyncAck {
+  string item_id = 1;
+  // applied | refused | failed
+  string status = 2;
+  NodeSyncPayload receipt = 3;
+  string error = 4;
+}
+
+// NodeSyncEvent carries one durable node event. Events are retried with the
+// same event_id until Cloud returns an event result.
+message NodeSyncEvent {
+  string event_id = 1;
+  string kind = 2;
+  NodeSyncPayload payload = 3;
+}
+
+// NodeSyncRequestItem carries one node request whose answer is synchronous
+// within the request's own bounded lifetime (for example authority renewal).
+message NodeSyncRequestItem {
+  string request_id = 1;
+  string kind = 2;
+  NodeSyncPayload payload = 3;
+  int64 deadline_unix_ms = 4;
+}
+
+// NodeSyncQueryResult answers one Cloud query.
+message NodeSyncQueryResult {
+  string query_id = 1;
+  NodeSyncPayload payload = 2;
+  string error = 3;
+}
+
+// NodeSyncHealth is the heartbeat and the host NIC counter report. Counters are
+// cumulative for one boot; a missed report loses nothing while the boot id is
+// unchanged.
+message NodeSyncHealth {
+  uint64 sequence = 1;
+  bool ready = 2;
+  uint32 capacity = 3;
+  uint32 host_count = 4;
+  repeated string applied_policy_revisions = 5;
+  string boot_id = 6;
+  string nic_interface = 7;
+  // host | container
+  string nic_scope = 8;
+  uint64 nic_tx_bytes = 9;
+  uint64 nic_rx_bytes = 10;
+  int64 observed_at_unix_ms = 11;
+}
+
+// NodeSyncRequest is the single node -> Cloud request body.
+message NodeSyncRequest {
+  string node_id = 1;
+  string incarnation = 2;
+  NodeSyncHello hello = 3;
+  repeated NodeSyncApplied applied = 4;
+  // Per-kind digest of the durable applied state, used for snapshot repair.
+  map<string, string> digests = 5;
+  repeated NodeSyncAck acks = 6;
+  repeated NodeSyncEvent events = 7;
+  repeated NodeSyncRequestItem requests = 8;
+  repeated NodeSyncQueryResult query_results = 9;
+  NodeSyncHealth health = 10;
+  // Requested long-poll hold. Cloud caps it at its configured maximum.
+  uint32 wait_ms = 11;
+  // A push never drains the command outbox.
+  bool push = 12;
+}
+
+// NodeSyncCommand is one revisioned desired-state item.
+message NodeSyncCommand {
+  string item_id = 1;
+  string kind = 2;
+  string resource_id = 3;
+  uint64 revision = 4;
+  NodeSyncPayload payload = 5;
+}
+
+// NodeSyncQuery is one ephemeral read. An unavailable answer is reported as
+// unavailable and is never rendered as absence.
+message NodeSyncQuery {
+  string query_id = 1;
+  string kind = 2;
+  NodeSyncPayload payload = 3;
+  int64 deadline_unix_ms = 4;
+}
+
+// NodeSyncResponseItem answers a NodeSyncRequestItem.
+message NodeSyncResponseItem {
+  string request_id = 1;
+  NodeSyncPayload payload = 2;
+  string error = 3;
+}
+
+// NodeSyncEventResult is Cloud's receipt for one event.
+message NodeSyncEventResult {
+  string event_id = 1;
+  // applied | refused | stale | conflict
+  string status = 2;
+  NodeSyncPayload receipt = 3;
+  string error = 4;
+}
+
+// NodeSyncSnapshot repairs lost state for one resource kind.
+message NodeSyncSnapshot {
+  string kind = 1;
+  repeated NodeSyncSnapshotItem items = 2;
+}
+
+message NodeSyncSnapshotItem {
+  string resource_id = 1;
+  uint64 revision = 2;
+  NodeSyncPayload payload = 3;
+}
+
+// NodeSyncHints steer the next poll. `report_interval_ms` tightens the usage
+// report cadence while any workspace served by the node is near its quota.
+message NodeSyncHints {
+  int32 next_sync_after_ms = 1;
+  int32 report_interval_ms = 2;
+  int32 hold_ms = 3;
+  bool placement_eligible = 4;
+  string rejection_reason = 5;
+}
+
+// NodeSyncResponse is the single Cloud -> node response body.
+message NodeSyncResponse {
+  repeated NodeSyncCommand commands = 1;
+  repeated NodeSyncQuery queries = 2;
+  repeated NodeSyncResponseItem responses = 3;
+  repeated NodeSyncEventResult event_results = 4;
+  repeated NodeSyncSnapshot snapshots = 5;
+  NodeSyncHints hints = 6;
+}
+
+// NodeSyncPayload is the typed body of an event, command, query, result or
+// receipt. The envelope `kind` selects the case; a mismatched case is refused.
+message NodeSyncPayload {
+  oneof body {
+    HostRouteAttach host_route_attach = 1;
+    HostRouteClose host_route_close = 2;
+    NodeInventory route_inventory = 3;
+    AuthorityAcknowledgement authority_ack = 4;
+    AuthorityRenewalBatch authority_renewal = 5;
+    AuthorityRenewalBatchResponse authority_renewal_response = 6;
+    HostRouteAttachReceipt route_attach_receipt = 7;
+    HostRouteCloseReceipt route_close_receipt = 8;
+    NodeInventoryAck route_inventory_ack = 9;
+    HostClients host_clients = 10;
+    UsageBatch usage_batch = 11;
+    WorkspaceBlock workspace_block = 12;
+    HostRemovalCommand host_removal = 13;
+    DeviceRevocationCommand device_revocation = 14;
+    SessionPermitCommand session_permit = 15;
+    EnrollmentStatusQuery enrollment_status_query = 16;
+    EnrollmentStatusResult enrollment_status_result = 17;
+    DeviceStatusQuery device_status_query = 18;
+    DeviceStatusResult device_status_result = 19;
+    HostClientsQuery host_clients_query = 20;
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Traffic quota resources
+// ---------------------------------------------------------------------------
+
+// UsageSample is one (workspace, meter) byte count for a UTC window. Access
+// keeps counters per workspace and meter only; a sample is emitted for a window
+// that actually saw traffic.
+message UsageSample {
+  string workspace_id = 1;
+  // relay | object
+  string meter = 2;
+  uint64 bytes_in = 3;
+  uint64 bytes_out = 4;
+  int64 window_start_unix_ms = 5;
+  int64 window_end_unix_ms = 6;
+}
+
+// UsageBatch is one at-least-once usage event. Cloud de-duplicates on
+// (node_id, batch_id) and books each sample into the cycle derived from
+// (workspace.cycle_anchor, window_start).
+message UsageBatch {
+  string batch_id = 1;
+  uint64 sequence = 2;
+  repeated UsageSample samples = 3;
+}
+
+// WorkspaceBlock is one quota decision. `blocked = false` lifts a block. The
+// absolute `until` bounds the block even when Cloud is unreachable.
+message WorkspaceBlock {
+  string workspace_id = 1;
+  // relay | object
+  string meter = 2;
+  bool blocked = 3;
+  // quota_exhausted
+  string reason = 4;
+  int64 until_unix_ms = 5;
+  uint64 revision = 6;
+}
+
+// ---------------------------------------------------------------------------
+// Existing flows carried by the channel
+// ---------------------------------------------------------------------------
+
+// AuthorityRenewalBatch batches many session renewals into one request; Central
+// remains the only signer.
+message AuthorityRenewalBatch {
+  repeated AuthorityRenewalRequest items = 1;
+}
+
+// AuthorityRenewalBatchResponse answers AuthorityRenewalBatch positionally by
+// request index. A refused item carries error_code/reason and no authority.
+message AuthorityRenewalBatchResponse {
+  repeated AuthorityRenewalResponse items = 1;
+}
+
+// HostRemovalCommand freezes a verified removal target and its operation id.
+message HostRemovalCommand {
+  string operation_id = 1;
+  string workspace_id = 2;
+  string host_id = 3;
+  string enrollment_revision = 4;
+  string credential_operation_id = 5;
+  string target_json = 6;
+  uint64 revision = 7;
+}
+
+// DeviceRevocationCommand revokes one Device grant on the serving node.
+message DeviceRevocationCommand {
+  string workspace_id = 1;
+  string host_id = 2;
+  string device_id = 3;
+  uint64 revision = 4;
+}
+
+// SessionPermitCommand installs or revokes one Device session permit.
+message SessionPermitCommand {
+  // install | revoke
+  string action = 1;
+  string session_id = 2;
+  int64 revision = 3;
+  // Present for install only.
+  ExternalAuthorization authorization = 4;
+}
+
+// EnrollmentStatusQuery asks one node for the durable enrollment status.
+message EnrollmentStatusQuery {
+  string host_id = 1;
+  string workspace_id = 2;
+}
+
+message EnrollmentStatusResult {
+  string host_id = 1;
+  string workspace_id = 2;
+  string enrollment_revision = 3;
+  string state = 4;
+  string operation_id = 5;
+  string removal_state = 6;
+  string removal_operation_id = 7;
+  uint64 credential_generation = 8;
+  string current_credential_operation_id = 9;
+}
+
+// DeviceStatusQuery asks one node for a Device grant state.
+message DeviceStatusQuery {
+  string workspace_id = 1;
+  string host_id = 2;
+  string device_id = 3;
+}
+
+message DeviceStatusResult {
+  string state = 1;
+  bool missing = 2;
+}
+
+// HostClientsQuery asks one node for the observing Device list of one Host.
+message HostClientsQuery {
+  string workspace_id = 1;
+  string host_id = 2;
+  string enrollment_revision = 3;
+}
