@@ -280,7 +280,10 @@ class Fixture:
             1,
         )
         self.scenario.config.write_text(config)
+        # Native Host attachment objects outlive the default short-lived
+        # command fixture lease. Match Access's normal storage retention.
         self.scenario.configure_relay_directory(
+            retention="24h",
             max_objects=1024,
             max_active_uploads=32,
             max_host_bytes=512 << 20,
