@@ -257,11 +257,11 @@ class Fixture:
         directory = REPORTS / "fixture"
         directory.mkdir(exist_ok=True)
         self.stage = "source"
-        start, _, request, model, runtime = self.source.enter_context(app_server(
+        start, _, request, provider, runtime = self.source.enter_context(app_server(
             directory / "source", control_probe=True,
             extra_env={"WHALEREIN_BENCH_MODE": MODE},
         ))
-        self.scenario = RustScenario(directory, start, runtime, request, model)
+        self.scenario = RustScenario(directory, start, runtime, request, provider)
         # The shared Access/broker fabric stays on the reference address. Both
         # of the CLI's public endpoints use its separate address, including
         # HTTP recovery when MQTT delivery is disrupted.

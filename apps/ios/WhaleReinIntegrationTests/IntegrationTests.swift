@@ -1066,7 +1066,7 @@ extension IntegrationTestCase {
             after.contains { $0.approvalId == approval.approvalId && $0.state == .pending },
             "the resolved approval is still pending"
         )
-        // FakeDSH lists only pending approvals and Core does not project a
+        // The App Server lists only pending approvals. Core does not project a
         // resolved approval back into the watch state. The confirmed resolve
         // return is the authoritative update used by the original card, which
         // `testAC08_originalCard` asserts directly.

@@ -36,7 +36,7 @@ def test_native_adapter_create_default_and_reuse(rust_scenario, rust_paired_devi
 
 @pytest.mark.source_creation_probe
 def test_native_adapter_workspace_attachment_and_failure(rust_scenario, rust_paired_device):
-    """An unproven native attachment failure remains unknown after create and reuse."""
+    """Workspace reuse keeps its identity and a verified fresh attachment fault reports a warning."""
     scenario, device = rust_scenario, rust_paired_device
     workspace = native_workspace(scenario)["workspaceId"]
     attached = scenario.request("session.create", workspace_id=workspace)
@@ -46,16 +46,16 @@ def test_native_adapter_workspace_attachment_and_failure(rust_scenario, rust_pai
     ]
     scenario.owner("refresh_inventory")
     before = public_session_ids(device, scenario)
-    for preferred in (existing, None):
-        before_native = native_session_ids(scenario)
-        facts = arm_creation_fault(scenario, "attach")
-        params = {"preferred_session_id": preferred} if preferred is not None else {}
-        with pytest.raises(CalledProcessError) as failure:
-            scenario.request("session.create", workspace_id=workspace, **params)
-        assert "probe failed: -32012 " in failure.value.stderr
-        assert json.loads(facts.read_text(encoding="utf-8")) == {"attachmentEntered": True}
-        delta = native_session_ids(scenario) - before_native
-        assert len(delta) == int(preferred is None)
+    before_native = native_session_ids(scenario)
+    reused = scenario.request("session.create", workspace_id=workspace, preferred_session_id=existing)
+    assert reused["session_id"] == existing
+    assert native_session_ids(scenario) == before_native
+
+    facts = arm_creation_fault(scenario, "attach")
+    warning = scenario.request("session.create", workspace_id=workspace)
+    assert warning["warning_code"] == "workspace_attach_failed"
+    assert json.loads(facts.read_text(encoding="utf-8")) == {"attachmentEntered": True}
+    assert native_session_ids(scenario) - before_native == {warning["session_id"]}
     scenario.owner("refresh_inventory")
     assert len(public_session_ids(device, scenario) - before) == 1
     assert scenario.model.calls == 0
@@ -83,7 +83,7 @@ def test_native_adapter_explicit_directory_and_missing_workspace(rust_scenario, 
     before = {row["session_id"] for row in device.sessions(scenario.host)}
     with pytest.raises(CalledProcessError) as failure:
         scenario.request("session.create", workspace_id="fixture-missing-workspace")
-    assert "probe failed: -32012 " in failure.value.stderr
+    assert "probe failed: -32016 " in failure.value.stderr
     assert scenario.native_sessions() == []
     assert {row["session_id"] for row in device.sessions(scenario.host)} == before
 
@@ -210,7 +210,7 @@ def test_native_remote_workspace_attachment_unknown(rust_scenario, rust_paired_d
     scenario, device = rust_scenario, rust_paired_device
     workspace = native_workspace(scenario)["workspaceId"]
     before = public_session_ids(device, scenario)
-    facts = arm_creation_fault(scenario, "attach")
+    facts = arm_creation_fault(scenario, "unproven-attach")
     code, envelopes = device.invoke("session", "create", "--host", scenario.host, "--workspace", workspace, success=False)
     assert code == 7 and envelopes[-1]["error"]["code"] == "unknown"
     assert not envelopes[-1].get("data", {}).get("lifecycle_receipt")

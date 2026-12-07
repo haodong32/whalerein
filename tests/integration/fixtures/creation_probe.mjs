@@ -41,7 +41,7 @@ export function apply(ctx) {
   }
 
   async function createWithFault(request, workspace, kind) {
-    if (kind === 'attach') {
+    if (kind === 'attach' || kind === 'unproven-attach') {
       const attach = workspace.attachSession;
       workspace.attachSession = async () => {
         writeFileSync(file + '.fault-facts', JSON.stringify({ attachmentEntered: true }), { mode: 0o600 });
@@ -49,6 +49,15 @@ export function apply(ctx) {
       };
       try {
         return await originalCreate.call(this, request);
+      } catch (error) {
+        if (kind === 'unproven-attach' && error?.code === 'session/workspace-attach-failed') {
+          // A real write took place, but the receipt names another Session.
+          // The Host must keep this result ambiguous across replay.
+          throw new RemoteError(error.code, 'Fixture attachment identity mismatch', {
+            ...error.details, sessionId: 'fixture-other-session',
+          });
+        }
+        throw error;
       } finally {
         workspace.attachSession = attach;
       }
