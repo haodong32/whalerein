@@ -227,3 +227,36 @@ func TestClientTimeoutAccessors(t *testing.T) {
 		t.Fatal("zero timeouts did not return the defaults")
 	}
 }
+
+func TestEnqueueEventHashesOversizedLogicalKeysStably(t *testing.T) {
+	client, _ := newPushTestClient(t)
+	long := "host_route_attach:" + strings.Repeat("node-incarnation-host-", 12)
+	first, err := client.EnqueueEvent(context.Background(), KindHostRouteAttach, usagePayload("a"), long)
+	if err != nil {
+		t.Fatal(err)
+	}
+	second, err := client.EnqueueEvent(context.Background(), KindHostRouteAttach, usagePayload("a"), long)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if first != second {
+		t.Fatalf("same logical key produced different event ids: %q != %q", first, second)
+	}
+	if len(first) != 64 || strings.Contains(first, ":") {
+		t.Fatalf("expected a 64-character hashed id, got %q", first)
+	}
+	other, err := client.EnqueueEvent(context.Background(), KindHostRouteAttach, usagePayload("a"), long+"x")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if other == first {
+		t.Fatal("different logical keys collided")
+	}
+	short, err := client.EnqueueEvent(context.Background(), KindHostRouteAttach, usagePayload("a"), "attach-1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if short != "attach-1" {
+		t.Fatalf("short stable key changed: %q", short)
+	}
+}

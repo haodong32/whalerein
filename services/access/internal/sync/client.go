@@ -3,6 +3,7 @@ package sync
 import (
 	"context"
 	"crypto/rand"
+	"crypto/sha256"
 	"encoding/hex"
 	"errors"
 	"fmt"
@@ -262,6 +263,27 @@ func (c *Client) PlacementEligible() bool {
 // EnqueueEvent persists one node event with a stable id and wakes the push
 // worker. A repeated key reuses the same durable row, so a caller can retry an
 // enqueue after a crash without creating a second event.
+
+// maxEventID is the protocol bound on a node event id.
+const maxEventID = 96
+
+// validEventID matches the stable id alphabet Cloud accepts. The hash fallback
+// already satisfies it; this keeps a caller-provided short id honest.
+func validEventID(id string) bool {
+	if id == "." || id == ".." {
+		return false
+	}
+	for _, r := range id {
+		switch {
+		case r >= 'a' && r <= 'z', r >= 'A' && r <= 'Z', r >= '0' && r <= '9',
+			r == '_', r == '.', r == ':', r == '-':
+		default:
+			return false
+		}
+	}
+	return true
+}
+
 func (c *Client) EnqueueEvent(ctx context.Context, kind string, payload *whalereinv1.NodeSyncPayload, key string) (string, error) {
 	if c == nil || c.store == nil {
 		return "", errors.New("sync: client is not configured")
@@ -279,6 +301,12 @@ func (c *Client) EnqueueEvent(ctx context.Context, kind string, payload *whalere
 		if err != nil {
 			return "", err
 		}
+	} else if len(eventID) > maxEventID || !validEventID(eventID) {
+		// A logical key may be a readable, longer natural key. The wire id is
+		// bounded by Cloud's 96-character contract and the same key must always
+		// map to the same id, so hash it instead of rejecting the operation.
+		sum := sha256.Sum256([]byte(eventID))
+		eventID = hex.EncodeToString(sum[:])
 	}
 	if err := c.store.EnqueueNodeSyncOutboxItem(ctx, store.NodeSyncOutboxItem{
 		EventID: eventID, Kind: kind, Payload: raw, CreatedAt: c.clock(),
