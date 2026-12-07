@@ -5,12 +5,11 @@ import urllib.request
 
 import pytest
 from environment import wait
+from fixture_outcomes import FixtureOutcomeError
+from journey_helpers import rewrite_config
 from tls_environment import TLS_DIR, TlsBroker, ca_bundle, certificate
 
 pytestmark = pytest.mark.transport
-
-BROKER_TLS = "mqtts://127.0.0.1:8883"
-
 
 def _log(process):
     try:
@@ -162,7 +161,7 @@ def test_self_signed_certificate_fails_closed(access_scenario):
     try:
         scenario.start_access_process()
         log = _wait_for_log(scenario.access, "certificate").lower()
-        assert "unknown authority" in log, log
+        assert "unknown authority" in log, "Access did not identify the untrusted CA"
         assert not _ready(), "Access reported ready for an untrusted certificate"
     finally:
         scenario.access.close()
@@ -218,10 +217,11 @@ def test_certificate_rotation_fails_closed_then_recovers_without_repairing(
         deadline = _time.monotonic() + 150
         while True:
             try:
-                paired_device.call("session", "queue", "list", "--session", identity)
+                paired_device.call("session", "queue", "list", identity)
                 break
-            except AssertionError:
-                if _time.monotonic() >= deadline:
+            except FixtureOutcomeError as error:
+                retryable = {"host_offline", "timeout", "unavailable", "unknown"}
+                if error.outcome not in retryable or _time.monotonic() >= deadline:
                     raise
                 _time.sleep(2)
         paired_device.send_confirmed(identity, "after leaf rotation", delivery="start-if-idle")
@@ -231,7 +231,7 @@ def test_certificate_rotation_fails_closed_then_recovers_without_repairing(
         rotated_leaf.close()
         rotated_ca.start()
         log = _wait_for_log(scenario.access, "certificate").lower()
-        assert "unknown authority" in log, log
+        assert "unknown authority" in log, "Access did not identify the untrusted CA"
         assert not _ready(), "Access trusted a broker certificate from an unknown CA"
 
         # 3. Trust the new authority (keep the old one): reconnect without
@@ -269,7 +269,7 @@ def test_certificate_rotation_fails_closed_then_recovers_without_repairing(
         old_leaf.start()
         try:
             log = _wait_for_log(scenario.access, "certificate").lower()
-            assert "unknown authority" in log, log
+            assert "unknown authority" in log, "Access did not identify the untrusted CA"
             assert not _ready(), "Access accepted a certificate from the removed CA"
         finally:
             old_leaf.close()
@@ -311,13 +311,12 @@ def test_cli_rejects_untrusted_broker_identity(rust_scenario, rust_paired_device
     try:
         session = paired_device.call('session', 'create', "--host", scenario.host)
         identity = session["lifecycle_receipt"]["session_id"]
+        # The selected Standalone profile resolves trust from its TOML and its
+        # paired broker endpoint from regional state.
+        paired_device.configure_tls(certificate(kind)["ca"])
+        rewrite_config(paired_device, lambda config: config.update(mqtt_url=bad.url))
         code, values = paired_device.invoke(
-            'session', 'watch', identity, "--timeout", "3",
-            success=False,
-            env={
-                "WHALEREIN_CA_FILE": str(certificate(kind)["ca"]),
-                "WHALEREIN_MQTT_URL": bad.url,
-            },
+            "session", "queue", "list", identity, success=False,
         )
         assert code != 0
         error = values[-1]["error"]["code"]
@@ -342,22 +341,9 @@ def test_cli_missing_ca_file_fails_explicitly(rust_scenario, rust_paired_device)
     scenario, paired_device = rust_scenario, rust_paired_device
     session = paired_device.call('session', 'create', "--host", scenario.host)
     identity = session["lifecycle_receipt"]["session_id"]
+    paired_device.configure_tls(scenario.directory / "missing-ca.pem")
     code, values = paired_device.invoke(
-        'session', 'watch', identity, "--timeout", "3",
-        success=False,
-        env={
-            "WHALEREIN_CA_FILE": str(scenario.directory / "missing-ca.pem"),
-            "WHALEREIN_MQTT_URL": BROKER_TLS,
-        },
+        "session", "watch", identity, "--timeout", "3", success=False,
     )
     assert code != 0
-    error = values[-1]["error"]["code"]
-    assert error != "host_offline", "TLS failure was reported as an offline host"
-    assert error in (
-        "invalid_configuration",
-        "unavailable",
-        "security_error",
-        "internal",
-        "timeout",
-        "protocol_version_incompatible",
-    ), error
+    assert values[-1]["error"]["code"] == "invalid_configuration"
