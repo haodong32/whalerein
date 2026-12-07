@@ -758,6 +758,11 @@ func runServerWithStore(ctx context.Context, cfg config.Config, logger *slog.Log
 	if blockEnforcer != nil {
 		dependencies.Quota = blockEnforcer
 	}
+	// HTTPS relay bytes share the relay window with MQTT usage. A deployment
+	// without the meter keeps the middleware off entirely.
+	if usageMeter != nil {
+		dependencies.Meter = usageMeter
+	}
 	api, err := httpapi.New(dependencies)
 	if err != nil {
 		return err

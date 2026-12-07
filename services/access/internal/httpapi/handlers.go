@@ -466,7 +466,14 @@ func (s *Server) requireDevice(r *http.Request) (auth.Identity, error) {
 	if err != nil {
 		return auth.Identity{}, err
 	}
-	return s.deps.Auth.AuthenticateDeviceToken(r.Context(), token)
+	identity, err := s.deps.Auth.AuthenticateDeviceToken(r.Context(), token)
+	if err != nil {
+		return auth.Identity{}, err
+	}
+	// One authentication per request: the metering middleware reuses this
+	// identity instead of re-parsing the bearer token.
+	recordDeviceIdentity(r.Context(), identity)
+	return identity, nil
 }
 
 func bearerToken(r *http.Request) (string, error) {

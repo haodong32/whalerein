@@ -111,6 +111,9 @@ type Dependencies struct {
 	// Quota answers the typed relay refusal. A nil value keeps quota
 	// enforcement absent and every route behaves as before.
 	Quota QuotaChecker
+	// Meter receives HTTPS relay body bytes after an authenticated data
+	// exchange. A nil value keeps metering absent and every route unchanged.
+	Meter RelayUsageMeter
 }
 
 // ExternalService is the external account mode boundary.
@@ -258,9 +261,9 @@ func (s *Server) instrument(router *router, internal bool) http.Handler {
 			}
 			base.ServeHTTP(w, r)
 		})
-		return s.observe(guard)
+		return s.observe(s.recordRelayUsage(guard))
 	}
-	return s.observe(router)
+	return s.observe(s.recordRelayUsage(router))
 }
 
 func (s *Server) observe(next http.Handler) http.Handler {
