@@ -12,7 +12,7 @@ import json
 
 import pytest
 
-from repo.benchmark import analysis, model
+from repo.benchmark import analysis, model, trace_join
 from repo.errors import RepoError
 
 # ---------------------------------------------------------------------------
@@ -3352,6 +3352,28 @@ def test_pending_evidence_uses_absolute_cutoff_and_sequence_range():
     assert row["last_evidenced_owner"] == "fixture"
     assert row["pending_range"]["seq_start"] == 0
     assert row["pending_range"]["seq_end"] == 4
+
+
+def test_trace_coverage_joins_producer_facts_to_the_attempt_stream():
+    facts = [
+        {"event": "fixture_emit", "data": {"stream": "stream-1", "attempt": "attempt-1"}},
+        {"event": "host_enqueue", "data": {"stream": "stream-1"}},
+        {"event": "host_dequeue", "data": {"stream": "stream-1"}},
+        {"event": "host_publish", "data": {"stream": "stream-1", "attempt": 1}},
+        {"event": "core_receipt", "data": {"stream": "stream-1", "frame": "frame-1"}},
+        {"event": "core_dequeue", "data": {"frame": "frame-1"}},
+        {"event": "host_publish", "data": {"stream": "unrelated", "attempt": 1}},
+    ]
+    assert trace_join.events_observed_by_attempt(facts) == {
+        "attempt-1": {
+            "fixture_emit",
+            "host_enqueue",
+            "host_dequeue",
+            "host_publish",
+            "core_receipt",
+            "core_dequeue",
+        },
+    }
 
 
 def test_attribution_reports_reversed_boundaries_and_no_events():

@@ -8,7 +8,8 @@ description = "WhaleRein Hub host: instance routing, grants, durable outcomes an
 publish = false
 
 [features]
-test-support = ["dep:hmac", "dep:rustix"]
+test-support = []
+benchmark-trace = ["test-support", "dep:hmac", "dep:rustix"]
 
 [dependencies]
 whalerein-crypto.workspace = true

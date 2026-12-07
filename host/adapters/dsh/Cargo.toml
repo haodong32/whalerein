@@ -8,7 +8,7 @@ description = "WhaleRein Hub adapter for DSH App Server"
 publish = false
 
 [features]
-fixture-hooks = ["whalerein-hub/test-support"]
+fixture-hooks = ["whalerein-hub/test-support", "whalerein-hub/benchmark-trace"]
 
 [dependencies]
 whalerein-adapter-jsonrpc = { path = "../jsonrpc" }

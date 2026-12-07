@@ -247,11 +247,13 @@ readers, version branches or fallback decoding. Keep older reports as
 historical artifacts and start new baselines from identical current-format
 conditions. The DSH App Server and Rust Host change the measured runtime, so
 start a new benchmark baseline after migrating from the legacy fixture.
-Trace mode captures fixture emissions, Core receipt and delivery, and CLI
-output. The preview coverage report marks DSH callback/handoff and Rust Host
-enqueue/dequeue/publish stages as missing. A complete capture means the
-recorded events were exported successfully, while stage coverage describes
-which individual boundaries produced evidence.
+Trace mode captures fixture emissions, the App Server's native Watch callback
+and successful socket write, Rust Host queue admission and removal, MQTT client
+publication, Core receipt and delivery, and CLI output. Preview joins use
+run-local stream and block tokens plus the exact frame range. Host publication
+records MQTT client acceptance, while Core receipt proves arrival at the
+receiver. Capture completeness measures recorded data and stage coverage
+measures the instrumented boundaries.
 
 The raw fixture checkpoint is `benchmark.json`. `repo.benchmark.model`
 validates it and derives every business row, deadline snapshot, denominator,

@@ -43,20 +43,21 @@ struct Records {
 }
 
 pub(super) struct Capture {
-    key: [u8; 32],
+    key: zeroize::Zeroizing<[u8; 32]>,
     records: Mutex<Records>,
 }
 
 impl Capture {
     pub(super) fn new(key: [u8; 32]) -> Self {
         Self {
-            key,
+            key: zeroize::Zeroizing::new(key),
             records: Mutex::default(),
         }
     }
 
     fn token(&self, domain: &str, value: &str) -> String {
-        let mut mac = Hmac::<Sha256>::new_from_slice(&self.key).expect("HMAC accepts any key");
+        let mut mac =
+            Hmac::<Sha256>::new_from_slice(self.key.as_ref()).expect("HMAC accepts any key");
         mac.update(b"whalerein/latency-token/v1\0");
         mac.update(domain.as_bytes());
         mac.update(&[0]);
