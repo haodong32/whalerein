@@ -341,7 +341,6 @@ class Supervisor:
         self.ready = False
         self.stopping = threading.Event()
         self.lock = threading.RLock()
-        self.startup_error: str | None = None
         self.state: dict | None = None
 
     # ---- configuration and secrets -------------------------------------
@@ -1172,7 +1171,6 @@ def supervise(directory: Path) -> int:
     try:
         supervisor.start()
     except Exception as error:  # noqa: BLE001 - startup must always clean up
-        supervisor.startup_error = str(error)
         message = error.message if isinstance(error, StackError) else str(error)
         code = error.code if isinstance(error, StackError) else "internal"
         atomic_write_json(

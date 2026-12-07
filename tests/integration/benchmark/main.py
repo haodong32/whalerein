@@ -25,7 +25,7 @@ import time
 import traceback
 import uuid
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import ExitStack
+from contextlib import ExitStack, suppress
 from pathlib import Path
 
 sys.path.insert(0, "/workspace/tests/integration")
@@ -106,7 +106,6 @@ class Run:
         self.fixture = "unknown"
         self.network_probe = None
         self.network_counters = None
-        self.session = None
         self.clock = clock_module.ClockAdmission.local()
         self.pending_clocks = []
         self.preview_trace_drops = 0
@@ -302,7 +301,6 @@ class Fixture:
             max_host_bytes=512 << 20,
             max_node_bytes=1 << 30,
         )
-        self.run.session = self.scenario
         self.register(
             "fixture",
             os.getpid(),
@@ -334,8 +332,10 @@ class Fixture:
         except (AssertionError, TimeoutError):
             if self.scenario.access.child.poll() is not None:
                 self.stage = "access_process_exited"
-            elif self.scenario.access_url and http("/readyz"):
-                self.stage = "access_listener_identity"
+            else:
+                with suppress(OSError, RuntimeError, ValueError):
+                    if http("/readyz"):
+                        self.stage = "access_listener_identity"
             raise
         self.register(
             "access",
@@ -588,7 +588,7 @@ def record_slot(run, fixture, slot, keyring, history, attachment):
     try:
         device = pair_device(fixture.scenario, f"{phase}-{index:04d}", keyring)
         native, session = workflow.create_session(fixture.scenario)
-        observer = Observer(run, device, fixture.scenario, session, native, stream, index)
+        observer = Observer(run, device, fixture.scenario, session, native, stream)
         wait(observer.ready, timeout=120, process=observer.process)
         observer.arm()
         run.emit(
@@ -967,19 +967,16 @@ def start_source(runtime, session, stream):
 class Observer:
     """Reads CLI stdout and records one monotonic time per public record."""
 
-    def __init__(self, run, device, scenario, session, native, stream, slot):
-        self.run = run
+    def __init__(self, run, device, scenario, session, native, stream):
+        self.runtime = scenario.runtime
         self.stream = stream
-        self.slot = slot
         self.buffer = bytearray()
         self.armed = False
         self.preview = b""
         self.terminal_ns = None
         self.terminals = 0
-        self.preview_after_terminal = False
         self.outputs = []
         self.ordinal = 0
-        self.content = None
         self.host = scenario.host
         self.session = session
         self.native = native
@@ -1075,8 +1072,6 @@ class Observer:
             if not text:
                 return
             visible = text.encode()
-            if self.terminals:
-                self.preview_after_terminal = True
             if event.get("replace"):
                 candidate = visible
                 self.preview = visible
@@ -1105,8 +1100,6 @@ class Observer:
             self.terminals += 1
             if self.terminal_ns is None:
                 self.terminal_ns = at_ns
-            if not duplicate:
-                self.content = content
             self.record(
                 at_ns,
                 "duplicate" if duplicate else "terminal",
@@ -1162,7 +1155,7 @@ class Observer:
 
     def emissions(self):
         values = source_control(
-            self.run.session.runtime, "bench_text_times_ns", session_id=self.native,
+            self.runtime, "bench_text_times_ns", session_id=self.native,
         )
         return [int(value) for value in values]
 

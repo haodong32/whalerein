@@ -112,10 +112,6 @@ class RustScenario(AccessEnvironment):
         device = Device(self.directory, namespace, ca_certificate=getattr(self, "tls_ca", None))
         return self.pair_device(device, invitation or self.create_invitation()["pairingUri"])
 
-    def pair_second(self):
-        """Pair a second independent device to the same Host identity."""
-        return self.pair(namespace="client-2")
-
     def pair_device(self, device, invitation):
         if self.owner("snapshot")["pairing_requests"]:
             raise AssertionError("Unexpected pending claim before fixture pairing")
