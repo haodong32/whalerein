@@ -1,0 +1,25 @@
+name: Native Benchmark Migration
+on:
+  workflow_dispatch:
+jobs:
+  benchmark:
+    runs-on: ubuntu-26.04
+    timeout-minutes: 40
+    strategy:
+      fail-fast: false
+      matrix:
+        scenario: [watch, recovery, mixed-load]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+      - uses: astral-sh/setup-uv@v7
+      - name: Verify native benchmark path
+        run: ./repo bench --scenario ${{ matrix.scenario }} --attempts 3 --warmup 0 --benchmark-timeout 300 --output .data/bench-validation
+      - name: Upload redacted benchmark facts
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: native-benchmark-${{ matrix.scenario }}
+          path: |
+            .data/bench-validation/benchmark.json
+            .data/bench-validation/report.json
+            .data/bench-validation/report.html
