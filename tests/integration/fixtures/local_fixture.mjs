@@ -23,8 +23,8 @@ function runtimeSampler(enabled) {
   let start = clock()
   let previous = performance.eventLoopUtilization()
   let gc = { count: 0, pause_ms: 0 }
-  const observer = new PerformanceObserver(({ getEntries }) => {
-    for (const entry of getEntries()) {
+  const observer = new PerformanceObserver(list => {
+    for (const entry of list.getEntries()) {
       gc.count++
       gc.pause_ms += entry.duration
     }
