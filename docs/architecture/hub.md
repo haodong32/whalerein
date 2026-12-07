@@ -6,6 +6,9 @@ running agent instances through one Host identity. It is a Rust workspace:
 service, and `host/adapters/*` own the product connectors. The Svelte
 windows consume the public `ui` package.
 
+Build and debug commands live in the
+[Hub application README](../../apps/hub/README.md).
+
 ## Boundaries
 
 | Component | Owns |
