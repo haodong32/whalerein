@@ -46,7 +46,8 @@ try {
 
     stage = 'local-approval'
     const approval = page.locator('[data-approval-key]')
-    await expect(approval).toHaveCount(1)
+    // This profile's browser observes the turn while the App Server owns the approval.
+    await expect(approval).toHaveCount(0)
     fs.writeFileSync(input.checkedFile, 'checked', { mode: 0o600 })
     await expect.poll(() => fs.existsSync(input.doneFile), { timeout: 20000 }).toBe(true)
     stage = 'remote-settlement'

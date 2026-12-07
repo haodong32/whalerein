@@ -172,7 +172,7 @@ def test_pairing_through_the_second_node_consumes_the_invitation_once(rust_scena
     def route_is_ready():
         with scenario.fixture_bearer(observer) as token:
             _, hosts = read_at(NODE_B, "/v1/hosts", token)
-            return any(row["hostId"] == scenario.host and row["online"] for row in hosts["hosts"])
+            return any(row["hostId"] == scenario.host and row.get("online", False) for row in hosts["hosts"])
 
     # Give the newly joined Access process an actual HostReady edge before
     # testing its pairing endpoint. The observer uses a separate invitation.
@@ -203,6 +203,7 @@ def test_pairing_through_the_second_node_consumes_the_invitation_once(rust_scena
 def test_two_node_ac09_healthy_owner_upload_finish_fetch(rust_scenario, rust_paired_device):
     """A ciphertext object uploaded, finished and stored through node A is fetched byte-exactly through node B."""
     scenario, device = rust_scenario, rust_paired_device
+    other = scenario.pair("storage-foreign-device")
     node = second_node(scenario)
     await_ready(node)
     payload = ciphertext(64 * 1024, 3)
@@ -227,7 +228,6 @@ def test_two_node_ac09_healthy_owner_upload_finish_fetch(rust_scenario, rust_pai
         assert_exact(status, headers, body, payload)
 
         # Another Device cannot read the same object through either node.
-        other = scenario.pair_second()
         with scenario.fixture_bearer(other) as other_token:
             status, _, body = second.fetch(other_token, reservation['objectId'])
         assert status == 403, body

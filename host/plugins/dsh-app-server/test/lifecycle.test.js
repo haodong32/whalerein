@@ -26,7 +26,7 @@ test('workspace warnings require the live Agent created during the exact native 
   const recover = session_id => ({ session_id })
   const fault = sessionId => Object.assign(new Error('native attachment failed'), {
     code: 'session/workspace-attach-failed',
-    data: { sessionId, workspaceId: 'workspace' },
+    details: { sessionId, workspaceId: 'workspace' },
   })
 
   const spoof = fault('other')

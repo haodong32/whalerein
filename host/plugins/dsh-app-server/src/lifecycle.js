@@ -18,7 +18,7 @@ export function observeLifecycle(ctx) {
       // A nested error can carry the same code and name an unrelated Session.
       // Correlate it with an Agent created during this exact invocation and
       // still registered after the attachment attempt.
-      const proof = error?.data
+      const proof = error?.details
       const [agent] = created
       if (error?.code !== WORKSPACE_ATTACH_FAILED || created.size !== 1 ||
           !agent || typeof proof?.sessionId !== 'string' || proof.sessionId !== agent.session.id ||

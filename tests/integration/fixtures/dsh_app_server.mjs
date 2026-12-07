@@ -332,7 +332,7 @@ async function watchAssistantFacts(client, { session_id, ready }) {
   return { bytes: Buffer.byteLength(text), sha256: createHash('sha256').update(text).digest('hex') }
 }
 
-async function bulkRequest(client, { method, params }) {
+async function bulkRequest(client, { target: method, params }) {
   const chunkSize = 2 * 1024 * 1024
   const bytes = Buffer.from(JSON.stringify(params))
   let reply

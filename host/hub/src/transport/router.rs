@@ -766,6 +766,8 @@ pub struct HostRouter {
     #[cfg(feature = "test-support")]
     fixture_wait_limit_ms: AtomicU64,
     #[cfg(feature = "test-support")]
+    fixture_answer_limit_ms: AtomicU64,
+    #[cfg(feature = "test-support")]
     fixture_reply_drop: Mutex<fixture_replies::ReplyDrop>,
     #[cfg(feature = "test-support")]
     fixture_watch_drops: Arc<watch::FixtureWatchDrops>,
@@ -968,6 +970,8 @@ impl HostRouter {
             waits: wait::ScopedWaits::default(),
             #[cfg(feature = "test-support")]
             fixture_wait_limit_ms: AtomicU64::new(u64::MAX),
+            #[cfg(feature = "test-support")]
+            fixture_answer_limit_ms: AtomicU64::new(30_000),
             #[cfg(feature = "test-support")]
             fixture_reply_drop: Mutex::default(),
             #[cfg(feature = "test-support")]
@@ -2950,6 +2954,18 @@ impl HostRouter {
         })
     }
 
+    #[cfg(feature = "test-support")]
+    pub fn fixture_limit_answer_deadline(&self, timeout_ms: u64) -> crate::HubResult<()> {
+        if !(1..=30_000).contains(&timeout_ms) {
+            return Err(crate::HubError::InvalidRequest(
+                "invalid fixture answer deadline".into(),
+            ));
+        }
+        self.fixture_answer_limit_ms
+            .store(timeout_ms, Ordering::Relaxed);
+        Ok(())
+    }
+
     async fn operation(
         &self,
         request: &HostRequest,
@@ -2996,10 +3012,13 @@ impl HostRouter {
             kind,
             payload,
             deadline_ms: if is_answer {
-                request
+                let deadline = request
                     .expires_at_unix_ms
                     .saturating_sub(crate::util::now_unix_ms())
-                    .clamp(1, 30_000) as u64
+                    .clamp(1, 30_000) as u64;
+                #[cfg(feature = "test-support")]
+                let deadline = deadline.min(self.fixture_answer_limit_ms.load(Ordering::Relaxed));
+                deadline
             } else {
                 30_000
             },

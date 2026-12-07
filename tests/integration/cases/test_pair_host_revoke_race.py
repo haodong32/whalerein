@@ -3,7 +3,6 @@
 import json
 import sqlite3
 import threading
-from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
 
 import pytest
@@ -11,6 +10,7 @@ import pytest
 from environment import wait
 from journey_helpers import PairingInterruption
 from native_creation_helpers import second_native_host
+from native_pairing_helpers import interrupt_connect_after
 
 pytestmark = pytest.mark.__getattr__("native-dsh")
 
@@ -22,12 +22,12 @@ pytestmark = pytest.mark.__getattr__("native-dsh")
 def test_delayed_grant_revocation_cannot_fence_repair(timing, rust_scenario):
     """A signed revocation applies to exactly the original Host grant generation."""
     scenario = rust_scenario
-    entered, release, armed = threading.Event(), threading.Event(), threading.Event()
+    release = threading.Event()
+    release.set()
 
     def hold_status(_method, path, body, _headers):
-        if armed.is_set() and path == "/v1/pairing/claims" and json.loads(body).get("phase") == "PAIRING_PHASE_STATUS":
-            entered.set()
-            if not release.wait(30):
+        if path == "/v1/pairing/claims" and json.loads(body).get("phase") == "PAIRING_PHASE_STATUS":
+            if not release.wait(25):
                 raise OSError("Fixture STATUS gate timed out")
 
     with (
@@ -69,18 +69,28 @@ def test_delayed_grant_revocation_cannot_fence_repair(timing, rust_scenario):
             wait(outbox_drained, timeout=20, process=other.plugin)
 
         invite = fault.route(other.create_invitation()["pairingUri"])
-        armed.set()
-        with ThreadPoolExecutor(max_workers=1) as executor:
-            pairing = executor.submit(device.pair, invite)
+        if timing == "before-commit":
+            # Preserve the pending claim while the old signed notice traverses
+            # the worker. No HTTP request has to wait through that replay.
+            release.clear()
+            fault.drop_at = "status"
+
+            def observe_pending_claim():
+                release.set()
+                assert fault.lost.wait(15)
+
             try:
-                other.approve_pending_pairing(pairing)
-                assert entered.wait(20)
-                if timing == "before-commit":
-                    replay_original()
-                    assert scenario.sql(active) == "1"
+                interrupt_connect_after(other, device, invite, observe_pending_claim)
             finally:
                 release.set()
-            assert pairing.result(timeout=25)["host_id"] == other.host
+            operation_id, host = device.call("operation", "list")["pending_pairing"]
+            assert operation_id == fault.blocked_claim and host == other.host
+            replay_original()
+            assert scenario.sql(active) == "1"
+            fault.drop_at = None
+            assert device.call("operation", "recover", operation_id)["connection"]["host_id"] == other.host
+        else:
+            other.pair_device(device, invite)
 
         replacement = other.active_grant(device_id)
         assert replacement and replacement != old_grant

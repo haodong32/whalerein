@@ -715,9 +715,13 @@ def test_live_preview(json_output, once, visible_text, rust_scenario, rust_paire
     native = scenario.only_native_session()
     model = scenario.model
     model.plan("staggered-preview", hold=True, hold_before_output=True)
-    first = device.send_confirmed(session, "synthetic native live preview", delivery="start-if-idle")
-    assert model.started.wait(timeout=15)
-    observe_cached_window(device, scenario.host, session, (first["delivery_id"],))
+    # A human stream that stays open can observe the native attempt from its
+    # first frame. Once viewers attach mid-turn to exclude the committed input.
+    first = None
+    if json_output or once:
+        first = device.send_confirmed(session, "synthetic native live preview", delivery="start-if-idle")
+        assert model.started.wait(timeout=15)
+        observe_cached_window(device, scenario.host, session, (first["delivery_id"],))
 
     args = device.args("session", "watch", session, "--host", scenario.host, "--timeout", "22" if visible_text else "5")
     if not json_output:
@@ -746,9 +750,10 @@ def test_live_preview(json_output, once, visible_text, rust_scenario, rust_paire
         return [value["data"]["event"] for value in values if value.get("data", {}).get("event")]
 
     state_line = re.compile(rb"\[state\] [^\n]*\n")
+    prior_lines = re.compile(rb"\[committed: (?:USER|NOTICE|CONTEXT)\][^\n]*\n")
 
     def human_text(raw):
-        body = state_line.sub(b"", raw)
+        body = prior_lines.sub(b"", state_line.sub(b"", raw))
         marker = rb"\[(?:preview: answer|snapshot: answer|committed: ASSISTANT)\] ?"
         return b"".join(re.sub(marker, b"", body).splitlines())
 
@@ -758,6 +763,9 @@ def test_live_preview(json_output, once, visible_text, rust_scenario, rust_paire
         else:
             read_until(lambda raw: state_line.search(raw) is not None)
         assert live.child.poll() is None
+        if first is None:
+            first = device.send_confirmed(session, "synthetic native live preview", delivery="start-if-idle")
+            assert model.started.wait(timeout=15)
         if visible_text:
             model.opening_release.set()
             if json_output:
@@ -1005,7 +1013,7 @@ def _run_delivery_driver(device, scenario, session, size, *item):
 
 
 def _read_large_native_queue(scenario, native):
-    result = scenario.request("fixture.bulk", method="queue.read", params={"session_id": native})
+    result = scenario.request("fixture.bulk", target="queue.read", params={"session_id": native})
     return [
         (item["id"], sum(len(block["text"]) for block in item["content"] if block["type"] == "text"))
         for item in result["items"]
@@ -1046,7 +1054,7 @@ def test_queue_complete_response_exact_encrypted_boundary(rust_scenario, rust_pa
         item, = items
 
         def set_size(size):
-            receipt = scenario.request("fixture.bulk", method="queue.update", params={
+            receipt = scenario.request("fixture.bulk", target="queue.update", params={
                 "session_id": native, "item_id": item["id"], "op": "edit", "content": "x" * size,
             })
             assert receipt["outcome"] == "accepted"
