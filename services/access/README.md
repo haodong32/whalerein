@@ -322,9 +322,6 @@ DELETE /v1/devices/{device_id}
 POST   /v1/hosts/{host_id}/devices/{device_id}/revocation
 POST   /v1/enrollments/hosts
 POST   /v1/enrollments/devices/pairing
-GET    /v1/enrollments/hosts/{host_id}/devices/{device_id}
-POST   /v1/enrollments/hosts/{host_id}/devices/{device_id}/revocation
-GET    /v1/enrollments/hosts/{host_id}
 GET    /v1/operations/{operation_id}
 ```
 
@@ -706,10 +703,9 @@ from the Mosquitto plugin. The cutover denies legacy Device credentials on HTTP
 and MQTT and disables invitation pairing on that deployment. Standalone
 instances continue to use local invitations and local Device credentials.
 
-The external account service installs a signed `ExternalAuthorization` using
-the Access admin credential on
-`POST /v1/external/sessions/{session_id}/permission`. The authorization uses
-the existing canonical signing input and this field mapping.
+The external account service installs a signed `ExternalAuthorization` with a
+node-sync `session_permit` command (`install`). The authorization uses the
+existing canonical signing input and this field mapping.
 
 | Field | Managed Device session value |
 | --- | --- |
@@ -738,15 +734,14 @@ pairing outcome under its current Device and workspace. The response contains
 a `state` of `pending`, `ready`, or `terminal`. An unknown operation returns
 `404`. It leaves the outcome unresolved if the original region is unavailable.
 
-`POST /v1/external/sessions/{session_id}/revocation` accepts the admin
-credential and JSON `{"revision": 3}`. Access persists a terminal fence,
-blocks pending admission and forwarding, closes matching live MQTT
-connections, and queues exact cancellation as needed. Acknowledgment covers
-the broker connected to this Access process. Other independently connected
-brokers reconcile against the same regional database and stop live access
-when their local policy window closes. Deployments with multiple independent
-brokers need regional acknowledgment coordination before treating a single
-broker reply as region-wide confirmation.
+A node-sync `session_permit` command with action `revoke` and the session's
+`revision` makes Access persist a terminal fence, block pending admission and
+forwarding, close matching live MQTT connections, and queue exact cancellation
+as needed. Acknowledgment covers the broker connected to this Access process.
+Other independently connected brokers reconcile against the same regional
+database and stop live access when their local policy window closes. Deployments
+with multiple independent brokers need regional acknowledgment coordination
+before treating a single broker reply as region-wide confirmation.
 
 Advancing the configured serving authority gates old credentials on HTTP and
 MQTT and prevents prior-authority queued work from forwarding. The operator

@@ -37,11 +37,13 @@ deployments.
 Verified against the pinned code on 2026-11-16. This is a status record, not an
 acceptance claim.
 
-- **Host enrollment routes exist**: `POST /v1/enrollments/hosts`,
-  `GET /v1/enrollments/hosts/{host_id}` and `GET /v1/operations/{operation_id}`
-  are wired and verify issuer, audience, purpose, region, key window, signature,
-  expiry and Host proof of possession. See `services/access/internal/external/` and
-  `services/access/internal/httpapi/external_handlers.go`.
+- **Host enrollment routes exist**: `POST /v1/enrollments/hosts` and
+  `GET /v1/operations/{operation_id}` are wired and verify issuer, audience,
+  purpose, region, key window, signature, expiry and Host proof of possession.
+  Admin enrollment status and Host removal use the node-sync
+  `enrollment_status` query and `host_removal` command. See
+  `services/access/internal/external/` and
+  `services/access/internal/syncquery/`.
 - **Enrollment is operational** in `mode: external`: the broker accepts the
   per-enrollment credential hash, `HostReady` advances the enrollment to ready
   and records the operation outcome, and monitored readiness is what the console
@@ -49,12 +51,12 @@ acceptance claim.
   allocated by the account service before the decision commits.
 - **Status reads have a Host-proof path**: `GET /v1/hosts/{host_id}/enrollment`
   accepts the frozen `whalerein/v1/host-proof-v1` proof and returns no
-  credential. Admin status reads remain for operators.
-- **Removal and credential replacement exist**: `POST
-  /v1/enrollments/hosts/{host_id}/disable` (admin bearer, Cloud only) durably
-  disables, revokes grants and closes the live Host session; `POST
+  credential. Admin status reads moved to the node-sync `enrollment_status`
+  query.
+- **Credential replacement exists**: `POST
   /v1/enrollments/hosts/{host_id}/credential` replaces a lost credential once
-  with a fresh `host_credential_recovery` authorization plus Host proof.
+  with a fresh `host_credential_recovery` authorization plus Host proof. Host
+  removal uses the node-sync `host_removal` command.
 - **Device account pairing, directory, device registration, management apply and
   regional enforcement are absent.** Only purpose constants and fixture
   issuance exist for `device_pairing`/`device_recovery`.
@@ -98,7 +100,7 @@ A regional service therefore exposes:
 | Enrollment | `POST /v1/enrollments/hosts` | portable authorization + enrollment proof |
 | Host status | `GET /v1/hosts/{host_id}/enrollment` | Host ownership proof |
 | Credential replacement | `POST /v1/enrollments/hosts/{host_id}/credential` | Host ownership proof + `host_credential_recovery` authorization |
-| Disable | `POST /v1/enrollments/hosts/{host_id}/disable` | regional management identity (Cloud only) |
+| Host removal | node-sync `host_removal` command | regional management identity (Cloud only) |
 
 ### Direct Hub enrollment
 

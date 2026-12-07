@@ -128,9 +128,9 @@ func enrollmentStateName(state whalereinv1.EnrollmentState) string {
 	}
 }
 
-// enrollmentPresence mirrors the admin HTTP handler: a pending or disabled
-// enrollment is offline; a ready enrollment follows the live Host presence,
-// and an unknown source is unavailable rather than silently offline.
+// enrollmentPresence mirrors the durable enrollment semantics: a pending or
+// disabled enrollment is offline; a ready enrollment follows the live Host
+// presence, and an unknown source is unavailable rather than silently offline.
 func (h *Handlers) enrollmentPresence(hostID string, status *whalereinv1.HostEnrollmentStatus) string {
 	switch status.GetState() {
 	case whalereinv1.EnrollmentState_enrollment_pending, whalereinv1.EnrollmentState_enrollment_disabled:

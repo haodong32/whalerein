@@ -12,7 +12,6 @@ import (
 	"time"
 
 	whalereinv1 "github.com/whalerein/whalerein/proto/v1/bindings/go"
-	"github.com/whalerein/whalerein/services/access/internal/broker"
 	"github.com/whalerein/whalerein/services/access/internal/diagnostics"
 	"github.com/whalerein/whalerein/services/access/internal/external"
 	"google.golang.org/protobuf/encoding/protojson"
@@ -22,14 +21,10 @@ import (
 type fakeExternal struct {
 	enrollResponse    *whalereinv1.HostEnrollmentResponse
 	enrollErr         error
-	statusResponse    *whalereinv1.HostEnrollmentStatus
-	statusErr         error
 	hostStatus        *whalereinv1.HostEnrollmentStatus
 	hostStatusErr     error
 	operation         *whalereinv1.OperationStatus
 	operationErr      error
-	disabledAt        time.Time
-	disableErr        error
 	replacement       *external.CredentialReplacement
 	recoveryErr       error
 	lastHost          string
@@ -41,11 +36,6 @@ func (f *fakeExternal) EnrollHost(context.Context, *whalereinv1.HostEnrollmentRe
 	return f.enrollResponse, f.enrollErr
 }
 
-func (f *fakeExternal) EnrollmentStatus(_ context.Context, hostID string) (*whalereinv1.HostEnrollmentStatus, error) {
-	f.lastHost = hostID
-	return f.statusResponse, f.statusErr
-}
-
 func (f *fakeExternal) EnrollmentStatusForHost(_ context.Context, hostID string, proof external.HostOwnershipProof) (*whalereinv1.HostEnrollmentStatus, error) {
 	f.lastHost = hostID
 	f.lastProof = proof
@@ -54,11 +44,6 @@ func (f *fakeExternal) EnrollmentStatusForHost(_ context.Context, hostID string,
 
 func (f *fakeExternal) OperationStatus(context.Context, string) (*whalereinv1.OperationStatus, error) {
 	return f.operation, f.operationErr
-}
-
-func (f *fakeExternal) DisableHost(_ context.Context, hostID string) (time.Time, error) {
-	f.lastHost = hostID
-	return f.disabledAt, f.disableErr
 }
 
 func (f *fakeExternal) RecoverCredential(_ context.Context, hostID string, authorization *whalereinv1.ExternalAuthorization, proof external.HostOwnershipProof) (*external.CredentialReplacement, error) {
@@ -150,66 +135,6 @@ func TestEnrollHostEndpointMapsRefusals(t *testing.T) {
 	}
 }
 
-func TestExternalStatusEndpointsRequireTheAdminBearer(t *testing.T) {
-	fake := &fakeExternal{statusResponse: &whalereinv1.HostEnrollmentStatus{HostId: "host-1"}}
-	server := newExternalFixture(t, fake)
-
-	recorder := doRequest(t, server.PublicHandler(), http.MethodGet, "/v1/enrollments/hosts/host-1", nil, nil)
-	if recorder.Code != http.StatusUnauthorized {
-		t.Fatalf("expected 401 without a token, got %d", recorder.Code)
-	}
-	recorder = doRequest(t, server.PublicHandler(), http.MethodGet, "/v1/enrollments/hosts/host-1", nil,
-		map[string]string{adminHeaderName: "Bearer wrong"})
-	if recorder.Code != http.StatusUnauthorized {
-		t.Fatalf("expected 401 for a wrong token, got %d", recorder.Code)
-	}
-	recorder = doRequest(t, server.PublicHandler(), http.MethodGet, "/v1/enrollments/hosts/host-1", nil,
-		map[string]string{adminHeaderName: "Bearer admin-token"})
-	if recorder.Code != http.StatusOK {
-		t.Fatalf("expected 200 with the admin token, got %d", recorder.Code)
-	}
-	if got := recorder.Header().Get("WhaleRein-Host-Presence"); got != "unavailable" {
-		t.Fatalf("expected an explicit unavailable presence without broker evidence, got %q", got)
-	}
-	if fake.lastHost != "host-1" {
-		t.Fatalf("the path parameter was not passed through: %q", fake.lastHost)
-	}
-}
-
-func TestEnrollmentStatusKeepsReadyEnrollmentAcrossBrokerReconnect(t *testing.T) {
-	fake := &fakeExternal{statusResponse: &whalereinv1.HostEnrollmentStatus{
-		HostId: "host-1", State: whalereinv1.EnrollmentState_enrollment_ready,
-	}}
-	server := newExternalFixture(t, fake)
-	presence := broker.NewPresence(time.Minute, nil, nil)
-	server.deps.HostPresence = presence
-	want := func(expected string) {
-		t.Helper()
-		recorder := doRequest(t, server.PublicHandler(), http.MethodGet, "/v1/enrollments/hosts/host-1", nil,
-			map[string]string{adminHeaderName: "Bearer admin-token"})
-		var status whalereinv1.HostEnrollmentStatus
-		if recorder.Code != http.StatusOK || protojson.Unmarshal(recorder.Body.Bytes(), &status) != nil ||
-			status.GetState() != whalereinv1.EnrollmentState_enrollment_ready {
-			t.Fatalf("enrollment changed: %d %s", recorder.Code, recorder.Body.String())
-		}
-		if got := recorder.Header().Get("WhaleRein-Host-Presence"); got != expected {
-			t.Fatalf("presence = %q, want %q", got, expected)
-		}
-	}
-	want("unavailable")
-	presence.ApplySnapshot(nil, 0)
-	presence.HandleNotification(&broker.Notification{Sequence: 1, Kind: "host", HostID: "host-1", ConnID: 1, Event: "connected"})
-	want("offline")
-	presence.MarkHostReady("host-1", time.Now())
-	want("online")
-	presence.HandleNotification(&broker.Notification{Sequence: 2, Kind: "host", HostID: "host-1", ConnID: 1, Event: "disconnected"})
-	want("offline")
-	presence.HandleNotification(&broker.Notification{Sequence: 3, Kind: "host", HostID: "host-1", ConnID: 2, Event: "connected"})
-	presence.MarkHostReady("host-1", time.Now())
-	presence.HandleNotification(&broker.Notification{Sequence: 4, Kind: "host", HostID: "host-1", ConnID: 1, Event: "disconnected"})
-	want("online")
-}
-
 func TestOperationStatusEndpointReportsRefusals(t *testing.T) {
 	fake := &fakeExternal{operationErr: external.ErrNotFound}
 	server := newExternalFixture(t, fake)
@@ -223,9 +148,6 @@ func TestOperationStatusEndpointReportsRefusals(t *testing.T) {
 func TestExternalRoutesReportAnExplicitCapabilityErrorWithoutTheMode(t *testing.T) {
 	server := newAPIFixture(t).server
 	recorder := doRequest(t, server.PublicHandler(), http.MethodPost, "/v1/enrollments/hosts", []byte(`{"hostId":"host-1"}`), nil)
-	assertError(t, recorder, http.StatusNotImplemented, whalereinv1.ErrorCode_unsupported_capability)
-	recorder = doRequest(t, server.PublicHandler(), http.MethodGet, "/v1/enrollments/hosts/host-1", nil,
-		map[string]string{adminHeaderName: "Bearer admin-token"})
 	assertError(t, recorder, http.StatusNotImplemented, whalereinv1.ErrorCode_unsupported_capability)
 	recorder = doRequest(t, server.PublicHandler(), http.MethodGet, "/v1/operations/op-1", nil,
 		map[string]string{adminHeaderName: "Bearer admin-token"})
@@ -285,40 +207,6 @@ func TestHostEnrollmentProofStatusRequiresAHostProof(t *testing.T) {
 	}
 	if decoded.GetState() != whalereinv1.EnrollmentState_enrollment_ready || decoded.GetEnrollmentRevision() != "2" {
 		t.Fatalf("unexpected status %+v", decoded)
-	}
-}
-
-func TestHostDisableRequiresTheAdminBearerAndIsIdempotent(t *testing.T) {
-	disabledAt := time.Date(2026, 11, 16, 12, 0, 0, 0, time.UTC)
-	fake := &fakeExternal{disabledAt: disabledAt}
-	server := newExternalFixture(t, fake)
-	path := "/v1/enrollments/hosts/host-1/disable"
-
-	recorder := doRequest(t, server.PublicHandler(), http.MethodPost, path, nil, nil)
-	if recorder.Code != http.StatusUnauthorized {
-		t.Fatalf("expected 401 without the admin bearer, got %d", recorder.Code)
-	}
-	recorder = doRequest(t, server.PublicHandler(), http.MethodPost, path, nil,
-		map[string]string{adminHeaderName: "Bearer wrong"})
-	if recorder.Code != http.StatusUnauthorized {
-		t.Fatalf("expected 401 for a wrong admin bearer, got %d", recorder.Code)
-	}
-	for attempt := 0; attempt < 2; attempt++ {
-		recorder = doRequest(t, server.PublicHandler(), http.MethodPost, path, nil,
-			map[string]string{adminHeaderName: "Bearer admin-token"})
-		if recorder.Code != http.StatusOK {
-			t.Fatalf("attempt %d: expected 200, got %d: %s", attempt, recorder.Code, recorder.Body.String())
-		}
-		var body struct {
-			State      string `json:"state"`
-			DisabledAt string `json:"disabledAt"`
-		}
-		if err := json.Unmarshal(recorder.Body.Bytes(), &body); err != nil {
-			t.Fatal(err)
-		}
-		if body.State != "disabled" || body.DisabledAt != disabledAt.Format(time.RFC3339) {
-			t.Fatalf("attempt %d: unexpected body %+v", attempt, body)
-		}
 	}
 }
 
@@ -392,29 +280,7 @@ func TestNewExternalRoutesReportAnExplicitCapabilityErrorWithoutTheMode(t *testi
 	recorder := doRequest(t, server.PublicHandler(), http.MethodGet, "/v1/hosts/host-1/enrollment", nil,
 		map[string]string{HostProofHeader: hostProofHeader(t, "host-1")})
 	assertError(t, recorder, http.StatusNotImplemented, whalereinv1.ErrorCode_unsupported_capability)
-	recorder = doRequest(t, server.PublicHandler(), http.MethodPost, "/v1/enrollments/hosts/host-1/disable", nil,
-		map[string]string{adminHeaderName: "Bearer admin-token"})
-	assertError(t, recorder, http.StatusNotImplemented, whalereinv1.ErrorCode_unsupported_capability)
 	recorder = doRequest(t, server.PublicHandler(), http.MethodPost, "/v1/enrollments/hosts/host-1/credential", nil,
 		map[string]string{HostProofHeader: hostProofHeader(t, "host-1")})
 	assertError(t, recorder, http.StatusNotImplemented, whalereinv1.ErrorCode_unsupported_capability)
-}
-
-// A supported older deployment without a broker-presence projection keeps the
-// ready enrollment and reports unknown live presence instead of offline.
-func TestEnrollmentStatusWithoutObservationSourceReportsUnknownPresence(t *testing.T) {
-	fake := &fakeExternal{statusResponse: &whalereinv1.HostEnrollmentStatus{
-		HostId: "host-1", State: whalereinv1.EnrollmentState_enrollment_ready,
-	}}
-	server := newExternalFixture(t, fake)
-	recorder := doRequest(t, server.PublicHandler(), http.MethodGet, "/v1/enrollments/hosts/host-1", nil,
-		map[string]string{adminHeaderName: "Bearer admin-token"})
-	var status whalereinv1.HostEnrollmentStatus
-	if recorder.Code != http.StatusOK || protojson.Unmarshal(recorder.Body.Bytes(), &status) != nil ||
-		status.GetState() != whalereinv1.EnrollmentState_enrollment_ready {
-		t.Fatalf("enrollment changed: %d %s", recorder.Code, recorder.Body.String())
-	}
-	if got := recorder.Header().Get("WhaleRein-Host-Presence"); got != "unavailable" {
-		t.Fatalf("presence = %q, want unavailable", got)
-	}
 }

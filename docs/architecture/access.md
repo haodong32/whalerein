@@ -188,12 +188,12 @@ with status `429` and this stable document:
 
 `GET /v1/hosts/{host_id}/authority`, request submission, request reads and
 heartbeats use that refusal. Control-plane calls stay available so a user can
-always sign out or remove a Device: Device removal and revocation, enrollment,
-managed-session install/revocation, Host disable/removal, credential
-replacement, pairing and Host listing are exempt. A quota check error fails
-open: the block list is cost protection, never an authorization input. The
-plugin refuses a blocked CONNECT synchronously with CONNACK `0x89`; Access does
-not convert that broker refusal into a credential error.
+always sign out or remove a Device: Device removal and revocation, host
+enrollment, credential replacement, pairing and Host listing are exempt. A
+quota check error fails open: the block list is cost protection, never an
+authorization input. The plugin refuses a blocked CONNECT synchronously with
+CONNACK `0x89`; Access does not convert that broker refusal into a credential
+error.
 
 An active `object` block refuses new relay object reservations (`POST
 /v1/relay/objects`) and S3 download plans (`GET /v1/relay/objects/{id}` in `s3`
@@ -475,15 +475,12 @@ admission remains closed until the persisted COMMIT has an authenticated Host
 acknowledgement. Recovery presents the same FINISH and current authorization
 for the same scope. A conflicting operation does not replace an existing grant.
 
-Cloud reads one grant with an Access admin credential at
-`GET /v1/enrollments/hosts/{host_id}/devices/{device_id}?workspaceId=...`.
-A known workspace and Host with no grant returns HTTP 404 with
-`{"state":"missing_grant"}`. Pending activation and pending revocation return
-`pending`, and confirmed states return `ready` or `revoked`.
-The corresponding `POST .../revocation?workspaceId=...` records a durable
-fence before enforcing denial. It returns HTTP 204 after regional enforcement.
-The fence persists when revocation races an authorization that has yet to
-produce a grant.
+Cloud reads one Device grant over the node-sync `device_status` query. A known
+workspace and Host with no grant returns a `missing` result. Pending activation
+and pending revocation report `pending`, and confirmed states report `ready` or
+`revoked`. The node-sync `device_revocation` command records a durable fence
+before enforcing denial and persists that fence when revocation races an
+authorization that has yet to produce a grant.
 
 Global device revocation removes all device credential hashes and commits all
 affected grants, disconnects the device,

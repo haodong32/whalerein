@@ -95,7 +95,6 @@ type Dependencies struct {
 	MaxBodyBytes    int64
 	ClientAddress   *clientaddr.Resolver
 	ClientReference *clientaddr.Referencer
-	HostPresence    external.HostPresence
 	// SelfStatus is the bounded HTTPS bootstrap relay for a Device that lost the
 	// last ordinary grant receipt. It is not an ordinary submission path.
 	SelfStatus SelfStatusService
@@ -119,10 +118,8 @@ type Dependencies struct {
 // ExternalService is the external account mode boundary.
 type ExternalService interface {
 	EnrollHost(ctx context.Context, request *whalereinv1.HostEnrollmentRequest) (*whalereinv1.HostEnrollmentResponse, error)
-	EnrollmentStatus(ctx context.Context, hostID string) (*whalereinv1.HostEnrollmentStatus, error)
 	EnrollmentStatusForHost(ctx context.Context, hostID string, proof external.HostOwnershipProof) (*whalereinv1.HostEnrollmentStatus, error)
 	OperationStatus(ctx context.Context, operationID string) (*whalereinv1.OperationStatus, error)
-	DisableHost(ctx context.Context, hostID string) (time.Time, error)
 	RecoverCredential(ctx context.Context, hostID string, authorization *whalereinv1.ExternalAuthorization, proof external.HostOwnershipProof) (*external.CredentialReplacement, error)
 }
 
@@ -207,16 +204,9 @@ func (s *Server) publicRoutes() []routeSpec {
 	// a mistyped path (404) stays distinguishable from a disabled mode.
 	return append(routes,
 		routeSpec{method: http.MethodGet, pattern: "/v1/external/hosts/{host_id}/pairings/{operation_id}", handler: s.handleExternalPairingStatus},
-		routeSpec{method: http.MethodPost, pattern: "/v1/external/sessions/{session_id}/permission", handler: s.handleInstallExternalDeviceSession},
-		routeSpec{method: http.MethodPost, pattern: "/v1/external/sessions/{session_id}/revocation", handler: s.handleRevokeExternalDeviceSession},
 		routeSpec{method: http.MethodPost, pattern: "/v1/sessions/{session_id}/proof", handler: s.limitControl(s.handleSessionProof)},
 		routeSpec{method: http.MethodPost, pattern: "/v1/enrollments/hosts", handler: s.limitControl(s.handleEnrollHost)},
 		routeSpec{method: http.MethodPost, pattern: "/v1/enrollments/devices/pairing", handler: s.limitControl(s.handleCloudPairing)},
-		routeSpec{method: http.MethodGet, pattern: "/v1/enrollments/hosts/{host_id}/devices/{device_id}", handler: s.handleCloudDeviceStatus},
-		routeSpec{method: http.MethodPost, pattern: "/v1/enrollments/hosts/{host_id}/devices/{device_id}/revocation", handler: s.handleCloudDeviceRevocation},
-		routeSpec{method: http.MethodGet, pattern: "/v1/enrollments/hosts/{host_id}", handler: s.handleEnrollmentStatus},
-		routeSpec{method: http.MethodGet, pattern: "/v1/enrollments/hosts/{host_id}/clients", handler: s.handleHostClients},
-		routeSpec{method: http.MethodPost, pattern: "/v1/enrollments/hosts/{host_id}/disable", handler: s.handleDisableHostEnrollment},
 		routeSpec{method: http.MethodPost, pattern: "/v1/enrollments/hosts/{host_id}/credential", handler: s.limitControl(s.handleCredentialReplacement)},
 		routeSpec{method: http.MethodGet, pattern: "/v1/hosts/{host_id}/authority", handler: s.handleHostAuthority},
 		routeSpec{method: http.MethodGet, pattern: "/v1/hosts/{host_id}/enrollment", handler: s.limitControl(s.handleHostEnrollmentProofStatus)},

@@ -823,25 +823,24 @@ the same authorization with the same payload returns the recorded status and
 commits the enrollment, and the enrollment stays `enrollment_pending` until an
 authenticated connection is observed.
 
-`GET /v1/enrollments/hosts/{host_id}` and `GET /v1/operations/{operation_id}`
-report state, bindings and revisions. Neither ever returns a credential.
+`GET /v1/operations/{operation_id}` reports state, bindings and revisions. It
+never returns a credential.
 
-The admin enrollment response includes `WhaleRein-Host-Presence` with
-`online`, `offline`, or `unavailable`. This is the Broker-derived observation,
-repaired by ordered lifecycle events and a sequence-bounded snapshot. It is not
-derived from a Device Will, and a device-only network loss does not change the
-Host directory presence. An older Access without this header leaves live
-presence unknown.
+Cloud reads enrollment state over the node-sync `enrollment_status` query. Its
+result carries `presence` with `online`, `offline`, or `unavailable`, the
+Broker-derived observation repaired by ordered lifecycle events and a
+sequence-bounded snapshot. It is not derived from a Device Will, and a
+device-only network loss does not change the Host directory presence. An older
+Access without this field leaves live presence unknown.
 
-`GET /v1/enrollments/hosts/{host_id}/clients` requires an admin bearer and the
-`workspaceId` and `enrollmentRevision` query parameters. It returns
-`{"presence":"known","devices":[{"deviceId":"device-1","connected":true}]}`
-for confirmed grants in that exact enrollment. Access obtains the active
-Device IDs from an internal `REQUEST_KIND_HOST_CLIENTS` request and intersects
-them with the confirmed grants. The Host reports Devices with a live Session
-observation lease. An offline Host has no connected Devices. Missing Host
-observation returns `presence: unavailable` with the confirmed grants.
-Device request submission cannot invoke the internal request kind.
+The node-sync `host_clients` query returns `HostClients` with `presence`, the
+observing Device IDs and each Device's connected state for one workspace, Host
+and enrollment revision. Access obtains the active Device IDs from an internal
+`REQUEST_KIND_HOST_CLIENTS` request and intersects them with the confirmed
+grants. The Host reports Devices with a live Session observation lease. An
+offline Host has no connected Devices. Missing Host observation returns
+`presence: unavailable` with the confirmed grants. Device request submission
+cannot invoke the internal request kind.
 
 ### Typed send follow-up
 
@@ -882,10 +881,6 @@ DELETE /v1/devices/{device_id}          device bearer token (self) or admin
 POST   /v1/hosts/{host_id}/devices/{device_id}/revocation  host signature
 POST   /v1/enrollments/hosts           portable authorization + Host proof
 POST   /v1/enrollments/devices/pairing  Cloud authorization and SIGMA-I proof
-GET    /v1/enrollments/hosts/{host_id}/devices/{device_id}  admin bearer
-POST   /v1/enrollments/hosts/{host_id}/devices/{device_id}/revocation  admin bearer
-GET    /v1/enrollments/hosts/{host_id} admin bearer (device/Host proof pending)
-GET    /v1/enrollments/hosts/{host_id}/clients  admin bearer
 GET    /v1/operations/{operation_id}   admin bearer (original-endpoint proof pending)
 POST   /v1/relay/objects               Host authority or Device bearer token
 PUT    /v1/relay/objects/{object_id}   Host authority or Device bearer token

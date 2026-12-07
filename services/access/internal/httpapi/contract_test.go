@@ -288,6 +288,35 @@ func TestMethodMatrixAdvertisesAllowAndServesHeadAndOptions(t *testing.T) {
 	assertError(t, recorder, http.StatusNotFound, whalereinv1.ErrorCode_not_found)
 }
 
+// TestRemovedLegacyAdminRoutesAreAbsent pins the Access half of phase 6: every
+// Cloud->Access flow now uses node sync, so the legacy admin routes must not be
+// registered while retained routes keep serving.
+func TestRemovedLegacyAdminRoutesAreAbsent(t *testing.T) {
+	f := newAPIFixture(t)
+	admin := map[string]string{"Authorization": "Bearer admin-token"}
+	removed := []struct{ method, path string }{
+		{http.MethodGet, "/v1/enrollments/hosts/host-1"},
+		{http.MethodGet, "/v1/enrollments/hosts/host-1/clients"},
+		{http.MethodPost, "/v1/enrollments/hosts/host-1/disable"},
+		{http.MethodGet, "/v1/enrollments/hosts/host-1/devices/device-1"},
+		{http.MethodPost, "/v1/enrollments/hosts/host-1/devices/device-1/revocation"},
+		{http.MethodPost, "/v1/external/sessions/session-1/permission"},
+		{http.MethodPost, "/v1/external/sessions/session-1/revocation"},
+	}
+	for _, route := range removed {
+		recorder := doRequest(t, f.server.PublicHandler(), route.method, route.path, nil, admin)
+		assertError(t, recorder, http.StatusNotFound, whalereinv1.ErrorCode_not_found)
+	}
+
+	// A retained read still serves, so the 404s above are removal, not a broken
+	// public handler.
+	recorder := doRequest(t, f.server.PublicHandler(), http.MethodGet, "/v1/hosts", nil,
+		map[string]string{"Authorization": "Bearer device-token"})
+	if recorder.Code != http.StatusOK {
+		t.Fatalf("retained GET /v1/hosts = %d: %s", recorder.Code, recorder.Body.String())
+	}
+}
+
 func TestRouteTableSnapshot(t *testing.T) {
 	f := newAPIFixture(t)
 	wantPublic := []string{
@@ -296,9 +325,6 @@ func TestRouteTableSnapshot(t *testing.T) {
 		"GET /healthz",
 		"GET /metrics",
 		"GET /readyz",
-		"GET /v1/enrollments/hosts/{host_id}",
-		"GET /v1/enrollments/hosts/{host_id}/clients",
-		"GET /v1/enrollments/hosts/{host_id}/devices/{device_id}",
 		"GET /v1/external/hosts/{host_id}/pairings/{operation_id}",
 		"GET /v1/hosts",
 		"GET /v1/hosts/{host_id}/authority",
@@ -311,10 +337,6 @@ func TestRouteTableSnapshot(t *testing.T) {
 
 		"POST /v1/enrollments/hosts",
 		"POST /v1/enrollments/hosts/{host_id}/credential",
-		"POST /v1/enrollments/hosts/{host_id}/devices/{device_id}/revocation",
-		"POST /v1/enrollments/hosts/{host_id}/disable",
-		"POST /v1/external/sessions/{session_id}/permission",
-		"POST /v1/external/sessions/{session_id}/revocation",
 		"POST /v1/hosts/{host_id}/devices/{device_id}/revocation",
 		"POST /v1/hosts/{host_id}/requests",
 		"POST /v1/hosts/{host_id}/self-status",

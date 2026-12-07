@@ -425,17 +425,7 @@ func TestEnrollmentCommitsOnceAndDeliversTheCredentialOnce(t *testing.T) {
 		t.Fatal("a retry must report the recorded revision")
 	}
 
-	// Status reads never carry a credential.
-	status, payload := h.get(t, "/v1/enrollments/hosts/host-1", adminToken)
-	if status != http.StatusOK {
-		t.Fatalf("expected 200 from the status read, got %d", status)
-	}
-	if strings.Contains(strings.ToLower(string(payload)), "password") ||
-		strings.Contains(strings.ToLower(string(payload)), "mqtturl") ||
-		strings.Contains(strings.ToLower(string(payload)), "username") {
-		t.Fatalf("a status read must not expose a credential: %s", payload)
-	}
-	status, payload = h.get(t, "/v1/operations/op-1", adminToken)
+	status, payload := h.get(t, "/v1/operations/op-1", adminToken)
 	if status != http.StatusOK {
 		t.Fatalf("expected 200 from the operation read, got %d", status)
 	}
@@ -507,21 +497,6 @@ func TestEnrollmentRejectsAMismatchedApproval(t *testing.T) {
 	defer func() { _ = response.Body.Close() }()
 	if response.StatusCode != http.StatusForbidden {
 		t.Fatalf("a mismatched approval must be refused with 403, got %d", response.StatusCode)
-	}
-}
-
-// TestStatusReadsRequireAnAuthorizedCaller proves that status reads need an
-// authorized caller and report a missing enrollment without a secret.
-func TestStatusReadsRequireAnAuthorizedCaller(t *testing.T) {
-	h := newHarness(t)
-	if status, _ := h.get(t, "/v1/enrollments/hosts/host-1", ""); status != http.StatusUnauthorized {
-		t.Fatalf("expected 401 without a bearer token, got %d", status)
-	}
-	if status, _ := h.get(t, "/v1/operations/op-1", "wrong"); status != http.StatusUnauthorized {
-		t.Fatalf("expected 401 for a wrong bearer token, got %d", status)
-	}
-	if status, _ := h.get(t, "/v1/enrollments/hosts/host-missing", adminToken); status != http.StatusNotFound {
-		t.Fatalf("expected 404 for an unknown host, got %d", status)
 	}
 }
 
@@ -752,56 +727,6 @@ func TestCredentialReplacementDeliversOneNewCredentialAndRejectsReplay(t *testin
 	}
 	if replay.Credential.Password != "" {
 		t.Fatalf("a replay delivered a second credential: %s", payload)
-	}
-}
-
-// TestDisableEndpointIsIdempotent proves the admin-only disable response and
-// that a repeated call preserves the original disabledAt.
-func TestDisableEndpointIsIdempotent(t *testing.T) {
-	h := newHarness(t)
-	now := time.Now().UTC()
-	status, _ := h.enroll(t, "host-1", "ws-fixture-1", "op-1", now, now.Add(5*time.Minute))
-	if status != http.StatusOK {
-		t.Fatalf("enrollment failed: %d", status)
-	}
-	headers := map[string]string{"Authorization": "Bearer " + adminToken}
-	code, payload := h.do(t, http.MethodPost, "/v1/enrollments/hosts/host-1/disable", nil, headers)
-	if code != http.StatusOK {
-		t.Fatalf("disable failed: %d %s", code, payload)
-	}
-	var first struct {
-		State            string `json:"state"`
-		RemovalOperation string `json:"removal_operation_id"`
-		DisabledAt       int64  `json:"disabled_at_unix_ms"`
-		RevocationCount  int    `json:"revocation_count"`
-	}
-	if err := json.Unmarshal(payload, &first); err != nil {
-		t.Fatal(err)
-	}
-	// The legacy bodyless call still returns an authoritative, enforced receipt
-	// for the target Access applied.
-	if (first.State != "enforced" && first.State != "disabled") || first.DisabledAt == 0 {
-		t.Fatalf("unexpected disable response %+v", first)
-	}
-	code, payload = h.do(t, http.MethodPost, "/v1/enrollments/hosts/host-1/disable", nil, headers)
-	if code != http.StatusOK {
-		t.Fatalf("repeated disable failed: %d %s", code, payload)
-	}
-	var repeated struct {
-		State           string `json:"state"`
-		DisabledAt      int64  `json:"disabled_at_unix_ms"`
-		RevocationCount int    `json:"revocation_count"`
-	}
-	if err := json.Unmarshal(payload, &repeated); err != nil {
-		t.Fatal(err)
-	}
-	if repeated.DisabledAt != first.DisabledAt || repeated.State != first.State {
-		t.Fatalf("repeated disable changed the receipt: %+v -> %+v", first, repeated)
-	}
-	// The enrollment is disabled for both retry and broker admission.
-	code, payload = h.get(t, "/v1/enrollments/hosts/host-1", adminToken)
-	if code != http.StatusOK || !strings.Contains(string(payload), "enrollment_disabled") {
-		t.Fatalf("status after disable = %d %s", code, payload)
 	}
 }
 

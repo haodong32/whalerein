@@ -11,12 +11,11 @@ package httpapi
 //   - operational: /healthz, /readyz, /metrics and every /internal/* callback;
 //   - login/logout and pairing: POST /v1/pairing/invitations,
 //     POST /v1/pairing/claims, GET /v1/hosts/{host_id}/directory,
-//     POST /v1/sessions/{session_id}/proof and the managed-session
-//     install/revocation routes, plus every /v1/enrollments/* route;
+//     POST /v1/sessions/{session_id}/proof and the external pairing status
+//     routes, plus every /v1/enrollments/* route;
 //   - revocation and removal: DELETE /v1/devices/{device_id},
-//     POST /v1/hosts/{host_id}/devices/{device_id}/revocation,
-//     POST /v1/enrollments/hosts/{host_id}/disable, credential replacement and
-//     the Host attachment fence;
+//     POST /v1/hosts/{host_id}/devices/{device_id}/revocation, credential
+//     replacement and the Host attachment fence;
 //   - the authority lease check GET /v1/hosts/{host_id}/authority and the Host
 //     listing GET /v1/hosts.
 //
@@ -59,23 +58,16 @@ var relayUsageExemptRoutes = map[string]struct{}{
 	"/v1/pairing/claims":                                   {},
 	"/v1/hosts/{host_id}/directory":                        {},
 	"/v1/sessions/{session_id}/proof":                      {},
-	"/v1/external/sessions/{session_id}/permission":        {},
 	"/v1/external/hosts/{host_id}/pairings/{operation_id}": {},
 	"/v1/enrollments/hosts":                                {},
 	"/v1/enrollments/devices/pairing":                      {},
-	"/v1/enrollments/hosts/{host_id}":                      {},
-	"/v1/enrollments/hosts/{host_id}/clients":              {},
-	"/v1/enrollments/hosts/{host_id}/devices/{device_id}":  {},
 	"/v1/hosts/{host_id}/enrollment":                       {},
 	"/v1/operations/{operation_id}":                        {},
 	// Revocation, removal and credential lifecycle.
-	"/v1/devices/{device_id}":                                        {},
-	"/v1/hosts/{host_id}/devices/{device_id}/revocation":             {},
-	"/v1/enrollments/hosts/{host_id}/devices/{device_id}/revocation": {},
-	"/v1/enrollments/hosts/{host_id}/disable":                        {},
-	"/v1/enrollments/hosts/{host_id}/credential":                     {},
-	"/v1/external/sessions/{session_id}/revocation":                  {},
-	"/v1/relay/attachments/fence":                                    {},
+	"/v1/devices/{device_id}":                            {},
+	"/v1/hosts/{host_id}/devices/{device_id}/revocation": {},
+	"/v1/enrollments/hosts/{host_id}/credential":         {},
+	"/v1/relay/attachments/fence":                        {},
 }
 
 // relayUsageExempt reports whether a routed request is outside relay metering.

@@ -687,9 +687,10 @@ func runServerWithStore(ctx context.Context, cfg config.Config, logger *slog.Log
 	}
 	// Cloud reads enrollment status, Device grant state and Host clients over
 	// the node-sync query lane and sends Host removal, Device revocation and
-	// Device session permits over the command lane. Registration only happens
-	// when both the external service and the sync channel exist; every other
-	// deployment keeps the old admin HTTP endpoints unchanged.
+	// Device session permits over the command lane. The legacy admin HTTP routes
+	// for these flows are gone; registration only happens when both the external
+	// service and the sync channel exist, and every other deployment keeps the
+	// remaining enrollment, credential and pairing endpoints.
 	if syncClient != nil && externalService != nil {
 		queries, err := syncquery.New(syncquery.Dependencies{
 			Service:  externalService,
@@ -765,7 +766,6 @@ func runServerWithStore(ctx context.Context, cfg config.Config, logger *slog.Log
 	dependencies := httpapi.Dependencies{
 		SessionAuthorityRevision: cfg.External.SessionAuthorityRevision,
 		RequireDeviceSession:     cfg.Mode == "external" && cfg.External.RequireDeviceSession,
-		HostPresence:             presence,
 		Auth:                     authService,
 		Pairing:                  pairingService,
 		Requests:                 requestService,
