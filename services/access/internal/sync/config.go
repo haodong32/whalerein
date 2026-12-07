@@ -48,11 +48,14 @@ func NewFromConfig(cfg config.Config, version string, db *store.Store, logger *s
 		RequestTimeout: cfg.External.Sync.RequestTimeout.D(),
 		PushTimeout:    cfg.External.Sync.PushTimeout.D(),
 		Health:         healthProvider,
-		// There is no operator drain setting in this milestone. The hello
-		// therefore advertises the current operational state (ready); when a
-		// drain flag is added, return "draining" here so the next hello carries
-		// it without a separate control call.
-		State:        func() string { return "ready" },
+		// Drain is a configuration value: the next hello advertises it, so
+		// Central stops placing new Hosts without a separate control call.
+		State: func() string {
+			if cfg.Drain {
+				return "draining"
+			}
+			return "ready"
+		},
 		NextSequence: db.NextNodeSequence,
 		OnSuccess:    onSuccess,
 	}, db, logger)

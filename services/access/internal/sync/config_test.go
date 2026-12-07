@@ -99,4 +99,15 @@ func TestNewFromConfigBuildsAnEnabledChannel(t *testing.T) {
 	if !health.Ready || health.Capacity != uint32(cfg.External.NodeCapacity) {
 		t.Fatalf("health = %+v", health)
 	}
+	if state := client.config.State(); state != "ready" {
+		t.Fatalf("state = %q", state)
+	}
+	cfg.Drain = true
+	draining, err := NewFromConfig(cfg, "test-version", newTestStore(t), nil, nil)
+	if err != nil || draining == nil {
+		t.Fatalf("draining client = %v, err = %v", draining, err)
+	}
+	if state := draining.config.State(); state != "draining" {
+		t.Fatalf("draining state = %q", state)
+	}
 }

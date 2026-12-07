@@ -54,9 +54,9 @@ authority renewal is a synchronous request; the long-poll carries commands,
 health and hints. The hello registers the incarnation, so there is no separate
 register call. Cloud -> Access admin flows still use the existing HTTP adapter.
 
-The hello advertises `ready` because this milestone has no operator drain
-setting. When a drain flag is introduced it must supply `sync.Config.State` so
-the next hello carries `draining`.
+The hello advertises `draining` when the deployment sets `drain: true`
+(`WHALEREIN_ACCESS_DRAIN`); otherwise it advertises `ready`. Central stops new
+placement for a draining incarnation while established routes stay served.
 
 ## Client address
 

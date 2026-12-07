@@ -50,7 +50,11 @@ func (d Duration) D() time.Duration { return time.Duration(d) }
 
 // Config is the complete Access configuration.
 type Config struct {
-	Mode                  string           `yaml:"mode"`
+	Mode string `yaml:"mode"`
+	// Drain keeps the process serving established routes but asks the next
+	// sync hello to advertise the incarnation as draining, so Central stops
+	// placing new Hosts on it.
+	Drain                 bool             `yaml:"drain"`
 	Listen                string           `yaml:"listen"`
 	InternalListen        string           `yaml:"internal_listen"`
 	PublicURL             string           `yaml:"public_url"`
