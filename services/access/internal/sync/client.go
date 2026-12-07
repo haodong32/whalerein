@@ -100,6 +100,9 @@ type Config struct {
 	MQTTURL     string
 	Version     string
 	Capacity    uint32
+	// NICScope advertises host or container on the hello. It defaults to host
+	// so an existing caller keeps the native deployment shape.
+	NICScope string
 
 	Hold           time.Duration
 	ReportInterval time.Duration
@@ -185,6 +188,9 @@ func New(config Config, db *store.Store, logger *slog.Logger) (*Client, error) {
 	}
 	if config.Version == "" {
 		config.Version = "1"
+	}
+	if config.NICScope == "" {
+		config.NICScope = "host"
 	}
 	if logger == nil {
 		logger = slog.Default()
@@ -405,7 +411,7 @@ func (c *Client) nextHello() *whalereinv1.NodeSyncHello {
 	defer c.helloMu.Unlock()
 	facts := strings.Join([]string{
 		c.config.Version, c.config.RegionID, c.config.HTTPSURL, c.config.MQTTURL,
-		fmt.Sprint(c.config.Capacity), c.state(), "host",
+		fmt.Sprint(c.config.Capacity), c.state(), c.config.NICScope,
 	}, "\x00")
 	if facts == c.helloFacts {
 		return nil
@@ -414,7 +420,7 @@ func (c *Client) nextHello() *whalereinv1.NodeSyncHello {
 	return &whalereinv1.NodeSyncHello{
 		Version: c.config.Version, RegionId: c.config.RegionID,
 		HttpsUrl: c.config.HTTPSURL, MqttUrl: c.config.MQTTURL,
-		Capacity: c.config.Capacity, State: c.state(), NicScope: "host",
+		Capacity: c.config.Capacity, State: c.state(), NicScope: c.config.NICScope,
 		RegisteredAtUnixMs: c.registeredAt.UnixMilli(),
 	}
 }

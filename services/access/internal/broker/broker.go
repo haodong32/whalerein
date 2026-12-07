@@ -247,6 +247,15 @@ func (s *Service) handleNotification(notification *Notification) {
 // snapshot and disconnect operations.
 func (s *Service) Control() *Control { return s.control }
 
+// SetControlEventSink forwards every raw control event message to sink before
+// lifecycle parsing. It is used by the usage meter; the same payload still
+// goes through the presence notification path.
+func (s *Service) SetControlEventSink(sink func([]byte)) {
+	if s.control != nil {
+		s.control.SetRawEventSink(sink)
+	}
+}
+
 func (s *Service) publishControl(ctx context.Context, topic string, payload []byte) error {
 	session, ok := s.currentSession()
 	if !ok || session == nil {

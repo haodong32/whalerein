@@ -34,6 +34,7 @@ import (
 	"github.com/whalerein/whalerein/services/access/internal/external"
 	"github.com/whalerein/whalerein/services/access/internal/httpapi"
 	"github.com/whalerein/whalerein/services/access/internal/line"
+	"github.com/whalerein/whalerein/services/access/internal/meter"
 	latencyobs "github.com/whalerein/whalerein/services/access/internal/observation"
 	"github.com/whalerein/whalerein/services/access/internal/pairing"
 	"github.com/whalerein/whalerein/services/access/internal/payload"
@@ -303,10 +304,28 @@ func runServerWithStore(ctx context.Context, cfg config.Config, logger *slog.Log
 	// The durable sync channel is the replacement transport for node control
 	// flows. It starts only when the node identity and credential exist; the
 	// legacy control client, route reconciler and authority worker above stay
-	// running until their flows are migrated.
-	syncClient, err := accesssync.NewFromConfig(cfg, version, db, logger, func(at time.Time) { metrics.ControlLastSuccess.Set(float64(at.Unix())) })
+	// running until their flows are migrated. Health carries the host NIC
+	// counters Cloud uses for node-level cost reconciliation.
+	nicReader := meter.NewNICReader(cfg.External.Meter.NICInterface)
+	healthProvider := func(context.Context) accesssync.Health {
+		counters := nicReader.Read()
+		return accesssync.Health{
+			Ready: true, Capacity: uint32(cfg.External.NodeCapacity),
+			BootID: counters.BootID, NICInterface: cfg.External.Meter.NICInterface,
+			NICScope:   cfg.External.Meter.NICScope,
+			NICTxBytes: counters.TxBytes, NICRxBytes: counters.RxBytes,
+		}
+	}
+	syncClient, err := accesssync.NewFromConfig(cfg, version, db, logger, func(at time.Time) { metrics.ControlLastSuccess.Set(float64(at.Unix())) }, healthProvider)
 	if err != nil {
 		return fmt.Errorf("node sync client: %w", err)
+	}
+	var usageMeter *meter.Meter
+	if syncClient != nil && cfg.External.Meter.Enabled {
+		usageMeter, err = meter.New(meter.Config{}, db, syncClient, metrics, logger)
+		if err != nil {
+			return fmt.Errorf("usage meter: %w", err)
+		}
 	}
 
 	// One deployment-fixed object backend. The configured mode is persisted in
@@ -392,6 +411,12 @@ func runServerWithStore(ctx context.Context, cfg config.Config, logger *slog.Log
 	})
 	if err != nil {
 		return err
+	}
+	// Usage events share the control event topic with presence notifications.
+	// The raw sink sees them before lifecycle parsing, which ignores a message
+	// without a sequence.
+	if usageMeter != nil {
+		service.SetControlEventSink(usageMeter.Ingest)
 	}
 
 	admissionService, err := admission.New(admission.Dependencies{
@@ -760,6 +785,9 @@ func runServerWithStore(ctx context.Context, cfg config.Config, logger *slog.Log
 			background.Go(func() { runControlReporter(runCtx, controlClient) })
 			if syncClient != nil {
 				background.Go(func() { _ = syncClient.Run(runCtx) })
+			}
+			if usageMeter != nil {
+				background.Go(func() { _ = usageMeter.Run(runCtx) })
 			}
 			background.Go(func() { routeService.ReconcileLoop(runCtx, 10*time.Second) })
 			var publisher authority.Publisher

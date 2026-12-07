@@ -103,6 +103,23 @@ type ExternalConfig struct {
 	// Sync configures the durable node sync channel. It is enabled by default
 	// when a control URL and node token are configured.
 	Sync ExternalSyncConfig `yaml:"sync"`
+
+	// Meter configures usage metering in External account mode. It is enabled
+	// by default there; Standalone mode has no workspace to attribute usage to.
+	Meter ExternalMeterConfig `yaml:"meter"`
+}
+
+// ExternalMeterConfig configures broker usage ingestion and report cadence.
+//
+// ReportInterval is the initial usage report cadence in External mode; Cloud
+// hints may tighten it while a served workspace is near its quota. NICScope is
+// host when Access runs natively and container when its namespace cannot see
+// the provider-billed interface; Cloud ignores container counters for cost.
+type ExternalMeterConfig struct {
+	Enabled        bool     `yaml:"enabled"`
+	ReportInterval Duration `yaml:"report_interval"`
+	NICInterface   string   `yaml:"nic_interface"`
+	NICScope       string   `yaml:"nic_scope"`
 }
 
 // ExternalSyncConfig bounds the node-initiated sync channel.
@@ -367,6 +384,17 @@ const (
 	DefaultSyncPushTimeout    = 5 * time.Second
 )
 
+// Usage meter defaults and bounds. ReportInterval is the initial cadence; a
+// Cloud hint may tighten or relax it inside the sync client's own bounds.
+const (
+	DefaultMeterReportInterval    = 60 * time.Second
+	MinMeterReportInterval        = 10 * time.Second
+	MaxMeterReportInterval        = 10 * time.Minute
+	DefaultMeterNICInterface      = "eth0"
+	DefaultMeterNICScopeHost      = "host"
+	DefaultMeterNICScopeContainer = "container"
+)
+
 // Relay clock-skew budgets. A retention shorter than a transfer window plus a
 // minute cannot distinguish a slow transfer from an expired object, and a
 // retained object must outlive the whole Host signature acceptance window.
@@ -487,6 +515,12 @@ func Default() Config {
 				ReportInterval: Duration(DefaultSyncReportInterval),
 				RequestTimeout: Duration(DefaultSyncRequestTimeout),
 				PushTimeout:    Duration(DefaultSyncPushTimeout),
+			},
+			Meter: ExternalMeterConfig{
+				Enabled:        true,
+				ReportInterval: Duration(DefaultMeterReportInterval),
+				NICInterface:   DefaultMeterNICInterface,
+				NICScope:       DefaultMeterNICScopeHost,
 			},
 		},
 	}
@@ -647,6 +681,25 @@ func (c Config) validateExternal() []string {
 	if sync.PushTimeout <= 0 {
 		problems = append(problems, "external.sync.push_timeout must be positive")
 	}
+	meter := c.External.Meter
+	if meter == (ExternalMeterConfig{}) {
+		// A Config built directly from Go may omit the whole section; use the
+		// documented defaults rather than refusing a complete configuration.
+		meter = Default().External.Meter
+	}
+	if meter.ReportInterval <= 0 {
+		problems = append(problems, "external.meter.report_interval must be positive")
+	} else if meter.ReportInterval.D() < MinMeterReportInterval {
+		problems = append(problems, "external.meter.report_interval must be at least 10s")
+	} else if meter.ReportInterval.D() > MaxMeterReportInterval {
+		problems = append(problems, "external.meter.report_interval must not exceed 10m")
+	}
+	if meter.NICScope != DefaultMeterNICScopeHost && meter.NICScope != DefaultMeterNICScopeContainer {
+		problems = append(problems, `external.meter.nic_scope must be "host" or "container"`)
+	}
+	if meter.Enabled && strings.TrimSpace(meter.NICInterface) == "" {
+		problems = append(problems, "external.meter.nic_interface is required when metering is enabled")
+	}
 	return problems
 }
 
@@ -664,7 +717,7 @@ func (c Config) Validate() error {
 			c.External.RequireDeviceSession || c.External.SessionEnvironment != "" ||
 			c.External.SessionAuthorityRevision != "" || c.External.ServiceIdentity != "" ||
 			c.External.Region != "" || c.External.MQTTURL != "" || c.External.ClockSkew != 0 ||
-			c.External.Sync != Default().External.Sync {
+			c.External.Sync != Default().External.Sync || c.External.Meter != Default().External.Meter {
 			problems = append(problems, "external settings are only valid in external mode")
 		}
 	case "external":
@@ -1097,5 +1150,9 @@ func (c Config) Redacted() map[string]any {
 		"external_sync_report_interval":  c.External.Sync.ReportInterval.D().String(),
 		"external_sync_request_timeout":  c.External.Sync.RequestTimeout.D().String(),
 		"external_sync_push_timeout":     c.External.Sync.PushTimeout.D().String(),
+		"external_meter_enabled":         c.External.Meter.Enabled,
+		"external_meter_report_interval": c.External.Meter.ReportInterval.D().String(),
+		"external_meter_nic_interface":   c.External.Meter.NICInterface,
+		"external_meter_nic_scope":       c.External.Meter.NICScope,
 	}
 }

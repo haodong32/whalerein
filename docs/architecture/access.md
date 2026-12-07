@@ -31,6 +31,7 @@ validation. See [the deployment and identity design](access-evolution.md).
 | `internal/relay/`, `internal/s3payload/` | Deployment-fixed object-backend seam: authorization, part manifest, signed S3 upload/download plans, Complete/Abort and bounded cleanup. |
 | `internal/store/` | SQL, transactions, migrations, cleanup. |
 | `internal/clientaddr/` | Ingress client address resolution, windowed pseudonyms, log redaction. |
+| `internal/meter/` | Broker usage ingestion, connection-counter deltas, workspace attribution, UTC-minute windows and durable `usage_batch` reporting; host NIC counters for node cost reconciliation. |
 | `internal/config/`, `internal/diagnostics/` | Validated configuration, redacted logs, metrics. |
 
 ```text
