@@ -322,3 +322,22 @@ func TestReadinessProofInsideTheHandshakeWindowConfirmsTheCurrentConnection(t *t
 		t.Fatal("a proof older than the handshake window confirmed the replacement")
 	}
 }
+
+func TestServingCountsIncludeHostsAndEveryAuthenticatedDeviceConnection(t *testing.T) {
+	p := newPresence()
+	p.ApplySnapshot([]SnapshotClient{
+		{ClientID: "whalerein-host-h1", Kind: "host", HostID: "h1", ConnID: 1, State: "connected", Connected: 10_000},
+		{ClientID: "whalerein-device-d1-a", Kind: "device", DeviceID: "d1", ConnID: 2, State: "connected", Connected: 10_000},
+		{ClientID: "whalerein-device-d1-b", Kind: "device", DeviceID: "d1", ConnID: 3, State: "connected", Connected: 10_000},
+		{ClientID: "whalerein-device-d2", Kind: "device", DeviceID: "d2", ConnID: 4, State: "disconnected", Connected: 10_000},
+	}, 50)
+	if hosts, devices := p.ConnectedCounts(); hosts != 1 || devices != 1 {
+		t.Fatalf("connected counts = %d/%d", hosts, devices)
+	}
+	if hosts, connections := p.ServingCounts(); hosts != 1 || connections != 3 {
+		t.Fatalf("serving counts = %d hosts / %d connections", hosts, connections)
+	}
+	if hosts, connections := newPresence().ServingCounts(); hosts != 0 || connections != 0 {
+		t.Fatalf("empty serving counts = %d/%d", hosts, connections)
+	}
+}

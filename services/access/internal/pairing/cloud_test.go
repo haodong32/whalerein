@@ -168,3 +168,60 @@ func TestCloudPairingWhileHostOfflineCreatesNoUsableGrant(t *testing.T) {
 		t.Fatalf("recovered pairing grants=%v confirms=%d", f.store.grants, f.store.confirmCalls)
 	}
 }
+
+// A Host that predates Host-owned grant identities accepts COMMIT without a
+// GrantId. The first FINISH returns the committed receipt with an empty grant;
+// an exact retry after a lost response must replay that same receipt instead of
+// reporting the binding unconfirmed.
+func TestCommittedFinishRetriesWithALegacyHostGrantID(t *testing.T) {
+	f := newFixture(t)
+	ctx := context.Background()
+	scope := CloudScope{
+		Issuer: "issuer", Audience: "https://regional.fixture.test", RegionID: "region",
+		WorkspaceID: "workspace", Revision: "revision", HostID: "h1", DeviceID: "device", OperationID: "operation",
+		HostKey: identity.PublicKey(testHostEd, testHostPQ), DeviceKey: identity.PublicKey(testDeviceEd, testDevicePQ), ExpiresAt: f.now.Add(time.Hour),
+	}
+	hello := &whalereinv1.PairingClaimRequest{ClaimId: scope.OperationID, DeviceId: scope.DeviceID,
+		NoiseMessage: []byte("initial-proof"), Phase: whalereinv1.PairingPhase_PAIRING_PHASE_HELLO, ProtocolVersion: 1}
+	finish := proto.Clone(hello).(*whalereinv1.PairingClaimRequest)
+	finish.Phase = whalereinv1.PairingPhase_PAIRING_PHASE_FINISH
+	finish.NoiseMessage = []byte("final-proof")
+	finish.Confirmed = true
+	finish.DeviceToken = base64.RawURLEncoding.EncodeToString(bytes.Repeat([]byte{3}, 32))
+	f.transport.awaitFn = func(req *whalereinv1.HostRequest) (*whalereinv1.HostResult, error) {
+		result, err := defaultPairingAnswers(req)
+		if err != nil {
+			return nil, err
+		}
+		var reply whalereinv1.PairingClaimResult
+		if err := proto.Unmarshal(result.ResultBody, &reply); err != nil {
+			return nil, err
+		}
+		reply.HostPublicKey, reply.HostPqPublicKey = identity.Split(scope.HostKey)
+		// Legacy Hosts predate grant identities and omit them everywhere.
+		reply.GrantId = ""
+		result.ResultBody, err = proto.Marshal(&reply)
+		return result, err
+	}
+	if _, err := f.service.ClaimCloud(ctx, hello, scope); err != nil {
+		t.Fatal(err)
+	}
+	first, err := f.service.ClaimCloud(ctx, finish, scope)
+	if err != nil {
+		t.Fatalf("first FINISH: %v", err)
+	}
+	if first.GetStatus() != statusCommitted || first.GetGrantId() != "" {
+		t.Fatalf("committed response = %+v", first)
+	}
+	hostCalls := len(f.transport.requests)
+	retried, err := f.service.ClaimCloud(ctx, finish, scope)
+	if err != nil {
+		t.Fatalf("exact FINISH retry: %v", err)
+	}
+	if retried.GetStatus() != statusCommitted || retried.GetGrantId() != "" {
+		t.Fatalf("retried response = %+v", retried)
+	}
+	if len(f.transport.requests) != hostCalls {
+		t.Fatalf("retry contacted the Host again: %d -> %d", hostCalls, len(f.transport.requests))
+	}
+}
