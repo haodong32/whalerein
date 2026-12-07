@@ -7893,3 +7893,103 @@ async fn a_reply_queued_batch_remains_readable_but_cannot_be_answered() {
     assert_eq!(rejection.error_code, ErrorCode::Conflict as i32);
     assert_eq!(adapter.answer_count("batch"), 0);
 }
+#[tokio::test]
+async fn a_rejected_capability_recovery_keeps_the_unsupported_code() {
+    let (hub, router, mut device) = fixture().await;
+    let adapter = std::sync::Arc::new(crate::synthetic::SyntheticAdapter::new(vec![
+        crate::synthetic::SyntheticInstanceSpec::new(
+            "reg-cap",
+            "reg-cap",
+            "reg-cap",
+            crate::StoreKind::Isolated,
+        )
+        .with_session(crate::synthetic::session(
+            "native-1", "One", true, true, None,
+        )),
+    ]));
+    let _ = hub.register_adapter(adapter.clone());
+    let candidate = adapter.candidate("reg-cap").unwrap();
+    let instance = hub.attach_candidate("synthetic", &candidate).await.unwrap();
+    hub.set_checked(&instance.public_id, true).unwrap();
+    hub.refresh_inventory(&instance.public_id).await.unwrap();
+    establish(&router, &mut device).await;
+    let session = only_session(&router, &mut device).await;
+
+    let send = query_host(
+        &router,
+        &mut device,
+        "q-cap-send",
+        RequestPayload {
+            payload: Some(request_payload::Payload::SendMessage(
+                whalerein_proto::SendMessage {
+                    session_id: session,
+                    text: "unsupported".into(),
+                    delivery_mode: whalerein_proto::DeliveryMode::StartIfIdle as i32,
+                    images: Vec::new(),
+                },
+            )),
+        },
+    )
+    .await;
+    assert_eq!(
+        send.error_code,
+        whalerein_proto::ErrorCode::UnsupportedCapability as i32,
+        "the initial rejection is an unsupported capability: {send:?}"
+    );
+
+    let recovered = query(
+        &router,
+        &mut device,
+        "q-cap-recover",
+        RequestPayload {
+            payload: Some(request_payload::Payload::GetCommandResult(
+                whalerein_proto::GetCommandResult {
+                    command_id: "q-cap-send".into(),
+                },
+            )),
+        },
+    )
+    .await;
+    let Some(response_payload::Payload::CommandResult(result)) = recovered.payload else {
+        panic!("command result payload");
+    };
+    assert!(result.found, "the rejected command result is durable");
+    assert_eq!(
+        result.status,
+        whalerein_proto::OnlineStatus::Rejected as i32
+    );
+    assert_eq!(
+        result.error_code,
+        whalerein_proto::ErrorCode::UnsupportedCapability as i32,
+        "recovering the terminal result must preserve the rejection class: {result:?}"
+    );
+}
+
+#[tokio::test]
+async fn history_page_that_cannot_fit_a_message_is_payload_too_large() {
+    let (_hub, router, _device) = fixture().await;
+    let session = crate::PublicSessionId::from_hex("0123456789abcdef0123456789abcdef").unwrap();
+    let receipt = crate::OperationReceipt {
+        operation_id: "op".into(),
+        state: crate::ReceiptState::Confirmed,
+        instance: None,
+        session: Some(session),
+        detail: None,
+        result: Some(serde_json::json!({
+            "messages": [
+                {"message_id": "m1", "role": "user", "text": "a".repeat(2048), "blocks": []},
+                {"message_id": "m2", "role": "assistant", "text": "b".repeat(2048), "blocks": []}
+            ],
+            "next_cursor": null,
+            "complete": true
+        })),
+    };
+    let read = whalerein_proto::HistoryRead {
+        max_bytes: 64,
+        ..Default::default()
+    };
+    let error = router
+        .history_response(&receipt, "device", &read)
+        .expect_err("a page that cannot fit one message must not silently drop it");
+    assert_eq!(error.0, whalerein_proto::ErrorCode::PayloadTooLarge);
+}

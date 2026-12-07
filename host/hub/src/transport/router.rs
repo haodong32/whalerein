@@ -2847,7 +2847,12 @@ impl HostRouter {
             projection_id: WATCH_PROJECTION.into(),
             source: whalerein_proto::HistorySource::Online as i32,
         };
-        fit_history_page(&mut response, read.max_bytes as usize);
+        if fit_history_page(&mut response, read.max_bytes as usize) {
+            return Err((
+                ErrorCode::PayloadTooLarge,
+                "history page exceeds max_bytes without dropping a message".into(),
+            ));
+        }
         Ok(ResponsePayload {
             payload: Some(response_payload::Payload::HistoryPage(response)),
             ..Default::default()
@@ -3832,29 +3837,30 @@ fn history_blocks(
         .collect()
 }
 
-fn fit_history_page(page: &mut whalerein_proto::HistoryPage, max_bytes: usize) {
+fn fit_history_page(page: &mut whalerein_proto::HistoryPage, max_bytes: usize) -> bool {
     if max_bytes == 0 || page.encoded_len() <= max_bytes {
-        return;
+        return false;
     }
     let Some(batch) = page.batch.as_mut() else {
-        return;
+        return false;
     };
-    // Keep the page valid while dropping the largest trailing content. The
-    // retained prefix is marked so clients know the page was bounded.
     while batch.encoded_len() > max_bytes {
         let Some(change) = batch.changes.last_mut() else {
             break;
         };
-        let Some(message) = change.message.as_mut() else {
+        if change.message.is_none() {
             batch.changes.pop();
             continue;
-        };
+        }
+        let message = change.message.as_mut().expect("checked above");
         if message.blocks.len() > 1 {
             message.blocks.pop();
         } else if !message.blocks.is_empty() {
             message.blocks.clear();
         } else {
-            batch.changes.pop();
+            // Dropping this change would lose a committed message. The caller
+            // must report the page as too large instead.
+            return true;
         }
     }
     if let Some(change) = batch.changes.last_mut() {
@@ -3869,6 +3875,9 @@ fn fit_history_page(page: &mut whalerein_proto::HistoryPage, max_bytes: usize) {
             });
         }
     }
+    // The marker itself must fit; without it the client cannot tell that the
+    // retained content was bounded, so report the page as too large instead.
+    batch.encoded_len() > max_bytes
 }
 
 fn event_batch(
@@ -4224,7 +4233,7 @@ async fn run_watch(
                             watch_closed: Some(whalerein_proto::WatchClosed {
                                 watch_id: watch_id.clone(),
                                 session: Some(session.clone()),
-                                reason: "session_withdrawn".into(),
+                                reason: "session_deleted".into(),
                             }),
                         }, false);
                         return;
@@ -4671,6 +4680,9 @@ fn error_code_for(detail: Option<&str>) -> ErrorCode {
         Some("instance_not_checked") | Some("scope_denied") | Some("right_denied") => {
             ErrorCode::Forbidden
         }
+        // A command whose grant was revoked is an authorization outcome: the
+        // Device must re-authenticate, not retry an internal failure.
+        Some("grant_revoked") => ErrorCode::Forbidden,
         Some("protocol_mismatch") => ErrorCode::ProtocolVersionIncompatible,
         Some("approval_guard_mismatch") => ErrorCode::ApprovalVersionMismatch,
         // A second decision on a question is a state conflict, not an internal

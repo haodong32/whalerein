@@ -608,7 +608,7 @@ async fn watch_events_are_sealed_for_the_device_channel() {
     let payload = decrypt(&envelope);
     let closed = payload.watch_closed.unwrap();
     assert_eq!(closed.watch_id, "watch-1");
-    assert_eq!(closed.reason, "session_withdrawn");
+    assert_eq!(closed.reason, "session_deleted");
 }
 
 #[tokio::test]

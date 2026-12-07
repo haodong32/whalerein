@@ -510,3 +510,47 @@ async fn a_reconnect_waits_for_the_final_revocation_replay() {
     establish(&router, &mut device).await;
     assert_eq!(router.channel_count(), 1);
 }
+
+#[tokio::test]
+async fn a_revoked_grant_command_is_forbidden_not_internal() {
+    let (hub, router, mut device) = fixture().await;
+    attach_shared(&hub, "reg-a").await;
+    establish(&router, &mut device).await;
+    let session = only_session(&router, &mut device).await;
+    let authority = hub
+        .authority()
+        .expect("authority")
+        .authority
+        .as_str()
+        .to_string();
+    let grant = hub
+        .store()
+        .active_grant_for_device(&authority, PHONE)
+        .expect("grant lookup")
+        .expect("active grant");
+    assert!(hub
+        .revoke_grant(&grant.grant_id, "test revocation")
+        .unwrap());
+
+    let denied = query_host(
+        &router,
+        &mut device,
+        "q-revoked-dispatch",
+        RequestPayload {
+            payload: Some(request_payload::Payload::SendMessage(
+                whalerein_proto::SendMessage {
+                    session_id: session,
+                    text: "after revocation".into(),
+                    delivery_mode: whalerein_proto::DeliveryMode::StartIfIdle as i32,
+                    images: Vec::new(),
+                },
+            )),
+        },
+    )
+    .await;
+    assert_eq!(
+        denied.error_code,
+        whalerein_proto::ErrorCode::Forbidden as i32,
+        "a revoked grant is a scope denial, not an internal failure: {denied:?}"
+    );
+}

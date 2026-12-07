@@ -1276,11 +1276,8 @@ async fn a_cached_attachment_is_rejected_after_the_instance_is_unchecked() {
     .await
     .unwrap_err();
     assert!(
-        matches!(
-            code,
-            whalerein_proto::ErrorCode::Forbidden | whalerein_proto::ErrorCode::Conflict
-        ),
-        "an unchecked instance rejects the cached object: {code:?}"
+        matches!(code, whalerein_proto::ErrorCode::Conflict),
+        "an unchecked instance is a state conflict that asks the client to refresh: {code:?}"
     );
     assert_eq!(
         fixture.adapter.attachment_open_count("reg-a"),
@@ -1646,10 +1643,7 @@ async fn revoking_device_a_keeps_device_bs_cached_object_reusable() {
     .await
     .unwrap_err();
     assert!(
-        matches!(
-            code,
-            whalerein_proto::ErrorCode::Forbidden | whalerein_proto::ErrorCode::Internal
-        ),
+        matches!(code, whalerein_proto::ErrorCode::Forbidden),
         "the revoked device is denied: {code:?}"
     );
     let a_handle = fixture.reseal(Some(5));
