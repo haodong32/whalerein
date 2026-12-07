@@ -92,6 +92,7 @@
     <string name="access_settings_kind">Profile kind</string>
     <string name="access_back">Back</string>
     <string name="access_unavailable">Unavailable</string>
+    <string name="access_quota_exhausted">The traffic allowance for this workspace is used up. Access returns after the current cycle resets.</string>
     <string name="access_activate">Activate</string>
     <string name="access_directory_sign_in">Sign in to WhaleRein Cloud</string>
     <string name="access_directory_sign_in_body">Sign in to load the Host directory for this device.</string>

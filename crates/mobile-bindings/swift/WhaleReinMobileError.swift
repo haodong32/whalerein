@@ -15,6 +15,7 @@ public extension MobileError {
         case .NotFound: return "not_found"
         case .Revoked: return "revoked"
         case .HostOffline: return "host_offline"
+        case .QuotaExhausted: return "quota_exhausted"
         case .Unavailable: return "unavailable"
         case .Conflict: return "conflict"
         case .Timeout: return "timeout"
@@ -36,6 +37,7 @@ public extension MobileError {
         case let .NotFound(message): return message
         case let .Revoked(message): return message
         case let .HostOffline(message): return message
+        case let .QuotaExhausted(message): return message
         case let .Unavailable(message): return message
         case let .Conflict(message): return message
         case let .Timeout(message): return message

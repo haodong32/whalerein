@@ -3508,6 +3508,23 @@
         }
       }
     },
+    "error.quotaExhausted": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "The traffic allowance for this workspace is used up. Access returns after the current cycle resets."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "本工作区的流量额度已用完，当前周期重置后将恢复访问。"
+          }
+        }
+      }
+    },
     "error.revoked": {
       "extractionState": "manual",
       "localizations": {

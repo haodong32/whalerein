@@ -17,6 +17,8 @@ extension L10nKey {
             return .errorRevoked
         case .hostOffline:
             return .errorHostOffline
+        case .quotaExhausted:
+            return .errorQuotaExhausted
         case .unavailable:
             return .errorUnavailable
         case .conflict, .staleApproval:
@@ -99,6 +101,8 @@ extension L10nKey {
             return .errorUnauthorized
         case "not_paired":
             return .errorNotPaired
+        case "quota_exhausted":
+            return .errorQuotaExhausted
         case "protocol_version_incompatible":
             return .errorProtocolIncompatible
         default:

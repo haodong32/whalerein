@@ -58,6 +58,11 @@ class AdapterMappingTest {
         assertEquals("invalid_input", MobileException.InvalidInput("x").toCoreFailure().code)
         assertEquals("host_offline", MobileException.HostOffline("x").toCoreFailure().code)
         assertEquals("timeout", MobileException.Timeout("x").toCoreFailure().code)
+        val quota = MobileException.QuotaExhausted("x").toCoreFailure()
+        assertEquals("quota_exhausted", quota.code)
+        assertTrue(!quota.retryable)
+        assertTrue(quota.message.contains("traffic allowance"))
+        assertTrue(quota.code != MobileException.Unavailable("x").toCoreFailure().code)
         assertEquals(
             "protocol_incompatible",
             ProtocolVersionIncompatible("x").toCoreFailure().code,

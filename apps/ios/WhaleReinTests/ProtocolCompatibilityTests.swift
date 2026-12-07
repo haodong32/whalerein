@@ -102,6 +102,12 @@ struct ProtocolCompatibilityTests {
         #expect(LiveSessionService.map(code: "protocol_version_incompatible") == .protocolVersionIncompatible)
         #expect(LiveSessionService.map(code: "unsupported_capability") == .unsupportedCapability)
         #expect(LiveSessionService.map(code: "unavailable") == .unavailable)
+        // A used-up traffic allowance is its own state, not an outage or a
+        // transient rate limit.
+        #expect(LiveSessionService.map(code: "quota_exhausted") == .quotaExhausted)
+        #expect(LiveSessionService.map(code: "quota_exhausted") != .unavailable)
+        #expect(L10nKey.errorKey(for: .quotaExhausted) == .errorQuotaExhausted)
+        #expect(L10nKey.errorKey(for: .quotaExhausted) != .errorUnavailable)
         // A rejected request shape is not a pairing failure.
         #expect(LiveSessionService.map(code: "invalid_input") == .invalidInput)
         #expect(L10nKey.errorKey(for: .invalidInput) == .errorInvalidInput)

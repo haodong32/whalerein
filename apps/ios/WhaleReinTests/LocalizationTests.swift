@@ -123,6 +123,10 @@ struct LocalizationTests {
         #expect(L10nKey.connectionKey(for: .unavailable("unauthorized")) == .errorUnauthorized)
         #expect(L10nKey.connectionKey(for: .unavailable("not_paired")) == .errorNotPaired)
         #expect(
+            L10nKey.connectionKey(for: .unavailable("quota_exhausted"))
+                == .errorQuotaExhausted
+        )
+        #expect(
             L10nKey.connectionKey(for: .unavailable("protocol_version_incompatible"))
                 == .errorProtocolIncompatible
         )
@@ -146,6 +150,7 @@ struct LocalizationTests {
         }
         #expect(L10nKey.errorKey(for: .notPaired) == .errorNotPaired)
         #expect(L10nKey.errorKey(for: .integrationUnavailable) == .errorIntegrationUnavailable)
+        #expect(L10nKey.errorKey(for: .quotaExhausted) == .errorQuotaExhausted)
     }
 
     @Test("keys are unique")

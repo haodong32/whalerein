@@ -13,6 +13,10 @@ pub const CODE_NOT_PAIRED: &str = "not_paired";
 pub const CODE_NOT_FOUND: &str = "not_found";
 pub const CODE_REVOKED: &str = "revoked";
 pub const CODE_HOST_OFFLINE: &str = "host_offline";
+/// The workspace traffic allowance is used up until its cycle resets. This is
+/// distinct from an outage or a retryable rate limit: the pairing and credential
+/// stay valid, and an immediate retry cannot succeed.
+pub const CODE_QUOTA_EXHAUSTED: &str = "quota_exhausted";
 pub const CODE_UNAVAILABLE: &str = "unavailable";
 pub const CODE_CONFLICT: &str = "conflict";
 pub const CODE_TIMEOUT: &str = "timeout";
@@ -47,6 +51,10 @@ pub enum MobileError {
     Revoked { message: String },
     #[error("{message}")]
     HostOffline { message: String },
+    /// Non-retryable until the traffic cycle resets: the workspace allowance is
+    /// used up. Not an authorization failure and not a transient outage.
+    #[error("{message}")]
+    QuotaExhausted { message: String },
     #[error("{message}")]
     Unavailable { message: String },
     #[error("{message}")]
@@ -89,6 +97,10 @@ constructors! {
     not_found => (NotFound, "The requested item was not found."),
     revoked => (Revoked, "This device's host access was revoked."),
     host_offline => (HostOffline, "The host is offline."),
+    quota_exhausted => (
+        QuotaExhausted,
+        "The traffic allowance for this workspace is used up. Access returns after the current cycle resets."
+    ),
     unavailable => (Unavailable, "The requested operation is unavailable."),
     conflict => (Conflict, "The operation conflicts with the current state."),
     timeout => (Timeout, "The operation timed out."),
@@ -118,6 +130,7 @@ impl MobileError {
             Self::NotFound { .. } => CODE_NOT_FOUND,
             Self::Revoked { .. } => CODE_REVOKED,
             Self::HostOffline { .. } => CODE_HOST_OFFLINE,
+            Self::QuotaExhausted { .. } => CODE_QUOTA_EXHAUSTED,
             Self::Unavailable { .. } => CODE_UNAVAILABLE,
             Self::Conflict { .. } => CODE_CONFLICT,
             Self::Timeout { .. } => CODE_TIMEOUT,
@@ -138,6 +151,7 @@ impl MobileError {
             | Self::NotFound { message }
             | Self::Revoked { message }
             | Self::HostOffline { message }
+            | Self::QuotaExhausted { message }
             | Self::Unavailable { message }
             | Self::Conflict { message }
             | Self::Timeout { message }
@@ -153,7 +167,13 @@ impl MobileError {
 
 /// Maps a Core failure onto the flat contract without forwarding its text.
 pub(crate) fn from_core(error: &CoreError) -> MobileError {
-    from_core_code(error.code())
+    match error {
+        // The concrete variant carries `meter` and `reset_at`, but the flat
+        // contract keeps one fixed message. An immediate retry cannot succeed,
+        // so this must never collapse into `unavailable` or `rate_limited`.
+        CoreError::QuotaExhausted { .. } => MobileError::quota_exhausted(),
+        _ => from_core_code(error.code()),
+    }
 }
 
 pub(crate) fn from_core_code(code: &str) -> MobileError {
@@ -163,6 +183,7 @@ pub(crate) fn from_core_code(code: &str) -> MobileError {
         "not_found" => MobileError::not_found(),
         "revoked" | "revoked_retention_unverified" => MobileError::revoked(),
         "host_offline" => MobileError::host_offline(),
+        "quota_exhausted" => MobileError::quota_exhausted(),
         "conflict"
         | "approval_expired"
         | "approval_version_mismatch"
@@ -209,6 +230,7 @@ mod tests {
             MobileError::not_found(),
             MobileError::revoked(),
             MobileError::host_offline(),
+            MobileError::quota_exhausted(),
             MobileError::unavailable(),
             MobileError::conflict(),
             MobileError::timeout(),
@@ -232,6 +254,7 @@ mod tests {
                 "not_found",
                 "revoked",
                 "host_offline",
+                "quota_exhausted",
                 "unavailable",
                 "conflict",
                 "timeout",
@@ -257,6 +280,13 @@ mod tests {
             (CoreError::Revoked, "revoked"),
             (CoreError::RevokedRetentionUnverified, "revoked"),
             (CoreError::HostOffline, "host_offline"),
+            (
+                CoreError::QuotaExhausted {
+                    meter: Some("relay".into()),
+                    reset_at: Some("2030-01-02T03:04:05Z".into()),
+                },
+                "quota_exhausted",
+            ),
             (CoreError::Timeout, "timeout"),
             (CoreError::UnknownResult, "timeout"),
             (CoreError::Conflict("x".into()), "conflict"),
@@ -308,6 +338,10 @@ mod tests {
             CoreError::InvalidInput(format!("{uri} {token} {content}")),
             CoreError::Security(format!("{uri} {token}")),
             CoreError::Unavailable(content.to_owned()),
+            CoreError::QuotaExhausted {
+                meter: Some(token.to_owned()),
+                reset_at: Some(uri.to_owned()),
+            },
             CoreError::Host {
                 code: None,
                 message: format!("{uri} {token} {content}"),
@@ -333,6 +367,26 @@ mod tests {
             }
             assert!(!mapped.to_string().contains(token));
         }
+    }
+
+    #[test]
+    fn quota_exhausted_is_distinct_from_outage_and_rate_limit() {
+        let quota = from_core(&CoreError::QuotaExhausted {
+            meter: Some("relay".into()),
+            reset_at: Some("2030-01-02T03:04:05Z".into()),
+        });
+        assert_eq!(quota.code(), "quota_exhausted");
+        assert_ne!(quota.code(), MobileError::unavailable().code());
+        assert_ne!(
+            quota.code(),
+            from_core_code("rate_limited").code(),
+            "a used-up allowance is not a transient rate limit"
+        );
+        // Reset metadata is not part of the fixed message, so an Access-supplied
+        // meter or timestamp can never be forwarded across the boundary.
+        assert!(quota.message().contains("traffic allowance"));
+        assert!(quota.message().contains("cycle resets"));
+        assert_eq!(from_core_code("quota_exhausted").code(), "quota_exhausted");
     }
 
     #[test]
