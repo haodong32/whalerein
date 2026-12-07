@@ -276,6 +276,9 @@ func (s *Server) handleSubmit(w http.ResponseWriter, r *http.Request, params map
 		s.writeError(w, r, err)
 		return
 	}
+	if s.denyRelayQuota(w, r, identity.DeviceID, hostID) {
+		return
+	}
 	var request whalereinv1.HostRequest
 	if err := decodeBoundedProto(w, r, s.deps.MaxBodyBytes, &request); err != nil {
 		s.writeError(w, r, err)
@@ -331,6 +334,9 @@ func (s *Server) handleGetRequest(w http.ResponseWriter, r *http.Request, params
 		s.writeError(w, r, auth.ErrBadRequest)
 		return
 	}
+	if s.denyRelayQuota(w, r, identity.DeviceID, "") {
+		return
+	}
 	// One durable decision authorizes ownership, the active grant revisions and
 	// the result bound. No second authorization call can race a revocation
 	// between the decision and the response write.
@@ -352,6 +358,9 @@ func (s *Server) handleHeartbeat(w http.ResponseWriter, r *http.Request, params 
 	requestID := params["request_id"]
 	if !validResourceID(requestID) {
 		s.writeError(w, r, auth.ErrBadRequest)
+		return
+	}
+	if s.denyRelayQuota(w, r, identity.DeviceID, "") {
 		return
 	}
 	hostID, err := s.deps.Requests.HostForRequest(r.Context(), identity.DeviceID, requestID)
@@ -423,6 +432,9 @@ func (s *Server) handleHostAuthority(w http.ResponseWriter, r *http.Request, par
 	}
 	if err := s.deps.Auth.AuthorizeHost(r.Context(), identity, hostID); err != nil {
 		s.writeError(w, r, err)
+		return
+	}
+	if s.denyRelayQuota(w, r, identity.DeviceID, hostID) {
 		return
 	}
 	w.Header().Set("Cache-Control", "no-store")

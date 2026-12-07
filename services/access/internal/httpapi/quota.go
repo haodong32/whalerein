@@ -1,0 +1,65 @@
+package httpapi
+
+// Typed traffic-quota refusal. A relay block is a cost-control state, not a
+// credential error: the response carries a stable code, the meter and the
+// absolute reset time so a client backs off instead of dropping its credential.
+
+import (
+	"context"
+	"net/http"
+	"time"
+)
+
+const quotaExhaustedCode = "quota_exhausted"
+
+// QuotaChecker reports whether a Device's workspace has an active relay block.
+// An error is treated as not blocked (fail open): quota is cost protection,
+// never an authorization input.
+type QuotaChecker interface {
+	RelayBlock(ctx context.Context, deviceID, hostID string) (resetAt time.Time, blocked bool, err error)
+}
+
+type quotaExhaustedResponse struct {
+	Code    string `json:"code"`
+	Reason  string `json:"reason"`
+	Meter   string `json:"meter"`
+	ResetAt string `json:"resetAt"`
+}
+
+// denyRelayQuota writes the typed refusal when the Device's workspace is
+// relay-blocked. It reports whether it handled the request.
+func (s *Server) denyRelayQuota(w http.ResponseWriter, r *http.Request, deviceID, hostID string) bool {
+	if s.deps.Quota == nil {
+		return false
+	}
+	resetAt, blocked, err := s.deps.Quota.RelayBlock(r.Context(), deviceID, hostID)
+	if err != nil {
+		// Fail open: a local read error must not become a credential or
+		// authorization denial.
+		meta := requestMetaFrom(r.Context())
+		s.deps.Logger.Warn("relay quota check failed",
+			"trace_id", traceIDFrom(meta), "error", s.deps.Masker.Redact(err.Error(), s.redactions(meta)))
+		return false
+	}
+	if !blocked {
+		return false
+	}
+	if meta := requestMetaFrom(r.Context()); meta != nil {
+		meta.errorCode = quotaExhaustedCode
+	}
+	w.Header().Set("Cache-Control", "no-store")
+	s.writeJSON(w, http.StatusTooManyRequests, quotaExhaustedResponse{
+		Code:    quotaExhaustedCode,
+		Reason:  quotaExhaustedCode,
+		Meter:   "relay",
+		ResetAt: resetAt.UTC().Format(time.RFC3339),
+	})
+	return true
+}
+
+func traceIDFrom(meta *requestMeta) string {
+	if meta == nil {
+		return ""
+	}
+	return meta.traceID
+}

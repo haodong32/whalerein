@@ -31,7 +31,7 @@ validation. See [the deployment and identity design](access-evolution.md).
 | `internal/relay/`, `internal/s3payload/` | Deployment-fixed object-backend seam: authorization, part manifest, signed S3 upload/download plans, Complete/Abort and bounded cleanup. |
 | `internal/store/` | SQL, transactions, migrations, cleanup. |
 | `internal/clientaddr/` | Ingress client address resolution, windowed pseudonyms, log redaction. |
-| `internal/meter/` | Broker usage ingestion, connection-counter deltas, workspace attribution, UTC-minute windows and durable `usage_batch` reporting; host NIC counters for node cost reconciliation. |
+| `internal/meter/` | Broker usage ingestion, connection-counter deltas, workspace attribution, UTC-minute windows and durable `usage_batch` reporting; host NIC counters for node cost reconciliation; durable workspace block list, plugin block push and Device kick. |
 | `internal/config/`, `internal/diagnostics/` | Validated configuration, redacted logs, metrics. |
 
 ```text
@@ -141,6 +141,46 @@ caches and signature replay windows remain in memory. A still-valid host signatu
 can be accepted again after restart. On reconnect Access applies a sequenced broker
 connection snapshot, which repairs Hosts and devices whose non-retained connection
 events were missed during the restart. There is no HTTP/REST presence lookup.
+
+## Traffic quota blocks
+
+Cloud decides workspace quota and sends `workspace_block` commands over the
+node sync channel. Access persists one row per `(workspace, meter)` with its
+`blocked` flag, reason, absolute `until` and revision. Revisions are fenced per
+row, so an interleaved or delayed command for another workspace cannot hide a
+valid block. A `blocked=false` command lifts the block and keeps the row's
+revision so a delayed clear cannot revoke a newer block. Expired rows are
+dropped on the enforcement tick; an expired entry is never enforced even when
+Cloud is silent.
+
+For an active `relay` block the enforcement worker:
+
+- pushes `principal device <id> <until-unix-ms> <revision>` and
+  `principal session <id> <until-unix-ms> <revision>` lines with
+  `op block set`, and targeted `op block clear` lines when a block lifts or
+  expires;
+- kicks the workspace's live Device and managed-session connections by broker
+  username (`device:<id>`, `session:<id>`) with the `kick` control operation.
+  Hosts are never kicked;
+- re-pushes the whole active set after a broker epoch change or an Access
+  restart, and picks up a new Device enrollment or managed session on the next
+  tick (default every two seconds).
+
+A Device request for a relay-blocked workspace is refused at the HTTP surface
+with status `429` and this stable document:
+
+```json
+{"code":"quota_exhausted","reason":"quota_exhausted","meter":"relay","resetAt":"2030-01-02T03:04:05Z"}
+```
+
+`GET /v1/hosts/{host_id}/authority`, request submission, request reads and
+heartbeats use that refusal. Control-plane calls stay available so a user can
+always sign out or remove a Device: Device removal and revocation, enrollment,
+managed-session install/revocation, Host disable/removal, credential
+replacement, pairing and Host listing are exempt. A quota check error fails
+open: the block list is cost protection, never an authorization input. The
+plugin refuses a blocked CONNECT synchronously with CONNACK `0x89`; Access does
+not convert that broker refusal into a credential error.
 
 ## Forwarding
 

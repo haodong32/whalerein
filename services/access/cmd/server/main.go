@@ -418,6 +418,23 @@ func runServerWithStore(ctx context.Context, cfg config.Config, logger *slog.Log
 	if usageMeter != nil {
 		service.SetControlEventSink(usageMeter.Ingest)
 	}
+	// The block handler is registered before the sync client runs. It only
+	// writes SQLite and wakes the worker, so a slow broker control path cannot
+	// stall the poll loop.
+	var blockEnforcer *meter.Enforcer
+	if syncClient != nil {
+		blockEnforcer, err = meter.NewEnforcer(meter.EnforcerConfig{}, db, service, logger)
+		if err != nil {
+			return fmt.Errorf("workspace block enforcement: %w", err)
+		}
+		blockHandler, handlerErr := meter.NewBlockHandler(db, blockEnforcer.Notify)
+		if handlerErr != nil {
+			return fmt.Errorf("workspace block handler: %w", handlerErr)
+		}
+		if err := syncClient.RegisterCommand(meter.WorkspaceBlockKind, blockHandler); err != nil {
+			return fmt.Errorf("register workspace block handler: %w", err)
+		}
+	}
 
 	admissionService, err := admission.New(admission.Dependencies{
 		Store: db,
@@ -626,6 +643,11 @@ func runServerWithStore(ctx context.Context, cfg config.Config, logger *slog.Log
 	// rotation. The write probe is a no-op transaction that proves writability.
 	readiness.Add("database", diagnostics.DatabaseReadiness(db))
 	addReadinessChecks(readiness, service, presence, storageChecks)
+	if blockEnforcer != nil {
+		// Do not admit external traffic before the durable block list has been
+		// pushed to a freshly started broker (or proven empty).
+		readiness.Add("workspace_blocks", blockSetReadiness(blockEnforcer.Ready))
+	}
 
 	if cfg.Mode == "external" {
 		// Cloud mode has managed sessions and one explicit broker policy
@@ -733,6 +755,9 @@ func runServerWithStore(ctx context.Context, cfg config.Config, logger *slog.Log
 	if externalService != nil {
 		dependencies.External = externalService
 	}
+	if blockEnforcer != nil {
+		dependencies.Quota = blockEnforcer
+	}
 	api, err := httpapi.New(dependencies)
 	if err != nil {
 		return err
@@ -789,6 +814,9 @@ func runServerWithStore(ctx context.Context, cfg config.Config, logger *slog.Log
 			if usageMeter != nil {
 				background.Go(func() { _ = usageMeter.Run(runCtx) })
 			}
+			if blockEnforcer != nil {
+				background.Go(func() { _ = blockEnforcer.Run(runCtx) })
+			}
 			background.Go(func() { routeService.ReconcileLoop(runCtx, 10*time.Second) })
 			var publisher authority.Publisher
 			if externalService != nil {
@@ -815,6 +843,17 @@ func runServerWithStore(ctx context.Context, cfg config.Config, logger *slog.Log
 			background.Go(func() { lineManager.RunPairingPolicy(runCtx) })
 			background.Wait()
 		}, logger, 10*time.Second)
+}
+
+// blockSetReadiness reports readiness until the block enforcement worker has
+// completed its first reconcile.
+func blockSetReadiness(ready func() bool) func(context.Context) error {
+	return func(context.Context) error {
+		if !ready() {
+			return errors.New("workspace block set is not reconciled")
+		}
+		return nil
+	}
 }
 
 func runExpirySweep(ctx context.Context, interval time.Duration, sweeps ...func()) {

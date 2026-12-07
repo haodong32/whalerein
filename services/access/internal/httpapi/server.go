@@ -108,6 +108,9 @@ type Dependencies struct {
 	// External serves external account mode when it is configured. Standalone
 	// deployments leave it nil and keep the invitation routes only.
 	External ExternalService
+	// Quota answers the typed relay refusal. A nil value keeps quota
+	// enforcement absent and every route behaves as before.
+	Quota QuotaChecker
 }
 
 // ExternalService is the external account mode boundary.
