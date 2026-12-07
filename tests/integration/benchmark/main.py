@@ -30,13 +30,14 @@ from pathlib import Path
 sys.path.insert(0, "/workspace/tests/integration")
 
 from client_environment import CutoverClient, isolated_keyring
-from environment import ROOT, Process, Scenario, http, wait
+from environment import ROOT, Process, http, wait
 from repo.benchmark import model
 
 from benchmark import capture as capture_module
 from benchmark import clock as clock_module
 from benchmark import events as events_module
 from benchmark import facts, intervals, network, slots, workflow
+from benchmark.legacy_environment import BenchmarkEnvironment
 from benchmark import outlet as outlet_module
 from benchmark import sampler as sampler_module
 from benchmark import source as source_module
@@ -257,7 +258,7 @@ class Fixture:
         sql("CREATE SCHEMA " + self.schema)
         directory = REPORTS / "fixture"
         directory.mkdir(exist_ok=True)
-        self.scenario = Scenario(directory, self.schema)
+        self.scenario = BenchmarkEnvironment(directory, self.schema)
         # The shared Access/broker fabric stays on the reference address. Both
         # of the CLI's public endpoints use its separate address, including
         # HTTP recovery when MQTT delivery is disrupted.

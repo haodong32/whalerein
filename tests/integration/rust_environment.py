@@ -9,10 +9,11 @@ from pathlib import Path
 from urllib.parse import urlsplit
 from uuid import uuid4
 
-from environment import Device, Process, ROOT, Scenario, wait
+from access_environment import AccessEnvironment
+from environment import ROOT, Device, Process, wait
 
 
-class RustScenario(Scenario):
+class RustScenario(AccessEnvironment):
     """Use product APIs for source and owner operations in an isolated case.
 
     CLI session IDs are opaque Hub IDs. Tests that inspect DSH independently
@@ -120,6 +121,10 @@ class RustScenario(Scenario):
     def pair(self, namespace="client", *, invitation=None):
         device = Device(self.directory, namespace, ca_certificate=getattr(self, "tls_ca", None))
         return self.pair_device(device, invitation or self.create_invitation()["pairingUri"])
+
+    def pair_second(self):
+        """Pair a second independent device to the same Host identity."""
+        return self.pair(namespace="client-2")
 
     def pair_device(self, device, invitation):
         if self.owner("snapshot")["pairing_requests"]:

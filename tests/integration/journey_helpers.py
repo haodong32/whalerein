@@ -18,7 +18,8 @@ import urllib.parse
 from http.client import HTTPConnection
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-from environment import DATABASE_BY_SCHEMA, wait
+from access_environment import DATABASE_BY_SCHEMA
+from environment import wait
 
 # --- PostgreSQL facts -------------------------------------------------------
 
@@ -26,7 +27,7 @@ from environment import DATABASE_BY_SCHEMA, wait
 def sql(schema, statement):
     """Run one statement against the case database and return its first value.
 
-    The runtime backend is node-local SQLite. A schema registered by Scenario
+    The runtime backend is node-local SQLite. A schema registered by the Access fixture
     is resolved to its database file; an unregistered schema keeps the legacy
     PostgreSQL path for historical cases that still own one.
     """

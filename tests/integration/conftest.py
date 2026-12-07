@@ -9,12 +9,12 @@ from contextlib import ExitStack
 from pathlib import Path
 
 import pytest
+from access_environment import AccessEnvironment
 from environment import (
     BROKER_PASSWORD,
     INTERNAL_TOKEN,
     ROOT,
     Process,
-    Scenario,
     device_keyring,
     wait,
 )
@@ -315,7 +315,7 @@ def device_keyring_scope(tmp_path_factory):
 @pytest.fixture
 def access_scenario(tmp_path):
     """Own an Access configuration without starting a Host or source."""
-    value = Scenario(tmp_path, "case_" + uuid.uuid4().hex)
+    value = AccessEnvironment(tmp_path, "case_" + uuid.uuid4().hex)
     try:
         yield value
     finally:
