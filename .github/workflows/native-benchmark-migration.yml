@@ -1,8 +1,8 @@
-name: Native Benchmark Migration
+name: Native Benchmark Trace Validation
 on:
   workflow_dispatch:
   push:
-    branches: [codex/dsh-benchmark-native-validation-20261207]
+    branches: [codex/dsh-benchmark-trace-validation-20261207]
 jobs:
   benchmark:
     runs-on: ubuntu-26.04
@@ -10,12 +10,12 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        scenario: [mixed-load]
+        scenario: [watch]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
       - uses: astral-sh/setup-uv@v7
       - name: Verify native benchmark path
-        run: ./repo bench -v --scenario ${{ matrix.scenario }} --attempts 4 --warmup 0 --benchmark-timeout 300 --output .data/bench-validation
+        run: ./repo bench -v --scenario ${{ matrix.scenario }} --attempts 4 --warmup 0 --observation trace --benchmark-timeout 300 --output .data/bench-validation
       - name: Upload redacted benchmark facts
         if: always()
         uses: actions/upload-artifact@v7
@@ -25,3 +25,5 @@ jobs:
             .data/bench-validation/benchmark.json
             .data/bench-validation/report.json
             .data/bench-validation/report.html
+            .data/bench-validation/events.ndjson
+            .data/bench-validation/case.pftrace
