@@ -3,9 +3,7 @@
 import json
 import os
 import queue
-import select
 import signal
-import socket
 import subprocess
 import threading
 import time
@@ -14,8 +12,9 @@ import urllib.parse
 import urllib.request
 import uuid
 from contextvars import ContextVar
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+
+from fixture_outcomes import FixtureOutcomeError
 
 ROOT = Path(__file__).resolve().parents[2]
 
@@ -59,14 +58,14 @@ def owns_listener(process, port, *, wildcard=False):
 
 
 class Process:
-    def __init__(self, argv, directory, env=None, control=False, cwd=None):
+    def __init__(self, argv, directory, env=None, control=False, cwd=None, quiet_stdout=False):
         self.output = (directory / (uuid.uuid4().hex + ".log")).open("w+")
         self.child = subprocess.Popen(
             argv,
             cwd=cwd or ROOT,
             env={**os.environ, **(env or {})},
             stdin=subprocess.PIPE if control else subprocess.DEVNULL,
-            stdout=subprocess.PIPE if control else self.output,
+            stdout=subprocess.PIPE if control else subprocess.DEVNULL if quiet_stdout else self.output,
             stderr=self.output,
             text=True,
             start_new_session=True,
@@ -91,34 +90,6 @@ class Process:
             for stream in (self.child.stdin, self.child.stdout, self.output):
                 if stream is not None:
                     stream.close()
-
-    def control(self, method, **parameters):
-        identity = uuid.uuid4().hex
-        self.child.stdin.write(
-            json.dumps({"id": identity, "method": method, **parameters}) + "\n"
-        )
-        self.child.stdin.flush()
-        deadline = time.monotonic() + 10
-        while time.monotonic() < deadline:
-            ready, _, _ = select.select(
-                [self.child.stdout], [], [], max(0, deadline - time.monotonic())
-            )
-            if not ready:
-                break
-            line = self.child.stdout.readline()
-            try:
-                result = json.loads(line)
-            except ValueError:
-                continue
-            if result.get("id") == identity:
-                if "value" not in result:
-                    # The fixture rejected the control; surface the reason
-                    # instead of failing later on a missing field.
-                    raise RuntimeError(f"Fixture control {method} failed: {result.get('error')}")
-                return result["value"]
-        raise TimeoutError(
-            f"Fixture control {method} timed out (child exit={self.child.poll()})"
-        )
 
 
 def relay_http(path, method="GET", body=None, token=None, headers=None, timeout=10,
@@ -391,7 +362,7 @@ class Device:
         )
         if success and result.returncode != 0:
             code = values[-1].get("error", {}).get("code", "unknown")
-            raise AssertionError(f"CLI {commands[:2]} failed with exit {result.returncode} ({code})")
+            raise FixtureOutcomeError("cli", code)
         return result.returncode, values
 
     def call(self, *commands, **kwargs):
@@ -409,13 +380,15 @@ class Device:
     def sessions(self, host):
         return self.call("session", "list", "--host", host)["sessions"]
 
-    def send(self, session, message, delivery=None):
+    def send(self, session, message, delivery=None, *, host=None):
         options = ["--delivery", delivery] if delivery else []
+        if host is not None:
+            options.extend(("--host", host))
         return self.call("session", "send", session, "--detach", *options, "--", message)
 
-    def send_confirmed(self, session, message, delivery=None):
+    def send_confirmed(self, session, message, delivery=None, *, host=None):
         """Wait for a terminal acceptance from the original detached send."""
-        submission = self.send(session, message, delivery=delivery)
+        submission = self.send(session, message, delivery=delivery, host=host)
         return self.confirm_detached_delivery(submission, session, message, delivery)
 
     def settle_detached_delivery(self, code, envelope, session, text, delivery):
@@ -463,13 +436,11 @@ class Device:
         return receipt
 
     def approvals(self, session):
-        return self.call("session", "approval", "list", "--session", session)["approvals"]
+        return self.call("session", "approval", "list", session)["approvals"]
 
     def resolve(self, decision, approval):
         return self.call(
-            "session", "approval", decision,
-            "--request",
-            approval["approval_id"],
+            "session", "approval", decision, approval["approval_id"],
             "--digest",
             approval["digest"],
             "--version",
@@ -507,7 +478,7 @@ class Device:
         )
         if success and result.returncode != 0:
             code = values[-1].get("error", {}).get("code", "unknown")
-            raise AssertionError(f"CLI {commands[:2]} failed with exit {result.returncode} ({code})")
+            raise FixtureOutcomeError("cli", code)
         return result.returncode, values, result.stderr
 
     def history(self, session, *, cache=False, message=None):
@@ -520,8 +491,7 @@ class Device:
 
     def download(self, reference, destination, session, *, host=None, force=False,
                  name=None, timeout=None, success=True):
-        args = ["session", "download", reference, "--to", str(destination),
-                "--session", session]
+        args = ["session", "download", session, reference, "--to", str(destination)]
         if host is not None:
             args.extend(["--host", host])
         if force:
@@ -537,19 +507,25 @@ class Device:
         scope = ["--host", host] if host is not None else []
         watcher = self.start_watch("session", "watch", session, "--timeout", "20", *scope)
         try:
-            def is_scoped_state(value):
-                event = value.get("data", {}).get("event", {})
-                target = event.get("session", {})
-                return (
-                    event.get("type") == "state"
-                    and target.get("session_id") == session
-                    and bool(target.get("host_id"))
-                    and (host is None or target["host_id"] == host)
-                )
-
-            return watcher.wait(is_scoped_state, timeout=20)["data"]["event"]
+            return watcher.wait_for_baseline(session, host=host)
         finally:
             watcher.close()
+
+    def cached_recent_history_digest(self, host, session):
+        """Check whether a watch changed its cached window without decrypting messages."""
+        import sqlite3
+        from contextlib import closing
+        from hashlib import sha256
+
+        path = self.data_dir / "cache.sqlite3"
+        if not path.is_file():
+            return None
+        with closing(sqlite3.connect(path.absolute().as_uri() + "?mode=ro", uri=True)) as cache:
+            row = cache.execute(
+                "SELECT payload FROM conversation_recent WHERE host_id=? AND session_id=?",
+                (host, session),
+            ).fetchone()
+        return sha256(row[0]).hexdigest() if row is not None else None
 
     def cached_history_state(self, host, session):
         """Read committed identity/cursor metadata without decrypting payloads."""
@@ -664,6 +640,20 @@ class Watcher:
                 return value
         raise TimeoutError("Expected CLI watcher event was not observed")
 
+    def wait_for_baseline(self, session, *, host=None, timeout=20):
+        """Wait for the scoped state emitted after the watch baseline."""
+        def is_scoped_state(value):
+            event = value.get("data", {}).get("event", {})
+            target = event.get("session", {})
+            return (
+                event.get("type") == "state"
+                and target.get("session_id") == session
+                and bool(target.get("host_id"))
+                and (host is None or target.get("host_id") == host)
+            )
+
+        return self.wait(is_scoped_state, timeout=timeout)["data"]["event"]
+
     def wait_exit(self, timeout=15):
         code = self.process.wait(timeout=timeout)
         for reader in self._threads:
@@ -687,547 +677,3 @@ class Watcher:
         for stream in (self.process.stdout, self.process.stderr):
             if stream is not None:
                 stream.close()
-
-
-def approval_card(value):
-    """Normalize a FakeDSH approval snapshot to the public CLI card shape.
-
-    The control channel returns the native adapter snapshot: camelCase fields
-    with the digest as a serialized byte map. Cases pass cards back to the CLI,
-    whose arguments use the public card shape (snake_case, hex digest).
-    """
-    digest = value.get("digest")
-    if isinstance(digest, dict):
-        try:
-            digest = bytes(
-                digest[str(index)] for index in range(len(digest))
-            ).hex()
-        except (KeyError, TypeError, ValueError):
-            digest = None
-    return {
-        "approval_id": value.get("approvalId", ""),
-        "session_id": value.get("sessionId", ""),
-        "tool_name": value.get("toolName", ""),
-        "call_id": value.get("callId", ""),
-        "reason": value.get("reason", ""),
-        "digest": digest,
-        "version": value.get("version"),
-        "expires_at_unix_ms": value.get("expiresAt"),
-        "state": value.get("state", ""),
-        "decision": value.get("decision", ""),
-    }
-
-
-class FakeDsh:
-    def __init__(self, process):
-        self.process = process
-
-    def create_session(self):
-        session_id = "session-" + uuid.uuid4().hex
-        self.process.control("create_session", session_id=session_id)
-        return session_id
-
-    def request_approval(self, session_id, ttl_ms=None, reason=None, tool_name=None):
-        extra = {}
-        if ttl_ms is not None:
-            extra["ttl_ms"] = int(ttl_ms)
-        if reason is not None:
-            extra["reason"] = reason
-        if tool_name is not None:
-            extra["tool_name"] = tool_name
-        return approval_card(
-            self.process.control("request_approval", session_id=session_id, **extra)
-        )
-
-    def snapshot(self, session_id):
-        return self.process.control("snapshot", session_id=session_id)
-
-    def approval(self, approval_id):
-        return self.process.control("approval", approval_id=approval_id)
-
-    def start_running(self, session_id):
-        return self.process.control("running", session_id=session_id)
-
-    def save_attachment(self, *, kind="file", size=0, seed=0, media_type="", name=""):
-        """Store deterministic bytes in the authority and return the native ref."""
-        return self.process.control(
-            "save_attachment",
-            attachment_kind=kind,
-            size=int(size),
-            seed=int(seed),
-            media_type=media_type,
-            name=name,
-        )
-
-    def commit_attachment(self, session_id, attachment, *, kind="file", role="user", text=""):
-        """Emit one committed message carrying the occurrence."""
-        return self.process.control(
-            "commit_attachment",
-            session_id=session_id,
-            attachment=attachment,
-            attachment_kind=kind,
-            role=role,
-            text=text,
-        )
-
-    def attachment_pull_state(self):
-        return self.process.control("attachment_pull_state")
-
-    def reset_attachment_stats(self):
-        return self.process.control("reset_attachment_stats")
-
-    def set_attachment_pull_hold(self, hold=True):
-        return self.process.control("set_attachment_pull_hold", hold=hold)
-
-    def release_attachment_pull(self):
-        return self.process.control("release_attachment_pull")
-
-
-DATABASE_BY_SCHEMA = {}
-
-
-class Scenario:
-    def __init__(self, directory, schema):
-        self.directory = directory
-        self.schema = schema
-        DATABASE_BY_SCHEMA.setdefault(schema, str(Path(directory) / "access.db"))
-        self.processes = []
-        self.admin = uuid.uuid4().hex
-        # Case-unique namespace: no broker session, subscription or topic can
-        # collide with another case even when a warm broker is shared.
-        self.host = "host-" + uuid.uuid4().hex[:16]
-        self.access_client_id = "access-" + uuid.uuid4().hex[:16]
-        self.owner_sockets = {}
-        # Test-only Host attachment policy overrides, injected before start.
-        self.attachment_policy = None
-        self.env = {
-            "WHALEREIN_DATABASE_PATH": str(Path(directory) / "access.db"),
-            "WHALEREIN_ADMIN_TOKEN": self.admin,
-            "WHALEREIN_HOST_PROVISIONING_TOKEN": uuid.uuid4().hex,
-            "WHALEREIN_BROKER_PASSWORD": BROKER_PASSWORD,
-            "WHALEREIN_INTERNAL_TOKEN": INTERNAL_TOKEN,
-        }
-        self.socket = directory / "dsh.sock"
-        self.config = directory / "access.yaml"
-        self.config.write_text("""listen: "127.0.0.1:18080"
-internal_listen: "127.0.0.1:18081"
-public_url: "http://127.0.0.1:18080"
-database_path: "${WHALEREIN_DATABASE_PATH}"
-admin_token: "${WHALEREIN_ADMIN_TOKEN}"
-host_provisioning_token: "${WHALEREIN_HOST_PROVISIONING_TOKEN}"
-broker:
-  url: "mqtt://127.0.0.1:1883"
-  public_url: "mqtt://127.0.0.1:1883"
-  client_id: "__ACCESS_CLIENT_ID__"
-  username: access
-  password: "${WHALEREIN_BROKER_PASSWORD}"
-line:
-  policy_ttl: 10s
-  reconcile_interval: 30s
-  heartbeat_interval: 5s
-  operation_timeout: 5s
-presence:
-  cache_ttl: 60s
-admission:
-  max_entries: 10000
-  ttl: 5m
-  load_timeout: 250ms
-  max_background_loads: 64
-internal:
-  callback_token: "${WHALEREIN_INTERNAL_TOKEN}"
-storage:
-  backend: "access-http"
-  enabled: false
-log:
-  level: error
-""".replace("__ACCESS_CLIENT_ID__", self.access_client_id))
-
-    def query(self, statement):
-        """Run one read statement against the node-local SQLite file."""
-        import sqlite3
-
-        connection = sqlite3.connect(
-            f"file:{self.env['WHALEREIN_DATABASE_PATH']}?mode=ro", uri=True, timeout=30
-        )
-        try:
-            return connection.execute(statement).fetchall()
-        finally:
-            connection.close()
-
-    def sql(self, statement):
-        """Run one read/write statement against the node-local SQLite file.
-
-        Integration assertions that inspect Access state must use the runtime
-        backend, never a separate PostgreSQL schema.
-        """
-        import sqlite3
-
-        connection = sqlite3.connect(self.env["WHALEREIN_DATABASE_PATH"])
-        try:
-            row = connection.execute(statement).fetchone()
-            connection.commit()
-            return "" if row is None else str(row[0]) if len(row) == 1 else row
-        finally:
-            connection.close()
-
-    def sql_script(self, statements):
-        """Apply a case-owned SQLite fault or cleanup atomically."""
-        import sqlite3
-
-        with sqlite3.connect(self.env["WHALEREIN_DATABASE_PATH"], timeout=30) as connection:
-            connection.executescript("BEGIN IMMEDIATE;\n" + statements.rstrip(";") + ";\nCOMMIT;")
-
-    def configure_relay_directory(self, **limits):
-        """Enable the node-scoped ciphertext directory for one relay case.
-
-        The storage root stays inside the case directory. Limits default to a
-        small, fast directory; a case can lower one bound through the marker
-        keyword without changing product defaults.
-        """
-        import json as _json
-
-        root = self.directory / "payloads"
-        root.mkdir(parents=True, exist_ok=True)
-        values = {
-            "max_object_bytes": limits.get("max_object_bytes", 20 << 20),
-            "max_host_bytes": limits.get("max_host_bytes", 64 << 20),
-            "max_node_bytes": limits.get("max_node_bytes", 128 << 20),
-            "max_objects": limits.get("max_objects", 8),
-            "max_active_uploads": limits.get("max_active_uploads", 4),
-            "free_space_reserve_bytes": limits.get("free_space_reserve_bytes", 1 << 20),
-            "retention": limits.get("retention", "10m"),
-            "cleanup_interval": limits.get("cleanup_interval", "2s"),
-            "cleanup_batch": limits.get("cleanup_batch", 16),
-            "upload_timeout": limits.get("upload_timeout", "10s"),
-            "read_timeout": limits.get("read_timeout", "10s"),
-        }
-        # A production-shaped absolute root is required; values are YAML
-        # scalars. The base fixture keeps storage disabled, so this replaces
-        # that single block instead of appending a duplicate YAML key.
-        text = self.config.read_text()
-        marker = 'storage:\n  backend: "access-http"\n  enabled: false\n'
-        assert marker in text, "base Access fixture storage block missing"
-        text = text.replace(
-            marker,
-            'storage:\n  backend: "access-http"\n  enabled: true\n'
-            + f'  root_dir: {_json.dumps(str(root))}\n'
-            + '  node_id: "node-integration"\n'
-            + '  owner_id: "node-integration"\n'
-            + "".join(f"  {key}: {value}\n" for key, value in values.items()),
-            1,
-        )
-        self.config.write_text(text)
-        self.access_url = "http://127.0.0.1:18080"
-        self.relay_directory = RelayDirectory()
-
-    def configure_access_transport(self, profile):
-        """Select one packaged transport profile for the Access hop."""
-        assert profile in {"default", "compact", "roomy"}
-        text = self.config.read_text().rstrip("\n")
-        assert "\ntransport:\n" not in text
-        self.config.write_text(text + f"\ntransport:\n  profile: {profile}\n")
-
-    def configure_tls(self, ca_file, broker_url="mqtts://127.0.0.1:8883"):
-        """Point Access, the plugin and future devices at the case TLS listener.
-
-        Idempotent: cases re-run it with a different trust bundle after a
-        certificate rotation, so an existing ca_file/server_name pair is
-        replaced rather than duplicated (duplicate YAML keys fail validation).
-        """
-        ca_file = str(ca_file)
-        lines = [
-            line
-            for line in self.config.read_text().splitlines()
-            if not line.strip().startswith(("ca_file:", "server_name:"))
-        ]
-        updated = "\n".join(lines) + "\n"
-        updated = updated.replace('url: "mqtt://127.0.0.1:1883"', f'url: "{broker_url}"', 1)
-        updated = updated.replace(
-            'public_url: "mqtt://127.0.0.1:1883"', f'public_url: "{broker_url}"', 1
-        )
-        updated = updated.replace(
-            "broker:\n", f'broker:\n  ca_file: "{ca_file}"\n  server_name: "localhost"\n', 1
-        )
-        self.config.write_text(updated)
-        self.tls_ca = ca_file
-        self.tls_url = broker_url
-
-    def start_dsh(self, extra_env=None):
-        authority = Process(
-            ["node", str(ROOT / "tests/integration/fixtures/dsh.mjs")],
-            self.directory,
-            {"WHALEREIN_DSH_SOCKET": str(self.socket), "WHALEREIN_HOST_ID": self.host, **(extra_env or {})},
-            control=True,
-        )
-        self.processes.append(authority)
-        self.dsh = FakeDsh(authority)
-        wait(lambda: self.socket.exists(), process=authority)
-
-    def start_access_process(self):
-        """Start Access without waiting for readiness.
-
-        The internal auth listener is up in well under a second, while the
-        broker starts later. Starting Access first means the plugin's first
-        deferred CONNECT callback already finds a live endpoint instead of
-        failing admission and retrying.
-        """
-        self.access = Process(
-            ["/workspace/.verification/bin/whalerein-access", "--config", str(self.config)],
-            self.directory,
-            self.env,
-        )
-        self.processes.append(self.access)
-
-    def wait_access_ready(self, *, listener_port=18080, wildcard=False):
-        binary = ROOT / ".verification/bin/whalerein-access"
-        executable = Path(f"/proc/{self.access.child.pid}/exe")
-        wait(
-            lambda: executable.samefile(binary)
-            and owns_listener(self.access, listener_port, wildcard=wildcard)
-            and http("/readyz"),
-            process=self.access,
-        )
-
-    def start_access(self, *, listener_port=18080, wildcard=False):
-        self.start_access_process()
-        self.wait_access_ready(listener_port=listener_port, wildcard=wildcard)
-
-    def start_plugin(self, extra_env=None):
-        policy_env = {}
-        policy = self.attachment_policy or {}
-        if policy.get("total") is not None:
-            policy_env["WHALEREIN_ATTACHMENT_MAX_TOTAL_BYTES"] = str(int(policy["total"]))
-        if policy.get("chunk") is not None:
-            policy_env["WHALEREIN_ATTACHMENT_MAX_CHUNK_BYTES"] = str(int(policy["chunk"]))
-        overrides = dict(extra_env or {})
-        host_id = overrides.get("WHALEREIN_HOST_ID", self.host)
-        owner_socket = self.directory / f"owner-{host_id[-16:]}.sock"
-        self.owner_sockets[host_id] = owner_socket
-        overrides["WHALEREIN_FIXTURE_OWNER_SOCKET"] = str(owner_socket)
-        self.plugin = Process(
-            ["node", str(ROOT / "tests/integration/fixtures/plugin.mjs")],
-            self.directory,
-            {
-                "WHALEREIN_DSH_SOCKET": str(self.socket),
-                "WHALEREIN_MQTT_URL": getattr(self, "tls_url", "mqtt://127.0.0.1:1883"),
-                "WHALEREIN_HOST_ID": self.host,
-                "WHALEREIN_HOST_TOKEN": self.env["WHALEREIN_HOST_PROVISIONING_TOKEN"],
-                "WHALEREIN_STATE_DIR": str(self.directory / "plugin"),
-                "WHALEREIN_HOST_CREDENTIAL_FILE": str(
-                    self.directory / "credentials.json"
-                ),
-                "WHALEREIN_LOG_LEVEL": getattr(self, "plugin_log_level", "warn"),
-                "WHALEREIN_ACCESS_URL": getattr(self, "access_url", "http://127.0.0.1:18080"),
-                **policy_env,
-                **(
-                    {
-                        "WHALEREIN_CA_FILE": self.tls_ca,
-                        "WHALEREIN_ALLOW_INSECURE_MQTT": "0",
-                    }
-                    if getattr(self, "tls_ca", None)
-                    else {}
-                ),
-                **overrides,
-            },
-            control=False,
-        )
-        self.processes.append(self.plugin)
-        # The fixture marker follows MQTT subscriptions and revocation replay.
-        wait(
-            lambda: "plugin ready" in Path(self.plugin.output.name).read_text(),
-            process=self.plugin,
-        )
-
-    def owner_request(self, host, method, **fields):
-        """Call the case-local Host owner socket without exposing Host credentials."""
-        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as connection:
-            connection.settimeout(15)
-            connection.connect(str(self.owner_sockets[host]))
-            connection.sendall((json.dumps({"method": method, **fields}) + "\n").encode())
-            with connection.makefile("rb") as reply:
-                response = json.loads(reply.readline(32768))
-        if not response.get("ok"):
-            raise RuntimeError("Host owner operation rejected")
-        return response["result"]
-
-    def create_invitation(self, host=None, *, approve=True, future_field=None):
-        fields = {"approve": approve}
-        if future_field is not None:
-            fields["futureField"] = future_field
-        return self.owner_request(host or self.host, "owner-invite", **fields)
-
-    def pair(self, namespace="client"):
-        device = Device(self.directory, namespace, ca_certificate=getattr(self, "tls_ca", None))
-        device.pair(self.create_invitation()["pairingUri"])
-        return device
-
-    def pair_second(self):
-        """Pair a second independent device to the same host identity."""
-        return self.pair(namespace="client-2")
-
-    def host_peer_exists(self, device_id):
-        import sqlite3
-        with sqlite3.connect(self.directory / "plugin/state.sqlite") as connection:
-            return connection.execute("SELECT 1 FROM peer_keys WHERE device_id=?", (device_id,)).fetchone() is not None
-
-    def revoke_from_host(self, device):
-        self.owner_request(self.host, "owner-revoke", deviceId=device.identity["device_id"])
-
-    def fixture_bearer(self, device):
-        """Issue a synthetic HTTP credential in this case's isolated database."""
-        import hashlib
-        import re
-        from contextlib import contextmanager
-
-        device_id = device.identity["device_id"]
-        if not re.fullmatch(r"case_[0-9a-f]{32}", self.schema):
-            raise ValueError("Invalid fixture schema")
-        if not re.fullmatch(r"[A-Za-z0-9_-]+", device_id):
-            raise ValueError("Invalid fixture Device identity")
-
-        import sqlite3
-
-        database = Path(self.env["WHALEREIN_DATABASE_PATH"])
-
-        @contextmanager
-        def credential():
-            token = uuid.uuid4().hex + uuid.uuid4().hex
-            digest = hashlib.sha256(token.encode()).digest()
-            with sqlite3.connect(database) as connection:
-                connection.execute(
-                    "INSERT INTO device_credentials(auth_hash,device_id) VALUES (?,?)",
-                    (digest, device_id),
-                )
-            try:
-                yield token
-            finally:
-                with sqlite3.connect(database) as connection:
-                    connection.execute(
-                        "DELETE FROM device_credentials WHERE auth_hash=?", (digest,)
-                    )
-
-        return credential()
-
-    def replay_command(self, device, changed=False, token_override=None, route_host_override=None, include_conflict_code=False):
-        import base64
-        import hashlib
-
-        row = self.query(
-            """SELECT request_id,host_id,device_id,command_id,kind,protocol_version,
-               channel_id,relay_version,hex(request_body),hex(payload_digest)
-               FROM requests WHERE command_id <> '' ORDER BY created_at DESC LIMIT 1"""
-        )[0]
-        payload = {
-            "requestId": row[0], "hostId": row[1], "deviceId": row[2],
-            "commandId": row[3], "kind": row[4], "protocolVersion": row[5],
-            "channelId": row[6], "relayVersion": row[7],
-            "body": base64.b64encode(bytes.fromhex(row[8])).decode(),
-            "payloadDigest": base64.b64encode(bytes.fromhex(row[9])).decode(),
-        }
-        payload["requestId"] = uuid.uuid4().hex
-        payload["expiresAtUnixMs"] = str(int((time.time() + 60) * 1000))
-        if changed:
-            body = base64.b64decode(payload["body"]) + b"changed"
-            payload["body"] = base64.b64encode(body).decode()
-            payload["payloadDigest"] = base64.b64encode(
-                hashlib.sha256(body).digest()
-            ).decode()
-        from contextlib import nullcontext
-
-        credential = (
-            nullcontext(token_override) if token_override is not None else self.fixture_bearer(device)
-        )
-        with credential as token:
-            try:
-                return http(
-                    "/v1/hosts/" + (route_host_override or self.host) + "/requests",
-                    payload,
-                    token,
-                    return_status=True,
-                    include_conflict_code=include_conflict_code,
-                )
-            except RuntimeError as error:
-                if "HTTP 409" in str(error):
-                    return 409, {}
-                raise
-
-    def close(self):
-        errors = []
-        for process in reversed(self.processes):
-            try:
-                process.close()
-            except Exception as error:  # noqa: BLE001 - release all remaining owned processes
-                errors.append(error)
-        if errors:
-            raise ExceptionGroup("Fixture cleanup failed", errors)
-
-
-def _connect_policy(fields):
-    """Render the whalerein/1 policy used by the transport policy stub."""
-    username = fields.get("username", "")
-    if username.startswith("host:"):
-        host = username[5:]
-        if not host or any(character.isspace() for character in host):
-            return "whalerein/1\ndeny unauthorized\n"
-        entries = [
-            ("subscribe", f"whalerein/v1/h/{host}/request"),
-            ("read", f"whalerein/v1/h/{host}/request"),
-            ("subscribe", f"whalerein/v1/h/{host}/presence"),
-            ("read", f"whalerein/v1/h/{host}/presence"),
-            ("write", f"whalerein/v1/h/{host}/result"),
-            ("write", f"whalerein/v1/h/{host}/event"),
-            ("write", f"whalerein/v1/h/{host}/live"),
-        ]
-        lines = [
-            "whalerein/1",
-            "ok",
-            "kind host",
-            f"host {host}",
-            "revision 1",
-            "ready 1",
-        ]
-        lines.extend(f"acl {access} 1 {host} {filter}" for access, filter in entries)
-        return "\n".join(lines) + "\n"
-    return "whalerein/1\ndeny unauthorized\n"
-
-
-def start_connect_policy_stub(port=18081):
-    """Serve the plugin's deferred CONNECT callback for broker-only cases.
-
-    The transport Node.js case exercises the broker without an Access process.
-    The plugin still requires a policy answer for its synthetic host, so the
-    case owns this narrow loopback stub for the duration of its broker.
-    """
-
-    class Handler(BaseHTTPRequestHandler):
-        def do_POST(self):
-            if self.path != "/internal/broker/connect":
-                self.send_error(404)
-                return
-            try:
-                length = int(self.headers.get("Content-Length", "0") or "0")
-            except ValueError:
-                length = 0
-            form = urllib.parse.parse_qs(self.rfile.read(length).decode("utf-8"))
-            fields = {key: value[0] for key, value in form.items() if value}
-            body = _connect_policy(fields).encode("utf-8")
-            self.send_response(200)
-            self.send_header("Content-Type", "text/plain; charset=utf-8")
-            self.send_header("Content-Length", str(len(body)))
-            self.end_headers()
-            self.wfile.write(body)
-
-        def log_message(self, *_args):
-            return
-
-    server = ThreadingHTTPServer(("127.0.0.1", port), Handler)
-    thread = threading.Thread(target=server.serve_forever, daemon=True)
-    thread.start()
-
-    class Stub:
-        def close(self):
-            server.shutdown()
-            server.server_close()
-            thread.join(timeout=5)
-
-    return Stub()

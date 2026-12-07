@@ -124,6 +124,8 @@ def load_projects(root: Path) -> list[Project]:
                 raise ValueError("invalid source directories")
             if kind == "python" and not entry.get("coverage_source"):
                 raise ValueError("Python projects require coverage_source")
+            if kind == "node" and entry.get("coverage_source", "") not in ("", "browser"):
+                raise ValueError("Node coverage_source must be browser when specified")
             test_platforms = entry.get("test_platforms", [])
             if not isinstance(test_platforms, list) or any(
                 platform not in TEST_PLATFORMS for platform in test_platforms

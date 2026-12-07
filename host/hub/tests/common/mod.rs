@@ -133,6 +133,7 @@ pub fn read_op(session: &PublicSessionId, id: &str) -> RoutedOperation {
         OperationTarget::Session(session.clone()),
         OperationKind::ReadHistory,
         OperationPayload::ReadHistory {
+            cut: None,
             cursor: None,
             limit: 50,
             exact: None,
@@ -146,6 +147,7 @@ pub fn history_op(session: &PublicSessionId, cursor: Option<&str>, id: &str) -> 
         OperationTarget::Session(session.clone()),
         OperationKind::ReadHistory,
         OperationPayload::ReadHistory {
+            cut: None,
             cursor: cursor.map(|value| HistoryCursor(value.to_string())),
             limit: 50,
             exact: None,
@@ -310,7 +312,7 @@ pub fn approval_digest(approval: &RoutedApproval) -> String {
         "",
         "",
         "",
-        "",
+        "unavailable",
         approval.version,
         approval.expires_at_unix_ms,
     ))
@@ -366,6 +368,8 @@ pub fn confirmed(receipt: &OperationReceipt) -> bool {
 pub fn history_messages(count: usize) -> Vec<HistoryMessage> {
     (0..count)
         .map(|index| HistoryMessage {
+            origin_attempt: None,
+            authored_at_unix_ms: 0,
             message_id: format!("message-{index}"),
             role: if index % 2 == 0 { "user" } else { "assistant" }.to_string(),
             text: format!("message {index}"),

@@ -52,16 +52,20 @@ impl Projection {
         if event.kind == "step/end" || event.kind == "turn/end" {
             let turn = event.data.get("turn").and_then(Value::as_u64);
             let step = event.data.get("step").and_then(Value::as_u64);
-            let cancelled: Vec<String> = self
+            let mut cancelled: Vec<String> = self
                 .retries
                 .iter()
                 .filter(|(_, retry)| !retry.started && retry.turn == turn)
                 .filter(|(_, retry)| event.kind == "turn/end" || retry.step == step)
                 .map(|(id, _)| id.clone())
                 .collect();
+            // A reverse page can resume within one settlement event.
+            cancelled.sort_unstable();
             for id in cancelled {
                 self.retries.remove(&id);
                 out.push(HistoryMessage {
+                    origin_attempt: None,
+                    authored_at_unix_ms: event.created_at_unix_ms.max(0),
                     message_id: format!("notice-retry-cancelled-{}", event.seq),
                     role: "notice".into(),
                     blocks: vec![whalerein_hub::HistoryBlock::Notice(
@@ -86,7 +90,7 @@ pub fn message_from_event(event: &WireSessionEvent) -> Option<HistoryMessage> {
 
 fn context_label(source_kind: &str) -> Option<&'static str> {
     Some(match source_kind {
-        "runtime-context" => "Runtime context updated",
+        "runtime-context" | "time-context" => "Runtime context updated",
         "skill-invocation" => "Skill catalog updated",
         "system-prompt" => "System prompt context updated",
         "model-selection" => "Model selection context updated",
@@ -111,7 +115,7 @@ fn context_label(source_kind: &str) -> Option<&'static str> {
 }
 
 /// Extract one normalized message from a durable Session event.
-fn project_one(event: &WireSessionEvent) -> Option<HistoryMessage> {
+pub(crate) fn project_one(event: &WireSessionEvent) -> Option<HistoryMessage> {
     let data = &event.data;
     match event.kind.as_str() {
         "user/message" => {
@@ -119,12 +123,14 @@ fn project_one(event: &WireSessionEvent) -> Option<HistoryMessage> {
                 .get("source")
                 .and_then(|source| source.get("kind"))
                 .and_then(Value::as_str)
-                .unwrap_or("user");
+                .unwrap_or_default();
             if source_kind != "user" {
                 // Injected context is model-visible but not authored by the
                 // human. Expose only a fixed safe label, never its body.
                 let label = context_label(source_kind);
                 return Some(HistoryMessage {
+                    origin_attempt: None,
+                    authored_at_unix_ms: event.created_at_unix_ms.max(0),
                     message_id: format!("context-{}", event.seq),
                     role: "notice".into(),
                     blocks: vec![whalerein_hub::HistoryBlock::Notice(
@@ -158,6 +164,8 @@ fn project_one(event: &WireSessionEvent) -> Option<HistoryMessage> {
                 return None;
             }
             Some(HistoryMessage {
+                origin_attempt: None,
+                authored_at_unix_ms: event.created_at_unix_ms.max(0),
                 message_id: id,
                 role: "user".into(),
                 blocks,
@@ -172,6 +180,8 @@ fn project_one(event: &WireSessionEvent) -> Option<HistoryMessage> {
                 return None;
             }
             Some(HistoryMessage {
+                origin_attempt: None,
+                authored_at_unix_ms: event.created_at_unix_ms.max(0),
                 message_id: id,
                 role: "assistant".into(),
                 blocks: content_blocks(message.get("content")?),
@@ -233,6 +243,8 @@ fn project_one(event: &WireSessionEvent) -> Option<HistoryMessage> {
                 }
             }
             Some(HistoryMessage {
+                origin_attempt: None,
+                authored_at_unix_ms: event.created_at_unix_ms.max(0),
                 message_id: format!("tool-{}", event.seq),
                 role: "tool".into(),
                 blocks,
@@ -269,6 +281,8 @@ fn project_one(event: &WireSessionEvent) -> Option<HistoryMessage> {
                 }
             }
             Some(HistoryMessage {
+                origin_attempt: None,
+                authored_at_unix_ms: event.created_at_unix_ms.max(0),
                 message_id: format!("tool-ptc-{}", event.seq),
                 role: "tool".into(),
                 blocks: vec![whalerein_hub::HistoryBlock::ToolActivity(
@@ -309,6 +323,8 @@ fn project_one(event: &WireSessionEvent) -> Option<HistoryMessage> {
             let call_id = data.get("callId").and_then(Value::as_str)?;
             let name = data.get("name").and_then(Value::as_str).unwrap_or("Tool");
             Some(HistoryMessage {
+                origin_attempt: None,
+                authored_at_unix_ms: event.created_at_unix_ms.max(0),
                 message_id: format!("tool-call-{}", event.seq),
                 role: "tool".into(),
                 blocks: vec![whalerein_hub::HistoryBlock::ToolActivity(
@@ -375,6 +391,8 @@ fn project_one(event: &WireSessionEvent) -> Option<HistoryMessage> {
                 }
             };
             Some(HistoryMessage {
+                origin_attempt: None,
+                authored_at_unix_ms: event.created_at_unix_ms.max(0),
                 message_id: format!("notice-{}", event.seq),
                 role: "notice".into(),
                 blocks: vec![whalerein_hub::HistoryBlock::Notice(
@@ -416,6 +434,8 @@ fn project_one(event: &WireSessionEvent) -> Option<HistoryMessage> {
                 ),
             };
             Some(HistoryMessage {
+                origin_attempt: None,
+                authored_at_unix_ms: event.created_at_unix_ms.max(0),
                 message_id: format!("notice-{}", event.seq),
                 role: "notice".into(),
                 blocks: vec![whalerein_hub::HistoryBlock::Notice(
@@ -530,20 +550,32 @@ fn attachment_block(block: &Value) -> Option<whalerein_hub::HistoryBlock> {
     ))
 }
 
-fn bound_text(text: String, truncated: &mut bool) -> String {
-    const MAX_BLOCK_BYTES: usize = 64 * 1024;
-    if text.len() <= MAX_BLOCK_BYTES {
-        return text;
-    }
+fn bound_text(text: &str, max_bytes: Option<usize>, truncated: &mut bool) -> String {
+    let Some(mut end) = max_bytes.filter(|&limit| text.len() > limit) else {
+        return text.to_owned();
+    };
     *truncated = true;
-    let mut end = MAX_BLOCK_BYTES;
     while end > 0 && !text.is_char_boundary(end) {
         end -= 1;
     }
-    text[..end].to_string()
+    text[..end].to_owned()
 }
 
 pub(crate) fn content_blocks(content: &Value) -> Vec<whalerein_hub::HistoryBlock> {
+    // History pages bound individual blocks to keep the cursor recoverable.
+    decode_content_blocks(content, Some(128 * 1024))
+}
+
+pub(crate) fn queue_content_blocks(content: &Value) -> Vec<whalerein_hub::HistoryBlock> {
+    // Queue reads are complete snapshots. The encrypted result limit applies
+    // to the full snapshot, so truncating a block would hide an oversized reply.
+    decode_content_blocks(content, None)
+}
+
+fn decode_content_blocks(
+    content: &Value,
+    max_bytes: Option<usize>,
+) -> Vec<whalerein_hub::HistoryBlock> {
     use whalerein_hub::{HistoryBlock, ToolActivity, ToolOutcome, ToolStage};
     let Some(blocks) = content.as_array() else {
         return Vec::new();
@@ -555,14 +587,14 @@ pub(crate) fn content_blocks(content: &Value) -> Vec<whalerein_hub::HistoryBlock
             Some("text") => {
                 if let Some(text) = block.get("text").and_then(Value::as_str) {
                     out.push(HistoryBlock::Text {
-                        text: bound_text(text.to_string(), &mut truncated),
+                        text: bound_text(text, max_bytes, &mut truncated),
                     });
                 }
             }
             Some("reasoning") => {
                 if let Some(text) = block.get("text").and_then(Value::as_str) {
                     out.push(HistoryBlock::Reasoning {
-                        text: bound_text(text.to_string(), &mut truncated),
+                        text: bound_text(text, max_bytes, &mut truncated),
                     });
                 }
             }
@@ -708,8 +740,27 @@ pub fn live_from_native_frame(frame: &Value) -> Option<(String, whalerein_hub::L
 mod tests {
     use super::*;
 
+    #[test]
+    fn committed_history_keeps_the_source_authoring_time() {
+        let mut record = serde_json::json!({
+            "type": "assistant/message", "seq": 19,
+            "data": { "message": { "id": "message", "content": [{"type": "text", "text": "fixture"}] } }
+        });
+        let unstamped: WireSessionEvent = serde_json::from_value(record.clone()).unwrap();
+        assert_eq!(project_one(&unstamped).unwrap().authored_at_unix_ms, 0);
+
+        for name in ["time", "createdAt"] {
+            let stamp = 1_725_000_000_123_i64;
+            record[name] = serde_json::json!(stamp);
+            let event: WireSessionEvent = serde_json::from_value(record.clone()).unwrap();
+            assert_eq!(project_one(&event).unwrap().authored_at_unix_ms, stamp);
+            record.as_object_mut().unwrap().remove(name);
+        }
+    }
+
     fn event(kind: &str, data: Value) -> WireSessionEvent {
         WireSessionEvent {
+            created_at_unix_ms: 0,
             kind: kind.into(),
             seq: 1,
             data,
@@ -748,6 +799,24 @@ mod tests {
                 if notice.category == whalerein_hub::NoticeCategory::Omission
         ));
         assert!(!notice.text.contains("secret context"));
+
+        let unknown_author = event(
+            "user/message",
+            serde_json::json!({
+                "id": "m3",
+                "role": "user",
+                "source": {},
+                "content": [{"type": "text", "text": "private unidentified context"}],
+            }),
+        );
+        let notice = message_from_event(&unknown_author).unwrap();
+        assert_eq!(notice.role, "notice");
+        assert!(notice.text.is_empty());
+        assert!(matches!(
+            &notice.blocks[0],
+            whalerein_hub::HistoryBlock::Notice(omission)
+                if omission.category == whalerein_hub::NoticeCategory::Omission
+        ));
     }
 
     #[test]
@@ -813,6 +882,25 @@ mod tests {
     }
 
     #[test]
+    fn queue_text_remains_complete_while_history_blocks_stay_bounded() {
+        let text = "x".repeat(128 * 1024) + "界";
+        let content = serde_json::json!([{ "type": "text", "text": text }]);
+
+        let queue = queue_content_blocks(&content);
+        assert!(matches!(
+            queue.as_slice(),
+            [whalerein_hub::HistoryBlock::Text { text: complete }] if complete == &text
+        ));
+
+        let history = content_blocks(&content);
+        assert!(matches!(
+            history.as_slice(),
+            [whalerein_hub::HistoryBlock::Text { text: bounded }, whalerein_hub::HistoryBlock::Notice(_)]
+                if bounded == &text[..128 * 1024]
+        ));
+    }
+
+    #[test]
     fn generic_files_default_to_octet_stream() {
         let blocks = content_blocks(&serde_json::json!([
             {"type": "file", "attachment": {
@@ -852,6 +940,7 @@ mod tests {
     #[test]
     fn tool_results_and_notices_project_to_ordered_blocks() {
         let tool = WireSessionEvent {
+            created_at_unix_ms: 0,
             kind: "tool/result".into(),
             seq: 7,
             data: serde_json::json!({
@@ -889,6 +978,7 @@ mod tests {
                     })
         ));
         let notice = WireSessionEvent {
+            created_at_unix_ms: 0,
             kind: "llm/retry".into(),
             seq: 8,
             data: serde_json::json!({"retryId": "r", "retry": 1, "maxRetries": 3}),
@@ -977,6 +1067,7 @@ mod projection_tests {
 
     fn event(kind: &str, data: Value) -> WireSessionEvent {
         WireSessionEvent {
+            created_at_unix_ms: 0,
             kind: kind.into(),
             seq: 1,
             data,
@@ -1149,7 +1240,7 @@ mod projection_tests {
 
     #[test]
     fn unknown_content_blocks_and_truncation_are_visible() {
-        let huge = "x".repeat(70 * 1024);
+        let huge = "x".repeat(140 * 1024);
         let message = message_from_event(&event(
             "assistant/message",
             serde_json::json!({
@@ -1165,7 +1256,7 @@ mod projection_tests {
         .expect("message");
         assert!(matches!(
             &message.blocks[0],
-            whalerein_hub::HistoryBlock::Text { text } if text.len() == 64 * 1024
+            whalerein_hub::HistoryBlock::Text { text } if text.len() == 128 * 1024
         ));
         assert!(message.blocks.iter().any(|block| matches!(
             block,

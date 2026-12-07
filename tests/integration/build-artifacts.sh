@@ -41,6 +41,12 @@ for artifact in "$@"; do
             esac
             cargo_build --example "$example" -p whalerein-core --features protocol-testing
             publish "/cache/target/debug/examples/$example" "target/debug/examples/$example" ;;
+        dsh-host)
+            cargo_build --example relay_host -p whalerein-hub-dsh --features fixture-hooks
+            publish /cache/target/debug/examples/relay_host target/debug/examples/relay_host ;;
+        identity-host)
+            cargo_build --example identity_transport -p whalerein-hub --features test-support
+            publish /cache/target/debug/examples/identity_transport target/debug/examples/identity_transport ;;
         broker-tests|server-tests)
             mkdir -p /products/.verification/bin
             if [[ "$artifact" == broker-tests ]]; then

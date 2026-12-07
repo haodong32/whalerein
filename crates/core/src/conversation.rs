@@ -1162,7 +1162,13 @@ impl Conversation {
                 let text = reset.text.as_str();
                 let kind = block_kind.expect("validated reset kind");
                 let replace = true;
+                let intact = attempt.intact;
                 let current = attempt.block_mut(&frame.block_id, kind)?;
+                // Native block settlement can repeat the entire text already
+                // delivered in order. Keep its position without repainting it.
+                if intact && current == text {
+                    return Ok((None, LiveDisposition::Applied));
+                }
                 let replacement = text.len();
                 let total_after = total - current.len() + replacement;
                 if replacement > PREVIEW_BYTES || total_after > TOTAL_BYTES {

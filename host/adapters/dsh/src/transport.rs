@@ -41,6 +41,10 @@ impl From<RpcFailure> for AdapterError {
             RpcFailure::Remote(remote) if matches!(remote.code, -32001 | -32601) => {
                 Self::Unsupported
             }
+            RpcFailure::Remote(remote) if remote.code == -32014 => Self::Unauthorized,
+            RpcFailure::Remote(remote) if remote.code == -32015 => Self::ResponseTooLarge,
+            RpcFailure::Remote(remote) if remote.code == -32016 => Self::CreateWorkspaceNotFound,
+            RpcFailure::Remote(remote) if remote.code == -32017 => Self::CreatePresetNotFound,
             RpcFailure::Remote(_) | RpcFailure::FrameLimit => Self::Protocol(error.to_string()),
             RpcFailure::Blocked => Self::AttachmentRejected(error.to_string()),
             _ => Self::Transport(error.to_string()),
@@ -310,6 +314,72 @@ mod tests {
         let mut frame = serde_json::to_vec(&value).unwrap();
         frame.push(b'\n');
         writer.write_all(&frame).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn bulk_rpc_transfers_oversized_native_parameters_and_results() {
+        use base64::{engine::general_purpose::STANDARD, Engine as _};
+
+        let (client, peer) = tokio::io::duplex(64 * 1024);
+        let transport = Arc::new(Transport::start(client));
+        let (reader, mut writer) = tokio::io::split(peer);
+        let mut reader = BufReader::new(reader);
+
+        let size = 5 * 1024 * 1024;
+        let expected = "x".repeat(size);
+        let payload = serde_json::to_vec(&json!({ "text": &expected })).unwrap();
+        let responder = tokio::spawn(async move {
+            let mut upload = Vec::new();
+            loop {
+                let request = request_frame(&mut reader).await;
+                let params = &request["params"];
+                let result = match request["method"].as_str().unwrap() {
+                    "bulk.open" => {
+                        assert_eq!(params["method"], "queue.update");
+                        assert_eq!(params["size"], payload.len());
+                        json!({ "id": "upload" })
+                    }
+                    "bulk.write" => {
+                        assert_eq!(params["id"], "upload");
+                        assert_eq!(params["offset"], upload.len());
+                        upload.extend(STANDARD.decode(params["data"].as_str().unwrap()).unwrap());
+                        json!({ "offset": upload.len() })
+                    }
+                    "bulk.exec" if params["id"] == "upload" => {
+                        assert_eq!(upload, payload);
+                        json!({ "id": "download", "size": payload.len() })
+                    }
+                    "bulk.exec" => json!({ "result": { "available": true } }),
+                    "bulk.read" => {
+                        assert_eq!(params["id"], "download");
+                        let start = params["offset"].as_u64().unwrap() as usize;
+                        let end = (start + 2 * 1024 * 1024).min(payload.len());
+                        json!({ "data": STANDARD.encode(&payload[start..end]) })
+                    }
+                    "bulk.close" => {
+                        assert_eq!(params["id"], "download");
+                        return;
+                    }
+                    other => panic!("unexpected bulk method {other}"),
+                };
+                send_frame(
+                    &mut writer,
+                    json!({ "jsonrpc": "2.0", "id": request["id"], "result": result }),
+                )
+                .await;
+            }
+        });
+        assert_eq!(
+            crate::bulk::request(&transport, "queue.read", json!({ "session_id": "session" }))
+                .await
+                .unwrap(),
+            json!({ "available": true }),
+        );
+        let result = crate::bulk::request(&transport, "queue.update", json!({ "text": &expected }))
+            .await
+            .unwrap();
+        assert_eq!(result["text"], expected);
+        responder.await.unwrap();
     }
 
     #[tokio::test]

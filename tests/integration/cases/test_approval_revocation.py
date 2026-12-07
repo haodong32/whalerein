@@ -2,82 +2,63 @@
 
 import pytest
 
-from environment import wait
-
-pytestmark = pytest.mark.chain
+pytestmark = [pytest.mark.chain, pytest.mark.source_approval_probe]
 
 
-
-def _resolve(device, approval, decision="approve"):
+def _resolve(device, approval):
     return device.invoke(
-        "session", "approval", decision,
-        "--request",
-        approval["approval_id"],
-        "--digest",
-        approval["digest"],
-        "--version",
-        str(approval["version"]),
+        "session", "approval", "approve", approval["approval_id"],
+        "--digest", approval["digest"], "--version", str(approval["version"]),
         success=False,
     )
-
-
-def _resolve_count(scenario):
-    return scenario.dsh.process.control("gx_effect_counts")["resolveApproval"]
 
 
 @pytest.mark.description(
     "A locally revoked device exits 4 not_paired for an approval decision and never reaches the Host."
 )
-def test_approval_after_local_revocation_is_not_paired(scenario):
-    device = scenario.pair()
-    session = scenario.dsh.create_session()
-    device.sessions(scenario.host)
-    scenario.dsh.request_approval(session)
-    approval = device.approvals(session)[0]
-    before = _resolve_count(scenario)
+def test_approval_after_local_revocation_is_not_paired(
+    rust_scenario, rust_paired_device, rust_session_id
+):
+    scenario, device, session = rust_scenario, rust_paired_device, rust_session_id
+    native_id = scenario.only_native_session()
+    approval = scenario.start_approval(device, session)
     device.revoke()
     code, values = _resolve(device, approval)
-    assert code == 4
-    assert values[-1]["error"]["code"] == "not_paired"
-    assert _resolve_count(scenario) == before
-    assert scenario.dsh.approval(approval["approval_id"])["state"] == "pending"
+    assert code == 4 and values[-1]["error"]["code"] == "not_paired"
+    assert scenario.approval_facts() == []
+    assert len(scenario.request("approval.list", session_id=native_id)["items"]) == 1
 
 
 @pytest.mark.description(
     "When one device is revoked, the surviving device resolves the pending approval exactly once and the stale device stays local."
 )
-def test_revocation_and_approval_decision_order_keeps_one_winner(scenario):
-    stale = scenario.pair()
-    active = scenario.pair_second()
-    session = scenario.dsh.create_session()
-    stale.sessions(scenario.host)
-    active.sessions(scenario.host)
-    scenario.dsh.request_approval(session)
-    approval = active.approvals(session)[0]
-    before = _resolve_count(scenario)
+def test_revocation_and_approval_decision_order_keeps_one_winner(
+    rust_scenario, rust_paired_device, rust_session_id
+):
+    scenario, stale, session = rust_scenario, rust_paired_device, rust_session_id
+    active = scenario.pair("active-device")
+    native_id = scenario.only_native_session()
+    approval = scenario.start_approval(active, session)
     stale.revoke()
-    resolved = active.resolve("approve", approval)
-    assert resolved["status"] in {"host_accepted", "succeeded"}
-    wait(lambda: scenario.dsh.approval(approval["approval_id"])["state"] == "approved")
-    assert _resolve_count(scenario) == before + 1
+    assert active.resolve("approve", approval)["status"] in {"host_accepted", "succeeded"}
+    scenario.wait_for_idle(native_id)
     code, values = _resolve(stale, approval)
-    assert code == 4
-    assert values[-1]["error"]["code"] == "not_paired"
-    assert _resolve_count(scenario) == before + 1
-    assert scenario.dsh.approval(approval["approval_id"])["state"] == "approved"
+    assert code == 4 and values[-1]["error"]["code"] == "not_paired"
+    assert scenario.approval_facts() == [{"decision": "allowed-once", "effect": True}]
+    assert active.approvals(session) == []
 
 
 @pytest.mark.description(
     "Repeating a resolved approval from the same stale guard reports approval_already_resolved instead of unknown."
 )
-def test_repeated_approval_decision_reports_already_resolved(scenario):
-    device = scenario.pair()
-    session = scenario.dsh.create_session()
-    device.sessions(scenario.host)
-    scenario.dsh.request_approval(session)
-    approval = device.approvals(session)[0]
+def test_repeated_approval_decision_reports_already_resolved(
+    rust_scenario, rust_paired_device, rust_session_id
+):
+    scenario, device, session = rust_scenario, rust_paired_device, rust_session_id
+    native_id = scenario.only_native_session()
+    approval = scenario.start_approval(device, session)
     device.resolve("reject", approval)
+    scenario.wait_for_idle(native_id)
     code, values = _resolve(device, approval)
-    assert code == 8
-    assert values[-1]["error"]["code"] == "approval_already_resolved"
-    assert scenario.dsh.process.control("gx_effect_counts")["resolveApproval"] == 1
+    assert code == 8 and values[-1]["error"]["code"] == "approval_already_resolved"
+    assert scenario.approval_facts() == [{"decision": "rejected", "effect": False}]

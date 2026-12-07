@@ -168,6 +168,17 @@ pub trait AgentConnection: Send + Sync {
         limit: usize,
     ) -> Result<HistoryPage, AdapterError>;
 
+    /// Read at an opening watch cut when the source can pin one.
+    async fn read_history_at(
+        &self,
+        session: &NativeSessionId,
+        cursor: Option<HistoryCursor>,
+        _cut: Option<HistoryCursor>,
+        limit: usize,
+    ) -> Result<HistoryPage, AdapterError> {
+        self.read_history(session, cursor, limit).await
+    }
+
     /// Resolve one exact message by its canonical id. The default walks the
     /// paged history with a bounded page budget so every adapter with history
     /// support can answer exact reads without a new protocol surface.
@@ -207,6 +218,24 @@ pub trait AgentConnection: Send + Sync {
 
     async fn read_state(&self, session: &NativeSessionId) -> Result<RuntimeState, AdapterError>;
 
+    async fn read_wait_state(
+        &self,
+        _session: &NativeSessionId,
+    ) -> Result<crate::WaitState, AdapterError> {
+        Err(AdapterError::Unsupported)
+    }
+
+    /// Cancellation stops this observation, never the native turn.
+    async fn wait_session(
+        &self,
+        _session: &NativeSessionId,
+        _wait_id: &str,
+        _timeout: std::time::Duration,
+        _cancel: tokio::sync::oneshot::Receiver<()>,
+    ) -> Result<crate::WaitObservation, AdapterError> {
+        Err(AdapterError::Unsupported)
+    }
+
     async fn watch(
         &self,
         session: &NativeSessionId,
@@ -241,6 +270,46 @@ pub trait AgentConnection: Send + Sync {
         &self,
         _session: Option<&NativeSessionId>,
     ) -> Result<Vec<QuestionRequest>, AdapterError> {
+        Err(AdapterError::Unsupported)
+    }
+
+    fn supports_question_inventory(&self) -> bool {
+        true
+    }
+
+    fn supports_question_batches(&self) -> bool {
+        false
+    }
+
+    async fn question_batches(
+        &self,
+        _session: &NativeSessionId,
+    ) -> Result<crate::question::NativeQuestionInventory, AdapterError> {
+        Err(AdapterError::Unsupported)
+    }
+
+    /// Fetch deferred question detail for the exact session and source guard
+    /// in a passive inventory entry. This operation never claims an answer.
+    async fn question_content(
+        &self,
+        _batch: &crate::question::NativeQuestionBatch,
+        _content: crate::question::NativeQuestionContent,
+    ) -> Result<Vec<crate::question::NativeQuestionItem>, AdapterError> {
+        Err(AdapterError::Unsupported)
+    }
+
+    fn supports_question_answer_cancellation(&self) -> bool {
+        false
+    }
+
+    /// Settle the guarded batch in one source call. A continued reply can
+    /// confirm admission without waiting for the Agent to finish its turn.
+    async fn answer_question_batch(
+        &self,
+        _batch: &crate::question::NativeQuestionBatch,
+        _answers: &[crate::question::BatchAnswerItem],
+        _cancel: Option<tokio::sync::oneshot::Receiver<()>>,
+    ) -> Result<crate::types::ExecutionOutcome, AdapterError> {
         Err(AdapterError::Unsupported)
     }
 
@@ -293,6 +362,8 @@ pub trait AgentConnection: Send + Sync {
 
 /// Events for one attached watch. Dropping the receiver detaches the watch.
 pub struct WatchStream {
+    /// Source cut established by opening this watch.
+    pub baseline: Option<HistoryCursor>,
     pub events: mpsc::Receiver<SourceEvent>,
 }
 
@@ -301,6 +372,8 @@ pub struct WatchStream {
 pub struct CreateRequest {
     /// Client-minted identity for correlating the accepted creation.
     pub request_id: String,
+    /// Existing identity already authorized for this source instance.
+    pub preferred_session: Option<NativeSessionId>,
     pub cwd: Option<String>,
     pub workspace: Option<String>,
     pub preset: Option<String>,
@@ -310,11 +383,26 @@ pub struct CreateRequest {
 pub struct CreatedSession {
     pub native_id: NativeSessionId,
     pub title: String,
+    pub warning: Option<crate::LifecycleWarning>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct ModelCatalog {
     pub groups: Vec<ModelGroup>,
+    #[serde(default)]
+    pub default_selection: Option<crate::ModelChoice>,
+    #[serde(default)]
+    pub failures: Vec<ModelProviderFailure>,
+    #[serde(default)]
+    pub effect_scope: Option<String>,
+}
+
+/// Only public provider facts cross the adapter boundary. Diagnostics can
+/// contain private connection details and are never returned with a catalog.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct ModelProviderFailure {
+    pub id: String,
+    pub name: String,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -338,8 +426,16 @@ pub enum AdapterError {
     Transport(String),
     #[error("protocol violation: {0}")]
     Protocol(String),
+    #[error("source response exceeds the transport budget")]
+    ResponseTooLarge,
+    #[error("source authorization failed")]
+    Unauthorized,
     #[error("source does not support this operation")]
     Unsupported,
+    #[error("create preflight could not find the workspace")]
+    CreateWorkspaceNotFound,
+    #[error("create preflight could not find the agent preset")]
+    CreatePresetNotFound,
     #[error("source rejected attachment: {0}")]
     AttachmentRejected(String),
     #[error("adapter failed: {0}")]
@@ -349,7 +445,7 @@ pub enum AdapterError {
 /// Default capability advertisement for sources that expose only observation.
 pub fn observation_only() -> CapabilitySet {
     use crate::types::OperationKind::*;
-    [ListSessions, ReadHistory, ReadState, Watch]
+    [ListSessions, ReadHistory, ReadState, ReadModel, Watch]
         .into_iter()
         .collect()
 }

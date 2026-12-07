@@ -6,7 +6,7 @@ from pathlib import Path
 from repo.integration_targets import LEAVES, collection_paths
 
 ROOT = Path(__file__).resolve().parents[3]
-PAIRING_FIXTURES = frozenset({"paired_device", "paired_client"})
+PAIRING_FIXTURES = frozenset({"rust_paired_device"})
 
 
 def test_integration_cases_do_not_request_unused_pairing_fixtures():
@@ -40,5 +40,5 @@ def test_native_dsh_leaf_modules_declare_native_dsh_marker():
             unmarked.append(rel_path)
     assert not unmarked, (
         "Modules in LEAVES['native-dsh'] must declare the native-dsh marker "
-        f"(move FakeDSH suites to chain): {unmarked}"
+        f"(move CLI and Host journeys to chain): {unmarked}"
     )

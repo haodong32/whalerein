@@ -33,7 +33,7 @@ use sha2::{Digest, Sha256};
 use subtle::ConstantTimeEq;
 use tokio::sync::mpsc;
 
-use crate::adapter::{AdapterError, AgentAdapter, AgentCandidate, AttachedInstance, WatchStream};
+use crate::adapter::{AdapterError, AgentAdapter, AgentCandidate, AttachedInstance};
 
 use crate::authority::{AuthorityBinding, AuthorityManager};
 use crate::error::{HubError, HubResult};
@@ -48,12 +48,17 @@ use crate::store::{
 };
 use crate::types::{
     approval_digest_v2, digest_hex, ApprovalRequest, Decision, DeviceId, HistoryCursor,
-    HistoryMessage, Interests, NativeCommand, NativeSessionId, NativeTurnId, OperationKind,
-    PublicApprovalId, PublicQuestionId, PublicSessionId, QuestionAnswer, QuestionRequest,
-    QueueEntry, RejectCode, Rights, ScopeProof, ServiceMode, SessionPage, SessionSummary,
-    SourceEvent, StoreKind, TurnInput, VisibilityGeneration, CURRENT_PROTOCOL_VERSION,
+    HistoryMessage, NativeCommand, NativeSessionId, NativeTurnId, OperationKind, PublicApprovalId,
+    PublicQuestionId, PublicSessionId, QuestionAnswer, QuestionRequest, QueueEntry, RejectCode,
+    Rights, ScopeProof, ServiceMode, SessionPage, SessionSummary, StoreKind, TurnInput,
+    VisibilityGeneration, CURRENT_PROTOCOL_VERSION,
 };
 use crate::util::{now_unix_ms, random_hex};
+
+mod question;
+mod wait;
+pub(crate) use question::{question_guard, RoutedQuestionInventory};
+mod watch;
 
 /// Hub configuration.
 #[derive(Clone, PartialEq, Eq)]
@@ -95,12 +100,16 @@ pub enum OperationTarget {
 pub enum OperationPayload {
     None,
     Create {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        preferred_session: Option<PublicSessionId>,
         cwd: Option<String>,
         workspace: Option<String>,
         preset: Option<String>,
     },
     ReadHistory {
         cursor: Option<HistoryCursor>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        cut: Option<HistoryCursor>,
         limit: usize,
         exact: Option<String>,
     },
@@ -110,6 +119,11 @@ pub enum OperationPayload {
     SendText {
         text: String,
         images: Vec<crate::InputImage>,
+    },
+    Deliver {
+        text: String,
+        images: Vec<crate::InputImage>,
+        mode: crate::DeliveryMode,
     },
     Steer {
         turn: String,
@@ -135,6 +149,7 @@ pub enum OperationPayload {
         public_id: PublicQuestionId,
         answer: QuestionAnswer,
     },
+    BatchQuestion(crate::question::BatchAnswer),
     QueueEdit {
         item: String,
         text: String,
@@ -282,6 +297,7 @@ pub enum RoutedEvent {
 
 /// Stream of routed events for one watch.
 pub struct WatchHandle {
+    pub baseline: Option<HistoryCursor>,
     pub events: mpsc::Receiver<RoutedEvent>,
 }
 
@@ -381,6 +397,8 @@ pub struct ServiceStatus {
 pub struct VisibleSession {
     pub session_id: PublicSessionId,
     pub title: String,
+    pub cwd: Option<String>,
+    pub parent_session_id: Option<String>,
     pub updated_at_unix_ms: i64,
     pub stale: bool,
     pub verified_target: bool,
@@ -439,6 +457,8 @@ pub struct Hub {
     authority_changes: tokio::sync::broadcast::Sender<()>,
     closed: AtomicBool,
     agent_changes: tokio::sync::broadcast::Sender<String>,
+    open_answers: question::OpenAnswers,
+    grant_revocations: tokio::sync::watch::Sender<()>,
 }
 
 impl fmt::Debug for Hub {
@@ -497,6 +517,8 @@ impl Hub {
             authority_changes: tokio::sync::broadcast::channel(1).0,
             closed: AtomicBool::new(false),
             agent_changes: tokio::sync::broadcast::channel(32).0,
+            open_answers: question::OpenAnswers::default(),
+            grant_revocations: tokio::sync::watch::channel(()).0,
         }))
     }
 
@@ -541,6 +563,7 @@ impl Hub {
                 .as_ref()
                 .map(|previous| self.registry.mark_all_offline(&previous.authority))
                 .transpose();
+            self.open_answers.cancel_where(|_| true);
             let _ = self.authority_changes.send(());
             offline?;
         }
@@ -934,6 +957,28 @@ impl Hub {
         self.session_list_for(&binding, instance)
     }
 
+    /// Resolve a native session within one checked owner's source instance.
+    ///
+    /// Local fixture producers use this after seeding a session through DSH.
+    /// The public alias remains tied to the selected runtime incarnation.
+    pub fn owner_session_for_native(
+        &self,
+        instance: &str,
+        native_id: &str,
+    ) -> HubResult<PublicSessionId> {
+        self.ensure_open()?;
+        let binding = self.authority.require()?;
+        let row = self.registry.instance_row(&binding.authority, instance)?;
+        let session = self
+            .store()
+            .session_by_native(binding.authority.as_str(), &row.registration, native_id)?
+            .filter(|session| {
+                row.checked && session.active && session.incarnation == row.incarnation
+            })
+            .ok_or(HubError::SessionNotFound)?;
+        Ok(PublicSessionId::from_hex(session.public_id)?)
+    }
+
     /// Display-safe service status for the tray. No secrets or paths.
     pub fn service_status(&self) -> ServiceStatus {
         let binding = self.authority.current();
@@ -1225,6 +1270,8 @@ impl Hub {
             sessions.push(VisibleSession {
                 session_id: PublicSessionId::from_hex(session.public_id)?,
                 title: session.title,
+                cwd: session.cwd,
+                parent_session_id: session.parent_session_id,
                 updated_at_unix_ms: session.updated_at_unix_ms,
                 stale: session.stale,
                 verified_target: session.verified_target,
@@ -1380,8 +1427,9 @@ impl Hub {
         Ok(grant)
     }
 
-    /// Pending approval facts for one device, optionally scoped to a session.
-    pub fn approvals(
+    /// Read native pending approvals and assign stable public aliases even
+    /// when no device is watching the session.
+    pub async fn approvals(
         &self,
         device: &DeviceId,
         session: Option<&PublicSessionId>,
@@ -1394,21 +1442,99 @@ impl Hub {
         {
             return Err(HubError::RightDenied);
         }
-        let rows = self.store.approvals_for_session(
-            binding.authority.as_str(),
-            session.map(PublicSessionId::as_str),
-        )?;
-        let instances = self.store.instances(binding.authority.as_str())?;
-        rows.into_iter()
-            .map(|row| {
-                let instance = instances
-                    .iter()
-                    .find(|instance| instance.registration == row.registration)
-                    .map(|instance| instance.public_id.clone())
-                    .unwrap_or_default();
-                routed_approval(row, instance)
+        let authority = binding.authority.as_str();
+        let scoped = session
+            .map(|id| {
+                self.store
+                    .session_by_public(authority, id.as_str())?
+                    .ok_or(HubError::SessionNotFound)
             })
-            .collect()
+            .transpose()?;
+        let instances = if let Some(scoped) = &scoped {
+            let instance = self.instance_for_session(&binding.authority, scoped)?;
+            if scoped.stale
+                || scoped.incarnation != instance.incarnation
+                || !self.inventory.is_visible(authority, &instance, scoped)?
+            {
+                return Err(HubError::ScopeDenied);
+            }
+            vec![instance]
+        } else {
+            self.store.instances(authority)?
+        };
+        let native = scoped
+            .as_ref()
+            .map(|row| NativeSessionId(row.native_id.clone()));
+        let deadline = tokio::time::Instant::now() + self.isolation.deadline(0);
+        let mut approvals = BTreeMap::new();
+        for instance in instances {
+            if !instance.checked || !instance.capabilities.contains(&OperationKind::Approve) {
+                continue;
+            }
+            let connection = match self.registry.fence(
+                &binding.authority,
+                &instance.public_id,
+                &instance.incarnation,
+                instance.visibility_generation,
+            ) {
+                Ok(attached) => attached.connection.clone(),
+                Err(HubError::Offline | HubError::AgentConflict) if scoped.is_none() => continue,
+                Err(error) => return Err(error),
+            };
+            let _permit = self.isolation.try_begin_operation(&instance.public_id)?;
+            let pending = tokio::time::timeout_at(deadline, connection.approvals(native.as_ref()))
+                .await
+                .map_err(|_| HubError::Offline)?
+                .map_err(|error| {
+                    HubError::Adapter(format!("approval list failed ({})", error_kind(&error)))
+                })?;
+            if self.authority.require()? != binding
+                || self.grants.authenticate(&binding, device)?.grant_id != grant.grant_id
+                || !self.registry.is_publishable(
+                    authority,
+                    &instance.public_id,
+                    &instance.incarnation,
+                    instance.visibility_generation,
+                )
+            {
+                return Err(HubError::StaleTarget);
+            }
+            for request in pending {
+                if native.as_ref().is_some_and(|id| id != &request.session)
+                    || request.expires_at_unix_ms <= now_unix_ms()
+                {
+                    continue;
+                }
+                let Some(row) = self.store.session_by_native(
+                    authority,
+                    &instance.registration,
+                    &request.session.0,
+                )?
+                else {
+                    continue;
+                };
+                if row.stale
+                    || row.incarnation != instance.incarnation
+                    || !self.inventory.is_visible(authority, &instance, &row)?
+                {
+                    continue;
+                }
+                let alias = self.store.alias_approval(
+                    authority,
+                    &instance.registration,
+                    &instance.incarnation,
+                    &row.public_id,
+                    &request,
+                )?;
+                if alias.decision.is_none() {
+                    let approval = routed_approval(alias, instance.public_id.clone())?;
+                    approvals.insert(approval.approval_id.clone(), approval);
+                }
+            }
+        }
+        let mut rows: Vec<_> = approvals.into_values().collect();
+        rows.sort_by_key(|approval| approval.expires_at_unix_ms);
+        Ok(rows)
     }
 
     /// One pending approval by public id.
@@ -1611,6 +1737,8 @@ impl Hub {
         let binding = self.authority.require()?;
         let revoked = self.grants.revoke(&binding, grant_id, reason)?;
         if revoked {
+            self.notify_grant_revocation();
+            self.open_answers.cancel_where(|key| key.grant == grant_id);
             if let Some(grant) = self
                 .store
                 .grant_by_id(binding.authority.as_str(), grant_id)?
@@ -1801,13 +1929,21 @@ impl Hub {
                 );
             }
         }
+        let uses_question_alias = match &operation.payload {
+            OperationPayload::Question { .. } => true,
+            OperationPayload::BatchQuestion(answer) => self
+                .store
+                .question_by_public(&authority, answer.batch_id.as_str())?
+                .is_some(),
+            _ => false,
+        };
         match operation.kind {
             OperationKind::Approve => {
                 return self
                     .dispatch_approval(&binding, &grant, &operation, &digest, &resolved)
                     .await
             }
-            OperationKind::AnswerQuestion => {
+            OperationKind::AnswerQuestion if uses_question_alias => {
                 return self
                     .dispatch_answer(&binding, &grant, &operation, &digest, &resolved)
                     .await
@@ -1890,10 +2026,46 @@ impl Hub {
                 });
             }
         };
+        let pending_interrupt_answers = match (&operation.kind, &session_public) {
+            (OperationKind::Interrupt, Some(session)) => {
+                self.open_answers.in_session(&authority, session)
+            }
+            _ => Vec::new(),
+        };
         let deadline = self.isolation.deadline(operation.deadline_ms);
-        let outcome = self
-            .invoke(&authority, &operation, &resolved, &attached, deadline)
-            .await;
+        let outcome = match (&operation.payload, resolved.session.as_ref()) {
+            (OperationPayload::BatchQuestion(answer), Some(session)) => {
+                let call = self.answer_batch(
+                    &binding,
+                    device,
+                    &grant,
+                    &resolved.instance,
+                    session,
+                    &attached,
+                    &operation.operation_id,
+                    answer,
+                );
+                tokio::time::timeout(deadline, call)
+                    .await
+                    .unwrap_or_else(|_| NativeCallOutcome::Unknown("deadline exceeded".into()))
+            }
+            _ => {
+                let invoke = self.invoke(&authority, &operation, &resolved, &attached, deadline);
+                if matches!(
+                    &operation.kind,
+                    OperationKind::QueueEdit
+                        | OperationKind::QueueRemove
+                        | OperationKind::QueuePromote
+                ) {
+                    self.with_queue_grant(&authority, &grant, invoke).await
+                } else {
+                    invoke.await
+                }
+            }
+        };
+        if !pending_interrupt_answers.is_empty() && outcome.state() == JournalState::Confirmed {
+            self.open_answers.cancel_snapshot(pending_interrupt_answers);
+        }
         drop(permit);
         let receipt = self.finish_native(
             &authority,
@@ -1906,91 +2078,36 @@ impl Hub {
         Ok(receipt)
     }
 
-    /// Open a scoped watch for one visible session.
-    pub async fn watch(
+    pub(crate) fn notify_grant_revocation(&self) {
+        self.grant_revocations.send_replace(());
+    }
+
+    async fn with_queue_grant(
         &self,
-        device: &DeviceId,
-        public_session: &PublicSessionId,
-    ) -> HubResult<WatchHandle> {
-        self.ensure_open()?;
-        let binding = self.authority.require()?;
-        let grant = self.grants.authenticate(&binding, device)?;
-        if !grant.rights.allows(crate::types::Right::Watch) {
-            return Err(HubError::RightDenied);
-        }
-        let authority = binding.authority.as_str().to_string();
-        let session = self
-            .store
-            .session_by_public(&authority, public_session.as_str())?
-            .ok_or(HubError::SessionNotFound)?;
-        if !session.active {
-            return Err(HubError::StaleTarget);
-        }
-        let instance = self
-            .store
-            .instance_by_public(&authority, &session.agent_id)?
-            .ok_or(HubError::InstanceNotFound)?;
-        if !instance.checked {
-            return Err(HubError::NotChecked);
-        }
-        if session.incarnation != instance.incarnation {
-            return Err(HubError::StaleTarget);
-        }
-        if !self.inventory.is_visible(&authority, &instance, &session)? {
-            return Err(HubError::ScopeDenied);
-        }
-        if !instance.capabilities.contains(&OperationKind::Watch) {
-            return Err(HubError::Unsupported);
-        }
-        let attached = self.registry.fence(
-            &binding.authority,
-            &instance.public_id,
-            &instance.incarnation,
-            instance.visibility_generation,
-        )?;
-        let watch_permit = self.isolation.begin_watch(&instance.public_id)?;
-        let native = NativeSessionId(session.native_id.clone());
-        let stream = attached
-            .connection
-            .watch(
-                &native,
-                Interests {
-                    conversation: true,
-                    questions: true,
-                    approvals: true,
-                },
-            )
-            .await
-            .map_err(|error| {
-                HubError::Adapter(format!("watch could not start ({})", error_kind(&error)))
-            })?;
-        let (sender, receiver) = mpsc::channel(self.isolation.config().event_buffer.max(1));
-        let authority_changes = self.authority_changes.subscribe();
-        let agent_changes = self.agent_changes.subscribe();
-        if !self.registry.is_publishable(
-            &authority,
-            &instance.public_id,
-            &instance.incarnation,
-            instance.visibility_generation,
-        ) {
-            return Err(HubError::StaleTarget);
-        }
-        let context = WatchContext {
-            store: self.store.clone(),
-            registry: self.registry.clone(),
-            authority,
-            grant_id: grant.grant_id.clone(),
-            instance: instance.public_id.clone(),
-            session: PublicSessionId::from_hex(&session.public_id)?,
-            native: session.native_id.clone(),
-            incarnation: instance.incarnation.clone(),
-            generation: instance.visibility_generation,
+        authority: &str,
+        grant: &Grant,
+        operation: impl std::future::Future<Output = NativeCallOutcome>,
+    ) -> NativeCallOutcome {
+        let active = || {
+            self.store
+                .grant_by_id(authority, &grant.grant_id)
+                .is_ok_and(|row| row.is_some_and(|row| row.revoked_at.is_none()))
         };
-        tokio::spawn(async move {
-            let _watch_permit = watch_permit;
-            forward_watch(stream, context, authority_changes, agent_changes, sender).await;
-        });
-        Ok(WatchHandle { events: receiver })
+        // Subscribe before reading the grant so a revocation between setup
+        // and the first poll still takes priority over the adapter future.
+        let mut changes = self.grant_revocations.subscribe();
+        let revoked = async { while active() && changes.changed().await.is_ok() {} };
+        let outcome = tokio::select! {
+            biased;
+            _ = revoked => None,
+            outcome = operation => Some(outcome),
+        };
+        match outcome {
+            Some(outcome) if active() => outcome,
+            // Dropping the adapter future stops a pending preflight. If the
+            // mutation already crossed the source boundary it cannot be undone.
+            _ => NativeCallOutcome::Unknown("grant revoked during queue mutation".into()),
+        }
     }
 
     /// Test-only: drop live adapter handles without touching stored instance
@@ -2007,6 +2124,7 @@ impl Hub {
         if self.closed.swap(true, Ordering::SeqCst) {
             return;
         }
+        self.open_answers.cancel_where(|_| true);
         self.registry.clear_live();
         if let Some(binding) = self.authority.current() {
             let _ = self.registry.mark_all_offline(&binding.authority);
@@ -2138,7 +2256,20 @@ impl Hub {
                     .store
                     .instance_by_public(authority, public_id)?
                     .ok_or(HubError::InstanceNotFound)?;
-                (instance, None)
+                // The wire prefers a public ID. Resolve it before dispatch so
+                // an adapter never receives an arbitrary native ID from a client.
+                let session = match &operation.payload {
+                    OperationPayload::Create {
+                        preferred_session: Some(preferred),
+                        ..
+                    } => Some(
+                        self.store
+                            .session_by_public(authority, preferred.as_str())?
+                            .ok_or(HubError::SessionNotFound)?,
+                    ),
+                    _ => None,
+                };
+                (instance, session)
             }
             OperationTarget::Auto => {
                 return Err(HubError::InvalidRequest(
@@ -2187,11 +2318,9 @@ impl Hub {
     ) -> HubResult<()> {
         if matches!(
             kind,
-            OperationKind::ListInstances
-                | OperationKind::ListSessions
-                | OperationKind::CreateSession
-                | OperationKind::ListModels
-        ) {
+            OperationKind::ListInstances | OperationKind::ListSessions | OperationKind::ListModels
+        ) || (*kind == OperationKind::CreateSession && resolved.session.is_none())
+        {
             return Ok(());
         }
         let session = resolved.session.as_ref().ok_or_else(|| {
@@ -2207,7 +2336,8 @@ impl Hub {
         {
             return Err(HubError::ScopeDenied);
         }
-        if is_mutating(kind) && !session.verified_target {
+        if (is_mutating(kind) || *kind == OperationKind::CreateSession) && !session.verified_target
+        {
             return Err(HubError::ScopeDenied);
         }
         Ok(())
@@ -2403,19 +2533,7 @@ impl Hub {
                 Some(&resolved.instance.incarnation),
             );
         }
-        let expected = digest_hex(&approval_digest_v2(
-            alias.public_id.as_str(),
-            alias.public_session.as_str(),
-            &alias.tool_name,
-            &alias.call_id,
-            &alias.reason,
-            "",
-            "",
-            "",
-            "",
-            alias.version,
-            alias.expires_at_unix_ms,
-        ));
+        let expected = approval_row_digest(&alias);
         if supplied_version != alias.version
             || !bool::from(expected.as_bytes().ct_eq(supplied_digest.as_bytes()))
         {
@@ -2555,7 +2673,26 @@ impl Hub {
     ) -> HubResult<OperationReceipt> {
         let authority = binding.authority.as_str();
         let (public_id, answer) = match &operation.payload {
-            OperationPayload::Question { public_id, answer } => (public_id, answer),
+            OperationPayload::Question { public_id, answer } => (public_id, answer.clone()),
+            OperationPayload::BatchQuestion(batch) => {
+                let [item] = batch.answers.as_slice() else {
+                    return Err(HubError::InvalidRequest(
+                        "a single-item source requires one answer".into(),
+                    ));
+                };
+                if item.id != batch.batch_id.as_str() {
+                    return Err(HubError::InvalidRequest(
+                        "answer belongs to another question".into(),
+                    ));
+                }
+                (
+                    &batch.batch_id,
+                    QuestionAnswer {
+                        selected: item.selected.clone(),
+                        free_text: item.custom.clone(),
+                    },
+                )
+            }
             _ => {
                 return Err(HubError::InvalidRequest(
                     "question payload is missing".into(),
@@ -2598,6 +2735,31 @@ impl Hub {
                 Some(&resolved.instance.incarnation),
             );
         }
+        if let OperationPayload::BatchQuestion(batch) = &operation.payload {
+            let expected = question_digest(&alias.public_id, alias.version);
+            if batch.source_epoch != format!("questions:{}", session.public_id)
+                || batch.version != alias.version as u64
+                || batch.phase != crate::question::NativeQuestionPhase::Open
+                || !bool::from(
+                    expected
+                        .as_bytes()
+                        .ct_eq(hex::encode(&batch.digest).as_bytes()),
+                )
+            {
+                return self.record_terminal(
+                    authority,
+                    grant,
+                    operation,
+                    digest,
+                    JournalState::Rejected,
+                    Some(RejectCode::Conflict),
+                    "conflict",
+                    Some(&resolved.instance.public_id),
+                    Some(&session.public_id),
+                    Some(&resolved.instance.incarnation),
+                );
+            }
+        }
         if alias.answered {
             return self.deny_error(
                 authority,
@@ -2622,7 +2784,7 @@ impl Hub {
                 Some(&resolved.instance.incarnation),
             );
         }
-        let answer = normalize_answer(&alias.options, answer);
+        let answer = normalize_answer(&alias.options, &answer);
         if !valid_answer(
             &alias.options,
             alias.allows_free_text,
@@ -2704,11 +2866,12 @@ impl Hub {
             native_guard: alias.native_guard.clone(),
         };
         let deadline = self.isolation.deadline(operation.deadline_ms);
-        let call = attached
-            .connection
-            .answer_question(&request, answer.clone());
+        let call = attached.connection.answer_question(&request, answer);
         let outcome = match tokio::time::timeout(deadline, call).await {
             Err(_) => NativeCallOutcome::Unknown("deadline exceeded".into()),
+            Ok(Ok(crate::ExecutionOutcome::Confirmed(_))) => {
+                question::question_outcome(public_id, crate::question::QuestionAnswerPhase::Settled)
+            }
             Ok(Ok(outcome)) => NativeCallOutcome::from(outcome),
             Ok(Err(error)) => NativeCallOutcome::from_error(error),
         };
@@ -2801,11 +2964,16 @@ impl Hub {
                     cwd,
                     workspace,
                     preset,
+                    ..
                 } => (cwd.clone(), workspace.clone(), preset.clone()),
                 _ => (None, None, None),
             };
             let request = crate::CreateRequest {
                 request_id: operation.operation_id.clone(),
+                preferred_session: resolved
+                    .session
+                    .as_ref()
+                    .map(|session| NativeSessionId(session.native_id.clone())),
                 cwd: cwd.clone(),
                 workspace,
                 preset,
@@ -2820,14 +2988,20 @@ impl Hub {
                 StoreKind::Isolated => None,
                 StoreKind::Shared { store_id, .. } => Some(store_id.clone()),
             };
+            // A preferred ID may be ineligible in the source. Only preserve
+            // its metadata when the adapter confirms that exact native ID.
+            let reused = resolved
+                .session
+                .as_ref()
+                .filter(|session| session.native_id == created.native_id.0);
             let summary = SessionSummary {
                 native_id: created.native_id.clone(),
                 title: if created.title.is_empty() {
-                    "New session".to_string()
+                    reused.map_or_else(|| "New session".into(), |session| session.title.clone())
                 } else {
                     created.title
                 },
-                cwd,
+                cwd: reused.map_or(cwd, |session| session.cwd.clone()),
                 updated_at_unix_ms: now_unix_ms(),
                 scope: ScopeProof {
                     store_id: store_scope.clone(),
@@ -2843,6 +3017,7 @@ impl Hub {
                 generation,
                 &resolved.instance.incarnation,
                 &summary,
+                None,
             ) {
                 Ok(true) => {}
                 Ok(false) => {
@@ -2871,6 +3046,7 @@ impl Hub {
                 serde_json::json!({
                     "session_id": public,
                     "agent_id": resolved.instance.public_id,
+                    "warning": created.warning,
                 }),
             );
         }
@@ -2894,8 +3070,10 @@ impl Hub {
                 Ok(Err(error)) => return NativeCallOutcome::from_error(error),
                 Ok(Ok(outcome)) => outcome,
             };
-            let child = match outcome {
-                crate::types::ExecutionOutcome::Confirmed(receipt) => receipt.native_receipt,
+            let (child, warning) = match outcome {
+                crate::types::ExecutionOutcome::Confirmed(receipt) => {
+                    (receipt.native_receipt, receipt.lifecycle_warning)
+                }
                 crate::types::ExecutionOutcome::Rejected { code, detail } => {
                     return NativeCallOutcome::Rejected(code, detail)
                 }
@@ -2903,6 +3081,9 @@ impl Hub {
                     return NativeCallOutcome::Unknown(detail)
                 }
             };
+            if child == parent.native_id || child.is_empty() {
+                return NativeCallOutcome::Unknown("source did not confirm a distinct fork".into());
+            }
             let summary = SessionSummary {
                 native_id: NativeSessionId(child),
                 title: format!("{} (fork)", parent.title),
@@ -2922,6 +3103,7 @@ impl Hub {
                 generation,
                 &resolved.instance.incarnation,
                 &summary,
+                Some(&parent.public_id),
             ) {
                 Ok(true) => {}
                 Ok(false) => {
@@ -2951,6 +3133,7 @@ impl Hub {
                     "session_id": public,
                     "parent_session_id": parent.public_id,
                     "instance_id": resolved.instance.public_id,
+                    "warning": warning,
                 }),
             );
         }
@@ -2981,13 +3164,14 @@ impl Hub {
         };
         match &operation.kind {
             OperationKind::ReadHistory => {
-                let (cursor, limit, exact) = match &operation.payload {
+                let (cursor, cut, limit, exact) = match &operation.payload {
                     OperationPayload::ReadHistory {
                         cursor,
+                        cut,
                         limit,
                         exact,
-                    } => (cursor.clone(), *limit, exact.clone()),
-                    _ => (None, 50, None),
+                    } => (cursor.clone(), cut.clone(), *limit, exact.clone()),
+                    _ => (None, None, 50, None),
                 };
                 let limit = limit.clamp(1, 200);
                 let native = NativeSessionId(session.native_id.clone());
@@ -2997,6 +3181,7 @@ impl Hub {
                         Err(_) => return NativeCallOutcome::Unknown("deadline exceeded".into()),
                         Ok(Ok(message)) => {
                             let page = crate::HistoryPage {
+                                head_cursor: None,
                                 messages: message.into_iter().collect(),
                                 next_cursor: None,
                                 complete: true,
@@ -3010,7 +3195,9 @@ impl Hub {
                         Ok(Err(error)) => return NativeCallOutcome::from_error(error),
                     }
                 }
-                let call = attached.connection.read_history(&native, cursor, limit);
+                let call = attached
+                    .connection
+                    .read_history_at(&native, cursor, cut, limit);
                 match tokio::time::timeout(deadline, call).await {
                     Err(_) => NativeCallOutcome::Unknown("deadline exceeded".into()),
                     Ok(Ok(page)) => NativeCallOutcome::Value(
@@ -3098,7 +3285,7 @@ impl Hub {
                     Ok(Err(error)) => NativeCallOutcome::from_error(error),
                 }
             }
-            OperationKind::ReadState => {
+            OperationKind::ReadState | OperationKind::ReadModel => {
                 let native = NativeSessionId(session.native_id.clone());
                 let call = attached.connection.read_state(&native);
                 match tokio::time::timeout(deadline, call).await {
@@ -3130,6 +3317,21 @@ impl Hub {
                 let call = attached.connection.execute(command);
                 match tokio::time::timeout(deadline, call).await {
                     Err(_) => NativeCallOutcome::Unknown("deadline exceeded".into()),
+                    Ok(Ok(crate::types::ExecutionOutcome::Rejected {
+                        code: RejectCode::InvalidRequest,
+                        ..
+                    })) if operation.kind == OperationKind::SetModel => {
+                        NativeCallOutcome::Rejected(
+                            RejectCode::InvalidRequest,
+                            "invalid_request".into(),
+                        )
+                    }
+                    Ok(Ok(crate::types::ExecutionOutcome::Rejected {
+                        code: RejectCode::Conflict,
+                        ..
+                    })) if operation.kind == OperationKind::QueuePromote => {
+                        NativeCallOutcome::Rejected(RejectCode::Conflict, "conflict".into())
+                    }
                     Ok(Ok(outcome)) => NativeCallOutcome::from(outcome),
                     Ok(Err(error)) => NativeCallOutcome::from_error(error),
                 }
@@ -3183,7 +3385,7 @@ impl Hub {
                 self.store.close_attachment(authority, handle)?;
             }
         }
-        self.finish(
+        let persisted = self.finish(
             authority,
             grant,
             operation,
@@ -3191,7 +3393,20 @@ impl Hub {
             code,
             Some(&detail),
             result.as_ref(),
-        )?;
+        );
+        if persisted.is_err() && operation.kind == OperationKind::Fork {
+            // The admitted row is the only durable evidence when persisting
+            // the outcome fails. Keep it recoverable without replaying fork.
+            return Ok(OperationReceipt {
+                operation_id: operation.operation_id.clone(),
+                state: ReceiptState::Admitted,
+                instance,
+                session,
+                detail: None,
+                result: None,
+            });
+        }
+        persisted?;
         Ok(OperationReceipt {
             operation_id: operation.operation_id.clone(),
             state: receipt_state(state),
@@ -3207,311 +3422,6 @@ struct ResolvedTarget {
     instance: InstanceRow,
     session: Option<SessionRow>,
     attachment: Option<AttachmentRow>,
-}
-
-struct WatchContext {
-    store: Arc<Store>,
-    registry: Arc<Registry>,
-    authority: String,
-    grant_id: String,
-    instance: String,
-    session: PublicSessionId,
-    native: String,
-    incarnation: String,
-    generation: u64,
-}
-
-async fn forward_watch(
-    mut stream: WatchStream,
-    context: WatchContext,
-    mut authority_changes: tokio::sync::broadcast::Receiver<()>,
-    mut agent_changes: tokio::sync::broadcast::Receiver<String>,
-    sender: mpsc::Sender<RoutedEvent>,
-) {
-    loop {
-        // The receiver belongs to the transport watch. When it is dropped (a
-        // channel close, an explicit unwatch, a replacement watch, or a
-        // revocation) this task must stop even while the adapter stream is
-        // idle, otherwise the Isolation permit would outlive the watch.
-        let event = tokio::select! {
-            _ = sender.closed() => return,
-            // A switch invalidates every grant and alias captured by this
-            // watch. Report one explicit gap and stop before the adapter can
-            // deliver an event that belongs to the replaced authority.
-            _ = authority_changes.recv() => {
-                let _ = sender
-                    .send(RoutedEvent::Gap {
-                        instance: context.instance.clone(),
-                        reason: "authority_changed".into(),
-                    })
-                    .await;
-                return;
-            }
-            change = agent_changes.recv() => {
-                if matches!(change, Ok(ref agent_id) if agent_id != &context.instance)
-                    || context.registry.is_publishable(
-                        &context.authority, &context.instance, &context.incarnation, context.generation,
-                    )
-                {
-                    continue;
-                }
-                let _ = sender.send(RoutedEvent::Gap {
-                    instance: context.instance.clone(),
-                    reason: "agent_conflict".into(),
-                }).await;
-                return;
-            }
-            event = stream.events.recv() => event,
-        };
-        let Some(event) = event else {
-            return;
-        };
-        let grant_active = matches!(
-            context.store.grant_by_id(&context.authority, &context.grant_id),
-            Ok(Some(grant)) if grant.revoked_at.is_none()
-        );
-        if !grant_active
-            || !context.registry.is_publishable(
-                &context.authority,
-                &context.instance,
-                &context.incarnation,
-                context.generation,
-            )
-        {
-            let reason = if grant_active { "unshared" } else { "revoked" };
-            let _ = sender
-                .send(RoutedEvent::Gap {
-                    instance: context.instance.clone(),
-                    reason: reason.into(),
-                })
-                .await;
-            return;
-        }
-        let Some(routed) = map_event(&context, event) else {
-            continue;
-        };
-        match sender.try_send(routed) {
-            Ok(()) => {}
-            Err(mpsc::error::TrySendError::Full(_)) => {
-                // Bounded buffer: report one scoped gap instead of growing or
-                // replaying. Other instances have independent buffers.
-                if sender
-                    .send(RoutedEvent::Gap {
-                        instance: context.instance.clone(),
-                        reason: "overflow".into(),
-                    })
-                    .await
-                    .is_err()
-                {
-                    return;
-                }
-            }
-            Err(mpsc::error::TrySendError::Closed(_)) => return,
-        }
-    }
-}
-
-fn map_event(context: &WatchContext, event: SourceEvent) -> Option<RoutedEvent> {
-    match event {
-        SourceEvent::SessionUpserted(summary) => {
-            if summary.native_id.0 != context.native {
-                return None;
-            }
-            Some(RoutedEvent::SessionUpserted {
-                instance: context.instance.clone(),
-                session: context.session.clone(),
-                title: summary.title,
-                stale: false,
-            })
-        }
-        SourceEvent::SessionWithdrawn { native_id } => {
-            if native_id.0 != context.native {
-                return None;
-            }
-            Some(RoutedEvent::SessionWithdrawn {
-                instance: context.instance.clone(),
-                session: context.session.clone(),
-            })
-        }
-        SourceEvent::HistoryBatch {
-            session,
-            from,
-            messages,
-            cursor,
-        } => {
-            if session.0 != context.native {
-                return None;
-            }
-            Some(RoutedEvent::HistoryBatch {
-                session: context.session.clone(),
-                from,
-                messages,
-                cursor,
-            })
-        }
-        SourceEvent::HistoryReset { session, reason } => {
-            if session.0 != context.native {
-                return None;
-            }
-            let _ = reason;
-            Some(RoutedEvent::HistoryReset {
-                session: context.session.clone(),
-                reason: "source reset".into(),
-            })
-        }
-        SourceEvent::Live {
-            session,
-            attempt,
-            update,
-        } => {
-            if session.0 != context.native {
-                return None;
-            }
-            Some(RoutedEvent::Live {
-                session: context.session.clone(),
-                attempt,
-                update,
-            })
-        }
-        SourceEvent::ApprovalRequested(request) => {
-            if request.session.0 != context.native {
-                return None;
-            }
-            let alias = context
-                .store
-                .alias_approval(
-                    &context.authority,
-                    &registration_of(context)?,
-                    &context.incarnation,
-                    context.session.as_str(),
-                    &request,
-                )
-                .ok()?;
-            if alias.retired || !alias.active {
-                return None;
-            }
-            let digest = digest_hex(&approval_digest_v2(
-                alias.public_id.as_str(),
-                alias.public_session.as_str(),
-                &alias.tool_name,
-                &alias.call_id,
-                &alias.reason,
-                "",
-                "",
-                "",
-                "",
-                alias.version,
-                alias.expires_at_unix_ms,
-            ));
-            Some(RoutedEvent::ApprovalRequested {
-                instance: context.instance.clone(),
-                approval: RoutedApproval {
-                    approval_id: PublicApprovalId::from_hex(alias.public_id).ok()?,
-                    session: context.session.clone(),
-                    tool_name: alias.tool_name,
-                    call_id: alias.call_id,
-                    reason: alias.reason,
-                    version: alias.version,
-                    expires_at_unix_ms: alias.expires_at_unix_ms,
-                    digest_hex: digest,
-                    instance: context.instance.clone(),
-                    decision: None,
-                },
-            })
-        }
-        SourceEvent::ApprovalResolved { native_id } => {
-            let alias = context
-                .store
-                .approval_by_native(
-                    &context.authority,
-                    &registration_of(context)?,
-                    &context.incarnation,
-                    &native_id,
-                )
-                .ok()??;
-            if alias.retired || !alias.active {
-                return None;
-            }
-            Some(RoutedEvent::ApprovalResolved {
-                approval: PublicApprovalId::from_hex(alias.public_id).ok()?,
-            })
-        }
-        SourceEvent::QuestionRequested(request) => {
-            if request.session.0 != context.native {
-                return None;
-            }
-            let alias = context
-                .store
-                .alias_question(
-                    &context.authority,
-                    &registration_of(context)?,
-                    &context.incarnation,
-                    context.session.as_str(),
-                    &request,
-                )
-                .ok()?;
-            if alias.retired || !alias.active {
-                return None;
-            }
-            let digest = question_digest(&alias.public_id, alias.version);
-            Some(RoutedEvent::QuestionRequested {
-                instance: context.instance.clone(),
-                question: RoutedQuestion {
-                    question_id: PublicQuestionId::from_hex(alias.public_id).ok()?,
-                    session: context.session.clone(),
-                    prompt: alias.prompt,
-                    options: alias.options,
-                    allows_free_text: alias.allows_free_text,
-                    answers: alias.answers,
-                    version: alias.version,
-                    expires_at_unix_ms: alias.expires_at_unix_ms,
-                    instance: context.instance.clone(),
-                    answered: alias.answered,
-                    digest_hex: digest,
-                },
-            })
-        }
-        SourceEvent::QuestionResolved { native_id } => {
-            let row = context
-                .store
-                .question_by_native(
-                    &context.authority,
-                    &registration_of(context)?,
-                    &context.incarnation,
-                    &native_id,
-                )
-                .ok()??;
-            if row.retired || !row.active {
-                return None;
-            }
-            Some(RoutedEvent::QuestionResolved {
-                question: PublicQuestionId::from_hex(row.public_id).ok()?,
-            })
-        }
-        SourceEvent::QueueChanged { session, entries } => {
-            if session.0 != context.native {
-                return None;
-            }
-            Some(RoutedEvent::QueueChanged {
-                session: context.session.clone(),
-                entries,
-            })
-        }
-        SourceEvent::Gap { .. } => Some(RoutedEvent::Gap {
-            instance: context.instance.clone(),
-            reason: "source_gap".into(),
-        }),
-    }
-}
-
-fn registration_of(context: &WatchContext) -> Option<String> {
-    Some(
-        context
-            .store
-            .session_by_public(&context.authority, context.session.as_str())
-            .ok()??
-            .registration,
-    )
 }
 
 /// Native call outcome normalized for journaling.
@@ -3543,12 +3453,23 @@ impl NativeCallOutcome {
             AdapterError::Unsupported => {
                 Self::Rejected(RejectCode::Unsupported, "unsupported by source".into())
             }
+            AdapterError::CreateWorkspaceNotFound => {
+                Self::Rejected(RejectCode::NotFound, "create_workspace_not_found".into())
+            }
+            AdapterError::CreatePresetNotFound => {
+                Self::Rejected(RejectCode::NotFound, "create_preset_not_found".into())
+            }
             AdapterError::AttachmentRejected(_) => {
                 Self::Rejected(RejectCode::ScopeDenied, "attachment was rejected".into())
             }
-            AdapterError::Transport(_) | AdapterError::Protocol(_) | AdapterError::Internal(_) => {
-                Self::Unknown("native outcome is uncertain".into())
-            }
+            AdapterError::Unauthorized => Self::Rejected(
+                RejectCode::ScopeDenied,
+                "source authorization failed".into(),
+            ),
+            AdapterError::Transport(_)
+            | AdapterError::Protocol(_)
+            | AdapterError::ResponseTooLarge
+            | AdapterError::Internal(_) => Self::Unknown("native outcome is uncertain".into()),
         }
     }
 
@@ -3611,6 +3532,15 @@ fn native_command(operation: &RoutedOperation, session: &SessionRow) -> HubResul
                     text: text.clone(),
                     images: images.clone(),
                 }
+            },
+        },
+        OperationPayload::Deliver { text, images, mode } => NativeCommand::Send {
+            request_id: operation.operation_id.clone(),
+            session: session_id,
+            input: TurnInput::Deliver {
+                text: text.clone(),
+                images: images.clone(),
+                mode: *mode,
             },
         },
         OperationPayload::Steer { turn, text } => NativeCommand::Send {
@@ -3683,15 +3613,17 @@ fn payload_matches(kind: &OperationKind, payload: &OperationPayload) -> bool {
         ) | (
             OperationKind::CreateSession,
             OperationPayload::Create { .. }
-        ) | (OperationKind::Send, OperationPayload::SendText { .. })
-            | (OperationKind::Send, OperationPayload::Steer { .. })
+        ) | (
+            OperationKind::Send,
+            OperationPayload::SendText { .. } | OperationPayload::Deliver { .. }
+        ) | (OperationKind::Send, OperationPayload::Steer { .. })
             | (OperationKind::Interrupt, OperationPayload::Interrupt { .. })
             | (OperationKind::Fork, OperationPayload::Fork { .. })
             | (OperationKind::SetModel, OperationPayload::SetModel { .. })
             | (OperationKind::Approve, OperationPayload::Approval { .. })
             | (
                 OperationKind::AnswerQuestion,
-                OperationPayload::Question { .. }
+                OperationPayload::Question { .. } | OperationPayload::BatchQuestion(_)
             )
             | (OperationKind::QueueEdit, OperationPayload::QueueEdit { .. })
             | (
@@ -3717,6 +3649,7 @@ fn payload_matches(kind: &OperationKind, payload: &OperationPayload) -> bool {
             | (OperationKind::ListModels, OperationPayload::ListModels)
             | (OperationKind::QueueList, OperationPayload::QueueList)
             | (OperationKind::ReadState, OperationPayload::None)
+            | (OperationKind::ReadModel, OperationPayload::None)
             | (OperationKind::ListInstances, OperationPayload::None)
             | (OperationKind::ListSessions, OperationPayload::None)
             | (OperationKind::Watch, OperationPayload::None)
@@ -3740,6 +3673,13 @@ fn is_mutating(kind: &OperationKind) -> bool {
 }
 
 fn operation_digest(operation: &RoutedOperation) -> HubResult<String> {
+    digest_with_payload(operation, &operation.payload)
+}
+
+fn digest_with_payload(
+    operation: &RoutedOperation,
+    payload: &OperationPayload,
+) -> HubResult<String> {
     #[derive(Serialize)]
     struct Canonical<'a> {
         protocol_version: u32,
@@ -3751,7 +3691,7 @@ fn operation_digest(operation: &RoutedOperation) -> HubResult<String> {
         protocol_version: operation.protocol_version,
         target: &operation.target,
         kind: &operation.kind,
-        payload: &operation.payload,
+        payload,
     };
     let encoded = serde_json::to_vec(&canonical)
         .map_err(|error| HubError::InvalidRequest(error.to_string()))?;
@@ -3768,7 +3708,21 @@ fn duplicate_receipt(
     digest: &str,
 ) -> HubResult<OperationReceipt> {
     if row.digest != digest {
-        return Err(HubError::OperationConflict(operation.operation_id.clone()));
+        // Earlier wire sends were journaled without a delivery mode. An
+        // exact legacy match may recover its old receipt without dispatch.
+        let legacy = match &operation.payload {
+            OperationPayload::Deliver { text, images, .. } => digest_with_payload(
+                operation,
+                &OperationPayload::SendText {
+                    text: text.clone(),
+                    images: images.clone(),
+                },
+            )?,
+            _ => return Err(HubError::OperationConflict(operation.operation_id.clone())),
+        };
+        if row.digest != legacy {
+            return Err(HubError::OperationConflict(operation.operation_id.clone()));
+        }
     }
     Ok(receipt_from_journal(row))
 }
@@ -3944,9 +3898,12 @@ fn valid_answer(
 
 fn error_kind(error: &AdapterError) -> &'static str {
     match error {
+        AdapterError::CreateWorkspaceNotFound | AdapterError::CreatePresetNotFound => "not_found",
         AdapterError::Transport(_) => "transport",
         AdapterError::Protocol(_) => "protocol",
         AdapterError::Unsupported => "unsupported",
+        AdapterError::Unauthorized => "unauthorized",
+        AdapterError::ResponseTooLarge => "payload_too_large",
         AdapterError::AttachmentRejected(_) => "attachment",
         AdapterError::Internal(_) => "internal",
     }
@@ -3977,8 +3934,8 @@ fn routed_question(row: crate::store::QuestionRow, instance: String) -> HubResul
     })
 }
 
-fn routed_approval(row: crate::store::ApprovalRow, instance: String) -> HubResult<RoutedApproval> {
-    let digest = crate::types::approval_digest_v2(
+fn approval_row_digest(row: &crate::store::ApprovalRow) -> String {
+    digest_hex(&approval_digest_v2(
         &row.public_id,
         &row.public_session,
         &row.tool_name,
@@ -3990,7 +3947,11 @@ fn routed_approval(row: crate::store::ApprovalRow, instance: String) -> HubResul
         "unavailable",
         row.version,
         row.expires_at_unix_ms,
-    );
+    ))
+}
+
+fn routed_approval(row: crate::store::ApprovalRow, instance: String) -> HubResult<RoutedApproval> {
+    let digest_hex = approval_row_digest(&row);
     Ok(RoutedApproval {
         approval_id: PublicApprovalId::from_hex(&row.public_id)
             .map_err(|_| crate::StoreError::Corrupt("invalid stored approval ID".into()))?,
@@ -4001,7 +3962,7 @@ fn routed_approval(row: crate::store::ApprovalRow, instance: String) -> HubResul
         reason: row.reason,
         version: row.version,
         expires_at_unix_ms: row.expires_at_unix_ms,
-        digest_hex: hex::encode(digest),
+        digest_hex,
         instance,
         decision: row.decision,
     })
@@ -4014,6 +3975,59 @@ mod tests {
 
     use crate::adapter::{EndpointRef, InstallState};
     use crate::synthetic::{session, SyntheticAdapter, SyntheticInstanceSpec};
+
+    #[test]
+    fn delivery_mode_is_part_of_new_receipts_and_legacy_sends_remain_recoverable() {
+        use crate::DeliveryMode;
+        let mut operation = RoutedOperation {
+            operation_id: "delivery".into(),
+            protocol_version: 1,
+            target: OperationTarget::Session(PublicSessionId::from_hex("01".repeat(16)).unwrap()),
+            kind: OperationKind::Send,
+            payload: OperationPayload::SendText {
+                text: "fixture".into(),
+                images: Vec::new(),
+            },
+            deadline_ms: 1000,
+        };
+        let legacy_digest = operation_digest(&operation).unwrap();
+        let mut recorded = JournalRow {
+            grant_id: "grant".into(),
+            operation_id: operation.operation_id.clone(),
+            digest: legacy_digest,
+            kind: "send".into(),
+            instance_public: None,
+            public_session: None,
+            incarnation: None,
+            state: JournalState::Confirmed,
+            code: None,
+            detail: None,
+            result: None,
+        };
+        operation.payload = OperationPayload::Deliver {
+            text: "fixture".into(),
+            images: Vec::new(),
+            mode: DeliveryMode::EnqueueAfterRun,
+        };
+        let enqueue = operation_digest(&operation).unwrap();
+        assert_eq!(
+            duplicate_receipt(&operation, &recorded, &enqueue)
+                .unwrap()
+                .state,
+            ReceiptState::Confirmed,
+        );
+        recorded.digest = enqueue;
+        operation.payload = OperationPayload::Deliver {
+            text: "fixture".into(),
+            images: Vec::new(),
+            mode: DeliveryMode::Steer,
+        };
+        let steer = operation_digest(&operation).unwrap();
+        assert!(matches!(
+            duplicate_receipt(&operation, &recorded, &steer),
+            Err(HubError::OperationConflict(_))
+        ));
+    }
 
     struct StaticCandidateAdapter {
         product: &'static str,
@@ -4097,6 +4111,21 @@ mod tests {
         assert_eq!(status.mode, Some(ServiceMode::Cloud));
         assert_eq!(status.protocol_version, CURRENT_PROTOCOL_VERSION);
         assert!(status.enrolled);
+
+        let instance = &owner[0].public_id;
+        assert!(matches!(
+            hub.owner_session_for_native(instance, "native-1"),
+            Err(HubError::SessionNotFound)
+        ));
+        hub.set_checked(instance, true).unwrap();
+        hub.refresh_inventory(instance).await.unwrap();
+        let visible = hub.owner_sessions(instance).unwrap();
+        let alias = hub.owner_session_for_native(instance, "native-1").unwrap();
+        assert_eq!(alias, visible.sessions[0].session_id);
+        assert!(matches!(
+            hub.owner_session_for_native(instance, "missing"),
+            Err(HubError::SessionNotFound)
+        ));
 
         // A device path without a grant discloses nothing.
         let device = DeviceId::parse("phone").expect("device");

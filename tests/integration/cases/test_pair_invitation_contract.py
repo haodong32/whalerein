@@ -16,8 +16,9 @@ TOKEN = re.compile(r"[A-Za-z0-9._~-]{8,}")
     "The Access invitation URI carries version, access, host, token and whole-second "
     "expiry that the mobile parser accepts"
 )
-def test_invitation_uri_matches_the_cross_component_contract(scenario):
-    invitation = scenario.create_invitation()
+def test_invitation_uri_matches_the_cross_component_contract(rust_scenario):
+    scenario = rust_scenario
+    invitation = scenario.owner("invite")
     uri = urllib.parse.urlsplit(invitation["pairingUri"])
     assert uri.scheme == "whalerein"
     assert uri.netloc == "pair"
@@ -36,5 +37,5 @@ def test_invitation_uri_matches_the_cross_component_contract(scenario):
 
     # The emitted URI is directly usable, so the contract is not cosmetic.
     device = Device(scenario.directory, "client")
-    device.identity = device.call('host', 'connect', '--invite-stdin', '--yes', stdin_text=invitation["pairingUri"])
+    scenario.pair_device(device, invitation["pairingUri"])
     assert scenario.host in {host["host_id"] for host in device.hosts()}

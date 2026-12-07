@@ -2,12 +2,12 @@ package store
 
 import (
 	"context"
-	"crypto/sha256"
 	"errors"
-	"github.com/whalerein/whalerein/services/access/pkg/identity"
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/whalerein/whalerein/services/access/pkg/identity"
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
@@ -94,8 +94,6 @@ func itoa(value int64) string {
 	}
 	return "1"
 }
-
-func sha256Sum(value []byte) [32]byte { return sha256.Sum256(value) }
 
 // Missing durable identity is not proof, an absent outbox row is not proof, and
 // a storage failure must stay an error rather than silently downgrade.

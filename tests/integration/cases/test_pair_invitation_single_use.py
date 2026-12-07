@@ -14,10 +14,11 @@ pytestmark = pytest.mark.chain
     "A second device reusing a consumed invitation gets a deterministic conflict "
     "and the first device keeps the only grant"
 )
-def test_second_device_cannot_reuse_a_consumed_invitation(scenario):
+def test_second_device_cannot_reuse_a_consumed_invitation(rust_scenario):
+    scenario = rust_scenario
     invitation = scenario.create_invitation()
     first = Device(scenario.directory, "client")
-    first.identity = first.call('host', 'connect', '--invite-stdin', '--yes', stdin_text=invitation["pairingUri"])
+    scenario.pair_device(first, invitation["pairingUri"])
     first_device_id = first.identity["device_id"]
 
     second = Device(scenario.directory, "client-2")
@@ -60,8 +61,9 @@ def test_second_device_cannot_reuse_a_consumed_invitation(scenario):
 @pytest.mark.description(
     "A valid invitation without owner approval cannot activate a Device grant."
 )
-def test_proved_invitation_can_be_rejected_by_local_owner(scenario):
-    invitation = scenario.create_invitation(approve=False)
+def test_proved_invitation_can_be_rejected_by_local_owner(rust_scenario):
+    scenario = rust_scenario
+    invitation = scenario.create_invitation()
     device = Device(scenario.directory, "pending-owner")
     process = subprocess.Popen(
         device.args("host", "connect", "--invite-stdin", "--yes"),
@@ -79,14 +81,12 @@ def test_proved_invitation_can_be_rejected_by_local_owner(scenario):
         pending = []
 
         def owner_request_arrived():
-            pending[:] = scenario.owner_request(scenario.host, "owner-pending")
+            pending[:] = scenario.owner("snapshot")["pairing_requests"]
             return len(pending) == 1
 
         wait(owner_request_arrived, timeout=15)
         assert scalar(scenario.schema, "SELECT count(*) FROM grants WHERE revoked_at IS NULL") == "0"
-        assert scenario.owner_request(
-            scenario.host, "owner-decide", claimId=pending[0], approved=False
-        )["recorded"]
+        scenario.owner("decide", claim_id=pending[0]["claim_id"], approve=False)
         output, _ = process.communicate(timeout=20)
         assert process.returncode != 0
         outcome = json.loads(output.splitlines()[-1])

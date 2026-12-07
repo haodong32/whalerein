@@ -21,6 +21,7 @@ fn create_op(id: &str, target: OperationTarget) -> RoutedOperation {
         target,
         OperationKind::CreateSession,
         OperationPayload::Create {
+            preferred_session: None,
             cwd: Some("/tmp".into()),
             workspace: None,
             preset: None,

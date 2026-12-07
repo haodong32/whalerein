@@ -1,184 +1,84 @@
 """Q03: a native question claim held across an Access restart still releases safely.
 
 Access keeps HTTP-polling claims only in memory. After an Access restart the
-claim is not reconstructed, so the documented request deadline is the fallback
-release path. These cases do not require the 10-second lease to be restored and
-do not prescribe a recovery data structure; they require a bounded safe release,
-no implicit answer, and a later answer that settles exactly once.
+original request deadline is the fallback release path. A later answer must
+still settle the question exactly once.
 """
 
-import json
 import signal
-import subprocess
 import time
 
 import pytest
 
-from environment import ROOT, wait
+from environment import wait
 from journey_helpers import restart_access
+from native_question_helpers import held_native_answer, native_answer_count, question_tool_result
 
-pytestmark = pytest.mark.__getattr__("native-dsh")
+pytestmark = [
+    pytest.mark.__getattr__("native-dsh"),
+    pytest.mark.timed_questions,
+    pytest.mark.source_question_probe,
+]
 
-# The documented HostRequest deadline is 30 seconds. Keep a generous margin for
-# container scheduling while still proving the release is bounded.
-DEADLINE_MARGIN = 15
-
-# The native fixture question must outlive the request-deadline fallback so a
-# later answer can still be accepted.
-QUESTION_WINDOW_MS = 120_000
-
-
-def _answer_process(paired_device, session, batch, answer, command_id):
-    return subprocess.Popen(
-        paired_device.args(
-            "session", "question", "answer", "--session", session,
-            "--batch", batch["batch_id"], "--epoch", batch["source_epoch"],
-            "--version", str(batch["version"]), "--digest", batch["digest"],
-            "--phase", batch["phase"], "--input", str(answer),
-            "--command-id", command_id,
-        ),
-        cwd=ROOT,
-        env=paired_device.env(WHALEREIN_LOG="error"),
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
-        text=True,
-    )
+# Allow runner scheduling overhead around the 30-second request deadline.
+CLAIM_RELEASE_SECONDS = 45
+QUESTION_WINDOW_SECONDS = 120
 
 
-def _answer(paired_device, session, batch, answer, command_id):
-    return paired_device.call(
-        "session", "question", "answer", "--session", session,
-        "--batch", batch["batch_id"], "--epoch", batch["source_epoch"],
-        "--version", str(batch["version"]), "--digest", batch["digest"],
-        "--phase", batch["phase"], "--input", str(answer),
-        "--command-id", command_id,
-    )
+def _verify_release_and_retry(scenario, device, session, held, hold, args, batch, native, started):
+    wait(lambda: not held.exists(), timeout=CLAIM_RELEASE_SECONDS)
+    assert time.monotonic() - started < CLAIM_RELEASE_SECONDS
+    pending, = scenario.request("question.list", session_id=native)["items"]
+    assert pending["state"] == "open"
+    current, = device.call("session", "question", "list", session)["batches"]
+    assert current == batch and current["answerable"]
+    assert native_answer_count(scenario, "open") == 1
 
-
-def _held_question(scenario, paired_device):
-    session = scenario.create()
-    assert scenario.request("question-enable-remote-fixture")["enabled"]
-    assert scenario.request(
-        "question-start-remote-fixture", sessionId=session,
-        config={"questionMs": QUESTION_WINDOW_MS},
-    )["started"]
-    wait(
-        lambda: any(
-            item["answerable"]
-            for item in paired_device.call("session", "question", "list", "--session", session)["batches"]
-        ),
-        timeout=20,
-        process=scenario.native,
-    )
-    batch = paired_device.call("session", "question", "list", "--session", session)["batches"][0]
-    assert batch["answerable"] and batch["phase"] == "QUESTION_OPEN"
-    answer = scenario.directory / "presence-restart-answer.json"
-    answer.write_text(json.dumps({"answers": [{"id": "q1", "selected": ["Yes"]}]}))
-    assert scenario.request("question-hold-native-claim")["installed"]
-    assert scenario.request("gx-arm-question-counter", config={"phase": "open"})["armed"]
-    return session, batch, answer
-
-
-def _assert_released_without_answer(scenario, paired_device, session, batch, started):
-    wait(
-        lambda: scenario.request("question-native-claim-status")["held"] == 0,
-        timeout=30 + DEADLINE_MARGIN,
-        process=scenario.native,
-    )
-    assert time.monotonic() - started < 30 + DEADLINE_MARGIN
-    assert scenario.request("question-restore-native-claim")["restored"]
-    # The first answer was never settled or fabricated: the Host's live
-    # question page still has the same open, answerable batch. Only the request
-    # scope ended.
-    current = paired_device.call("session", "question", "list", "--session", session)["batches"][0]
-    assert current["batch_id"] == batch["batch_id"]
-    assert current["answerable"] is True
-    # One real native answer attempt was made; none of it settled the question.
-    assert scenario.request("gx-question-count")["count"] == 1
-    return current
-
-
-def _later_answer_settles_once(scenario, paired_device, session, batch, answer):
-    receipt = _answer(paired_device, session, batch, answer, "presence-restart-after")
-    assert receipt["question_receipt"]["phase"] == "QUESTION_SETTLED"
-    assert scenario.request("question-result-remote-fixture", sessionId=session) == {
-        "selected": "Yes",
-        "pending": False,
-    }
-    assert paired_device.call("session", "question", "list", "--session", session)["batches"] == []
-    # Exactly one more native attempt, and replaying the same command id does
-    # not invoke the source again.
-    assert scenario.request("gx-question-count")["count"] == 2
-    status, replay = scenario.replay_command(paired_device)
-    assert status in (200, 202) and replay["commandId"] == receipt["command_id"]
-    assert scenario.request("gx-question-count")["count"] == 2
+    hold.unlink()
+    reply = device.call(*args, "--command-id", "presence-restart-after")
+    assert reply["question_receipt"]["phase"] == "QUESTION_SETTLED"
+    assert question_tool_result(scenario, native)["answers"] == [{"id": "q1", "selected": ["Yes"]}]
+    assert device.call("session", "question", "list", session)["batches"] == []
+    assert native_answer_count(scenario, "open") == 2
+    status, replay = scenario.replay_command(device)
+    assert status in (200, 202) and replay["commandId"] == reply["command_id"]
+    assert native_answer_count(scenario, "open") == 2
 
 
 @pytest.mark.description(
     "A native claim held across an Access restart releases by the bounded request deadline when the client then exits, fabricates no answer, and a later answer settles once."
 )
-def test_question_claim_held_across_access_restart_releases_after_client_exit(scenario, paired_device):
-    session, batch, answer = _held_question(scenario, paired_device)
-    process = _answer_process(paired_device, session, batch, answer, "presence-restart-held")
-    try:
-        wait(
-            lambda: scenario.request("question-native-claim-status")["held"] == 1,
-            timeout=15,
-            process=scenario.native,
-        )
-        # Freeze the client so it cannot observe the restart, then let it die
-        # after the restarted Access has already lost the in-memory claim.
+def test_question_claim_held_across_access_restart_releases_after_client_exit(
+    rust_scenario, rust_paired_device, rust_session_id,
+):
+    scenario, device, session = rust_scenario, rust_paired_device, rust_session_id
+    with held_native_answer(
+        scenario, device, session, "presence-restart-held", question_timeout=QUESTION_WINDOW_SECONDS,
+    ) as (process, held, hold, args, batch, native):
+        # Freeze the client until Access has lost the in-memory claim.
         process.send_signal(signal.SIGSTOP)
         restart_access(scenario)
-        assert scenario.request("question-native-claim-status")["held"] == 1
+        assert held.is_file()
         started = time.monotonic()
         process.kill()
         process.communicate(timeout=15)
-        current = _assert_released_without_answer(scenario, paired_device, session, batch, started)
-        _later_answer_settles_once(scenario, paired_device, session, current, answer)
-    finally:
-        if process.poll() is None:
-            process.send_signal(signal.SIGCONT)
-            process.kill()
-            try:
-                process.communicate(timeout=5)
-            except (subprocess.TimeoutExpired, OSError):
-                pass
-        try:
-            scenario.request("question-restore-native-claim")
-        except Exception:
-            pass
+        _verify_release_and_retry(scenario, device, session, held, hold, args, batch, native, started)
 
 
 @pytest.mark.description(
     "A native claim held while its client dies during an Access restart releases by the bounded request deadline, fabricates no answer, and a later answer settles once."
 )
-def test_question_claim_held_across_access_restart_releases_after_client_died_during_restart(scenario, paired_device):
-    session, batch, answer = _held_question(scenario, paired_device)
-    process = _answer_process(paired_device, session, batch, answer, "presence-restart-died")
-    try:
-        wait(
-            lambda: scenario.request("question-native-claim-status")["held"] == 1,
-            timeout=15,
-            process=scenario.native,
-        )
+def test_question_claim_held_across_access_restart_releases_after_client_died_during_restart(
+    rust_scenario, rust_paired_device, rust_session_id,
+):
+    scenario, device, session = rust_scenario, rust_paired_device, rust_session_id
+    with held_native_answer(
+        scenario, device, session, "presence-restart-died", question_timeout=QUESTION_WINDOW_SECONDS,
+    ) as (process, held, hold, args, batch, native):
         started = time.monotonic()
-        # Tear Access down, kill the polling client while Access is down, then
-        # start Access again. The new process starts with no claims at all.
         scenario.access.close()
+        assert held.is_file()
         process.kill()
         process.communicate(timeout=15)
         scenario.start_access()
-        current = _assert_released_without_answer(scenario, paired_device, session, batch, started)
-        _later_answer_settles_once(scenario, paired_device, session, current, answer)
-    finally:
-        if process.poll() is None:
-            process.kill()
-            try:
-                process.communicate(timeout=5)
-            except (subprocess.TimeoutExpired, OSError):
-                pass
-        try:
-            scenario.request("question-restore-native-claim")
-        except Exception:
-            pass
+        _verify_release_and_retry(scenario, device, session, held, hold, args, batch, native, started)

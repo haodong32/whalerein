@@ -20,6 +20,11 @@ use crate::observe::logging::{self, LogFields};
 
 use super::router::HostRouter;
 
+mod client_leases;
+use client_leases::{ClientLeases, LeaseRegistration};
+
+const RECEIVE_PACKET_BYTES: u32 = 64 * 1024;
+
 fn outgoing_epoch() -> u32 {
     super::router::relay_version()
 }
@@ -267,6 +272,9 @@ pub async fn run(
         let mut options = MqttOptions::new(&config.client_id, &config.host, config.port);
         options.set_keep_alive(config.keep_alive);
         options.set_clean_start(false);
+        // Access forwards inline requests up to this advertised limit. Keep
+        // rumqttc's parser on the same budget so it accepts those requests.
+        options.set_max_packet_size(Some(RECEIVE_PACKET_BYTES));
         if !config.username.is_empty() {
             options.set_credentials(&config.username, &config.password);
         }
@@ -278,11 +286,14 @@ pub async fn run(
         let (outbound_tx, mut outbound_rx) = tokio::sync::mpsc::channel(OUTBOUND_CAPACITY);
         let outbound_overflow = Arc::new(tokio::sync::Notify::new());
         router.set_outbox(outbound_tx, outbound_overflow.clone());
+        #[cfg(all(feature = "benchmark-trace", target_os = "linux"))]
+        let preview_trace = router.fixture_outbox_preview_trace();
         // One stable generation identifies this broker connection; every
         // HostReady advertisement for it (connect, presence, closing) reuses
         // it while a reconnect mints the next monotonic value.
         let connection_generation = super::router::next_receive_generation();
         let mut ready = false;
+        let mut client_leases = ClientLeases::default();
         let mut presence = tokio::time::interval(Duration::from_millis(1500));
         let mut last_presence = None;
         let mut last_counts = (0, 0);
@@ -302,10 +313,19 @@ pub async fn run(
                     break;
                 }
                 Some(outbound) = outbound_rx.recv(), if ready => {
+                    #[cfg(all(feature = "benchmark-trace", target_os = "linux"))]
+                    let publication = preview_trace.as_ref().and_then(|trace| trace.dequeue());
                     let (topic, qos, body) = outbound_message(outbound, router.host_id(), &topics.event);
+                    #[cfg(all(feature = "benchmark-trace", target_os = "linux"))]
+                    let wire_bytes = body.len();
                     // The current task polls the event loop. Waiting for its
                     // own publish queue to drain would stall the connection.
-                    if client.try_publish(topic, qos, false, body).is_err() && qos == QoS::AtLeastOnce {
+                    let accepted = client.try_publish(topic, qos, false, body).is_ok();
+                    #[cfg(all(feature = "benchmark-trace", target_os = "linux"))]
+                    if let Some(publication) = publication {
+                        publication.published(wire_bytes, accepted);
+                    }
+                    if !accepted && qos == QoS::AtLeastOnce {
                         router.note_cloud_lost();
                         break;
                     }
@@ -395,6 +415,8 @@ pub async fn run(
                             if publish.topic == topics.presence {
                                 if let Some(notice) = PresenceEvent::closed_connection(&publish.payload) {
                                     router.close_device_connection(&notice.device_id, &notice.connection_ref);
+                                } else {
+                                    client_leases.expire(&publish.payload);
                                 }
                                 continue;
                             }
@@ -451,12 +473,35 @@ pub async fn run(
                                 } else {
                                     None
                                 };
+                                #[cfg(feature = "test-support")]
+                                let publish_pair_commit = request.kind == RequestKind::PairingAuthorize as i32;
+                                // Track before spawning so expiry also covers a command
+                                // that is still waiting for a handler permit.
+                                let lease = match client_leases.track(&request) {
+                                    LeaseRegistration::Tracked(active) => Some(active),
+                                    // Keep the original result authoritative. A replayed
+                                    // ciphertext fails its nonce check, and a repeated COMMIT
+                                    // can arrive while its first acknowledgement is in flight.
+                                    LeaseRegistration::InFlight => continue,
+                                    LeaseRegistration::Untracked => None,
+                                };
                                 requests.spawn(async move {
-                                    let Some(result) =
-                                        run_with_permit(permits, router.handle(request)).await
+                                    let changed = lease.as_ref().map(|active| active.subscribe());
+                                    let Some(result) = run_with_permit(
+                                        permits, router.handle_with_client_lease(request, changed),
+                                    ).await
                                     else {
                                         return;
                                     };
+                                    #[cfg(feature = "test-support")]
+                                    if query_reply.is_none() {
+                                        if router.fixture_suppress_reply(&result) {
+                                            return;
+                                        }
+                                        if publish_pair_commit {
+                                            router.fixture_hold_pair_commit_reply(&result).await;
+                                        }
+                                    }
                                     if let Some(query_reply) = query_reply {
                                         if let Some(properties) = query_reply.properties() {
                                             let _ = client
@@ -589,7 +634,7 @@ fn host_ready(router: &HostRouter, closing: bool, connection_generation: u64) ->
         receive: Some(whalerein_proto::ReceiveAdvertisement {
             profile: whalerein_proto::TransportProfile::Default as i32,
             budget: Some(whalerein_proto::TransportBudget {
-                packet_bytes: 65536,
+                packet_bytes: RECEIVE_PACKET_BYTES,
                 envelope_bytes: 16 * 1024 * 1024,
                 bulk_concurrency: 4,
                 reserved_bytes: 32 * 1024 * 1024,
@@ -1203,6 +1248,8 @@ mod retry_tests {
             super::super::router::Outbound::Live {
                 device_id: "d1".into(),
                 envelope: envelope.clone(),
+                #[cfg(all(feature = "benchmark-trace", target_os = "linux"))]
+                preview: None,
             },
             "h1",
             "whalerein/v1/h/h1/event",

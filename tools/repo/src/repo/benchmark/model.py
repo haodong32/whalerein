@@ -84,10 +84,8 @@ from .schema import count as count
 from .schema import history_texts as history_texts
 from .schema import invalid as invalid
 from .schema import link_probe_matches as link_probe_matches
-from .schema import network_probe_matches as network_probe_matches
 from .schema import network_settings as network_settings
 from .schema import number as number
-from .schema import observed_extra_rtt as observed_extra_rtt
 from .schema import quantiles as quantiles
 from .schema import sample_entry as sample_entry
 from .schema import scenario as scenario

@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"errors"
 	"io"
 	"log/slog"
 	"os"
@@ -132,10 +133,9 @@ func TestRunServerRejectsInvalidBackendSeams(t *testing.T) {
 	}
 }
 
-// TestRunServerRejectsABackendSwitchWithRetainedObjects proves the persisted
-// binding gates startup before any listener opens: after s3 has adopted the
-// binding, one retained s3 object blocks an access-http restart.
-func TestRunServerRejectsABackendSwitchWithRetainedObjects(t *testing.T) {
+// TestRunServerRejectsStorageChangesWithRetainedObjects verifies that an S3
+// object keeps its destination across restart and prevents a switch to HTTP.
+func TestRunServerRejectsStorageChangesWithRetainedObjects(t *testing.T) {
 	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
 	cfg := config.Default()
 	cfg.Storage.Backend = config.StorageBackendS3
@@ -170,11 +170,25 @@ func TestRunServerRejectsABackendSwitchWithRetainedObjects(t *testing.T) {
 	if err != nil || outcome.Reason != "" {
 		t.Fatalf("retained object = %#v, %v", outcome, err)
 	}
-	cfg.Storage.Backend = config.StorageBackendAccessHTTP
-	cfg.Storage.Enabled = true
-	cfg.Storage.RootDir = filepath.Join(t.TempDir(), "payloads")
-	err = runServerWithStore(context.Background(), cfg, logger, defaultStartupStoreOps())
-	if err == nil || !strings.Contains(err.Error(), "object transport binding") {
-		t.Fatalf("switch with retained objects = %v", err)
+	changedDestination := cfg
+	changedDestination.Storage.S3.Prefix = "another"
+	err = runServerWithStore(context.Background(), changedDestination, logger, defaultStartupStoreOps())
+	if !errors.Is(err, store.ErrObjectBackendMismatch) {
+		t.Fatalf("restart with a different S3 destination = %v", err)
+	}
+
+	changedBackend := cfg
+	changedBackend.Storage.Backend = config.StorageBackendAccessHTTP
+	changedBackend.Storage.Enabled = true
+	changedBackend.Storage.RootDir = filepath.Join(t.TempDir(), "payloads")
+	err = runServerWithStore(context.Background(), changedBackend, logger, defaultStartupStoreOps())
+	if !errors.Is(err, store.ErrObjectBackendMismatch) {
+		t.Fatalf("switch to HTTP with retained objects = %v", err)
+	}
+
+	binding, err := db.ObjectTransport(context.Background())
+	if err != nil || !binding.Found || binding.Backend != store.ObjectBackendS3 ||
+		binding.Destination != relay.S3Destination(s3payloadConfig(cfg)) {
+		t.Fatalf("stored binding after refused reconfiguration = %#v, %v", binding, err)
 	}
 }

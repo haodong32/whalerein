@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/sha256"
+	"database/sql"
 	"errors"
 	"github.com/whalerein/whalerein/services/access/pkg/identity"
 	"path/filepath"
@@ -343,5 +344,127 @@ func TestSQLiteApprovedPairingCredentialWaitsForItsOwnHostAck(t *testing.T) {
 	}
 	if _, err := data.ActiveDeviceByAuthHash(ctx, proposedHash); err != nil {
 		t.Fatalf("confirmed credential not active = %v", err)
+	}
+}
+
+func TestSQLiteExpiresOnlyTheElapsedClientLease(t *testing.T) {
+	data, ctx := openSQLite(t)
+	now := time.Now().UTC().Truncate(time.Millisecond)
+	if err := data.CreatePairedDevice(ctx, "host", "device", "fingerprint", []byte("fixture-auth"), now); err != nil {
+		t.Fatal(err)
+	}
+	for id, lease := range map[string]time.Time{"elapsed": now.Add(-time.Second), "live": now.Add(time.Minute)} {
+		if _, err := data.CreateRequest(ctx, store.Request{
+			RequestID: id, HostID: "host", DeviceID: "device", CommandID: id,
+			PayloadDigest: bytes.Repeat([]byte{3}, 32), Kind: whalereinv1.RequestKind_REQUEST_KIND_COMMAND,
+			ProtocolVersion: 1, RelayVersion: 6, Status: whalereinv1.OnlineStatus_received,
+			ExpiresAt: now.Add(time.Hour), CreatedAt: now, UpdatedAt: now,
+			ClientLeaseUntil: &lease, ClientLeaseState: store.ClientLeaseLive,
+			Stamp: &store.GrantStamp{ResultLimitBytes: 1 << 20},
+		}); err != nil {
+			t.Fatalf("create request: %v", err)
+		}
+	}
+	expired, err := data.ExpireClientLeases(ctx, 4)
+	if err != nil || len(expired) != 1 || expired[0].RequestID != "elapsed" {
+		t.Fatalf("expire exact client lease: %v, count %d", err, len(expired))
+	}
+	due, err := data.ClaimDueRequests(ctx, now, 4, time.Second)
+	if err != nil || len(due) != 1 || due[0].RequestID != "live" {
+		t.Fatalf("expired request remains eligible for forwarding: %v, count %d", err, len(due))
+	}
+	pending, err := data.PendingCancelRequests(ctx, 4)
+	if err != nil || len(pending) != 1 || pending[0].RequestID != "elapsed" || !pending[0].CancelPending {
+		t.Fatalf("pending exact cancellation: %v, count %d", err, len(pending))
+	}
+	if err := data.MarkCancelPublished(ctx, "elapsed"); err != nil {
+		t.Fatalf("record cancellation: %v", err)
+	}
+	stored, err := data.GetRequest(ctx, "elapsed")
+	if err != nil || stored.ClientLeaseState != store.ClientLeaseExpired || stored.CancelPending || stored.CancelPublishedAt == nil {
+		t.Fatalf("expiry or cancellation was not retained: %v", err)
+	}
+	sibling, err := data.GetRequest(ctx, "live")
+	if err != nil || sibling.ClientLeaseState != store.ClientLeaseLive || sibling.CancelPending || sibling.CancelPublishedAt != nil {
+		t.Fatalf("live sibling lease changed: %v", err)
+	}
+}
+
+func TestSQLiteLatePairingCommitAcknowledgementSurvivesCleanup(t *testing.T) {
+	ctx := context.Background()
+	path := filepath.Join(t.TempDir(), "access.db")
+	data, err := store.Open(ctx, path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer data.Close()
+	if err := data.Migrate(ctx); err != nil {
+		t.Fatal(err)
+	}
+	now := time.Now().UTC().Truncate(time.Millisecond)
+	const host, device, claim, grant = "host", "device", "claim", "approved-grant"
+	if _, err := data.EnsureHost(ctx, host); err != nil {
+		t.Fatal(err)
+	}
+	fingerprint, operation, notice := sqliteCommittedPairingFixture(t, data, ctx, host, device, claim, now)
+	response := &whalereinv1.PairingClaimResponse{}
+	if err := proto.Unmarshal(operation.FinishResponse, response); err != nil {
+		t.Fatal(err)
+	}
+	response.GrantId = grant
+	operation.FinishResponse, _ = proto.Marshal(response)
+	if accepted, err := data.CommitPairing(ctx, operation.TokenHash, host, device, fingerprint, bytes.Repeat([]byte{4}, 32), now, notice, &operation); err != nil || !accepted {
+		t.Fatalf("admit commit: %v %v", accepted, err)
+	}
+	pending, err := data.GetRequest(ctx, notice.RequestId)
+	if err != nil || !bytes.Equal(pending.RequestBody, notice.Body) ||
+		len(pending.BodyReference) != 0 || len(pending.ResultReference) != 0 ||
+		len(pending.ResultBody) != 0 || len(pending.PayloadDigest) != 0 {
+		t.Fatalf("pairing COMMIT must be stored inline: %v", err)
+	}
+	raw, err := sql.Open("sqlite", path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer raw.Close()
+	// Recreate the old SQLite default and the resulting false transport rejection.
+	if _, err := raw.ExecContext(ctx, `UPDATE requests
+		SET status='rejected',error_code=18,body_reference=char(92,120),result_reference=char(92,120)
+		WHERE request_id=?`, notice.RequestId); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := raw.ExecContext(ctx, "DELETE FROM schema_migrations WHERE name='013_pairing_commit_inline.sql'"); err != nil {
+		t.Fatal(err)
+	}
+	if err := data.Migrate(ctx); err != nil {
+		t.Fatal(err)
+	}
+	pending, err = data.GetRequest(ctx, notice.RequestId)
+	if err != nil || pending.Status != whalereinv1.OnlineStatus_received ||
+		pending.ForwardState != store.ForwardPending || len(pending.BodyReference) != 0 ||
+		len(pending.ResultReference) != 0 || !bytes.Equal(pending.RequestBody, notice.Body) {
+		t.Fatalf("legacy inline COMMIT was not recovered: %v", err)
+	}
+	body, err := proto.Marshal(&whalereinv1.PairingClaimResult{Authorized: true, DeviceId: device, GrantId: grant})
+	if err != nil {
+		t.Fatal(err)
+	}
+	// The transient waiter has finished. Apply the MQTT receipt on the
+	// durable request path while the authenticated COMMIT is still live.
+	if applied, err := data.ApplyHostResult(ctx, store.HostResultUpdate{
+		RequestID: notice.RequestId, HostID: host, DeviceID: device,
+		Status: whalereinv1.OnlineStatus_succeeded, ResultBody: body, At: now.Add(time.Second),
+	}); err != nil || !applied {
+		t.Fatalf("apply late acknowledgement: %v %v", applied, err)
+	}
+	if _, err := data.DeleteExpiredPairingTokens(ctx, now.Add(time.Hour)); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := data.ClearExpiredBodies(ctx, now.Add(time.Hour)); err != nil {
+		t.Fatal(err)
+	}
+	outcome, err := data.PairingOutcome(ctx, claim, device)
+	if err != nil || !outcome.Active || !outcome.HostConfirmed || outcome.GrantID != grant {
+		t.Fatalf("late confirmation was not retained: %v", err)
 	}
 }

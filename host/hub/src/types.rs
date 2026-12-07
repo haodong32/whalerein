@@ -179,6 +179,8 @@ pub enum OperationKind {
     ReadHistory,
     ReadMessageReply,
     ReadState,
+    Wait,
+    ReadModel,
     Watch,
     Send,
     Interrupt,
@@ -204,7 +206,9 @@ impl OperationKind {
             | Self::ListSessions
             | Self::ReadHistory
             | Self::ReadMessageReply
-            | Self::ReadState => Some(Right::Read),
+            | Self::ReadState
+            | Self::Wait
+            | Self::ReadModel => Some(Right::Read),
             Self::CreateSession => Some(Right::Command),
             Self::Watch => Some(Right::Watch),
             Self::Send
@@ -231,6 +235,8 @@ impl OperationKind {
             Self::ReadHistory => "read_history",
             Self::ReadMessageReply => "read_message_reply",
             Self::ReadState => "read_state",
+            Self::Wait => "wait",
+            Self::ReadModel => "read_model",
             Self::Watch => "watch",
             Self::Send => "send",
             Self::Interrupt => "interrupt",
@@ -331,7 +337,13 @@ pub struct HistoryCursor(pub String);
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct HistoryMessage {
     pub message_id: String,
+    /// Native live attempt proven to have committed this exact message.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub origin_attempt: Option<String>,
     pub role: String,
+    /// The source's durable authoring time. Older records can omit it.
+    #[serde(default)]
+    pub authored_at_unix_ms: i64,
     /// Plain fallback used by adapters that only expose text.
     pub text: String,
     /// Ordered rich blocks. When empty, consumers project `text` as one block.
@@ -455,6 +467,9 @@ pub struct NativeAttachmentRef {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct HistoryPage {
     pub messages: Vec<HistoryMessage>,
+    /// Source head at this read's fixed cut, distinct from the older-page token.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub head_cursor: Option<HistoryCursor>,
     pub next_cursor: Option<HistoryCursor>,
     pub complete: bool,
 }
@@ -466,6 +481,38 @@ pub struct RuntimeState {
     pub turn: Option<NativeTurnId>,
     pub selected_model: Option<String>,
     pub selected_effort: Option<String>,
+    /// Sources that can distinguish recorded, pending and default choices
+    /// report the projection separately from the effective runtime label.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model_read: Option<SessionModel>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct WaitState {
+    pub active: bool,
+    pub running: bool,
+    pub queue_available: bool,
+    pub pending_input: Vec<WaitInput>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WaitInput {
+    Approval,
+    Question,
+    Other,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WaitReason {
+    Idle,
+    InputRequired,
+    Timeout,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct WaitObservation {
+    pub reason: WaitReason,
+    pub state: WaitState,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -531,6 +578,9 @@ pub struct QueueSnapshot {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct QueueEntry {
     pub native_id: String,
+    /// Correlates a pending occurrence with its source receipt without conveying mutation authority.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub delivery_id: Option<String>,
     pub position: u32,
     pub text: String,
     #[serde(default)]
@@ -566,12 +616,24 @@ pub struct InputImage {
     pub data: Vec<u8>,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum DeliveryMode {
+    StartIfIdle,
+    EnqueueAfterRun,
+    Steer,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum TurnInput {
     Text(String),
     WithImages {
         text: String,
         images: Vec<InputImage>,
+    },
+    Deliver {
+        text: String,
+        images: Vec<InputImage>,
+        mode: DeliveryMode,
     },
     Steer {
         turn: NativeTurnId,
@@ -592,6 +654,8 @@ pub enum NativeCommand {
         session: NativeSessionId,
         turn: Option<NativeTurnId>,
     },
+    /// A confirmed fork must return the child's exact native session ID in
+    /// `Receipt::native_receipt` so the Hub can register and route to it.
     Fork {
         session: NativeSessionId,
         from_turn: Option<NativeTurnId>,
@@ -632,6 +696,40 @@ pub enum NativeCommand {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ModelChoice {
+    pub provider: String,
+    pub model: String,
+    pub effort: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SessionModel {
+    pub pending: Option<ModelChoice>,
+    pub last_used: Option<ModelChoice>,
+    pub default_selection: Option<ModelChoice>,
+    #[serde(default)]
+    pub default_is_fallback: bool,
+    pub next: Option<ModelChoice>,
+    #[serde(default)]
+    pub pending_known: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ModelSelectionReceipt {
+    pub provider: String,
+    pub model: String,
+    pub effort: Option<String>,
+    pub effect_scope: String,
+    pub default_persistence: String,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LifecycleWarning {
+    WorkspaceAttachFailed,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Receipt {
     pub native_receipt: String,
     /// Native identity of the message this command produced, when the source
@@ -644,6 +742,12 @@ pub struct Receipt {
     /// Content projection that owns the message identity.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub projection_id: Option<String>,
+    /// Selection proven at the mutation boundary, before another caller can
+    /// change the effective model. Recovery carries this same evidence.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model_selection: Option<Box<ModelSelectionReceipt>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lifecycle_warning: Option<LifecycleWarning>,
 }
 
 impl Receipt {
@@ -653,6 +757,8 @@ impl Receipt {
             message_id: None,
             source_locator: None,
             projection_id: None,
+            model_selection: None,
+            lifecycle_warning: None,
         }
     }
 
@@ -726,6 +832,7 @@ pub enum RejectCode {
     NotFound,
     ProtocolMismatch,
     InvalidRequest,
+    PayloadTooLarge,
     Internal,
 }
 
@@ -741,6 +848,7 @@ impl RejectCode {
             Self::NotFound => "not_found",
             Self::ProtocolMismatch => "protocol_mismatch",
             Self::InvalidRequest => "invalid_request",
+            Self::PayloadTooLarge => "payload_too_large",
             Self::Internal => "internal",
         }
     }
@@ -931,6 +1039,24 @@ mod tests {
     use super::*;
 
     #[test]
+    fn queue_receipt_identity_is_optional_in_adapter_snapshots() {
+        let old = serde_json::json!({"native_id": "item", "position": 0, "text": ""});
+        let mut entry: QueueEntry = serde_json::from_value(old).unwrap();
+        assert!(!serde_json::to_value(&entry)
+            .unwrap()
+            .as_object()
+            .unwrap()
+            .contains_key("delivery_id"));
+        entry.delivery_id = Some("receipt".into());
+        let encoded = serde_json::to_value(&entry).unwrap();
+        assert_eq!(encoded["delivery_id"], "receipt");
+        assert_eq!(
+            serde_json::from_value::<QueueEntry>(encoded).unwrap(),
+            entry
+        );
+    }
+
+    #[test]
     fn unknown_operation_is_denied() {
         assert!(OperationKind::Unknown("future_op".into())
             .required_right()
@@ -1011,6 +1137,7 @@ mod tests {
             (OperationKind::ReadHistory, "read_history"),
             (OperationKind::ReadMessageReply, "read_message_reply"),
             (OperationKind::ReadState, "read_state"),
+            (OperationKind::ReadModel, "read_model"),
             (OperationKind::Watch, "watch"),
             (OperationKind::Send, "send"),
             (OperationKind::Interrupt, "interrupt"),

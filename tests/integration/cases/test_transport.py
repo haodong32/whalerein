@@ -28,18 +28,18 @@ pytestmark = pytest.mark.transport
         pytest.param(
             "node",
             marks=pytest.mark.description(
-                "When the Node.js MQTT adapter publishes a two MiB result, one packet-sized reference is delivered after the complete object is readable and the connection never reconnects."
+                "When the Access MQTT adapter publishes a two MiB result, one packet-sized reference is delivered after the complete body is staged and the connection stays open."
             ),
         ),
         pytest.param(
             "boundaries",
             marks=pytest.mark.description(
-                "Results immediately below, exactly at, and one encoded byte above the negotiated packet boundary are delivered as one inline PUBLISH or as one packet-sized reference, and the topic length moves that boundary exactly."
+                "Results immediately below, exactly at, and one encoded byte above the negotiated packet boundary are delivered as one inline PUBLISH or as one packet-sized reference, and the longer topic and encoded Host ID move that boundary by their exact combined length."
             ),
         ),
     ],
 )
-def test_native_transport(case, postgres, broker):
+def test_native_transport(case, broker):
     """Passes the selected real-broker transport regression without skipped assertions."""
     settings = {
         **os.environ,
@@ -63,22 +63,20 @@ def test_native_transport(case, postgres, broker):
             "-test.v",
         ],
         "node": [
-            "node",
-            "--test",
-            "tests/integration/drivers/transport/mqtt-large-message.test.js",
+            "/workspace/.verification/bin/broker-tests",
+            "-test.run=^TestRelayTransportThroughMosquitto$/^large$",
+            "-test.v",
         ],
         "boundaries": [
-            "node",
-            "--test",
-            "tests/integration/drivers/transport/mqtt-boundary-message.test.js",
+            "/workspace/.verification/bin/broker-tests",
+            "-test.run=^TestRelayTransportThroughMosquitto$/^boundaries$",
+            "-test.v",
         ],
     }
     directory = ROOT / (
         "services/access/cmd/server"
         if case == "identity"
         else "services/access/internal/broker"
-        if case == "routes"
-        else "."
     )
     result = subprocess.run(
         commands[case],
@@ -95,6 +93,8 @@ def test_native_transport(case, postgres, broker):
     # can supplement the source locations in a failing assertion.
     safe = re.search(r"large live delivery failed: exit=(?:<nil>|exit status [0-9]+) bytes=[0-9]+ code=[a-z_]*", result.stdout)
     hint = "; " + safe.group(0) if safe else ""
-    assert exit_code == 0, f"Native {case} integration failed at " + ", ".join(locations) + hint
+    assert exit_code == 0 and "PASS" in result.stdout and "no tests to run" not in result.stdout, (
+        f"Native {case} integration failed at " + ", ".join(locations) + hint
+    )
     if "SKIP" in result.stdout:
         raise AssertionError("Required native integration was skipped")

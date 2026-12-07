@@ -64,6 +64,8 @@ struct Watch {
     /// Watches this entry superseded when it was installed. Matches the
     /// replacement count reported in snapshots.
     replacements: u64,
+    history_head: Option<String>,
+    question_interest: bool,
     cancel: oneshot::Sender<()>,
 }
 
@@ -338,6 +340,8 @@ impl ChannelRegistry {
                 started_unix_ms: now,
                 expires_at_unix_ms: now.saturating_add(CHANNEL_IDLE_TTL_MS),
                 replacements,
+                history_head: None,
+                question_interest: false,
                 cancel,
             },
         );
@@ -367,6 +371,29 @@ impl ChannelRegistry {
                 channel.last_activity_unix_ms = channel.last_activity_unix_ms.max(now);
             }
         }
+    }
+
+    pub(crate) fn note_watch_history(&self, watch_id: &str, head: String) {
+        if let Some(watch) = self.lock().watches.get_mut(watch_id) {
+            watch.history_head = Some(head);
+        }
+    }
+
+    pub(crate) fn set_watch_question_interest(&self, watch_id: &str) {
+        if let Some(watch) = self.lock().watches.get_mut(watch_id) {
+            watch.question_interest = true;
+        }
+    }
+
+    pub(crate) fn watch_question_interest(&self, watch_id: &str) -> bool {
+        self.lock()
+            .watches
+            .get(watch_id)
+            .is_some_and(|watch| watch.question_interest)
+    }
+
+    pub(crate) fn watch_history_head(&self, watch_id: &str) -> Option<String> {
+        self.lock().watches.get(watch_id)?.history_head.clone()
     }
 
     pub(crate) fn connected_client_count(&self) -> usize {
@@ -507,7 +534,7 @@ impl ChannelRegistry {
     /// Production removal runs through `prune`, `reset` or `revoke_devices`;
     /// tests use this seam to prove that closing one channel is scoped to that
     /// channel.
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-support"))]
     pub(crate) fn close_channel(&self, channel_id: &str) {
         let mut state = self.lock();
         let device = state

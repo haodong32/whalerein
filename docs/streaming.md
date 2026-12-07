@@ -152,9 +152,9 @@ later read failure, slow-recipient isolation, pending approvals, encrypted
 Host-scoped cache staging, receipt conflicts, conversation reduction, pump
 cancellation and human/JSON output. Generated field contracts and Node/Rust vectors cover typed
 history, state, Watch baselines, capabilities and live updates alongside security
-vectors. Isolated stack cases use real CLI/Core, Access, PostgreSQL, Mosquitto and the
-plugin with FakeDSH. Native DSH, OS keyring and deployment acceptance remain
-separate gates; fixtures do not certify another Harness or a running profile.
+vectors. Isolated stack cases use CLI/Core, Access, Mosquitto and the Rust Host
+with a pinned DSH App Server profile. Release acceptance covers the target
+credential store, runtime profile and deployment.
 
 AC-19 is a separate black-box gate. It requires the committed netem harness,
 matched same-profile A/A and A/B runs at 0 ms and 280 ms, and a declared A/A

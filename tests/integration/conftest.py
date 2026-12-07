@@ -9,14 +9,13 @@ from contextlib import ExitStack
 from pathlib import Path
 
 import pytest
+from access_environment import AccessEnvironment
 from environment import (
     BROKER_PASSWORD,
     INTERNAL_TOKEN,
     ROOT,
     Process,
-    Scenario,
     device_keyring,
-    start_connect_policy_stub,
     wait,
 )
 from sharding import parse_shard, partition
@@ -253,28 +252,12 @@ class Broker:
 
 
 @pytest.fixture
-def broker_control(tmp_path, request):
-    policy_stub = None
-    if request.node.path.name in {
-        "test_transport.py",
-        "test_relay_transport.py",
-        "test_relay_cutover.py",
-    }:
-        case = getattr(request.node, "callspec", None)
-        needs_stub = request.node.path.name == "test_transport.py" and (
-            case is not None and case.params.get("case") in ("node", "boundaries")
-        ) or request.node.path.name == "test_relay_transport.py"
-        if needs_stub:
-            # Broker-only Node.js cases have no Access process; the plugin's
-            # deferred CONNECT callback is served by a loopback policy stub.
-            policy_stub = start_connect_policy_stub()
+def broker_control(tmp_path):
     fixture = Broker(tmp_path)
     try:
         yield fixture
     finally:
         fixture.close()
-        if policy_stub is not None:
-            policy_stub.close()
 
 
 @pytest.fixture(scope="session")
@@ -305,110 +288,6 @@ def broker(broker_control, shared_broker):
     yield broker_control.url
 
 
-@pytest.fixture
-def scenario(tmp_path, postgres, broker_control, shared_broker, request):
-    schema = "case_" + uuid.uuid4().hex
-    command = [
-        "psql",
-        "-h",
-        "127.0.0.1",
-        "-p",
-        "55432",
-        "-U",
-        "postgres",
-        "-d",
-        "whalerein_test",
-        "-v",
-        "ON_ERROR_STOP=1",
-        "-c",
-    ]
-    subprocess.run(
-        [*command, f"CREATE SCHEMA {schema}"],
-        check=True,
-        capture_output=True,
-        timeout=10,
-    )
-    native = request.node.get_closest_marker("native-dsh") is not None
-    if native:
-        from native_environment import NativeScenario
-
-        value = NativeScenario(tmp_path, schema, timed_questions=request.node.get_closest_marker("timed_questions") is not None, short_approvals=request.node.get_closest_marker("short_approvals") is not None, debug_logging=request.node.get_closest_marker("privacy_debug_logging") is not None, wrapper_launcher=request.node.get_closest_marker("wrapper_launcher") is not None, external_launcher=request.node.get_closest_marker("external_launcher") is not None, reasoning=request.node.get_closest_marker("native_reasoning") is not None, compactable=request.node.get_closest_marker("native_compaction") is not None)
-        if "host_mqtt_relay" in request.fixturenames:
-            value.mqtt_port = request.getfixturevalue("host_mqtt_relay").port
-    else:
-        value = Scenario(tmp_path, schema)
-    relay_marker = request.node.get_closest_marker("relay_directory")
-    if relay_marker is not None:
-        value.configure_relay_directory(**relay_marker.kwargs)
-    access_transport = request.node.get_closest_marker("access_transport")
-    if access_transport is not None and not native:
-        value.configure_access_transport(access_transport.args[0])
-    tls_marker = request.node.get_closest_marker("tls")
-    tls_broker = None
-    if not native and tls_marker is not None:
-        from tls_environment import TlsBroker, certificate
-
-        kind = tls_marker.args[0] if tls_marker.args else "server"
-        value.configure_tls(certificate(kind)["ca"])
-        tls_broker = TlsBroker(tmp_path / "tls-broker", cert=kind)
-    # Journey cases restart the case-owned broker or rotate the case TLS
-    # listener; expose the fixture instances without changing their lifecycle.
-    value.tls_broker = tls_broker
-    if request.node.get_closest_marker("privacy_access_info_logging") is not None:
-        config = value.config.read_text()
-        assert config.count("log:\n  level: error") == 1
-        value.config.write_text(config.replace("log:\n  level: error", "log:\n  level: info", 1))
-    policy = request.node.get_closest_marker("attachment_policy")
-    if policy is not None and not native:
-        value.attachment_policy = dict(policy.kwargs)
-    try:
-        from integration_report import progress
-
-        progress(
-            {
-                "event": "detail",
-                "description": "Preparing native DSH and local model"
-                if native
-                else "Preparing FakeDSH, Access and plugin",
-            }
-        )
-        broker = shared_broker if shared_broker is not None else broker_control
-        value.broker = broker
-        if native:
-            # Access first: its internal callback endpoint must answer the
-            # plugin's deferred CONNECT requests. Waiting for /readyz here
-            # would deadlock until the broker exists.
-            value.start_access_process()
-            broker.ensure_started()
-            value.wait_access_ready()
-            value.start_native()
-        else:
-            value.start_dsh()
-            if tls_broker is not None:
-                tls_broker.start()
-            else:
-                broker.ensure_started()
-            value.start_access_process()
-            value.wait_access_ready()
-            value.start_plugin()
-        yield value
-    finally:
-        from integration_report import progress
-
-        progress({"event": "detail", "description": "Cleaning up case environment"})
-        try:
-            value.close()
-        finally:
-            if tls_broker is not None:
-                tls_broker.close()
-            subprocess.run(
-                [*command, f"DROP SCHEMA {schema} CASCADE"],
-                check=True,
-                capture_output=True,
-                timeout=10,
-            )
-
-
 @pytest.fixture(autouse=True)
 def device_keyring_scope(tmp_path_factory):
     """Give Device instances a lazy, case-owned Linux Secret Service."""
@@ -434,29 +313,126 @@ def device_keyring_scope(tmp_path_factory):
 
 
 @pytest.fixture
-def paired_device(scenario):
-    return scenario.pair()
+def access_scenario(tmp_path):
+    """Own an Access configuration without starting a Host or source."""
+    value = AccessEnvironment(tmp_path, "case_" + uuid.uuid4().hex)
+    try:
+        yield value
+    finally:
+        value.close()
 
 
 @pytest.fixture
-def paired_client(scenario):
-    """Connect a fresh CLI instance through the selected Standalone TOML."""
-    from client_environment import CutoverClient, isolated_keyring
+def native_app_server(tmp_path):
+    from native_app_server import app_server
 
-    with isolated_keyring(scenario.directory) as keyring:
-        client = CutoverClient(scenario.directory, "selected-client", keyring)
-        invitation = scenario.create_invitation()["pairingUri"]
-        client.identity = client.call(
-            "host", "connect", "--invite-stdin", "--yes", input_text=invitation
+    with app_server(tmp_path) as running:
+        yield running[:4]
+
+
+@pytest.fixture
+def rust_scenario(tmp_path, broker_control, shared_broker, request):
+    """Start the current Host and DSH stack for a migrated case."""
+    from native_app_server import app_server
+    from rust_environment import RustScenario
+
+    fork_probe = request.node.get_closest_marker("source_fork_probe") is not None
+    fork_privacy = fork_probe and request.node.get_closest_marker("privacy_debug_logging") is not None
+    approval_marker = request.node.get_closest_marker("source_approval_probe")
+    approval_probe = dict(approval_marker.kwargs) if approval_marker else {} if fork_privacy else None
+    model_marker = request.node.get_closest_marker("source_model_probe")
+    queue_disabled = request.node.get_closest_marker("source_queue_disabled") is not None
+    launcher = next(
+        (kind for kind in ("wrapper", "external") if request.node.get_closest_marker(f"{kind}_launcher") is not None),
+        None,
+    )
+    with ExitStack() as cleanup:
+        start_source, _, source_request, model, runtime = cleanup.enter_context(
+            app_server(
+                tmp_path / "source",
+                observe_source=queue_disabled or any(
+                    request.node.get_closest_marker(marker) is not None
+                    for marker in (
+                        "source_create_counter", "source_history_gate", "source_queue_probe", "source_prompt_receipt",
+                        "source_operation_counter",
+                    )
+                ),
+                fork_probe=fork_probe,
+                approval_probe=approval_probe,
+                model_probe=model_marker.args[0] if model_marker else None,
+                wait_probe=request.node.get_closest_marker("source_wait_probe") is not None,
+                question_probe=request.node.get_closest_marker("source_question_probe") is not None,
+                timed_questions=request.node.get_closest_marker("timed_questions") is not None,
+                queue_disabled=queue_disabled,
+                queue_context=request.node.get_closest_marker("source_queue_context") is not None,
+                creation_probe=request.node.get_closest_marker("source_creation_probe") is not None,
+                transcript_probe=request.node.get_closest_marker("source_transcript_probe") is not None,
+                reasoning=request.node.get_closest_marker("native_reasoning") is not None,
+                compactable=request.node.get_closest_marker("native_compaction") is not None,
+                launcher=launcher,
+                provenance=request.node.get_closest_marker("source_provenance") is not None,
+            )
         )
-        yield client
+        value = RustScenario(tmp_path, start_source, runtime, source_request, model)
+        if "host_mqtt_relay" in request.fixturenames:
+            value.mqtt_port = request.getfixturevalue("host_mqtt_relay").port
+        if policy := request.node.get_closest_marker("attachment_policy"):
+            value.attachment_policy = dict(policy.kwargs)
+        if relay := request.node.get_closest_marker("relay_directory"):
+            value.configure_relay_directory(**relay.kwargs)
+        if request.node.get_closest_marker("host_metrics") is not None:
+            value.metrics_address = "127.0.0.1:19464"
+        if fork_privacy:
+            value.metrics_address = "127.0.0.1:19464"
+        if fork_privacy or request.node.get_closest_marker("privacy_access_info_logging") is not None:
+            config = value.config.read_text()
+            value.config.write_text(config.replace("log:\n  level: error", "log:\n  level: info", 1))
+        broker = shared_broker if shared_broker is not None else broker_control
+        value.broker = broker
+        value.tls_broker = None
+        tls = request.node.get_closest_marker("tls")
+        if tls is not None:
+            from tls_environment import TlsBroker, certificate
+
+            kind = tls.args[0] if tls.args else "server"
+            value.configure_tls(certificate(kind)["ca"])
+            if shared_broker is not None:
+                shared_broker.close()
+            value.tls_broker = TlsBroker(tmp_path / "tls-broker", cert=kind)
+            cleanup.callback(value.tls_broker.close)
+        cleanup.callback(value.close)
+        value.start_source()
+        value.start_access_process()
+        if value.tls_broker is not None:
+            value.tls_broker.start()
+        else:
+            broker.ensure_started()
+        value.wait_access_ready()
+        value.start_plugin()
+        yield value
 
 
 @pytest.fixture
-def session_id(scenario):
-    return scenario.dsh.create_session()
+def rust_paired_device(rust_scenario, request):
+    if request.node.get_closest_marker("capture_delivery_replay") is None:
+        yield rust_scenario.pair()
+        return
+
+    from native_delivery_receipt_helpers import DeliveryReplay
+
+    replay = DeliveryReplay(rust_scenario.host)
+    rust_scenario.delivery_replay = replay
+    try:
+        invitation = replay.proxy.route(rust_scenario.create_invitation()["pairingUri"])
+        yield rust_scenario.pair(invitation=invitation)
+    finally:
+        replay.proxy.close()
 
 
 @pytest.fixture
-def pending_approval(scenario, session_id):
-    return scenario.dsh.request_approval(session_id)
+def rust_session_id(rust_scenario, rust_paired_device):
+    receipt = rust_paired_device.call(
+        "session", "create", "--host", rust_scenario.host
+    )["lifecycle_receipt"]
+    assert receipt["disposition"] == "READY"
+    return receipt["session_id"]

@@ -1,56 +1,47 @@
-"""QMQ-08: same-named sessions on two Hosts never leak another Host's model or queue."""
+"""QMQ-08: same-named sessions on two Hosts never leak another Host's state."""
 
 import pytest
 
-from native_environment import NativeScenario
+from native_creation_helpers import second_native_host, shared_session_alias
 
 pytestmark = pytest.mark.__getattr__("native-dsh")
 
 
-def test_same_named_sessions_use_scoped_model_queue_and_question_reads(scenario, paired_device):
+@pytest.mark.source_question_probe
+def test_same_named_sessions_use_scoped_model_queue_and_question_reads(rust_scenario, rust_paired_device):
     """Explicit reads stay with their selected Host and implicit reads use the default."""
-    directory = scenario.directory / "qmq-second-native"
-    directory.mkdir()
-    other = NativeScenario(directory, scenario.schema)
-    other.host = "host-integration-2"
-    other.http_port = 3111
-    other.env = scenario.env.copy()
-    try:
-        other.start_native()
-        invitation = other.create_invitation()
-        paired_device.pair(invitation["pairingUri"])
-        assert scenario.request("test-enable-create")["enabled"]
-        assert other.request("test-enable-create")["enabled"]
-        assert scenario.request("test-enable-gx")["enabled"]
-        assert other.request("test-enable-gx")["enabled"]
-        shared = "qmq-shared-session"
-        assert paired_device.call("session", "create", "--host", scenario.host, "--session-id", shared)["lifecycle_receipt"]["session_id"] == shared
-        assert paired_device.call("session", "create", "--host", other.host, "--session-id", shared)["lifecycle_receipt"]["session_id"] == shared
+    scenario, device = rust_scenario, rust_paired_device
+    native = "qmq-shared-session"
+    with second_native_host(scenario, "qmq-second-native") as other:
+        other.pair_device(device, other.create_invitation()["pairingUri"])
+        shared = shared_session_alias(scenario, other, device, native)
+        assert device.call("status")["default_host"] == other.host
 
-        assert paired_device.call("status")["default_host"] == other.host
+        catalog = scenario.request("model.list")["groups"]
+        group = next(group for group in catalog if len(group["models"]) >= 2)
+        selections = [model["id"] for model in group["models"][:2]]
+        for host, model in zip((scenario, other), selections, strict=True):
+            applied = host.request("model.select", session_id=native, provider=group["id"], model=model)
+            assert applied["selected"]["model"] == model
+            selected = device.call("session", "model", "get", shared, "--host", host.host)
+            assert selected["next"]["model"] == model
+        assert device.call("session", "model", "get", shared)["next"]["model"] == selections[1]
 
-        # Each explicitly routed read observes only its own Host.
-        first_catalog = scenario.request("model-catalog")
-        second_catalog = other.request("model-catalog")
-        first_group = first_catalog["groups"][0]
-        second_group = second_catalog["groups"][0]
-        assert len(first_group["models"]) >= 2 and len(second_group["models"]) >= 2
-        first_selection = {"provider": first_group["id"], "model": first_group["models"][0]["id"]}
-        second_selection = {"provider": second_group["id"], "model": second_group["models"][1]["id"]}
-        scenario.request("model-select-local", sessionId=shared, selection=first_selection)
-        other.request("model-select-local", sessionId=shared, selection=second_selection)
-        first_model = paired_device.call("session", "model", "get", "--host", scenario.host, "--session", shared)
-        second_model = paired_device.call("session", "model", "get", "--host", other.host, "--session", shared)
-        assert first_model["next"]["model"] == first_selection["model"]
-        assert second_model["next"]["model"] == second_selection["model"]
-        assert first_model["next"]["model"] != second_model["next"]["model"]
-        default_model = paired_device.call("session", "model", "get", "--session", shared)
-        assert default_model["next"]["model"] == second_model["next"]["model"]
-        # Queue and question reads with an explicit Host answer for that Host only.
-        for host in (scenario.host, other.host):
-            queue = paired_device.call("session", "queue", "list", "--host", host, "--session", shared)
-            assert queue["session_id"] == shared
-            assert isinstance(queue["items"], list)
-            assert isinstance(paired_device.call("session", "question", "list", "--host", host, "--session", shared)["batches"], list)
-    finally:
-        other.close()
+        try:
+            prompts = [{"id": "q1", "question": "Fixture", "options": [{"label": "Yes"}]}]
+            scenario.start_question(device, shared, prompts, host=scenario.host)
+            other.model.plan(hold=True)
+            device.send_confirmed(shared, "synthetic second Host run", delivery="start-if-idle", host=other.host)
+            assert other.model.started.wait(timeout=15)
+            queued = device.send_confirmed(shared, "synthetic second Host inbox", delivery="enqueue-after-run", host=other.host)
+            first_queue = device.call("session", "queue", "list", shared, "--host", scenario.host)
+            second_queue = device.call("session", "queue", "list", shared, "--host", other.host)
+            assert first_queue["session_id"] == second_queue["session_id"] == shared
+            assert first_queue["items"] == []
+            assert [item["delivery_id"] for item in second_queue["items"]] == [queued["delivery_id"]]
+            pending, = device.call("session", "question", "list", shared, "--host", scenario.host)["batches"]
+            assert pending["answerable"] and pending["questions"][0]["id"] == "q1"
+            assert device.call("session", "question", "list", shared, "--host", other.host)["batches"] == []
+        finally:
+            scenario.model.release.set()
+            other.model.release.set()

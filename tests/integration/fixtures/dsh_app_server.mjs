@@ -2,10 +2,12 @@
 import assert from 'node:assert/strict'
 import { createHash } from 'node:crypto'
 import { once } from 'node:events'
-import { lstat, readdir } from 'node:fs/promises'
+import { readFileSync } from 'node:fs'
+import { lstat, readdir, realpath, writeFile } from 'node:fs/promises'
 import net from 'node:net'
 import { resolve } from 'node:path'
 import { createInterface } from 'node:readline'
+import { setTimeout as delay } from 'node:timers/promises'
 import { pathToFileURL } from 'node:url'
 
 export async function connectAppServer(endpoint) {
@@ -13,7 +15,8 @@ export async function connectAppServer(endpoint) {
   socket.setTimeout(10_000, () => socket.destroy())
   try {
     await once(socket, 'connect')
-    const lines = createInterface({ input: socket })[Symbol.asyncIterator]()
+    const reader = createInterface({ input: socket })
+    const lines = reader[Symbol.asyncIterator]()
     let nextId = 0
     const received = []
     async function frameFor(criteria) {
@@ -29,19 +32,29 @@ export async function connectAppServer(endpoint) {
       throw new Error('DSH App Server closed during a fixture assertion')
     }
     return {
-      async request(method, params = {}) {
+      beginRequest(method, params = {}) {
         const id = ++nextId
         socket.write(JSON.stringify({ jsonrpc: '2.0', id, method, params }) + '\n')
-        const frame = await frameFor(value => value.id === id)
-        if (frame.error) {
-          throw Object.assign(new Error(`${method} failed (${frame.error.code})`), { code: frame.error.code })
+        return async () => {
+          const frame = await frameFor(value => value.id === id)
+          if (frame.error) {
+            throw Object.assign(new Error(`${method} failed (${frame.error.code})`), { code: frame.error.code })
+          }
+          return frame.result
         }
-        return frame.result
+      },
+      request(method, params) {
+        return this.beginRequest(method, params)()
       },
       async notification(method, predicate) {
         return (await frameFor(value => value.method === method && predicate(value.params))).params
       },
-      close() { socket.destroy() },
+      close() {
+        // A local socket destroy need not emit `end` on the input. Close the
+        // reader explicitly so a cancelled fixture request wakes immediately.
+        reader.close()
+        socket.destroy()
+      },
     }
   } catch (error) {
     socket.destroy()
@@ -77,12 +90,12 @@ export async function liveProfiles(directory, profile) {
       assert.ok(Array.isArray(identity.capabilities))
       if (identity.profile !== profile) continue
       if (process.env.DSH_HOME) {
-        assert.equal(resolve(identity.dsh_home), resolve(process.env.DSH_HOME))
+        assert.equal(identity.dsh_home, await realpath(process.env.DSH_HOME))
       }
       const ping = await client.request('ping')
       assert.equal(ping.ok, true)
       assert.equal(ping.incarnation_id, identity.incarnation_id)
-      const inventory = await client.request('session.list', { limit: 1 })
+      const inventory = await client.request('session.list', { limit: 1, summary_only: true })
       assert.ok(Array.isArray(inventory.items))
       assert.equal(typeof inventory.complete, 'boolean')
       results.push({ endpoint, profile_id: identity.profile_id, incarnation_id: identity.incarnation_id })
@@ -186,12 +199,231 @@ async function exercise(endpoint, cwd) {
   }
 }
 
+async function createPreferred(endpoint, preferredSessionId, clientCount) {
+  assert.ok(clientCount === 1 || clientCount === 2)
+  const clients = []
+  try {
+    for (let index = 0; index < clientCount; index++) {
+      clients.push(await connectAppServer(endpoint))
+    }
+    const identities = await Promise.all(clients.map(initialize))
+    const sessionIds = await Promise.all(clients.map(async (client, index) => {
+      const result = await client.request('session.create', {
+        preferred_session_id: preferredSessionId,
+        expected_incarnation_id: identities[index].incarnation_id,
+      })
+      return result.session_id
+    }))
+    const { state } = await clients[0].request('session.state', { session_id: preferredSessionId })
+    assert.equal(state.running, false)
+    const [{ profile_id, incarnation_id }] = identities
+    return { profile_id, incarnation_id, session_ids: sessionIds }
+  } finally {
+    for (const client of clients) client.close()
+  }
+}
+
+async function readAttachment(client, { session_id, attachment_ref, chunk_bytes = 7 }) {
+  const { handle, size, media_type } = await client.request('attachment.open', { session_id, attachment_ref })
+  const hash = createHash('sha256')
+  let offset = 0
+  let chunks = 0
+  try {
+    for (;;) {
+      const chunk = await client.request('attachment.pull', { handle, offset, max_bytes: chunk_bytes })
+      assert.equal(chunk.offset, offset)
+      const bytes = Buffer.from(chunk.data_base64, 'base64')
+      assert.equal(bytes.length, chunk.length)
+      assert.ok(bytes.length <= chunk_bytes)
+      hash.update(bytes)
+      offset += bytes.length
+      if (bytes.length > 0) chunks++
+      if (chunk.final) {
+        const digest = hash.digest('hex')
+        assert.equal(chunk.total_size, size)
+        assert.equal(offset, size)
+        assert.equal(chunk.sha256_hex, digest)
+        return { bytes: offset, media_type, chunks, digest }
+      }
+      assert.ok(bytes.length > 0 && offset <= size)
+    }
+  } finally {
+    await client.request('attachment.close', { handle })
+  }
+}
+
+async function sourceTurns(client, { session_id, turns, label }) {
+  assert.ok(Number.isInteger(turns) && turns > 0 && turns <= 520)
+  for (let turn = 0; turn < turns; turn++) {
+    const receipt = await client.request('session.send', {
+      session_id, request_id: `fixture-${label}-${turn}`, content: `${label} ${turn}`,
+    })
+    assert.equal(receipt.outcome, 'accepted')
+    const settled = await client.request('session.wait', { session_id, timeout_ms: 9_000, limit: 1 })
+    assert.equal(settled.reason, 'idle')
+    assert.equal(settled.state.running, false)
+  }
+  return { turns }
+}
+
+async function historyFacts(client, { session_id, limit, through_seq, pages = 1 }) {
+  assert.ok(Number.isInteger(pages) && pages > 0 && pages <= 100)
+  let head = through_seq
+  let cursor
+  let records = 0
+  let oldest = null
+  let newest = null
+  let max_page_bytes = 0
+  let staged_bytes = 0
+  let count = 0
+  for (; count < pages; count++) {
+    const params = { session_id, limit, through_seq: head, cursor }
+    const page = await client.request('session.history', params)
+    head ??= page.head_seq
+    assert.equal(page.head_seq, head)
+    const events = page.events
+    if (events.length) {
+      assert.ok(events.every((event, index) => index === 0 || event.seq === events[index - 1].seq + 1))
+      assert.ok(oldest === null || events.at(-1).seq === oldest - 1)
+      newest ??= events.at(-1).seq
+      oldest = events[0].seq
+      records += events.length
+    }
+    // The native limit counts surface messages. A page can also include
+    // intervening control events, so bound staging by encoded frame size.
+    const bytes = Buffer.byteLength(JSON.stringify(page))
+    assert.ok(bytes < 8 * 1024 * 1024)
+    staged_bytes += bytes
+    max_page_bytes = Math.max(max_page_bytes, bytes)
+    cursor = page.next_cursor
+    assert.equal(Boolean(cursor), page.has_more)
+    if (!page.has_more) break
+  }
+  return { head, records, oldest, newest, staged_bytes, max_page_bytes,
+    pages: Math.min(pages, count + 1), complete: !cursor }
+}
+
+async function cancelHistory(client, params) {
+  const counters = process.env.WHALEREIN_FIXTURE_SOURCE_COUNTERS
+  const observed = (entry) => readFileSync(counters, 'utf8').split('\n').includes(entry)
+  async function awaitEvent(entry) {
+    for (let retry = 0; !observed(entry); retry++) {
+      assert.ok(retry < 200, 'native history probe did not record its stage')
+      await delay(20)
+    }
+  }
+  const pending = client.beginRequest('session.history', params)
+  await awaitEvent('history-held')
+  client.close()
+  await assert.rejects(pending())
+  await awaitEvent('history-aborted')
+  return { aborted: true }
+}
+
+async function watchAssistantFacts(client, { session_id, ready }) {
+  const { watch_id } = await client.request('session.watch', { session_id })
+  await client.notification('session.event', value =>
+    value.watch_id === watch_id && value.event?.type === 'snapshot')
+  await writeFile(ready, '', { flag: 'wx', mode: 0o600 })
+  const frame = await client.notification('session.event', value =>
+    value.watch_id === watch_id && value.event?.event?.type === 'assistant/message')
+  const message = frame.event.event.data.message
+  const text = message.content.filter(part => part.type === 'text').map(part => part.text).join('')
+  return { bytes: Buffer.byteLength(text), sha256: createHash('sha256').update(text).digest('hex') }
+}
+
+async function bulkRequest(client, { target: method, params }) {
+  const chunkSize = 2 * 1024 * 1024
+  const bytes = Buffer.from(JSON.stringify(params))
+  let reply
+  if (bytes.length <= 4 * 1024 * 1024) {
+    reply = await client.request('bulk.exec', { method, params })
+  } else {
+    const { id } = await client.request('bulk.open', { method, size: bytes.length })
+    try {
+      for (let offset = 0; offset < bytes.length; offset += chunkSize) {
+        const chunk = bytes.subarray(offset, offset + chunkSize)
+        const progress = await client.request('bulk.write', { id, offset, data: chunk.toString('base64') })
+        assert.equal(progress.offset, offset + chunk.length)
+      }
+      reply = await client.request('bulk.exec', { id })
+    } finally {
+      await client.request('bulk.close', { id })
+    }
+  }
+  if (Object.hasOwn(reply, 'result')) return reply.result
+  const chunks = []
+  try {
+    for (let offset = 0; offset < reply.size; offset += chunkSize) {
+      const part = await client.request('bulk.read', { id: reply.id, offset })
+      const chunk = Buffer.from(part.data, 'base64')
+      assert.equal(chunk.length, Math.min(chunkSize, reply.size - offset))
+      chunks.push(chunk)
+    }
+    return JSON.parse(Buffer.concat(chunks).toString('utf8'))
+  } finally {
+    await client.request('bulk.close', { id: reply.id })
+  }
+}
+
+async function request(endpoint, method, params) {
+  const client = await connectAppServer(endpoint)
+  try {
+    const identity = await initialize(client)
+    if (method === 'fixture.bulk') return await bulkRequest(client, params)
+    if (method === 'fixture.identity') {
+      const { pid, dsh_version, server_version } = identity
+      return { pid, dsh_version, server_version }
+    }
+    if (method === 'fixture.watch-assistant-facts') return await watchAssistantFacts(client, params)
+    if (method === 'fixture.source-turns') return await sourceTurns(client, params)
+    if (method === 'fixture.history-facts') return await historyFacts(client, params)
+    if (method === 'fixture.cancel-history') return await cancelHistory(client, params)
+    if (method === 'fixture.read-attachment') return await readAttachment(client, params)
+    if (method === 'fixture.cancel-wait') {
+      const foreign = await connectAppServer(endpoint)
+      const { await_output: output, ...wait } = params
+      const target = { ...wait, expected_incarnation_id: identity.incarnation_id }
+      try {
+        await initialize(foreign)
+        const result = client.beginRequest('session.wait', { ...target, timeout_ms: 3_000 })
+        const isolated = await foreign.request('session.cancel_wait', target)
+        if (output) {
+          const marker = process.env.WHALEREIN_FIXTURE_WAIT_PROBE + '.output-entered'
+          for (let retry = 0;; retry++) {
+            if (await lstat(marker).catch(() => null)) break
+            assert.ok(retry < 100, 'native wait never entered output materialization')
+            await delay(20)
+          }
+        }
+        const own = await client.request('session.cancel_wait', target)
+        const aborted = await result().then(() => false, error => error.code === -32012)
+        return { isolated: isolated.outcome === 'not_pending', cancelled: own.outcome === 'cancelled', aborted }
+      } finally {
+        foreign.close()
+      }
+    }
+    return await client.request(method, { ...params, expected_incarnation_id: identity.incarnation_id })
+  } finally {
+    client.close()
+  }
+}
+
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
   try {
     const results = await liveProfiles(process.env.DSH_APP_SERVER_RUN_DIR, process.argv[2])
     if (process.argv[3] === 'exercise') {
       assert.equal(results.length, 1)
       await exercise(results[0].endpoint, process.argv[4])
+    } else if (process.argv[3] === 'create-preferred') {
+      assert.equal(results.length, 1)
+      const created = await createPreferred(results[0].endpoint, process.argv[4], Number(process.argv[5]))
+      process.stdout.write(JSON.stringify(created) + '\n')
+    } else if (process.argv[3] === 'request') {
+      assert.equal(results.length, 1)
+      const { method, params } = JSON.parse(readFileSync(0, 'utf8'))
+      const result = await request(results[0].endpoint, method, params)
+      process.stdout.write(JSON.stringify(result) + '\n')
     } else if (results.length !== Number(process.argv[3])) {
       process.exitCode = 1
     } else {

@@ -5,12 +5,11 @@ import urllib.request
 
 import pytest
 from environment import wait
+from fixture_outcomes import FixtureOutcomeError
+from journey_helpers import rewrite_config
 from tls_environment import TLS_DIR, TlsBroker, ca_bundle, certificate
 
 pytestmark = pytest.mark.transport
-
-BROKER_TLS = "mqtts://127.0.0.1:8883"
-
 
 def _log(process):
     try:
@@ -85,21 +84,23 @@ def _restart_plugin(scenario):
 @pytest.mark.description(
     "A real TLS broker with a trusted CA carries pairing, session creation, send and tail end to end."
 )
-def test_tls_transport_carries_pairing_and_messages(scenario, paired_device):
+def test_tls_transport_carries_pairing_and_messages(rust_scenario, rust_paired_device):
     """The production TLS handshake path must work for the full product chain."""
+    scenario, paired_device = rust_scenario, rust_paired_device
     assert paired_device.call('host', 'list')["hosts"][0]["online"] is True
     session = paired_device.call('session', 'create', "--host", scenario.host)
     identity = session["lifecycle_receipt"]["session_id"]
     assert session["status"] == "succeeded"
-    # Establish the committed cut before attaching: snapshot history is not
-    # replayed as new output (STREAM-01). The live turn then crosses the TLS
-    # MQTT session that the CLI/Core opens for tail.
-    paired_device.observe_history(identity)
-    watch = paired_device.start_watch('session', 'watch', identity, "--timeout", "30")
+    # The same watch must prove its baseline before the send and then carry
+    # the committed messages. A separate short-lived watch can race teardown.
+    native_id = scenario.only_native_session()
+    watch = paired_device.start_watch("session", "watch", identity, "--timeout", "60")
     try:
-        watch.wait(lambda value: _event(value).get("type") == "reset", timeout=20)
-        paired_device.send_confirmed(identity, "tls fixture message")
-        watch.wait(lambda value: _event(value).get("type") == "message", timeout=25)
+        watch.wait_for_baseline(identity, host=scenario.host)
+        scenario.model.plan()
+        paired_device.send_confirmed(identity, "tls fixture message", delivery="start-if-idle")
+        assert len(scenario.wait_for_assistant(native_id)) == 1
+        watch.wait(lambda value: "ASSISTANT" in _message_roles([value]), timeout=25)
     finally:
         watch.close()
     roles = _message_roles(watch.values)
@@ -109,10 +110,9 @@ def test_tls_transport_carries_pairing_and_messages(scenario, paired_device):
 @pytest.mark.description(
     "An expired broker certificate keeps Access unready and logs a TLS verification failure instead of reporting hosts offline."
 )
-def test_expired_broker_certificate_fails_closed(scenario):
+def test_expired_broker_certificate_fails_closed(access_scenario):
     """A stale certificate is a transport trust failure, not host presence."""
-    scenario.access.close()
-    scenario.plugin.close()
+    scenario = access_scenario
     tls = TlsBroker(scenario.directory / "tls-expired", cert="expired")
     scenario.configure_tls(tls.cert["ca"])
     _enable_access_logs(scenario)
@@ -130,10 +130,9 @@ def test_expired_broker_certificate_fails_closed(scenario):
 @pytest.mark.description(
     "A broker certificate for another host name is rejected even when its CA is trusted."
 )
-def test_wrong_hostname_certificate_fails_closed(scenario):
+def test_wrong_hostname_certificate_fails_closed(access_scenario):
     """Certificate identity must match the dialed broker name."""
-    scenario.access.close()
-    scenario.plugin.close()
+    scenario = access_scenario
     tls = TlsBroker(scenario.directory / "tls-wrong-host", cert="wrong-host")
     scenario.configure_tls(tls.cert["ca"])
     _enable_access_logs(scenario)
@@ -152,10 +151,9 @@ def test_wrong_hostname_certificate_fails_closed(scenario):
 @pytest.mark.description(
     "A self-signed broker certificate is rejected when only the test CA is trusted."
 )
-def test_self_signed_certificate_fails_closed(scenario):
+def test_self_signed_certificate_fails_closed(access_scenario):
     """An untrusted chain must never be accepted silently."""
-    scenario.access.close()
-    scenario.plugin.close()
+    scenario = access_scenario
     tls = TlsBroker(scenario.directory / "tls-self-signed", cert="self-signed")
     scenario.configure_tls(tls.cert["ca"])
     _enable_access_logs(scenario)
@@ -163,7 +161,7 @@ def test_self_signed_certificate_fails_closed(scenario):
     try:
         scenario.start_access_process()
         log = _wait_for_log(scenario.access, "certificate").lower()
-        assert "unknown authority" in log, log
+        assert "unknown authority" in log, "Access did not identify the untrusted CA"
         assert not _ready(), "Access reported ready for an untrusted certificate"
     finally:
         scenario.access.close()
@@ -175,16 +173,20 @@ def test_self_signed_certificate_fails_closed(scenario):
     "Rotating the broker leaf, then its CA, keeps grants: untrusted rotations fail closed and trusting the new CA reconnects without re-pairing."
 )
 def test_certificate_rotation_fails_closed_then_recovers_without_repairing(
-    scenario, paired_device
+    rust_scenario, rust_paired_device
 ):
     """A rotation is a trust-store event, never a re-pairing event."""
+    scenario, paired_device = rust_scenario, rust_paired_device
     assert paired_device.call('host', 'list')["hosts"][0]["online"] is True
     session = paired_device.call('session', 'create', "--host", scenario.host)
     identity = session["lifecycle_receipt"]["session_id"]
     # STREAM-01: synchronize before the sends so the post-rotation observer reads
     # them as new output instead of suppressed snapshot history.
     paired_device.observe_history(identity)
-    paired_device.send(identity, "before rotation")
+    native_id = scenario.only_native_session()
+    scenario.model.plan()
+    paired_device.send_confirmed(identity, "before rotation", delivery="start-if-idle")
+    scenario.wait_for_assistant(native_id)
     # Steps 2 and 4 prove an untrusted rotation fails closed by asserting the
     # logged x509 reason, so this Access session must emit warnings.
     _enable_access_logs(scenario)
@@ -215,19 +217,21 @@ def test_certificate_rotation_fails_closed_then_recovers_without_repairing(
         deadline = _time.monotonic() + 150
         while True:
             try:
-                paired_device.call("session", "queue", "list", "--session", identity)
+                paired_device.call("session", "queue", "list", identity)
                 break
-            except AssertionError:
-                if _time.monotonic() >= deadline:
+            except FixtureOutcomeError as error:
+                retryable = {"host_offline", "timeout", "unavailable", "unknown"}
+                if error.outcome not in retryable or _time.monotonic() >= deadline:
                     raise
                 _time.sleep(2)
-        paired_device.send_confirmed(identity, "after leaf rotation")
+        paired_device.send_confirmed(identity, "after leaf rotation", delivery="start-if-idle")
+        scenario.wait_for_assistant(native_id, count=2)
 
         # 2. New authority that Access does not trust: fail closed, not offline.
         rotated_leaf.close()
         rotated_ca.start()
         log = _wait_for_log(scenario.access, "certificate").lower()
-        assert "unknown authority" in log, log
+        assert "unknown authority" in log, "Access did not identify the untrusted CA"
         assert not _ready(), "Access trusted a broker certificate from an unknown CA"
 
         # 3. Trust the new authority (keep the old one): reconnect without
@@ -247,10 +251,10 @@ def test_certificate_rotation_fails_closed_then_recovers_without_repairing(
             'session', 'watch', identity, "--timeout", "30"
         )
         try:
-            watch.wait(lambda value: _event(value).get("type") == "reset", timeout=20)
-            paired_device.send_confirmed(identity, "after CA rotation")
+            watch.wait_for_baseline(identity, host=scenario.host)
+            paired_device.send_confirmed(identity, "after CA rotation", delivery="start-if-idle")
             watch.wait(
-                lambda value: _event(value).get("type") == "message", timeout=25
+                lambda value: "ASSISTANT" in _message_roles([value]), timeout=25
             )
         finally:
             watch.close()
@@ -265,7 +269,7 @@ def test_certificate_rotation_fails_closed_then_recovers_without_repairing(
         old_leaf.start()
         try:
             log = _wait_for_log(scenario.access, "certificate").lower()
-            assert "unknown authority" in log, log
+            assert "unknown authority" in log, "Access did not identify the untrusted CA"
             assert not _ready(), "Access accepted a certificate from the removed CA"
         finally:
             old_leaf.close()
@@ -299,20 +303,20 @@ def test_certificate_rotation_fails_closed_then_recovers_without_repairing(
         ),
     ],
 )
-def test_cli_rejects_untrusted_broker_identity(scenario, paired_device, kind):
+def test_cli_rejects_untrusted_broker_identity(rust_scenario, rust_paired_device, kind):
     """The client side of the handshake must fail explicitly, not as offline."""
+    scenario, paired_device = rust_scenario, rust_paired_device
     bad = TlsBroker(scenario.directory / f"tls-client-{kind}", cert=kind, port=8884)
     bad.start()
     try:
         session = paired_device.call('session', 'create', "--host", scenario.host)
         identity = session["lifecycle_receipt"]["session_id"]
+        # The selected Standalone profile resolves trust from its TOML and its
+        # paired broker endpoint from regional state.
+        paired_device.configure_tls(certificate(kind)["ca"])
+        rewrite_config(paired_device, lambda config: config.update(mqtt_url=bad.url))
         code, values = paired_device.invoke(
-            'session', 'watch', identity, "--timeout", "3",
-            success=False,
-            env={
-                "WHALEREIN_CA_FILE": str(certificate(kind)["ca"]),
-                "WHALEREIN_MQTT_URL": bad.url,
-            },
+            "session", "queue", "list", identity, success=False,
         )
         assert code != 0
         error = values[-1]["error"]["code"]
@@ -333,25 +337,13 @@ def test_cli_rejects_untrusted_broker_identity(scenario, paired_device, kind):
 @pytest.mark.description(
     "The CLI/Core MQTT client with an unreadable CA path fails explicitly with invalid_configuration instead of silently trusting system roots or reporting the host offline."
 )
-def test_cli_missing_ca_file_fails_explicitly(scenario, paired_device):
+def test_cli_missing_ca_file_fails_explicitly(rust_scenario, rust_paired_device):
+    scenario, paired_device = rust_scenario, rust_paired_device
     session = paired_device.call('session', 'create', "--host", scenario.host)
     identity = session["lifecycle_receipt"]["session_id"]
+    paired_device.configure_tls(scenario.directory / "missing-ca.pem")
     code, values = paired_device.invoke(
-        'session', 'watch', identity, "--timeout", "3",
-        success=False,
-        env={
-            "WHALEREIN_CA_FILE": str(scenario.directory / "missing-ca.pem"),
-            "WHALEREIN_MQTT_URL": BROKER_TLS,
-        },
+        "session", "watch", identity, "--timeout", "3", success=False,
     )
     assert code != 0
-    error = values[-1]["error"]["code"]
-    assert error != "host_offline", "TLS failure was reported as an offline host"
-    assert error in (
-        "invalid_configuration",
-        "unavailable",
-        "security_error",
-        "internal",
-        "timeout",
-        "protocol_version_incompatible",
-    ), error
+    assert values[-1]["error"]["code"] == "invalid_configuration"

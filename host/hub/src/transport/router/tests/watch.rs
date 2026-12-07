@@ -107,8 +107,8 @@ async fn a_channel_close_releases_its_watch() {
     .await;
     assert_eq!(
         check.error_code,
-        whalerein_proto::ErrorCode::NotFound as i32,
-        "the closed channel must not advertise a dead watch"
+        whalerein_proto::ErrorCode::Expired as i32,
+        "a missing observation on a visible session requires reattachment"
     );
 
     // No Hub restart: the reconnected channel can open a replacement watch.
@@ -445,6 +445,8 @@ async fn watch_events_are_sealed_for_the_device_channel() {
         receiver,
         cancel_rx,
         super::super::WatchContext {
+            #[cfg(feature = "test-support")]
+            fixture_watch_drops: Arc::default(),
             registry: Arc::new(crate::runtime::channel::ChannelRegistry::new()),
             outbox: super::super::Outbox {
                 sender,
@@ -466,6 +468,8 @@ async fn watch_events_are_sealed_for_the_device_channel() {
             session: session.clone(),
             from: None,
             messages: vec![crate::HistoryMessage {
+                origin_attempt: None,
+                authored_at_unix_ms: 0,
                 message_id: "m1".into(),
                 role: "assistant".into(),
                 text: "streamed".into(),
@@ -509,6 +513,7 @@ async fn watch_events_are_sealed_for_the_device_channel() {
     assert_eq!(batch.projection_id, "whalerein/hub/v1");
     let message = batch.changes[0].message.as_ref().unwrap();
     assert_eq!(message.role, whalerein_proto::MessageRole::Assistant as i32);
+    assert_eq!(message.blocks[0].block_id, "text-0");
     assert!(matches!(
         message.blocks[0].content,
         Some(whalerein_proto::content_block::Content::Text(_))
@@ -637,6 +642,23 @@ async fn version_checks_follow_the_active_watch() {
     let before = query_host(&router, &mut device, "q-v-none", check()).await;
     assert_eq!(
         before.error_code,
+        whalerein_proto::ErrorCode::Expired as i32
+    );
+    let unknown = query_host(
+        &router,
+        &mut device,
+        "q-v-unknown",
+        RequestPayload {
+            payload: Some(request_payload::Payload::CheckVersions(
+                whalerein_proto::CheckVersions {
+                    session_id: crate::PublicSessionId::generate().as_str().to_owned(),
+                },
+            )),
+        },
+    )
+    .await;
+    assert_eq!(
+        unknown.error_code,
         whalerein_proto::ErrorCode::NotFound as i32
     );
 
@@ -668,4 +690,26 @@ async fn version_checks_follow_the_active_watch() {
     assert_eq!(first.watch_id, ready.watch_id);
     assert_eq!(first.projection_id, "whalerein/hub/v1");
     assert!(!first.live_epoch.is_empty());
+}
+
+#[cfg(feature = "test-support")]
+#[tokio::test]
+async fn injected_watch_loss_consumes_only_the_armed_frame_and_session() {
+    let (_, router, _) = fixture().await;
+    router.fixture_drop_assistant_history("watched".into());
+    router.fixture_drop_live_delta("watched".into());
+
+    assert!(!router.fixture_watch_drops.history.consume("sibling"));
+    assert!(!router.fixture_watch_drops.delta.consume("sibling"));
+    assert_eq!(router.fixture_dropped_assistant_history(), 0);
+    assert_eq!(router.fixture_dropped_live_deltas(), 0);
+
+    assert!(router.fixture_watch_drops.history.consume("watched"));
+    assert_eq!(router.fixture_dropped_assistant_history(), 1);
+    assert_eq!(router.fixture_dropped_live_deltas(), 0);
+    assert!(!router.fixture_watch_drops.history.consume("watched"));
+
+    assert!(router.fixture_watch_drops.delta.consume("watched"));
+    assert_eq!(router.fixture_dropped_live_deltas(), 1);
+    assert!(!router.fixture_watch_drops.delta.consume("watched"));
 }

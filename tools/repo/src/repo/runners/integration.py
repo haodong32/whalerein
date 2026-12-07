@@ -16,7 +16,6 @@ from uuid import uuid4
 from ..errors import RepoError
 from ..integration_targets import (
     collection_paths,
-    select_leaves,
     selected_artifacts,
     validate_inventory,
 )
@@ -459,6 +458,8 @@ def _expected_paths(artifacts):
         "wait-driver": ["target/debug/examples/wait_concurrency_driver"],
         "broker-tests": [".verification/bin/broker-tests"],
         "server-tests": [".verification/bin/server-tests"],
+        "dsh-host": ["target/debug/examples/relay_host"],
+        "identity-host": ["target/debug/examples/identity_transport"],
         "storage-tests": [
             path
             for package in ("store", "store-support", "server", "external")
@@ -640,9 +641,8 @@ def run_platform(context, runner, request, paths):
     target = request.group or "integration"
     with context.phase("scope"):
         validate_inventory(context.sources["public"].root)
-    image, workspace = prepare(
-        context, runner, selected_artifacts(target), native="native-dsh" in select_leaves(target)
-    )
+    artifacts = selected_artifacts(target)
+    image, workspace = prepare(context, runner, artifacts, native="dsh-host" in artifacts)
     export_root = context.run_directory / "container"
     with context.phase("collection"):
         listing = export_root / "collection"

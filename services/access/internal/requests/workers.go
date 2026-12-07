@@ -505,10 +505,12 @@ func (s *Service) Run(ctx context.Context) error {
 		case <-ctx.Done():
 			return nil
 		case <-ticker.C:
+			// A retry and lease expiry can become due together. Retire the
+			// elapsed lease first so its queued command is not sent again.
+			s.SweepClientLeases(ctx)
 			if err := s.ForwardDue(ctx); err != nil && ctx.Err() == nil {
 				s.logger.Warn("forward loop failed", "error", err.Error())
 			}
-			s.SweepClientLeases(ctx)
 		}
 	}
 }

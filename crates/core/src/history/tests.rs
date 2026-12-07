@@ -59,6 +59,55 @@ fn reverse_page_must_attest_the_watch_projection_and_cut() {
 }
 
 #[tokio::test]
+async fn watch_cut_keeps_the_observation_byte_budget() {
+    let (_directory, core, access) = paired().await;
+    let (projection, cut) = {
+        let mut host = access.host.lock().unwrap();
+        host.history_messages = vec![history_message("large", &"w".repeat(80_000))];
+        (host.history_projection.clone(), host.history_cut.clone())
+    };
+    let request = HistoryPageRequest::new(key(&core));
+    let (page, _) = core
+        .history_page_at(&request, &projection, &cut)
+        .await
+        .unwrap();
+    assert_eq!(page.messages.len(), 1);
+    assert_eq!(
+        access.host.lock().unwrap().history_request_bytes,
+        [request.max_bytes],
+    );
+}
+
+#[tokio::test]
+async fn explicit_cache_history_reads_a_watch_window_without_an_older_continuation() {
+    let (_directory, core, access) = paired().await;
+    let (projection, cut) = {
+        let mut host = access.host.lock().unwrap();
+        host.history_messages = vec![
+            history_message("older", "one"),
+            history_message("recent", "two"),
+        ];
+        (host.history_projection.clone(), host.history_cut.clone())
+    };
+    let mut request = HistoryPageRequest::new(key(&core));
+    request.max_messages = 1;
+    let (_, recent) = core
+        .history_page_at(&request, &projection, &cut)
+        .await
+        .unwrap();
+    assert!(!recent.complete);
+    core.cache()
+        .unwrap()
+        .store_recent_history(&request.session, &recent)
+        .unwrap();
+    let page = core.history_page(&request.cache()).await.unwrap();
+    assert_eq!(page.source, HistorySource::Cache);
+    assert_eq!(page.projection, projection);
+    assert!(!page.complete && page.continuation.is_none());
+    assert_eq!(page.messages[0].message_id, "recent");
+}
+
+#[tokio::test]
 async fn latest_first_pages_walk_older_history_without_gaps_and_stay_chronological() {
     let (_directory, core, access) = paired().await;
     {

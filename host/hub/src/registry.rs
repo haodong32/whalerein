@@ -486,6 +486,7 @@ mod tests {
             _limit: usize,
         ) -> Result<HistoryPage, crate::adapter::AdapterError> {
             Ok(HistoryPage {
+                head_cursor: None,
                 messages: Vec::new(),
                 next_cursor: None,
                 complete: true,

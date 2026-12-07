@@ -45,11 +45,13 @@ impl Initialize {
             ("session.create", CreateSession),
             ("session.history", ReadHistory),
             ("session.state", ReadState),
+            ("session.wait_ids", Wait),
             ("session.watch", Watch),
             ("session.send", Send),
             ("session.cancel", Interrupt),
             ("session.fork", Fork),
             ("model.list", ListModels),
+            ("model.read", ReadModel),
             ("model.select", SetModel),
             ("approval.decide", Approve),
             ("question.answer", AnswerQuestion),
@@ -95,6 +97,7 @@ pub(crate) struct RpcError {
 #[derive(Debug, Deserialize)]
 pub(crate) struct HistoryResult {
     pub events: Vec<WireSessionEvent>,
+    pub head_seq: Option<i64>,
     pub next_cursor: Option<String>,
     pub has_more: bool,
 }
@@ -114,12 +117,18 @@ pub(crate) struct ApprovalItem {
 
 #[derive(Clone, Debug, Deserialize)]
 pub(crate) struct QuestionItem {
+    pub source_epoch: Option<String>,
+    pub answerable: Option<bool>,
     pub question_id: String,
     pub session_id: String,
     pub guard: String,
     pub version: i64,
+    #[serde(default)]
+    pub state: String,
     pub expires_at_unix_ms: Option<i64>,
-    pub questions: Vec<WireQuestionItem>,
+    #[serde(default)]
+    pub questions: Vec<whalerein_hub::question::NativeQuestionItem>,
+    pub content: Option<whalerein_hub::question::NativeQuestionContent>,
 }
 
 #[derive(Clone, Debug, Deserialize)]
@@ -151,6 +160,10 @@ pub struct WireSessionList {
 pub struct WireSessionEvent {
     #[serde(rename = "type")]
     pub kind: String,
+    // DSH journals use `time` for the append timestamp. Keep reading
+    // records from connectors that emitted the earlier field spelling.
+    #[serde(default, rename = "time", alias = "createdAt")]
+    pub created_at_unix_ms: i64,
     #[serde(default)]
     pub seq: i64,
     #[serde(default)]
@@ -165,6 +178,21 @@ pub struct WireSessionState {
     pub running: bool,
     #[serde(rename = "turnId", default)]
     pub turn_id: Option<String>,
+}
+
+#[derive(Deserialize)]
+pub(crate) struct WireWaitState {
+    pub active: bool,
+    pub running: bool,
+    pub queue: Option<serde::de::IgnoredAny>,
+    #[serde(rename = "pendingInput", default)]
+    pub pending_input: Vec<String>,
+}
+
+#[derive(Deserialize)]
+pub(crate) struct WireWaitResult {
+    pub state: WireWaitState,
+    pub reason: String,
 }
 
 #[derive(Clone, Debug, Deserialize)]
@@ -182,6 +210,16 @@ pub struct WireQueuedItem {
 pub struct WireModelCatalog {
     #[serde(default)]
     pub groups: Vec<WireModelGroup>,
+    pub default_selection: Option<WireModelSelection>,
+    #[serde(default)]
+    pub failures: Vec<WireModelProviderFailure>,
+    pub effect_scope: Option<String>,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+pub struct WireModelProviderFailure {
+    pub id: String,
+    pub name: String,
 }
 
 #[derive(Clone, Debug, Deserialize)]
@@ -221,22 +259,4 @@ pub struct WireModelSelection {
     pub model: String,
     #[serde(alias = "reasoningEffort", default)]
     pub effort: Option<String>,
-}
-
-#[derive(Clone, Debug, Deserialize)]
-pub struct WireQuestionItem {
-    #[serde(default)]
-    pub id: String,
-    #[serde(default)]
-    pub question: String,
-    #[serde(default)]
-    pub options: Vec<WireQuestionOption>,
-    #[serde(rename = "multiSelect", default)]
-    pub multi_select: bool,
-}
-
-#[derive(Clone, Debug, Deserialize)]
-pub struct WireQuestionOption {
-    #[serde(default)]
-    pub label: String,
 }

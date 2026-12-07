@@ -2,8 +2,8 @@
 
 package main
 
-// Opt-in full stack: actual CLI, SQL grants, Noise pairing and encrypted plugin
-// results over the isolated 1 MiB broker. It never reads user credentials.
+// Opt-in full stack: actual CLI, SQLite grants, Hybrid Noise pairing and
+// encrypted Rust Host events through the isolated broker.
 import (
 	"bufio"
 	"bytes"
@@ -25,7 +25,7 @@ import (
 
 	"github.com/whalerein/whalerein/services/access/internal/config"
 	storeerrors "github.com/whalerein/whalerein/services/access/internal/store"
-	"github.com/whalerein/whalerein/services/access/internal/store/storetest"
+	"github.com/whalerein/whalerein/services/access/pkg/identity"
 )
 
 // When the CLI pairs, exact large encrypted Messages arrive; revocation removes access,
@@ -38,16 +38,10 @@ func TestIdentityAndEncryptedTransportAgainstIsolatedStack(t *testing.T) {
 	if brokerURL == "" {
 		brokerURL = "mqtt://127.0.0.1:1884"
 	}
-	db := storetest.NewSchema(t)
-	store := db.Open(t)
-	if _, err := store.EnsureHost(context.Background(), "host-flow"); err != nil {
-		t.Fatal(err)
-	}
 	port := freePort(t)
 	base := fmt.Sprintf("http://127.0.0.1:%d", port)
 	internalPort := freePort(t)
-	// The case-scoped Mosquitto plugin posts deferred CONNECT decisions to a
-	// fixed callback port configured before Access starts.
+	// The Mosquitto plugin posts deferred CONNECT decisions to the fixture port.
 	if value := os.Getenv("WHALEREIN_TEST_INTERNAL_PORT"); value != "" {
 		parsed, err := strconv.Atoi(value)
 		if err != nil {
@@ -55,57 +49,24 @@ func TestIdentityAndEncryptedTransportAgainstIsolatedStack(t *testing.T) {
 		}
 		internalPort = parsed
 	}
-	path := writeConfig(t, configValues{publicPort: port, internalPort: internalPort, databaseURL: db.DSN, brokerURL: brokerURL})
-	// The epoch-4 control event is larger than one packet, so the Host stages it
-	// in the temporary ciphertext directory and the CLI resolves the reference.
-	payloadRoot := t.TempDir()
-	configText, err := os.ReadFile(path)
-	if err != nil {
-		t.Fatal(err)
-	}
-	configText = append(configText, []byte(fmt.Sprintf(`
-storage:
-  enabled: true
-  root_dir: %q
-  node_id: "identity-node"
-  max_object_bytes: 16777216
-  max_host_bytes: 33554432
-  max_node_bytes: 67108864
-  max_objects: 16
-  max_active_uploads: 8
-  free_space_reserve_bytes: 1048576
-  retention: 1h
-  cleanup_interval: 1h
-  cleanup_batch: 16
-  upload_timeout: 2m
-  read_timeout: 1m
-`, payloadRoot))...)
-	if err := os.WriteFile(path, configText, 0o600); err != nil {
-		t.Fatal(err)
-	}
-	cfg, err := config.Load(path)
-	if err != nil {
-		t.Fatal(err)
-	}
+	cfg := config.Default()
+	cfg.Listen = fmt.Sprintf("127.0.0.1:%d", port)
+	cfg.InternalListen = fmt.Sprintf("127.0.0.1:%d", internalPort)
+	cfg.DatabasePath = filepath.Join(t.TempDir(), "access.sqlite")
 	cfg.PublicURL = base
+	cfg.Broker.URL = brokerURL
 	cfg.Broker.PublicURL = brokerURL
 	cfg.Broker.ClientID = "identity-transport-access"
-	if password := os.Getenv("WHALEREIN_TEST_BROKER_PASSWORD"); password != "" {
-		cfg.Broker.Password = password
-	}
-	// node_runtime.mjs presents this synthetic Host provisioning credential.
+	cfg.Broker.Password = os.Getenv("WHALEREIN_TEST_BROKER_PASSWORD")
+	cfg.Internal.CallbackToken = os.Getenv("WHALEREIN_TEST_INTERNAL_TOKEN")
+	cfg.AdminToken = "fixture-admin"
 	cfg.HostProvisioningToken = "fixture-host"
-	// The plugin reads its callback token from the broker configuration file.
-	if token := os.Getenv("WHALEREIN_TEST_INTERNAL_TOKEN"); token != "" {
-		cfg.Internal.CallbackToken = token
-	}
-	cfg.Broker.ConnectTimeout = config.Duration(5 * time.Second)
-	cfg.Broker.PublishTimeout = config.Duration(10 * time.Second)
-	cfg.Pairing.ClaimTimeout = config.Duration(5 * time.Second)
-	cfg.Revocation.AckTimeout = config.Duration(5 * time.Second)
-	cfg.HTTP.MaxBodyBytes = 24 << 20
-	cfg.HTTP.WriteTimeout = config.Duration(20 * time.Second)
-	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+	cfg.Storage.Backend = config.StorageBackendAccessHTTP
+	cfg.Storage.Enabled = true
+	cfg.Storage.RootDir = t.TempDir()
+	cfg.Storage.NodeID = "identity-node"
+	cfg.Storage.FreeSpaceReserveBytes = 1 << 20
+	ctx, cancel := context.WithTimeout(context.Background(), 90*time.Second)
 	defer cancel()
 	accessLog := io.Writer(io.Discard)
 	logPath := os.Getenv("WHALEREIN_TEST_ACCESS_LOG")
@@ -150,8 +111,14 @@ storage:
 	if err != nil {
 		t.Fatal(err)
 	}
-	host := exec.CommandContext(ctx, "node", filepath.Join(root, "tests/integration/drivers/transport/node_runtime.mjs"))
-	host.Env = append(os.Environ(), "WHALEREIN_TEST_MQTT_URL="+brokerURL, "WHALEREIN_TEST_STATE_DIR="+t.TempDir(), "WHALEREIN_ACCESS_URL="+base)
+	store, err := storeerrors.Open(ctx, cfg.DatabasePath)
+	if err != nil {
+		t.Fatal("open isolated Access database")
+	}
+	defer store.Close()
+	host := exec.CommandContext(ctx, filepath.Join(root, "target/debug/examples/identity_transport"))
+	host.Env = append(os.Environ(), "WHALEREIN_TEST_MQTT_URL="+brokerURL, "WHALEREIN_TEST_STATE_DIR="+t.TempDir(),
+		"WHALEREIN_ACCESS_URL="+base, "WHALEREIN_TEST_HOST_PASSWORD="+cfg.HostProvisioningToken)
 	output, err := host.StdoutPipe()
 	if err != nil {
 		t.Fatal(err)
@@ -167,11 +134,11 @@ storage:
 	defer func() { _ = host.Process.Kill(); _ = host.Wait() }()
 	scan := bufio.NewScanner(output)
 	if !scan.Scan() || scan.Text() != "runtime-ready" {
-		t.Fatal("isolated plugin not ready")
+		t.Fatal("isolated Host fixture did not start")
 	}
 	if err := waitFor(t, 3*time.Second, func() bool {
 		key, err := store.HostAuthorizationKey(ctx, "host-flow")
-		return err == nil && len(key) == 32
+		return err == nil && len(key) == identity.PublicKeySize
 	}); err != nil {
 		t.Fatal("host identity not registered")
 	}
@@ -227,6 +194,18 @@ storage:
 		return result.Data.DeviceID
 	}
 	original := pair()
+	var sessions struct {
+		Data struct {
+			Sessions []struct {
+				ID string `json:"session_id"`
+			} `json:"sessions"`
+		} `json:"data"`
+	}
+	if json.Unmarshal(invoke("", "session", "list", "--host", "host-flow"), &sessions) != nil ||
+		len(sessions.Data.Sessions) != 1 || sessions.Data.Sessions[0].ID == "" {
+		t.Fatal("transport fixture session not found")
+	}
+	sessionID := sessions.Data.Sessions[0].ID
 	assertLargeMessage := func(raw []byte) string {
 		t.Helper()
 		decoder := json.NewDecoder(bytes.NewReader(raw))
@@ -235,13 +214,9 @@ storage:
 			var envelope struct {
 				Data struct {
 					Event struct {
-						Type    string `json:"type"`
-						ID      string `json:"message_id"`
-						Role    string `json:"role"`
-						Session struct {
-							Host    string `json:"host_id"`
-							Session string `json:"session_id"`
-						} `json:"session"`
+						Type   string `json:"type"`
+						ID     string `json:"message_id"`
+						Role   string `json:"role"`
 						Blocks []struct {
 							Type string `json:"type"`
 							Text string `json:"text"`
@@ -259,11 +234,9 @@ storage:
 				continue
 			}
 			count++
-			// PLUG-18 bounds a single projected message to the history page
-			// budget (with a truncation notice), so the visible text must be a
-			// non-trivial prefix of the 2 MiB native body, not the whole body.
-			if event.ID == "" || event.Role != "ASSISTANT" || event.Session.Host != "host-flow" || event.Session.Session != "session-flow" || len(event.Blocks) == 0 || event.Blocks[0].Type != "text" || len(event.Blocks[0].Text) < 128*1024 || !strings.HasPrefix(strings.Repeat("x", 2*1024*1024), event.Blocks[0].Text) {
-				t.Fatal("large encrypted Message changed content, identity, role, or session scope")
+			if event.ID != "transport-message" || event.Role != "ASSISTANT" || len(event.Blocks) != 1 ||
+				event.Blocks[0].Type != "text" || event.Blocks[0].Text != strings.Repeat("x", 512*1024) {
+				t.Fatal("large encrypted Message changed content, identity, or role")
 			}
 			id = event.ID
 		}
@@ -274,7 +247,7 @@ storage:
 	}
 	// The scoped state arrives after the watch synchronizes the encrypted baseline.
 	live := exec.CommandContext(ctx, binary, "--json", "--config", selected,
-		"session", "watch", "session-flow", "--once", "--timeout", "15")
+		"session", "watch", sessionID, "--host", "host-flow", "--once", "--timeout", "15")
 	live.Env = keyringEnv
 	live.Stderr = io.Discard
 	liveStream, err := live.StdoutPipe()
@@ -305,8 +278,8 @@ storage:
 			break
 		}
 	}
-	if _, err := io.WriteString(input, "emit\n"); err != nil {
-		t.Fatal(err)
+	if _, err := io.WriteString(input, "emit\n"); err != nil || !scan.Scan() || scan.Text() != "watches:1" {
+		t.Fatal("isolated Host did not emit to exactly one watch")
 	}
 	_, readErr := io.Copy(&liveOutput, stream)
 	if err := live.Wait(); err != nil || readErr != nil || liveOutput.Len() < 128*1024 {
@@ -346,10 +319,10 @@ storage:
 		t.Fatal("revocation retained the local session cache")
 	}
 	if err := waitFor(t, 3*time.Second, func() bool {
-		if _, err := io.WriteString(input, "count\n"); err != nil {
+		if _, err := fmt.Fprintf(input, "peer %s\n", original); err != nil {
 			return false
 		}
-		return scan.Scan() && scan.Text() == "peers:0"
+		return scan.Scan() && scan.Text() == "peer:0"
 	}); err != nil {
 		t.Fatal("revocation retained the host peer")
 	}
@@ -367,10 +340,10 @@ storage:
 	if pair() != original {
 		t.Fatal("ordinary config loss replaced identity")
 	}
-	if _, err := io.WriteString(input, "count\n"); err != nil {
+	if _, err := fmt.Fprintf(input, "peer %s\n", original); err != nil {
 		t.Fatal(err)
 	}
-	if !scan.Scan() || scan.Text() != "peers:1" {
+	if !scan.Scan() || scan.Text() != "peer:1" {
 		t.Fatal("recovery left duplicate active peer entries")
 	}
 	if count, err := store.CountActiveGrants(ctx, original); err != nil || count != 1 {

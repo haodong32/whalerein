@@ -1,0 +1,149 @@
+use serde_json::{json, Value};
+use whalerein_hub::{AdapterError, MessageReplyEvidence, NativeSessionId};
+
+use super::DshConnection;
+use crate::events::project_one;
+use crate::protocol::{HistoryResult, WireSessionEvent};
+
+enum ReplyEvent {
+    User(Option<String>),
+    Assistant { id: Option<String>, seq: i64 },
+    TurnEnd,
+}
+
+impl ReplyEvent {
+    fn from_wire(event: &WireSessionEvent) -> Option<Self> {
+        let projected = match event.kind.as_str() {
+            "user/message" if event.data["source"]["kind"].as_str().unwrap_or("user") == "user" => {
+                Self::User(event.data["source"]["rpcId"].as_str().map(str::to_owned))
+            }
+            "assistant/message" => Self::Assistant {
+                id: project_one(event).map(|message| message.message_id),
+                seq: event.seq,
+            },
+            "turn/end" | "session/interrupted" => Self::TurnEnd,
+            _ => return None,
+        };
+        Some(projected)
+    }
+}
+
+impl DshConnection {
+    pub(super) async fn message_reply(
+        &self,
+        session: &NativeSessionId,
+        submitted: &str,
+    ) -> Result<MessageReplyEvidence, AdapterError> {
+        // Read recent history at a fixed cut. Keeping only the correlation
+        // facts lets us look for ambiguous submissions without retaining bodies.
+        let mut pages = Vec::new();
+        let mut cursor: Option<String> = None;
+        for _ in 0..8 {
+            let mut params = json!({"session_id": session.0, "limit": 200});
+            if let Some(before) = cursor.take() {
+                params["cursor"] = Value::String(before);
+            }
+            let page: HistoryResult = self.call("session.history", params).await?;
+            pages.push(
+                page.events
+                    .iter()
+                    .filter_map(ReplyEvent::from_wire)
+                    .collect::<Vec<_>>(),
+            );
+            if !page.has_more {
+                break;
+            }
+            cursor = Some(page.next_cursor.ok_or_else(|| {
+                AdapterError::Protocol("DSH reply history did not provide a continuation".into())
+            })?);
+        }
+        if let Some(evidence) = reply_evidence(pages.iter().rev().flatten(), submitted) {
+            return Ok(evidence);
+        }
+        let state = self.session_state(session).await?;
+        Ok(if state.running {
+            MessageReplyEvidence::Pending
+        } else {
+            MessageReplyEvidence::Uncertain
+        })
+    }
+}
+
+/// Associate a reply only within the submitted prompt's own settled turn.
+/// A competing human prompt can change what the next assistant message answers.
+fn reply_evidence<'a>(
+    events: impl Iterator<Item = &'a ReplyEvent>,
+    submitted: &str,
+) -> Option<MessageReplyEvidence> {
+    let mut submission_seen = false;
+    let mut latest = None;
+    let mut settled = None;
+    for event in events {
+        match event {
+            ReplyEvent::User(Some(id)) if id == submitted => {
+                if submission_seen {
+                    return Some(MessageReplyEvidence::Uncertain);
+                }
+                submission_seen = true;
+            }
+            _ if !submission_seen || settled.is_some() => {}
+            ReplyEvent::Assistant { id, seq } => latest = id.as_ref().map(|id| (id, seq)),
+            ReplyEvent::TurnEnd => {
+                settled = Some(match latest {
+                    Some((id, seq)) => MessageReplyEvidence::Committed {
+                        message_id: id.clone(),
+                        source_locator: format!("dsh:seq:{seq}"),
+                        projection_id: "whalerein/dsh/v1".into(),
+                    },
+                    None => MessageReplyEvidence::Uncertain,
+                });
+            }
+            ReplyEvent::User(_) => settled = Some(MessageReplyEvidence::Uncertain),
+        }
+    }
+    settled
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn replies_require_an_exact_submission_and_its_terminal_turn() {
+        let submit = ReplyEvent::User(Some("command".into()));
+        let first = ReplyEvent::Assistant {
+            id: Some("interim".into()),
+            seq: 3,
+        };
+        let last = ReplyEvent::Assistant {
+            id: Some("answer".into()),
+            seq: 4,
+        };
+        let end = ReplyEvent::TurnEnd;
+        let competing = ReplyEvent::User(None);
+        let duplicate = ReplyEvent::User(Some("command".into()));
+        assert!(reply_evidence([&submit, &first].into_iter(), "command").is_none());
+        assert!(reply_evidence([&first, &end].into_iter(), "command").is_none());
+        assert_eq!(
+            reply_evidence(
+                [&submit, &first, &last, &end, &competing].into_iter(),
+                "command"
+            ),
+            Some(MessageReplyEvidence::Committed {
+                message_id: "answer".into(),
+                source_locator: "dsh:seq:4".into(),
+                projection_id: "whalerein/dsh/v1".into(),
+            }),
+        );
+        for events in [
+            vec![&submit, &first, &competing, &last, &end],
+            vec![&submit, &first, &end, &duplicate],
+            vec![&submit, &end],
+        ] {
+            assert_eq!(
+                reply_evidence(events.into_iter(), "command"),
+                Some(MessageReplyEvidence::Uncertain)
+            );
+        }
+    }
+}

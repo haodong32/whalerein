@@ -1,7 +1,11 @@
 //! Map Hub operations onto a single initialized DSH App Server connection.
 
+mod history;
+mod message_reply;
+mod question_content;
+
 use std::collections::HashMap;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, Weak};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use async_trait::async_trait;
@@ -12,21 +16,29 @@ use serde_json::{json, Value};
 use tokio::sync::{broadcast, mpsc};
 use whalerein_hub::{
     AdapterError, AgentConnection, ApprovalRequest, CapabilitySet, Completeness, CreateRequest,
-    CreatedSession, Decision, ExecutionOutcome, HistoryCursor, HistoryPage, InstanceIdentity,
-    Interests, ModelCatalog, ModelGroup, ModelOption, NativeAttachmentRef, NativeCommand,
-    NativeSessionId, NativeTurnId, QuestionAnswer, QuestionOption, QuestionRequest, QueueEntry,
-    QueueSnapshot, Receipt, RejectCode, RuntimeState, ScopeProof, SessionPage, SessionSummary,
-    SourceAttachment, SourceAttachmentChunk, SourceEvent, TurnInput, WatchStream,
+    CreatedSession, Decision, DeliveryMode, ExecutionOutcome, HistoryCursor, HistoryPage,
+    InstanceIdentity, Interests, MessageReplyEvidence, ModelCatalog, ModelGroup, ModelOption,
+    NativeAttachmentRef, NativeCommand, NativeSessionId, NativeTurnId, QuestionAnswer,
+    QuestionOption, QuestionRequest, QueueEntry, QueueSnapshot, Receipt, RejectCode, RuntimeState,
+    ScopeProof, SessionPage, SessionSummary, SourceAttachment, SourceAttachmentChunk, SourceEvent,
+    TurnInput, WaitInput, WaitObservation, WaitReason, WaitState, WatchStream,
+};
+
+use whalerein_hub::question::{
+    BatchAnswerItem, NativeQuestionBatch, NativeQuestionInventory, NativeQuestionPhase,
+    QuestionInventoryStamp,
 };
 
 use crate::discovery::Instance;
-use crate::events::{content_blocks, live_from_native_frame, Projection};
+use crate::events::{live_from_native_frame, queue_content_blocks, Projection};
 use crate::protocol::{
-    ApprovalItem, HistoryResult, Initialize, Notification, QuestionItem, WireModelCatalog,
-    WireModelSelection, WireQueuedItem, WireSessionEvent, WireSessionList, WireSessionState,
-    WireSessionSummary,
+    ApprovalItem, Initialize, Notification, QuestionItem, WireModelCatalog, WireModelSelection,
+    WireQueuedItem, WireSessionEvent, WireSessionList, WireSessionState, WireSessionSummary,
+    WireWaitResult, WireWaitState,
 };
 use crate::transport::{RpcFailure, Transport};
+
+type QueueUpdateLock = tokio::sync::Mutex<()>;
 
 pub struct DshConnection {
     identity: InstanceIdentity,
@@ -34,6 +46,41 @@ pub struct DshConnection {
     hello: Initialize,
     rpc: Arc<Transport>,
     attachments: Mutex<HashMap<String, Attachment>>,
+    queue_updates: Mutex<HashMap<String, Weak<QueueUpdateLock>>>,
+}
+
+/// Dropping a Host command at its deadline must release the native claim
+/// even when its normal cancellation branch can no longer be polled.
+struct OpenAnswerRpc {
+    transport: Arc<Transport>,
+    abort: Option<Value>,
+}
+
+impl OpenAnswerRpc {
+    async fn cancel(&mut self) {
+        if let Some(params) = self.abort.take() {
+            Self::abort_on(&self.transport, params).await;
+        }
+    }
+
+    async fn abort_on(transport: &Transport, params: Value) {
+        let _ = tokio::time::timeout(
+            Duration::from_millis(250),
+            transport.request("question.abort_answer", params),
+        )
+        .await;
+    }
+}
+
+impl Drop for OpenAnswerRpc {
+    fn drop(&mut self) {
+        if let (Some(params), Ok(runtime)) =
+            (self.abort.take(), tokio::runtime::Handle::try_current())
+        {
+            let transport = Arc::clone(&self.transport);
+            runtime.spawn(async move { Self::abort_on(&transport, params).await });
+        }
+    }
 }
 
 impl Drop for DshConnection {
@@ -78,8 +125,14 @@ struct Queue {
 
 #[derive(Deserialize)]
 struct QuestionList {
+    stamp: Option<QuestionInventoryStamp>,
     availability: String,
     items: Vec<QuestionItem>,
+}
+
+#[derive(Deserialize)]
+struct WaitStateReply {
+    state: WireWaitState,
 }
 
 impl DshConnection {
@@ -94,6 +147,15 @@ impl DshConnection {
             hello: instance.hello,
             rpc: instance.rpc,
             attachments: Mutex::new(HashMap::new()),
+            queue_updates: Mutex::default(),
+        }
+    }
+
+    async fn request(&self, method: &str, params: Value) -> Result<Value, RpcFailure> {
+        if crate::bulk::supports(&self.hello, method) {
+            crate::bulk::request(&self.rpc, method, params).await
+        } else {
+            self.rpc.request(method, params).await
         }
     }
 
@@ -105,7 +167,7 @@ impl DshConnection {
         if !self.hello.supports(method) {
             return Err(AdapterError::Unsupported);
         }
-        decode(method, self.rpc.request(method, params).await?)
+        decode(method, self.request(method, params).await?)
     }
 
     fn fenced(&self, mut params: Value) -> Value {
@@ -117,10 +179,19 @@ impl DshConnection {
         if !self.hello.supports(method) {
             return Err(reject(RejectCode::Unsupported, "DSH lacks this capability"));
         }
-        self.rpc
-            .request(method, self.fenced(params))
+        self.request(method, self.fenced(params))
             .await
             .map_err(|error| command_error(method, error))
+    }
+
+    async fn session_state(
+        &self,
+        session: &NativeSessionId,
+    ) -> Result<WireSessionState, AdapterError> {
+        let result: Value = self
+            .call("session.state", session_filter(Some(session)))
+            .await?;
+        decode("session.state", result["state"].clone())
     }
 
     async fn question_items(
@@ -130,13 +201,122 @@ impl DshConnection {
         if !self.hello.supports("question.list") {
             return Ok(Vec::new());
         }
-        let response: QuestionList = self.call("question.list", session_filter(session)).await?;
+        Ok(self.question_inventory(session, false).await?.items)
+    }
+
+    async fn question_inventory(
+        &self,
+        session: Option<&NativeSessionId>,
+        normalize_admission: bool,
+    ) -> Result<QuestionList, AdapterError> {
+        let mut params = session_filter(session);
+        if normalize_admission {
+            params["normalize_admission"] = json!(true);
+            if self.hello.supports("question.content") {
+                params["defer_content"] = json!(true);
+            }
+        }
+        let response: QuestionList = self.call("question.list", params).await?;
         match response.availability.as_str() {
-            "available" => Ok(response.items),
+            "available" => Ok(response),
             "unsupported" => Err(AdapterError::Unsupported),
             _ => Err(AdapterError::Transport(
                 "DSH question inventory is unavailable".into(),
             )),
+        }
+    }
+
+    async fn project_wait_state(
+        &self,
+        session: &NativeSessionId,
+        state: WireWaitState,
+    ) -> Result<WaitState, AdapterError> {
+        let mut pending_input = Vec::new();
+        for input in state.pending_input {
+            let kind = match input.as_str() {
+                "approval" => WaitInput::Approval,
+                "question" => WaitInput::Question,
+                _ => WaitInput::Other,
+            };
+            if !pending_input.contains(&kind) {
+                pending_input.push(kind);
+            }
+        }
+        // The App Server can own a pending approval or an open question
+        // without that input being visible in the native local wait state.
+        if state.running {
+            let (approvals, questions) = tokio::try_join!(
+                self.approvals(Some(session)),
+                self.question_items(Some(session)),
+            )?;
+            if approvals
+                .iter()
+                .any(|approval| &approval.session == session)
+                && !pending_input.contains(&WaitInput::Approval)
+            {
+                pending_input.push(WaitInput::Approval);
+            }
+            if questions
+                .iter()
+                .any(|question| question.session_id == session.0 && question.state == "open")
+                && !pending_input.contains(&WaitInput::Question)
+            {
+                pending_input.push(WaitInput::Question);
+            }
+        }
+        Ok(WaitState {
+            active: state.active,
+            running: state.running,
+            queue_available: state.queue.is_some(),
+            pending_input,
+        })
+    }
+
+    async fn observe_wait(
+        &self,
+        session: &NativeSessionId,
+        wait_id: &str,
+        timeout: Duration,
+    ) -> Result<WaitObservation, AdapterError> {
+        let deadline = tokio::time::Instant::now() + timeout;
+        loop {
+            let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+            // Native state changes wake the original wait. Short slices also
+            // bound the time to discover broker-only input.
+            let timeout_ms = remaining.min(Duration::from_millis(500)).as_millis().max(1) as u32;
+            let response: WireWaitResult = self
+                .call(
+                    "session.wait",
+                    self.fenced(json!({
+                        "session_id": session.0, "wait_id": wait_id, "timeout_ms": timeout_ms,
+                    })),
+                )
+                .await?;
+            if !matches!(
+                response.reason.as_str(),
+                "idle" | "input-required" | "timeout"
+            ) {
+                return Err(AdapterError::Protocol("invalid source wait reason".into()));
+            }
+            let state = self.project_wait_state(session, response.state).await?;
+            if !state.pending_input.is_empty() {
+                return Ok(WaitObservation {
+                    reason: WaitReason::InputRequired,
+                    state,
+                });
+            }
+            if response.reason == "idle" {
+                return Ok(WaitObservation {
+                    reason: WaitReason::Idle,
+                    state,
+                });
+            }
+            if tokio::time::Instant::now() >= deadline {
+                return Ok(WaitObservation {
+                    reason: WaitReason::Timeout,
+                    state,
+                });
+            }
         }
     }
 
@@ -147,6 +327,22 @@ impl DshConnection {
         op: &str,
         content: Option<String>,
     ) -> Result<ExecutionOutcome, AdapterError> {
+        // Keep one Host mutation at a time between the native version read
+        // and its guarded update. A separate DSH client can still invalidate
+        // that version, so the source CAS remains necessary.
+        let operation = {
+            let mut pending = self.queue_updates.lock().unwrap();
+            pending.retain(|_, lock| lock.strong_count() > 0);
+            pending
+                .get(&session.0)
+                .and_then(Weak::upgrade)
+                .unwrap_or_else(|| {
+                    let lock = Arc::new(QueueUpdateLock::new(()));
+                    pending.insert(session.0.clone(), Arc::downgrade(&lock));
+                    lock
+                })
+        };
+        let _guard = operation.lock().await;
         let queue: Queue = self
             .call("queue.read", json!({"session_id": session.0}))
             .await?;
@@ -164,6 +360,12 @@ impl DshConnection {
         }
         let outcome = match self.mutate("queue.update", params).await {
             Ok(value) => command_outcome(&value, format!("queue:{item}")),
+            Err(ExecutionOutcome::Rejected {
+                code: RejectCode::NotFound,
+                ..
+            }) if op == "promote" => {
+                reject(RejectCode::Conflict, "queued item changed before promotion")
+            }
             Err(outcome) => outcome,
         };
         Ok(outcome)
@@ -230,6 +432,11 @@ fn required_str<'a>(value: &'a Value, field: &str) -> Result<&'a str, AdapterErr
         .ok_or_else(|| AdapterError::Protocol(format!("missing DSH App Server {field}")))
 }
 
+fn lifecycle_warning(value: &Value) -> Option<whalerein_hub::LifecycleWarning> {
+    (value["warning_code"].as_str() == Some("workspace_attach_failed"))
+        .then_some(whalerein_hub::LifecycleWarning::WorkspaceAttachFailed)
+}
+
 fn confirm(receipt: impl Into<String>) -> ExecutionOutcome {
     ExecutionOutcome::Confirmed(Receipt::new(receipt.into()))
 }
@@ -250,6 +457,9 @@ fn uncertain(detail: &str) -> ExecutionOutcome {
 fn command_error(method: &str, error: RpcFailure) -> ExecutionOutcome {
     match error {
         RpcFailure::Remote(remote) => {
+            if method == "session.fork" && remote.code == -32005 {
+                return reject(RejectCode::Conflict, "source_no_complete_turn");
+            }
             let code = match remote.code {
                 -32001 | -32601 => RejectCode::Unsupported,
                 -32002 => RejectCode::NotFound,
@@ -305,7 +515,10 @@ impl AgentConnection for DshConnection {
     }
 
     async fn list_sessions(&self, cursor: Option<String>) -> Result<SessionPage, AdapterError> {
-        let params = cursor.map_or_else(|| json!({}), |cursor| json!({"cursor": cursor}));
+        let mut params = json!({"summary_only": true});
+        if let Some(cursor) = cursor {
+            params["cursor"] = json!(cursor);
+        }
         let listed: WireSessionList = self.call("session.list", params).await?;
         let complete = listed.complete && listed.next_cursor.is_none();
         Ok(SessionPage {
@@ -326,6 +539,10 @@ impl AgentConnection for DshConnection {
     async fn create_session(&self, request: CreateRequest) -> Result<CreatedSession, AdapterError> {
         let mut params = json!({});
         for (name, value) in [
+            (
+                "preferred_session_id",
+                request.preferred_session.map(|id| id.0),
+            ),
             ("cwd", request.cwd),
             ("workspace_id", request.workspace),
             ("preset", request.preset),
@@ -338,6 +555,7 @@ impl AgentConnection for DshConnection {
         Ok(CreatedSession {
             native_id: NativeSessionId(required_str(&value, "session_id")?.into()),
             title: value["title"].as_str().unwrap_or_default().into(),
+            warning: lifecycle_warning(&value),
         })
     }
 
@@ -347,47 +565,32 @@ impl AgentConnection for DshConnection {
         cursor: Option<HistoryCursor>,
         limit: usize,
     ) -> Result<HistoryPage, AdapterError> {
-        let mut params = json!({"session_id": session.0, "limit": limit.clamp(1, 500)});
-        if let Some(cursor) =
-            cursor.filter(|cursor| !matches!(cursor.0.as_str(), "history-start" | "history-end"))
-        {
-            params["cursor"] = json!(cursor.0);
-        }
-        let page: HistoryResult = self.call("session.history", params).await?;
-        let mut projection = Projection::default();
-        if page.has_more && page.next_cursor.is_none() {
-            return Err(AdapterError::Protocol(
-                "DSH history did not provide a continuation".into(),
-            ));
-        }
-        Ok(HistoryPage {
-            messages: page
-                .events
-                .iter()
-                .flat_map(|event| projection.messages(event))
-                .collect(),
-            next_cursor: page.next_cursor.map(HistoryCursor),
-            complete: !page.has_more,
-        })
+        self.read_history_at(session, cursor, None, limit).await
+    }
+
+    async fn read_history_at(
+        &self,
+        session: &NativeSessionId,
+        cursor: Option<HistoryCursor>,
+        cut: Option<HistoryCursor>,
+        limit: usize,
+    ) -> Result<HistoryPage, AdapterError> {
+        self.history_at(session, cursor, cut, limit).await
+    }
+
+    async fn read_message_reply(
+        &self,
+        session: &NativeSessionId,
+        submitted_message_id: &str,
+    ) -> Result<MessageReplyEvidence, AdapterError> {
+        self.message_reply(session, submitted_message_id).await
     }
 
     async fn read_state(&self, session: &NativeSessionId) -> Result<RuntimeState, AdapterError> {
         let params = json!({"session_id": session.0});
-        let result: Value = self.call("session.state", params.clone()).await?;
-        let state: WireSessionState = decode("session.state", result["state"].clone())?;
-        let selection: Option<WireModelSelection> = if self.hello.supports("model.read") {
-            let result: Value = self.call("model.read", params).await?;
-            result
-                .get("next")
-                .filter(|value| !value.is_null())
-                .or_else(|| result.get("last_used").filter(|value| !value.is_null()))
-                .or_else(|| {
-                    result
-                        .get("default_selection")
-                        .filter(|value| !value.is_null())
-                })
-                .map(|value| decode("model.read", value.clone()))
-                .transpose()?
+        let state = self.session_state(session).await?;
+        let model_read: Option<whalerein_hub::SessionModel> = if self.hello.supports("model.read") {
+            Some(self.call("model.read", params).await?)
         } else {
             None
         };
@@ -398,10 +601,17 @@ impl AgentConnection for DshConnection {
         } else {
             "inactive"
         };
+        let selection = model_read.as_ref().and_then(|model| {
+            model
+                .next
+                .as_ref()
+                .or(model.last_used.as_ref())
+                .or(model.default_selection.as_ref())
+        });
         let (selected_model, selected_effort) = selection.map_or((None, None), |selection| {
             (
                 Some(format!("{}/{}", selection.provider, selection.model)),
-                selection.effort,
+                selection.effort.clone(),
             )
         });
         Ok(RuntimeState {
@@ -410,7 +620,35 @@ impl AgentConnection for DshConnection {
             turn: state.turn_id.map(NativeTurnId),
             selected_model,
             selected_effort,
+            model_read,
         })
+    }
+
+    async fn read_wait_state(&self, session: &NativeSessionId) -> Result<WaitState, AdapterError> {
+        let response: WaitStateReply = self
+            .call("session.wait_state", session_filter(Some(session)))
+            .await?;
+        self.project_wait_state(session, response.state).await
+    }
+
+    async fn wait_session(
+        &self,
+        session: &NativeSessionId,
+        wait_id: &str,
+        timeout: Duration,
+        cancel: tokio::sync::oneshot::Receiver<()>,
+    ) -> Result<WaitObservation, AdapterError> {
+        tokio::select! {
+            biased;
+            result = self.observe_wait(session, wait_id, timeout) => result,
+            _ = cancel => {
+                let _ = tokio::time::timeout(
+                    Duration::from_millis(250),
+                    self.call::<Value>("session.cancel_wait", self.fenced(json!({"session_id": session.0, "wait_id": wait_id}))),
+                ).await;
+                Err(AdapterError::Transport("source wait cancelled".into()))
+            }
+        }
     }
 
     async fn watch(
@@ -428,12 +666,14 @@ impl AgentConnection for DshConnection {
                 "conversation": interests.conversation, "questions": interests.questions, "approvals": interests.approvals,
             },
         })).await?;
+        let baseline = reply["baseline_seq"].as_i64().map(history_cursor);
         let mut watch = Watch {
             id: required_str(&reply, "watch_id")?.into(),
             session: session.clone(),
             scope: self.identity.incarnation.clone(),
             approval_id: None,
             projection: Projection::default(),
+            history_head: None,
             live_revisions: HashMap::new(),
             interests,
         };
@@ -464,7 +704,7 @@ impl AgentConnection for DshConnection {
         }
         let (sender, events) = mpsc::channel(256);
         tokio::spawn(watch.run(Arc::clone(&self.rpc), notifications, sender, pending));
-        Ok(WatchStream { events })
+        Ok(WatchStream { baseline, events })
     }
 
     async fn models(&self, session: &NativeSessionId) -> Result<ModelCatalog, AdapterError> {
@@ -509,23 +749,50 @@ impl AgentConnection for DshConnection {
                     .collect(),
             })
             .collect();
-        Ok(ModelCatalog { groups })
+        Ok(ModelCatalog {
+            groups,
+            default_selection: catalog.default_selection.map(|selection| {
+                whalerein_hub::ModelChoice {
+                    provider: selection.provider,
+                    model: selection.model,
+                    effort: selection.effort,
+                }
+            }),
+            failures: catalog
+                .failures
+                .into_iter()
+                .map(|failure| whalerein_hub::ModelProviderFailure {
+                    id: failure.id,
+                    name: failure.name,
+                })
+                .collect(),
+            effect_scope: catalog.effect_scope,
+        })
     }
 
     async fn queue(&self, session: &NativeSessionId) -> Result<QueueSnapshot, AdapterError> {
         let params = json!({"session_id": session.0});
-        let queue: Queue = self.call("queue.read", params.clone()).await?;
         let running = if self.hello.supports("session.state") {
-            let result: Value = self.call("session.state", params).await?;
+            let result: Value = self.call("session.state", params.clone()).await?;
             let state: WireSessionState = decode("session.state", result["state"].clone())?;
+            // A cold session has no observable native inbox. Preserve that
+            // distinction without loading the session just to list its queue.
+            if result["state"].get("queue").is_some_and(Value::is_null) {
+                return Ok(QueueSnapshot {
+                    available: false,
+                    running: state.running,
+                    entries: Vec::new(),
+                });
+            }
             state.running
         } else {
             false
         };
+        let queue: Queue = self.call("queue.read", params).await?;
         Ok(QueueSnapshot {
             available: true,
             running,
-            entries: queue_entries(queue.items),
+            entries: queue_entries(queue.items, running),
         })
     }
 
@@ -576,6 +843,137 @@ impl AgentConnection for DshConnection {
             .collect())
     }
 
+    fn supports_question_inventory(&self) -> bool {
+        self.hello.supports("question.list")
+    }
+
+    fn supports_question_batches(&self) -> bool {
+        self.hello.supports("question.list_stamp")
+            && self.hello.supports("question.answer_admission")
+    }
+
+    async fn question_batches(
+        &self,
+        session: &NativeSessionId,
+    ) -> Result<NativeQuestionInventory, AdapterError> {
+        let response = self.question_inventory(Some(session), true).await?;
+        let invalid = || AdapterError::Protocol("invalid DSH question inventory".into());
+        let stamp = response
+            .stamp
+            .filter(|stamp| !stamp.observation_epoch.is_empty())
+            .ok_or_else(invalid)?;
+        let batches = response
+            .items
+            .into_iter()
+            .map(|item| {
+                let phase = match item.state.as_str() {
+                    "open" => NativeQuestionPhase::Open,
+                    "continued" => NativeQuestionPhase::Continued,
+                    "reply_queued" => NativeQuestionPhase::ReplyQueued,
+                    _ => return Err(invalid()),
+                };
+                if item.session_id != session.0
+                    || item.question_id.is_empty()
+                    || item.guard.is_empty()
+                    || item.content.is_some_and(|content| {
+                        !item.questions.is_empty()
+                            || content.serialized_bytes == 0
+                            || content.minimum_wire_bytes > content.serialized_bytes
+                    })
+                {
+                    return Err(invalid());
+                }
+                Ok(NativeQuestionBatch {
+                    native_id: item.question_id,
+                    session: session.clone(),
+                    source_epoch: item
+                        .source_epoch
+                        .filter(|epoch| !epoch.is_empty())
+                        .ok_or_else(invalid)?,
+                    native_guard: item.guard,
+                    version: u64::try_from(item.version).map_err(|_| invalid())?,
+                    answerable: item.answerable.ok_or_else(invalid)?,
+                    phase,
+                    questions: item.questions,
+                    deferred_content: item.content,
+                })
+            })
+            .collect::<Result<_, _>>()?;
+        Ok(NativeQuestionInventory { stamp, batches })
+    }
+
+    async fn question_content(
+        &self,
+        batch: &NativeQuestionBatch,
+        content: whalerein_hub::question::NativeQuestionContent,
+    ) -> Result<Vec<whalerein_hub::question::NativeQuestionItem>, AdapterError> {
+        self.read_question_content(batch, content).await
+    }
+
+    fn supports_question_answer_cancellation(&self) -> bool {
+        self.hello.supports("question.abort_answer")
+    }
+
+    async fn answer_question_batch(
+        &self,
+        batch: &NativeQuestionBatch,
+        answers: &[BatchAnswerItem],
+        cancel: Option<tokio::sync::oneshot::Receiver<()>>,
+    ) -> Result<ExecutionOutcome, AdapterError> {
+        let expected = match batch.phase {
+            NativeQuestionPhase::Open => "confirmed",
+            NativeQuestionPhase::Continued => "reply_queued",
+            NativeQuestionPhase::ReplyQueued => {
+                return Ok(reject(
+                    RejectCode::Conflict,
+                    "question reply already queued",
+                ))
+            }
+        };
+        let mut params = json!({
+            "question_id": batch.native_id, "guard": batch.native_guard,
+            "answer": { "answers": answers }, "admission_receipt": true,
+            "preserve_native_selection": true,
+        });
+        let result = if let Some(cancel) = cancel {
+            let token = hex::encode(whalerein_hub::util::random_bytes(16));
+            params["answer_id"] = json!(token);
+            let mut active = OpenAnswerRpc {
+                transport: Arc::clone(&self.rpc),
+                abort: Some(self.fenced(json!({ "answer_id": token }))),
+            };
+            tokio::select! {
+                biased;
+                _ = cancel => {
+                    active.cancel().await;
+                    return Ok(uncertain("question answer was cancelled"));
+                }
+                outcome = self.mutate("question.answer", params) => {
+                    if !matches!(outcome, Err(ExecutionOutcome::Unknown { .. })) {
+                        active.abort = None;
+                    }
+                    outcome
+                }
+            }
+        } else {
+            self.mutate("question.answer", params).await
+        };
+        let value = match result {
+            Ok(value) => value,
+            Err(outcome) => return Ok(outcome),
+        };
+        if value["outcome"] == expected {
+            return Ok(confirm("question answer"));
+        }
+        Ok(match value["outcome"].as_str() {
+            Some("already_resolved" | "rejected") => {
+                reject(RejectCode::Conflict, "question is no longer answerable")
+            }
+            Some("expired") => reject(RejectCode::Expired, "question expired"),
+            _ => uncertain("DSH did not confirm the requested question answer"),
+        })
+    }
+
     async fn execute(&self, command: NativeCommand) -> Result<ExecutionOutcome, AdapterError> {
         let (method, params, receipt) = match command {
             NativeCommand::Send {
@@ -584,22 +982,39 @@ impl AgentConnection for DshConnection {
                 input,
             } => {
                 let mut params = json!({"session_id": session.0, "request_id": request_id});
-                match input {
-                    TurnInput::Text(text) => params["content"] = json!(text),
+                let (text, images) = match input {
+                    TurnInput::Text(text) => (text, Vec::new()),
                     TurnInput::Steer { turn, text } => {
                         params["mode"] = json!("steer");
-                        params["content"] = json!(text);
                         params["expected_turn"] = json!(turn.0);
+                        (text, Vec::new())
                     }
-                    TurnInput::WithImages { text, images } => {
-                        params["content"] = json!(text);
-                        params["attachments"] = Value::Array(images.into_iter().map(|image| {
+                    TurnInput::WithImages { text, images } => (text, images),
+                    TurnInput::Deliver { text, images, mode } => {
+                        if mode == DeliveryMode::StartIfIdle
+                            && self.session_state(&session).await?.running
+                        {
+                            return Ok(reject(
+                                RejectCode::Conflict,
+                                "session already has a running turn",
+                            ));
+                        }
+                        // A turn may start after the precheck. Use native
+                        // queue placement instead of replacing that work.
+                        if mode == DeliveryMode::Steer {
+                            params["mode"] = json!("steer");
+                        }
+                        (text, images)
+                    }
+                };
+                params["content"] = json!(text);
+                if !images.is_empty() {
+                    params["attachments"] = Value::Array(images.into_iter().map(|image| {
                             json!({
                                 "type": "image", "mediaType": image.media_type, "name": image.name,
                                 "data": STANDARD.encode(image.data),
                             })
-                        }).collect());
-                    }
+                    }).collect());
                 }
                 ("session.send", params, request_id)
             }
@@ -662,13 +1077,35 @@ impl AgentConnection for DshConnection {
         };
         Ok(match method {
             "session.fork" => match required_str(&value, "session_id") {
-                Ok(child) => confirm(format!("fork:{child}")),
+                Ok(child) => {
+                    let mut receipt = Receipt::new(child);
+                    receipt.lifecycle_warning = lifecycle_warning(&value);
+                    ExecutionOutcome::Confirmed(receipt)
+                }
                 Err(_) => uncertain("DSH did not identify the resulting fork"),
             },
             "model.select" => {
                 match decode::<WireModelSelection>("model.select", value["selected"].clone()) {
                     Ok(selected) => {
-                        confirm(format!("model:{}/{}", selected.provider, selected.model))
+                        let (Ok(scope), Ok(persistence)) = (
+                            required_str(&value, "effect_scope"),
+                            required_str(&value, "default_persistence"),
+                        ) else {
+                            return Ok(uncertain(
+                                "DSH App Server did not describe the selection effect",
+                            ));
+                        };
+                        let mut receipt =
+                            Receipt::new(format!("model:{}/{}", selected.provider, selected.model));
+                        receipt.model_selection =
+                            Some(Box::new(whalerein_hub::ModelSelectionReceipt {
+                                provider: selected.provider,
+                                model: selected.model,
+                                effort: selected.effort,
+                                effect_scope: scope.into(),
+                                default_persistence: persistence.into(),
+                            }));
+                        ExecutionOutcome::Confirmed(receipt)
                     }
                     Err(_) => uncertain("DSH App Server did not report the selected model"),
                 }
@@ -880,6 +1317,17 @@ impl AgentConnection for DshConnection {
                 "DSH attachment chunk bounds are invalid".into(),
             ));
         }
+        #[cfg(feature = "fixture-hooks")]
+        if let Some(path) = std::env::var_os("WHALEREIN_FIXTURE_ATTACHMENT_PULL_COUNTS") {
+            use std::io::Write;
+            let mut facts = std::fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(path)
+                .map_err(|error| AdapterError::Internal(error.to_string()))?;
+            writeln!(facts, "{offset} {}", data.len())
+                .map_err(|error| AdapterError::Internal(error.to_string()))?;
+        }
         Ok(SourceAttachmentChunk {
             data,
             offset,
@@ -934,8 +1382,13 @@ struct Watch {
     scope: String,
     approval_id: Option<String>,
     projection: Projection,
+    history_head: Option<HistoryCursor>,
     live_revisions: HashMap<String, i64>,
     interests: Interests,
+}
+
+fn history_cursor(sequence: i64) -> HistoryCursor {
+    HistoryCursor(format!("seq:{sequence}"))
 }
 
 impl Watch {
@@ -1009,6 +1462,7 @@ impl Watch {
             }
             "session.gap" if self.matches(&params) => {
                 self.projection = Projection::default();
+                self.history_head = None;
                 self.live_revisions.clear();
                 vec![self.gap("app-server-watch-gap")]
             }
@@ -1039,31 +1493,43 @@ impl Watch {
                         }
                     }
                 }
-                if messages.is_empty() {
-                    Vec::new()
-                } else {
-                    vec![SourceEvent::HistoryBatch {
-                        session: self.session.clone(),
-                        from: None,
-                        messages,
-                        cursor: HistoryCursor(format!("seq:{cursor}")),
-                    }]
-                }
+                // Even an empty snapshot establishes a Source cursor for
+                // the first subsequent committed batch.
+                let cursor = history_cursor(cursor);
+                self.history_head = Some(cursor.clone());
+                vec![SourceEvent::HistoryBatch {
+                    session: self.session.clone(),
+                    from: None,
+                    messages,
+                    cursor,
+                }]
             }
             Some("event") => {
                 let Ok(event) = serde_json::from_value::<WireSessionEvent>(frame["event"].clone())
                 else {
                     return vec![self.gap("invalid-native-watch-event")];
                 };
-                let messages = self.projection.messages(&event);
+                let mut messages = self.projection.messages(&event);
+                if event.kind == "assistant/message" {
+                    if let Some(attempt) = frame["attempt_id"].as_str().filter(|id| !id.is_empty())
+                    {
+                        for message in &mut messages {
+                            if message.role == "assistant" {
+                                message.origin_attempt = Some(attempt.into());
+                            }
+                        }
+                    }
+                }
                 if messages.is_empty() {
                     Vec::new()
                 } else {
+                    let cursor = history_cursor(event.seq);
+                    let from = self.history_head.replace(cursor.clone());
                     vec![SourceEvent::HistoryBatch {
                         session: self.session.clone(),
-                        from: None,
+                        from,
                         messages,
-                        cursor: HistoryCursor(format!("seq:{}", event.seq)),
+                        cursor,
                     }]
                 }
             }
@@ -1116,7 +1582,7 @@ fn approval(item: ApprovalItem) -> ApprovalRequest {
     }
 }
 
-fn queue_entries(items: Vec<WireQueuedItem>) -> Vec<QueueEntry> {
+fn queue_entries(items: Vec<WireQueuedItem>, running: bool) -> Vec<QueueEntry> {
     use whalerein_hub::{
         HistoryBlock, NoticeCategory, NoticeContent, NoticeState, QueueAction, QueuePlacement,
     };
@@ -1130,13 +1596,16 @@ fn queue_entries(items: Vec<WireQueuedItem>) -> Vec<QueueEntry> {
                 "context" => QueuePlacement::Context,
                 _ => QueuePlacement::Unspecified,
             };
-            let editable = item.rpc_id.as_deref().is_some_and(|id| !id.is_empty())
-                && matches!(placement, QueuePlacement::Queued | QueuePlacement::Steering);
-            let (actions, blocks) = if editable {
-                (
-                    vec![QueueAction::Edit, QueueAction::Remove, QueueAction::Promote],
-                    content_blocks(&Value::Array(item.content)),
-                )
+            let delivery_id = item.rpc_id.filter(|id| {
+                !id.is_empty()
+                    && matches!(placement, QueuePlacement::Queued | QueuePlacement::Steering)
+            });
+            let (actions, mut blocks) = if delivery_id.is_some() {
+                let mut actions = vec![QueueAction::Edit, QueueAction::Remove];
+                if running && placement == QueuePlacement::Queued {
+                    actions.push(QueueAction::Promote);
+                }
+                (actions, queue_content_blocks(&Value::Array(item.content)))
             } else {
                 (
                     Vec::new(),
@@ -1147,6 +1616,14 @@ fn queue_entries(items: Vec<WireQueuedItem>) -> Vec<QueueEntry> {
                     })],
                 )
             };
+            // A queued attachment is visible as metadata. Only a committed
+            // message can issue a reference that survives editing or withdrawal.
+            for block in &mut blocks {
+                if let HistoryBlock::Attachment(attachment) = block {
+                    attachment.available = false;
+                    attachment.native = None;
+                }
+            }
             let text = blocks
                 .iter()
                 .filter_map(|block| match block {
@@ -1156,6 +1633,7 @@ fn queue_entries(items: Vec<WireQueuedItem>) -> Vec<QueueEntry> {
                 .collect();
             QueueEntry {
                 native_id: item.id,
+                delivery_id,
                 position: position as u32,
                 text,
                 placement,
@@ -1222,18 +1700,36 @@ mod tests {
 
     #[test]
     fn queue_context_blocks_stay_visible_without_action_authority() {
-        let items = serde_json::from_value(json!([
+        let items = json!([
             {"id":"native:steering","rpcId":"m1","placement":"steering","content":[{"type":"text","text":"fixture"}]},
             {"id":"native:context","rpcId":"m2","placement":"context","content":[{"type":"text","text":"private fixture"}]},
             {"id":"native:unknown"},
-        ])).unwrap();
-        let entries = queue_entries(items);
+            {"id":"native:queued","rpcId":"m3","placement":"queued","content":[
+                {"type":"text","text":"fixture"},
+                {"type":"image","attachment":{"attachmentId":"native-image","mediaType":"image/png","bytes":12}}
+            ]},
+        ]);
+        let idle = queue_entries(serde_json::from_value(items.clone()).unwrap(), false);
+        assert_eq!(idle[3].actions.len(), 2);
+        let entries = queue_entries(serde_json::from_value(items).unwrap(), true);
         assert_eq!(
             entries[0].placement,
             whalerein_hub::QueuePlacement::Steering
         );
-        assert_eq!(entries[0].actions.len(), 3);
+        assert_eq!(entries[0].delivery_id.as_deref(), Some("m1"));
+        assert_eq!(entries[0].actions.len(), 2);
+        assert_eq!(entries[3].delivery_id.as_deref(), Some("m3"));
+        assert!(matches!(
+            &entries[3].blocks[1],
+            whalerein_hub::HistoryBlock::Attachment(attachment)
+                if !attachment.available && attachment.native.is_none() && attachment.size == 12
+        ));
+
+        assert!(entries[3]
+            .actions
+            .contains(&whalerein_hub::QueueAction::Promote));
         assert_eq!(entries[1].placement, whalerein_hub::QueuePlacement::Context);
+        assert!(entries[1].delivery_id.is_none());
         assert!(entries[1].actions.is_empty());
         assert!(entries[1].text.is_empty());
         assert_eq!(entries[1].blocks.len(), 1);
@@ -1244,6 +1740,46 @@ mod tests {
     }
 
     #[test]
+    fn committed_watch_batches_use_the_previous_delivered_cursor() {
+        let mut watch = Watch {
+            id: "watch".into(),
+            session: NativeSessionId("session".into()),
+            scope: "scope".into(),
+            approval_id: None,
+            projection: Projection::default(),
+            history_head: None,
+            live_revisions: HashMap::new(),
+            interests: Interests {
+                conversation: true,
+                questions: false,
+                approvals: false,
+            },
+        };
+        assert!(matches!(
+            watch.follow(&json!({"type":"snapshot","cursor":2,"records":[]})).as_slice(),
+            [SourceEvent::HistoryBatch { messages, cursor, .. }]
+                if messages.is_empty() && cursor.0 == "seq:2"
+        ));
+        assert!(watch
+            .follow(&json!({"type":"event","event":{"type":"turn/start","seq":3,"data":{}}}))
+            .is_empty());
+        for (seq, previous) in [(4, 2), (6, 4)] {
+            let events = watch.follow(&json!({
+                "type":"event",
+                "event":{
+                    "type":"user/message","seq":seq,
+                    "data":{"id":format!("message-{seq}"),"role":"user","source":{"kind":"user","rpcId":format!("source-{seq}")},"content":[{"type":"text","text":"fixture"}]}
+                }
+            }));
+            let [SourceEvent::HistoryBatch { from, cursor, .. }] = events.as_slice() else {
+                panic!("one committed batch expected");
+            };
+            assert_eq!(*from, Some(HistoryCursor(format!("seq:{previous}"))));
+            assert_eq!(cursor.0, format!("seq:{seq}"));
+        }
+    }
+
+    #[test]
     fn interleaved_assistant_stream_preserves_live_order_and_committed_history() {
         let mut watch = Watch {
             id: "watch".into(),
@@ -1251,6 +1787,7 @@ mod tests {
             scope: "scope".into(),
             approval_id: None,
             projection: Projection::default(),
+            history_head: None,
             live_revisions: HashMap::new(),
             interests: Interests {
                 conversation: true,

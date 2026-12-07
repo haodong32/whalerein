@@ -21,9 +21,7 @@ type Store interface {
 	Enrollment(ctx context.Context, hostID string) (store.ExternalEnrollment, error)
 	Operation(ctx context.Context, operationID string) (store.ExternalOperation, error)
 	MarkEnrollmentReady(ctx context.Context, hostID string, at time.Time) (store.ExternalEnrollment, bool, error)
-	DisableEnrollment(ctx context.Context, hostID string, at time.Time) (store.DisabledEnrollment, error)
 	DisableEnrollmentWithTarget(ctx context.Context, hostID, removalOperationID string, expected *store.RemovalTarget, at time.Time) (store.DisabledEnrollment, error)
-	MarkRemovalEnforced(ctx context.Context, removalOperationID string, at time.Time) error
 	MarkRemovalEnforcedAt(ctx context.Context, removalOperationID string, applied *store.ConnectionRef, at time.Time) error
 	ReplaceHostCredential(ctx context.Context, operation store.ExternalOperation) (store.ExternalEnrollment, string, error)
 	ConsumeHostProofNonce(ctx context.Context, nonceHash []byte, purpose string, at time.Time) (bool, error)

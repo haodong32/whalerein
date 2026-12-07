@@ -5,5 +5,5 @@ Project IDs: `hub`, `adapter-jsonrpc`, `hub-codex`, `dsh-app-server` (Node), `ds
 - DSH owns sessions; reach its APIs only through the plugin adapter.
 - `hub-codex` tests need Unix sockets and are skipped on Windows; gate platform-specific tests with an explicit reason.
 - Iterate: `./repo check hub`, `./repo test hub-dsh --only TEXT`. Finish once with `./repo test ID --coverage` for every project `./repo plan` lists.
-- Real DSH or browser behavior: `./repo test native-dsh` (highest cost). Prefer FakeDSH with `./repo test chain --only TEXT`.
+- Use `./repo test chain --only TEXT` for CLI, relay or Rust Host journeys. Use `./repo test native-dsh --only TEXT` for native DSH or browser behavior.
 - Never expose message contents, tool parameters or private keys in logs or tests.

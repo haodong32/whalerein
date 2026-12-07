@@ -14,7 +14,7 @@ WhaleRein Access (Go, built from this worktree) ── node-local SQLite file
 Mosquitto 2.1.4 + repo broker plugin (Docker)
   │
   ▼
-Host plugin runtime + FakeDSH fixture (Node.js, repo fixtures)
+Rust relay Host → DSH App Server → pinned DSH with a local model fixture
 ```
 
 - Access is the stock server from `services/access/cmd/server`. It is built from the
@@ -26,9 +26,10 @@ Host plugin runtime + FakeDSH fixture (Node.js, repo fixtures)
 - Mosquitto runs the pinned `whalerein-mosquitto:local` image (Mosquitto 2.1.4
   with the repository plugin and loop-tick patch). The image is built from
   `deploy/docker/mosquitto.Dockerfile` if it is missing.
-- The Host is the repository `tests/integration/fixtures/plugin.mjs` runtime
-  talking to `tests/integration/fixtures/dsh.mjs` (FakeDSH over a private Unix
-  socket). No file in `tests/integration/` is modified.
+- The Rust Host runs the repository `relay_host` example and discovers the shipped
+  App Server in a private DSH profile. The stack installs the pinned DSH tools,
+  then uses the Host's local owner mailbox for fixture invitations and pairing
+  decisions. The simulator continues to see the Host's public session ID.
 - Ports are chosen from free loopback ports at `up`; they are stable for the
   lifetime of the run and appear in the contract.
 
@@ -57,8 +58,9 @@ The tool uses only the Python standard library, so system `python3` works too.
 ## Validation
 
 `validate.py` starts a fresh stack, pairs the repository CLI through the real
-Access/FakeDSH path, exercises history sync, idle/steer/queue sends, approval
-resolution, stop, Access/broker recovery, and verified teardown, then writes
+Access, Rust Host and DSH App Server path. It exercises history reads,
+idle/steer/queue sends, approval resolution, interruption, Access/broker recovery
+and verified teardown. It writes
 redacted evidence under `.local-docs/acceptance/add-ios-client/`:
 
 ```bash
@@ -66,9 +68,8 @@ cargo build -p whalerein-cli
 python3 tools/ios-stack/validate.py
 ```
 
-The report is `ios-stack-validation.md`; the raw command/output log is
-`ios-stack-cli-output.log`. Neither contains invitation tokens, device tokens,
-message text, digests, or control tokens.
+The report is `ios-stack-validation.md`. The companion
+`ios-stack-cli-output.log` records allowlisted outcomes for the commands.
 
 `up` prints the JSON contract on stdout and progress on stderr. It is
 idempotent: while the stack is healthy it prints the existing contract again.
@@ -150,7 +151,7 @@ files are mode 0600; keep the directory user-owned.
 | `up [--fresh] [--env] [--timeout S]` | Build Access, ensure images, start broker/Access/fixture, seed history, mint an invitation, write the contract. Prints JSON by default or the shell env contract with `--env`. Bounded waits; a failure prints a code and cleans up containers/processes it started. |
 | `status [--json]` | Supervisor process/container/fixture readiness. Exit 1 when not ready. Never prints the invitation or tokens. |
 | `invitation [--json] [--refresh]` | Print the current invitation, or mint a fresh one that the Host is online for. |
-| `seed-event KIND` | Drive FakeDSH: `output` appends a committed message, `stream` emits preview `x`, holds `WHALEREIN_IOS_STACK_PREVIEW_PAUSE_MS` (default 600 ms), then commits `xy`, `preview` emits the preview `x` only, `final` commits `xy`, `approval` creates a pending approval and marks the session running, `running`/`idle` change runtime state. |
+| `seed-event KIND` | Drive the native DSH fixture: `output` appends a committed message, `stream` emits preview `x`, holds `WHALEREIN_IOS_STACK_PREVIEW_PAUSE_MS` (default 600 ms), then commits `xy`, `preview` emits the preview `x` only, `final` commits `xy`, `approval` creates a pending approval and marks the session running, `running`/`idle` change runtime state. |
 | `restart access\|broker` | Recovery check: restart that component and wait for readiness. |
 | `down` | Send supervisor shutdown, bound-wait, remove only labelled containers, verify no owned processes/containers remain, then remove `current/`. Exit 1 and keep evidence if verification fails. |
 
@@ -191,8 +192,8 @@ The CLI validates the same path:
 whalerein session send "$SESSION" --detach --delivery start-if-idle "..."  # idle
 whalerein session send "$SESSION" --detach --delivery steer "..."          # running
 whalerein session send "$SESSION" --detach --delivery enqueue-after-run "..."
-whalerein session approval list --session "$SESSION"
-whalerein session approval approve --request ID --digest HEX --version N
+whalerein session approval list "$SESSION"
+whalerein session approval approve ID --digest HEX --version N
 whalerein session interrupt "$SESSION"
 ```
 
@@ -370,9 +371,8 @@ not apply, but the plaintext limitation still does.
   Mosquitto is not used.
 - Access is built from the current worktree, including uncommitted changes. The
   tool does not build the repo CLI; build `whalerein-cli` separately.
-- FakeDSH does not certify real DSH persistence, credentials, approval races,
-  or reload behavior. It is the same fixture used by the Linux integration
-  suite, driven standalone.
+- DSH runs a disposable profile with a deterministic local model and fixture
+  inputs. External model providers and production deployment are outside this stack.
 - One active stack at a time; container names and `.data/ios-stack/current` are
   fixed.
 - No physical-device path: a device's `127.0.0.1` is itself, not this host.

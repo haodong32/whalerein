@@ -639,7 +639,7 @@ enum ApprovalArgs {
     /// List pending tool approvals for a session, or read one approval's state.
     List {
         /// List pending approvals for this session (the default read mode).
-        #[arg(value_name = "SESSION_ID", required_unless_present = "request")]
+        #[arg(value_name = "SESSION_ID", required_unless_present_any = ["request", "host"])]
         session: Option<String>,
         /// Read one approval's live or terminal state by id.
         #[arg(long, value_name = "APPROVAL_ID", conflicts_with = "session")]

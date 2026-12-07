@@ -111,6 +111,16 @@ pub struct SyntheticInstanceSpec {
     pub sessions: Vec<SessionSummary>,
     pub approvals: Vec<ApprovalRequest>,
     pub questions: Vec<QuestionRequest>,
+    #[cfg(test)]
+    pub question_inventory: Option<crate::question::NativeQuestionInventory>,
+    #[cfg(test)]
+    pub question_read_error: Option<fn() -> AdapterError>,
+    #[cfg(test)]
+    pub question_read_unsupported: bool,
+    pub model_read: Option<crate::SessionModel>,
+    pub wait_state: Option<crate::WaitState>,
+    #[cfg(test)]
+    pub wait_error: Option<fn() -> AdapterError>,
     pub history: Vec<HistoryMessage>,
     pub inventory_mode: InventoryMode,
     pub list_gate: Option<Gate>,
@@ -132,6 +142,16 @@ impl SyntheticInstanceSpec {
             sessions: Vec::new(),
             approvals: Vec::new(),
             questions: Vec::new(),
+            #[cfg(test)]
+            question_inventory: None,
+            #[cfg(test)]
+            question_read_error: None,
+            #[cfg(test)]
+            question_read_unsupported: false,
+            model_read: None,
+            wait_state: None,
+            #[cfg(test)]
+            wait_error: None,
             history: Vec::new(),
             inventory_mode: InventoryMode::Complete,
             list_gate: None,
@@ -153,6 +173,12 @@ impl SyntheticInstanceSpec {
     /// Advertise and serve session creation.
     pub fn with_create(mut self) -> Self {
         self.capabilities.insert(OperationKind::CreateSession);
+        self
+    }
+
+    pub fn with_wait_state(mut self, state: crate::WaitState) -> Self {
+        self.capabilities.insert(OperationKind::Wait);
+        self.wait_state = Some(state);
         self
     }
 
@@ -311,6 +337,7 @@ struct Runtime {
     sessions: Mutex<Vec<SessionSummary>>,
     inventory_mode: Mutex<InventoryMode>,
     list_gate: Mutex<Option<Gate>>,
+    create_failure: Mutex<Option<AdapterError>>,
     guards: Mutex<HashMap<String, String>>,
     resolved: Mutex<HashSet<String>>,
     answered: Mutex<HashSet<String>>,
@@ -332,6 +359,7 @@ impl Runtime {
             sessions: Mutex::new(spec.sessions.clone()),
             inventory_mode: Mutex::new(spec.inventory_mode),
             list_gate: Mutex::new(spec.list_gate.clone()),
+            create_failure: Mutex::new(None),
             guards: Mutex::new(guards),
             spec,
             incarnation: RwLock::new(incarnation.to_string()),
@@ -402,6 +430,13 @@ impl SyntheticAdapter {
             Err(mpsc::error::TrySendError::Closed(_)) => false,
         });
         guard.len()
+    }
+
+    pub fn fail_next_create(&self, registration: &str, error: AdapterError) {
+        let runtime = self
+            .runtime(registration)
+            .expect("synthetic create instance");
+        *runtime.create_failure.lock().unwrap() = Some(error);
     }
 
     pub fn execute_count(&self, registration: &str) -> usize {
@@ -582,9 +617,15 @@ impl AgentConnection for SyntheticConnection {
         if !self.capabilities.contains(&OperationKind::CreateSession) {
             return Err(AdapterError::Unsupported);
         }
+        if let Some(error) = self.runtime.create_failure.lock().unwrap().take() {
+            return Err(error);
+        }
         Ok(crate::CreatedSession {
-            native_id: NativeSessionId(format!("created-{}", request.request_id)),
+            native_id: request
+                .preferred_session
+                .unwrap_or_else(|| NativeSessionId(format!("created-{}", request.request_id))),
             title: "Created session".into(),
+            warning: None,
         })
     }
 
@@ -646,6 +687,7 @@ impl AgentConnection for SyntheticConnection {
             gate.wait_release().await;
         }
         Ok(HistoryPage {
+            head_cursor: None,
             messages: self
                 .history
                 .lock()
@@ -699,7 +741,44 @@ impl AgentConnection for SyntheticConnection {
             turn: None,
             selected_model: None,
             selected_effort: None,
+            model_read: self.runtime.spec.model_read.clone(),
         })
+    }
+
+    async fn read_wait_state(
+        &self,
+        _session: &NativeSessionId,
+    ) -> Result<crate::WaitState, AdapterError> {
+        #[cfg(test)]
+        if let Some(error) = self.runtime.spec.wait_error {
+            return Err(error());
+        }
+        self.runtime
+            .spec
+            .wait_state
+            .clone()
+            .ok_or(AdapterError::Unsupported)
+    }
+
+    async fn wait_session(
+        &self,
+        session: &NativeSessionId,
+        _wait_id: &str,
+        timeout: Duration,
+        mut cancel: tokio::sync::oneshot::Receiver<()>,
+    ) -> Result<crate::WaitObservation, AdapterError> {
+        let state = self.read_wait_state(session).await?;
+        let reason = if !state.pending_input.is_empty() {
+            crate::WaitReason::InputRequired
+        } else if !state.running {
+            crate::WaitReason::Idle
+        } else {
+            tokio::select! {
+                _ = &mut cancel => return Err(AdapterError::Transport("wait cancelled".into())),
+                _ = tokio::time::sleep(timeout) => crate::WaitReason::Timeout,
+            }
+        };
+        Ok(crate::WaitObservation { reason, state })
     }
 
     async fn watch(
@@ -709,7 +788,10 @@ impl AgentConnection for SyntheticConnection {
     ) -> Result<WatchStream, AdapterError> {
         let (sender, receiver) = mpsc::channel(1024);
         self.runtime.lock().push(sender);
-        Ok(WatchStream { events: receiver })
+        Ok(WatchStream {
+            baseline: None,
+            events: receiver,
+        })
     }
 
     async fn models(&self, _session: &NativeSessionId) -> Result<ModelCatalog, AdapterError> {
@@ -724,6 +806,7 @@ impl AgentConnection for SyntheticConnection {
                     default_effort: Some("low".into()),
                 }],
             }],
+            ..Default::default()
         })
     }
 
@@ -752,6 +835,131 @@ impl AgentConnection for SyntheticConnection {
         Ok(self.runtime.spec.questions.clone())
     }
 
+    #[cfg(test)]
+    fn supports_question_inventory(&self) -> bool {
+        !self.runtime.spec.question_read_unsupported
+    }
+
+    #[cfg(test)]
+    fn supports_question_batches(&self) -> bool {
+        self.runtime.spec.question_inventory.is_some()
+    }
+
+    #[cfg(test)]
+    async fn question_batches(
+        &self,
+        _session: &NativeSessionId,
+    ) -> Result<crate::question::NativeQuestionInventory, AdapterError> {
+        if let Some(gate) = &self.runtime.spec.read_gate {
+            gate.signal_entered();
+            gate.wait_release().await;
+        }
+        if let Some(error) = self.runtime.spec.question_read_error {
+            return Err(error());
+        }
+        let mut inventory = self
+            .runtime
+            .spec
+            .question_inventory
+            .clone()
+            .ok_or(AdapterError::Unsupported)?;
+        let answered = self.runtime.answered.lock().unwrap();
+        inventory.batches.retain_mut(|batch| {
+            if batch.deferred_content.is_some() {
+                batch.questions.clear();
+            }
+            if !answered.contains(&batch.native_id) {
+                return true;
+            }
+            inventory.stamp.revision += 1;
+            if batch.phase == crate::question::NativeQuestionPhase::Open {
+                return false;
+            }
+            batch.phase = crate::question::NativeQuestionPhase::ReplyQueued;
+            batch.version += 1;
+            batch.native_guard.push_str("-queued");
+            batch.answerable = false;
+            true
+        });
+        Ok(inventory)
+    }
+
+    #[cfg(test)]
+    async fn question_content(
+        &self,
+        batch: &crate::question::NativeQuestionBatch,
+        _content: crate::question::NativeQuestionContent,
+    ) -> Result<Vec<crate::question::NativeQuestionItem>, AdapterError> {
+        self.runtime
+            .spec
+            .question_inventory
+            .as_ref()
+            .and_then(|inventory| {
+                inventory.batches.iter().find(|source| {
+                    source.native_id == batch.native_id
+                        && source.session == batch.session
+                        && source.native_guard == batch.native_guard
+                })
+            })
+            .map(|source| source.questions.clone())
+            .ok_or(AdapterError::Unsupported)
+    }
+
+    #[cfg(test)]
+    fn supports_question_answer_cancellation(&self) -> bool {
+        self.runtime.spec.question_inventory.is_some()
+    }
+
+    #[cfg(test)]
+    async fn answer_question_batch(
+        &self,
+        batch: &crate::question::NativeQuestionBatch,
+        answers: &[crate::question::BatchAnswerItem],
+        cancel: Option<tokio::sync::oneshot::Receiver<()>>,
+    ) -> Result<ExecutionOutcome, AdapterError> {
+        if let (Some(gate), Some(cancel)) = (&self.runtime.spec.execute_gate, cancel) {
+            gate.signal_entered();
+            tokio::select! {
+                _ = cancel => return Ok(ExecutionOutcome::Unknown { detail: "synthetic cancelled answer".into() }),
+                _ = gate.wait_release() => {}
+            }
+        }
+        match answers
+            .first()
+            .and_then(|answer| answer.selected.first())
+            .map(String::as_str)
+        {
+            Some("expired") => {
+                return Ok(ExecutionOutcome::Rejected {
+                    code: crate::types::RejectCode::Expired,
+                    detail: "native fixture expired".into(),
+                })
+            }
+            Some("transport") => {
+                return Err(AdapterError::Transport("fixture response lost".into()))
+            }
+            _ => {}
+        }
+        let mut answered = self.runtime.answered.lock().unwrap();
+        if !answered.insert(batch.native_id.clone()) {
+            return Ok(ExecutionOutcome::Rejected {
+                code: crate::types::RejectCode::Conflict,
+                detail: "batch already answered".into(),
+            });
+        }
+        assert_eq!(
+            answers
+                .iter()
+                .map(|answer| answer.id.as_str())
+                .collect::<Vec<_>>(),
+            ["second", "first"]
+        );
+        self.runtime.answer_count.fetch_add(1, Ordering::SeqCst);
+        Ok(ExecutionOutcome::Confirmed(Receipt::new(
+            "synthetic native question receipt",
+        )))
+    }
+
     async fn execute(&self, command: NativeCommand) -> Result<ExecutionOutcome, AdapterError> {
         if let Some(gate) = &self.runtime.spec.execute_gate {
             gate.signal_entered();
@@ -769,7 +977,7 @@ impl AgentConnection for SyntheticConnection {
         {
             let text = match input {
                 TurnInput::Text(text) => text,
-                TurnInput::WithImages { text, .. } => text,
+                TurnInput::WithImages { text, .. } | TurnInput::Deliver { text, .. } => text,
                 // Steering updates an existing turn; it is not a new user
                 // message and must not change history identity.
                 TurnInput::Steer { .. } => {
@@ -782,6 +990,8 @@ impl AgentConnection for SyntheticConnection {
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner())
                 .push(HistoryMessage {
+                    origin_attempt: None,
+                    authored_at_unix_ms: 0,
                     message_id: request_id.clone(),
                     role: "user".into(),
                     blocks: vec![HistoryBlock::Text { text: text.clone() }],
@@ -794,6 +1004,25 @@ impl AgentConnection for SyntheticConnection {
                     "whalerein/synthetic/v1",
                 ),
             ));
+        }
+        if let NativeCommand::SetModel { model, effort, .. } = command {
+            if let Some((provider, model)) = model.split_once('/') {
+                if provider == "unavailable" {
+                    return Ok(ExecutionOutcome::Rejected {
+                        code: crate::RejectCode::InvalidRequest,
+                        detail: "synthetic provider is unavailable".into(),
+                    });
+                }
+                let mut receipt = Receipt::new("synthetic-model-receipt");
+                receipt.model_selection = Some(Box::new(crate::ModelSelectionReceipt {
+                    provider: provider.into(),
+                    model: model.into(),
+                    effort,
+                    effect_scope: "session_and_source_default_attempt".into(),
+                    default_persistence: "unconfirmed".into(),
+                }));
+                return Ok(ExecutionOutcome::Confirmed(receipt));
+            }
         }
         Ok(ExecutionOutcome::Confirmed(Receipt::new(
             "synthetic-receipt",
@@ -1006,6 +1235,8 @@ mod tests {
                 .with_session(session("native-1", "One", true, true, None))
                 .with_attachment("att-1", "text/plain", "note.txt", b"hello".to_vec())
                 .with_history(vec![HistoryMessage {
+                    origin_attempt: None,
+                    authored_at_unix_ms: 0,
                     message_id: "m1".into(),
                     role: "user".into(),
                     text: "hello".into(),
