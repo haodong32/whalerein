@@ -366,7 +366,8 @@ final class ConversationModel {
     var showJumpToLatest: Bool { !scroll.isAtLatest || scroll.unreadCount > 0 }
 
     var canSend: Bool {
-        !draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        capabilities.supportsSending
+            && !composerDraft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
             && inFlightSend == nil
             && pendingSubmission == nil
             && connectivity.isOnline(hostId)

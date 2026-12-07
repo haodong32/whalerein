@@ -132,7 +132,8 @@ extension LiveSessionService {
             updatedAtUnixMs: view.updatedAtUnixMs,
             cwd: view.cwd,
             running: view.running,
-            archived: view.archived
+            archived: view.archived,
+            agentId: view.instanceId.isEmpty ? nil : view.instanceId
         )
     }
 
@@ -210,6 +211,7 @@ extension LiveSessionService {
             running: running,
             supportsSteer: modes.contains("steer"),
             supportsQueue: modes.contains("enqueue_after_run") || modes.contains("queue"),
+            supportsStartIfIdle: modes.contains("start_if_idle"),
             supportsInterrupt: view.interrupt,
             supportsQueueRead: view.pendingQueueRead,
             supportsQueueEdit: view.pendingQueueEdit,

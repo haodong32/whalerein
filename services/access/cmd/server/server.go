@@ -558,6 +558,9 @@ func runServerWithStore(ctx context.Context, cfg config.Config, logger *slog.Log
 			var publisher authority.Publisher
 			if externalService != nil {
 				publisher = externalService
+				background.Go(func() {
+					runManagedPolicies(runCtx, lineManager, cfg.Line.HeartbeatInterval.D(), logger)
+				})
 			}
 			background.Go(func() {
 				runAuthorityWorker(runCtx, controlClient, db, routeService, publisher, authorityPublications, cfg, logger)

@@ -23,11 +23,7 @@ struct SessionSwitcherCreateButton: View {
 struct SessionSwitcherHostSection: View {
     let models: SessionSwitcherModels
     let actions: SessionSwitcherActions
-    var body: some View { hostPickerSection }
-
-    // MARK: - Host picker
-
-    private var hostPickerSection: some View {
+    var body: some View {
         Section {
             if models.hosts.hosts.isEmpty {
                 switch models.hosts.loadState {
@@ -57,6 +53,7 @@ struct SessionSwitcherHostSection: View {
                 }
             } else {
                 hostPicker
+                agentSelection
                 if case .failed = models.hosts.loadState {
                     HStack {
                         Text(L10n.hostsLoadError.key)
@@ -67,6 +64,32 @@ struct SessionSwitcherHostSection: View {
                             .accessibilityIdentifier("hosts.retry")
                     }
                 }
+            }
+        }
+    }
+
+    @ViewBuilder
+    private var agentSelection: some View {
+        if models.sessions.hostId == models.currentHost?.hostId {
+            let agents = models.sessions.agentChoices
+            if agents.count > 1 {
+                Picker(L10nKey.sessionsCreateAgent.key, selection: Binding(
+                    get: { models.sessions.selectedAgentId },
+                    set: { models.sessions.selectedAgentId = $0 }
+                )) {
+                    Text(L10nKey.sessionsAllAgents.key).tag(nil as String?)
+                    ForEach(agents) { agent in
+                        Text(verbatim: agent.name).tag(Optional(agent.id))
+                    }
+                }
+                .accessibilityIdentifier("sessions.agentPicker")
+            } else if let agent = agents.first {
+                LabeledContent {
+                    Text(verbatim: agent.name)
+                } label: {
+                    Text(L10nKey.sessionsCreateAgent.key)
+                }
+                .accessibilityIdentifier("sessions.agent")
             }
         }
     }
@@ -91,7 +114,7 @@ struct SessionSwitcherHostSection: View {
                     .font(.body)
                     .foregroundStyle(.secondary)
                     .accessibilityHidden(true)
-                Text(verbatim: currentHost?.hostId ?? L10n.hostsPicker.string)
+                Text(verbatim: models.currentHost?.hostId ?? L10n.hostsPicker.string)
                     .font(.body)
                     .foregroundStyle(.primary)
                 Spacer(minLength: 8)
@@ -112,12 +135,6 @@ struct SessionSwitcherHostSection: View {
         .accessibilityValue(Text(hostPickerAccessibilityValue))
     }
 
-    private var currentHost: HostSummary? {
-        models.hosts.hosts.first { $0.hostId == models.hosts.selectedHostId }
-            ?? models.hosts.hosts.first { hostStatus($0).isOnline }
-            ?? models.hosts.hosts.first
-    }
-
     /// One authoritative status: the Host connection once a snapshot exists,
     /// then the discovery presence hint only before the first snapshot.
     private func hostStatus(_ host: HostSummary) -> HostConnectionStatus {
@@ -125,17 +142,17 @@ struct SessionSwitcherHostSection: View {
     }
 
     private var currentHostSymbol: String {
-        guard let host = currentHost else { return "wifi.slash" }
+        guard let host = models.currentHost else { return "wifi.slash" }
         return hostStatus(host).symbol
     }
 
     private var hostStatusText: String {
-        guard let host = currentHost else { return "" }
+        guard let host = models.currentHost else { return "" }
         return hostStatus(host).presenceKey.string
     }
 
     private var hostPickerAccessibilityValue: String {
-        guard let host = currentHost else { return "" }
+        guard let host = models.currentHost else { return "" }
         var parts = [host.hostId, hostStatus(host).presenceKey.string]
         if models.hosts.selectedHostId == host.hostId {
             parts.append(L10n.hostsSelected.string)

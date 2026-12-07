@@ -17,6 +17,16 @@ impl MobileCore {
         Ok(list.sessions.into_iter().map(Into::into).collect())
     }
 
+    /// List all visible Agents for the Host, including Agents that cannot create sessions.
+    pub fn session_agents(
+        &self,
+        host_id: String,
+    ) -> Result<Vec<crate::session_management::SourceInstanceView>, MobileError> {
+        validate_id(&host_id)?;
+        let catalog = self.run(QUERY_TIMEOUT, self.core.list_sources(&host_id))?;
+        Ok(catalog.instances.into_iter().map(Into::into).collect())
+    }
+
     /// Source capabilities for one Host-qualified session.
     ///
     /// The session is resolved through the Host's session list. A session that

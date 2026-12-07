@@ -52,6 +52,27 @@ final class SessionListModel {
     private var waiters: [CheckedContinuation<Void, Never>] = []
     private var snapshots: [String: (sessions: [SessionSummary], cached: Bool)] = [:]
     private var cacheGeneration: UInt64 = 0
+    var agentChoices: [SessionAgentChoice] { state.agentsByHost[hostId] ?? [] }
+
+    var selectedAgentId: String? {
+        get { state.selectedAgentId }
+        set { state = SessionsReduce.reduce(state, .agentSelected(newValue)) }
+    }
+
+    func agentName(for session: SessionSummary) -> String? {
+        guard let id = session.agentId else { return nil }
+        return agentChoices.first { $0.id == id }?.name
+    }
+
+    func loadAgents(hostId: String) async {
+        let generation = cacheGeneration
+        guard let agents = try? await service.sessionAgents(hostId: hostId),
+              !Task.isCancelled, generation == cacheGeneration else { return }
+        let sorted = agents.sorted {
+            $0.name.localizedStandardCompare($1.name) == .orderedAscending
+        }
+        state = SessionsReduce.reduce(state, .agentsLoaded(hostId: hostId, agents: sorted))
+    }
 
     init(service: any SessionService, preferences: PreferencesStore) {
         self.service = service
@@ -61,7 +82,10 @@ final class SessionListModel {
 
     /// Rows the switcher renders: archived sessions only appear on request.
     var visibleSessions: [SessionSummary] {
-        showsArchived ? sessions : sessions.filter { !$0.archived }
+        sessions.filter { session in
+            (showsArchived || !session.archived)
+                && (selectedAgentId == nil || selectedAgentId == session.agentId)
+        }
     }
 
     var archivedCount: Int {

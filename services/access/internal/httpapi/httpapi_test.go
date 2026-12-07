@@ -647,7 +647,19 @@ func TestInternalBrokerConnectReturnsPolicyTextAndDeniesBadCredentials(t *testin
 	if !strings.Contains(recorder.Body.String(), "deny unavailable") {
 		t.Fatalf("policy failure = %q", recorder.Body.String())
 	}
+	f.auth.policyErr = auth.ErrUnauthorized
+	recorder = doRequest(t, f.server.InternalHandler(), http.MethodPost, "/internal/broker/connect", device, map[string]string{InternalHeader: "internal-token"})
+	if recorder.Body.String() != "whalerein/1\ndeny unauthorized\n" {
+		t.Fatalf("revocation during projection = %q", recorder.Body.String())
+	}
 	f.auth.policyErr = nil
+
+	f.auth.brokerErr = auth.ErrUnavailable
+	recorder = doRequest(t, f.server.InternalHandler(), http.MethodPost, "/internal/broker/connect", device, map[string]string{InternalHeader: "internal-token"})
+	if recorder.Body.String() != "whalerein/1\ndeny unavailable\n" {
+		t.Fatalf("transient authentication failure = %q", recorder.Body.String())
+	}
+	f.auth.brokerErr = nil
 
 	// Malformed form bodies are denied.
 	recorder = doRequest(t, f.server.InternalHandler(), http.MethodPost, "/internal/broker/connect", []byte("clientid=%zz"), map[string]string{InternalHeader: "internal-token"})

@@ -220,6 +220,31 @@ struct WsReader {
     stream: WsStream,
 }
 
+fn websocket_json(bytes: &[u8], limit: usize) -> Result<Value, TransportError> {
+    if bytes.len() <= limit {
+        return serde_json::from_slice(bytes)
+            .map_err(|error| TransportError::Protocol(error.to_string()));
+    }
+    // A single oversized RPC reply belongs to one caller. Recover its
+    // correlation ID without materializing the result or closing other RPCs.
+    #[derive(serde::Deserialize)]
+    struct Header {
+        id: crate::protocol::JsonId,
+        method: Option<serde::de::IgnoredAny>,
+        result: Option<serde::de::IgnoredAny>,
+        error: Option<serde::de::IgnoredAny>,
+    }
+    if let Ok(header) = serde_json::from_slice::<Header>(bytes) {
+        if header.method.is_none() && (header.result.is_some() || header.error.is_some()) {
+            return Ok(serde_json::json!({
+                "id": header.id,
+                "error": {"code": -32000, "message": "Codex reply exceeds frame limit"}
+            }));
+        }
+    }
+    Err(TransportError::Protocol("frame exceeds limit".into()))
+}
+
 #[async_trait]
 impl JsonReader for WsReader {
     async fn read(&mut self) -> Result<Option<Value>, TransportError> {
@@ -231,21 +256,9 @@ impl JsonReader for WsReader {
             };
             match message {
                 Message::Text(text) => {
-                    if text.len() > MAX_FRAME_BYTES {
-                        return Err(TransportError::Protocol("frame exceeds limit".into()));
-                    }
-                    return serde_json::from_str(&text)
-                        .map(Some)
-                        .map_err(|error| TransportError::Protocol(error.to_string()));
+                    return websocket_json(text.as_bytes(), MAX_FRAME_BYTES).map(Some)
                 }
-                Message::Binary(bytes) => {
-                    if bytes.len() > MAX_FRAME_BYTES {
-                        return Err(TransportError::Protocol("frame exceeds limit".into()));
-                    }
-                    return serde_json::from_slice(&bytes)
-                        .map(Some)
-                        .map_err(|error| TransportError::Protocol(error.to_string()));
-                }
+                Message::Binary(bytes) => return websocket_json(&bytes, MAX_FRAME_BYTES).map(Some),
                 Message::Close(_) => return Ok(None),
                 _ => continue,
             }
@@ -358,6 +371,15 @@ fn detach_tokio(_command: &mut tokio::process::Command) {}
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn oversized_websocket_response_preserves_the_request_id() {
+        let response = br#"{"id":42,"result":{"data":"payload"}}"#;
+        let reply = websocket_json(response, 16).unwrap();
+        assert_eq!(reply["id"], 42);
+        assert!(reply.get("error").is_some());
+        assert!(reply.get("result").is_none());
+    }
 
     #[tokio::test]
     async fn line_reader_reads_one_json_object_per_line() {

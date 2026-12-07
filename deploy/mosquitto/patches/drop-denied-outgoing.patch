@@ -1,0 +1,104 @@
+--- a/lib/send_publish.c
++++ b/lib/send_publish.c
+@@ -113,7 +113,7 @@
+ 				mosquitto_property_free_all((mosquitto_property **)&store_props);
+ 			}
+ 
+-			return MOSQ_ERR_SUCCESS;
++			return rc == MOSQ_ERR_ACL_DENIED ? rc : MOSQ_ERR_SUCCESS;
+ 		}
+ 	}
+ #endif
+--- a/src/database.c
++++ b/src/database.c
+@@ -1349,7 +1349,8 @@
+ }
+ 
+ 
+-static int db__message_write_inflight_out_single(struct mosquitto *context, struct mosquitto__client_msg *client_msg)
++static int db__message_write_inflight_out_single(struct mosquitto *context, struct mosquitto__client_msg *client_msg,
++		struct mosquitto__client_msg **next)
+ {
+ 	struct mosquitto__base_msg *base_msg;
+ 	mosquitto_property *base_msg_props = NULL;
+@@ -1395,6 +1396,8 @@
+ 			rc = send__publish(context, mid, topic, payloadlen, payload, qos, retain, retries, subscription_id, base_msg_props, expiry_interval);
+ 			if(rc == MOSQ_ERR_SUCCESS || rc == MOSQ_ERR_OVERSIZE_PACKET){
+ 				db__message_remove_inflight(context, &context->msgs_out, client_msg);
++			}else if(rc == MOSQ_ERR_ACL_DENIED){
++				goto denied;
+ 			}else{
+ 				return rc;
+ 			}
+@@ -1408,6 +1411,8 @@
+ 				plugin_persist__handle_client_msg_update(context, client_msg);
+ 			}else if(rc == MOSQ_ERR_OVERSIZE_PACKET){
+ 				db__message_remove_inflight(context, &context->msgs_out, client_msg);
++			}else if(rc == MOSQ_ERR_ACL_DENIED){
++				goto denied;
+ 			}else{
+ 				return rc;
+ 			}
+@@ -1421,6 +1426,8 @@
+ 				plugin_persist__handle_client_msg_update(context, client_msg);
+ 			}else if(rc == MOSQ_ERR_OVERSIZE_PACKET){
+ 				db__message_remove_inflight(context, &context->msgs_out, client_msg);
++			}else if(rc == MOSQ_ERR_ACL_DENIED){
++				goto denied;
+ 			}else{
+ 				return rc;
+ 			}
+@@ -1447,6 +1454,23 @@
+ 			break;
+ 	}
+ 	return MOSQ_ERR_SUCCESS;
++
++denied:
++	if(qos > 0){
++		util__increment_send_quota(context);
++	}
++	db__message_remove_inflight(context, &context->msgs_out, client_msg);
++	/* Refill after releasing quota. If the denied message was the last
++	 * inflight item, continue at the first item just moved out of the queue. */
++	if(*next){
++		db__fill_inflight_out_from_queue(context);
++	}else{
++		struct mosquitto__client_msg *head = context->msgs_out.inflight;
++		struct mosquitto__client_msg *tail = head ? head->prev : NULL;
++		db__fill_inflight_out_from_queue(context);
++		*next = tail ? tail->next : context->msgs_out.inflight;
++	}
++	return MOSQ_ERR_SUCCESS;
+ }
+ 
+ 
+@@ -1460,7 +1484,7 @@
+ 	}
+ 
+ 	DL_FOREACH_SAFE(context->msgs_out.inflight, client_msg, tmp){
+-		rc = db__message_write_inflight_out_single(context, client_msg);
++		rc = db__message_write_inflight_out_single(context, client_msg, &tmp);
+ 		if(rc){
+ 			return rc;
+ 		}
+@@ -1479,11 +1503,6 @@
+ 			|| context->msgs_out.inflight == NULL){
+ 
+ 		return MOSQ_ERR_SUCCESS;
+-	}
+-
+-	if(context->msgs_out.inflight->prev == context->msgs_out.inflight){
+-		/* Only one message */
+-		return db__message_write_inflight_out_single(context, context->msgs_out.inflight);
+ 	}
+ 
+ 	/* Start at the end of the list and work backwards looking for the first
+@@ -1506,7 +1525,7 @@
+ 
+ 	while(client_msg){
+ 		next = client_msg->next;
+-		rc = db__message_write_inflight_out_single(context, client_msg);
++		rc = db__message_write_inflight_out_single(context, client_msg, &next);
+ 		if(rc){
+ 			return rc;
+ 		}

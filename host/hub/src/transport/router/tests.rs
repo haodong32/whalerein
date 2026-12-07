@@ -5374,13 +5374,20 @@ fn explicit_delivery_modes_survive_wire_mapping() {
 
 #[test]
 fn delivery_modes_follow_the_native_queue_surface() {
-    let with_queue = super::source_capabilities(&["read_history".into(), "queue_list".into()]);
+    let with_queue = super::source_capabilities(&["send".into(), "queue_list".into()]);
     assert_eq!(with_queue.delivery_modes.len(), 3);
-    let without_queue = super::source_capabilities(&["read_history".into()]);
+    let without_queue = super::source_capabilities(&["send".into()]);
     assert_eq!(
         without_queue.delivery_modes,
         vec![whalerein_proto::DeliveryMode::StartIfIdle as i32]
     );
+}
+
+#[test]
+fn read_only_source_advertises_history_without_any_delivery_modes() {
+    let read_only = source_capabilities(&["read_history".into(), "queue_list".into()]);
+    assert!(read_only.history);
+    assert!(read_only.delivery_modes.is_empty());
 }
 
 #[test]

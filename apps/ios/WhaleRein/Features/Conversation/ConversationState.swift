@@ -37,7 +37,7 @@ struct ConversationState: Equatable, Sendable {
     var watch = WatchFacet()
 
     var canSend: Bool {
-        guard isLoaded else { return false }
+        guard isLoaded, capabilities.supportsSending else { return false }
         guard !capabilities.running || capabilities.supportsSteer else { return false }
         return lifecycle.isSettled
     }

@@ -1,0 +1,21 @@
+--- a/src/plugin_public.c
++++ b/src/plugin_public.c
+@@ -872,10 +872,16 @@
+ 		if(result == MOSQ_ERR_SUCCESS){
+ 			connect__on_authorised(context, NULL, 0);
+ 		}else{
++			/* A temporarily unavailable policy authority is not an invalid
++			 * credential. Preserve the retryable reason through deferred auth. */
+ 			if(context->protocol == mosq_p_mqtt5){
+-				send__connack(context, 0, MQTT_RC_NOT_AUTHORIZED, NULL);
++				uint8_t reason = result == MOSQ_ERR_SERVER_UNAVAILABLE
++						? MQTT_RC_SERVER_UNAVAILABLE : MQTT_RC_NOT_AUTHORIZED;
++				send__connack(context, 0, reason, NULL);
+ 			}else{
+-				send__connack(context, 0, CONNACK_REFUSED_NOT_AUTHORIZED, NULL);
++				uint8_t reason = result == MOSQ_ERR_SERVER_UNAVAILABLE
++						? CONNACK_REFUSED_SERVER_UNAVAILABLE : CONNACK_REFUSED_NOT_AUTHORIZED;
++				send__connack(context, 0, reason, NULL);
+ 			}
+ 			context->clean_start = true;
+ 			context->session_expiry_interval = MQTT_SESSION_EXPIRY_IMMEDIATE;

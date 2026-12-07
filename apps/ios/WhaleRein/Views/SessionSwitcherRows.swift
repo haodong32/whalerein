@@ -24,6 +24,7 @@ struct SwitcherListStyle: ViewModifier {
 struct SwitcherSessionRow: View {
     let session: SessionSummary
     let hostId: String
+    var agentName: String? = nil
     let isCurrent: Bool
 
     var body: some View {
@@ -38,6 +39,12 @@ struct SwitcherSessionRow: View {
                 .font(.body)
                 .lineLimit(1)
                 .truncationMode(.middle)
+            if let agentName {
+                Text(verbatim: agentName)
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+            }
             if session.archived {
                 Text(L10n.sessionsArchived.key)
                     .font(.caption2.weight(.medium))
@@ -71,7 +78,7 @@ struct SwitcherSessionRow: View {
 
     private var accessibilityLabel: String {
         SessionAccessibility.rowLabel(
-            title: session.title,
+            title: [session.title, agentName].compactMap { $0 }.joined(separator: ", "),
             status: statusText,
             activity: SessionActivityText.plainText(for: session.updatedAt),
             hostId: hostId,

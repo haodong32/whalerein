@@ -4710,7 +4710,9 @@ fn source_capabilities(operations: &[String]) -> whalerein_proto::SourceCapabili
         live_text: has("live_text"),
         interrupt: has("interrupt"),
         approvals: has("approve"),
-        delivery_modes: if has("queue_list") {
+        delivery_modes: if !has("send") {
+            Vec::new()
+        } else if has("queue_list") {
             vec![
                 whalerein_proto::DeliveryMode::StartIfIdle as i32,
                 whalerein_proto::DeliveryMode::EnqueueAfterRun as i32,

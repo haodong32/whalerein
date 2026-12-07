@@ -68,12 +68,13 @@ Control requests and replies use the same versioned line protocol.
 
 | Operation | Fields | Effect |
 |---|---|---|
-| `ping` | `revision`, `ttl` | Refreshes the broker-local policy validity window and acknowledges the applied revision. |
-| `set` | `client`, `kind`, `host`, `device`, `revision`, `ttl`, `acl...` | Replaces one connected client policy; older revisions are refused as stale. |
-| `remove` | `client`, optional `conn`, optional `kick` | Invalidates one client policy. With `conn`, a delayed removal cannot clear a same-ID replacement. |
+| `ping` | `epoch`, `revision` | Confirms the line for the observed broker epoch. It does not renew managed connection policy. |
+| `set` | `client`, `kind`, `host`, `device`, `revision`, `ttl`, `acl...` | Replaces one connected client policy. Managed updates also require the exact `ref`, `session`, `session_revision`, `deadline_ms` and the expected connection `policy_sequence`. They atomically install the ACL and renew that connection's short policy lease. |
+| `remove` | `client`, optional `ref` or `conn`, optional `kick` | Invalidates one client policy. Managed suspension uses the full reference, so a delayed removal cannot clear a same-ID replacement or a connection accepted by a new broker. |
 | `deny` | `device`, `generation`, optional `host`, optional `conn`, optional `kick` | Fences a device-wide or Host-scoped revocation, removes superseded ACL entries and optionally disconnects matching clients. With `conn`, a delayed scope cannot fence a replacement that already holds newer authority. |
 | `kick` | `client` (optional `conn`) or `username` | Disconnects the current connection. With `conn`, a delayed kick is reported absent instead of closing a same-ID replacement. |
 | `snapshot` | none | Returns the current connection registry with its sequence boundary. |
+| `managed_snapshot` | optional `before` | Pages live managed connections in stable registry order for renewal. The reply's `before` continues the sweep in the same broker epoch. |
 
 Replies are published to `whalerein/v1/control/reply` and presence notifications
 to `whalerein/v1/control/events`. Both topics are denied to every principal
@@ -96,6 +97,8 @@ supplies that reserved property, or `whalerein-target`, is rejected with
 sets `whalerein-target`, naming the exact connection admitted for a queued
 reply. `MOSQ_EVT_MESSAGE_OUT` re-checks the receiver's current policy and, for a
 directed reply, requires the target to equal the receiver's current reference.
+For a managed publisher, the plugin also stamps a reserved origin reference
+at ingress and re-checks the publisher's connection and write ACL at delivery.
 A queued or in-flight delivery therefore cannot outlive a grant, a replaced
 connection or a broker epoch.
 
@@ -127,9 +130,21 @@ fallback.
 - Connection policy and presence state are session-bound and in memory. A
   broker restart drops all of it; Access rebuilds policy from its local store before
   external traffic is reopened.
-- The policy validity window (`policy_ttl_ms`, 15 s by default) is refreshed by
-  Access `ping` messages. When Access cannot confirm freshness, affected ACL
-  checks fail closed and new external connections are denied.
+- The line validity window (`policy_ttl_ms`, 15 s by default) opens only after
+  Access verifies the broker snapshot and durable grant state. Once it expires,
+  external CONNECT and ACL checks fail closed. Internal Access control remains
+  available so the same broker can recover.
+- Managed session reconciliation runs separately. Pending or unavailable
+  authority closes only the observed connection; CONNECT still requires a
+  freshly authorized policy on retry. Matching authority renews that
+  connection's short policy lease without changing the line window. The
+  existing session expiry and terminal fences also apply. An expired policy
+  lease cannot be renewed on the same connection. Suspension also discards
+  deferred authentication decisions that were queued before it. A later
+  CONNECT asks Access for a new policy. The sequence for installing managed
+  policy is independent of the highest remaining Host grant revision.
+- Deploy the Access and Mosquitto changes together. Managed Access checks for
+  `managed_policy_lease 1` in the broker snapshot before confirming the line.
 - A revocation is complete only after the Access store commits, the plugin
   acknowledges the matching fence, and the superseded connection is closed or
   confirmed absent. Access keeps its own admission closed until then. A
@@ -137,9 +152,10 @@ fallback.
   remains on it; one device connection can hold several Host scopes. A
   connection-scoped `deny`/`remove`/`kick` targets that exact instance and
   cannot affect a same-ID replacement.
-- Reconciliation projects only connections present in the broker snapshot and
-  skips a policy whose durable revision already matches, so historical grants
-  cannot turn each pass into an O(all grants) control sweep.
+- Reconciliation projects only connections present in the broker snapshot.
+  Ordinary device policy is skipped when its durable revision already
+  matches; managed connection leases are refreshed only from a fresh
+  session decision.
 - The listener enables `set_tcp_nodelay`. Streaming acceptance measured ~40 ms
   visible-update batching without it (Nagle plus delayed ACK on small relayed
   frames), which distorted the 100 ms and 20 ms cadence profiles.
@@ -152,13 +168,10 @@ fallback.
 
 The broker image builds Mosquitto 2.1.4 from the pinned upstream release and
 the plugin against the matching headers (`deploy/docker/mosquitto.Dockerfile`).
-The build applies one narrow broker patch, kept in
-`deploy/mosquitto/patches/loop-tick-schedule.patch`: Mosquitto 2.1.4 resets its
-loop timeout each iteration but re-arms it only when a plugin tick callback is
-due, so a network event arriving between ticks can leave deferred CONNECT
-completion waiting for an unrelated event. The patch re-arms the loop for the
-earliest pending plugin tick. The listener keeps the existing address and TLS
-identity. External readiness requires the Access store, the Access MQTT session, a
+The patches in `deploy/mosquitto/patches/` ensure pending plugin ticks wake
+the broker, deferred CONNECT distinguishes unavailable authority from rejected
+credentials, and an ACL-denied outgoing message returns its QoS quota and
+advances the queue. The listener keeps the existing address and TLS identity. External readiness requires the Access store, the Access MQTT session, a
 completed policy reconciliation and a confirmed control ping. Epoch 5 changes
 the topic grammar (it adds the Device `query`/`reply` pair and retires the Host
 `.../live` relay); device credentials and URLs stay the same, so the cut is a
