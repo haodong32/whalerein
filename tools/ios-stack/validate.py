@@ -2,7 +2,7 @@
 """End-to-end validation for the disposable iOS loopback stack.
 
 The validator starts a fresh stack, pairs the repository CLI through the real
-Access/FakeDSH path, exercises history, idle/steer/queue sends, approval
+Access, Rust Host and DSH App Server path, exercises history, idle/steer/queue sends, approval
 resolution, stop, Access/broker recovery, and verified teardown. It writes
 redacted evidence under `.local-docs/acceptance/add-ios-client/`.
 

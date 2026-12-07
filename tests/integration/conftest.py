@@ -323,6 +323,14 @@ def access_scenario(tmp_path):
 
 
 @pytest.fixture
+def native_app_server(tmp_path):
+    from native_app_server import app_server
+
+    with app_server(tmp_path) as running:
+        yield running[:4]
+
+
+@pytest.fixture
 def rust_scenario(tmp_path, broker_control, shared_broker, request):
     """Start the current Host and DSH stack for a migrated case."""
     from native_app_server import app_server

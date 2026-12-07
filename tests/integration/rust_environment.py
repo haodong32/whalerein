@@ -11,6 +11,7 @@ from uuid import uuid4
 
 from access_environment import AccessEnvironment
 from environment import ROOT, Device, Process, wait
+from native_fixture_control import OwnerControl
 
 
 class RustScenario(AccessEnvironment):
@@ -34,6 +35,7 @@ class RustScenario(AccessEnvironment):
         self.hub_database = self.hub_directory / "host" / "hub-state.sqlite"
         self.owner_directory = directory / "owner"
         self.owner_directory.mkdir(mode=0o700)
+        self.owner_control = OwnerControl(self.owner_directory)
 
     def start_source(self):
         self.source_process = self._source.enter_context(self._start_source())
@@ -52,8 +54,8 @@ class RustScenario(AccessEnvironment):
         finally:
             self._source.close()
 
-    def start_plugin(self):
-        endpoint = urlsplit(getattr(self, "tls_url", f"mqtt://127.0.0.1:{self.mqtt_port}"))
+    def start_plugin(self, *, broker_url=None, extra_env=None):
+        endpoint = urlsplit(broker_url or getattr(self, "tls_url", f"mqtt://127.0.0.1:{self.mqtt_port}"))
         owner = self.owner_directory
         # A restarted Host must never pick up a file left by a stopped owner.
         for name in ("owner-command.json", "owner-reply.json", "owner-reply.tmp", "invitation-0.txt"):
@@ -86,7 +88,7 @@ class RustScenario(AccessEnvironment):
         self.plugin = Process(
             [str(ROOT / "target/debug/examples/relay_host"), "--invitations=1"],
             self.directory,
-            environment,
+            {**environment, **(extra_env or {})},
         )
         self.processes.append(self.plugin)
         wait(
@@ -96,19 +98,7 @@ class RustScenario(AccessEnvironment):
         )
 
     def owner(self, action, **fields):
-        directory = self.owner_directory
-        reply = directory / "owner-reply.json"
-        if (directory / "owner-command.json").exists() or reply.exists():
-            raise RuntimeError("Previous fixture owner command did not settle")
-        staging = directory / "python-command.tmp"
-        staging.write_text(json.dumps({"action": action, **fields}), encoding="utf-8")
-        staging.replace(directory / "owner-command.json")
-        wait(reply.is_file, timeout=35 if action == "invite" else 15, process=self.plugin)
-        result = json.loads(reply.read_text(encoding="utf-8"))
-        reply.unlink()
-        if not result["ok"]:
-            raise RuntimeError(f"Rust Host rejected fixture owner action {action}")
-        return result["data"]
+        return self.owner_control.call(action, **fields)
 
     def create_invitation(self):
         initial = self.owner_directory / "invitation-0.txt"

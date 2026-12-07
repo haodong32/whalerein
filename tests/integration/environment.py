@@ -59,14 +59,14 @@ def owns_listener(process, port, *, wildcard=False):
 
 
 class Process:
-    def __init__(self, argv, directory, env=None, control=False, cwd=None):
+    def __init__(self, argv, directory, env=None, control=False, cwd=None, quiet_stdout=False):
         self.output = (directory / (uuid.uuid4().hex + ".log")).open("w+")
         self.child = subprocess.Popen(
             argv,
             cwd=cwd or ROOT,
             env={**os.environ, **(env or {})},
             stdin=subprocess.PIPE if control else subprocess.DEVNULL,
-            stdout=subprocess.PIPE if control else self.output,
+            stdout=subprocess.PIPE if control else subprocess.DEVNULL if quiet_stdout else self.output,
             stderr=self.output,
             text=True,
             start_new_session=True,

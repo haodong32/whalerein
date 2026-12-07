@@ -13,6 +13,7 @@ import shutil
 import subprocess
 import tempfile
 import time
+from native_fixture_control import source_control
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -165,12 +166,15 @@ class HistoryLoad:
         return facts
 
 
+def create_session(scenario):
+    native = scenario.request("session.create", cwd=str(scenario.directory))["session_id"]
+    return native, scenario.owner("resolve_session", native_id=native)["session_id"]
+
+
 def prepare_history(scenario, reader, specification):
-    session = scenario.dsh.create_session()
+    native, session = create_session(scenario)
     expected = model.history_texts(specification)
-    scenario.dsh.process.control(
-        "bench_seed_history", session_id=session, texts=expected
-    )
+    source_control(scenario.runtime, "bench_seed_history", session_id=native, texts=expected)
     page_size = max(
         1, min(specification["messages"], specification.get("page_messages", 3))
     )
@@ -310,21 +314,11 @@ class AttachmentLoad:
 
 def prepare_attachment(scenario, reader, specification):
     """Commit one fixture attachment and resolve its public occurrence reference."""
-    session = scenario.dsh.create_session()
+    native, session = create_session(scenario)
     name = specification["name"]
-    stored = scenario.dsh.save_attachment(
-        kind="file",
-        size=specification["bytes"],
-        seed=specification["seed"],
-        media_type=specification["media_type"],
-        name=name,
-    )
-    scenario.dsh.commit_attachment(
-        session,
-        stored["attachment"],
-        kind="file",
-        role="tool",
-        text="benchmark attachment",
+    stored = source_control(
+        scenario.runtime, "bench_attachment", session_id=native,
+        size=specification["bytes"], seed=specification["seed"], name=name,
     )
     rows = reader.call("session", "history", session, "--host", scenario.host)
     matches = [row for row in rows.get("attachments", []) if row.get("name") == name]

@@ -957,6 +957,28 @@ impl Hub {
         self.session_list_for(&binding, instance)
     }
 
+    /// Resolve a native session within one checked owner's source instance.
+    ///
+    /// Local fixture producers use this after seeding a session through DSH.
+    /// The public alias remains tied to the selected runtime incarnation.
+    pub fn owner_session_for_native(
+        &self,
+        instance: &str,
+        native_id: &str,
+    ) -> HubResult<PublicSessionId> {
+        self.ensure_open()?;
+        let binding = self.authority.require()?;
+        let row = self.registry.instance_row(&binding.authority, instance)?;
+        let session = self
+            .store()
+            .session_by_native(binding.authority.as_str(), &row.registration, native_id)?
+            .filter(|session| {
+                row.checked && session.active && session.incarnation == row.incarnation
+            })
+            .ok_or(HubError::SessionNotFound)?;
+        Ok(PublicSessionId::from_hex(session.public_id)?)
+    }
+
     /// Display-safe service status for the tray. No secrets or paths.
     pub fn service_status(&self) -> ServiceStatus {
         let binding = self.authority.current();

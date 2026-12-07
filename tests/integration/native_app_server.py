@@ -8,8 +8,6 @@ from contextlib import ExitStack, contextmanager
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
-import pytest
-
 from environment import ROOT, Process, wait
 from native_model import Model
 
@@ -22,6 +20,7 @@ PROBE = ROOT / "tests" / "integration" / "fixtures" / "dsh_app_server.mjs"
 def app_server(
     tmp_path, *, observe_source=False, fork_probe=False, approval_probe=None, model_probe=None,
     wait_probe=False, queue_disabled=False, question_probe=False, timed_questions=False, queue_context=False, creation_probe=False, transcript_probe=False, reasoning=False, compactable=False, launcher=None, provenance=False,
+    executable=DSH, control_probe=False, extra_env=None, process_factory=None,
 ):
     tmp_path.mkdir(parents=True, exist_ok=True)
     with ExitStack() as cleanup:
@@ -34,6 +33,7 @@ def app_server(
             "DSH_HOME": str(tmp_path / "dsh-home"),
             "DSH_APP_SERVER_RUN_DIR": runtime,
             "NATIVE_MODEL_KEY": "sk-" + "0" * 48,
+            **(extra_env or {}),
         }
         patch = tmp_path / "app-server.yml"
         disabled = (
@@ -89,6 +89,9 @@ def app_server(
                     f"    - id: {name}\n"
                     f"      name: {json.dumps(fixture.as_uri())}\n"
                 )
+        if control_probe:
+            environment["WHALEREIN_FIXTURE_CONTROL"] = str(Path(runtime) / "control.local")
+            add_fixture("whalerein-local-fixture", "local_fixture.mjs")
         if observe_source:
             environment["WHALEREIN_FIXTURE_SOURCE_COUNTERS"] = str(counters)
             add_fixture("whalerein-source-counters", "source_counters.mjs")
@@ -130,7 +133,7 @@ def app_server(
                 overlay.write(f"- id: dsh-app-server\n  config: {json.dumps(config)}\n")
         env = {**os.environ, **environment}
         installed = subprocess.run(
-            [DSH, "plugin", "--profile", "web", "add", str(BUNDLE)],
+            [str(executable), "plugin", "--profile", "web", "add", str(BUNDLE)],
             cwd=tmp_path,
             env=env,
             capture_output=True,
@@ -150,17 +153,17 @@ def app_server(
                 timeout=timeout,
             )
 
-        entry = [DSH]
+        entry = [str(executable)]
         if launcher == "wrapper":
             wrapper = tmp_path / "wrapped-dsh.mjs"
-            official = Path(DSH).resolve().as_uri()
+            official = Path(executable).resolve().as_uri()
             wrapper.write_text(f"const {{ runCli }} = await import({json.dumps(official)}); await runCli()\n")
             entry = ["node", str(wrapper)]
         elif launcher == "external":
             external = tmp_path / "external-bin"
             external.mkdir()
             link = external / "dsh"
-            link.symlink_to(DSH)
+            link.symlink_to(executable)
             entry = [str(link)]
 
         if provenance:
@@ -168,21 +171,16 @@ def app_server(
             # and probe clients must not contribute evidence for loaded code.
             loader = PROBE.with_name("app_server_provenance.mjs")
             environment["WHALEREIN_FIXTURE_APP_SERVER_PROVENANCE"] = str(tmp_path / "app-server-provenance.jsonl")
-            entry = ["node", "--import", str(loader), str(Path(DSH).resolve())]
+            entry = ["node", "--import", str(loader), str(Path(executable).resolve())]
 
         @contextmanager
         def start():
             with socket.socket() as listener:
                 listener.bind(("127.0.0.1", 0))
                 port = listener.getsockname()[1]
-            process = Process(
-                [
-                    *entry, "--profile", "web", "--patch", str(patch),
-                    "--no-open", "--port", str(port),
-                ],
-                tmp_path,
-                environment,
-                cwd=tmp_path,
+            args = [*entry, "--profile", "web", "--patch", str(patch), "--no-open", "--port", str(port)]
+            process = process_factory(args, tmp_path, environment) if process_factory else Process(
+                args, tmp_path, environment, cwd=tmp_path, quiet_stdout=control_probe,
             )
             try:
                 wait(
@@ -216,9 +214,3 @@ def app_server(
             return json.loads(result.stdout)
 
         yield start, create_preferred, request, model, runtime
-
-
-@pytest.fixture
-def native_app_server(tmp_path):
-    with app_server(tmp_path) as running:
-        yield running[:4]

@@ -5,7 +5,6 @@ from subprocess import CalledProcessError
 
 import pytest
 
-from native_app_server import native_app_server
 from native_creation_helpers import (
     arm_creation_fault,
     native_creation_facts,

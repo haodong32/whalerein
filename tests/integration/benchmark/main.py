@@ -25,19 +25,22 @@ import time
 import traceback
 import uuid
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import ExitStack
 from pathlib import Path
 
 sys.path.insert(0, "/workspace/tests/integration")
 
 from client_environment import CutoverClient, isolated_keyring
 from environment import ROOT, Process, http, wait
+from native_app_server import app_server
+from native_fixture_control import source_control
+from rust_environment import RustScenario
 from repo.benchmark import model
 
 from benchmark import capture as capture_module
 from benchmark import clock as clock_module
 from benchmark import events as events_module
 from benchmark import facts, intervals, network, slots, workflow
-from benchmark.legacy_environment import BenchmarkEnvironment
 from benchmark import outlet as outlet_module
 from benchmark import sampler as sampler_module
 from benchmark import source as source_module
@@ -163,7 +166,7 @@ def main():
     try:
         # The seeded plan is persisted before any producer starts.
         publish_plan(run)
-        run.fixture = fingerprint(ROOT / "tests/integration/fixtures/dsh.mjs")
+        run.fixture = fingerprint(ROOT / "tests/integration/fixtures/local_fixture.mjs")
         fixture = Fixture(run)
         fixture.start()
         before = network.counters()
@@ -237,14 +240,13 @@ def publish_checkpoint(name):
 
 
 class Fixture:
-    """Owns FakeDSH, Access, one broker and the plugin for the whole run."""
+    """Owns the pinned App Server, Rust Host, Access and one broker."""
 
     def __init__(self, run):
         self.run = run
         self.scenario = None
         self.broker = None
-        self.database = None
-        self.schema = None
+        self.source = ExitStack()
         self.lifetimes = {
             "dsh": "dsh-" + uuid.uuid4().hex[:16],
             "host": "host-" + uuid.uuid4().hex[:16],
@@ -253,12 +255,13 @@ class Fixture:
 
     def start(self):
         network.configure(NETWORK)
-        self.start_database()
-        self.schema = "bench_" + uuid.uuid4().hex
-        sql("CREATE SCHEMA " + self.schema)
         directory = REPORTS / "fixture"
         directory.mkdir(exist_ok=True)
-        self.scenario = BenchmarkEnvironment(directory, self.schema)
+        start, _, request, model, runtime = self.source.enter_context(app_server(
+            directory / "source", control_probe=True,
+            extra_env=self.run.capture.environment("dsh", self.lifetimes["dsh"]),
+        ))
+        self.scenario = RustScenario(directory, start, runtime, request, model)
         # The shared Access/broker fabric stays on the reference address. Both
         # of the CLI's public endpoints use its separate address, including
         # HTTP recovery when MQTT delivery is disrupted.
@@ -293,13 +296,11 @@ class Fixture:
         self.scenario.env.update(
             self.run.capture.environment("access", self.lifetimes["access"])
         )
-        self.scenario.start_dsh(
-            extra_env=self.run.capture.environment("dsh", self.lifetimes["dsh"])
-        )
+        self.scenario.start_source()
         self.register(
             "dsh",
-            self.scenario.dsh.process.child.pid,
-            reading=lambda: int(self.scenario.dsh.process.control("bench_clock_ns")),
+            self.scenario.source_process.child.pid,
+            reading=lambda: int(source_control(self.scenario.runtime, "bench_clock_ns")),
             outlet=None,
         )
         self.start_broker()
@@ -315,15 +316,13 @@ class Fixture:
             outlet=self.run.capture.outlet_path("access", self.lifetimes["access"]),
         )
         self.scenario.start_plugin(
-            extra_env={
-                "WHALEREIN_MQTT_URL": f"mqtt://{network.HOST_BROKER_ADDRESS}:{network.BROKER_PORT}",
-                **self.run.capture.environment("host", self.lifetimes["host"]),
-            }
+            broker_url=f"mqtt://{network.HOST_BROKER_ADDRESS}:{network.BROKER_PORT}",
+
         )
         self.register(
             "host",
             self.scenario.plugin.child.pid,
-            outlet=self.run.capture.outlet_path("host", self.lifetimes["host"]),
+            reading=clock_module.monotonic_ns,
         )
         self.start_sampler()
         # Give the hosted connection time to finish its first subscriptions
@@ -370,7 +369,7 @@ class Fixture:
             interval_ms=SAMPLER_INTERVAL_MS,
             origin_ns=self.run.capture_origin_ns,
             socket_probe=sampler_module.default_ss_probe,
-            node_probe=lambda: self.scenario.dsh.process.control("bench_runtime"),
+            node_probe=lambda: source_control(self.scenario.runtime, "bench_runtime"),
             access_probe=sampler_module.default_access_probe,
             qdisc_probe=network.counters,
             roles={"host": "host", "client": "client"},
@@ -392,87 +391,11 @@ class Fixture:
         try:
             if self.broker is not None:
                 self.broker.close()
-            if self.schema is not None:
-                sql("DROP SCHEMA IF EXISTS " + self.schema + " CASCADE")
         except Exception:  # noqa: BLE001
             ok = False
-        if self.database is not None:
-            self.database.close()
+        finally:
+            self.source.close()
         return ok
-
-    # -- existing fixture process plumbing ---------------------------------
-
-    def start_database(self):
-        directory = Path("/tmp/benchmark-postgres")
-        directory.mkdir(parents=True, exist_ok=True)
-        directory.chmod(0o755)
-        data = directory / "data"
-        data.mkdir(exist_ok=True)
-        subprocess.run(
-            ["chown", "postgres:postgres", str(data)], check=True, timeout=10
-        )
-        prefix = ["runuser", "-u", "postgres", "--"]
-        result = subprocess.run(
-            [
-                *prefix,
-                "/usr/lib/postgresql/18/bin/initdb",
-                "-D",
-                str(data),
-                "-A",
-                "trust",
-            ],
-            capture_output=True,
-            text=True,
-            timeout=60,
-            check=False,
-        )
-        if result.returncode != 0:
-            print(
-                "initdb failed: " + (result.stderr or result.stdout).strip()[-800:],
-                file=sys.stderr,
-            )
-            raise RuntimeError("fixture database initialization failed")
-        self.database = Process(
-            [
-                *prefix,
-                "/usr/lib/postgresql/18/bin/postgres",
-                "-D",
-                str(data),
-                "-p",
-                "55432",
-                "-h",
-                "127.0.0.1",
-            ],
-            directory,
-        )
-        wait(
-            lambda: (
-                subprocess.run(
-                    ["pg_isready", "-h", "127.0.0.1", "-p", "55432"],
-                    capture_output=True,
-                    check=False,
-                    timeout=5,
-                ).returncode
-                == 0
-            ),
-            timeout=120,
-            process=self.database,
-        )
-        subprocess.run(
-            [
-                "createdb",
-                "-h",
-                "127.0.0.1",
-                "-p",
-                "55432",
-                "-U",
-                "postgres",
-                "whalerein_test",
-            ],
-            check=True,
-            capture_output=True,
-            timeout=30,
-        )
 
     def start_broker(self):
         from environment import BROKER_PASSWORD, INTERNAL_TOKEN
@@ -530,30 +453,6 @@ class Fixture:
         wait(broker_ready, timeout=120, process=self.broker)
 
 
-def sql(statement):
-    result = subprocess.run(
-        [
-            "psql",
-            "-h",
-            "127.0.0.1",
-            "-p",
-            "55432",
-            "-U",
-            "postgres",
-            "-d",
-            "whalerein_test",
-            "-c",
-            statement,
-        ],
-        capture_output=True,
-        text=True,
-        timeout=30,
-        check=False,
-    )
-    if result.returncode != 0:
-        raise RuntimeError("fixture database statement failed")
-
-
 def execute(run, fixture):
     keyring_directory = tempfile.TemporaryDirectory(prefix="whalerein-bench-keyring-")
     try:
@@ -580,9 +479,14 @@ def execute(run, fixture):
 def pair_device(scenario, name, keyring):
     device = CutoverClient(scenario.directory, name, keyring)
     invite = scenario.create_invitation()
-    device.call(
-        "host", "connect", "--invite-stdin", "--yes", input_text=invite["pairingUri"]
-    )
+    with ThreadPoolExecutor(max_workers=1) as worker:
+        connect = worker.submit(
+            device.invoke, "host", "connect", "--invite-stdin", "--yes", input_text=invite["pairingUri"],
+        )
+        scenario.approve_pending_pairing(connect)
+        code, result = connect.result()
+    if code != 0:
+        raise RuntimeError("Benchmark fixture failed to connect the paired client")
     return device
 
 
@@ -631,8 +535,8 @@ def record_slot(run, fixture, slot, keyring, history, attachment):
     device = None
     try:
         device = pair_device(fixture.scenario, f"{phase}-{index:04d}", keyring)
-        session = fixture.scenario.dsh.create_session()
-        observer = Observer(run, device, fixture.scenario, session, stream, index)
+        native, session = workflow.create_session(fixture.scenario)
+        observer = Observer(run, device, fixture.scenario, session, native, stream, index)
         wait(observer.ready, timeout=120, process=observer.process)
         observer.arm()
         run.emit(
@@ -644,7 +548,7 @@ def record_slot(run, fixture, slot, keyring, history, attachment):
             state="measurement_entered",
         )
         attempted["entered"] = True
-        planned_start = start_source(fixture.scenario.dsh.process, session, stream)
+        planned_start = start_source(fixture.scenario.runtime, native, stream)
         attempted["planned_start_ns"] = planned_start
         if CONTROLS.get("outage"):
             measured = measure_recovery(run, fixture, observer, planned_start, stream)
@@ -987,14 +891,14 @@ def relative_read(observation, origin_ns, op):
     return record
 
 
-def start_source(dsh, session, stream):
+def start_source(runtime, session, stream):
     workload, response = SCENARIO["workload"], SCENARIO["response"]
     duplicate = response["duplicate_final_ms"] - response["final_ms"]
     slot = int(stream.rsplit("-", 1)[-1])
     fault = (CONFIG.get("faults") or {}).get(str(slot), "none")
     return int(
-        dsh.control(
-            "bench_start",
+        source_control(
+            runtime, "bench_start",
             session_id=session,
             stream_id=stream,
             updates=workload["updates"],
@@ -1011,7 +915,7 @@ def start_source(dsh, session, stream):
 class Observer:
     """Reads CLI stdout and records one monotonic time per public record."""
 
-    def __init__(self, run, device, scenario, session, stream, slot):
+    def __init__(self, run, device, scenario, session, native, stream, slot):
         self.run = run
         self.stream = stream
         self.slot = slot
@@ -1026,6 +930,7 @@ class Observer:
         self.content = None
         self.host = scenario.host
         self.session = session
+        self.native = native
         self.attached = False
         lifetime = "cli-" + uuid.uuid4().hex[:16]
         environment = {
@@ -1204,8 +1109,8 @@ class Observer:
         return clock_module.monotonic_ns(), early_stop
 
     def emissions(self):
-        values = self.run.session.dsh.process.control(
-            "bench_text_times_ns", session_id=self.session
+        values = source_control(
+            self.run.session.runtime, "bench_text_times_ns", session_id=self.native,
         )
         return [int(value) for value in values]
 
@@ -1448,7 +1353,7 @@ def environment_for(run, sampler=None, resources=None):
         limits=environment_limits(),
         versions=versions(),
         fixture={
-            "name": "FakeDSH",
+            "name": "DSH App Server fixture",
             "script": SCENARIO["id"],
             "transport": "unix",
             "fingerprint": run.fixture,
@@ -1469,7 +1374,7 @@ def fingerprint_block(run):
             "revision": os.environ.get("WHALEREIN_BUILD_REVISION", "unavailable"),
             "fingerprint": values.get("cli", "unavailable"),
         },
-        "fixture": {"name": "FakeDSH", "fingerprint": run.fixture},
+        "fixture": {"name": "DSH App Server fixture", "fingerprint": run.fixture},
         "schemas": {
             "case": facts.SCHEMA_VERSION,
             "event": 1,
@@ -1517,20 +1422,18 @@ def artifacts():
         "cli": ROOT / "target/debug/whalerein",
         "access": Path("/workspace/.verification/bin/whalerein-access"),
         "broker_plugin": ROOT / ".verification/lib/whalerein.so",
-        "fixture": ROOT / "tests/integration/fixtures/dsh.mjs",
+        "fixture": ROOT / "tests/integration/fixtures/local_fixture.mjs",
     }
     values = {name: fingerprint(path) for name, path in files.items()}
-    values["host"] = source_fingerprint(
-        ("host/dsh", "host/runtime"),
-        ("package.json", "pnpm-lock.yaml"),
-    )
+    values["host"] = fingerprint(ROOT / "target/debug/examples/relay_host")
     values["harness"] = source_fingerprint(
         ("tests/integration/benchmark",),
         (
             "tests/integration/environment.py",
-            "tests/integration/fixtures/plugin.mjs",
-            "tests/integration/fixtures/pairing-owner.mjs",
-            "tests/integration/fixtures/adapter.mjs",
+            "tests/integration/native_app_server.py",
+            "tests/integration/native_fixture_control.py",
+            "tests/integration/fixtures/local_fixture.mjs",
+            "tests/integration/native/package-lock.json",
             "tests/integration/client_environment.py",
             "tools/repo/src/repo/benchmark/model.py",
             "tools/repo/src/repo/benchmark/analysis.py",

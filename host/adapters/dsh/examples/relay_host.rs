@@ -180,6 +180,9 @@ enum OwnerCommand {
     Snapshot,
     Invite,
     RefreshInventory,
+    ResolveSession {
+        native_id: String,
+    },
     Decide {
         claim_id: String,
         approve: bool,
@@ -271,6 +274,14 @@ async fn fixture_command(
                 "complete": refresh.complete,
                 "replaced_membership": refresh.replaced_membership,
             }));
+        }
+        ResolveSession { native_id } => {
+            // Benchmarks and the simulator seed through DSH, then need the
+            // public alias issued by the same Host that serves remote readers.
+            let (hub, instance) = agent;
+            hub.refresh_inventory(instance).await?;
+            let session_id = hub.owner_session_for_native(instance, &native_id)?;
+            return Ok(serde_json::json!({ "session_id": session_id.as_str() }));
         }
         Decide { claim_id, approve } => router.decide_pairing(&claim_id, approve)?,
         DisconnectAndApprove { claim_id } => {
