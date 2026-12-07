@@ -50,6 +50,8 @@ use super::attachment_metrics::{AttachmentMetrics, UploadFailureReason};
 use super::crypto::{
     channel_prologue, request_aad, CryptoError, HostIdentity, RequestAad, SecureChannel,
 };
+#[cfg(all(feature = "test-support", target_os = "linux"))]
+use super::preview_trace;
 use crate::observe::health::{HealthProbe, HealthServer};
 use crate::observe::logging::{self, LogFields};
 use crate::observe::metrics::{HubMetrics, OperationOutcome};
@@ -131,20 +133,36 @@ pub enum Outbound {
     Live {
         device_id: String,
         envelope: whalerein_proto::EventEnvelope,
+        #[cfg(all(feature = "test-support", target_os = "linux"))]
+        preview: Option<preview_trace::Preview>,
     },
 }
 
 #[derive(Clone)]
-struct Outbox {
+pub(super) struct Outbox {
     sender: mpsc::Sender<Outbound>,
     overflow: Arc<tokio::sync::Notify>,
+    #[cfg(all(feature = "test-support", target_os = "linux"))]
+    pub(super) preview_trace: Option<Arc<preview_trace::Queue>>,
 }
 
 impl Outbox {
-    fn send(&self, outbound: Outbound) -> Result<bool, ()> {
+    #[allow(unused_mut)] // The trace path consumes the optional preview metadata.
+    fn send(&self, mut outbound: Outbound) -> Result<bool, ()> {
         let live = matches!(outbound, Outbound::Live { .. });
+        #[cfg(all(feature = "test-support", target_os = "linux"))]
+        let admission = self
+            .preview_trace
+            .as_ref()
+            .map(|trace| trace.admission(&mut outbound));
         match self.sender.try_send(outbound) {
-            Ok(()) => Ok(true),
+            Ok(()) => {
+                #[cfg(all(feature = "test-support", target_os = "linux"))]
+                if let Some(admission) = admission {
+                    admission.accepted();
+                }
+                Ok(true)
+            }
             Err(mpsc::error::TrySendError::Full(_)) if live => Ok(false),
             Err(mpsc::error::TrySendError::Full(_)) => {
                 // Control delivery is authoritative. Reconnect so clients
@@ -783,6 +801,8 @@ pub struct HostRouter {
     cloud_route: Mutex<Option<CloudRoute>>,
     route_challenge: String,
     outbox: Mutex<Option<Outbox>>,
+    #[cfg(all(feature = "test-support", target_os = "linux"))]
+    preview_trace: std::sync::OnceLock<Arc<preview_trace::Capture>>,
     access: Arc<Mutex<Option<crate::transport::access::AccessClient>>>,
     attachment_flights: Mutex<HashMap<String, Arc<AttachmentFlight>>>,
     spool_dir: std::path::PathBuf,
@@ -984,6 +1004,8 @@ impl HostRouter {
             cloud_route: Mutex::new(None),
             route_challenge: crate::util::random_hex(16),
             outbox: Mutex::new(None),
+            #[cfg(all(feature = "test-support", target_os = "linux"))]
+            preview_trace: std::sync::OnceLock::new(),
             access: Arc::new(Mutex::new(None)),
             attachment_flights: Mutex::new(HashMap::new()),
             spool_dir,
@@ -1572,15 +1594,41 @@ impl HostRouter {
     }
 
     /// Attach this broker connection's bounded event queue.
-    pub(crate) fn set_outbox(
+    pub(super) fn set_outbox(
         &self,
         sender: mpsc::Sender<Outbound>,
         overflow: Arc<tokio::sync::Notify>,
-    ) {
+    ) -> Outbox {
+        let outbox = Outbox {
+            sender,
+            overflow,
+            #[cfg(all(feature = "test-support", target_os = "linux"))]
+            preview_trace: self
+                .preview_trace
+                .get()
+                .map(|capture| Arc::new(preview_trace::Queue::new(capture.clone()))),
+        };
         *self
             .outbox
             .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(Outbox { sender, overflow });
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(outbox.clone());
+        outbox
+    }
+
+    #[cfg(all(feature = "test-support", target_os = "linux"))]
+    pub fn enable_fixture_preview_trace(&self, key: [u8; 32]) {
+        self.preview_trace
+            .get_or_init(|| Arc::new(preview_trace::Capture::new(key)));
+    }
+
+    #[cfg(all(feature = "test-support", target_os = "linux"))]
+    pub fn drain_fixture_preview_trace(&self) -> Option<serde_json::Value> {
+        self.preview_trace.get().map(|capture| capture.drain())
+    }
+
+    #[cfg(all(feature = "test-support", target_os = "linux"))]
+    pub fn fixture_preview_clock_ns(&self) -> u64 {
+        preview_trace::monotonic_ns()
     }
 
     /// Attach the Access client used to resolve referenced request bodies.
@@ -4040,6 +4088,11 @@ async fn run_watch(
             Outbound::Live {
                 device_id: device_id.clone(),
                 envelope,
+                #[cfg(all(feature = "test-support", target_os = "linux"))]
+                preview: outbox
+                    .preview_trace
+                    .as_ref()
+                    .and_then(|trace| trace.capture.preview(&payload)),
             }
         } else {
             Outbound::Event {

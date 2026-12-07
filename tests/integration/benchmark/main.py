@@ -35,7 +35,7 @@ from environment import ROOT, Process, http, wait
 from native_app_server import app_server
 from native_fixture_control import source_control
 from rust_environment import RustScenario
-from repo.benchmark import model
+from repo.benchmark import model, trace_join
 
 from benchmark import capture as capture_module
 from benchmark import clock as clock_module
@@ -109,6 +109,7 @@ class Run:
         self.session = None
         self.clock = clock_module.ClockAdmission.local()
         self.pending_clocks = []
+        self.preview_trace_drops = 0
         self.sampler = None
         self.trace = None
         self.manifest = None
@@ -185,9 +186,14 @@ def main():
     finally:
         if run.sampler is not None:
             run.sampler.stop()
-        if fixture is not None and not fixture.close():
-            run.cleanup = {"result": "unverified", "reason": "fixture_cleanup_failed"}
-            run.fail("fixture_cleanup_failed")
+        if fixture is not None:
+            try:
+                fixture.collect_host_preview()
+            except Exception:  # noqa: BLE001 - trace collection must not bypass teardown
+                run.fail("host_preview_trace_unavailable", state="incomplete")
+            if not fixture.close():
+                run.cleanup = {"result": "unverified", "reason": "fixture_cleanup_failed"}
+                run.fail("fixture_cleanup_failed")
     try:
         capture_trace(run)
     except Exception:  # noqa: BLE001 - export failure must not drop known facts
@@ -251,6 +257,9 @@ class Fixture:
         self.source = ExitStack()
         self.stage = "network"
         self.access_lifetime = "acc-" + uuid.uuid4().hex[:16]
+        self.dsh_lifetime = "dsh-" + uuid.uuid4().hex[:16]
+        self.host_lifetime = "host-" + uuid.uuid4().hex[:16]
+        self.host_trace_ready = False
 
     def start(self):
         network.configure(NETWORK)
@@ -259,7 +268,11 @@ class Fixture:
         self.stage = "source"
         start, _, request, provider, runtime = self.source.enter_context(app_server(
             directory / "source", control_probe=True,
-            extra_env={"WHALEREIN_BENCH_MODE": MODE},
+            extra_env={
+                "WHALEREIN_BENCH_MODE": MODE,
+                "WHALEREIN_BENCH_LIFETIME": self.dsh_lifetime,
+                **self.run.capture.environment("dsh", self.dsh_lifetime),
+            },
         ))
         self.scenario = RustScenario(directory, start, runtime, request, provider)
         # The shared Access/broker fabric stays on the reference address. Both
@@ -332,10 +345,16 @@ class Fixture:
         self.stage = "host"
         self.scenario.start_plugin(
             broker_url=f"mqtt://{network.HOST_BROKER_ADDRESS}:{network.BROKER_PORT}",
+            extra_env=self.run.capture.environment("host", self.host_lifetime),
         )
-        # The Rust Host has no producer clock sample. Record the actual
-        # process membership without using a Python reading as Host evidence.
-        self.register("host", self.scenario.plugin.child.pid)
+        self.host_trace_ready = self.run.capture.trace
+        self.register(
+            "host",
+            self.scenario.plugin.child.pid,
+            reading=(lambda: self.scenario.owner("benchmark_preview_clock"))
+            if self.host_trace_ready
+            else None,
+        )
         self.stage = "measurement"
         self.start_sampler()
         # Give the hosted connection time to finish its first subscriptions
@@ -390,6 +409,27 @@ class Fixture:
                 "client": network.CLIENT_ADDRESS,
             },
         ).start()
+
+    def collect_host_preview(self):
+        if not self.host_trace_ready:
+            return
+        # The Host timestamps its own events. The fixture writes the record
+        # envelope after measurement so file I/O stays off the publish path.
+        with outlet_module.Outlet(
+            path=self.run.capture.outlet_path("host", self.host_lifetime),
+            run_id=self.run.capture.run_id,
+            producer="host",
+            lifetime=self.host_lifetime,
+            manifest=self.run.manifest,
+        ) as outlet:
+            while True:
+                result = self.scenario.owner("drain_benchmark_preview")
+                self.run.preview_trace_drops += result["dropped"]
+                batch = result["events"]
+                if not batch:
+                    break
+                for event in batch:
+                    outlet.emit(event["event"], ts=event["ts"], **event["data"])
 
     def close(self):
         ok = True
@@ -1155,6 +1195,8 @@ def capture_trace(run):
     if outlet_directory.is_dir():
         for path in sorted(outlet_directory.glob("*.ndjson")):
             outlet_files[str(path)] = path.name.split("-", 1)[0]
+        for path in outlet_directory.glob("dsh-*.ndjson.loss"):
+            run.preview_trace_drops += int(path.read_text(encoding="utf-8"))
     emit_sampler_events(run)
     run.outlet_flush()
     _private_staging(outlet_directory)
@@ -1165,6 +1207,9 @@ def capture_trace(run):
         cap_bytes=TRACE_CAP_BYTES,
         reserve_bytes=TRACE_RESERVE_BYTES,
     )
+    if run.preview_trace_drops:
+        merged["losses"]["outlet_records"] += run.preview_trace_drops
+        merged["complete"] = False
     finalize_pending_clocks(run, merged["events"])
     summary = events_module.write_events(REPORTS / "events.ndjson", merged["events"])
     run.exporter_cpu_ms = round((time.process_time() - started) * 1000, 3)
@@ -1239,11 +1284,7 @@ def finalize_pending_clocks(run, events):
 def per_attempt_coverage(run, events):
     """Coverage per attempt from attempt-scoped typed events only."""
     manifest = run.manifest
-    relevant = {}
-    for event in events:
-        attempt = event["data"].get("attempt")
-        if attempt:
-            relevant.setdefault(attempt, set()).add(event["event"])
+    relevant = trace_join.events_observed_by_attempt(events)
     paths = []
     workflow_name = RUN_CONFIG["workflow"]
     if workflow_name in ("watch", "mixed-load"):

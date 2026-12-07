@@ -16,7 +16,6 @@ from __future__ import annotations
 
 import argparse
 import json
-import shutil
 import subprocess
 import sys
 import time
@@ -101,10 +100,7 @@ def cli_call(
         observed["data"] = check(envelope.get("data") or {})
     ok = completed.returncode == 0 and not envelope.get("error")
     if ok:
-        try:
-            ok = bool(check(envelope.get("data") or {}, validate=True))
-        except TypeError:
-            pass
+        ok = bool(check(envelope.get("data") or {}, validate=True))
     recorder.cli_output.append(f"$ {display}\n{json.dumps(observed)}\n")
     recorder.add(name, ok, display, observed)
     return envelope.get("data") or {}
@@ -141,7 +137,6 @@ def main() -> int:
             {"exit": up.returncode, "state_exists": STATE.exists()},
         )
         if not up_ok:
-            sys.stderr.write(up.stderr[-2000:])
             return recorder.finish()
 
         contract = json.loads(STATE.read_text(encoding="utf-8"))
@@ -249,23 +244,27 @@ def main() -> int:
             "ios_stack.py seed-event stream",
             {
                 "exit": stream.returncode,
-                "appended_message": json.loads(stream.stdout).get("appended_message")
+                "final_reported": bool(json.loads(stream.stdout).get("appended_message"))
                 if stream.returncode == 0
-                else None,
+                else False,
             },
         )
-        time.sleep(0.4)
+        def final_seen(data, validate=False):
+            found = any(
+                block.get("text") == contract["stream_expectation"]["final_text"]
+                for message in data.get("messages", [])
+                if message.get("role") == "ASSISTANT"
+                for block in message.get("blocks", [])
+            )
+            return found if validate else {"final_found": found}
+
         cli_call(
             recorder,
-            "inspect the Session after streaming",
-            ["session", "show", contract["session_id"]],
+            "read committed streamed reply",
+            ["session", "history", contract["session_id"]],
             client_config,
-            display="whalerein session show <session-id>",
-            check=lambda data, validate=False: (
-                data.get("session", {}).get("session_id") == contract["session_id"]
-                if validate
-                else {"session_id": data.get("session", {}).get("session_id")}
-            ),
+            display="whalerein session history <session-id>",
+            check=final_seen,
         )
 
         running = stack("seed-event", "running")
@@ -316,9 +315,9 @@ def main() -> int:
         approvals = cli_call(
             recorder,
             "list approvals",
-            ["session", "approval", "list", "--session", contract["session_id"]],
+            ["session", "approval", "list", contract["session_id"]],
             client_config,
-            display="whalerein session approval list --session <session-id>",
+            display="whalerein session approval list <session-id>",
             check=lambda data, validate=False: (
                 len(data.get("approvals", [])) == 1
                 if validate
@@ -335,6 +334,8 @@ def main() -> int:
                 }
             ),
         )
+        if len(approvals.get("approvals", [])) != 1:
+            return recorder.finish()
         pending = approvals["approvals"][0]
         cli_call(
             recorder,
@@ -343,7 +344,6 @@ def main() -> int:
                 "session",
                 "approval",
                 "approve",
-                "--request",
                 pending["approval_id"],
                 "--digest",
                 pending["digest"],
@@ -351,7 +351,7 @@ def main() -> int:
                 str(pending["version"]),
             ],
             client_config,
-            display="whalerein session approval approve --request <id> --digest <hex> --version <n>",
+            display="whalerein session approval approve <id> --digest <hex> --version <n>",
             check=lambda data, validate=False: (
                 data.get("status") == "succeeded"
                 if validate
@@ -359,6 +359,11 @@ def main() -> int:
             ),
         )
 
+        # Approval can finish the turn on its own. Hold a new native turn so
+        # that the interrupt is proven against running work.
+        running = stack("seed-event", "running")
+        recorder.add("fixture running before interrupt", running.returncode == 0,
+                     "ios_stack.py seed-event running", {"exit": running.returncode})
         cli_call(
             recorder,
             "stop session",
@@ -453,25 +458,19 @@ def main() -> int:
         )
 
         EVIDENCE.mkdir(parents=True, exist_ok=True)
-        shutil.copy2(
-            ROOT / ".data" / "ios-stack" / "current" / "supervisor.log",
-            EVIDENCE / "ios-stack-supervisor.log",
-        )
-        for name in ("access.log", "plugin.log", "dsh.log"):
-            source = ROOT / ".data" / "ios-stack" / "current" / name
-            if source.exists():
-                shutil.copy2(source, EVIDENCE / f"ios-stack-{name}")
-        redacted = {
-            key: value
-            for key, value in contract.items()
-            if key not in ("invitation_uri", "control_token")
+        # Persist allowlisted identifiers and state only. Raw component logs
+        # and the complete fixture contract can contain transient credentials.
+        evidence = {
+            key: contract[key] for key in ("schema", "host_id", "session_id", "ready")
         }
         (EVIDENCE / "ios-stack-state.redacted.json").write_text(
-            json.dumps(redacted, indent=2, sort_keys=True) + "\n", encoding="utf-8"
+            json.dumps(evidence, indent=2, sort_keys=True) + "\n", encoding="utf-8"
         )
 
+    except (OSError, ValueError, KeyError, subprocess.TimeoutExpired) as error:
+        # Some exceptions include CLI arguments or response content.
+        recorder.add("validation error", False, "validate.py", {"kind": type(error).__name__})
     finally:
-        down = None
         if not args.keep:
             down = stack("down", timeout=120)
             if down.returncode == 0:
@@ -528,9 +527,7 @@ def main() -> int:
             "",
             f"Overall: {'PASS' if recorder.finish() == 0 else 'FAIL'}",
             "",
-            "Raw state (redacted): `ios-stack-state.redacted.json`.",
-            "Component logs: `ios-stack-supervisor.log`, `ios-stack-access.log`,",
-            "`ios-stack-plugin.log`, `ios-stack-dsh.log`.",
+            "Allowlisted stack metadata: `ios-stack-state.redacted.json`.",
             "",
         ]
         (EVIDENCE / "ios-stack-validation.md").write_text(

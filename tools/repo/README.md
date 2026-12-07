@@ -247,9 +247,11 @@ readers, version branches or fallback decoding. Keep older reports as
 historical artifacts and start new baselines from identical current-format
 conditions. The DSH App Server and Rust Host change the measured runtime, so
 start a new benchmark baseline after migrating from the legacy fixture.
-The Rust Host and native DSH fixture do not emit the legacy internal trace
-stages. Trace coverage reports those stages as missing and still records
-measured source emissions and observed CLI output.
+Trace mode captures fixture emissions, Core receipt and delivery, and CLI
+output. The preview coverage report marks DSH callback/handoff and Rust Host
+enqueue/dequeue/publish stages as missing. A complete capture means the
+recorded events were exported successfully, while stage coverage describes
+which individual boundaries produced evidence.
 
 The raw fixture checkpoint is `benchmark.json`. `repo.benchmark.model`
 validates it and derives every business row, deadline snapshot, denominator,

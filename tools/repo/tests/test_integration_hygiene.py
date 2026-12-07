@@ -40,5 +40,5 @@ def test_native_dsh_leaf_modules_declare_native_dsh_marker():
             unmarked.append(rel_path)
     assert not unmarked, (
         "Modules in LEAVES['native-dsh'] must declare the native-dsh marker "
-        f"(move FakeDSH suites to chain): {unmarked}"
+        f"(move CLI and Host journeys to chain): {unmarked}"
     )

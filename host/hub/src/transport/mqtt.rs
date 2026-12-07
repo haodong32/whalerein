@@ -285,7 +285,7 @@ pub async fn run(
         const OUTBOUND_CAPACITY: usize = 512;
         let (outbound_tx, mut outbound_rx) = tokio::sync::mpsc::channel(OUTBOUND_CAPACITY);
         let outbound_overflow = Arc::new(tokio::sync::Notify::new());
-        router.set_outbox(outbound_tx, outbound_overflow.clone());
+        let _outbox = router.set_outbox(outbound_tx, outbound_overflow.clone());
         // One stable generation identifies this broker connection; every
         // HostReady advertisement for it (connect, presence, closing) reuses
         // it while a reconnect mints the next monotonic value.
@@ -311,10 +311,19 @@ pub async fn run(
                     break;
                 }
                 Some(outbound) = outbound_rx.recv(), if ready => {
+                    #[cfg(all(feature = "test-support", target_os = "linux"))]
+                    let publication = _outbox.preview_trace.as_ref().and_then(|trace| trace.dequeue());
                     let (topic, qos, body) = outbound_message(outbound, router.host_id(), &topics.event);
+                    #[cfg(all(feature = "test-support", target_os = "linux"))]
+                    let wire_bytes = body.len();
                     // The current task polls the event loop. Waiting for its
                     // own publish queue to drain would stall the connection.
-                    if client.try_publish(topic, qos, false, body).is_err() && qos == QoS::AtLeastOnce {
+                    let accepted = client.try_publish(topic, qos, false, body).is_ok();
+                    #[cfg(all(feature = "test-support", target_os = "linux"))]
+                    if let Some(publication) = publication {
+                        publication.published(wire_bytes, accepted);
+                    }
+                    if !accepted && qos == QoS::AtLeastOnce {
                         router.note_cloud_lost();
                         break;
                     }
@@ -1237,6 +1246,8 @@ mod retry_tests {
             super::super::router::Outbound::Live {
                 device_id: "d1".into(),
                 envelope: envelope.clone(),
+                #[cfg(all(feature = "test-support", target_os = "linux"))]
+                preview: None,
             },
             "h1",
             "whalerein/v1/h/h1/event",

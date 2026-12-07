@@ -178,6 +178,10 @@ async fn stop_broker(relay: BrokerTask) {
 #[serde(tag = "action", rename_all = "snake_case")]
 enum OwnerCommand {
     Snapshot,
+    #[cfg(all(feature = "fixture-hooks", target_os = "linux"))]
+    BenchmarkPreviewClock,
+    #[cfg(all(feature = "fixture-hooks", target_os = "linux"))]
+    DrainBenchmarkPreview,
     Invite,
     RefreshInventory,
     ResolveSession {
@@ -259,6 +263,14 @@ async fn fixture_command(
             return Ok(serde_json::to_value(
                 router.owner_snapshot(Default::default()),
             )?)
+        }
+        #[cfg(all(feature = "fixture-hooks", target_os = "linux"))]
+        BenchmarkPreviewClock => return Ok(router.fixture_preview_clock_ns().into()),
+        #[cfg(all(feature = "fixture-hooks", target_os = "linux"))]
+        DrainBenchmarkPreview => {
+            return router
+                .drain_fixture_preview_trace()
+                .ok_or_else(|| "fixture preview trace is disabled".into());
         }
         Invite => {
             let invitation = create_invitation(access, host.0, host.1).await?;
@@ -478,6 +490,14 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         &host_id,
         identity.clone(),
     ));
+    #[cfg(all(feature = "fixture-hooks", target_os = "linux"))]
+    if optional("WHALEREIN_BENCH_MODE").as_deref() == Some("trace") {
+        let key = hex::decode(required("WHALEREIN_BENCH_CAPTURE_KEY")?)
+            .ok()
+            .and_then(|decoded| decoded.try_into().ok())
+            .ok_or("benchmark trace capture key must be 32 bytes in hex")?;
+        router.enable_fixture_preview_trace(key);
+    }
     let access = AccessClient::new(&access_url);
     router.set_access(access.clone());
     // The harness is the Host runtime here, so it owns the loopback listener.

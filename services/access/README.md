@@ -641,8 +641,7 @@ environment flags or host service setup are needed. See the
 [integration guide](../../tests/integration/README.md).
 
 Production TLS listeners, reverse-proxy ALPN and live broker administration
-require deployment smoke tests. Package and FakeDSH integration results do not
-establish those behaviors; see [testing policy](../../docs/testing.md).
+require deployment smoke tests in the target environment; see [testing policy](../../docs/testing.md).
 
 ### Request and revocation diagnostics
 

@@ -28,7 +28,7 @@ path = "access"
 kind = "go"
 [[projects]]
 id = "dsh"
-path = "host/dsh"
+path = "host/plugins/dsh-app-server"
 kind = "node"
 [[projects]]
 id = "repo"

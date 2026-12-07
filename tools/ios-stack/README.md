@@ -58,8 +58,9 @@ The tool uses only the Python standard library, so system `python3` works too.
 ## Validation
 
 `validate.py` starts a fresh stack, pairs the repository CLI through the real
-Access and Rust Host path, exercises history sync, idle/steer/queue sends, approval
-resolution, stop, Access/broker recovery, and verified teardown, then writes
+Access, Rust Host and DSH App Server path. It exercises history reads,
+idle/steer/queue sends, approval resolution, interruption, Access/broker recovery
+and verified teardown. It writes
 redacted evidence under `.local-docs/acceptance/add-ios-client/`:
 
 ```bash
@@ -67,9 +68,8 @@ cargo build -p whalerein-cli
 python3 tools/ios-stack/validate.py
 ```
 
-The report is `ios-stack-validation.md`; the raw command/output log is
-`ios-stack-cli-output.log`. Neither contains invitation tokens, device tokens,
-message text, digests, or control tokens.
+The report is `ios-stack-validation.md`. The companion
+`ios-stack-cli-output.log` records allowlisted outcomes for the commands.
 
 `up` prints the JSON contract on stdout and progress on stderr. It is
 idempotent: while the stack is healthy it prints the existing contract again.
@@ -192,8 +192,8 @@ The CLI validates the same path:
 whalerein session send "$SESSION" --detach --delivery start-if-idle "..."  # idle
 whalerein session send "$SESSION" --detach --delivery steer "..."          # running
 whalerein session send "$SESSION" --detach --delivery enqueue-after-run "..."
-whalerein session approval list --session "$SESSION"
-whalerein session approval approve --request ID --digest HEX --version N
+whalerein session approval list "$SESSION"
+whalerein session approval approve ID --digest HEX --version N
 whalerein session interrupt "$SESSION"
 ```
 

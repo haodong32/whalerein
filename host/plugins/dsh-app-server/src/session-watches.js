@@ -12,7 +12,7 @@ const MAX_WATCHES_PER_CLIENT = 64
  * opened it. Keep the iterator, abort controller and transport cleanup together
  * so unwatch and disconnect release the same resources.
  */
-export function createSessionWatches(controller) {
+export function createSessionWatches(controller, previewTrace) {
   const watches = new WeakMap()
   const watchEpoch = randomUUID()
 
@@ -52,16 +52,16 @@ export function createSessionWatches(controller) {
       throw error
     }
     let seq = snapshot.cursor
-    const publish = event => client.notify('session.event', { watch_id: id, session_id: sessionId, seq, event })
+    const publish = (event, onWrite) => client.notify('session.event', { watch_id: id, session_id: sessionId, seq, event }, onWrite)
     const gap = reason => client.notify('session.gap', { watch_id: id, session_id: sessionId, reason, latest_seq: seq })
     const attempts = new Set()
     let settlement
     let settlementTimer
-    function emit(event) {
+    function emit(event, onWrite) {
       if (signal.aborted) return
       if (event.type === 'event') seq = event.event.seq
       if (Buffer.byteLength(JSON.stringify(event)) > PAGE_BUDGET) gap('event_too_large')
-      else publish(event)
+      else publish(event, onWrite)
     }
     function flushSettlement(attemptId) {
       if (!settlement) return
@@ -72,6 +72,7 @@ export function createSessionWatches(controller) {
     }
     function forward(event) {
       const frame = event.type === 'assistant-stream' ? event.frame : undefined
+      const onWrite = previewTrace?.received(frame)
       const outcome = frame?.type === 'end' ? frame.outcome : undefined
       if (settlement) {
         const sameCommit = outcome?.kind === 'committed' && outcome.eventType === 'assistant/message' &&
@@ -89,7 +90,7 @@ export function createSessionWatches(controller) {
         settlement = event
         settlementTimer = setTimeout(flushSettlement, 70).unref()
       } else {
-        emit(event)
+        emit(event, onWrite)
       }
     }
     // Give the RPC transport the watch ID before emitting a frame for it.

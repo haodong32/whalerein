@@ -47,7 +47,7 @@ INTEGRATION_HINTS = (
             "host/adapters/",
         ),
         "./repo test chain",
-        "CLI/Access/Host request flow, approval, dedupe or recovery (FakeDSH)",
+        "CLI/Access/Rust Host request flow, approval, dedupe or recovery",
     ),
     (
         ("host/plugins/dsh-app-server/", "host/adapters/dsh/"),

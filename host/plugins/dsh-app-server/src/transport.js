@@ -161,7 +161,11 @@ function serve(socket, { identity, methods, capabilities, features, token, initT
     }
     if (entry.gap) gaps.delete(entry.gap)
     writing = true
-    socket.write(entry.line, () => {
+    // Use the socket submission time only for frames whose write succeeds.
+    // An evicted watch frame never reaches this boundary.
+    const submitted = entry.onWrite ? process.hrtime.bigint() : undefined
+    socket.write(entry.line, error => {
+      if (!error) entry.onWrite?.(submitted)
       writing = false
       pump()
     })
@@ -214,7 +218,7 @@ function serve(socket, { identity, methods, capabilities, features, token, initT
     pump()
   }
 
-  function notify(method, params) {
+  function notify(method, params, onWrite) {
     if (socket.destroyed || closing) return
     const line = frame({ method, params })
     if (method !== 'session.event') {
@@ -236,7 +240,7 @@ function serve(socket, { identity, methods, capabilities, features, token, initT
       return
     }
     watchCounts.set(watch, (watchCounts.get(watch) ?? 0) + 1)
-    enqueue({ line, watch, session_id: params.session_id, seq: params.seq })
+    enqueue({ line, watch, session_id: params.session_id, seq: params.seq, onWrite })
   }
 
   const client = { notify, cleanups, signal: controller.signal }

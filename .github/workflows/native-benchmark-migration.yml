@@ -16,6 +16,38 @@ jobs:
       - uses: astral-sh/setup-uv@v7
       - name: Verify native benchmark path
         run: ./repo bench -v --scenario ${{ matrix.scenario }} --attempts 4 --warmup 0 --observation trace --benchmark-timeout 300 --output .data/bench-validation
+      - name: Verify complete preview trace attribution
+        run: |
+          python3 - <<'PYTHON'
+          import collections, hashlib, json
+          from pathlib import Path
+          root = Path(".data/bench-validation")
+          report = json.loads((root / "benchmark.json").read_text())
+          assert report["trace"]["complete"] and not report["trace"]["losses"]["outlet_records"]
+          assert report["trace"]["coverage"]["preview"]["complete"], report["trace"]["coverage"]["preview"]
+          assert len(report["attempts"]) == 4
+          assert all(row["trace"]["coverage"]["preview"]["complete"] for row in report["attempts"])
+          expected = ("fixture_emit", "dsh_callback", "dsh_handoff", "host_enqueue",
+                      "host_dequeue", "host_publish", "core_receipt")
+          traces = {name: collections.defaultdict(list) for name in expected}
+          for event in report["events"]:
+              data = event["data"]
+              if event["event"] in traces and "seq_start" in data and "stream" in data:
+                  traces[event["event"]][data["stream"], data["seq_start"], data["seq_end"]].append(event)
+          keys = set(traces["fixture_emit"])
+          assert len(keys) == 128, len(keys)
+          for key in keys:
+              counts = {name: len(traces[name][key]) for name in expected}
+              assert set(counts.values()) == {1}, counts
+              events = [traces[name][key][0] for name in expected]
+              stamps = [event["ts"] for event in events]
+              assert stamps == sorted(stamps), list(zip(expected, [stamp - stamps[0] for stamp in stamps]))
+              assert events[5]["data"]["outcome"] == "accepted"
+              assert events[4]["data"]["wait_ns"] == stamps[4] - stamps[3]
+          trace = (root / "case.pftrace").read_bytes()
+          assert trace and report["trace"]["checksum"] == "sha256:" + hashlib.sha256(trace).hexdigest()
+          print("Validated 128 complete, ordered preview boundary chains")
+          PYTHON
       - name: Upload redacted benchmark facts
         if: always()
         uses: actions/upload-artifact@v7

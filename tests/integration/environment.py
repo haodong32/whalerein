@@ -3,7 +3,6 @@
 import json
 import os
 import queue
-import select
 import signal
 import subprocess
 import threading
@@ -91,34 +90,6 @@ class Process:
             for stream in (self.child.stdin, self.child.stdout, self.output):
                 if stream is not None:
                     stream.close()
-
-    def control(self, method, **parameters):
-        identity = uuid.uuid4().hex
-        self.child.stdin.write(
-            json.dumps({"id": identity, "method": method, **parameters}) + "\n"
-        )
-        self.child.stdin.flush()
-        deadline = time.monotonic() + 10
-        while time.monotonic() < deadline:
-            ready, _, _ = select.select(
-                [self.child.stdout], [], [], max(0, deadline - time.monotonic())
-            )
-            if not ready:
-                break
-            line = self.child.stdout.readline()
-            try:
-                result = json.loads(line)
-            except ValueError:
-                continue
-            if result.get("id") == identity:
-                if "value" not in result:
-                    # The fixture rejected the control; surface the reason
-                    # instead of failing later on a missing field.
-                    raise RuntimeError(f"Fixture control {method} failed: {result.get('error')}")
-                return result["value"]
-        raise TimeoutError(
-            f"Fixture control {method} timed out (child exit={self.child.poll()})"
-        )
 
 
 def relay_http(path, method="GET", body=None, token=None, headers=None, timeout=10,
@@ -706,32 +677,3 @@ class Watcher:
         for stream in (self.process.stdout, self.process.stderr):
             if stream is not None:
                 stream.close()
-
-
-def approval_card(value):
-    """Normalize a FakeDSH approval snapshot to the public CLI card shape.
-
-    The control channel returns the native adapter snapshot: camelCase fields
-    with the digest as a serialized byte map. Cases pass cards back to the CLI,
-    whose arguments use the public card shape (snake_case, hex digest).
-    """
-    digest = value.get("digest")
-    if isinstance(digest, dict):
-        try:
-            digest = bytes(
-                digest[str(index)] for index in range(len(digest))
-            ).hex()
-        except (KeyError, TypeError, ValueError):
-            digest = None
-    return {
-        "approval_id": value.get("approvalId", ""),
-        "session_id": value.get("sessionId", ""),
-        "tool_name": value.get("toolName", ""),
-        "call_id": value.get("callId", ""),
-        "reason": value.get("reason", ""),
-        "digest": digest,
-        "version": value.get("version"),
-        "expires_at_unix_ms": value.get("expiresAt"),
-        "state": value.get("state", ""),
-        "decision": value.get("decision", ""),
-    }
