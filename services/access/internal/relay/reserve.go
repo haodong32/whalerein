@@ -119,6 +119,9 @@ type UploadTarget struct {
 	RequestID string
 	HostID    string
 	DeviceID  string
+	// Workspace is the resolved owner of the upload stream. It is used only to
+	// attribute access-http relay bytes and confers no authority.
+	Workspace string
 }
 
 // FetchResult is one authorized read plus the metadata required for the
@@ -197,6 +200,12 @@ func (s *Service) Reserve(ctx context.Context, req ReserveRequest) (reservation 
 	if err != nil {
 		return Reservation{}, err
 	}
+	// Workspace attribution stays a store read; an unknown workspace fails
+	// open because quota is cost protection, never authorization.
+	workspace := s.workspaceFor(ctx, req.HostID, req.DeviceID)
+	if err := s.checkObjectBlock(ctx, workspace); err != nil {
+		return Reservation{}, err
+	}
 	sessionID, err := s.reservationSession(ctx, req, grant)
 	if err != nil {
 		return Reservation{}, err
@@ -215,6 +224,14 @@ func (s *Service) Reserve(ctx context.Context, req ReserveRequest) (reservation 
 			return Reservation{}, err
 		}
 	}
+	// Count and reserve under the per-workspace gate so concurrent requests
+	// cannot both take the last free in-flight slot. The durable count is
+	// released by Finish, Cancel or expiry.
+	release, err := s.admitInflight(ctx, workspace)
+	if err != nil {
+		return Reservation{}, err
+	}
+	defer release()
 	// Result objects have an admitted parent. A pre-admission command body or
 	// attachment part is identified by its own opaque message id.
 	messageID := objectID
@@ -255,6 +272,8 @@ func (s *Service) Reserve(ctx context.Context, req ReserveRequest) (reservation 
 		}
 		return Reservation{}, translate(err)
 	}
+	// Uploads are recorded in metrics/logs, never charged to the object meter.
+	s.recordUpload(workspace, object.Length, "reserve")
 	timeout := s.config.UploadTimeout
 	if timeout <= 0 {
 		timeout = time.Minute

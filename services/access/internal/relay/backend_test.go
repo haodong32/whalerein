@@ -23,6 +23,7 @@ type fakeBackend struct {
 	mode BackendMode
 
 	reserveErr    error
+	reserveCalls  int
 	reservedInput payload.ReserveInput
 	reservedParts []PartIntent
 	uploadID      string
@@ -49,8 +50,9 @@ type fakeBackend struct {
 	statCalls  int
 	statRef    payload.Ref
 
-	plan    DownloadPlan
-	planErr error
+	plan      DownloadPlan
+	planErr   error
+	planCalls int
 
 	cancelErr   error
 	cancelCalls int
@@ -64,6 +66,7 @@ type fakeBackend struct {
 func (f *fakeBackend) Mode() BackendMode { return f.mode }
 
 func (f *fakeBackend) Reserve(_ context.Context, in payload.ReserveInput, parts []PartIntent) (payload.Object, []PartGrant, error) {
+	f.reserveCalls++
 	f.reservedInput = in
 	f.reservedParts = parts
 	if f.reserveErr != nil {
@@ -142,6 +145,7 @@ func (f *fakeBackend) Open(_ context.Context, ref payload.Ref) (io.ReadCloser, p
 }
 
 func (f *fakeBackend) Plan(_ context.Context, _ payload.Ref) (DownloadPlan, error) {
+	f.planCalls++
 	return f.plan, f.planErr
 }
 

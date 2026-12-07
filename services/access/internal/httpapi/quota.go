@@ -48,13 +48,30 @@ func (s *Server) denyRelayQuota(w http.ResponseWriter, r *http.Request, deviceID
 		meta.errorCode = quotaExhaustedCode
 	}
 	w.Header().Set("Cache-Control", "no-store")
+	s.writeQuotaExhausted(w, "relay", resetAt)
+	return true
+}
+
+// denyObjectQuota writes the same stable quota_exhausted document for an
+// active object block. Object admission refuses Reserve and S3 Plan; an
+// already-issued signed URL keeps its remaining presign TTL.
+func (s *Server) denyObjectQuota(w http.ResponseWriter, r *http.Request, resetAt time.Time) {
+	if meta := requestMetaFrom(r.Context()); meta != nil {
+		meta.errorCode = quotaExhaustedCode
+	}
+	w.Header().Set("Cache-Control", "no-store")
+	s.writeQuotaExhausted(w, "object", resetAt)
+}
+
+// writeQuotaExhausted writes the shared document after the caller has set the
+// request metadata and no-store header.
+func (s *Server) writeQuotaExhausted(w http.ResponseWriter, meter string, resetAt time.Time) {
 	s.writeJSON(w, http.StatusTooManyRequests, quotaExhaustedResponse{
 		Code:    quotaExhaustedCode,
 		Reason:  quotaExhaustedCode,
-		Meter:   "relay",
+		Meter:   meter,
 		ResetAt: resetAt.UTC().Format(time.RFC3339),
 	})
-	return true
 }
 
 func traceIDFrom(meta *requestMeta) string {

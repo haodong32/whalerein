@@ -15,7 +15,7 @@ func TestReportSplitsLargeSnapshotsAndClearsWindows(t *testing.T) {
 	base := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
 	for index := 0; index < 300; index++ {
 		m.mu.Lock()
-		m.addLocked("workspace-"+string(rune('a'+index%26)), 10, 20, base.Add(time.Duration(index)*time.Minute))
+		m.addLocked("workspace-"+string(rune('a'+index%26)), RelayMeter, 10, 20, base.Add(time.Duration(index)*time.Minute))
 		m.mu.Unlock()
 	}
 	m.report(context.Background(), base)
@@ -45,7 +45,7 @@ func TestReportKeepsWindowsWhenEnqueueFails(t *testing.T) {
 	m, metrics := testMeter(t, Config{}, &fakeResolver{}, reporter)
 	base := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
 	m.mu.Lock()
-	m.addLocked("workspace", 10, 20, base)
+	m.addLocked("workspace", RelayMeter, 10, 20, base)
 	m.mu.Unlock()
 	m.report(context.Background(), base)
 	if len(m.windows) != 1 {
@@ -71,7 +71,7 @@ func TestReportKeepsWindowsWhenBatchIDFails(t *testing.T) {
 	m.newID = func() (string, error) { return "", errors.New("entropy unavailable") }
 	base := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
 	m.mu.Lock()
-	m.addLocked("workspace", 1, 2, base)
+	m.addLocked("workspace", RelayMeter, 1, 2, base)
 	m.mu.Unlock()
 	m.report(context.Background(), base)
 	if len(m.windows) != 1 || reporter.attempts != 0 {
@@ -97,11 +97,11 @@ func TestReportSubtractsOnlyTheSnapshottedBytes(t *testing.T) {
 	base := time.Date(2026, 1, 1, 0, 1, 0, 0, time.UTC)
 	key := windowKey{workspace: "workspace", meter: RelayMeter, start: base}
 	m.mu.Lock()
-	m.addLocked("workspace", 10, 20, base)
+	m.addLocked("workspace", RelayMeter, 10, 20, base)
 	m.mu.Unlock()
 	reporter.onEnqueue = func() {
 		m.mu.Lock()
-		m.addLocked("workspace", 5, 5, base)
+		m.addLocked("workspace", RelayMeter, 5, 5, base)
 		m.mu.Unlock()
 	}
 	m.report(context.Background(), base)

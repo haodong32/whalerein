@@ -45,7 +45,11 @@ func (s *Service) PrepareUpload(ctx context.Context, req UploadRequest) (UploadT
 	if req.ContentLength != object.Length {
 		return UploadTarget{}, fmt.Errorf("%w: Content-Length does not match the reservation", ErrConflict)
 	}
-	return UploadTarget{Ref: refFor(object), Length: object.Length, ObjectID: object.ObjectID, RequestID: object.RequestID, HostID: object.HostID, DeviceID: object.DeviceID}, nil
+	return UploadTarget{
+		Ref: refFor(object), Length: object.Length, ObjectID: object.ObjectID,
+		RequestID: object.RequestID, HostID: object.HostID, DeviceID: object.DeviceID,
+		Workspace: s.workspaceFor(ctx, object.HostID, object.DeviceID),
+	}, nil
 }
 
 // Upload streams the caller's body through the payload service. The caller
@@ -55,6 +59,9 @@ func (s *Service) Upload(ctx context.Context, target UploadTarget, body io.Reade
 	read := &countingReader{reader: body}
 	requestID := relayRequestID(target.RequestID, target.ObjectID)
 	defer func() {
+		// An access-http upload streams through this node, so the bytes the
+		// payload service actually consumed belong to the relay meter.
+		s.recordAccessHTTPRelay(target.Workspace, uint64(read.count), 0)
 		outcome := relayOutcome(err)
 		s.observeRelay(relayScope(target.HostID, target.DeviceID), requestID, target.ObjectID, observation.RelayUpload, outcome, read.count)
 		if s.metrics != nil {
@@ -149,6 +156,8 @@ func (s *Service) Finish(ctx context.Context, req FinishRequest) (Object, error)
 		// larger reservation bound.
 		s.metrics.AttachmentReady(int64(finished.Length))
 	}
+	// Uploads are recorded, never charged to the object meter.
+	s.recordUpload(s.workspaceFor(ctx, object.HostID, object.DeviceID), finished.Length, "finish")
 	return objectResult(finished), nil
 }
 
@@ -284,7 +293,16 @@ func (s *Service) Fetch(ctx context.Context, req ObjectRequest) (FetchResult, er
 		}
 		return FetchResult{}, ErrForbidden
 	}
+	workspace := s.workspaceFor(ctx, object.HostID, object.DeviceID)
 	if s.mode == BackendS3 {
+		if err := s.checkObjectBlock(ctx, workspace); err != nil {
+			recordPlan(false)
+			s.observeRelay(relayScope(object.HostID, object.DeviceID), requestID, object.ObjectID, observation.RelayFetch, observation.OutcomeError, 0)
+			if s.metrics != nil {
+				s.metrics.ObserveAccessStage("relay_fetch", time.Since(started), string(observation.OutcomeError))
+			}
+			return FetchResult{}, err
+		}
 		plan, err := s.backend.Plan(ctx, refFor(object))
 		if err != nil {
 			recordPlan(false)
@@ -302,6 +320,10 @@ func (s *Service) Fetch(ctx context.Context, req ObjectRequest) (FetchResult, er
 			}
 			return FetchResult{}, err
 		}
+		// The plan is the point at which Cloud's object quota is charged for
+		// this (object, device) inside the presign TTL. A repeated plan does not
+		// charge again and never revokes an already-issued signed URL.
+		s.chargeObjectPlan(ctx, object, workspace)
 		// A direct-read plan is not a completed download: count it separately
 		// and let the caller's provider GET be the download signal.
 		recordPlan(true)
@@ -330,7 +352,7 @@ func (s *Service) Fetch(ctx context.Context, req ObjectRequest) (FetchResult, er
 	}
 	// Count the download only when the body is fully delivered. A plan or an
 	// opened stream is not yet a successful fetch.
-	body := s.trackDownload(object, reader)
+	body := s.trackDownload(object, reader, workspace)
 	s.observeRelay(relayScope(object.HostID, object.DeviceID), requestID, object.ObjectID, observation.RelayFetch, observation.OutcomeOK, int(opened.Length))
 	if s.metrics != nil {
 		s.metrics.ObserveAccessStage("relay_fetch", time.Since(started), string(observation.OutcomeOK))
@@ -403,11 +425,17 @@ func (d *downloadTracker) finish(ok bool) {
 
 // trackDownload wraps a local ciphertext stream so the fetch counter measures
 // bytes actually delivered, not a plan or opened descriptor.
-func (s *Service) trackDownload(object store.PayloadObject, body io.ReadCloser) io.ReadCloser {
-	if !attachmentPartPurpose(object) || s.metrics == nil {
-		return body
+func (s *Service) trackDownload(object store.PayloadObject, body io.ReadCloser, workspace string) io.ReadCloser {
+	// access-http object bytes stream through Access, so they belong to the
+	// relay meter, not the object meter. An S3 plan never reaches this helper.
+	wrapped := body
+	if s.meter != nil && workspace != "" {
+		wrapped = &relayStreamMeter{ReadCloser: wrapped, workspace: workspace, meter: s.meter}
 	}
-	return &downloadTracker{ReadCloser: body, expected: object.Length, metrics: s.metrics}
+	if !attachmentPartPurpose(object) || s.metrics == nil {
+		return wrapped
+	}
+	return &downloadTracker{ReadCloser: wrapped, expected: object.Length, metrics: s.metrics}
 }
 
 // normalizePlan validates the provider plan against the authoritative object

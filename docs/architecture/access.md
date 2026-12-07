@@ -100,6 +100,7 @@ There is no silent fallback from system verification to custom roots.
 | `requests` | Durable command bodies/status, relay epoch, inline or opaque reference representation, command identity/digest, forwarding lease/retries, exact client-lease state/deadline, pending cancellation replay and durable notice intent. Ordinary queries create no row here. |
 | `temporary_ciphertext_objects` | Node-owned temporary ciphertext reservation, scope, state, exact length/digest, hard expiry, reader count, cleanup retries and grant fence revisions. |
 | `temporary_ciphertext_leases` | Idempotent reader leases that keep capacity charged until close. |
+| `object_download_charges` | Idempotent `(object, Device)` S3 download charge inside the presign TTL; expired rows may be replaced. |
 
 Application tables use one checksummed, apply-once SQLite schema. A changed
 checksum or a database with an unknown newer migration prevents startup. One
@@ -181,6 +182,24 @@ replacement, pairing and Host listing are exempt. A quota check error fails
 open: the block list is cost protection, never an authorization input. The
 plugin refuses a blocked CONNECT synchronously with CONNACK `0x89`; Access does
 not convert that broker refusal into a credential error.
+
+An active `object` block refuses new relay object reservations (`POST
+/v1/relay/objects`) and S3 download plans (`GET /v1/relay/objects/{id}` in `s3`
+mode) with the same document, `meter` set to `object`. `access-http` bytes flow
+through Access and belong to the `relay` meter, so that mode never charges the
+object meter and never returns a plan. An already-issued signed S3 URL keeps its
+remaining presign TTL after a block appears; Access only refuses new plans.
+
+The `object` window counts the stored ciphertext length once per `(object,
+device)` inside the presign TTL. `object_download_charges` keeps that idempotent
+key; a repeated plan inside the TTL is not charged and an expired row may be
+replaced. Uploads (`Reserve`/`Finish`) are observed and logged but never
+charged. Access enforces `external.meter.max_inflight_objects` (default 8,
+1..1024) per workspace in `Reserve`: the durable live-reservation count is
+serialized per workspace, a reservation leaves it on `Finish` or `Cancel`, and
+an elapsed reservation is excluded at expiry. A full cap is an explicit
+`429` with reason `too_many_inflight_objects`, never a silently dropped
+reservation.
 
 ## Forwarding
 

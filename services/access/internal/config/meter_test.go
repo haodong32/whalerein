@@ -13,7 +13,8 @@ func TestExternalMeterDefaultsAreEnabledAndBounded(t *testing.T) {
 	if !meter.Enabled {
 		t.Fatal("meter is disabled by default")
 	}
-	if meter.ReportInterval.D() != 60*time.Second || meter.NICInterface != "eth0" || meter.NICScope != "host" {
+	if meter.ReportInterval.D() != 60*time.Second || meter.NICInterface != "eth0" ||
+		meter.NICScope != "host" || meter.MaxInflightObjects != 8 {
 		t.Fatalf("meter defaults = %+v", meter)
 	}
 	external := validExternalConfig(t)
@@ -38,6 +39,7 @@ external:
     report_interval: 30s
     nic_interface: eth1
     nic_scope: container
+    max_inflight_objects: 12
 `
 	cfg, err := Parse([]byte(raw), env(validEnv()))
 	if err != nil {
@@ -45,13 +47,15 @@ external:
 	}
 	meter := cfg.External.Meter
 	if meter.Enabled || meter.ReportInterval.D() != 30*time.Second ||
-		meter.NICInterface != "eth1" || meter.NICScope != "container" {
+		meter.NICInterface != "eth1" || meter.NICScope != "container" ||
+		meter.MaxInflightObjects != 12 {
 		t.Fatalf("meter section = %+v", meter)
 	}
 	redacted := cfg.Redacted()
 	if redacted["external_meter_enabled"] != false ||
 		redacted["external_meter_nic_scope"] != "container" ||
-		redacted["external_meter_report_interval"] != "30s" {
+		redacted["external_meter_report_interval"] != "30s" ||
+		redacted["external_meter_max_inflight_objects"] != 12 {
 		t.Fatalf("redacted meter = %v", redacted)
 	}
 }
@@ -67,6 +71,9 @@ func TestExternalMeterValidation(t *testing.T) {
 		{"too long", func(m *ExternalMeterConfig) { m.ReportInterval = Duration(11 * time.Minute) }, "must not exceed 10m"},
 		{"bad scope", func(m *ExternalMeterConfig) { m.NICScope = "namespace" }, `nic_scope must be "host" or "container"`},
 		{"missing interface", func(m *ExternalMeterConfig) { m.NICInterface = " " }, "nic_interface is required"},
+		{"zero inflight uses the default", func(m *ExternalMeterConfig) { m.MaxInflightObjects = 0 }, ""},
+		{"negative inflight", func(m *ExternalMeterConfig) { m.MaxInflightObjects = -1 }, "between 1 and 1024"},
+		{"too many inflight", func(m *ExternalMeterConfig) { m.MaxInflightObjects = 1025 }, "between 1 and 1024"},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -74,6 +81,12 @@ func TestExternalMeterValidation(t *testing.T) {
 			cfg.External.Meter = Default().External.Meter
 			tc.mutate(&cfg.External.Meter)
 			err := cfg.Validate()
+			if tc.want == "" {
+				if err != nil {
+					t.Fatalf("zero max_inflight_objects was refused: %v", err)
+				}
+				return
+			}
 			if err == nil || !strings.Contains(err.Error(), tc.want) {
 				t.Fatalf("err = %v, want substring %q", err, tc.want)
 			}

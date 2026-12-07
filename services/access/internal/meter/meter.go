@@ -23,9 +23,13 @@ import (
 	"github.com/whalerein/whalerein/services/access/internal/store"
 )
 
-// RelayMeter is the only meter this producer reports. The object meter is
-// charged by object admission and is not derived from connection counters.
-const RelayMeter = "relay"
+// RelayMeter counts Access HTTPS and MQTT body bytes. ObjectMeter counts S3
+// object download bytes charged by object admission; it is not derived from
+// connection counters.
+const (
+	RelayMeter  = "relay"
+	ObjectMeter = "object"
+)
 
 // UsageEventKind is the node sync event kind carrying a UsageBatch.
 const UsageEventKind = "usage_batch"
@@ -265,7 +269,7 @@ func (m *Meter) applyLocked(ctx context.Context, sample Sample, now time.Time) {
 		m.bufferLocked(state, deltaIn, deltaOut, now)
 		return
 	}
-	m.addLocked(state.workspace, deltaIn, deltaOut, now)
+	m.addLocked(state.workspace, RelayMeter, deltaIn, deltaOut, now)
 }
 
 func (m *Meter) resolveLocked(ctx context.Context, state *refState, now time.Time) {
@@ -292,7 +296,7 @@ func (m *Meter) resolveLocked(ctx context.Context, state *refState, now time.Tim
 	state.resolved = true
 	state.workspace = workspace
 	if state.pendingIn > 0 || state.pendingOut > 0 {
-		m.addLocked(workspace, state.pendingIn, state.pendingOut, now)
+		m.addLocked(workspace, RelayMeter, state.pendingIn, state.pendingOut, now)
 		state.pendingIn, state.pendingOut = 0, 0
 		if m.unresolved > 0 {
 			m.unresolved--
@@ -360,11 +364,11 @@ func (m *Meter) setUnresolvedGauge() {
 	}
 }
 
-func (m *Meter) addLocked(workspace string, in, out uint64, now time.Time) {
-	if workspace == "" || (in == 0 && out == 0) {
+func (m *Meter) addLocked(workspace, meter string, in, out uint64, now time.Time) {
+	if workspace == "" || meter == "" || (in == 0 && out == 0) {
 		return
 	}
-	key := windowKey{workspace: workspace, meter: RelayMeter, start: now.Truncate(time.Minute)}
+	key := windowKey{workspace: workspace, meter: meter, start: now.Truncate(time.Minute)}
 	current := m.windows[key]
 	if current == nil {
 		current = &window{}

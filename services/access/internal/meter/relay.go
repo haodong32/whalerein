@@ -1,6 +1,9 @@
 package meter
 
-import "context"
+import (
+	"context"
+	"time"
+)
 
 // RecordRelayBytes adds HTTPS relay body bytes that the caller already
 // attributed to workspace. It folds the bytes into the open
@@ -16,7 +19,7 @@ func (m *Meter) RecordRelayBytes(_ context.Context, workspace string, in, out ui
 	}
 	now := m.now().UTC()
 	m.mu.Lock()
-	m.addLocked(workspace, in, out, now)
+	m.addLocked(workspace, RelayMeter, in, out, now)
 	m.mu.Unlock()
 }
 
@@ -45,4 +48,25 @@ func (m *Meter) WorkspaceForHost(ctx context.Context, hostID string) (string, er
 		return "", err
 	}
 	return enrollment.WorkspaceID, nil
+}
+
+// RecordObjectDownload adds S3 object download bytes that object admission
+// already charged to workspace. It folds the bytes into the open
+// (workspace, object, UTC minute) window with bytes_in zero, so object usage
+// reports through the same durable usage_batch cadence as relay usage.
+//
+// It never creates a workspace and never invents traffic: an empty workspace,
+// a zero byte count and a nil meter are no-ops. A zero at uses the meter clock.
+// The call is safe for concurrent use and is deliberately independent of quota
+// or block state.
+func (m *Meter) RecordObjectDownload(_ context.Context, workspace string, bytes uint64, at time.Time) {
+	if m == nil || workspace == "" || bytes == 0 {
+		return
+	}
+	if at.IsZero() {
+		at = m.now()
+	}
+	m.mu.Lock()
+	m.addLocked(workspace, ObjectMeter, 0, bytes, at.UTC())
+	m.mu.Unlock()
 }

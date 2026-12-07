@@ -498,6 +498,13 @@ func (s *Server) writeRelayError(w http.ResponseWriter, r *http.Request, err err
 	if errors.As(err, &wrongOwner) && wrongOwner.Requested != "" {
 		w.Header().Set(RelayOwnerNodeHeader, wrongOwner.Requested)
 	}
+	// An active object block is a typed cost-control refusal, not a generic
+	// relay error. It carries the meter and the absolute reset time.
+	var objectQuota *relay.ObjectQuotaError
+	if errors.As(err, &objectQuota) {
+		s.denyObjectQuota(w, r, objectQuota.ResetAt)
+		return
+	}
 	// Backend-specific outcomes live here rather than in the global classifier
 	// so the relay wire contract stays in its own file. Existing mappings are
 	// unchanged.
@@ -524,6 +531,8 @@ func relayBackendErrorInfo(err error) (errorInfo, bool) {
 		return errorInfo{http.StatusServiceUnavailable, whalereinv1.ErrorCode_unavailable, "object provider unavailable", "provider_unavailable"}, true
 	case errors.Is(err, relay.ErrPendingVerification):
 		return errorInfo{http.StatusServiceUnavailable, whalereinv1.ErrorCode_unavailable, "object completion is pending verification", "verification_pending"}, true
+	case errors.Is(err, relay.ErrTooManyInflightObjects):
+		return errorInfo{http.StatusTooManyRequests, whalereinv1.ErrorCode_rate_limited, "too many in-flight relay objects", "too_many_inflight_objects"}, true
 	default:
 		return errorInfo{}, false
 	}

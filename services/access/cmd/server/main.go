@@ -502,13 +502,22 @@ func runServerWithStore(ctx context.Context, cfg config.Config, logger *slog.Log
 		return err
 	}
 
+	// A typed nil *meter.Meter would satisfy the interface and make every
+	// object route think metering is configured. Assign only a real meter.
+	var relayMeter relay.TrafficMeter
+	if usageMeter != nil {
+		relayMeter = usageMeter
+	}
 	relayService, err := relay.New(relay.Dependencies{
 		Auth:        authService,
 		Store:       db,
 		Payloads:    storageService,
 		Backend:     objectBackend,
+		Quota:       db,
+		Meter:       relayMeter,
 		Metrics:     metrics,
 		Observation: sink,
+		Logger:      logger,
 		Config: relay.Config{
 			Enabled:          storageEnabled,
 			Backend:          cfg.Storage.Backend,
@@ -525,6 +534,7 @@ func runServerWithStore(ctx context.Context, cfg config.Config, logger *slog.Log
 			FenceRatePerSecond:  cfg.Storage.FenceRatePerSecond,
 			FenceBurst:          cfg.Storage.FenceBurst,
 			FenceMaxPerHost:     cfg.Storage.FenceMaxPerHost,
+			MaxInflightObjects:  cfg.External.Meter.MaxInflightObjects,
 		},
 	})
 	if err != nil {

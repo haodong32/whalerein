@@ -109,17 +109,23 @@ type ExternalConfig struct {
 	Meter ExternalMeterConfig `yaml:"meter"`
 }
 
-// ExternalMeterConfig configures broker usage ingestion and report cadence.
+// ExternalMeterConfig configures broker usage ingestion, report cadence and
+// object admission bounds.
 //
 // ReportInterval is the initial usage report cadence in External mode; Cloud
 // hints may tighten it while a served workspace is near its quota. NICScope is
 // host when Access runs natively and container when its namespace cannot see
 // the provider-billed interface; Cloud ignores container counters for cost.
+// MaxInflightObjects bounds concurrent object reservations per workspace; the
+// reservation cap applies in both object backends so a caller cannot pin an
+// unbounded number of transfers. Zero selects DefaultMeterMaxInflightObjects
+// for a Config built directly from Go.
 type ExternalMeterConfig struct {
-	Enabled        bool     `yaml:"enabled"`
-	ReportInterval Duration `yaml:"report_interval"`
-	NICInterface   string   `yaml:"nic_interface"`
-	NICScope       string   `yaml:"nic_scope"`
+	Enabled            bool     `yaml:"enabled"`
+	ReportInterval     Duration `yaml:"report_interval"`
+	NICInterface       string   `yaml:"nic_interface"`
+	NICScope           string   `yaml:"nic_scope"`
+	MaxInflightObjects int      `yaml:"max_inflight_objects"`
 }
 
 // ExternalSyncConfig bounds the node-initiated sync channel.
@@ -387,12 +393,15 @@ const (
 // Usage meter defaults and bounds. ReportInterval is the initial cadence; a
 // Cloud hint may tighten or relax it inside the sync client's own bounds.
 const (
-	DefaultMeterReportInterval    = 60 * time.Second
-	MinMeterReportInterval        = 10 * time.Second
-	MaxMeterReportInterval        = 10 * time.Minute
-	DefaultMeterNICInterface      = "eth0"
-	DefaultMeterNICScopeHost      = "host"
-	DefaultMeterNICScopeContainer = "container"
+	DefaultMeterReportInterval     = 60 * time.Second
+	MinMeterReportInterval         = 10 * time.Second
+	MaxMeterReportInterval         = 10 * time.Minute
+	DefaultMeterNICInterface       = "eth0"
+	DefaultMeterNICScopeHost       = "host"
+	DefaultMeterNICScopeContainer  = "container"
+	DefaultMeterMaxInflightObjects = 8
+	MinMeterMaxInflightObjects     = 1
+	MaxMeterMaxInflightObjects     = 1024
 )
 
 // Relay clock-skew budgets. A retention shorter than a transfer window plus a
@@ -517,10 +526,11 @@ func Default() Config {
 				PushTimeout:    Duration(DefaultSyncPushTimeout),
 			},
 			Meter: ExternalMeterConfig{
-				Enabled:        true,
-				ReportInterval: Duration(DefaultMeterReportInterval),
-				NICInterface:   DefaultMeterNICInterface,
-				NICScope:       DefaultMeterNICScopeHost,
+				Enabled:            true,
+				ReportInterval:     Duration(DefaultMeterReportInterval),
+				NICInterface:       DefaultMeterNICInterface,
+				NICScope:           DefaultMeterNICScopeHost,
+				MaxInflightObjects: DefaultMeterMaxInflightObjects,
 			},
 		},
 	}
@@ -699,6 +709,14 @@ func (c Config) validateExternal() []string {
 	}
 	if meter.Enabled && strings.TrimSpace(meter.NICInterface) == "" {
 		problems = append(problems, "external.meter.nic_interface is required when metering is enabled")
+	}
+	switch {
+	case meter.MaxInflightObjects == 0:
+		// A Config built directly from Go may omit only this additive field.
+		// Parsed YAML starts from the documented default, so this only keeps a
+		// hand-built configuration valid.
+	case meter.MaxInflightObjects < MinMeterMaxInflightObjects || meter.MaxInflightObjects > MaxMeterMaxInflightObjects:
+		problems = append(problems, "external.meter.max_inflight_objects must be between 1 and 1024")
 	}
 	return problems
 }
@@ -1112,47 +1130,48 @@ func sanitizeURL(raw string) string {
 // value is included.
 func (c Config) Redacted() map[string]any {
 	return map[string]any{
-		"listen":                         c.Listen,
-		"internal_listen":                c.InternalListen,
-		"mode":                           c.Mode,
-		"public_url":                     sanitizeURL(c.PublicURL),
-		"broker_url":                     sanitizeURL(c.Broker.URL),
-		"broker_public_url":              sanitizeURL(c.Broker.PublicURL),
-		"broker_username":                c.Broker.Username,
-		"line_policy_ttl":                c.Line.PolicyTTL.D().String(),
-		"admission_entries":              c.Admission.MaxEntries,
-		"protocol_version":               c.Protocol.Version,
-		"log_level":                      c.Log.Level,
-		"transport_profile":              c.Transport.Profile,
-		"client_address_trusted_proxies": len(c.HTTP.ClientAddress.TrustedProxies),
-		"client_reference_enabled":       strings.TrimSpace(c.HTTP.ClientReference.Key) != "",
-		"client_reference_window":        c.HTTP.ClientReference.Window,
-		"storage_enabled":                c.Storage.Enabled,
-		"storage_backend":                c.Storage.Backend,
-		"storage_root_configured":        c.Storage.RootDir != "",
-		"storage_node_id":                c.Storage.NodeID,
-		"storage_max_object_bytes":       c.Storage.MaxObjectBytes,
-		"storage_max_host_bytes":         c.Storage.MaxHostBytes,
-		"storage_max_node_bytes":         c.Storage.MaxNodeBytes,
-		"storage_max_objects":            c.Storage.MaxObjects,
-		"storage_max_active_uploads":     c.Storage.MaxActiveUploads,
-		"storage_free_space_reserve":     c.Storage.FreeSpaceReserveBytes,
-		"storage_retention":              c.Storage.Retention.D().String(),
-		"storage_fence_retention":        c.Storage.FenceRetention.D().String(),
-		"storage_fence_max_per_host":     c.Storage.FenceMaxPerHost,
-		"storage_s3_bucket":              c.Storage.S3.Bucket,
-		"storage_s3_region":              c.Storage.S3.Region,
-		"storage_s3_endpoint":            c.Storage.S3.Endpoint,
-		"storage_s3_prefix":              c.Storage.S3.Prefix,
-		"storage_s3_presign_ttl":         c.Storage.S3.PresignTTL.D().String(),
-		"external_sync_enabled":          c.External.Sync.Enabled,
-		"external_sync_hold":             c.External.Sync.Hold.D().String(),
-		"external_sync_report_interval":  c.External.Sync.ReportInterval.D().String(),
-		"external_sync_request_timeout":  c.External.Sync.RequestTimeout.D().String(),
-		"external_sync_push_timeout":     c.External.Sync.PushTimeout.D().String(),
-		"external_meter_enabled":         c.External.Meter.Enabled,
-		"external_meter_report_interval": c.External.Meter.ReportInterval.D().String(),
-		"external_meter_nic_interface":   c.External.Meter.NICInterface,
-		"external_meter_nic_scope":       c.External.Meter.NICScope,
+		"listen":                              c.Listen,
+		"internal_listen":                     c.InternalListen,
+		"mode":                                c.Mode,
+		"public_url":                          sanitizeURL(c.PublicURL),
+		"broker_url":                          sanitizeURL(c.Broker.URL),
+		"broker_public_url":                   sanitizeURL(c.Broker.PublicURL),
+		"broker_username":                     c.Broker.Username,
+		"line_policy_ttl":                     c.Line.PolicyTTL.D().String(),
+		"admission_entries":                   c.Admission.MaxEntries,
+		"protocol_version":                    c.Protocol.Version,
+		"log_level":                           c.Log.Level,
+		"transport_profile":                   c.Transport.Profile,
+		"client_address_trusted_proxies":      len(c.HTTP.ClientAddress.TrustedProxies),
+		"client_reference_enabled":            strings.TrimSpace(c.HTTP.ClientReference.Key) != "",
+		"client_reference_window":             c.HTTP.ClientReference.Window,
+		"storage_enabled":                     c.Storage.Enabled,
+		"storage_backend":                     c.Storage.Backend,
+		"storage_root_configured":             c.Storage.RootDir != "",
+		"storage_node_id":                     c.Storage.NodeID,
+		"storage_max_object_bytes":            c.Storage.MaxObjectBytes,
+		"storage_max_host_bytes":              c.Storage.MaxHostBytes,
+		"storage_max_node_bytes":              c.Storage.MaxNodeBytes,
+		"storage_max_objects":                 c.Storage.MaxObjects,
+		"storage_max_active_uploads":          c.Storage.MaxActiveUploads,
+		"storage_free_space_reserve":          c.Storage.FreeSpaceReserveBytes,
+		"storage_retention":                   c.Storage.Retention.D().String(),
+		"storage_fence_retention":             c.Storage.FenceRetention.D().String(),
+		"storage_fence_max_per_host":          c.Storage.FenceMaxPerHost,
+		"storage_s3_bucket":                   c.Storage.S3.Bucket,
+		"storage_s3_region":                   c.Storage.S3.Region,
+		"storage_s3_endpoint":                 c.Storage.S3.Endpoint,
+		"storage_s3_prefix":                   c.Storage.S3.Prefix,
+		"storage_s3_presign_ttl":              c.Storage.S3.PresignTTL.D().String(),
+		"external_sync_enabled":               c.External.Sync.Enabled,
+		"external_sync_hold":                  c.External.Sync.Hold.D().String(),
+		"external_sync_report_interval":       c.External.Sync.ReportInterval.D().String(),
+		"external_sync_request_timeout":       c.External.Sync.RequestTimeout.D().String(),
+		"external_sync_push_timeout":          c.External.Sync.PushTimeout.D().String(),
+		"external_meter_enabled":              c.External.Meter.Enabled,
+		"external_meter_report_interval":      c.External.Meter.ReportInterval.D().String(),
+		"external_meter_nic_interface":        c.External.Meter.NICInterface,
+		"external_meter_nic_scope":            c.External.Meter.NICScope,
+		"external_meter_max_inflight_objects": c.External.Meter.MaxInflightObjects,
 	}
 }
