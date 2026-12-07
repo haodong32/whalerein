@@ -190,9 +190,6 @@ func (c *pahoConnector) Connect(ctx context.Context) (Session, error) {
 	if keepAlive == 0 {
 		keepAlive = 30
 	}
-	if keepAlive > 65535 {
-		keepAlive = 65535
-	}
 	receiveMaximum := c.transport.MaxReceive()
 	localPacket := c.transport.PacketBytes
 	connect := &paho.Connect{

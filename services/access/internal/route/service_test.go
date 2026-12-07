@@ -9,13 +9,14 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
 
 	whalereinv1 "github.com/whalerein/whalerein/proto/v1/bindings/go"
-	"github.com/whalerein/whalerein/services/access/internal/control"
 	"github.com/whalerein/whalerein/services/access/internal/store"
+	accesssync "github.com/whalerein/whalerein/services/access/internal/sync"
 	"github.com/whalerein/whalerein/services/access/pkg/identity"
 	"github.com/whalerein/whalerein/services/access/pkg/identity/testfixture"
 	"github.com/whalerein/whalerein/services/access/pkg/routeproof"
@@ -71,43 +72,170 @@ func markClosing(ready *whalereinv1.HostReady, private ed25519.PrivateKey) {
 	ready.RoutePqSignature = signature[ed25519.SignatureSize:]
 }
 
-func writeControlFixtureResponse(w http.ResponseWriter, r *http.Request) {
-	if strings.HasSuffix(r.URL.Path, "/hosts/attach") {
-		w.Header().Set("Content-Type", "application/json")
-		_, _ = io.WriteString(w, `{"outcome":"ROUTE_COMMITTED"}`)
-		return
-	}
-	w.WriteHeader(http.StatusNoContent)
+// syncCloud is the fake sync transport used by the route tests. It records
+// every request and answers push events with a caller-supplied responder.
+type syncCloud struct {
+	requests []*whalereinv1.NodeSyncRequest
+	respond  func(*whalereinv1.NodeSyncRequest) (*whalereinv1.NodeSyncResponse, int)
 }
 
-func controlFixture(t *testing.T) (*control.Client, *[]byte) {
+func newSyncCloud(t *testing.T, respond func(*whalereinv1.NodeSyncRequest) (*whalereinv1.NodeSyncResponse, int)) (*syncCloud, *accesssync.Client) {
 	t.Helper()
-	body := make([]byte, 0)
+	if respond == nil {
+		respond = committedRouteResponder
+	}
+	cloud := &syncCloud{respond: respond}
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		raw, _ := io.ReadAll(r.Body)
-		body = raw
-		writeControlFixtureResponse(w, r)
+		if r.URL.Path != "/api/v1/nodes/sync" {
+			http.NotFound(w, r)
+			return
+		}
+		raw, err := io.ReadAll(r.Body)
+		if err != nil {
+			w.WriteHeader(http.StatusBadRequest)
+			return
+		}
+		request := &whalereinv1.NodeSyncRequest{}
+		if err := protojson.Unmarshal(raw, request); err != nil {
+			w.WriteHeader(http.StatusBadRequest)
+			return
+		}
+		cloud.requests = append(cloud.requests, request)
+		if !request.GetPush() {
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = io.WriteString(w, "{}")
+			return
+		}
+		response, status := cloud.respond(request)
+		if status != 0 {
+			w.WriteHeader(status)
+			return
+		}
+		if response == nil {
+			response = &whalereinv1.NodeSyncResponse{}
+		}
+		body, err := protojson.Marshal(response)
+		if err != nil {
+			w.WriteHeader(http.StatusInternalServerError)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write(body)
 	}))
 	t.Cleanup(server.Close)
-	client, err := control.New(control.Config{BaseURL: server.URL, Token: "token", NodeID: "node-a", Incarnation: "inc-1"}, nil)
+	db, err := store.Open(context.Background(), filepath.Join(t.TempDir(), "sync.db"))
 	if err != nil {
 		t.Fatal(err)
 	}
-	return client, &body
+	if err := db.MigrateSQLite(context.Background()); err != nil {
+		db.Close()
+		t.Fatal(err)
+	}
+	t.Cleanup(db.Close)
+	client, err := accesssync.New(accesssync.Config{
+		BaseURL: server.URL, Token: "token", NodeID: "node-a", Incarnation: "inc-1",
+		PushTimeout: 200 * time.Millisecond, RequestTimeout: 200 * time.Millisecond,
+	}, db, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return cloud, client
+}
+
+func syncControlFixture(t *testing.T, respond func(*whalereinv1.NodeSyncRequest) (*whalereinv1.NodeSyncResponse, int)) (*SyncControl, *syncCloud) {
+	t.Helper()
+	cloud, client := newSyncCloud(t, respond)
+	return &SyncControl{Client: client, Timeout: 200 * time.Millisecond}, cloud
+}
+
+func committedRouteResponder(request *whalereinv1.NodeSyncRequest) (*whalereinv1.NodeSyncResponse, int) {
+	return eventsResponse(request, func(event *whalereinv1.NodeSyncEvent) *whalereinv1.NodeSyncEventResult {
+		switch event.GetKind() {
+		case accesssync.KindHostRouteAttach:
+			return routeAttachEvent(event, whalereinv1.RouteOutcome_ROUTE_COMMITTED)
+		case accesssync.KindHostRouteClose:
+			return routeCloseEvent(event, whalereinv1.RouteOutcome_ROUTE_COMMITTED)
+		case accesssync.KindRouteInventory:
+			inventory := event.GetPayload().GetRouteInventory()
+			return &whalereinv1.NodeSyncEventResult{
+				EventId: event.GetEventId(), Status: accesssync.EventResultApplied,
+				Receipt: &whalereinv1.NodeSyncPayload{Body: &whalereinv1.NodeSyncPayload_RouteInventoryAck{
+					RouteInventoryAck: &whalereinv1.NodeInventoryAck{InventorySequence: inventory.GetSequence()},
+				}},
+			}
+		default:
+			return &whalereinv1.NodeSyncEventResult{
+				EventId: event.GetEventId(), Status: accesssync.EventResultRefused, Error: "unknown_event_kind",
+			}
+		}
+	}), 0
+}
+
+func eventsResponse(request *whalereinv1.NodeSyncRequest,
+	result func(*whalereinv1.NodeSyncEvent) *whalereinv1.NodeSyncEventResult) *whalereinv1.NodeSyncResponse {
+	response := &whalereinv1.NodeSyncResponse{}
+	for _, event := range request.GetEvents() {
+		response.EventResults = append(response.EventResults, result(event))
+	}
+	return response
+}
+
+func routeAttachEvent(event *whalereinv1.NodeSyncEvent, outcome whalereinv1.RouteOutcome) *whalereinv1.NodeSyncEventResult {
+	return &whalereinv1.NodeSyncEventResult{
+		EventId: event.GetEventId(), Status: routeStatus(outcome),
+		Receipt: &whalereinv1.NodeSyncPayload{Body: &whalereinv1.NodeSyncPayload_RouteAttachReceipt{
+			RouteAttachReceipt: &whalereinv1.HostRouteAttachReceipt{Outcome: outcome},
+		}},
+	}
+}
+
+func routeCloseEvent(event *whalereinv1.NodeSyncEvent, outcome whalereinv1.RouteOutcome) *whalereinv1.NodeSyncEventResult {
+	return &whalereinv1.NodeSyncEventResult{
+		EventId: event.GetEventId(), Status: routeStatus(outcome),
+		Receipt: &whalereinv1.NodeSyncPayload{Body: &whalereinv1.NodeSyncPayload_RouteCloseReceipt{
+			RouteCloseReceipt: &whalereinv1.HostRouteCloseReceipt{Outcome: outcome},
+		}},
+	}
+}
+
+func routeStatus(outcome whalereinv1.RouteOutcome) string {
+	switch outcome {
+	case whalereinv1.RouteOutcome_ROUTE_COMMITTED, whalereinv1.RouteOutcome_ROUTE_IDEMPOTENT:
+		return accesssync.EventResultApplied
+	case whalereinv1.RouteOutcome_ROUTE_STALE:
+		return accesssync.EventResultStale
+	case whalereinv1.RouteOutcome_ROUTE_CONFLICT:
+		return accesssync.EventResultConflict
+	default:
+		return accesssync.EventResultRefused
+	}
+}
+
+func (c *syncCloud) events(kind string) []*whalereinv1.NodeSyncEvent {
+	var out []*whalereinv1.NodeSyncEvent
+	for _, request := range c.requests {
+		for _, event := range request.GetEvents() {
+			if event.GetKind() == kind {
+				out = append(out, event)
+			}
+		}
+	}
+	return out
+}
+
+func (c *syncCloud) count(kind string) int {
+	return len(c.events(kind))
 }
 
 func TestAttachVerifiesAndForwardsTheExactTuple(t *testing.T) {
 	signing, private, noise, enrollment := fixture(t)
 	now := time.Now().UTC()
-	client, captured := controlFixture(t)
+	client, cloud := syncControlFixture(t, nil)
 	service := &Service{Enrollments: enrollmentFake{enrollment: enrollment}, Control: client, NodeID: "node-a", Incarnation: "inc-1", Now: func() time.Time { return now }}
 	if err := service.Attach(context.Background(), "host", readyProof(private, noise, now)); err != nil {
 		t.Fatal(err)
 	}
-	attach := &whalereinv1.HostRouteAttach{}
-	if err := protojson.Unmarshal(*captured, attach); err != nil {
-		t.Fatal(err)
-	}
+	attach := cloud.events(accesssync.KindHostRouteAttach)[0].GetPayload().GetHostRouteAttach()
 	if attach.GetNodeId() != "node-a" || attach.GetGeneration() != 3 || !attach.GetNodeObserved() || attach.GetWorkspaceId() != "workspace" {
 		t.Fatalf("forwarded attach = %#v", attach)
 	}
@@ -123,7 +251,7 @@ func TestAttachVerifiesAndForwardsTheExactTuple(t *testing.T) {
 func TestAttachRefusesWrongKeysClockAndDisabledEnrollment(t *testing.T) {
 	_, private, noise, enrollment := fixture(t)
 	now := time.Now().UTC()
-	client, _ := controlFixture(t)
+	client, _ := syncControlFixture(t, nil)
 	base := Service{Enrollments: enrollmentFake{enrollment: enrollment}, Control: client, NodeID: "node-a", Incarnation: "inc-1", Now: func() time.Time { return now }}
 	proof := readyProof(private, noise, now)
 	tampered := proto.Clone(proof).(*whalereinv1.HostReady)
@@ -159,7 +287,7 @@ func TestAttachIgnoresOldHostsWithoutAProof(t *testing.T) {
 func TestAttachValidationBranches(t *testing.T) {
 	_, private, noise, enrollment := fixture(t)
 	now := time.Now().UTC()
-	client, _ := controlFixture(t)
+	client, _ := syncControlFixture(t, nil)
 	service := &Service{Enrollments: enrollmentFake{enrollment: enrollment}, Control: client, NodeID: "node-a", Incarnation: "inc-1", Now: func() time.Time { return now }}
 	proof := readyProof(private, noise, now)
 	if err := service.Attach(context.Background(), "other", proof); err == nil {
@@ -189,30 +317,17 @@ func TestAttachValidationBranches(t *testing.T) {
 	}
 }
 
-func TestAttachBootstrapsRegistrationAfterAnEarlyAttachFailure(t *testing.T) {
-	signing, private, noise, enrollment := fixture(t)
+func TestAttachRetriesOnceAfterATransientFailure(t *testing.T) {
+	_, private, noise, enrollment := fixture(t)
 	now := time.Now().UTC()
 	attempts := 0
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		switch r.URL.Path {
-		case "/api/v1/nodes/hosts/attach":
-			attempts++
-			if attempts == 1 {
-				http.Error(w, "not registered", http.StatusNotFound)
-				return
-			}
-			writeControlFixtureResponse(w, r)
-		case "/api/v1/nodes/register":
-			writeControlFixtureResponse(w, r)
-		default:
-			t.Errorf("unexpected path %s", r.URL.Path)
+	client, _ := syncControlFixture(t, func(request *whalereinv1.NodeSyncRequest) (*whalereinv1.NodeSyncResponse, int) {
+		attempts++
+		if attempts == 1 {
+			return nil, http.StatusServiceUnavailable
 		}
-	}))
-	defer server.Close()
-	client, err := control.New(control.Config{BaseURL: server.URL, Token: "token", NodeID: "node-a", Incarnation: "inc-1"}, nil)
-	if err != nil {
-		t.Fatal(err)
-	}
+		return committedRouteResponder(request)
+	})
 	service := &Service{Enrollments: enrollmentFake{enrollment: enrollment}, Control: client, NodeID: "node-a", Incarnation: "inc-1", Now: func() time.Time { return now }}
 	if err := service.Attach(context.Background(), "host", readyProof(private, noise, now)); err != nil {
 		t.Fatal(err)
@@ -220,40 +335,36 @@ func TestAttachBootstrapsRegistrationAfterAnEarlyAttachFailure(t *testing.T) {
 	if attempts != 2 {
 		t.Fatalf("attach attempts = %d", attempts)
 	}
-	_ = signing
 }
 
-func TestAttachReportsTheOriginalFailureWhenBootstrapAlsoFails(t *testing.T) {
+func TestAttachReportsTheOriginalFailureWhenTheRetryAlsoFails(t *testing.T) {
 	_, private, noise, enrollment := fixture(t)
 	now := time.Now().UTC()
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		http.Error(w, "unavailable", http.StatusServiceUnavailable)
-	}))
-	defer server.Close()
-	client, err := control.New(control.Config{BaseURL: server.URL, Token: "token", NodeID: "node-a", Incarnation: "inc-1"}, nil)
-	if err != nil {
-		t.Fatal(err)
-	}
+	attempts := 0
+	client, _ := syncControlFixture(t, func(*whalereinv1.NodeSyncRequest) (*whalereinv1.NodeSyncResponse, int) {
+		attempts++
+		return nil, http.StatusServiceUnavailable
+	})
 	service := &Service{Enrollments: enrollmentFake{enrollment: enrollment}, Control: client, NodeID: "node-a", Incarnation: "inc-1", Now: func() time.Time { return now }}
 	if err := service.Attach(context.Background(), "host", readyProof(private, noise, now)); err == nil {
 		t.Fatal("attach failure was swallowed")
+	}
+	if attempts != 2 {
+		t.Fatalf("attach attempts = %d, want 2", attempts)
 	}
 }
 
 func TestCloseForwardsTheExactOpenTuple(t *testing.T) {
 	_, private, noise, enrollment := fixture(t)
 	now := time.Now().UTC()
-	client, captured := controlFixture(t)
+	client, cloud := syncControlFixture(t, nil)
 	service := &Service{Enrollments: enrollmentFake{enrollment: enrollment}, Control: client, NodeID: "node-a", Incarnation: "inc-1", Now: func() time.Time { return now }}
 	proof := readyProof(private, noise, now)
 	markClosing(proof, private)
 	if err := service.Close(context.Background(), "host", proof); err != nil {
 		t.Fatal(err)
 	}
-	closeMessage := &whalereinv1.HostRouteClose{}
-	if err := protojson.Unmarshal(*captured, closeMessage); err != nil {
-		t.Fatal(err)
-	}
+	closeMessage := cloud.events(accesssync.KindHostRouteClose)[0].GetPayload().GetHostRouteClose()
 	if closeMessage.GetGeneration() != 3 || closeMessage.GetNodeId() != "node-a" || closeMessage.GetIncarnation() != "inc-1" {
 		t.Fatalf("forwarded close = %#v", closeMessage)
 	}
@@ -265,7 +376,7 @@ func TestCloseForwardsTheExactOpenTuple(t *testing.T) {
 func TestCloseValidationBranches(t *testing.T) {
 	_, private, noise, enrollment := fixture(t)
 	now := time.Now().UTC()
-	client, _ := controlFixture(t)
+	client, _ := syncControlFixture(t, nil)
 	service := &Service{Enrollments: enrollmentFake{enrollment: enrollment}, Control: client, NodeID: "node-a", Incarnation: "inc-1", Now: func() time.Time { return now }}
 	proof := readyProof(private, noise, now)
 	markClosing(proof, private)
@@ -301,7 +412,7 @@ func TestCloseValidationBranches(t *testing.T) {
 func TestRouteAttemptsAreObserved(t *testing.T) {
 	_, private, noise, enrollment := fixture(t)
 	now := time.Now().UTC()
-	client, _ := controlFixture(t)
+	client, _ := syncControlFixture(t, nil)
 	var observations []string
 	service := &Service{
 		Enrollments: enrollmentFake{enrollment: enrollment}, Control: client,
@@ -329,30 +440,34 @@ func TestCloseQueuesAndReconcilesThroughInventory(t *testing.T) {
 	failClose := true
 	inventoryCalls := 0
 	var inventory *whalereinv1.NodeInventory
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if strings.HasSuffix(r.URL.Path, "/hosts/close") && failClose {
-			http.Error(w, "central restarting", http.StatusServiceUnavailable)
-			return
-		}
-		if strings.HasSuffix(r.URL.Path, "/nodes/inventory") {
-			inventoryCalls++
-			inventory = &whalereinv1.NodeInventory{}
-			raw, _ := io.ReadAll(r.Body)
-			if err := protojson.Unmarshal(raw, inventory); err != nil {
-				t.Errorf("inventory decode: %v", err)
+	closeAttempts := 0
+	client, _ := syncControlFixture(t, func(request *whalereinv1.NodeSyncRequest) (*whalereinv1.NodeSyncResponse, int) {
+		for _, event := range request.GetEvents() {
+			if event.GetKind() == accesssync.KindHostRouteClose {
+				closeAttempts++
+				if failClose {
+					return nil, http.StatusServiceUnavailable
+				}
 			}
-			payload, _ := protojson.Marshal(&whalereinv1.NodeInventoryAck{InventorySequence: 1})
-			w.Header().Set("Content-Type", "application/json")
-			_, _ = w.Write(payload)
-			return
 		}
-		writeControlFixtureResponse(w, r)
-	}))
-	defer server.Close()
-	client, err := control.New(control.Config{BaseURL: server.URL, Token: "token", NodeID: "node-a", Incarnation: "inc-1"}, nil)
-	if err != nil {
-		t.Fatal(err)
-	}
+		return eventsResponse(request, func(event *whalereinv1.NodeSyncEvent) *whalereinv1.NodeSyncEventResult {
+			switch event.GetKind() {
+			case accesssync.KindHostRouteClose:
+				return routeCloseEvent(event, whalereinv1.RouteOutcome_ROUTE_COMMITTED)
+			case accesssync.KindRouteInventory:
+				inventoryCalls++
+				inventory = event.GetPayload().GetRouteInventory()
+				return &whalereinv1.NodeSyncEventResult{
+					EventId: event.GetEventId(), Status: accesssync.EventResultApplied,
+					Receipt: &whalereinv1.NodeSyncPayload{Body: &whalereinv1.NodeSyncPayload_RouteInventoryAck{
+						RouteInventoryAck: &whalereinv1.NodeInventoryAck{InventorySequence: 1},
+					}},
+				}
+			default:
+				return nil
+			}
+		}), 0
+	})
 	pending := &pendingFake{}
 	service := &Service{Enrollments: enrollmentFake{enrollment: enrollment}, Control: client, NodeID: "node-a", Incarnation: "inc-1", Now: func() time.Time { return now }, Pending: pending}
 	ready := readyProof(private, noise, now)
@@ -390,14 +505,9 @@ func TestReconcileHandlesEmptyAndFailedInventory(t *testing.T) {
 	}
 	_, private, noise, enrollment := fixture(t)
 	now := time.Now().UTC()
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		http.Error(w, "central restarting", http.StatusServiceUnavailable)
-	}))
-	defer server.Close()
-	client, err := control.New(control.Config{BaseURL: server.URL, Token: "token", NodeID: "node-a", Incarnation: "inc-1"}, nil)
-	if err != nil {
-		t.Fatal(err)
-	}
+	client, _ := syncControlFixture(t, func(*whalereinv1.NodeSyncRequest) (*whalereinv1.NodeSyncResponse, int) {
+		return nil, http.StatusServiceUnavailable
+	})
 	service := &Service{Enrollments: enrollmentFake{enrollment: enrollment}, Control: client, NodeID: "node-a", Incarnation: "inc-1", Now: func() time.Time { return now }}
 	ready := readyProof(private, noise, now)
 	markClosing(ready, private)
@@ -426,25 +536,13 @@ func TestAttachQueuesAndRetriesAfterCentralRecovery(t *testing.T) {
 	now := time.Now().UTC()
 	failAttach := true
 	attachCalls := 0
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if strings.HasSuffix(r.URL.Path, "/hosts/attach") {
-			attachCalls++
-			if failAttach {
-				http.Error(w, "central restarting", http.StatusServiceUnavailable)
-				return
-			}
+	client, cloud := syncControlFixture(t, func(request *whalereinv1.NodeSyncRequest) (*whalereinv1.NodeSyncResponse, int) {
+		attachCalls++
+		if failAttach {
+			return nil, http.StatusServiceUnavailable
 		}
-		if strings.HasSuffix(r.URL.Path, "/nodes/inventory") {
-			http.Error(w, "no inventory expected", http.StatusInternalServerError)
-			return
-		}
-		writeControlFixtureResponse(w, r)
-	}))
-	defer server.Close()
-	client, err := control.New(control.Config{BaseURL: server.URL, Token: "token", NodeID: "node-a", Incarnation: "inc-1"}, nil)
-	if err != nil {
-		t.Fatal(err)
-	}
+		return committedRouteResponder(request)
+	})
 	service := &Service{Enrollments: enrollmentFake{enrollment: enrollment}, Control: client, NodeID: "node-a", Incarnation: "inc-1", Now: func() time.Time { return now }}
 	if err := service.Attach(context.Background(), "host", readyProof(private, noise, now)); err == nil {
 		t.Fatal("attach unexpectedly succeeded")
@@ -456,6 +554,9 @@ func TestAttachQueuesAndRetriesAfterCentralRecovery(t *testing.T) {
 	}
 	if attachCalls != sent+1 {
 		t.Fatalf("attach retries = %d, want %d", attachCalls, sent+1)
+	}
+	if cloud.count(accesssync.KindRouteInventory) != 0 {
+		t.Fatal("a pending attach was reconciled through inventory")
 	}
 	if err := service.Reconcile(context.Background()); err != nil {
 		t.Fatal(err)
@@ -494,18 +595,12 @@ func TestPendingOperationsSurviveRestoreAndRetry(t *testing.T) {
 	_, private, noise, enrollment := fixture(t)
 	now := time.Now().UTC()
 	fail := true
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	client, _ := syncControlFixture(t, func(request *whalereinv1.NodeSyncRequest) (*whalereinv1.NodeSyncResponse, int) {
 		if fail {
-			http.Error(w, "central restarting", http.StatusServiceUnavailable)
-			return
+			return nil, http.StatusServiceUnavailable
 		}
-		writeControlFixtureResponse(w, r)
-	}))
-	defer server.Close()
-	client, err := control.New(control.Config{BaseURL: server.URL, Token: "token", NodeID: "node-a", Incarnation: "inc-1"}, nil)
-	if err != nil {
-		t.Fatal(err)
-	}
+		return committedRouteResponder(request)
+	})
 	pending := &pendingFake{}
 	service := &Service{
 		Enrollments: enrollmentFake{enrollment: enrollment}, Control: client,
@@ -550,14 +645,7 @@ func TestPendingCountReportsBothQueues(t *testing.T) {
 func TestSuccessfulCloseClearsAnEarlierPendingRetry(t *testing.T) {
 	_, private, noise, enrollment := fixture(t)
 	now := time.Now().UTC()
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		writeControlFixtureResponse(w, r)
-	}))
-	defer server.Close()
-	client, err := control.New(control.Config{BaseURL: server.URL, Token: "token", NodeID: "node-a", Incarnation: "inc-1"}, nil)
-	if err != nil {
-		t.Fatal(err)
-	}
+	client, _ := syncControlFixture(t, nil)
 	pending := &pendingFake{routes: []store.PendingRoute{{
 		HostID: "host", Kind: store.PendingClose, Generation: 3, Payload: []byte("close"),
 	}}}
@@ -580,7 +668,7 @@ func TestSuccessfulCloseClearsAnEarlierPendingRetry(t *testing.T) {
 func TestOpenRouteIsRememberedAndRemovedOnClose(t *testing.T) {
 	_, private, noise, enrollment := fixture(t)
 	now := time.Now().UTC()
-	client, _ := controlFixture(t)
+	client, _ := syncControlFixture(t, nil)
 	service := &Service{Enrollments: enrollmentFake{enrollment: enrollment}, Control: client, NodeID: "node-a", Incarnation: "inc-1", Now: func() time.Time { return now }}
 	if err := service.Attach(context.Background(), "host", readyProof(private, noise, now)); err != nil {
 		t.Fatal(err)
@@ -648,18 +736,15 @@ func TestStandaloneHostSummaryUsesPinnedKeyAndServerClock(t *testing.T) {
 func TestReconcileDiscardsExpiredOrRefusedHostSummaries(t *testing.T) {
 	now := time.Now().UTC()
 	requests := 0
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		requests++
-		if r.URL.Path != "/api/v1/nodes/hosts/attach" {
-			t.Errorf("unexpected request %s", r.URL.Path)
-		}
-		_, _ = io.WriteString(w, `{"outcome":"ROUTE_STALE"}`)
-	}))
-	defer server.Close()
-	client, err := control.New(control.Config{BaseURL: server.URL, Token: "token", NodeID: "node-a", Incarnation: "inc-1"}, nil)
-	if err != nil {
-		t.Fatal(err)
-	}
+	client, _ := syncControlFixture(t, func(request *whalereinv1.NodeSyncRequest) (*whalereinv1.NodeSyncResponse, int) {
+		return eventsResponse(request, func(event *whalereinv1.NodeSyncEvent) *whalereinv1.NodeSyncEventResult {
+			requests++
+			if event.GetKind() != accesssync.KindHostRouteAttach {
+				t.Errorf("unexpected event kind %s", event.GetKind())
+			}
+			return routeAttachEvent(event, whalereinv1.RouteOutcome_ROUTE_STALE)
+		}), 0
+	})
 	service := &Service{
 		Control: client, Now: func() time.Time { return now },
 		pendingAttaches: map[string]*whalereinv1.HostRouteAttach{
@@ -681,17 +766,14 @@ func TestReconcileDiscardsExpiredOrRefusedHostSummaries(t *testing.T) {
 func TestRefusedAttachIsNeverQueuedAndDoesNotReplaceNewerRoute(t *testing.T) {
 	_, private, noise, enrollment := fixture(t)
 	now := time.Now().UTC()
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Path != "/api/v1/nodes/hosts/attach" {
-			t.Errorf("definite refusal triggered %s", r.URL.Path)
-		}
-		_, _ = io.WriteString(w, `{"outcome":"ROUTE_STALE"}`)
-	}))
-	defer server.Close()
-	client, err := control.New(control.Config{BaseURL: server.URL, Token: "token", NodeID: "node-a", Incarnation: "inc-1"}, nil)
-	if err != nil {
-		t.Fatal(err)
-	}
+	client, cloud := syncControlFixture(t, func(request *whalereinv1.NodeSyncRequest) (*whalereinv1.NodeSyncResponse, int) {
+		return eventsResponse(request, func(event *whalereinv1.NodeSyncEvent) *whalereinv1.NodeSyncEventResult {
+			if event.GetKind() != accesssync.KindHostRouteAttach {
+				t.Errorf("definite refusal triggered %s", event.GetKind())
+			}
+			return routeAttachEvent(event, whalereinv1.RouteOutcome_ROUTE_STALE)
+		}), 0
+	})
 	service := &Service{
 		Enrollments: enrollmentFake{enrollment: enrollment}, Control: client,
 		NodeID: "node-a", Incarnation: "inc-1", Now: func() time.Time { return now },
@@ -705,7 +787,7 @@ func TestRefusedAttachIsNeverQueuedAndDoesNotReplaceNewerRoute(t *testing.T) {
 	}
 	service.Summary = nil
 	service.rememberRoute(&whalereinv1.HostRouteAttach{HostId: "host", Generation: 4})
-	if err := service.Attach(context.Background(), "host", readyProof(private, noise, now)); !errors.Is(err, control.ErrRouteAttachRefused) {
+	if err := service.Attach(context.Background(), "host", readyProof(private, noise, now)); !errors.Is(err, ErrRouteAttachRefused) {
 		t.Fatalf("attach failure = %v", err)
 	}
 	service.rememberRoute(&whalereinv1.HostRouteAttach{HostId: "host", Generation: 3})
@@ -713,6 +795,9 @@ func TestRefusedAttachIsNeverQueuedAndDoesNotReplaceNewerRoute(t *testing.T) {
 	route, ok := service.Route("host")
 	if service.PendingCount() != 0 || !ok || route.GetGeneration() != 4 {
 		t.Fatalf("older result changed route (generation %d, pending %d)", route.GetGeneration(), service.PendingCount())
+	}
+	if cloud.count(accesssync.KindHostRouteAttach) != 1 {
+		t.Fatalf("attach events = %d, want 1", cloud.count(accesssync.KindHostRouteAttach))
 	}
 }
 
@@ -738,7 +823,7 @@ func TestQueueCoalescesLatestSummaryAndKeepsItsGenerationFence(t *testing.T) {
 func TestVerifyReadyAuthenticatesTheAnnouncedIdentity(t *testing.T) {
 	_, private, pq, enrollment := fixture(t)
 	now := time.Now().UTC()
-	client, _ := controlFixture(t)
+	client, _ := syncControlFixture(t, nil)
 	for _, tc := range []struct {
 		name   string
 		change func(*Service, *whalereinv1.HostReady)

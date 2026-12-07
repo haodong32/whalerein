@@ -20,6 +20,11 @@ internal fun Throwable.toCoreFailure(): CoreFailure = when (this) {
     is MobileException.NotFound -> CoreFailure("not_found", "The requested value was not found.")
     is MobileException.Revoked -> CoreFailure("revoked", "The authorization was revoked.", retryable = false)
     is MobileException.HostOffline -> CoreFailure("host_offline", "The Host is offline.", retryable = true)
+    is MobileException.QuotaExhausted -> CoreFailure(
+        "quota_exhausted",
+        "The traffic allowance for this workspace is used up. Access returns after the current cycle resets.",
+        retryable = false,
+    )
     is MobileException.Unavailable -> CoreFailure("unavailable", "The service is unavailable.", retryable = true)
     is MobileException.Conflict -> CoreFailure("conflict", "The state changed; refresh and retry.")
     is MobileException.Timeout -> CoreFailure("timeout", "The operation timed out.", retryable = true)

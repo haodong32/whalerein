@@ -105,6 +105,9 @@ func runWith(ctx context.Context, args []string, stdout, stderr io.Writer, ops s
 			effective.TransferTimeout, effective.MaxReceive(), effective.MaxInFlight(),
 			effective.QueueDepth(), effective.QueueBytes(),
 			effective.ResultLimitBytes, effective.HTTPBodyBytes)
+		fmt.Fprintf(stdout, "sync: enabled=%t hold=%s report_interval=%s request_timeout=%s push_timeout=%s\n",
+			cfg.External.Sync.Enabled, cfg.External.Sync.Hold.D(), cfg.External.Sync.ReportInterval.D(),
+			cfg.External.Sync.RequestTimeout.D(), cfg.External.Sync.PushTimeout.D())
 		return 0
 	}
 

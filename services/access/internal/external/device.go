@@ -111,7 +111,7 @@ func (s *Service) PairDevice(ctx context.Context, authorization *whalereinv1.Ext
 
 // ErrDeviceGrantMissing means the exact Host is known in the requested scope
 // and has no grant for this Device.
-var ErrDeviceGrantMissing = errors.New("Cloud Device grant is missing")
+var ErrDeviceGrantMissing = errors.New("cloud device grant is missing")
 
 func (s *Service) DeviceGrantStatus(ctx context.Context, workspaceID, hostID, deviceID string) (string, error) {
 	if s.deviceGrants == nil {

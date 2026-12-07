@@ -30,22 +30,23 @@ var (
 )
 
 type fakeAuth struct {
-	adminToken     string
-	deviceToken    string
-	deviceID       string
-	activeHosts    map[string]bool
-	list           []auth.HostView
-	revoked        []string
-	deviceErr      error
-	authorizeErr   error
-	hostsErr       error
-	revokeErr      error
-	hostErr        error
-	hostGrants     []string
-	brokerIdentity auth.BrokerIdentity
-	brokerErr      error
-	brokerPolicy   policy.Connection
-	policyErr      error
+	adminToken      string
+	deviceToken     string
+	deviceID        string
+	activeHosts     map[string]bool
+	list            []auth.HostView
+	revoked         []string
+	deviceErr       error
+	authorizeErr    error
+	hostsErr        error
+	revokeErr       error
+	hostErr         error
+	hostGrants      []string
+	brokerIdentity  auth.BrokerIdentity
+	brokerErr       error
+	brokerPolicy    policy.Connection
+	policyErr       error
+	deviceAuthCalls int
 }
 
 func (f *fakeAuth) AuthenticateAdmin(token string) error {
@@ -56,6 +57,7 @@ func (f *fakeAuth) AuthenticateAdmin(token string) error {
 }
 
 func (f *fakeAuth) AuthenticateDeviceToken(_ context.Context, token string) (auth.Identity, error) {
+	f.deviceAuthCalls++
 	if f.deviceErr != nil {
 		return auth.Identity{}, f.deviceErr
 	}

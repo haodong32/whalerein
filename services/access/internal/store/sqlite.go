@@ -515,10 +515,8 @@ var ErrStorageFull = errors.New("storage full")
 // ErrCorrupt reports an unreadable local database.
 var ErrCorrupt = errors.New("storage corrupt")
 
-var placeholderPattern = regexp.MustCompile(`\$(\d+)`)
 var castPattern = regexp.MustCompile(`::(?:timestamptz|timestamp(?: with(?:out)? time zone)?|double precision|integer|smallint|bigint|int8|int4|int2|float8|float4|boolean|numeric|varchar|jsonb|json|bytea|text|uuid|bool|int)`)
 var intervalPattern = regexp.MustCompile(`(?i)interval\s+'([0-9]+)\s+(second|seconds|minute|minutes|hour|hours|day|days)'`)
-var anyPattern = regexp.MustCompile(`(?i)ANY\(\s*\$(\d+)\s*\)`)
 
 var rowLockPattern = regexp.MustCompile(`(?is)\s+FOR\s+(UPDATE|SHARE|NO\s+KEY\s+UPDATE)(\s+SKIP\s+LOCKED)?`)
 var skipLockedPattern = regexp.MustCompile(`(?i)\s+SKIP\s+LOCKED`)

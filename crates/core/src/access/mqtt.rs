@@ -643,10 +643,7 @@ impl DeviceMqttClient {
                     subscribed = false;
                     pending_subscriptions = 0;
                     on_state(MqttConnectionEvent::Disconnected);
-                    if matches!(error, ConnectionError::ConnectionRefused(
-                        rumqttc::v5::mqttbytes::v5::ConnectReturnCode::NotAuthorized
-                        | rumqttc::v5::mqttbytes::v5::ConnectReturnCode::BadUserNamePassword
-                    )) {
+                    if is_credential_rejection(&error) {
                         return Err(AccessError {
                             code: Some(whalerein_proto::ErrorCode::Unauthorized),
                             ..AccessError::protocol("broker rejected the Device credential")
@@ -673,6 +670,19 @@ impl DeviceMqttClient {
             }
         }
     }
+}
+
+/// A CONNACK that rejects the Device credential is terminal for this client.
+/// A quota block is delivered later as DISCONNECT 0x98 (or a busy CONNACK),
+/// which stays retryable with backoff and is resolved by the authority check.
+fn is_credential_rejection(error: &ConnectionError) -> bool {
+    matches!(
+        error,
+        ConnectionError::ConnectionRefused(
+            rumqttc::v5::mqttbytes::v5::ConnectReturnCode::NotAuthorized
+                | rumqttc::v5::mqttbytes::v5::ConnectReturnCode::BadUserNamePassword
+        )
+    )
 }
 
 // Never format ConnectionError: it can contain packets or broker free text.
@@ -789,6 +799,32 @@ mod tests {
             connection_failure(&ConnectionError::RequestsDone).0,
             "transport_closed"
         );
+    }
+
+    #[test]
+    fn a_quota_kick_is_retryable_and_never_a_credential_rejection() {
+        use rumqttc::v5::mqttbytes::v5::{ConnectReturnCode, DisconnectReasonCode};
+        // MQTT 5 DISCONNECT 0x98 carries no cause. The client retries with
+        // backoff and resolves the cause through the authority endpoint; it
+        // must never be mistaken for a rejected credential.
+        let kick = ConnectionError::MqttState(StateError::ServerDisconnect {
+            reason_code: DisconnectReasonCode::QuotaExceeded,
+            reason_string: None,
+        });
+        assert_eq!(connection_failure(&kick), ("broker_disconnect", 151, 0, 0));
+        assert!(!is_credential_rejection(&kick));
+        assert!(backoff_delay(0, 0.0) >= BACKOFF_BASE);
+        for code in [
+            ConnectReturnCode::NotAuthorized,
+            ConnectReturnCode::BadUserNamePassword,
+        ] {
+            assert!(is_credential_rejection(
+                &ConnectionError::ConnectionRefused(code)
+            ));
+        }
+        assert!(!is_credential_rejection(
+            &ConnectionError::ConnectionRefused(ConnectReturnCode::ServerUnavailable)
+        ));
     }
 
     #[test]

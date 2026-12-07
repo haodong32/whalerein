@@ -19,6 +19,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"math"
 	"regexp"
 	"strings"
@@ -125,6 +126,10 @@ type Config struct {
 	// store evicts the oldest scope first; zero selects its documented
 	// default (4096).
 	FenceMaxPerHost int
+	// MaxInflightObjects bounds live object reservations per workspace. Zero
+	// selects DefaultMaxInflightObjects; deployment configuration validates
+	// the 1..1024 range.
+	MaxInflightObjects int
 }
 
 func (c Config) owner() string {
@@ -194,10 +199,18 @@ type Dependencies struct {
 	Payloads    Payloads
 	Backend     Backend
 	QueryScopes QueryScopes
+	// Quota is the object admission seam. Nil disables object blocks, object
+	// download charges and the in-flight cap while leaving transfer policy
+	// unchanged.
+	Quota ObjectQuota
+	// Meter receives access-http object stream bytes (relay) and S3 plan
+	// charges (object). Nil disables both meters.
+	Meter       TrafficMeter
 	Config      Config
 	Now         func() time.Time
 	Metrics     *diagnostics.Metrics
 	Observation *observation.Sink
+	Logger      *slog.Logger
 }
 
 // Service implements the scoped ciphertext directory policy.
@@ -211,6 +224,11 @@ type Service struct {
 	now           func() time.Time
 	metrics       *diagnostics.Metrics
 	observation   *observation.Sink
+	logger        *slog.Logger
+	quota         ObjectQuota
+	meter         TrafficMeter
+	inflight      *inflightGate
+	maxInflight   int
 	verifyLimiter *hostLimiter
 	fenceLimiter  *hostLimiter
 }
@@ -223,6 +241,21 @@ func New(deps Dependencies) (*Service, error) {
 	}
 	if deps.Metrics == nil {
 		deps.Metrics = diagnostics.NewMetrics()
+	}
+	if deps.Logger == nil {
+		deps.Logger = slog.Default()
+	}
+	if deps.Config.MaxInflightObjects <= 0 {
+		deps.Config.MaxInflightObjects = DefaultMaxInflightObjects
+	}
+	// The durable store is the natural object-quota seam. Use it when the
+	// caller did not inject a narrower adapter, so a deployment cannot wire
+	// metering without admission state by accident.
+	quota := deps.Quota
+	if quota == nil {
+		if candidate, ok := deps.Store.(ObjectQuota); ok {
+			quota = candidate
+		}
 	}
 	var verifyLimiter, fenceLimiter *hostLimiter
 	mode, err := parseBackendMode(deps.Config.Backend)
@@ -288,6 +321,11 @@ func New(deps Dependencies) (*Service, error) {
 		now:           deps.Now,
 		metrics:       deps.Metrics,
 		observation:   deps.Observation,
+		logger:        deps.Logger,
+		quota:         quota,
+		meter:         deps.Meter,
+		inflight:      &inflightGate{gates: map[string]*workspaceGate{}},
+		maxInflight:   deps.Config.MaxInflightObjects,
 		verifyLimiter: verifyLimiter,
 		fenceLimiter:  fenceLimiter,
 	}, nil

@@ -375,6 +375,7 @@ extension LiveSessionService {
         case "not_found": return .unavailable
         case "revoked": return .revoked
         case "host_offline": return .hostOffline
+        case "quota_exhausted": return .quotaExhausted
         case "conflict": return .conflict
         case "timeout": return .timeout
         case "cancelled": return .cancelled

@@ -202,3 +202,104 @@ bool parse_acl_lines(const struct request *request, struct acl_entry *entries, s
 	}
 	return true;
 }
+
+/*
+ * Parses the principal lines of an `op block set` / `op block clear` request:
+ *
+ *   principal <host|device|session> <id> <until-unix-ms> <revision>
+ *
+ * The id is one space-delimited token; control characters are rejected because
+ * the value is echoed in event/reply lines and compared against a username.
+ */
+bool parse_block_lines(const struct request *request, struct block_entry *entries, size_t *count)
+{
+	size_t i;
+
+	*count = 0;
+	for (i = 0; i < request->line_count; i++) {
+		const char *line = request->lines[i];
+		const char *rest;
+		const char *space;
+		const char *id;
+		const char *until_text;
+		const char *revision_text;
+		char *end = NULL;
+		long long until;
+		unsigned long long revision;
+		enum principal_kind kind;
+		size_t kind_len;
+		size_t id_len;
+
+		if (strncmp(line, "principal ", 10) != 0) {
+			continue;
+		}
+		rest = line + 10;
+		space = strchr(rest, ' ');
+		if (!space) {
+			return false;
+		}
+		kind_len = (size_t)(space - rest);
+		if (kind_len == 4 && memcmp(rest, "host", 4) == 0) {
+			kind = KIND_HOST;
+		} else if (kind_len == 6 && memcmp(rest, "device", 6) == 0) {
+			kind = KIND_DEVICE;
+		} else if (kind_len == 7 && memcmp(rest, "session", 7) == 0) {
+			kind = KIND_SESSION;
+		} else {
+			return false;
+		}
+		id = space + 1;
+		space = strchr(id, ' ');
+		if (!space) {
+			return false;
+		}
+		id_len = (size_t)(space - id);
+		if (id_len == 0 || id_len >= MAX_LINE) {
+			return false;
+		}
+		until_text = space + 1;
+		space = strchr(until_text, ' ');
+		if (!space) {
+			return false;
+		}
+		revision_text = space + 1;
+		if (until_text == space || revision_text[0] == '\0' || strchr(revision_text, ' ') != NULL) {
+			return false;
+		}
+		errno = 0;
+		until = strtoll(until_text, &end, 10);
+		if (errno || end != space || until < 0) {
+			return false;
+		}
+		errno = 0;
+		revision = strtoull(revision_text, &end, 10);
+		if (errno || !end || *end != '\0') {
+			return false;
+		}
+		if (*count >= MAX_BLOCKED) {
+			return false;
+		}
+		entries[*count].id = strndup(id, id_len);
+		if (!entries[*count].id) {
+			return false;
+		}
+		if (filter_has_control_chars(entries[*count].id)) {
+			safe_free(&entries[*count].id);
+			return false;
+		}
+		entries[*count].kind = kind;
+		entries[*count].until_ms = (int64_t)until;
+		entries[*count].revision = (uint64_t)revision;
+		(*count)++;
+	}
+	return true;
+}
+
+void clear_parsed_blocks(struct block_entry *entries, size_t count)
+{
+	size_t i;
+
+	for (i = 0; i < count; i++) {
+		safe_free(&entries[i].id);
+	}
+}

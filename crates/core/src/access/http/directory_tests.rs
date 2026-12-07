@@ -1,7 +1,7 @@
 use super::*;
 use crate::api::test_support::{MockResponse, MockServer};
 use std::sync::{Arc, Mutex};
-use whalerein_proto::HostDirectory;
+use whalerein_proto::{ErrorResponse, HostDirectory};
 
 #[tokio::test]
 async fn host_directory_uses_only_the_invitation_bearer() {

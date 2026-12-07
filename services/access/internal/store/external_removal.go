@@ -343,6 +343,7 @@ func applyRemoval(enrollment *ExternalEnrollment, removal *removalRow) {
 	if removal != nil {
 		enrollment.RemovalOperationID = removal.RemovalOperationID
 		enrollment.RemovalEnforcedAt = removal.EnforcedAt
+		enrollment.RevocationCount = len(removal.Revocations)
 	}
 }
 

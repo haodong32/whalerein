@@ -319,6 +319,17 @@ func (s *Service) EnrollmentStatus(ctx context.Context, hostID string) (*whalere
 	return enrollmentStatus(enrollment), nil
 }
 
+// EnrollmentRevocationCount reports how many Device grants the latest removal
+// for this enrollment generation owns. It exposes only the count, never the
+// revoked device identities or generations.
+func (s *Service) EnrollmentRevocationCount(ctx context.Context, hostID string) (int, error) {
+	enrollment, err := s.store.Enrollment(ctx, hostID)
+	if err != nil {
+		return 0, mapStoreError(err)
+	}
+	return enrollment.RevocationCount, nil
+}
+
 func enrollmentStatus(enrollment store.ExternalEnrollment) *whalereinv1.HostEnrollmentStatus {
 	status := &whalereinv1.HostEnrollmentStatus{
 		HostId:                       enrollment.HostID,

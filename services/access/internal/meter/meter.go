@@ -1,0 +1,575 @@
+// Package meter ingests broker usage events, attributes them to workspaces
+// and reports durable per-workspace/minute usage batches over the node sync
+// channel.
+//
+// The meter never decides quota. It counts only positive deltas of the
+// broker's cumulative per-connection counters, so a stale, duplicated or
+// reset counter line cannot produce a negative or repeated charge.
+package meter
+
+import (
+	"context"
+	"crypto/rand"
+	"encoding/hex"
+	"errors"
+	"fmt"
+	"log/slog"
+	"sort"
+	"sync"
+	"time"
+
+	whalereinv1 "github.com/whalerein/whalerein/proto/v1/bindings/go"
+	"github.com/whalerein/whalerein/services/access/internal/diagnostics"
+	"github.com/whalerein/whalerein/services/access/internal/store"
+)
+
+// RelayMeter counts Access HTTPS and MQTT body bytes. ObjectMeter counts S3
+// object download bytes charged by object admission; it is not derived from
+// connection counters.
+const (
+	RelayMeter  = "relay"
+	ObjectMeter = "object"
+)
+
+// UsageEventKind is the node sync event kind carrying a UsageBatch.
+const UsageEventKind = "usage_batch"
+
+const (
+	defaultMaxUnresolvedRefs = 2048
+	defaultUnresolvedTTL     = 5 * time.Minute
+	defaultSamplesPerBatch   = 256
+	defaultRefIdleTimeout    = 10 * time.Minute
+	defaultTick              = time.Second
+	defaultIngestBuffer      = 64
+	// defaultChargePruneInterval keeps expired object download charge rows on
+	// a slow retention cadence, never on the report cadence or the hot path.
+	defaultChargePruneInterval = time.Hour
+	// defaultChargePruneRounds bounds one tick's catch-up work so a long pause
+	// cannot hold the node-local write lock indefinitely.
+	defaultChargePruneRounds = 100
+)
+
+// WorkspaceResolver is the narrow read surface the meter needs. The store
+// implements it without the meter parsing SQL.
+type WorkspaceResolver interface {
+	Enrollment(ctx context.Context, hostID string) (store.ExternalEnrollment, error)
+	WorkspaceForDevice(ctx context.Context, hostID, deviceID string) (string, error)
+}
+
+// ObjectDownloadChargePruner is the optional retention surface of the meter's
+// store seam. The node store implements it; a read-only resolver may omit it,
+// in which case the meter never prunes.
+type ObjectDownloadChargePruner interface {
+	PruneObjectDownloadCharges(ctx context.Context, now time.Time) (int64, error)
+}
+
+// Reporter is the node sync surface the meter reports through.
+type Reporter interface {
+	EnqueueEvent(ctx context.Context, kind string, payload *whalereinv1.NodeSyncPayload, key string) (string, error)
+	ReportInterval() time.Duration
+}
+
+// Config bounds the in-memory accounting. Zero values select the documented
+// defaults, so a deployment only sets enabled, report_interval and NIC facts.
+type Config struct {
+	// MaxUnresolvedRefs bounds buffered references whose principal cannot be
+	// attributed yet. The oldest buffered reference is dropped first.
+	MaxUnresolvedRefs int
+	// UnresolvedTTL bounds how long one reference may stay buffered.
+	UnresolvedTTL time.Duration
+	// SamplesPerBatch bounds one usage_batch event; larger snapshots are split
+	// into multiple events with their own stable batch ids.
+	SamplesPerBatch int
+	// RefIdleTimeout drops resolved counter state for connections that have
+	// not reported for a while.
+	RefIdleTimeout time.Duration
+}
+
+func (c Config) withDefaults() Config {
+	if c.MaxUnresolvedRefs <= 0 {
+		c.MaxUnresolvedRefs = defaultMaxUnresolvedRefs
+	}
+	if c.UnresolvedTTL <= 0 {
+		c.UnresolvedTTL = defaultUnresolvedTTL
+	}
+	if c.SamplesPerBatch <= 0 {
+		c.SamplesPerBatch = defaultSamplesPerBatch
+	}
+	if c.RefIdleTimeout <= 0 {
+		c.RefIdleTimeout = defaultRefIdleTimeout
+	}
+	return c
+}
+
+// Meter holds per-reference counter deltas and per-(workspace, meter, minute)
+// windows. All state stays in memory: a restart loses at most one report
+// interval, which the plan accepts.
+type Meter struct {
+	cfg        Config
+	resolver   WorkspaceResolver
+	reporter   Reporter
+	pruner     ObjectDownloadChargePruner
+	pruneEvery time.Duration
+	metrics    *diagnostics.Metrics
+	logger     *slog.Logger
+
+	now   func() time.Time
+	newID func() (string, error)
+
+	ingest chan []byte
+
+	mu         sync.Mutex
+	refs       map[string]*refState
+	windows    map[windowKey]*window
+	unresolved int
+	sequence   uint64
+}
+
+type refState struct {
+	kind      string
+	hostID    string
+	deviceID  string
+	epoch     string
+	in        uint64
+	out       uint64
+	connSeq   uint64
+	seenAt    time.Time
+	resolved  bool
+	workspace string
+	// pendingIn/pendingOut accumulate deltas that could not be attributed.
+	pendingIn  uint64
+	pendingOut uint64
+	pendingAt  time.Time
+}
+
+type windowKey struct {
+	workspace string
+	meter     string
+	start     time.Time
+}
+
+type window struct {
+	in  uint64
+	out uint64
+}
+
+// New builds a meter. The resolver and reporter are required.
+func New(cfg Config, resolver WorkspaceResolver, reporter Reporter, metrics *diagnostics.Metrics, logger *slog.Logger) (*Meter, error) {
+	if resolver == nil {
+		return nil, errors.New("meter: workspace resolver is required")
+	}
+	if reporter == nil {
+		return nil, errors.New("meter: reporter is required")
+	}
+	if logger == nil {
+		logger = slog.Default()
+	}
+	// Retention is optional: a resolver that cannot delete rows still provides
+	// attribution, and the meter must keep reporting usage for it.
+	pruner, _ := resolver.(ObjectDownloadChargePruner)
+	return &Meter{
+		cfg:        cfg.withDefaults(),
+		resolver:   resolver,
+		reporter:   reporter,
+		pruner:     pruner,
+		pruneEvery: defaultChargePruneInterval,
+		metrics:    metrics,
+		logger:     logger,
+		now:        func() time.Time { return time.Now().UTC() },
+		newID:      newBatchID,
+		ingest:     make(chan []byte, defaultIngestBuffer),
+		refs:       map[string]*refState{},
+		windows:    map[windowKey]*window{},
+	}, nil
+}
+
+// Ingest copies one raw control event and hands it to the run loop. It never
+// blocks the broker read loop; a full queue drops the event with a metric.
+func (m *Meter) Ingest(payload []byte) {
+	if m == nil {
+		return
+	}
+	copied := append([]byte(nil), payload...)
+	select {
+	case m.ingest <- copied:
+	default:
+		m.countIngest("overflow")
+	}
+}
+
+// Run consumes ingested events and reports durable usage batches. It returns
+// when the context is canceled.
+func (m *Meter) Run(ctx context.Context) error {
+	if m == nil {
+		return nil
+	}
+	ticker := time.NewTicker(defaultTick)
+	defer ticker.Stop()
+	// Charge retention runs on its own slow cadence so a full table cannot add
+	// work to every report tick. The first pass waits one interval: expired
+	// rows are harmless until the next tick and startup stays cheap.
+	pruneTicker := time.NewTicker(m.chargePruneInterval())
+	defer pruneTicker.Stop()
+	lastReport := m.now()
+	for {
+		select {
+		case <-ctx.Done():
+			return nil
+		case payload := <-m.ingest:
+			m.handle(ctx, payload)
+		case <-pruneTicker.C:
+			m.pruneObjectDownloadCharges(ctx, m.now())
+		case <-ticker.C:
+			now := m.now()
+			m.expire(now)
+			interval := m.reporter.ReportInterval()
+			if interval <= 0 {
+				interval = time.Minute
+			}
+			if !now.Before(lastReport.Add(interval)) {
+				m.report(ctx, now)
+				lastReport = now
+			}
+		}
+	}
+}
+
+func (m *Meter) chargePruneInterval() time.Duration {
+	if m.pruneEvery <= 0 {
+		return defaultChargePruneInterval
+	}
+	return m.pruneEvery
+}
+
+// pruneObjectDownloadCharges discards expired object download charge rows in
+// bounded batches. Only the retention ticker triggers it, never a download
+// plan. Store errors are logged and retried on the next cadence, while a
+// nonzero total is logged once per tick.
+func (m *Meter) pruneObjectDownloadCharges(ctx context.Context, now time.Time) {
+	if m.pruner == nil {
+		return
+	}
+	var pruned int64
+	for round := 0; round < defaultChargePruneRounds; round++ {
+		if ctx.Err() != nil {
+			break
+		}
+		count, err := m.pruner.PruneObjectDownloadCharges(ctx, now)
+		if err != nil {
+			m.logger.Warn("object download charge pruning failed", "error", err.Error())
+			break
+		}
+		pruned += count
+		if count < store.ObjectDownloadChargePruneBatch {
+			break
+		}
+		if round == defaultChargePruneRounds-1 {
+			m.logger.Warn("object download charge pruning reached its round limit", "pruned", pruned)
+		}
+	}
+	if pruned > 0 {
+		m.logger.Info("expired object download charges pruned", "count", pruned)
+	}
+}
+
+func (m *Meter) handle(ctx context.Context, payload []byte) {
+	event, err := ParseEvent(payload)
+	if errors.Is(err, ErrNotUsage) {
+		m.countIngest("ignored")
+		return
+	}
+	if err != nil {
+		m.countIngest("malformed")
+		m.logger.Debug("usage event rejected", "error", err.Error())
+		return
+	}
+	m.countIngest("accepted")
+	now := m.now().UTC()
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	for _, sample := range event.Samples {
+		m.applyLocked(ctx, sample, now)
+	}
+}
+
+func (m *Meter) applyLocked(ctx context.Context, sample Sample, now time.Time) {
+	state := m.refs[sample.Reference]
+	if state == nil {
+		state = &refState{
+			kind: sample.Kind, hostID: sample.HostID, deviceID: sample.DeviceID,
+			epoch: sample.Epoch, in: sample.InBytes, out: sample.OutBytes,
+			connSeq: sample.ConnSeq, seenAt: now,
+		}
+		m.refs[sample.Reference] = state
+	} else if sample.ConnSeq <= state.connSeq {
+		// A repeated flush is idempotent; a lower sequence is a producer-side
+		// reset and starts a new baseline without charging a negative delta.
+		state.connSeq = sample.ConnSeq
+		state.in = sample.InBytes
+		state.out = sample.OutBytes
+		state.seenAt = now
+		if !state.resolved {
+			m.resolveLocked(ctx, state, now)
+		}
+		return
+	}
+	var deltaIn, deltaOut uint64
+	if sample.InBytes >= state.in {
+		deltaIn = sample.InBytes - state.in
+	}
+	if sample.OutBytes >= state.out {
+		deltaOut = sample.OutBytes - state.out
+	}
+	state.in = sample.InBytes
+	state.out = sample.OutBytes
+	state.connSeq = sample.ConnSeq
+	state.seenAt = now
+	state.kind = sample.Kind
+	state.hostID = sample.HostID
+	state.deviceID = sample.DeviceID
+	if !state.resolved {
+		m.resolveLocked(ctx, state, now)
+	}
+	if !state.resolved {
+		m.bufferLocked(state, deltaIn, deltaOut, now)
+		return
+	}
+	m.addLocked(state.workspace, RelayMeter, deltaIn, deltaOut, now)
+}
+
+func (m *Meter) resolveLocked(ctx context.Context, state *refState, now time.Time) {
+	var (
+		workspace string
+		err       error
+	)
+	if state.kind == KindHost {
+		if state.hostID == "" {
+			return
+		}
+		var enrollment store.ExternalEnrollment
+		enrollment, err = m.resolver.Enrollment(ctx, state.hostID)
+		workspace = enrollment.WorkspaceID
+	} else {
+		if state.deviceID == "" {
+			return
+		}
+		workspace, err = m.resolver.WorkspaceForDevice(ctx, state.hostID, state.deviceID)
+	}
+	if err != nil || workspace == "" {
+		return
+	}
+	state.resolved = true
+	state.workspace = workspace
+	if state.pendingIn > 0 || state.pendingOut > 0 {
+		m.addLocked(workspace, RelayMeter, state.pendingIn, state.pendingOut, now)
+		state.pendingIn, state.pendingOut = 0, 0
+		if m.unresolved > 0 {
+			m.unresolved--
+		}
+		m.setUnresolvedGauge()
+	}
+	state.pendingAt = time.Time{}
+}
+
+func (m *Meter) bufferLocked(state *refState, in, out uint64, now time.Time) {
+	if in == 0 && out == 0 {
+		return
+	}
+	if state.pendingIn == 0 && state.pendingOut == 0 {
+		state.pendingAt = now
+		m.unresolved++
+	}
+	state.pendingIn += in
+	state.pendingOut += out
+	for m.unresolved > m.cfg.MaxUnresolvedRefs {
+		if !m.dropOldestUnresolvedLocked() {
+			break
+		}
+	}
+	m.setUnresolvedGauge()
+}
+
+// dropOldestUnresolvedLocked drops one buffered reference and reports its
+// bytes as the unattributed remainder. It returns false when nothing is
+// buffered.
+func (m *Meter) dropOldestUnresolvedLocked() bool {
+	var oldest *refState
+	for _, state := range m.refs {
+		if state.pendingIn == 0 && state.pendingOut == 0 {
+			continue
+		}
+		if oldest == nil || state.pendingAt.Before(oldest.pendingAt) {
+			oldest = state
+		}
+	}
+	if oldest == nil {
+		return false
+	}
+	m.dropUnresolvedLocked(oldest, "overflow")
+	return true
+}
+
+func (m *Meter) dropUnresolvedLocked(state *refState, reason string) {
+	bytes := state.pendingIn + state.pendingOut
+	state.pendingIn, state.pendingOut = 0, 0
+	state.pendingAt = time.Time{}
+	if m.unresolved > 0 {
+		m.unresolved--
+	}
+	if m.metrics != nil {
+		m.metrics.MeterUnattributedBytes.WithLabelValues(reason).Add(float64(bytes))
+	}
+	m.setUnresolvedGauge()
+	m.logger.Debug("unattributed usage dropped", "reason", reason)
+}
+
+func (m *Meter) setUnresolvedGauge() {
+	if m.metrics != nil {
+		m.metrics.MeterUnresolvedRefs.Set(float64(m.unresolved))
+	}
+}
+
+func (m *Meter) addLocked(workspace, meter string, in, out uint64, now time.Time) {
+	if workspace == "" || meter == "" || (in == 0 && out == 0) {
+		return
+	}
+	key := windowKey{workspace: workspace, meter: meter, start: now.Truncate(time.Minute)}
+	current := m.windows[key]
+	if current == nil {
+		current = &window{}
+		m.windows[key] = current
+	}
+	current.in += in
+	current.out += out
+}
+
+func (m *Meter) expire(now time.Time) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	for key, state := range m.refs {
+		if state.pendingIn > 0 || state.pendingOut > 0 {
+			if !state.pendingAt.IsZero() && now.Sub(state.pendingAt) >= m.cfg.UnresolvedTTL {
+				m.dropUnresolvedLocked(state, "expired")
+			}
+			continue
+		}
+		if state.resolved && now.Sub(state.seenAt) >= m.cfg.RefIdleTimeout {
+			delete(m.refs, key)
+		}
+	}
+}
+
+type snapshotSample struct {
+	key windowKey
+	in  uint64
+	out uint64
+}
+
+func (m *Meter) report(ctx context.Context, now time.Time) {
+	m.mu.Lock()
+	snapshot := make([]snapshotSample, 0, len(m.windows))
+	for key, value := range m.windows {
+		if value.in == 0 && value.out == 0 {
+			continue
+		}
+		snapshot = append(snapshot, snapshotSample{key: key, in: value.in, out: value.out})
+	}
+	m.mu.Unlock()
+	if len(snapshot) == 0 {
+		return
+	}
+	sort.Slice(snapshot, func(i, j int) bool {
+		if snapshot[i].key.workspace != snapshot[j].key.workspace {
+			return snapshot[i].key.workspace < snapshot[j].key.workspace
+		}
+		if !snapshot[i].key.start.Equal(snapshot[j].key.start) {
+			return snapshot[i].key.start.Before(snapshot[j].key.start)
+		}
+		return snapshot[i].key.meter < snapshot[j].key.meter
+	})
+	for start := 0; start < len(snapshot); start += m.cfg.SamplesPerBatch {
+		end := start + m.cfg.SamplesPerBatch
+		if end > len(snapshot) {
+			end = len(snapshot)
+		}
+		if !m.reportBatch(ctx, now, snapshot[start:end]) {
+			// Keep every unaccepted window so the next cadence retries it.
+			return
+		}
+	}
+}
+
+func (m *Meter) reportBatch(ctx context.Context, now time.Time, samples []snapshotSample) bool {
+	batchID, err := m.newID()
+	if err != nil {
+		m.countBatch("failed")
+		m.logger.Warn("usage batch id generation failed", "error", err.Error())
+		return false
+	}
+	m.mu.Lock()
+	m.sequence++
+	sequence := m.sequence
+	m.mu.Unlock()
+	batch := &whalereinv1.UsageBatch{BatchId: batchID, Sequence: sequence}
+	for _, sample := range samples {
+		batch.Samples = append(batch.Samples, &whalereinv1.UsageSample{
+			WorkspaceId:       sample.key.workspace,
+			Meter:             sample.key.meter,
+			BytesIn:           sample.in,
+			BytesOut:          sample.out,
+			WindowStartUnixMs: sample.key.start.UnixMilli(),
+			WindowEndUnixMs:   sample.key.start.Add(time.Minute).UnixMilli(),
+		})
+	}
+	payload := &whalereinv1.NodeSyncPayload{
+		Body: &whalereinv1.NodeSyncPayload_UsageBatch{UsageBatch: batch},
+	}
+	if _, err := m.reporter.EnqueueEvent(ctx, UsageEventKind, payload, batchID); err != nil {
+		m.countBatch("failed")
+		m.logger.Warn("usage batch enqueue failed; windows kept for retry", "error", err.Error())
+		return false
+	}
+	m.countBatch("enqueued")
+	m.mu.Lock()
+	for _, sample := range samples {
+		current := m.windows[sample.key]
+		if current == nil {
+			continue
+		}
+		if current.in >= sample.in {
+			current.in -= sample.in
+		} else {
+			current.in = 0
+		}
+		if current.out >= sample.out {
+			current.out -= sample.out
+		} else {
+			current.out = 0
+		}
+		if current.in == 0 && current.out == 0 {
+			delete(m.windows, sample.key)
+		}
+	}
+	m.mu.Unlock()
+	return true
+}
+
+func (m *Meter) countIngest(result string) {
+	if m.metrics != nil {
+		m.metrics.MeterIngest.WithLabelValues(result).Inc()
+	}
+}
+
+func (m *Meter) countBatch(result string) {
+	if m.metrics != nil {
+		m.metrics.MeterBatches.WithLabelValues(result).Inc()
+	}
+}
+
+func newBatchID() (string, error) {
+	var raw [16]byte
+	if _, err := rand.Read(raw[:]); err != nil {
+		return "", fmt.Errorf("meter: generate batch id: %w", err)
+	}
+	return hex.EncodeToString(raw[:]), nil
+}

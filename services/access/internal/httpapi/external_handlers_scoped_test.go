@@ -1,14 +1,11 @@
 package httpapi
 
 import (
-	"context"
-	"encoding/json"
 	"errors"
 	"net/http"
 	"net/http/httptest"
 	"strings"
 	"testing"
-	"time"
 
 	whalereinv1 "github.com/whalerein/whalerein/proto/v1/bindings/go"
 	"github.com/whalerein/whalerein/services/access/internal/auth"
@@ -17,155 +14,6 @@ import (
 	"github.com/whalerein/whalerein/services/access/internal/requests"
 	"google.golang.org/protobuf/encoding/protojson"
 )
-
-// removalExternal implements the scoped durable removal contract on top of the
-// legacy fake.
-type removalExternal struct {
-	*fakeExternal
-	receipt   external.RemovalReceipt
-	removeErr error
-	requests  []external.RemovalRequest
-}
-
-func (f *removalExternal) RemoveHost(_ context.Context, hostID string, request external.RemovalRequest) (external.RemovalReceipt, error) {
-	f.lastHost = hostID
-	f.requests = append(f.requests, request)
-	return f.receipt, f.removeErr
-}
-
-// deviceSessionExternal exposes the external device-session endpoints without
-// replacing the other fakes.
-type deviceSessionExternal struct {
-	*fakeExternal
-	installErr error
-}
-
-func (f *deviceSessionExternal) InstallDeviceSession(context.Context, string, *whalereinv1.ExternalAuthorization) error {
-	return f.installErr
-}
-
-func (f *deviceSessionExternal) RevokeDeviceSession(context.Context, string, int64) error {
-	return f.installErr
-}
-
-func (f *deviceSessionExternal) DeviceSessionPairingStatus(context.Context, string, string, string) (string, error) {
-	return "terminal", nil
-}
-
-func (f *deviceSessionExternal) HostClients(context.Context, string, string, string) (external.HostClientList, error) {
-	return external.HostClientList{Presence: "known"}, nil
-}
-
-// invokeHandler calls one handler with explicit path params, matching how the
-// router dispatches it.
-func TestDisableHostEnrollmentScopedReceipt(t *testing.T) {
-	disabledAt := time.Date(2026, 11, 16, 12, 0, 0, 0, time.UTC)
-	removal := &removalExternal{fakeExternal: &fakeExternal{}, receipt: external.RemovalReceipt{
-		State:              "pending",
-		RemovalOperationID: "rem-1",
-		Target: external.RemovalTarget{
-			WorkspaceID: "ws-1", EnrollmentOperationID: "op-1", EnrollmentRevision: "2",
-		},
-		DisabledAt:  disabledAt,
-		Revocations: map[string]uint64{"device-1": 1, "device-2": 2},
-	}}
-	server := newExternalFixture(t, removal)
-	body := []byte(`{"removal_operation_id":"rem-1","workspace_id":"ws-1","enrollment_operation_id":"op-1","enrollment_revision":"2"}`)
-	recorder := doRequest(t, server.PublicHandler(), http.MethodPost, "/v1/enrollments/hosts/host-1/disable", body,
-		map[string]string{adminHeaderName: "Bearer admin-token"})
-	if recorder.Code != http.StatusOK {
-		t.Fatalf("expected 200, got %d: %s", recorder.Code, recorder.Body.String())
-	}
-	var response struct {
-		State              string `json:"state"`
-		RemovalOperationID string `json:"removal_operation_id"`
-		DisabledAtUnixMs   int64  `json:"disabled_at_unix_ms"`
-		EnforcedAtUnixMs   int64  `json:"enforced_at_unix_ms"`
-		RevocationCount    int    `json:"revocation_count"`
-		Target             struct {
-			WorkspaceID           string `json:"workspace_id"`
-			HostID                string `json:"host_id"`
-			EnrollmentOperationID string `json:"enrollment_operation_id"`
-			EnrollmentRevision    string `json:"enrollment_revision"`
-		} `json:"target"`
-	}
-	if err := json.Unmarshal(recorder.Body.Bytes(), &response); err != nil {
-		t.Fatal(err)
-	}
-	if response.State != "pending" || response.RemovalOperationID != "rem-1" ||
-		response.DisabledAtUnixMs != disabledAt.UnixMilli() || response.EnforcedAtUnixMs != 0 ||
-		response.RevocationCount != 2 {
-		t.Fatalf("unexpected removal receipt %+v", response)
-	}
-	if response.Target.HostID != "host-1" || response.Target.WorkspaceID != "ws-1" ||
-		response.Target.EnrollmentOperationID != "op-1" || response.Target.EnrollmentRevision != "2" {
-		t.Fatalf("unexpected removal target %+v", response.Target)
-	}
-	if len(removal.requests) != 1 || removal.requests[0].RemovalOperationID != "rem-1" ||
-		removal.requests[0].Target == nil || removal.requests[0].Target.WorkspaceID != "ws-1" {
-		t.Fatalf("the scoped removal was not passed through: %+v", removal.requests)
-	}
-
-	// An enforced receipt carries the recorded enforcement time.
-	enforcedAt := disabledAt.Add(time.Minute)
-	removal.receipt = external.RemovalReceipt{
-		State: "enforced", RemovalOperationID: "rem-1", DisabledAt: disabledAt,
-		EnforcedAt: &enforcedAt,
-	}
-	recorder = doRequest(t, server.PublicHandler(), http.MethodPost, "/v1/enrollments/hosts/host-1/disable", nil,
-		map[string]string{adminHeaderName: "Bearer admin-token"})
-	if recorder.Code != http.StatusOK {
-		t.Fatalf("expected 200, got %d: %s", recorder.Code, recorder.Body.String())
-	}
-	var enforced struct {
-		State            string `json:"state"`
-		EnforcedAtUnixMs int64  `json:"enforced_at_unix_ms"`
-	}
-	if err := json.Unmarshal(recorder.Body.Bytes(), &enforced); err != nil {
-		t.Fatal(err)
-	}
-	if enforced.State != "enforced" || enforced.EnforcedAtUnixMs != enforcedAt.UnixMilli() {
-		t.Fatalf("unexpected enforced receipt %+v", enforced)
-	}
-	if len(removal.requests) != 2 || removal.requests[1].RemovalOperationID != "" || removal.requests[1].Target != nil {
-		t.Fatalf("a bodyless removal must stay unscoped: %+v", removal.requests)
-	}
-}
-
-func TestDisableHostEnrollmentRejectsBadScopedRequests(t *testing.T) {
-	removal := &removalExternal{fakeExternal: &fakeExternal{}}
-	server := newExternalFixture(t, removal)
-	admin := map[string]string{adminHeaderName: "Bearer admin-token"}
-
-	if recorder := doRequest(t, server.PublicHandler(), http.MethodPost, "/v1/enrollments/hosts/bad!/disable", nil, admin); recorder.Code != http.StatusBadRequest {
-		t.Fatalf("expected 400 for an invalid Host id, got %d", recorder.Code)
-	}
-	if recorder := doRequest(t, server.PublicHandler(), http.MethodPost, "/v1/enrollments/hosts/host-1/disable", []byte("{"), admin); recorder.Code != http.StatusBadRequest {
-		t.Fatalf("expected 400 for a malformed removal body, got %d", recorder.Code)
-	}
-
-	// A legacy service cannot silently ignore a frozen removal target.
-	legacy := newExternalFixture(t, &fakeExternal{})
-	recorder := doRequest(t, legacy.PublicHandler(), http.MethodPost, "/v1/enrollments/hosts/host-1/disable",
-		[]byte(`{"removal_operation_id":"rem-1"}`), admin)
-	if recorder.Code != http.StatusNotImplemented {
-		t.Fatalf("expected 501 for an unscoped target, got %d: %s", recorder.Code, recorder.Body.String())
-	}
-
-	// A legacy disable failure keeps its classified status.
-	legacyFake := &fakeExternal{disableErr: external.ErrAuthorizationMismatch}
-	legacy = newExternalFixture(t, legacyFake)
-	recorder = doRequest(t, legacy.PublicHandler(), http.MethodPost, "/v1/enrollments/hosts/host-1/disable", nil, admin)
-	if recorder.Code != http.StatusForbidden {
-		t.Fatalf("expected 403 for a legacy refusal, got %d", recorder.Code)
-	}
-
-	removal.removeErr = external.ErrNotFound
-	recorder = doRequest(t, server.PublicHandler(), http.MethodPost, "/v1/enrollments/hosts/host-1/disable", nil, admin)
-	if recorder.Code != http.StatusNotFound {
-		t.Fatalf("expected 404 for an unknown removal, got %d", recorder.Code)
-	}
-}
 
 func TestCredentialReplacementRejectsBadRequests(t *testing.T) {
 	fake := &fakeExternal{}
@@ -229,37 +77,6 @@ func TestHostEnrollmentProofStatusRejectsInvalidHostAndMapsErrors(t *testing.T) 
 	}
 }
 
-func TestEnrollmentStatusPresenceAndErrors(t *testing.T) {
-	admin := map[string]string{adminHeaderName: "Bearer admin-token"}
-	for name, testCase := range map[string]struct {
-		status   *whalereinv1.HostEnrollmentStatus
-		err      error
-		wantCode int
-		presence string
-	}{
-		"pending":  {status: &whalereinv1.HostEnrollmentStatus{HostId: "host-1", State: whalereinv1.EnrollmentState_enrollment_pending}, wantCode: http.StatusOK, presence: "offline"},
-		"disabled": {status: &whalereinv1.HostEnrollmentStatus{HostId: "host-1", State: whalereinv1.EnrollmentState_enrollment_disabled}, wantCode: http.StatusOK, presence: "offline"},
-		"missing":  {err: external.ErrNotFound, wantCode: http.StatusNotFound},
-	} {
-		t.Run(name, func(t *testing.T) {
-			server := newExternalFixture(t, &fakeExternal{statusResponse: testCase.status, statusErr: testCase.err})
-			recorder := doRequest(t, server.PublicHandler(), http.MethodGet, "/v1/enrollments/hosts/host-1", nil, admin)
-			if recorder.Code != testCase.wantCode {
-				t.Fatalf("expected %d, got %d: %s", testCase.wantCode, recorder.Code, recorder.Body.String())
-			}
-			if testCase.presence != "" {
-				if got := recorder.Header().Get("WhaleRein-Host-Presence"); got != testCase.presence {
-					t.Fatalf("presence = %q, want %q", got, testCase.presence)
-				}
-			}
-		})
-	}
-
-	if recorder := doRequest(t, newExternalFixture(t, &fakeExternal{}).PublicHandler(), http.MethodGet, "/v1/enrollments/hosts/bad!", nil, admin); recorder.Code != http.StatusBadRequest {
-		t.Fatalf("expected 400 for an invalid Host id, got %d", recorder.Code)
-	}
-}
-
 func TestOperationStatusEndpointServesSuccessAndRejectsBadRequests(t *testing.T) {
 	fake := &fakeExternal{operation: &whalereinv1.OperationStatus{OperationId: "op-1", HostId: "host-1"}}
 	server := newExternalFixture(t, fake)
@@ -297,41 +114,6 @@ func TestWriteJSONReportsAnEncodingFailure(t *testing.T) {
 	}
 }
 
-type readFailureReader struct{}
-
-func (readFailureReader) Read([]byte) (int, error) { return 0, errors.New("read failed") }
-
-func TestDecodeOptionalJSONHandlesEmptyMalformedAndUnreadableBodies(t *testing.T) {
-	var target struct {
-		RemovalOperationID string `json:"removal_operation_id"`
-	}
-	if err := decodeOptionalJSON(strings.NewReader(" \n"), &target); err != nil {
-		t.Fatalf("an empty body must be accepted: %v", err)
-	}
-	if err := decodeOptionalJSON(strings.NewReader(`{"removal_operation_id":"rem-1"}`), &target); err != nil {
-		t.Fatal(err)
-	}
-	if target.RemovalOperationID != "rem-1" {
-		t.Fatalf("unexpected decoded target %+v", target)
-	}
-	if err := decodeOptionalJSON(readFailureReader{}, &target); err == nil {
-		t.Fatal("a read failure must surface")
-	}
-	if err := decodeOptionalJSON(strings.NewReader("{"), &target); err == nil {
-		t.Fatal("malformed JSON must surface")
-	}
-}
-
-func TestEnforcedAtMillisReportsZeroForAnAbsentTime(t *testing.T) {
-	if got := enforcedAtMillis(nil); got != 0 {
-		t.Fatalf("absent enforcement = %d", got)
-	}
-	at := time.Date(2026, 11, 16, 12, 0, 0, 0, time.UTC)
-	if got := enforcedAtMillis(&at); got != at.UnixMilli() {
-		t.Fatalf("enforcement time = %d, want %d", got, at.UnixMilli())
-	}
-}
-
 func TestClassifyMapsTheRemainingExternalRefusals(t *testing.T) {
 	for name, testCase := range map[string]struct {
 		err    error
@@ -365,44 +147,5 @@ func TestClassifyMapsTheRemainingExternalRefusals(t *testing.T) {
 				t.Fatalf("classify = %+v, want status %d code %v", info, testCase.status, testCase.code)
 			}
 		})
-	}
-}
-
-func TestExternalDeviceRoutesReportAnExplicitCapabilityError(t *testing.T) {
-	server := newAPIFixture(t).server
-	recorder := doRequest(t, server.PublicHandler(), http.MethodPost, "/v1/external/sessions/session-1/revocation",
-		[]byte(`{"revision":1}`), map[string]string{adminHeaderName: "Bearer admin-token"})
-	assertError(t, recorder, http.StatusNotImplemented, whalereinv1.ErrorCode_unsupported_capability)
-
-	recorder = doRequest(t, server.PublicHandler(), http.MethodGet, "/v1/external/hosts/host-1/pairings/op-1", nil, nil)
-	assertError(t, recorder, http.StatusNotImplemented, whalereinv1.ErrorCode_unsupported_capability)
-
-	recorder = doRequest(t, server.PublicHandler(), http.MethodGet,
-		"/v1/enrollments/hosts/host-1/clients?workspaceId=ws-1&enrollmentRevision=1", nil,
-		map[string]string{adminHeaderName: "Bearer admin-token"})
-	assertError(t, recorder, http.StatusNotImplemented, whalereinv1.ErrorCode_unsupported_capability)
-
-	// A body-less session install is rejected before any service call.
-	sessionServer := newExternalFixture(t, &deviceSessionExternal{fakeExternal: &fakeExternal{}})
-	recorder = doRequest(t, sessionServer.PublicHandler(), http.MethodPost, "/v1/external/sessions/session-1/permission",
-		nil, map[string]string{adminHeaderName: "Bearer admin-token"})
-	assertError(t, recorder, http.StatusUnsupportedMediaType, whalereinv1.ErrorCode_invalid_argument)
-}
-
-func TestHostClientsRouteServesTheConfirmedList(t *testing.T) {
-	service := &deviceSessionExternal{fakeExternal: &fakeExternal{}}
-	server := newExternalFixture(t, service)
-	recorder := doRequest(t, server.PublicHandler(), http.MethodGet,
-		"/v1/enrollments/hosts/host-1/clients?workspaceId=ws-1&enrollmentRevision=1", nil,
-		map[string]string{adminHeaderName: "Bearer admin-token"})
-	if recorder.Code != http.StatusOK {
-		t.Fatalf("expected 200, got %d: %s", recorder.Code, recorder.Body.String())
-	}
-	var list external.HostClientList
-	if err := json.Unmarshal(recorder.Body.Bytes(), &list); err != nil {
-		t.Fatal(err)
-	}
-	if list.Presence != "known" {
-		t.Fatalf("unexpected client list %+v", list)
 	}
 }

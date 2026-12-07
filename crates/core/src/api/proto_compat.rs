@@ -52,6 +52,8 @@ pub fn decode_failure(error: &serde_json::Error) -> AccessError {
         code,
         message,
         reason: String::new(),
+        meter: None,
+        reset_at: None,
     }
 }
 
@@ -175,6 +177,8 @@ mod tests {
     #[test]
     fn version_window_names_the_side_that_must_upgrade() {
         assert!(require_protocol_version(PROTOCOL_VERSION).is_ok());
+        let rejected = require_protocol_version(PROTOCOL_VERSION + 1).expect_err("newer peer");
+        assert_eq!(rejected.code(), "protocol_version_incompatible");
         assert_eq!(
             ProtocolCompatibility::Compatible.upgrade_side(),
             whalerein_proto::UpgradeSide::None

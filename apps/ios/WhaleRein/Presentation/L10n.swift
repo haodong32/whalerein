@@ -264,6 +264,7 @@ enum L10nKey: String, CaseIterable, Sendable {
     case errorRevoked = "error.revoked"
     case errorUnauthorized = "error.unauthorized"
     case errorHostOffline = "error.hostOffline"
+    case errorQuotaExhausted = "error.quotaExhausted"
     case errorUnavailable = "error.unavailable"
     case errorConflict = "error.conflict"
     case errorTimeout = "error.timeout"
@@ -699,6 +700,7 @@ enum L10n {
     static let errorNotPaired = L10nKey.errorNotPaired
     static let errorRevoked = L10nKey.errorRevoked
     static let errorHostOffline = L10nKey.errorHostOffline
+    static let errorQuotaExhausted = L10nKey.errorQuotaExhausted
     static let errorUnavailable = L10nKey.errorUnavailable
     static let errorConflict = L10nKey.errorConflict
     static let errorTimeout = L10nKey.errorTimeout

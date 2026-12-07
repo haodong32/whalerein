@@ -10,9 +10,14 @@ import (
 	"time"
 
 	"github.com/prometheus/procfs"
-	"github.com/whalerein/whalerein/services/access/internal/control"
 	"github.com/whalerein/whalerein/services/access/internal/diagnostics"
 )
+
+type nodeTelemetry struct {
+	Version                string
+	MQTTConnections        uint32
+	CPUPercent, MemPercent float64
+}
 
 func metricsAddress(value string) (string, error) {
 	if value == "" {
@@ -85,14 +90,14 @@ func openMetricsListener(address string, metrics http.Handler) (*http.Server, ne
 	return &http.Server{Handler: mux, ReadHeaderTimeout: 5 * time.Second, WriteTimeout: 10 * time.Second}, listener, nil
 }
 
-func nodeSnapshot(readiness *diagnostics.Readiness, counts func() (hosts, connections int), load *machineLoad, version string) func(context.Context) (bool, uint32, control.Telemetry) {
-	return func(ctx context.Context) (bool, uint32, control.Telemetry) {
+func nodeSnapshot(readiness *diagnostics.Readiness, counts func() (hosts, connections int), load *machineLoad, version string) func(context.Context) (bool, uint32, nodeTelemetry) {
+	return func(ctx context.Context) (bool, uint32, nodeTelemetry) {
 		checkCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
 		defer cancel()
 		healthy := len(readiness.Check(checkCtx)) == 0
 		hosts, connections := counts()
 		cpu, memory := load.sample()
-		return healthy, uint32(hosts), control.Telemetry{
+		return healthy, uint32(hosts), nodeTelemetry{
 			Version: version, MQTTConnections: uint32(connections), CPUPercent: cpu, MemPercent: memory,
 		}
 	}

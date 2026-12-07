@@ -71,6 +71,16 @@ func TestParseMinimalConfigurationAppliesDefaults(t *testing.T) {
 	}
 }
 
+func TestParseDrainFlag(t *testing.T) {
+	cfg, err := Parse([]byte(minimalYAML+"\ndrain: true\n"), env(validEnv()))
+	if err != nil {
+		t.Fatalf("Parse: %v", err)
+	}
+	if !cfg.Drain {
+		t.Fatal("drain flag was not parsed")
+	}
+}
+
 func TestParseEnvironmentDefaultsAndEscapedDollarSigns(t *testing.T) {
 	yaml := strings.Replace(minimalYAML, "${DB_URL}", "${DB_URL}", 1)
 	yaml = strings.Replace(yaml, "${ADMIN_TOKEN}", "${MISSING:-fallback-admin}", 1)

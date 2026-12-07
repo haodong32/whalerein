@@ -26,6 +26,17 @@ pub enum CoreError {
     Revoked,
     #[error("authorization ended: {0}")]
     AuthorityClosed(String),
+    /// A workspace traffic quota is used up. This is not an authorization
+    /// rejection: the pairing and credential stay valid, and the client may
+    /// retry after `reset_at` when Access supplied one.
+    #[error("traffic quota is exhausted")]
+    QuotaExhausted {
+        /// Meter named by Access (`relay` or `object`), when supplied.
+        meter: Option<String>,
+        /// Raw RFC 3339 reset instant. Kept verbatim, including a value this
+        /// client cannot parse, so the caller can still report the state.
+        reset_at: Option<String>,
+    },
     #[error(
         "device is revoked; unable to verify whether unconfirmed command or pairing identities were retained"
     )]
@@ -130,6 +141,7 @@ impl CoreError {
             Self::AuthorizationExpired => "authorization_expired",
             Self::Revoked | Self::RevokedRetentionUnverified => "revoked",
             Self::AuthorityClosed(_) => "authority_closed",
+            Self::QuotaExhausted { .. } => "quota_exhausted",
             Self::HostOffline => "host_offline",
             Self::HostRejected => "rejected",
             Self::Timeout => "timeout",
@@ -185,6 +197,7 @@ impl CoreError {
             | Self::ApprovalDigestMismatch => "core",
             Self::AuthenticationRequired | Self::AuthorizationExpired => "cloud",
             Self::Revoked | Self::RevokedRetentionUnverified => "access",
+            Self::QuotaExhausted { .. } => "access",
             _ => "core",
         }
     }
@@ -210,6 +223,7 @@ impl CoreError {
             | Self::RevokedRetentionUnverified
             | Self::AuthorityClosed(_)
             | Self::NotPaired => 4,
+            Self::QuotaExhausted { .. } => 5,
             Self::HostOffline | Self::Unavailable(_) => 5,
             Self::HostRejected => 6,
             Self::Timeout | Self::UnknownResult => 7,
@@ -258,6 +272,7 @@ impl CoreError {
             | Self::RevokedRetentionUnverified
             | Self::AuthorityClosed(_)
             | Self::NotPaired => "reauth",
+            Self::QuotaExhausted { .. } => "retry",
             Self::HostOffline | Self::Unavailable(_) => "retry",
             Self::HostRejected => "refresh",
             Self::Timeout | Self::UnknownResult => "retry",
@@ -362,6 +377,15 @@ impl CoreError {
 
 impl From<AccessError> for CoreError {
     fn from(error: AccessError) -> Self {
+        // A quota block is a cost-control state, not a credential or authority
+        // rejection. Keep it distinct so the pairing survives and the caller
+        // waits for the reset instead of retrying or re-authenticating.
+        if error.quota_exhausted() {
+            return Self::QuotaExhausted {
+                meter: error.meter,
+                reset_at: error.reset_at,
+            };
+        }
         // A specific authority reason is terminal for a long-lived observation:
         // Access already decided that the grant/session/enrollment ended, so a
         // retry cannot recover it. Keep the generic code path only for
@@ -588,6 +612,8 @@ mod tests {
             code: Some(ErrorCode::Forbidden),
             message: "forbidden".into(),
             reason: "host_removed".into(),
+            meter: None,
+            reset_at: None,
         });
         assert!(matches!(&error, CoreError::AuthorityClosed(reason) if reason == "host_removed"));
         assert_eq!(error.code(), "authority_closed");
@@ -700,6 +726,13 @@ mod tests {
         );
         assert_eq!(CoreError::Internal("x".into()).exit_code(), 1);
         assert_eq!(
+            CoreError::Unavailable("x".into()).source_layer(),
+            "transport"
+        );
+        assert_eq!(CoreError::ApprovalDigestMismatch.source_layer(), "core");
+        assert_eq!(CoreError::ApprovalDigestMismatch.action(), "refresh");
+        assert_eq!(CoreError::ApprovalDigestMismatch.exit_code(), 8);
+        assert_eq!(
             CoreError::Api {
                 code: Some(ErrorCode::Unauthorized),
                 message: "x".into()
@@ -741,6 +774,8 @@ mod tests {
             code: Some(ErrorCode::PayloadDigestMismatch),
             message: "mismatch".into(),
             reason: String::new(),
+            meter: None,
+            reset_at: None,
         };
         assert!(matches!(
             CoreError::from(api),
@@ -755,6 +790,8 @@ mod tests {
             code: None,
             message: "missing".into(),
             reason: String::new(),
+            meter: None,
+            reset_at: None,
         };
         assert!(matches!(CoreError::from(not_found), CoreError::NotFound(_)));
         let transport = AccessError::transport("down");
@@ -842,6 +879,10 @@ mod exhaustive_tests {
             CoreError::Unauthorized,
             CoreError::Revoked,
             CoreError::RevokedRetentionUnverified,
+            CoreError::QuotaExhausted {
+                meter: Some("relay".into()),
+                reset_at: Some("2030-01-02T03:04:05Z".into()),
+            },
             CoreError::HostOffline,
             CoreError::HostRejected,
             CoreError::Timeout,
@@ -891,6 +932,8 @@ mod exhaustive_tests {
                 code: None,
                 message: "x".into(),
                 reason: String::new(),
+                meter: None,
+                reset_at: None,
             };
             assert_eq!(CoreError::from(error).exit_code(), expected_exit);
         }
@@ -917,6 +960,25 @@ mod exhaustive_tests {
         assert!(matches!(
             CoreError::from(CacheError::Database),
             CoreError::Cache(_)
+        ));
+        assert!(matches!(
+            CoreError::from(CacheError::HistoryBudget),
+            CoreError::Api {
+                code: Some(ErrorCode::PayloadTooLarge),
+                ..
+            }
+        ));
+        assert!(matches!(
+            CoreError::from(whalerein_crypto::CryptoError::InvalidKey),
+            CoreError::Security(_)
+        ));
+        assert!(matches!(
+            CoreError::from(PairingError::InvalidGrantId),
+            CoreError::Security(_)
+        ));
+        assert!(matches!(
+            CoreError::from_pairing_hello_access(AccessError::transport("down")),
+            CoreError::Unavailable(_)
         ));
         for (error, code, exit) in [
             (PairingError::Cancelled, "cancelled", 2),
@@ -1002,6 +1064,10 @@ mod exhaustive_tests {
             CoreError::Unauthorized,
             CoreError::Revoked,
             CoreError::RevokedRetentionUnverified,
+            CoreError::QuotaExhausted {
+                meter: Some("relay".into()),
+                reset_at: None,
+            },
             CoreError::HostOffline,
             CoreError::HostRejected,
             CoreError::Timeout,

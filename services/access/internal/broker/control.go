@@ -74,6 +74,7 @@ type Control struct {
 
 	eventsMu sync.RWMutex
 	onEvent  func(*Notification)
+	onRaw    func([]byte)
 
 	timeout time.Duration
 }
@@ -94,6 +95,16 @@ func NewControl(publish func(ctx context.Context, topic string, payload []byte) 
 func (c *Control) SetNotification(sink func(*Notification)) {
 	c.eventsMu.Lock()
 	c.onEvent = sink
+	c.eventsMu.Unlock()
+}
+
+// SetRawEventSink installs a sink for every control event message, including
+// messages that are not connection lifecycle notifications (for example the
+// plugin usage event, which carries no sequence). The sink must not block the
+// message read loop; it receives a payload it may not retain after returning.
+func (c *Control) SetRawEventSink(sink func([]byte)) {
+	c.eventsMu.Lock()
+	c.onRaw = sink
 	c.eventsMu.Unlock()
 }
 
@@ -146,6 +157,7 @@ func (c *Control) HandleMessage(topic string, payload []byte) bool {
 		c.handleReply(payload)
 		return true
 	case ControlEventFilter:
+		c.handleRawEvent(payload)
 		c.handleNotification(payload)
 		return true
 	default:
@@ -246,6 +258,15 @@ func (c *Control) handleReply(payload []byte) {
 		case waiter <- reply:
 		default:
 		}
+	}
+}
+
+func (c *Control) handleRawEvent(payload []byte) {
+	c.eventsMu.RLock()
+	sink := c.onRaw
+	c.eventsMu.RUnlock()
+	if sink != nil {
+		sink(payload)
 	}
 }
 

@@ -823,25 +823,24 @@ the same authorization with the same payload returns the recorded status and
 commits the enrollment, and the enrollment stays `enrollment_pending` until an
 authenticated connection is observed.
 
-`GET /v1/enrollments/hosts/{host_id}` and `GET /v1/operations/{operation_id}`
-report state, bindings and revisions. Neither ever returns a credential.
+`GET /v1/operations/{operation_id}` reports state, bindings and revisions. It
+never returns a credential.
 
-The admin enrollment response includes `WhaleRein-Host-Presence` with
-`online`, `offline`, or `unavailable`. This is the Broker-derived observation,
-repaired by ordered lifecycle events and a sequence-bounded snapshot. It is not
-derived from a Device Will, and a device-only network loss does not change the
-Host directory presence. An older Access without this header leaves live
-presence unknown.
+Cloud reads enrollment state over the node-sync `enrollment_status` query. Its
+result carries `presence` with `online`, `offline`, or `unavailable`, the
+Broker-derived observation repaired by ordered lifecycle events and a
+sequence-bounded snapshot. It is not derived from a Device Will, and a
+device-only network loss does not change the Host directory presence. An older
+Access without this field leaves live presence unknown.
 
-`GET /v1/enrollments/hosts/{host_id}/clients` requires an admin bearer and the
-`workspaceId` and `enrollmentRevision` query parameters. It returns
-`{"presence":"known","devices":[{"deviceId":"device-1","connected":true}]}`
-for confirmed grants in that exact enrollment. Access obtains the active
-Device IDs from an internal `REQUEST_KIND_HOST_CLIENTS` request and intersects
-them with the confirmed grants. The Host reports Devices with a live Session
-observation lease. An offline Host has no connected Devices. Missing Host
-observation returns `presence: unavailable` with the confirmed grants.
-Device request submission cannot invoke the internal request kind.
+The node-sync `host_clients` query returns `HostClients` with `presence`, the
+observing Device IDs and each Device's connected state for one workspace, Host
+and enrollment revision. Access obtains the active Device IDs from an internal
+`REQUEST_KIND_HOST_CLIENTS` request and intersects them with the confirmed
+grants. The Host reports Devices with a live Session observation lease. An
+offline Host has no connected Devices. Missing Host observation returns
+`presence: unavailable` with the confirmed grants. Device request submission
+cannot invoke the internal request kind.
 
 ### Typed send follow-up
 
@@ -882,10 +881,6 @@ DELETE /v1/devices/{device_id}          device bearer token (self) or admin
 POST   /v1/hosts/{host_id}/devices/{device_id}/revocation  host signature
 POST   /v1/enrollments/hosts           portable authorization + Host proof
 POST   /v1/enrollments/devices/pairing  Cloud authorization and SIGMA-I proof
-GET    /v1/enrollments/hosts/{host_id}/devices/{device_id}  admin bearer
-POST   /v1/enrollments/hosts/{host_id}/devices/{device_id}/revocation  admin bearer
-GET    /v1/enrollments/hosts/{host_id} admin bearer (device/Host proof pending)
-GET    /v1/enrollments/hosts/{host_id}/clients  admin bearer
 GET    /v1/operations/{operation_id}   admin bearer (original-endpoint proof pending)
 POST   /v1/relay/objects               Host authority or Device bearer token
 PUT    /v1/relay/objects/{object_id}   Host authority or Device bearer token
@@ -1054,8 +1049,9 @@ bodies are the messages above; `POST /requests` returns `RequestReceipt`.
 
 `ErrorResponse.reason` carries a stable authority reason for a denied
 long-lived observation. A non-empty reason is terminal: a client must not
-reconnect, and must surface it instead of retrying. The values are protocol
-constants, never free text:
+reconnect, and must surface it instead of retrying. The one exception is
+`quota_exhausted`, which is terminal only until the response's `resetAt`
+instant. The values are protocol constants, never free text:
 
 | Reason | Meaning |
 | --- | --- |
@@ -1064,6 +1060,7 @@ constants, never free text:
 | `host_removed` | The Host enrollment no longer exists. |
 | `host_disabled` | The Host enrollment was disabled. |
 | `authority_unavailable` | Authority could not be proven; the observation is closed rather than extended on stale state. |
+| `quota_exhausted` | The workspace's monthly `relay` traffic is used up. `meter` and `resetAt` (RFC 3339) accompany the reason; the client keeps its pairing and retries after the reset, not immediately. |
 
 A Host-authored terminal close uses `EventPayload.watch_closed` with
 `{watch_id, session, reason}`. The reason is stable (`session_deleted`,
@@ -1914,3 +1911,48 @@ temporary ciphertext.
 - **Denial vocabulary.** `route_stale` means the directory may supply a newer
   route and a Device may retry on the current node; `policy_denied` is terminal
   for the scope and must never trigger a retry elsewhere.
+
+### Node sync channel
+
+`POST /api/v1/nodes/sync` is the single node-initiated channel between one
+Access node and its account service. It carries content-free metadata only:
+desired state from Cloud, applied state, events and usage from the node. The
+request and response are `NodeSyncRequest` and `NodeSyncResponse` (proto3 JSON)
+with the per-node bearer credential.
+
+- **Modes.** A `poll` request parks for `wait_ms` (Cloud caps it with
+  `hints.hold_ms`, default 20 s) and is the sole downlink: `commands`,
+  `queries`, `snapshots` and `hints`. A `push` request has no hold and returns
+  only `responses` and `event_results`; it never drains the command outbox.
+  Route attach/close and authority renewal use push to keep their synchronous
+  decision.
+- **Revisions.** A command is applied durably, then acknowledged with
+  `{item_id, status, receipt?}`. Items apply in revision order per
+  `(kind, resource_id)`; a stale revision is acknowledged and ignored, and a
+  newer revision supersedes an unacked older one. Handlers are idempotent on
+  `(kind, resource_id, revision)`.
+- **Events and requests.** Events are retried with the same `event_id` until an
+  `event_result` arrives; Cloud de-duplicates on `(node_id, event_id)`.
+  Requests are retried with the same `request_id` until a `responses` entry
+  arrives or the deadline expires. A lost response is therefore a retry, not a
+  new operation.
+- **Digests and snapshots.** `digests[kind]` is the lowercase hex SHA-256 of
+  one line per applied resource, sorted by `resource_id`, where each line is
+  `resource_id + "|" + decimal revision + "\n"`. The digest of an empty kind is
+  the SHA-256 of the empty string. A mismatch makes Cloud return a
+  `NodeSyncSnapshot` with the current items for that kind; applying a snapshot
+  advances the local applied revision only to the item's revision.
+- **Health and hints.** Every sync carries `health` (sequence, readiness,
+  capacity, Host count, applied policy revisions, and cumulative host NIC
+  counters with `boot_id` and `nic_scope`). Cloud returns `hints` for
+  `hold_ms`, `report_interval_ms`, `next_sync_after_ms` and placement
+  eligibility. A node that loses its long-poll reconnects and replays durable
+  work; dropping a hold never drops state.
+- **Quota resources.** `usage_batch` is an event carrying per-workspace,
+  per-meter byte samples for a UTC window; `workspace_block` is a command
+  carrying one `relay` or `object` decision with an absolute `until`. A blocked
+  principal is a quota decision, not an authorization change: blocks fail open,
+  expire on the node at `until`, and are never inferred from missing data.
+- **Shutdown.** Cloud releases parked polls with an empty `200 OK` and
+  `hints.next_sync_after_ms = 0` on `SIGTERM`, so nodes reconnect to the new
+  instance instead of waiting for a proxy timeout.

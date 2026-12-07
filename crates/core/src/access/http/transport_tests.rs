@@ -2,8 +2,8 @@ use super::*;
 use crate::api::test_support::{MockResponse, MockServer};
 use std::sync::{Arc, Mutex};
 use whalerein_proto::{
-    ErrorCode, HostList, HostRequest, OnlineStatus, PairingClaimRequest, PairingClaimResponse,
-    RequestState,
+    ErrorCode, ErrorResponse, HostList, HostRequest, OnlineStatus, PairingClaimRequest,
+    PairingClaimResponse, RequestState,
 };
 
 fn request() -> HostRequest {
@@ -404,7 +404,9 @@ fn error_kinds_are_retryable_only_for_transport() {
         status: Some(500),
         code: None,
         message: "x".into(),
-        reason: String::new()
+        reason: String::new(),
+        meter: None,
+        reset_at: None,
     }
     .is_retryable_transport());
 }

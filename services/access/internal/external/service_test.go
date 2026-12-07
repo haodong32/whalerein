@@ -501,6 +501,28 @@ func TestEnrollmentStatusReportsMissingRows(t *testing.T) {
 	}
 }
 
+func TestEnrollmentRevocationCountReportsTheStoredRemovalCount(t *testing.T) {
+	h := newHarness(t)
+	h.data.enrollments["host-1"] = store.ExternalEnrollment{HostID: "host-1", RevocationCount: 2}
+	count, err := h.service.EnrollmentRevocationCount(context.Background(), "host-1")
+	if err != nil || count != 2 {
+		t.Fatalf("revocation count = %d, %v", count, err)
+	}
+	if _, err := h.service.EnrollmentRevocationCount(context.Background(), "host-missing"); !errors.Is(err, store.ErrNotFound) {
+		t.Fatalf("expected not found, got %v", err)
+	}
+	t.Run("store failure", func(t *testing.T) {
+		h := newHarness(t)
+		h.service.store = &hookStore{fakeStore: h.data,
+			enrollmentHook: func(context.Context, string) (store.ExternalEnrollment, error) {
+				return store.ExternalEnrollment{}, errors.New("enrollment store unavailable")
+			}}
+		if _, err := h.service.EnrollmentRevocationCount(context.Background(), "host-1"); err == nil {
+			t.Fatal("store failure was not surfaced")
+		}
+	})
+}
+
 func TestOperationStatusReportsTheRecordedBindings(t *testing.T) {
 	h := newHarness(t)
 	service, request := h.service, h.data.request

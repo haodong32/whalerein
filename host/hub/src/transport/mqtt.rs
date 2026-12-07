@@ -232,6 +232,17 @@ fn summary_due(elapsed: Duration, changed: bool) -> bool {
     elapsed >= Duration::from_secs(9) || (changed && elapsed >= Duration::from_secs(1))
 }
 
+/// Whether a broker acknowledgement refused one of this Host's QoS 1 publishes
+/// for quota (`0x97`). Every other reason code keeps its previous behavior.
+fn publish_refused_for_quota(packet: &Incoming) -> bool {
+    use rumqttc::v5::mqttbytes::v5::{PubAckReason, PubRecReason};
+    match packet {
+        Incoming::PubAck(ack) => ack.reason == PubAckReason::QuotaExceeded,
+        Incoming::PubRec(rec) => rec.reason == PubRecReason::QuotaExceeded,
+        _ => false,
+    }
+}
+
 /// Run the MQTT transport until `shutdown` changes.
 pub async fn run(
     router: Arc<HostRouter>,
@@ -527,6 +538,19 @@ pub async fn run(
                                 });
                             }
                         }
+                        Ok(Event::Incoming(packet)) if publish_refused_for_quota(&packet) => {
+                            // A quota refusal is a cost-control outcome, not a
+                            // broken link: count it, keep the connection and
+                            // credentials, and let the next reset make room.
+                            let total = router.record_quota_rejected_publish();
+                            logging::warn(
+                                LogFields::new("transport", "publish_quota_exceeded")
+                                    .with_error_code("transport_publish_quota_exceeded"),
+                                &format!(
+                                    "the broker rejected a relay publish: quota exceeded total={total}"
+                                ),
+                            );
+                        }
                         Ok(_) => {}
                         Err(error) => {
                             use rumqttc::v5::mqttbytes::v5::{ConnectReturnCode, DisconnectReasonCode};
@@ -723,6 +747,38 @@ mod tests {
     }
 
     #[test]
+    fn only_quota_acknowledgements_are_counted_as_publish_rejections() {
+        use rumqttc::v5::mqttbytes::v5::{PubAck, PubAckReason, PubRec, PubRecReason};
+        let ack = |reason| {
+            Incoming::PubAck(PubAck {
+                pkid: 1,
+                reason,
+                properties: None,
+            })
+        };
+        let rec = |reason| {
+            Incoming::PubRec(PubRec {
+                pkid: 1,
+                reason,
+                properties: None,
+            })
+        };
+        assert!(publish_refused_for_quota(&ack(PubAckReason::QuotaExceeded)));
+        assert!(publish_refused_for_quota(&rec(PubRecReason::QuotaExceeded)));
+        // Other reason codes keep their previous behavior: no counter, no
+        // disconnect, and no credential handling here.
+        for packet in [
+            ack(PubAckReason::Success),
+            ack(PubAckReason::NotAuthorized),
+            ack(PubAckReason::UnspecifiedError),
+            rec(PubRecReason::Success),
+            rec(PubRecReason::NotAuthorized),
+        ] {
+            assert!(!publish_refused_for_quota(&packet));
+        }
+    }
+
+    #[test]
     fn relay_tls_uses_the_hybrid_group_and_explicit_alpn() {
         let plain_tls = tls_with_ca(Vec::new());
         let configured_alpn = vec![b"mqtt".to_vec()];
@@ -770,7 +826,7 @@ mod tests {
     #[tokio::test]
     async fn mqtt_result_lane_sends_query_properties_and_plain_control_results() {
         use rumqttc::v5::mqttbytes::v5::{
-            ConnAck, ConnectReturnCode, PubAck, Publish, SubAck, SubscribeReasonCode,
+            ConnAck, ConnectReturnCode, PubAck, PubAckReason, Publish, SubAck, SubscribeReasonCode,
         };
 
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -796,7 +852,7 @@ mod tests {
             keep_alive: Duration::from_secs(30),
             tls: None,
         };
-        let transport = tokio::spawn(run(router, config, receiver));
+        let transport = tokio::spawn(run(Arc::clone(&router), config, receiver));
         let (mut socket, _) = tokio::time::timeout(Duration::from_secs(10), listener.accept())
             .await
             .unwrap()
@@ -840,12 +896,30 @@ mod tests {
                         .unwrap()
                         .receive
                         .is_some());
-                    write_packet(&mut socket, Packet::PubAck(PubAck::new(ready.pkid, None))).await;
+                    write_packet(
+                        &mut socket,
+                        Packet::PubAck(PubAck {
+                            pkid: ready.pkid,
+                            reason: PubAckReason::QuotaExceeded,
+                            properties: None,
+                        }),
+                    )
+                    .await;
                     break;
                 }
                 packet => panic!("unexpected fixture packet: {packet:?}"),
             }
         }
+
+        // The 0x97 PUBACK is counted as a distinct outcome and must not drop
+        // the broker link or clear the Host credential.
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while router.quota_rejected_publishes() != 1 {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("quota rejection counted");
 
         for (request_id, kind, deadline) in [
             ("expired-query", RequestKind::Query, -1),
@@ -906,6 +980,7 @@ mod tests {
                 other => panic!("unexpected reply scope: {other}"),
             }
         }
+        assert_eq!(router.quota_rejected_publishes(), 1);
         shutdown.send(true).unwrap();
         tokio::time::timeout(Duration::from_secs(10), transport)
             .await

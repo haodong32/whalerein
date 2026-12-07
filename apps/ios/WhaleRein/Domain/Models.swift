@@ -664,6 +664,9 @@ enum AppErrorCode: String, CaseIterable, Codable, Sendable {
     case notPaired
     case revoked
     case hostOffline
+    /// The workspace traffic allowance is used up until its cycle resets. The
+    /// pairing and credential stay valid; an immediate retry cannot succeed.
+    case quotaExhausted
     case unavailable
     case conflict
     case timeout

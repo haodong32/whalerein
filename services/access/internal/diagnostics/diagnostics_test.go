@@ -21,7 +21,8 @@ import (
 func TestMaskerIsStablePerSaltAndDiffersAcrossSalts(t *testing.T) {
 	first := NewMaskerWithKey([]byte("key-one"))
 	second := NewMaskerWithKey([]byte("key-two"))
-	if first.Host("host-1") != first.Host("host-1") {
+	firstMask, secondMask := first.Host("host-1"), first.Host("host-1")
+	if firstMask != secondMask {
 		t.Fatal("host mask not stable")
 	}
 	if first.Host("host-1") == second.Host("host-1") {

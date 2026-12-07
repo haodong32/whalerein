@@ -822,6 +822,9 @@ pub struct HostRouter {
     revocation_gate: RevocationGate,
     /// MQTT link lifecycle. Only a CONNACK can move this to ready.
     relay_link: AtomicU8,
+    /// QoS 1 publishes the broker rejected with PUBACK/PUBREC `0x97` (quota
+    /// exceeded). They are counted, never treated as a credential failure.
+    quota_rejected_publishes: AtomicU64,
     #[cfg(test)]
     spool_fail_next: AtomicBool,
 }
@@ -1031,6 +1034,7 @@ impl HostRouter {
             revocations_pending: AtomicBool::new(false),
             revocation_gate: RevocationGate::default(),
             relay_link: AtomicU8::new(LINK_CONNECTING),
+            quota_rejected_publishes: AtomicU64::new(0),
             #[cfg(test)]
             spool_fail_next: AtomicBool::new(false),
         };
@@ -1160,6 +1164,21 @@ impl HostRouter {
         if let Some(metrics) = self.hub_metrics() {
             metrics.set_cloud_state(CloudState::Degraded);
         }
+    }
+
+    /// Count one QoS 1 publish the broker rejected for quota (`0x97`). Returns
+    /// the new total. This is an expected cost-control outcome, so the link
+    /// stays ready and no credential is cleared.
+    pub(crate) fn record_quota_rejected_publish(&self) -> u64 {
+        self.quota_rejected_publishes
+            .fetch_add(1, Ordering::Relaxed)
+            + 1
+    }
+
+    /// Total QoS 1 publishes rejected for quota since this router started.
+    #[cfg(test)]
+    pub(crate) fn quota_rejected_publishes(&self) -> u64 {
+        self.quota_rejected_publishes.load(Ordering::Relaxed)
     }
 
     pub(super) fn requires_cloud_credentials(&self) -> bool {

@@ -14,7 +14,7 @@ import (
 const CloudPairingHashTag byte = 1
 
 // ErrCloudGrantMissing distinguishes an authorized empty grant from a missing Host.
-var ErrCloudGrantMissing = errors.New("Cloud Device grant is missing")
+var ErrCloudGrantMissing = errors.New("cloud device grant is missing")
 
 func IsCloudPairingHash(hash []byte) bool {
 	return len(hash) == 33 && hash[0] == CloudPairingHashTag

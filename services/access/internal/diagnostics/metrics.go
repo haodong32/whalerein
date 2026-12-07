@@ -142,6 +142,13 @@ type Metrics struct {
 	NoticeOldestAge      prometheus.Gauge
 	NoticePublishRetries prometheus.Counter
 
+	// Usage metering. Labels are bounded enums; no workspace, host, device or
+	// connection reference is ever attached.
+	MeterIngest            *prometheus.CounterVec
+	MeterUnresolvedRefs    prometheus.Gauge
+	MeterUnattributedBytes *prometheus.CounterVec
+	MeterBatches           *prometheus.CounterVec
+
 	// Access observation-stage aggregates. These are ordinary process-lifetime
 	// counters and histograms available in every bench observation mode; they
 	// describe the aggregate population, not matched per-operation events.
@@ -438,6 +445,22 @@ func NewMetrics() *Metrics {
 			Name: "request_notice_publish_retries_total",
 			Help: "Request state notice publications that failed and will retry.",
 		}),
+		MeterIngest: prometheus.NewCounterVec(prometheus.CounterOpts{
+			Name: "whalerein_meter_ingest_total",
+			Help: "Broker usage events by bounded ingestion result.",
+		}, []string{"result"}),
+		MeterUnresolvedRefs: prometheus.NewGauge(prometheus.GaugeOpts{
+			Name: "whalerein_meter_unresolved_refs",
+			Help: "Connection references currently buffered for missing workspace attribution.",
+		}),
+		MeterUnattributedBytes: prometheus.NewCounterVec(prometheus.CounterOpts{
+			Name: "whalerein_meter_unattributed_bytes_total",
+			Help: "Buffered usage bytes dropped before attribution by bounded reason.",
+		}, []string{"reason"}),
+		MeterBatches: prometheus.NewCounterVec(prometheus.CounterOpts{
+			Name: "whalerein_meter_batches_total",
+			Help: "Usage batch enqueue attempts by bounded result.",
+		}, []string{"result"}),
 		AccessStageDuration: prometheus.NewHistogramVec(prometheus.HistogramOpts{
 			Name:    "access_stage_duration_ms",
 			Help:    "Access-owned query, durable command, relay and broker-notice stage duration in milliseconds; version 1, population access-process-lifetime, aggregate mode.",
@@ -528,6 +551,10 @@ func NewMetrics() *Metrics {
 		m.NoticePending,
 		m.NoticeOldestAge,
 		m.NoticePublishRetries,
+		m.MeterIngest,
+		m.MeterUnresolvedRefs,
+		m.MeterUnattributedBytes,
+		m.MeterBatches,
 		m.AccessStageDuration,
 		m.AccessStageTotal,
 		m.AccessStageBytes,

@@ -327,6 +327,8 @@ pub fn protocol_incompatible(detail: &'static str) -> AccessError {
         code: Some(ErrorCode::ProtocolVersionIncompatible),
         message: detail.into(),
         reason: String::new(),
+        meter: None,
+        reset_at: None,
     }
 }
 
@@ -337,6 +339,8 @@ fn invalid(detail: &'static str) -> AccessError {
         code: Some(ErrorCode::InvalidArgument),
         message: detail.into(),
         reason: String::new(),
+        meter: None,
+        reset_at: None,
     }
 }
 
@@ -347,6 +351,8 @@ fn payload_too_large(detail: &'static str) -> AccessError {
         code: Some(ErrorCode::PayloadTooLarge),
         message: detail.into(),
         reason: String::new(),
+        meter: None,
+        reset_at: None,
     }
 }
 

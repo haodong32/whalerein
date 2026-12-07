@@ -88,6 +88,9 @@ type ExternalEnrollment struct {
 	RemovalState                 string
 	RemovalOperationID           string
 	RemovalEnforcedAt            *time.Time
+	// RevocationCount is the number of Device grants the latest removal bound
+	// to this enrollment generation froze.
+	RevocationCount int
 }
 
 // EnrollmentCredential is the broker admission record for one enrolled Host.

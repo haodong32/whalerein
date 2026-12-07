@@ -92,6 +92,7 @@
     <string name="access_settings_kind">配置类型</string>
     <string name="access_back">返回</string>
     <string name="access_unavailable">不可用</string>
+    <string name="access_quota_exhausted">本工作区的流量额度已用完，当前周期重置后将恢复访问。</string>
     <string name="access_activate">启用</string>
     <string name="access_directory_sign_in">登录 WhaleRein Cloud</string>
     <string name="access_directory_sign_in_body">登录后即可加载此设备的 Host 目录。</string>

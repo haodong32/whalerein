@@ -199,6 +199,16 @@ mod tests {
             decide(DirectoryAnswer::Denied("session_revoked".into()), 8),
             RecoveryDecision::Stop(reason) if reason == "session_revoked"
         ));
+        let mut disabled = route(8, "denied", "fresh");
+        disabled.reason = "host_disabled".into();
+        assert!(matches!(
+            decide(DirectoryAnswer::Unchanged(disabled), 8),
+            RecoveryDecision::Stop(reason) if reason == "host_disabled"
+        ));
+        assert_eq!(
+            decide(DirectoryAnswer::Unchanged(route(8, "closed", "fresh")), 8),
+            RecoveryDecision::Backoff
+        );
     }
 
     #[test]

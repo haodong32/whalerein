@@ -316,7 +316,7 @@ func (s *Stager) CheckPayload(ctx context.Context, reference *whalereinv1.Payloa
 	if !s.Enabled() || s.store == nil {
 		return payload.ErrDisabled
 	}
-	if reference == nil || objectIDPattern.MatchString(reference.GetObjectId()) == false {
+	if reference == nil || !objectIDPattern.MatchString(reference.GetObjectId()) {
 		return payload.ErrInvalid
 	}
 	if reference.GetOwnerNodeId() == "" || reference.GetOwnerNodeId() != s.owner() {

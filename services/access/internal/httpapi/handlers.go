@@ -16,7 +16,6 @@ import (
 
 	whalereinv1 "github.com/whalerein/whalerein/proto/v1/bindings/go"
 	"github.com/whalerein/whalerein/services/access/internal/auth"
-	"github.com/whalerein/whalerein/services/access/internal/control"
 	"github.com/whalerein/whalerein/services/access/internal/diagnostics"
 	"github.com/whalerein/whalerein/services/access/internal/pairing"
 	"github.com/whalerein/whalerein/services/access/internal/policy"
@@ -193,7 +192,7 @@ func (s *Server) handleHosts(w http.ResponseWriter, r *http.Request, _ map[strin
 			AgentCount:              view.AgentCount,
 			ConnectedClients:        view.ConnectedClients,
 			SummaryObservedAtUnixMs: view.SummaryObservedAtUnixMs,
-			SummaryStale:            routeproof.Stale(time.UnixMilli(view.SummaryObservedAtUnixMs), time.Now(), control.DefaultInterval),
+			SummaryStale:            routeproof.Stale(time.UnixMilli(view.SummaryObservedAtUnixMs), time.Now(), routeproof.DefaultHeartbeat),
 		})
 	}
 	// The wire message has no page fields, so the response stays bounded and
@@ -276,6 +275,9 @@ func (s *Server) handleSubmit(w http.ResponseWriter, r *http.Request, params map
 		s.writeError(w, r, err)
 		return
 	}
+	if s.denyRelayQuota(w, r, identity.DeviceID, hostID) {
+		return
+	}
 	var request whalereinv1.HostRequest
 	if err := decodeBoundedProto(w, r, s.deps.MaxBodyBytes, &request); err != nil {
 		s.writeError(w, r, err)
@@ -331,6 +333,9 @@ func (s *Server) handleGetRequest(w http.ResponseWriter, r *http.Request, params
 		s.writeError(w, r, auth.ErrBadRequest)
 		return
 	}
+	if s.denyRelayQuota(w, r, identity.DeviceID, "") {
+		return
+	}
 	// One durable decision authorizes ownership, the active grant revisions and
 	// the result bound. No second authorization call can race a revocation
 	// between the decision and the response write.
@@ -352,6 +357,9 @@ func (s *Server) handleHeartbeat(w http.ResponseWriter, r *http.Request, params 
 	requestID := params["request_id"]
 	if !validResourceID(requestID) {
 		s.writeError(w, r, auth.ErrBadRequest)
+		return
+	}
+	if s.denyRelayQuota(w, r, identity.DeviceID, "") {
 		return
 	}
 	hostID, err := s.deps.Requests.HostForRequest(r.Context(), identity.DeviceID, requestID)
@@ -425,6 +433,9 @@ func (s *Server) handleHostAuthority(w http.ResponseWriter, r *http.Request, par
 		s.writeError(w, r, err)
 		return
 	}
+	if s.denyRelayQuota(w, r, identity.DeviceID, hostID) {
+		return
+	}
 	w.Header().Set("Cache-Control", "no-store")
 	w.WriteHeader(http.StatusNoContent)
 }
@@ -454,7 +465,14 @@ func (s *Server) requireDevice(r *http.Request) (auth.Identity, error) {
 	if err != nil {
 		return auth.Identity{}, err
 	}
-	return s.deps.Auth.AuthenticateDeviceToken(r.Context(), token)
+	identity, err := s.deps.Auth.AuthenticateDeviceToken(r.Context(), token)
+	if err != nil {
+		return auth.Identity{}, err
+	}
+	// One authentication per request: the metering middleware reuses this
+	// identity instead of re-parsing the bearer token.
+	recordDeviceIdentity(r.Context(), identity)
+	return identity, nil
 }
 
 func bearerToken(r *http.Request) (string, error) {

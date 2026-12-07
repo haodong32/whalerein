@@ -26,7 +26,6 @@ type hookStore struct {
 	readyHook        func(context.Context, string, time.Time) (store.ExternalEnrollment, bool, error)
 	markEnforcedHook func(context.Context, string, time.Time) error
 	nonceHook        func(context.Context, []byte, string, time.Time) (bool, error)
-	nextRevisionHook func(context.Context, string) (string, error)
 }
 
 func (h *hookStore) Enrollment(ctx context.Context, hostID string) (store.ExternalEnrollment, error) {

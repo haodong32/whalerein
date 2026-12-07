@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/base64"
+	"encoding/json"
 	"errors"
 	"io"
 	"net/http"
@@ -415,6 +416,49 @@ func TestRelayWrongOwnerHeaderAndReason(t *testing.T) {
 	}
 }
 
+func TestRelayObjectQuotaRefusalCarriesMeterAndResetTime(t *testing.T) {
+	resetAt := time.Date(2030, 1, 2, 3, 4, 5, 0, time.UTC)
+	cases := []struct {
+		name string
+		set  func(*fakeRelay)
+		do   func(*apiFixture) *httptest.ResponseRecorder
+	}{
+		{
+			name: "reserve",
+			set:  func(f *fakeRelay) { f.reserveErr = &relay.ObjectQuotaError{ResetAt: resetAt} },
+			do: func(f *apiFixture) *httptest.ResponseRecorder {
+				return doRequest(t, f.server.PublicHandler(), http.MethodPost, "/v1/relay/objects", relayReserveBody(relay.Epoch), nil)
+			},
+		},
+		{
+			name: "plan",
+			set:  func(f *fakeRelay) { f.fetchErr = &relay.ObjectQuotaError{ResetAt: resetAt} },
+			do: func(f *apiFixture) *httptest.ResponseRecorder {
+				return doRequest(t, f.server.PublicHandler(), http.MethodGet,
+					"/v1/relay/objects/"+relayTestObjectID, nil, map[string]string{RelayEpochHeader: "6"})
+			},
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			f, fake := newRelayFixture(t)
+			tc.set(fake)
+			recorder := tc.do(f)
+			if recorder.Code != http.StatusTooManyRequests {
+				t.Fatalf("status = %d body=%s", recorder.Code, recorder.Body.String())
+			}
+			var response quotaExhaustedResponse
+			if err := json.Unmarshal(recorder.Body.Bytes(), &response); err != nil {
+				t.Fatalf("body = %s: %v", recorder.Body.String(), err)
+			}
+			if response.Code != quotaExhaustedCode || response.Reason != quotaExhaustedCode ||
+				response.Meter != "object" || response.ResetAt != "2030-01-02T03:04:05Z" {
+				t.Fatalf("quota response = %+v", response)
+			}
+		})
+	}
+}
+
 func TestRelayErrorMappingAndDisabledCapability(t *testing.T) {
 	cases := []struct {
 		name   string
@@ -440,6 +484,7 @@ func TestRelayErrorMappingAndDisabledCapability(t *testing.T) {
 		{"contract mismatch", relay.ErrContractMismatch, http.StatusConflict, whalereinv1.ErrorCode_conflict, "contract_mismatch"},
 		{"provider unavailable", relay.ErrProviderUnavailable, http.StatusServiceUnavailable, whalereinv1.ErrorCode_unavailable, "provider_unavailable"},
 		{"pending verification", relay.ErrPendingVerification, http.StatusServiceUnavailable, whalereinv1.ErrorCode_unavailable, "verification_pending"},
+		{"too many in-flight", relay.ErrTooManyInflightObjects, http.StatusTooManyRequests, whalereinv1.ErrorCode_rate_limited, "too_many_inflight_objects"},
 	}
 	for _, test := range cases {
 		t.Run(test.name, func(t *testing.T) {

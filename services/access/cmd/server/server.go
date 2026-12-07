@@ -21,11 +21,11 @@ import (
 
 	whalereinv1 "github.com/whalerein/whalerein/proto/v1/bindings/go"
 	"github.com/whalerein/whalerein/services/access/internal/config"
-	"github.com/whalerein/whalerein/services/access/internal/control"
 	"github.com/whalerein/whalerein/services/access/internal/diagnostics"
 	"github.com/whalerein/whalerein/services/access/internal/external"
 	"github.com/whalerein/whalerein/services/access/internal/httpapi"
 	"github.com/whalerein/whalerein/services/access/internal/line"
+	"github.com/whalerein/whalerein/services/access/internal/meter"
 	latencyobs "github.com/whalerein/whalerein/services/access/internal/observation"
 	"github.com/whalerein/whalerein/services/access/internal/pairing"
 	"github.com/whalerein/whalerein/services/access/internal/query"
@@ -33,6 +33,9 @@ import (
 	"github.com/whalerein/whalerein/services/access/internal/requests"
 	"github.com/whalerein/whalerein/services/access/internal/route"
 	"github.com/whalerein/whalerein/services/access/internal/selfstatus"
+	accesssync "github.com/whalerein/whalerein/services/access/internal/sync"
+	"github.com/whalerein/whalerein/services/access/internal/syncquery"
+	"github.com/whalerein/whalerein/services/access/internal/syncwrite"
 	"github.com/whalerein/whalerein/services/access/pkg/identity"
 )
 
@@ -129,22 +132,28 @@ func runServerWithStore(ctx context.Context, cfg config.Config, logger *slog.Log
 	}
 	metrics.RegisterBusinessMetrics(releaseVersion, ring, presence.ServingCounts)
 	load := newMachineLoad()
+	snapshot := nodeSnapshot(readiness, presence.ServingCounts, load, releaseVersion)
 
-	// The control client owns no local authority. It only reports metadata
-	// after the local schema exists, so its sequence is durable across a
-	// normal process restart.
-	var controlClient *control.Client
-	if cfg.External.ControlURL != "" {
-		controlClient, err = control.NewWithSequence(control.Config{
-			BaseURL: cfg.External.ControlURL, Token: cfg.External.NodeToken,
-			NodeID: cfg.External.NodeID, Incarnation: cfg.External.Incarnation,
-			RegionID: cfg.External.Region, HTTPSURL: cfg.PublicURL,
-			MQTTURL: cfg.External.MQTTURL, Capacity: uint32(cfg.External.NodeCapacity),
-			Snapshot:  nodeSnapshot(readiness, presence.ServingCounts, load, releaseVersion),
-			OnSuccess: func(at time.Time) { metrics.ControlLastSuccess.Set(float64(at.Unix())) },
-		}, logger, db.NextNodeSequence)
+	nicReader := meter.NewNICReader(cfg.External.Meter.NICInterface)
+	healthProvider := func(ctx context.Context) accesssync.Health {
+		ready, hosts, _ := snapshot(ctx)
+		counters := nicReader.Read()
+		return accesssync.Health{
+			Ready: ready, Capacity: uint32(cfg.External.NodeCapacity), HostCount: hosts,
+			BootID: counters.BootID, NICInterface: cfg.External.Meter.NICInterface,
+			NICScope:   cfg.External.Meter.NICScope,
+			NICTxBytes: counters.TxBytes, NICRxBytes: counters.RxBytes,
+		}
+	}
+	syncClient, err := accesssync.NewFromConfig(cfg, releaseVersion, db, logger, func(at time.Time) { metrics.ControlLastSuccess.Set(float64(at.Unix())) }, healthProvider)
+	if err != nil {
+		return fmt.Errorf("node sync client: %w", err)
+	}
+	var usageMeter *meter.Meter
+	if syncClient != nil && cfg.External.Meter.Enabled {
+		usageMeter, err = meter.New(meter.Config{}, db, syncClient, metrics, logger)
 		if err != nil {
-			return fmt.Errorf("central node client: %w", err)
+			return fmt.Errorf("usage meter: %w", err)
 		}
 	}
 
@@ -180,6 +189,23 @@ func runServerWithStore(ctx context.Context, cfg config.Config, logger *slog.Log
 	})
 	if err != nil {
 		return err
+	}
+	if usageMeter != nil {
+		service.SetControlEventSink(usageMeter.Ingest)
+	}
+	var blockEnforcer *meter.Enforcer
+	if syncClient != nil {
+		blockEnforcer, err = meter.NewEnforcer(meter.EnforcerConfig{}, db, service, logger)
+		if err != nil {
+			return fmt.Errorf("workspace block enforcement: %w", err)
+		}
+		blockHandler, handlerErr := meter.NewBlockHandler(db, blockEnforcer.Notify)
+		if handlerErr != nil {
+			return fmt.Errorf("workspace block handler: %w", handlerErr)
+		}
+		if err := syncClient.RegisterCommand(meter.WorkspaceBlockKind, blockHandler); err != nil {
+			return fmt.Errorf("register workspace block handler: %w", err)
+		}
 	}
 
 	admissionService, err := admission.New(admission.Dependencies{
@@ -248,13 +274,20 @@ func runServerWithStore(ctx context.Context, cfg config.Config, logger *slog.Log
 		return err
 	}
 
+	var relayMeter relay.TrafficMeter
+	if usageMeter != nil {
+		relayMeter = usageMeter
+	}
 	relayService, err := relay.New(relay.Dependencies{
 		Auth:        authService,
 		Store:       db,
 		Payloads:    storage.payloads,
 		Backend:     storage.backend,
+		Quota:       db,
+		Meter:       relayMeter,
 		Metrics:     metrics,
 		Observation: sink,
+		Logger:      logger,
 		Config: relay.Config{
 			Enabled:          storageEnabled,
 			Backend:          cfg.Storage.Backend,
@@ -271,6 +304,7 @@ func runServerWithStore(ctx context.Context, cfg config.Config, logger *slog.Log
 			FenceRatePerSecond:  cfg.Storage.FenceRatePerSecond,
 			FenceBurst:          cfg.Storage.FenceBurst,
 			FenceMaxPerHost:     cfg.Storage.FenceMaxPerHost,
+			MaxInflightObjects:  cfg.External.Meter.MaxInflightObjects,
 		},
 	})
 	if err != nil {
@@ -388,6 +422,9 @@ func runServerWithStore(ctx context.Context, cfg config.Config, logger *slog.Log
 	// rotation. The write probe is a no-op transaction that proves writability.
 	readiness.Add("database", diagnostics.DatabaseReadiness(db))
 	addReadinessChecks(readiness, service, presence, storage.readiness)
+	if blockEnforcer != nil {
+		readiness.Add("workspace_blocks", blockSetReadiness(blockEnforcer.Ready))
+	}
 
 	if cfg.Mode == "external" {
 		// Cloud mode has managed sessions and one explicit broker policy
@@ -427,12 +464,42 @@ func runServerWithStore(ctx context.Context, cfg config.Config, logger *slog.Log
 		}
 		logger.Info("external account mode enabled", "issuer", trust.Issuer, "region", trust.Region)
 	}
+	if syncClient != nil && externalService != nil {
+		queries, err := syncquery.New(syncquery.Dependencies{
+			Service:  externalService,
+			Presence: presence,
+		})
+		if err != nil {
+			return fmt.Errorf("node sync query handlers: %w", err)
+		}
+		if err := queries.Register(syncClient); err != nil {
+			return fmt.Errorf("register node sync query handlers: %w", err)
+		}
+		writes, err := syncwrite.New(syncwrite.Dependencies{
+			Service:        externalService,
+			DeviceSessions: externalService,
+		})
+		if err != nil {
+			return fmt.Errorf("node sync write handlers: %w", err)
+		}
+		if err := writes.Register(syncClient); err != nil {
+			return fmt.Errorf("register node sync write handlers: %w", err)
+		}
+	}
 
 	// HostReady is the only readiness source that advances an external
 	// enrollment. A probe principal cannot publish a Result, so it never
 	// reaches this handler, and the auth replay keeps its existing behavior.
+	var routeControl route.ControlClient
+	if syncClient != nil {
+		routeControl = &route.SyncControl{Client: syncClient}
+	}
+	var authorityIssuer authority.AuthorityIssuer
+	if syncClient != nil {
+		authorityIssuer = &authority.SyncIssuer{Client: syncClient}
+	}
 	routeService = &route.Service{
-		Enrollments: db, Control: controlClient,
+		Enrollments: db, Control: routeControl,
 		NodeID: cfg.External.NodeID, Incarnation: cfg.External.Incarnation,
 		Observe: func(operation string, ok bool) { observeRoute(metrics, operation, ok) },
 		Pending: db, Summary: db.SetHostSummary,
@@ -473,7 +540,6 @@ func runServerWithStore(ctx context.Context, cfg config.Config, logger *slog.Log
 		SeparateMetrics:          metricsAddr != "",
 		SessionAuthorityRevision: cfg.External.SessionAuthorityRevision,
 		RequireDeviceSession:     cfg.Mode == "external" && cfg.External.RequireDeviceSession,
-		HostPresence:             presence,
 		Auth:                     authService,
 		Pairing:                  pairingService,
 		Requests:                 requestService,
@@ -495,6 +561,12 @@ func runServerWithStore(ctx context.Context, cfg config.Config, logger *slog.Log
 	// documented 501 into a nil-pointer panic.
 	if externalService != nil {
 		dependencies.External = externalService
+	}
+	if blockEnforcer != nil {
+		dependencies.Quota = blockEnforcer
+	}
+	if usageMeter != nil {
+		dependencies.Meter = usageMeter
 	}
 	api, err := httpapi.New(dependencies)
 	if err != nil {
@@ -553,7 +625,15 @@ func runServerWithStore(ctx context.Context, cfg config.Config, logger *slog.Log
 		},
 		func(runCtx context.Context) {
 			var background sync.WaitGroup
-			background.Go(func() { runControlReporter(runCtx, controlClient) })
+			if syncClient != nil {
+				background.Go(func() { _ = syncClient.Run(runCtx) })
+			}
+			if usageMeter != nil {
+				background.Go(func() { _ = usageMeter.Run(runCtx) })
+			}
+			if blockEnforcer != nil {
+				background.Go(func() { _ = blockEnforcer.Run(runCtx) })
+			}
 			background.Go(func() { routeService.ReconcileLoop(runCtx, 10*time.Second) })
 			var publisher authority.Publisher
 			if externalService != nil {
@@ -563,7 +643,7 @@ func runServerWithStore(ctx context.Context, cfg config.Config, logger *slog.Log
 				})
 			}
 			background.Go(func() {
-				runAuthorityWorker(runCtx, controlClient, db, routeService, publisher, authorityPublications, cfg, logger)
+				runAuthorityWorker(runCtx, authorityIssuer, db, routeService, publisher, authorityPublications, cfg, logger)
 			})
 			if storageEnabled {
 				background.Go(func() {

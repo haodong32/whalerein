@@ -23,8 +23,6 @@ const (
 // Topic grammar shared with the wire contract.
 const (
 	topicRoot = "whalerein/v1/h/"
-
-	controlPrefix = "$CONTROL/whalerein/v1"
 )
 
 // Entry is one local ACL decision for the connection.

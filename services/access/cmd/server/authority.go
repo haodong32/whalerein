@@ -13,7 +13,6 @@ import (
 
 	whalereinv1 "github.com/whalerein/whalerein/proto/v1/bindings/go"
 	"github.com/whalerein/whalerein/services/access/internal/config"
-	"github.com/whalerein/whalerein/services/access/internal/control"
 	"github.com/whalerein/whalerein/services/access/internal/diagnostics"
 	"github.com/whalerein/whalerein/services/access/internal/external"
 	"github.com/whalerein/whalerein/services/access/internal/route"
@@ -54,7 +53,7 @@ func authorityPublicKey(trust external.Trust) []byte {
 	return trust.Keys[0].PublicKey
 }
 
-func runAuthorityWorker(ctx context.Context, client *control.Client, db *store.Store,
+func runAuthorityWorker(ctx context.Context, client authority.AuthorityIssuer, db *store.Store,
 	routes *route.Service, publisher authority.Publisher, publications *authority.Tracker,
 	cfg config.Config, logger *slog.Logger) {
 	if client == nil || cfg.External.SessionEnvironment == "" {
@@ -124,10 +123,13 @@ func processHostReady(ctx context.Context, hostID string, ready *whalereinv1.Hos
 	return errors.Join(revocationErr, enrollmentErr, routeErr)
 }
 
-// runControlReporter reports the node heartbeat until cancellation.
-func runControlReporter(ctx context.Context, client *control.Client) {
-	if client == nil {
-		return
+// blockSetReadiness reports readiness until the block enforcement worker has
+// completed its first reconcile.
+func blockSetReadiness(ready func() bool) func(context.Context) error {
+	return func(context.Context) error {
+		if !ready() {
+			return errors.New("workspace block set is not reconciled")
+		}
+		return nil
 	}
-	client.Run(ctx, control.DefaultInterval)
 }

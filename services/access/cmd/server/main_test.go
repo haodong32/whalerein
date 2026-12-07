@@ -11,7 +11,6 @@ import (
 	"io"
 
 	"net"
-	"net/http"
 
 	"os"
 	"path/filepath"
@@ -23,11 +22,10 @@ import (
 	"time"
 
 	whalereinv1 "github.com/whalerein/whalerein/proto/v1/bindings/go"
+	"github.com/whalerein/whalerein/services/access/internal/authority"
 	"github.com/whalerein/whalerein/services/access/internal/config"
-	"github.com/whalerein/whalerein/services/access/internal/control"
 	"github.com/whalerein/whalerein/services/access/internal/diagnostics"
 	"github.com/whalerein/whalerein/services/access/internal/external"
-	"github.com/whalerein/whalerein/services/access/internal/httpapi"
 	"github.com/whalerein/whalerein/services/access/internal/route"
 	"github.com/whalerein/whalerein/services/access/internal/store"
 )
@@ -212,49 +210,6 @@ func (b *safeBuffer) String() string {
 	return b.buf.String()
 }
 
-func waitFor(t *testing.T, timeout time.Duration, condition func() bool) error {
-	t.Helper()
-	deadline := time.Now().Add(timeout)
-	for time.Now().Before(deadline) {
-		if condition() {
-			return nil
-		}
-		time.Sleep(20 * time.Millisecond)
-	}
-	return fmt.Errorf("condition not met within %s", timeout)
-}
-
-func postInternal(t *testing.T, url, body, token string) *http.Response {
-	t.Helper()
-	request, err := http.NewRequest(http.MethodPost, url, strings.NewReader(body))
-	if err != nil {
-		t.Fatal(err)
-	}
-	request.Header.Set("Content-Type", "application/x-www-form-urlencoded")
-	request.Header.Set(httpapi.InternalHeader, token)
-	response, err := http.DefaultClient.Do(request)
-	if err != nil {
-		t.Fatal(err)
-	}
-	return response
-}
-
-func readBody(t *testing.T, response *http.Response) string {
-	t.Helper()
-	if response == nil {
-		return ""
-	}
-	data, _ := ioReadAll(response.Body)
-	_ = response.Body.Close()
-	return data
-}
-
-func ioReadAll(reader interface{ Read([]byte) (int, error) }) (string, error) {
-	var buffer bytes.Buffer
-	_, err := buffer.ReadFrom(reader)
-	return buffer.String(), err
-}
-
 func TestEntrypointPrintsVersionWithoutStartingServer(t *testing.T) {
 	oldArgs := os.Args
 	oldStdout := os.Stdout
@@ -379,13 +334,13 @@ func TestRunReportsObservationOutletFailure(t *testing.T) {
 	}
 }
 
-func TestRunServerReportsCentralControlConfiguration(t *testing.T) {
+func TestRunServerReportsSyncChannelConfiguration(t *testing.T) {
 	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
 	missing := config.Config{}
 	missing.External.ControlURL = "https://central.example"
 	missing.DatabasePath = "/"
 	if err := runServerWithStore(context.Background(), missing, logger, defaultStartupStoreOps()); err == nil || !strings.Contains(err.Error(), "open store") {
-		t.Fatalf("incomplete control config error = %v", err)
+		t.Fatalf("incomplete sync config error = %v", err)
 	}
 	complete := config.Config{}
 	complete.External.ControlURL = "https://central.example"
@@ -394,25 +349,16 @@ func TestRunServerReportsCentralControlConfiguration(t *testing.T) {
 	complete.External.Incarnation = "inc-1"
 	complete.DatabasePath = filepath.Join(t.TempDir(), "access.db")
 	if err := runServerWithStore(context.Background(), complete, logger, defaultStartupStoreOps()); err == nil || !strings.Contains(err.Error(), "configure broker") {
-		t.Fatalf("control client startup error = %v", err)
+		t.Fatalf("sync startup error = %v", err)
 	}
+	// A missing credential disables the sync channel instead of failing
+	// startup; there is no separate control client to validate.
 	invalid := complete
 	invalid.External.NodeToken = ""
 	invalid.DatabasePath = filepath.Join(t.TempDir(), "access.db")
-	if err := runServerWithStore(context.Background(), invalid, logger, defaultStartupStoreOps()); err == nil || !strings.Contains(err.Error(), "central node client") {
-		t.Fatalf("control client validation error = %v", err)
+	if err := runServerWithStore(context.Background(), invalid, logger, defaultStartupStoreOps()); err == nil || !strings.Contains(err.Error(), "configure broker") {
+		t.Fatalf("disabled sync startup error = %v", err)
 	}
-}
-
-func TestRunControlReporterStopsWithContext(t *testing.T) {
-	client, err := control.New(control.Config{BaseURL: "http://127.0.0.1:1", Token: "t", NodeID: "n", Incarnation: "i"}, nil)
-	if err != nil {
-		t.Fatal(err)
-	}
-	ctx, cancel := context.WithCancel(context.Background())
-	cancel()
-	runControlReporter(ctx, client)
-	runControlReporter(ctx, nil)
 }
 
 func TestProcessHostReadyClosingDoesNotAdvanceEnrollment(t *testing.T) {
@@ -548,10 +494,10 @@ func TestRunAuthorityWorkerRequiresCompleteConfiguration(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
 	runAuthorityWorker(ctx, nil, nil, nil, nil, nil, config.Config{}, nil)
-	runAuthorityWorker(ctx, &control.Client{}, nil, nil, nil, nil, config.Config{}, nil)
+	runAuthorityWorker(ctx, &authority.SyncIssuer{}, nil, nil, nil, nil, config.Config{}, nil)
 	cfg := config.Config{}
 	cfg.External.SessionEnvironment = "production"
-	runAuthorityWorker(ctx, &control.Client{}, nil, nil, nil, nil, cfg, nil)
+	runAuthorityWorker(ctx, &authority.SyncIssuer{}, nil, nil, nil, nil, cfg, nil)
 }
 
 func TestAuthorityPublicKeyAcceptsEmptyAndConfiguredTrust(t *testing.T) {
