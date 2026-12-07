@@ -2707,8 +2707,12 @@ func (x *OperationStatus) GetCredentialOperationId() string {
 type HostClients struct {
 	state              protoimpl.MessageState `protogen:"open.v1"`
 	ObservingDeviceIds []string               `protobuf:"bytes,1,rep,name=observing_device_ids,json=observingDeviceIds,proto3" json:"observing_device_ids,omitempty"`
-	unknownFields      protoimpl.UnknownFields
-	sizeCache          protoimpl.SizeCache
+	// known | unavailable, matching the Host client observation.
+	Presence string `protobuf:"bytes,2,opt,name=presence,proto3" json:"presence,omitempty"`
+	// Per-device observation; absent entries mean not observed as connected.
+	Connected     map[string]bool `protobuf:"bytes,3,rep,name=connected,proto3" json:"connected,omitempty" protobuf_key:"bytes,1,opt,name=key" protobuf_val:"varint,2,opt,name=value"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
 }
 
 func (x *HostClients) Reset() {
@@ -2744,6 +2748,20 @@ func (*HostClients) Descriptor() ([]byte, []int) {
 func (x *HostClients) GetObservingDeviceIds() []string {
 	if x != nil {
 		return x.ObservingDeviceIds
+	}
+	return nil
+}
+
+func (x *HostClients) GetPresence() string {
+	if x != nil {
+		return x.Presence
+	}
+	return ""
+}
+
+func (x *HostClients) GetConnected() map[string]bool {
+	if x != nil {
+		return x.Connected
 	}
 	return nil
 }
@@ -3092,9 +3110,14 @@ const file_control_proto_rawDesc = "" +
 	"\x12updated_at_unix_ms\x18\f \x01(\x03R\x0fupdatedAtUnixMs\x123\n" +
 	"\x15credential_generation\x18\r \x01(\x04R\x14credentialGeneration\x12+\n" +
 	"\x11credential_issued\x18\x0e \x01(\bR\x10credentialIssued\x126\n" +
-	"\x17credential_operation_id\x18\x0f \x01(\tR\x15credentialOperationId\"?\n" +
+	"\x17credential_operation_id\x18\x0f \x01(\tR\x15credentialOperationId\"\xe1\x01\n" +
 	"\vHostClients\x120\n" +
-	"\x14observing_device_ids\x18\x01 \x03(\tR\x12observingDeviceIds\"\xa1\x02\n" +
+	"\x14observing_device_ids\x18\x01 \x03(\tR\x12observingDeviceIds\x12\x1a\n" +
+	"\bpresence\x18\x02 \x01(\tR\bpresence\x12F\n" +
+	"\tconnected\x18\x03 \x03(\v2(.whalerein.v1.HostClients.ConnectedEntryR\tconnected\x1a<\n" +
+	"\x0eConnectedEntry\x12\x10\n" +
+	"\x03key\x18\x01 \x01(\tR\x03key\x12\x14\n" +
+	"\x05value\x18\x02 \x01(\bR\x05value:\x028\x01\"\xa1\x02\n" +
 	"\fSessionProof\x12\x1d\n" +
 	"\n" +
 	"session_id\x18\x01 \x01(\tR\tsessionId\x12\x17\n" +
@@ -3148,7 +3171,7 @@ func file_control_proto_rawDescGZIP() []byte {
 }
 
 var file_control_proto_enumTypes = make([]protoimpl.EnumInfo, 5)
-var file_control_proto_msgTypes = make([]protoimpl.MessageInfo, 25)
+var file_control_proto_msgTypes = make([]protoimpl.MessageInfo, 26)
 var file_control_proto_goTypes = []any{
 	(RouteState)(0),                  // 0: whalerein.v1.RouteState
 	(RouteOutcome)(0),                // 1: whalerein.v1.RouteOutcome
@@ -3180,32 +3203,34 @@ var file_control_proto_goTypes = []any{
 	(*OperationStatus)(nil),          // 27: whalerein.v1.OperationStatus
 	(*HostClients)(nil),              // 28: whalerein.v1.HostClients
 	(*SessionProof)(nil),             // 29: whalerein.v1.SessionProof
-	(ErrorCode)(0),                   // 30: whalerein.v1.ErrorCode
+	nil,                              // 30: whalerein.v1.HostClients.ConnectedEntry
+	(ErrorCode)(0),                   // 31: whalerein.v1.ErrorCode
 }
 var file_control_proto_depIdxs = []int32{
 	0,  // 0: whalerein.v1.HostRoute.state:type_name -> whalerein.v1.RouteState
 	1,  // 1: whalerein.v1.HostRouteAttachReceipt.outcome:type_name -> whalerein.v1.RouteOutcome
 	9,  // 2: whalerein.v1.HostRouteAttachReceipt.route:type_name -> whalerein.v1.HostRoute
-	30, // 3: whalerein.v1.HostRouteAttachReceipt.error_code:type_name -> whalerein.v1.ErrorCode
+	31, // 3: whalerein.v1.HostRouteAttachReceipt.error_code:type_name -> whalerein.v1.ErrorCode
 	1,  // 4: whalerein.v1.HostRouteCloseReceipt.outcome:type_name -> whalerein.v1.RouteOutcome
 	9,  // 5: whalerein.v1.HostRouteCloseReceipt.route:type_name -> whalerein.v1.HostRoute
-	30, // 6: whalerein.v1.HostRouteCloseReceipt.error_code:type_name -> whalerein.v1.ErrorCode
+	31, // 6: whalerein.v1.HostRouteCloseReceipt.error_code:type_name -> whalerein.v1.ErrorCode
 	9,  // 7: whalerein.v1.NodeInventory.routes:type_name -> whalerein.v1.HostRoute
 	9,  // 8: whalerein.v1.NodeInventoryAck.routes:type_name -> whalerein.v1.HostRoute
 	9,  // 9: whalerein.v1.RouteDiscovery.route:type_name -> whalerein.v1.HostRoute
 	17, // 10: whalerein.v1.AuthorityRenewalResponse.authority:type_name -> whalerein.v1.ScopedAuthority
-	30, // 11: whalerein.v1.AuthorityRenewalResponse.error_code:type_name -> whalerein.v1.ErrorCode
+	31, // 11: whalerein.v1.AuthorityRenewalResponse.error_code:type_name -> whalerein.v1.ErrorCode
 	2,  // 12: whalerein.v1.RevocationStatus.state:type_name -> whalerein.v1.RevocationState
 	22, // 13: whalerein.v1.HostEnrollmentRequest.authorization:type_name -> whalerein.v1.ExternalAuthorization
 	3,  // 14: whalerein.v1.HostEnrollmentStatus.state:type_name -> whalerein.v1.EnrollmentState
 	25, // 15: whalerein.v1.HostEnrollmentResponse.status:type_name -> whalerein.v1.HostEnrollmentStatus
 	24, // 16: whalerein.v1.HostEnrollmentResponse.credential:type_name -> whalerein.v1.HostCredential
 	4,  // 17: whalerein.v1.OperationStatus.state:type_name -> whalerein.v1.OperationState
-	18, // [18:18] is the sub-list for method output_type
-	18, // [18:18] is the sub-list for method input_type
-	18, // [18:18] is the sub-list for extension type_name
-	18, // [18:18] is the sub-list for extension extendee
-	0,  // [0:18] is the sub-list for field type_name
+	30, // 18: whalerein.v1.HostClients.connected:type_name -> whalerein.v1.HostClients.ConnectedEntry
+	19, // [19:19] is the sub-list for method output_type
+	19, // [19:19] is the sub-list for method input_type
+	19, // [19:19] is the sub-list for extension type_name
+	19, // [19:19] is the sub-list for extension extendee
+	0,  // [0:19] is the sub-list for field type_name
 }
 
 func init() { file_control_proto_init() }
@@ -3220,7 +3245,7 @@ func file_control_proto_init() {
 			GoPackagePath: reflect.TypeOf(x{}).PkgPath(),
 			RawDescriptor: unsafe.Slice(unsafe.StringData(file_control_proto_rawDesc), len(file_control_proto_rawDesc)),
 			NumEnums:      5,
-			NumMessages:   25,
+			NumMessages:   26,
 			NumExtensions: 0,
 			NumServices:   0,
 		},

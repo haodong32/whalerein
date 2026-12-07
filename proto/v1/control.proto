@@ -391,6 +391,10 @@ message OperationStatus {
 // Host -> Access result of REQUEST_KIND_HOST_CLIENTS. No Session content or IDs.
 message HostClients {
   repeated string observing_device_ids = 1;
+  // known | unavailable, matching the Host client observation.
+  string presence = 2;
+  // Per-device observation; absent entries mean not observed as connected.
+  map<string, bool> connected = 3;
 }
 
 

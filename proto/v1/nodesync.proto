@@ -312,6 +312,12 @@ message EnrollmentStatusResult {
   string removal_operation_id = 7;
   uint64 credential_generation = 8;
   string current_credential_operation_id = 9;
+  bytes host_signing_public_key = 10;
+  bytes host_pq_public_key = 11;
+  // online | offline | unavailable, resolved by the serving node.
+  string presence = 12;
+  int64 removal_enforced_at_unix_ms = 13;
+  int32 revocation_count = 14;
 }
 
 // DeviceStatusQuery asks one node for a Device grant state.

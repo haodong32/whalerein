@@ -2270,8 +2270,14 @@ type EnrollmentStatusResult struct {
 	RemovalOperationId           string                 `protobuf:"bytes,7,opt,name=removal_operation_id,json=removalOperationId,proto3" json:"removal_operation_id,omitempty"`
 	CredentialGeneration         uint64                 `protobuf:"varint,8,opt,name=credential_generation,json=credentialGeneration,proto3" json:"credential_generation,omitempty"`
 	CurrentCredentialOperationId string                 `protobuf:"bytes,9,opt,name=current_credential_operation_id,json=currentCredentialOperationId,proto3" json:"current_credential_operation_id,omitempty"`
-	unknownFields                protoimpl.UnknownFields
-	sizeCache                    protoimpl.SizeCache
+	HostSigningPublicKey         []byte                 `protobuf:"bytes,10,opt,name=host_signing_public_key,json=hostSigningPublicKey,proto3" json:"host_signing_public_key,omitempty"`
+	HostPqPublicKey              []byte                 `protobuf:"bytes,11,opt,name=host_pq_public_key,json=hostPqPublicKey,proto3" json:"host_pq_public_key,omitempty"`
+	// online | offline | unavailable, resolved by the serving node.
+	Presence                string `protobuf:"bytes,12,opt,name=presence,proto3" json:"presence,omitempty"`
+	RemovalEnforcedAtUnixMs int64  `protobuf:"varint,13,opt,name=removal_enforced_at_unix_ms,json=removalEnforcedAtUnixMs,proto3" json:"removal_enforced_at_unix_ms,omitempty"`
+	RevocationCount         int32  `protobuf:"varint,14,opt,name=revocation_count,json=revocationCount,proto3" json:"revocation_count,omitempty"`
+	unknownFields           protoimpl.UnknownFields
+	sizeCache               protoimpl.SizeCache
 }
 
 func (x *EnrollmentStatusResult) Reset() {
@@ -2365,6 +2371,41 @@ func (x *EnrollmentStatusResult) GetCurrentCredentialOperationId() string {
 		return x.CurrentCredentialOperationId
 	}
 	return ""
+}
+
+func (x *EnrollmentStatusResult) GetHostSigningPublicKey() []byte {
+	if x != nil {
+		return x.HostSigningPublicKey
+	}
+	return nil
+}
+
+func (x *EnrollmentStatusResult) GetHostPqPublicKey() []byte {
+	if x != nil {
+		return x.HostPqPublicKey
+	}
+	return nil
+}
+
+func (x *EnrollmentStatusResult) GetPresence() string {
+	if x != nil {
+		return x.Presence
+	}
+	return ""
+}
+
+func (x *EnrollmentStatusResult) GetRemovalEnforcedAtUnixMs() int64 {
+	if x != nil {
+		return x.RemovalEnforcedAtUnixMs
+	}
+	return 0
+}
+
+func (x *EnrollmentStatusResult) GetRevocationCount() int32 {
+	if x != nil {
+		return x.RevocationCount
+	}
+	return 0
 }
 
 // DeviceStatusQuery asks one node for a Device grant state.
@@ -2724,7 +2765,7 @@ const file_nodesync_proto_rawDesc = "" +
 	"\rauthorization\x18\x04 \x01(\v2#.whalerein.v1.ExternalAuthorizationR\rauthorization\"S\n" +
 	"\x15EnrollmentStatusQuery\x12\x17\n" +
 	"\ahost_id\x18\x01 \x01(\tR\x06hostId\x12!\n" +
-	"\fworkspace_id\x18\x02 \x01(\tR\vworkspaceId\"\x91\x03\n" +
+	"\fworkspace_id\x18\x02 \x01(\tR\vworkspaceId\"\xfa\x04\n" +
 	"\x16EnrollmentStatusResult\x12\x17\n" +
 	"\ahost_id\x18\x01 \x01(\tR\x06hostId\x12!\n" +
 	"\fworkspace_id\x18\x02 \x01(\tR\vworkspaceId\x12/\n" +
@@ -2734,7 +2775,13 @@ const file_nodesync_proto_rawDesc = "" +
 	"\rremoval_state\x18\x06 \x01(\tR\fremovalState\x120\n" +
 	"\x14removal_operation_id\x18\a \x01(\tR\x12removalOperationId\x123\n" +
 	"\x15credential_generation\x18\b \x01(\x04R\x14credentialGeneration\x12E\n" +
-	"\x1fcurrent_credential_operation_id\x18\t \x01(\tR\x1ccurrentCredentialOperationId\"l\n" +
+	"\x1fcurrent_credential_operation_id\x18\t \x01(\tR\x1ccurrentCredentialOperationId\x125\n" +
+	"\x17host_signing_public_key\x18\n" +
+	" \x01(\fR\x14hostSigningPublicKey\x12+\n" +
+	"\x12host_pq_public_key\x18\v \x01(\fR\x0fhostPqPublicKey\x12\x1a\n" +
+	"\bpresence\x18\f \x01(\tR\bpresence\x12<\n" +
+	"\x1bremoval_enforced_at_unix_ms\x18\r \x01(\x03R\x17removalEnforcedAtUnixMs\x12)\n" +
+	"\x10revocation_count\x18\x0e \x01(\x05R\x0frevocationCount\"l\n" +
 	"\x11DeviceStatusQuery\x12!\n" +
 	"\fworkspace_id\x18\x01 \x01(\tR\vworkspaceId\x12\x17\n" +
 	"\ahost_id\x18\x02 \x01(\tR\x06hostId\x12\x1b\n" +
