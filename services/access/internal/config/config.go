@@ -99,6 +99,25 @@ type ExternalConfig struct {
 	NodeToken    string `yaml:"node_token"`
 	Incarnation  string `yaml:"incarnation"`
 	NodeCapacity int    `yaml:"node_capacity"`
+
+	// Sync configures the durable node sync channel. It is enabled by default
+	// when a control URL and node token are configured.
+	Sync ExternalSyncConfig `yaml:"sync"`
+}
+
+// ExternalSyncConfig bounds the node-initiated sync channel.
+//
+// Hold is the requested long-poll duration; Cloud may cap it with a hint, and
+// the client halves it after repeated proxy timeouts. ReportInterval is the
+// usage-report cadence that Cloud hints may tighten. RequestTimeout bounds one
+// push request and the hold's response wait; PushTimeout bounds a push that
+// must not park.
+type ExternalSyncConfig struct {
+	Enabled        bool     `yaml:"enabled"`
+	Hold           Duration `yaml:"hold"`
+	ReportInterval Duration `yaml:"report_interval"`
+	RequestTimeout Duration `yaml:"request_timeout"`
+	PushTimeout    Duration `yaml:"push_timeout"`
 }
 
 // ExternalVerificationKey is one pinned issuer key with its validity window.
@@ -337,6 +356,17 @@ const (
 // MaxS3PresignTTL bounds how long an issued part or read URL can stay valid.
 const MaxS3PresignTTL = 7 * 24 * time.Hour
 
+// Node sync channel defaults and bounds. The hold stays below common CDN
+// origin idle timeouts; the bounds keep a misconfiguration from parking a node
+// forever or from hammering Cloud.
+const (
+	DefaultSyncHold           = 20 * time.Second
+	MaxSyncHold               = 60 * time.Second
+	DefaultSyncReportInterval = 60 * time.Second
+	DefaultSyncRequestTimeout = 10 * time.Second
+	DefaultSyncPushTimeout    = 5 * time.Second
+)
+
 // Relay clock-skew budgets. A retention shorter than a transfer window plus a
 // minute cannot distinguish a slow transfer from an expired object, and a
 // retained object must outlive the whole Host signature acceptance window.
@@ -450,6 +480,15 @@ func Default() Config {
 		Transport: TransportConfig{Profile: whalereinv1.DefaultTransportProfile},
 		Protocol:  ProtocolConfig{Version: MinSupportedProtocolVersion},
 		Log:       LogConfig{Level: "info"},
+		External: ExternalConfig{
+			Sync: ExternalSyncConfig{
+				Enabled:        true,
+				Hold:           Duration(DefaultSyncHold),
+				ReportInterval: Duration(DefaultSyncReportInterval),
+				RequestTimeout: Duration(DefaultSyncRequestTimeout),
+				PushTimeout:    Duration(DefaultSyncPushTimeout),
+			},
+		},
 	}
 }
 
@@ -587,6 +626,27 @@ func (c Config) validateExternal() []string {
 			problems = append(problems, label+".not_before must precede not_after")
 		}
 	}
+	sync := c.External.Sync
+	if sync.Hold == 0 && sync.ReportInterval == 0 && sync.RequestTimeout == 0 && sync.PushTimeout == 0 {
+		// A Config built directly from Go rather than Parse may omit the whole
+		// section. Treat it as the documented defaults instead of refusing an
+		// otherwise complete configuration.
+		sync = Default().External.Sync
+	}
+	if sync.Hold <= 0 {
+		problems = append(problems, "external.sync.hold must be positive")
+	} else if sync.Hold.D() > MaxSyncHold {
+		problems = append(problems, "external.sync.hold must not exceed 60s")
+	}
+	if sync.ReportInterval <= 0 {
+		problems = append(problems, "external.sync.report_interval must be positive")
+	}
+	if sync.RequestTimeout <= 0 {
+		problems = append(problems, "external.sync.request_timeout must be positive")
+	}
+	if sync.PushTimeout <= 0 {
+		problems = append(problems, "external.sync.push_timeout must be positive")
+	}
 	return problems
 }
 
@@ -603,7 +663,8 @@ func (c Config) Validate() error {
 			c.External.NodeID != "" || c.External.NodeToken != "" || c.External.Incarnation != "" ||
 			c.External.RequireDeviceSession || c.External.SessionEnvironment != "" ||
 			c.External.SessionAuthorityRevision != "" || c.External.ServiceIdentity != "" ||
-			c.External.Region != "" || c.External.MQTTURL != "" || c.External.ClockSkew != 0 {
+			c.External.Region != "" || c.External.MQTTURL != "" || c.External.ClockSkew != 0 ||
+			c.External.Sync != Default().External.Sync {
 			problems = append(problems, "external settings are only valid in external mode")
 		}
 	case "external":
@@ -1031,5 +1092,10 @@ func (c Config) Redacted() map[string]any {
 		"storage_s3_endpoint":            c.Storage.S3.Endpoint,
 		"storage_s3_prefix":              c.Storage.S3.Prefix,
 		"storage_s3_presign_ttl":         c.Storage.S3.PresignTTL.D().String(),
+		"external_sync_enabled":          c.External.Sync.Enabled,
+		"external_sync_hold":             c.External.Sync.Hold.D().String(),
+		"external_sync_report_interval":  c.External.Sync.ReportInterval.D().String(),
+		"external_sync_request_timeout":  c.External.Sync.RequestTimeout.D().String(),
+		"external_sync_push_timeout":     c.External.Sync.PushTimeout.D().String(),
 	}
 }

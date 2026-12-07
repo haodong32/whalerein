@@ -1914,3 +1914,48 @@ temporary ciphertext.
 - **Denial vocabulary.** `route_stale` means the directory may supply a newer
   route and a Device may retry on the current node; `policy_denied` is terminal
   for the scope and must never trigger a retry elsewhere.
+
+### Node sync channel
+
+`POST /api/v1/nodes/sync` is the single node-initiated channel between one
+Access node and its account service. It carries content-free metadata only:
+desired state from Cloud, applied state, events and usage from the node. The
+request and response are `NodeSyncRequest` and `NodeSyncResponse` (proto3 JSON)
+with the per-node bearer credential.
+
+- **Modes.** A `poll` request parks for `wait_ms` (Cloud caps it with
+  `hints.hold_ms`, default 20 s) and is the sole downlink: `commands`,
+  `queries`, `snapshots` and `hints`. A `push` request has no hold and returns
+  only `responses` and `event_results`; it never drains the command outbox.
+  Route attach/close and authority renewal use push to keep their synchronous
+  decision.
+- **Revisions.** A command is applied durably, then acknowledged with
+  `{item_id, status, receipt?}`. Items apply in revision order per
+  `(kind, resource_id)`; a stale revision is acknowledged and ignored, and a
+  newer revision supersedes an unacked older one. Handlers are idempotent on
+  `(kind, resource_id, revision)`.
+- **Events and requests.** Events are retried with the same `event_id` until an
+  `event_result` arrives; Cloud de-duplicates on `(node_id, event_id)`.
+  Requests are retried with the same `request_id` until a `responses` entry
+  arrives or the deadline expires. A lost response is therefore a retry, not a
+  new operation.
+- **Digests and snapshots.** `digests[kind]` is the lowercase hex SHA-256 of
+  one line per applied resource, sorted by `resource_id`, where each line is
+  `resource_id + "|" + decimal revision + "\n"`. The digest of an empty kind is
+  the SHA-256 of the empty string. A mismatch makes Cloud return a
+  `NodeSyncSnapshot` with the current items for that kind; applying a snapshot
+  advances the local applied revision only to the item's revision.
+- **Health and hints.** Every sync carries `health` (sequence, readiness,
+  capacity, Host count, applied policy revisions, and cumulative host NIC
+  counters with `boot_id` and `nic_scope`). Cloud returns `hints` for
+  `hold_ms`, `report_interval_ms`, `next_sync_after_ms` and placement
+  eligibility. A node that loses its long-poll reconnects and replays durable
+  work; dropping a hold never drops state.
+- **Quota resources.** `usage_batch` is an event carrying per-workspace,
+  per-meter byte samples for a UTC window; `workspace_block` is a command
+  carrying one `relay` or `object` decision with an absolute `until`. A blocked
+  principal is a quota decision, not an authorization change: blocks fail open,
+  expire on the node at `until`, and are never inferred from missing data.
+- **Shutdown.** Cloud releases parked polls with an empty `200 OK` and
+  `hints.next_sync_after_ms = 0` on `SIGTERM`, so nodes reconnect to the new
+  instance instead of waiting for a proxy timeout.

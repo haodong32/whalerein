@@ -44,6 +44,7 @@ import (
 	"github.com/whalerein/whalerein/services/access/internal/s3payload"
 	"github.com/whalerein/whalerein/services/access/internal/selfstatus"
 	"github.com/whalerein/whalerein/services/access/internal/store"
+	accesssync "github.com/whalerein/whalerein/services/access/internal/sync"
 	"github.com/whalerein/whalerein/services/access/pkg/identity"
 )
 
@@ -128,6 +129,9 @@ func runWith(ctx context.Context, args []string, stdout, stderr io.Writer, ops s
 			effective.TransferTimeout, effective.MaxReceive(), effective.MaxInFlight(),
 			effective.QueueDepth(), effective.QueueBytes(),
 			effective.ResultLimitBytes, effective.HTTPBodyBytes)
+		fmt.Fprintf(stdout, "sync: enabled=%t hold=%s report_interval=%s request_timeout=%s push_timeout=%s\n",
+			cfg.External.Sync.Enabled, cfg.External.Sync.Hold.D(), cfg.External.Sync.ReportInterval.D(),
+			cfg.External.Sync.RequestTimeout.D(), cfg.External.Sync.PushTimeout.D())
 		return 0
 	}
 
@@ -209,6 +213,7 @@ func runServer(ctx context.Context, cfg config.Config, logger *slog.Logger) erro
 }
 
 // runServerWithStore permits deterministic startup failure and cleanup checks.
+
 func runServerWithStore(ctx context.Context, cfg config.Config, logger *slog.Logger, ops startupStoreOps) (runErr error) {
 	metrics := diagnostics.NewMetrics()
 	masker := diagnostics.NewMasker()
@@ -293,6 +298,15 @@ func runServerWithStore(ctx context.Context, cfg config.Config, logger *slog.Log
 		if err != nil {
 			return fmt.Errorf("central node client: %w", err)
 		}
+	}
+
+	// The durable sync channel is the replacement transport for node control
+	// flows. It starts only when the node identity and credential exist; the
+	// legacy control client, route reconciler and authority worker above stay
+	// running until their flows are migrated.
+	syncClient, err := accesssync.NewFromConfig(cfg, version, db, logger, func(at time.Time) { metrics.ControlLastSuccess.Set(float64(at.Unix())) })
+	if err != nil {
+		return fmt.Errorf("node sync client: %w", err)
 	}
 
 	// One deployment-fixed object backend. The configured mode is persisted in
@@ -744,6 +758,9 @@ func runServerWithStore(ctx context.Context, cfg config.Config, logger *slog.Log
 		func(runCtx context.Context) {
 			var background sync.WaitGroup
 			background.Go(func() { runControlReporter(runCtx, controlClient) })
+			if syncClient != nil {
+				background.Go(func() { _ = syncClient.Run(runCtx) })
+			}
 			background.Go(func() { routeService.ReconcileLoop(runCtx, 10*time.Second) })
 			var publisher authority.Publisher
 			if externalService != nil {

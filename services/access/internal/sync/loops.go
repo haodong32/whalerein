@@ -1,0 +1,524 @@
+package sync
+
+import (
+	"context"
+	"fmt"
+	stdsync "sync"
+	"time"
+
+	whalereinv1 "github.com/whalerein/whalerein/proto/v1/bindings/go"
+	"github.com/whalerein/whalerein/services/access/internal/store"
+)
+
+// Run starts the poll loop and the push worker and blocks until the context is
+// canceled. Cancellation aborts any in-flight long-poll, so shutdown never
+// waits for a full hold.
+func (c *Client) Run(ctx context.Context) error {
+	if c == nil {
+		return nil
+	}
+	runCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	if err := c.store.RecoverNodeSyncOutbox(runCtx); err != nil {
+		c.logger.Warn("node sync outbox recovery failed", "error", err.Error())
+	}
+	var waitGroup stdsync.WaitGroup
+	waitGroup.Add(2)
+	go func() {
+		defer waitGroup.Done()
+		c.pollLoop(runCtx)
+	}()
+	go func() {
+		defer waitGroup.Done()
+		c.pushLoop(runCtx)
+	}()
+	waitGroup.Wait()
+	return nil
+}
+
+func (c *Client) pollLoop(ctx context.Context) {
+	for ctx.Err() == nil {
+		c.holdMu.Lock()
+		delay := c.nextSyncAfter
+		c.nextSyncAfter = 0
+		c.holdMu.Unlock()
+		if delay > 0 && !sleepCtx(ctx, delay) {
+			return
+		}
+		now := c.clock()
+		if err := c.store.ExpireNodeSyncRequests(ctx, now); err != nil {
+			c.logger.Warn("node sync request expiry failed", "error", err.Error())
+		}
+		events, err := c.store.ClaimNodeSyncOutbox(ctx, now, retryInterval, false, maxBatch)
+		if err != nil {
+			c.logger.Warn("node sync outbox claim failed", "error", err.Error())
+			if !sleepCtx(ctx, c.backoffDelay()) {
+				return
+			}
+			continue
+		}
+		acks, err := c.store.NodeSyncPendingAcks(ctx, maxBatch)
+		if err != nil {
+			c.logger.Warn("node sync ack read failed", "error", err.Error())
+		}
+		request, err := c.buildRequest(ctx, false, acks, events, nil)
+		if err != nil {
+			c.releaseOutbox(events)
+			c.logger.Warn("node sync request build failed", "error", err.Error())
+			if !sleepCtx(ctx, c.backoffDelay()) {
+				return
+			}
+			continue
+		}
+		response, err := c.post(ctx, request, c.pollTimeout())
+		if err != nil {
+			c.releaseOutbox(events)
+			if ctx.Err() != nil {
+				return
+			}
+			c.noteFailure(err)
+			c.logger.Warn("node sync poll failed", "error", err.Error())
+			if !sleepCtx(ctx, c.backoffDelay()) {
+				return
+			}
+			continue
+		}
+		c.noteSuccess()
+		if err := c.store.MarkNodeSyncAcksSent(ctx, inboxIDs(acks)); err != nil {
+			c.logger.Warn("node sync ack update failed", "error", err.Error())
+		}
+		if err := c.store.MarkNodeSyncOutboxDelivered(ctx, outboxIDs(events), c.clock()); err != nil {
+			c.logger.Warn("node sync outbox update failed", "error", err.Error())
+		}
+		c.handleResponse(ctx, response, false)
+	}
+}
+
+func (c *Client) pushLoop(ctx context.Context) {
+	timer := time.NewTimer(time.Hour)
+	if !timer.Stop() {
+		<-timer.C
+	}
+	defer timer.Stop()
+	for ctx.Err() == nil {
+		select {
+		case <-ctx.Done():
+			return
+		case <-c.wake:
+		case <-timer.C:
+		}
+		now := c.clock()
+		if err := c.store.ExpireNodeSyncRequests(ctx, now); err != nil {
+			c.logger.Warn("node sync request expiry failed", "error", err.Error())
+		}
+		claimed := false
+		for ctx.Err() == nil {
+			items, err := c.store.ClaimNodeSyncOutbox(ctx, c.clock(), retryInterval, true, maxBatch)
+			if err != nil {
+				c.logger.Warn("node sync outbox claim failed", "error", err.Error())
+				break
+			}
+			if len(items) == 0 {
+				break
+			}
+			claimed = true
+			var events, requests []store.NodeSyncOutboxItem
+			for _, item := range items {
+				if item.Request {
+					requests = append(requests, item)
+				} else {
+					events = append(events, item)
+				}
+			}
+			request, err := c.buildRequest(ctx, true, nil, events, requests)
+			if err != nil {
+				c.releaseOutbox(items)
+				c.logger.Warn("node sync push build failed", "error", err.Error())
+				break
+			}
+			response, err := c.post(ctx, request, c.config.PushTimeout)
+			if err != nil {
+				c.releaseOutbox(items)
+				if ctx.Err() != nil {
+					return
+				}
+				c.logger.Warn("node sync push failed", "error", err.Error())
+				break
+			}
+			if err := c.store.MarkNodeSyncOutboxDelivered(ctx, outboxIDs(items), c.clock()); err != nil {
+				c.logger.Warn("node sync outbox update failed", "error", err.Error())
+			}
+			c.handleResponse(ctx, response, true)
+			if len(items) < maxBatch {
+				break
+			}
+		}
+		if claimed {
+			timer.Reset(retryInterval)
+		}
+	}
+}
+
+func (c *Client) buildRequest(ctx context.Context, push bool, acks []store.NodeSyncInboxItem,
+	events, requests []store.NodeSyncOutboxItem) (*whalereinv1.NodeSyncRequest, error) {
+	request := &whalereinv1.NodeSyncRequest{
+		NodeId: c.config.NodeID, Incarnation: c.config.Incarnation,
+		Health: c.health(ctx), Push: push,
+	}
+	for _, item := range acks {
+		ack := &whalereinv1.NodeSyncAck{ItemId: item.ItemID, Status: ackStatus(item.State), Error: item.Error}
+		if len(item.Receipt) > 0 {
+			receipt := &whalereinv1.NodeSyncPayload{}
+			if err := protojsonUnmarshal(item.Receipt, receipt); err == nil {
+				ack.Receipt = receipt
+			}
+		}
+		request.Acks = append(request.Acks, ack)
+	}
+	for _, item := range events {
+		payload := &whalereinv1.NodeSyncPayload{}
+		if err := protojsonUnmarshal(item.Payload, payload); err != nil {
+			return nil, fmt.Errorf("sync: decode event payload: %w", err)
+		}
+		request.Events = append(request.Events, &whalereinv1.NodeSyncEvent{
+			EventId: item.EventID, Kind: item.Kind, Payload: payload,
+		})
+	}
+	for _, item := range requests {
+		payload := &whalereinv1.NodeSyncPayload{}
+		if err := protojsonUnmarshal(item.Payload, payload); err != nil {
+			return nil, fmt.Errorf("sync: decode request payload: %w", err)
+		}
+		request.Requests = append(request.Requests, &whalereinv1.NodeSyncRequestItem{
+			RequestId: item.EventID, Kind: item.Kind, Payload: payload,
+			DeadlineUnixMs: item.Deadline.UnixMilli(),
+		})
+	}
+	if !push {
+		request.Hello = c.nextHello()
+		applied, err := c.store.NodeSyncAppliedEntries(ctx)
+		if err != nil {
+			return nil, err
+		}
+		for _, entry := range applied {
+			request.Applied = append(request.Applied, &whalereinv1.NodeSyncApplied{
+				Kind: entry.Kind, ResourceId: entry.ResourceID, Revision: entry.Revision,
+			})
+		}
+		digests, err := c.store.NodeSyncDigests(ctx)
+		if err != nil {
+			return nil, err
+		}
+		request.Digests = digests
+		switch {
+		case len(events) > 0 || len(acks) > 0:
+			request.WaitMs = 0
+		default:
+			request.WaitMs = uint32(c.Hold().Milliseconds())
+		}
+	}
+	return request, nil
+}
+
+func (c *Client) handleResponse(ctx context.Context, response *whalereinv1.NodeSyncResponse, push bool) {
+	if response == nil {
+		return
+	}
+	if !push {
+		c.handleCommands(ctx, response.Commands)
+	}
+	for _, snapshot := range response.Snapshots {
+		c.handleSnapshot(ctx, snapshot)
+	}
+	if len(response.EventResults) > 0 {
+		ids := make([]string, 0, len(response.EventResults))
+		for _, result := range response.EventResults {
+			if result.GetEventId() != "" {
+				ids = append(ids, result.GetEventId())
+			}
+		}
+		if err := c.store.AckNodeSyncOutbox(ctx, ids); err != nil {
+			c.logger.Warn("node sync event ack failed", "error", err.Error())
+		}
+	}
+	for _, item := range response.Responses {
+		c.completeRequest(item.GetRequestId(), item.GetPayload(), item.GetError())
+	}
+	c.applyHints(response.Hints)
+}
+
+func (c *Client) handleCommands(ctx context.Context, commands []*whalereinv1.NodeSyncCommand) {
+	for _, command := range commands {
+		if command.GetItemId() == "" {
+			continue
+		}
+		if err := c.acceptCommand(ctx, command); err != nil {
+			c.logger.Warn("node sync command failed", "kind", command.GetKind(), "error", err.Error())
+		}
+	}
+}
+
+func (c *Client) acceptCommand(ctx context.Context, command *whalereinv1.NodeSyncCommand) error {
+	raw, err := commandPayload(command.GetPayload())
+	if err != nil {
+		return err
+	}
+	item := store.NodeSyncInboxItem{
+		ItemID: command.GetItemId(), Kind: command.GetKind(),
+		ResourceID: command.GetResourceId(), Revision: command.GetRevision(),
+		Payload: raw, ReceivedAt: c.clock(),
+	}
+	if err := c.store.SaveNodeSyncCommand(ctx, item); err != nil {
+		return err
+	}
+	applied, ok, err := c.store.NodeSyncAppliedRevision(ctx, item.Kind, item.ResourceID)
+	if err != nil {
+		return err
+	}
+	if ok && item.Revision <= applied {
+		return c.store.FinishNodeSyncCommand(ctx, item.ItemID, item.Kind, item.ResourceID,
+			item.Revision, store.NodeSyncCommandStale, nil, "")
+	}
+	handler, ok := c.handlerFor(item.Kind)
+	if !ok {
+		return c.store.FinishNodeSyncCommand(ctx, item.ItemID, item.Kind, item.ResourceID,
+			item.Revision, store.NodeSyncCommandRefused, nil, ErrUnknownCommandKind.Error())
+	}
+	receipt, err := handler.Apply(ctx, Command{
+		ItemID: item.ItemID, Kind: item.Kind, ResourceID: item.ResourceID,
+		Revision: item.Revision, Payload: command.GetPayload(),
+	})
+	if err != nil {
+		return c.store.FinishNodeSyncCommand(ctx, item.ItemID, item.Kind, item.ResourceID,
+			item.Revision, store.NodeSyncCommandFailed, nil, boundedError(err))
+	}
+	receiptRaw, err := commandPayload(receipt.Payload)
+	if err != nil {
+		receiptRaw = nil
+	}
+	return c.store.FinishNodeSyncCommand(ctx, item.ItemID, item.Kind, item.ResourceID,
+		item.Revision, store.NodeSyncCommandApplied, receiptRaw, "")
+}
+
+func (c *Client) handleSnapshot(ctx context.Context, snapshot *whalereinv1.NodeSyncSnapshot) {
+	if snapshot.GetKind() == "" {
+		return
+	}
+	handler, registered := c.handlerFor(snapshot.GetKind())
+	for _, item := range snapshot.GetItems() {
+		if item.GetResourceId() == "" {
+			continue
+		}
+		applied, ok, err := c.store.NodeSyncAppliedRevision(ctx, snapshot.GetKind(), item.GetResourceId())
+		if err != nil {
+			c.logger.Warn("node sync snapshot read failed", "kind", snapshot.GetKind(), "error", err.Error())
+			continue
+		}
+		if ok && item.GetRevision() <= applied {
+			continue
+		}
+		if !registered {
+			c.logger.Warn("node sync snapshot kind has no handler", "kind", snapshot.GetKind())
+			continue
+		}
+		if _, err := handler.Apply(ctx, Command{
+			Kind: snapshot.GetKind(), ResourceID: item.GetResourceId(),
+			Revision: item.GetRevision(), Payload: item.GetPayload(),
+		}); err != nil {
+			c.logger.Warn("node sync snapshot apply failed", "kind", snapshot.GetKind(), "error", err.Error())
+			continue
+		}
+		if _, err := c.store.AdvanceNodeSyncApplied(ctx, snapshot.GetKind(), item.GetResourceId(), item.GetRevision()); err != nil {
+			c.logger.Warn("node sync snapshot persist failed", "kind", snapshot.GetKind(), "error", err.Error())
+		}
+	}
+}
+
+func (c *Client) applyHints(hints *whalereinv1.NodeSyncHints) {
+	if hints == nil {
+		return
+	}
+	c.holdMu.Lock()
+	defer c.holdMu.Unlock()
+	if hints.GetHoldMs() > 0 {
+		hint := time.Duration(hints.GetHoldMs()) * time.Millisecond
+		if hint > c.config.Hold {
+			hint = c.config.Hold
+		}
+		c.hintHold = hint
+		if c.hold > hint {
+			c.hold = hint
+		}
+	}
+	if hints.GetReportIntervalMs() > 0 {
+		interval := time.Duration(hints.GetReportIntervalMs()) * time.Millisecond
+		if interval < time.Second {
+			interval = time.Second
+		}
+		if interval > time.Hour {
+			interval = time.Hour
+		}
+		c.reportInterval = interval
+	}
+	if hints.GetNextSyncAfterMs() >= 0 {
+		delay := time.Duration(hints.GetNextSyncAfterMs()) * time.Millisecond
+		if delay > MaxHold {
+			delay = MaxHold
+		}
+		c.nextSyncAfter = delay
+	}
+	c.placement = hints.GetPlacementEligible()
+}
+
+func (c *Client) noteFailure(err error) {
+	c.holdMu.Lock()
+	defer c.holdMu.Unlock()
+	if holdPressure(err) {
+		c.failures++
+		if c.failures >= holdDecayThreshold {
+			c.halveHoldLocked()
+			c.failures = 0
+		}
+		c.backoff = holdPressureBackoff
+		return
+	}
+	c.failures = 0
+	if c.backoff <= 0 {
+		c.backoff = initialBackoff
+		return
+	}
+	c.backoff *= 2
+	if c.backoff > maxBackoff {
+		c.backoff = maxBackoff
+	}
+}
+
+func (c *Client) noteSuccess() {
+	c.holdMu.Lock()
+	defer c.holdMu.Unlock()
+	c.failures = 0
+	c.backoff = 0
+	max := c.effectiveMaxHoldLocked()
+	if c.hold < MinHold {
+		c.hold = MinHold
+	}
+	if c.hold > max {
+		c.hold = max
+	}
+	if c.hold < max {
+		step := c.hold / 10
+		if step < 250*time.Millisecond {
+			step = 250 * time.Millisecond
+		}
+		c.hold += step
+		if c.hold > max {
+			c.hold = max
+		}
+	}
+}
+
+func (c *Client) halveHoldLocked() {
+	max := c.effectiveMaxHoldLocked()
+	c.hold /= 2
+	if c.hold > max {
+		c.hold = max
+	}
+	if c.hold < MinHold && max >= MinHold {
+		c.hold = MinHold
+	}
+}
+
+func (c *Client) effectiveMaxHoldLocked() time.Duration {
+	max := c.config.Hold
+	if c.hintHold > 0 && c.hintHold < max {
+		max = c.hintHold
+	}
+	return max
+}
+
+func (c *Client) backoffDelay() time.Duration {
+	c.holdMu.Lock()
+	defer c.holdMu.Unlock()
+	if c.backoff <= 0 {
+		return initialBackoff
+	}
+	return c.backoff
+}
+
+func (c *Client) pollTimeout() time.Duration {
+	return c.Hold() + c.config.RequestTimeout
+}
+
+func (c *Client) releaseOutbox(items []store.NodeSyncOutboxItem) {
+	if len(items) == 0 {
+		return
+	}
+	if err := c.store.ReleaseNodeSyncOutbox(context.Background(), outboxIDs(items), c.clock(), "request failed"); err != nil {
+		c.logger.Warn("node sync outbox release failed", "error", err.Error())
+	}
+}
+
+func commandPayload(payload *whalereinv1.NodeSyncPayload) ([]byte, error) {
+	if payload == nil {
+		return []byte("{}"), nil
+	}
+	raw, err := protojsonMarshal(payload)
+	if err != nil {
+		return nil, fmt.Errorf("sync: encode payload: %w", err)
+	}
+	return raw, nil
+}
+
+func ackStatus(state string) string {
+	switch state {
+	case store.NodeSyncCommandRefused:
+		return "refused"
+	case store.NodeSyncCommandFailed:
+		return "failed"
+	default:
+		// Applied and stale both mean the durable state already covers the
+		// command; the contract has no separate stale acknowledgement.
+		return "applied"
+	}
+}
+
+func boundedError(err error) string {
+	if err == nil {
+		return ""
+	}
+	message := err.Error()
+	if len(message) > 256 {
+		message = message[:256]
+	}
+	return message
+}
+
+func inboxIDs(items []store.NodeSyncInboxItem) []string {
+	ids := make([]string, 0, len(items))
+	for _, item := range items {
+		ids = append(ids, item.ItemID)
+	}
+	return ids
+}
+
+func outboxIDs(items []store.NodeSyncOutboxItem) []string {
+	ids := make([]string, 0, len(items))
+	for _, item := range items {
+		ids = append(ids, item.EventID)
+	}
+	return ids
+}
+
+func sleepCtx(ctx context.Context, delay time.Duration) bool {
+	if delay <= 0 {
+		return ctx.Err() == nil
+	}
+	timer := time.NewTimer(delay)
+	defer timer.Stop()
+	select {
+	case <-ctx.Done():
+		return false
+	case <-timer.C:
+		return true
+	}
+}
