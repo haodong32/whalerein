@@ -11,6 +11,9 @@ struct ConversationScrollRequest: Equatable, Sendable {
 extension ConversationModel {
     // MARK: - UI state
 
+    /// Internal rendering fallback; mutations check `capabilities` directly.
+    var activeCapabilities: SessionCapabilities { state.activeCapabilities }
+
     func toggleExpansion(_ blockId: String) {
         if expandedBlockIds.contains(blockId) {
             expandedBlockIds.remove(blockId)

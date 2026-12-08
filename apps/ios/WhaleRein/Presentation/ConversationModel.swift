@@ -165,9 +165,6 @@ final class ConversationModel {
     var errorKey: L10nKey?
     var approvalErrorKey: L10nKey?
     var capabilities: SessionCapabilities? { state.capabilities }
-
-    /// Internal rendering fallback; mutations check `capabilities` directly.
-    var activeCapabilities: SessionCapabilities { state.activeCapabilities }
     var sendErrorKey: L10nKey? {
         guard let code = state.commandError else { return nil }
         return L10nKey.errorKey(for: code)
