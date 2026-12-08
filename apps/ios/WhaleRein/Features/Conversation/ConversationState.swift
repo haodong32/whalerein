@@ -12,7 +12,12 @@ import Foundation
 /// The one state value of the conversation screen. Supporting dimensions live
 /// in `ConversationValues.swift`.
 struct ConversationState: Equatable, Sendable {
-    var capabilities: SessionCapabilities = .idle
+    /// Nil until the Source reports capabilities. Sending stays disabled
+    /// rather than optimistically assuming every Source can accept a turn.
+    var capabilities: SessionCapabilities?
+
+    /// Internal rendering fallback; it never authorizes a mutation.
+    var activeCapabilities: SessionCapabilities { capabilities ?? .idle }
     var lifecycle: CommandLifecycle = .idle
     var queue: QueueState = .unavailable
     var wait: WaitState = .idle
@@ -37,13 +42,13 @@ struct ConversationState: Equatable, Sendable {
     var watch = WatchFacet()
 
     var canSend: Bool {
-        guard isLoaded, capabilities.supportsSending else { return false }
+        guard isLoaded, let capabilities, capabilities.supportsSending else { return false }
         guard !capabilities.running || capabilities.supportsSteer else { return false }
         return lifecycle.isSettled
     }
 
     var canStop: Bool {
-        guard isLoaded else { return false }
+        guard isLoaded, let capabilities else { return false }
         return capabilities.running && capabilities.supportsInterrupt
     }
 

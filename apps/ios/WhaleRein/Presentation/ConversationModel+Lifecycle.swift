@@ -87,7 +87,7 @@ extension ConversationModel {
         guard var loaded = try? await service.capabilities(hostId: hostId, sessionId: sessionId),
               !isClosed else { return }
         if runEpoch != authoritativeRunEpoch {
-            loaded.running = capabilities.running
+            loaded.running = activeCapabilities.running
         }
         applyCapabilities(loaded)
         if opening, loaded.running, loaded.supportsSteer { delivery = .steer }

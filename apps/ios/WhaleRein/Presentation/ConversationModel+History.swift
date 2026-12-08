@@ -17,7 +17,7 @@ extension ConversationModel {
     var canLoadOlderHistory: Bool {
         !isClosed
             && historyService != nil
-            && capabilities.supportsHistoryPage
+            && activeCapabilities.supportsHistoryPage
             && loadState == .loaded
             && !history.complete
             && !history.loading
@@ -26,7 +26,7 @@ extension ConversationModel {
     }
 
     var canLoadFreshHistory: Bool {
-        capabilities.supportsHistoryPage
+        activeCapabilities.supportsHistoryPage
             && history.needsFreshTraversal
             && !history.loading
             && loadState == .loaded
@@ -236,7 +236,7 @@ extension ConversationModel {
             history.errorKey = .errorSecurity
             return
         }
-        guard capabilities.supportsHistoryExact,
+        guard activeCapabilities.supportsHistoryExact,
               let historyAPI = historyService else {
             history.errorKey = .errorUnsupportedCapability
             return

@@ -74,6 +74,9 @@ type NodeSyncApplied struct {
 	Kind       string
 	ResourceID string
 	Revision   uint64
+	// ExpiresAt is zero for persistent resources (workspace blocks) and the
+	// resource deadline for ephemeral ones (session permits).
+	ExpiresAt time.Time
 }
 
 // SaveNodeSyncCommand persists a received command before its handler runs. A
@@ -125,7 +128,7 @@ func (s *Store) NodeSyncAppliedRevision(ctx context.Context, kind, resourceID st
 // acknowledgement pending for the next sync. Advancing the applied map happens
 // in the same transaction as the inbox state change.
 func (s *Store) FinishNodeSyncCommand(ctx context.Context, itemID, kind, resourceID string,
-	revision uint64, state string, receipt []byte, applyError string) error {
+	revision uint64, state string, receipt []byte, applyError string, expiresAt time.Time) error {
 	if s == nil || s.db == nil {
 		return ErrUnavailable
 	}
@@ -153,12 +156,13 @@ func (s *Store) FinishNodeSyncCommand(ctx context.Context, itemID, kind, resourc
 	}
 	if state == NodeSyncCommandApplied {
 		if _, err := tx.Exec(ctx, `
-			INSERT INTO node_sync_applied (kind, resource_id, revision, updated_at)
-			VALUES ($1,$2,$3,$4)
+			INSERT INTO node_sync_applied (kind, resource_id, revision, updated_at, expires_at)
+			VALUES ($1,$2,$3,$4,$5)
 			ON CONFLICT (kind, resource_id) DO UPDATE SET
-			    revision=excluded.revision, updated_at=excluded.updated_at
+			    revision=excluded.revision, updated_at=excluded.updated_at,
+			    expires_at=excluded.expires_at
 			WHERE excluded.revision > node_sync_applied.revision`,
-			kind, resourceID, int64(revision), now); err != nil {
+			kind, resourceID, int64(revision), now, expiresAt.UnixMilli()); err != nil {
 			return fmt.Errorf("finish node sync command: %w", err)
 		}
 	}
@@ -171,7 +175,7 @@ func (s *Store) FinishNodeSyncCommand(ctx context.Context, itemID, kind, resourc
 // AdvanceNodeSyncApplied replaces the applied revision for one resource when
 // the supplied revision is newer. It is used by snapshot repair, which has no
 // inbox item to acknowledge.
-func (s *Store) AdvanceNodeSyncApplied(ctx context.Context, kind, resourceID string, revision uint64) (bool, error) {
+func (s *Store) AdvanceNodeSyncApplied(ctx context.Context, kind, resourceID string, revision uint64, expiresAt time.Time) (bool, error) {
 	if s == nil || s.db == nil {
 		return false, ErrUnavailable
 	}
@@ -179,19 +183,25 @@ func (s *Store) AdvanceNodeSyncApplied(ctx context.Context, kind, resourceID str
 		return false, errors.New("advance node sync applied: kind and resource id are required")
 	}
 	tag, err := s.db.Exec(ctx, `
-		INSERT INTO node_sync_applied (kind, resource_id, revision, updated_at)
-		VALUES ($1,$2,$3,$4)
+		INSERT INTO node_sync_applied (kind, resource_id, revision, updated_at, expires_at)
+		VALUES ($1,$2,$3,$4,$5)
 		ON CONFLICT (kind, resource_id) DO UPDATE SET
-		    revision=excluded.revision, updated_at=excluded.updated_at
+		    revision=excluded.revision, updated_at=excluded.updated_at,
+		    expires_at=excluded.expires_at
 		WHERE excluded.revision > node_sync_applied.revision`,
-		kind, resourceID, int64(revision), time.Now().UTC())
+		kind, resourceID, int64(revision), time.Now().UTC(), expiresAt.UnixMilli())
 	if err != nil {
 		return false, fmt.Errorf("advance node sync applied: %w", err)
 	}
 	return tag.RowsAffected() == 1, nil
 }
 
-// NodeSyncPendingAcks lists durable acknowledgements not yet sent.
+// NodeSyncPendingAcks lists durable acknowledgements not yet sent. A command
+// still in the pending state was persisted but its handler has not recorded a
+// terminal outcome (for example, the process stopped after the insert). It is
+// deliberately not ackable: Cloud keeps the outbox row unacknowledged and
+// redelivers it, and the redelivery applies the command exactly once. Acking a
+// pending row would tell Cloud the desired state was applied when it was not.
 func (s *Store) NodeSyncPendingAcks(ctx context.Context, limit int) ([]NodeSyncInboxItem, error) {
 	if s == nil || s.db == nil {
 		return nil, ErrUnavailable
@@ -202,7 +212,7 @@ func (s *Store) NodeSyncPendingAcks(ctx context.Context, limit int) ([]NodeSyncI
 	rows, err := s.db.Query(ctx, `
 		SELECT item_id, kind, resource_id, revision, payload, state, receipt, error, received_at
 		FROM node_sync_inbox
-		WHERE ack_pending=1
+		WHERE ack_pending=1 AND state <> 'pending'
 		ORDER BY received_at, item_id
 		LIMIT $1`, limit)
 	if err != nil {
@@ -249,7 +259,7 @@ func (s *Store) NodeSyncAppliedEntries(ctx context.Context) ([]NodeSyncApplied, 
 		return nil, ErrUnavailable
 	}
 	rows, err := s.db.Query(ctx,
-		`SELECT kind, resource_id, revision FROM node_sync_applied ORDER BY kind, resource_id`)
+		`SELECT kind, resource_id, revision, expires_at FROM node_sync_applied ORDER BY kind, resource_id`)
 	if err != nil {
 		return nil, fmt.Errorf("list node sync applied: %w", err)
 	}
@@ -257,11 +267,14 @@ func (s *Store) NodeSyncAppliedEntries(ctx context.Context) ([]NodeSyncApplied, 
 	entries := make([]NodeSyncApplied, 0)
 	for rows.Next() {
 		var entry NodeSyncApplied
-		var revision int64
-		if err := rows.Scan(&entry.Kind, &entry.ResourceID, &revision); err != nil {
+		var revision, expiresAt int64
+		if err := rows.Scan(&entry.Kind, &entry.ResourceID, &revision, &expiresAt); err != nil {
 			return nil, fmt.Errorf("scan node sync applied: %w", err)
 		}
 		entry.Revision = uint64(revision)
+		if expiresAt > 0 {
+			entry.ExpiresAt = time.UnixMilli(expiresAt).UTC()
+		}
 		entries = append(entries, entry)
 	}
 	if err := rows.Err(); err != nil {
@@ -495,8 +508,8 @@ func (s *Store) MarkNodeSyncOutboxDelivered(ctx context.Context, eventIDs []stri
 	return nil
 }
 
-// AckNodeSyncOutbox removes an event or request after Cloud returned its
-// receipt.
+// AckNodeSyncOutbox marks an event or request acked after Cloud returned its
+// receipt. The retention prune removes it later.
 func (s *Store) AckNodeSyncOutbox(ctx context.Context, eventIDs []string) error {
 	if s == nil || s.db == nil {
 		return ErrUnavailable
@@ -556,4 +569,56 @@ func (s *Store) NodeSyncOutboxItemState(ctx context.Context, eventID string) (st
 		return "", fmt.Errorf("read node sync outbox state: %w", err)
 	}
 	return state, nil
+}
+
+// NodeSyncRetention is how long an acknowledged outbox row or inbox command is
+// kept for duplicate suppression before the maintenance loop removes it.
+const NodeSyncRetention = 7 * 24 * time.Hour
+
+// PruneNodeSync removes acknowledged outbox rows and inbox commands older than
+// retention. Pending work is never touched. The applied map keeps the durable
+// revision, and replaying an old keyed event or command is idempotent, so the
+// prune does not lose state.
+func (s *Store) PruneNodeSync(ctx context.Context, now time.Time, retention time.Duration) (int64, error) {
+	if s == nil || s.db == nil {
+		return 0, ErrUnavailable
+	}
+	if retention <= 0 {
+		return 0, errors.New("prune node sync: retention must be positive")
+	}
+	cutoff := now.Add(-retention)
+	var removed int64
+	result, err := s.db.Exec(ctx, `
+		DELETE FROM node_sync_outbox
+		WHERE state IN ($1,$2) AND COALESCE(NULLIF(last_attempt_at,0), created_at) < $3`,
+		NodeSyncOutboxAcked, NodeSyncOutboxExpired, cutoff)
+	if err != nil {
+		return 0, fmt.Errorf("prune node sync outbox: %w", err)
+	}
+	removed += result.RowsAffected()
+	// Usage events older than the retention horizon can no longer be booked:
+	// Cloud rejects their windows, so keeping them pending only grows the
+	// outbox. Drop them as a terminal local loss instead.
+	result, err = s.db.Exec(ctx, `
+		DELETE FROM node_sync_outbox
+		WHERE state=$1 AND kind='usage_batch' AND created_at < $2`,
+		NodeSyncOutboxPending, cutoff)
+	if err != nil {
+		return 0, fmt.Errorf("prune expired usage events: %w", err)
+	}
+	removed += result.RowsAffected()
+	result, err = s.db.Exec(ctx, `
+		DELETE FROM node_sync_inbox WHERE ack_pending=0 AND received_at < $1`, cutoff)
+	if err != nil {
+		return 0, fmt.Errorf("prune node sync inbox: %w", err)
+	}
+	removed += result.RowsAffected()
+	result, err = s.db.Exec(ctx, `
+		DELETE FROM node_sync_applied WHERE expires_at > 0 AND expires_at < $1`,
+		now.UnixMilli())
+	if err != nil {
+		return 0, fmt.Errorf("prune expired applied entries: %w", err)
+	}
+	removed += result.RowsAffected()
+	return removed, nil
 }

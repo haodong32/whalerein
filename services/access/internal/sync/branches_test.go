@@ -3,6 +3,7 @@ package sync
 import (
 	"context"
 	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -10,6 +11,7 @@ import (
 	"sync"
 	"testing"
 	"time"
+	"unicode/utf8"
 
 	whalereinv1 "github.com/whalerein/whalerein/proto/v1/bindings/go"
 	"github.com/whalerein/whalerein/services/access/internal/store"
@@ -597,5 +599,30 @@ func TestEnqueueAndRequestReportDurableStoreFailures(t *testing.T) {
 	}
 	if _, err := client.Request(ctx, "authority_renewal", blockPayload(t, "ws-1"), time.Now().Add(time.Second)); err == nil {
 		t.Fatal("request against a closed store succeeded")
+	}
+}
+
+func TestBoundedErrorKeepsValidUTF8(t *testing.T) {
+	message := strings.Repeat("a", 255) + "é" + strings.Repeat("b", 10)
+	got := boundedError(errors.New(message))
+	if len(got) > 256 {
+		t.Fatalf("bounded error is %d bytes", len(got))
+	}
+	if !utf8.ValidString(got) {
+		t.Fatalf("bounded error split a rune: %q", got)
+	}
+}
+
+func TestPushPartitionBoundsRequestsPerEnvelope(t *testing.T) {
+	items := make([]store.NodeSyncOutboxItem, 0, 75)
+	for index := 0; index < 70; index++ {
+		items = append(items, store.NodeSyncOutboxItem{EventID: fmt.Sprintf("req-%02d", index), Request: true})
+	}
+	for index := 0; index < 5; index++ {
+		items = append(items, store.NodeSyncOutboxItem{EventID: fmt.Sprintf("evt-%02d", index)})
+	}
+	events, requests, overflow := partitionOutbox(items, maxRequestsPerEnvelope)
+	if len(events) != 5 || len(requests) != maxRequestsPerEnvelope || len(overflow) != 70-maxRequestsPerEnvelope {
+		t.Fatalf("partition = %d events, %d requests, %d overflow", len(events), len(requests), len(overflow))
 	}
 }

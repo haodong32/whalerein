@@ -285,7 +285,15 @@ func (e *Enforcer) Reconcile(ctx context.Context) error {
 			}
 			principal := principalState{kind: "device", id: deviceID, workspace: workspace,
 				until: activeRelay[workspace].Until, revision: activeRelay[workspace].Revision}
-			desired[principal.key()] = principal
+			// A Device can hold grants in more than one blocked workspace, but
+			// the broker gate keys by Device id alone. Keep the longest active
+			// deadline so one workspace lifting early cannot unblock the Device
+			// while another workspace still blocks it.
+			if previous, ok := desired[principal.key()]; !ok ||
+				principal.until.After(previous.until) ||
+				(principal.until.Equal(previous.until) && principal.revision > previous.revision) {
+				desired[principal.key()] = principal
+			}
 			usernames[workspace] = append(usernames[workspace], principal.key())
 		}
 		for _, sessionID := range sessions {
@@ -294,7 +302,11 @@ func (e *Enforcer) Reconcile(ctx context.Context) error {
 			}
 			principal := principalState{kind: "session", id: sessionID, workspace: workspace,
 				until: activeRelay[workspace].Until, revision: activeRelay[workspace].Revision}
-			desired[principal.key()] = principal
+			if previous, ok := desired[principal.key()]; !ok ||
+				principal.until.After(previous.until) ||
+				(principal.until.Equal(previous.until) && principal.revision > previous.revision) {
+				desired[principal.key()] = principal
+			}
 			usernames[workspace] = append(usernames[workspace], principal.key())
 		}
 		sort.Strings(usernames[workspace])

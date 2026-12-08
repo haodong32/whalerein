@@ -993,12 +993,9 @@ impl crate::AgentConnection for CodexConnection {
         cut: Option<HistoryCursor>,
         limit: usize,
     ) -> Result<HistoryPage, AdapterError> {
-        if self.config.read_only
-            && [cut.as_ref(), cursor.as_ref()]
-                .into_iter()
-                .flatten()
-                .any(shared_history::is_position)
-        {
+        if self.config.read_only {
+            // A read-only session never owns the writer's history position;
+            // always take the shared-history snapshot path.
             return shared_history::history(&self.rpc, session, cursor.as_ref(), cut, limit).await;
         }
         self.read_history(session, cursor, limit).await

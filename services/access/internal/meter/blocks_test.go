@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"log/slog"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -520,5 +521,55 @@ func TestEnforcerStartupPushesEvenBeforeBrokerEpochIsKnown(t *testing.T) {
 	}
 	if len(broker.calls) != 2 {
 		t.Fatalf("steady-state calls = %#v", broker.calls)
+	}
+}
+
+func TestEnforcerKeepsTheLongestBlockForADeviceInTwoWorkspaces(t *testing.T) {
+	now := time.Date(2027, time.January, 10, 0, 0, 0, 0, time.UTC)
+	earlier := now.Add(10 * 24 * time.Hour)
+	later := now.Add(20 * 24 * time.Hour)
+	store := &fakeBlockStore{
+		blocks: []store.WorkspaceBlock{
+			{WorkspaceID: "ws-1", Meter: RelayMeter, Blocked: true, Until: earlier, Revision: 10},
+			{WorkspaceID: "ws-2", Meter: RelayMeter, Blocked: true, Until: later, Revision: 12},
+		},
+		devices: map[string][]string{"ws-1": {"d1"}, "ws-2": {"d1"}},
+	}
+	broker := &fakeBlockBroker{}
+	enforcer, err := NewEnforcer(EnforcerConfig{}, store, broker, slog.New(slog.DiscardHandler))
+	if err != nil {
+		t.Fatal(err)
+	}
+	enforcer.now = func() time.Time { return now }
+	if err := enforcer.Reconcile(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	var principalLines []string
+	for _, call := range broker.calls {
+		if call.clear {
+			continue
+		}
+		for _, line := range call.principals {
+			if strings.HasPrefix(line, "principal device d1 ") {
+				principalLines = append(principalLines, line)
+			}
+		}
+	}
+	want := "principal device d1 " + strconv.FormatInt(later.UnixMilli(), 10) + " 12"
+	if len(principalLines) != 1 || principalLines[0] != want {
+		t.Fatalf("device principal lines = %#v, want [%q]", principalLines, want)
+	}
+
+	// ws-1 lifts; ws-2 still blocks the same Device. The principal must stay.
+	store.blocks = store.blocks[1:]
+	if err := enforcer.Reconcile(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	for _, call := range broker.calls {
+		for _, line := range call.principals {
+			if call.clear && strings.HasPrefix(line, "principal device d1 ") {
+				t.Fatalf("lifted ws-1 cleared a Device still blocked by ws-2: %q", line)
+			}
+		}
 	}
 }

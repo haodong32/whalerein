@@ -2,6 +2,7 @@ package sync
 
 import (
 	"context"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -360,7 +361,7 @@ func TestStaleRevisionIsAckedAndIgnored(t *testing.T) {
 		}}
 	})
 	db := newTestStore(t)
-	if _, err := db.AdvanceNodeSyncApplied(context.Background(), "device_revocation", "device-a", 5); err != nil {
+	if _, err := db.AdvanceNodeSyncApplied(context.Background(), "device_revocation", "device-a", 5, time.Time{}); err != nil {
 		t.Fatal(err)
 	}
 	client := newTestClient(t, db, cloud, nil)
@@ -533,7 +534,7 @@ func TestSnapshotAppliesOnlyNewerRevisions(t *testing.T) {
 		}}}
 	})
 	db := newTestStore(t)
-	if _, err := db.AdvanceNodeSyncApplied(context.Background(), "workspace_block", "ws-a", 1); err != nil {
+	if _, err := db.AdvanceNodeSyncApplied(context.Background(), "workspace_block", "ws-a", 1, time.Time{}); err != nil {
 		t.Fatal(err)
 	}
 	client := newTestClient(t, db, cloud, nil)
@@ -641,5 +642,70 @@ func TestClientResponseErrorText(t *testing.T) {
 	}
 	if (&HTTPError{StatusCode: 504}).Error() == "" || (&HTTPError{StatusCode: 504, Body: "x"}).Error() == "" {
 		t.Fatal("HTTP error text is empty")
+	}
+}
+
+func TestAFailedRequestResendsTheHello(t *testing.T) {
+	db := newTestStore(t)
+	cloud := newFakeCloud(t, nil)
+	client := newTestClient(t, db, cloud, nil)
+	ctx := context.Background()
+
+	first, err := client.buildRequest(ctx, false, nil, nil, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if first.GetHello() == nil {
+		t.Fatal("the first request omitted the registration hello")
+	}
+	cloud.setStatus(http.StatusBadGateway)
+	if _, err := client.post(ctx, first, time.Second); err == nil {
+		t.Fatal("the synthetic gateway failure was accepted")
+	}
+
+	// The account service never registered the incarnation, so the retry must
+	// carry the hello again; otherwise every later request is 409.
+	second, err := client.buildRequest(ctx, false, nil, nil, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if second.GetHello() == nil {
+		t.Fatal("a request the account service never accepted consumed the hello")
+	}
+	cloud.setStatus(0)
+	if _, err := client.post(ctx, second, time.Second); err != nil {
+		t.Fatalf("retry with hello failed: %v", err)
+	}
+}
+
+func TestAppliedReportStaysWithinThePeerEnvelopeCap(t *testing.T) {
+	db := newTestStore(t)
+	ctx := context.Background()
+	const total = 2500
+	for index := 0; index < total; index++ {
+		if _, err := db.AdvanceNodeSyncApplied(ctx, "session_permit", fmt.Sprintf("session:%04d", index), 1, time.Time{}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	cloud := newFakeCloud(t, nil)
+	client := newTestClient(t, db, cloud, nil)
+
+	seen := make(map[string]struct{}, total)
+	reported := 0
+	for poll := 0; poll < 4; poll++ {
+		request, err := client.buildRequest(ctx, false, nil, nil, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(request.GetApplied()) > maxReportedApplied {
+			t.Fatalf("poll %d reported %d applied entries", poll, len(request.GetApplied()))
+		}
+		reported += len(request.GetApplied())
+		for _, entry := range request.GetApplied() {
+			seen[entry.GetResourceId()] = struct{}{}
+		}
+	}
+	if len(seen) != total {
+		t.Fatalf("four bounded polls covered %d/%d applied resources (reported %d entries)", len(seen), total, reported)
 	}
 }

@@ -139,19 +139,24 @@ func TestHandleAttributesHostAndDeviceAndChargesOnlyDeltas(t *testing.T) {
 	m.handle(context.Background(), usageEvent("0123456789abcdef", 1,
 		hostSample("host-1", 3, 100, 200, 1),
 		deviceSample("host-1", "device-1", 4, 10, 20, 1)))
-	if len(m.windows) != 0 {
-		t.Fatalf("first observation charged bytes: %+v", m.windows)
+	host := m.windows[windowKey{workspace: "workspace-host", meter: RelayMeter, start: atMinute(now)}]
+	device := m.windows[windowKey{workspace: "workspace-device", meter: RelayMeter, start: atMinute(now)}]
+	if host == nil || host.in != 100 || host.out != 200 {
+		t.Fatalf("host first flush window = %+v", host)
+	}
+	if device == nil || device.in != 10 || device.out != 20 {
+		t.Fatalf("device first flush window = %+v", device)
 	}
 
 	m.handle(context.Background(), usageEvent("0123456789abcdef", 2,
 		hostSample("host-1", 3, 150, 260, 2),
 		deviceSample("host-1", "device-1", 4, 15, 25, 2)))
-	host := m.windows[windowKey{workspace: "workspace-host", meter: RelayMeter, start: atMinute(now)}]
-	device := m.windows[windowKey{workspace: "workspace-device", meter: RelayMeter, start: atMinute(now)}]
-	if host == nil || host.in != 50 || host.out != 60 {
+	host = m.windows[windowKey{workspace: "workspace-host", meter: RelayMeter, start: atMinute(now)}]
+	device = m.windows[windowKey{workspace: "workspace-device", meter: RelayMeter, start: atMinute(now)}]
+	if host == nil || host.in != 150 || host.out != 260 {
 		t.Fatalf("host window = %+v", host)
 	}
-	if device == nil || device.in != 5 || device.out != 5 {
+	if device == nil || device.in != 15 || device.out != 25 {
 		t.Fatalf("device window = %+v", device)
 	}
 }
@@ -185,7 +190,7 @@ func TestUnresolvedDeltaIsBufferedAndFlushedOnceResolved(t *testing.T) {
 		t.Fatalf("unresolved refs after resolution = %d", m.unresolved)
 	}
 	window := m.windows[windowKey{workspace: "workspace-device", meter: RelayMeter, start: atMinute(now)}]
-	if window == nil || window.in != 70 || window.out != 80 {
+	if window == nil || window.in != 170 || window.out != 280 {
 		t.Fatalf("window = %+v", window)
 	}
 }
@@ -197,12 +202,15 @@ func TestUnresolvedOverflowDropsTheOldestReference(t *testing.T) {
 	m.now = func() time.Time { return now }
 	m.handle(context.Background(), usageEvent("0123456789abcdef", 1,
 		hostSample("host-1", 1, 100, 200, 1), hostSample("host-2", 2, 0, 0, 1)))
+	// Advance the clock so "oldest" is determined by the pending time, not by
+	// map iteration order.
+	m.now = func() time.Time { return now.Add(time.Second) }
 	m.handle(context.Background(), usageEvent("0123456789abcdef", 2,
 		hostSample("host-1", 1, 110, 220, 2), hostSample("host-2", 2, 10, 20, 2)))
 	if m.unresolved != 1 {
 		t.Fatalf("unresolved refs = %d", m.unresolved)
 	}
-	if value := metricValue(t, metrics.MeterUnattributedBytes.WithLabelValues("overflow")); value != 30 {
+	if value := metricValue(t, metrics.MeterUnattributedBytes.WithLabelValues("overflow")); value != 330 {
 		t.Fatalf("overflow bytes = %v", value)
 	}
 }
@@ -232,7 +240,7 @@ func TestDuplicateConnectionSequenceIsIdempotent(t *testing.T) {
 	m.handle(context.Background(), usageEvent("0123456789abcdef", 2, hostSample("host-1", 1, 200, 200, 2)))
 	m.handle(context.Background(), usageEvent("0123456789abcdef", 3, hostSample("host-1", 1, 200, 200, 2)))
 	window := m.windows[windowKey{workspace: "workspace", meter: RelayMeter, start: atMinute(now)}]
-	if window == nil || window.in != 100 || window.out != 100 {
+	if window == nil || window.in != 200 || window.out != 200 {
 		t.Fatalf("window = %+v", window)
 	}
 }
@@ -246,7 +254,7 @@ func TestDecreasedCounterStartsANewBaseline(t *testing.T) {
 	m.handle(context.Background(), usageEvent("0123456789abcdef", 2, hostSample("host-1", 1, 80, 250, 2)))
 	m.handle(context.Background(), usageEvent("0123456789abcdef", 3, hostSample("host-1", 1, 90, 260, 3)))
 	window := m.windows[windowKey{workspace: "workspace", meter: RelayMeter, start: atMinute(now)}]
-	if window == nil || window.in != 10 || window.out != 60 {
+	if window == nil || window.in != 110 || window.out != 260 {
 		t.Fatalf("window = %+v", window)
 	}
 }
@@ -268,19 +276,20 @@ func TestConnectionSequenceResetStartsANewBaseline(t *testing.T) {
 	}
 }
 
-func TestEpochChangeStartsANewBaseline(t *testing.T) {
+func TestEpochChangeChargesTheNewProcessesFirstFlush(t *testing.T) {
 	resolver := &fakeResolver{hosts: map[string]string{"host-1": "workspace"}}
 	m, _ := testMeter(t, Config{}, resolver, &fakeReporter{})
 	now := time.Date(2026, 1, 1, 0, 0, 30, 0, time.UTC)
 	m.now = func() time.Time { return now }
 	m.handle(context.Background(), usageEvent("0123456789abcdef", 1, hostSample("host-1", 1, 100, 200, 1)))
 	m.handle(context.Background(), usageEvent("fedcba9876543210", 2, hostSample("host-1", 1, 500, 600, 1)))
-	if len(m.windows) != 0 {
-		t.Fatalf("epoch change charged bytes: %+v", m.windows)
+	window := m.windows[windowKey{workspace: "workspace", meter: RelayMeter, start: atMinute(now)}]
+	if window == nil || window.in != 600 || window.out != 800 {
+		t.Fatalf("new-epoch window = %+v", window)
 	}
 	m.handle(context.Background(), usageEvent("fedcba9876543210", 3, hostSample("host-1", 1, 510, 620, 2)))
-	window := m.windows[windowKey{workspace: "workspace", meter: RelayMeter, start: atMinute(now)}]
-	if window == nil || window.in != 10 || window.out != 20 {
+	window = m.windows[windowKey{workspace: "workspace", meter: RelayMeter, start: atMinute(now)}]
+	if window == nil || window.in != 610 || window.out != 820 {
 		t.Fatalf("window = %+v", window)
 	}
 }
@@ -317,18 +326,25 @@ func TestIngestOverflowIsCounted(t *testing.T) {
 func TestRunConsumesAndReportsThenStops(t *testing.T) {
 	resolver := &fakeResolver{hosts: map[string]string{"host-1": "workspace"}}
 	reporter := &fakeReporter{interval: time.Millisecond}
-	m, metrics := testMeter(t, Config{}, resolver, reporter)
+	m, _ := testMeter(t, Config{}, resolver, reporter)
+	// Signal a completed enqueue instead of reading the fake's slice while the
+	// Run goroutine appends to it.
+	reported := make(chan struct{}, 1)
+	reporter.onEnqueue = func() {
+		select {
+		case reported <- struct{}{}:
+		default:
+		}
+	}
 	ctx, cancel := context.WithCancel(context.Background())
 	done := make(chan error, 1)
 	go func() { done <- m.Run(ctx) }()
 	m.Ingest(usageEvent("0123456789abcdef", 1, hostSample("host-1", 1, 0, 0, 1)))
-	deadline := time.Now().Add(3 * time.Second)
-	for metricValue(t, metrics.MeterIngest.WithLabelValues("accepted")) < 1 && time.Now().Before(deadline) {
-		time.Sleep(10 * time.Millisecond)
-	}
 	m.Ingest(usageEvent("0123456789abcdef", 2, hostSample("host-1", 1, 10, 20, 2)))
-	for len(reporter.batches) == 0 && time.Now().Before(deadline) {
-		time.Sleep(10 * time.Millisecond)
+	select {
+	case <-reported:
+	case <-time.After(3 * time.Second):
+		t.Fatal("no usage batch was reported")
 	}
 	cancel()
 	if err := <-done; err != nil {
@@ -356,4 +372,94 @@ func TestNewBatchIDIsRandomHex(t *testing.T) {
 func metricValue(t *testing.T, collector prometheus.Collector) float64 {
 	t.Helper()
 	return testutil.ToFloat64(collector)
+}
+
+func TestFirstEmittedFlushChargesTheCountersSinceConnect(t *testing.T) {
+	resolver := &fakeResolver{hosts: map[string]string{"host-1": "workspace-host"}}
+	m, _ := testMeter(t, Config{}, resolver, &fakeReporter{})
+	now := time.Date(2026, 1, 1, 0, 0, 30, 0, time.UTC)
+	m.now = func() time.Time { return now }
+
+	// The broker's connection counters start at zero, and it omits a line
+	// until the first flush with traffic. The first line it sends therefore
+	// carries the whole first interval; its sequence starts at 1.
+	m.handle(context.Background(), usageEvent("0123456789abcdef", 1,
+		hostSample("host-1", 3, 100, 200, 1)))
+	window := m.windows[windowKey{workspace: "workspace-host", meter: RelayMeter, start: atMinute(now)}]
+	if window == nil || window.in != 100 || window.out != 200 {
+		t.Fatalf("first flush window = %+v", window)
+	}
+
+	// Later lines are cumulative too, so only the delta is charged.
+	m.handle(context.Background(), usageEvent("0123456789abcdef", 2,
+		hostSample("host-1", 3, 150, 260, 2)))
+	window = m.windows[windowKey{workspace: "workspace-host", meter: RelayMeter, start: atMinute(now)}]
+	if window == nil || window.in != 150 || window.out != 260 {
+		t.Fatalf("second flush window = %+v", window)
+	}
+}
+
+func TestResumedReferenceEstablishesABaselineWithoutDoubleCharging(t *testing.T) {
+	resolver := &fakeResolver{hosts: map[string]string{"host-1": "workspace-host"}}
+	m, _ := testMeter(t, Config{}, resolver, &fakeReporter{})
+	now := time.Date(2026, 1, 1, 0, 0, 30, 0, time.UTC)
+	m.now = func() time.Time { return now }
+
+	// An Access restart can first observe a reference at sequence 5. Its
+	// cumulative counters include bytes a previous process already booked, so
+	// they must not be charged again.
+	m.handle(context.Background(), usageEvent("0123456789abcdef", 1,
+		hostSample("host-1", 3, 1000, 2000, 5)))
+	if len(m.windows) != 0 {
+		t.Fatalf("resumed reference charged its cumulative counters: %+v", m.windows)
+	}
+	m.handle(context.Background(), usageEvent("0123456789abcdef", 2,
+		hostSample("host-1", 3, 1010, 2020, 6)))
+	window := m.windows[windowKey{workspace: "workspace-host", meter: RelayMeter, start: atMinute(now)}]
+	if window == nil || window.in != 10 || window.out != 20 {
+		t.Fatalf("resumed reference window = %+v", window)
+	}
+}
+
+func TestAQuietResolvedConnectionKeepsItsBaseline(t *testing.T) {
+	resolver := &fakeResolver{hosts: map[string]string{"host-1": "workspace-host"}}
+	m, _ := testMeter(t, Config{}, resolver, &fakeReporter{})
+	now := time.Date(2026, 1, 1, 0, 0, 30, 0, time.UTC)
+	m.now = func() time.Time { return now }
+
+	m.handle(context.Background(), usageEvent("0123456789abcdef", 1, hostSample("host-1", 3, 100, 200, 1)))
+	// A quiet connection is still live; the idle pass must not drop its
+	// cumulative baseline.
+	now = now.Add(11 * time.Minute)
+	m.expire(now)
+	m.handle(context.Background(), usageEvent("0123456789abcdef", 2, hostSample("host-1", 3, 150, 260, 2)))
+	window := m.windows[windowKey{workspace: "workspace-host", meter: RelayMeter, start: atMinute(now)}]
+	if window == nil || window.in != 50 || window.out != 60 {
+		t.Fatalf("quiet connection delta window = %+v", window)
+	}
+	first := m.windows[windowKey{workspace: "workspace-host", meter: RelayMeter, start: atMinute(now.Add(-11 * time.Minute))}]
+	if first == nil || first.in != 100 || first.out != 200 {
+		t.Fatalf("first interval window = %+v", first)
+	}
+}
+
+func TestAnUnresolvedReferenceWithNothingBufferedIsDropped(t *testing.T) {
+	resolver := &fakeResolver{err: store.ErrNotFound}
+	m, _ := testMeter(t, Config{}, resolver, &fakeReporter{})
+	now := time.Date(2026, 1, 1, 0, 0, 30, 0, time.UTC)
+	m.now = func() time.Time { return now }
+
+	m.handle(context.Background(), usageEvent("0123456789abcdef", 1, deviceSample("host-1", "device-1", 4, 100, 200, 1)))
+	if m.unresolved != 1 {
+		t.Fatalf("unresolved refs = %d", m.unresolved)
+	}
+	// The buffered bytes expire, leaving a zero-pending unresolved reference.
+	m.expire(now.Add(defaultUnresolvedTTL))
+	if m.unresolved != 0 {
+		t.Fatalf("unresolved refs after expiry = %d", m.unresolved)
+	}
+	m.expire(now.Add(defaultUnresolvedTTL + defaultRefIdleTimeout))
+	if len(m.refs) != 0 {
+		t.Fatalf("idle unresolved reference leaked: %+v", m.refs)
+	}
 }

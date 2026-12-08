@@ -390,7 +390,7 @@ struct ConversationHistoryTests {
         #expect(model.messages.map(\.messageId) == ["new"])
         #expect(!model.watchEnded)
         #expect(model.history.errorKey == nil)
-        #expect(model.capabilities.running)
+        #expect(model.capabilities?.running == true)
     }
 
     @Test("exact reread replaces the authorized message and rejects a stale projection")

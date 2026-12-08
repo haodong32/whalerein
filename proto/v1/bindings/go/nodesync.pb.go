@@ -594,8 +594,9 @@ type NodeSyncRequest struct {
 	Requests     []*NodeSyncRequestItem `protobuf:"bytes,8,rep,name=requests,proto3" json:"requests,omitempty"`
 	QueryResults []*NodeSyncQueryResult `protobuf:"bytes,9,rep,name=query_results,json=queryResults,proto3" json:"query_results,omitempty"`
 	Health       *NodeSyncHealth        `protobuf:"bytes,10,opt,name=health,proto3" json:"health,omitempty"`
-	// Requested long-poll hold. Cloud caps it at its configured maximum.
-	WaitMs uint32 `protobuf:"varint,11,opt,name=wait_ms,json=waitMs,proto3" json:"wait_ms,omitempty"`
+	// Requested long-poll hold. Absent keeps Cloud's default hold; explicit 0
+	// returns immediately, which lets a caller poll for one drain pass.
+	WaitMs *uint32 `protobuf:"varint,11,opt,name=wait_ms,json=waitMs,proto3,oneof" json:"wait_ms,omitempty"`
 	// A push never drains the command outbox.
 	Push          bool `protobuf:"varint,12,opt,name=push,proto3" json:"push,omitempty"`
 	unknownFields protoimpl.UnknownFields
@@ -703,8 +704,8 @@ func (x *NodeSyncRequest) GetHealth() *NodeSyncHealth {
 }
 
 func (x *NodeSyncRequest) GetWaitMs() uint32 {
-	if x != nil {
-		return x.WaitMs
+	if x != nil && x.WaitMs != nil {
+		return *x.WaitMs
 	}
 	return 0
 }
@@ -2635,7 +2636,7 @@ const file_nodesync_proto_rawDesc = "" +
 	"\fnic_rx_bytes\x18\n" +
 	" \x01(\x04R\n" +
 	"nicRxBytes\x12-\n" +
-	"\x13observed_at_unix_ms\x18\v \x01(\x03R\x10observedAtUnixMs\"\x88\x05\n" +
+	"\x13observed_at_unix_ms\x18\v \x01(\x03R\x10observedAtUnixMs\"\x99\x05\n" +
 	"\x0fNodeSyncRequest\x12\x17\n" +
 	"\anode_id\x18\x01 \x01(\tR\x06nodeId\x12 \n" +
 	"\vincarnation\x18\x02 \x01(\tR\vincarnation\x121\n" +
@@ -2647,12 +2648,14 @@ const file_nodesync_proto_rawDesc = "" +
 	"\brequests\x18\b \x03(\v2!.whalerein.v1.NodeSyncRequestItemR\brequests\x12F\n" +
 	"\rquery_results\x18\t \x03(\v2!.whalerein.v1.NodeSyncQueryResultR\fqueryResults\x124\n" +
 	"\x06health\x18\n" +
-	" \x01(\v2\x1c.whalerein.v1.NodeSyncHealthR\x06health\x12\x17\n" +
-	"\await_ms\x18\v \x01(\rR\x06waitMs\x12\x12\n" +
+	" \x01(\v2\x1c.whalerein.v1.NodeSyncHealthR\x06health\x12\x1c\n" +
+	"\await_ms\x18\v \x01(\rH\x00R\x06waitMs\x88\x01\x01\x12\x12\n" +
 	"\x04push\x18\f \x01(\bR\x04push\x1a:\n" +
 	"\fDigestsEntry\x12\x10\n" +
 	"\x03key\x18\x01 \x01(\tR\x03key\x12\x14\n" +
-	"\x05value\x18\x02 \x01(\tR\x05value:\x028\x01\"\xb4\x01\n" +
+	"\x05value\x18\x02 \x01(\tR\x05value:\x028\x01B\n" +
+	"\n" +
+	"\b_wait_ms\"\xb4\x01\n" +
 	"\x0fNodeSyncCommand\x12\x17\n" +
 	"\aitem_id\x18\x01 \x01(\tR\x06itemId\x12\x12\n" +
 	"\x04kind\x18\x02 \x01(\tR\x04kind\x12\x1f\n" +
@@ -2914,6 +2917,7 @@ func file_nodesync_proto_init() {
 	}
 	file_control_proto_init()
 	file_common_proto_init()
+	file_nodesync_proto_msgTypes[7].OneofWrappers = []any{}
 	file_nodesync_proto_msgTypes[16].OneofWrappers = []any{
 		(*NodeSyncPayload_HostRouteAttach)(nil),
 		(*NodeSyncPayload_HostRouteClose)(nil),

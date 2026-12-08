@@ -77,6 +77,8 @@ static inline void safe_free(char **value)
 
 /* The plugin serializes client-store access with its policy lock. */
 extern struct wclient *clients;
+/* Round-robin cursor for usage flushes; maintained under the policy lock. */
+extern struct wclient *usage_flush_cursor;
 struct wclient *client_find_locked(const char *client_id);
 void client_add_locked(struct wclient *client);
 struct wclient *managed_find_locked(uint64_t conn_id);

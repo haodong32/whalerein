@@ -333,7 +333,15 @@ func (s *Server) handleGetRequest(w http.ResponseWriter, r *http.Request, params
 		s.writeError(w, r, auth.ErrBadRequest)
 		return
 	}
-	if s.denyRelayQuota(w, r, identity.DeviceID, "") {
+	// Resolve the request's own Host before consulting the quota. A Device can
+	// hold grants in several workspaces, and an empty Host would resolve the
+	// newest grant instead of the workspace this request belongs to.
+	hostID, err := s.deps.Requests.HostForRequest(r.Context(), identity.DeviceID, requestID)
+	if err != nil {
+		s.writeError(w, r, err)
+		return
+	}
+	if s.denyRelayQuota(w, r, identity.DeviceID, hostID) {
 		return
 	}
 	// One durable decision authorizes ownership, the active grant revisions and
@@ -359,12 +367,12 @@ func (s *Server) handleHeartbeat(w http.ResponseWriter, r *http.Request, params 
 		s.writeError(w, r, auth.ErrBadRequest)
 		return
 	}
-	if s.denyRelayQuota(w, r, identity.DeviceID, "") {
-		return
-	}
 	hostID, err := s.deps.Requests.HostForRequest(r.Context(), identity.DeviceID, requestID)
 	if err != nil {
 		s.writeError(w, r, err)
+		return
+	}
+	if s.denyRelayQuota(w, r, identity.DeviceID, hostID) {
 		return
 	}
 	if identity.SessionID != "" {

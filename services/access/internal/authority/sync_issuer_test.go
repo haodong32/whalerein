@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
+	"sync"
 	"testing"
 	"time"
 
@@ -18,6 +19,7 @@ import (
 
 type syncCloud struct {
 	server   *httptest.Server
+	mu       sync.Mutex
 	requests []*whalereinv1.NodeSyncRequest
 	respond  func(*whalereinv1.NodeSyncRequest) (*whalereinv1.NodeSyncResponse, int)
 }
@@ -40,7 +42,9 @@ func newSyncIssuerFixture(t *testing.T, respond func(*whalereinv1.NodeSyncReques
 			w.WriteHeader(http.StatusBadRequest)
 			return
 		}
+		cloud.mu.Lock()
 		cloud.requests = append(cloud.requests, request)
+		cloud.mu.Unlock()
 		if !request.GetPush() || len(request.GetRequests()) == 0 {
 			w.Header().Set("Content-Type", "application/json")
 			_, _ = io.WriteString(w, `{}`)

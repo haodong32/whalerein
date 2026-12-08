@@ -39,8 +39,13 @@ const (
 	defaultUnresolvedTTL     = 5 * time.Minute
 	defaultSamplesPerBatch   = 256
 	defaultRefIdleTimeout    = 10 * time.Minute
-	defaultTick              = time.Second
-	defaultIngestBuffer      = 64
+	// defaultMaxRefs bounds the retained per-connection baselines. A resolved
+	// reference is kept so a later cumulative line still charges the bytes
+	// since its last report; a quiet but live connection can idle for hours.
+	// Only extreme connection churn forces the oldest baselines out.
+	defaultMaxRefs      = 65536
+	defaultTick         = time.Second
+	defaultIngestBuffer = 64
 	// defaultChargePruneInterval keeps expired object download charge rows on
 	// a slow retention cadence, never on the report cadence or the hot path.
 	defaultChargePruneInterval = time.Hour
@@ -80,9 +85,14 @@ type Config struct {
 	// SamplesPerBatch bounds one usage_batch event; larger snapshots are split
 	// into multiple events with their own stable batch ids.
 	SamplesPerBatch int
-	// RefIdleTimeout drops resolved counter state for connections that have
-	// not reported for a while.
+	// RefIdleTimeout drops unresolved counter state (a reference that never
+	// attributed) after this idle period. Resolved baselines are retained until
+	// the MaxRefs bound needs room, because deleting them would rebaseline a
+	// live connection and lose every byte since its last report.
 	RefIdleTimeout time.Duration
+	// MaxRefs bounds retained per-connection baselines. Zero selects the
+	// documented default; only extreme churn evicts the oldest baseline.
+	MaxRefs int
 }
 
 func (c Config) withDefaults() Config {
@@ -97,6 +107,9 @@ func (c Config) withDefaults() Config {
 	}
 	if c.RefIdleTimeout <= 0 {
 		c.RefIdleTimeout = defaultRefIdleTimeout
+	}
+	if c.MaxRefs <= 0 {
+		c.MaxRefs = defaultMaxRefs
 	}
 	return c
 }
@@ -295,9 +308,20 @@ func (m *Meter) handle(ctx context.Context, payload []byte) {
 func (m *Meter) applyLocked(ctx context.Context, sample Sample, now time.Time) {
 	state := m.refs[sample.Reference]
 	if state == nil {
+		// The broker reports cumulative counters for one connection reference
+		// and starts its per-reference sequence at 1. Its counters start at
+		// zero and it omits a line until the first flush carries traffic, so a
+		// first line at sequence 1 already contains the whole first interval.
+		// A reference first observed at a later sequence may have been metered
+		// by an earlier Access process, so that line only establishes a
+		// baseline.
+		baselineIn, baselineOut := sample.InBytes, sample.OutBytes
+		if sample.ConnSeq == 1 {
+			baselineIn, baselineOut = 0, 0
+		}
 		state = &refState{
 			kind: sample.Kind, hostID: sample.HostID, deviceID: sample.DeviceID,
-			epoch: sample.Epoch, in: sample.InBytes, out: sample.OutBytes,
+			epoch: sample.Epoch, in: baselineIn, out: baselineOut,
 			connSeq: sample.ConnSeq, seenAt: now,
 		}
 		m.refs[sample.Reference] = state
@@ -453,9 +477,44 @@ func (m *Meter) expire(now time.Time) {
 			}
 			continue
 		}
-		if state.resolved && now.Sub(state.seenAt) >= m.cfg.RefIdleTimeout {
+		if state.resolved {
+			// Keep the baseline: a live but quiet connection can report a much
+			// later cumulative line, and dropping the baseline would charge
+			// nothing for the bytes since the previous report.
+			continue
+		}
+		// An unresolved reference with nothing buffered can never attribute a
+		// later delta; drop it so a transient resolver failure does not leak
+		// one entry per connection reference for the process lifetime.
+		if now.Sub(state.seenAt) >= m.cfg.RefIdleTimeout {
 			delete(m.refs, key)
 		}
+	}
+	if excess := len(m.refs) - m.cfg.MaxRefs; excess > 0 {
+		m.evictOldestResolvedLocked(excess)
+	}
+}
+
+// evictOldestResolvedLocked removes count resolved baselines with the oldest
+// last-seen time. It runs only when the retained map exceeds MaxRefs, so normal
+// operation never drops a baseline.
+func (m *Meter) evictOldestResolvedLocked(count int) {
+	type candidate struct {
+		key    string
+		seenAt time.Time
+	}
+	oldest := make([]candidate, 0, len(m.refs))
+	for key, state := range m.refs {
+		if state.resolved && state.pendingIn == 0 && state.pendingOut == 0 {
+			oldest = append(oldest, candidate{key: key, seenAt: state.seenAt})
+		}
+	}
+	sort.Slice(oldest, func(i, j int) bool { return oldest[i].seenAt.Before(oldest[j].seenAt) })
+	if count > len(oldest) {
+		count = len(oldest)
+	}
+	for index := 0; index < count; index++ {
+		delete(m.refs, oldest[index].key)
 	}
 }
 

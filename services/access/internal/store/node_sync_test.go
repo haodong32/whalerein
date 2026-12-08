@@ -45,18 +45,20 @@ func TestNodeSyncCommandIsPersistedThenAppliedThenAcked(t *testing.T) {
 	if err := db.SaveNodeSyncCommand(ctx, item); err != nil {
 		t.Fatal(err)
 	}
+	// A persisted but not-yet-applied command must not be acknowledged: Cloud
+	// keeps the outbox row pending and redelivers it after the crash.
 	acks, err := db.NodeSyncPendingAcks(ctx, 10)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(acks) != 1 || acks[0].ItemID != "cmd-1" || acks[0].State != NodeSyncCommandPending {
-		t.Fatalf("pending acks = %#v", acks)
+	if len(acks) != 0 {
+		t.Fatalf("a pending, unapplied command was offered for acknowledgment: %#v", acks)
 	}
 	if _, ok, err := db.NodeSyncAppliedRevision(ctx, "workspace_block", "ws-1"); err != nil || ok {
 		t.Fatalf("revision before apply: ok=%v err=%v", ok, err)
 	}
 	if err := db.FinishNodeSyncCommand(ctx, "cmd-1", "workspace_block", "ws-1", 3,
-		NodeSyncCommandApplied, []byte(`{}`), ""); err != nil {
+		NodeSyncCommandApplied, []byte(`{}`), "", time.Time{}); err != nil {
 		t.Fatal(err)
 	}
 	revision, ok, err := db.NodeSyncAppliedRevision(ctx, "workspace_block", "ws-1")
@@ -83,7 +85,7 @@ func TestNodeSyncRedeliveryMarksAckPendingWithoutReapplying(t *testing.T) {
 	if err := db.SaveNodeSyncCommand(ctx, item); err != nil {
 		t.Fatal(err)
 	}
-	if err := db.FinishNodeSyncCommand(ctx, "cmd-1", "workspace_block", "ws-1", 1, NodeSyncCommandApplied, nil, ""); err != nil {
+	if err := db.FinishNodeSyncCommand(ctx, "cmd-1", "workspace_block", "ws-1", 1, NodeSyncCommandApplied, nil, "", time.Time{}); err != nil {
 		t.Fatal(err)
 	}
 	if err := db.MarkNodeSyncAcksSent(ctx, []string{"cmd-1"}); err != nil {
@@ -101,17 +103,17 @@ func TestNodeSyncRedeliveryMarksAckPendingWithoutReapplying(t *testing.T) {
 func TestNodeSyncStaleRevisionKeepsTheHigherAppliedRevision(t *testing.T) {
 	db := openNodeSyncStore(t)
 	ctx := context.Background()
-	if _, err := db.AdvanceNodeSyncApplied(ctx, "device_revocation", "device-a", 5); err != nil {
+	if _, err := db.AdvanceNodeSyncApplied(ctx, "device_revocation", "device-a", 5, time.Time{}); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := db.AdvanceNodeSyncApplied(ctx, "device_revocation", "device-a", 4); err != nil {
+	if _, err := db.AdvanceNodeSyncApplied(ctx, "device_revocation", "device-a", 4, time.Time{}); err != nil {
 		t.Fatal(err)
 	}
 	revision, ok, err := db.NodeSyncAppliedRevision(ctx, "device_revocation", "device-a")
 	if err != nil || !ok || revision != 5 {
 		t.Fatalf("revision = %d ok=%v err=%v", revision, ok, err)
 	}
-	if advanced, err := db.AdvanceNodeSyncApplied(ctx, "device_revocation", "device-b", 1); err != nil || !advanced {
+	if advanced, err := db.AdvanceNodeSyncApplied(ctx, "device_revocation", "device-b", 1, time.Time{}); err != nil || !advanced {
 		t.Fatalf("new resource advanced=%v err=%v", advanced, err)
 	}
 }
@@ -126,7 +128,7 @@ func TestNodeSyncDigestIsDeterministicAcrossReopen(t *testing.T) {
 	if err := db.MigrateSQLite(ctx); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := db.AdvanceNodeSyncApplied(ctx, "workspace_block", "r", 2); err != nil {
+	if _, err := db.AdvanceNodeSyncApplied(ctx, "workspace_block", "r", 2, time.Time{}); err != nil {
 		t.Fatal(err)
 	}
 	digest, err := db.NodeSyncDigest(ctx, "workspace_block")
@@ -263,16 +265,16 @@ func TestNodeSyncStoreRejectsInvalidInput(t *testing.T) {
 	if err := db.SaveNodeSyncCommand(ctx, NodeSyncInboxItem{}); err == nil {
 		t.Fatal("empty command was accepted")
 	}
-	if err := db.FinishNodeSyncCommand(ctx, "missing", "k", "r", 1, NodeSyncCommandApplied, nil, ""); err == nil {
+	if err := db.FinishNodeSyncCommand(ctx, "missing", "k", "r", 1, NodeSyncCommandApplied, nil, "", time.Time{}); err == nil {
 		t.Fatal("finishing a missing command was accepted")
 	}
-	if err := db.FinishNodeSyncCommand(ctx, "cmd", "k", "r", 1, "bogus", nil, ""); err == nil {
+	if err := db.FinishNodeSyncCommand(ctx, "cmd", "k", "r", 1, "bogus", nil, "", time.Time{}); err == nil {
 		t.Fatal("invalid command state was accepted")
 	}
 	if err := db.EnqueueNodeSyncOutboxItem(ctx, NodeSyncOutboxItem{}); err == nil {
 		t.Fatal("empty outbox item was accepted")
 	}
-	if _, err := db.AdvanceNodeSyncApplied(ctx, "", "r", 1); err == nil {
+	if _, err := db.AdvanceNodeSyncApplied(ctx, "", "r", 1, time.Time{}); err == nil {
 		t.Fatal("empty kind was accepted")
 	}
 	if _, err := db.NodeSyncDigest(ctx, ""); err == nil {
@@ -301,7 +303,7 @@ func TestNodeSyncAppliedEntriesListsEveryKindAndResource(t *testing.T) {
 		{"workspace_block", "ws-1", 4},
 		{"device_revocation", "device-1", 2},
 	} {
-		if _, err := db.AdvanceNodeSyncApplied(ctx, item.kind, item.resource, item.revision); err != nil {
+		if _, err := db.AdvanceNodeSyncApplied(ctx, item.kind, item.resource, item.revision, time.Time{}); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -362,10 +364,10 @@ func TestNodeSyncStoreReportsFailuresAfterClose(t *testing.T) {
 	if err := db.SaveNodeSyncCommand(ctx, NodeSyncInboxItem{ItemID: "i", Kind: "k", ResourceID: "r", Payload: []byte(`{}`)}); err == nil {
 		t.Fatal("save command after close succeeded")
 	}
-	if err := db.FinishNodeSyncCommand(ctx, "i", "k", "r", 1, NodeSyncCommandApplied, nil, ""); err == nil {
+	if err := db.FinishNodeSyncCommand(ctx, "i", "k", "r", 1, NodeSyncCommandApplied, nil, "", time.Time{}); err == nil {
 		t.Fatal("finish command after close succeeded")
 	}
-	if _, err := db.AdvanceNodeSyncApplied(ctx, "k", "r", 1); err == nil {
+	if _, err := db.AdvanceNodeSyncApplied(ctx, "k", "r", 1, time.Time{}); err == nil {
 		t.Fatal("advance applied after close succeeded")
 	}
 	if err := db.EnqueueNodeSyncOutboxItem(ctx, NodeSyncOutboxItem{EventID: "e", Kind: "k", Payload: []byte(`{}`), CreatedAt: now}); err == nil {
@@ -410,10 +412,111 @@ func TestNodeSyncNilStoreRejectsEveryOperation(t *testing.T) {
 	checks["recover"] = db.RecoverNodeSyncOutbox(ctx)
 	checks["enqueue"] = db.EnqueueNodeSyncOutboxItem(ctx, NodeSyncOutboxItem{EventID: "e", Kind: "k", Payload: []byte(`{}`), CreatedAt: now})
 	checks["command"] = db.SaveNodeSyncCommand(ctx, NodeSyncInboxItem{ItemID: "i", Kind: "k", ResourceID: "r", Payload: []byte(`{}`)})
-	checks["finish"] = db.FinishNodeSyncCommand(ctx, "i", "k", "r", 1, NodeSyncCommandApplied, nil, "")
+	checks["finish"] = db.FinishNodeSyncCommand(ctx, "i", "k", "r", 1, NodeSyncCommandApplied, nil, "", time.Time{})
 	for name, err := range checks {
 		if !errors.Is(err, ErrUnavailable) {
 			t.Errorf("%s error = %v, want ErrUnavailable", name, err)
 		}
+	}
+}
+
+func TestPruneNodeSyncRemovesOnlyAcknowledgedOldRows(t *testing.T) {
+	data := openNodeSyncStore(t)
+	ctx := context.Background()
+	now := time.Date(2027, time.February, 20, 12, 0, 0, 0, time.UTC)
+	old := now.Add(-8 * 24 * time.Hour)
+	for _, item := range []NodeSyncOutboxItem{
+		{EventID: "old-acked", Kind: "usage_batch", Payload: []byte(`{}`), CreatedAt: old},
+		{EventID: "old-expired", Kind: "authority_renewal", Payload: []byte(`{}`), CreatedAt: old, Request: true, Deadline: old.Add(time.Minute)},
+		{EventID: "old-usage-pending", Kind: "usage_batch", Payload: []byte(`{}`), CreatedAt: old},
+		{EventID: "old-route-pending", Kind: "route_inventory", Payload: []byte(`{}`), CreatedAt: old},
+		{EventID: "new-pending", Kind: "usage_batch", Payload: []byte(`{}`), CreatedAt: now},
+	} {
+		if err := data.EnqueueNodeSyncOutboxItem(ctx, item); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := data.AckNodeSyncOutbox(ctx, []string{"old-acked"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := data.ExpireNodeSyncRequests(ctx, now); err != nil {
+		t.Fatal(err)
+	}
+	for _, item := range []NodeSyncInboxItem{
+		{ItemID: "old-command", Kind: "session_permit", ResourceID: "r1", Revision: 1, Payload: []byte(`{}`), ReceivedAt: old},
+		{ItemID: "new-command", Kind: "session_permit", ResourceID: "r2", Revision: 1, Payload: []byte(`{}`), ReceivedAt: now},
+	} {
+		if err := data.SaveNodeSyncCommand(ctx, item); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := data.MarkNodeSyncAcksSent(ctx, []string{"old-command"}); err != nil {
+		t.Fatal(err)
+	}
+	removed, err := data.PruneNodeSync(ctx, now, NodeSyncRetention)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if removed != 4 {
+		t.Fatalf("removed = %d, want 4", removed)
+	}
+	var outbox, inbox int
+	for query, target := range map[string]*int{
+		`SELECT count(*) FROM node_sync_outbox WHERE event_id IN ('old-acked','old-expired')`: &outbox,
+		`SELECT count(*) FROM node_sync_inbox WHERE item_id='old-command'`:                    &inbox,
+	} {
+		if err := data.db.QueryRow(ctx, query).Scan(target); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if outbox != 0 || inbox != 0 {
+		t.Fatalf("old rows remain: outbox=%d inbox=%d", outbox, inbox)
+	}
+	var routePending int
+	if err := data.db.QueryRow(ctx, `SELECT count(*) FROM node_sync_outbox WHERE event_id='old-route-pending'`).Scan(&routePending); err != nil {
+		t.Fatal(err)
+	}
+	if routePending != 1 {
+		t.Fatalf("old route event removed: %d", routePending)
+	}
+}
+
+func TestAppliedExpiryPrunesEphemeralPermitsOnly(t *testing.T) {
+	db := openNodeSyncStore(t)
+	ctx := context.Background()
+	now := time.Date(2027, time.February, 20, 12, 0, 0, 0, time.UTC)
+	old := now.Add(-8 * 24 * time.Hour)
+	for _, item := range []NodeSyncInboxItem{
+		{ItemID: "cmd-permit", Kind: "session_permit", ResourceID: "session-old", Revision: 1, Payload: []byte(`{}`), ReceivedAt: old},
+		{ItemID: "cmd-block", Kind: "workspace_block", ResourceID: "ws:relay", Revision: 1, Payload: []byte(`{}`), ReceivedAt: now},
+	} {
+		if err := db.SaveNodeSyncCommand(ctx, item); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := db.FinishNodeSyncCommand(ctx, "cmd-permit", "session_permit", "session-old", 1,
+		NodeSyncCommandApplied, nil, "", old); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.FinishNodeSyncCommand(ctx, "cmd-block", "workspace_block", "ws:relay", 1,
+		NodeSyncCommandApplied, nil, "", time.Time{}); err != nil {
+		t.Fatal(err)
+	}
+	entries, err := db.NodeSyncAppliedEntries(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(entries) != 2 {
+		t.Fatalf("entries = %+v", entries)
+	}
+	if _, err := db.PruneNodeSync(ctx, now, NodeSyncRetention); err != nil {
+		t.Fatal(err)
+	}
+	entries, err = db.NodeSyncAppliedEntries(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(entries) != 1 || entries[0].Kind != "workspace_block" {
+		t.Fatalf("entries after prune = %+v", entries)
 	}
 }

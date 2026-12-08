@@ -218,6 +218,11 @@ pub(super) async fn history(
         .ok_or_else(|| AdapterError::Protocol("Codex history position no longer exists".into()))
 }
 
+fn is_terminal_history_error(error: &AdapterError) -> bool {
+    let message = error.to_string().to_lowercase();
+    message.contains("not found") || message.contains("notfound") || message.contains("no such")
+}
+
 pub(super) async fn watch(
     rpc: Arc<RpcClient>,
     session: NativeSessionId,
@@ -240,6 +245,7 @@ pub(super) async fn watch(
             let page = match result {
                 Ok(Some(page)) => page,
                 Ok(None) => break "history_position_changed",
+                Err(error) if is_terminal_history_error(&error) => break "history_not_found",
                 Err(_) if rpc.is_alive() => continue,
                 Err(_) => break "source_disconnected",
             };
@@ -369,6 +375,16 @@ mod tests {
         assert_eq!(cursor, item_cursor(&messages[0]));
     }
 
+    #[test]
+    fn terminal_history_errors_are_recognized() {
+        assert!(is_terminal_history_error(&AdapterError::Protocol(
+            "thread not found".into()
+        )));
+        assert!(!is_terminal_history_error(&AdapterError::Protocol(
+            "temporary history read failure".into()
+        )));
+    }
+
     fn page(cursor: Option<&HistoryCursor>, cut: HistoryCursor, limit: usize) -> HistoryPage {
         let mut window = Window::new(cursor, Some(cut), limit);
         for id in ["new", "three", "two", "one"] {
@@ -403,6 +419,60 @@ mod tests {
         assert_eq!(older.head_cursor, Some(cut));
         assert_eq!(older.messages[0].message_id, "one");
         assert!(older.complete);
+    }
+
+    #[test]
+    fn shared_history_forward_burst_pages_without_a_gap() {
+        let anchor = HistoryCursor(format!("{ITEM}zero"));
+        let mut window = Window::new(Some(&anchor), None, 20);
+        for id in (1..=30).rev() {
+            let message = HistoryMessage {
+                message_id: format!("m{id}"),
+                role: "user".into(),
+                text: String::new(),
+                origin_attempt: None,
+                authored_at_unix_ms: 0,
+                blocks: Vec::new(),
+            };
+            window.push(message);
+        }
+        window.push(HistoryMessage {
+            message_id: "zero".into(),
+            role: "user".into(),
+            text: String::new(),
+            origin_attempt: None,
+            authored_at_unix_ms: 0,
+            blocks: Vec::new(),
+        });
+        let first = window.finish().unwrap();
+        assert_eq!(first.messages.len(), 20);
+        assert_eq!(first.messages.first().unwrap().message_id, "m1");
+        assert_eq!(first.messages.last().unwrap().message_id, "m20");
+        assert_eq!(first.next_cursor.as_ref().unwrap().0, format!("{ITEM}m20"));
+
+        let mut second = Window::new(first.next_cursor.as_ref(), None, 20);
+        for id in (21..=30).rev() {
+            second.push(HistoryMessage {
+                message_id: format!("m{id}"),
+                role: "user".into(),
+                text: String::new(),
+                origin_attempt: None,
+                authored_at_unix_ms: 0,
+                blocks: Vec::new(),
+            });
+        }
+        second.push(HistoryMessage {
+            message_id: "m20".into(),
+            role: "user".into(),
+            text: String::new(),
+            origin_attempt: None,
+            authored_at_unix_ms: 0,
+            blocks: Vec::new(),
+        });
+        let second = second.finish().unwrap();
+        assert_eq!(second.messages.first().unwrap().message_id, "m21");
+        assert_eq!(second.messages.last().unwrap().message_id, "m30");
+        assert!(second.complete);
     }
 
     #[test]

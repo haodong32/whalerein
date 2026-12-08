@@ -17,7 +17,7 @@ extension ConversationModel {
 
     func send() async {
         let text = draft.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard capabilities.supportsSending, !text.isEmpty, inFlightSend == nil,
+        guard let capabilities, capabilities.supportsSending, !text.isEmpty, inFlightSend == nil,
               pendingSubmission == nil, !watchEnded else { return }
         let command = PendingCommand(
             id: UUID().uuidString,

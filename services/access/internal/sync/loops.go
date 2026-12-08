@@ -3,8 +3,11 @@ package sync
 import (
 	"context"
 	"fmt"
+	"strings"
 	stdsync "sync"
 	"time"
+
+	"google.golang.org/protobuf/proto"
 
 	whalereinv1 "github.com/whalerein/whalerein/proto/v1/bindings/go"
 	"github.com/whalerein/whalerein/services/access/internal/store"
@@ -23,7 +26,7 @@ func (c *Client) Run(ctx context.Context) error {
 		c.logger.Warn("node sync outbox recovery failed", "error", err.Error())
 	}
 	var waitGroup stdsync.WaitGroup
-	waitGroup.Add(2)
+	waitGroup.Add(3)
 	go func() {
 		defer waitGroup.Done()
 		c.pollLoop(runCtx)
@@ -32,8 +35,42 @@ func (c *Client) Run(ctx context.Context) error {
 		defer waitGroup.Done()
 		c.pushLoop(runCtx)
 	}()
+	go func() {
+		defer waitGroup.Done()
+		c.pruneLoop(runCtx)
+	}()
 	waitGroup.Wait()
 	return nil
+}
+
+// nodeSyncPruneInterval is how often acknowledged transport rows are pruned.
+const nodeSyncPruneInterval = 24 * time.Hour
+
+func (c *Client) pruneLoop(ctx context.Context) {
+	c.pruneNodeSync(ctx)
+	ticker := time.NewTicker(nodeSyncPruneInterval)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+			c.pruneNodeSync(ctx)
+		}
+	}
+}
+
+func (c *Client) pruneNodeSync(ctx context.Context) {
+	removed, err := c.store.PruneNodeSync(ctx, c.clock(), store.NodeSyncRetention)
+	if err != nil {
+		if ctx.Err() == nil {
+			c.logger.Warn("node sync retention prune failed", "error", err.Error())
+		}
+		return
+	}
+	if removed > 0 {
+		c.logger.Info("node sync retention pruned", "rows", removed)
+	}
 }
 
 func (c *Client) pollLoop(ctx context.Context) {
@@ -123,13 +160,11 @@ func (c *Client) pushLoop(ctx context.Context) {
 				break
 			}
 			claimed = true
-			var events, requests []store.NodeSyncOutboxItem
-			for _, item := range items {
-				if item.Request {
-					requests = append(requests, item)
-				} else {
-					events = append(events, item)
-				}
+			events, requests, overflow := partitionOutbox(items, maxRequestsPerEnvelope)
+			if len(overflow) > 0 {
+				// Keep the rest durable for the next iteration instead of
+				// building an envelope the account service must reject.
+				c.releaseOutbox(overflow)
 			}
 			request, err := c.buildRequest(ctx, true, nil, events, requests)
 			if err != nil {
@@ -205,10 +240,13 @@ func (c *Client) buildRequest(ctx context.Context, push bool, acks []store.NodeS
 		if err != nil {
 			return nil, err
 		}
-		for _, entry := range applied {
+		for _, entry := range appliedWindow(applied, c.appliedOffset.Load(), maxReportedApplied) {
 			request.Applied = append(request.Applied, &whalereinv1.NodeSyncApplied{
 				Kind: entry.Kind, ResourceId: entry.ResourceID, Revision: entry.Revision,
 			})
+		}
+		if len(applied) > maxReportedApplied {
+			c.appliedOffset.Store(c.appliedOffset.Load() + uint64(maxReportedApplied))
 		}
 		digests, err := c.store.NodeSyncDigests(ctx)
 		if err != nil {
@@ -217,9 +255,9 @@ func (c *Client) buildRequest(ctx context.Context, push bool, acks []store.NodeS
 		request.Digests = digests
 		switch {
 		case len(events) > 0 || len(acks) > 0:
-			request.WaitMs = 0
+			request.WaitMs = proto.Uint32(0)
 		default:
-			request.WaitMs = uint32(c.Hold().Milliseconds())
+			request.WaitMs = proto.Uint32(uint32(c.Hold().Milliseconds()))
 		}
 	}
 	// Query results are ephemeral: they are drained here so the next request,
@@ -270,6 +308,24 @@ func (c *Client) handleCommands(ctx context.Context, commands []*whalereinv1.Nod
 	}
 }
 
+// appliedExpiry returns the resource deadline recorded with the applied
+// revision. Only ephemeral session permits carry one; persistent block state
+// uses the zero time and is never pruned by expiry.
+func appliedExpiry(kind string, payload *whalereinv1.NodeSyncPayload) time.Time {
+	if kind != "session_permit" {
+		return time.Time{}
+	}
+	permit := payload.GetSessionPermit()
+	if permit == nil {
+		return time.Time{}
+	}
+	ms := permit.GetAuthorization().GetExpiresAtUnixMs()
+	if ms <= 0 {
+		return time.Time{}
+	}
+	return time.UnixMilli(ms).UTC()
+}
+
 func (c *Client) acceptCommand(ctx context.Context, command *whalereinv1.NodeSyncCommand) error {
 	raw, err := commandPayload(command.GetPayload())
 	if err != nil {
@@ -289,12 +345,12 @@ func (c *Client) acceptCommand(ctx context.Context, command *whalereinv1.NodeSyn
 	}
 	if ok && item.Revision <= applied {
 		return c.store.FinishNodeSyncCommand(ctx, item.ItemID, item.Kind, item.ResourceID,
-			item.Revision, store.NodeSyncCommandStale, nil, "")
+			item.Revision, store.NodeSyncCommandStale, nil, "", appliedExpiry(item.Kind, command.GetPayload()))
 	}
 	handler, ok := c.handlerFor(item.Kind)
 	if !ok {
 		return c.store.FinishNodeSyncCommand(ctx, item.ItemID, item.Kind, item.ResourceID,
-			item.Revision, store.NodeSyncCommandRefused, nil, ErrUnknownCommandKind.Error())
+			item.Revision, store.NodeSyncCommandRefused, nil, ErrUnknownCommandKind.Error(), appliedExpiry(item.Kind, command.GetPayload()))
 	}
 	receipt, err := handler.Apply(ctx, Command{
 		ItemID: item.ItemID, Kind: item.Kind, ResourceID: item.ResourceID,
@@ -302,14 +358,14 @@ func (c *Client) acceptCommand(ctx context.Context, command *whalereinv1.NodeSyn
 	})
 	if err != nil {
 		return c.store.FinishNodeSyncCommand(ctx, item.ItemID, item.Kind, item.ResourceID,
-			item.Revision, store.NodeSyncCommandFailed, nil, boundedError(err))
+			item.Revision, store.NodeSyncCommandFailed, nil, boundedError(err), appliedExpiry(item.Kind, command.GetPayload()))
 	}
 	receiptRaw, err := commandPayload(receipt.Payload)
 	if err != nil {
 		receiptRaw = nil
 	}
 	return c.store.FinishNodeSyncCommand(ctx, item.ItemID, item.Kind, item.ResourceID,
-		item.Revision, store.NodeSyncCommandApplied, receiptRaw, "")
+		item.Revision, store.NodeSyncCommandApplied, receiptRaw, "", appliedExpiry(item.Kind, command.GetPayload()))
 }
 
 // handleQueries applies every query in one response and queues its answer.
@@ -399,7 +455,7 @@ func (c *Client) handleSnapshot(ctx context.Context, snapshot *whalereinv1.NodeS
 			c.logger.Warn("node sync snapshot apply failed", "kind", snapshot.GetKind(), "error", err.Error())
 			continue
 		}
-		if _, err := c.store.AdvanceNodeSyncApplied(ctx, snapshot.GetKind(), item.GetResourceId(), item.GetRevision()); err != nil {
+		if _, err := c.store.AdvanceNodeSyncApplied(ctx, snapshot.GetKind(), item.GetResourceId(), item.GetRevision(), appliedExpiry(snapshot.GetKind(), item.GetPayload())); err != nil {
 			c.logger.Warn("node sync snapshot persist failed", "kind", snapshot.GetKind(), "error", err.Error())
 		}
 	}
@@ -545,6 +601,22 @@ func commandPayload(payload *whalereinv1.NodeSyncPayload) ([]byte, error) {
 	return raw, nil
 }
 
+// appliedWindow returns a bounded rotating window of the durable applied map.
+// The account service caps one envelope at 1024 entries; a node whose map grew
+// larger must report it across several polls. Cloud merges each delivery, so
+// the node's full digest becomes comparable once every entry has been sent.
+func appliedWindow(entries []store.NodeSyncApplied, offset uint64, limit int) []store.NodeSyncApplied {
+	if limit <= 0 || len(entries) <= limit {
+		return entries
+	}
+	start := int(offset % uint64(len(entries)))
+	window := make([]store.NodeSyncApplied, 0, limit)
+	for index := 0; index < limit; index++ {
+		window = append(window, entries[(start+index)%len(entries)])
+	}
+	return window
+}
+
 func ackStatus(state string) string {
 	switch state {
 	case store.NodeSyncCommandRefused:
@@ -564,9 +636,30 @@ func boundedError(err error) string {
 	}
 	message := err.Error()
 	if len(message) > 256 {
-		message = message[:256]
+		// A byte slice can split a multi-byte rune. The result is persisted and
+		// re-sent as a protojson string, whose encoder rejects invalid UTF-8,
+		// which would wedge every later request on that row.
+		message = strings.ToValidUTF8(message[:256], "")
 	}
 	return message
+}
+
+// partitionOutbox splits claimed items into events and at most maxRequests
+// request items. Excess requests are returned so the caller can release them
+// and send them in a later bounded envelope.
+func partitionOutbox(items []store.NodeSyncOutboxItem, maxRequests int) (events, requests, overflow []store.NodeSyncOutboxItem) {
+	for _, item := range items {
+		if !item.Request {
+			events = append(events, item)
+			continue
+		}
+		if len(requests) >= maxRequests {
+			overflow = append(overflow, item)
+			continue
+		}
+		requests = append(requests, item)
+	}
+	return events, requests, overflow
 }
 
 func inboxIDs(items []store.NodeSyncInboxItem) []string {

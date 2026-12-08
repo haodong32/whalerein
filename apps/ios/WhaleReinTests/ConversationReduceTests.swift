@@ -85,6 +85,15 @@ final class ConversationReduceTests: XCTestCase {
         XCTAssertEqual(reduced.queue, .unavailable)
     }
 
+    func testCapabilitiesStartUnknownAndGateSending() {
+        var state = ConversationState()
+        state.isLoaded = true
+        XCTAssertNil(state.capabilities)
+        XCTAssertFalse(state.canSend)
+        state.capabilities = capabilities()
+        XCTAssertTrue(state.canSend)
+    }
+
     // MARK: - Commands
 
     func testSendLifecycleGoesSubmittedAcceptedDelivered() {

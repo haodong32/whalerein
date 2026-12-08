@@ -1264,6 +1264,8 @@ async fn host_clients_and_capabilities_are_served() {
     );
     let clients = whalerein_proto::HostClients::decode(clients.result_body.as_slice()).unwrap();
     assert_eq!(clients.observing_device_ids, vec![PHONE.to_string()]);
+    assert_eq!(clients.presence, "known");
+    assert_eq!(clients.connected.get(PHONE), Some(&true));
 
     close_watch(&router, &mut device, "q-hc-unwatch", &watch_id).await;
     let clients = router
