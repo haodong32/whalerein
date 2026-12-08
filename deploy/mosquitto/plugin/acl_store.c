@@ -94,6 +94,10 @@ void client_remove_locked(struct wclient **link)
 	struct wclient *client = *link;
 	struct wclient **bucket_link = &client_buckets[client_bucket(client->client_id)];
 
+	if (usage_flush_cursor == client) {
+		usage_flush_cursor = client->next;
+	}
+
 	while (*bucket_link != client) {
 		bucket_link = &(*bucket_link)->bucket_next;
 	}

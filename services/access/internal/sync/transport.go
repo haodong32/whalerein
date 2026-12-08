@@ -30,6 +30,7 @@ func protojsonUnmarshal(raw []byte, message proto.Message) error {
 func (c *Client) post(ctx context.Context, message *whalereinv1.NodeSyncRequest, timeout time.Duration) (*whalereinv1.NodeSyncResponse, error) {
 	raw, err := protojsonMarshal(message)
 	if err != nil {
+		c.resetHello()
 		return nil, errors.New("sync: encode request")
 	}
 	callCtx, cancel := context.WithTimeout(ctx, timeout)
@@ -37,6 +38,7 @@ func (c *Client) post(ctx context.Context, message *whalereinv1.NodeSyncRequest,
 	request, err := http.NewRequestWithContext(callCtx, http.MethodPost,
 		strings.TrimRight(c.config.BaseURL, "/")+syncPath, bytes.NewReader(raw))
 	if err != nil {
+		c.resetHello()
 		return nil, errors.New("sync: build request")
 	}
 	request.Header.Set("Authorization", "Bearer "+c.config.Token)
@@ -44,15 +46,21 @@ func (c *Client) post(ctx context.Context, message *whalereinv1.NodeSyncRequest,
 	request.Header.Set("Accept", "application/json")
 	response, err := c.http.Do(request)
 	if err != nil {
+		// The hello was consumed from the nextHello cache but the account
+		// service never accepted the request. Resend it on the retry; an
+		// unregistered incarnation would otherwise answer 409 forever.
+		c.resetHello()
 		return nil, err
 	}
 	defer func() { _ = response.Body.Close() }()
 	if response.StatusCode/100 != 2 {
 		body, _ := io.ReadAll(io.LimitReader(response.Body, 512))
+		c.resetHello()
 		return nil, &HTTPError{StatusCode: response.StatusCode, Body: strings.TrimSpace(string(body))}
 	}
 	body, err := io.ReadAll(io.LimitReader(response.Body, maxResponseBytes))
 	if err != nil {
+		c.resetHello()
 		return nil, errors.New("sync: read response")
 	}
 	out := &whalereinv1.NodeSyncResponse{}
@@ -60,6 +68,7 @@ func (c *Client) post(ctx context.Context, message *whalereinv1.NodeSyncRequest,
 		return out, nil
 	}
 	if err := protojsonUnmarshal(body, out); err != nil {
+		c.resetHello()
 		return nil, errors.New("sync: decode response")
 	}
 	if c.config.OnSuccess != nil {

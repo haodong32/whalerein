@@ -113,8 +113,9 @@ message NodeSyncRequest {
   repeated NodeSyncRequestItem requests = 8;
   repeated NodeSyncQueryResult query_results = 9;
   NodeSyncHealth health = 10;
-  // Requested long-poll hold. Cloud caps it at its configured maximum.
-  uint32 wait_ms = 11;
+  // Requested long-poll hold. Absent keeps Cloud's default hold; explicit 0
+  // returns immediately, which lets a caller poll for one drain pass.
+  optional uint32 wait_ms = 11;
   // A push never drains the command outbox.
   bool push = 12;
 }

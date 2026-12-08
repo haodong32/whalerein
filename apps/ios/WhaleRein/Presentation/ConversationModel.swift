@@ -164,7 +164,10 @@ final class ConversationModel {
     }
     var errorKey: L10nKey?
     var approvalErrorKey: L10nKey?
-    var capabilities: SessionCapabilities { state.capabilities }
+    var capabilities: SessionCapabilities? { state.capabilities }
+
+    /// Internal rendering fallback; mutations check `capabilities` directly.
+    var activeCapabilities: SessionCapabilities { state.activeCapabilities }
     var sendErrorKey: L10nKey? {
         guard let code = state.commandError else { return nil }
         return L10nKey.errorKey(for: code)
@@ -359,14 +362,14 @@ final class ConversationModel {
 
     // MARK: - Derived state
 
-    var isRunning: Bool { capabilities.running }
+    var isRunning: Bool { activeCapabilities.running }
 
-    var deliveryChoices: [DeliveryChoice] { DeliveryPolicy.choices(for: capabilities) }
+    var deliveryChoices: [DeliveryChoice] { DeliveryPolicy.choices(for: activeCapabilities) }
 
     var showJumpToLatest: Bool { !scroll.isAtLatest || scroll.unreadCount > 0 }
 
     var canSend: Bool {
-        capabilities.supportsSending
+        capabilities?.supportsSending == true
             && !composerDraft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
             && inFlightSend == nil
             && pendingSubmission == nil
@@ -376,7 +379,7 @@ final class ConversationModel {
     }
 
     var canStop: Bool {
-        capabilities.running
+        activeCapabilities.running
             && pendingStop == nil
             && pendingSubmission == nil
     }

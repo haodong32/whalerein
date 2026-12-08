@@ -20,7 +20,7 @@ extension ConversationModel {
     }
 
     func selectDelivery(_ choice: DeliveryChoice) {
-        guard DeliveryPolicy.isSupported(choice, for: capabilities) else { return }
+        guard DeliveryPolicy.isSupported(choice, for: activeCapabilities) else { return }
         delivery = choice
     }
 
@@ -278,20 +278,20 @@ extension ConversationModel {
     }
 
     func updateCapabilities(running: Bool) {
-        var next = capabilities
+        var next = activeCapabilities
         next.running = running
         applyCapabilities(next)
     }
 
     func applyCapabilities(_ next: SessionCapabilities) {
-        let wasRunning = capabilities.running
+        let wasRunning = activeCapabilities.running
         state = ConversationReduce.reduce(state, .capabilitiesLoaded(next))
         queue.applyCapabilities(next)
-        let options = DeliveryPolicy.choices(for: capabilities)
+        let options = DeliveryPolicy.choices(for: activeCapabilities)
         // A run-state change returns the affordance to the ordinary queue
         // default. An explicit choice otherwise persists while it is supported.
-        if !options.contains(delivery) || capabilities.running != wasRunning {
-            delivery = DeliveryPolicy.defaultChoice(for: capabilities) ?? .send
+        if !options.contains(delivery) || activeCapabilities.running != wasRunning {
+            delivery = DeliveryPolicy.defaultChoice(for: activeCapabilities) ?? .send
         }
         onStatusChange?()
     }

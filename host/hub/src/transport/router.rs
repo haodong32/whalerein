@@ -1678,8 +1678,17 @@ impl HostRouter {
             .channel_registry
             .observing_device_ids(crate::util::now_unix_ms());
         let mut result = self.reply_empty(request, OnlineStatus::Succeeded);
+        // The node-sync `host_clients` result reuses this message. A live
+        // observation lease is the Host's per-device "connected" evidence, and
+        // the Host answered, so presence is known rather than unavailable.
+        let connected = observing_device_ids
+            .iter()
+            .map(|device_id| (device_id.clone(), true))
+            .collect();
         result.result_body = whalerein_proto::HostClients {
             observing_device_ids,
+            presence: "known".into(),
+            connected,
         }
         .encode_to_vec();
         result

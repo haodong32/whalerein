@@ -71,7 +71,8 @@ func TestHostAuthorityReturnsTypedQuotaExhausted(t *testing.T) {
 }
 
 func TestRelayQuotaRefusesDeviceDataPlaneRequests(t *testing.T) {
-	fixture := quotaFixture(t, &fakeQuota{blocked: true, until: time.Now().Add(time.Hour)})
+	quota := &fakeQuota{blocked: true, until: time.Now().Add(time.Hour)}
+	fixture := quotaFixture(t, quota)
 	for _, request := range []struct {
 		method, path string
 	}{
@@ -90,6 +91,18 @@ func TestRelayQuotaRefusesDeviceDataPlaneRequests(t *testing.T) {
 	}
 	if len(fixture.requests.submitted) != 0 {
 		t.Fatal("a blocked submit reached the request service")
+	}
+	// The request routes must resolve the request's own Host. A Device can have
+	// grants in several workspaces; an empty Host falls back to the newest
+	// grant and can consult the wrong workspace's block.
+	calls := quota.calls
+	if len(calls) != 3 {
+		t.Fatalf("quota calls = %#v", calls)
+	}
+	for _, call := range calls {
+		if call.hostID != "h1" {
+			t.Fatalf("quota consulted host %q, want the request's host h1", call.hostID)
+		}
 	}
 }
 

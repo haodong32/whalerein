@@ -2,6 +2,7 @@ package broker
 
 import (
 	"context"
+	"strconv"
 	"strings"
 	"testing"
 )
@@ -93,5 +94,50 @@ func TestBrokerEpochFollowsPresence(t *testing.T) {
 	service.presence.SetBrokerEpoch("broker-1")
 	if got := service.BrokerEpoch(); got != "broker-1" {
 		t.Fatalf("epoch = %q", got)
+	}
+}
+
+func TestPushBlockSetChunksAnOversizedSet(t *testing.T) {
+	var control *Control
+	payloads := make([]string, 0, 4)
+	publish := func(_ context.Context, topic string, payload []byte) error {
+		if topic != ControlRequestTopic {
+			t.Fatalf("topic = %q", topic)
+		}
+		payloads = append(payloads, string(payload))
+		control.HandleMessage(ControlReplyFilter,
+			[]byte("whalerein/1\nid "+controlRequestID(t, payload)+"\nok\nentries 4096\n"))
+		return nil
+	}
+	var err error
+	control, err = NewControl(publish)
+	if err != nil {
+		t.Fatal(err)
+	}
+	service := &Service{control: control, presence: NewPresence(0, nil, nil)}
+
+	principals := make([]string, 0, 4000)
+	for index := 0; index < 4000; index++ {
+		principals = append(principals, "principal device device-with-a-readable-identifier-"+strconv.Itoa(index)+" 1900000000000 7")
+	}
+	if err := service.PushBlockSet(context.Background(), false, principals); err != nil {
+		t.Fatal(err)
+	}
+	if len(payloads) < 2 {
+		t.Fatalf("oversized set used %d control requests", len(payloads))
+	}
+	lines := 0
+	for _, payload := range payloads {
+		if len(payload) > 240<<10 {
+			t.Fatalf("control payload is %d bytes", len(payload))
+		}
+		for _, line := range strings.Split(payload, "\n") {
+			if strings.HasPrefix(line, "principal ") {
+				lines++
+			}
+		}
+	}
+	if lines != len(principals) {
+		t.Fatalf("sent %d principal lines, want %d", lines, len(principals))
 	}
 }

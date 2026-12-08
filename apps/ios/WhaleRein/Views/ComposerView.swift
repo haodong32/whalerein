@@ -27,7 +27,7 @@ struct ComposerView: View {
                     showsOptions = true
                 }
             }
-            if model.capabilities.supportsSending {
+            if model.capabilities?.supportsSending == true {
                 messageInput
             } else {
                 statusLabel(L10nKey.conversationReadOnly.key, systemImage: "eye", color: .secondary)

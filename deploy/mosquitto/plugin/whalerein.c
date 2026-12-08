@@ -175,6 +175,7 @@ static uint64_t auth_order = 0;
 static char broker_epoch[EPOCH_LEN + 1];
 static uint64_t next_seq = 1;
 static uint64_t next_usage_flush = 1;
+struct wclient *usage_flush_cursor;
 static uint64_t next_fence_order = 1;
 static time_t policy_fresh_until_ms = 0;
 static uint64_t applied_revision = 0;
@@ -667,39 +668,74 @@ static void flush_usage_locked(int64_t now)
 		return;
 	}
 	used = (size_t)len;
-	for (client = clients; client && lines < USAGE_FLUSH_MAX; client = client->next) {
-		char ref[CONN_REF_LEN];
-		size_t line_len;
+	{
+		struct wclient *start = usage_flush_cursor ? usage_flush_cursor : clients;
+		struct wclient *next;
 
-		if (client->kind != KIND_HOST && client->kind != KIND_DEVICE) {
-			continue;
+		if (!start) {
+			free(payload);
+			return;
 		}
-		if (client->usage_in == client->usage_reported_in &&
-		    client->usage_out == client->usage_reported_out) {
-			continue;
+		client = start;
+		for (;;) {
+			char ref[CONN_REF_LEN];
+			size_t line_len;
+
+			if (client->kind != KIND_HOST && client->kind != KIND_DEVICE) {
+				next = client->next ? client->next : clients;
+				if (next == start || lines >= USAGE_FLUSH_MAX) {
+					usage_flush_cursor = next;
+					break;
+				}
+				client = next;
+				continue;
+			}
+			if (client->usage_in == client->usage_reported_in &&
+			    client->usage_out == client->usage_reported_out) {
+				next = client->next ? client->next : clients;
+				if (next == start || lines >= USAGE_FLUSH_MAX) {
+					usage_flush_cursor = next;
+					break;
+				}
+				client = next;
+				continue;
+			}
+			connection_ref(client, ref, sizeof(ref));
+			line_len = (size_t)snprintf(line, sizeof(line),
+						    "meter %s %s %s %llu %s %llu %llu %llu\n",
+						    client->kind == KIND_HOST ? "host" : "device",
+						    client->host_id && client->host_id[0] ? client->host_id : "-",
+						    client->device_id && client->device_id[0] ? client->device_id : "-",
+						    (unsigned long long)client->conn_id, ref,
+						    (unsigned long long)client->usage_in,
+						    (unsigned long long)client->usage_out,
+						    (unsigned long long)(client->usage_sequence + 1));
+			if (line_len >= sizeof(line)) {
+				mosquitto_log_printf(MOSQ_LOG_WARNING,
+						     "whalerein: usage line exceeds bound for %s", client->client_id);
+				next = client->next ? client->next : clients;
+				if (next == start || lines >= USAGE_FLUSH_MAX) {
+					usage_flush_cursor = next;
+					break;
+				}
+				client = next;
+				continue;
+			}
+			/* Reserve room for the trailing count line. */
+			if (used + line_len + 32 > USAGE_EVENT_BUFFER) {
+				usage_flush_cursor = client;
+				break;
+			}
+			memcpy(payload + used, line, line_len);
+			used += line_len;
+			flushed[lines++] = client;
+			next = client->next ? client->next : clients;
+			if (next == start || lines >= USAGE_FLUSH_MAX) {
+				usage_flush_cursor = next;
+				break;
+			}
+			client = next;
 		}
-		connection_ref(client, ref, sizeof(ref));
-		line_len = (size_t)snprintf(line, sizeof(line),
-					    "meter %s %s %s %llu %s %llu %llu %llu\n",
-					    client->kind == KIND_HOST ? "host" : "device",
-					    client->host_id && client->host_id[0] ? client->host_id : "-",
-					    client->device_id && client->device_id[0] ? client->device_id : "-",
-					    (unsigned long long)client->conn_id, ref,
-					    (unsigned long long)client->usage_in,
-					    (unsigned long long)client->usage_out,
-					    (unsigned long long)(client->usage_sequence + 1));
-		if (line_len >= sizeof(line)) {
-			mosquitto_log_printf(MOSQ_LOG_WARNING,
-					     "whalerein: usage line exceeds bound for %s", client->client_id);
-			continue;
-		}
-		/* Reserve room for the trailing count line. */
-		if (used + line_len + 32 > USAGE_EVENT_BUFFER) {
-			break;
-		}
-		memcpy(payload + used, line, line_len);
-		used += line_len;
-		flushed[lines++] = client;
 	}
 	if (lines == 0) {
 		free(payload);
@@ -989,7 +1025,7 @@ static void handle_remove(struct request *request, char *body, size_t body_len)
 		snprintf(body, body_len, "ok\nabsent 1\nseq %llu\n", (unsigned long long)next_seq);
 		return;
 	}
-	if (client->session_id[0] && have_ref) {
+	if (client->session_id[0]) {
 		struct session_fence *fence = ensure_session_fence_locked(client->session_id);
 		if (!fence) {
 			pthread_mutex_unlock(&lock);
@@ -2144,6 +2180,12 @@ static int disconnect_callback(int event, void *event_data, void *userdata)
 	if (client->handle != ed->client) {
 		pthread_mutex_unlock(&lock);
 		return MOSQ_ERR_SUCCESS;
+	}
+	if (client->usage_in != client->usage_reported_in ||
+	    client->usage_out != client->usage_reported_out) {
+		/* A disconnect must not lose the final counters; flush under the same
+		 * policy lock, before the connection is marked absent. */
+		flush_usage_locked(now_ms());
 	}
 	managed_remove_locked(client);
 	client->connected = false;

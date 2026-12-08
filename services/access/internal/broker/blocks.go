@@ -33,17 +33,55 @@ func (s *Service) KickUsername(ctx context.Context, username string) error {
 	return err
 }
 
+// maxBlockSetPayload bounds one block operation below the plugin's control
+// request buffer (262144 bytes, AUTH_RESPONSE_MAX). The banner, request id and
+// op line add a small constant, which the reserve below covers.
+const maxBlockSetPayload = 240 << 10
+
 // PushBlockSet applies the blocked-principal set. clear without principals
 // clears the whole set; clear with principals removes only those entries, and
 // the plugin fences an older revision. Each principal is one already formatted
-// `principal <kind> <id> <until-unix-ms> <revision>` line.
+// `principal <kind> <id> <until-unix-ms> <revision>` line. Large sets are sent
+// in several bounded operations: the plugin rejects an oversized request
+// without replying, which would otherwise leave the whole set unapplied.
 func (s *Service) PushBlockSet(ctx context.Context, clear bool, principals []string) error {
 	op := "block set"
 	if clear {
 		op = "block clear"
 	}
-	_, err := s.control.Request(ctx, op, principals)
-	return err
+	for _, batch := range chunkPrincipals(principals, maxBlockSetPayload-128) {
+		if _, err := s.control.Request(ctx, op, batch); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// chunkPrincipals splits principal lines into payloads at or below limit bytes,
+// counting the newline that follows each line. A single line larger than the
+// limit is still sent alone so the caller receives the plugin's validation
+// error instead of the line being silently dropped.
+func chunkPrincipals(principals []string, limit int) [][]string {
+	if len(principals) == 0 {
+		return [][]string{nil}
+	}
+	batches := make([][]string, 0, len(principals)/16+1)
+	batch := make([]string, 0, 16)
+	size := 0
+	for _, principal := range principals {
+		line := len(principal) + 1
+		if len(batch) > 0 && size+line > limit {
+			batches = append(batches, batch)
+			batch = make([]string, 0, 16)
+			size = 0
+		}
+		batch = append(batch, principal)
+		size += line
+	}
+	if len(batch) > 0 {
+		batches = append(batches, batch)
+	}
+	return batches
 }
 
 // BrokerEpoch returns the broker-process epoch the presence view belongs to.

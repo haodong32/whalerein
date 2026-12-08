@@ -42,8 +42,18 @@ const (
 	// retryInterval is how long a delivered event or request waits for its
 	// receipt before it is sent again with the same stable id.
 	retryInterval = time.Second
-	// maxBatch bounds one request's events, requests and acknowledgements.
-	maxBatch = 100
+	// maxBatch bounds the events and acknowledgements claimed for one request.
+	// maxRequestsPerEnvelope separately bounds request items because the account
+	// service rejects a whole envelope carrying more than 64 requests, and the
+	// same oversized batch would be retried forever.
+	maxBatch               = 100
+	maxRequestsPerEnvelope = 64
+	// maxReportedApplied bounds the applied map entries in one poll. The
+	// account service rejects an envelope with more than 1024 entries, while a
+	// long-lived node keeps one row per session/device resource. The report
+	// therefore rotates a bounded window; Cloud merges every window and the
+	// per-kind digest converges once the full map has been reported.
+	maxReportedApplied = 1024
 	// maxResponseBytes bounds one Cloud response.
 	maxResponseBytes = 4 << 20
 
@@ -175,6 +185,8 @@ type Client struct {
 	registeredAt time.Time
 
 	sequence atomic.Uint64
+
+	appliedOffset atomic.Uint64
 }
 
 type requestOutcome struct {
@@ -410,12 +422,10 @@ func (c *Client) Request(ctx context.Context, kind string, payload *whalereinv1.
 	if err != nil {
 		return nil, err
 	}
-	if err := c.store.EnqueueNodeSyncOutboxItem(ctx, store.NodeSyncOutboxItem{
-		EventID: requestID, Kind: kind, Payload: raw, Request: true,
-		Deadline: deadline, CreatedAt: c.clock(),
-	}); err != nil {
-		return nil, err
-	}
+	// Register the waiter before the durable row can be claimed. The push
+	// worker may be awake and send the request as soon as the insert commits;
+	// registering afterwards could drop a first answer and ack the row with no
+	// caller left to receive it.
 	waiter := make(chan requestOutcome, 1)
 	c.waitersMu.Lock()
 	c.waiters[requestID] = waiter
@@ -427,6 +437,12 @@ func (c *Client) Request(ctx context.Context, kind string, payload *whalereinv1.
 		}
 		c.waitersMu.Unlock()
 	}()
+	if err := c.store.EnqueueNodeSyncOutboxItem(ctx, store.NodeSyncOutboxItem{
+		EventID: requestID, Kind: kind, Payload: raw, Request: true,
+		Deadline: deadline, CreatedAt: c.clock(),
+	}); err != nil {
+		return nil, err
+	}
 	c.kickPush()
 	timer := time.NewTimer(time.Until(deadline))
 	defer timer.Stop()
@@ -518,6 +534,15 @@ func (c *Client) state() string {
 		}
 	}
 	return "ready"
+}
+
+// resetHello forgets that the hello facts were advertised. It runs when a
+// request carrying the hello was not accepted, so the next attempt registers
+// the incarnation again instead of polling as an unknown node forever.
+func (c *Client) resetHello() {
+	c.helloMu.Lock()
+	c.helloFacts = ""
+	c.helloMu.Unlock()
 }
 
 // nextHello returns a hello only for the first poll of this process or after an
