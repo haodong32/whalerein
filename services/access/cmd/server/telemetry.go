@@ -23,11 +23,16 @@ func metricsAddress(value string) (string, error) {
 	if value == "" {
 		return "", nil
 	}
+	// Docker Compose forwards a host loopback port (for example 127.0.0.1:9083)
+	// to the container's dedicated read-only /metrics listener on 0.0.0.0:9080.
+	if value == "0.0.0.0:9080" {
+		return value, nil
+	}
 	host, port, err := net.SplitHostPort(value)
 	address, addrErr := netip.ParseAddr(host)
 	number, portErr := strconv.ParseUint(port, 10, 16)
 	if err != nil || addrErr != nil || !address.IsLoopback() || portErr != nil || number == 0 {
-		return "", errors.New("WHALEREIN_INTERNAL_ADDR must be a loopback address with a valid port")
+		return "", errors.New("WHALEREIN_INTERNAL_ADDR must be a loopback address with a valid port or 0.0.0.0:9080")
 	}
 	return value, nil
 }
