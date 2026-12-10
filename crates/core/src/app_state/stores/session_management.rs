@@ -1,0 +1,815 @@
+//! Session-management store: model catalog, effective model badge, create/fork.
+
+use crate::api::{
+    CommandHandle, ForkOutcome, ModelCatalog, ModelChoice, ModelSelectionReceipt, OnlineStatus,
+    SessionModel,
+};
+
+use crate::app_state::error::AppError;
+use crate::app_state::policy::{catalog_view, is_choice_contained, picker_view};
+use crate::app_state::snapshot::{
+    AppSessionAgent, AppSessionDetail, CreateSessionView, ForkSessionView, LoadStatus,
+    ModelSelectionView, MutationStatus, SessionManagementSnapshot, SessionRef,
+};
+use crate::app_state::stores::conversation::command_view;
+
+/// The scope a management projection belongs to.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+struct Scope {
+    host_id: String,
+    session_id: String,
+}
+
+impl Scope {
+    fn matches(&self, host_id: &str, session_id: &str) -> bool {
+        self.host_id == host_id && self.session_id == session_id
+    }
+
+    fn ref_of(&self) -> Option<SessionRef> {
+        if self.session_id.is_empty() {
+            None
+        } else {
+            Some(SessionRef::new(
+                self.host_id.clone(),
+                self.session_id.clone(),
+            ))
+        }
+    }
+}
+
+#[derive(Default)]
+pub(crate) struct SessionManagementStore {
+    revision: u64,
+    scope: Scope,
+    catalog: Option<ModelCatalog>,
+    catalog_status: LoadStatus,
+    catalog_error: Option<AppError>,
+    session_model: Option<SessionModel>,
+    session_model_status: LoadStatus,
+    session_model_error: Option<AppError>,
+    stale: bool,
+    selection: ModelSelectionView,
+    create: CreateSessionView,
+    fork: ForkSessionView,
+    details: Option<AppSessionDetail>,
+    details_status: LoadStatus,
+    details_error: Option<AppError>,
+    agents: Vec<AppSessionAgent>,
+    agents_host_id: String,
+    agents_status: LoadStatus,
+    agents_error: Option<AppError>,
+    create_supported: bool,
+    create_supported_known: bool,
+    create_supported_error: Option<AppError>,
+}
+
+impl SessionManagementStore {
+    pub(crate) fn revision(&self) -> u64 {
+        self.revision
+    }
+
+    fn bump(&mut self) {
+        self.revision += 1;
+    }
+
+    pub(crate) fn snapshot(&self) -> SessionManagementSnapshot {
+        let catalog = self.catalog.as_ref().map(catalog_view);
+        let picker = self
+            .catalog
+            .as_ref()
+            .map(|catalog| picker_view(catalog, self.session_model.as_ref(), self.stale));
+        SessionManagementSnapshot {
+            revision: self.revision,
+            host_id: self.scope.host_id.clone(),
+            session: self.scope.ref_of(),
+            catalog,
+            catalog_status: self.catalog_status,
+            catalog_error: self.catalog_error.clone(),
+            picker,
+            session_model: self
+                .session_model
+                .as_ref()
+                .map(|model| model.clone().into()),
+            session_model_status: self.session_model_status,
+            session_model_error: self.session_model_error.clone(),
+            selection: self.selection.clone(),
+            create: self.create.clone(),
+            fork: self.fork.clone(),
+            details: self.details.clone(),
+            details_status: self.details_status,
+            details_error: self.details_error.clone(),
+            agents: self.agents.clone(),
+            agents_host_id: self.agents_host_id.clone(),
+            agents_status: self.agents_status,
+            agents_error: self.agents_error.clone(),
+            create_supported: self.create_supported,
+            create_supported_known: self.create_supported_known,
+            create_supported_error: self.create_supported_error.clone(),
+            can_create: self.create_supported_known
+                && self.create_supported
+                && !self.agents.is_empty(),
+        }
+    }
+
+    pub(crate) fn set_scope(&mut self, host_id: &str, session_id: Option<&str>) {
+        let session_id = session_id.unwrap_or_default();
+        if !self.scope.matches(host_id, session_id) {
+            self.scope = Scope {
+                host_id: host_id.to_owned(),
+                session_id: session_id.to_owned(),
+            };
+            self.catalog = None;
+            self.catalog_status = LoadStatus::Idle;
+            self.catalog_error = None;
+            self.session_model = None;
+            self.session_model_status = LoadStatus::Idle;
+            self.session_model_error = None;
+            self.stale = false;
+            self.selection = ModelSelectionView::default();
+            self.fork = ForkSessionView::default();
+            self.details = None;
+            self.details_status = LoadStatus::Idle;
+            self.details_error = None;
+            self.bump();
+        }
+        if !host_id.is_empty() && self.agents_host_id != host_id {
+            self.agents.clear();
+            self.agents_host_id = host_id.to_owned();
+            self.agents_status = LoadStatus::Idle;
+            self.agents_error = None;
+            self.create_supported = false;
+            self.create_supported_known = false;
+            self.create_supported_error = None;
+            self.bump();
+        }
+    }
+
+    pub(crate) fn begin_catalog(&mut self) {
+        self.catalog_status = LoadStatus::Loading;
+        self.catalog_error = None;
+        self.bump();
+    }
+
+    pub(crate) fn apply_catalog(&mut self, catalog: ModelCatalog) {
+        self.catalog = Some(catalog);
+        self.catalog_status = LoadStatus::Ready;
+        self.catalog_error = None;
+        self.stale = false;
+        self.bump();
+    }
+
+    pub(crate) fn begin_session_model(&mut self) {
+        self.session_model_status = LoadStatus::Loading;
+        self.session_model_error = None;
+        self.bump();
+    }
+
+    pub(crate) fn apply_session_model(&mut self, model: SessionModel) {
+        self.session_model = Some(model);
+        self.session_model_status = LoadStatus::Ready;
+        self.session_model_error = None;
+        self.bump();
+    }
+
+    pub(crate) fn fail_session_model(&mut self, error: AppError) {
+        self.session_model_status = LoadStatus::Failed;
+        self.session_model_error = Some(error);
+        self.bump();
+    }
+
+    pub(crate) fn begin_details(&mut self, session: &SessionRef) {
+        self.set_scope(&session.host_id, Some(&session.session_id));
+        self.details_status = LoadStatus::Loading;
+        self.details_error = None;
+        self.bump();
+    }
+
+    pub(crate) fn apply_details(&mut self, detail: AppSessionDetail) {
+        self.details = Some(detail);
+        self.details_status = LoadStatus::Ready;
+        self.details_error = None;
+        self.bump();
+    }
+
+    pub(crate) fn fail_details(&mut self, error: AppError) {
+        self.details_status = LoadStatus::Failed;
+        self.details_error = Some(error);
+        self.bump();
+    }
+
+    pub(crate) fn begin_agents(&mut self, host_id: &str) {
+        self.agents_host_id = host_id.to_owned();
+        self.agents_status = LoadStatus::Loading;
+        self.agents_error = None;
+        self.bump();
+    }
+
+    pub(crate) fn apply_agents(&mut self, host_id: &str, agents: Vec<AppSessionAgent>) {
+        self.agents = agents;
+        self.agents_host_id = host_id.to_owned();
+        self.agents_status = LoadStatus::Ready;
+        self.agents_error = None;
+        self.bump();
+    }
+
+    pub(crate) fn fail_agents(&mut self, host_id: &str, error: AppError) {
+        self.agents.clear();
+        self.agents_host_id = host_id.to_owned();
+        self.agents_status = LoadStatus::Failed;
+        self.agents_error = Some(error);
+        self.bump();
+    }
+
+    pub(crate) fn begin_create_support(&mut self, host_id: &str) {
+        self.agents_host_id = host_id.to_owned();
+        self.create_supported_known = false;
+        self.create_supported_error = None;
+        self.bump();
+    }
+
+    pub(crate) fn apply_create_support(&mut self, host_id: &str, supported: bool) {
+        self.agents_host_id = host_id.to_owned();
+        self.create_supported = supported;
+        self.create_supported_known = true;
+        self.create_supported_error = None;
+        self.bump();
+    }
+
+    pub(crate) fn fail_create_support(&mut self, host_id: &str, error: AppError) {
+        self.agents_host_id = host_id.to_owned();
+        self.create_supported = false;
+        self.create_supported_known = true;
+        self.create_supported_error = Some(error);
+        self.bump();
+    }
+
+    pub(crate) fn fail_catalog(&mut self, error: AppError) {
+        self.catalog_status = LoadStatus::Failed;
+        self.catalog_error = Some(error);
+        self.bump();
+    }
+
+    /// Whether the loaded catalog still contains the requested choice.
+    pub(crate) fn contains(&self, choice: &ModelChoice) -> bool {
+        self.catalog
+            .as_ref()
+            .is_some_and(|catalog| is_choice_contained(catalog, choice))
+    }
+
+    pub(crate) fn begin_selection(&mut self, choice: &ModelChoice, contained: bool) {
+        if contained {
+            self.stale = false;
+            self.selection = ModelSelectionView {
+                status: MutationStatus::Submitting,
+                selected: Some(choice.into()),
+                default_persistence: None,
+                error: None,
+                ..ModelSelectionView::default()
+            };
+        } else {
+            self.stale = true;
+            self.selection = ModelSelectionView {
+                status: MutationStatus::Failed,
+                selected: Some(choice.into()),
+                default_persistence: None,
+                error: Some(AppError::from_code("stale_catalog")),
+                ..ModelSelectionView::default()
+            };
+        }
+        self.bump();
+    }
+
+    pub(crate) fn apply_selection(
+        &mut self,
+        receipt: &ModelSelectionReceipt,
+        handle: &CommandHandle,
+    ) {
+        self.selection = ModelSelectionView {
+            status: MutationStatus::Confirmed,
+            selected: receipt.selected.as_ref().map(Into::into),
+            default_persistence: Some(receipt.default_persistence.clone()),
+            error: None,
+            effect_scope: Some(receipt.effect_scope.clone()),
+            command: Some(command_view(handle)),
+            default_persistence_confirmed: matches!(
+                receipt.default_persistence.to_ascii_lowercase().as_str(),
+                "persisted" | "confirmed" | "succeeded"
+            ),
+            submitted: !handle.command_id.is_empty(),
+        };
+        self.bump();
+    }
+
+    pub(crate) fn apply_selection_receipt(&mut self, handle: &CommandHandle) {
+        if let Some(receipt) = &handle.model_selection {
+            self.apply_selection(receipt, handle);
+        }
+    }
+
+    pub(crate) fn fail_selection(&mut self, error: AppError) {
+        let status = match error.code {
+            crate::app_state::error::ErrorCode::UnknownResult
+            | crate::app_state::error::ErrorCode::Timeout => MutationStatus::Uncertain,
+            _ => MutationStatus::Failed,
+        };
+        self.selection.status = status;
+        self.selection.error = Some(error);
+        self.bump();
+    }
+
+    pub(crate) fn clear_stale(&mut self) {
+        if self.stale {
+            self.stale = false;
+            if self.selection.status == MutationStatus::Failed
+                && self.selection.error.as_ref().is_some_and(|error| {
+                    error.code == crate::app_state::error::ErrorCode::StaleCatalog
+                })
+            {
+                self.selection = ModelSelectionView::default();
+            }
+            self.bump();
+        }
+    }
+
+    pub(crate) fn begin_create(&mut self) {
+        self.create = CreateSessionView {
+            status: MutationStatus::Submitting,
+            ..CreateSessionView::default()
+        };
+        self.bump();
+    }
+
+    pub(crate) fn apply_create(&mut self, handle: &CommandHandle) {
+        let receipt = handle.lifecycle_receipt.as_ref();
+        let has_identity = handle.status == OnlineStatus::Succeeded
+            && receipt.is_some_and(|receipt| {
+                !receipt.session_id.is_empty()
+                    && matches!(receipt.disposition.as_str(), "READY" | "READY_WITH_WARNING")
+            });
+        let session_id = receipt
+            .map(|receipt| receipt.session_id.clone())
+            .filter(|id| !id.is_empty());
+        self.create = CreateSessionView {
+            status: mutation_status(handle.status),
+            session_id: has_identity.then_some(session_id).flatten(),
+            error: None,
+            retryable: receipt.is_some_and(|receipt| receipt.retryable),
+            command: Some(command_view(handle)),
+            disposition: receipt.map(|receipt| receipt.disposition.clone()),
+            warning_code: receipt.and_then(|receipt| receipt.warning_code.clone()),
+            operation_id: receipt.and_then(|receipt| receipt.operation_id.clone()),
+            phase: receipt.and_then(|receipt| receipt.phase.clone()),
+            reason_code: receipt.and_then(|receipt| receipt.reason_code.clone()),
+            reconcile_mode: receipt.and_then(|receipt| receipt.reconcile_mode.clone()),
+            reconcile_key: receipt.and_then(|receipt| receipt.reconcile_key.clone()),
+        };
+        self.bump();
+    }
+
+    pub(crate) fn fail_create(&mut self, error: AppError) {
+        self.create = CreateSessionView {
+            status: MutationStatus::Failed,
+            error: Some(error.clone()),
+            retryable: error.retryable,
+            ..CreateSessionView::default()
+        };
+        self.bump();
+    }
+
+    pub(crate) fn begin_fork(&mut self) {
+        self.fork = ForkSessionView {
+            status: MutationStatus::Submitting,
+            ..ForkSessionView::default()
+        };
+        self.bump();
+    }
+
+    pub(crate) fn apply_fork(&mut self, outcome: &ForkOutcome) {
+        let receipt = outcome.handle.lifecycle_receipt.as_ref();
+        let created = receipt.is_some_and(|receipt| {
+            !receipt.session_id.is_empty()
+                && matches!(receipt.disposition.as_str(), "READY" | "READY_WITH_WARNING")
+        });
+        self.fork = ForkSessionView {
+            status: mutation_status(outcome.handle.status),
+            child_session_id: created
+                .then(|| receipt.map(|receipt| receipt.session_id.clone()))
+                .flatten(),
+            working_directory: outcome.working_directory.clone(),
+            working_directory_error: outcome
+                .working_directory_error
+                .as_deref()
+                .map(AppError::from_code),
+            error: None,
+            parent_session_id: receipt.and_then(|receipt| receipt.parent_session_id.clone()),
+            command: Some(command_view(&outcome.handle)),
+            disposition: receipt.map(|receipt| receipt.disposition.clone()),
+            warning_code: receipt.and_then(|receipt| receipt.warning_code.clone()),
+            operation_id: receipt.and_then(|receipt| receipt.operation_id.clone()),
+            phase: receipt.and_then(|receipt| receipt.phase.clone()),
+            reason_code: receipt.and_then(|receipt| receipt.reason_code.clone()),
+            retryable: receipt.is_some_and(|receipt| receipt.retryable),
+            reconcile_mode: receipt.and_then(|receipt| receipt.reconcile_mode.clone()),
+            reconcile_key: receipt.and_then(|receipt| receipt.reconcile_key.clone()),
+            child: None,
+            child_error: None,
+        };
+        self.bump();
+    }
+
+    /// Attach the authoritative child detail read to a confirmed fork.
+    pub(crate) fn apply_fork_child(&mut self, detail: AppSessionDetail) {
+        self.fork.child = Some(detail);
+        self.fork.child_error = None;
+        self.bump();
+    }
+
+    /// Record a failed child detail read without discarding the confirmed fork.
+    pub(crate) fn fail_fork_child(&mut self, error: AppError) {
+        self.fork.child = None;
+        self.fork.child_error = Some(error);
+        self.bump();
+    }
+
+    pub(crate) fn fail_fork(&mut self, error: AppError) {
+        self.fork = ForkSessionView {
+            status: MutationStatus::Failed,
+            error: Some(error),
+            ..ForkSessionView::default()
+        };
+        self.bump();
+    }
+}
+
+fn mutation_status(status: OnlineStatus) -> MutationStatus {
+    match status {
+        OnlineStatus::Succeeded => MutationStatus::Confirmed,
+        OnlineStatus::Failed | OnlineStatus::Rejected | OnlineStatus::HostOffline => {
+            MutationStatus::Failed
+        }
+        _ => MutationStatus::Uncertain,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::api::{
+        CommandHandle, LifecycleReceipt, ModelCatalog, ModelEffort, ModelEntry, ModelProvider,
+        ModelSelectionReceipt,
+    };
+
+    fn catalog() -> ModelCatalog {
+        ModelCatalog {
+            default_selection: Some(ModelChoice {
+                provider: "openai".into(),
+                model: "gpt".into(),
+                effort: Some("high".into()),
+            }),
+            groups: vec![ModelProvider {
+                id: "openai".into(),
+                name: "OpenAI".into(),
+                models: vec![ModelEntry {
+                    id: "gpt".into(),
+                    name: "GPT".into(),
+                    efforts: vec![ModelEffort {
+                        id: "high".into(),
+                        name: "High".into(),
+                    }],
+                    default_effort: "high".into(),
+                }],
+            }],
+            failures: vec![],
+            effect_scope: "session".into(),
+            complete: true,
+        }
+    }
+
+    fn choice() -> ModelChoice {
+        ModelChoice {
+            provider: "openai".into(),
+            model: "gpt".into(),
+            effort: Some("high".into()),
+        }
+    }
+
+    #[test]
+    fn scope_changes_clear_previous_projection() {
+        let mut store = SessionManagementStore::default();
+        store.set_scope("host", Some("s1"));
+        store.apply_catalog(catalog());
+        assert!(store.snapshot().catalog.is_some());
+        store.set_scope("host", Some("s2"));
+        let snapshot = store.snapshot();
+        assert!(snapshot.catalog.is_none());
+        assert_eq!(snapshot.catalog_status, LoadStatus::Idle);
+        assert_eq!(
+            snapshot.session.as_ref().map(|s| s.session_id.as_str()),
+            Some("s2")
+        );
+    }
+
+    #[test]
+    fn same_scope_is_idempotent() {
+        let mut store = SessionManagementStore::default();
+        store.set_scope("host", Some("s1"));
+        let revision = store.revision();
+        store.set_scope("host", Some("s1"));
+        assert_eq!(store.revision(), revision);
+        assert_eq!(store.scope.host_id, "host");
+        assert_eq!(store.scope.ref_of().expect("ref").session_id, "s1");
+    }
+
+    #[test]
+    fn catalog_failure_keeps_the_picker_empty_but_reports_state() {
+        let mut store = SessionManagementStore::default();
+        store.set_scope("host", Some("s1"));
+        store.begin_catalog();
+        store.fail_catalog(AppError::from_code("unsupported_capability"));
+        let snapshot = store.snapshot();
+        assert_eq!(snapshot.catalog_status, LoadStatus::Failed);
+        assert!(snapshot.catalog.is_none());
+        assert_eq!(
+            snapshot.catalog_error.expect("error").code,
+            crate::app_state::error::ErrorCode::Unsupported
+        );
+    }
+
+    #[test]
+    fn selection_requires_a_contained_choice() {
+        let mut store = SessionManagementStore::default();
+        store.set_scope("host", Some("s1"));
+        store.apply_catalog(catalog());
+        assert!(store.contains(&choice()));
+        store.begin_selection(&choice(), false);
+        assert!(store.snapshot().picker.expect("picker").stale);
+        store.begin_selection(&choice(), true);
+        store.apply_selection(
+            &ModelSelectionReceipt {
+                selected: Some(choice()),
+                effect_scope: "session".into(),
+                default_persistence: "persisted".into(),
+            },
+            &handle(OnlineStatus::Succeeded, None),
+        );
+        let snapshot = store.snapshot();
+        assert_eq!(snapshot.selection.status, MutationStatus::Confirmed);
+        assert_eq!(
+            snapshot.selection.default_persistence.as_deref(),
+            Some("persisted")
+        );
+        assert_eq!(
+            snapshot
+                .picker
+                .expect("picker")
+                .effective
+                .expect("badge")
+                .effort
+                .as_deref(),
+            Some("high")
+        );
+    }
+
+    #[test]
+    fn uncertain_selection_is_distinct_from_failure() {
+        let mut store = SessionManagementStore::default();
+        store.set_scope("host", Some("s1"));
+        store.apply_catalog(catalog());
+        store.begin_selection(&choice(), true);
+        store.fail_selection(AppError::from_code("unknown"));
+        assert_eq!(store.snapshot().selection.status, MutationStatus::Uncertain);
+        store.clear_stale();
+        assert!(!store.snapshot().picker.expect("picker").stale);
+    }
+
+    #[test]
+    fn stale_selection_can_be_cleared() {
+        let mut store = SessionManagementStore::default();
+        store.set_scope("host", Some("s1"));
+        store.apply_catalog(catalog());
+        store.begin_selection(&choice(), false);
+        store.clear_stale();
+        let snapshot = store.snapshot();
+        assert!(!snapshot.picker.expect("picker").stale);
+        assert_eq!(snapshot.selection.status, MutationStatus::Idle);
+    }
+
+    fn receipt(disposition: &str, session_id: &str, retryable: bool) -> LifecycleReceipt {
+        LifecycleReceipt {
+            session_id: session_id.into(),
+            parent_session_id: None,
+            operation: "create".into(),
+            disposition: disposition.into(),
+            warning_code: None,
+            operation_id: None,
+            phase: None,
+            reason_code: None,
+            retryable,
+            reconcile_mode: None,
+            reconcile_key: None,
+            warning_detail: None,
+        }
+    }
+
+    fn handle(status: OnlineStatus, receipt: Option<LifecycleReceipt>) -> CommandHandle {
+        CommandHandle {
+            request_id: "r".into(),
+            command_id: "c".into(),
+            status,
+            message_id: None,
+            delivery_id: None,
+            model_selection: None,
+            lifecycle_receipt: receipt,
+            question_receipt: None,
+        }
+    }
+
+    #[test]
+    fn create_requires_a_confirmed_lifecycle_identity() {
+        let mut store = SessionManagementStore::default();
+        store.begin_create();
+        store.apply_create(&handle(
+            OnlineStatus::Succeeded,
+            Some(receipt("READY", "new-session", false)),
+        ));
+        let snapshot = store.snapshot();
+        assert_eq!(snapshot.create.status, MutationStatus::Confirmed);
+        assert_eq!(snapshot.create.session_id.as_deref(), Some("new-session"));
+
+        store.begin_create();
+        store.apply_create(&handle(
+            OnlineStatus::Succeeded,
+            Some(receipt("FAILED", "", false)),
+        ));
+        let snapshot = store.snapshot();
+        assert!(snapshot.create.session_id.is_none());
+        assert_eq!(snapshot.create.status, MutationStatus::Confirmed);
+    }
+
+    #[test]
+    fn failed_create_carries_retryability() {
+        let mut store = SessionManagementStore::default();
+        store.fail_create(AppError::from_code("host_offline"));
+        let snapshot = store.snapshot();
+        assert_eq!(snapshot.create.status, MutationStatus::Failed);
+        assert!(snapshot.create.retryable);
+        assert!(snapshot.create.error.is_some());
+    }
+
+    #[test]
+    fn details_agents_and_create_support_keep_independent_load_states() {
+        let mut store = SessionManagementStore::default();
+        store.begin_details(&SessionRef::new("host", "s1"));
+        store.fail_details(AppError::from_code("host_offline"));
+        let snapshot = store.snapshot();
+        assert_eq!(snapshot.details_status, LoadStatus::Failed);
+        assert!(snapshot.details.is_none());
+        assert_eq!(snapshot.host_id, "host");
+
+        store.begin_agents("host");
+        store.fail_agents("host", AppError::from_code("unavailable"));
+        let snapshot = store.snapshot();
+        assert_eq!(snapshot.agents_status, LoadStatus::Failed);
+        assert!(!snapshot.can_create);
+        assert_eq!(snapshot.agents_host_id, "host");
+
+        store.begin_create_support("host");
+        store.apply_create_support("host", true);
+        store.apply_agents(
+            "host",
+            vec![AppSessionAgent {
+                agent_id: "a1".into(),
+                product: "dsh".into(),
+                name: "DSH".into(),
+                profile: "default".into(),
+                status: "online".into(),
+                availability: "online".into(),
+                conflict: false,
+                checked: true,
+                sessions: 1,
+                clients: 1,
+                last_seen_unix_ms: 1,
+                current_instance_id: None,
+                store_scope: "shared".into(),
+                capabilities: crate::app_state::snapshot::AppSessionCapabilities::from(
+                    catalog_capabilities(),
+                ),
+            }],
+        );
+        assert!(store.snapshot().can_create);
+    }
+
+    fn catalog_capabilities() -> crate::api::SessionCapabilities {
+        crate::api::SessionCapabilities {
+            history: true,
+            resumable_history: true,
+            live_text: true,
+            interrupt: true,
+            approvals: true,
+            live_reasoning: true,
+            tool_activity: true,
+            conversation_notices: true,
+            attachments: true,
+            history_page: true,
+            history_exact: true,
+            send_followup: true,
+            delivery_modes: vec!["enqueue_after_run".into()],
+            model_selection: true,
+            pending_queue_read: true,
+            pending_queue_edit: true,
+            pending_queue_remove: true,
+            pending_queue_steer: true,
+            questions_read: true,
+            questions_answer_open: true,
+            questions_answer_continued: true,
+            session_fork: true,
+        }
+    }
+
+    #[test]
+    fn a_failed_child_read_keeps_the_confirmed_fork() {
+        let mut store = SessionManagementStore::default();
+        store.set_scope("host", Some("parent"));
+        store.begin_fork();
+        store.apply_fork(&ForkOutcome {
+            handle: handle(
+                OnlineStatus::Succeeded,
+                Some(receipt("READY", "child", false)),
+            ),
+            working_directory: Some("/work".into()),
+            working_directory_error: None,
+        });
+        store.fail_fork_child(AppError::from_code("not_found"));
+        let fork = store.snapshot().fork;
+        assert_eq!(fork.child_session_id.as_deref(), Some("child"));
+        assert_eq!(
+            fork.child_error.expect("child error").code,
+            crate::app_state::error::ErrorCode::NotFound
+        );
+        assert!(fork.child.is_none());
+        assert_eq!(fork.disposition.as_deref(), Some("READY"));
+    }
+
+    #[test]
+    fn selection_projects_the_receipt_and_persistence_policy() {
+        let mut store = SessionManagementStore::default();
+        store.set_scope("host", Some("s1"));
+        let mut command = handle(OnlineStatus::Succeeded, None);
+        command.command_id = "c1".into();
+        store.apply_selection(
+            &ModelSelectionReceipt {
+                selected: Some(choice()),
+                effect_scope: "session_and_source_default_attempt".into(),
+                default_persistence: "persisted".into(),
+            },
+            &command,
+        );
+        let selection = store.snapshot().selection;
+        assert_eq!(
+            selection.effect_scope.as_deref(),
+            Some("session_and_source_default_attempt")
+        );
+        assert!(selection.default_persistence_confirmed);
+        assert!(selection.submitted);
+        assert!(selection.command.expect("command").command_id.is_some());
+    }
+
+    #[test]
+    fn fork_reports_child_and_directory_errors_separately() {
+        let mut store = SessionManagementStore::default();
+        store.set_scope("host", Some("parent"));
+        store.begin_fork();
+        store.apply_fork(&ForkOutcome {
+            handle: handle(
+                OnlineStatus::Succeeded,
+                Some(receipt("READY", "child", false)),
+            ),
+            working_directory: Some("/work".into()),
+            working_directory_error: None,
+        });
+        let snapshot = store.snapshot();
+        assert_eq!(snapshot.fork.status, MutationStatus::Confirmed);
+        assert_eq!(snapshot.fork.child_session_id.as_deref(), Some("child"));
+        assert_eq!(snapshot.fork.working_directory.as_deref(), Some("/work"));
+
+        store.apply_fork(&ForkOutcome {
+            handle: handle(
+                OnlineStatus::Succeeded,
+                Some(receipt("READY", "child", false)),
+            ),
+            working_directory: None,
+            working_directory_error: Some("not_found".into()),
+        });
+        assert_eq!(
+            store
+                .snapshot()
+                .fork
+                .working_directory_error
+                .expect("error")
+                .code,
+            crate::app_state::error::ErrorCode::NotFound
+        );
+        store.fail_fork(AppError::from_code("conflict"));
+        assert_eq!(store.snapshot().fork.status, MutationStatus::Failed);
+    }
+}

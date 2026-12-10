@@ -1,12 +1,13 @@
 #!/usr/bin/env bash
-# Adds a Mac Catalyst slice to the generated WhaleReinMobile XCFramework.
+# Adds a Mac Catalyst slice to the generated WhaleRein XCFrameworks.
 #
 # The shared crates/mobile-bindings/scripts/build-xcframework.sh invocation
 # documented for iOS produces device and Simulator slices only. Mac Catalyst
 # needs a fourth slice built for the Rust aarch64-apple-ios-macabi target.
-# This script rebuilds only that slice, reuses the generated Swift binding and
-# C header from the existing XCFramework, and atomically replaces the generated
-# XCFramework. Re-run build-xcframework.sh first when the Rust binding changes.
+# This script rebuilds only that slice, reuses the generated Swift bindings and
+# C headers from the existing XCFrameworks, and atomically replaces both
+# generated XCFrameworks. Re-run build-xcframework.sh first when the Rust
+# binding changes.
 #
 # Usage:
 #   bash apps/ios/scripts/build-catalyst-slice.sh
@@ -26,17 +27,21 @@ unset SDKROOT
 
 VENDOR_DIR="${IOS_DIR}/Vendor"
 XCFRAMEWORK="${VENDOR_DIR}/WhaleReinMobile.xcframework"
+APPSTATE_XCFRAMEWORK="${VENDOR_DIR}/WhaleReinAppState.xcframework"
 FRAMEWORK_NAME="WhaleReinMobileFFI"
+APPSTATE_FRAMEWORK_NAME="WhaleReinAppStateFFI"
 CATALYST_TARGET="aarch64-apple-ios-macabi"
 PROFILE="${PROFILE:-release}"
 MIN_IOS_VERSION="18.0"
 WORK_DIR="${REPO_ROOT}/target/ios-catalyst-slice"
 
-if [[ ! -d "${XCFRAMEWORK}" ]]; then
-  echo "error: ${XCFRAMEWORK} is missing" >&2
-  echo "error: run: bash crates/mobile-bindings/scripts/build-xcframework.sh" >&2
-  exit 1
-fi
+for framework in "${XCFRAMEWORK}" "${APPSTATE_XCFRAMEWORK}"; do
+  if [[ ! -d "${framework}" ]]; then
+    echo "error: ${framework} is missing" >&2
+    echo "error: run: bash crates/mobile-bindings/scripts/build-xcframework.sh" >&2
+    exit 1
+  fi
+done
 if [[ "${PROFILE}" == "release" ]]; then
   PROFILE_DIR="release"
   PROFILE_FLAG="--release"
@@ -53,14 +58,30 @@ if ! rustup target list --installed | grep -qx "${CATALYST_TARGET}"; then
   exit 1
 fi
 
-DEVICE_FRAMEWORK="${XCFRAMEWORK}/ios-arm64/${FRAMEWORK_NAME}.framework"
-SIM_FRAMEWORK=$(find "${XCFRAMEWORK}" -maxdepth 2 -type d -name "${FRAMEWORK_NAME}.framework" \
-  -path '*simulator*' | head -n 1)
-if [[ ! -d "${DEVICE_FRAMEWORK}" || -z "${SIM_FRAMEWORK}" ]]; then
-  echo "error: the existing XCFramework does not contain the expected iOS slices" >&2
-  echo "error: run: bash crates/mobile-bindings/scripts/build-xcframework.sh" >&2
-  exit 1
-fi
+device_framework() {
+  printf '%s\n' "$1/ios-arm64/$2.framework"
+}
+simulator_framework() {
+  find "$1" -maxdepth 2 -type d -name "$2.framework" -path '*simulator*' | head -n 1
+}
+
+MOBILE_DEVICE="$(device_framework "${XCFRAMEWORK}" "${FRAMEWORK_NAME}")"
+MOBILE_SIM="$(simulator_framework "${XCFRAMEWORK}" "${FRAMEWORK_NAME}")"
+APPSTATE_DEVICE="$(device_framework "${APPSTATE_XCFRAMEWORK}" "${APPSTATE_FRAMEWORK_NAME}")"
+APPSTATE_SIM="$(simulator_framework "${APPSTATE_XCFRAMEWORK}" "${APPSTATE_FRAMEWORK_NAME}")"
+for framework in "${MOBILE_DEVICE}" "${APPSTATE_DEVICE}"; do
+  if [[ ! -d "${framework}" ]]; then
+    echo "error: the existing XCFrameworks do not contain the expected iOS slices" >&2
+    echo "error: run: bash crates/mobile-bindings/scripts/build-xcframework.sh" >&2
+    exit 1
+  fi
+done
+for framework in "${MOBILE_SIM}" "${APPSTATE_SIM}"; do
+  if [[ -z "${framework}" ]]; then
+    echo "error: the existing XCFrameworks do not contain a Simulator slice" >&2
+    exit 1
+  fi
+done
 
 echo "Building ${CATALYST_TARGET} (${PROFILE})"
 # Match the app's iOS 18 deployment target so the linked objects do not claim a
@@ -73,24 +94,25 @@ if [[ ! -f "${CATALYST_LIB}" ]]; then
   exit 1
 fi
 
-rm -rf "${WORK_DIR}"
-mkdir -p "${WORK_DIR}"
-CATALYST_FRAMEWORK_DIR="${WORK_DIR}/${FRAMEWORK_NAME}.framework"
-mkdir -p "${CATALYST_FRAMEWORK_DIR}/Headers" "${CATALYST_FRAMEWORK_DIR}/Modules"
-cp "${CATALYST_LIB}" "${CATALYST_FRAMEWORK_DIR}/${FRAMEWORK_NAME}"
-cp "${DEVICE_FRAMEWORK}/Headers/${FRAMEWORK_NAME}.h" "${CATALYST_FRAMEWORK_DIR}/Headers/"
-cp "${DEVICE_FRAMEWORK}/Modules/module.modulemap" "${CATALYST_FRAMEWORK_DIR}/Modules/"
-
-cat > "${CATALYST_FRAMEWORK_DIR}/Info.plist" <<PLIST
+make_catalyst_framework() {
+  local device_framework=$1
+  local framework_name=$2
+  local label=$3
+  local framework_dir="${WORK_DIR}/${label}/${framework_name}.framework"
+  mkdir -p "${framework_dir}/Headers" "${framework_dir}/Modules"
+  cp "${CATALYST_LIB}" "${framework_dir}/${framework_name}"
+  cp "${device_framework}/Headers/${framework_name}.h" "${framework_dir}/Headers/"
+  cp "${device_framework}/Modules/module.modulemap" "${framework_dir}/Modules/"
+  cat > "${framework_dir}/Info.plist" <<PLIST
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
 <dict>
   <key>CFBundleDevelopmentRegion</key><string>en</string>
-  <key>CFBundleExecutable</key><string>${FRAMEWORK_NAME}</string>
-  <key>CFBundleIdentifier</key><string>com.whalerein.mobile.${FRAMEWORK_NAME}</string>
+  <key>CFBundleExecutable</key><string>${framework_name}</string>
+  <key>CFBundleIdentifier</key><string>com.whalerein.mobile.${framework_name}</string>
   <key>CFBundleInfoDictionaryVersion</key><string>6.0</string>
-  <key>CFBundleName</key><string>${FRAMEWORK_NAME}</string>
+  <key>CFBundleName</key><string>${framework_name}</string>
   <key>CFBundlePackageType</key><string>FMWK</string>
   <key>CFBundleShortVersionString</key><string>0.1.0</string>
   <key>CFBundleVersion</key><string>1</string>
@@ -100,21 +122,36 @@ cat > "${CATALYST_FRAMEWORK_DIR}/Info.plist" <<PLIST
 </dict>
 </plist>
 PLIST
+  printf '%s\n' "${framework_dir}"
+}
 
-OUTPUT="${WORK_DIR}/WhaleReinMobile.xcframework"
-echo "Creating XCFramework with a Mac Catalyst slice"
-xcodebuild -create-xcframework \
-  -framework "${DEVICE_FRAMEWORK}" \
-  -framework "${SIM_FRAMEWORK}" \
-  -framework "${CATALYST_FRAMEWORK_DIR}" \
-  -output "${OUTPUT}"
+rebuild_xcframework() {
+  local output=$1
+  local label=$2
+  local device=$3
+  local simulator=$4
+  local catalyst=$5
+  local target="${WORK_DIR}/${label}.xcframework"
+  echo "Creating ${label}.xcframework with a Mac Catalyst slice"
+  xcodebuild -create-xcframework \
+    -framework "${device}" \
+    -framework "${simulator}" \
+    -framework "${catalyst}" \
+    -output "${target}"
+  # Replace only after a successful create. The XCFramework is generated and
+  # gitignored; the previous copy remains until the new one is ready.
+  local previous="${WORK_DIR}/${label}.previous.xcframework"
+  rm -rf "${previous}"
+  mv "${output}" "${previous}"
+  mv "${target}" "${output}"
+  plutil -p "${output}/Info.plist" | grep -E 'LibraryIdentifier|SupportedPlatform' || true
+  echo "Updated ${output}"
+}
 
-# Replace only after a successful create. The XCFramework is generated and
-# gitignored; the previous copy remains until the new one is ready.
-OLD="${WORK_DIR}/previous.xcframework"
-rm -rf "${OLD}"
-mv "${XCFRAMEWORK}" "${OLD}"
-mv "${OUTPUT}" "${XCFRAMEWORK}"
+rm -rf "${WORK_DIR}"
+mkdir -p "${WORK_DIR}"
+MOBILE_CATALYST="$(make_catalyst_framework "${MOBILE_DEVICE}" "${FRAMEWORK_NAME}" "mobile")"
+APPSTATE_CATALYST="$(make_catalyst_framework "${APPSTATE_DEVICE}" "${APPSTATE_FRAMEWORK_NAME}" "appstate")"
 
-plutil -p "${XCFRAMEWORK}/Info.plist" | grep -E 'LibraryIdentifier|SupportedPlatform' || true
-echo "Updated ${XCFRAMEWORK}"
+rebuild_xcframework "${XCFRAMEWORK}" "mobile" "${MOBILE_DEVICE}" "${MOBILE_SIM}" "${MOBILE_CATALYST}"
+rebuild_xcframework "${APPSTATE_XCFRAMEWORK}" "appstate" "${APPSTATE_DEVICE}" "${APPSTATE_SIM}" "${APPSTATE_CATALYST}"

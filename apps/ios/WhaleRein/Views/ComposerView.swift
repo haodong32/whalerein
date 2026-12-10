@@ -141,10 +141,6 @@ struct ComposerView: View {
 
     private var statusLines: some View {
         VStack(alignment: .leading, spacing: 2) {
-            if let key = model.stopStatusKey {
-                statusLabel(key.key, systemImage: "stop.circle", color: .secondary)
-                    .accessibilityIdentifier("conversation.stopStatus")
-            }
             if let key = model.draftStorageWarningKey {
                 // Non-blocking: the typed text stays usable, but the user is
                 // told it may not survive a restart when storage failed.

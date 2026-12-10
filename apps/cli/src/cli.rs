@@ -147,6 +147,14 @@ enum AccountArgs {
         #[command(subcommand)]
         action: OperationArgs,
     },
+    /// Drive the shared mobile state machine as a headless client.
+    App {
+        /// Deterministic scenario id. Omit to drive this profile's real Core.
+        #[arg(long, value_name = "ID", global = true)]
+        scenario: Option<String>,
+        #[command(subcommand)]
+        action: AppArgs,
+    },
 }
 
 #[derive(Debug, Subcommand)]
@@ -191,6 +199,13 @@ impl AccountArgs {
             Self::Session { action } => action.into_command(),
             Self::Device { action } => action.into_command(),
             Self::Operation { action } => action.into_command(),
+            Self::App { scenario, action } => (
+                Command::App {
+                    scenario,
+                    action: action.into_command(),
+                },
+                None,
+            ),
         }
     }
 }
@@ -800,6 +815,136 @@ impl QuestionArgs {
     }
 }
 
+/// Store scope for one headless snapshot.
+#[derive(Debug, Clone, Copy, ValueEnum)]
+pub enum AppStore {
+    All,
+    Shell,
+    Sessions,
+    Conversation,
+    Management,
+    Attachments,
+    Diagnostics,
+}
+
+/// One headless-client journey.
+#[derive(Debug, Clone)]
+pub enum AppCommand {
+    Scenarios,
+    Snapshot {
+        store: AppStore,
+    },
+    Sessions,
+    Open {
+        session: String,
+    },
+    Models,
+    /// Fork the open conversation at its latest completed turn.
+    Fork,
+    Send {
+        text: String,
+        delivery: Option<Delivery>,
+    },
+    Watch {
+        seconds: f64,
+    },
+    Approve {
+        approval_id: String,
+    },
+    Answer {
+        batch_id: String,
+        answers: Vec<String>,
+    },
+    Refresh,
+}
+
+impl AppCommand {
+    pub fn name(&self) -> &'static str {
+        match self {
+            Self::Scenarios => "app.scenarios",
+            Self::Snapshot { .. } => "app.snapshot",
+            Self::Sessions => "app.sessions",
+            Self::Open { .. } => "app.open",
+            Self::Models => "app.models",
+            Self::Fork => "app.fork",
+            Self::Send { .. } => "app.send",
+            Self::Watch { .. } => "app.watch",
+            Self::Approve { .. } => "app.approve",
+            Self::Answer { .. } => "app.answer",
+            Self::Refresh => "app.refresh",
+        }
+    }
+}
+
+#[derive(Debug, Subcommand)]
+enum AppArgs {
+    /// List deterministic scenarios available to the headless client.
+    Scenarios,
+    /// Print one store snapshot.
+    Snapshot {
+        /// Store scope to print.
+        #[arg(long, value_enum, default_value = "all", value_name = "SCOPE")]
+        store: AppStore,
+    },
+    /// Load the session switcher.
+    Sessions,
+    /// Open one conversation and start its observation.
+    Open {
+        #[arg(value_name = "SESSION_ID")]
+        session: String,
+    },
+    /// Load the model catalog for the open conversation.
+    Models,
+    /// Fork the open conversation at its latest completed turn.
+    Fork,
+    /// Send text through the shared composer.
+    Send {
+        #[arg(value_name = "TEXT")]
+        text: String,
+        /// Override the selected delivery mode.
+        #[arg(long, value_enum)]
+        delivery: Option<Delivery>,
+    },
+    /// Stream LiveDelta and snapshot events as NDJSON.
+    Watch {
+        /// Seconds to stream before exiting.
+        #[arg(long, default_value_t = 2.0, value_name = "SECONDS")]
+        seconds: f64,
+    },
+    /// Approve one pending approval.
+    Approve {
+        #[arg(value_name = "APPROVAL_ID")]
+        approval_id: String,
+    },
+    /// Answer one question batch with repeatable ID=LABEL pairs.
+    Answer {
+        #[arg(value_name = "BATCH_ID")]
+        batch_id: String,
+        #[arg(long = "answer", value_name = "ID=LABEL")]
+        answers: Vec<String>,
+    },
+    /// Refresh the shell snapshot.
+    Refresh,
+}
+
+impl AppArgs {
+    fn into_command(self) -> AppCommand {
+        match self {
+            Self::Scenarios => AppCommand::Scenarios,
+            Self::Snapshot { store } => AppCommand::Snapshot { store },
+            Self::Sessions => AppCommand::Sessions,
+            Self::Open { session } => AppCommand::Open { session },
+            Self::Models => AppCommand::Models,
+            Self::Fork => AppCommand::Fork,
+            Self::Send { text, delivery } => AppCommand::Send { text, delivery },
+            Self::Watch { seconds } => AppCommand::Watch { seconds },
+            Self::Approve { approval_id } => AppCommand::Approve { approval_id },
+            Self::Answer { batch_id, answers } => AppCommand::Answer { batch_id, answers },
+            Self::Refresh => AppCommand::Refresh,
+        }
+    }
+}
+
 #[derive(Debug, Subcommand)]
 enum DeviceArgs {
     /// Revoke this device and clear local authorization material.
@@ -1073,6 +1218,11 @@ pub enum Command {
         /// interactive overwrite confirmation.
         export: Option<PathBuf>,
     },
+    /// Drive the shared mobile state machine as a headless client.
+    App {
+        scenario: Option<String>,
+        action: AppCommand,
+    },
     Connect {
         host: Option<String>,
         invite_stdin: bool,
@@ -1256,6 +1406,7 @@ impl Command {
             Self::Forget { .. } => "device.forget",
             Self::RotateDevice => "device.rotate",
             Self::Doctor { .. } => "doctor",
+            Self::App { action, .. } => action.name(),
         }
     }
 }

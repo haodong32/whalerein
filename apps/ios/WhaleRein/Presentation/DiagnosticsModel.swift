@@ -245,3 +245,120 @@ final class DiagnosticsModel {
         }
     }
 }
+
+// MARK: - Screen state (platform UI flow)
+
+struct DiagnosticsState: Equatable, Sendable {
+    var load: DiagnosticsLoad = .idle
+    var share: DiagnosticsShare = .none
+    var shareCount = 0
+    /// Identity of the capture the share was staged from. A new capture never
+    /// reuses a prepared file.
+    var captureGeneration = 0
+
+    var isLoaded: Bool {
+        if case .loaded = load { return true }
+        return false
+    }
+
+    var loadError: AppErrorCode? {
+        if case .failed(let code) = load { return code }
+        return nil
+    }
+
+    var shareError: AppErrorCode? {
+        if case .failed(let code) = share { return code }
+        return nil
+    }
+}
+
+enum DiagnosticsLoad: Equatable, Sendable {
+    case idle
+    case loading
+    case loaded
+    case failed(AppErrorCode)
+}
+
+enum DiagnosticsShare: Equatable, Sendable {
+    case none
+    /// The protected temporary copy is being written. No picker is open.
+    case staging
+    /// Exactly one system share sheet is presenting this file.
+    case presented(URL)
+    /// The sheet ended; `completed` distinguishes a destination from a cancel.
+    case finished(completed: Bool)
+    case failed(AppErrorCode)
+
+    var fileURL: URL? {
+        if case .presented(let url) = self { return url }
+        return nil
+    }
+
+    /// A second tap while staging or presenting must not open a second sheet.
+    var allowsNewShare: Bool {
+        switch self {
+        case .none, .finished, .failed: return true
+        case .staging, .presented: return false
+        }
+    }
+
+    var isPresented: Bool {
+        if case .presented = self { return true }
+        return false
+    }
+}
+
+enum DiagnosticsEvent: Equatable, Sendable {
+    case loadStarted
+    case loadSucceeded
+    case loadFailed(AppErrorCode)
+    case shareStarted
+    case shareStaged(URL)
+    case shareFailed(AppErrorCode)
+    case shareFinished(completed: Bool)
+    case shareDismissed
+}
+
+enum DiagnosticsReduce {
+    static func reduce(_ state: DiagnosticsState, _ event: DiagnosticsEvent) -> DiagnosticsState {
+        var state = state
+        switch event {
+        case .loadStarted:
+            state.load = .loading
+            // A new capture invalidates any prepared file and its picker.
+            state.share = .none
+            state.captureGeneration += 1
+
+        case .loadSucceeded:
+            state.load = .loaded
+
+        case .loadFailed(let code):
+            state.load = .failed(code)
+            state.share = .none
+
+        case .shareStarted:
+            guard state.isLoaded, state.share.allowsNewShare else { break }
+            state.share = .staging
+
+        case .shareStaged(let url):
+            guard state.share == .staging else { break }
+            state.share = .presented(url)
+            state.shareCount += 1
+
+        case .shareFailed(let code):
+            guard state.share == .staging else { break }
+            state.share = .failed(code)
+
+        case .shareFinished(let completed):
+            guard state.share.isPresented else { break }
+            state.share = .finished(completed: completed)
+
+        case .shareDismissed:
+            // Only a dismissal of the presented file returns to idle; a status
+            // recorded by `shareFinished` survives the sheet teardown.
+            guard state.share.isPresented else { break }
+            state.share = .none
+        }
+        return state
+    }
+}

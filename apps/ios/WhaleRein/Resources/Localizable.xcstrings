@@ -227,23 +227,6 @@
         }
       }
     },
-    "approval.expires": {
-      "extractionState": "manual",
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Expires"
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "过期时间"
-          }
-        }
-      }
-    },
     "approval.expiresAt": {
       "extractionState": "manual",
       "localizations": {
@@ -291,23 +274,6 @@
           "stringUnit": {
             "state": "translated",
             "value": "等待你的决定"
-          }
-        }
-      }
-    },
-    "approval.reason": {
-      "extractionState": "manual",
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Reason"
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "原因"
           }
         }
       }
@@ -512,23 +478,6 @@
           "stringUnit": {
             "state": "translated",
             "value": "请求审批"
-          }
-        }
-      }
-    },
-    "approval.tool": {
-      "extractionState": "manual",
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Tool"
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "工具"
           }
         }
       }
@@ -1247,40 +1196,6 @@
         }
       }
     },
-    "composer.permissions": {
-      "extractionState": "manual",
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Permissions"
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "权限偏好"
-          }
-        }
-      }
-    },
-    "composer.permissionsUnavailable": {
-      "extractionState": "manual",
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Permissions unavailable"
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "权限不可用"
-          }
-        }
-      }
-    },
     "composer.photo": {
       "extractionState": "manual",
       "localizations": {
@@ -1825,23 +1740,6 @@
         }
       }
     },
-    "conversation.delivery": {
-      "extractionState": "manual",
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Delivery"
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "投递方式"
-          }
-        }
-      }
-    },
     "conversation.delivery.queue": {
       "extractionState": "manual",
       "localizations": {
@@ -2301,40 +2199,6 @@
         }
       }
     },
-    "conversation.operationInputRequired": {
-      "extractionState": "manual",
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Input required to continue"
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "继续前需要输入"
-          }
-        }
-      }
-    },
-    "conversation.operationReadExact": {
-      "extractionState": "manual",
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Read exact reply"
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "读取确切回复"
-          }
-        }
-      }
-    },
     "conversation.operationReadFailed": {
       "extractionState": "manual",
       "localizations": {
@@ -2602,40 +2466,6 @@
           "stringUnit": {
             "state": "translated",
             "value": "停止"
-          }
-        }
-      }
-    },
-    "conversation.stopConfirmed": {
-      "extractionState": "manual",
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Run stopped."
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "运行已停止。"
-          }
-        }
-      }
-    },
-    "conversation.stopPending": {
-      "extractionState": "manual",
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Waiting for the Host to confirm the stop."
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "正在等待 Host 确认停止。"
           }
         }
       }
@@ -2929,57 +2759,6 @@
         }
       }
     },
-    "diagnostics.confirmMessage": {
-      "extractionState": "manual",
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "The export excludes messages, tool parameters, credentials and invitations."
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "导出内容不包含消息、工具参数、凭据和邀请。"
-          }
-        }
-      }
-    },
-    "diagnostics.confirmShare": {
-      "extractionState": "manual",
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Share"
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "共享"
-          }
-        }
-      }
-    },
-    "diagnostics.confirmTitle": {
-      "extractionState": "manual",
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Share diagnostics?"
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "共享诊断？"
-          }
-        }
-      }
-    },
     "diagnostics.coreVersion": {
       "extractionState": "manual",
       "localizations": {
@@ -3048,23 +2827,6 @@
         }
       }
     },
-    "diagnostics.correlation": {
-      "extractionState": "manual",
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Correlation"
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "关联 ID"
-          }
-        }
-      }
-    },
     "diagnostics.exported": {
       "extractionState": "manual",
       "localizations": {
@@ -3078,23 +2840,6 @@
           "stringUnit": {
             "state": "translated",
             "value": "报告已准备好共享。"
-          }
-        }
-      }
-    },
-    "diagnostics.https": {
-      "extractionState": "manual",
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "HTTPS history"
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "HTTPS 历史"
           }
         }
       }
@@ -3133,23 +2878,6 @@
         }
       }
     },
-    "diagnostics.mqtt": {
-      "extractionState": "manual",
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Live updates (MQTT)"
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "实时更新（MQTT）"
-          }
-        }
-      }
-    },
     "diagnostics.noFailure": {
       "extractionState": "manual",
       "localizations": {
@@ -3163,23 +2891,6 @@
           "stringUnit": {
             "state": "translated",
             "value": "无"
-          }
-        }
-      }
-    },
-    "diagnostics.preview": {
-      "extractionState": "manual",
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Preview"
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "预览"
           }
         }
       }
@@ -3214,74 +2925,6 @@
           "stringUnit": {
             "state": "translated",
             "value": "共享报告"
-          }
-        }
-      }
-    },
-    "diagnostics.stage.failed": {
-      "extractionState": "manual",
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Failed"
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "失败"
-          }
-        }
-      }
-    },
-    "diagnostics.stage.idle": {
-      "extractionState": "manual",
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Not checked"
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "未检查"
-          }
-        }
-      }
-    },
-    "diagnostics.stage.ok": {
-      "extractionState": "manual",
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Reachable"
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "可访问"
-          }
-        }
-      }
-    },
-    "diagnostics.stages": {
-      "extractionState": "manual",
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Connection stages"
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "连接阶段"
           }
         }
       }
@@ -3673,23 +3316,6 @@
           "stringUnit": {
             "state": "translated",
             "value": "添加 Host"
-          }
-        }
-      }
-    },
-    "hosts.diagnostics": {
-      "extractionState": "manual",
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Diagnostics"
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "诊断"
           }
         }
       }
@@ -4779,57 +4405,6 @@
         }
       }
     },
-    "questions.cancelAnswer": {
-      "extractionState": "manual",
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Cancel answer"
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "取消回答"
-          }
-        }
-      }
-    },
-    "questions.cancelRequested": {
-      "extractionState": "manual",
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Cancellation requested. The host may still accept the answer."
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "已请求取消。主机仍可能接受该答案。"
-          }
-        }
-      }
-    },
-    "questions.cancelUnconfirmed": {
-      "extractionState": "manual",
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Cancellation was not confirmed. Recover the answer result before retrying."
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "取消未获确认。重试前请恢复答案结果。"
-          }
-        }
-      }
-    },
     "questions.contentUnavailable": {
       "extractionState": "manual",
       "localizations": {
@@ -4911,23 +4486,6 @@
           "stringUnit": {
             "state": "translated",
             "value": "继续编辑"
-          }
-        }
-      }
-    },
-    "questions.load": {
-      "extractionState": "manual",
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Load questions"
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "加载问题"
           }
         }
       }
@@ -7261,23 +6819,6 @@
         }
       }
     },
-    "settings.data": {
-      "extractionState": "manual",
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Local data"
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "本地数据"
-          }
-        }
-      }
-    },
     "settings.default.current": {
       "extractionState": "manual",
       "localizations": {
@@ -8077,23 +7618,6 @@
         }
       }
     },
-    "settings.storageNote": {
-      "extractionState": "manual",
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Data stays on this iPhone under Application Support. Secrets belong in Keychain."
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "数据保存在此 iPhone 的 Application Support 目录。密钥应保存在 Keychain。"
-          }
-        }
-      }
-    },
     "settings.title": {
       "extractionState": "manual",
       "localizations": {
@@ -8146,23 +7670,6 @@
         }
       }
     },
-    "wait.cancel": {
-      "extractionState": "manual",
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Cancel wait"
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "取消等待"
-          }
-        }
-      }
-    },
     "wait.cancelled": {
       "extractionState": "manual",
       "localizations": {
@@ -8176,23 +7683,6 @@
           "stringUnit": {
             "state": "translated",
             "value": "等待已取消"
-          }
-        }
-      }
-    },
-    "wait.deadline": {
-      "extractionState": "manual",
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Deadline %@"
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "截止时间 %@"
           }
         }
       }
@@ -8248,40 +7738,6 @@
         }
       }
     },
-    "wait.observing": {
-      "extractionState": "manual",
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "The conversation observation continues independently."
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "会话观察仍在独立继续。"
-          }
-        }
-      }
-    },
-    "wait.start": {
-      "extractionState": "manual",
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Wait"
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "等待"
-          }
-        }
-      }
-    },
     "wait.timeout": {
       "extractionState": "manual",
       "localizations": {
@@ -8295,23 +7751,6 @@
           "stringUnit": {
             "state": "translated",
             "value": "已到等待截止时间"
-          }
-        }
-      }
-    },
-    "wait.waiting": {
-      "extractionState": "manual",
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Waiting for the session"
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "正在等待会话"
           }
         }
       }

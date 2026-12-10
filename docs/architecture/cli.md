@@ -15,6 +15,7 @@ the client instance lifecycle.
 | File | Responsibility |
 | --- | --- |
 | `cli.rs` | Grouped command grammar and argument validation |
+| `app.rs` | Headless mobile client: drives `AppController`, prints `StoreSnapshot` JSON and `LiveDelta` NDJSON |
 | `run.rs` | Dispatch, history/send recovery, attachment download, interactive prompts and cancellation |
 | `output.rs` | Human and machine output, reasoning policy, download progress and shell-safe guidance |
 | `main.rs` | Streams and process exit codes |
@@ -147,3 +148,30 @@ unsupported, oversized or unauthorized read, and never displays success before
 the save commits.
 
 See the [CLI usage guide](../../apps/cli/README.md) and the [Core architecture](core.md).
+
+## Headless mobile client
+
+`whalerein app …` drives the same `whalerein_core::app_state::AppController` the
+iOS app will render, so an agent can reproduce mobile state without a simulator.
+`--scenario <id>` builds a deterministic controller with no profile, network or
+secret store; omitting it drives the selected profile's Core through the live
+backend.
+
+| Command | Effect |
+| --- | --- |
+| `app scenarios` | List deterministic scenario ids and descriptions. |
+| `app snapshot [--store SCOPE]` | Print one store snapshot (`all` by default). |
+| `app refresh` | Reload the shell and print it. |
+| `app sessions` | Load the switcher through the controller. |
+| `app open SESSION_ID` | Open a conversation and wait for its first projection. |
+| `app models` | Load the model catalog and effective-model badge. |
+| `app send TEXT [--delivery MODE]` | Send through the shared composer policy. |
+| `app approve APPROVAL_ID` | Resolve one pending approval. |
+| `app answer BATCH_ID --answer ID=LABEL` | Answer one question batch. |
+| `app watch [--seconds N]` | Stream `AppEvent` values as NDJSON. |
+
+`--json` prints the stable envelope
+`{"schema":"whalerein/app-state/v1","snapshot":<StoreSnapshot>}`; the `snapshot`
+value is exactly the document the mobile projection exposes (store-tagged
+records with per-store `revision`). `app watch` writes one JSON event per line
+(`{"channel":"snapshot"|"delta",…}`) and finishes with the command envelope.

@@ -74,7 +74,7 @@ targets:
       - path: Vendor/WhaleReinMobile/WhaleReinMobile.swift
         type: file
         optional: true
-      - path: Vendor/WhaleReinMobile/WhaleReinMobileError.swift
+      - path: Vendor/WhaleReinAppState/WhaleReinAppState.swift
         type: file
         optional: true
     settings:
@@ -85,6 +85,9 @@ targets:
         SKIP_INSTALL: YES
     dependencies:
       - framework: Vendor/WhaleReinMobile.xcframework
+        embed: false
+        link: true
+      - framework: Vendor/WhaleReinAppState.xcframework
         embed: false
         link: true
 

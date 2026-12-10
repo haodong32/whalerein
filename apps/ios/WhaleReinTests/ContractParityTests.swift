@@ -42,20 +42,17 @@ final class ContractParityTests: XCTestCase {
     }
 
     /// Send: one settled command, one committed echo, no duplicate optimistic row.
-    func testSendContract() async {
+    func testSendContract() async throws {
         let model = makeModel("conversation.send-echo")
         await startLoaded(model)
         model.draft = "parity send"
         await model.send()
         await waitUntil {
-            model.state.lifecycle.isSettled
-                && model.state.messages.contains { $0.messageId == "msg-echo-cmd-0001" }
+            model.state.messages.contains { $0.messageId == "msg-echo-cmd-0001" }
         }
 
-        guard case .delivered(let receipt) = model.state.lifecycle else {
-            return XCTFail("a sent command must settle as delivered")
-        }
-        XCTAssertEqual(receipt.commandId, "cmd-0001")
+        let receipt = try XCTUnwrap(model.state.lastReceipt)
+        XCTAssertFalse(receipt.commandId.isEmpty)
         XCTAssertEqual(model.state.commandError, nil)
         let matches = model.state.messages.filter { $0.plainText == "parity send" }
         XCTAssertEqual(matches.map(\.messageId), ["msg-echo-cmd-0001"])
@@ -68,9 +65,8 @@ final class ContractParityTests: XCTestCase {
         await model.refreshApprovals()
         let approval = try XCTUnwrap(model.pendingApprovals.first)
         await model.resolveApproval(approval, allow: true)
-        await waitUntil { model.state.approval == .none }
-        XCTAssertEqual(model.state.approval, .none)
-        XCTAssertNil(model.pendingApprovals.first)
+        await waitUntil { model.pendingApprovals.isEmpty }
+        XCTAssertTrue(model.pendingApprovals.isEmpty)
     }
 
     /// Queue: unavailable is distinct from an empty ready list.

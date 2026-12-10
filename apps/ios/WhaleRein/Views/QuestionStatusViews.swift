@@ -37,14 +37,6 @@ struct QuestionStatusView: View {
             .accessibilityIdentifier("questions.status")
             .accessibilityLabel(L10nKey.questionsTitle.key)
             .accessibilityValue(status.key.key)
-            if model.questions.truncatedForDisplay {
-                Button(L10nKey.questionsLoad.key) {
-                    Task { await model.loadTruncatedQuestions() }
-                }
-                .buttonStyle(.bordered)
-                .disabled(model.isLoadingTruncatedQuestions)
-                .accessibilityIdentifier("questions.load")
-            }
         }
     }
 }
@@ -77,18 +69,6 @@ struct QuestionAnswerStatusView: View {
                     .accessibilityIdentifier("questions.answerState")
                     .accessibilityLabel(L10nKey.questionsTitle.key)
                     .accessibilityValue(statusKey.key)
-            }
-            if model.canCancelQuestionAnswer {
-                Button(role: .destructive) {
-                    Task { await model.cancelQuestionAnswer() }
-                } label: {
-                    Label(L10nKey.questionsCancelAnswer.key, systemImage: "xmark.circle")
-                        .font(.caption)
-                }
-                .buttonStyle(.bordered)
-                .accessibilityIdentifier("questions.cancelAnswer")
-                .accessibilityLabel(L10nKey.questionsCancelAnswer.key)
-                .accessibilityValue(Text(L10nKey.questionsAnswerUncertain.key))
             }
         }
     }

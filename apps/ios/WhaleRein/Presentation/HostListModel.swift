@@ -1,10 +1,10 @@
-// Host list presentation state: authorized Hosts, online state, pinned
-// fingerprint and the remembered selection. Concurrent load requests coalesce
-// instead of being dropped: a refresh that arrives while a load is in flight
-// schedules one more fetch after the current one.
+// Host list presentation state: authorized Hosts, online state and the
+// remembered selection. Every read is a `RefreshShell` intent on the shared
+// Rust controller; the shell snapshot is the only source.
 
 import Foundation
 import Observation
+import WhaleReinMobile
 
 @MainActor
 @Observable
@@ -19,27 +19,24 @@ final class HostListModel {
     /// One business state for the switcher lists; this model owns the Host part.
     private(set) var state = SessionsState()
 
-    var hosts: [HostSummary] { state.hosts.value ?? lastHosts ?? [] }
+    var hosts: [HostSummary] { lastHosts ?? state.hosts.value ?? [] }
     var selectedHostId: String? { state.selectedHostId }
-    var loadState: LoadState { Self.legacy(state.hosts) }
-    var errorKey: L10nKey? { state.hosts.error.map { L10nKey.errorKey(for: $0) } }
-
-    private static func legacy(_ load: Load<[HostSummary]>) -> LoadState {
-        switch load {
-        case .idle: .idle
-        case .loading: .loading
-        case .loaded: .loaded
-        case .failed(let code): .failed(code)
-        }
+    var loadState: LoadState {
+        if let failure = lastFailure { return .failed(failure) }
+        if isLoading { return .loading }
+        return lastHosts == nil ? .idle : .loaded
+    }
+    var errorKey: L10nKey? {
+        lastFailure.map { L10nKey.errorKey(for: $0) }
     }
 
     private let service: any SessionService
     private let preferences: PreferencesStore
-
-    private var isLoadInFlight = false
-    private var reloadRequested = false
-    private var waiters: [CheckedContinuation<Void, Never>] = []
+    private var appState: AppStateBridge?
+    private var snapshotObserver: UUID?
     private var lastHosts: [HostSummary]?
+    private var lastFailure: AppErrorCode?
+    private var isLoading = false
     private var cacheGeneration: UInt64 = 0
 
     init(service: any SessionService, preferences: PreferencesStore) {
@@ -49,25 +46,37 @@ final class HostListModel {
     }
 
     func load() async {
-        if isLoadInFlight {
-            reloadRequested = true
-            await withCheckedContinuation { continuation in
-                waiters.append(continuation)
+        guard !isLoading else { return }
+        let generation = cacheGeneration
+        isLoading = true
+        defer { isLoading = false }
+        if let fallback = service as? any SessionInventoryFallback {
+            do {
+                let hosts = try await fallback.hosts()
+                guard generation == cacheGeneration else { return }
+                lastHosts = hosts
+                lastFailure = nil
+            } catch {
+                guard generation == cacheGeneration else { return }
+                lastFailure = Self.code(for: error)
             }
             return
         }
-        isLoadInFlight = true
-        var shouldReload = true
-        while shouldReload {
-            reloadRequested = false
-            await fetch()
-            shouldReload = reloadRequested
+        guard let bridge = ensureBridge() else {
+            lastFailure = .integrationUnavailable
+            return
         }
-        isLoadInFlight = false
-        let pending = waiters
-        waiters.removeAll()
-        for waiter in pending {
-            waiter.resume()
+        do {
+            try await bridge.dispatch(.refreshShell)
+            guard generation == cacheGeneration else { return }
+            apply(bridge.shell)
+            lastFailure = nil
+        } catch {
+            guard generation == cacheGeneration else { return }
+            apply(bridge.shell)
+            if lastHosts == nil {
+                lastFailure = Self.code(for: error)
+            }
         }
     }
 
@@ -84,22 +93,44 @@ final class HostListModel {
     func reset() {
         state = SessionsReduce.reduce(state, .reset)
         lastHosts = nil
+        lastFailure = nil
         cacheGeneration &+= 1
-        reloadRequested = false
     }
 
-    private func fetch() async {
-        let generation = cacheGeneration
-        state = SessionsReduce.reduce(state, .hostsLoadStarted)
-        do {
-            let loaded = try await service.hosts()
-            guard generation == cacheGeneration else { return }
-            lastHosts = loaded
-            state = SessionsReduce.reduce(state, .hostsLoaded(loaded))
-        } catch {
-            guard generation == cacheGeneration else { return }
-            let code = (error as? SessionServiceError)?.code ?? .internalError
-            state = SessionsReduce.reduce(state, .hostsFailed(code))
+    private func ensureBridge() -> AppStateBridge? {
+        if let appState { return appState }
+        guard let provider = service as? any AppStateProviding,
+              let bridge = provider.appStateBridge(hostId: "", sessionId: "") else { return nil }
+        appState = bridge
+        apply(bridge.shell)
+        snapshotObserver = bridge.addSnapshotObserver { [weak self] snapshot in
+            guard case let .shell(shell) = snapshot else { return }
+            self?.apply(shell)
         }
+        return bridge
+    }
+
+    private func apply(_ shell: ShellSnapshot?) {
+        guard let shell else { return }
+        lastHosts = shell.hosts.map(Self.summary)
+    }
+
+    static func summary(from row: HostRow) -> HostSummary {
+        HostSummary(
+            hostId: row.hostId,
+            online: row.online,
+            fingerprint: "",
+            protocolVersion: String(row.protocolVersion),
+            displayName: row.displayName,
+            agentCount: row.agentCount,
+            connectedClients: nil,
+            summaryObservedAtUnixMs: nil,
+            summaryStale: row.summaryStale,
+            connectionState: row.connectionState
+        )
+    }
+
+    private static func code(for error: Error) -> AppErrorCode {
+        error.appErrorCode
     }
 }

@@ -94,10 +94,6 @@ final class FixtureAttachmentTransfers {
         return id
     }
 
-    func progress(_ id: String) -> AttachmentDownloadProgress? {
-        transfers[id]?.progress
-    }
-
     func take(_ id: String, waitMs: UInt64) async -> AttachmentTransferSnapshot? {
         let deadline = ContinuousClock.now + .milliseconds(Int64(waitMs))
         while ContinuousClock.now < deadline {

@@ -1,8 +1,7 @@
 package com.whalerein.android.corebridge.ports
 
 import com.whalerein.android.corebridge.AndroidCore
-import com.whalerein.android.corebridge.RetainedOperationView
-import com.whalerein.android.corebridge.MobileException
+import com.whalerein.android.corebridge.BridgeFailure
 import com.whalerein.android.state.core.CoreFailure
 import com.whalerein.android.state.core.HostId
 import com.whalerein.android.state.core.InstanceId
@@ -32,22 +31,23 @@ import com.whalerein.android.state.support.RetentionCertainty
 import com.whalerein.android.state.support.RevocationReport
 import com.whalerein.android.state.support.RevocationScope
 import com.whalerein.android.state.support.SignOutReport
-import java.io.File
+import uniffi.WhaleReinAppState.AppAction
+import uniffi.WhaleReinAppState.AppRetainedOperation
 
-private fun RetainedOperationView.kind(): RetainedOperationKind = when (kind) {
+private fun AppRetainedOperation.kind(): RetainedOperationKind = when (kind) {
     "send" -> RetainedOperationKind.Send
     "pairing" -> RetainedOperationKind.CloudPairing
     else -> RetainedOperationKind.Control
 }
 
-private fun RetainedOperationView.status(): OperationStatus = when (status) {
+private fun AppRetainedOperation.status(): OperationStatus = when (status) {
     "confirmed" -> OperationStatus.Confirmed
     "failed" -> OperationStatus.Failed
     "uncertain" -> OperationStatus.Unconfirmed
     else -> OperationStatus.Pending
 }
 
-private fun RetainedOperationView.toModel(instance: InstanceId): RetainedOperation =
+private fun AppRetainedOperation.toModel(instance: InstanceId): RetainedOperation =
     RetainedOperation(
         operationId = operationId,
         kind = kind(),
@@ -64,10 +64,15 @@ private fun RetainedOperationView.toModel(instance: InstanceId): RetainedOperati
     )
 
 internal class OperationsAdapter(private val owner: AndroidCore) : OperationsPort {
-    override suspend fun inventory(instance: InstanceId): Outcome<OperationInventory> = outcomeOf {
-        val operations = (owner.core().listSendOperations() + owner.core().listPendingCommands())
-            .map { it.toModel(instance) }
-        OperationInventory(operations = operations)
+    override suspend fun inventory(instance: InstanceId): Outcome<OperationInventory> = suspendOutcome {
+        val bridge = owner.appController()
+        bridge.dispatch(AppAction.LoadRetainedOperations)
+        val shell = bridge.shellSnapshot()
+            ?: throw BridgeFailure.Unavailable("operation inventory is unavailable")
+        OperationInventory(
+            operations = (shell.retainedOperations + shell.pendingOperations)
+                .map { it.toModel(instance) },
+        )
     }
 
     override suspend fun authorization(scope: OperationScope): Outcome<OperationAuthorization> =
@@ -83,16 +88,32 @@ internal class OperationsAdapter(private val owner: AndroidCore) : OperationsPor
 
     override suspend fun recover(
         request: OperationRecoveryRequest,
-    ): Outcome<RecoveredOperation> = outcomeOf {
+    ): Outcome<RecoveredOperation> = suspendOutcome {
         val operation = request.operation
-        val view = if (operation.kind == RetainedOperationKind.Send) {
-            owner.core().recoverSendWithContent(operation.operationId, true, 10_000uL)
+        val bridge = owner.appController()
+        val status = if (operation.kind == RetainedOperationKind.Send) {
+            bridge.dispatch(
+                AppAction.RecoverRetainedSend(
+                    operationId = operation.operationId,
+                    follow = true,
+                ),
+            )
+            bridge.shellSnapshot()
+                ?.retainedOperations
+                ?.firstOrNull { it.operationId == operation.operationId }
+                ?.status
+                ?: throw BridgeFailure.NotFound("send operation is not retained")
         } else {
-            owner.core().recoverPendingCommand(operation.operationId)
+            bridge.dispatch(AppAction.RecoverPendingCommand(operation.operationId))
+            bridge.shellSnapshot()
+                ?.let { it.retainedOperations + it.pendingOperations }
+                ?.firstOrNull { it.operationId == operation.operationId }
+                ?.status
+                ?: throw BridgeFailure.NotFound("operation is not retained")
         }
-        when (view.status) {
+        when (status) {
             "confirmed" -> RecoveredOperation.Confirmed(operation.operationId)
-            "failed" -> throw MobileException.Unavailable("operation failed")
+            "failed" -> throw BridgeFailure.Unavailable("operation failed")
             else -> RecoveredOperation.Unconfirmed(
                 operation.operationId,
                 CoreFailure("uncertain", "The operation is still unconfirmed.", retryable = true),
@@ -107,12 +128,12 @@ internal class AccountAdapter(
 ) : AccountPort {
     private val revoker = ScopedAccountRevoker(revocationBackend)
     override suspend fun status(instance: InstanceId): Outcome<AccountStatus> = outcomeOf {
-        val status = owner.core().cloudStatus()
-        val account = status.account
+        val cloud = owner.appController().cloudSnapshot()
+        val account = cloud?.account
         AccountStatus(
             state = when {
                 account != null -> CloudAccountState.SignedIn
-                status.logoutPending -> CloudAccountState.PendingRemoteSignOut
+                cloud?.logoutPending == true -> CloudAccountState.PendingRemoteSignOut
                 else -> CloudAccountState.SignedOut
             },
             accountId = account?.accountId,
@@ -125,18 +146,20 @@ internal class AccountAdapter(
         instance: InstanceId,
         connection: AccountConnection,
     ): Outcome<SignOutReport> = outcomeOf {
-        val remoteCleared = owner.core().cloudSignOut()
+        owner.appController().dispatch(AppAction.CloudSignOut)
         SignOutReport(
             localSignedOut = true,
-            remotePending = !remoteCleared,
+            remotePending = owner.appController().cloudSnapshot()?.logoutPending == true,
             connection = connection,
         )
     }
 
     override suspend fun listAppSessions(instance: InstanceId): Outcome<List<AppSessionInfo>> =
         outcomeOf {
-            val current = owner.core().currentCloudSessionId()
-            owner.core().cloudAccountSessions().map { session ->
+            owner.appController().dispatch(AppAction.CloudAccountSessions)
+            val cloud = owner.appController().cloudSnapshot()
+            val current = cloud?.currentSessionId
+            cloud?.sessions.orEmpty().map { session ->
                 AppSessionInfo(
                     sessionId = session.sessionId,
                     deviceLabel = session.instanceId,
@@ -150,10 +173,16 @@ internal class AccountAdapter(
         instance: InstanceId,
         sessionId: String?,
     ): Outcome<RevocationReport> = outcomeOf {
+        val controller = owner.appController()
+        controller.dispatch(
+            if (sessionId == null) AppAction.CloudRevokeAllSessions
+            else AppAction.CloudRevokeSession(sessionId),
+        )
+        val cloud = controller.cloudSnapshot()
         val state = if (sessionId == null) {
-            owner.core().cloudRevokeAllSessions()
+            if (cloud?.logoutPending == true) "pending" else "revoked"
         } else {
-            owner.core().cloudRevokeSession(sessionId)
+            cloud?.sessions?.firstOrNull { it.sessionId == sessionId }?.state ?: "pending"
         }
         RevocationReport(
             scope = if (sessionId == null) RevocationScope.AllAppSessions
@@ -169,7 +198,9 @@ internal class AccountAdapter(
     ): Outcome<AccountRevocableTargets> = suspendOutcome {
         val profile = owner.appConfig().instances.firstOrNull { it.id == instance.value }
         val hosts = if (profile?.service == RevocableTargetPolicy.CLOUD_SERVICE) {
-            owner.core().cloudHosts().map { HostGrantCandidate(it.hostId, it.deviceAccess) }
+            owner.appController().dispatch(AppAction.CloudDirectory)
+            owner.appController().cloudSnapshot()?.directory.orEmpty()
+                .map { HostGrantCandidate(it.hostId, it.deviceAccess) }
         } else {
             emptyList()
         }
@@ -210,24 +241,20 @@ internal class AccountAdapter(
 }
 
 internal class CoreFailureSummaryAdapter(private val owner: AndroidCore) : CoreFailureSummaryPort {
-    private fun file(instance: InstanceId): File? {
-        val view = owner.appConfig().instances.firstOrNull { it.id == instance.value } ?: return null
-        return File(view.dataDir, "last-failure.json")
-    }
-
     override suspend fun lastFailure(instance: InstanceId): Outcome<CoreFailureSummary?> = outcomeOf {
-        val file = file(instance) ?: return@outcomeOf null
-        if (!file.isFile) return@outcomeOf null
-        val text = runCatching { file.readText() }.getOrNull() ?: return@outcomeOf null
-        val code = Regex("\"code\"\\s*:\\s*\"([^\"]+)\"").find(text)?.groupValues?.get(1)
-        val time = Regex("\"time_unix_ms\"\\s*:\\s*(\\d+)").find(text)?.groupValues?.get(1)?.toLongOrNull()
-        CoreFailureSummary(code = code ?: "unknown", occurredAtEpochMillis = time ?: 0L)
+        if (instance != owner.activeInstance) return@outcomeOf null
+        val bridge = owner.appController()
+        runCatching { bridge.dispatch(AppAction.LoadDiagnostics) }
+        val diagnostics = bridge.diagnosticsSnapshot() ?: return@outcomeOf null
+        val code = diagnostics.lastFailureCode ?: return@outcomeOf null
+        CoreFailureSummary(
+            code = code,
+            occurredAtEpochMillis = diagnostics.capturedAtUnixMs ?: 0L,
+            level = "ERROR",
+        )
     }
 
-    override suspend fun clear(instance: InstanceId): Outcome<Unit> = outcomeOf {
-        val target = file(instance)
-        if (target != null && !target.delete() && target.exists()) {
-            error("diagnostic summary could not be removed")
-        }
+    override suspend fun clear(instance: InstanceId): Outcome<Unit> = suspendOutcome {
+        owner.appController().dispatch(AppAction.ClearDiagnostics)
     }
 }

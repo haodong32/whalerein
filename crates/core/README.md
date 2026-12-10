@@ -6,15 +6,17 @@ Self-contained Rust client core for WhaleRein. It owns HTTPS, MQTT 5, SQLite,
 SIGMA-I, command projection, event sync and diagnostics. `SecretStore` is the
 only injected capability.
 
-The supported public modules are `api` and `conversation`. Secret stores,
-connection state and diagnostic metric types are exported through `api`;
-implementation modules are private.
+The supported public modules are `api`, `conversation`, `history` and
+`app_state`. Secret stores, connection state and diagnostic metric types are
+exported through `api`; `app_state` exposes the cross-platform client state
+machine and policy. Implementation modules are private.
 
 ## Modules
 
 | Module | Responsibility |
 |---|---|
 | `api` | Stable snapshot/command API used by CLI and future bindings |
+| `app_state` | Cross-platform client state machine, stores and policy exported to shells |
 | `runtime` | Lifecycle, in-memory connection state, channel establishment, reconnect backoff |
 | `pairing` | Pairing URI parsing and the SIGMA-I pairing state machine |
 | `security` | SecretStore, device identity, SIGMA-I, channel keys, frames and AAD |

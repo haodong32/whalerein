@@ -7,6 +7,7 @@
 // exactly scoped single or account-wide revocation with pending results.
 
 import Foundation
+import WhaleReinMobile
 import Observation
 
 enum AccountSessionScope: Equatable, Sendable {
@@ -148,12 +149,32 @@ final class AccountSettingsModel {
             hosts = []
             return
         }
+        if let fallback = service as? any SessionInventoryFallback {
+            do {
+                hosts = try await fallback.hosts()
+                state = AccountReduce.reduce(state, .defaultHostSucceeded)
+            } catch {
+                hosts = []
+                let code = (error as? SessionServiceError)?.code ?? .internalError
+                if code != .notPaired {
+                    state = AccountReduce.reduce(state, .defaultHostFailed(code))
+                }
+            }
+            return
+        }
+        guard let bridge = (service as? any AppStateProviding)?
+            .appStateBridge(hostId: "", sessionId: "") else {
+            hosts = []
+            state = AccountReduce.reduce(state, .defaultHostFailed(.integrationUnavailable))
+            return
+        }
         do {
-            hosts = try await service.hosts()
+            try await bridge.dispatch(.refreshShell)
+            hosts = (bridge.shell?.hosts ?? []).map(HostListModel.summary)
             state = AccountReduce.reduce(state, .defaultHostSucceeded)
         } catch {
             hosts = []
-            let code = Self.code(for: error)
+            let code = error.appErrorCode
             if code != .notPaired {
                 state = AccountReduce.reduce(state, .defaultHostFailed(code))
             }
@@ -268,5 +289,113 @@ final class AccountSettingsModel {
 
     private static func code(for error: Error) -> AppErrorCode {
         (error as? SessionServiceError)?.code ?? .internalError
+    }
+}
+
+// MARK: - Screen state (platform UI flow)
+
+struct AccountState: Equatable, Sendable {
+    var status: Load<InstanceStatus> = .idle
+    var defaultHostId: String?
+    var defaultHostError: AppErrorCode?
+    var sessions: Load<[AccountAppSession]> = .idle
+    var revocation: RevocationPhase = .idle
+    var statusKey: L10nKey?
+
+    var isRevoking: Bool {
+        if case .revoking = revocation { return true }
+        return false
+    }
+}
+
+enum RevocationPhase: Equatable, Sendable {
+    case idle
+    case revoking(AccountSessionScope)
+    case settled(AccountSessionRevocation)
+    case failed(AppErrorCode)
+
+    var scope: AccountSessionScope? {
+        switch self {
+        case .revoking(let scope):
+            return scope
+        case .settled(let result):
+            return result.scope
+        case .idle, .failed:
+            return nil
+        }
+    }
+}
+
+enum AccountEvent: Equatable, Sendable {
+    case statusLoadStarted
+    case statusLoaded(InstanceStatus)
+    case statusFailed(AppErrorCode)
+    case defaultHostSelected(String)
+    case defaultHostSucceeded
+    case defaultHostFailed(AppErrorCode)
+    case sessionsLoadStarted
+    case sessionsLoaded([AccountAppSession])
+    case sessionsFailed(AppErrorCode)
+    case revokeStarted(AccountSessionScope)
+    case revokeSettled(AccountSessionRevocation)
+    case revokeFailed(AccountSessionScope, AppErrorCode)
+    case message(L10nKey?)
+}
+
+enum AccountReduce {
+    static func reduce(_ state: AccountState, _ event: AccountEvent) -> AccountState {
+        var state = state
+        switch event {
+        case .statusLoadStarted:
+            if !state.status.isLoaded { state.status = .loading }
+
+        case .statusLoaded(let status):
+            state.status = .loaded(status)
+            if let defaultHost = status.defaultHost {
+                state.defaultHostId = defaultHost
+            }
+
+        case .statusFailed(let code):
+            state.status = .failed(code)
+
+        case .defaultHostSelected(let hostId):
+            state.defaultHostId = hostId
+            state.defaultHostError = nil
+
+        case .defaultHostSucceeded:
+            state.defaultHostError = nil
+
+        case .defaultHostFailed(let code):
+            state.defaultHostError = code
+
+        case .sessionsLoadStarted:
+            state.sessions = .loading
+
+        case .sessionsLoaded(let sessions):
+            state.sessions = .loaded(sessions)
+
+        case .sessionsFailed(let code):
+            state.sessions = .failed(code)
+
+        case .revokeStarted(let scope):
+            state.revocation = .revoking(scope)
+
+        case .revokeSettled(let result):
+            state.revocation = .settled(result)
+            if var sessions = state.sessions.value {
+                for index in sessions.indices
+                where result.affectedSessionIds.contains(sessions[index].sessionId) {
+                    sessions[index].state = result.state
+                }
+                state.sessions = .loaded(sessions)
+            }
+
+        case .revokeFailed(_, let code):
+            state.revocation = .failed(code)
+
+        case .message(let key):
+            state.statusKey = key
+        }
+        return state
     }
 }

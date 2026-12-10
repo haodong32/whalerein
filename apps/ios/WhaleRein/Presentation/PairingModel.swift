@@ -42,12 +42,21 @@ final class PairingModel {
     }
 
     private let service: any SessionService
+    /// Shared Rust controller when the service exposes one. Pairing then runs
+    /// through `AppStateBridge`; fixture and unavailable services keep their
+    /// own implementation behind `SessionService`.
+    private let appState: AppStateBridge?
     var onPaired: ((String) -> Void)?
     private var lastSubmittedInvitation: String?
     private var pendingURL: URL?
 
     init(service: any SessionService, onPaired: ((String) -> Void)? = nil) {
         self.service = service
+        self.appState = (service as? any AppStateProviding).flatMap { provider in
+            provider.pairingUsesAppState
+                ? provider.appStateBridge(hostId: "", sessionId: "")
+                : nil
+        }
         self.onPaired = onPaired
     }
 
@@ -105,7 +114,12 @@ final class PairingModel {
         apply(.submitStarted)
         lastSubmittedInvitation = raw
         do {
-            let prompt = try await service.pairingStart(invitation: raw)
+            let prompt: PairingPrompt
+            if let appState {
+                prompt = try await appState.pair(invitation: raw)
+            } else {
+                prompt = try await service.pairingStart(invitation: raw)
+            }
             apply(.submitSucceeded(prompt))
         } catch {
             fail(error)
@@ -122,7 +136,17 @@ final class PairingModel {
         guard case .awaitingConfirmation(let prompt) = phase, !isBusy else { return }
         apply(.confirmStarted)
         do {
-            try await service.pairingDecide(approved: true, expectedFingerprint: prompt.fingerprint)
+            if let appState {
+                try await appState.decidePairing(
+                    approved: true,
+                    expectedFingerprint: prompt.fingerprint
+                )
+            } else {
+                try await service.pairingDecide(
+                    approved: true,
+                    expectedFingerprint: prompt.fingerprint
+                )
+            }
             apply(.approved(hostId: prompt.hostId))
             pendingURL = nil
             onPaired?(prompt.hostId)
@@ -137,7 +161,11 @@ final class PairingModel {
     func decline() async {
         guard prompt != nil, !isBusy else { return }
         do {
-            try await service.pairingDecide(approved: false, expectedFingerprint: nil)
+            if let appState {
+                try await appState.decidePairing(approved: false, expectedFingerprint: nil)
+            } else {
+                try await service.pairingDecide(approved: false, expectedFingerprint: nil)
+            }
             apply(.declined)
         } catch {
             fail(error)
@@ -146,7 +174,11 @@ final class PairingModel {
     }
 
     func cancel() async {
-        await service.pairingCancel()
+        if let appState {
+            await appState.cancelPairing()
+        } else {
+            await service.pairingCancel()
+        }
         apply(.cancelled)
         await drainPendingLinkIfPossible()
     }
@@ -169,5 +201,129 @@ final class PairingModel {
     private func fail(_ error: Error) {
         let code = (error as? SessionServiceError)?.code ?? .internalError
         apply(.failed(code))
+    }
+}
+
+// MARK: - Screen state (platform UI flow)
+
+struct PairingState: Equatable, Sendable {
+    var phase: PairingPhase = .editing
+    var errorCode: AppErrorCode?
+    var parseError: InvitationParseError?
+    var busy = false
+    var hint: PairingHint?
+
+    var prompt: PairingPrompt? {
+        switch phase {
+        case .awaitingConfirmation(let prompt), .confirming(let prompt): prompt
+        default: nil
+        }
+    }
+
+    var isBusy: Bool { busy }
+}
+
+enum PairingPhase: Equatable, Sendable {
+    case editing
+    case validating
+    case awaitingConfirmation(PairingPrompt)
+    case confirming(PairingPrompt)
+    case paired(hostId: String)
+    case declined
+    case failed(AppErrorCode)
+}
+
+enum PairingHint: Equatable, Sendable {
+    case pastedNothing
+    case linkQueued
+}
+
+enum PairingEvent: Equatable, Sendable {
+    case inputChanged
+    case pastedNothing
+    case parseFailed(InvitationParseError)
+    case linkQueued
+    case linkDrained
+    case submitStarted
+    case submitSucceeded(PairingPrompt)
+    case submitFailed(AppErrorCode)
+    case confirmStarted
+    case approved(hostId: String)
+    case declined
+    case cancelled
+    case failed(AppErrorCode)
+    case reset
+}
+
+enum PairingReduce {
+    static func reduce(_ state: PairingState, _ event: PairingEvent) -> PairingState {
+        var state = state
+        switch event {
+        case .inputChanged:
+            state.errorCode = nil
+            state.parseError = nil
+            state.hint = nil
+            if case .failed = state.phase {
+                state.phase = .editing
+            }
+
+        case .pastedNothing:
+            state.hint = .pastedNothing
+
+        case .parseFailed(let error):
+            state.parseError = error
+            state.phase = .editing
+
+        case .linkQueued:
+            state.hint = .linkQueued
+
+        case .linkDrained:
+            state.hint = nil
+
+        case .submitStarted:
+            guard !state.busy else { break }
+            state.busy = true
+            state.errorCode = nil
+            state.parseError = nil
+            state.phase = .validating
+
+        case .submitSucceeded(let prompt):
+            state.busy = false
+            state.phase = .awaitingConfirmation(prompt)
+
+        case .submitFailed(let code):
+            state.busy = false
+            state.errorCode = code
+            state.phase = .failed(code)
+
+        case .confirmStarted:
+            guard case .awaitingConfirmation(let prompt) = state.phase, !state.busy else { break }
+            state.busy = true
+            state.phase = .confirming(prompt)
+
+        case .approved(let hostId):
+            state.busy = false
+            state.phase = .paired(hostId: hostId)
+            state.hint = nil
+
+        case .declined:
+            state.busy = false
+            state.phase = .declined
+            state.errorCode = nil
+
+        case .cancelled:
+            state.busy = false
+            state.phase = .editing
+            state.errorCode = nil
+
+        case .failed(let code):
+            state.busy = false
+            state.errorCode = code
+            state.phase = .failed(code)
+
+        case .reset:
+            state = PairingState()
+        }
+        return state
     }
 }

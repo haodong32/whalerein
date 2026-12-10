@@ -13,6 +13,8 @@ import androidx.lifecycle.viewmodel.viewModelFactory
 import com.whalerein.android.AppDependencies
 import com.whalerein.android.state.conversation.CreateSessionUiState
 import com.whalerein.android.state.conversation.ForkSessionUiState
+import com.whalerein.android.state.conversation.SessionCreateController
+import com.whalerein.android.state.conversation.SessionForkController
 import com.whalerein.android.state.conversation.SessionListViewModel
 import com.whalerein.android.state.core.HostId
 import com.whalerein.android.state.core.HostRef
@@ -38,12 +40,33 @@ fun SessionsRoute(
     onOpenSession: (SessionRef) -> Unit,
 ) {
     val host = remember(instanceId, hostId) { HostRef(instanceId, hostId) }
+    val createHolder: SessionCreateHolder = viewModel(
+        factory = viewModelFactory {
+            initializer {
+                SessionCreateHolder(
+                    runCatching { dependencies.sessionCreateController() }.getOrNull(),
+                )
+            }
+        },
+    )
+    val forkHolder: SessionForkHolder = viewModel(
+        factory = viewModelFactory {
+            initializer {
+                SessionForkHolder(
+                    runCatching { dependencies.sessionForkController() }.getOrNull(),
+                )
+            }
+        },
+    )
     val viewModel: SessionListViewModel = viewModel(
         factory = viewModelFactory {
             initializer {
                 SessionListViewModel(
                     port = dependencies.sessionList,
                     diagnostics = dependencies.diagnosticSink,
+                    feed = runCatching { dependencies.sessionListFeed() }.getOrNull(),
+                    createController = createHolder.controller,
+                    forkController = forkHolder.controller,
                 )
             }
         },
@@ -80,4 +103,22 @@ fun SessionsRoute(
         onClearOperation = viewModel::clearOperation,
         modifier = Modifier.fillMaxSize(),
     )
+}
+
+/** Keeps the snapshot-driven create flow across configuration changes. */
+private class SessionCreateHolder(
+    val controller: SessionCreateController?,
+) : androidx.lifecycle.ViewModel() {
+    override fun onCleared() {
+        controller?.close()
+    }
+}
+
+/** Keeps the snapshot-driven fork flow across configuration changes. */
+private class SessionForkHolder(
+    val controller: SessionForkController?,
+) : androidx.lifecycle.ViewModel() {
+    override fun onCleared() {
+        controller?.close()
+    }
 }

@@ -1,8 +1,8 @@
 package com.whalerein.android.corebridge.diagnostics
 
-import com.whalerein.android.corebridge.CoreDiagnosticSink
-import com.whalerein.android.corebridge.DiagnosticContext
-import com.whalerein.android.corebridge.DiagnosticEventView
+import uniffi.WhaleReinAppState.CoreDiagnosticSink
+import uniffi.WhaleReinAppState.DiagnosticContext
+import uniffi.WhaleReinAppState.DiagnosticEventView
 
 /**
  * Small app-facing receiver for Core's redacted events.

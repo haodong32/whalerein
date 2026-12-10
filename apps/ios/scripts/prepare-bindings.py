@@ -10,6 +10,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[3]
 VENDOR = ROOT / "apps/ios/Vendor"
 XCFRAMEWORK = VENDOR / "WhaleReinMobile.xcframework/Info.plist"
+APPSTATE_XCFRAMEWORK = VENDOR / "WhaleReinAppState.xcframework/Info.plist"
 REVISION = VENDOR / "revision.txt"
 STAMP = VENDOR / ".binding-inputs"
 INPUTS = (
@@ -60,9 +61,10 @@ def ready(inputs, variant, source):
         for path in (
             STAMP,
             XCFRAMEWORK,
+            APPSTATE_XCFRAMEWORK,
             REVISION,
             VENDOR / "WhaleReinMobile/WhaleReinMobile.swift",
-            VENDOR / "WhaleReinMobile/WhaleReinMobileError.swift",
+            VENDOR / "WhaleReinAppState/WhaleReinAppState.swift",
         )
     ):
         return False

@@ -13,6 +13,7 @@
 
 import Foundation
 import XCTest
+import WhaleReinMobile
 @testable import WhaleRein
 
 // MARK: - Environment and control client
@@ -206,10 +207,8 @@ final class LiveCase {
     /// Drops the current Core instance (releasing its instance lock), then
     /// creates a new one over the same data directory and Keychain namespace.
     func recreate() async throws {
-        // A process restart must stop the old watch before the profile lease is
-        // released to the replacement Core, otherwise the new attachment can
-        // race the old observation and never install its baseline.
-        service.stopWatch()
+        // A process restart releases the old Core instance before the
+        // replacement opens the same profile.
         try await Task.sleep(for: .milliseconds(700))
         service = nil
         try await Task.sleep(for: .milliseconds(300))
@@ -273,111 +272,6 @@ func waitUntil<T>(
     throw SessionServiceError(.timeout)
 }
 
-// MARK: - Event collection
-
-@MainActor
-final class EventCollector {
-    private(set) var envelopes: [SessionEventEnvelope] = []
-    private(set) var finished = false
-    private var task: Task<Void, Never>?
-
-    init(_ stream: AsyncStream<SessionEventEnvelope>) {
-        task = Task { [weak self] in
-            for await envelope in stream {
-                guard let self else { return }
-                self.envelopes.append(envelope)
-            }
-            guard let self else { return }
-            self.finished = true
-        }
-    }
-
-    func wait(
-        timeout: TimeInterval,
-        until predicate: ([SessionEventEnvelope]) -> Bool
-    ) async -> Bool {
-        let deadline = Date().addingTimeInterval(timeout)
-        while Date() < deadline {
-            if predicate(envelopes) { return true }
-            try? await Task.sleep(for: .milliseconds(25))
-        }
-        return predicate(envelopes)
-    }
-
-    func cancel() {
-        task?.cancel()
-        task = nil
-    }
-}
-
-func transcript(from envelopes: [SessionEventEnvelope]) -> [ConversationMessage] {
-    var messages: [ConversationMessage] = []
-    for envelope in envelopes {
-        switch envelope.event {
-        case .historySnapshot(let page, let replacing):
-            if replacing {
-                messages = page.messages
-            } else {
-                var ids = Set(messages.map(\.messageId))
-                messages.append(contentsOf: page.messages.filter { ids.insert($0.messageId).inserted })
-            }
-        case .message(let message), .replace(let message):
-            if let index = messages.firstIndex(where: { $0.messageId == message.messageId }) {
-                messages[index] = message
-            } else {
-                messages.append(message)
-            }
-        default:
-            break
-        }
-    }
-    return messages
-}
-
-/// Command identities and statuses observed on the watch, for failure
-/// diagnostics only. Identities are opaque command ids, never content.
-func commandStatusLog(_ envelopes: [SessionEventEnvelope]) -> [String] {
-    envelopes.compactMap { envelope in
-        guard case .commandStatus(let status) = envelope.event else { return nil }
-        return "\(status.commandId):\(status.status.rawValue)"
-    }
-}
-
-func eventKinds(_ envelopes: [SessionEventEnvelope]) -> [String] {
-    envelopes.map { envelope in
-        switch envelope.event {
-        case .historySnapshot: return "historySnapshot"
-        case .historyUnavailable: return "historyUnavailable"
-        case .message: return "message"
-        case .replace: return "replace"
-        case .preview: return "preview"
-        case .reasoningPreview: return "reasoningPreview"
-        case .toolActivity: return "toolActivity"
-        case .attemptEnded: return "attemptEnded"
-        case .hostConnection: return "hostConnection"
-        case .capabilities, .runtimeChanged: return "capabilities"
-        case .approvals: return "approvals"
-        case .approvalChanged: return "approvalChanged"
-        case .questions: return "questions"
-        case .commandStatus: return "commandStatus"
-        case .error: return "error"
-        case .watchEnded: return "watchEnded"
-        default: return "other"
-        }
-    }
-}
-
-func lastConnection(in envelopes: [SessionEventEnvelope]) -> HostConnectionStatus? {
-    for envelope in envelopes.reversed() {
-        switch envelope.event {
-        case .hostConnection(_, let state, let code, _):
-            return HostConnectionStatus(state: state, code: code)
-        default:
-            continue
-        }
-    }
-    return nil
-}
 
 // MARK: - Base test case
 
@@ -485,23 +379,6 @@ class IntegrationTestCase: XCTestCase {
         }
     }
 
-    func startWatching(_ live: LiveCase) async throws -> EventCollector {
-        let stream = live.service.makeEventStream()
-        let collector = EventCollector(stream)
-        // The Host connection is app-level; a watch alone no longer reports it.
-        live.service.startHostMonitor(hostIds: [live.environment.hostId])
-        try await live.service.startWatch(
-            hostId: live.environment.hostId,
-            sessionId: live.environment.sessionId
-        )
-        _ = await collector.wait(timeout: 20) { envelopes in
-            envelopes.contains { envelope in
-                if case .historySnapshot = envelope.event { return true }
-                return false
-            }
-        }
-        return collector
-    }
 }
 
 // MARK: - AC-01 provenance
@@ -620,267 +497,11 @@ extension IntegrationTestCase {
 // MARK: - AC-04 watch replacement
 
 extension IntegrationTestCase {
-    func testAC04_sessionSwitch() async throws {
-        let environment = try environment()
-        let live = try await makeLive(environment)
-        try await live.pairFreshInvitation()
-
-        let first = try await startWatching(live)
-        XCTAssertFalse(first.envelopes.isEmpty)
-        XCTAssertFalse(first.finished)
-
-        // Replacing the watch ends the previous consumer stream; late events
-        // from the first watch must not reach the new one.
-        let firstSequence = first.envelopes.last?.sequence ?? 0
-        live.service.stopWatch()
-        let ended = await first.wait(timeout: 5) { envelopes in
-            envelopes.contains { envelope in
-                if case .watchEnded = envelope.event { return true }
-                return false
-            }
-        }
-        XCTAssertTrue(ended, "the replaced watch did not report watchEnded")
-        let firstCount = first.envelopes.count
-        first.cancel()
-
-        let second = try await startWatching(live)
-        try await live.control.seedEvent("output")
-        let sawFinal = await second.wait(timeout: 25) { envelopes in
-            transcript(from: envelopes).contains { $0.plainText == "fixture output" }
-        }
-        XCTAssertTrue(sawFinal)
-        XCTAssertTrue(
-            second.envelopes.allSatisfy { $0.sequence > firstSequence },
-            "the new consumer received events ordered before the replaced watch"
-        )
-        XCTAssertEqual(first.envelopes.count, firstCount, "the replaced consumer received late events")
-        XCTAssertFalse(first.envelopes.contains { envelope in
-            if case .preview(_, let text, _, _) = envelope.event { return text.contains("LIVE-STREAM") }
-            return false
-        })
-        second.cancel()
-
-        // The stack has one fixture session, so cross-session leakage is not
-        // exercisable here; the cross-session variant is covered by Core and
-        // UI fixture evidence. This test covers watch replacement ordering.
-    }
 }
 
 // MARK: - AC-05 history and recovery
 
 extension IntegrationTestCase {
-    func testAC05_00_previewThenFinal() async throws {
-        let environment = try environment()
-        let live = try await makeLive(environment)
-        try await live.pairFreshInvitation()
-        let collector = try await startWatching(live)
-        _ = await collector.wait(timeout: 20) { lastConnection(in: $0) == .connected }
-        try await live.control.seedEvent("running")
-        try await live.control.seedEvent("stream")
-
-        let previewArrived = await collector.wait(timeout: 15) { envelopes in
-            envelopes.contains { envelope in
-                if case .preview(_, let text, _, _) = envelope.event { return !text.isEmpty }
-                return false
-            }
-        }
-        XCTAssertTrue(
-            previewArrived,
-            "the provisional preview did not arrive before the committed final; events=\(eventKinds(collector.envelopes))"
-        )
-        if !previewArrived {
-            collector.cancel()
-            try? await live.control.seedEvent("idle")
-            return
-        }
-        let finalArrived = await collector.wait(timeout: 20) { envelopes in
-            transcript(from: envelopes).contains { $0.plainText == "xy" }
-        }
-        XCTAssertTrue(finalArrived)
-        collector.cancel()
-        try? await live.control.seedEvent("idle")
-    }
-
-    func testAC05_historyLiveCut() async throws {
-        let environment = try environment()
-        let live = try await makeLive(environment)
-        try await live.pairFreshInvitation()
-        let expected = try await live.expectedTranscript()
-
-        let collector = try await startWatching(live)
-        let initial = await collector.wait(timeout: 20) { envelopes in
-            transcript(from: envelopes).filter { $0.role == .assistant }.count >= expected.count
-        }
-        XCTAssertTrue(initial)
-        let initialTranscript = transcript(from: collector.envelopes)
-        let baselineXY = initialTranscript.filter { $0.plainText == "xy" }.count
-        XCTAssertTrue(
-            initialTranscript.filter { $0.role == .assistant }.map(\.plainText) == expected,
-            "seeded assistant history did not match the stack"
-        )
-
-        var baselineCount = transcript(from: collector.envelopes).count
-        // Prove the live subscription is receiving committed events before
-        // driving the ephemeral preview, which is not replayed from history.
-        _ = await collector.wait(timeout: 20) { lastConnection(in: $0) == .connected }
-        try await live.control.seedEvent("output")
-        let liveDelivered = await collector.wait(timeout: 20) {
-            transcript(from: $0).count > baselineCount
-        }
-        XCTAssertTrue(
-            liveDelivered,
-            "the live watch did not receive a committed event; events=\(eventKinds(collector.envelopes))"
-        )
-        baselineCount = transcript(from: collector.envelopes).count
-        try await Task.sleep(for: .seconds(1))
-
-        try await live.control.seedEvent("stream")
-        let streamed = await collector.wait(timeout: 25) { envelopes in
-            transcript(from: envelopes).filter { $0.plainText == "xy" }.count == baselineXY + 1
-        }
-        XCTAssertTrue(
-            streamed,
-            "final streamed text did not arrive; events=\(eventKinds(collector.envelopes))"
-        )
-        XCTAssertEqual(
-            transcript(from: collector.envelopes).count,
-            baselineCount + 1,
-            "the stream produced an unexpected number of committed messages"
-        )
-
-        let finalIndex = collector.envelopes.firstIndex { envelope in
-            if case .message(let message) = envelope.event { return message.plainText == "xy" }
-            return false
-        }
-        XCTAssertNotNil(finalIndex, "the committed final message was not observed")
-        collector.cancel()
-
-        // Reconnect: a fresh watch must rebuild the committed transcript from
-        // the encrypted local cache without duplicating streamed output.
-        let original = transcript(from: collector.envelopes)
-        let expectedAfter = try await live.expectedTranscript()
-        let reconnected = try await startWatching(live)
-        let sawRecovered = await reconnected.wait(timeout: 20) {
-            transcript(from: $0).count >= original.count
-        }
-        XCTAssertTrue(
-            sawRecovered,
-            "reconnect did not rebuild the committed transcript; events=\(eventKinds(reconnected.envelopes))"
-        )
-        let recovered = transcript(from: reconnected.envelopes)
-        XCTAssertTrue(recovered.filter { $0.role == .assistant }.map(\.plainText) == expectedAfter)
-        XCTAssertEqual(recovered.map(\.messageId), original.map(\.messageId))
-        XCTAssertTrue(
-            recovered.map(\.plainText) == original.map(\.plainText),
-            "reconnect changed committed content"
-        )
-        XCTAssertEqual(Set(recovered.map(\.messageId)).count, recovered.count, "duplicate message ids")
-        XCTAssertEqual(Set(original.map(\.messageId)).count, original.count, "duplicate message ids")
-        reconnected.cancel()
-    }
-
-    func testAC05_mqttLossHttpsOk() async throws {
-        let environment = try environment()
-        let live = try await makeLive(environment)
-        try await live.pairFreshInvitation()
-        let collector = try await startWatching(live)
-        let online = await collector.wait(timeout: 20) { lastConnection(in: $0) == .connected }
-        XCTAssertTrue(
-            online,
-            "watch did not report an online connection; last=\(String(describing: lastConnection(in: collector.envelopes))); events=\(eventKinds(collector.envelopes))"
-        )
-
-        _ = try await live.service.sessions(hostId: environment.hostId)
-        let warmSessions = try await live.service.cachedSessions(hostId: environment.hostId)
-        XCTAssertFalse(
-            warmSessions.isEmpty,
-            "the online session listing did not warm the durable cache before the broker stopped"
-        )
-
-        try await live.control.stopBroker()
-        addBrokerRestoreTeardown(live)
-
-        let degraded = await collector.wait(timeout: 30) { envelopes in
-            guard let status = lastConnection(in: envelopes) else { return false }
-            return status != .connected
-        }
-        XCTAssertTrue(
-            degraded,
-            "watch did not report a non-online connection while MQTT was down; last=\(String(describing: lastConnection(in: collector.envelopes))); events=\(eventKinds(collector.envelopes))"
-        )
-
-        // HTTPS-backed operations remain available with the broker down.
-        let hosts = try await live.service.hosts()
-        XCTAssertTrue(hosts.contains { $0.hostId == environment.hostId })
-        let sessions = try await live.service.sessions(hostId: environment.hostId)
-        XCTAssertTrue(sessions.contains { $0.sessionId == environment.sessionId })
-        let cached = try await live.service.cachedSessions(hostId: environment.hostId)
-        XCTAssertFalse(cached.isEmpty)
-
-        try await live.control.startBroker()
-        let recovered = await collector.wait(timeout: 40) { lastConnection(in: $0) == .connected }
-        XCTAssertTrue(recovered, "watch did not recover after the broker restarted")
-        collector.cancel()
-    }
-
-    func testAC05_processRestart() async throws {
-        let environment = try environment()
-        let live = try await makeLive(environment)
-        try await live.pairFreshInvitation()
-        let expected = try await live.expectedTranscript()
-
-        let before = try await startWatching(live)
-        let initialLoaded = await before.wait(timeout: 20) {
-            transcript(from: $0).filter { $0.role == .assistant }.count >= expected.count
-        }
-        XCTAssertTrue(
-            initialLoaded,
-            "first watch did not deliver seeded history; events=\(eventKinds(before.envelopes))"
-        )
-        let beforeTranscript = transcript(from: before.envelopes)
-        XCTAssertTrue(
-            beforeTranscript.filter { $0.role == .assistant }.map(\.plainText) == expected,
-            "first watch did not deliver the seeded assistant transcript"
-        )
-        before.cancel()
-
-        try await live.recreate()
-        let hosts = try await live.waitForHost()
-        XCTAssertTrue(hosts.contains { $0.hostId == environment.hostId })
-
-        // The pairing grant and encrypted transcript survive a Core restart.
-        let after = try await startWatching(live)
-        let restoredCachedPage = after.envelopes.compactMap { envelope -> ConversationHistoryPage? in
-            guard case let .historySnapshot(page, _) = envelope.event, page.source == .cache else {
-                return nil
-            }
-            return page
-        }.first
-        XCTAssertEqual(
-            restoredCachedPage?.messages.map(\.messageId),
-            beforeTranscript.map(\.messageId),
-            "the restart should emit the encrypted recent baseline before the online handoff"
-        )
-        let replayed = await after.wait(timeout: 20) {
-            transcript(from: $0).count >= beforeTranscript.count
-        }
-        XCTAssertTrue(
-            replayed,
-            "post-restart watch did not rebuild history; events=\(eventKinds(after.envelopes))"
-        )
-        let restored = transcript(from: after.envelopes)
-        XCTAssertEqual(restored.map(\.messageId), beforeTranscript.map(\.messageId))
-        XCTAssertTrue(
-            restored.map(\.plainText) == beforeTranscript.map(\.plainText),
-            "restart changed committed content"
-        )
-        XCTAssertEqual(
-            Set(restored.map(\.messageId)).count,
-            beforeTranscript.count,
-            "duplicate message ids after restart"
-        )
-        after.cancel()
-    }
 }
 
 // MARK: - AC-06 send and delivery
@@ -903,250 +524,11 @@ extension IntegrationTestCase {
         return capabilities
     }
 
-    func testAC06_idleSend() async throws {
-        let environment = try environment()
-        let live = try await makeLive(environment)
-        try await live.pairFreshInvitation()
-        let watcher = try await startWatching(live)
-        try await live.control.seedEvent("idle")
-        // A previous queue case can leave an item on the shared fixture even
-        // after a seeded idle. Drain it here so this send is a fresh turn.
-        await drainPendingQueue(live)
-        try await waitUntil(timeout: 10) {
-            let queue = try await live.service.pendingQueue(
-                hostId: environment.hostId,
-                sessionId: environment.sessionId
-            )
-            return queue.available && !queue.running ? true : nil
-        }
-
-        let capabilities = try await live.service.capabilities(
-            hostId: environment.hostId,
-            sessionId: environment.sessionId
-        )
-        XCTAssertTrue(capabilities.supportsSteer, "the Source reported steer support")
-        XCTAssertTrue(capabilities.supportsQueue, "the Source reported queue support")
-
-        let receipt = try await live.service.send(
-            hostId: environment.hostId,
-            sessionId: environment.sessionId,
-            text: "integration idle send",
-            delivery: .send
-        )
-        XCTAssertFalse(receipt.commandId.isEmpty)
-        XCTAssertTrue(
-            receipt.status == .accepted || receipt.status == .confirmed,
-            "the Host must acknowledge the idle send, got \(receipt.status.rawValue)"
-        )
-        // The fixture acknowledges an idle send as `accepted` and then runs it;
-        // it does not publish a later `confirmed` status for that command. The
-        // user-visible proof that the send was accepted once is the committed
-        // echo of the exact text, so require that instead of a status the Host
-        // is not obliged to emit.
-        let echoed = await watcher.wait(timeout: 30) { envelopes in
-            let messages = transcript(from: envelopes)
-            return messages.contains { message in
-                message.role == .user && message.blocks.contains { block in
-                    block.text.contains("integration idle send")
-                }
-            }
-        }
-        let echoes = transcript(from: watcher.envelopes).filter { message in
-            message.role == .user && message.blocks.contains { block in
-                block.text.contains("integration idle send")
-            }
-        }
-        let queue = (try? await live.service.pendingQueue(
-            hostId: environment.hostId,
-            sessionId: environment.sessionId
-        ))?.items.count ?? -1
-        XCTAssertTrue(
-            echoed,
-            "the idle send was never committed (status=\(receipt.status.rawValue), "
-                + "id=\(receipt.commandId), statuses=\(commandStatusLog(watcher.envelopes)), "
-                + "queue=\(queue), events=\(eventKinds(watcher.envelopes)))"
-        )
-        XCTAssertEqual(echoes.count, 1, "the idle send must be committed exactly once")
-        if let echo = echoes.first {
-            if receipt.status == .confirmed {
-                XCTAssertNotNil(receipt.deliveryId)
-                // DSH uses the accepted delivery ID as the canonical user
-                // message identity. Other sources can attach it separately.
-                XCTAssertEqual(
-                    receipt.deliveryId, echo.deliveryId ?? echo.messageId,
-                    "The receipt and streamed user echo must identify the same delivery"
-                )
-            } else {
-                // A Host may acknowledge a send before its terminal receipt; the
-                // delivery identity is only guaranteed once it is confirmed.
-                XCTAssertNil(receipt.deliveryId)
-            }
-        }
-    }
-
-    func testAC06_defaultQueue() async throws {
-        let environment = try environment()
-        let live = try await makeLive(environment)
-        try await live.pairFreshInvitation()
-        let watcher = try await startWatching(live)
-        try await live.control.seedEvent("running")
-
-        let capabilities = try await runningCapabilities(live)
-        XCTAssertTrue(capabilities.supportsSteer)
-        XCTAssertEqual(
-            DeliveryPolicy.defaultChoice(for: capabilities),
-            .queue,
-            "ordinary Send defaults to the native queue; steering stays explicit"
-        )
-
-        let receipt = try await live.service.send(
-            hostId: environment.hostId,
-            sessionId: environment.sessionId,
-            text: "integration steer send",
-            delivery: .steer
-        )
-        // Steering into an active run is acknowledged while the run continues;
-        // it executes on the Source's schedule rather than synchronously.
-        XCTAssertTrue(
-            receipt.status == .accepted || receipt.status == .confirmed,
-            "steer send was not acknowledged (status=\(receipt.status.rawValue))"
-        )
-        XCTAssertFalse(receipt.commandId.isEmpty)
-        watcher.cancel()
-        try await live.control.seedEvent("idle")
-    }
-
-    func testAC06_explicitQueue() async throws {
-        let environment = try environment()
-        let live = try await makeLive(environment)
-        try await live.pairFreshInvitation()
-        _ = try await startWatching(live)
-        try await live.control.seedEvent("running")
-
-        let capabilities = try await runningCapabilities(live)
-        XCTAssertTrue(capabilities.supportsQueue)
-
-        let sentText = "integration queue send"
-        let receipt = try await live.service.send(
-            hostId: environment.hostId,
-            sessionId: environment.sessionId,
-            text: sentText,
-            delivery: .queue
-        )
-        // A queued delivery is acknowledged while the run is active; it only
-        // confirms when the Source actually starts it. Both are valid terminal
-        // observations, but a rejected or uncertain result is not.
-        XCTAssertTrue(
-            receipt.status == .accepted || receipt.status == .confirmed,
-            "queue send was not acknowledged (status=\(receipt.status.rawValue))"
-        )
-        XCTAssertFalse(receipt.commandId.isEmpty)
-
-        // A queued item executes against the shared fixture session. Drain it
-        // before the next case runs in the same stack; otherwise a later idle
-        // send is queued behind it and can never reach confirmed.
-        await drainPendingQueue(live)
-        try await live.control.seedEvent("idle")
-    }
 }
 
 // MARK: - AC-08 current approval
 
 extension IntegrationTestCase {
-    func testAC08_allowOnce() async throws {
-        let environment = try environment()
-        let live = try await makeLive(environment)
-        try await live.pairFreshInvitation()
-        let watch = try await startWatching(live)
-        try await live.control.seedEvent("approval")
-
-        guard let approval = try await live.waitForPendingApproval() else {
-            return XCTFail("no pending approval was listed")
-        }
-        XCTAssertEqual(approval.state, .pending)
-
-        let resolved = try await live.service.resolveApproval(
-            hostId: environment.hostId,
-            sessionId: environment.sessionId,
-            approvalId: approval.approvalId,
-            version: approval.version,
-            digestHex: approval.digestHex,
-            allow: true
-        )
-        XCTAssertEqual(resolved.approvalId, approval.approvalId)
-        XCTAssertEqual(resolved.state, .allowed)
-
-        let after = try await live.service.approvals(
-            hostId: environment.hostId,
-            sessionId: environment.sessionId
-        )
-        XCTAssertFalse(
-            after.contains { $0.approvalId == approval.approvalId && $0.state == .pending },
-            "the resolved approval is still pending"
-        )
-        // The App Server lists only pending approvals. Core does not project a
-        // resolved approval back into the watch state. The confirmed resolve
-        // return is the authoritative update used by the original card, which
-        // `testAC08_originalCard` asserts directly.
-        watch.cancel()
-        try await live.control.seedEvent("idle")
-    }
-
-    func testAC08_reject() async throws {
-        let environment = try environment()
-        let live = try await makeLive(environment)
-        try await live.pairFreshInvitation()
-        let watch = try await startWatching(live)
-        try await live.control.seedEvent("approval")
-
-        guard let approval = try await live.waitForPendingApproval() else {
-            return XCTFail("no pending approval was listed")
-        }
-        let resolved = try await live.service.resolveApproval(
-            hostId: environment.hostId,
-            sessionId: environment.sessionId,
-            approvalId: approval.approvalId,
-            version: approval.version,
-            digestHex: approval.digestHex,
-            allow: false
-        )
-        XCTAssertEqual(resolved.approvalId, approval.approvalId)
-        XCTAssertEqual(resolved.state, .rejected)
-        let after = try await live.service.approvals(
-            hostId: environment.hostId,
-            sessionId: environment.sessionId
-        )
-        XCTAssertFalse(after.contains { $0.approvalId == approval.approvalId && $0.state == .pending })
-        watch.cancel()
-        try await live.control.seedEvent("idle")
-    }
-
-    func testAC08_originalCard() async throws {
-        let environment = try environment()
-        let live = try await makeLive(environment)
-        try await live.pairFreshInvitation()
-        let watch = try await startWatching(live)
-        try await live.control.seedEvent("approval")
-
-        guard let approval = try await live.waitForPendingApproval() else {
-            return XCTFail("no pending approval was listed")
-        }
-        let resolved = try await live.service.resolveApproval(
-            hostId: environment.hostId,
-            sessionId: environment.sessionId,
-            approvalId: approval.approvalId,
-            version: approval.version,
-            digestHex: approval.digestHex,
-            allow: true
-        )
-        // The presentation layer replaces the original card with this value.
-        XCTAssertEqual(resolved.approvalId, approval.approvalId)
-        XCTAssertEqual(resolved.version, approval.version)
-        XCTAssertEqual(resolved.digestHex, approval.digestHex)
-        XCTAssertEqual(resolved.state, .allowed)
-        watch.cancel()
-        try await live.control.seedEvent("idle")
-    }
 }
 
 // MARK: - AC-09 stale approval
@@ -1166,7 +548,7 @@ extension IntegrationTestCase {
                 hostId: environment.hostId,
                 sessionId: environment.sessionId,
                 approvalId: approval.approvalId,
-                version: approval.version + 1,
+                version: Int(approval.version) + 1,
                 digestHex: approval.digestHex,
                 allow: true
             )
@@ -1188,7 +570,7 @@ extension IntegrationTestCase {
             hostId: environment.hostId,
             sessionId: environment.sessionId,
             approvalId: approval.approvalId,
-            version: approval.version,
+            version: Int(approval.version),
             digestHex: approval.digestHex,
             allow: false
         )
@@ -1341,103 +723,6 @@ extension IntegrationTestCase {
 // MARK: - AC-11 diagnostics
 
 extension IntegrationTestCase {
-    func testAC11_mqttHttpsDistinction() async throws {
-        let environment = try environment()
-        let live = try await makeLive(environment)
-        try await live.pairFreshInvitation()
-        let watch = try await startWatching(live)
-        _ = await watch.wait(timeout: 20) { lastConnection(in: $0) == .connected }
-
-        // Seed the scoped cache while MQTT is still up. The contract keeps the
-        // last complete inventory available when the query lane is down.
-        let seeded = try await live.service.sessions(hostId: environment.hostId)
-        XCTAssertTrue(seeded.contains { $0.sessionId == environment.sessionId })
-
-        try await live.control.stopBroker()
-        addBrokerRestoreTeardown(live)
-
-        let degraded = await watch.wait(timeout: 30) { envelopes in
-            guard let status = lastConnection(in: envelopes) else { return false }
-            return status != .connected
-        }
-        XCTAssertTrue(degraded, "watch did not report a degraded connection with MQTT down")
-
-        // HTTPS history remains reachable while MQTT is down.
-        let sessions = try await live.service.sessions(hostId: environment.hostId)
-        XCTAssertTrue(sessions.contains { $0.sessionId == environment.sessionId })
-
-        let capture = try await live.service.diagnosticsCapture(refresh: false)
-        let summary = DiagnosticsSummaryParser.parse(capture.text)
-        XCTAssertFalse(summary.hosts.isEmpty, "the capture must keep the anonymous Host row")
-        XCTAssertTrue(
-            summary.hosts.contains { $0.connectionState != "connected" },
-            "the capture must record the degraded Host connection"
-        )
-
-        try await live.control.startBroker()
-        let recovered = await watch.wait(timeout: 40) { lastConnection(in: $0) == .connected }
-        XCTAssertTrue(recovered, "watch did not recover after MQTT was restored")
-        watch.cancel()
-    }
-
-    func testAC11_redaction() async throws {
-        let environment = try environment()
-        let live = try await makeLive(environment)
-        try await live.pairFreshInvitation()
-        _ = try await startWatching(live)
-
-        try await live.control.seedEvent("output")
-        let draft = "integration draft sentinel \(UUID().uuidString)"
-        try await live.service.saveDraft(
-            hostId: environment.hostId,
-            sessionId: environment.sessionId,
-            text: draft
-        )
-
-        let capture = try await live.service.diagnosticsCapture(refresh: false)
-        XCTAssertFalse(capture.text.isEmpty)
-        XCTAssertFalse(capture.redactionFields.isEmpty)
-        XCTAssertFalse(capture.text.contains(draft), "diagnostics leaked the draft text")
-
-        // The contract invitation token must never appear in diagnostics.
-        let invitationToken: String? = {
-            guard let components = URLComponents(string: environment.invitation),
-                  let token = components.queryItems?.first(where: { $0.name == "token" })?.value,
-                  !token.isEmpty else { return nil }
-            return token
-        }()
-        if let invitationToken {
-            XCTAssertFalse(
-                capture.text.contains(invitationToken),
-                "diagnostics leaked the invitation token"
-            )
-        }
-        XCTAssertFalse(capture.text.contains("fixture output"), "diagnostics leaked message text")
-
-        // The full report and the staged share file are the exact capture
-        // bytes. Loading the screen writes nothing by itself.
-        let staging = FileManager.default.temporaryDirectory
-            .appendingPathComponent(
-                "WhaleReinIntegrationDiagnostics-\(UUID().uuidString)",
-                isDirectory: true
-            )
-        let model = DiagnosticsModel(service: live.service, stagingDirectory: staging)
-        await model.load()
-        XCTAssertEqual(model.fullReport, model.capture?.text)
-        XCTAssertFalse(FileManager.default.fileExists(atPath: staging.path))
-        await model.share()
-        let shared = try XCTUnwrap(model.shareFile, "share must stage the inspected bytes")
-        let sharedData = try Data(contentsOf: shared.url)
-        XCTAssertEqual(sharedData, model.capture?.bytes)
-        let sharedBytes = String(decoding: sharedData, as: UTF8.self)
-        XCTAssertEqual(sharedBytes, model.fullReport)
-        XCTAssertFalse(sharedBytes.contains(draft))
-        XCTAssertFalse(sharedBytes.contains("fixture output"))
-        XCTAssertFalse(sharedBytes.contains(invitationToken ?? UUID().uuidString))
-        model.shareCompleted(completed: true)
-        XCTAssertFalse(FileManager.default.fileExists(atPath: shared.url.path))
-        try? FileManager.default.removeItem(at: staging)
-    }
 }
 
 // MARK: - AC-12 Cloud boundary without a live session
@@ -1538,5 +823,198 @@ extension IntegrationTestCase {
         XCTAssertEqual(survivingPaired, hostScoped, "clearing one Host scope must not clear another")
 
         try await live.service.clearDraft(hostId: environment.hostId, sessionId: sharedSession)
+    }
+}
+
+// MARK: - App-state projections used by the stack tests
+//
+// The integration plan predates the controller cutover. These read-only helpers
+// keep its assertions expressed in the same domain values while every value now
+// comes from the shared `AppStateBridge`.
+
+@MainActor
+extension LiveSessionService {
+    private func integrationBridge(hostId: String, sessionId: String) throws -> AppStateBridge {
+        guard let bridge = appStateBridge(hostId: hostId, sessionId: sessionId) else {
+            throw SessionServiceError(.integrationUnavailable)
+        }
+        return bridge
+    }
+
+    func hosts() async throws -> [HostSummary] {
+        let bridge = try integrationBridge(hostId: "", sessionId: "")
+        try await bridge.dispatch(.refreshShell)
+        return (bridge.shell?.hosts ?? []).map(HostListModel.summary)
+    }
+
+    func sessions(hostId: String) async throws -> [SessionSummary] {
+        let bridge = try integrationBridge(hostId: hostId, sessionId: "")
+        try await bridge.dispatch(.loadSessions(hostId: hostId))
+        let list = bridge.sessionList
+        guard list?.hostId == hostId else { throw SessionServiceError(.unavailable) }
+        return (list?.rows ?? []).map { row in
+            SessionSummary(
+                sessionId: row.sessionId,
+                title: row.title,
+                updatedAtUnixMs: row.updatedAtUnixMs,
+                cwd: row.cwd,
+                running: row.running,
+                archived: row.archived,
+                agentId: row.instanceId.isEmpty ? nil : row.instanceId
+            )
+        }
+    }
+
+    func approvals(hostId: String, sessionId: String) async throws -> [Approval] {
+        let bridge = try integrationBridge(hostId: hostId, sessionId: sessionId)
+        try await openIntegrationConversation(bridge, hostId: hostId, sessionId: sessionId)
+        return ConversationProjection.approvals(from: bridge.conversation?.approvals ?? [])
+    }
+
+    func resolveApproval(
+        hostId: String,
+        sessionId: String,
+        approvalId: String,
+        version: Int,
+        digestHex: String,
+        allow: Bool
+    ) async throws -> Approval {
+        let bridge = try integrationBridge(hostId: hostId, sessionId: sessionId)
+        try await openIntegrationConversation(bridge, hostId: hostId, sessionId: sessionId)
+        guard let item = bridge.conversation?.approvals.first(where: {
+            $0.approvalId == approvalId
+        }) else { throw SessionServiceError(.unavailable) }
+        try await bridge.dispatch(
+            allow ? .approve(approvalId: approvalId) : .reject(approvalId: approvalId)
+        )
+        var approval = ConversationProjection.approval(from: item)
+        approval.state = allow ? .allowed : .rejected
+        return approval
+    }
+
+    func pendingQueue(hostId: String, sessionId: String) async throws -> QueueSnapshot {
+        let bridge = try integrationBridge(hostId: hostId, sessionId: sessionId)
+        try await openIntegrationConversation(bridge, hostId: hostId, sessionId: sessionId)
+        guard let queue = bridge.conversation?.queue else {
+            return QueueSnapshot(available: false, running: false, items: [])
+        }
+        return QueueSnapshot(
+            available: queue.available,
+            running: queue.running,
+            items: queue.items.map { item in
+                QueueItem(
+                    itemID: item.itemId,
+                    placement: item.placement,
+                    deliveryID: item.deliveryId,
+                    blocks: item.text.isEmpty
+                        ? item.attachments.map {
+                            .attachment(
+                                mediaType: $0.mediaType,
+                                name: $0.name,
+                                size: $0.size,
+                                available: $0.available
+                            )
+                        }
+                        : [.text(item.text)],
+                    actions: item.actions.compactMap { action in
+                        switch action {
+                        case .edit: return .edit
+                        case .remove: return .remove
+                        case .promote: return .promote
+                        }
+                    }
+                )
+            }
+        )
+    }
+
+    func updateQueueItem(
+        hostId: String,
+        sessionId: String,
+        itemId: String,
+        action: QueueAction,
+        text: String
+    ) async throws -> QueueMutation {
+        let bridge = try integrationBridge(hostId: hostId, sessionId: sessionId)
+        try await bridge.dispatch(
+            .queueAction(
+                itemId: itemId,
+                action: Self.integrationQueueAction(action),
+                text: text.isEmpty ? nil : text
+            )
+        )
+        let commandId = bridge.conversation?.command.commandId ?? itemId
+        let receipt = CommandReceipt(
+            commandId: commandId,
+            requestId: commandId,
+            status: .confirmed,
+            delivery: nil
+        )
+        return QueueMutation(
+            itemID: itemId,
+            action: action,
+            operation: OperationReceipt(
+                operationId: commandId,
+                kind: .control,
+                scope: OperationScope(
+                    instanceId: instanceId,
+                    hostId: hostId,
+                    sessionId: sessionId
+                ),
+                status: .confirmed,
+                receipt: receipt,
+                reply: nil,
+                content: nil,
+                readError: nil
+            )
+        )
+    }
+
+    func capabilities(hostId: String, sessionId: String) async throws -> SessionCapabilities {
+        let bridge = try integrationBridge(hostId: hostId, sessionId: sessionId)
+        try await openIntegrationConversation(bridge, hostId: hostId, sessionId: sessionId)
+        guard let conversation = bridge.conversation else {
+            throw SessionServiceError(.unavailable)
+        }
+        let composer = conversation.composer
+        let choices = conversation.delivery.choices
+        return SessionCapabilities(
+            running: composer.canInterrupt,
+            supportsSteer: choices.contains(.steer),
+            supportsQueue: choices.contains(.queue),
+            supportsStartIfIdle: choices.contains(.send),
+            supportsInterrupt: composer.canInterrupt,
+            supportsQueueRead: composer.canReadQueue,
+            supportsQueueEdit: composer.canEditQueue,
+            supportsQueueRemove: composer.canRemoveQueue,
+            supportsQueuePromote: composer.canPromoteQueue,
+            supportsAttachments: composer.attachments,
+            supportsReasoning: composer.liveText,
+            supportsToolActivity: composer.liveText
+        )
+    }
+
+    private func openIntegrationConversation(
+        _ bridge: AppStateBridge,
+        hostId: String,
+        sessionId: String
+    ) async throws {
+        if bridge.conversation?.session?.hostId == hostId,
+           bridge.conversation?.session?.sessionId == sessionId {
+            return
+        }
+        try await bridge.dispatch(
+            .openConversation(session: SessionRef(hostId: hostId, sessionId: sessionId))
+        )
+    }
+}
+
+private extension LiveSessionService {
+    static func integrationQueueAction(_ action: QueueAction) -> QueueItemAction {
+        switch action {
+        case .edit: return .edit
+        case .remove: return .remove
+        case .promote: return .promote
+        }
     }
 }

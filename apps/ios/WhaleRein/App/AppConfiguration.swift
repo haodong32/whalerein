@@ -37,7 +37,7 @@ struct AppInstance: Identifiable, Equatable, Sendable {
     let environment: AppCloudEnvironment?
     /// Absolute data directory resolved by the binding.
     let dataDirectory: URL
-    /// Absolute materialized Core TOML passed to `MobileCore`.
+    /// Absolute materialized Core TOML passed to `MobileAppController`.
     let configPath: URL
     var hasStandaloneCA: Bool
     var standaloneCAPath: URL?
@@ -158,7 +158,7 @@ final class BindingAppConfigurationBinding: AppConfigurationBinding {
             return try AppConfiguration(view: body(), documentPath: nil)
         } catch let error as SessionServiceError {
             throw error
-        } catch let error as MobileError {
+        } catch let error as FfiError {
             throw AppConfigurationError.map(error)
         } catch {
             throw SessionServiceError(.configuration)
@@ -170,7 +170,7 @@ enum AppConfigurationError {
     @MainActor
     static func map(_ error: Error) -> SessionServiceError {
         if let service = error as? SessionServiceError { return service }
-        if error is MobileError {
+        if error is FfiError {
             return SessionServiceError(.configuration)
         }
         return SessionServiceError(.configuration)

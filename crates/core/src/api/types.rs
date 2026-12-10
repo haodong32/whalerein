@@ -662,6 +662,22 @@ pub struct ModelCatalog {
     pub effect_scope: String,
     pub complete: bool,
 }
+impl ModelCatalog {
+    /// Resolve the effective reasoning effort for one model choice: use the
+    /// explicit override when present, otherwise fall back to the model's
+    /// catalog `default_effort`.
+    pub fn effective_effort<'a>(&'a self, choice: &'a ModelChoice) -> Option<&'a str> {
+        if let Some(effort) = choice.effort.as_deref().filter(|value| !value.is_empty()) {
+            return Some(effort);
+        }
+        self.groups
+            .iter()
+            .find(|group| group.id == choice.provider)
+            .and_then(|group| group.models.iter().find(|model| model.id == choice.model))
+            .map(|model| model.default_effort.as_str())
+            .filter(|value| !value.is_empty())
+    }
+}
 impl From<whalerein_proto::ModelCatalog> for ModelCatalog {
     fn from(value: whalerein_proto::ModelCatalog) -> Self {
         Self {
@@ -715,6 +731,17 @@ pub struct SessionModel {
     pub default_is_fallback: bool,
     pub next: Option<ModelChoice>,
     pub pending_known: bool,
+}
+impl SessionModel {
+    /// Selection the next turn uses: the explicit session `next` choice, or
+    /// `default_selection` when the source falls back to its default.
+    pub fn effective_choice(&self) -> Option<&ModelChoice> {
+        self.next.as_ref().or_else(|| {
+            self.default_is_fallback
+                .then_some(self.default_selection.as_ref())
+                .flatten()
+        })
+    }
 }
 impl From<whalerein_proto::SessionModel> for SessionModel {
     fn from(value: whalerein_proto::SessionModel) -> Self {
@@ -2394,6 +2421,29 @@ mod type_projection_tests {
         assert_eq!(catalog.failures[0].code, "unavailable");
         assert_eq!(catalog.effect_scope, "session");
         assert!(catalog.complete);
+
+        let implicit = ModelChoice {
+            provider: "provider".into(),
+            model: "model".into(),
+            effort: None,
+        };
+        assert_eq!(catalog.effective_effort(&implicit), Some("low"));
+        let explicit = ModelChoice {
+            provider: "provider".into(),
+            model: "model".into(),
+            effort: Some("high".into()),
+        };
+        assert_eq!(catalog.effective_effort(&explicit), Some("high"));
+
+        let fallback_model = SessionModel {
+            pending: None,
+            last_used: None,
+            default_selection: Some(implicit.clone()),
+            default_is_fallback: true,
+            next: None,
+            pending_known: false,
+        };
+        assert_eq!(fallback_model.effective_choice(), Some(&implicit));
     }
 
     #[test]

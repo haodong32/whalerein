@@ -4,6 +4,7 @@
 // replacement's newer draft.
 
 import Foundation
+import WhaleReinMobile
 
 actor DraftService {
     struct Key: Hashable, Sendable {
@@ -47,6 +48,45 @@ actor DraftService {
         self.service = service
     }
 
+    /// The shared app-state controller when the service exposes one. Fixtures
+    /// without a controller keep their own service-backed storage.
+    private func appState(hostId: String, sessionId: String) async -> AppStateBridge? {
+        await MainActor.run {
+            (service as? any AppStateProviding)?
+                .appStateBridge(hostId: hostId, sessionId: sessionId)
+        }
+    }
+
+    private func loadStored(hostId: String, sessionId: String) async throws -> String? {
+        if let bridge = await appState(hostId: hostId, sessionId: sessionId) {
+            return try await MainActor.run {
+                try bridge.readDraft(hostId: hostId, sessionId: sessionId)
+            }
+        }
+        return try await service.loadDraft(hostId: hostId, sessionId: sessionId)
+    }
+
+    private func saveStored(hostId: String, sessionId: String, text: String) async throws {
+        if let bridge = await appState(hostId: hostId, sessionId: sessionId) {
+            try await bridge.dispatch(.saveDraft(
+                session: SessionRef(hostId: hostId, sessionId: sessionId),
+                text: text
+            ))
+            return
+        }
+        try await service.saveDraft(hostId: hostId, sessionId: sessionId, text: text)
+    }
+
+    private func clearStored(hostId: String, sessionId: String) async throws {
+        if let bridge = await appState(hostId: hostId, sessionId: sessionId) {
+            try await bridge.dispatch(.clearDraft(
+                session: SessionRef(hostId: hostId, sessionId: sessionId)
+            ))
+            return
+        }
+        try await service.clearDraft(hostId: hostId, sessionId: sessionId)
+    }
+
     func claim(
         hostId: String, sessionId: String, onCleared: ClearObserver? = nil
     ) async throws -> Claim {
@@ -62,7 +102,7 @@ actor DraftService {
         if session.isLoaded {
             return Claim(lease: lease, text: session.text, editID: session.editID)
         }
-        let stored = try await service.loadDraft(hostId: hostId, sessionId: sessionId)
+        let stored = try await loadStored(hostId: hostId, sessionId: sessionId)
         guard var current = sessions[key], current.generation == session.generation else {
             return Claim(lease: lease, text: stored ?? "", editID: session.editID)
         }
@@ -139,7 +179,7 @@ actor DraftService {
         let revision = current.revision
         let task = Task {
             do {
-                try await service.clearDraft(hostId: key.hostId, sessionId: key.sessionId)
+                try await clearStored(hostId: key.hostId, sessionId: key.sessionId)
             } catch {
                 if var failed = sessions[key] {
                     failed.inFlight = nil
@@ -190,7 +230,7 @@ actor DraftService {
               session.persisted != text else { return }
         let task = Task {
             do {
-                try await service.saveDraft(
+                try await saveStored(
                     hostId: lease.key.hostId,
                     sessionId: lease.key.sessionId,
                     text: text

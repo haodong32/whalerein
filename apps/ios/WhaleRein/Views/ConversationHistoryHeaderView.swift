@@ -54,12 +54,14 @@ struct ConversationHistoryHeaderView: View {
                 .frame(maxWidth: .infinity, alignment: .center)
                 .accessibilityIdentifier("history.complete")
         }
-        if let errorKey = model.history.errorKey {
-            Text(errorKey.key)
-                .font(.caption)
-                .foregroundStyle(.red)
-                .frame(maxWidth: .infinity, alignment: .center)
-                .accessibilityIdentifier("history.error")
-        }
+        // Keep a stable slot so retry success (removing the error) cannot shift
+        // the transcript rows above the scroll anchor.
+        Text(model.history.errorKey?.key ?? " ")
+            .font(.caption)
+            .foregroundStyle(.red)
+            .frame(maxWidth: .infinity, minHeight: 16, alignment: .center)
+            .opacity(model.history.errorKey == nil ? 0 : 1)
+            .accessibilityIdentifier("history.error")
+            .accessibilityHidden(model.history.errorKey == nil)
     }
 }

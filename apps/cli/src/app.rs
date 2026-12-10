@@ -1,0 +1,920 @@
+//! Headless mobile client.
+//!
+//! Every journey here drives the same `whalerein_core::app_state::AppController` the
+//! iOS app uses, so an agent can reproduce mobile state and output without a
+//! simulator. `--scenario` selects a deterministic Rust fixture and needs no
+//! profile, network or secret store.
+
+use std::io::Write;
+use std::sync::Arc;
+use std::time::Duration;
+
+use serde_json::{json, Value};
+use tokio::sync::broadcast::error::RecvError;
+use whalerein_core::api::Core;
+use whalerein_core::app_state::{
+    live_backend, scenario_by_id, scenario_summaries, AppAction, AppController, AppDeliveryChoice,
+    AppError, AppEvent, ErrorCode, ItemState, LoadStatus, QuestionAnswerInput, SessionRef,
+    StoreScope, StoreSnapshot, TimelineItem,
+};
+
+use crate::cli::{AppCommand, AppStore, Command, Delivery};
+use crate::output::CliOutcome;
+
+/// Entry point for `--scenario` journeys. No Core, profile or network is opened.
+pub async fn run_scenario(
+    scenario: &str,
+    action: &AppCommand,
+    command: &Command,
+    json: bool,
+    output: &mut (impl Write + Send),
+) -> CliOutcome {
+    let controller = match AppController::for_scenario(scenario) {
+        Ok(controller) => controller,
+        Err(error) => return failure(command, &error),
+    };
+    let host = scenario_by_id(scenario)
+        .map(|scenario| scenario.host_id)
+        .unwrap_or_default();
+    execute(&controller, &host, action, command, json, output).await
+}
+
+/// Entry point for a real profile. The controller drives this Core instance.
+pub async fn run_live(
+    core: &Core,
+    action: &AppCommand,
+    command: &Command,
+    json: bool,
+    output: &mut (impl Write + Send),
+) -> CliOutcome {
+    let host = core
+        .resolve_operation_host(None)
+        .await
+        .unwrap_or_else(|_| String::new());
+    let controller = AppController::new(live_backend(Arc::new(core.clone())));
+    execute(&controller, &host, action, command, json, output).await
+}
+
+async fn execute(
+    controller: &AppController,
+    host: &str,
+    action: &AppCommand,
+    command: &Command,
+    json: bool,
+    output: &mut (impl Write + Send),
+) -> CliOutcome {
+    match action {
+        AppCommand::Scenarios => {
+            let scenarios: Vec<Value> = scenario_summaries()
+                .into_iter()
+                .map(|summary| json!({"id": summary.id, "description": summary.description}))
+                .collect();
+            let human = scenario_summaries()
+                .iter()
+                .map(|summary| format!("{}\t{}", summary.id, summary.description))
+                .collect::<Vec<_>>()
+                .join("\n");
+            let data = json!({"schema": "whalerein/app-state/v1", "scenarios": scenarios});
+            CliOutcome::success(command, data, human)
+        }
+        AppCommand::Snapshot { store } => {
+            let snapshot = controller.snapshot(scope(*store));
+            completed(command, &snapshot)
+        }
+        AppCommand::Refresh => {
+            if let Err(error) = controller.dispatch(AppAction::RefreshShell).await {
+                return failure(command, &error);
+            }
+            completed(command, &controller.snapshot(StoreScope::Shell))
+        }
+        AppCommand::Sessions => {
+            if let Err(error) = controller
+                .dispatch(AppAction::LoadSessions {
+                    host_id: host.to_owned(),
+                })
+                .await
+            {
+                return failure(command, &error);
+            }
+            completed(command, &controller.snapshot(StoreScope::SessionList))
+        }
+        AppCommand::Open { session } => {
+            let session = SessionRef::new(host.to_owned(), session.clone());
+            if let Err(error) = controller
+                .dispatch(AppAction::OpenConversation { session })
+                .await
+            {
+                return failure(command, &error);
+            }
+            wait_ready(controller).await;
+            completed(command, &controller.snapshot(StoreScope::Conversation))
+        }
+        AppCommand::Models => {
+            if let Err(error) = controller.dispatch(AppAction::LoadModelCatalog).await {
+                return failure(command, &error);
+            }
+            completed(command, &controller.snapshot(StoreScope::SessionManagement))
+        }
+        AppCommand::Fork => {
+            let session = match controller.snapshot(StoreScope::Conversation) {
+                StoreSnapshot::Conversation(snapshot) => snapshot.session,
+                other => match other {
+                    StoreSnapshot::All(all) => all.conversation.session,
+                    _ => None,
+                },
+            };
+            let Some(session) = session else {
+                return failure(command, &AppError::new(ErrorCode::NotOpen));
+            };
+            if let Err(error) = controller
+                .dispatch(AppAction::ForkSessionAt { session })
+                .await
+            {
+                return failure(command, &error);
+            }
+            completed(command, &controller.snapshot(StoreScope::SessionManagement))
+        }
+        AppCommand::Send { text, delivery } => {
+            let delivery = match delivery {
+                Some(delivery) => delivery_choice(*delivery),
+                None => selected_delivery(controller).unwrap_or(AppDeliveryChoice::Queue),
+            };
+            if let Err(error) = controller
+                .dispatch(AppAction::SendMessage {
+                    text: text.clone(),
+                    delivery,
+                })
+                .await
+            {
+                return failure(command, &error);
+            }
+            completed(command, &controller.snapshot(StoreScope::Conversation))
+        }
+        AppCommand::Approve { approval_id } => {
+            if let Err(error) = controller
+                .dispatch(AppAction::Approve {
+                    approval_id: approval_id.clone(),
+                })
+                .await
+            {
+                return failure(command, &error);
+            }
+            completed(command, &controller.snapshot(StoreScope::Conversation))
+        }
+        AppCommand::Answer { batch_id, answers } => {
+            let answers = match parse_answers(answers) {
+                Ok(answers) => answers,
+                Err(error) => return failure(command, &error),
+            };
+            if let Err(error) = controller
+                .dispatch(AppAction::AnswerQuestions {
+                    batch_id: batch_id.clone(),
+                    answers,
+                })
+                .await
+            {
+                return failure(command, &error);
+            }
+            completed(command, &controller.snapshot(StoreScope::Conversation))
+        }
+        AppCommand::Watch { seconds } => watch(controller, *seconds, command, json, output).await,
+    }
+}
+
+async fn wait_ready(controller: &AppController) {
+    for _ in 0..200 {
+        if let StoreSnapshot::Conversation(snapshot) = controller.snapshot(StoreScope::Conversation)
+        {
+            if snapshot.session.is_some() && snapshot.status == LoadStatus::Ready {
+                return;
+            }
+            if snapshot.status == LoadStatus::Failed {
+                return;
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+}
+
+async fn watch(
+    controller: &AppController,
+    seconds: f64,
+    command: &Command,
+    json: bool,
+    output: &mut (impl Write + Send),
+) -> CliOutcome {
+    let mut events = controller.subscribe_events();
+    let deadline =
+        tokio::time::Instant::now() + Duration::from_secs_f64(seconds.clamp(0.05, 900.0));
+    let mut count = 0usize;
+    loop {
+        tokio::select! {
+            _ = tokio::time::sleep_until(deadline) => break,
+            received = events.recv() => match received {
+                Ok(event) => {
+                    count += 1;
+                    if json {
+                        if let Ok(line) = serde_json::to_string(&event) {
+                            let _ = writeln!(output, "{line}");
+                        }
+                    } else {
+                        let _ = writeln!(output, "{}", render_event(&event));
+                    }
+                }
+                Err(RecvError::Lagged(_)) => continue,
+                Err(RecvError::Closed) => break,
+            },
+        }
+    }
+    let human = String::new();
+    let data = json!({
+        "schema": "whalerein/app-state/v1",
+        "events": count,
+        "scenario": controller.scenario_id(),
+    });
+    CliOutcome::success(command, data, human)
+}
+
+fn render_event(event: &AppEvent) -> String {
+    match event {
+        AppEvent::Snapshot(snapshot) => format!("[snapshot] {}", scope_label(snapshot)),
+        AppEvent::Delta(delta) => format!("[delta] {delta:?}"),
+    }
+}
+
+fn delivery_choice(delivery: Delivery) -> AppDeliveryChoice {
+    match delivery {
+        Delivery::StartIfIdle => AppDeliveryChoice::Send,
+        Delivery::EnqueueAfterRun => AppDeliveryChoice::Queue,
+        Delivery::Steer => AppDeliveryChoice::Steer,
+    }
+}
+
+fn selected_delivery(controller: &AppController) -> Option<AppDeliveryChoice> {
+    match controller.snapshot(StoreScope::Conversation) {
+        StoreSnapshot::Conversation(snapshot) => snapshot.delivery.selected,
+        _ => None,
+    }
+}
+
+fn scope(store: AppStore) -> StoreScope {
+    match store {
+        AppStore::All => StoreScope::All,
+        AppStore::Shell => StoreScope::Shell,
+        AppStore::Sessions => StoreScope::SessionList,
+        AppStore::Conversation => StoreScope::Conversation,
+        AppStore::Management => StoreScope::SessionManagement,
+        AppStore::Attachments => StoreScope::Attachments,
+        AppStore::Diagnostics => StoreScope::Diagnostics,
+    }
+}
+
+fn parse_answers(values: &[String]) -> Result<Vec<QuestionAnswerInput>, AppError> {
+    values
+        .iter()
+        .map(|value| {
+            let (id, labels) = value
+                .split_once('=')
+                .ok_or_else(|| AppError::new(ErrorCode::InvalidInput))?;
+            if id.is_empty() {
+                return Err(AppError::new(ErrorCode::InvalidInput));
+            }
+            Ok(QuestionAnswerInput {
+                id: id.to_owned(),
+                selected: labels
+                    .split(',')
+                    .filter(|label| !label.is_empty())
+                    .map(str::to_owned)
+                    .collect(),
+                custom: None,
+            })
+        })
+        .collect()
+}
+
+fn completed(command: &Command, snapshot: &StoreSnapshot) -> CliOutcome {
+    let value = serde_json::to_value(snapshot).unwrap_or(Value::Null);
+    let data = json!({"schema": "whalerein/app-state/v1", "snapshot": value});
+    CliOutcome::success(command, data, render_snapshot(snapshot))
+}
+
+fn scope_label(snapshot: &StoreSnapshot) -> &'static str {
+    match snapshot {
+        StoreSnapshot::Shell(_) => "shell",
+        StoreSnapshot::SessionList(_) => "session_list",
+        StoreSnapshot::Conversation(_) => "conversation",
+        StoreSnapshot::SessionManagement(_) => "session_management",
+        StoreSnapshot::Attachments(_) => "attachments",
+        StoreSnapshot::Diagnostics(_) => "diagnostics",
+        StoreSnapshot::All(_) => "all",
+    }
+}
+
+fn item_state_label(item: &TimelineItem) -> &'static str {
+    match item.state {
+        ItemState::Committed => "committed",
+        ItemState::Pending => "pending",
+        ItemState::Failed => "failed",
+        ItemState::Interrupted => "interrupted",
+    }
+}
+
+fn item_text(item: &TimelineItem) -> String {
+    use whalerein_core::app_state::BlockPayload;
+    item.blocks
+        .iter()
+        .find_map(|block| match &block.payload {
+            BlockPayload::Text { text } | BlockPayload::Reasoning { text } => Some(text.clone()),
+            _ => None,
+        })
+        .unwrap_or_default()
+}
+
+fn failure(command: &Command, error: &AppError) -> CliOutcome {
+    let exit = exit_code(error.code);
+    CliOutcome::local_failure(command, error.code.as_str(), error.to_string(), exit)
+}
+
+fn exit_code(code: ErrorCode) -> u8 {
+    match code {
+        ErrorCode::InvalidInput | ErrorCode::NotOpen | ErrorCode::StaleCatalog => 2,
+        ErrorCode::NotFound => 3,
+        ErrorCode::Unauthorized
+        | ErrorCode::NotPaired
+        | ErrorCode::Revoked
+        | ErrorCode::AuthenticationRequired
+        | ErrorCode::AuthorizationExpired => 4,
+        ErrorCode::HostOffline
+        | ErrorCode::Unavailable
+        | ErrorCode::Timeout
+        | ErrorCode::QuotaExhausted => 5,
+        ErrorCode::Conflict | ErrorCode::UnknownResult | ErrorCode::InstanceUnavailable => 8,
+        ErrorCode::Unsupported
+        | ErrorCode::ProtocolIncompatible
+        | ErrorCode::UnknownScenario
+        | ErrorCode::SelectionRequired => 9,
+        _ => 1,
+    }
+}
+
+fn render_snapshot(snapshot: &StoreSnapshot) -> String {
+    match snapshot {
+        StoreSnapshot::Shell(snapshot) => format!(
+            "auth: {:?}\nhosts: {}\nactive: {}\nrecovery: {}",
+            snapshot.auth,
+            snapshot.hosts.len(),
+            snapshot.active_host.as_deref().unwrap_or("-"),
+            snapshot.recovery.len()
+        ),
+        StoreSnapshot::SessionList(snapshot) => {
+            let mut lines = vec![format!(
+                "host: {} rows: {} cached: {} archived: {}",
+                snapshot.host_id,
+                snapshot.rows.len(),
+                snapshot.showing_cached,
+                snapshot.archived_count
+            )];
+            for row in &snapshot.rows {
+                lines.push(format!(
+                    "{}\t{}\t{}",
+                    row.session_id,
+                    if row.running { "running" } else { "idle" },
+                    row.title
+                ));
+            }
+            lines.join("\n")
+        }
+        StoreSnapshot::Conversation(snapshot) => {
+            let mut lines = vec![format!(
+                "status: {:?} messages: {} approvals: {} questions: {} queue: {}",
+                snapshot.status,
+                snapshot.timeline.len(),
+                snapshot.approvals.len(),
+                snapshot.questions.batches.len(),
+                snapshot
+                    .queue
+                    .as_ref()
+                    .map(|queue| queue.items.len())
+                    .unwrap_or(0)
+            )];
+            for item in &snapshot.timeline {
+                lines.push(format!(
+                    "{:?}\t{}\t{}",
+                    item.role,
+                    item_state_label(item),
+                    item_text(item)
+                ));
+            }
+            for block in &snapshot.preview.blocks {
+                lines.push(format!("[live]\t{}", block.text));
+            }
+            lines.join("\n")
+        }
+        StoreSnapshot::SessionManagement(snapshot) => {
+            let mut lines = vec![format!(
+                "catalog: {:?} stale: {}",
+                snapshot.catalog_status,
+                snapshot.picker.as_ref().is_some_and(|picker| picker.stale)
+            )];
+            if let Some(picker) = &snapshot.picker {
+                lines.push(format!(
+                    "choices: {} effective: {}",
+                    picker.choices.len(),
+                    picker
+                        .effective
+                        .as_ref()
+                        .map(|badge| badge.model_name.clone())
+                        .unwrap_or_else(|| "-".to_owned())
+                ));
+                if let Some(effective) = &picker.effective {
+                    lines.push(format!(
+                        "effort: {}",
+                        effective.effort_name.as_deref().unwrap_or("-")
+                    ));
+                }
+            }
+            lines.join("\n")
+        }
+        StoreSnapshot::Attachments(snapshot) => {
+            let mut lines = vec![format!("transfers: {}", snapshot.transfers.len())];
+            for transfer in &snapshot.transfers {
+                lines.push(format!(
+                    "{}\t{:?}\t{}/{}",
+                    transfer.name, transfer.state, transfer.received, transfer.total
+                ));
+            }
+            lines.join("\n")
+        }
+        StoreSnapshot::Diagnostics(snapshot) => format!(
+            "capture: {}\nhosts: {}\nbytes: {}",
+            snapshot.capture_id.as_deref().unwrap_or("-"),
+            snapshot.host_labels.len(),
+            snapshot.document_bytes
+        ),
+        StoreSnapshot::All(all) => [
+            render_snapshot(&StoreSnapshot::Shell(all.shell.clone())),
+            render_snapshot(&StoreSnapshot::SessionList(all.session_list.clone())),
+            render_snapshot(&StoreSnapshot::Conversation(all.conversation.clone())),
+            render_snapshot(&StoreSnapshot::SessionManagement(
+                all.session_management.clone(),
+            )),
+        ]
+        .join("\n---\n"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn command() -> Command {
+        Command::App {
+            scenario: Some("conversation.idle-ready".to_owned()),
+            action: AppCommand::Snapshot {
+                store: AppStore::All,
+            },
+        }
+    }
+
+    #[tokio::test]
+    async fn scenario_snapshot_is_the_mobile_snapshot_document() {
+        let mut output = Vec::new();
+        let outcome = run_scenario(
+            "conversation.idle-ready",
+            &AppCommand::Snapshot {
+                store: AppStore::All,
+            },
+            &command(),
+            true,
+            &mut output,
+        )
+        .await;
+        assert_eq!(outcome.exit, 0);
+        let data = outcome.data.expect("data");
+        assert_eq!(data["schema"], "whalerein/app-state/v1");
+        assert_eq!(data["snapshot"]["store"], "all");
+        assert_eq!(
+            data["snapshot"]["state"]["conversation"]["session"]["session_id"],
+            "session-idle"
+        );
+        assert_eq!(
+            data["snapshot"]["state"]["session_management"]["catalog"]["complete"],
+            true
+        );
+        assert!(outcome.human.contains("Release checklist"));
+    }
+
+    #[tokio::test]
+    async fn scenarios_lists_the_deterministic_catalog() {
+        let controller =
+            AppController::for_scenario("conversation.idle-ready").expect("controller");
+        let mut output = Vec::new();
+        let outcome = execute(
+            &controller,
+            "host-local",
+            &AppCommand::Scenarios,
+            &command(),
+            true,
+            &mut output,
+        )
+        .await;
+        assert_eq!(outcome.exit, 0);
+        let data = outcome.data.expect("data");
+        let scenarios = data["scenarios"].as_array().expect("scenarios");
+        assert!(scenarios
+            .iter()
+            .any(|entry| { entry["id"] == "conversation.idle-ready" }));
+        assert!(outcome.human.contains("conversation.idle-ready"));
+    }
+
+    #[tokio::test]
+    async fn fork_reports_the_child_of_the_open_conversation() {
+        let controller =
+            AppController::for_scenario("conversation.idle-ready").expect("controller");
+        controller
+            .dispatch(AppAction::OpenConversation {
+                session: SessionRef::new("host-local", "session-idle"),
+            })
+            .await
+            .expect("open");
+        let mut output = Vec::new();
+        let outcome = execute(
+            &controller,
+            "host-local",
+            &AppCommand::Fork,
+            &command(),
+            true,
+            &mut output,
+        )
+        .await;
+        assert_eq!(outcome.exit, 0);
+        let data = outcome.data.expect("data");
+        assert_eq!(data["snapshot"]["store"], "session_management");
+        assert_eq!(
+            data["snapshot"]["state"]["fork"]["child_session_id"],
+            "session-idle-fork"
+        );
+    }
+
+    #[tokio::test]
+    async fn open_send_and_models_journeys_drive_the_controller() {
+        let command = command();
+        let mut output = Vec::new();
+        let open = run_scenario(
+            "conversation.idle-ready",
+            &AppCommand::Open {
+                session: "session-idle".to_owned(),
+            },
+            &command,
+            true,
+            &mut output,
+        )
+        .await;
+        assert_eq!(open.exit, 0);
+        let data = open.data.expect("data");
+        assert_eq!(data["snapshot"]["store"], "conversation");
+
+        let send = run_scenario(
+            "conversation.idle-ready",
+            &AppCommand::Send {
+                text: "hello".to_owned(),
+                delivery: Some(Delivery::EnqueueAfterRun),
+            },
+            &command,
+            true,
+            &mut output,
+        )
+        .await;
+        assert_eq!(send.exit, 0);
+        let data = send.data.expect("data");
+        assert!(data["snapshot"]["state"]["timeline"]
+            .as_array()
+            .is_some_and(|items| !items.is_empty()));
+
+        let models = run_scenario(
+            "management.model-picker",
+            &AppCommand::Models,
+            &command,
+            true,
+            &mut output,
+        )
+        .await;
+        assert_eq!(models.exit, 0);
+        let data = models.data.expect("data");
+        assert_eq!(
+            data["snapshot"]["state"]["picker"]["effective"]["effort_name"],
+            "High"
+        );
+    }
+
+    #[tokio::test]
+    async fn unknown_scenario_and_empty_send_are_reported_with_stable_codes() {
+        let mut output = Vec::new();
+        let unknown = run_scenario(
+            "nope",
+            &AppCommand::Snapshot {
+                store: AppStore::All,
+            },
+            &command(),
+            true,
+            &mut output,
+        )
+        .await;
+        assert_eq!(unknown.exit, 9);
+        assert_eq!(unknown.error.expect("error").code, "unknown_scenario");
+
+        let empty = run_scenario(
+            "conversation.idle-ready",
+            &AppCommand::Send {
+                text: "   ".to_owned(),
+                delivery: None,
+            },
+            &command(),
+            true,
+            &mut output,
+        )
+        .await;
+        assert_eq!(empty.exit, 2);
+        assert_eq!(empty.error.expect("error").code, "invalid_argument");
+    }
+
+    #[tokio::test]
+    async fn watch_streams_ndjson_events() {
+        let command = command();
+        let mut output = Vec::new();
+        let outcome = run_scenario(
+            "conversation.idle-ready",
+            &AppCommand::Watch { seconds: 0.15 },
+            &command,
+            true,
+            &mut output,
+        )
+        .await;
+        assert_eq!(outcome.exit, 0);
+        assert!(outcome.data.expect("data")["events"].is_number());
+        // The stream itself is NDJSON on the command output, independent of the
+        // final CLI envelope.
+        let text = String::from_utf8(output).expect("utf8");
+        for line in text.lines() {
+            assert!(serde_json::from_str::<Value>(line).is_ok(), "line {line}");
+        }
+    }
+
+    #[tokio::test]
+    async fn sessions_refresh_and_answers_are_dispatchable() {
+        let command = command();
+        let mut output = Vec::new();
+        let sessions = run_scenario(
+            "sessions.multi-workspace",
+            &AppCommand::Sessions,
+            &command,
+            true,
+            &mut output,
+        )
+        .await;
+        assert_eq!(sessions.exit, 0);
+        assert!(sessions.data.expect("data")["snapshot"]["state"]["rows"]
+            .as_array()
+            .is_some_and(|rows| rows.len() == 3));
+
+        let refresh = run_scenario(
+            "conversation.idle-ready",
+            &AppCommand::Refresh,
+            &command,
+            true,
+            &mut output,
+        )
+        .await;
+        assert_eq!(refresh.exit, 0);
+        assert_eq!(
+            refresh.data.expect("data")["snapshot"]["state"]["auth"],
+            "paired"
+        );
+
+        let answer = run_scenario(
+            "conversation.idle-ready",
+            &AppCommand::Answer {
+                batch_id: "batch-1".to_owned(),
+                answers: vec!["q1=Yes".to_owned()],
+            },
+            &command,
+            true,
+            &mut output,
+        )
+        .await;
+        assert_eq!(answer.exit, 0);
+
+        let approve = run_scenario(
+            "conversation.idle-ready",
+            &AppCommand::Approve {
+                approval_id: "approval-1".to_owned(),
+            },
+            &command,
+            true,
+            &mut output,
+        )
+        .await;
+        assert_eq!(approve.exit, 0);
+    }
+
+    #[tokio::test]
+    async fn every_store_scope_is_rendered() {
+        for (store, label) in [
+            (AppStore::Shell, "shell"),
+            (AppStore::Sessions, "session_list"),
+            (AppStore::Conversation, "conversation"),
+            (AppStore::Management, "session_management"),
+            (AppStore::Attachments, "attachments"),
+            (AppStore::Diagnostics, "diagnostics"),
+        ] {
+            let mut output = Vec::new();
+            let outcome = run_scenario(
+                "conversation.idle-ready",
+                &AppCommand::Snapshot { store },
+                &command(),
+                false,
+                &mut output,
+            )
+            .await;
+            assert_eq!(outcome.exit, 0, "{label}");
+            assert_eq!(outcome.data.expect("data")["snapshot"]["store"], label);
+            assert!(!outcome.human.is_empty(), "{label}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_live_controller_reads_an_unpaired_core() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let data_dir = dir.path().join("state");
+        std::fs::create_dir_all(&data_dir).expect("data dir");
+        let config_path = dir.path().join("client.toml");
+        let config = whalerein_core::api::ClientConfig::new(
+            whalerein_core::api::ClientService::Standalone,
+            &data_dir,
+        );
+        whalerein_core::api::Core::write_config(&config_path, &config).expect("config");
+        let core = whalerein_core::api::Core::open(
+            &config_path,
+            std::sync::Arc::new(whalerein_core::api::MemorySecretStore::new()),
+        )
+        .expect("core");
+        let mut output = Vec::new();
+        let outcome = run_live(
+            &core,
+            &AppCommand::Snapshot {
+                store: AppStore::Shell,
+            },
+            &command(),
+            true,
+            &mut output,
+        )
+        .await;
+        assert_eq!(outcome.exit, 0);
+        assert_eq!(
+            outcome.data.expect("data")["snapshot"]["state"]["auth"],
+            "unknown"
+        );
+        let refresh = run_live(&core, &AppCommand::Refresh, &command(), false, &mut output).await;
+        assert_eq!(refresh.exit, 0);
+        assert!(refresh.human.contains("auth:"));
+        assert_eq!(
+            refresh.data.expect("data")["snapshot"]["state"]["auth"],
+            "signed_out"
+        );
+        let sessions = run_live(&core, &AppCommand::Sessions, &command(), false, &mut output).await;
+        assert_ne!(sessions.exit, 0);
+        let models = run_live(&core, &AppCommand::Models, &command(), false, &mut output).await;
+        assert_ne!(models.exit, 0);
+        let open = run_live(
+            &core,
+            &AppCommand::Open {
+                session: "missing".to_owned(),
+            },
+            &command(),
+            false,
+            &mut output,
+        )
+        .await;
+        assert_ne!(open.exit, 0);
+    }
+
+    #[tokio::test]
+    async fn watch_without_json_prints_human_lines_and_send_defaults() {
+        let mut output = Vec::new();
+        let watch = run_scenario(
+            "conversation.idle-ready",
+            &AppCommand::Watch { seconds: 0.1 },
+            &command(),
+            false,
+            &mut output,
+        )
+        .await;
+        assert_eq!(watch.exit, 0);
+        let send = run_scenario(
+            "conversation.idle-ready",
+            &AppCommand::Send {
+                text: "no explicit delivery".to_owned(),
+                delivery: None,
+            },
+            &command(),
+            true,
+            &mut output,
+        )
+        .await;
+        assert_eq!(send.exit, 0);
+        assert_eq!(
+            send.data.expect("data")["snapshot"]["state"]["delivery"]["selected"],
+            "queue"
+        );
+    }
+
+    #[test]
+    fn events_render_for_both_channels() {
+        let controller =
+            AppController::for_scenario("conversation.idle-ready").expect("controller");
+        let snapshot = controller.snapshot(StoreScope::Shell);
+        let text = render_event(&AppEvent::Snapshot(snapshot));
+        assert!(text.starts_with("[snapshot]"));
+        let text = render_event(&AppEvent::Delta(
+            whalerein_core::app_state::LiveDelta::Notice {
+                session: None,
+                code: "live_reset".to_owned(),
+            },
+        ));
+        assert!(text.starts_with("[delta]"));
+    }
+
+    #[test]
+    fn every_scope_and_failure_code_is_mapped() {
+        for store in [
+            AppStore::All,
+            AppStore::Shell,
+            AppStore::Sessions,
+            AppStore::Conversation,
+            AppStore::Management,
+            AppStore::Attachments,
+            AppStore::Diagnostics,
+        ] {
+            let _ = scope(store);
+        }
+        for code in [
+            ErrorCode::InvalidInput,
+            ErrorCode::NotFound,
+            ErrorCode::Unauthorized,
+            ErrorCode::AuthenticationRequired,
+            ErrorCode::AuthorizationExpired,
+            ErrorCode::Revoked,
+            ErrorCode::QuotaExhausted,
+            ErrorCode::HostOffline,
+            ErrorCode::HostRejected,
+            ErrorCode::Timeout,
+            ErrorCode::UnknownResult,
+            ErrorCode::Conflict,
+            ErrorCode::Unsupported,
+            ErrorCode::ProtocolIncompatible,
+            ErrorCode::SelectionRequired,
+            ErrorCode::InstanceUnavailable,
+            ErrorCode::ApprovalDigestMismatch,
+            ErrorCode::Cancelled,
+            ErrorCode::NotPaired,
+            ErrorCode::ChannelMismatch,
+            ErrorCode::PayloadTooLarge,
+            ErrorCode::RateLimited,
+            ErrorCode::Unavailable,
+            ErrorCode::Internal,
+            ErrorCode::StaleCatalog,
+            ErrorCode::NotOpen,
+            ErrorCode::UnknownScenario,
+            ErrorCode::Other,
+        ] {
+            assert!(exit_code(code) >= 1, "{code:?}");
+        }
+        assert_eq!(
+            delivery_choice(Delivery::EnqueueAfterRun),
+            AppDeliveryChoice::Queue
+        );
+        assert!(parse_answers(&["q1=".to_owned()]).is_ok());
+    }
+
+    #[test]
+    fn scopes_and_answers_parse_defensively() {
+        assert_eq!(scope(AppStore::All), StoreScope::All);
+        assert_eq!(scope(AppStore::Sessions), StoreScope::SessionList);
+        assert_eq!(scope(AppStore::Management), StoreScope::SessionManagement);
+        assert_eq!(
+            parse_answers(&["q1=A,B".to_owned()]).expect("answers")[0].selected,
+            vec!["A".to_owned(), "B".to_owned()]
+        );
+        assert!(parse_answers(&["missing".to_owned()]).is_err());
+        assert!(parse_answers(&["=A".to_owned()]).is_err());
+        assert_eq!(exit_code(ErrorCode::NotOpen), 2);
+        assert_eq!(exit_code(ErrorCode::HostOffline), 5);
+        assert_eq!(exit_code(ErrorCode::Unsupported), 9);
+        assert_eq!(exit_code(ErrorCode::Internal), 1);
+        assert_eq!(
+            delivery_choice(Delivery::StartIfIdle),
+            AppDeliveryChoice::Send
+        );
+        assert_eq!(delivery_choice(Delivery::Steer), AppDeliveryChoice::Steer);
+    }
+}

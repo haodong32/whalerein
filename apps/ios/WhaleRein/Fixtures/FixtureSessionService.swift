@@ -2,17 +2,7 @@
 // models as LiveSessionService with deterministic events and no network.
 
 import Foundation
-
-/// One fixture wait attempt. The continuation is resumed once by whichever of
-/// completion, cancellation or the caller's take deadline happens first.
-@MainActor
-private final class FixtureWaitAttempt {
-    var hostID: String = ""
-    var sessionID: String = ""
-    var result: WaitResult?
-    var waiter: CheckedContinuation<WaitResult?, Never>?
-    var task: Task<Void, Never>?
-}
+import WhaleReinMobile
 
 @MainActor
 final class FixtureSessionService: SessionService {
@@ -22,7 +12,6 @@ final class FixtureSessionService: SessionService {
         Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "0.1.0"
     }
 
-    private var continuations: [UUID: AsyncStream<SessionEventEnvelope>.Continuation] = [:]
     /// Authoritative Host connection fixtures behind the app-level monitor.
     private var hostConnections: [String: HostConnectionSnapshot] = [:]
     private var monitoredHostIds: [String] = []
@@ -48,17 +37,18 @@ final class FixtureSessionService: SessionService {
 
     var paired: Bool
     var revoked = false
+    private var revokedReported = false
     private var pendingPrompt: PairingPrompt?
     private var pendingInvitation: String?
     var activeWatch: SessionContext?
-    private var previousWatch: SessionContext?
-    private var sequence = 0
     private var commandCounter = 0
     private var didStream = false
     private var didSimulateApprovalChange = false
     private var didReturnUncertain = false
     var didFailOlderFixturePage = false
     private var runningSessions: Set<String> = []
+    /// One shared bridge per host/session so deltas reach the same observers.
+    private var bridgeCache: [String: AppStateBridge] = [:]
     var messagesBySession: [String: [ConversationMessage]] = [:]
     /// Deterministic history projection and attachment transfer fixture.
     var fixtureProjection = "fixture-projection"
@@ -71,10 +61,7 @@ final class FixtureSessionService: SessionService {
     private var queueBySession: [String: QueueSnapshot] = [:]
     private var queueReadFails = false
     private var queueMutations: [(itemID: String, action: QueueAction, text: String)] = []
-    private var waitAttempts: [String: FixtureWaitAttempt] = [:]
-    private var waitCounter = 0
     private var streamTask: Task<Void, Never>?
-    private var leakTask: Task<Void, Never>?
     private var settlementTasks: [Task<Void, Never>] = []
     private var lifecycleTasks: [Task<Void, Never>] = []
     private var didEmitLifecycleEvents = false
@@ -103,18 +90,6 @@ final class FixtureSessionService: SessionService {
         self.sessionManagement = sessionManagement ?? FixtureSessionManagementState()
     }
 
-    func makeEventStream() -> AsyncStream<SessionEventEnvelope> {
-        let id = UUID()
-        let (stream, continuation) = AsyncStream.makeStream(of: SessionEventEnvelope.self)
-        continuations[id] = continuation
-        continuation.onTermination = { [weak self] _ in
-            Task { @MainActor [weak self] in
-                self?.continuations[id] = nil
-            }
-        }
-        return stream
-    }
-
     // MARK: - Host connection
 
     /// Fixtures are connected by default so the chrome and the host rows can be
@@ -135,18 +110,17 @@ final class FixtureSessionService: SessionService {
         monitoredHostIds = hostIds
         for hostId in hostIds {
             guard paired else { continue }
-            if let existing = hostConnection(hostId: hostId) {
-                emit(
-                    .hostConnection(
-                        hostId: existing.hostId,
-                        state: existing.state,
-                        code: existing.code,
-                        sinceUnixMs: existing.sinceUnixMs
-                    ),
-                    hostId: hostId,
-                    sessionId: ""
-                )
+        }
+        // The scripted offline transition is Host-scoped, not conversation
+        // scoped: it must arrive even though the app only observes the Host.
+        if options.offlineOnOpen, let hostId = hostIds.first {
+            let task = Task { [weak self] in
+                guard let self else { return }
+                await self.clock.sleep(for: .milliseconds(180))
+                guard !Task.isCancelled else { return }
+                self.publishHostConnection(hostId: hostId, state: "offline")
             }
+            lifecycleTasks.append(task)
         }
     }
 
@@ -162,16 +136,6 @@ final class FixtureSessionService: SessionService {
             sinceUnixMs: Self.fixtureTimestamp(clock.now())
         )
         hostConnections[hostId] = snapshot
-        emit(
-            .hostConnection(
-                hostId: hostId,
-                state: state,
-                code: code,
-                sinceUnixMs: snapshot.sinceUnixMs
-            ),
-            hostId: hostId,
-            sessionId: ""
-        )
     }
 
     private static func fixtureTimestamp(_ date: Date) -> UInt64 {
@@ -247,6 +211,12 @@ final class FixtureSessionService: SessionService {
 
     func hosts() async throws -> [HostSummary] {
         try requirePaired()
+        // A remote revocation reaches the shell as an authoritative Host read
+        // failure. It is one-shot so the re-pair and forget routes still work.
+        if options.revokedOnOpen, !revokedReported {
+            revokedReported = true
+            throw SessionServiceError(.revoked)
+        }
         guard options.incompatibleProtocol || options.legacyProtocol else {
             return FixtureCatalog.hosts
         }
@@ -319,9 +289,6 @@ final class FixtureSessionService: SessionService {
         if !sameWatch {
             streamTask?.cancel()
             streamTask = nil
-            if let activeWatch {
-                previousWatch = activeWatch
-            }
         } else if streamTask == nil, options.streamOnOpen {
             // A UI test can restart the same watch after the view was rebuilt.
             // Allow the deterministic scripted stream to run again instead of
@@ -329,47 +296,22 @@ final class FixtureSessionService: SessionService {
             didStream = false
         }
         activeWatch = context
-        let page = try await historyPage(
+        _ = try await historyPage(
             hostId: hostId, sessionId: sessionId, source: .online,
             continuation: nil,
-            maxMessages: ConversationHistoryLimit.messages, maxBytes: ConversationHistoryLimit.bytes
+            maxMessages: 50, maxBytes: 256 * 1024
         )
-        emit(.historySnapshot(page, replacing: !sameWatch))
-        let approvals = options.delaysViewportTransitions || options.shortHistoryWithRetry
-            ? [] : [approval(for: hostId, sessionId: sessionId)]
-        emit(.approvals(approvals))
-        if options.questionsOnOpen {
-            emitQuestionsForTesting(hostId: hostId, sessionId: sessionId)
-        }
         startScriptedStreamIfNeeded(hostId: hostId, sessionId: sessionId)
         scheduleLifecycleEventsIfNeeded(hostId: hostId, sessionId: sessionId)
-        if options.lateEventLeak, let previousWatch, previousWatch != activeWatch {
-            leakTask?.cancel()
-            leakTask = Task { [weak self] in
-                await self?.clock.sleep(for: .milliseconds(1_200))
-                guard let self, !Task.isCancelled else { return }
-                self.emit(
-                    .preview(attemptId: "leaked-attempt", text: "LATE-EVENT-LEAK", replace: true, incomplete: true),
-                    hostId: previousWatch.hostId,
-                    sessionId: previousWatch.sessionId
-                )
-            }
-        }
     }
 
     func stopWatch() {
         streamTask?.cancel()
         streamTask = nil
-        leakTask?.cancel()
-        leakTask = nil
         settlementTasks.forEach { $0.cancel() }
         settlementTasks.removeAll()
         lifecycleTasks.forEach { $0.cancel() }
         lifecycleTasks.removeAll()
-        if let activeWatch {
-            emit(.watchEnded(reason: "stopped"))
-            previousWatch = activeWatch
-        }
         activeWatch = nil
     }
 
@@ -384,11 +326,6 @@ final class FixtureSessionService: SessionService {
                 await self.clock.sleep(for: .milliseconds(180))
                 guard !Task.isCancelled else { return }
                 self.revoked = true
-                self.emit(
-                    .error(code: .revoked, message: "revoked"),
-                    hostId: hostId,
-                    sessionId: sessionId
-                )
             }
             lifecycleTasks.append(task)
         } else if options.watchEndedOnOpen {
@@ -397,7 +334,6 @@ final class FixtureSessionService: SessionService {
                 await self.clock.sleep(for: .milliseconds(180))
                 guard !Task.isCancelled else { return }
                 self.activeWatch = nil
-                self.emit(.watchEnded(reason: "ended"), hostId: hostId, sessionId: sessionId)
             }
             lifecycleTasks.append(task)
         } else if options.offlineOnOpen {
@@ -417,17 +353,9 @@ final class FixtureSessionService: SessionService {
         runningSessions.insert(sessionId)
         streamTask = Task { [weak self] in
             guard let self else { return }
-            var accumulated = ""
-            let attemptId = "attempt-live"
-            for chunk in 1...8 {
+            for _ in 1...8 {
                 await self.clock.sleep(for: .milliseconds(1_200))
                 if Task.isCancelled { return }
-                accumulated += "LIVE-STREAM-CHUNK \(String(format: "%02d", chunk))\n"
-                self.emit(
-                    .preview(attemptId: attemptId, text: accumulated, replace: true, incomplete: chunk < 8),
-                    hostId: hostId,
-                    sessionId: sessionId
-                )
             }
             let finalMessage = ConversationMessage(
                 messageId: "msg-live-0001",
@@ -439,12 +367,11 @@ final class FixtureSessionService: SessionService {
                         text: "Streaming completed. All **8** synthetic chunks were applied."
                     )
                 ],
-                createdAtUnixMs: Int64(self.clock.now().timeIntervalSince1970 * 1000)
+                createdAtUnixMs: Int64(self.clock.now().timeIntervalSince1970 * 1000),
+                deliveryId: nil
             )
             self.appendMessage(finalMessage, hostId: hostId, sessionId: sessionId)
             self.runningSessions.remove(sessionId)
-            self.emit(.message(finalMessage), hostId: hostId, sessionId: sessionId)
-            self.emit(.attemptEnded(attemptId: attemptId, outcome: .completed), hostId: hostId, sessionId: sessionId)
         }
     }
 
@@ -523,31 +450,7 @@ final class FixtureSessionService: SessionService {
                 sessionId: sessionId
             )
         }
-        if options.replyWithoutUserEcho {
-            scheduleReplyWithoutEcho(hostId: hostId, sessionId: sessionId)
-        }
         return receipt
-    }
-
-    private func scheduleReplyWithoutEcho(hostId: String, sessionId: String) {
-        let task = Task { [weak self] in
-            guard let self else { return }
-            await self.clock.sleep(for: .seconds(2))
-            guard !Task.isCancelled else { return }
-            self.emit(.preview(attemptId: "fixture-reply", text: "Streaming fixture reply", replace: true, incomplete: true),
-                      hostId: hostId, sessionId: sessionId)
-            await self.clock.sleep(for: .seconds(4))
-            guard !Task.isCancelled else { return }
-            let reply = ConversationMessage(
-                messageId: "fixture-reply", role: .assistant,
-                blocks: [ConversationBlock(blockId: "fixture-reply-text", kind: .text, text: "Completed fixture reply")],
-                createdAtUnixMs: 2
-            )
-            self.emit(.message(reply), hostId: hostId, sessionId: sessionId)
-            self.emit(.attemptEnded(attemptId: "fixture-reply", outcome: .completed),
-                      hostId: hostId, sessionId: sessionId)
-        }
-        settlementTasks.append(task)
     }
 
     // MARK: - Pending queue
@@ -650,99 +553,6 @@ final class FixtureSessionService: SessionService {
         )
     }
 
-    // MARK: - Wait
-
-    func beginWait(hostId: String, sessionId: String, timeoutMs: UInt64) async throws -> String {
-        try requirePaired()
-        waitCounter += 1
-        let waitID = String(format: "wait-%04d", waitCounter)
-        let attempt = FixtureWaitAttempt()
-        attempt.hostID = hostId
-        attempt.sessionID = sessionId
-        waitAttempts[waitID] = attempt
-        let idle = WaitResult(
-            waitID: waitID,
-            hostID: hostId,
-            sessionID: sessionId,
-            outcome: .idle,
-            state: WaitSnapshot(
-                active: false,
-                running: runningSessions.contains(sessionId),
-                queueAvailable: true,
-                pendingInput: []
-            ),
-            errorCode: nil
-        )
-        let task = Task { [weak self] in
-            guard let self else { return }
-            await self.clock.sleep(for: .milliseconds(80))
-            guard !Task.isCancelled else { return }
-            self.settleWait(waitID, result: idle)
-        }
-        attempt.task = task
-        return waitID
-    }
-
-    func takeWaitResult(waitId: String, waitMs: UInt64) async throws -> WaitResult? {
-        try requirePaired()
-        guard let attempt = waitAttempts[waitId] else {
-            throw SessionServiceError(.unavailable, detail: "wait not found")
-        }
-        if let result = attempt.result {
-            waitAttempts[waitId] = nil
-            return result
-        }
-        return await withCheckedContinuation { continuation in
-            attempt.waiter = continuation
-            attempt.task?.cancel()
-            attempt.task = Task { [weak self] in
-                try? await Task.sleep(for: .milliseconds(Int(waitMs)))
-                guard !Task.isCancelled else { return }
-                self?.fulfilWait(waitId, result: nil)
-            }
-        }
-    }
-
-    func cancelWait(waitId: String) async throws -> Bool {
-        try requirePaired()
-        guard let attempt = waitAttempts[waitId], attempt.result == nil else {
-            return false
-        }
-        let cancelled = WaitResult(
-            waitID: waitId,
-            hostID: attempt.hostID,
-            sessionID: attempt.sessionID,
-            outcome: .cancelled,
-            state: nil,
-            errorCode: "cancelled"
-        )
-        settleWait(waitId, result: cancelled)
-        return true
-    }
-
-    private func settleWait(_ waitID: String, result: WaitResult) {
-        guard let attempt = waitAttempts[waitID] else { return }
-        if let waiter = attempt.waiter {
-            attempt.waiter = nil
-            attempt.task?.cancel()
-            attempt.task = nil
-            waitAttempts[waitID] = nil
-            waiter.resume(returning: result)
-        } else {
-            attempt.result = result
-        }
-    }
-
-    private func fulfilWait(_ waitID: String, result: WaitResult?) {
-        guard let attempt = waitAttempts[waitID] else { return }
-        let waiter = attempt.waiter
-        attempt.waiter = nil
-        if result != nil {
-            waitAttempts[waitID] = nil
-        }
-        waiter?.resume(returning: result)
-    }
-
     private static func fixtureQueueItems() -> [QueueItem] {
         [
             QueueItem(
@@ -800,8 +610,6 @@ final class FixtureSessionService: SessionService {
             var settled = stopReceipt
             settled.status = .confirmed
             self.operationJournal.settle(commandId: settled.commandId, status: .confirmed)
-            self.emit(.commandStatus(settled), hostId: hostId, sessionId: sessionId)
-            self.emit(.attemptEnded(attemptId: "attempt-live", outcome: .cancelled), hostId: hostId, sessionId: sessionId)
         }
         settlementTasks.append(task)
         return receipt
@@ -817,8 +625,6 @@ final class FixtureSessionService: SessionService {
             var settled = receipt
             settled.status = .confirmed
             self.operationJournal.settle(commandId: settled.commandId, status: .confirmed)
-            self.emit(.commandStatus(settled), hostId: hostId, sessionId: sessionId)
-            self.emit(.attemptEnded(attemptId: "attempt-live", outcome: .completed), hostId: hostId, sessionId: sessionId)
         }
         settlementTasks.append(task)
     }
@@ -845,10 +651,10 @@ final class FixtureSessionService: SessionService {
                         text: text
                     )
                 ],
-                createdAtUnixMs: Int64(self.clock.now().timeIntervalSince1970 * 1000)
+                createdAtUnixMs: Int64(self.clock.now().timeIntervalSince1970 * 1000),
+                deliveryId: nil
             )
             self.appendMessage(message, hostId: hostId, sessionId: sessionId)
-            self.emit(.message(message), hostId: hostId, sessionId: sessionId)
         }
         settlementTasks.append(task)
     }
@@ -912,13 +718,11 @@ final class FixtureSessionService: SessionService {
                 self.questionBatchesBySession[sessionId] = []
                 self.questionRevisionBySession[sessionId] =
                     (self.questionRevisionBySession[sessionId] ?? 1) + 1
-                self.emitQuestionsForTesting(hostId: hostId, sessionId: sessionId)
             }
             lifecycleTasks.append(task)
         } else {
             questionBatchesBySession[sessionId] = []
             questionRevisionBySession[sessionId] = (questionRevisionBySession[sessionId] ?? 1) + 1
-            emitQuestionsForTesting(hostId: hostId, sessionId: sessionId)
         }
         commandCounter += 1
         let receipt = CommandReceipt(
@@ -934,7 +738,6 @@ final class FixtureSessionService: SessionService {
             await self.clock.sleep(for: .milliseconds(320))
             guard !Task.isCancelled else { return }
             self.openQuestionCommands.remove(receiptID)
-            self.emit(.commandStatus(receipt), hostId: hostId, sessionId: sessionId)
         }
         settlementTasks.append(task)
         return receipt
@@ -1001,14 +804,12 @@ final class FixtureSessionService: SessionService {
             guard clock.now().timeIntervalSince1970 * 1000 < Double(current.expiresAtUnixMs) else {
                 current.state = .expired
                 approvalsBySession[sessionId] = current
-                emit(.approvalChanged(current), hostId: hostId, sessionId: sessionId)
                 throw SessionServiceError(.conflict, detail: "approval expired")
             }
         }
         guard current.version == version, current.digestHex == digestHex else {
             current.state = .changed
             approvalsBySession[sessionId] = current
-            emit(.approvalChanged(current), hostId: hostId, sessionId: sessionId)
             throw SessionServiceError(.staleApproval, detail: "reviewed variant is stale")
         }
         if options.approvalVariant == .changed, !didSimulateApprovalChange {
@@ -1031,27 +832,11 @@ final class FixtureSessionService: SessionService {
                 )
             )
             approvalsBySession[sessionId] = current
-            emit(.approvalChanged(current), hostId: hostId, sessionId: sessionId)
             throw SessionServiceError(.staleApproval, detail: "approval changed elsewhere")
         }
         current.state = allow ? .allowed : .rejected
         approvalsBySession[sessionId] = current
-        emit(.approvalChanged(current), hostId: hostId, sessionId: sessionId)
-        schedulePendingOnlyRefreshIfNeeded(hostId: hostId, sessionId: sessionId)
         return current
-    }
-
-    /// Simulates a real Core state refresh whose approval list contains only
-    /// pending requests. The decided card must survive on the client.
-    private func schedulePendingOnlyRefreshIfNeeded(hostId: String, sessionId: String) {
-        guard options.approvalRefreshAfterDecision else { return }
-        let task = Task { [weak self] in
-            guard let self else { return }
-            await self.clock.sleep(for: .milliseconds(300))
-            guard !Task.isCancelled else { return }
-            self.emit(.approvals([]), hostId: hostId, sessionId: sessionId)
-        }
-        settlementTasks.append(task)
     }
 
     // MARK: - Drafts
@@ -1120,22 +905,6 @@ final class FixtureSessionService: SessionService {
 
     // MARK: - Test helpers
 
-    private func emitQuestionsForTesting(hostId: String, sessionId: String) {
-        let batches = questionBatches(sessionId: sessionId)
-        emit(
-            .questions(
-                QuestionsState(
-                    freshness: .current,
-                    stamp: questionStamp(sessionId: sessionId),
-                    batches: batches,
-                    error: nil
-                )
-            ),
-            hostId: hostId,
-            sessionId: sessionId
-        )
-    }
-
     private func questionBatches(sessionId: String) -> [QuestionBatch] {
         if let cached = questionBatchesBySession[sessionId] {
             return cached
@@ -1157,17 +926,6 @@ final class FixtureSessionService: SessionService {
             observationEpoch: "fixture-questions-\(sessionId)",
             revision: questionRevisionBySession[sessionId] ?? 1
         )
-    }
-
-    /// Emits an event for the active watch. Unit tests use this to drive the
-    /// presentation model without starting scripted timers.
-    func emitForTesting(_ event: MessageEvent) {
-        guard let activeWatch else { return }
-        emit(event, hostId: activeWatch.hostId, sessionId: activeWatch.sessionId)
-    }
-
-    func emitForTesting(_ event: MessageEvent, hostId: String, sessionId: String) {
-        emit(event, hostId: hostId, sessionId: sessionId)
     }
 
     // MARK: - Internal
@@ -1217,13 +975,232 @@ final class FixtureSessionService: SessionService {
         return created
     }
 
-    private func emit(_ event: MessageEvent, hostId: String? = nil, sessionId: String? = nil) {
-        let host = hostId ?? activeWatch?.hostId ?? ""
-        let session = sessionId ?? activeWatch?.sessionId ?? ""
-        sequence += 1
-        let envelope = SessionEventEnvelope(hostId: host, sessionId: session, sequence: sequence, event: event)
-        for continuation in continuations.values {
-            continuation.yield(envelope)
+}
+
+// MARK: - Shared-controller fixture bridge
+
+extension FixtureSessionService: SessionInventoryFallback {}
+
+extension FixtureSessionService: AppStateProviding {
+    public func appStateBridge(hostId: String, sessionId: String) -> AppStateBridge? {
+        // Every fixture scenario is driven by the shared controller; the
+        // deterministic JSON is the fixture's authoritative Host snapshot.
+        //
+        // The shell asks for a host-agnostic controller (`""`/`""`). A fixture
+        // service is exactly one deterministic profile, so resolve that request
+        // to its default Host while keeping the empty session: the result is a
+        // host-scoped controller for the app-level monitor and switcher, and
+        // each conversation still owns its own session-scoped controller.
+        // Seeding the synthetic empty Host instead would drop every projected
+        // Host connection row, leaving the chrome at "Connecting" and disabling
+        // every Host-gated action (send, approvals, question answers).
+        let resolvedHost = hostId.isEmpty
+            ? (defaultHostId ?? FixtureCatalog.hosts.first?.hostId ?? "studio-mac")
+            : hostId
+        let key = "\(resolvedHost)/\(sessionId)"
+        if let cached = bridgeCache[key] { return cached }
+        guard let data = fixtureBridgeJSON(hostId: resolvedHost, sessionId: sessionId),
+              let json = String(data: data, encoding: .utf8),
+              let bridge = try? AppStateBridge.fixture(json) else { return nil }
+        bridgeCache[key] = bridge
+        return bridge
+    }
+}
+
+extension FixtureSessionService {
+    func fixtureBridgeJSON(hostId: String, sessionId: String) -> Data? {
+        var sessions: [[String: Any]] = FixtureCatalog.sessions(hostId: hostId).map { row in
+            [
+                "session_id": row.sessionId,
+                "title": row.title,
+                "cwd": row.cwd,
+                "created_at_unix_ms": row.createdAtUnixMs,
+                "updated_at_unix_ms": row.updatedAtUnixMs,
+                "running": runningSessions.contains(row.sessionId),
+                "agent_available": row.agentAvailable,
+                "blank": row.blank,
+                "parent_session_id": "",
+                "origin": "native",
+                "history_cursor": "",
+                "source_capabilities": NSNull(),
+                "queued_prompts": 0,
+                "archived": row.archived,
+                "instance_id": row.instanceId,
+            ]
         }
+        if !sessions.contains(where: { ($0["session_id"] as? String) == sessionId }) {
+            sessions.append([
+                "session_id": sessionId,
+                "title": sessionId,
+                "cwd": "/work/whalerein",
+                "created_at_unix_ms": 0,
+                "updated_at_unix_ms": 0,
+                "running": runningSessions.contains(sessionId),
+                "agent_available": true,
+                "blank": false,
+                "parent_session_id": "",
+                "origin": "native",
+                "history_cursor": "",
+                "source_capabilities": NSNull(),
+                "queued_prompts": 0,
+                "archived": false,
+                "instance_id": "",
+            ])
+        }
+
+        let conversation = options.shortHistoryWithRetry
+            ? [[
+                "id": "short-3",
+                "role": "assistant",
+                "text": "Short history 3",
+                "at": 1_761_000_000_000,
+            ] as [String: Any]]
+            : (messagesBySession[sessionId]
+                ?? FixtureCatalog.conversation(sessionId: sessionId, hostId: hostId))
+            .suffix(options.streamOnOpen ? 1 : Int.max)
+            .enumerated()
+            .map { index, message in
+                var value: [String: Any] = [
+                    "id": message.messageId,
+                    "role": roleName(message.role),
+                    "text": message.plainText,
+                    "at": message.createdAtUnixMs + Int64(index),
+                ]
+                if message.role == .tool {
+                    value["tool"] = [
+                        "name": "bash",
+                        "summary": message.plainText,
+                        "state": "succeeded",
+                    ]
+                }
+                return value
+            }
+
+        let queue: [[String: Any]] = options.queueOnOpen
+            ? Self.fixtureQueueItems().map { item in
+                [
+                    "id": item.itemID,
+                    "text": item.textContent,
+                    "placement": item.placement,
+                    "actions": item.actions.map(\.rawValue),
+                ] as [String: Any]
+            }
+            : []
+        var root: [String: Any] = [
+            "host_id": hostId,
+            "host_display_name": hostId,
+            "active_session": sessionId,
+            "sessions": sessions,
+            "conversation": conversation,
+            "queue": queue,
+            "running": runningSessions.contains(sessionId),
+            "now_unix_ms": Int(Date().timeIntervalSince1970 * 1000),
+            "echo_user": options.sendEcho,
+            "reply_text": options.replyWithoutUserEcho ? "Completed fixture reply" : NSNull(),
+            "stream_text": options.replyWithoutUserEcho ? "Streaming fixture reply" : NSNull(),
+            "send_uncertain": options.sendUncertain,
+            "send_rejected": options.sendRejected,
+            "short_history": options.shortHistoryWithRetry,
+            "approval_changed_once": options.approvalVariant == .changed,
+            "delay_question_removal": options.delayQuestionRemoval,
+            "stream_on_open": options.streamOnOpen,
+            "watch_ended_on_open": options.watchEndedOnOpen,
+            "run_after_send": options.runAfterSend,
+            "paged_history": options.delaysViewportTransitions,
+        ]
+        if let approval = approvalsBySession[sessionId]
+            ?? FixtureCatalog.approval(sessionId: sessionId, variant: options.approvalVariant).self as Approval? {
+            root["approval"] = approvalJSON(approval)
+        }
+        if options.questionsOnOpen, !options.delaysViewportTransitions {
+            let batches = questionBatchesBySession[sessionId]
+                ?? [FixtureCatalog.questionBatch(sessionId: sessionId)]
+            if let batch = batches.first {
+                root["question"] = questionJSON(batch)
+            }
+        }
+        // The shared controller's Host monitor starts from this document. An
+        // offline-on-open scenario therefore seeds the offline state here; the
+        // fixture's own event stream still publishes its legacy transition.
+        if let connection = hostConnection(hostId: hostId) {
+            root["host_connection_state"] =
+                options.offlineOnOpen ? "offline" : connection.state
+            root["host_connection_code"] = connection.code
+        }
+        return try? JSONSerialization.data(withJSONObject: root)
+    }
+
+    private func roleName(_ role: MessageRole) -> String {
+        switch role {
+        case .user: return "user"
+        case .assistant: return "assistant"
+        case .tool: return "tool"
+        case .notice: return "notice"
+        case .system: return "context"
+        case .unknown: return "unknown"
+        }
+    }
+
+    private func approvalJSON(_ approval: Approval) -> [String: Any] {
+        [
+            "approval_id": approval.approvalId,
+            "session_id": approval.sessionId,
+            "tool_name": approval.toolName,
+            "call_id": approval.callId,
+            "reason": approval.reason,
+            "digest": approval.digestHex,
+            "version": approval.version,
+            "expires_at_unix_ms": approval.expiresAtUnixMs,
+            "state": approvalStateName(approval.state),
+            "decision": "",
+            "instance_id": "",
+            "review_action": approval.review?.action ?? "",
+            "review_target": approval.review?.target ?? "",
+            "review_impact": approval.review?.impact ?? "",
+            "review_availability": approval.review?.availability.rawValue ?? "unavailable",
+        ]
+    }
+
+    private func approvalStateName(_ state: ApprovalState) -> String {
+        // App-state compares the canonical Host enum string before a decision.
+        switch state {
+        case .pending: return "APPROVAL_STATE_PENDING"
+        case .allowed: return "APPROVAL_STATE_ALLOWED"
+        case .rejected: return "APPROVAL_STATE_REJECTED"
+        case .expired: return "APPROVAL_STATE_EXPIRED"
+        case .changed: return "APPROVAL_STATE_CHANGED"
+        case .unavailable: return "APPROVAL_STATE_UNAVAILABLE"
+        case .resolvedElsewhere: return "APPROVAL_STATE_RESOLVED_ELSEWHERE"
+        case .unknown: return "APPROVAL_STATE_UNSPECIFIED"
+        }
+    }
+
+    private func questionJSON(_ batch: QuestionBatch) -> [String: Any] {
+        [
+            "session_id": batch.sessionId,
+            "batch_id": batch.batchId,
+            "source_epoch": batch.sourceEpoch,
+            "version": batch.version,
+            "digest": batch.digestHex,
+            "phase": batch.phase,
+            "questions": batch.questions.map { question in
+                [
+                    "id": question.id,
+                    "question": question.question,
+                    "detail": question.detail ?? NSNull(),
+                    "header": question.header ?? NSNull(),
+                    "options": question.options.map { option in
+                        [
+                            "label": option.label,
+                            "description": option.description ?? NSNull(),
+                        ] as [String: Any]
+                    },
+                    "multi_select": question.multiSelect,
+                    "intent": NSNull(),
+                ] as [String: Any]
+            },
+            "answerable": batch.answerable,
+            "content_unavailable": batch.contentUnavailable,
+        ]
     }
 }

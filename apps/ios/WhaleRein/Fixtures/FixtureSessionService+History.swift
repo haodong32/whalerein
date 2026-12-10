@@ -1,10 +1,11 @@
-// Fixture conformance for committed-history paging, exact reads and attachment
-// transfers. Fixtures are explicitly synthetic: they exercise the same
-// presentation seams as Core without claiming Staging or Host behavior.
+// Fixture-only committed-history paging and attachment transfers used by the
+// deterministic scripted service. Fixtures are explicitly synthetic: they
+// exercise the same presentation seams as Core without claiming Staging or
+// Host behavior.
 
 import Foundation
 
-extension FixtureSessionService: ConversationHistoryService {
+extension FixtureSessionService {
     func historyPage(
         hostId: String,
         sessionId: String,
@@ -22,8 +23,9 @@ extension FixtureSessionService: ConversationHistoryService {
                 ConversationMessage(
                     messageId: "short-\(index)", role: .assistant,
                     blocks: [ConversationBlock(blockId: "short-text-\(index)", kind: .text, text: "Fixture row \(index)")],
-                    createdAtUnixMs: Int64(index)
-                )
+                    createdAtUnixMs: Int64(index),
+                deliveryId: nil
+            )
             }
             : messages(for: hostId, sessionId: sessionId)
         let pageSize = options.shortHistoryWithRetry ? 1 : max(1, min(maxMessages, 50))
@@ -99,12 +101,6 @@ extension FixtureSessionService: AttachmentTransferService {
     func beginAttachmentDownload(_ request: AttachmentDownloadRequest) async throws -> String {
         try requirePaired()
         return fixtureAttachments.begin(request)
-    }
-
-    func attachmentDownloadProgress(
-        _ downloadId: String
-    ) async -> AttachmentDownloadProgress? {
-        fixtureAttachments.progress(downloadId)
     }
 
     func takeAttachmentResult(

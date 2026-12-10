@@ -19,6 +19,9 @@ import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import org.junit.runner.RunWith
+import uniffi.WhaleReinAppState.appConfigBootstrap
+import uniffi.WhaleReinAppState.appConfigRead
+import uniffi.WhaleReinAppState.appConfigSetActive
 
 /**
  * Access behavior that needs the packaged native Core and the Android file

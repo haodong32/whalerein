@@ -25,13 +25,19 @@ flowchart LR
 | DSH App Server | `host/plugins/dsh-app-server/` | [Local Cordis protocol](architecture/dsh-plugin.md#dsh-app-server) |
 | Shared UI | `ui/` | [Soft Glass Svelte 5 package](../ui/README.md) |
 | Core | `crates/core/` | [Client protocol, cache, synchronization](architecture/core.md) |
+| App state | `crates/core/src/app_state/` | [Cross-platform state machine and policy](architecture/app-state.md) |
 | CLI | `apps/cli/` | [Arguments, dispatch, output](architecture/cli.md) |
 | Mobile | `apps/ios/`, `apps/android/`, `crates/mobile-bindings/` | [iOS guide](ios.md) |
 | Access | `services/access/` | [Authorization, persistence, relay](architecture/access.md) |
 | Benchmark observation | `contracts/latency/` | [Boundaries, outlets, joins](architecture/latency-observation.md) |
 
 Core is self-contained Rust. Clients provide a `SecretStore` and can register
-a `DiagnosticSink` to receive redacted events.
+a `DiagnosticSink` to receive redacted events. Cross-platform client policy
+(delivery choice, effective model/effort, catalog staleness, optimistic-send
+reconciliation, approval/question transitions) lives in the `app_state` module
+of `crates/core`. Shells render its `StoreSnapshot` values, apply `LiveDelta`
+increments and dispatch `AppAction`; they never re-derive those rules. The CLI
+drives the same controller headlessly.
 All product APIs, credentials, projections, and subscriptions stay behind the
 adapter boundary (`host/hub/src/adapter.rs`). Access is a Go monolith backed by
 node-local SQLite and uses the same database for forwarding work. Deployment configuration

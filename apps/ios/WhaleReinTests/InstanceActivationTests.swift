@@ -92,7 +92,6 @@ struct InstanceActivationTests {
         #expect(harness.app.service.instanceId == "standalone")
         #expect(harness.app.activationGeneration == generation + 1)
         #expect(harness.binding.activateCalls == ["standalone"])
-        #expect(harness.oldService.stopWatchCount > 0)
         #expect(harness.app.preferences === harness.destinationPreferences)
     }
 
@@ -105,7 +104,6 @@ struct InstanceActivationTests {
 
         #expect(harness.app.service === harness.oldService)
         #expect(harness.app.activeInstance?.id == "cloud-production")
-        #expect(harness.oldService.stopWatchCount == 0)
         #expect(await harness.app.switchInstance(id: "standalone") == .conflict)
 
         opening.resume(with: ())
@@ -123,7 +121,6 @@ struct InstanceActivationTests {
         #expect(error == .configuration)
         #expect(harness.app.activeInstance?.id == "cloud-production")
         #expect(harness.app.service === harness.oldService)
-        #expect(harness.oldService.stopWatchCount == 0)
         #expect(harness.app.instanceErrorKey == .errorConfiguration)
     }
 

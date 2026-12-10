@@ -56,7 +56,7 @@ struct KeychainRecoveryTests {
         let service = makeRecoverable(state: state, service: StubSessionService())
 
         await #expect(throws: SessionServiceError.self) {
-            _ = try await service.hosts()
+            _ = try await service.loadDraft(hostId: "host-1", sessionId: "s-1")
         }
         #expect(state.calls == 1, "One operation must not retry in a loop")
         #expect(service.lastFailureCode == .keychainUnavailable)
@@ -66,8 +66,7 @@ struct KeychainRecoveryTests {
         #expect(state.calls == 1, "No background retry loop is allowed")
 
         state.shouldSucceed = true
-        let hosts = try await service.hosts()
-        #expect(hosts.count == 2)
+        _ = try await service.loadDraft(hostId: "host-1", sessionId: "s-1")
         #expect(service.isRecovered)
         #expect(state.calls == 2)
     }

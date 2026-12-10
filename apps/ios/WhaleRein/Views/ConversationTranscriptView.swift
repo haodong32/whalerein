@@ -82,12 +82,13 @@ struct ConversationTranscriptView: View {
                             }
                             recordReadingRows(previousRows)
                         }
-                        if olderEdgeArmed, after.offset <= 100, after.offset < before.offset,
-                           after.canScroll, model.canLoadOlderHistory, model.history.errorKey == nil {
-                            olderEdgeArmed = false
-                            requestedOlderContinuation = model.history.continuation
-                            Task { await model.loadOlderHistory() }
-                        }
+                    }
+                    if olderEdgeArmed, after.offset <= 100,
+                       after.canScroll,
+                       model.history.errorKey == nil {
+                        olderEdgeArmed = false
+                        requestedOlderContinuation = model.history.continuation
+                        Task { await model.loadOlderHistory() }
                     }
                     if before.viewport == 0 || before.canScroll != after.canScroll {
                         fillShortTranscript()
@@ -97,13 +98,19 @@ struct ConversationTranscriptView: View {
                 .onPreferenceChange(TranscriptRowsPreference.self) { rows in
                     let oldRows = previousRows
                     previousRows = rows
+                    if oldRows.isEmpty, !rows.isEmpty, model.scroll.isAtLatest {
+                        proxy.scrollTo(ConversationRowsView.bottomAnchor, anchor: .bottom)
+                    }
                     guard !keyboardResizing, trailingTarget == nil else { return }
                     let revision = model.scroll.layoutRevision
                     let windowChanged = viewportRevision != revision
+
                     viewportRevision = revision
                     if windowChanged {
                         correctionAttempts = 0
-                        if !model.scroll.isAtLatest, !oldRows.isEmpty { recordReadingRows(oldRows) }
+                        if !model.scroll.isAtLatest, !oldRows.isEmpty {
+                            recordReadingRows(oldRows)
+                        }
                     }
                     let userMoving = scrollPhase == .interacting || scrollPhase == .decelerating
                     if model.scroll.isAtLatest || (userMoving && !windowChanged) {
@@ -122,6 +129,7 @@ struct ConversationTranscriptView: View {
                     guard keyboardResizing else { return }
                     keyboardResizing = false
                     if model.scroll.isAtLatest {
+                        proxy.scrollTo(ConversationRowsView.bottomAnchor, anchor: .bottom)
                         followBottomIfNeeded()
                     } else {
                         correctionAttempts = 0
@@ -187,7 +195,9 @@ struct ConversationTranscriptView: View {
     }
 
     private func restoreReadingRows(_ rows: [TranscriptRowPosition]) {
-        if let correction = TranscriptRowPosition.correction(anchors: readingRows, current: rows),
+        let correction = TranscriptRowPosition.correction(anchors: readingRows, current: rows)
+
+        if let correction,
            abs(correction) > 0.5, correctionAttempts < 2 {
             correctionAttempts += 1
             switch nativeOffset.shift(by: correction) {

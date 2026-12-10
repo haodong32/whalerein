@@ -1,0 +1,251 @@
+// Snapshot-driven session tools: model catalog/selection and the pending queue.
+
+package com.whalerein.android.corebridge.appstate
+
+import com.whalerein.android.state.conversation.Guard
+import com.whalerein.android.state.conversation.ModelInfo
+import com.whalerein.android.state.conversation.ModelsUiState
+import com.whalerein.android.state.conversation.PendingQueueItem
+import com.whalerein.android.state.conversation.QueueUiState
+import com.whalerein.android.state.conversation.SessionToolsController
+import com.whalerein.android.state.conversation.SessionToolsUiState
+import com.whalerein.android.state.conversation.ToolsOperation
+import com.whalerein.android.state.conversation.ToolsOperationState
+import com.whalerein.android.state.core.CoreFailure
+import com.whalerein.android.state.core.SessionRef
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.launch
+import uniffi.WhaleReinAppState.AppAction
+import uniffi.WhaleReinAppState.ConversationSnapshot
+import uniffi.WhaleReinAppState.LoadStatus
+import uniffi.WhaleReinAppState.QueueItemAction
+import uniffi.WhaleReinAppState.SessionManagementSnapshot
+import uniffi.WhaleReinAppState.SessionRef as AppSessionRef
+import uniffi.WhaleReinAppState.StoreSnapshot
+
+class SessionToolsStateModel(
+    private val controller: AppControllerBridge,
+) : SessionToolsController {
+    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+    private val _state = MutableStateFlow(SessionToolsUiState())
+    override val state: StateFlow<SessionToolsUiState> = _state.asStateFlow()
+
+    private var scoped: SessionRef? = null
+    private var management: SessionManagementSnapshot? = null
+    private var conversation: ConversationSnapshot? = null
+    private var operation: ToolsOperationState = ToolsOperationState.Idle
+    private var editingItemId: String? = null
+    private var editDraft: String = ""
+    private var renderedRevision = 0uL
+
+    init {
+        scope.launch {
+            controller.snapshot.collect { snapshot ->
+                when (snapshot) {
+                    is StoreSnapshot.All -> {
+                        management = snapshot.v1.sessionManagement
+                        conversation = snapshot.v1.conversation
+                    }
+                    is StoreSnapshot.SessionManagement -> management = snapshot.v1
+                    is StoreSnapshot.Conversation -> conversation = snapshot.v1
+                    else -> Unit
+                }
+                render()
+            }
+        }
+    }
+
+    override fun open(session: SessionRef) {
+        if (scoped == session) return
+        scoped = session
+        _state.value = SessionToolsUiState(session = session)
+        render()
+        scope.launch {
+            controller.dispatch(AppAction.LoadModelCatalog)
+            controller.dispatch(AppAction.ReadSessionModel)
+            controller.dispatch(AppAction.RefreshQueue)
+            render()
+        }
+    }
+
+    override fun refresh() {
+        scope.launch {
+            controller.dispatch(AppAction.LoadModelCatalog)
+            controller.dispatch(AppAction.ReadSessionModel)
+            controller.dispatch(AppAction.RefreshQueue)
+        }
+    }
+
+    override fun selectModel(modelId: String) {
+        val choice = parseChoice(modelId) ?: return
+        operation = ToolsOperationState.InFlight(ToolsOperation.SelectModel)
+        renderOperation()
+        scope.launch {
+            try {
+                controller.dispatch(
+                    AppAction.SelectModel(
+                        provider = choice.provider,
+                        model = choice.model,
+                        effort = choice.effort,
+                    ),
+                )
+                operation = ToolsOperationState.Applied(ToolsOperation.SelectModel)
+            } catch (error: Throwable) {
+                operation = ToolsOperationState.Failed(
+                    ToolsOperation.SelectModel,
+                    failure(error),
+                )
+            }
+            render()
+        }
+    }
+
+    override fun beginEdit(itemId: String) {
+        val item = conversation?.queue?.items?.firstOrNull { it.itemId == itemId } ?: return
+        editingItemId = itemId
+        editDraft = item.text
+        render()
+    }
+
+    override fun updateEditDraft(text: String) {
+        editDraft = text
+        render()
+    }
+
+    override fun saveEdit() {
+        val itemId = editingItemId ?: return
+        val text = editDraft
+        editingItemId = null
+        editDraft = ""
+        mutate(ToolsOperation.EditQueue, itemId, QueueItemAction.EDIT, text)
+    }
+
+    override fun cancelEdit() {
+        editingItemId = null
+        editDraft = ""
+        render()
+    }
+
+    override fun removeItem(itemId: String) {
+        mutate(ToolsOperation.RemoveQueue, itemId, QueueItemAction.REMOVE, null)
+    }
+
+    override fun steerItem(itemId: String) {
+        mutate(ToolsOperation.SteerQueue, itemId, QueueItemAction.PROMOTE, null)
+    }
+
+    override fun close() {
+        scope.cancel()
+    }
+
+    private fun mutate(
+        kind: ToolsOperation,
+        itemId: String,
+        action: QueueItemAction,
+        text: String?,
+    ) {
+        operation = ToolsOperationState.InFlight(kind)
+        renderOperation()
+        scope.launch {
+            try {
+                controller.dispatch(AppAction.QueueAction(itemId, action, text))
+                operation = ToolsOperationState.Applied(kind)
+            } catch (error: Throwable) {
+                operation = ToolsOperationState.Failed(kind, failure(error))
+            }
+            render()
+        }
+    }
+
+    private fun render() {
+        val session = scoped ?: return
+        val snapshot = management ?: return
+        if (snapshot.session?.hostId != session.host.hostId.value ||
+            snapshot.session?.sessionId != session.sessionId.value
+        ) {
+            return
+        }
+        val models = modelsState(snapshot)
+        val queue = queueState(session)
+        _state.value = SessionToolsUiState(
+            session = session,
+            models = models,
+            queue = queue,
+            operation = operation,
+            editingItemId = editingItemId,
+            editDraft = editDraft,
+        )
+    }
+
+    private fun renderOperation() {
+        _state.value = _state.value.copy(operation = operation)
+    }
+
+    private fun modelsState(snapshot: SessionManagementSnapshot): ModelsUiState {
+        if (snapshot.catalogStatus == LoadStatus.LOADING) return ModelsUiState.Loading
+        val error = snapshot.catalogError
+        if (error != null) {
+            return if (error.code.name == "UNSUPPORTED") {
+                ModelsUiState.Unsupported
+            } else {
+                ModelsUiState.Unavailable(failureOf(error))
+            }
+        }
+        val picker = snapshot.picker ?: return ModelsUiState.Loading
+        val choices = picker.choices.map { choice ->
+            ModelInfo(
+                modelId = choiceId(choice.provider, choice.model, choice.effort),
+                displayName = listOfNotNull(choice.modelName, choice.effortName)
+                    .joinToString(" · "),
+                current = choice.isEffective,
+            )
+        }
+        val current = picker.effective?.let { effective ->
+            choiceId(effective.provider, effective.model, effective.effort)
+        }
+        return ModelsUiState.Ready(choices, current, guard = null)
+    }
+
+    private fun queueState(session: SessionRef): QueueUiState {
+        val conversation = conversation ?: return QueueUiState.Loading
+        if (conversation.session?.hostId != session.host.hostId.value ||
+            conversation.session?.sessionId != session.sessionId.value
+        ) {
+            return QueueUiState.Loading
+        }
+        val queue = conversation.queue ?: return QueueUiState.Unsupported
+        return QueueUiState.Ready(
+            queue.items.map { item ->
+                PendingQueueItem(
+                    itemId = item.itemId,
+                    text = item.text,
+                    guard = Guard(item.deliveryId ?: item.itemId),
+                    steerable = item.actions.contains(QueueItemAction.PROMOTE),
+                )
+            },
+        )
+    }
+
+    private data class Choice(val provider: String, val model: String, val effort: String?)
+
+    private fun choiceId(provider: String, model: String, effort: String?): String =
+        listOf(provider, model, effort.orEmpty()).joinToString("|")
+
+    private fun parseChoice(id: String): Choice? {
+        val parts = id.split("|")
+        if (parts.size != 3 || parts[0].isEmpty() || parts[1].isEmpty()) return null
+        return Choice(parts[0], parts[1], parts[2].ifEmpty { null })
+    }
+
+    private fun failure(error: Throwable): CoreFailure =
+        CoreFailure("internal", error.message.orEmpty(), retryable = false)
+
+    private fun failureOf(error: uniffi.WhaleReinAppState.AppError): CoreFailure =
+        CoreFailure(error.code.name.lowercase(), "", retryable = error.retryable)
+}

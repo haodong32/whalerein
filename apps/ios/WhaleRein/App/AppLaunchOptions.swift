@@ -47,6 +47,7 @@ struct LaunchOptions: Sendable {
     var revokedOnOpen = false
     /// End the first watch as soon as it starts, without a remote revocation.
     var watchEndedOnOpen = false
+    var runAfterSend = false
     /// Report the Host connection offline after the watch reset.
     var offlineOnOpen = false
     /// Report a Host protocol major version this client does not support.
@@ -129,6 +130,7 @@ struct LaunchOptions: Sendable {
         self.staging = launch.staging
         self.revokedOnOpen = fixture.revokedOnOpen
         self.watchEndedOnOpen = fixture.watchEndedOnOpen
+        self.runAfterSend = fixture.runAfterSend
         self.offlineOnOpen = fixture.offlineOnOpen
         self.incompatibleProtocol = fixture.incompatibleProtocol
         self.legacyProtocol = fixture.legacyProtocol

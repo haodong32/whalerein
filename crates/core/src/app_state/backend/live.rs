@@ -1,0 +1,1182 @@
+//! Live [`CoreBackend`] implementation over `crate::api::Core`.
+
+use std::path::Path;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use crate::api::{
+    AttachmentReference, Cancellation, CommandHandle, ConnectionSnapshot, Core, CoreError,
+    CoreResult, CreateSessionInput, DeliveryMode, DiagnosticsSnapshot, DownloadOutcome,
+    DownloadProgress, DownloadRequest, ExportManifest, ForkOutcome, HostInfo, ModelCatalog,
+    ObservationInterests, PendingQueue, PendingQueueAction, QuestionAnswer, QuestionBatchInfo,
+    SessionCapabilities, SessionKey, SessionList, SessionModel, SessionSummary, SourceInstance,
+};
+use crate::conversation::ConversationMessage;
+use crate::history::{HistoryPage, HistoryPageRequest};
+use tokio::sync::mpsc;
+
+use super::{
+    AttachmentDescriptor, AttachmentRequest, BoxFuture, CoreBackend, HostMonitorSubscription,
+    RetainedOperation, RetainedOperations, SendFollowResult, SessionSubscription, ShellStatus,
+};
+use crate::app_state::error::AppError;
+use crate::app_state::policy::{operation_status_name, PAIRING_DECISION_TIMEOUT_MS};
+use crate::app_state::snapshot::{
+    CloudAccountProfile, CloudAccountSessionInfo, CloudAuthAttemptInfo, CloudConnectOutcome,
+    CloudDirectoryHostEntry, CloudSnapshot, RecoverySignal,
+};
+
+fn cloud_attempt(value: crate::api::CloudAuthAttempt) -> CloudAuthAttemptInfo {
+    CloudAuthAttemptInfo {
+        url: value.url,
+        attempt_id: value.attempt_id,
+    }
+}
+
+fn cloud_account(value: crate::api::SignedInAccount) -> CloudAccountProfile {
+    CloudAccountProfile {
+        account_id: value.account.id,
+        email: value.account.email,
+        issuer: value.account.issuer,
+        subject: value.account.subject,
+        workspace_id: value.workspace.id,
+    }
+}
+
+fn cloud_session(value: crate::api::AccountSessionInfo) -> CloudAccountSessionInfo {
+    CloudAccountSessionInfo {
+        session_id: value.session_id,
+        instance_id: value.instance_id,
+        expires_at: value.expires_at,
+        state: value.state.as_str().to_owned(),
+    }
+}
+
+fn cloud_directory_host(value: crate::api::AccountHost) -> CloudDirectoryHostEntry {
+    CloudDirectoryHostEntry {
+        host_id: value.host_id,
+        display_name: value.display_name,
+        agent_count: value.agent_count,
+        connected_clients: value.connected_clients,
+        summary_observed_at_unix_ms: value.summary_observed_at_unix_ms,
+        summary_stale: value.summary_stale,
+        enrolled: value.enrolled,
+        online: value.online,
+        presence: value.presence,
+        observation: value.observation,
+        enrollment_state: value.enrollment_state,
+        pairing_eligible: value.pairing_eligible,
+        device_access: value.device_access,
+    }
+}
+
+fn cloud_connect(value: crate::api::PairingOutcome) -> CloudConnectOutcome {
+    CloudConnectOutcome {
+        operation_id: value.operation_id,
+        host_id: value.host_id,
+        device_id: value.device_id,
+        fingerprint: value.fingerprint,
+    }
+}
+
+/// Backend that drives the real Core instance.
+#[derive(Clone)]
+pub struct LiveCoreBackend {
+    core: Arc<Core>,
+    monitor: Arc<Mutex<Option<tokio::task::JoinHandle<()>>>>,
+    monitored: Arc<Mutex<Vec<String>>>,
+}
+
+impl LiveCoreBackend {
+    pub fn new(core: Arc<Core>) -> Self {
+        Self {
+            core,
+            monitor: Arc::new(Mutex::new(None)),
+            monitored: Arc::new(Mutex::new(Vec::new())),
+        }
+    }
+
+    pub fn core(&self) -> &Arc<Core> {
+        &self.core
+    }
+}
+
+fn recovery_signals(core: &Core) -> Vec<RecoverySignal> {
+    let mut signals = Vec::new();
+    if let Ok(pending) = core.pending_commands() {
+        if !pending.is_empty() {
+            signals.push(RecoverySignal::PendingCommands {
+                count: pending.len().try_into().unwrap_or(u32::MAX),
+            });
+        }
+    }
+    if let Ok(Some(reason)) = core.cache_recovery_reason() {
+        signals.push(RecoverySignal::CacheRebuild { reason });
+    }
+    if core.authorization_verification_pending().unwrap_or(false) {
+        signals.push(RecoverySignal::AuthorizationVerificationPending);
+    }
+    if core
+        .revocation_cleanup_requires_inspection()
+        .unwrap_or(false)
+    {
+        signals.push(RecoverySignal::RevocationInspection);
+    }
+    if core
+        .revoked_identity_retention_unverified()
+        .unwrap_or(false)
+    {
+        signals.push(RecoverySignal::RevokedRetentionUnverified);
+    }
+    signals
+}
+
+impl CoreBackend for LiveCoreBackend {
+    fn load_shell(&self) -> BoxFuture<'_, CoreResult<ShellStatus>> {
+        Box::pin(async move {
+            let paired = self.core.is_paired();
+            let signed_in = self
+                .core
+                .current_cloud_session_id()
+                .ok()
+                .flatten()
+                .is_some();
+            let hosts: Vec<HostInfo> = if paired {
+                self.core.hosts().await.unwrap_or_default()
+            } else {
+                Vec::new()
+            };
+            let status = self.core.status().await.ok();
+            let connections = hosts
+                .iter()
+                .filter_map(|host| self.core.connection_snapshot(&host.host_id))
+                .collect();
+            let default_host = status
+                .as_ref()
+                .and_then(|status| status.default_host.clone());
+            let service = status
+                .as_ref()
+                .map(|status| match status.service {
+                    crate::api::ClientService::WhaleReinCloud => "whalerein_cloud",
+                    crate::api::ClientService::Standalone => "standalone",
+                })
+                .unwrap_or("standalone")
+                .to_owned();
+            let account_state = status
+                .as_ref()
+                .map(|status| match status.account_state {
+                    crate::api::AccountState::NotApplicable => "not_applicable",
+                    crate::api::AccountState::SignedIn => "signed_in",
+                    crate::api::AccountState::SignedOut => "signed_out",
+                })
+                .unwrap_or("signed_out")
+                .to_owned();
+            let device_access = status
+                .as_ref()
+                .map(|status| match status.device_access {
+                    crate::api::DeviceAccess::Unpaired => "unpaired",
+                    crate::api::DeviceAccess::Ready => "ready",
+                    crate::api::DeviceAccess::RevocationPending => "revocation_pending",
+                    crate::api::DeviceAccess::Revoked => "revoked",
+                    crate::api::DeviceAccess::Unavailable => "unavailable",
+                    crate::api::DeviceAccess::SignInRequired => "sign_in_required",
+                })
+                .unwrap_or("unavailable")
+                .to_owned();
+            let mut cloud = CloudSnapshot::default();
+            if let Ok(Some(account)) = self.core.account_status() {
+                cloud.account = Some(cloud_account(account));
+            }
+            cloud.logout_pending = self.core.account_logout_pending().unwrap_or(false);
+            cloud.current_session_id = self.core.current_cloud_session_id().ok().flatten();
+            Ok(ShellStatus {
+                paired,
+                signed_in,
+                hosts,
+                recovery: recovery_signals(&self.core),
+                default_host,
+                connections,
+                service,
+                config_path: status
+                    .as_ref()
+                    .map(|status| status.config.to_string_lossy().into_owned())
+                    .unwrap_or_default(),
+                data_dir: status
+                    .as_ref()
+                    .map(|status| status.data_dir.to_string_lossy().into_owned())
+                    .unwrap_or_default(),
+                testing_environment: status
+                    .as_ref()
+                    .and_then(|status| status.testing_environment.map(str::to_owned)),
+                instance_id: status
+                    .as_ref()
+                    .and_then(|status| status.instance_id.clone()),
+                account_state,
+                remote_signout_pending: status
+                    .as_ref()
+                    .is_some_and(|status| status.remote_signout_pending),
+                device_access,
+                cloud,
+            })
+        })
+    }
+
+    fn connect_host(&self, host_id: &str) -> BoxFuture<'_, CoreResult<ConnectionSnapshot>> {
+        let host_id = host_id.to_owned();
+        Box::pin(async move { self.core.connect_host(&host_id).await })
+    }
+
+    fn disconnect_host(&self, host_id: &str) {
+        self.core.disconnect_host(host_id);
+    }
+
+    fn start_host_monitor(
+        &self,
+        host_ids: Vec<String>,
+    ) -> BoxFuture<'_, CoreResult<HostMonitorSubscription>> {
+        let core = (*self.core).clone();
+        let monitor = Arc::clone(&self.monitor);
+        let monitored = Arc::clone(&self.monitored);
+        let mut hosts = Vec::new();
+        for host_id in host_ids {
+            if !host_id.is_empty() && !hosts.contains(&host_id) {
+                hosts.push(host_id);
+            }
+        }
+        Box::pin(async move {
+            if let Some(task) = monitor.lock().expect("host monitor").take() {
+                task.abort();
+            }
+            for host_id in std::mem::take(&mut *monitored.lock().expect("monitored hosts")) {
+                core.disconnect_host(&host_id);
+            }
+            let (sender, changes) = mpsc::channel(64);
+            if hosts.is_empty() {
+                return Ok(HostMonitorSubscription { changes });
+            }
+            *monitored.lock().expect("monitored hosts") = hosts.clone();
+            let scope = hosts.clone();
+            let mut events = core.subscribe_connections();
+            let task = tokio::spawn(async move {
+                for host_id in &scope {
+                    let core = core.clone();
+                    let host_id = host_id.clone();
+                    tokio::spawn(async move {
+                        // A failed probe is reported through the snapshot
+                        // stream; it must not end the monitor.
+                        let _ = core.connect_host(&host_id).await;
+                    });
+                }
+                loop {
+                    match events.recv().await {
+                        Ok(snapshot) if scope.contains(&snapshot.host_id) => {
+                            if sender.send(snapshot).await.is_err() {
+                                return;
+                            }
+                        }
+                        Ok(_) => {}
+                        Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {}
+                        Err(tokio::sync::broadcast::error::RecvError::Closed) => return,
+                    }
+                }
+            });
+            *monitor.lock().expect("host monitor") = Some(task);
+            Ok(HostMonitorSubscription { changes })
+        })
+    }
+
+    fn stop_host_monitor(&self) -> BoxFuture<'_, CoreResult<()>> {
+        let core = (*self.core).clone();
+        Box::pin(async move {
+            if let Some(task) = self.monitor.lock().expect("host monitor").take() {
+                task.abort();
+            }
+            for host_id in std::mem::take(&mut *self.monitored.lock().expect("monitored hosts")) {
+                core.disconnect_host(&host_id);
+            }
+            Ok(())
+        })
+    }
+
+    fn load_sessions(&self, host_id: &str) -> BoxFuture<'_, CoreResult<SessionList>> {
+        let host_id = host_id.to_owned();
+        Box::pin(async move { self.core.sessions(&host_id).await })
+    }
+
+    fn load_session_capabilities(
+        &self,
+        key: &SessionKey,
+    ) -> BoxFuture<'_, CoreResult<Option<SessionCapabilities>>> {
+        let key = key.clone();
+        Box::pin(async move {
+            let list = self.core.sessions(&key.host_id).await?;
+            Ok(list
+                .sessions
+                .into_iter()
+                .find(|session| session.session_id == key.session_id)
+                .and_then(|session| session.source_capabilities))
+        })
+    }
+
+    fn load_model_catalog(&self, key: &SessionKey) -> BoxFuture<'_, CoreResult<ModelCatalog>> {
+        let key = key.clone();
+        Box::pin(async move { self.core.list_session_models(&key).await })
+    }
+
+    fn load_session_details(&self, key: &SessionKey) -> BoxFuture<'_, CoreResult<SessionSummary>> {
+        let key = key.clone();
+        Box::pin(async move { self.core.get_session(&key).await })
+    }
+
+    fn load_session_agents(&self, host_id: &str) -> BoxFuture<'_, CoreResult<Vec<SourceInstance>>> {
+        let host_id = host_id.to_owned();
+        Box::pin(async move {
+            let catalog = self.core.list_sources(&host_id).await?;
+            Ok(catalog.instances)
+        })
+    }
+
+    fn load_session_create_agents(
+        &self,
+        host_id: &str,
+    ) -> BoxFuture<'_, CoreResult<Vec<SourceInstance>>> {
+        let host_id = host_id.to_owned();
+        Box::pin(async move { self.core.session_create_agents(&host_id).await })
+    }
+
+    fn session_create_supported(&self, host_id: &str) -> BoxFuture<'_, CoreResult<bool>> {
+        let host_id = host_id.to_owned();
+        Box::pin(async move { self.core.session_create_supported(&host_id).await })
+    }
+
+    fn load_host_model_catalog(
+        &self,
+        host_id: &str,
+        instance_id: Option<&str>,
+    ) -> BoxFuture<'_, CoreResult<ModelCatalog>> {
+        let host_id = host_id.to_owned();
+        let instance_id = instance_id.map(str::to_owned);
+        Box::pin(async move {
+            self.core
+                .list_models_in(&host_id, instance_id.as_deref())
+                .await
+        })
+    }
+
+    fn load_session_model_catalog(
+        &self,
+        key: &SessionKey,
+    ) -> BoxFuture<'_, CoreResult<ModelCatalog>> {
+        let key = key.clone();
+        Box::pin(async move { self.core.list_session_models(&key).await })
+    }
+
+    fn read_session_model(&self, key: &SessionKey) -> BoxFuture<'_, CoreResult<SessionModel>> {
+        let key = key.clone();
+        Box::pin(async move { self.core.read_session_model(&key).await })
+    }
+
+    fn select_session_model(
+        &self,
+        key: &SessionKey,
+        provider: &str,
+        model: &str,
+        effort: Option<&str>,
+    ) -> BoxFuture<'_, CoreResult<CommandHandle>> {
+        let key = key.clone();
+        let provider = provider.to_owned();
+        let model = model.to_owned();
+        let effort = effort.map(str::to_owned);
+        Box::pin(async move {
+            self.core
+                .select_session_model(&key, &provider, &model, effort.as_deref())
+                .await
+        })
+    }
+
+    fn create_session(
+        &self,
+        host_id: &str,
+        input: CreateSessionInput,
+        instance_id: Option<&str>,
+    ) -> BoxFuture<'_, CoreResult<CommandHandle>> {
+        let host_id = host_id.to_owned();
+        let instance_id = instance_id.map(str::to_owned);
+        Box::pin(async move {
+            self.core
+                .create_session_in(&host_id, input, instance_id.as_deref())
+                .await
+        })
+    }
+
+    fn fork_session(&self, key: &SessionKey) -> BoxFuture<'_, CoreResult<ForkOutcome>> {
+        let key = key.clone();
+        Box::pin(async move { self.core.fork_session_outcome(&key).await })
+    }
+
+    fn load_history(
+        &self,
+        key: &SessionKey,
+        continuation: Option<String>,
+    ) -> BoxFuture<'_, CoreResult<HistoryPage>> {
+        let key = key.clone();
+        Box::pin(async move {
+            let mut request = HistoryPageRequest::new(key);
+            if let Some(continuation) = continuation {
+                request = request.continuation(continuation.parse()?);
+            }
+            self.core.history_page(&request).await
+        })
+    }
+
+    fn load_cached_history(
+        &self,
+        key: &SessionKey,
+    ) -> BoxFuture<'_, CoreResult<Option<Vec<ConversationMessage>>>> {
+        let key = key.clone();
+        Box::pin(async move { self.core.cached_messages(&key).map(Some) })
+    }
+
+    fn recover_send(
+        &self,
+        _key: &SessionKey,
+        operation_id: &str,
+    ) -> BoxFuture<'_, CoreResult<Option<SendFollowResult>>> {
+        self.recover_retained_send(operation_id, true)
+    }
+
+    fn recover_retained_send(
+        &self,
+        operation_id: &str,
+        follow: bool,
+    ) -> BoxFuture<'_, CoreResult<Option<SendFollowResult>>> {
+        let operation_id = operation_id.to_owned();
+        Box::pin(async move {
+            let operation = self.core.recover_send_operation(&operation_id).await?;
+            let session = operation.target.clone();
+            let receipt = operation.receipt.clone();
+            if !follow {
+                return Ok(Some(SendFollowResult {
+                    operation_id,
+                    session,
+                    reply: None,
+                    receipt,
+                    message: None,
+                    read_error: None,
+                }));
+            }
+            let followed = self
+                .core
+                .follow_send_operation_with_content(operation, std::time::Duration::from_secs(30))
+                .await?;
+            Ok(Some(SendFollowResult {
+                operation_id,
+                session,
+                reply: Some(followed.reply),
+                receipt,
+                message: followed.message,
+                read_error: followed.read_error.map(AppError::from),
+            }))
+        })
+    }
+
+    fn read_history_message(
+        &self,
+        reference: &crate::history::MessageReference,
+    ) -> BoxFuture<'_, CoreResult<ConversationMessage>> {
+        let reference = reference.clone();
+        Box::pin(async move { self.core.history_message(&reference).await })
+    }
+
+    fn load_cached_message_count(&self, key: &SessionKey) -> BoxFuture<'_, CoreResult<u32>> {
+        let key = key.clone();
+        Box::pin(async move {
+            let messages = self.core.cached_messages(&key)?;
+            Ok(u32::try_from(messages.len()).unwrap_or(u32::MAX))
+        })
+    }
+
+    fn send_message(
+        &self,
+        key: &SessionKey,
+        text: &str,
+        delivery: DeliveryMode,
+    ) -> BoxFuture<'_, CoreResult<CommandHandle>> {
+        let key = key.clone();
+        let text = text.to_owned();
+        Box::pin(async move {
+            let operation_id = Core::new_command_id();
+            let operation = self
+                .core
+                .submit_message_operation(&operation_id, &key, &text, delivery)
+                .await?;
+            operation.receipt.ok_or(CoreError::UnknownResult)
+        })
+    }
+
+    fn load_queue(&self, key: &SessionKey) -> BoxFuture<'_, CoreResult<PendingQueue>> {
+        let key = key.clone();
+        Box::pin(async move { self.core.pending_queue(&key).await })
+    }
+
+    fn mutate_queue(
+        &self,
+        key: &SessionKey,
+        item_id: &str,
+        action: PendingQueueAction,
+        text: &str,
+    ) -> BoxFuture<'_, CoreResult<CommandHandle>> {
+        let key = key.clone();
+        let item_id = item_id.to_owned();
+        let text = text.to_owned();
+        Box::pin(async move {
+            self.core
+                .update_pending_queue(&key, &item_id, action, &text)
+                .await
+        })
+    }
+
+    fn interrupt(&self, key: &SessionKey) -> BoxFuture<'_, CoreResult<CommandHandle>> {
+        let key = key.clone();
+        Box::pin(async move { self.core.interrupt(&key).await })
+    }
+
+    fn wait_for_quiescence(
+        &self,
+        key: &SessionKey,
+        timeout_ms: u64,
+    ) -> BoxFuture<'_, CoreResult<crate::api::WaitObservation>> {
+        let key = key.clone();
+        Box::pin(async move { self.core.wait_session(&key, timeout_ms).await })
+    }
+
+    fn resolve_approval(
+        &self,
+        host_id: &str,
+        approval_id: &str,
+        approve: bool,
+        digest: &[u8],
+        version: i64,
+    ) -> BoxFuture<'_, CoreResult<CommandHandle>> {
+        let host_id = host_id.to_owned();
+        let approval_id = approval_id.to_owned();
+        let digest = digest.to_vec();
+        Box::pin(async move {
+            if approve {
+                self.core
+                    .approve(&host_id, &approval_id, &digest, version)
+                    .await
+            } else {
+                self.core
+                    .reject(&host_id, &approval_id, &digest, version)
+                    .await
+            }
+        })
+    }
+
+    fn answer_questions(
+        &self,
+        key: &SessionKey,
+        batch: &QuestionBatchInfo,
+        answers: Vec<QuestionAnswer>,
+    ) -> BoxFuture<'_, CoreResult<CommandHandle>> {
+        let key = key.clone();
+        let batch = batch.clone();
+        Box::pin(async move { self.core.answer_question(&key, &batch, answers).await })
+    }
+
+    fn observe(
+        &self,
+        key: &SessionKey,
+        interests: ObservationInterests,
+    ) -> BoxFuture<'_, CoreResult<SessionSubscription>> {
+        let core = (*self.core).clone();
+        let key = key.clone();
+        Box::pin(async move {
+            let mut observation = core
+                .observe_session(&key, interests, Cancellation::new())
+                .await?;
+            let (sender, events) = mpsc::channel(256);
+            tokio::spawn(async move {
+                while let Some(event) = observation.next_event().await {
+                    if sender.send(event).await.is_err() {
+                        break;
+                    }
+                }
+                observation.close().await;
+            });
+            Ok(SessionSubscription { events })
+        })
+    }
+
+    fn load_draft(&self, key: &SessionKey) -> BoxFuture<'_, CoreResult<Option<String>>> {
+        let key = key.clone();
+        Box::pin(async move { self.core.load_draft(&key.host_id, &key.session_id) })
+    }
+
+    fn save_draft(&self, key: &SessionKey, text: &str) -> BoxFuture<'_, CoreResult<()>> {
+        let key = key.clone();
+        let text = text.to_owned();
+        Box::pin(async move { self.core.save_draft(&key.host_id, &key.session_id, &text) })
+    }
+
+    fn clear_draft(&self, key: &SessionKey) -> BoxFuture<'_, CoreResult<()>> {
+        let key = key.clone();
+        Box::pin(async move { self.core.clear_draft(&key.host_id, &key.session_id) })
+    }
+
+    fn forget_device(&self) -> BoxFuture<'_, CoreResult<()>> {
+        Box::pin(async move { self.core.forget_device() })
+    }
+
+    fn forget_local_device(&self) -> BoxFuture<'_, CoreResult<()>> {
+        Box::pin(async move { self.core.forget_local_device() })
+    }
+
+    fn revoke_device(&self) -> BoxFuture<'_, CoreResult<()>> {
+        Box::pin(async move { self.core.revoke().await.map(|_| ()) })
+    }
+
+    fn revoke_cloud_host(&self, host_id: &str) -> BoxFuture<'_, CoreResult<String>> {
+        let host_id = host_id.to_owned();
+        Box::pin(async move {
+            let outcome = self.core.revoke_cloud(&host_id).await?;
+            Ok(match outcome.state {
+                crate::api::CloudRevocationState::Revoked => "revoked",
+                crate::api::CloudRevocationState::RevocationPending => "revocation_pending",
+            }
+            .to_owned())
+        })
+    }
+
+    fn cloud_auth_start(&self) -> BoxFuture<'_, CoreResult<CloudAuthAttemptInfo>> {
+        Box::pin(async move { self.core.cloud_auth_start().await.map(cloud_attempt) })
+    }
+
+    fn cloud_auth_start_android(
+        &self,
+        environment: &str,
+    ) -> BoxFuture<'_, CoreResult<CloudAuthAttemptInfo>> {
+        let environment = environment.to_owned();
+        Box::pin(async move {
+            let _ = environment;
+            self.core
+                .cloud_auth_start_android()
+                .await
+                .map(cloud_attempt)
+        })
+    }
+
+    fn cloud_auth_recover(&self) -> BoxFuture<'_, CoreResult<CloudAccountProfile>> {
+        Box::pin(async move { self.core.cloud_auth_recover().await.map(cloud_account) })
+    }
+
+    fn cloud_auth_complete(
+        &self,
+        callback_url: &str,
+    ) -> BoxFuture<'_, CoreResult<CloudAccountProfile>> {
+        let callback_url = callback_url.to_owned();
+        Box::pin(async move {
+            self.core
+                .cloud_auth_complete(&callback_url)
+                .await
+                .map(cloud_account)
+        })
+    }
+
+    fn cloud_auth_cancel(&self) -> BoxFuture<'_, CoreResult<()>> {
+        Box::pin(async move { self.core.cloud_auth_cancel().await })
+    }
+
+    fn refresh_cloud_account(&self) -> BoxFuture<'_, CoreResult<CloudAccountProfile>> {
+        Box::pin(async move { self.core.refresh_account_status().await.map(cloud_account) })
+    }
+
+    fn cloud_sign_out(&self) -> BoxFuture<'_, CoreResult<bool>> {
+        Box::pin(async move { self.core.logout().await })
+    }
+
+    fn cloud_account_sessions(&self) -> BoxFuture<'_, CoreResult<Vec<CloudAccountSessionInfo>>> {
+        Box::pin(async move {
+            let sessions = self.core.cloud_account_sessions().await?;
+            Ok(sessions.into_iter().map(cloud_session).collect())
+        })
+    }
+
+    fn cloud_revoke_session(&self, session_id: &str) -> BoxFuture<'_, CoreResult<String>> {
+        let session_id = session_id.to_owned();
+        Box::pin(async move {
+            Ok(self
+                .core
+                .revoke_cloud_account_session(&session_id)
+                .await?
+                .as_str()
+                .to_owned())
+        })
+    }
+
+    fn cloud_revoke_all_sessions(&self) -> BoxFuture<'_, CoreResult<String>> {
+        Box::pin(async move {
+            Ok(self
+                .core
+                .revoke_all_cloud_account_sessions()
+                .await?
+                .as_str()
+                .to_owned())
+        })
+    }
+
+    fn cloud_directory(&self) -> BoxFuture<'_, CoreResult<Vec<CloudDirectoryHostEntry>>> {
+        Box::pin(async move {
+            let hosts = self.core.account_hosts().await?;
+            Ok(hosts.into_iter().map(cloud_directory_host).collect())
+        })
+    }
+
+    fn connect_cloud(&self, host_id: &str) -> BoxFuture<'_, CoreResult<CloudConnectOutcome>> {
+        let host_id = host_id.to_owned();
+        Box::pin(async move { self.core.connect_cloud(&host_id).await.map(cloud_connect) })
+    }
+
+    fn select_default_host(&self, host_id: &str) -> BoxFuture<'_, CoreResult<()>> {
+        let host_id = host_id.to_owned();
+        Box::pin(async move { self.core.select_default_host(&host_id).await })
+    }
+
+    fn load_diagnostics(&self) -> BoxFuture<'_, CoreResult<DiagnosticsSnapshot>> {
+        Box::pin(async move { self.core.diagnostics_snapshot() })
+    }
+
+    fn refresh_diagnostics(&self) -> BoxFuture<'_, CoreResult<DiagnosticsSnapshot>> {
+        Box::pin(async move { self.core.refresh_diagnostics() })
+    }
+
+    fn clear_diagnostics(&self) -> BoxFuture<'_, CoreResult<()>> {
+        Box::pin(async move { self.core.clear_diagnostics() })
+    }
+
+    fn export_diagnostics(&self, path: &str) -> BoxFuture<'_, CoreResult<ExportManifest>> {
+        let path = path.to_owned();
+        Box::pin(async move { self.core.export_diagnostics(Path::new(&path)) })
+    }
+
+    fn download_attachment(
+        &self,
+        request: AttachmentRequest,
+        progress: mpsc::UnboundedSender<DownloadProgress>,
+        cancellation: Cancellation,
+    ) -> BoxFuture<'_, CoreResult<DownloadOutcome>> {
+        let core = (*self.core).clone();
+        Box::pin(async move {
+            let mut download = DownloadRequest::new(
+                AttachmentReference::new(request.key, request.reference),
+                request.destination,
+            );
+            if let Some(name) = request.file_name {
+                download = download.file_name(name);
+            }
+            if request.overwrite {
+                download = download.overwrite(true);
+            }
+            core.download_attachment(download, &cancellation, move |update| {
+                let _ = progress.send(update);
+            })
+            .await
+        })
+    }
+
+    fn describe_attachment(
+        &self,
+        key: &SessionKey,
+        reference: &str,
+    ) -> BoxFuture<'_, CoreResult<AttachmentDescriptor>> {
+        let core = (*self.core).clone();
+        let reference = AttachmentReference::new(key.clone(), reference);
+        Box::pin(async move {
+            let descriptor = core.attachment_metadata(&reference).await?;
+            Ok(AttachmentDescriptor {
+                name: descriptor.name,
+                media_type: descriptor.media_type,
+                size: descriptor.size,
+                available: descriptor.available,
+            })
+        })
+    }
+
+    fn load_retained_operations(&self) -> BoxFuture<'_, CoreResult<RetainedOperations>> {
+        Box::pin(async move {
+            let retained = self
+                .core
+                .send_operations()?
+                .into_iter()
+                .map(|operation| RetainedOperation {
+                    operation_id: operation.operation_id,
+                    kind: "send".to_owned(),
+                    host_id: Some(operation.target.host_id),
+                    session_id: Some(operation.target.session_id),
+                    status: operation
+                        .receipt
+                        .as_ref()
+                        .map(|receipt| operation_status_name(receipt.status))
+                        .unwrap_or("submitted")
+                        .to_owned(),
+                    receipt: operation.receipt,
+                })
+                .collect();
+            let mut pending: Vec<RetainedOperation> = Vec::new();
+            if let Some((operation_id, host_id)) = self.core.pending_standalone_pairing()? {
+                pending.push(RetainedOperation {
+                    operation_id,
+                    kind: "pairing".to_owned(),
+                    host_id: Some(host_id),
+                    session_id: None,
+                    status: "submitted".to_owned(),
+                    receipt: None,
+                });
+            }
+            for command in self.core.pending_commands()? {
+                pending.push(RetainedOperation {
+                    operation_id: command.request_id.clone(),
+                    kind: "control".to_owned(),
+                    host_id: Some(command.host_id),
+                    session_id: None,
+                    status: operation_status_name(command.status).to_owned(),
+                    receipt: Some(CommandHandle {
+                        request_id: command.request_id,
+                        command_id: command.command_id,
+                        status: command.status,
+                        message_id: None,
+                        delivery_id: None,
+                        model_selection: None,
+                        lifecycle_receipt: None,
+                        question_receipt: None,
+                    }),
+                });
+            }
+            pending.sort_by(|left, right| left.operation_id.cmp(&right.operation_id));
+            Ok(RetainedOperations { retained, pending })
+        })
+    }
+
+    fn recover_pending_command(
+        &self,
+        operation_id: &str,
+    ) -> BoxFuture<'_, CoreResult<RetainedOperation>> {
+        let operation_id = operation_id.to_owned();
+        Box::pin(async move {
+            if self.core.has_standalone_pairing_operation(&operation_id)? {
+                let outcome = self.core.recover_standalone_pairing(&operation_id).await?;
+                return Ok(RetainedOperation {
+                    operation_id,
+                    kind: "pairing".to_owned(),
+                    host_id: Some(outcome.host_id),
+                    session_id: None,
+                    status: "confirmed".to_owned(),
+                    receipt: None,
+                });
+            }
+            let host_id = self
+                .core
+                .pending_commands()?
+                .into_iter()
+                .find(|command| command.request_id == operation_id)
+                .map(|command| command.host_id);
+            let handle = self.core.recover_pending_command(&operation_id).await?;
+            Ok(RetainedOperation {
+                operation_id,
+                kind: "control".to_owned(),
+                host_id,
+                session_id: None,
+                status: operation_status_name(handle.status).to_owned(),
+                receipt: Some(handle),
+            })
+        })
+    }
+
+    fn pair_standalone(
+        &self,
+        invitation: &str,
+        prompt: mpsc::UnboundedSender<crate::api::PairingPrompt>,
+        mut decision: mpsc::UnboundedReceiver<crate::api::PairingDecision>,
+    ) -> BoxFuture<'_, CoreResult<crate::api::PairingOutcome>> {
+        let core = Arc::clone(&self.core);
+        let invitation = invitation.to_owned();
+        Box::pin(async move {
+            // Core's decision callback is synchronous, so the attempt runs on
+            // its own thread and runtime: the callback can block for the
+            // decision without occupying a shared worker, and the app-state
+            // dispatch path never waits on it.
+            let (decisions, pending) = std::sync::mpsc::channel();
+            let forwarder = tokio::spawn(async move {
+                while let Some(decision) = decision.recv().await {
+                    if decisions.send(decision).is_err() {
+                        break;
+                    }
+                }
+            });
+            let (cancel, cancelled) = tokio::sync::oneshot::channel::<()>();
+            let (sender, receiver) = tokio::sync::oneshot::channel();
+            std::thread::Builder::new()
+                .name("whalerein-pairing".to_owned())
+                .spawn(move || {
+                    let result = match tokio::runtime::Builder::new_current_thread()
+                        .enable_all()
+                        .build()
+                    {
+                        Ok(runtime) => runtime.block_on(async move {
+                            let mut cancelled = cancelled;
+                            tokio::select! {
+                                biased;
+                                _ = &mut cancelled => Err(CoreError::Cancelled),
+                                result = core.connect_standalone(&invitation, move |value| {
+                                    let _ = prompt.send(value.clone());
+                                    pending
+                                        .recv_timeout(Duration::from_millis(
+                                            PAIRING_DECISION_TIMEOUT_MS,
+                                        ))
+                                        .unwrap_or_else(|_| {
+                                            crate::api::PairingDecision::reject()
+                                        })
+                                }) => result,
+                            }
+                        }),
+                        Err(_) => Err(CoreError::Internal("pairing runtime unavailable".into())),
+                    };
+                    let _ = sender.send(result);
+                })
+                .map_err(|_| CoreError::Internal("pairing thread unavailable".into()))?;
+            // Holding the sender cancels the Core attempt if this future is
+            // dropped, for example when the controller aborts a pairing.
+            let result = receiver
+                .await
+                .map_err(|_| CoreError::Internal("pairing thread stopped".into()));
+            drop(cancel);
+            forwarder.abort();
+            result?
+        })
+    }
+}
+
+/// Construct a backend from an already-open Core instance.
+pub fn live_backend(core: Arc<Core>) -> Arc<dyn CoreBackend> {
+    Arc::new(LiveCoreBackend::new(core))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::api::{
+        ClientConfig, ClientService, MemorySecretStore, ObservationInterests, QuestionAnswer,
+        QuestionBatchInfo,
+    };
+
+    fn fixture() -> (tempfile::TempDir, LiveCoreBackend, SessionKey) {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let data_dir = dir.path().join("state");
+        std::fs::create_dir_all(&data_dir).expect("data dir");
+        let config_path = dir.path().join("client.toml");
+        let config = ClientConfig::new(ClientService::Standalone, &data_dir);
+        Core::write_config(&config_path, &config).expect("config");
+        let core = Core::open(&config_path, Arc::new(MemorySecretStore::new())).expect("core");
+        let key = SessionKey {
+            host_id: "host-1".to_owned(),
+            session_id: "session-1".to_owned(),
+        };
+        (dir, LiveCoreBackend::new(Arc::new(core)), key)
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn pairing_prompt_and_decision_cross_the_live_backend() {
+        use crate::api::test_support::FakeAccess;
+        use crate::api::PairingDecision;
+
+        let access = FakeAccess::start().await;
+        let invitation = access.pairing_uri();
+        let fingerprint = access.fingerprint();
+        let (_dir, backend, _key) = fixture();
+        let shell_reader = backend.clone();
+        let (prompts, mut prompt) = mpsc::unbounded_channel();
+        let (decisions, decision) = mpsc::unbounded_channel();
+        let attempt = tokio::spawn(async move {
+            backend
+                .pair_standalone(&invitation, prompts, decision)
+                .await
+        });
+        let reached = prompt.recv().await.expect("prompt");
+        assert_eq!(reached.fingerprint, fingerprint);
+        assert!(!reached.fingerprint_display.is_empty());
+        decisions
+            .send(PairingDecision::expect(fingerprint))
+            .expect("decision");
+        let outcome = attempt.await.expect("attempt").expect("outcome");
+        assert_eq!(outcome.host_id, reached.host_id);
+        // The paired Host is now visible through the same backend.
+        let shell = shell_reader.load_shell().await.expect("shell");
+        assert_eq!(shell.hosts.len(), 1);
+        assert_eq!(shell.hosts[0].host_id, reached.host_id);
+    }
+
+    #[tokio::test]
+    async fn an_unpaired_core_reports_every_operation_without_a_network_round_trip() {
+        let (dir, backend, key) = fixture();
+        let shell = backend.load_shell().await.expect("shell");
+        assert!(!shell.paired);
+        assert!(!shell.signed_in);
+        assert!(shell.hosts.is_empty());
+
+        assert!(backend.connect_host("host-1").await.is_err());
+        backend.disconnect_host("host-1");
+        assert!(backend.load_sessions("host-1").await.is_err());
+        assert!(backend.load_session_capabilities(&key).await.is_err());
+        assert!(backend.load_model_catalog(&key).await.is_err());
+        assert!(backend.read_session_model(&key).await.is_err());
+        assert!(backend
+            .select_session_model(&key, "openai", "gpt", Some("high"))
+            .await
+            .is_err());
+        assert!(backend
+            .create_session("host-1", CreateSessionInput::default(), None)
+            .await
+            .is_err());
+        assert!(backend.fork_session(&key).await.is_err());
+        assert!(backend.load_history(&key, None).await.is_err());
+        assert!(backend
+            .send_message(&key, "hello", DeliveryMode::EnqueueAfterRun)
+            .await
+            .is_err());
+        assert!(backend.load_queue(&key).await.is_err());
+        assert!(backend
+            .mutate_queue(&key, "item-1", PendingQueueAction::Remove, "")
+            .await
+            .is_err());
+        assert!(backend.interrupt(&key).await.is_err());
+        assert!(backend
+            .resolve_approval("host-1", "approval-1", true, &[0; 32], 1)
+            .await
+            .is_err());
+        let batch = QuestionBatchInfo {
+            session_id: key.session_id.clone(),
+            batch_id: "batch-1".to_owned(),
+            source_epoch: "epoch".to_owned(),
+            version: 1,
+            digest: vec![0; 32],
+            phase: "QUESTION_OPEN".to_owned(),
+            questions: Vec::new(),
+            answerable: true,
+            content_unavailable: false,
+        };
+        assert!(backend
+            .answer_questions(&key, &batch, Vec::<QuestionAnswer>::new())
+            .await
+            .is_err());
+        assert!(backend
+            .observe(&key, ObservationInterests::both())
+            .await
+            .is_err());
+        assert!(backend.cloud_auth_start().await.is_err());
+        assert!(backend
+            .cloud_auth_start_android("production")
+            .await
+            .is_err());
+        assert!(backend.cloud_auth_recover().await.is_err());
+        assert!(backend
+            .cloud_auth_complete("whalerein://auth/callback")
+            .await
+            .is_err());
+        assert!(backend.cloud_auth_cancel().await.is_err());
+        assert!(backend.refresh_cloud_account().await.is_err());
+        assert!(backend.cloud_sign_out().await.is_err());
+        assert!(backend.cloud_account_sessions().await.is_err());
+        assert!(backend.cloud_revoke_session("session-1").await.is_err());
+        assert!(backend.cloud_revoke_all_sessions().await.is_err());
+        assert!(backend.cloud_directory().await.is_err());
+        assert!(backend.connect_cloud("host-1").await.is_err());
+
+        let capture = backend.load_diagnostics().await.expect("diagnostics");
+        assert!(!capture.capture_id.is_empty());
+        let target = dir.path().join("report.json");
+        let _ = backend
+            .export_diagnostics(target.to_str().expect("path"))
+            .await;
+
+        let (progress, mut received) = mpsc::unbounded_channel();
+        let request = AttachmentRequest {
+            key: key.clone(),
+            reference: "ref-1".to_owned(),
+            destination: dir.path().to_string_lossy().into_owned(),
+            file_name: Some("file.bin".to_owned()),
+            overwrite: true,
+        };
+        assert!(backend
+            .download_attachment(request, progress, Cancellation::new())
+            .await
+            .is_err());
+        assert!(received.try_recv().is_err());
+        assert_eq!(backend.core().service_label(), "Standalone");
+        let advertised = live_backend(Arc::clone(backend.core()));
+        assert!(!advertised.load_shell().await.expect("shell").paired);
+    }
+
+    #[test]
+    fn cloud_records_project_api_values_without_credentials() {
+        let account = cloud_account(crate::api::SignedInAccount {
+            account: crate::api::AccountIdentity {
+                id: "acct-1".to_owned(),
+                email: "user@example.test".to_owned(),
+                issuer: "https://login.example.test".to_owned(),
+                subject: "subject-1".to_owned(),
+            },
+            workspace: crate::api::AccountWorkspace {
+                id: "workspace-1".to_owned(),
+            },
+        });
+        assert_eq!(account.account_id, "acct-1");
+        assert_eq!(account.workspace_id, "workspace-1");
+
+        let session = cloud_session(crate::api::AccountSessionInfo {
+            session_id: "session-1".to_owned(),
+            instance_id: "ios".to_owned(),
+            expires_at: 42,
+            state: crate::api::AccountSessionState::Active,
+        });
+        assert_eq!(session.state, "active");
+
+        let host = cloud_directory_host(crate::api::AccountHost {
+            host_id: "host-1".to_owned(),
+            display_name: "Studio".to_owned(),
+            agent_count: 2,
+            connected_clients: 1,
+            summary_observed_at_unix_ms: 7,
+            summary_stale: false,
+            enrolled: true,
+            online: true,
+            presence: "online".to_owned(),
+            observation: "observed".to_owned(),
+            enrollment_state: "enrolled".to_owned(),
+            pairing_eligible: true,
+            device_access: "granted".to_owned(),
+            route: None,
+        });
+        assert_eq!(host.display_name, "Studio");
+        assert_eq!(host.device_access, "granted");
+
+        let attempt = cloud_attempt(crate::api::CloudAuthAttempt {
+            url: "https://login.example.test/authorize".to_owned(),
+            attempt_id: "attempt-1".to_owned(),
+        });
+        assert_eq!(attempt.attempt_id, "attempt-1");
+
+        let connected = cloud_connect(crate::api::PairingOutcome {
+            operation_id: Some("op-1".to_owned()),
+            host_id: "host-1".to_owned(),
+            device_id: "device-1".to_owned(),
+            fingerprint: "ab".repeat(32),
+            access_url: "https://host-1.access.example/secret".to_owned(),
+            host_grant_id: Some("grant".to_owned()),
+        });
+        assert_eq!(connected.host_id, "host-1");
+        let rendered = format!("{account:?} {session:?} {host:?} {attempt:?} {connected:?}");
+        assert!(!rendered.contains("secret"));
+        assert!(!rendered.contains("access_url"));
+    }
+}

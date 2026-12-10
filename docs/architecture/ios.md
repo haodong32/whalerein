@@ -9,9 +9,10 @@ changing it. Rules for day-to-day edits live in
 
 ```
 App/            WhaleReinApp, AppEnvironment, AppRuntime, AppRouter
-Features/       vertical slices: State, Model, View, transitions table
+Bridge/         AppStateBridge, service adapters, shell/conversation projections
 Domain/         protocols, FeatureSet, shared values, DTOs, errors, Scenario
-Platform/       Core/UniFFI adapters, secret stores, storage locations, logging
+Presentation/   observable screen models, localization, Markdown, viewport state
+Platform/       storage locations, logging and scroll platform adapters
 DesignSystem/   stateless view primitives
 Debug/          ScenarioCatalog, StateGallery (Debug only)
 Fixtures/       deterministic services driven by a Scenario
@@ -23,9 +24,9 @@ Dependencies point down only:
 App -> Features -> Domain -> Platform
 ```
 
-- The app shell may import Features, Domain and Platform.
-- A feature may import Domain, DesignSystem and its own files.
-- A feature must not import another feature's Model, View or State.
+- The app shell may import Bridge, Domain and Platform.
+- A screen model may import Domain, DesignSystem and its own files.
+- A screen model must not import another screen's model, view or state.
 - A view must not reference a service protocol, call a service, or use `as?`.
 - `as? any Service` exists only while `FeatureSet` is assembled.
 
@@ -40,7 +41,7 @@ new file under `WhaleRein/` is part of the app target automatically.
 | Activation, instance switching, generation fence | `AppRuntime` | process |
 | Navigation, presented route | `AppRouter` | process |
 | Capabilities | `FeatureSet`, built per runtime | runtime group |
-| Business state per screen | `Features/<X>/<X>State` | feature model |
+| Business state per screen | `Bridge/<X>` / `Presentation/<X>Model` | screen model |
 | Core truth (queue order, approvals, authorization) | Core | process |
 
 One screen has exactly one `Equatable` state value. Every dimension is an enum,
@@ -48,26 +49,20 @@ so illegal combinations cannot be constructed. There is no second
 DomainState/ScreenState layer: Core is authoritative and the screens are 1:1, so
 a second layer would add reconciliation without a consumer.
 
-State changes only through a pure reducer:
-
-```swift
-state = ConversationReduce.reduce(state, .sendSubmitted(command))
-```
-
-Models translate intents and service results into actions; they never mutate
-state properties directly. Reducers perform no IO, read no clock and use no
-randomness, so state tests run without a service or UI.
+Cross-platform business state lives in `crates/core/src/app_state`. The bridge applies
+controller snapshots and deltas, and `ConversationViewState` keeps only the
+SwiftUI-facing projection plus small local view transitions that perform no IO
+and read no clock.
 
 ## Feature shape
 
 ```
-Features/Conversation/
-  ConversationState.swift       one primary state type
+Bridge/Conversation/
+  ConversationViewState.swift   one SwiftUI-facing state value
   ConversationValues.swift      supporting value types
-  ConversationReduce.swift      pure transitions
-  ConversationModel.swift       intent + service orchestration
-  ConversationView.swift        renders state only
-  Conversation+Transitions.md   event -> state table
+  ConversationModel.swift       intents + snapshot projection
+Views/
+  ConversationView.swift        renders model state only
 ```
 
 File budgets: `*View.swift` ≤ 300 lines, `*Model.swift` ≤ 500 lines.
@@ -168,7 +163,7 @@ construction path.
 ## Commands
 
 ```bash
-./repo test ios-unit --only ConversationReduceTests
+./repo test ios-unit --only ConversationBridgeModelTests
 ./repo test ios-unit --only AppLogStoreTests
 ./repo test ios-ui --only StateGalleryUITests
 python3 apps/ios/scripts/architecture_gate.py
@@ -187,3 +182,45 @@ Focused tests first; full plans only for acceptance.
 - [ ] Log records use allowlisted fields and carry a correlation id.
 - [ ] Debug-only code is under `Debug/` or `#if DEBUG`.
 - [ ] Focused tests cover the new transition and pass.
+
+## Thin-shell target contract (staged)
+
+Cross-platform client policy moved to Core's `app_state` module: delivery choice,
+effective model/effort, catalog fingerprint and staleness, history/live merge,
+optimistic-send reconciliation, approval and question transitions, and recovery
+signals. The target Swift layout keeps only four responsibilities:
+
+1. **Platform injection** — Keychain `SecretStore`, OSLog `DiagnosticSink`,
+   storage roots.
+2. **System interaction** — pickers, share sheet, clipboard, notifications,
+   scene lifecycle.
+3. **Views and localization** — SwiftUI rendering, `Localizable.xcstrings`,
+   Markdown layout.
+4. **A thin bridge** — forward `AppController` snapshots/deltas to an
+   `@Observable`, send `AppAction` values on user input.
+
+After the cutover no Swift file may declare delivery/effort/fingerprint/merge
+policy, and the legacy `Features/`, state-machine `Presentation/*Model.swift`
+and hand-written DTO mappers are deleted. `architecture_gate.py --thin-shell`
+enforces this contract; CI flips the flag with the cutover. Until then the
+default gate keeps the current tree green and the strict report lists the
+remaining work:
+
+```bash
+python3 apps/ios/scripts/architecture_gate.py --thin-shell --report
+```
+
+The same Rust scenarios back iOS Debug, previews, UI tests and
+`whalerein app --scenario`, so a screen can be reproduced without a simulator.
+
+The live service exposes a shared `AppStateBridge`; opening a conversation
+dispatches `OpenConversation`, which owns Core's single conversation
+observation. `WhaleRein/Bridge/AppStateBridge.swift` is the typed seam: it
+subscribes to
+`MobileAppController`, stores the immutable store snapshots, applies
+`LiveDelta` values for the streaming reply, and dispatches `AppAction` values.
+The generated Swift for `WhaleReinAppState.swift` is compiled into the
+`WhaleReinMobile` framework target together with `WhaleReinMobile.swift`, so the
+controller and its snapshots share one Swift module. The second static
+framework (`WhaleReinAppState.xcframework`) only supplies the C module for that
+generated file.

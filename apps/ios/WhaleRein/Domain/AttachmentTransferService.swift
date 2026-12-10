@@ -12,6 +12,9 @@ struct AttachmentDownloadRequest: Sendable {
     let destination: URL
     let fileName: String?
     let overwrite: Bool
+    /// Source-declared display metadata recorded in the shared projection.
+    let mediaType: String
+    let displayName: String
 }
 
 struct AttachmentDownloadProgress: Sendable, Equatable {
@@ -52,7 +55,6 @@ struct AttachmentTransferSnapshot: Sendable {
 protocol AttachmentTransferService: AnyObject {
     /// Starts a background verified download and returns its identifier.
     func beginAttachmentDownload(_ request: AttachmentDownloadRequest) async throws -> String
-    func attachmentDownloadProgress(_ downloadId: String) async -> AttachmentDownloadProgress?
     /// Waits up to `waitMs` for a terminal state. A timeout reports `running`
     /// so the caller can keep rendering progress and poll again.
     func takeAttachmentResult(

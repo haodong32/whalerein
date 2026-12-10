@@ -4,7 +4,7 @@ struct ComposerOptionsBar: View {
     let management: SessionManagementModel
     let open: () -> Void
 
-    private var choice: ModelChoice? { management.sessionModel?.next }
+    private var choice: ModelChoice? { management.sessionModel?.effectiveChoice }
     private var entry: ModelEntry? {
         guard let choice else { return nil }
         return management.catalog?.providers.first { $0.id == choice.provider }?
@@ -32,8 +32,8 @@ struct ComposerOptionsBar: View {
                 Spacer(minLength: 0)
                 bubble(entry?.name ?? choice?.model ?? L10nKey.modelTitle.string)
                     .accessibilityIdentifier("composer.model")
-                bubble(entry?.efforts.first { $0.id == choice?.effort }?.name
-                    ?? choice?.effort ?? L10nKey.commonUnknown.string)
+                bubble(choice.flatMap { entry?.resolvedEffortName(for: $0) ?? $0.effort }
+                    ?? L10nKey.commonUnknown.string)
                     .accessibilityIdentifier("composer.reasoning")
             }
             .frame(maxWidth: .infinity, alignment: .trailing)
@@ -62,7 +62,7 @@ struct ComposerOptionsView: View {
     let hostId: String
     let sessionId: String
 
-    private var selectedChoice: ModelChoice? { management.sessionModel?.next }
+    private var selectedChoice: ModelChoice? { management.sessionModel?.effectiveChoice }
     private var selectedModel: ModelEntry? {
         guard let choice = selectedChoice else { return nil }
         return management.catalog?.providers.first { $0.id == choice.provider }?
@@ -169,8 +169,13 @@ struct ComposerOptionsView: View {
                     select(ModelChoice(provider: choice.provider, model: choice.model, effort: nil))
                 } label: {
                     HStack {
-                        Text(L10nKey.modelDefaultEffort.key)
-                            .foregroundStyle(.primary)
+                        if let defaultName = model.defaultEffortDisplayName {
+                            Text(verbatim: "\(L10nKey.modelDefaultEffort.string) (\(defaultName))")
+                                .foregroundStyle(.primary)
+                        } else {
+                            Text(L10nKey.modelDefaultEffort.key)
+                                .foregroundStyle(.primary)
+                        }
                         Spacer()
                         if choice.effort == nil {
                             Image(systemName: "checkmark")

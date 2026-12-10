@@ -2225,7 +2225,24 @@ impl HostRouter {
                             "result exceeds the Access object limit",
                         );
                     }
-                    Err(_) => {}
+                    Err(error) => {
+                        let reason = match error {
+                            AccessError::Rejected { status } => format!("rejected:{status}"),
+                            AccessError::Transport(_) => "transport".to_string(),
+                            AccessError::InvalidBody => "invalid_body".to_string(),
+                        };
+                        crate::observe::logging::warn(
+                            crate::observe::logging::LogFields::new(
+                                "transport",
+                                "result_object_upload_failed",
+                            )
+                            .with_error_code(&reason),
+                            &format!(
+                                "relay result object upload failed ({reason}, bytes={}); falling back to inline",
+                                sealed_bytes.len()
+                            ),
+                        );
+                    }
                 }
             }
         }

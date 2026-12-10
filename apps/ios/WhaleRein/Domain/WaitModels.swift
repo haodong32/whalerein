@@ -13,25 +13,6 @@ enum WaitOutcome: String, Equatable, Sendable {
     case failed
 }
 
-/// Typed source state reported with a settled wait.
-struct WaitSnapshot: Hashable, Sendable {
-    let active: Bool
-    let running: Bool
-    let queueAvailable: Bool
-    /// `approval`, `question` or `other`, in the order Core reported.
-    let pendingInput: [String]
-}
-
-struct WaitResult: Hashable, Sendable {
-    let waitID: String
-    let hostID: String
-    let sessionID: String
-    let outcome: WaitOutcome
-    let state: WaitSnapshot?
-    /// Stable binding/Core error code for a failed wait.
-    let errorCode: String?
-}
-
 /// Receipt for a guarded open-answer cancellation request. A `false` request
 /// never proves that no native answer occurred; `commandID` stays the identity
 /// used for recovery.

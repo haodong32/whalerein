@@ -59,8 +59,8 @@ Keychain `SecretStore`. The hook writes
 recorded revision.
 
 The project compiles the generated `WhaleReinMobile.swift` and
-`WhaleReinMobileError.swift` into a dedicated `WhaleReinMobile` framework target
-and links the XCFramework there; the app and test targets import the resulting
+`WhaleReinAppState.swift` into a dedicated `WhaleReinMobile` framework target
+and links both XCFrameworks there; the app and test targets import the resulting
 `WhaleReinMobile` module. The generated binding defines `HostSummary` and
 `DeliveryChoice`, so a separate module keeps them from colliding with the app's
 domain models. The generated project and bindings stay untracked.
@@ -101,7 +101,7 @@ fixture with `-ui-scenario <id>` from `Debug/Scenario/ScenarioCatalog.swift`.
 Focused entry points while the rewrite is in progress:
 
 ```bash
-./repo test ios-unit --only ConversationReduceTests
+./repo test ios-unit --only ConversationBridgeModelTests
 ./repo test ios-unit --only AppLogStoreTests
 ./repo test ios-unit --only CoreDiagnosticBridgeTests
 ./repo test ios-ui --only StateGalleryUITests

@@ -6453,6 +6453,7 @@ dependencies = [
  "tokio",
  "tokio-rustls",
  "toml_edit",
+ "uniffi",
  "url",
  "webpki-roots",
  "whalerein-crypto",
@@ -6601,12 +6602,9 @@ dependencies = [
 name = "whalerein-mobile"
 version = "0.1.0"
 dependencies = [
- "hex",
  "serde_json",
  "tempfile",
- "thiserror 2.0.21",
  "tokio",
- "toml_edit",
  "uniffi",
  "whalerein-core",
  "whalerein-proto",

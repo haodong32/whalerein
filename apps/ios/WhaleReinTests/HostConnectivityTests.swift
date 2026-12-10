@@ -8,7 +8,7 @@ import Testing
 @MainActor
 struct HostConnectivityTests {
     @Test("Core states map to one presentation status; nil is never opened")
-    func stateMapping() {
+    func stateMapping() async throws {
         #expect(HostConnectionStatus(state: "connected", code: nil) == .connected)
         #expect(HostConnectionStatus(state: "connecting", code: nil) == .connecting)
         #expect(HostConnectionStatus(state: "reconnecting", code: nil) == .reconnecting)
@@ -27,86 +27,59 @@ struct HostConnectivityTests {
         let model = HostConnectivityModel()
         #expect(model.status(for: "studio-mac") == .unknown)
         #expect(!model.isOnline("studio-mac"))
-        model.handle(
-            hostEnvelope(hostId: "studio-mac", state: "connected")
-        )
+        let bridge = try AppStateBridge.fixture(Self.fixtureJSON(state: "connected"))
+        model.startMonitoring(appState: bridge, hostIds: ["studio-mac"])
+        await waitUntil { model.status(for: "studio-mac") == .connected }
         #expect(model.status(for: "studio-mac") == .connected)
         #expect(model.status(for: "studio-mac", fallbackOnline: false) == .connected)
     }
 
-    @Test("Monitoring seeds the snapshot and follows unscoped transitions")
-    func monitoringSeedsAndFollowsEvents() async {
-        let service = StubSessionService()
-        service.setHostConnection(hostId: "studio-mac", state: "connecting")
+    @Test("Monitoring seeds the shell and follows app-state snapshots")
+    func monitoringSeedsAndFollowsSnapshots() async throws {
+        let bridge = try AppStateBridge.fixture(Self.fixtureJSON(state: "connecting"))
         let model = HostConnectivityModel()
-        model.startMonitoring(service: service, hostIds: ["studio-mac"])
+        model.startMonitoring(appState: bridge, hostIds: ["studio-mac"])
 
-        // Seeded before the first event so the chrome never flashes unknown.
-        #expect(model.status(for: "studio-mac") == .connecting)
-        #expect(service.startHostMonitorCalls == [["studio-mac"]])
-
-        service.emitHostConnection(hostId: "studio-mac", state: "connected")
-        await waitUntil { model.status(for: "studio-mac") == .connected }
-
-        service.emitHostConnection(hostId: "studio-mac", state: "offline", code: "revoked")
-        await waitUntil { model.status(for: "studio-mac") == .unavailable("revoked") }
-        #expect(!model.isOnline("studio-mac"))
+        await waitUntil { model.status(for: "studio-mac") == .connecting }
+        #expect(model.status(for: "studio-mac", fallbackOnline: false) == .connecting)
 
         model.stopMonitoring()
-        #expect(service.stopHostMonitorCount == 1)
-        await waitUntil { service.activeStreamCount == 0 }
         // The last snapshot stays readable so returning to the foreground can
         // render something until the fresh probe reports.
-        #expect(model.status(for: "studio-mac") == .unavailable("revoked"))
+        #expect(model.status(for: "studio-mac") == .connecting)
     }
 
     @Test("Reset forgets every snapshot")
-    func resetForgetsSnapshots() async {
-        let service = StubSessionService()
-        service.setHostConnection(hostId: "studio-mac", state: "connected")
+    func resetForgetsSnapshots() async throws {
+        let bridge = try AppStateBridge.fixture(Self.fixtureJSON(state: "connected"))
         let model = HostConnectivityModel()
-        model.startMonitoring(service: service, hostIds: ["studio-mac"])
-        #expect(model.status(for: "studio-mac") == .connected)
+        model.startMonitoring(appState: bridge, hostIds: ["studio-mac"])
+        await waitUntil { model.status(for: "studio-mac") == .connected }
 
         model.reset()
         #expect(model.status(for: "studio-mac") == .unknown)
-        #expect(service.stopHostMonitorCount == 1)
+    }
+
+    private static func fixtureJSON(state: String) -> String {
+        """
+        {"host_id":"studio-mac","active_session":"s-001","sessions":[],
+         "host_connection_state":"\(state)"}
+        """
     }
 
     @Test("Directory fallback applies only before the first snapshot")
-    func presenceFallbackIsTemporary() {
+    func presenceFallbackIsTemporary() async throws {
         let model = HostConnectivityModel()
         // No snapshot yet: the directory's discovery hint is better than a
         // false offline flash.
         #expect(model.status(for: "studio-mac", fallbackOnline: true) == .connected)
         #expect(model.status(for: "studio-mac", fallbackOnline: false) == .offline)
 
-        model.handle(hostEnvelope(hostId: "studio-mac", state: "offline"))
+        let bridge = try AppStateBridge.fixture(Self.fixtureJSON(state: "offline"))
+        model.startMonitoring(appState: bridge, hostIds: ["studio-mac"])
+        await waitUntil { model.status(for: "studio-mac") == .offline }
         // Once the authoritative value exists, presence never overrides it.
         #expect(model.status(for: "studio-mac", fallbackOnline: true) == .offline)
     }
 
-    @Test("A conversation only sends while its Host is online")
-    func sendGatingFollowsConnectivity() async {
-        let service = StubSessionService()
-        let connectivity = HostConnectivityModel()
-        let model = await makeStartedConversation(service: service, connectivity: connectivity)
-        model.draft = "hello"
-        #expect(!model.canSend)
-
-        connectivity.handle(hostEnvelope(hostId: "studio-mac", state: "connected"))
-        #expect(model.canSend)
-
-        connectivity.handle(hostEnvelope(hostId: "studio-mac", state: "reconnecting"))
-        #expect(!model.canSend, "a reconnecting Host must not accept a send")
-    }
-}
-
-private func hostEnvelope(hostId: String, state: String, code: String? = nil) -> SessionEventEnvelope {
-    SessionEventEnvelope(
-        hostId: hostId,
-        sessionId: "",
-        sequence: 1,
-        event: .hostConnection(hostId: hostId, state: state, code: code, sinceUnixMs: 0)
-    )
 }

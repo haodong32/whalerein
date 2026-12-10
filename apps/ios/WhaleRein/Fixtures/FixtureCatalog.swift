@@ -476,7 +476,9 @@ enum FixtureCatalog {
                 ]
             }
             messages.append(
-                ConversationMessage(messageId: messageId, role: role, blocks: blocks, createdAtUnixMs: base)
+                ConversationMessage(messageId: messageId, role: role, blocks: blocks, createdAtUnixMs: base,
+                deliveryId: nil
+            )
             )
         }
         return messages

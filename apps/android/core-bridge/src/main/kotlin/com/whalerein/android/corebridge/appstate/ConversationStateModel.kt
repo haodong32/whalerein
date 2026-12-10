@@ -1,0 +1,847 @@
+// Snapshot-driven conversation state for the Android thin shell.
+//
+// The class renders `ConversationSnapshot` values into the existing
+// `ConversationUiState`, so Compose screens stay unchanged while every business
+// decision (delivery, history merge, approvals, queue, command lifecycle) stays
+// in Core's `app_state` module.
+
+package com.whalerein.android.corebridge.appstate
+
+import com.whalerein.android.state.conversation.AttemptRef
+import com.whalerein.android.state.conversation.CommittedMessageItem
+import com.whalerein.android.state.conversation.ConversationItem
+import com.whalerein.android.state.conversation.ConversationStatus
+import com.whalerein.android.state.conversation.ConversationUiState
+import com.whalerein.android.state.conversation.ComposerAvailability
+import com.whalerein.android.state.conversation.ComposerUiState
+import com.whalerein.android.state.conversation.ConversationController
+import com.whalerein.android.state.conversation.DeliveryMode
+import com.whalerein.android.state.conversation.DraftPort
+import com.whalerein.android.state.conversation.DraftStore
+import com.whalerein.android.state.conversation.FollowMode
+import com.whalerein.android.state.conversation.Guard
+import com.whalerein.android.state.conversation.HistoryPagerStatus
+import com.whalerein.android.state.conversation.HistoryUiState
+import com.whalerein.android.state.conversation.Message
+import com.whalerein.android.state.conversation.MessageBlock
+import com.whalerein.android.state.conversation.MessageBlockKind
+import com.whalerein.android.state.conversation.MessageRole
+import com.whalerein.android.state.conversation.PendingEntryUiState
+import com.whalerein.android.state.conversation.PendingItem
+import com.whalerein.android.state.conversation.PendingQueueItem
+import com.whalerein.android.state.conversation.PendingApproval
+import com.whalerein.android.state.conversation.PreviewBlock
+import com.whalerein.android.state.conversation.Question
+import com.whalerein.android.state.conversation.QuestionBatch
+import com.whalerein.android.state.conversation.QuestionKind
+import com.whalerein.android.state.conversation.QuestionOption
+import com.whalerein.android.state.conversation.RunPhase
+import com.whalerein.android.state.conversation.SendReceipt
+import com.whalerein.android.state.conversation.SendUiState
+import com.whalerein.android.state.conversation.StopUiState
+import com.whalerein.android.state.conversation.StreamingPreviewItem
+import com.whalerein.android.state.conversation.ToolActivity
+import com.whalerein.android.state.conversation.ToolActivityItem
+import com.whalerein.android.state.conversation.ToolActivityState
+import com.whalerein.android.state.conversation.WaitUiState
+import com.whalerein.android.state.conversation.WatchEndReason
+import com.whalerein.android.state.conversation.WatchUiState
+import com.whalerein.android.state.core.AttemptId
+import com.whalerein.android.state.core.CoreFailure
+import com.whalerein.android.state.core.HostId
+import com.whalerein.android.state.core.HostRef
+import com.whalerein.android.state.core.InstanceId
+import com.whalerein.android.state.core.SendId
+import com.whalerein.android.state.core.SessionId
+import com.whalerein.android.state.core.SessionRef
+import androidx.lifecycle.ViewModel
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.launch
+import uniffi.WhaleReinAppState.AppAction
+import uniffi.WhaleReinAppState.AppCommandStatus
+import uniffi.WhaleReinAppState.AppDeliveryChoice
+import uniffi.WhaleReinAppState.AppQuestionBatchView
+import uniffi.WhaleReinAppState.AppQuestionFreshness
+import uniffi.WhaleReinAppState.AppQuestionsView
+import uniffi.WhaleReinAppState.ApprovalItem
+import uniffi.WhaleReinAppState.BlockPayload
+import uniffi.WhaleReinAppState.ConversationSnapshot
+import uniffi.WhaleReinAppState.ItemRole
+import uniffi.WhaleReinAppState.LiveDelta
+import uniffi.WhaleReinAppState.PreviewKind
+import uniffi.WhaleReinAppState.QueueItemAction
+import uniffi.WhaleReinAppState.QueueItemView
+import uniffi.WhaleReinAppState.QueueView
+import uniffi.WhaleReinAppState.SessionRef as AppSessionRef
+import uniffi.WhaleReinAppState.StoreSnapshot
+import uniffi.WhaleReinAppState.TimelineItem
+import uniffi.WhaleReinAppState.ToolRunState
+import uniffi.WhaleReinAppState.WaitPhase
+
+/**
+ * Maps the Rust conversation store onto the existing Compose state.
+ *
+ * One instance per screen; [open] attaches a session and every other method
+ * forwards an intent. Streaming text is assembled from `LiveDelta` values until
+ * the committed message replaces the preview.
+ */
+class ConversationStateModel(
+    private val controller: AppControllerBridge,
+    drafts: DraftPort? = null,
+) : ViewModel(), ConversationController {
+    private val _state = MutableStateFlow(ConversationUiState())
+    override val state: StateFlow<ConversationUiState> = _state.asStateFlow()
+
+    private var scoped: SessionRef? = null
+    private var attached = false
+    private var renderedRevision = 0uL
+    private var draft: String = ""
+    private var follow = FollowMode.ReceiptOnly
+    private var submitting = false
+    private var followRequest: FollowRequest? = null
+    private val live = PreviewAccumulator()
+    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+    private var collection: Job? = null
+    /** Core-backed draft persistence; `null` only for callers without storage. */
+    private val draftStore: DraftStore? = drafts?.let(::DraftStore)
+    private var draftLease: DraftStore.Lease? = null
+    /** Serializes watch open/close so a background close cannot overtake a reopen. */
+    private val lifecycle = Mutex()
+    private var draftSave: Job? = null
+    /** Text handed to the current send, cleared once the command settles. */
+    private var submittedDraft: String? = null
+    /** Send identity whose recovery is in flight, shown until the receipt lands. */
+    @Volatile
+    private var recovering: SendId? = null
+
+    init {
+        collection = scope.launch {
+            controller.snapshot.collect { snapshot ->
+                when (snapshot) {
+                    is StoreSnapshot.All -> render(snapshot.v1.conversation)
+                    is StoreSnapshot.Conversation -> render(snapshot.v1)
+                    else -> Unit
+                }
+            }
+        }
+        scope.launch {
+            controller.live.collect { delta -> applyDelta(delta) }
+        }
+    }
+
+    override fun open(session: SessionRef) {
+        if (scoped == session) {
+            // Foreground return: reattach the observation without resetting the
+            // draft, follow choice or rendered transcript.
+            if (!attached) {
+                attached = true
+                syncWatch(session)
+            }
+            return
+        }
+        scoped = session
+        attached = true
+        draft = ""
+        draftLease = null
+        submittedDraft = null
+        follow = FollowMode.ReceiptOnly
+        live.reset()
+        _state.value = ConversationUiState(
+            session = session,
+            status = ConversationStatus.Loading,
+        )
+        claimDraft(session)
+        syncWatch(session)
+    }
+
+    /**
+     * Applies the current [attached] intent under a lock.
+     *
+     * Backgrounding and foregrounding can race a dispatched close against the
+     * reopen; serializing them keeps the final state equal to the last intent
+     * instead of letting a stale close clear the transcript.
+     */
+    private fun syncWatch(session: SessionRef) {
+        scope.launch {
+            lifecycle.withLock {
+                if (scoped != session) return@withLock
+                if (attached) {
+                    controller.dispatch(
+                        AppAction.OpenConversation(
+                            AppSessionRef(session.host.hostId.value, session.sessionId.value),
+                        ),
+                    )
+                } else {
+                    controller.dispatch(AppAction.CloseConversation)
+                }
+                renderCurrent()
+            }
+        }
+    }
+
+    private fun claimDraft(session: SessionRef) {
+        val store = draftStore ?: return
+        scope.launch {
+            when (val claimed = store.claim(session)) {
+                is com.whalerein.android.state.core.Outcome.Success -> {
+                    if (scoped != session) return@launch
+                    draftLease = claimed.value.lease
+                    if (draft.isNotEmpty()) {
+                        // The user typed before the claim resolved; the newer
+                        // text owns the composer and the store.
+                        persistDraft()
+                        return@launch
+                    }
+                    val loaded = claimed.value.text ?: return@launch
+                    draft = loaded
+                    _state.value = _state.value.copy(
+                        composer = _state.value.composer.copy(text = loaded),
+                    )
+                }
+                else -> Unit
+            }
+        }
+    }
+
+    override fun detach() {
+        if (!attached) return
+        attached = false
+        scoped?.let(::syncWatch)
+    }
+
+    override fun close() {
+        if (attached) {
+            attached = false
+            // The controller outlives the screen, so release the watch through
+            // its own scope before this screen's collector is cancelled.
+            controller.closeConversation()
+        }
+        releaseDraft()
+        scope.cancel()
+    }
+
+    /**
+     * Flushes the draft on a scope that is independent of the screen: leaving
+     * the route must persist the text even though the collector is cancelled.
+     */
+    private fun releaseDraft() {
+        val store = draftStore ?: return
+        val lease = draftLease ?: return
+        // A send still in flight owns the text: keep it so a rejection or an
+        // unconfirmed outcome can restore the composer, and only clear it once
+        // Core produced a receipt.
+        val text = when (_state.value.send) {
+            is SendUiState.ReceiptOnly,
+            is SendUiState.FollowedReply,
+            is SendUiState.FollowPending,
+            is SendUiState.FollowTimedOut,
+            -> ""
+            else -> if (draft.isEmpty()) submittedDraft ?: draft else draft
+        }
+        draftLease = null
+        draftSave?.cancel()
+        CoroutineScope(SupervisorJob() + Dispatchers.IO).launch {
+            runCatching { store.release(lease, text) }
+        }
+    }
+
+    override fun onCleared() {
+        close()
+    }
+
+    override fun updateDraft(text: String) {
+        draft = text
+        _state.value = _state.value.copy(composer = _state.value.composer.copy(text = text))
+        persistDraft()
+    }
+
+    /** Debounced write so typing never blocks the composer. */
+    private fun persistDraft() {
+        val store = draftStore ?: return
+        val lease = draftLease ?: return
+        val text = draft
+        val revision = store.update(lease, text)
+        draftSave?.cancel()
+        draftSave = scope.launch {
+            delay(DRAFT_DEBOUNCE_MILLIS)
+            store.setAndFlush(lease, text, revision)
+        }
+    }
+
+    override fun selectDeliveryMode(mode: DeliveryMode) {
+        scope.launch {
+            controller.dispatch(AppAction.SetDelivery(mode.toChoice()))
+        }
+        _state.value = _state.value.copy(composer = _state.value.composer.copy(mode = mode))
+    }
+
+    override fun selectFollowMode(mode: FollowMode) {
+        follow = mode
+    }
+
+    override fun submit() {
+        val session = scoped ?: return
+        val text = draft.trim()
+        if (text.isEmpty() || submitting) return
+        submitting = true
+        val mode = _state.value.composer.mode
+        val known = _state.value.items
+            .filterIsInstance<CommittedMessageItem>()
+            .map { it.message.messageId }
+            .toSet()
+        val followReply = follow == FollowMode.FollowReply
+        submittedDraft = draft
+        draft = ""
+        _state.value = _state.value.copy(
+            composer = _state.value.composer.copy(text = "", submitting = true),
+            send = SendUiState.Submitting(SendId("pending"), session),
+        )
+        scope.launch {
+            val sendId = SendId("send-${System.currentTimeMillis()}")
+            try {
+                controller.dispatch(AppAction.SendMessage(text, mode.toChoice()))
+                if (followReply) {
+                    followRequest = FollowRequest(
+                        sendId = sendId,
+                        startedAt = System.currentTimeMillis(),
+                        known = known,
+                    )
+                }
+            } finally {
+                submitting = false
+            }
+            renderCurrent()
+        }
+    }
+
+    override fun stop() {
+        scope.launch { controller.dispatch(AppAction.Interrupt) }
+    }
+
+    override fun loadOlder() {
+        scope.launch { controller.dispatch(AppAction.LoadOlderHistory) }
+    }
+
+    override fun loadCached() {
+        scope.launch {
+            runCatching { controller.dispatch(AppAction.LoadCachedHistory) }
+            renderCurrent()
+        }
+    }
+
+    override fun recoverSend() {
+        val sendId = when (val send = _state.value.send) {
+            is SendUiState.Unconfirmed -> send.sendId
+            is SendUiState.FollowTimedOut -> send.sendId
+            else -> return
+        }
+        recovering = sendId
+        _state.value = _state.value.copy(send = SendUiState.Recovering(sendId))
+        scope.launch {
+            val dispatched = runCatching { controller.dispatch(AppAction.RecoverSend) }.isSuccess
+            if (!dispatched) recovering = null
+            renderCurrent()
+            // A backend without a recovery record leaves the command ambiguous;
+            // release the local marker so the retry affordance returns instead of
+            // spinning forever.
+            if (_state.value.send is SendUiState.Recovering) {
+                recovering = null
+                renderCurrent()
+            }
+        }
+    }
+
+    override fun retryContentRead() {
+        if (_state.value.send !is SendUiState.ConfirmedUnread) return
+        scope.launch {
+            runCatching { controller.dispatch(AppAction.RetryContentRead) }
+            renderCurrent()
+        }
+    }
+
+    override fun waitForQuiescence() {
+        scope.launch {
+            controller.dispatch(AppAction.WaitForQuiescence(timeoutMs = 120_000uL))
+        }
+    }
+
+    override fun cancelWait() {
+        scope.launch { controller.dispatch(AppAction.CancelWait) }
+    }
+
+    override fun consumeAnnouncement() = Unit
+
+    override fun loadExact(messageId: String) = Unit
+
+    private fun renderCurrent() {
+        when (val snapshot = controller.snapshot.value) {
+            is StoreSnapshot.All -> render(snapshot.v1.conversation)
+            is StoreSnapshot.Conversation -> render(snapshot.v1)
+            else -> Unit
+        }
+    }
+
+    @Synchronized
+    private fun render(snapshot: ConversationSnapshot) {
+        val session = scoped ?: return
+        if (snapshot.revision < renderedRevision) return
+        renderedRevision = snapshot.revision
+        if (snapshot.session?.hostId != session.host.hostId.value ||
+            snapshot.session?.sessionId != session.sessionId.value
+        ) {
+            return
+        }
+        resolveSubmittedDraft(snapshot)
+        val items = buildList {
+            snapshot.timeline.forEach { add(committedItem(it)) }
+            live.previewItems().forEach { add(it) }
+            live.toolItems().forEach { add(it) }
+        }
+        _state.value = ConversationUiState(
+            session = session,
+            status = if (snapshot.history.cached &&
+                snapshot.status == uniffi.WhaleReinAppState.LoadStatus.READY
+            ) {
+                ConversationStatus.Cached
+            } else {
+                snapshot.status.toStatus()
+            },
+            items = items,
+            phase = if (snapshot.queue?.running == true) RunPhase.Running else RunPhase.Idle,
+            history = history(snapshot),
+            composer = ComposerUiState(
+                text = draft,
+                mode = snapshot.delivery.selected.toMode(),
+                follow = follow,
+                availability = if (snapshot.composer.canSend) {
+                    ComposerAvailability.Available
+                } else {
+                    ComposerAvailability.Unavailable
+                },
+                submitting = submitting,
+            ),
+            send = followState(snapshot, items) ?: sendState(snapshot),
+            wait = waitState(snapshot),
+            stop = StopUiState.Idle,
+            pendingEntry = pendingEntry(snapshot.approvals, snapshot.questions),
+            pendingQueue = snapshot.queue?.items?.map(::queueItem) ?: emptyList(),
+            watch = watchState(snapshot),
+        )
+    }
+
+    /**
+     * Clears the persisted draft once Core accepted the send; a rejected send
+     * restores the text so the user can retry without retyping.
+     */
+    private fun resolveSubmittedDraft(snapshot: ConversationSnapshot) {
+        val submitted = submittedDraft ?: return
+        when (snapshot.command.status) {
+            AppCommandStatus.ACCEPTED, AppCommandStatus.SETTLED -> {
+                submittedDraft = null
+                val store = draftStore ?: return
+                val lease = draftLease ?: return
+                if (draft.isNotEmpty()) return
+                scope.launch { store.clearIfCurrent(lease, submitted) }
+            }
+            AppCommandStatus.REJECTED -> {
+                submittedDraft = null
+                if (draft.isEmpty()) {
+                    draft = submitted
+                }
+            }
+            else -> Unit
+        }
+    }
+
+    private fun history(snapshot: ConversationSnapshot): HistoryUiState {
+        val view = snapshot.history
+        val error = view.error
+        val status = when {
+            error != null -> HistoryPagerStatus.Failed(error.toFailure())
+            view.loading -> HistoryPagerStatus.LoadingOlder
+            view.cached -> HistoryPagerStatus.Cached(atEnd = view.complete)
+            view.complete -> HistoryPagerStatus.Ready(atEnd = true)
+            else -> HistoryPagerStatus.Ready(atEnd = false)
+        }
+        return HistoryUiState(
+            status = status,
+            cached = view.cached,
+            hasOlder = view.hasMore,
+            failure = error?.toFailure(),
+        )
+    }
+
+    private fun sendState(snapshot: ConversationSnapshot): SendUiState {
+        val session = scoped ?: return SendUiState.Idle
+        val command = snapshot.command
+        val recoveringId = recovering
+        if (recoveringId != null) {
+            if (command.status == AppCommandStatus.UNCERTAIN) {
+                return SendUiState.Recovering(recoveringId)
+            }
+            recovering = null
+        }
+        val sendId = SendId(command.requestId ?: command.commandId ?: "pending")
+        val receipt = SendReceipt(sendId, attempt = null, acceptedAtMillis = 0)
+        return when (command.status) {
+            AppCommandStatus.IDLE ->
+                if (submitting) SendUiState.Submitting(sendId, session) else SendUiState.Idle
+            AppCommandStatus.SUBMITTED -> SendUiState.Submitting(sendId, session)
+            AppCommandStatus.ACCEPTED -> SendUiState.ReceiptOnly(sendId, receipt)
+            AppCommandStatus.SETTLED -> command.replyError?.let { error ->
+                SendUiState.ConfirmedUnread(sendId, receipt, error.toFailure())
+            } ?: SendUiState.ReceiptOnly(sendId, receipt)
+            AppCommandStatus.UNCERTAIN ->
+                SendUiState.Unconfirmed(sendId, command.error?.toFailure() ?: offlineFailure())
+            AppCommandStatus.REJECTED ->
+                SendUiState.DefiniteFailure(command.error?.toFailure() ?: offlineFailure())
+        }
+    }
+
+    private fun waitState(snapshot: ConversationSnapshot): WaitUiState {
+        val approvals = snapshot.approvals.map(::approval)
+        val batches = snapshot.questions.batches.filter { it.answerable }.map(::batch)
+        return when (snapshot.wait.phase) {
+            WaitPhase.WAITING -> WaitUiState.Waiting(snapshot.wait.waitId ?: "wait")
+            WaitPhase.QUIESCENT -> WaitUiState.Quiescent
+            WaitPhase.APPROVAL_INPUT ->
+                approvals.firstOrNull()?.let { WaitUiState.ApprovalInput(PendingItem.Approval(it)) }
+                    ?: WaitUiState.Quiescent
+            WaitPhase.QUESTION_INPUT ->
+                batches.firstOrNull()?.let { WaitUiState.QuestionInput(PendingItem.Questions(it)) }
+                    ?: WaitUiState.Quiescent
+            WaitPhase.TIMED_OUT -> WaitUiState.TimedOut
+            WaitPhase.CANCELLED -> WaitUiState.Cancelled
+            WaitPhase.FAILED -> WaitUiState.Failed(offlineFailure())
+            WaitPhase.IDLE -> WaitUiState.Idle
+        }
+    }
+
+    /** Follow-reply is a bounded client observation over the committed timeline. */
+    private fun followState(
+        snapshot: ConversationSnapshot,
+        items: List<ConversationItem>,
+    ): SendUiState? {
+        val request = followRequest ?: return null
+        val reply = items.filterIsInstance<CommittedMessageItem>().lastOrNull { item ->
+            item.message.messageId !in request.known &&
+                item.message.role == MessageRole.Assistant
+        }
+        if (reply != null) {
+            followRequest = null
+            return SendUiState.FollowedReply(
+                request.sendId,
+                SendReceipt(request.sendId, attempt = null, acceptedAtMillis = request.startedAt),
+                reply.message,
+            )
+        }
+        if (snapshot.approvals.isNotEmpty() || snapshot.questions.batches.any { it.answerable }) {
+            followRequest = null
+            return null
+        }
+        if (System.currentTimeMillis() - request.startedAt > FOLLOW_TIMEOUT_MS) {
+            followRequest = null
+            return SendUiState.FollowTimedOut(
+                request.sendId,
+                SendReceipt(request.sendId, attempt = null, acceptedAtMillis = request.startedAt),
+            )
+        }
+        return SendUiState.FollowPending(
+            request.sendId,
+            SendReceipt(request.sendId, attempt = null, acceptedAtMillis = request.startedAt),
+        )
+    }
+
+    private fun watchState(snapshot: ConversationSnapshot): WatchUiState = when {
+        snapshot.watch.ended -> WatchUiState.Ended(WatchEndReason.Requested)
+        snapshot.watch.reconnecting || snapshot.watch.live -> WatchUiState.Watching
+        else -> WatchUiState.Idle
+    }
+
+    private fun pendingEntry(
+        approvals: List<ApprovalItem>,
+        questions: AppQuestionsView,
+    ): PendingEntryUiState {
+        if (questions.freshness == AppQuestionFreshness.UNAVAILABLE) {
+            return PendingEntryUiState.Unavailable(questions.error?.toFailure() ?: offlineFailure())
+        }
+        if (questions.freshness == AppQuestionFreshness.STALE) {
+            return PendingEntryUiState.Stale(questions.error?.toFailure() ?: offlineFailure())
+        }
+        val items = buildList<PendingItem> {
+            approvals.forEach { add(PendingItem.Approval(approval(it))) }
+            questions.batches.filter { it.answerable }.forEach { add(PendingItem.Questions(batch(it))) }
+        }
+        return if (items.isEmpty()) PendingEntryUiState.CurrentEmpty else PendingEntryUiState.Current(items)
+    }
+
+    private fun committedItem(item: TimelineItem): ConversationItem = CommittedMessageItem(
+        Message(
+            messageId = item.itemId,
+            role = item.role.toRole(),
+            blocks = item.blocks.map { block ->
+                val payload = block.payload
+                when (payload) {
+                    is BlockPayload.Text -> MessageBlock(
+                        blockId = block.blockId,
+                        kind = MessageBlockKind.Text,
+                        text = payload.text,
+                    )
+
+                    is BlockPayload.Reasoning -> MessageBlock(
+                        blockId = block.blockId,
+                        kind = MessageBlockKind.Reasoning,
+                        text = payload.text,
+                    )
+
+                    is BlockPayload.Tool -> MessageBlock(
+                        blockId = block.blockId,
+                        kind = MessageBlockKind.Tool,
+                        text = payload.summary.orEmpty(),
+                        fields = buildMap {
+                            put(MessageBlock.FIELD_CALL_ID, payload.callId)
+                            put(MessageBlock.FIELD_TITLE, payload.name)
+                        },
+                    )
+
+                    is BlockPayload.Notice -> MessageBlock(
+                        blockId = block.blockId,
+                        kind = MessageBlockKind.Notice,
+                        text = payload.summary.orEmpty(),
+                        fields = mapOf(MessageBlock.FIELD_NOTICE_KIND to payload.category),
+                    )
+
+                    is BlockPayload.Attachment -> MessageBlock(
+                        blockId = block.blockId,
+                        kind = MessageBlockKind.Attachment,
+                        text = payload.name,
+                        fields = buildMap {
+                            put(MessageBlock.FIELD_ATTACHMENT_ID, payload.reference)
+                            put(MessageBlock.FIELD_ATTACHMENT_NAME, payload.name)
+                            put(MessageBlock.FIELD_ATTACHMENT_AVAILABLE, payload.available.toString())
+                        },
+                    )
+
+                    else -> MessageBlock(
+                        blockId = block.blockId,
+                        kind = MessageBlockKind.Unknown,
+                    )
+                }
+            },
+            sequence = 0,
+            origin = item.attemptId?.let { AttemptRef(0, AttemptId(it)) },
+            createdAtMillis = item.authoredAtUnixMs,
+        ),
+    )
+
+    private fun approval(item: ApprovalItem): PendingApproval = PendingApproval(
+        approvalId = item.approvalId,
+        title = item.toolName,
+        body = item.reason,
+        guard = Guard("${item.approvalId}:${item.version}"),
+        expiresAtMillis = item.expiresAtUnixMs.takeIf { it > 0 },
+    )
+
+    private fun batch(item: AppQuestionBatchView): QuestionBatch = QuestionBatch(
+        batchId = item.batchId,
+        questions = item.questions.map { question ->
+            Question(
+                questionId = question.id,
+                kind = when {
+                    question.options.isEmpty() -> QuestionKind.Open
+                    question.multiSelect -> QuestionKind.MultiChoice
+                    else -> QuestionKind.SingleChoice
+                },
+                prompt = question.question,
+                options = question.options.map { option ->
+                    QuestionOption(
+                        optionId = option.label,
+                        label = option.label,
+                        description = option.description,
+                    )
+                },
+                allowOpenAnswer = question.multiSelect,
+            )
+        },
+        guard = Guard("${item.batchId}:${item.phase}"),
+    )
+
+    private fun queueItem(item: QueueItemView): PendingQueueItem = PendingQueueItem(
+        itemId = item.itemId,
+        text = item.text,
+        guard = Guard(item.deliveryId ?: item.itemId),
+        steerable = item.actions.contains(QueueItemAction.PROMOTE),
+    )
+
+    private fun applyDelta(delta: LiveDelta) {
+        when (delta) {
+            is LiveDelta.TextDelta -> {
+                live.text(delta.attemptId, delta.blockId, delta.chunk, delta.replace)
+                refreshPreview()
+            }
+
+            is LiveDelta.ReasoningDelta -> {
+                live.reasoning(delta.attemptId, delta.blockId, delta.chunk, delta.replace)
+                refreshPreview()
+            }
+
+            is LiveDelta.ToolDelta -> {
+                live.tool(delta)
+                refreshPreview()
+            }
+
+            is LiveDelta.MessageCommitted, is LiveDelta.AttemptEnded -> {
+                live.reset()
+                refreshPreview()
+            }
+
+            else -> Unit
+        }
+    }
+
+    private fun refreshPreview() {
+        val current = _state.value
+        val committed = current.items.filterNot {
+            it is StreamingPreviewItem || it is ToolActivityItem
+        }
+        _state.value = current.copy(
+            items = committed + live.previewItems() + live.toolItems(),
+        )
+    }
+
+    private fun offlineFailure() = CoreFailure("unavailable", "The host is unavailable.", retryable = true)
+
+    private data class FollowRequest(
+        val sendId: SendId,
+        val startedAt: Long,
+        val known: Set<String>,
+    )
+
+    private companion object {
+        const val FOLLOW_TIMEOUT_MS = 30_000L
+        const val DRAFT_DEBOUNCE_MILLIS = 120L
+    }
+}
+
+private fun DeliveryMode.toChoice(): AppDeliveryChoice = when (this) {
+    DeliveryMode.Queue -> AppDeliveryChoice.QUEUE
+    DeliveryMode.StartIfIdle -> AppDeliveryChoice.SEND
+    DeliveryMode.Steer -> AppDeliveryChoice.STEER
+    DeliveryMode.Send -> AppDeliveryChoice.SEND
+}
+
+private fun AppDeliveryChoice?.toMode(): DeliveryMode = when (this) {
+    AppDeliveryChoice.QUEUE -> DeliveryMode.Queue
+    AppDeliveryChoice.SEND -> DeliveryMode.StartIfIdle
+    AppDeliveryChoice.STEER -> DeliveryMode.Steer
+    null -> DeliveryMode.Queue
+}
+
+private fun ItemRole.toRole(): MessageRole = when (this) {
+    ItemRole.USER -> MessageRole.User
+    ItemRole.ASSISTANT -> MessageRole.Assistant
+    ItemRole.TOOL -> MessageRole.Tool
+    ItemRole.NOTICE, ItemRole.SYSTEM -> MessageRole.System
+}
+
+private fun uniffi.WhaleReinAppState.LoadStatus.toStatus(): ConversationStatus = when (this) {
+    uniffi.WhaleReinAppState.LoadStatus.LOADING -> ConversationStatus.Loading
+    uniffi.WhaleReinAppState.LoadStatus.IDLE -> ConversationStatus.Loading
+    uniffi.WhaleReinAppState.LoadStatus.READY -> ConversationStatus.Ready
+    uniffi.WhaleReinAppState.LoadStatus.FAILED -> ConversationStatus.Failed
+}
+
+private fun uniffi.WhaleReinAppState.AppError.toFailure(): CoreFailure =
+    CoreFailure(code = code.name.lowercase(), message = "", retryable = retryable)
+
+private fun ToolRunState.toActivityState(): ToolActivityState = when (this) {
+    ToolRunState.PREPARING -> ToolActivityState.Pending
+    ToolRunState.RUNNING -> ToolActivityState.Running
+    ToolRunState.SUCCEEDED -> ToolActivityState.Completed
+    ToolRunState.FAILED -> ToolActivityState.Failed
+    else -> ToolActivityState.Unknown
+}
+
+/** Live preview blocks keyed by `(attemptId, blockId)` in insertion order. */
+private class PreviewAccumulator {
+    private val blocks = LinkedHashMap<Pair<String, String>, PreviewValue>()
+    private val tools = LinkedHashMap<String, ToolActivity>()
+    private var order = 0L
+
+    fun reset() {
+        blocks.clear()
+        tools.clear()
+    }
+
+    fun text(attemptId: String, blockId: String, chunk: String, replace: Boolean) {
+        update(attemptId, blockId, PreviewKind.TEXT, chunk, replace)
+    }
+
+    fun reasoning(attemptId: String, blockId: String, chunk: String, replace: Boolean) {
+        update(attemptId, blockId, PreviewKind.REASONING, chunk, replace)
+    }
+
+    private fun update(
+        attemptId: String,
+        blockId: String,
+        kind: PreviewKind,
+        chunk: String,
+        replace: Boolean,
+    ) {
+        val key = attemptId to blockId
+        val existing = blocks[key]
+        blocks[key] = PreviewValue(
+            attemptId = attemptId,
+            blockId = blockId,
+            kind = kind,
+            text = if (replace || existing == null) chunk else existing.text + chunk,
+            order = existing?.order ?: order++,
+        )
+    }
+
+    fun tool(delta: LiveDelta.ToolDelta) {
+        tools[delta.callId] = ToolActivity(
+            callId = delta.callId,
+            name = delta.name,
+            state = delta.state.toActivityState(),
+            summary = delta.summary.orEmpty(),
+        )
+    }
+
+    fun previewItems(): List<ConversationItem> = blocks.values.map { value ->
+        StreamingPreviewItem(
+            PreviewBlock(
+                attempt = AttemptRef(0, AttemptId(value.attemptId)),
+                blockId = value.blockId,
+                kind = if (value.kind == PreviewKind.REASONING) {
+                    MessageBlockKind.Reasoning
+                } else {
+                    MessageBlockKind.Text
+                },
+                text = value.text,
+                incomplete = true,
+                order = value.order,
+            ),
+        )
+    }
+
+    fun toolItems(): List<ConversationItem> = tools.values.map { ToolActivityItem(it) }
+}
+
+private data class PreviewValue(
+    val attemptId: String,
+    val blockId: String,
+    val kind: PreviewKind,
+    val text: String,
+    val order: Long,
+)

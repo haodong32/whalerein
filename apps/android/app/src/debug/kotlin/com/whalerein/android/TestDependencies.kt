@@ -41,6 +41,7 @@ import com.whalerein.android.state.attachments.VerifiedAttachment
 import com.whalerein.android.state.conversation.ApprovalDecision
 import com.whalerein.android.state.conversation.AnswerRef
 import com.whalerein.android.state.conversation.CommandPort
+import com.whalerein.android.state.conversation.ConversationController
 import com.whalerein.android.state.conversation.ComposerPort
 import com.whalerein.android.state.conversation.DraftPort
 import com.whalerein.android.state.conversation.Guard
@@ -55,6 +56,10 @@ import com.whalerein.android.state.conversation.ObservationPort
 import com.whalerein.android.state.conversation.PendingActionOutcome
 import com.whalerein.android.state.conversation.PendingDetailResult
 import com.whalerein.android.state.conversation.PendingInputPort
+import com.whalerein.android.state.conversation.ConversationViewModel
+import com.whalerein.android.state.conversation.DraftStore
+import com.whalerein.android.state.conversation.SessionToolsController
+import com.whalerein.android.state.conversation.SessionToolsViewModel
 import com.whalerein.android.state.conversation.PendingItem
 import com.whalerein.android.state.conversation.PendingListResult
 import com.whalerein.android.state.conversation.QueueMutation
@@ -138,15 +143,15 @@ class FakeAppDependencies(
             ExternalAuthorization.Unauthorized
     }
 
-    override val observation: ObservationPort = fakeObservation
-    override val history: HistoryPort = fakeHistory
-    override val composer: ComposerPort = FakeComposerPort()
-    override val wait: WaitPort = object : WaitPort {
+    val observation: ObservationPort = fakeObservation
+    val history: HistoryPort = fakeHistory
+    val composer: ComposerPort = FakeComposerPort()
+    val wait: WaitPort = object : WaitPort {
         override suspend fun wait(request: WaitRequest): WaitResult = WaitResult.TimedOut
 
         override suspend fun cancel(waitId: String): Outcome<Unit> = Outcome.Success(Unit)
     }
-    override val commands: CommandPort = object : CommandPort {
+    val commands: CommandPort = object : CommandPort {
         override suspend fun stop(scope: SessionRef, attempt: com.whalerein.android.state.conversation.AttemptRef?): StopOutcome =
             StopOutcome.Accepted
     }
@@ -166,8 +171,35 @@ class FakeAppDependencies(
         override suspend fun clearPendingSend(scope: SessionRef): Outcome<Unit> =
             Outcome.Success(Unit)
     }
-    override val modelsQueue: ModelsQueuePort = FakeModelsQueuePort()
+    val modelsQueue: ModelsQueuePort = FakeModelsQueuePort()
     override val sessionList: SessionListPort = FakeSessionListPort()
+
+    override fun conversationController(): ConversationController =
+        LegacyConversationController(
+            ConversationViewModel(
+                observation = observation,
+                history = history,
+                composer = composer,
+                wait = wait,
+                commands = commands,
+                pendingInput = pendingInput,
+                drafts = drafts,
+                clock = clock,
+                ids = ids,
+                diagnostics = diagnosticSink,
+                queue = modelsQueue,
+                draftStore = DraftStore(drafts),
+            ),
+        )
+
+    override fun sessionToolsController(): SessionToolsController =
+        LegacySessionToolsController(
+            SessionToolsViewModel(
+                port = modelsQueue,
+                ids = ids,
+                diagnostics = diagnosticSink,
+            ),
+        )
 
     override val operations: OperationsPort = object : OperationsPort {
         override suspend fun inventory(instance: InstanceId): Outcome<OperationInventory> =
@@ -653,4 +685,79 @@ class FakeAccountPort : AccountPort {
 
     override suspend fun forget(instance: InstanceId, mode: ForgetMode): Outcome<ForgetReport> =
         Outcome.Failure(CoreFailure("unsupported", "unsupported"))
+}
+
+/**
+ * Adapter that lets the deterministic fixture graph reuse the legacy in-memory
+ * conversation model without exposing its ports to production code.
+ *
+ * Production always binds [ConversationController] to the shared Rust state
+ * machine; this class exists only under `src/debug` so the gallery and
+ * instrumentation tests can keep scripted local behavior without Core.
+ */
+private class LegacyConversationController(
+    private val model: ConversationViewModel,
+) : ConversationController {
+    override val state = model.state
+
+    override fun open(session: SessionRef) = model.open(session)
+
+    override fun detach() = model.onHidden()
+
+    override fun close() = model.close()
+
+    override fun updateDraft(text: String) = model.updateDraft(text)
+
+    override fun selectDeliveryMode(mode: com.whalerein.android.state.conversation.DeliveryMode) =
+        model.selectDeliveryMode(mode)
+
+    override fun selectFollowMode(mode: com.whalerein.android.state.conversation.FollowMode) =
+        model.selectFollowMode(mode)
+
+    override fun submit() = model.submit()
+
+    override fun stop() = model.stop()
+
+    override fun loadOlder() = model.loadOlder()
+
+    override fun loadCached() = model.loadCached()
+
+    override fun recoverSend() = model.recoverSend()
+
+    override fun retryContentRead() = model.retryContentRead()
+
+    override fun waitForQuiescence() = model.waitForQuiescence()
+
+    override fun cancelWait() = model.cancelWait()
+
+    override fun consumeAnnouncement() = model.consumeAnnouncement()
+
+    override fun loadExact(messageId: String) = model.loadExact(messageId)
+}
+
+/** Fixture-only adapter over the legacy model/queue tools screen model. */
+private class LegacySessionToolsController(
+    private val model: SessionToolsViewModel,
+) : SessionToolsController {
+    override val state = model.state
+
+    override fun open(session: SessionRef) = model.open(session)
+
+    override fun refresh() = model.refresh()
+
+    override fun selectModel(modelId: String) = model.selectModel(modelId)
+
+    override fun beginEdit(itemId: String) = model.beginEdit(itemId)
+
+    override fun updateEditDraft(text: String) = model.updateEditDraft(text)
+
+    override fun saveEdit() = model.saveEdit()
+
+    override fun cancelEdit() = model.cancelEdit()
+
+    override fun removeItem(itemId: String) = model.removeItem(itemId)
+
+    override fun steerItem(itemId: String) = model.steerItem(itemId)
+
+    override fun close() = model.close()
 }

@@ -1,8 +1,11 @@
+use std::path::Path;
 use std::sync::{Arc, Mutex};
 
+use whalerein_core::api::{ClientConfig, ClientService, Core};
+use whalerein_core::app_state::{AppAction, StoreScope, StoreSnapshot};
 use whalerein_mobile::{
-    write_client_config, CoreDiagnosticSink, DiagnosticEventView, MemorySecretStore,
-    MobileClientService, MobileCore,
+    CoreDiagnosticSink, DiagnosticContext, DiagnosticEventView, MemorySecretStore,
+    MobileAppController,
 };
 
 #[derive(Default)]
@@ -16,32 +19,29 @@ impl CoreDiagnosticSink for CapturingSink {
 
 fn write_config(dir: &std::path::Path) -> String {
     let config = dir.join("config.toml").to_string_lossy().into_owned();
-    write_client_config(
-        config.clone(),
-        MobileClientService::Standalone,
-        "instance".into(),
-        None,
+    let client = ClientConfig::new(ClientService::Standalone, "instance");
+    Core::write_config(Path::new(&config), &client).expect("write client config");
+    config
+}
+
+fn new_controller(config: String, sink: Arc<dyn CoreDiagnosticSink>) -> Arc<MobileAppController> {
+    MobileAppController::open(
+        config,
+        MemorySecretStore::new(),
+        Some(DiagnosticContext::new(sink)),
         None,
     )
-    .expect("write client config");
-    config
+    .expect("open controller with diagnostic sink")
 }
 
 #[test]
 fn diagnostic_sink_observes_core_events_with_stable_identifiers() {
     let dir = tempfile::tempdir().unwrap();
     let sink = Arc::new(CapturingSink::default());
-    let core = MobileCore::new_with_diagnostic_sink(
-        write_config(dir.path()),
-        MemorySecretStore::new(),
-        "test-app".to_owned(),
-        sink.clone(),
-    )
-    .expect("create MobileCore with diagnostic sink");
-
     // A local read produces at least one redacted core event. Delivery is
     // asynchronous, so give the dispatcher a bounded window.
-    let _ = core.host_connection("host-1".into());
+    let controller = new_controller(write_config(dir.path()), sink.clone());
+    let _ = controller.dispatch(AppAction::LoadDiagnostics);
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
     while sink.0.lock().unwrap().is_empty() && std::time::Instant::now() < deadline {
         std::thread::sleep(std::time::Duration::from_millis(10));
@@ -56,18 +56,19 @@ fn diagnostic_sink_observes_core_events_with_stable_identifiers() {
 fn clear_diagnostics_empties_the_core_journal() {
     let dir = tempfile::tempdir().unwrap();
     let sink = Arc::new(CapturingSink::default());
-    let core = MobileCore::new_with_diagnostic_sink(
-        write_config(dir.path()),
-        MemorySecretStore::new(),
-        "test-app".to_owned(),
-        sink,
-    )
-    .expect("create MobileCore with diagnostic sink");
-
-    core.clear_diagnostics().expect("clear diagnostics");
+    let controller = new_controller(write_config(dir.path()), sink);
+    controller
+        .dispatch(AppAction::ClearDiagnostics)
+        .expect("clear diagnostics");
     // Clearing is idempotent and never changes the facade behaviour.
-    core.clear_diagnostics().expect("clear diagnostics twice");
-    assert!(core.host_connection("host-1".into()).is_none());
+    controller
+        .dispatch(AppAction::ClearDiagnostics)
+        .expect("clear diagnostics twice");
+    let shell = match controller.snapshot(StoreScope::Shell) {
+        StoreSnapshot::Shell(shell) => shell,
+        other => panic!("unexpected snapshot {other:?}"),
+    };
+    assert!(shell.cloud.current_session_id.is_none());
 }
 
 #[test]
@@ -80,12 +81,6 @@ fn panicking_diagnostic_sink_never_changes_core_results() {
     }
 
     let dir = tempfile::tempdir().unwrap();
-    let core = MobileCore::new_with_diagnostic_sink(
-        write_config(dir.path()),
-        MemorySecretStore::new(),
-        "test-app".to_owned(),
-        Arc::new(PanickingSink),
-    )
-    .expect("create MobileCore with panicking sink");
-    assert!(core.host_connection("host-1".into()).is_none());
+    let controller = new_controller(write_config(dir.path()), Arc::new(PanickingSink));
+    assert!(controller.dispatch(AppAction::LoadDiagnostics).is_ok());
 }

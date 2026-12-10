@@ -6,6 +6,7 @@
 //! Plain (non-JSON) invocations keep clap's own help and error text.
 
 mod account;
+mod app;
 #[cfg(any(test, feature = "bench"))]
 mod bench;
 mod cli;

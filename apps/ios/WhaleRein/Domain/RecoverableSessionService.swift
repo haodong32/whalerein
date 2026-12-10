@@ -7,6 +7,7 @@
 // It never spins or retries on a timer.
 
 import Foundation
+import WhaleReinMobile
 
 @MainActor
 final class RecoverableSessionService: SessionService {
@@ -61,30 +62,6 @@ final class RecoverableSessionService: SessionService {
         return try await attempt.value
     }
 
-    func makeEventStream() -> AsyncStream<SessionEventEnvelope> {
-        if let underlying {
-            return underlying.makeEventStream()
-        }
-        return AsyncStream { continuation in
-            continuation.finish()
-        }
-    }
-
-    // MARK: - Host connection
-
-    func hostConnection(hostId: String) -> HostConnectionSnapshot? {
-        underlying?.hostConnection(hostId: hostId)
-    }
-
-    func startHostMonitor(hostIds: [String]) {
-        // The shell loads hosts before monitoring, which opens the service.
-        underlying?.startHostMonitor(hostIds: hostIds)
-    }
-
-    func stopHostMonitor() {
-        underlying?.stopHostMonitor()
-    }
-
     // MARK: - Pairing
 
     func pairingStart(invitation: String) async throws -> PairingPrompt {
@@ -100,163 +77,6 @@ final class RecoverableSessionService: SessionService {
     }
 
     // MARK: - Hosts and sessions
-
-    func hosts() async throws -> [HostSummary] {
-        try await current().hosts()
-    }
-
-    func sessions(hostId: String) async throws -> [SessionSummary] {
-        try await current().sessions(hostId: hostId)
-    }
-
-    func cachedSessions(hostId: String) async throws -> [SessionSummary] {
-        try await current().cachedSessions(hostId: hostId)
-    }
-
-    func capabilities(hostId: String, sessionId: String) async throws -> SessionCapabilities {
-        try await current().capabilities(hostId: hostId, sessionId: sessionId)
-    }
-
-    // MARK: - Watch
-
-    func startWatch(hostId: String, sessionId: String) async throws {
-        try await current().startWatch(hostId: hostId, sessionId: sessionId)
-    }
-
-    func acceptsWatchEvent(_ envelope: SessionEventEnvelope) -> Bool {
-        underlying?.acceptsWatchEvent(envelope) ?? false
-    }
-
-    func stopWatch() {
-        underlying?.stopWatch()
-    }
-
-    // MARK: - Commands
-
-    func send(
-        hostId: String,
-        sessionId: String,
-        text: String,
-        delivery: DeliveryChoice
-    ) async throws -> CommandReceipt {
-        try await current().send(hostId: hostId, sessionId: sessionId, text: text, delivery: delivery)
-    }
-
-    func stop(hostId: String, sessionId: String) async throws -> CommandReceipt {
-        try await current().stop(hostId: hostId, sessionId: sessionId)
-    }
-
-    // MARK: - Pending queue
-
-    func pendingQueue(hostId: String, sessionId: String) async throws -> QueueSnapshot {
-        try await current().pendingQueue(hostId: hostId, sessionId: sessionId)
-    }
-
-    func updateQueueItem(
-        hostId: String,
-        sessionId: String,
-        itemId: String,
-        action: QueueAction,
-        text: String
-    ) async throws -> QueueMutation {
-        try await current().updateQueueItem(
-            hostId: hostId,
-            sessionId: sessionId,
-            itemId: itemId,
-            action: action,
-            text: text
-        )
-    }
-
-    // MARK: - Wait
-
-    func beginWait(hostId: String, sessionId: String, timeoutMs: UInt64) async throws -> String {
-        try await current().beginWait(hostId: hostId, sessionId: sessionId, timeoutMs: timeoutMs)
-    }
-
-    func takeWaitResult(waitId: String, waitMs: UInt64) async throws -> WaitResult? {
-        try await current().takeWaitResult(waitId: waitId, waitMs: waitMs)
-    }
-
-    func cancelWait(waitId: String) async throws -> Bool {
-        try await current().cancelWait(waitId: waitId)
-    }
-
-    // MARK: - Questions
-
-    func listQuestions(hostId: String, sessionId: String, cursor: String) async throws -> QuestionPage {
-        try await current().listQuestions(hostId: hostId, sessionId: sessionId, cursor: cursor)
-    }
-
-    func question(hostId: String, sessionId: String, batchId: String) async throws -> QuestionBatch {
-        try await current().question(hostId: hostId, sessionId: sessionId, batchId: batchId)
-    }
-
-    func answerQuestion(
-        hostId: String,
-        sessionId: String,
-        batch: QuestionBatch,
-        answers: [QuestionAnswer]
-    ) async throws -> CommandReceipt {
-        try await current().answerQuestion(
-            hostId: hostId,
-            sessionId: sessionId,
-            batch: batch,
-            answers: answers
-        )
-    }
-
-    func cancelQuestionAnswer(
-        hostId: String,
-        sessionId: String,
-        commandId: String
-    ) async throws -> Bool {
-        try await current().cancelQuestionAnswer(
-            hostId: hostId,
-            sessionId: sessionId,
-            commandId: commandId
-        )
-    }
-
-    func requestQuestionAnswerCancel(
-        hostId: String,
-        sessionId: String,
-        commandId: String
-    ) async throws -> QuestionCancelReceipt {
-        try await current().requestQuestionAnswerCancel(
-            hostId: hostId,
-            sessionId: sessionId,
-            commandId: commandId
-        )
-    }
-
-    // MARK: - Approvals
-
-    func approvals(hostId: String, sessionId: String) async throws -> [Approval] {
-        try await current().approvals(hostId: hostId, sessionId: sessionId)
-    }
-
-    func approval(hostId: String, approvalId: String) async throws -> Approval {
-        try await current().approval(hostId: hostId, approvalId: approvalId)
-    }
-
-    func resolveApproval(
-        hostId: String,
-        sessionId: String,
-        approvalId: String,
-        version: Int,
-        digestHex: String,
-        allow: Bool
-    ) async throws -> Approval {
-        try await current().resolveApproval(
-            hostId: hostId,
-            sessionId: sessionId,
-            approvalId: approvalId,
-            version: version,
-            digestHex: digestHex,
-            allow: allow
-        )
-    }
 
     // MARK: - Drafts
 
@@ -404,29 +224,62 @@ extension RecoverableSessionService: OperationRecoveryService {
     }
 }
 
-extension RecoverableSessionService: ConversationHistoryService {
-    private func historyService() async throws -> any ConversationHistoryService {
-        guard let history = try await current() as? any ConversationHistoryService else {
-            throw SessionServiceError(.unsupportedCapability)
+@MainActor
+extension RecoverableSessionService: SessionInventoryFallback {
+    func hosts() async throws -> [HostSummary] {
+        let service = try await current()
+        if let fallback = service as? any SessionInventoryFallback {
+            return try await fallback.hosts()
         }
-        return history
+        guard let bridge = (service as? any AppStateProviding)?
+            .appStateBridge(hostId: "", sessionId: "") else { return [] }
+        try await bridge.dispatch(.refreshShell)
+        return (bridge.shell?.hosts ?? []).map(HostListModel.summary)
     }
 
-    func historyPage(
-        hostId: String,
-        sessionId: String,
-        source: HistorySource,
-        continuation: String?,
-        maxMessages: Int,
-        maxBytes: Int
-    ) async throws -> ConversationHistoryPage {
-        try await historyService().historyPage(
-            hostId: hostId, sessionId: sessionId, source: source,
-            continuation: continuation, maxMessages: maxMessages, maxBytes: maxBytes
+    func sessions(hostId: String) async throws -> [SessionSummary] {
+        let service = try await current()
+        if let fallback = service as? any SessionInventoryFallback {
+            return try await fallback.sessions(hostId: hostId)
+        }
+        guard let bridge = (service as? any AppStateProviding)?
+            .appStateBridge(hostId: hostId, sessionId: "") else { return [] }
+        try await bridge.dispatch(.loadSessions(hostId: hostId))
+        guard let list = bridge.sessionList, list.hostId == hostId else { return [] }
+        return list.rows.map(Self.summary(row:))
+    }
+
+    func cachedSessions(hostId: String) async throws -> [SessionSummary] {
+        let service = try await current()
+        if let fallback = service as? any SessionInventoryFallback {
+            return try await fallback.cachedSessions(hostId: hostId)
+        }
+        return try await sessions(hostId: hostId)
+    }
+
+    private static func summary(row: SessionRow) -> SessionSummary {
+        SessionSummary(
+            sessionId: row.sessionId,
+            title: row.title,
+            updatedAtUnixMs: row.updatedAtUnixMs,
+            cwd: row.cwd,
+            running: row.running,
+            archived: row.archived,
+            agentId: row.instanceId.isEmpty ? nil : row.instanceId
         )
     }
+}
 
-    func historyMessage(_ reference: MessageReference) async throws -> ConversationMessage {
-        try await historyService().historyMessage(reference)
+@MainActor
+extension RecoverableSessionService: AppStateProviding {
+    /// Forward the shared controller only after the underlying service exists.
+    /// Before recovery every bridge-backed read presents the recoverable error.
+    func appStateBridge(hostId: String, sessionId: String) -> AppStateBridge? {
+        (underlying as? any AppStateProviding)?
+            .appStateBridge(hostId: hostId, sessionId: sessionId)
+    }
+
+    var pairingUsesAppState: Bool {
+        (underlying as? any AppStateProviding)?.pairingUsesAppState ?? false
     }
 }

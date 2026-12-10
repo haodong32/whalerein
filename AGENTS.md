@@ -15,6 +15,9 @@
 - Use `./repo` for monorepo tasks (`tools/repo/`, Python + uv). For task selection or runner changes, use [whalerein-repo](.agents/skills/whalerein-repo/SKILL.md).
 - DSH owns sessions; access its APIs only through the plugin adapter.
 - Keep Core self-contained in Rust. Inject `SecretStore` for credentials and an optional `DiagnosticSink` for redacted events.
+- Cross-platform client policy belongs to `crates/core/src/app_state` (exported as `whalerein_core::app_state`): delivery choice, effective model/effort, catalog fingerprint and staleness, history/live merge, optimistic-send reconciliation, approval/question transitions and recovery signals. Platform shells render `StoreSnapshot`, apply `LiveDelta` and dispatch `AppAction`; they must not re-derive these rules.
+- The app-state module is part of Core and must not depend on client shells. It exposes only `AppController`, `AppAction`, `StoreSnapshot` and `LiveDelta`; keep scenario ids stable because tests and the CLI address them.
+- The CLI headless journeys (`whalerein app …`) drive the same controller. Keep their `--json` snapshot identical to the mobile projection; do not add a second projection in the CLI.
 - Access uses node-local SQLite. Keep PostgreSQL migration fixtures independent and review additional infrastructure before introducing it.
 - Never commit secrets or expose message contents, tool parameters, private keys, or pairing tokens in logs or tests.
 - Use staged validation: iterate with `./repo check TARGET` and `./repo test TARGET --only TEXT`; finish with affected-project unit tests and coverage once after the final relevant edit. Require ≥90% coverage per Rust crate, Go package, and Node.js package. Documentation-only changes need document checks.

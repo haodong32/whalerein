@@ -141,7 +141,6 @@ final class AppRuntime {
         if let group {
             if Task.isCancelled {
                 group.model.connectivity.stopMonitoring()
-                group.model.service.stopWatch()
                 #if DEBUG
                 if group.environment.usesFixtures {
                     await group.log.finish()
@@ -349,7 +348,6 @@ final class AppRuntime {
         }
         let conversation = group.conversation
         await conversation?.suspendForBackground()
-        group.service.stopWatch()
         conversation?.close()
         await conversation?.closeDraftFlushTask?.value
         group.conversation = nil

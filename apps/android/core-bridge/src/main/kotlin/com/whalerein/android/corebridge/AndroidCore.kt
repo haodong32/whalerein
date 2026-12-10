@@ -1,6 +1,12 @@
 package com.whalerein.android.corebridge
 
 import android.content.Context
+import com.whalerein.android.corebridge.appstate.AppControllerBridge
+import com.whalerein.android.corebridge.appstate.ConversationStateModel
+import com.whalerein.android.corebridge.appstate.SessionListFeedImpl
+import com.whalerein.android.corebridge.appstate.SessionCreateControllerImpl
+import com.whalerein.android.corebridge.appstate.SessionForkControllerImpl
+import com.whalerein.android.corebridge.appstate.SessionToolsStateModel
 import com.whalerein.android.corebridge.diagnostics.CoreDiagnosticReceiver
 import com.whalerein.android.corebridge.ports.AccountAdapter
 import com.whalerein.android.corebridge.ports.AccessPorts
@@ -10,16 +16,11 @@ import com.whalerein.android.corebridge.ports.AttachmentAuthorizationAdapter
 import com.whalerein.android.corebridge.ports.AttachmentPorts
 import com.whalerein.android.corebridge.ports.AttachmentStagingAdapter
 import com.whalerein.android.corebridge.ports.CloudAuthAdapter
-import com.whalerein.android.corebridge.ports.CommandAdapter
-import com.whalerein.android.corebridge.ports.ComposerAdapter
 import com.whalerein.android.corebridge.ports.ConversationPorts
 import com.whalerein.android.corebridge.ports.CoreFailureSummaryAdapter
 import com.whalerein.android.corebridge.ports.DirectoryAdapter
 import com.whalerein.android.corebridge.ports.DraftAdapter
 import com.whalerein.android.corebridge.ports.ExternalEntryAdapter
-import com.whalerein.android.corebridge.ports.HistoryAdapter
-import com.whalerein.android.corebridge.ports.ModelsQueueAdapter
-import com.whalerein.android.corebridge.ports.ObservationAdapter
 import com.whalerein.android.corebridge.ports.OperationsAdapter
 import com.whalerein.android.corebridge.ports.PairingAdapter
 import com.whalerein.android.corebridge.ports.PendingInputAdapter
@@ -27,8 +28,19 @@ import com.whalerein.android.corebridge.ports.ProfileAdapter
 import com.whalerein.android.corebridge.ports.SessionListAdapter
 import com.whalerein.android.corebridge.ports.StartupAdapter
 import com.whalerein.android.corebridge.ports.SupportPorts
-import com.whalerein.android.corebridge.ports.WaitAdapter
+import com.whalerein.android.state.conversation.ConversationController
+import com.whalerein.android.state.conversation.SessionListFeed
+import com.whalerein.android.state.conversation.SessionCreateController
+import com.whalerein.android.state.conversation.SessionForkController
+import com.whalerein.android.state.conversation.SessionToolsController
 import com.whalerein.android.corebridge.state.StateDiagnosticSinkAdapter
+import uniffi.WhaleReinAppState.AppConfigView
+import uniffi.WhaleReinAppState.InstanceInput
+import uniffi.WhaleReinAppState.MobileAppController
+import uniffi.WhaleReinAppState.appConfigBootstrap
+import uniffi.WhaleReinAppState.appConfigRead
+import uniffi.WhaleReinAppState.appConfigSaveInstance
+import uniffi.WhaleReinAppState.appConfigSetActive
 import com.whalerein.android.state.core.CoreFailure
 import com.whalerein.android.state.core.DiagnosticSink
 import com.whalerein.android.state.core.InstanceId
@@ -71,6 +83,7 @@ class AndroidCore private constructor(
     @Volatile
     private var installed: CoreBridge = openBridge(initial)
     private val closed = AtomicBoolean(false)
+    private var appStateBridge: AppControllerBridge? = null
 
     /** Non-secret pending-attempt and last-target records. */
     internal val accessStore: AccessRecordStore by lazy {
@@ -90,12 +103,6 @@ class AndroidCore private constructor(
 
     val conversationPorts: ConversationPorts by lazy {
         ConversationPorts(
-            observation = ObservationAdapter(this),
-            history = HistoryAdapter(this),
-            composer = ComposerAdapter(this),
-            wait = WaitAdapter(this),
-            command = CommandAdapter(this),
-            modelsQueue = ModelsQueueAdapter(this),
             pendingInput = PendingInputAdapter(this),
             draft = DraftAdapter(this),
             sessionList = SessionListAdapter(this),
@@ -133,10 +140,46 @@ class AndroidCore private constructor(
             appVersion = appVersion,
         )
 
-    /** Active generated handle for the port adapters in this package. */
-    internal fun core(): MobileCore {
+    /**
+     * The single AppController for the active Core handle.
+     *
+     * Creating it observes nothing; opening a conversation installs Core's one
+     * active watch, so the legacy observation port must not also be watching
+     * while this controller drives a conversation.
+     */
+    fun appController(): AppControllerBridge = synchronized(lock) {
         check(!closed.get()) { "AndroidCore is closed" }
-        return installed.rawCore
+        appStateBridge ?: AppControllerBridge.live(controller()).also { appStateBridge = it }
+    }
+
+    /** A fresh snapshot-driven conversation screen for the active handle. */
+    fun conversationController(): ConversationController =
+        ConversationStateModel(appController(), conversationPorts.draft)
+
+    /** A fresh snapshot-driven session inventory for the active handle. */
+    fun sessionListFeed(): SessionListFeed = SessionListFeedImpl(appController())
+
+    /** A fresh snapshot-driven session tools screen for the active handle. */
+    fun sessionToolsController(): SessionToolsController =
+        SessionToolsStateModel(appController())
+
+    /** A fresh snapshot-driven session-creation flow for the active handle. */
+    fun sessionCreateController(): SessionCreateController =
+        SessionCreateControllerImpl(appController())
+
+    /** A fresh snapshot-driven session-fork flow for the active handle. */
+    fun sessionForkController(): SessionForkController =
+        SessionForkControllerImpl(appController())
+
+    private fun closeAppControllerLocked() {
+        appStateBridge?.close()
+        appStateBridge = null
+    }
+
+    /** Active application controller for the port adapters in this package. */
+    internal fun controller(): MobileAppController {
+        check(!closed.get()) { "AndroidCore is closed" }
+        return installed.rawController
     }
 
     internal fun appConfig(): AppConfigView = appConfigRead(appConfigPath)
@@ -222,6 +265,7 @@ class AndroidCore private constructor(
             val previous = installed
             installed = next
             activeInstance = instance
+            closeAppControllerLocked()
             previous.close()
         }
     }
@@ -235,6 +279,7 @@ class AndroidCore private constructor(
             val previous = installed
             installed = next
             activeInstance = instance
+            closeAppControllerLocked()
             previous.close()
         }
     }
@@ -269,13 +314,13 @@ class AndroidCore private constructor(
             configPath = view.configPath,
             instanceDirectory = instanceRoot,
             diagnosticReceiver = receiver,
-            appVersion = appVersion,
         )
     }
 
     override fun close() {
         if (!closed.compareAndSet(false, true)) return
         synchronized(lock) {
+            closeAppControllerLocked()
             installed.close()
         }
     }

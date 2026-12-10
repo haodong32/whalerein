@@ -380,14 +380,21 @@ dependencies {
         }
     }
     testImplementation(libs.junit.jupiter)
+    // The Android artifact is an AAR without a desktop `libjnidispatch`; JVM
+    // adapter tests need the plain JAR to load the host library.
+    testImplementation("net.java.dev.jna:jna:${libs.versions.jna.get()}")
     testRuntimeOnly(libs.junit.platform.launcher)
     androidTestImplementation(libs.androidx.test.ext.junit)
     androidTestImplementation(libs.androidx.test.runner)
     androidTestImplementation(libs.androidx.test.core)
 }
 
+// JVM adapter tests exercise the same native library the app ships on Android.
+// The generated UniFFI code loads it through JNA, so point JNA at the host build.
 tasks.withType<Test>().configureEach {
     useJUnitPlatform()
+    dependsOn(cargoBuildHost)
+    systemProperty("jna.library.path", hostLib.get().asFile.parentFile.absolutePath)
 }
 
 // Wire generated sources and the native library before Kotlin compiles.

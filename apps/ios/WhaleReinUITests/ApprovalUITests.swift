@@ -9,7 +9,7 @@ final class ApprovalUITests: WhaleReinUITestCase {
     }
 
     func testAllowOnceUpdatesOriginalCard() {
-        launchAndOpenConversation()
+        launchAndOpenConversation(scenario: "approvals.current")
         waitFor("approval.card.\(Self.approvalId)")
         XCTAssertEqual(stateValue(), "Waiting for your decision")
 
@@ -26,7 +26,7 @@ final class ApprovalUITests: WhaleReinUITestCase {
     }
 
     func testRejectUpdatesOriginalCard() {
-        launchAndOpenConversation()
+        launchAndOpenConversation(scenario: "approvals.current")
         waitFor("approval.card.\(Self.approvalId)")
 
         tap(waitFor("approval.reject"))
@@ -69,7 +69,7 @@ final class ApprovalUITests: WhaleReinUITestCase {
     }
 
     func testApprovalShowsVerifiedActionTargetAndImpact() {
-        launchAndOpenConversation()
+        launchAndOpenConversation(scenario: "approvals.current")
         revealByScrolling("approval.card.\(Self.approvalId)")
 
         let review = waitFor("approval.review.\(Self.approvalId)")
@@ -81,7 +81,7 @@ final class ApprovalUITests: WhaleReinUITestCase {
     }
 
     func testApprovalLabelsIdentifyToolAndState() {
-        launchAndOpenConversation()
+        launchAndOpenConversation(scenario: "approvals.current")
         waitFor("approval.card.\(Self.approvalId)")
 
         let allow = waitFor("approval.allowOnce")

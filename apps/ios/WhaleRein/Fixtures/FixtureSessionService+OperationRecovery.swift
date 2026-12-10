@@ -170,7 +170,8 @@ extension FixtureSessionService: OperationRecoveryService {
                         text: "Fixture reply for the recovered send."
                     )
                 ],
-                createdAtUnixMs: Int64(Date().timeIntervalSince1970 * 1000)
+                createdAtUnixMs: Int64(Date().timeIntervalSince1970 * 1000),
+                deliveryId: nil
             )
         var receipt = stored.receipt
         receipt?.status = .confirmed

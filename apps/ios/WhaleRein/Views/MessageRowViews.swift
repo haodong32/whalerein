@@ -108,6 +108,8 @@ struct MessageRowView: View {
             }
         case .question:
             questionContent(block.text)
+        case .unknown:
+            EmptyView()
         }
     }
 

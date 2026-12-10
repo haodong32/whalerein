@@ -1,0 +1,1400 @@
+//! Conversation store: history + live merge, optimistic sends, queue,
+//! approvals and questions.
+
+use crate::api::{
+    ApprovalInfo, CommandHandle, HistoryContinuity, HistorySnapshot, OnlineStatus, PendingQueue,
+    PendingQueueAction, QuestionBatchInfo, QuestionFreshness as CoreFreshness, QuestionView,
+    SessionCapabilities, SessionEvent, SessionEventPayload,
+};
+use crate::conversation::{Approval, AttemptOutcome, ConversationMessage, RunPhase, ViewUpdate};
+use crate::history::HistoryPage;
+
+use crate::app_state::delta::LiveDelta;
+use crate::app_state::error::{AppError, ErrorCode};
+use crate::app_state::policy::CapabilityProjection;
+use crate::app_state::snapshot::{
+    AppCommandStatus, AppCommandView, AppDeliveryChoice, AppQuestionBatchView,
+    AppQuestionFreshness, AppQuestionItemView, AppQuestionOptionView, AppQuestionsView,
+    ApprovalItem, AttachmentSummary, ComposerCapabilities, ConversationSnapshot, HistoryView,
+    ItemState, LivePreview, LoadStatus, PreviewKind, QueueItemAction, QueueItemView, QueueView,
+    SessionRef, TimelineItem, WaitPhase, WaitView, WatchView,
+};
+use crate::app_state::timeline::{
+    apply_preview, insert_committed, is_optimistic, item_from_message, optimistic_user_item,
+    prepend_history, reconcile_optimistic, replace_history, text_of,
+};
+
+pub(crate) struct ConversationStore {
+    revision: u64,
+    session: Option<SessionRef>,
+    status: LoadStatus,
+    error: Option<AppError>,
+    capabilities: Option<SessionCapabilities>,
+    running: bool,
+    selected_delivery: Option<AppDeliveryChoice>,
+    timeline: Vec<TimelineItem>,
+    preview: LivePreview,
+    draft: Option<String>,
+    queue: Option<QueueView>,
+    queue_status: LoadStatus,
+    queue_error: Option<AppError>,
+    approvals: Vec<ApprovalInfo>,
+    questions: QuestionView,
+    command: AppCommandView,
+    history: HistoryView,
+    history_continuation: Option<String>,
+    watch: WatchView,
+    wait: WaitView,
+    client_counter: u64,
+}
+
+impl Default for ConversationStore {
+    fn default() -> Self {
+        Self {
+            revision: 0,
+            session: None,
+            status: LoadStatus::Idle,
+            error: None,
+            capabilities: None,
+            running: false,
+            selected_delivery: None,
+            timeline: Vec::new(),
+            preview: LivePreview::default(),
+            draft: None,
+            queue: None,
+            queue_status: LoadStatus::Idle,
+            queue_error: None,
+            approvals: Vec::new(),
+            questions: QuestionView::loading(),
+            command: AppCommandView::default(),
+            history: HistoryView::default(),
+            history_continuation: None,
+            watch: WatchView::default(),
+            wait: WaitView::default(),
+            client_counter: 0,
+        }
+    }
+}
+
+impl ConversationStore {
+    pub(crate) fn revision(&self) -> u64 {
+        self.revision
+    }
+
+    fn bump(&mut self) {
+        self.revision += 1;
+    }
+
+    pub(crate) fn snapshot(&self) -> ConversationSnapshot {
+        let projection = CapabilityProjection::from_session(self.capabilities.as_ref());
+        let composer: ComposerCapabilities = projection.composer(self.running);
+        let delivery = projection.delivery_selection(self.running, self.selected_delivery);
+        ConversationSnapshot {
+            revision: self.revision,
+            session: self.session.clone(),
+            status: self.status,
+            error: self.error.clone(),
+            timeline: self.timeline.clone(),
+            preview: self.preview.clone(),
+            draft: self.draft.clone(),
+            composer,
+            delivery,
+            queue: self.queue.clone(),
+            queue_status: self.queue_status,
+            queue_error: self.queue_error.clone(),
+            approvals: self.approvals.iter().map(approval_item).collect(),
+            questions: questions_view(&self.questions),
+            command: self.command.clone(),
+            history: self.history.clone(),
+            watch: self.watch.clone(),
+            wait: self.wait.clone(),
+        }
+    }
+
+    pub(crate) fn session(&self) -> Option<&SessionRef> {
+        self.session.as_ref()
+    }
+
+    pub(crate) fn capabilities(&self) -> Option<&SessionCapabilities> {
+        self.capabilities.as_ref()
+    }
+
+    pub(crate) fn running(&self) -> bool {
+        self.running
+    }
+
+    pub(crate) fn open(&mut self, session: &SessionRef) {
+        self.session = Some(session.clone());
+        self.status = LoadStatus::Loading;
+        self.error = None;
+        self.capabilities = None;
+        self.running = false;
+        self.selected_delivery = None;
+        self.timeline.clear();
+        self.preview = LivePreview::default();
+        self.draft = None;
+        self.queue = None;
+        self.queue_status = LoadStatus::Idle;
+        self.queue_error = None;
+        self.approvals.clear();
+        self.questions = QuestionView::loading();
+        self.command = AppCommandView::default();
+        self.history = HistoryView::default();
+        self.history_continuation = None;
+        self.watch = WatchView {
+            live: true,
+            ended: false,
+            reconnecting: false,
+        };
+        self.bump();
+    }
+
+    /// Attach a session for auxiliary reads without loading history or
+    /// observing it. A different session resets the store first.
+    pub(crate) fn attach(&mut self, session: &SessionRef) {
+        if self.session.as_ref() == Some(session) {
+            return;
+        }
+        self.open(session);
+        self.status = LoadStatus::Idle;
+        self.bump();
+    }
+
+    pub(crate) fn open_failed(&mut self, error: AppError) {
+        self.status = LoadStatus::Failed;
+        self.error = Some(error);
+        self.watch.live = false;
+        self.bump();
+    }
+
+    pub(crate) fn mark_ready(&mut self) {
+        if self.status != LoadStatus::Ready {
+            self.status = LoadStatus::Ready;
+            self.error = None;
+            self.bump();
+        }
+    }
+
+    pub(crate) fn apply_capabilities(
+        &mut self,
+        capabilities: Option<SessionCapabilities>,
+        running: bool,
+    ) {
+        let changed = self.capabilities != capabilities || self.running != running;
+        self.capabilities = capabilities;
+        self.running = running;
+        if changed {
+            self.bump();
+        }
+    }
+
+    /// Project the persisted composer draft for the open session.
+    pub(crate) fn set_draft(&mut self, text: Option<String>) {
+        let text = text.filter(|text| !text.is_empty());
+        if self.draft != text {
+            self.draft = text;
+            self.bump();
+        }
+    }
+
+    pub(crate) fn clear_draft(&mut self) {
+        self.set_draft(None);
+    }
+
+    pub(crate) fn watch_ended(&mut self) {
+        self.watch = WatchView {
+            live: false,
+            ended: true,
+            reconnecting: false,
+        };
+        self.bump();
+    }
+
+    pub(crate) fn set_delivery(&mut self, choice: AppDeliveryChoice) -> bool {
+        let projection = CapabilityProjection::from_session(self.capabilities.as_ref());
+        if !projection.delivery_choices(self.running).contains(&choice) {
+            return false;
+        }
+        if self.selected_delivery != Some(choice) {
+            self.selected_delivery = Some(choice);
+            self.bump();
+        }
+        true
+    }
+
+    // -- live events --------------------------------------------------------
+
+    /// Apply one observation event and describe the deltas a shell must render.
+    pub(crate) fn apply_event(&mut self, event: &SessionEvent) -> Vec<LiveDelta> {
+        let Some(session) = self.session.clone() else {
+            return Vec::new();
+        };
+        match &event.payload {
+            SessionEventPayload::Conversation(update) => self.apply_view_update(&session, update),
+            SessionEventPayload::Questions(view) => {
+                self.apply_questions(view.clone());
+                self.bump();
+                vec![LiveDelta::QuestionsChanged {
+                    session,
+                    freshness: questions_view(&self.questions).freshness,
+                    batches: self.questions.batches.len().try_into().unwrap_or(u32::MAX),
+                    questions: questions_view(&self.questions),
+                }]
+            }
+            SessionEventPayload::HistorySnapshot(snapshot) => {
+                self.apply_history_snapshot(snapshot);
+                self.bump();
+                Vec::new()
+            }
+            SessionEventPayload::HistoryUnavailable { code } => {
+                self.history.error = Some(AppError::from_code(code));
+                self.bump();
+                vec![LiveDelta::Notice {
+                    session: Some(session),
+                    code: code.clone(),
+                }]
+            }
+        }
+    }
+
+    fn apply_view_update(&mut self, session: &SessionRef, update: &ViewUpdate) -> Vec<LiveDelta> {
+        match update {
+            ViewUpdate::State(state) => {
+                let running = !matches!(
+                    state.run_phase,
+                    RunPhase::Idle | RunPhase::SourceUnavailable | RunPhase::Unspecified
+                );
+                let approvals: Vec<ApprovalInfo> =
+                    state.approvals.iter().map(approval_info).collect();
+                let changed = self.running != running || self.approvals != approvals;
+                self.running = running;
+                self.approvals = approvals;
+                self.mark_ready();
+                if changed {
+                    self.bump();
+                }
+                vec![LiveDelta::ApprovalsChanged {
+                    session: session.clone(),
+                    approvals: self.approvals.iter().map(approval_item).collect(),
+                }]
+            }
+            ViewUpdate::Preview {
+                attempt,
+                block_id,
+                kind,
+                text,
+                replace,
+                incomplete,
+            } => {
+                let first = self.preview.attempt_id.as_deref() != Some(attempt.attempt_id.as_str());
+                let changed = apply_preview(&mut self.preview, update);
+                if first {
+                    self.bump();
+                }
+                if !changed {
+                    return Vec::new();
+                }
+                let kind = crate::app_state::timeline::preview_kind(*kind);
+                let delta = match kind {
+                    PreviewKind::Text => LiveDelta::TextDelta {
+                        session: session.clone(),
+                        attempt_id: attempt.attempt_id.clone(),
+                        block_id: block_id.clone(),
+                        chunk: text.clone(),
+                        replace: *replace,
+                        incomplete: *incomplete,
+                    },
+                    PreviewKind::Reasoning => LiveDelta::ReasoningDelta {
+                        session: session.clone(),
+                        attempt_id: attempt.attempt_id.clone(),
+                        block_id: block_id.clone(),
+                        chunk: text.clone(),
+                        replace: *replace,
+                        incomplete: *incomplete,
+                    },
+                };
+                vec![delta]
+            }
+            ViewUpdate::ToolActivity(activity) => {
+                let first = !self
+                    .preview
+                    .tools
+                    .iter()
+                    .any(|tool| tool.call_id == activity.id.call_id);
+                apply_preview(&mut self.preview, update);
+                if first {
+                    self.bump();
+                }
+                vec![LiveDelta::ToolDelta {
+                    session: session.clone(),
+                    call_id: activity.id.call_id.clone(),
+                    name: activity.name.clone(),
+                    summary: activity.summary.clone(),
+                    state: crate::app_state::policy::tool_state(activity),
+                    progress: activity.progress.clone(),
+                    failure_code: activity.failure_code.clone(),
+                }]
+            }
+            ViewUpdate::Message {
+                message,
+                origin,
+                preview_prefix: _,
+            } => {
+                let item = item_from_message(message, origin.as_ref());
+                let mut deltas = Vec::new();
+                for block in &self.preview.blocks {
+                    if let Some(attempt_id) = self.preview.attempt_id.clone() {
+                        deltas.push(LiveDelta::BlockFinished {
+                            session: session.clone(),
+                            attempt_id,
+                            block_id: block.block_id.clone(),
+                        });
+                    }
+                }
+                apply_preview(&mut self.preview, update);
+                let delivery_id = message.delivery_id.as_deref();
+                let reconciled =
+                    reconcile_optimistic(&mut self.timeline, item.clone(), delivery_id);
+                if reconciled.is_none() {
+                    insert_committed(&mut self.timeline, item.clone());
+                }
+                deltas.push(LiveDelta::MessageCommitted {
+                    session: session.clone(),
+                    item,
+                });
+                self.mark_ready();
+                self.bump();
+                deltas
+            }
+            ViewUpdate::AttemptEnded { attempt, outcome } => {
+                if !apply_preview(&mut self.preview, update) {
+                    return Vec::new();
+                }
+                self.bump();
+                vec![LiveDelta::AttemptEnded {
+                    session: session.clone(),
+                    attempt_id: attempt.attempt_id.clone(),
+                    outcome: outcome.as_str_name().to_owned(),
+                    committed: *outcome == AttemptOutcome::Committed,
+                }]
+            }
+            ViewUpdate::Reset => {
+                let changed = apply_preview(&mut self.preview, update);
+                if changed {
+                    self.bump();
+                }
+                vec![LiveDelta::Notice {
+                    session: Some(session.clone()),
+                    code: "live_reset".to_owned(),
+                }]
+            }
+        }
+    }
+
+    fn apply_questions(&mut self, view: QuestionView) {
+        self.questions = view;
+    }
+
+    pub(crate) fn apply_history_snapshot(&mut self, snapshot: &HistorySnapshot) {
+        let incoming: Vec<TimelineItem> = snapshot
+            .page
+            .messages
+            .iter()
+            .map(|message| item_from_message(message, None))
+            .collect();
+        match snapshot.continuity {
+            HistoryContinuity::Replacement => replace_history(&mut self.timeline, incoming),
+            HistoryContinuity::Continuous => prepend_history(&mut self.timeline, incoming),
+        }
+        self.history_continuation = snapshot
+            .page
+            .continuation
+            .as_ref()
+            .map(|continuation| continuation.to_string());
+        self.history.has_more = self.history_continuation.is_some();
+        self.history.complete = snapshot.page.complete;
+        self.history.loading = false;
+        self.history.error = None;
+        self.mark_ready();
+    }
+
+    // -- queue --------------------------------------------------------------
+
+    pub(crate) fn apply_queue(&mut self, queue: &PendingQueue) {
+        self.queue = Some(queue_view(queue));
+        self.queue_status = LoadStatus::Ready;
+        self.queue_error = None;
+        self.bump();
+    }
+
+    pub(crate) fn begin_queue(&mut self) {
+        self.queue_status = LoadStatus::Loading;
+        self.queue_error = None;
+        self.bump();
+    }
+
+    pub(crate) fn fail_queue(&mut self, error: AppError) {
+        self.queue_status = LoadStatus::Failed;
+        self.queue_error = Some(error);
+        self.bump();
+    }
+
+    pub(crate) fn queue_available(&self) -> bool {
+        self.queue.as_ref().is_some_and(|queue| queue.available)
+    }
+
+    // -- history ------------------------------------------------------------
+
+    pub(crate) fn begin_older_history(&mut self) {
+        self.history.loading = true;
+        self.history.error = None;
+        self.bump();
+    }
+
+    pub(crate) fn apply_older_page(&mut self, page: &HistoryPage) {
+        let incoming: Vec<TimelineItem> = page
+            .messages
+            .iter()
+            .map(|message| item_from_message(message, None))
+            .collect();
+        prepend_history(&mut self.timeline, incoming);
+        self.history_continuation = page
+            .continuation
+            .as_ref()
+            .map(|continuation| continuation.to_string());
+        self.history.has_more = self.history_continuation.is_some();
+        self.history.complete = page.complete;
+        self.history.loading = false;
+        self.history.error = None;
+        self.bump();
+    }
+
+    pub(crate) fn fail_older_history(&mut self, error: AppError) {
+        self.history.loading = false;
+        self.history.error = Some(error);
+        self.bump();
+    }
+
+    /// Replace the visible window with the local transcript cache.
+    ///
+    /// A cached window is complete for what the device holds: there is no
+    /// continuation to request, and newer live items are preserved by the same
+    /// replacement rule as an online replacement page.
+    pub(crate) fn apply_cached_history(&mut self, messages: &[ConversationMessage]) {
+        let incoming: Vec<TimelineItem> = messages
+            .iter()
+            .map(|message| item_from_message(message, None))
+            .collect();
+        replace_history(&mut self.timeline, incoming);
+        self.history.loading = false;
+        self.history.cached = true;
+        self.history.has_more = false;
+        self.history.complete = true;
+        self.history.error = None;
+        self.history_continuation = None;
+        self.status = LoadStatus::Ready;
+        self.error = None;
+        // The window and the cache marker always change together, so publish
+        // even when the store was already Ready.
+        self.bump();
+    }
+
+    pub(crate) fn fail_cached_history(&mut self, error: AppError) {
+        self.history.loading = false;
+        self.history.error = Some(error);
+        self.bump();
+    }
+
+    pub(crate) fn history_continuation(&self) -> Option<String> {
+        self.history_continuation.clone()
+    }
+
+    // -- commands -----------------------------------------------------------
+
+    /// Insert the optimistic user bubble and return its stable client id.
+    pub(crate) fn begin_send(
+        &mut self,
+        text: &str,
+        now_unix_ms: i64,
+        delivery: AppDeliveryChoice,
+    ) -> String {
+        self.client_counter += 1;
+        let new_id = format!("local-{}", self.client_counter);
+        let client_id = if let Some(index) = self
+            .timeline
+            .iter()
+            .rposition(|item| is_optimistic(item) && text_of(item) == Some(text))
+        {
+            // Retrying the same failed text reuses its optimistic row instead of
+            // rendering a duplicate bubble.
+            self.timeline[index].authored_at_unix_ms = now_unix_ms;
+            self.timeline[index].client_id.clone().unwrap_or(new_id)
+        } else {
+            self.timeline
+                .push(optimistic_user_item(&new_id, text, now_unix_ms));
+            new_id
+        };
+        self.command = AppCommandView {
+            status: AppCommandStatus::Submitted,
+            command_id: None,
+            request_id: None,
+            message_id: None,
+            delivery: Some(delivery),
+            error: None,
+            reply_error: None,
+        };
+        self.bump();
+        client_id
+    }
+
+    pub(crate) fn begin_interrupt(&mut self) {
+        self.command = AppCommandView {
+            status: AppCommandStatus::Submitted,
+            ..AppCommandView::default()
+        };
+        self.bump();
+    }
+
+    pub(crate) fn apply_send_receipt(&mut self, client_id: &str, handle: &CommandHandle) {
+        let status = command_status(handle.status);
+        if let Some(message_id) = handle.message_id.as_deref().filter(|id| !id.is_empty()) {
+            if let Some(item) = self
+                .timeline
+                .iter_mut()
+                .find(|item| item.client_id.as_deref() == Some(client_id))
+            {
+                item.item_id = message_id.to_owned();
+                item.state = ItemState::Committed;
+                item.client_id = None;
+            }
+        }
+        self.command = AppCommandView {
+            status,
+            command_id: Some(handle.command_id.clone()).filter(|id| !id.is_empty()),
+            request_id: Some(handle.request_id.clone()).filter(|id| !id.is_empty()),
+            message_id: handle.message_id.clone(),
+            delivery: self.selected_delivery,
+            error: None,
+            reply_error: None,
+        };
+        self.bump();
+    }
+
+    pub(crate) fn command_view(&self) -> &AppCommandView {
+        &self.command
+    }
+
+    pub(crate) fn apply_command_receipt(&mut self, handle: &CommandHandle) {
+        self.command = AppCommandView {
+            status: command_status(handle.status),
+            command_id: Some(handle.command_id.clone()).filter(|id| !id.is_empty()),
+            request_id: Some(handle.request_id.clone()).filter(|id| !id.is_empty()),
+            message_id: handle.message_id.clone(),
+            delivery: self.command.delivery,
+            error: None,
+            reply_error: None,
+        };
+        self.bump();
+    }
+
+    /// Insert the canonical recovered reply and clear any unread marker.
+    pub(crate) fn apply_recovered_reply(&mut self, message: &ConversationMessage) {
+        insert_committed(&mut self.timeline, item_from_message(message, None));
+        self.command.reply_error = None;
+        self.bump();
+    }
+
+    /// Record that the send settled but its exact reply content was unreadable.
+    pub(crate) fn set_reply_error(&mut self, error: AppError) {
+        self.command.reply_error = Some(error);
+        self.bump();
+    }
+
+    pub(crate) fn fail_send(&mut self, client_id: &str, error: &AppError) {
+        let terminal = !matches!(error.code, ErrorCode::UnknownResult | ErrorCode::Timeout);
+        if let Some(item) = self
+            .timeline
+            .iter_mut()
+            .find(|item| item.client_id.as_deref() == Some(client_id))
+        {
+            item.state = if terminal {
+                ItemState::Failed
+            } else {
+                ItemState::Pending
+            };
+        }
+        self.command.status = if terminal {
+            AppCommandStatus::Rejected
+        } else {
+            AppCommandStatus::Uncertain
+        };
+        self.command.error = Some(error.clone());
+        self.bump();
+    }
+
+    pub(crate) fn fail_command(&mut self, error: &AppError) {
+        self.command.status = if matches!(error.code, ErrorCode::UnknownResult | ErrorCode::Timeout)
+        {
+            AppCommandStatus::Uncertain
+        } else {
+            AppCommandStatus::Rejected
+        };
+        self.command.error = Some(error.clone());
+        self.bump();
+    }
+
+    pub(crate) fn command_status(&self) -> AppCommandStatus {
+        self.command.status
+    }
+
+    // -- approvals and questions -------------------------------------------
+
+    pub(crate) fn approval(&self, approval_id: &str) -> Option<&ApprovalInfo> {
+        self.approvals
+            .iter()
+            .find(|approval| approval.approval_id == approval_id)
+    }
+
+    pub(crate) fn remove_approval(&mut self, approval_id: &str) -> bool {
+        let before = self.approvals.len();
+        self.approvals
+            .retain(|approval| approval.approval_id != approval_id);
+        let removed = before != self.approvals.len();
+        if removed {
+            self.bump();
+        }
+        removed
+    }
+
+    pub(crate) fn question_batch(&self, batch_id: &str) -> Option<QuestionBatchInfo> {
+        self.questions
+            .batches
+            .iter()
+            .find(|batch| batch.batch_id == batch_id)
+            .cloned()
+    }
+
+    /// Seed a scenario with already-known approvals.
+    pub(crate) fn seed_approvals(&mut self, approvals: Vec<ApprovalInfo>) {
+        self.approvals = approvals;
+        self.bump();
+    }
+
+    /// Seed a scenario with an already-known question facet.
+    pub(crate) fn seed_questions(&mut self, questions: QuestionView) {
+        self.questions = questions;
+        self.bump();
+    }
+
+    pub(crate) fn close(&mut self) {
+        self.session = None;
+        self.status = LoadStatus::Idle;
+        self.error = None;
+        self.capabilities = None;
+        self.running = false;
+        self.timeline.clear();
+        self.preview = LivePreview::default();
+        self.draft = None;
+        self.queue = None;
+        self.queue_status = LoadStatus::Idle;
+        self.approvals.clear();
+        self.questions = QuestionView::loading();
+        self.command = AppCommandView::default();
+        self.history = HistoryView::default();
+        self.history_continuation = None;
+        self.watch = WatchView::default();
+        self.wait = WaitView::default();
+        self.bump();
+    }
+
+    /// Mark one native wait active; the wait id is informational.
+    pub(crate) fn begin_wait(&mut self, wait_id: Option<String>) {
+        self.wait = WaitView {
+            phase: WaitPhase::Waiting,
+            wait_id,
+        };
+        self.bump();
+    }
+
+    /// Finish the active wait with its terminal phase.
+    pub(crate) fn finish_wait(&mut self, phase: WaitPhase) {
+        self.wait = WaitView {
+            phase,
+            wait_id: None,
+        };
+        self.bump();
+    }
+}
+
+pub(crate) fn command_status(status: OnlineStatus) -> AppCommandStatus {
+    match status {
+        OnlineStatus::Succeeded => AppCommandStatus::Settled,
+        OnlineStatus::HostAccepted | OnlineStatus::Received => AppCommandStatus::Accepted,
+        OnlineStatus::Failed | OnlineStatus::Rejected | OnlineStatus::HostOffline => {
+            AppCommandStatus::Rejected
+        }
+        _ => AppCommandStatus::Uncertain,
+    }
+}
+
+/// Project one command receipt without a send-specific delivery choice.
+pub(crate) fn command_view(handle: &CommandHandle) -> AppCommandView {
+    AppCommandView {
+        status: command_status(handle.status),
+        command_id: Some(handle.command_id.clone()).filter(|id| !id.is_empty()),
+        request_id: Some(handle.request_id.clone()).filter(|id| !id.is_empty()),
+        message_id: handle.message_id.clone(),
+        delivery: None,
+        error: None,
+        reply_error: None,
+    }
+}
+
+fn approval_info(approval: &Approval) -> ApprovalInfo {
+    ApprovalInfo {
+        approval_id: approval.approval_id.clone(),
+        session_id: approval.session_id.clone(),
+        tool_name: approval.tool_name.clone(),
+        call_id: approval.call_id.clone(),
+        reason: approval.reason.clone(),
+        digest: approval.digest.clone(),
+        version: approval.version,
+        expires_at_unix_ms: approval.expires_at_unix_ms,
+        state: approval.state.as_str_name().to_owned(),
+        decision: approval.decision.as_str_name().to_owned(),
+        instance_id: approval.instance_id.clone(),
+        review_action: approval.review_action.clone(),
+        review_target: approval.review_target.clone(),
+        review_impact: approval.review_impact.clone(),
+        review_availability: approval.review_availability.clone(),
+    }
+}
+
+fn approval_item(approval: &ApprovalInfo) -> ApprovalItem {
+    ApprovalItem {
+        approval_id: approval.approval_id.clone(),
+        session_id: approval.session_id.clone(),
+        tool_name: approval.tool_name.clone(),
+        call_id: approval.call_id.clone(),
+        reason: approval.reason.clone(),
+        version: approval.version,
+        expires_at_unix_ms: approval.expires_at_unix_ms,
+        state: approval.state.clone(),
+        decision: approval.decision.clone(),
+        instance_id: approval.instance_id.clone(),
+        review_action: approval.review_action.clone(),
+        review_target: approval.review_target.clone(),
+        review_impact: approval.review_impact.clone(),
+        review_availability: approval.review_availability.clone(),
+    }
+}
+
+fn question_freshness(freshness: CoreFreshness) -> AppQuestionFreshness {
+    match freshness {
+        CoreFreshness::Loading => AppQuestionFreshness::Loading,
+        CoreFreshness::Current => AppQuestionFreshness::Current,
+        CoreFreshness::Stale => AppQuestionFreshness::Stale,
+        CoreFreshness::Unavailable => AppQuestionFreshness::Unavailable,
+        CoreFreshness::Unsupported => AppQuestionFreshness::Unsupported,
+    }
+}
+
+fn questions_view(view: &QuestionView) -> AppQuestionsView {
+    AppQuestionsView {
+        freshness: question_freshness(view.freshness),
+        error: view.error.as_deref().map(AppError::from_code),
+        batches: view
+            .batches
+            .iter()
+            .map(|batch| AppQuestionBatchView {
+                batch_id: batch.batch_id.clone(),
+                phase: batch.phase.clone(),
+                answerable: batch.answerable,
+                content_unavailable: batch.content_unavailable,
+                questions: batch
+                    .questions
+                    .iter()
+                    .map(|item| AppQuestionItemView {
+                        id: item.id.clone(),
+                        question: item.question.clone(),
+                        detail: item.detail.clone(),
+                        header: item.header.clone(),
+                        options: item
+                            .options
+                            .iter()
+                            .map(|option| AppQuestionOptionView {
+                                label: option.label.clone(),
+                                description: option.description.clone(),
+                            })
+                            .collect(),
+                        multi_select: item.multi_select,
+                    })
+                    .collect(),
+            })
+            .collect(),
+    }
+}
+
+fn queue_action(label: &str) -> Option<QueueItemAction> {
+    let upper = label.to_ascii_uppercase();
+    if upper.contains("PROMOTE") {
+        Some(QueueItemAction::Promote)
+    } else if upper.contains("REMOVE") {
+        Some(QueueItemAction::Remove)
+    } else if upper.contains("EDIT") {
+        Some(QueueItemAction::Edit)
+    } else {
+        None
+    }
+}
+
+fn queue_view(queue: &PendingQueue) -> QueueView {
+    QueueView {
+        available: queue.available,
+        running: queue.running,
+        items: queue
+            .items
+            .iter()
+            .map(|item| {
+                let mut text = Vec::new();
+                let mut attachments = Vec::new();
+                for block in &item.blocks {
+                    match block {
+                        crate::api::PendingQueueBlock::Text { text: value } => {
+                            text.push(value.clone());
+                        }
+                        crate::api::PendingQueueBlock::Attachment {
+                            media_type,
+                            name,
+                            size,
+                            available,
+                        } => attachments.push(AttachmentSummary {
+                            media_type: media_type.clone(),
+                            name: name.clone(),
+                            size: *size,
+                            available: *available,
+                        }),
+                        crate::api::PendingQueueBlock::Unavailable => {}
+                    }
+                }
+                QueueItemView {
+                    item_id: item.item_id.clone(),
+                    placement: item.placement.clone(),
+                    delivery_id: item.delivery_id.clone(),
+                    text: text.join("\n"),
+                    attachments,
+                    actions: item
+                        .actions
+                        .iter()
+                        .filter_map(|action| queue_action(action))
+                        .collect(),
+                }
+            })
+            .collect(),
+    }
+}
+
+/// Map one display action back to the Core queue mutation.
+pub(crate) fn core_queue_action(action: QueueItemAction) -> PendingQueueAction {
+    match action {
+        QueueItemAction::Edit => PendingQueueAction::Edit,
+        QueueItemAction::Remove => PendingQueueAction::Remove,
+        QueueItemAction::Promote => PendingQueueAction::Promote,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::api::{
+        PendingQueue, PendingQueueBlock, PendingQueueItem, QuestionBatchInfo, QuestionItemInfo,
+        QuestionOptionInfo, QuestionStamp,
+    };
+    use crate::app_state::snapshot::{AppQuestionFreshness as ViewFreshness, PreviewKind};
+    use crate::conversation::{
+        content_block, Approval, ApprovalDecision, ApprovalState, ConversationMessage, MessageRole,
+        SessionState, ToolActivity, ToolActivityId, ToolOutcome, ToolStage, ToolState,
+    };
+
+    fn session() -> SessionRef {
+        SessionRef::new("host", "session")
+    }
+
+    fn key() -> crate::api::SessionKey {
+        session().key()
+    }
+
+    fn event(payload: SessionEventPayload) -> SessionEvent {
+        SessionEvent {
+            session: key(),
+            observation_id: "obs".into(),
+            generation: 1,
+            delivery: None,
+            preview_range: None,
+            payload,
+        }
+    }
+
+    fn conversation(update: ViewUpdate) -> SessionEvent {
+        event(SessionEventPayload::Conversation(update))
+    }
+
+    fn approval() -> Approval {
+        Approval {
+            approval_id: "approval-1".into(),
+            session_id: "session".into(),
+            tool_name: "shell".into(),
+            call_id: "call-1".into(),
+            reason: "run".into(),
+            digest: vec![0; 32],
+            version: 2,
+            expires_at_unix_ms: 10,
+            state: ApprovalState::Pending,
+            decision: ApprovalDecision::Unspecified,
+            instance_id: "agent".into(),
+            review_action: "ls".into(),
+            review_target: "dir".into(),
+            review_impact: "read".into(),
+            review_availability: "complete".into(),
+        }
+    }
+
+    fn state(running: bool, approvals: Vec<Approval>) -> SessionState {
+        SessionState {
+            session: Some(key()),
+            live_epoch: "epoch".into(),
+            revision: 1,
+            history_head: String::new(),
+            projection_id: "projection".into(),
+            run_phase: if running {
+                RunPhase::Running
+            } else {
+                RunPhase::Idle
+            },
+            approvals,
+        }
+    }
+
+    fn message(id: &str, text: &str, role: MessageRole, at: i64) -> ConversationMessage {
+        ConversationMessage {
+            message_id: id.into(),
+            role,
+            blocks: vec![crate::conversation::ContentBlock {
+                block_id: format!("{id}-b"),
+                content: Some(content_block::Content::Text(content_block::TextContent {
+                    text: text.into(),
+                })),
+            }],
+            authored_at_unix_ms: at,
+            delivery_id: None,
+        }
+    }
+
+    fn opened() -> ConversationStore {
+        let mut store = ConversationStore::default();
+        store.open(&session());
+        store.apply_capabilities(
+            Some(SessionCapabilities {
+                delivery_modes: vec!["ENQUEUE_AFTER_RUN".into(), "STEER".into()],
+                interrupt: true,
+                ..SessionCapabilities::default()
+            }),
+            false,
+        );
+        store
+    }
+
+    #[test]
+    fn open_and_close_reset_the_projection() {
+        let mut store = opened();
+        assert_eq!(store.snapshot().status, LoadStatus::Loading);
+        assert!(store.snapshot().watch.live);
+        store.begin_send("hello", 5, AppDeliveryChoice::Queue);
+        store.close();
+        let snapshot = store.snapshot();
+        assert!(snapshot.session.is_none());
+        assert!(snapshot.timeline.is_empty());
+        assert_eq!(snapshot.status, LoadStatus::Idle);
+        assert!(!snapshot.watch.live);
+        assert_eq!(store.session(), None);
+        assert_eq!(store.capabilities(), None);
+        assert!(!store.running());
+    }
+
+    #[test]
+    fn state_updates_running_and_approvals() {
+        let mut store = opened();
+        let deltas = store.apply_event(&conversation(ViewUpdate::State(state(
+            true,
+            vec![approval()],
+        ))));
+        assert_eq!(deltas.len(), 1);
+        assert!(matches!(deltas[0], LiveDelta::ApprovalsChanged { .. }));
+        let snapshot = store.snapshot();
+        assert!(snapshot.composer.can_interrupt);
+        assert_eq!(snapshot.approvals.len(), 1);
+        assert_eq!(snapshot.approvals[0].state, "APPROVAL_STATE_PENDING");
+        assert!(store.approval("approval-1").is_some());
+        assert_eq!(store.approval("approval-1").expect("approval").version, 2);
+        assert!(store.remove_approval("approval-1"));
+        assert!(!store.remove_approval("approval-1"));
+        assert!(store.running());
+    }
+
+    #[test]
+    fn preview_and_tool_updates_emit_deltas() {
+        let mut store = opened();
+        let attempt = crate::conversation::AttemptRef {
+            live_epoch: "epoch".into(),
+            attempt_id: "attempt".into(),
+        };
+        let deltas = store.apply_event(&conversation(ViewUpdate::Preview {
+            attempt: attempt.clone(),
+            block_id: "b1".into(),
+            kind: crate::conversation::BlockKind::Text,
+            text: "Hello".into(),
+            replace: false,
+            incomplete: false,
+        }));
+        assert!(matches!(deltas[0], LiveDelta::TextDelta { ref chunk, .. } if chunk == "Hello"));
+        let deltas = store.apply_event(&conversation(ViewUpdate::Preview {
+            attempt: attempt.clone(),
+            block_id: "r1".into(),
+            kind: crate::conversation::BlockKind::Reasoning,
+            text: "think".into(),
+            replace: true,
+            incomplete: true,
+        }));
+        assert!(matches!(deltas[0], LiveDelta::ReasoningDelta { .. }));
+        let snapshot = store.snapshot();
+        assert_eq!(snapshot.preview.blocks.len(), 2);
+        assert_eq!(snapshot.preview.blocks[1].kind, PreviewKind::Reasoning);
+        assert!(snapshot.preview.incomplete);
+
+        let activity = ToolActivity {
+            id: ToolActivityId {
+                call_id: "call".into(),
+            },
+            name: "read".into(),
+            summary: None,
+            order: 1,
+            state: ToolState::Running,
+            stages: vec![ToolStage::Execution],
+            progress: Some("1/2".into()),
+            failure_code: None,
+            result: Vec::new(),
+            outcome: ToolOutcome::Unspecified,
+            attempt: Some(attempt),
+            call_missing: false,
+        };
+        let deltas = store.apply_event(&conversation(ViewUpdate::ToolActivity(activity)));
+        assert!(matches!(deltas[0], LiveDelta::ToolDelta { .. }));
+        assert_eq!(store.snapshot().preview.tools.len(), 1);
+    }
+
+    #[test]
+    fn committed_messages_reconcile_an_optimistic_bubble() {
+        let mut store = opened();
+        let client = store.begin_send("hello", 10, AppDeliveryChoice::Queue);
+        let mut committed = message("m1", "hello", MessageRole::User, 11);
+        committed.delivery_id = Some(client.clone());
+        let deltas = store.apply_event(&conversation(ViewUpdate::Message {
+            message: committed,
+            origin: None,
+            preview_prefix: None,
+        }));
+        assert!(deltas
+            .iter()
+            .any(|delta| matches!(delta, LiveDelta::MessageCommitted { .. })));
+        let snapshot = store.snapshot();
+        let item = snapshot.timeline.last().expect("item");
+        assert_eq!(item.item_id, "m1");
+        assert_eq!(item.state, ItemState::Committed);
+        assert!(item.client_id.is_none());
+    }
+
+    #[test]
+    fn history_replacement_and_older_pages_merge() {
+        let mut store = opened();
+        store.apply_event(&event(SessionEventPayload::HistorySnapshot(
+            HistorySnapshot {
+                page: crate::history::HistoryPage {
+                    source: crate::history::HistorySource::Online,
+                    projection: "p".into(),
+                    complete: false,
+                    messages: vec![message("m1", "one", MessageRole::User, 1)],
+                    activities: Vec::new(),
+                    continuation: None,
+                },
+                continuity: HistoryContinuity::Replacement,
+            },
+        )));
+        assert_eq!(store.snapshot().timeline.len(), 1);
+        assert_eq!(store.snapshot().status, LoadStatus::Ready);
+        store.begin_older_history();
+        store.apply_older_page(&crate::history::HistoryPage {
+            source: crate::history::HistorySource::Cache,
+            projection: "p".into(),
+            complete: true,
+            messages: vec![message("m0", "zero", MessageRole::User, 0)],
+            activities: Vec::new(),
+            continuation: None,
+        });
+        let snapshot = store.snapshot();
+        assert_eq!(snapshot.timeline.len(), 2);
+        assert!(snapshot.history.complete);
+        assert!(!snapshot.history.has_more);
+        store.begin_older_history();
+        store.fail_older_history(AppError::from_code("timeout"));
+        assert!(store.snapshot().history.error.is_some());
+        assert_eq!(store.history_continuation(), None);
+    }
+
+    #[test]
+    fn question_events_project_batches_and_details() {
+        let mut store = opened();
+        let view = QuestionView::current(
+            QuestionStamp {
+                observation_epoch: "e".into(),
+                revision: 1,
+            },
+            vec![QuestionBatchInfo {
+                session_id: "session".into(),
+                batch_id: "batch".into(),
+                source_epoch: "e".into(),
+                version: 1,
+                digest: vec![0; 32],
+                phase: "QUESTION_OPEN".into(),
+                questions: vec![QuestionItemInfo {
+                    id: "q1".into(),
+                    question: "Continue?".into(),
+                    detail: Some("detail".into()),
+                    header: Some("Header".into()),
+                    options: vec![QuestionOptionInfo {
+                        label: "Yes".into(),
+                        description: Some("ok".into()),
+                    }],
+                    multi_select: true,
+                    intent: None,
+                }],
+                answerable: true,
+                content_unavailable: false,
+            }],
+        );
+        let deltas = store.apply_event(&event(SessionEventPayload::Questions(view)));
+        assert!(matches!(
+            deltas[0],
+            LiveDelta::QuestionsChanged { batches: 1, .. }
+        ));
+        let snapshot = store.snapshot();
+        assert_eq!(snapshot.questions.freshness, ViewFreshness::Current);
+        let batch = &snapshot.questions.batches[0];
+        assert_eq!(batch.batch_id, "batch");
+        assert_eq!(batch.questions[0].header.as_deref(), Some("Header"));
+        assert!(batch.questions[0].multi_select);
+        assert!(store.question_batch("batch").is_some());
+        assert!(store.question_batch("missing").is_none());
+    }
+
+    #[test]
+    fn unsupported_question_freshness_and_unavailable_history_are_projected() {
+        let mut store = opened();
+        store.apply_event(&event(SessionEventPayload::Questions(
+            QuestionView::unsupported("unsupported_capability"),
+        )));
+        let snapshot = store.snapshot();
+        assert_eq!(snapshot.questions.freshness, ViewFreshness::Unsupported);
+        assert!(snapshot.questions.error.is_some());
+        let deltas = store.apply_event(&event(SessionEventPayload::HistoryUnavailable {
+            code: "timeout".into(),
+        }));
+        assert!(matches!(deltas[0], LiveDelta::Notice { .. }));
+        assert_eq!(
+            store.snapshot().history.error.expect("error").code,
+            ErrorCode::Timeout
+        );
+    }
+
+    #[test]
+    fn queue_projection_flattens_blocks_and_actions() {
+        let mut store = opened();
+        store.begin_queue();
+        assert_eq!(store.snapshot().queue_status, LoadStatus::Loading);
+        store.apply_queue(&PendingQueue {
+            session_id: "session".into(),
+            available: true,
+            running: true,
+            items: vec![PendingQueueItem {
+                item_id: "item".into(),
+                placement: "QUEUE_PLACEMENT_BACK".into(),
+                delivery_id: Some("d".into()),
+                blocks: vec![
+                    PendingQueueBlock::Text {
+                        text: "hello".into(),
+                    },
+                    PendingQueueBlock::Attachment {
+                        media_type: "image/png".into(),
+                        name: "a.png".into(),
+                        size: 3,
+                        available: true,
+                    },
+                    PendingQueueBlock::Unavailable,
+                ],
+                actions: vec![
+                    "QUEUE_ACTION_EDIT".into(),
+                    "QUEUE_ACTION_REMOVE".into(),
+                    "QUEUE_ACTION_PROMOTE".into(),
+                    "OTHER".into(),
+                ],
+            }],
+        });
+        let snapshot = store.snapshot();
+        assert!(store.queue_available());
+        let queue = snapshot.queue.expect("queue");
+        assert!(queue.running);
+        assert_eq!(queue.items[0].text, "hello");
+        assert_eq!(queue.items[0].attachments[0].name, "a.png");
+        assert_eq!(queue.items[0].actions.len(), 3);
+        assert_eq!(
+            queue.items[0].actions,
+            vec![
+                QueueItemAction::Edit,
+                QueueItemAction::Remove,
+                QueueItemAction::Promote
+            ]
+        );
+        store.begin_queue();
+        store.fail_queue(AppError::from_code("conflict"));
+        assert!(store.snapshot().queue_error.is_some());
+    }
+
+    #[test]
+    fn send_receipts_and_failures_move_the_command_lifecycle() {
+        let mut store = opened();
+        let client = store.begin_send("hello", 3, AppDeliveryChoice::Queue);
+        let mut handle = CommandHandle {
+            request_id: "r".into(),
+            command_id: "c".into(),
+            status: OnlineStatus::Succeeded,
+            message_id: Some("m1".into()),
+            delivery_id: None,
+            model_selection: None,
+            lifecycle_receipt: None,
+            question_receipt: None,
+        };
+        store.apply_send_receipt(&client, &handle);
+        assert_eq!(store.command_status(), AppCommandStatus::Settled);
+        assert_eq!(store.snapshot().timeline[0].item_id, "m1");
+
+        let client = store.begin_send("again", 4, AppDeliveryChoice::Queue);
+        store.fail_send(&client, &AppError::from_code("conflict"));
+        assert_eq!(store.command_status(), AppCommandStatus::Rejected);
+        assert_eq!(store.snapshot().timeline[1].state, ItemState::Failed);
+
+        let client = store.begin_send("maybe", 5, AppDeliveryChoice::Queue);
+        store.fail_send(&client, &AppError::from_code("unknown"));
+        assert_eq!(store.command_status(), AppCommandStatus::Uncertain);
+        assert_eq!(store.snapshot().timeline[2].state, ItemState::Pending);
+
+        store.begin_interrupt();
+        handle.status = OnlineStatus::HostAccepted;
+        store.apply_command_receipt(&handle);
+        assert_eq!(store.command_status(), AppCommandStatus::Accepted);
+        store.fail_command(&AppError::from_code("timeout"));
+        assert_eq!(store.command_status(), AppCommandStatus::Uncertain);
+        store.fail_command(&AppError::from_code("conflict"));
+        assert_eq!(store.command_status(), AppCommandStatus::Rejected);
+    }
+
+    #[test]
+    fn delivery_validation_tracks_capabilities() {
+        let mut store = opened();
+        assert!(store.set_delivery(AppDeliveryChoice::Queue));
+        assert!(!store.set_delivery(AppDeliveryChoice::Send));
+        let snapshot = store.snapshot();
+        assert_eq!(snapshot.delivery.selected, Some(AppDeliveryChoice::Queue));
+        assert_eq!(snapshot.delivery.choices.len(), 2);
+    }
+
+    #[test]
+    fn failures_and_watch_end_are_visible() {
+        let mut store = opened();
+        store.watch_ended();
+        let snapshot = store.snapshot();
+        assert!(snapshot.watch.ended);
+        assert!(!snapshot.watch.live);
+        store.open_failed(AppError::from_code("host_offline"));
+        assert_eq!(store.snapshot().status, LoadStatus::Failed);
+        assert!(store.snapshot().error.is_some());
+        store.mark_ready();
+        assert_eq!(store.snapshot().status, LoadStatus::Ready);
+    }
+
+    #[test]
+    fn events_for_another_session_are_ignored_by_the_controller() {
+        let store = opened();
+        let mut other = SessionEvent {
+            session: crate::api::SessionKey {
+                host_id: "host".into(),
+                session_id: "other".into(),
+            },
+            observation_id: "obs".into(),
+            generation: 1,
+            delivery: None,
+            preview_range: None,
+            payload: SessionEventPayload::HistoryUnavailable { code: "x".into() },
+        };
+        assert!(store.snapshot().history.error.is_none());
+        other.generation = 2;
+        assert!(store.snapshot().history.error.is_none());
+    }
+
+    #[test]
+    fn attempt_end_and_reset_clear_preview_state() {
+        let mut store = opened();
+        let attempt = crate::conversation::AttemptRef {
+            live_epoch: "epoch".into(),
+            attempt_id: "attempt".into(),
+        };
+        store.apply_event(&conversation(ViewUpdate::Preview {
+            attempt: attempt.clone(),
+            block_id: "b1".into(),
+            kind: crate::conversation::BlockKind::Text,
+            text: "partial".into(),
+            replace: false,
+            incomplete: false,
+        }));
+        let deltas = store.apply_event(&conversation(ViewUpdate::AttemptEnded {
+            attempt: attempt.clone(),
+            outcome: crate::conversation::AttemptOutcome::Interrupted,
+        }));
+        assert!(matches!(
+            deltas[0],
+            LiveDelta::AttemptEnded {
+                committed: false,
+                ..
+            }
+        ));
+        let deltas = store.apply_event(&conversation(ViewUpdate::Reset));
+        assert!(matches!(deltas[0], LiveDelta::Notice { .. }));
+        assert!(store.snapshot().preview.is_empty());
+    }
+
+    #[test]
+    fn queue_action_labels_map_to_core_actions() {
+        assert_eq!(
+            core_queue_action(QueueItemAction::Edit),
+            PendingQueueAction::Edit
+        );
+        assert_eq!(
+            core_queue_action(QueueItemAction::Remove),
+            PendingQueueAction::Remove
+        );
+        assert_eq!(
+            core_queue_action(QueueItemAction::Promote),
+            PendingQueueAction::Promote
+        );
+        assert!(queue_action("QUEUE_ACTION_EDIT").is_some());
+        assert!(queue_action("nonsense").is_none());
+    }
+}

@@ -78,6 +78,7 @@ struct FixtureScenario: Equatable, Sendable {
     var revokedOnOpen = false
     /// End the first watch as soon as it starts, without a remote revocation.
     var watchEndedOnOpen = false
+    var runAfterSend = false
     /// Report the Host connection offline after the watch reset.
     var offlineOnOpen = false
     /// Report a Host protocol major version this client does not support.

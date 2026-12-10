@@ -9,6 +9,15 @@ Architecture and rationale: [docs/architecture/ios.md](../../docs/architecture/i
 
 ```
 App/          WhaleReinApp, AppEnvironment, AppRuntime, AppRouter
+Bridge/       AppStateBridge: AppController snapshots/deltas -> @Observable, AppAction intents.
+              Also hosts the shell layer: AppShellModel/AppSceneLifecycle (Bridge/Shell/),
+              the app-state service adapters (LiveSessionService*), the snapshot projections
+              (SessionListModel, PendingQueueModel, ConversationProjection) and the
+              platform screen state (Settings/Pairing/Cloud/Account/Diagnostics,
+              AttachmentTransferModel, HostConnectivityModel, OperationRecoveryModel).
+              Conversation projections live in Bridge/Conversation/, and the
+              remaining view value types in Bridge/ViewValues/ are being replaced
+              by FFI types with view extensions.
 Features/     one vertical slice per screen: State, Model, View, transitions table
 Domain/       protocols, FeatureSet, shared values, DTOs, errors
 Platform/     Core/UniFFI adapters, secret stores, storage locations, logging
@@ -59,10 +68,32 @@ longer exist, so the list only shrinks.
   test change.
 - Log events: stable snake_case names, never free-form text.
 
+## Thin-shell target (staged cutover)
+
+Cross-platform business policy lives in `crates/core/src/app_state`, not in Swift. The
+target layout keeps only platform injection, system interaction, views/localization
+and a thin `AppController` bridge. The legacy `Features/` state machines,
+`Presentation/*Model.swift` policy and hand-written DTO mappers are being
+deleted; do not add new business rules to them.
+
+`architecture_gate.py --thin-shell` enforces the post-cutover contract
+(`thin-shell-layers`, `thin-shell-policy`). The default gate keeps the current
+tree green; CI enables the flag when the cutover lands. Run the strict report to
+see what remains:
+
+```bash
+python3 apps/ios/scripts/architecture_gate.py --thin-shell --report
+```
+
+Deterministic scenario data comes from Rust (`AppController::for_scenario`), not
+from a second Swift catalog. `Bridge/AppStateBridge.swift` is the typed seam;
+new screens should consume its snapshots and dispatch `AppAction` instead of
+calling the Rust Core directly.
+
 ## Commands
 
 ```bash
-./repo test ios-unit --only ConversationReduceTests
+./repo test ios-unit --only ConversationBridgeModelTests
 ./repo test ios-ui --only <ScenarioTest>
 python3 apps/ios/scripts/architecture_gate.py
 python3 apps/ios/scripts/architecture_gate.py --report

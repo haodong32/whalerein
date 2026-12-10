@@ -18,8 +18,7 @@ protocol SessionManagementService: AnyObject {
     func sessionDetails(hostId: String, sessionId: String) async throws -> SessionDetail
     /// Fork the latest completed native turn and report the child directory.
     func forkSession(hostId: String, sessionId: String) async throws -> SessionForkOutcome
-    /// Read the current source catalog; never a cached or offline value.
-    func modelCatalog(hostId: String) async throws -> ModelCatalog
+    /// Read the current session catalog; never a cached or offline value.
     func sessionModelCatalog(hostId: String, sessionId: String) async throws -> ModelCatalog
     /// Read the passive session model observation.
     func readSessionModel(hostId: String, sessionId: String) async throws -> SessionModelState
@@ -33,9 +32,6 @@ protocol SessionManagementService: AnyObject {
 
 extension SessionManagementService {
     func sessionCreateAgents(hostId: String) async throws -> [SessionAgentChoice]? { nil }
-    func sessionModelCatalog(hostId: String, sessionId: String) async throws -> ModelCatalog {
-        try await modelCatalog(hostId: hostId)
-    }
 }
 
 /// Used when the active service predates the management adapter (for example a
@@ -61,7 +57,7 @@ final class UnavailableSessionManagementService: SessionManagementService {
         throw SessionServiceError(.integrationUnavailable)
     }
 
-    func modelCatalog(hostId: String) async throws -> ModelCatalog {
+    func sessionModelCatalog(hostId: String, sessionId: String) async throws -> ModelCatalog {
         throw SessionServiceError(.integrationUnavailable)
     }
 

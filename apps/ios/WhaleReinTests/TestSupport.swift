@@ -74,7 +74,7 @@ func testApproval(
     id: String = "approval-1",
     sessionId: String = "s-001",
     state: ApprovalState = .pending,
-    version: Int = 3,
+    version: Int64 = 3,
     expiresAt: Date = Date().addingTimeInterval(900),
     digest: String = "digest-1",
     review: ApprovalReviewDetails? = ApprovalReviewDetails(
@@ -196,11 +196,10 @@ final class SuspendedResponse<Value: Sendable> {
 }
 
 @MainActor
-class StubSessionService: SessionService {
+class StubSessionService: SessionService, SessionInventoryFallback {
     var instanceId = "test"
     var coreRevision = "stub-add-ios-client-1"
     var appVersion = "0.1.0"
-    private var continuations: [UUID: AsyncStream<SessionEventEnvelope>.Continuation] = [:]
 
     var pairingStartHandler: ((String) async throws -> PairingPrompt)?
     var pairingDecideHandler: ((Bool, String?) async throws -> Void)?
@@ -209,14 +208,10 @@ class StubSessionService: SessionService {
     var sessionAgentsHandler: ((String) async throws -> [SessionAgentChoice])?
     var cachedSessionsHandler: ((String) async throws -> [SessionSummary])?
     var capabilitiesHandler: ((String, String) async throws -> SessionCapabilities)?
-    var startWatchHandler: ((String, String) async throws -> Void)?
     var sendHandler: ((String, String, String, DeliveryChoice) async throws -> CommandReceipt)?
     var stopHandler: ((String, String) async throws -> CommandReceipt)?
     var pendingQueueHandler: ((String, String) async throws -> QueueSnapshot)?
     var updateQueueHandler: ((String, String, String, QueueAction, String) async throws -> QueueMutation)?
-    var beginWaitHandler: ((String, String, UInt64) async throws -> String)?
-    var takeWaitHandler: ((String, UInt64) async throws -> WaitResult?)?
-    var cancelWaitHandler: ((String) async throws -> Bool)?
     var approvalsHandler: ((String, String) async throws -> [Approval])?
     var resolveHandler: ((String, String, String, Int, String, Bool) async throws -> Approval)?
     var listQuestionsHandler: ((String, String, String) async throws -> QuestionPage)?
@@ -233,15 +228,10 @@ class StubSessionService: SessionService {
     private(set) var pairingStartCount = 0
     private(set) var pairingDecideArguments: [(approved: Bool, fingerprint: String?)] = []
     private(set) var pairingCancelCount = 0
-    private(set) var startWatchCalls: [SessionContext] = []
-    private(set) var stopWatchCount = 0
     private(set) var sendCalls: [(String, String, String, DeliveryChoice)] = []
     private(set) var stopCalls: [(String, String)] = []
     private(set) var pendingQueueCalls: [(String, String)] = []
     private(set) var updateQueueCalls: [(String, String, String, QueueAction, String)] = []
-    private(set) var beginWaitCalls: [(String, String, UInt64)] = []
-    private(set) var takeWaitCalls: [(String, UInt64)] = []
-    private(set) var cancelWaitCalls: [String] = []
     private(set) var resolveCalls: [(approvalId: String, version: Int, digest: String, allow: Bool)] = []
     private(set) var savedDrafts: [String: String] = [:]
     private(set) var saveDraftCount = 0
@@ -250,8 +240,6 @@ class StubSessionService: SessionService {
     private(set) var diagnosticsRefreshFlags: [Bool] = []
     private(set) var hostsFetchCount = 0
     private(set) var sessionsFetchCount = 0
-    private(set) var eventStreamCount = 0
-    private(set) var terminatedStreamCount = 0
     private(set) var listQuestionsCalls: [(String, String, String)] = []
     private(set) var questionCalls: [(String, String, String)] = []
     private(set) var answerQuestionCalls: [(String, String, QuestionBatch, [QuestionAnswer])] = []
@@ -263,8 +251,6 @@ class StubSessionService: SessionService {
     private(set) var startHostMonitorCalls: [[String]] = []
     private(set) var stopHostMonitorCount = 0
 
-    var activeStreamCount: Int { continuations.count }
-
     func hostConnection(hostId: String) -> HostConnectionSnapshot? {
         hostConnections[hostId]
     }
@@ -273,14 +259,6 @@ class StubSessionService: SessionService {
         startHostMonitorCalls.append(hostIds)
         for hostId in hostIds where hostConnections[hostId] == nil {
             setHostConnection(hostId: hostId, state: "connected")
-        }
-        for hostId in hostIds {
-            guard let snapshot = hostConnections[hostId] else { continue }
-            emitHostConnection(
-                hostId: snapshot.hostId,
-                state: snapshot.state,
-                code: snapshot.code
-            )
         }
     }
 
@@ -295,49 +273,6 @@ class StubSessionService: SessionService {
             code: code,
             sinceUnixMs: sinceUnixMs
         )
-    }
-
-    func emitHostConnection(hostId: String, state: String, code: String? = nil) {
-        setHostConnection(hostId: hostId, state: state, code: code)
-        let snapshot = hostConnections[hostId]
-        emit(
-            .hostConnection(
-                hostId: hostId,
-                state: state,
-                code: code,
-                sinceUnixMs: snapshot?.sinceUnixMs ?? 0
-            ),
-            hostId: hostId,
-            sessionId: ""
-        )
-    }
-
-    func makeEventStream() -> AsyncStream<SessionEventEnvelope> {
-        eventStreamCount += 1
-        let id = UUID()
-        let (stream, continuation) = AsyncStream.makeStream(of: SessionEventEnvelope.self)
-        continuations[id] = continuation
-        continuation.onTermination = { [weak self] _ in
-            Task { @MainActor [weak self] in
-                guard let self else { return }
-                self.continuations[id] = nil
-                self.terminatedStreamCount += 1
-            }
-        }
-        return stream
-    }
-
-    func emit(_ event: MessageEvent, hostId: String = "studio-mac", sessionId: String = "s-001", sequence: Int = 1) {
-        let envelope = SessionEventEnvelope(hostId: hostId, sessionId: sessionId, sequence: sequence, event: event)
-        for continuation in continuations.values {
-            continuation.yield(envelope)
-        }
-    }
-
-    func emitToAll(_ events: [MessageEvent], hostId: String = "studio-mac", sessionId: String = "s-001") {
-        for (index, event) in events.enumerated() {
-            emit(event, hostId: hostId, sessionId: sessionId, sequence: index + 1)
-        }
     }
 
     func pairingStart(invitation: String) async throws -> PairingPrompt {
@@ -382,22 +317,8 @@ class StubSessionService: SessionService {
         return try await capabilitiesHandler(hostId, sessionId)
     }
 
-    func startWatch(hostId: String, sessionId: String) async throws {
-        startWatchCalls.append(SessionContext(hostId: hostId, sessionId: sessionId))
-        if let startWatchHandler {
-            try await startWatchHandler(hostId, sessionId)
-        }
-    }
 
-    var acceptsWatchEventHandler: ((SessionEventEnvelope) -> Bool)?
 
-    func acceptsWatchEvent(_ envelope: SessionEventEnvelope) -> Bool {
-        acceptsWatchEventHandler?(envelope) ?? true
-    }
-
-    func stopWatch() {
-        stopWatchCount += 1
-    }
 
     func send(hostId: String, sessionId: String, text: String, delivery: DeliveryChoice) async throws -> CommandReceipt {
         sendCalls.append((hostId, sessionId, text, delivery))
@@ -458,24 +379,6 @@ class StubSessionService: SessionService {
             )
         }
         return try await updateQueueHandler(hostId, sessionId, itemId, action, text)
-    }
-
-    func beginWait(hostId: String, sessionId: String, timeoutMs: UInt64) async throws -> String {
-        beginWaitCalls.append((hostId, sessionId, timeoutMs))
-        guard let beginWaitHandler else { return "wait-\(beginWaitCalls.count)" }
-        return try await beginWaitHandler(hostId, sessionId, timeoutMs)
-    }
-
-    func takeWaitResult(waitId: String, waitMs: UInt64) async throws -> WaitResult? {
-        takeWaitCalls.append((waitId, waitMs))
-        guard let takeWaitHandler else { return nil }
-        return try await takeWaitHandler(waitId, waitMs)
-    }
-
-    func cancelWait(waitId: String) async throws -> Bool {
-        cancelWaitCalls.append(waitId)
-        guard let cancelWaitHandler else { return true }
-        return try await cancelWaitHandler(waitId)
     }
 
     func listQuestions(hostId: String, sessionId: String, cursor: String) async throws -> QuestionPage {
@@ -624,26 +527,4 @@ func makeTestConnectivity(
         )
     }
     return HostConnectivityModel(snapshot: seeded)
-}
-
-@MainActor
-func makeStartedConversation(
-    service: any SessionService,
-    hostId: String = "studio-mac",
-    sessionId: String = "s-001",
-    title: String = "Release checklist",
-    connectivity: HostConnectivityModel? = nil,
-    drafts: DraftService? = nil
-) async -> ConversationModel {
-    let model = ConversationModel(
-        hostId: hostId,
-        sessionId: sessionId,
-        sessionTitle: title,
-        service: service,
-        connectivity: connectivity ?? makeTestConnectivity(hostIds: [hostId]),
-        drafts: drafts
-    )
-    await model.start()
-    await pump(160)
-    return model
 }

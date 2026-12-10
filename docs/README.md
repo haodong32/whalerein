@@ -2,7 +2,7 @@
 
 | Task | Read |
 |---|---|
-| Architecture | [Overview](architecture.md), [Hub](architecture/hub.md), [DSH App Server](../host/plugins/dsh-app-server/README.md), [UI](../ui/README.md), [Core](architecture/core.md), [CLI](architecture/cli.md), [Access](architecture/access.md), [Mosquitto line](architecture/mosquitto.md), [DSH plugin](architecture/dsh-plugin.md), [Harness contract](architecture/harness-contract.md), [Latency observation](architecture/latency-observation.md), [Client environment contract](../contracts/client-environment/README.md) |
+| Architecture | [Overview](architecture.md), [Hub](architecture/hub.md), [DSH App Server](../host/plugins/dsh-app-server/README.md), [UI](../ui/README.md), [Core](architecture/core.md), [App state](architecture/app-state.md), [CLI](architecture/cli.md), [Access](architecture/access.md), [Mosquitto line](architecture/mosquitto.md), [DSH plugin](architecture/dsh-plugin.md), [Harness contract](architecture/harness-contract.md), [Latency observation](architecture/latency-observation.md), [Client environment contract](../contracts/client-environment/README.md) |
 | Domain language | [Conversation glossary](glossary.md) |
 | Repository tasks | [Commands and architecture](../tools/repo/README.md) (start with `./repo plan`), [Agent skill](../.agents/skills/whalerein-repo/SKILL.md), module rules in the nearest `AGENTS.md`, [commit rules](commits.md), [pull request rules](pull-requests.md) |
 | Validation | [Testing policy](testing.md), [integration environment](../tests/integration/README.md) |

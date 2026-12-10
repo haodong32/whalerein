@@ -19,9 +19,10 @@
 #
 # Output (all generated, gitignored):
 #   apps/ios/Vendor/WhaleReinMobile.xcframework
+#   apps/ios/Vendor/WhaleReinAppState.xcframework
 #   apps/ios/Vendor/WhaleReinMobile/WhaleReinMobile.swift
-#   apps/ios/Vendor/WhaleReinMobile/WhaleReinMobileError.swift
 #   apps/ios/Vendor/WhaleReinMobile/WhaleReinMobile.revision
+#   apps/ios/Vendor/WhaleReinAppState/WhaleReinAppState.swift
 #   apps/ios/Vendor/revision.txt
 
 set -euo pipefail
@@ -33,7 +34,9 @@ ROOT=$(cd -- "$CRATE_DIR/../.." && pwd)
 IOS_DIR="$ROOT/apps/ios"
 VENDOR_DIR="$IOS_DIR/Vendor"
 SWIFT_VENDOR_DIR="$VENDOR_DIR/WhaleReinMobile"
+APPSTATE_SWIFT_VENDOR_DIR="$VENDOR_DIR/WhaleReinAppState"
 XCFRAMEWORK="$VENDOR_DIR/WhaleReinMobile.xcframework"
+APPSTATE_XCFRAMEWORK="$VENDOR_DIR/WhaleReinAppState.xcframework"
 BUILD_ROOT="$ROOT/target/mobile-bindings-xcframework"
 BINDINGS_DIR="$BUILD_ROOT/bindings"
 CARGO_TARGET_DIR=${CARGO_TARGET_DIR:-"$ROOT/target"}
@@ -43,6 +46,7 @@ SIMULATOR_ONLY=${WHALEREIN_MOBILE_SIMULATOR_ONLY:-0}
 
 DEVICE_TARGET="aarch64-apple-ios"
 FRAMEWORK_NAME="WhaleReinMobileFFI"
+APPSTATE_FRAMEWORK_NAME="WhaleReinAppStateFFI"
 MIN_IOS_VERSION="18.0"
 
 if [[ -z "${DEVELOPER_DIR:-}" && -d /Applications/Xcode.app/Contents/Developer ]]; then
@@ -109,7 +113,9 @@ HOST_LIB="$CARGO_TARGET_DIR/$PROFILE_DIR/libwhalerein_mobile.dylib"
 log "Generating Swift bindings"
 (cd "$ROOT" && cargo run -q -p whalerein-mobile --features cli --no-default-features "$PROFILE_FLAG" \
   --bin uniffi-bindgen -- generate --library "$HOST_LIB" --language swift --out-dir "$BINDINGS_DIR")
-for artifact in WhaleReinMobile.swift WhaleReinMobileFFI.h WhaleReinMobileFFI.modulemap; do
+for artifact in \
+  WhaleReinMobile.swift WhaleReinMobileFFI.h WhaleReinMobileFFI.modulemap \
+  WhaleReinAppState.swift WhaleReinAppStateFFI.h WhaleReinAppStateFFI.modulemap; do
   [[ -f "$BINDINGS_DIR/$artifact" ]] || fail "bindgen did not produce $artifact"
 done
 
@@ -129,19 +135,21 @@ build_slice() {
   printf '%s\n' "$lib"
 }
 
-# Assemble `WhaleReinMobileFFI.framework` with a static binary, C header and a
-# framework modulemap, so Swift can `import WhaleReinMobileFFI`.
+# Assemble one static framework with its C header and modulemap. Both UniFFI
+# components share one Rust archive but need distinct C modules.
 make_framework() {
   local label=$1
   local archive=$2
   local platform=$3
-  local framework_dir="$BUILD_ROOT/$label/$FRAMEWORK_NAME.framework"
+  local framework_name=$4
+  local header_name=$5
+  local framework_dir="$BUILD_ROOT/$label/$framework_name.framework"
   mkdir -p "$framework_dir/Headers" "$framework_dir/Modules"
-  cp "$archive" "$framework_dir/$FRAMEWORK_NAME"
-  cp "$BINDINGS_DIR/WhaleReinMobileFFI.h" "$framework_dir/Headers/"
+  cp "$archive" "$framework_dir/$framework_name"
+  cp "$BINDINGS_DIR/$header_name" "$framework_dir/Headers/"
   cat > "$framework_dir/Modules/module.modulemap" <<MODULEMAP
-framework module $FRAMEWORK_NAME {
-    header "WhaleReinMobileFFI.h"
+framework module $framework_name {
+    header "$header_name"
     export *
     use "Darwin"
     use "_Builtin_stdbool"
@@ -160,10 +168,10 @@ MODULEMAP
 <plist version="1.0">
 <dict>
   <key>CFBundleDevelopmentRegion</key><string>en</string>
-  <key>CFBundleExecutable</key><string>$FRAMEWORK_NAME</string>
-  <key>CFBundleIdentifier</key><string>com.whalerein.mobile.$FRAMEWORK_NAME</string>
+  <key>CFBundleExecutable</key><string>$framework_name</string>
+  <key>CFBundleIdentifier</key><string>com.whalerein.mobile.$framework_name</string>
   <key>CFBundleInfoDictionaryVersion</key><string>6.0</string>
-  <key>CFBundleName</key><string>$FRAMEWORK_NAME</string>
+  <key>CFBundleName</key><string>$framework_name</string>
   <key>CFBundlePackageType</key><string>FMWK</string>
   <key>CFBundleShortVersionString</key><string>$(sed -n 's/^version = "\(.*\)"/\1/p' "$ROOT/Cargo.toml" | head -n 1)</string>
   <key>CFBundleVersion</key><string>1</string>
@@ -177,8 +185,11 @@ PLIST
 }
 
 FRAMEWORKS=()
+APPSTATE_FRAMEWORKS=()
 if [[ "$SIMULATOR_ONLY" != 1 ]]; then
-  FRAMEWORKS+=("$(make_framework "device" "$(build_slice "$DEVICE_TARGET")" "device")")
+  DEVICE_LIB=$(build_slice "$DEVICE_TARGET")
+  FRAMEWORKS+=("$(make_framework "device" "$DEVICE_LIB" "device" "$FRAMEWORK_NAME" "$FRAMEWORK_NAME.h")")
+  APPSTATE_FRAMEWORKS+=("$(make_framework "appstate-device" "$DEVICE_LIB" "device" "$APPSTATE_FRAMEWORK_NAME" "$APPSTATE_FRAMEWORK_NAME.h")")
 fi
 
 # xcodebuild requires one framework per platform. Combine multiple Simulator
@@ -194,8 +205,9 @@ else
   log "Creating universal Simulator archive: ${SIM_TARGETS// / }"
   lipo -create "${SIM_ARCHIVES[@]}" -output "$SIM_ARCHIVE"
 fi
-SIM_FRAMEWORK=$(make_framework "simulator" "$SIM_ARCHIVE" "simulator")
+SIM_FRAMEWORK=$(make_framework "simulator" "$SIM_ARCHIVE" "simulator" "$FRAMEWORK_NAME" "$FRAMEWORK_NAME.h")
 FRAMEWORKS+=("$SIM_FRAMEWORK")
+APPSTATE_FRAMEWORKS+=("$(make_framework "appstate-simulator" "$SIM_ARCHIVE" "simulator" "$APPSTATE_FRAMEWORK_NAME" "$APPSTATE_FRAMEWORK_NAME.h")")
 
 # --- 3. Create the XCFramework ----------------------------------------------
 log "Creating $(basename "$XCFRAMEWORK")"
@@ -208,14 +220,24 @@ done
 xcodebuild -create-xcframework "${CREATE_ARGS[@]}" -output "$XCFRAMEWORK"
 [[ -d "$XCFRAMEWORK" ]] || fail "xcodebuild did not create $XCFRAMEWORK"
 
+log "Creating $(basename "$APPSTATE_XCFRAMEWORK")"
+rm -rf "$APPSTATE_XCFRAMEWORK"
+APPSTATE_ARGS=()
+for framework in "${APPSTATE_FRAMEWORKS[@]}"; do
+  APPSTATE_ARGS+=(-framework "$framework")
+done
+xcodebuild -create-xcframework "${APPSTATE_ARGS[@]}" -output "$APPSTATE_XCFRAMEWORK"
+[[ -d "$APPSTATE_XCFRAMEWORK" ]] || fail "xcodebuild did not create $APPSTATE_XCFRAMEWORK"
+
 # --- 4. Install Swift sources and provenance ---------------------------------
 log "Installing Swift bindings into $SWIFT_VENDOR_DIR"
 mkdir -p "$SWIFT_VENDOR_DIR"
 rm -f "$SWIFT_VENDOR_DIR/WhaleReinMobile.swift" \
-      "$SWIFT_VENDOR_DIR/WhaleReinMobileError.swift" \
       "$SWIFT_VENDOR_DIR/WhaleReinMobile.revision"
 cp "$BINDINGS_DIR/WhaleReinMobile.swift" "$SWIFT_VENDOR_DIR/WhaleReinMobile.swift"
-cp "$CRATE_DIR/swift/WhaleReinMobileError.swift" "$SWIFT_VENDOR_DIR/WhaleReinMobileError.swift"
+mkdir -p "$APPSTATE_SWIFT_VENDOR_DIR"
+rm -f "$APPSTATE_SWIFT_VENDOR_DIR/WhaleReinAppState.swift"
+cp "$BINDINGS_DIR/WhaleReinAppState.swift" "$APPSTATE_SWIFT_VENDOR_DIR/WhaleReinAppState.swift"
 printf '%s\n' "$REVISION" > "$SWIFT_VENDOR_DIR/WhaleReinMobile.revision"
 printf '%s\n' "$REVISION" > "$VENDOR_DIR/revision.txt"
 
@@ -231,7 +253,7 @@ if ! cmp -s "$SWIFT_VENDOR_DIR/WhaleReinMobile.revision" "$VENDOR_DIR/revision.t
   fail "revision resource mismatch"
 fi
 
-printf 'Swift module name: WhaleReinMobile (C module: WhaleReinMobileFFI)\n'
-printf 'XCFramework: %s\n' "$XCFRAMEWORK"
-printf 'Swift sources: %s\n' "$SWIFT_VENDOR_DIR"
+printf 'Swift module name: WhaleReinMobile (C module: WhaleReinMobileFFI, WhaleReinAppStateFFI)\n'
+printf 'XCFrameworks: %s %s\n' "$XCFRAMEWORK" "$APPSTATE_XCFRAMEWORK"
+printf 'Swift sources: %s %s\n' "$SWIFT_VENDOR_DIR" "$APPSTATE_SWIFT_VENDOR_DIR"
 printf 'Revision: %s\n' "$REVISION"

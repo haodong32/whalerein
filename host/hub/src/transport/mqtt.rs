@@ -156,6 +156,20 @@ pub(super) fn hybrid_tls(roots: rustls::RootCertStore, alpn: Vec<Vec<u8>>) -> ru
     config
 }
 
+/// TLS configuration for external S3-compatible object storage presigned URLs.
+///
+/// Storage providers (such as Tencent COS or AWS S3) may not negotiate
+/// `X25519MLKEM768`; all object bodies are already end-to-end encrypted by the
+/// WhaleRein hybrid PQ envelope before upload.
+pub(super) fn provider_tls(roots: rustls::RootCertStore) -> rustls::ClientConfig {
+    let provider = rustls::crypto::aws_lc_rs::default_provider();
+    rustls::ClientConfig::builder_with_provider(Arc::new(provider))
+        .with_protocol_versions(&[&rustls::version::TLS13, &rustls::version::TLS12])
+        .expect("the AWS-LC provider supports TLS 1.3 and TLS 1.2")
+        .with_root_certificates(roots)
+        .with_no_client_auth()
+}
+
 #[derive(Debug, thiserror::Error)]
 pub enum MqttError {
     #[error("mqtt broker rejected the Host credential")]

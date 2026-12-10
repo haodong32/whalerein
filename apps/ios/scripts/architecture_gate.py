@@ -59,6 +59,21 @@ Rules
     file-level: a reference guarded by ``#if DEBUG`` satisfies the rule even
     if other references in the same file are not guarded.
 
+``--thin-shell`` (opt-in cutover contract)
+    Two additional rules encode the state after the cross-platform business
+    logic moves to ``crates/core/src/app_state``. They fail on today's tree by design and
+    are only enforced once the cutover lands; CI flips the flag with the cut.
+
+``thin-shell-layers``
+    ``Features/`` and the legacy ``Domain/``/``Presentation/`` state machines,
+    policies and DTO mappers must be gone. Only the SwiftUI view tree,
+    localization, Markdown and native platform adapters remain.
+
+``thin-shell-policy``
+    No Swift file outside ``Debug/`` and ``Fixtures/`` may declare delivery,
+    effort, catalog-fingerprint or history-merge policy. Those decisions are
+    owned by Rust; Swift renders the immutable snapshots it receives.
+
 Allowlist
 ---------
 Legacy violations are tolerated by ``architecture_allowlist.json``. The
@@ -131,6 +146,8 @@ RULE_VIEW_SIZE = "view-size"
 RULE_MODEL_SIZE = "model-size"
 RULE_STATE_SINGLE_TYPE = "state-single-type"
 RULE_DEBUG_ISOLATION = "debug-isolation"
+RULE_THIN_SHELL_LAYERS = "thin-shell-layers"
+RULE_THIN_SHELL_POLICY = "thin-shell-policy"
 
 RULES = (
     RULE_FEATURE_BOUNDARY,
@@ -142,7 +159,53 @@ RULES = (
     RULE_MODEL_SIZE,
     RULE_STATE_SINGLE_TYPE,
     RULE_DEBUG_ISOLATION,
+    RULE_THIN_SHELL_LAYERS,
+    RULE_THIN_SHELL_POLICY,
 )
+
+THIN_SHELL_FORBIDDEN_NAMES = {
+    "DeliveryPolicy.swift",
+    "ConversationQueueController.swift",
+    "ConversationWaitController.swift",
+    "SessionManagementModel.swift",
+    "SessionManagementModels.swift",
+    "AttachmentTransferModel.swift",
+    "SessionListModel.swift",
+    "OperationRecoveryModel.swift",
+    "HostConnectivityModel.swift",
+    "Models.swift",
+    "WorkspaceGrouping.swift",
+}
+THIN_SHELL_FORBIDDEN_PREFIXES = (
+    "ConversationModel",
+    "LiveSessionService",
+)
+THIN_SHELL_POLICY_RE = re.compile(
+    r"\b("
+    r"DeliveryPolicy"
+    r"|effectiveEffort"
+    r"|effectiveEffortName"
+    r"|defaultEffortName"
+    r"|deliveryChoices"
+    r"|catalogFingerprint"
+    r"|applyHistorySnapshot"
+    r"|reconcileUserEcho"
+    r")\b"
+)
+
+
+def is_thin_shell_forbidden_layer(path: str) -> bool:
+    """Whether one legacy layer file must disappear after the cutover."""
+    if path.startswith("Features/"):
+        return True
+    if not path.startswith(("Domain/", "Presentation/")):
+        return False
+    name = path.rsplit("/", 1)[-1]
+    if name in THIN_SHELL_FORBIDDEN_NAMES:
+        return True
+    if name.endswith(("Policy.swift",)):
+        return True
+    return any(name.startswith(prefix) for prefix in THIN_SHELL_FORBIDDEN_PREFIXES)
 
 SERVICE_SUFFIXES = ("Service", "Store", "Providing")
 DEBUG_FALLBACK_NAMES = ("ScenarioCatalog", "StateGallery")
@@ -448,7 +511,7 @@ def build_type_index(
     return feature_index
 
 
-def scan(root: Path) -> list[Violation]:
+def scan(root: Path, thin_shell: bool = False) -> list[Violation]:
     """Scan the tree and return aggregated violations sorted by path and rule."""
 
     root = root.resolve()
@@ -499,6 +562,22 @@ def scan(root: Path) -> list[Violation]:
     for swift_file in files:
         relative = swift_file.path
         code = swift_file.code
+
+        if thin_shell:
+            if is_thin_shell_forbidden_layer(relative):
+                add(
+                    RULE_THIN_SHELL_LAYERS,
+                    relative,
+                    "the thin-shell cutover removes this layer from Swift",
+                )
+            if not relative.startswith(("Debug/", "Fixtures/")):
+                for match in THIN_SHELL_POLICY_RE.finditer(code):
+                    line_number = code.count("\n", 0, match.start()) + 1
+                    add(
+                        RULE_THIN_SHELL_POLICY,
+                        relative,
+                        f"line {line_number}: {match.group(1)} policy belongs in Rust",
+                    )
 
         # feature-boundary
         own_feature = feature_of(relative)
@@ -958,6 +1037,11 @@ def main(argv: Sequence[str] | None = None) -> int:
         action="store_true",
         help="create the baseline or shrink/grow it within the frozen legacy files.",
     )
+    parser.add_argument(
+        "--thin-shell",
+        action="store_true",
+        help="also enforce the post-cutover thin-shell contract.",
+    )
     args = parser.parse_args(argv)
 
     if args.report and args.update_allowlist:
@@ -980,7 +1064,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         return 2
 
     try:
-        violations = scan(root)
+        violations = scan(root, thin_shell=args.thin_shell)
     except OSError as error:
         print(f"error: cannot scan {root}: {error}", file=sys.stderr)
         return 2
@@ -997,7 +1081,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         if args.json:
             print(json.dumps(payload, indent=2, sort_keys=True))
         else:
-            print(format_human_report(root, violations, "non-failing"))
+            mode = "non-failing thin-shell" if args.thin_shell else "non-failing"
+        print(format_human_report(root, violations, mode))
         return 0
 
     if args.update_allowlist:

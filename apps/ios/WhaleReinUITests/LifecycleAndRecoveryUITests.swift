@@ -231,7 +231,10 @@ final class LifecycleAndRecoveryUITests: WhaleReinUITestCase {
     func testRevokeCancelKeepsDevicePaired() {
         launchAndOpenConversation()
         tap(waitFor("conversation.settings"))
-        tap(waitFor("settings.revoke"))
+        // Settings is a lazy Form that now spans more than one screen. Blind
+        // swipes overshoot the destructive section and SwiftUI releases the
+        // offscreen rows, so scroll only until the control is hittable.
+        tap(scrollTo("settings.revoke"))
 
         let alert = app.alerts.firstMatch
         XCTAssertTrue(alert.waitForExistence(timeout: 10))
@@ -249,7 +252,10 @@ final class LifecycleAndRecoveryUITests: WhaleReinUITestCase {
     func testRevokeConfirmReturnsToInvitation() {
         launchAndOpenConversation()
         tap(waitFor("conversation.settings"))
-        tap(waitFor("settings.revoke"))
+        // Settings is a lazy Form that now spans more than one screen. Blind
+        // swipes overshoot the destructive section and SwiftUI releases the
+        // offscreen rows, so scroll only until the control is hittable.
+        tap(scrollTo("settings.revoke"))
 
         let alert = app.alerts.firstMatch
         XCTAssertTrue(alert.waitForExistence(timeout: 10))

@@ -6,10 +6,12 @@ The Android client is built with Gradle 9.6.1 and JDK 21. It has three modules:
 |---|---|---|
 | `:app` | Android application | Single Activity, Compose UI, Navigation 3, system Intents, file pickers, locale resources and the composition root. Product flavors are `gms` and `noGms`. |
 | `:state` | Kotlin/JVM library | Screen models, `UiState`, typed Core ports and deterministic JVM tests. It never applies an Android plugin and never imports `android.*`. |
-| `:core-bridge` | Android library | UniFFI Kotlin bindings, Rust library packaging, Keystore-backed `SecretStore`, TLS adapters and the app-facing port implementations. |
+| `:core-bridge` | Android library | UniFFI Kotlin bindings, Rust library packaging, Keystore-backed `SecretStore`, TLS adapters, the app-facing port implementations and the snapshot-driven `ConversationController` used by the production conversation screen. |
 
 `state` is a standalone Gradle build consumed by the root build through
-`includeBuild`. That keeps the fast JVM test path independent of the Android
+`includeBuild`. It also declares the screen contracts (`ConversationController`
+and friends) that `:core-bridge` implements over the shared Rust state machine,
+so `:app` never imports generated UniFFI types. That keeps the fast JVM test path independent of the Android
 SDK, NDK and any device.
 
 ## JDK-only tests
@@ -21,7 +23,6 @@ selected by an ordinary push.
 export JAVA_HOME=/opt/homebrew/opt/openjdk@21
 cd apps/android
 ./gradlew -p state test --console=plain
-./gradlew -p state test --tests '*ConversationViewModelTest'
 ```
 
 Through the repository runner (from the repository root):
@@ -172,6 +173,18 @@ Targeted instrumentation (a device is required):
 Release artifacts must not contain the gallery Activity, its launcher entry,
 the scenario catalog or the fake dependencies. Verify the merged manifests and
 compiled classes for both product flavors before publishing a build.
+
+The legacy in-memory conversation screen models (`ConversationViewModel`,
+`ConversationReducer`, the stop/history/wait ports and the observation/composer/
+queue port contracts that only they use) and the scripted port fakes live in the
+`state` module's `testFixtures` source set. `:app` consumes them through the
+debug-only `testFixtures("com.whalerein.android:state")` dependency, so the
+gallery and instrumentation tests keep their deterministic behavior while
+release variants neither compile nor package them. Shared projection types
+(`ConversationUiState`, `ConversationRenderModel`, `ConversationState`,
+`HistoryPagerStatus`, `WatchEndReason`, `DeliveryMode`, `FollowMode`,
+`SendReceipt`, `ModelInfo`, `PendingQueueItem` and the sanitized diagnostics
+helpers used by live screen models) stay in `src/main`.
 
 ## CI
 

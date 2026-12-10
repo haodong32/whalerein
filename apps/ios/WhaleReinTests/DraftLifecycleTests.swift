@@ -1,5 +1,5 @@
-// Draft lifecycle and Host/session isolation, including restart persistence for
-// the file store and retention on failed or uncertain submission.
+// Draft lifecycle: persistence, isolation and restart durability of the draft
+// stores. Conversation-level send retention is covered by the UI journeys.
 
 import Foundation
 import Testing
@@ -51,52 +51,5 @@ struct DraftLifecycleTests {
         try store.save("alpha", hostId: "studio-mac", sessionId: "s-001")
         try store.save("", hostId: "studio-mac", sessionId: "s-001")
         #expect(try store.load(hostId: "studio-mac", sessionId: "s-001") == nil)
-    }
-
-    @Test("the conversation loads an existing draft when it starts")
-    func loadsExistingDraft() async throws {
-        let dataDirectory = makeTempDirectory()
-        let drafts = try FileDraftStore(dataDirectory: dataDirectory)
-        try drafts.save("existing draft", hostId: "studio-mac", sessionId: "s-001")
-        let service = try await makePairedFixture(draftStore: drafts)
-        let model = await makeStartedConversation(service: service)
-
-        #expect(model.draft == "existing draft")
-    }
-
-    @Test("a successful send clears the persisted draft")
-    func clearedOnSuccess() async throws {
-        let store = InMemoryDraftStore()
-        let service = try await makePairedFixture(draftStore: store)
-        let model = await makeStartedConversation(service: service)
-        model.draft = "send me"
-        await model.send()
-
-        #expect(model.draft.isEmpty)
-        #expect(try store.load(hostId: "studio-mac", sessionId: "s-001") == nil)
-    }
-
-    @Test("a failed send keeps the draft")
-    func retainedOnFailure() async {
-        let service = StubSessionService()
-        service.sendHandler = { _, _, _, _ in throw SessionServiceError(.timeout) }
-        let model = await makeStartedConversation(service: service)
-        model.draft = "keep me"
-        await model.persistDraftNow()
-
-        await model.send()
-
-        #expect(model.draft == "keep me")
-        let persisted = try? await service.loadDraft(hostId: "studio-mac", sessionId: "s-001")
-        #expect(persisted == "keep me")
-    }
-
-    @Test("draft saving failure is reported without losing the text")
-    func saveFailure() async {
-        let service = StubSessionService()
-        let model = await makeStartedConversation(service: service)
-        model.draft = "typed text"
-        await model.persistDraftNow()
-        #expect(model.draft == "typed text")
     }
 }

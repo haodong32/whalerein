@@ -59,9 +59,10 @@ also add the Catalyst slice. Build scripts and native `./repo test` targets
 generate the project as needed and use the same Xcode hook.
 
 The project has a `WhaleReinMobile` framework target that compiles the generated
-`WhaleReinMobile.swift`/`WhaleReinMobileError.swift` and links
-`Vendor/WhaleReinMobile.xcframework`. The app and integration test targets link
-that framework and `import WhaleReinMobile`. A dedicated module is required
+`WhaleReinMobile.swift`/`WhaleReinAppState.swift` and links
+`Vendor/WhaleReinMobile.xcframework` plus `Vendor/WhaleReinAppState.xcframework`.
+The app and integration test targets link that framework and
+`import WhaleReinMobile`. A dedicated module is required
 because the generated binding also defines `HostSummary` and `DeliveryChoice`,
 which would collide with the app's domain models in the same module. The generated
 project and `apps/ios/Vendor/` are Git-ignored.
@@ -116,9 +117,10 @@ stack environment; when it is absent every case skips with a message naming
 ```
 WhaleRein/
   App/            App entry, composition root, launch options, preferences
-  Domain/         Domain models, SessionService protocol, live service, Keychain
+  Bridge/         AppStateBridge, service adapters, shell and projection models
+  Domain/         protocols, shared values, errors, DraftService, Keychain
   Fixtures/       Deterministic FixtureSessionService and catalog
-  Presentation/   @Observable models, delivery policy, Markdown parser, L10n
+  Presentation/   @Observable screen models, Markdown parser, L10n
   Views/          SwiftUI screens and reusable rows
   Resources/      Localizable.xcstrings, Assets.xcassets
 WhaleReinTests/         Swift Testing unit tests
@@ -144,35 +146,31 @@ header row under the title bar.
 
 `SessionService` (`Domain/SessionService.swift`) is the only interface screens
 and presentation models depend on. It exposes pairing, Hosts, Host-scoped
-sessions, capabilities, watch start/stop, a per-consumer
-`AsyncStream<SessionEventEnvelope>` event stream, capability-aware send, stop,
+sessions, capabilities, watch start/stop, capability-aware send, stop,
 approval listing/resolution with version and digest, draft save/load/clear,
 diagnostics preview/export, connection state, forget/revoke, app version and
-Core revision.
+Core revision. Session-management and attachment-transfer behavior live in
+their own feature adapters over the same service.
 
 `FixtureSessionService` implements it deterministically. `LiveSessionService`
-owns one `MobileCore`, runs every binding call off the main thread, drains
-`pollEvents` in a background pump, and broadcasts ordered envelopes to all
-current `AsyncStream` consumers. It maps binding errors to `AppErrorCode`
-without forwarding raw Core text, maps `SessionSummaryView` and
-`SessionCapabilitiesView` (including Source delivery modes and interrupt), and
-uses the Keychain `SecretStore`. On every watch start it loads
-`MobileCore.cachedMessages` and emits the encrypted local transcript with the
-reset before live updates, deduplicating immutable committed message ids.
-Capabilities come from `SessionCapabilitiesView`: Source `deliveryModes`
-(`start_if_idle`, `steer`, `enqueue_after_run`) and `interrupt`; missing
-capabilities are never defaulted. A `state` event marks the watch online because
-Core emits it only after the authoritative snapshot/watch handoff, while later
-`connection` events still report degraded, reconnecting and offline. Presentation
-models filter every event by `(hostId, sessionId)` and monotonic sequence, so a
-late event from a previous watch cannot enter a new conversation.
+owns one `MobileAppController`, opens it off the main thread and maps
+`FfiError` to `AppErrorCode` without forwarding raw Core text. Pairing, the
+conversation transcript, history, queue, approvals, questions and Host
+connection rows come from `AppStateBridge`, which projects the shared Rust
+controller; pairing prompts and terminal outcomes arrive in the shell snapshot
+and no event-polling pump remains. Capabilities come
+from `SessionCapabilitiesView`: Source `deliveryModes` (`start_if_idle`,
+`steer`, `enqueue_after_run`) and `interrupt`; missing capabilities are never
+defaulted. A conversation store ready state marks the screen online, while
+Host connection rows still report degraded, reconnecting and offline.
+`AppStateBridge` applies controller snapshots and deltas under the active watch
+generation, so a late result from a previous session cannot enter a new
+conversation.
 
 Domain types mirror the plan's binding contract: `HostSummary`,
 `SessionSummary`, `PairingPrompt`, `Approval`, `ConversationMessage` /
 `ConversationBlock`, `DeliveryChoice`, `ConnectionStatus`, `DiagnosticsReport`,
-`CommandReceipt`, and `MessageEvent`
-(reset/message/replace/preview/attemptEnded/state/connection/capabilities/
-approvals/approvalChanged/commandStatus/error/watchEnded).
+and `CommandReceipt`.
 
 ### Scene lifecycle
 
@@ -328,7 +326,7 @@ Tools also provides a shortcut to the same diagnostics view.
 
 ## Tests
 
-- Unit (`WhaleReinTests`, Swift Testing): 234 tests covering invitation parsing,
+- Unit (`WhaleReinTests`, Swift Testing): 364 cases covering invitation parsing,
   pairing state machine and queued deep links, conversation-first launch
   restoration, background/foreground suspend and resume, preference migration and
   corrupt-payload recovery, remote revocation and re-pair routes, switcher

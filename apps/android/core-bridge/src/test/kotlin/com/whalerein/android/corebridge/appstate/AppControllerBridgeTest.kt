@@ -1,0 +1,81 @@
+package com.whalerein.android.corebridge.appstate
+
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.runBlocking
+import org.junit.jupiter.api.Assertions.assertEquals
+import org.junit.jupiter.api.Assertions.assertNotNull
+import org.junit.jupiter.api.Assertions.assertTrue
+import org.junit.jupiter.api.Test
+import uniffi.WhaleReinAppState.AppAction
+import uniffi.WhaleReinAppState.AppDeliveryChoice
+import uniffi.WhaleReinAppState.StoreScope
+import uniffi.WhaleReinAppState.StoreSnapshot
+
+class AppControllerBridgeTest {
+    @Test
+    fun `scenario controller projects every store`() = runBlocking {
+        val bridge = AppControllerBridge.scenario("conversation.idle-ready")
+        try {
+            val snapshot = bridge.snapshot.value
+            assertTrue(snapshot is StoreSnapshot.All)
+            val all = (snapshot as StoreSnapshot.All).v1
+            assertEquals(2, all.conversation.timeline.size)
+            assertEquals(1, all.conversation.approvals.size)
+            assertEquals(2, all.sessionList.rows.size)
+            assertNotNull(all.sessionManagement.catalog)
+            assertEquals("conversation.idle-ready", bridge.scenarioId)
+        } finally {
+            bridge.close()
+        }
+    }
+
+    @Test
+    fun `dispatch sends through the shared composer`() = runBlocking {
+        val bridge = AppControllerBridge.scenario("conversation.idle-ready")
+        try {
+            bridge.dispatch(
+                AppAction.SendMessage(text = "hello", delivery = AppDeliveryChoice.QUEUE),
+            )
+            val conversation = (bridge.snapshot.value as StoreSnapshot.Conversation).v1
+            assertEquals(3, conversation.timeline.size)
+        } finally {
+            bridge.close()
+        }
+    }
+
+
+    @Test
+    fun `conversation snapshot reads its scope without replacing the shared view`() {
+        val bridge = AppControllerBridge.scenario("conversation.idle-ready")
+        try {
+            val conversation = bridge.conversationSnapshot()
+            assertNotNull(conversation)
+            assertEquals("session-idle", conversation?.session?.sessionId)
+            assertEquals(2, conversation?.timeline?.size)
+            // The shared view still carries the initial all-store document.
+            assertTrue(bridge.snapshot.value is StoreSnapshot.All)
+        } finally {
+            bridge.close()
+        }
+    }
+
+    @Test
+    fun `unknown scenario fails without a controller`() {
+        val error = runCatching {
+            AppControllerBridge.scenario("missing")
+        }.exceptionOrNull()
+        assertNotNull(error)
+    }
+
+    @Test
+    fun `refresh reads one scope`() = runBlocking {
+        val bridge = AppControllerBridge.scenario("management.model-picker")
+        try {
+            bridge.refresh(StoreScope.SESSION_MANAGEMENT)
+            val management = (bridge.snapshot.value as StoreSnapshot.SessionManagement).v1
+            assertEquals(3, management.picker?.choices?.size)
+        } finally {
+            bridge.close()
+        }
+    }
+}

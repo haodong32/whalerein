@@ -10,15 +10,14 @@ import com.whalerein.android.state.attachments.AttachmentAuthorizationPort
 import com.whalerein.android.state.attachments.AttachmentPort
 import com.whalerein.android.state.attachments.AttachmentStaging
 import com.whalerein.android.state.attachments.DestinationWriter
-import com.whalerein.android.state.conversation.CommandPort
-import com.whalerein.android.state.conversation.ComposerPort
+import com.whalerein.android.state.conversation.ConversationController
 import com.whalerein.android.state.conversation.DraftPort
-import com.whalerein.android.state.conversation.HistoryPort
-import com.whalerein.android.state.conversation.ModelsQueuePort
-import com.whalerein.android.state.conversation.ObservationPort
 import com.whalerein.android.state.conversation.PendingInputPort
+import com.whalerein.android.state.conversation.SessionListFeed
 import com.whalerein.android.state.conversation.SessionListPort
-import com.whalerein.android.state.conversation.WaitPort
+import com.whalerein.android.state.conversation.SessionCreateController
+import com.whalerein.android.state.conversation.SessionForkController
+import com.whalerein.android.state.conversation.SessionToolsController
 import com.whalerein.android.state.core.Clock
 import com.whalerein.android.state.core.DiagnosticSink
 import com.whalerein.android.state.core.IdGenerator
@@ -48,16 +47,33 @@ interface AppDependencies : AutoCloseable {
     val startup: StartupPort
     val externalEntry: ExternalEntryPort
 
-    // Conversation: eight typed ports.
-    val observation: ObservationPort
-    val history: HistoryPort
-    val composer: ComposerPort
-    val wait: WaitPort
-    val commands: CommandPort
+    // Conversation: pending input, drafts, inventory and the shared controller.
+    // Observation, history, composer, wait, command and queue reads are no
+    // longer separate ports: the shared Rust controller owns them.
     val pendingInput: PendingInputPort
     val drafts: DraftPort
-    val modelsQueue: ModelsQueuePort
     val sessionList: SessionListPort
+
+    /**
+     * The snapshot-driven conversation screen for the active Core handle.
+     *
+     * Every platform graph provides one; a fixture that does not build the
+     * native bridge supplies an in-memory controller instead of a second
+     * Kotlin policy layer.
+     */
+    fun conversationController(): ConversationController
+
+    /** Snapshot-driven session inventory, when the graph provides one. */
+    fun sessionListFeed(): SessionListFeed? = null
+
+    /** Snapshot-driven model/queue tools for the active Core handle. */
+    fun sessionToolsController(): SessionToolsController
+
+    /** Snapshot-driven session creation, when the graph provides one. */
+    fun sessionCreateController(): SessionCreateController? = null
+
+    /** Snapshot-driven session fork, when the graph provides one. */
+    fun sessionForkController(): SessionForkController? = null
 
     // Support: operations, account, the scoped journal and optional Core summary.
     val operations: OperationsPort

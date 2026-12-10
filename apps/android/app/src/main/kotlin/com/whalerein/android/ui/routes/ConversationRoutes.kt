@@ -15,18 +15,18 @@ import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewmodel.compose.viewModel
 import androidx.lifecycle.viewmodel.initializer
 import androidx.lifecycle.viewmodel.viewModelFactory
 import com.whalerein.android.AppDependencies
+import com.whalerein.android.state.conversation.ConversationController
 import com.whalerein.android.state.conversation.ConversationFocusDispatch
-import com.whalerein.android.state.conversation.ConversationViewModel
-import com.whalerein.android.state.conversation.DraftStore
 import com.whalerein.android.state.conversation.PendingEntryUiState
 import com.whalerein.android.state.conversation.dispatchConversationFocus
 import com.whalerein.android.state.conversation.PendingInputViewModel
 import com.whalerein.android.state.core.SessionRef
-import com.whalerein.android.state.conversation.SessionToolsViewModel
+import com.whalerein.android.state.conversation.SessionToolsController
 import com.whalerein.android.ui.conversation.ConversationScreen
 import com.whalerein.android.ui.conversation.PendingInputSheet
 import com.whalerein.android.ui.conversation.SessionToolsScreen
@@ -41,27 +41,14 @@ fun ConversationRoute(
     onOpenTools: () -> Unit,
     onSaveAttachment: (String) -> Unit,
 ) {
-    val draftStore = remember(dependencies.drafts) { DraftStore(dependencies.drafts) }
-    val conversation: ConversationViewModel = viewModel(
+    // Production and fixtures both drive one shared conversation controller;
+    // the Compose tree renders its state and forwards intents only.
+    val holder: ConversationHolder = viewModel(
         factory = viewModelFactory {
-            initializer {
-                ConversationViewModel(
-                    observation = dependencies.observation,
-                    history = dependencies.history,
-                    composer = dependencies.composer,
-                    wait = dependencies.wait,
-                    commands = dependencies.commands,
-                    pendingInput = dependencies.pendingInput,
-                    drafts = dependencies.drafts,
-                    clock = dependencies.clock,
-                    ids = dependencies.ids,
-                    diagnostics = dependencies.diagnosticSink,
-                    queue = dependencies.modelsQueue,
-                    draftStore = draftStore,
-                )
-            }
+            initializer { ConversationHolder(dependencies.conversationController()) }
         },
     )
+    val controller = holder.controller
     val pending: PendingInputViewModel = viewModel(
         factory = viewModelFactory {
             initializer {
@@ -74,21 +61,21 @@ fun ConversationRoute(
             }
         },
     )
-    val state by conversation.state.collectAsStateWithLifecycle()
+    val state by controller.state.collectAsStateWithLifecycle()
     val pendingState by pending.state.collectAsStateWithLifecycle()
     val listState = rememberLazyListState()
     var sheetRequested by remember { mutableStateOf(false) }
 
     LaunchedEffect(session) {
-        conversation.open(session)
+        controller.open(session)
         pending.open(session)
         // Record the authorized target for the next cold launch. This is the
         // only place a conversation becomes the user's last destination.
         dependencies.startup.recordTarget(session)
     }
     ObserveForeground(
-        onVisible = conversation::onVisible,
-        onHidden = conversation::onHidden,
+        onVisible = { controller.open(session) },
+        onHidden = controller::detach,
     )
     LaunchedEffect(focusItemId) {
         if (focusItemId != null) pending.openItem(focusItemId)
@@ -105,7 +92,7 @@ fun ConversationRoute(
         ) {
             is ConversationFocusDispatch.ExactMessage -> {
                 pending.dismissSheet()
-                conversation.loadExact(dispatch.messageId)
+                controller.loadExact(dispatch.messageId)
             }
 
             ConversationFocusDispatch.PendingInput,
@@ -133,19 +120,19 @@ fun ConversationRoute(
             sheetRequested = true
             pending.open(session)
         },
-        onLoadOlder = conversation::loadOlder,
-        onLoadCached = conversation::loadCached,
-        onRetryHistory = conversation::loadOlder,
-        onDraftChange = conversation::updateDraft,
-        onSelectMode = conversation::selectDeliveryMode,
-        onSelectFollowMode = conversation::selectFollowMode,
-        onSubmit = conversation::submit,
-        onStop = conversation::stop,
-        onWait = conversation::waitForQuiescence,
-        onCancelWait = conversation::cancelWait,
-        onRecoverSend = conversation::recoverSend,
-        onRetryContentRead = conversation::retryContentRead,
-        onConsumeAnnouncement = conversation::consumeAnnouncement,
+        onLoadOlder = controller::loadOlder,
+        onLoadCached = controller::loadCached,
+        onRetryHistory = controller::loadOlder,
+        onDraftChange = controller::updateDraft,
+        onSelectMode = controller::selectDeliveryMode,
+        onSelectFollowMode = controller::selectFollowMode,
+        onSubmit = controller::submit,
+        onStop = controller::stop,
+        onWait = controller::waitForQuiescence,
+        onCancelWait = controller::cancelWait,
+        onRecoverSend = controller::recoverSend,
+        onRetryContentRead = controller::retryContentRead,
+        onConsumeAnnouncement = controller::consumeAnnouncement,
         onSaveAttachment = onSaveAttachment,
         modifier = Modifier.fillMaxSize(),
     )
@@ -179,31 +166,34 @@ fun SessionToolsRoute(
     session: SessionRef,
     onBack: () -> Unit,
 ) {
-    val viewModel: SessionToolsViewModel = viewModel(
+    val holder: SessionToolsHolder = viewModel(
         factory = viewModelFactory {
-            initializer {
-                SessionToolsViewModel(
-                    port = dependencies.modelsQueue,
-                    ids = dependencies.ids,
-                    diagnostics = dependencies.diagnosticSink,
-                )
-            }
+            initializer { SessionToolsHolder(dependencies.sessionToolsController()) }
         },
     )
-    val state by viewModel.state.collectAsStateWithLifecycle()
-    LaunchedEffect(session) { viewModel.open(session) }
+    val controller = holder.controller
+    val state by controller.state.collectAsStateWithLifecycle()
+    LaunchedEffect(session) { controller.open(session) }
     SessionToolsScreen(
         state = state,
         onBack = onBack,
-        onSelectModel = viewModel::selectModel,
-        onBeginEdit = viewModel::beginEdit,
-        onEditDraftChange = viewModel::updateEditDraft,
-        onSaveEdit = viewModel::saveEdit,
-        onCancelEdit = viewModel::cancelEdit,
-        onRemoveItem = viewModel::removeItem,
-        onSteerItem = viewModel::steerItem,
+        onSelectModel = controller::selectModel,
+        onBeginEdit = controller::beginEdit,
+        onEditDraftChange = controller::updateEditDraft,
+        onSaveEdit = controller::saveEdit,
+        onCancelEdit = controller::cancelEdit,
+        onRemoveItem = controller::removeItem,
+        onSteerItem = controller::steerItem,
         modifier = Modifier.fillMaxSize(),
     )
+}
+
+private class SessionToolsHolder(
+    val controller: SessionToolsController,
+) : ViewModel() {
+    override fun onCleared() {
+        controller.close()
+    }
 }
 
 @Composable
@@ -229,5 +219,18 @@ private fun ObserveForeground(
             // release the scoped watch; reopening is idempotent in the model.
             currentOnHidden()
         }
+    }
+}
+
+/**
+ * Survives configuration changes for the snapshot-backed conversation screen.
+ * The controller (and Core's single watch) is released only when the screen's
+ * ViewModel store is cleared, never on a rotation.
+ */
+private class ConversationHolder(
+    val controller: ConversationController,
+) : ViewModel() {
+    override fun onCleared() {
+        controller.close()
     }
 }

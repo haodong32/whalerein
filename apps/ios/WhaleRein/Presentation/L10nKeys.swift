@@ -3,6 +3,7 @@
 // and makes both languages testable without UI automation.
 
 import Foundation
+import WhaleReinMobile
 
 extension L10nKey {
     static func errorKey(for code: AppErrorCode) -> L10nKey {
@@ -174,6 +175,8 @@ extension L10nKey {
             return .approvalUnavailable
         case .resolvedElsewhere:
             return .approvalResolvedElsewhere
+        case .unknown:
+            return .approvalUnavailable
         }
     }
 

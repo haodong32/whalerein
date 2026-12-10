@@ -13,6 +13,9 @@ import org.junit.Assert.assertTrue
 import org.junit.Assert.fail
 import org.junit.Test
 import org.junit.runner.RunWith
+import uniffi.WhaleReinAppState.MobileAppController
+import uniffi.WhaleReinAppState.SecretStoreException
+import uniffi.WhaleReinAppState.appConfigBootstrap
 
 /**
  * Device-only evidence. JVM tests cover the store state machine with a
@@ -26,22 +29,19 @@ class NativeBridgeDeviceTest {
     @Test
     fun ac_25_load_packaged_library_opens_core_and_reports_provenance() {
         val root = File(context.filesDir, "device-tests/load").apply { deleteRecursively(); mkdirs() }
-        val config = File(root, "config.toml").absolutePath
-        writeClientConfig(
-            config,
-            MobileClientService.STANDALONE,
-            File(root, "data").absolutePath,
-            null,
-            null,
-        )
-        val core = MobileCore.newWithMemorySecretStore(config, CoreProvenance.appVersion)
+        val documentPath = File(root, "client/app.toml").absolutePath
+        val document = appConfigBootstrap(documentPath)
+        val active = document.instances.first {
+            it.id == document.app.activeInstanceId
+        }
+        val controller = MobileAppController.openWithMemorySecretStore(active.configPath)
         try {
-            assertEquals(CoreProvenance.coreRevision, core.coreRevision())
-            assertTrue(core.coreRevision().contains("core:"))
+            assertEquals(CoreProvenance.coreRevision, coreRevision())
+            assertTrue(coreRevision().contains("core:"))
             assertTrue(CoreProvenance.coreVersion.isNotEmpty())
             assertTrue(CoreProvenance.appVersion.isNotEmpty())
         } finally {
-            core.close()
+            controller.close()
         }
     }
 

@@ -49,7 +49,6 @@ enum L10nKey: String, CaseIterable, Sendable {
     case hostsEmpty = "hosts.empty"
     case hostsLoadError = "hosts.loadError"
     case hostsSettings = "hosts.settings"
-    case hostsDiagnostics = "hosts.diagnostics"
     case hostsSelected = "hosts.selected"
     case hostsSwitchTitle = "hosts.switchTitle"
     case sessionsTitle = "sessions.title"
@@ -82,8 +81,6 @@ enum L10nKey: String, CaseIterable, Sendable {
     case conversationPreview = "conversation.preview"
     case conversationJumpToLatest = "conversation.jumpToLatest"
     case conversationStop = "conversation.stop"
-    case conversationStopPending = "conversation.stopPending"
-    case conversationStopConfirmed = "conversation.stopConfirmed"
     case conversationSend = "conversation.send"
     case conversationMessageSending = "conversation.messageSending"
     case conversationMessageFailed = "conversation.messageFailed"
@@ -96,11 +93,8 @@ enum L10nKey: String, CaseIterable, Sendable {
     case conversationOperationUncertain = "conversation.operationUncertain"
     case conversationOperationFailed = "conversation.operationFailed"
     case conversationOperationConfirmed = "conversation.operationConfirmed"
-    case conversationOperationInputRequired = "conversation.operationInputRequired"
     case conversationOperationReadFailed = "conversation.operationReadFailed"
-    case conversationOperationReadExact = "conversation.operationReadExact"
     case conversationOperationRecover = "conversation.operationRecover"
-    case conversationDelivery = "conversation.delivery"
     case conversationDeliverySend = "conversation.delivery.send"
     case conversationDeliverySteer = "conversation.delivery.steer"
     case conversationDeliveryQueue = "conversation.delivery.queue"
@@ -123,9 +117,6 @@ enum L10nKey: String, CaseIterable, Sendable {
     case approvalReviewMissing = "approval.review.missing"
     case approvalReviewIncomplete = "approval.review.incomplete"
     case approvalDetailsHidden = "approval.details.hidden"
-    case approvalTool = "approval.tool"
-    case approvalReason = "approval.reason"
-    case approvalExpires = "approval.expires"
     case approvalVersion = "approval.version"
     case approvalAllowOnce = "approval.allowOnce"
     case approvalReject = "approval.reject"
@@ -140,26 +131,15 @@ enum L10nKey: String, CaseIterable, Sendable {
     case approvalResolving = "approval.resolving"
     case diagnosticsTitle = "diagnostics.title"
     case diagnosticsSubtitle = "diagnostics.subtitle"
-    case diagnosticsHttps = "diagnostics.https"
-    case diagnosticsMqtt = "diagnostics.mqtt"
-    case diagnosticsStageOk = "diagnostics.stage.ok"
-    case diagnosticsStageFailed = "diagnostics.stage.failed"
-    case diagnosticsStageIdle = "diagnostics.stage.idle"
     case diagnosticsLastFailure = "diagnostics.lastFailure"
     case diagnosticsLastFailureLabel = "diagnostics.lastFailureLabel"
     case diagnosticsRedactionLabel = "diagnostics.redactionLabel"
-    case diagnosticsStages = "diagnostics.stages"
-    case diagnosticsPreview = "diagnostics.preview"
     case diagnosticsShare = "diagnostics.share"
-    case diagnosticsConfirmTitle = "diagnostics.confirmTitle"
-    case diagnosticsConfirmMessage = "diagnostics.confirmMessage"
-    case diagnosticsConfirmShare = "diagnostics.confirmShare"
     case diagnosticsCancelled = "diagnostics.cancelled"
     case diagnosticsExported = "diagnostics.exported"
     case diagnosticsNoFailure = "diagnostics.noFailure"
     case diagnosticsAppVersion = "diagnostics.appVersion"
     case diagnosticsCoreVersion = "diagnostics.coreVersion"
-    case diagnosticsCorrelation = "diagnostics.correlation"
     case diagnosticsRefresh = "diagnostics.refresh"
     case diagnosticsFullReport = "diagnostics.fullReport"
     case diagnosticsCapturedAt = "diagnostics.capturedAt"
@@ -196,7 +176,6 @@ enum L10nKey: String, CaseIterable, Sendable {
     case settingsAppVersion = "settings.appVersion"
     case settingsLanguage = "settings.language"
     case settingsLanguageNote = "settings.languageNote"
-    case settingsData = "settings.data"
     case settingsLogs = "settings.logs"
     case settingsExportLogs = "settings.exportLogs"
     case settingsExportLogsNote = "settings.exportLogsNote"
@@ -208,7 +187,6 @@ enum L10nKey: String, CaseIterable, Sendable {
     case settingsForgotten = "settings.forgotten"
     case settingsRevoked = "settings.revoked"
     case settingsStorage = "settings.storage"
-    case settingsStorageNote = "settings.storageNote"
     case settingsOperations = "settings.operations"
     case settingsOperationsEmpty = "settings.operationsEmpty"
     case settingsOperationsRefresh = "settings.operationsRefresh"
@@ -329,7 +307,6 @@ enum L10nKey: String, CaseIterable, Sendable {
     case questionsLoading = "questions.loading"
     case questionsEmpty = "questions.empty"
     case questionsTooLarge = "questions.tooLarge"
-    case questionsLoad = "questions.load"
     case questionsStale = "questions.stale"
     case questionsUnavailable = "questions.unavailable"
     case questionsUnsupported = "questions.unsupported"
@@ -344,8 +321,6 @@ enum L10nKey: String, CaseIterable, Sendable {
     case questionsAnswerRejected = "questions.answerRejected"
     case questionsAnswerSubmitted = "questions.answerSubmitted"
     case questionsAnswerUncertain = "questions.answerUncertain"
-    case questionsCancelRequested = "questions.cancelRequested"
-    case questionsCancelUnconfirmed = "questions.cancelUnconfirmed"
     case questionsPhaseOpen = "questions.phase.open"
     case questionsPhaseContinued = "questions.phase.continued"
     case questionsPhaseUnavailable = "questions.phase.unavailable"
@@ -353,7 +328,6 @@ enum L10nKey: String, CaseIterable, Sendable {
     case questionsNotSelected = "questions.notSelected"
     case questionsContentUnavailable = "questions.contentUnavailable"
     case questionsVersion = "questions.version"
-    case questionsCancelAnswer = "questions.cancelAnswer"
 
     // Pending queue
     case queueTitle = "queue.title"
@@ -381,16 +355,11 @@ enum L10nKey: String, CaseIterable, Sendable {
     case queueEditEmpty = "queue.editEmpty"
 
     // Native wait
-    case waitStart = "wait.start"
-    case waitCancel = "wait.cancel"
-    case waitWaiting = "wait.waiting"
     case waitIdle = "wait.idle"
     case waitInputRequired = "wait.inputRequired"
     case waitTimeout = "wait.timeout"
     case waitCancelled = "wait.cancelled"
     case waitFailed = "wait.failed"
-    case waitDeadline = "wait.deadline"
-    case waitObserving = "wait.observing"
 
     // Exact approval status
     case approvalRefresh = "approval.refresh"
@@ -538,7 +507,6 @@ enum L10n {
     static let hostsEmpty = L10nKey.hostsEmpty
     static let hostsLoadError = L10nKey.hostsLoadError
     static let hostsSettings = L10nKey.hostsSettings
-    static let hostsDiagnostics = L10nKey.hostsDiagnostics
     static let hostsSelected = L10nKey.hostsSelected
     static let hostsSwitchTitle = L10nKey.hostsSwitchTitle
     static let sessionsTitle = L10nKey.sessionsTitle
@@ -571,8 +539,6 @@ enum L10n {
     static let conversationPreview = L10nKey.conversationPreview
     static let conversationJumpToLatest = L10nKey.conversationJumpToLatest
     static let conversationStop = L10nKey.conversationStop
-    static let conversationStopPending = L10nKey.conversationStopPending
-    static let conversationStopConfirmed = L10nKey.conversationStopConfirmed
     static let conversationSend = L10nKey.conversationSend
     static let conversationSendUncertain = L10nKey.conversationSendUncertain
     static let conversationSendAccepted = L10nKey.conversationSendAccepted
@@ -582,11 +548,8 @@ enum L10n {
     static let conversationOperationUncertain = L10nKey.conversationOperationUncertain
     static let conversationOperationFailed = L10nKey.conversationOperationFailed
     static let conversationOperationConfirmed = L10nKey.conversationOperationConfirmed
-    static let conversationOperationInputRequired = L10nKey.conversationOperationInputRequired
     static let conversationOperationReadFailed = L10nKey.conversationOperationReadFailed
-    static let conversationOperationReadExact = L10nKey.conversationOperationReadExact
     static let conversationOperationRecover = L10nKey.conversationOperationRecover
-    static let conversationDelivery = L10nKey.conversationDelivery
     static let conversationDeliverySend = L10nKey.conversationDeliverySend
     static let conversationDeliverySteer = L10nKey.conversationDeliverySteer
     static let conversationDeliveryQueue = L10nKey.conversationDeliveryQueue
@@ -608,9 +571,6 @@ enum L10n {
     static let approvalReviewMissing = L10nKey.approvalReviewMissing
     static let approvalReviewIncomplete = L10nKey.approvalReviewIncomplete
     static let approvalDetailsHidden = L10nKey.approvalDetailsHidden
-    static let approvalTool = L10nKey.approvalTool
-    static let approvalReason = L10nKey.approvalReason
-    static let approvalExpires = L10nKey.approvalExpires
     static let approvalVersion = L10nKey.approvalVersion
     static let approvalAllowOnce = L10nKey.approvalAllowOnce
     static let approvalReject = L10nKey.approvalReject
@@ -625,26 +585,15 @@ enum L10n {
     static let approvalResolving = L10nKey.approvalResolving
     static let diagnosticsTitle = L10nKey.diagnosticsTitle
     static let diagnosticsSubtitle = L10nKey.diagnosticsSubtitle
-    static let diagnosticsHttps = L10nKey.diagnosticsHttps
-    static let diagnosticsMqtt = L10nKey.diagnosticsMqtt
-    static let diagnosticsStageOk = L10nKey.diagnosticsStageOk
-    static let diagnosticsStageFailed = L10nKey.diagnosticsStageFailed
-    static let diagnosticsStageIdle = L10nKey.diagnosticsStageIdle
     static let diagnosticsLastFailure = L10nKey.diagnosticsLastFailure
     static let diagnosticsLastFailureLabel = L10nKey.diagnosticsLastFailureLabel
     static let diagnosticsRedactionLabel = L10nKey.diagnosticsRedactionLabel
-    static let diagnosticsStages = L10nKey.diagnosticsStages
-    static let diagnosticsPreview = L10nKey.diagnosticsPreview
     static let diagnosticsShare = L10nKey.diagnosticsShare
-    static let diagnosticsConfirmTitle = L10nKey.diagnosticsConfirmTitle
-    static let diagnosticsConfirmMessage = L10nKey.diagnosticsConfirmMessage
-    static let diagnosticsConfirmShare = L10nKey.diagnosticsConfirmShare
     static let diagnosticsCancelled = L10nKey.diagnosticsCancelled
     static let diagnosticsExported = L10nKey.diagnosticsExported
     static let diagnosticsNoFailure = L10nKey.diagnosticsNoFailure
     static let diagnosticsAppVersion = L10nKey.diagnosticsAppVersion
     static let diagnosticsCoreVersion = L10nKey.diagnosticsCoreVersion
-    static let diagnosticsCorrelation = L10nKey.diagnosticsCorrelation
     static let diagnosticsRefresh = L10nKey.diagnosticsRefresh
     static let diagnosticsFullReport = L10nKey.diagnosticsFullReport
     static let diagnosticsCapturedAt = L10nKey.diagnosticsCapturedAt
@@ -677,7 +626,6 @@ enum L10n {
     static let settingsAppVersion = L10nKey.settingsAppVersion
     static let settingsLanguage = L10nKey.settingsLanguage
     static let settingsLanguageNote = L10nKey.settingsLanguageNote
-    static let settingsData = L10nKey.settingsData
     static let settingsLogs = L10nKey.settingsLogs
     static let settingsExportLogs = L10nKey.settingsExportLogs
     static let settingsExportLogsNote = L10nKey.settingsExportLogsNote
@@ -689,7 +637,6 @@ enum L10n {
     static let settingsForgotten = L10nKey.settingsForgotten
     static let settingsRevoked = L10nKey.settingsRevoked
     static let settingsStorage = L10nKey.settingsStorage
-    static let settingsStorageNote = L10nKey.settingsStorageNote
     static let settingsOperations = L10nKey.settingsOperations
     static let settingsOperationsEmpty = L10nKey.settingsOperationsEmpty
     static let settingsOperationsRefresh = L10nKey.settingsOperationsRefresh

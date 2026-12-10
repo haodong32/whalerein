@@ -46,6 +46,31 @@ pub(crate) fn client_config(
     Ok(Arc::new(config))
 }
 
+/// Build the TLS client configuration for external S3-compatible object
+/// storage presigned URLs.
+///
+/// Storage providers may not support the Access-only `X25519MLKEM768` group;
+/// the default AWS-LC provider still prefers `X25519MLKEM768` when offered by
+/// the peer and falls back to standard TLS key exchange while keeping the same
+/// certificate trust decision.
+pub(crate) fn provider_client_config(
+    ca_pem: Option<&[u8]>,
+    platform_roots: Option<&[u8]>,
+) -> Result<Arc<ClientConfig>, AccessError> {
+    let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
+    let verifier = match ca_pem {
+        Some(ca) => custom_verifier(ca, provider.clone())?,
+        None => system_verifier(provider.clone(), platform_roots)?,
+    };
+    let config = ClientConfig::builder_with_provider(provider)
+        .with_protocol_versions(&[&rustls::version::TLS13, &rustls::version::TLS12])
+        .map_err(|_| AccessError::protocol("invalid TLS protocol versions"))?
+        .dangerous()
+        .with_custom_certificate_verifier(verifier)
+        .with_no_client_auth();
+    Ok(Arc::new(config))
+}
+
 /// TLS peer agreement is limited to the v1 hybrid group.
 fn crypto_provider() -> Arc<CryptoProvider> {
     let mut provider = rustls::crypto::aws_lc_rs::default_provider();

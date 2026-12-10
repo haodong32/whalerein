@@ -20,10 +20,6 @@ final class ControlledAttachmentService: AttachmentTransferService {
         return "download-1"
     }
 
-    func attachmentDownloadProgress(_ downloadId: String) async -> AttachmentDownloadProgress? {
-        script.first?.progress
-    }
-
     func takeAttachmentResult(
         _ downloadId: String,
         waitMs: UInt64
@@ -261,10 +257,6 @@ final class GatedAttachmentService: AttachmentTransferService {
         return try await beginGate.wait()
     }
 
-    func attachmentDownloadProgress(_ downloadId: String) async -> AttachmentDownloadProgress? {
-        nil
-    }
-
     func takeAttachmentResult(
         _ downloadId: String,
         waitMs: UInt64
@@ -317,10 +309,6 @@ final class StagingAttachmentService: AttachmentTransferService {
         let id = "staging-\(nextId)"
         files[id] = target
         return id
-    }
-
-    func attachmentDownloadProgress(_ downloadId: String) async -> AttachmentDownloadProgress? {
-        nil
     }
 
     func takeAttachmentResult(

@@ -301,6 +301,15 @@ where
     if let Command::Send { operation_id, .. } = &mut command {
         operation_id.get_or_insert_with(Core::new_command_id);
     }
+    // A scenario journey is deterministic and must not require a profile,
+    // network or secret store.
+    if let Command::App {
+        scenario: Some(scenario),
+        action,
+    } = &command
+    {
+        return crate::app::run_scenario(scenario, action, &command, json, output).await;
+    }
     let cli = Execution {
         host,
         json,
@@ -356,6 +365,13 @@ where
     };
     if let Err(error) = config.validate_environment(&core, &command) {
         return core_error_outcome(&command, error);
+    }
+    if let Command::App {
+        scenario: None,
+        action,
+    } = &command
+    {
+        return crate::app::run_live(&core, action, &command, json, output).await;
     }
     if let Command::UseProfile { name } = &command {
         return match config.activate() {
@@ -707,6 +723,16 @@ async fn dispatch(
     #[cfg(any(test, feature = "bench"))] cli_bench: &BenchContext,
 ) -> Result<CliOutcome, CoreError> {
     let result = match command {
+        // App journeys drive `AppController` and are routed before this
+        // dispatcher; this arm only keeps the match exhaustive.
+        Command::App { .. } => {
+            return Ok(CliOutcome::local_failure(
+                command,
+                "internal_error",
+                "app command was routed to the raw dispatcher",
+                1,
+            ))
+        }
         Command::AccountRevokeAllSessions | Command::AccountRevokeSession { .. } => {
             let prompt = if matches!(command, Command::AccountRevokeAllSessions) {
                 "Sign out every WhaleRein Cloud app session for this account, including this CLI?"

@@ -9,43 +9,7 @@ import com.whalerein.android.state.support.ForgetReport
 import com.whalerein.android.state.support.RetentionCertainty
 import com.whalerein.android.state.support.RevocationReport
 import com.whalerein.android.state.support.RevocationScope
-
-/**
- * Core operations selected by one account confirmation.
- *
- * The account screen names an exact target. Each target maps to exactly one
- * Core operation so a confirmation for Host A or Device A can never revoke the
- * current device, Host B, or an unrelated grant.
- */
-internal sealed interface RevocationCommand {
-    data object CurrentDevice : RevocationCommand
-
-    data class CloudHostGrant(val hostId: HostId) : RevocationCommand
-
-    data class StandaloneDevice(val deviceId: String) : RevocationCommand
-
-    data class CloudAppSession(val sessionId: String) : RevocationCommand
-
-    data object AllCloudAppSessions : RevocationCommand
-}
-
-/** Core's two distinct forget modes. */
-internal enum class ForgetCommand { Ordinal, LocalOnly }
-
-internal object SupportScopeMapping {
-    fun revocation(scope: RevocationScope): RevocationCommand = when (scope) {
-        RevocationScope.CurrentDevice -> RevocationCommand.CurrentDevice
-        is RevocationScope.CloudHostGrant -> RevocationCommand.CloudHostGrant(scope.hostId)
-        is RevocationScope.StandaloneDevice -> RevocationCommand.StandaloneDevice(scope.deviceId)
-        is RevocationScope.AppSession -> RevocationCommand.CloudAppSession(scope.sessionId)
-        RevocationScope.AllAppSessions -> RevocationCommand.AllCloudAppSessions
-    }
-
-    fun forget(mode: ForgetMode): ForgetCommand = when (mode) {
-        ForgetMode.Ordinary -> ForgetCommand.Ordinal
-        ForgetMode.LocalOnly -> ForgetCommand.LocalOnly
-    }
-}
+import uniffi.WhaleReinAppState.AppAction
 
 /** Result of one scoped Core revocation. */
 internal data class RevocationResult(
@@ -74,13 +38,15 @@ internal class CoreScopedRevocationBackend(
     private val owner: AndroidCore,
 ) : ScopedRevocationBackend {
     override suspend fun revokeCurrentDevice(): Outcome<RevocationResult> = suspendOutcome {
-        owner.core().revoke()
+        owner.appController().dispatch(AppAction.RevokeDevice)
         RevocationResult()
     }
 
     override suspend fun revokeCloudHostGrant(hostId: HostId): Outcome<RevocationResult> =
         suspendOutcome {
-            val state = owner.core().revokeCloudHost(hostId.value)
+            val controller = owner.appController()
+            controller.dispatch(AppAction.RevokeCloudHost(hostId.value))
+            val state = controller.shellSnapshot()?.lastRevocationState
             RevocationResult(
                 retention = if (state == "revoked") {
                     RetentionCertainty.Certain
@@ -101,10 +67,11 @@ internal class CoreScopedRevocationBackend(
     )
 
     override suspend fun forget(mode: ForgetMode): Outcome<Unit> = suspendOutcome {
-        when (SupportScopeMapping.forget(mode)) {
-            ForgetCommand.Ordinal -> owner.core().forgetDevice()
-            ForgetCommand.LocalOnly -> owner.core().forgetLocalDevice()
+        val action = when (mode) {
+            ForgetMode.Ordinary -> AppAction.ForgetDevice
+            ForgetMode.LocalOnly -> AppAction.ForgetLocalDevice
         }
+        owner.appController().dispatch(action)
     }
 }
 
@@ -116,21 +83,21 @@ internal class CoreScopedRevocationBackend(
  */
 internal class ScopedAccountRevoker(private val backend: ScopedRevocationBackend) {
     suspend fun revoke(scope: RevocationScope): Outcome<RevocationReport> =
-        when (val command = SupportScopeMapping.revocation(scope)) {
-            RevocationCommand.CurrentDevice -> map(
+        when (scope) {
+            RevocationScope.CurrentDevice -> map(
                 scope,
                 backend.revokeCurrentDevice(),
             )
-            is RevocationCommand.CloudHostGrant -> map(
+            is RevocationScope.CloudHostGrant -> map(
                 scope,
-                backend.revokeCloudHostGrant(command.hostId),
+                backend.revokeCloudHostGrant(scope.hostId),
             )
-            is RevocationCommand.StandaloneDevice -> map(
+            is RevocationScope.StandaloneDevice -> map(
                 scope,
-                backend.revokeStandaloneDevice(command.deviceId),
+                backend.revokeStandaloneDevice(scope.deviceId),
             )
-            is RevocationCommand.CloudAppSession,
-            RevocationCommand.AllCloudAppSessions,
+            is RevocationScope.AppSession,
+            RevocationScope.AllAppSessions,
             -> Outcome.Failure(
                 CoreFailure(
                     code = "revocation_scope_mismatch",

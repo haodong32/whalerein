@@ -30,7 +30,7 @@ struct AttachmentBlockView: View {
                         .font(.subheadline.weight(.semibold))
                     if attachment.size > 0 {
                         Text(verbatim: ByteCountFormatter.string(
-                            fromByteCount: attachment.size,
+                            fromByteCount: Int64(attachment.size),
                             countStyle: .file
                         ))
                         .font(.caption2)

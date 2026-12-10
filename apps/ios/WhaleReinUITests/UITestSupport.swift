@@ -101,7 +101,7 @@ class WhaleReinUITestCase: XCTestCase {
             }
             attempts += 1
         }
-        XCTAssertTrue(element.isHittable, "Element is not hittable", file: file, line: line)
+        XCTAssertTrue(element.isHittable, "Element is not hittable: \(element.identifier)", file: file, line: line)
         element.tap()
     }
 

@@ -7,7 +7,7 @@ import SwiftUI
 struct QueueSurfaceView: View {
     @Bindable var model: ConversationModel
 
-    private var queue: ConversationQueueController { model.queue }
+    private var queue: PendingQueueModel { model.queue }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 6) {
@@ -172,9 +172,9 @@ struct QueueSurfaceView: View {
 
     @ViewBuilder
     private var mutationStatus: some View {
-        if let mutation = queue.lastMutation {
+        if let status = queue.lastMutationStatus {
             Label(
-                L10nKey.queueMutationKey(for: mutation.receipt?.status ?? .uncertain).key,
+                L10nKey.queueMutationKey(for: status).key,
                 systemImage: "arrow.triangle.2.circlepath"
             )
             .font(.caption2)

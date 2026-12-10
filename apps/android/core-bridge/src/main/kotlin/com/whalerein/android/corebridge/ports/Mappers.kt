@@ -1,41 +1,72 @@
 package com.whalerein.android.corebridge.ports
 
-import com.whalerein.android.corebridge.BlockView
-import com.whalerein.android.corebridge.MessageView
-import com.whalerein.android.corebridge.MobileException
-import com.whalerein.android.corebridge.ToolActivityView
-import com.whalerein.android.state.conversation.Message
-import com.whalerein.android.state.conversation.MessageBlock
-import com.whalerein.android.state.conversation.MessageBlockKind
-import com.whalerein.android.state.conversation.MessageRole
-import com.whalerein.android.state.conversation.ToolActivity
-import com.whalerein.android.state.conversation.ToolActivityState
+import com.whalerein.android.corebridge.BridgeFailure
 import com.whalerein.android.state.core.CoreFailure
 import com.whalerein.android.state.core.Outcome
+import uniffi.WhaleReinAppState.AppError
+import uniffi.WhaleReinAppState.ErrorCode
+import uniffi.WhaleReinAppState.FfiException
 
 /** Stable, redacted failure for any unexpected bridge throwable. */
 internal fun Throwable.toCoreFailure(): CoreFailure = when (this) {
-    is MobileException.InvalidInput -> CoreFailure("invalid_input", "The request was invalid.")
-    is MobileException.NotPaired -> CoreFailure("not_paired", "The profile is not paired.")
-    is MobileException.NotFound -> CoreFailure("not_found", "The requested value was not found.")
-    is MobileException.Revoked -> CoreFailure("revoked", "The authorization was revoked.", retryable = false)
-    is MobileException.HostOffline -> CoreFailure("host_offline", "The Host is offline.", retryable = true)
-    is MobileException.QuotaExhausted -> CoreFailure(
-        "quota_exhausted",
-        "The traffic allowance for this workspace is used up. Access returns after the current cycle resets.",
-        retryable = false,
-    )
-    is MobileException.Unavailable -> CoreFailure("unavailable", "The service is unavailable.", retryable = true)
-    is MobileException.Conflict -> CoreFailure("conflict", "The state changed; refresh and retry.")
-    is MobileException.Timeout -> CoreFailure("timeout", "The operation timed out.", retryable = true)
-    is MobileException.Cancelled -> CoreFailure("cancelled", "The operation was cancelled.", retryable = true)
-    is MobileException.StaleHistory -> CoreFailure("stale_history", "The history continuation expired.")
-    is MobileException.Security -> CoreFailure("security", "The operation was blocked for security.")
-    is MobileException.ProtocolVersionIncompatible ->
-        CoreFailure("protocol_incompatible", "The Host protocol is incompatible.", retryable = false)
-    is MobileException.UnsupportedCapability ->
-        CoreFailure("capability_missing", "The Host lacks a required capability.")
+    is BridgeFailure -> CoreFailure(code, failureMessage(code), retryable)
+    is FfiException.App -> v1.toCoreFailure()
     else -> CoreFailure("internal", "The operation could not be completed.", retryable = true)
+}
+
+/** Fixed explanation for one adapter failure code; never the thrown text. */
+private fun failureMessage(code: String): String = when (code) {
+    "invalid_input" -> "The request was invalid."
+    "not_paired" -> "The profile is not paired."
+    "not_found" -> "The requested value was not found."
+    "revoked" -> "The authorization was revoked."
+    "host_offline" -> "The Host is offline."
+    "quota_exhausted" ->
+        "The traffic allowance for this workspace is used up. Access returns after the current cycle resets."
+    "unavailable" -> "The service is unavailable."
+    "conflict" -> "The state changed; refresh and retry."
+    "timeout" -> "The operation timed out."
+    "cancelled" -> "The operation was cancelled."
+    "stale_history" -> "The history continuation expired."
+    "security" -> "The operation was blocked for security."
+    "protocol_incompatible" -> "The Host protocol is incompatible."
+    "capability_missing" -> "The Host lacks a required capability."
+    else -> "The operation could not be completed."
+}
+
+/** Classification for a projection failure that arrived inside a snapshot. */
+internal fun AppError.toCoreFailure(): CoreFailure =
+    CoreFailure(code.failureCode(), code.failureMessage(), retryable)
+
+/**
+ * `:state` vocabulary for one projection code. The two capability prompts keep
+ * their dedicated names; every other code reuses the shared wire spelling.
+ */
+private fun ErrorCode.failureCode(): String = when (this) {
+    ErrorCode.UNSUPPORTED -> "capability_missing"
+    ErrorCode.PROTOCOL_INCOMPATIBLE -> "protocol_incompatible"
+    else -> wireName()
+}
+
+private fun ErrorCode.failureMessage(): String = when (this) {
+    ErrorCode.INVALID_INPUT -> "The request was invalid."
+    ErrorCode.NOT_FOUND -> "The requested value was not found."
+    ErrorCode.NOT_PAIRED -> "The profile is not paired."
+    ErrorCode.REVOKED -> "The authorization was revoked."
+    ErrorCode.HOST_OFFLINE -> "The Host is offline."
+    ErrorCode.QUOTA_EXHAUSTED ->
+        "The traffic allowance for this workspace is used up. Access returns after the current cycle resets."
+    ErrorCode.TIMEOUT, ErrorCode.UNKNOWN_RESULT -> "The operation timed out."
+    ErrorCode.CANCELLED -> "The operation was cancelled."
+    ErrorCode.UNSUPPORTED -> "The Host lacks a required capability."
+    ErrorCode.PROTOCOL_INCOMPATIBLE -> "The Host protocol is incompatible."
+    ErrorCode.CONFLICT, ErrorCode.STALE_CATALOG -> "The state changed; refresh and retry."
+    ErrorCode.UNAVAILABLE,
+    ErrorCode.UNAUTHORIZED,
+    ErrorCode.AUTHENTICATION_REQUIRED,
+    ErrorCode.AUTHORIZATION_EXPIRED,
+    -> "The service is unavailable."
+    else -> "The operation could not be completed."
 }
 
 internal inline fun <T> outcomeOf(block: () -> T): Outcome<T> = try {
@@ -63,75 +94,45 @@ internal inline fun <T> unconfirmedOf(block: () -> T): Outcome<T> = try {
     if (failure.retryable) Outcome.Unconfirmed(failure) else Outcome.Failure(failure)
 }
 
-/** Stable 64-bit epoch identity for the reducer; Core epochs are opaque strings. */
-internal fun liveEpochId(value: String): Long {
-    if (value.isEmpty()) return 0L
-    var hash = -0x340d631b7bdddcdbL
-    for (byte in value.toByteArray(Charsets.UTF_8)) {
-        hash = hash xor (byte.toLong() and 0xff)
-        hash *= 0x100000001b3L
-    }
-    return hash
+internal suspend inline fun <T> suspendUnconfirmedOf(
+    crossinline block: suspend () -> T,
+): Outcome<T> = try {
+    Outcome.Success(kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) { block() })
+} catch (cancelled: kotlinx.coroutines.CancellationException) {
+    throw cancelled
+} catch (error: Throwable) {
+    val failure = error.toCoreFailure()
+    if (failure.retryable) Outcome.Unconfirmed(failure) else Outcome.Failure(failure)
 }
 
-internal fun coreBlockKind(kind: String): MessageBlockKind = when (kind) {
-    "text" -> MessageBlockKind.Text
-    "reasoning" -> MessageBlockKind.Reasoning
-    "tool" -> MessageBlockKind.Tool
-    "notice" -> MessageBlockKind.Notice
-    "attachment" -> MessageBlockKind.Attachment
-    "code" -> MessageBlockKind.Code
-    else -> MessageBlockKind.Unknown
+/** Stable lowercase wire name for one projected failure classification. */
+internal fun ErrorCode.wireName(): String = when (this) {
+    ErrorCode.INVALID_INPUT -> "invalid_input"
+    ErrorCode.NOT_FOUND -> "not_found"
+    ErrorCode.UNAUTHORIZED -> "unauthorized"
+    ErrorCode.AUTHENTICATION_REQUIRED -> "authentication_required"
+    ErrorCode.AUTHORIZATION_EXPIRED -> "authorization_expired"
+    ErrorCode.REVOKED -> "revoked"
+    ErrorCode.QUOTA_EXHAUSTED -> "quota_exhausted"
+    ErrorCode.HOST_OFFLINE -> "host_offline"
+    ErrorCode.HOST_REJECTED -> "rejected"
+    ErrorCode.TIMEOUT -> "timeout"
+    ErrorCode.UNKNOWN_RESULT -> "unknown"
+    ErrorCode.CONFLICT -> "conflict"
+    ErrorCode.UNSUPPORTED -> "unsupported_capability"
+    ErrorCode.PROTOCOL_INCOMPATIBLE -> "protocol_version_incompatible"
+    ErrorCode.SELECTION_REQUIRED -> "selection_required"
+    ErrorCode.INSTANCE_UNAVAILABLE -> "instance_unavailable"
+    ErrorCode.APPROVAL_DIGEST_MISMATCH -> "payload_digest_mismatch"
+    ErrorCode.CANCELLED -> "cancelled"
+    ErrorCode.NOT_PAIRED -> "not_paired"
+    ErrorCode.CHANNEL_MISMATCH -> "channel_mismatch"
+    ErrorCode.PAYLOAD_TOO_LARGE -> "payload_too_large"
+    ErrorCode.RATE_LIMITED -> "rate_limited"
+    ErrorCode.UNAVAILABLE -> "unavailable"
+    ErrorCode.INTERNAL -> "internal_error"
+    ErrorCode.STALE_CATALOG -> "stale_catalog"
+    ErrorCode.NOT_OPEN -> "not_open"
+    ErrorCode.UNKNOWN_SCENARIO -> "unknown_scenario"
+    ErrorCode.OTHER -> "other"
 }
-
-internal fun messageRole(role: String): MessageRole = when (role) {
-    "user" -> MessageRole.User
-    "assistant" -> MessageRole.Assistant
-    "tool" -> MessageRole.Tool
-    else -> MessageRole.System
-}
-
-internal fun BlockView.toMessageBlock(): MessageBlock {
-    val fields = buildMap {
-        toolActivity?.let { put(MessageBlock.FIELD_CALL_ID, it.callId) }
-        notice?.let { put(MessageBlock.FIELD_NOTICE_KIND, it.category) }
-        attachment?.let {
-            put(MessageBlock.FIELD_ATTACHMENT_ID, it.attachmentRef)
-            put(MessageBlock.FIELD_ATTACHMENT_NAME, it.name)
-            put(MessageBlock.FIELD_ATTACHMENT_AVAILABLE, it.available.toString())
-        }
-    }
-    return MessageBlock(
-        blockId = blockId,
-        kind = coreBlockKind(kind),
-        text = text,
-        fields = fields,
-    )
-}
-
-internal fun MessageView.toStateMessage(
-    origin: com.whalerein.android.state.conversation.AttemptRef? = null,
-    sequence: Long = 0,
-): Message = Message(
-    messageId = messageId,
-    role = messageRole(role),
-    blocks = blocks.map { it.toMessageBlock() },
-    sequence = sequence,
-    origin = origin,
-    createdAtMillis = createdAtUnixMs,
-)
-
-internal fun ToolActivityView.toStateActivity(): ToolActivity = ToolActivity(
-    callId = callId,
-    name = name,
-    state = when (state) {
-        "running", "preparing" -> ToolActivityState.Running
-        "succeeded" -> ToolActivityState.Completed
-        "failed", "interrupted", "abandoned" -> ToolActivityState.Failed
-        else -> ToolActivityState.Unknown
-    },
-    summary = summary ?: progress ?: "",
-    fullOutput = result.filterIsInstance<com.whalerein.android.corebridge.ToolResultPartView.Text>()
-        .joinToString("\n") { it.text },
-    incomplete = state == "preparing" || state == "running",
-)

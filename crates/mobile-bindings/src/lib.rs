@@ -1,55 +1,74 @@
-//! UniFFI mobile binding for WhaleRein Core.
+//! UniFFI export shell for the WhaleRein mobile clients.
 //!
-//! Swift imports the generated `WhaleReinMobile` module. The facade is
-//! [`MobileCore`]; [`SecretStore`] is implemented by the app with the iOS
-//! Keychain. All exported operations are synchronous and safe to call from the
-//! main thread; background work runs on the binding's own Tokio runtime.
+//! All behavior lives in `whalerein-core`: `app_config` owns the configuration
+//! document, `app_state` owns the state machine, and the `ffi` module exports
+//! the controller, secrets, diagnostics and configuration functions through the
+//! `WhaleReinAppState` UniFFI component. This crate keeps only the
+//! `WhaleReinMobile` binding component, the build provenance and the stateless
+//! policy wrappers, then re-exports the Core surface so Rust tests and tools
+//! have one import path.
+//!
+//! Swift consumes both generated sources in one `WhaleReinMobile` framework;
+//! Kotlin imports `com.whalerein.android.corebridge` for this component and
+//! `uniffi.WhaleReinAppState` for the shared records and controller.
 
 uniffi::setup_scaffolding!("WhaleReinMobile");
 
-mod app_config;
-mod client;
-mod diagnostics;
-mod error;
-mod queue;
-mod secret;
-mod session_management;
-mod types;
-mod wait;
+mod policy;
 
-pub use app_config::{
-    app_config_bootstrap, app_config_read, app_config_remove_ca, app_config_remove_instance,
-    app_config_save_instance, app_config_set_active, app_config_set_reasoning_visible,
-    app_config_validate_instance, AppConfigView, AppSettingsView, InstanceInput, InstanceView,
+pub use policy::{delivery_modes, resolved_effort, resolved_effort_name};
+
+pub use whalerein_core::app_state::{AppAction, ErrorCode, StoreScope, StoreSnapshot};
+pub use whalerein_core::ffi::{
+    CoreDiagnosticSink, DiagnosticContext, DiagnosticEventView, MemorySecretStore,
+    MobileAppController,
 };
-pub use client::{
-    android_redirect_uri, core_revision, new_operation_id, write_client_config,
-    MobileClientService, MobileCloudEnvironment, MobileCore,
-};
-pub use diagnostics::{CoreDiagnosticSink, DiagnosticContext, DiagnosticEventView};
-pub use error::MobileError;
-pub use queue::{
-    PendingQueueBlockView, PendingQueueItemView, PendingQueueView, QueueAction, QueueMutationView,
-};
-pub use secret::{MemorySecretStore, SecretStore, SecretStoreError};
-pub use session_management::{
-    ForkResultView, ModelCatalogView, ModelChoiceView, ModelEffortView, ModelEntryView,
-    ModelProviderFailureView, ModelProviderView, ModelSelectionResultView, SessionCreateInputView,
-    SessionCreateResultView, SessionDetailView, SessionModelView, SourceAvailabilityView,
-    SourceCatalogView, SourceInstanceView,
-};
-pub use types::{
-    ApprovalView, AttachmentDownloadRequestView, AttachmentDownloadView, AttachmentProgressView,
-    AttachmentReferenceView, AttachmentTransferView, AttachmentView, AttemptRefView, BlockView,
-    ClientStatusView, CloudAccountSessionView, CloudAccountStatusView, CloudAccountView,
-    CloudAuthAttemptView, CloudConnectResultView, CloudDirectoryHostView, CommandView,
-    ConversationEvent, ConversationEventEnvelope, DeliveryChoice, DiagnosticsReportView,
-    DiagnosticsSnapshotView, HistoryContinuityView, HistoryPageView, HostSummary,
-    MessageReferenceView, MessageReplyView, MessageView, NoticeView, PairingPromptView,
-    PreviewPrefixView, QuestionAnswerView, QuestionBatchView, QuestionCancelReceiptView,
-    QuestionIntentView, QuestionItemView, QuestionOptionView, QuestionPageView, QuestionStampView,
-    QuestionSubjectView, QuestionsView, RetainedOperationView, SendOperationView,
-    SessionCapabilitiesView, SessionKeyView, SessionSummaryView, StandalonePairingOutcomeView,
-    ToolActivityView, ToolResultPartView, WatchEventScope, WatchHistoryBaseline,
-};
-pub use wait::{WaitOutcome, WaitResultView, WaitStateView};
+
+/// Unified Core version plus git provenance for this binding build.
+#[uniffi::export]
+pub fn core_revision() -> String {
+    env!("WHALERIN_MOBILE_REVISION").to_owned()
+}
+
+/// The pinned Android App Link callback for one official Cloud environment.
+#[uniffi::export]
+pub fn android_redirect_uri(environment: String) -> String {
+    whalerein_core::api::android_redirect_uri(&environment).to_owned()
+}
+
+#[cfg(test)]
+pub(crate) const CORE_VERSION: &str = env!("WHALERIN_CORE_VERSION");
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn revision_has_provenance_format() {
+        let revision = core_revision();
+        assert!(!revision.is_empty());
+        assert!(
+            revision.starts_with("git:") || revision.starts_with("source:"),
+            "{revision}"
+        );
+        assert!(revision.contains(" core:"), "{revision}");
+        assert!(revision.ends_with(CORE_VERSION), "{revision}");
+        assert_eq!(revision.matches(' ').count(), 1, "{revision}");
+    }
+
+    #[test]
+    fn android_redirect_uri_tracks_the_cloud_environment() {
+        assert_eq!(
+            android_redirect_uri("local".into()),
+            "https://app.whalerein.test/client/android/callback"
+        );
+        assert_eq!(
+            android_redirect_uri("staging".into()),
+            "https://app.staging.whalerein.com/client/android/callback"
+        );
+        assert_eq!(
+            android_redirect_uri("production".into()),
+            "https://app.whalerein.com/client/android/callback"
+        );
+    }
+}

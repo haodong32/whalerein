@@ -129,7 +129,6 @@ final class ScenarioBuilderTests: XCTestCase {
             XCTAssertEqual(runtime.showsRestorationNotice, [0, 1, 3, 4].contains(outcome))
             if outcome == 5 { XCTAssertNotNil(runtime.legacy.conversation) }
             runtime.legacy.connectivity.stopMonitoring()
-            runtime.legacy.service.stopWatch()
             log.close()
             AppLog.install(previousLog)
             try? FileManager.default.removeItem(at: directory)
@@ -211,7 +210,6 @@ final class ScenarioBuilderTests: XCTestCase {
         XCTAssertEqual(try Data(contentsOf: marker), Data("live data".utf8))
         XCTAssertEqual(try keychain.itemCount(), keychainItems)
         runtime.legacy.connectivity.stopMonitoring()
-        runtime.legacy.service.stopWatch()
     }
 
     @MainActor

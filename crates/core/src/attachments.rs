@@ -132,6 +132,19 @@ impl AttachmentReference {
     }
 }
 
+/// Display metadata for one committed attachment occurrence.
+///
+/// It is read from the same scoped `OpenAttachment` query a download uses, so
+/// an attachment outside the loaded history window is still describable
+/// without inventing a second cache. Bytes are never fetched here.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AttachmentDescriptor {
+    pub name: String,
+    pub media_type: String,
+    pub size: u64,
+    pub available: bool,
+}
+
 /// Where and how to save one verified attachment.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DownloadRequest {
@@ -886,6 +899,71 @@ impl Core {
             progress,
         )
         .await
+    }
+
+    /// Read verified display metadata for one attachment reference.
+    ///
+    /// The reference identifies a committed occurrence, not a position in the
+    /// loaded page, so history paging never makes an existing attachment
+    /// unresolvable. The same scope, expiry and object validation as a download
+    /// applies; an unknown, foreign or expired reference is a typed error.
+    pub async fn attachment_metadata(
+        &self,
+        reference: &AttachmentReference,
+    ) -> CoreResult<AttachmentDescriptor> {
+        reference.validate()?;
+        self.authorized_session(&reference.session)?;
+        let cancellation = Cancellation::new();
+        let started = Instant::now();
+        let limits = AttachmentLimits::default();
+        let overall_deadline = started + limits.overall_timeout;
+        let idle_deadline = started + limits.idle_timeout;
+        let payload = RequestPayload {
+            payload: Some(request_payload::Payload::OpenAttachment(OpenAttachment {
+                session: Some((&reference.session).into()),
+                attachment_ref: reference.attachment_ref.clone(),
+            })),
+        };
+        let response = self
+            .bounded_query(
+                &reference.session.host_id,
+                payload,
+                &cancellation,
+                overall_deadline,
+                idle_deadline,
+            )
+            .await?;
+        let metadata = match response.payload {
+            Some(response_payload::Payload::OpenAttachmentResult(OpenAttachmentResult {
+                attachment: Some(metadata),
+            })) => metadata,
+            _ => {
+                return Err(CoreError::Security(
+                    "unexpected attachment open response payload".into(),
+                ))
+            }
+        };
+        validate_metadata(&metadata, reference)?;
+        let size = if metadata.size == 0 {
+            metadata
+                .object
+                .as_ref()
+                .map(|object| object.plaintext_bytes)
+                .unwrap_or(0)
+        } else {
+            metadata.size
+        };
+        let name = if metadata.name.trim().is_empty() {
+            default_attachment_name(&metadata.media_type)
+        } else {
+            metadata.name.clone()
+        };
+        Ok(AttachmentDescriptor {
+            name,
+            media_type: metadata.media_type.clone(),
+            size,
+            available: true,
+        })
     }
 
     /// Download with explicit process-local resource limits.

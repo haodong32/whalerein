@@ -138,7 +138,8 @@ enum FixtureModelCatalog {
             providers: providers,
             failures: failures,
             complete: state.catalogComplete && failures.isEmpty,
-            effectScope: "session_and_source_default_attempt"
+            effectScope: "session_and_source_default_attempt",
+            fingerprint: "fixture-catalog"
         )
     }
 }
@@ -261,7 +262,7 @@ extension FixtureSessionService: SessionManagementService {
                 origin: "native",
                 historyCursor: "fixture-cursor-\(row.sessionId)",
                 queuedPrompts: 0,
-                management: SessionManagementCapabilities(modelSelection: true, sessionFork: true)
+                capabilities: .fixture(modelSelection: true, sessionFork: true)
             )
         }
         if let row = FixtureCatalog.sessions(hostId: hostId).first,
@@ -280,7 +281,7 @@ extension FixtureSessionService: SessionManagementService {
                 origin: "fork",
                 historyCursor: "fixture-cursor-\(sessionId)",
                 queuedPrompts: 0,
-                management: SessionManagementCapabilities(modelSelection: true, sessionFork: true)
+                capabilities: .fixture(modelSelection: true, sessionFork: true)
             )
         }
         throw SessionServiceError(.unavailable)
@@ -352,7 +353,7 @@ extension FixtureSessionService: SessionManagementService {
                 origin: "fork",
                 historyCursor: "fixture-cursor-\(childId)",
                 queuedPrompts: 0,
-                management: SessionManagementCapabilities(modelSelection: true, sessionFork: true)
+                capabilities: .fixture(modelSelection: true, sessionFork: true)
             )
         let disposition = state.forkDisposition == "READY_WITH_WARNING"
             ? "READY_WITH_WARNING"
@@ -377,7 +378,7 @@ extension FixtureSessionService: SessionManagementService {
         )
     }
 
-    func modelCatalog(hostId: String) async throws -> ModelCatalog {
+    func sessionModelCatalog(hostId: String, sessionId: String) async throws -> ModelCatalog {
         try FixtureModelCatalog.catalog(for: managementState)
     }
 
@@ -455,7 +456,7 @@ extension FixtureSessionService: SessionManagementService {
             origin: "native",
             historyCursor: "",
             queuedPrompts: 0,
-            management: SessionManagementCapabilities(modelSelection: true, sessionFork: true)
+            capabilities: .fixture(modelSelection: true, sessionFork: true)
         )
     }
 }

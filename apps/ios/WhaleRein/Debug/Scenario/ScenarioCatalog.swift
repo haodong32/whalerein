@@ -86,7 +86,10 @@ enum ScenarioCatalog {
                 title: "Paired conversation",
                 notes: "Fixture instance already paired, restoring the last Host/session.",
                 launch: LaunchOverrides(serviceMode: .fixtures, resetState: true),
-                fixture: FixtureScenario(initiallyPaired: true),
+                fixture: FixtureScenario(
+                    initiallyPaired: true,
+                    runAfterSend: true
+                ),
                 entry: .conversation
             ),
             Scenario(
@@ -183,7 +186,10 @@ enum ScenarioCatalog {
                 title: "Assistant reply without a user echo",
                 notes: "Provides an accepted receipt without a message ID, then streams a reply.",
                 launch: LaunchOverrides(serviceMode: .fixtures, resetState: true),
-                fixture: FixtureScenario(initiallyPaired: true, replyWithoutUserEcho: true)
+                fixture: FixtureScenario(
+                    initiallyPaired: true,
+                    replyWithoutUserEcho: true,
+                )
             ),
             Scenario(
                 id: "conversation.short-history-retry",
@@ -191,7 +197,10 @@ enum ScenarioCatalog {
                 title: "Short history with a recoverable older-page error",
                 notes: "The first automatic older read fails once. Subsequent pages contain one row each.",
                 launch: LaunchOverrides(serviceMode: .fixtures, resetState: true),
-                fixture: FixtureScenario(initiallyPaired: true, shortHistoryWithRetry: true)
+                fixture: FixtureScenario(
+                    initiallyPaired: true,
+                    shortHistoryWithRetry: true,
+                )
             ),
             Scenario(
                 id: "conversation.streaming",
@@ -199,7 +208,10 @@ enum ScenarioCatalog {
                 title: "Streaming reply",
                 notes: "First watch streams a deterministic reply.",
                 launch: LaunchOverrides(serviceMode: .fixtures, resetState: true),
-                fixture: FixtureScenario(initiallyPaired: true, streamOnOpen: true)
+                fixture: FixtureScenario(
+                    initiallyPaired: true,
+                    streamOnOpen: true,
+                )
             ),
             Scenario(
                 id: "conversation.send-uncertain",
@@ -207,7 +219,10 @@ enum ScenarioCatalog {
                 title: "Send uncertain",
                 notes: "A send settles as uncertain and offers recovery.",
                 launch: LaunchOverrides(serviceMode: .fixtures, resetState: true),
-                fixture: FixtureScenario(initiallyPaired: true, sendUncertain: true)
+                fixture: FixtureScenario(
+                    initiallyPaired: true,
+                    sendUncertain: true,
+                )
             ),
             Scenario(
                 id: "conversation.send-rejected",
@@ -215,7 +230,10 @@ enum ScenarioCatalog {
                 title: "Send rejected",
                 notes: "The Host rejects a submitted message.",
                 launch: LaunchOverrides(serviceMode: .fixtures, resetState: true),
-                fixture: FixtureScenario(initiallyPaired: true, sendRejected: true)
+                fixture: FixtureScenario(
+                    initiallyPaired: true,
+                    sendRejected: true,
+                )
             ),
             Scenario(
                 id: "conversation.send-echo",
@@ -223,7 +241,10 @@ enum ScenarioCatalog {
                 title: "Send echo deduplication",
                 notes: "The Host echoes the committed message with a Core message id.",
                 launch: LaunchOverrides(serviceMode: .fixtures, resetState: true),
-                fixture: FixtureScenario(initiallyPaired: true, sendEcho: true)
+                fixture: FixtureScenario(
+                    initiallyPaired: true,
+                    sendEcho: true,
+                )
             ),
             Scenario(
                 id: "conversation.offline",
@@ -231,7 +252,10 @@ enum ScenarioCatalog {
                 title: "Offline after watch reset",
                 notes: "The Host reports offline after the first watch resets.",
                 launch: LaunchOverrides(serviceMode: .fixtures, resetState: true),
-                fixture: FixtureScenario(initiallyPaired: true, offlineOnOpen: true)
+                fixture: FixtureScenario(
+                    initiallyPaired: true,
+                    offlineOnOpen: true
+                )
             ),
             Scenario(
                 id: "conversation.watch-ended",
@@ -239,7 +263,10 @@ enum ScenarioCatalog {
                 title: "Watch ended",
                 notes: "The watch ends as soon as it starts without revocation.",
                 launch: LaunchOverrides(serviceMode: .fixtures, resetState: true),
-                fixture: FixtureScenario(initiallyPaired: true, watchEndedOnOpen: true)
+                fixture: FixtureScenario(
+                    initiallyPaired: true,
+                    watchEndedOnOpen: true
+                )
             ),
             Scenario(
                 id: "conversation.revoked",
@@ -255,7 +282,10 @@ enum ScenarioCatalog {
                 title: "Late event after close",
                 notes: "A late event arrives after the conversation was closed.",
                 launch: LaunchOverrides(serviceMode: .fixtures, resetState: true),
-                fixture: FixtureScenario(initiallyPaired: true, lateEventLeak: true)
+                fixture: FixtureScenario(
+                    initiallyPaired: true,
+                    lateEventLeak: true,
+                )
             ),
             Scenario(
                 id: "conversation.incompatible-protocol",
@@ -279,7 +309,9 @@ enum ScenarioCatalog {
                 title: "Largest Dynamic Type",
                 notes: "Accessibility text size applied to the conversation.",
                 launch: LaunchOverrides(serviceMode: .fixtures, resetState: true),
-                fixture: FixtureScenario(initiallyPaired: true),
+                fixture: FixtureScenario(
+                    initiallyPaired: true,
+                ),
                 presentation: PresentationOverrides(accessibilityTextSize: true)
             ),
             Scenario(
@@ -288,7 +320,10 @@ enum ScenarioCatalog {
                 title: "Cloud account conversation",
                 notes: "Paired Cloud instance with a signed-in account.",
                 launch: LaunchOverrides(serviceMode: .fixtures, fixtureInstance: .cloudProduction, resetState: true),
-                fixture: FixtureScenario(initiallyPaired: true, cloudSignedIn: true),
+                fixture: FixtureScenario(
+                    initiallyPaired: true,
+                    cloudSignedIn: true
+                ),
                 entry: .conversation
             ),
             Scenario(
@@ -297,7 +332,9 @@ enum ScenarioCatalog {
                 title: "Staging conversation",
                 notes: "Paired fixture launched with the staging identity.",
                 launch: LaunchOverrides(serviceMode: .fixtures, resetState: true, staging: true),
-                fixture: FixtureScenario(initiallyPaired: true),
+                fixture: FixtureScenario(
+                    initiallyPaired: true,
+                ),
                 entry: .conversation
             ),
             Scenario(
@@ -306,7 +343,9 @@ enum ScenarioCatalog {
                 title: "Staging fixture conversation",
                 notes: "Fixture data with a Staging service identity.",
                 launch: LaunchOverrides(serviceMode: .fixtures, fixtureInstance: .cloudStaging, resetState: true),
-                fixture: FixtureScenario(initiallyPaired: true),
+                fixture: FixtureScenario(
+                    initiallyPaired: true,
+                ),
                 entry: .conversation
             ),
             Scenario(
@@ -315,7 +354,9 @@ enum ScenarioCatalog {
                 title: "Local fixture conversation",
                 notes: "Fixture data with a Local service identity.",
                 launch: LaunchOverrides(serviceMode: .fixtures, fixtureInstance: .cloudLocal, resetState: true),
-                fixture: FixtureScenario(initiallyPaired: true),
+                fixture: FixtureScenario(
+                    initiallyPaired: true,
+                ),
                 entry: .conversation
             ),
             Scenario(
@@ -324,7 +365,10 @@ enum ScenarioCatalog {
                 title: "Conversation with a failing diagnostics preview",
                 notes: "Paired conversation whose diagnostics preview fails so the retry branch shows.",
                 launch: LaunchOverrides(serviceMode: .fixtures, resetState: true),
-                fixture: FixtureScenario(initiallyPaired: true, diagnosticsFailure: true),
+                fixture: FixtureScenario(
+                    initiallyPaired: true,
+                    diagnosticsFailure: true
+                ),
                 entry: .conversation
             ),
             Scenario(
@@ -349,7 +393,10 @@ enum ScenarioCatalog {
                 title: "Approval \(variant.rawValue)",
                 notes: "Pending approval in the \(variant.rawValue) variant.",
                 launch: LaunchOverrides(serviceMode: .fixtures, resetState: true),
-                fixture: FixtureScenario(initiallyPaired: true, approvalVariant: variant)
+                fixture: FixtureScenario(
+                    initiallyPaired: true,
+                    approvalVariant: variant
+                )
             )
         } + [
             Scenario(
@@ -376,7 +423,10 @@ enum ScenarioCatalog {
                 title: "Pending questions",
                 notes: "A deterministic question batch arrives with the first watch.",
                 launch: LaunchOverrides(serviceMode: .fixtures, resetState: true),
-                fixture: FixtureScenario(initiallyPaired: true, questionsOnOpen: true)
+                fixture: FixtureScenario(
+                    initiallyPaired: true,
+                    questionsOnOpen: true
+                )
             ),
             Scenario(
                 id: "questions.pending.slow-removal",
@@ -403,7 +453,10 @@ enum ScenarioCatalog {
                 title: "Pending queue",
                 notes: "An ordered pending queue is delivered with the first watch.",
                 launch: LaunchOverrides(serviceMode: .fixtures, resetState: true),
-                fixture: FixtureScenario(initiallyPaired: true, queueOnOpen: true)
+                fixture: FixtureScenario(
+                    initiallyPaired: true,
+                    queueOnOpen: true
+                )
             ),
             Scenario(
                 id: "queue.unsupported",
@@ -569,7 +622,10 @@ enum ScenarioCatalog {
                 title: "Account and device",
                 notes: "Device revoke, forget and scoped sign-out entries.",
                 launch: LaunchOverrides(serviceMode: .fixtures, fixtureInstance: .cloudProduction, resetState: true),
-                fixture: FixtureScenario(initiallyPaired: true, cloudSignedIn: true),
+                fixture: FixtureScenario(
+                    initiallyPaired: true,
+                    cloudSignedIn: true
+                ),
                 entry: .settings
             )
         ]
@@ -594,7 +650,10 @@ enum ScenarioCatalog {
                 title: "Diagnostics failure",
                 notes: "Preview fails so the retry branch is exercised.",
                 launch: LaunchOverrides(serviceMode: .fixtures, resetState: true),
-                fixture: FixtureScenario(initiallyPaired: true, diagnosticsFailure: true),
+                fixture: FixtureScenario(
+                    initiallyPaired: true,
+                    diagnosticsFailure: true
+                ),
                 entry: .diagnostics
             )
         ]

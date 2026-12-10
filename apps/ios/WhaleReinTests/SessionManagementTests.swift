@@ -421,8 +421,8 @@ final class GatedSessionManagementService: SessionManagementService {
         return try await fixture.forkSession(hostId: hostId, sessionId: sessionId)
     }
 
-    func modelCatalog(hostId: String) async throws -> ModelCatalog {
-        try await fixture.modelCatalog(hostId: hostId)
+    func sessionModelCatalog(hostId: String, sessionId: String) async throws -> ModelCatalog {
+        try await fixture.sessionModelCatalog(hostId: hostId, sessionId: sessionId)
     }
 
     func readSessionModel(hostId: String, sessionId: String) async throws -> SessionModelState {
@@ -688,5 +688,36 @@ struct SessionManagementScopeTests {
         let reloaded = try #require(reselected)
         #expect(reloaded.sessionAccepted)
         #expect(state.selectionCount == 1)
+    }
+
+    @Test("effective effort falls back to the model default when the session omits an override")
+    func resolvedEffortFallsBackToModelDefault() {
+        let entry = ModelEntry(
+            id: "deepseek-flash",
+            name: "DeepSeek-V4.1-Flash",
+            efforts: [
+                ModelEffort(id: "low", name: "Low"),
+                ModelEffort(id: "high", name: "High"),
+            ],
+            defaultEffort: "high"
+        )
+        let implicit = ModelChoice(provider: "deepseek-official", model: "deepseek-flash", effort: nil)
+        let explicit = ModelChoice(provider: "deepseek-official", model: "deepseek-flash", effort: "low")
+
+        #expect(entry.resolvedEffort(for: implicit) == "high")
+        #expect(entry.resolvedEffortName(for: implicit) == "High")
+        #expect(entry.defaultEffortDisplayName == "High")
+        #expect(entry.resolvedEffort(for: explicit) == "low")
+        #expect(entry.resolvedEffortName(for: explicit) == "Low")
+
+        let fallbackState = SessionModelState(
+            pending: nil,
+            lastUsed: nil,
+            defaultSelection: implicit,
+            defaultIsFallback: true,
+            next: nil,
+            pendingKnown: false
+        )
+        #expect(fallbackState.effectiveChoice == implicit)
     }
 }

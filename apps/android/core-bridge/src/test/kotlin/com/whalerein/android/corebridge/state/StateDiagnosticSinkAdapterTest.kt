@@ -1,12 +1,12 @@
 package com.whalerein.android.corebridge.state
 
-import com.whalerein.android.corebridge.DiagnosticEventView
 import com.whalerein.android.state.core.DiagnosticEvent
 import com.whalerein.android.state.core.DiagnosticLevel
 import com.whalerein.android.state.core.DiagnosticSink
 import org.junit.jupiter.api.Assertions.assertEquals
 import org.junit.jupiter.api.DisplayName
 import org.junit.jupiter.api.Test
+import uniffi.WhaleReinAppState.DiagnosticEventView
 
 class StateDiagnosticSinkAdapterTest {
     @Test

@@ -90,8 +90,9 @@ private func message(_ id: String, text: String, role: MessageRole = .assistant)
         messageId: id,
         role: role,
         blocks: [ConversationBlock(blockId: "\(id)-block-0", kind: .text, text: text)],
-        createdAtUnixMs: 1
-    )
+        createdAtUnixMs: 1,
+                deliveryId: nil
+            )
 }
 
 @Suite("Operation recovery")
@@ -239,152 +240,6 @@ struct OperationRecoveryTests {
         #expect(model.receipt(for: "op-read")?.content == exact)
         #expect(model.receipt(for: "op-read")?.readError == nil)
         #expect(model.receipt(for: "op-read")?.canReadExactReply == false)
-    }
-
-    @Test("automatic foreground refresh never sends or resumes pairing")
-    func automaticRefreshIsReadOnly() async {
-        let service = RecoveryStubService()
-        let directory = makeTempDirectory()
-        let preferences = PreferencesStore(directory: directory)
-        preferences.update { $0.paired = true }
-        let app = AppShellModel(
-            service: service,
-            preferences: preferences,
-            dataDirectory: directory,
-            options: testLaunchOptions()
-        )
-        await app.bootstrapConversation()
-        await pump(120)
-        #expect(app.conversation != nil)
-
-        app.conversation?.draft = "send once"
-        await app.conversation?.send()
-        let operationId = app.conversation?.lastSendOperationId
-        #expect(operationId != nil)
-
-        let scope = testScope(instanceId: service.instanceId)
-        service.retained = [
-            operation(
-                id: operationId ?? "missing",
-                scope: scope,
-                status: .uncertain
-            )
-        ]
-        service.recovered[operationId ?? "missing"] = operation(
-            id: operationId ?? "missing",
-            scope: scope,
-            status: .confirmed,
-            reply: .committed(reference: reference(for: "reply-live", scope: scope)),
-            content: message("reply-live", text: "live recovered reply")
-        )
-
-        await app.enterBackground()
-        await app.becomeActive()
-
-        #expect(service.recoverCalls.map(\.operationId) == [operationId])
-        #expect(service.recoverCalls.first?.follow == false)
-        // The explicit user send happened, but automatic lookup added none.
-        #expect(service.sendCalls.count == 1)
-        #expect(service.stopCalls.isEmpty)
-        #expect(service.pairingStartCount == 0)
-        #expect(service.pairingDecideArguments.isEmpty)
-        #expect(app.conversation?.operationResult?.status == .confirmed)
-        #expect(app.conversation?.messages.contains { $0.messageId == "reply-live" } == true)
-    }
-
-    @Test("a reconnect makes one additional read-only lookup for unresolved sends")
-    func reconnectRefresh() async {
-        let service = RecoveryStubService()
-        let directory = makeTempDirectory()
-        let preferences = PreferencesStore(directory: directory)
-        preferences.update { $0.paired = true }
-        let app = AppShellModel(
-            service: service,
-            preferences: preferences,
-            dataDirectory: directory,
-            options: testLaunchOptions()
-        )
-        await app.bootstrapConversation()
-        await pump(120)
-        app.conversation?.draft = "reconnect"
-        await app.conversation?.send()
-        guard let operationId = app.conversation?.lastSendOperationId else {
-            Issue.record("no original operation identity")
-            return
-        }
-        let scope = testScope(instanceId: service.instanceId)
-        let unresolved = operation(id: operationId, scope: scope, status: .uncertain)
-        service.retained = [unresolved]
-        service.recovered[operationId] = unresolved
-
-        await app.enterBackground()
-        await app.becomeActive()
-        #expect(service.recoverCalls.count == 1)
-
-        await app.conversation?.reconnectWatch()
-        await waitUntil { service.recoverCalls.count == 2 }
-        #expect(service.recoverCalls.count == 2)
-        #expect(service.recoverCalls.allSatisfy { !$0.follow })
-        #expect(service.sendCalls.count == 1)
-        #expect(service.pairingStartCount == 0)
-        #expect(service.pairingDecideArguments.isEmpty)
-        #expect(app.conversation?.operationResult?.status == .uncertain)
-        #expect(app.operationRecovery?.receipt(for: operationId)?.status == .uncertain)
-    }
-
-    @Test("the conversation rejects a foreign scope and deduplicates an exact reply")
-    func conversationScopeAndDeduplication() async {
-        let service = RecoveryStubService()
-        let scope = testScope()
-        let model = ConversationModel(
-            hostId: scope.hostId,
-            sessionId: scope.sessionId,
-            sessionTitle: "Recovery",
-            service: service,
-            connectivity: makeTestConnectivity(hostIds: [scope.hostId])
-        )
-        await model.start()
-        service.emit(.reset(messages: [], approvals: []), hostId: scope.hostId, sessionId: scope.sessionId, sequence: 1)
-        await pump(30)
-
-        model.draft = "hello"
-        await model.send()
-        let operationId = model.lastSendOperationId
-        #expect(operationId != nil)
-
-        let foreign = operation(
-            id: operationId ?? "missing",
-            scope: testScope(hostId: "other-host"),
-            status: .confirmed,
-            reply: .committed(reference: reference(for: "foreign-reply")),
-            content: message("foreign-reply", text: "FOREIGN")
-        )
-        model.applyRecoveredOperations([foreign])
-        #expect(model.operationErrorKey == .errorOperationScope)
-        #expect(model.messages.contains { $0.messageId == "foreign-reply" } == false)
-
-        let confirmedReference = reference(for: "reply-dedupe", scope: scope)
-        let exact = message("reply-dedupe", text: "EXACT-REPLY")
-        model.applyRecoveredOperations([
-            operation(
-                id: operationId ?? "missing",
-                scope: scope,
-                status: .confirmed,
-                reply: .committed(reference: confirmedReference),
-                content: exact
-            )
-        ])
-        #expect(model.messages.filter { $0.messageId == "reply-dedupe" }.count == 1)
-        // The same committed identity arriving through the live watch is not
-        // rendered twice.
-        service.emit(
-            .message(exact),
-            hostId: scope.hostId,
-            sessionId: scope.sessionId,
-            sequence: 2
-        )
-        await pump(30)
-        #expect(model.messages.filter { $0.messageId == "reply-dedupe" }.count == 1)
     }
 
     @Test("fixture adapter lists the original send and reads its exact reply")

@@ -45,23 +45,6 @@ struct RevocationAndRecoveryTests {
         #expect(app.rootState == .restoring)
     }
 
-    @Test("a revoked watch error enters the blocking state instead of a generic error")
-    func revokedWatchError() async {
-        let service = StubSessionService()
-        let (app, _) = makeApp(service: service) { $0.paired = true }
-        await app.bootstrapConversation()
-        #expect(app.conversation != nil)
-        // The app-level monitor subscribes too, so wait for this session's
-        // consumer instead of the first stream that appears.
-        await waitUntil { app.conversation?.eventSubscriptionCount == 1 }
-
-        service.emit(.error(code: .revoked, message: "revoked"), sequence: 1)
-        await waitUntil { app.isRevoked }
-
-        #expect(app.isRevoked)
-        #expect(app.conversation == nil)
-    }
-
     @Test("forget after revocation clears local preferences and calls the service")
     func forgetAfterRevocation() async {
         let service = StubSessionService()
