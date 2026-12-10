@@ -16,13 +16,13 @@ import (
 	"github.com/whalerein/whalerein/services/access/internal/diagnostics"
 )
 
-func TestMetricsAddressRequiresLoopback(t *testing.T) {
-	for _, address := range []string{"", "127.0.0.1:9080", "[::1]:9080"} {
+func TestMetricsAddressRequiresLoopbackOrContainerMetricsPort(t *testing.T) {
+	for _, address := range []string{"", "127.0.0.1:9080", "[::1]:9080", "0.0.0.0:9080"} {
 		if actual, err := metricsAddress(address); actual != address || err != nil {
 			t.Fatalf("valid address %q rejected: %v", address, err)
 		}
 	}
-	for _, address := range []string{"0.0.0.0:9080", ":9080", "localhost:9080", "127.0.0.1:0", "127.0.0.1"} {
+	for _, address := range []string{"0.0.0.0:9081", ":9080", "localhost:9080", "127.0.0.1:0", "127.0.0.1"} {
 		if _, err := metricsAddress(address); err == nil {
 			t.Fatalf("invalid address %q accepted", address)
 		}
