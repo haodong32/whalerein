@@ -223,6 +223,14 @@ impl MobileAppController {
     }
 }
 
+impl Drop for MobileAppController {
+    fn drop(&mut self) {
+        // Abort background observation, host-monitor, pairing and wait tasks
+        // before `RuntimeHost::drop` tears down the Tokio runtime.
+        self.controller.shutdown();
+    }
+}
+
 #[cfg(test)]
 mod fixture_delta_tests {
     use super::*;
@@ -517,5 +525,19 @@ mod tests {
         assert!(platform_trust_pem(vec![b'x'; MAX_CA_PEM_BYTES + 1]).is_err());
         let pem = b"-----BEGIN CERTIFICATE-----\n-----END CERTIFICATE-----\n".to_vec();
         assert_eq!(platform_trust_pem(pem.clone()).unwrap(), pem);
+    }
+
+    #[test]
+    fn drop_shuts_down_active_observation_cleanly() {
+        let controller = MobileAppController::scenario("conversation.idle-ready".to_owned())
+            .expect("controller");
+        controller
+            .dispatch(AppAction::OpenConversation {
+                session: state::SessionRef::new("host-local", "session-idle"),
+            })
+            .expect("open conversation");
+        // Drop without calling `shutdown()` explicitly: `MobileAppController::drop`
+        // must abort background tasks before `RuntimeHost::drop` joins.
+        drop(controller);
     }
 }

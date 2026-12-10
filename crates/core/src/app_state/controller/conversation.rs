@@ -1,0 +1,640 @@
+//! Drafts, session list, conversation observation, history, send, queue, approvals and questions.
+
+use super::*;
+
+impl AppController {
+    pub(super) async fn load_draft(&self, session: &SessionRef) -> AppResult<()> {
+        let text = self
+            .shared
+            .backend
+            .load_draft(&session.key())
+            .await
+            .map_err(AppError::from)?;
+        self.shared.update(|state| {
+            if state.conversation.session() == Some(session) {
+                state.conversation.set_draft(text);
+            }
+        });
+        Ok(())
+    }
+
+    pub(super) async fn save_draft(&self, session: &SessionRef, text: &str) -> AppResult<()> {
+        if text.len() > crate::drafts::MAX_DRAFT_BYTES {
+            return Err(AppError::new(ErrorCode::InvalidInput));
+        }
+        self.shared
+            .backend
+            .save_draft(&session.key(), text)
+            .await
+            .map_err(AppError::from)?;
+        self.shared.update(|state| {
+            if state.conversation.session() == Some(session) {
+                state.conversation.set_draft(Some(text.to_owned()));
+            }
+        });
+        Ok(())
+    }
+
+    pub(super) async fn clear_draft(&self, session: &SessionRef) -> AppResult<()> {
+        self.shared
+            .backend
+            .clear_draft(&session.key())
+            .await
+            .map_err(AppError::from)?;
+        self.shared.update(|state| {
+            if state.conversation.session() == Some(session) {
+                state.conversation.clear_draft();
+            }
+        });
+        Ok(())
+    }
+
+    /// Read one persisted draft without projecting it into the open
+    /// conversation. Used for auxiliary draft slots such as a pending send.
+    pub async fn read_draft(&self, session: &SessionRef) -> AppResult<Option<String>> {
+        self.shared
+            .backend
+            .load_draft(&session.key())
+            .await
+            .map_err(AppError::from)
+    }
+
+    pub(super) async fn load_sessions(&self, host_id: &str) -> AppResult<()> {
+        self.shared
+            .update(|state| state.session_list.begin_load(host_id));
+        match self.shared.backend.load_sessions(host_id).await {
+            Ok(list) => {
+                self.shared
+                    .update(|state| state.session_list.apply(host_id, &list));
+                Ok(())
+            }
+            Err(error) => {
+                let error = AppError::from(error);
+                self.shared
+                    .update(|state| state.session_list.fail(error.clone()));
+                Err(error)
+            }
+        }
+    }
+
+    pub(super) async fn open_conversation(&self, session: &SessionRef) -> AppResult<()> {
+        self.shared.stop_observation();
+        self.shared.update(|state| state.conversation.open(session));
+        let key = session.key();
+        let capabilities = self
+            .shared
+            .backend
+            .load_session_capabilities(&key)
+            .await
+            .ok()
+            .flatten();
+        self.shared.update(|state| {
+            state.conversation.apply_capabilities(capabilities, false);
+            state
+                .session_management
+                .set_scope(&session.host_id, Some(&session.session_id));
+        });
+        let interests = ObservationInterests::both();
+        match self.shared.backend.observe(&key, interests).await {
+            Ok(subscription) => {
+                let shared = Arc::clone(&self.shared);
+                let watched = session.clone();
+                let mut events = subscription.events;
+                let task = tokio::spawn(async move {
+                    while let Some(event) = events.recv().await {
+                        shared.apply_event(event);
+                    }
+                    shared.end_watch(&watched);
+                });
+                let mut observation = self.shared.observation.lock().expect("observation lock");
+                *observation = Some(Observation { task });
+                Ok(())
+            }
+            Err(error) => {
+                let error = AppError::from(error);
+                self.shared
+                    .update(|state| state.conversation.open_failed(error.clone()));
+                Err(error)
+            }
+        }
+    }
+
+    pub(super) async fn load_older_history(&self) -> AppResult<()> {
+        let session = self.session()?;
+        let continuation = {
+            let state = self.shared.state.lock().expect("app state");
+            state.conversation.history_continuation()
+        };
+        self.shared
+            .update(|state| state.conversation.begin_older_history());
+        match self
+            .shared
+            .backend
+            .load_history(&session.key(), continuation)
+            .await
+        {
+            Ok(page) => {
+                self.shared
+                    .update(|state| state.conversation.apply_older_page(&page));
+                Ok(())
+            }
+            Err(error) => {
+                let error = AppError::from(error);
+                self.shared
+                    .update(|state| state.conversation.fail_older_history(error.clone()));
+                Err(error)
+            }
+        }
+    }
+
+    pub(super) async fn load_cached_history(&self) -> AppResult<()> {
+        let session = self.session()?;
+        let messages = self
+            .shared
+            .backend
+            .load_cached_history(&session.key())
+            .await
+            .map_err(AppError::from)?;
+        let Some(messages) = messages.filter(|messages| !messages.is_empty()) else {
+            let error = AppError::new(ErrorCode::NotFound);
+            self.shared
+                .mutate(|state| state.conversation.fail_cached_history(error.clone()));
+            return Err(error);
+        };
+        self.shared
+            .update(|state| state.conversation.apply_cached_history(&messages));
+        Ok(())
+    }
+
+    /// Recover the ambiguous send by its original operation identity.
+    pub(super) async fn recover_send(&self) -> AppResult<()> {
+        let session = self.session()?;
+        let view = self
+            .shared
+            .mutate(|state| state.conversation.command_view().clone())
+            .0;
+        if view.status != AppCommandStatus::Uncertain {
+            return Ok(());
+        }
+        let Some(operation_id) = view.request_id.or(view.command_id) else {
+            return Ok(());
+        };
+        let Some(result) = self
+            .shared
+            .backend
+            .recover_send(&session.key(), &operation_id)
+            .await
+            .map_err(AppError::from)?
+        else {
+            return Ok(());
+        };
+        self.apply_send_follow(&session, result)
+    }
+
+    /// Retry only the reply-content read for a settled send.
+    pub(super) async fn retry_content_read(&self) -> AppResult<()> {
+        let session = self.session()?;
+        let view = self
+            .shared
+            .mutate(|state| state.conversation.command_view().clone())
+            .0;
+        if view.reply_error.is_none() {
+            return Ok(());
+        }
+        let Some(operation_id) = view.request_id.or(view.command_id) else {
+            return Ok(());
+        };
+        let Some(result) = self
+            .shared
+            .backend
+            .recover_send(&session.key(), &operation_id)
+            .await
+            .map_err(AppError::from)?
+        else {
+            return Ok(());
+        };
+        self.apply_send_follow(&session, result)
+    }
+
+    /// Recover one retained send under its original identity.
+    ///
+    /// This path never resubmits. It updates the shell journal so Settings can
+    /// read the result and, when the send belongs to the open conversation,
+    /// applies the receipt and exact reply there too.
+    pub(super) async fn recover_retained_send(
+        &self,
+        operation_id: &str,
+        follow: bool,
+    ) -> AppResult<()> {
+        if operation_id.is_empty() {
+            return Err(AppError::new(ErrorCode::InvalidInput));
+        }
+        let result = self
+            .shared
+            .backend
+            .recover_retained_send(operation_id, follow)
+            .await
+            .map_err(AppError::from)?
+            .ok_or_else(|| AppError::new(ErrorCode::NotFound))?;
+        let session = SessionRef::new(
+            result.session.host_id.clone(),
+            result.session.session_id.clone(),
+        );
+        let view = AppRetainedOperation {
+            operation_id: result.operation_id.clone(),
+            kind: "send".to_owned(),
+            host_id: Some(session.host_id.clone()),
+            session_id: Some(session.session_id.clone()),
+            status: result
+                .receipt
+                .as_ref()
+                .map(|receipt| {
+                    crate::app_state::policy::operation_status_name(receipt.status).to_owned()
+                })
+                .unwrap_or_else(|| "submitted".to_owned()),
+            receipt: result
+                .receipt
+                .as_ref()
+                .map(crate::app_state::stores::conversation::command_view),
+            reply: result.reply.as_ref().map(send_reply_view),
+            content: result
+                .message
+                .as_ref()
+                .map(|message| item_from_message(message, None)),
+            read_error: result.read_error.clone(),
+        };
+        let open = {
+            let state = self.shared.state.lock().expect("app state");
+            state.conversation.session() == Some(&session)
+        };
+        self.shared
+            .update(|state| state.shell.apply_operation(view));
+        if open {
+            self.apply_send_follow(&session, result)
+        } else {
+            Ok(())
+        }
+    }
+
+    /// Read one exact committed message by its scoped reference.
+    ///
+    /// The result is retained in the shell and, when it belongs to the open
+    /// conversation, inserted into that timeline. A read failure never falls
+    /// back to a different message.
+    pub(super) async fn read_history_message(
+        &self,
+        reference: AppMessageReference,
+    ) -> AppResult<()> {
+        let core_reference = reference
+            .to_core()
+            .map_err(|()| AppError::new(ErrorCode::InvalidInput))?;
+        let result = self
+            .shared
+            .backend
+            .read_history_message(&core_reference)
+            .await;
+        match result {
+            Ok(message) => {
+                let item = item_from_message(&message, None);
+                let open = {
+                    let state = self.shared.state.lock().expect("app state");
+                    state.conversation.session() == Some(&reference.session)
+                };
+                self.shared.update(|state| {
+                    state.shell.apply_message_read(AppMessageRead {
+                        reference: reference.clone(),
+                        message: Some(item.clone()),
+                        error: None,
+                    });
+                    if open {
+                        state.conversation.apply_recovered_reply(&message);
+                    }
+                });
+                Ok(())
+            }
+            Err(error) => {
+                let error = AppError::from(error);
+                self.shared.update(|state| {
+                    state.shell.apply_message_read(AppMessageRead {
+                        reference,
+                        message: None,
+                        error: Some(error.clone()),
+                    });
+                });
+                Err(error)
+            }
+        }
+    }
+
+    /// Apply one recovered receipt plus its exact reply content, if readable.
+    pub(super) fn apply_send_follow(
+        &self,
+        session: &SessionRef,
+        result: SendFollowResult,
+    ) -> AppResult<()> {
+        let ((status, command_id, message_id), snapshots) = self.shared.mutate(|state| {
+            if let Some(receipt) = result.receipt.as_ref() {
+                state.conversation.apply_command_receipt(receipt);
+            }
+            if let Some(message) = result.message.as_ref() {
+                state.conversation.apply_recovered_reply(message);
+            } else if let Some(error) = result.read_error.clone() {
+                state.conversation.set_reply_error(error);
+            }
+            let command = state.conversation.command_view().clone();
+            (
+                state.conversation.command_status(),
+                command.command_id,
+                command.message_id,
+            )
+        });
+        self.shared.publish(
+            snapshots,
+            vec![LiveDelta::CommandSettled {
+                session: session.clone(),
+                status,
+                command_id,
+                message_id,
+            }],
+        );
+        Ok(())
+    }
+
+    pub(super) fn set_delivery(&self, delivery: AppDeliveryChoice) -> AppResult<()> {
+        let (capabilities, running) = self.capabilities();
+        resolve_delivery(delivery, capabilities.as_ref(), running)?;
+        self.shared.update(|state| {
+            state.conversation.set_delivery(delivery);
+        });
+        Ok(())
+    }
+
+    pub(super) async fn send_message(
+        &self,
+        text: &str,
+        delivery: AppDeliveryChoice,
+    ) -> AppResult<()> {
+        let session = self.session()?;
+        if text.trim().is_empty() {
+            return Err(AppError::new(ErrorCode::InvalidInput));
+        }
+        let (capabilities, running) = self.capabilities();
+        let delivery = resolve_delivery(delivery, capabilities.as_ref(), running)?;
+        let now = self.shared.clock.now_unix_ms();
+        let client_id = self.shared.mutate_mut(|state| {
+            state.conversation.set_delivery(delivery);
+            state.conversation.begin_send(text, now, delivery)
+        });
+        match self
+            .shared
+            .backend
+            .send_message(&session.key(), text, delivery.core_mode())
+            .await
+        {
+            Ok(handle) => {
+                let (status, snapshots) = self.shared.mutate(|state| {
+                    state.conversation.apply_send_receipt(&client_id, &handle);
+                    state.conversation.command_status()
+                });
+                self.shared.publish(
+                    snapshots,
+                    vec![LiveDelta::CommandSettled {
+                        session,
+                        status,
+                        command_id: Some(handle.command_id.clone()),
+                        message_id: handle.message_id.clone(),
+                    }],
+                );
+                Ok(())
+            }
+            Err(error) => {
+                let error = AppError::from(error);
+                let (_, snapshots) = self
+                    .shared
+                    .mutate(|state| state.conversation.fail_send(&client_id, &error));
+                self.shared.publish(snapshots, Vec::new());
+                Err(error)
+            }
+        }
+    }
+
+    pub(super) async fn refresh_command(&self) -> AppResult<()> {
+        let session = self.session()?;
+        let view = self
+            .shared
+            .mutate(|state| state.conversation.command_view().clone())
+            .0;
+        let command_id = view.command_id;
+        if view.status != AppCommandStatus::Uncertain {
+            return Ok(());
+        }
+        let Some(command_id) = command_id else {
+            return Ok(());
+        };
+        let handle = self
+            .shared
+            .backend
+            .refresh_command(&session.key(), &command_id)
+            .await
+            .map_err(AppError::from)?;
+        let Some(handle) = handle else {
+            return Ok(());
+        };
+        let (status, snapshots) = self.shared.mutate(|state| {
+            state.conversation.apply_command_receipt(&handle);
+            state.conversation.command_status()
+        });
+        self.shared.publish(
+            snapshots,
+            vec![LiveDelta::CommandSettled {
+                session,
+                status,
+                command_id: Some(handle.command_id),
+                message_id: handle.message_id,
+            }],
+        );
+        Ok(())
+    }
+
+    pub(super) async fn interrupt(&self) -> AppResult<()> {
+        let session = self.session()?;
+        self.shared
+            .update(|state| state.conversation.begin_interrupt());
+        match self.shared.backend.interrupt(&session.key()).await {
+            Ok(handle) => {
+                self.apply_command(&session, &handle);
+                Ok(())
+            }
+            Err(error) => {
+                let error = AppError::from(error);
+                self.shared
+                    .update(|state| state.conversation.fail_command(&error));
+                Err(error)
+            }
+        }
+    }
+
+    pub(super) fn apply_command(&self, session: &SessionRef, handle: &CommandHandle) {
+        let (status, snapshots) = self.shared.mutate(|state| {
+            state.conversation.apply_command_receipt(handle);
+            state.conversation.command_status()
+        });
+        self.shared.publish(
+            snapshots,
+            vec![LiveDelta::CommandSettled {
+                session: session.clone(),
+                status,
+                command_id: Some(handle.command_id.clone()),
+                message_id: handle.message_id.clone(),
+            }],
+        );
+    }
+
+    pub(super) async fn refresh_queue(&self) -> AppResult<()> {
+        let session = self.session()?;
+        self.shared.update(|state| state.conversation.begin_queue());
+        match self.shared.backend.load_queue(&session.key()).await {
+            Ok(queue) => {
+                self.shared
+                    .update(|state| state.conversation.apply_queue(&queue));
+                Ok(())
+            }
+            Err(error) => {
+                let error = AppError::from(error);
+                self.shared
+                    .update(|state| state.conversation.fail_queue(error.clone()));
+                Err(error)
+            }
+        }
+    }
+
+    pub(super) async fn queue_action(
+        &self,
+        item_id: &str,
+        action: crate::app_state::snapshot::QueueItemAction,
+        text: Option<&str>,
+    ) -> AppResult<()> {
+        let session = self.session()?;
+        if !self
+            .shared
+            .state
+            .lock()
+            .expect("app state")
+            .conversation
+            .queue_available()
+        {
+            return Err(AppError::new(ErrorCode::Unsupported));
+        }
+        let action = core_queue_action(action);
+        if matches!(action, PendingQueueAction::Edit) && text.is_none() {
+            return Err(AppError::new(ErrorCode::InvalidInput));
+        }
+        match self
+            .shared
+            .backend
+            .mutate_queue(&session.key(), item_id, action, text.unwrap_or_default())
+            .await
+        {
+            Ok(handle) => {
+                self.apply_command(&session, &handle);
+                self.refresh_queue().await
+            }
+            Err(error) => {
+                let error = AppError::from(error);
+                self.shared
+                    .update(|state| state.conversation.fail_queue(error.clone()));
+                Err(error)
+            }
+        }
+    }
+
+    pub(super) async fn resolve_approval(&self, approval_id: &str, approve: bool) -> AppResult<()> {
+        let session = self.session()?;
+        let approval = {
+            let state = self.shared.state.lock().expect("app state");
+            state.conversation.approval(approval_id).cloned()
+        };
+        let approval = approval.ok_or_else(|| AppError::new(ErrorCode::NotFound))?;
+        if !approval
+            .state
+            .eq_ignore_ascii_case("APPROVAL_STATE_PENDING")
+        {
+            return Err(AppError::new(ErrorCode::Conflict));
+        }
+        match self
+            .shared
+            .backend
+            .resolve_approval(
+                &session.host_id,
+                approval_id,
+                approve,
+                &approval.digest,
+                approval.version,
+            )
+            .await
+        {
+            Ok(handle) => {
+                let (status, snapshots) = self.shared.mutate(|state| {
+                    state.conversation.remove_approval(approval_id);
+                    state.conversation.apply_command_receipt(&handle);
+                    state.conversation.command_status()
+                });
+                self.shared.publish(
+                    snapshots,
+                    vec![LiveDelta::CommandSettled {
+                        session,
+                        status,
+                        command_id: Some(handle.command_id.clone()),
+                        message_id: None,
+                    }],
+                );
+                Ok(())
+            }
+            Err(error) => Err(AppError::from(error)),
+        }
+    }
+
+    pub(super) async fn answer_questions(
+        &self,
+        batch_id: &str,
+        answers: Vec<QuestionAnswerInput>,
+    ) -> AppResult<()> {
+        let session = self.session()?;
+        let batch = {
+            let state = self.shared.state.lock().expect("app state");
+            state.conversation.question_batch(batch_id)
+        };
+        let batch = batch.ok_or_else(|| AppError::new(ErrorCode::NotFound))?;
+        if !batch
+            .phase_value()
+            .is_some_and(|phase| phase.is_answerable())
+        {
+            return Err(AppError::new(ErrorCode::InvalidInput));
+        }
+        let answers: Vec<QuestionAnswer> = answers
+            .into_iter()
+            .map(|answer| QuestionAnswer {
+                id: answer.id,
+                selected: answer.selected,
+                custom: answer.custom,
+            })
+            .collect();
+        match self
+            .shared
+            .backend
+            .answer_questions(&session.key(), &batch, answers)
+            .await
+        {
+            Ok(handle) => {
+                self.apply_command(&session, &handle);
+                Ok(())
+            }
+            Err(error) => {
+                let error = AppError::from(error);
+                self.shared
+                    .update(|state| state.conversation.fail_command(&error));
+                Err(error)
+            }
+        }
+    }
+}

@@ -1,0 +1,1737 @@
+use super::*;
+use crate::app_state::backend::CoreBackend;
+use crate::app_state::scenario::{scenario_attempt, ScenarioBackend};
+use crate::app_state::snapshot::{
+    AppExportOutcome, ConversationSnapshot, CreateSessionView, ItemRole, ItemState, LoadStatus,
+    MutationStatus, QueueItemAction, ShellSnapshot, TransferState,
+};
+use crate::conversation::ViewUpdate;
+use std::time::Duration;
+
+fn all(controller: &AppController) -> crate::app_state::snapshot::AllStoresSnapshot {
+    match controller.snapshot(StoreScope::All) {
+        StoreSnapshot::All(snapshot) => snapshot,
+        other => panic!("unexpected snapshot {other:?}"),
+    }
+}
+
+fn conversation(controller: &AppController) -> ConversationSnapshot {
+    all(controller).conversation
+}
+
+fn shell(controller: &AppController) -> ShellSnapshot {
+    all(controller).shell
+}
+
+fn pairing(controller: &AppController) -> crate::app_state::snapshot::PairingSnapshot {
+    shell(controller).pairing
+}
+
+/// Wait for a pairing projection without advancing virtual time.
+async fn wait_pairing(
+    controller: &AppController,
+    predicate: impl Fn(&crate::app_state::snapshot::PairingSnapshot) -> bool,
+) -> crate::app_state::snapshot::PairingSnapshot {
+    for _ in 0..10_000 {
+        let snapshot = pairing(controller);
+        if predicate(&snapshot) {
+            return snapshot;
+        }
+        tokio::task::yield_now().await;
+    }
+    panic!("pairing state did not settle: {:?}", pairing(controller));
+}
+
+async fn wait_until(controller: &AppController, predicate: impl Fn(&AppController) -> bool) {
+    for _ in 0..400 {
+        if predicate(controller) {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    panic!("condition was not met before the deadline");
+}
+
+fn scenario_controller_with_behavior(
+    id: &str,
+    behavior: crate::app_state::scenario::ScenarioBehavior,
+) -> AppController {
+    let scenario = crate::app_state::scenario::scenario_by_id(id).expect("scenario");
+    let backend = Arc::new(ScenarioBackend::new_with_behavior(
+        scenario.clone(),
+        behavior,
+    ));
+    let controller = AppController::with_parts(
+        backend,
+        Arc::new(FixedClock::new(scenario.now_unix_ms)),
+        Some(id.to_owned()),
+    );
+    controller.seed(&scenario);
+    controller
+}
+
+fn scenario_controller(id: &str) -> (AppController, Arc<ScenarioBackend>) {
+    let scenario = crate::app_state::scenario::scenario_by_id(id).expect("scenario");
+    let backend = Arc::new(ScenarioBackend::new(scenario.clone()));
+    let controller = AppController::with_parts(
+        backend.clone(),
+        Arc::new(FixedClock::new(scenario.now_unix_ms)),
+        Some(id.to_owned()),
+    );
+    controller.seed(&scenario);
+    (controller, backend)
+}
+
+#[tokio::test]
+async fn scenario_seeds_every_store_before_the_first_dispatch() {
+    let controller = AppController::for_scenario("conversation.idle-ready").expect("controller");
+    assert_eq!(controller.scenario_id(), Some("conversation.idle-ready"));
+    let snapshot = all(&controller);
+    assert_eq!(
+        snapshot.shell.auth,
+        crate::app_state::snapshot::AuthState::Paired
+    );
+    assert_eq!(snapshot.shell.hosts.len(), 1);
+    assert_eq!(snapshot.session_list.rows.len(), 2);
+    assert_eq!(snapshot.conversation.timeline.len(), 2);
+    assert_eq!(snapshot.conversation.approvals.len(), 1);
+    assert_eq!(snapshot.conversation.questions.batches.len(), 1);
+    assert!(snapshot.conversation.composer.can_send);
+    assert_eq!(
+        snapshot.conversation.delivery.selected,
+        Some(AppDeliveryChoice::Queue)
+    );
+    let management = snapshot.session_management;
+    assert!(management.catalog.is_some());
+    assert_eq!(
+        management
+            .picker
+            .expect("picker")
+            .effective
+            .expect("badge")
+            .effort
+            .as_deref(),
+        Some("high")
+    );
+    assert_eq!(controller.now_unix_ms(), 1_700_000_500_000);
+}
+
+#[test]
+fn unknown_scenarios_report_a_stable_code() {
+    let error = AppController::for_scenario("nope").err().expect("error");
+    assert_eq!(error.code, ErrorCode::UnknownScenario);
+}
+
+#[tokio::test]
+async fn observer_receives_structural_snapshots() {
+    let (controller, _) = scenario_controller("conversation.idle-ready");
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let sink = Arc::clone(&seen);
+    let handle = controller.subscribe(Arc::new(move |event: AppEvent| {
+        sink.lock().expect("seen").push(event);
+    }));
+    controller
+        .dispatch(AppAction::RefreshShell)
+        .await
+        .expect("refresh");
+    let events = seen.lock().expect("seen");
+    assert!(events
+        .iter()
+        .any(|event| matches!(event, AppEvent::Snapshot(StoreSnapshot::Shell(_)))));
+    drop(events);
+    assert!(controller.unsubscribe(handle));
+}
+
+#[tokio::test]
+async fn forking_an_explicit_session_reports_the_child() {
+    let (controller, _) = scenario_controller("sessions.multi-workspace");
+    controller
+        .dispatch(AppAction::ForkSessionAt {
+            session: SessionRef::new("host-local", "session-a"),
+        })
+        .await
+        .expect("fork");
+    wait_until(&controller, |controller| {
+        all(controller).session_management.fork.status == MutationStatus::Confirmed
+    })
+    .await;
+    let fork = all(&controller).session_management.fork;
+    assert_eq!(fork.child_session_id.as_deref(), Some("session-a-fork"));
+}
+
+#[tokio::test]
+async fn attaching_a_session_enables_auxiliary_reads_without_observing() {
+    let (controller, _) = scenario_controller("conversation.idle-ready");
+    controller
+        .dispatch(AppAction::CloseConversation)
+        .await
+        .expect("close");
+    controller
+        .dispatch(AppAction::AttachSession {
+            session: SessionRef::new("host-local", "session-idle"),
+        })
+        .await
+        .expect("attach");
+    let snapshot = conversation(&controller);
+    assert_eq!(
+        snapshot
+            .session
+            .as_ref()
+            .map(|session| session.session_id.as_str()),
+        Some("session-idle")
+    );
+    assert_eq!(snapshot.status, LoadStatus::Idle);
+    controller
+        .dispatch(AppAction::RefreshQueue)
+        .await
+        .expect("queue");
+}
+
+#[tokio::test]
+async fn waiting_for_quiescence_publishes_the_terminal_phase() {
+    let (controller, _) = scenario_controller("conversation.idle-ready");
+    controller
+        .dispatch(AppAction::WaitForQuiescence { timeout_ms: 5_000 })
+        .await
+        .expect("wait");
+    wait_until(&controller, |controller| {
+        conversation(controller).wait.phase == WaitPhase::Quiescent
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn cancelling_an_active_wait_reports_it() {
+    let (controller, _) = scenario_controller("conversation.idle-ready");
+    controller
+        .dispatch(AppAction::WaitForQuiescence { timeout_ms: 5_000 })
+        .await
+        .expect("wait");
+    controller
+        .dispatch(AppAction::CancelWait)
+        .await
+        .expect("cancel");
+    let snapshot = conversation(&controller);
+    assert!(matches!(
+        snapshot.wait.phase,
+        WaitPhase::Cancelled | WaitPhase::Quiescent
+    ));
+}
+
+#[test]
+fn wait_phase_maps_input_required_kinds() {
+    use crate::api::{InputKind, WaitObservation, WaitReason, WaitState};
+    let observation = |kind: InputKind| {
+        Ok(WaitObservation {
+            session_id: "session".into(),
+            reason: WaitReason::InputRequired,
+            state: WaitState {
+                active: true,
+                running: true,
+                queue_available: false,
+                pending_input: vec![kind],
+            },
+        })
+    };
+    assert_eq!(
+        wait_phase(observation(InputKind::Approval)),
+        WaitPhase::ApprovalInput
+    );
+    assert_eq!(
+        wait_phase(observation(InputKind::Question)),
+        WaitPhase::QuestionInput
+    );
+    assert_eq!(
+        wait_phase(Err(crate::api::CoreError::Timeout)),
+        WaitPhase::TimedOut
+    );
+}
+
+#[tokio::test]
+async fn opening_a_conversation_streams_history_and_state() {
+    let (controller, _) = scenario_controller("conversation.idle-ready");
+    controller
+        .dispatch(AppAction::CloseConversation)
+        .await
+        .expect("close");
+    controller
+        .dispatch(AppAction::OpenConversation {
+            session: SessionRef::new("host-local", "session-idle"),
+        })
+        .await
+        .expect("open");
+    wait_until(&controller, |controller| {
+        conversation(controller).timeline.len() == 2
+            && conversation(controller).status == LoadStatus::Ready
+    })
+    .await;
+    let snapshot = conversation(&controller);
+    assert_eq!(snapshot.approvals.len(), 1);
+    assert_eq!(snapshot.questions.batches.len(), 1);
+    assert!(snapshot.watch.live);
+    assert!(!snapshot.composer.can_interrupt);
+}
+
+#[tokio::test]
+async fn sending_reconciles_the_optimistic_bubble() {
+    let (controller, _) = scenario_controller("conversation.idle-ready");
+    controller
+        .dispatch(AppAction::SendMessage {
+            text: "Ship it".to_owned(),
+            delivery: AppDeliveryChoice::Queue,
+        })
+        .await
+        .expect("send");
+    let snapshot = conversation(&controller);
+    let last = snapshot.timeline.last().expect("item");
+    assert_eq!(last.role, ItemRole::User);
+    assert_eq!(last.state, ItemState::Committed);
+    assert!(last.item_id.starts_with("committed-"));
+    assert_eq!(
+        snapshot.command.status,
+        crate::app_state::snapshot::AppCommandStatus::Settled
+    );
+    assert!(matches!(
+        controller.snapshot(StoreScope::Conversation),
+        StoreSnapshot::Conversation(_)
+    ));
+}
+
+#[tokio::test]
+async fn empty_messages_and_unsupported_delivery_are_rejected() {
+    let (controller, _) = scenario_controller("conversation.running-tools");
+    let error = controller
+        .dispatch(AppAction::SendMessage {
+            text: "   ".to_owned(),
+            delivery: AppDeliveryChoice::Queue,
+        })
+        .await
+        .expect_err("empty");
+    assert_eq!(error.code, ErrorCode::InvalidInput);
+    let error = controller
+        .dispatch(AppAction::SetDelivery {
+            delivery: AppDeliveryChoice::Send,
+        })
+        .await
+        .expect_err("running source cannot start-if-idle");
+    assert_eq!(error.code, ErrorCode::Unsupported);
+    controller
+        .dispatch(AppAction::SetDelivery {
+            delivery: AppDeliveryChoice::Steer,
+        })
+        .await
+        .expect("steering is supported");
+    assert_eq!(
+        conversation(&controller).delivery.selected,
+        Some(AppDeliveryChoice::Steer)
+    );
+}
+
+#[tokio::test]
+async fn actions_without_an_open_conversation_fail_cleanly() {
+    let (controller, _) = scenario_controller("sessions.multi-workspace");
+    let error = controller
+        .dispatch(AppAction::SendMessage {
+            text: "hello".to_owned(),
+            delivery: AppDeliveryChoice::Queue,
+        })
+        .await
+        .expect_err("no conversation");
+    assert_eq!(error.code, ErrorCode::NotOpen);
+    let error = controller
+        .dispatch(AppAction::RefreshQueue)
+        .await
+        .expect_err("no conversation");
+    assert_eq!(error.code, ErrorCode::NotOpen);
+}
+
+#[tokio::test]
+async fn live_preview_pushes_text_deltas_and_commits_a_message() {
+    let (controller, backend) = scenario_controller("conversation.running-tools");
+    controller
+        .dispatch(AppAction::OpenConversation {
+            session: SessionRef::new("host-local", "session-running"),
+        })
+        .await
+        .expect("open");
+    wait_until(&controller, |controller| {
+        conversation(controller).status == LoadStatus::Ready
+    })
+    .await;
+    let mut events = controller.subscribe_events();
+    let key = crate::api::SessionKey {
+        host_id: "host-local".to_owned(),
+        session_id: "session-running".to_owned(),
+    };
+    assert!(backend.push_view_update(
+        &key,
+        ViewUpdate::Preview {
+            attempt: scenario_attempt("attempt-1"),
+            block_id: "block-1".to_owned(),
+            kind: crate::conversation::BlockKind::Text,
+            text: "Hello".to_owned(),
+            replace: false,
+            incomplete: false,
+        }
+    ));
+    let mut saw_delta = false;
+    for _ in 0..100 {
+        match events.try_recv() {
+            Ok(AppEvent::Delta(LiveDelta::TextDelta { chunk, .. })) => {
+                assert_eq!(chunk, "Hello");
+                saw_delta = true;
+                break;
+            }
+            Ok(_) => {}
+            Err(_) => tokio::time::sleep(Duration::from_millis(5)).await,
+        }
+    }
+    assert!(saw_delta, "expected a text delta");
+    wait_until(&controller, |controller| {
+        !conversation(controller).preview.blocks.is_empty()
+    })
+    .await;
+    let preview = conversation(&controller).preview;
+    assert_eq!(preview.attempt_id.as_deref(), Some("attempt-1"));
+    assert_eq!(preview.blocks[0].text, "Hello");
+}
+
+#[tokio::test]
+async fn older_history_and_queue_actions_are_projected() {
+    let (controller, _) = scenario_controller("conversation.idle-ready");
+    controller
+        .dispatch(AppAction::LoadOlderHistory)
+        .await
+        .expect("older history");
+    assert!(!conversation(&controller).history.loading);
+    controller
+        .dispatch(AppAction::RefreshQueue)
+        .await
+        .expect("queue");
+    let snapshot = conversation(&controller);
+    assert_eq!(snapshot.queue_status, LoadStatus::Ready);
+    assert!(snapshot.queue.expect("queue").available);
+    controller
+        .dispatch(AppAction::QueueAction {
+            item_id: "missing".to_owned(),
+            action: QueueItemAction::Remove,
+            text: None,
+        })
+        .await
+        .expect("queue mutation");
+}
+
+#[tokio::test]
+async fn approvals_resolve_and_questions_answer() {
+    let (controller, _) = scenario_controller("conversation.idle-ready");
+    controller
+        .dispatch(AppAction::Approve {
+            approval_id: "approval-1".to_owned(),
+        })
+        .await
+        .expect("approve");
+    assert!(conversation(&controller).approvals.is_empty());
+    controller
+        .dispatch(AppAction::AnswerQuestions {
+            batch_id: "batch-1".to_owned(),
+            answers: vec![QuestionAnswerInput {
+                id: "q1".to_owned(),
+                selected: vec!["Yes".to_owned()],
+                custom: None,
+            }],
+        })
+        .await
+        .expect("answer");
+    let error = controller
+        .dispatch(AppAction::AnswerQuestions {
+            batch_id: "missing".to_owned(),
+            answers: Vec::new(),
+        })
+        .await
+        .expect_err("missing batch");
+    assert_eq!(error.code, ErrorCode::NotFound);
+    let error = controller
+        .dispatch(AppAction::Approve {
+            approval_id: "missing".to_owned(),
+        })
+        .await
+        .expect_err("missing approval");
+    assert_eq!(error.code, ErrorCode::NotFound);
+}
+
+#[tokio::test]
+async fn model_selection_is_policy_checked_and_applied() {
+    let (controller, _) = scenario_controller("management.model-picker");
+    controller
+        .dispatch(AppAction::LoadModelCatalog)
+        .await
+        .expect("catalog");
+    let picker = all(&controller).session_management.picker.expect("picker");
+    assert_eq!(picker.choices.len(), 3);
+    assert_eq!(
+        picker.effective.expect("badge").effort.as_deref(),
+        Some("high")
+    );
+    controller
+        .dispatch(AppAction::SelectModel {
+            provider: "openai".to_owned(),
+            model: "gpt-5".to_owned(),
+            effort: Some("low".to_owned()),
+        })
+        .await
+        .expect("select");
+    let management = all(&controller).session_management;
+    assert_eq!(management.selection.status, MutationStatus::Confirmed);
+    assert_eq!(
+        management.selection.default_persistence.as_deref(),
+        Some("persisted")
+    );
+
+    let scenario =
+        crate::app_state::scenario::scenario_by_id("management.model-picker").expect("scenario");
+    let stale = AppController::with_parts(
+        Arc::new(ScenarioBackend::new(scenario.clone())),
+        Arc::new(FixedClock::new(scenario.now_unix_ms)),
+        None,
+    );
+    stale
+        .dispatch(AppAction::OpenConversation {
+            session: SessionRef::new("host-local", "session-models"),
+        })
+        .await
+        .expect("open");
+    stale
+        .dispatch(AppAction::LoadModelCatalog)
+        .await
+        .expect("catalog");
+    let error = stale
+        .dispatch(AppAction::SelectModel {
+            provider: "other".to_owned(),
+            model: "gpt-5".to_owned(),
+            effort: None,
+        })
+        .await
+        .expect_err("choice is not in the catalog");
+    assert_eq!(error.code, ErrorCode::StaleCatalog);
+    assert!(all(&stale).session_management.picker.expect("picker").stale);
+    stale
+        .dispatch(AppAction::ClearStaleCatalog)
+        .await
+        .expect("clear");
+    assert!(!all(&stale).session_management.picker.expect("picker").stale);
+}
+
+#[tokio::test]
+async fn create_and_fork_are_projected_with_confirmed_identities() {
+    let (controller, _) = scenario_controller("sessions.multi-workspace");
+    controller
+        .dispatch(AppAction::CreateSession {
+            host_id: "host-local".to_owned(),
+            request: crate::app_state::snapshot::SessionCreateRequest::default(),
+        })
+        .await
+        .expect("create");
+    let create: CreateSessionView = all(&controller).session_management.create;
+    assert_eq!(create.status, MutationStatus::Confirmed);
+    assert!(create
+        .session_id
+        .as_deref()
+        .is_some_and(|id| id.starts_with("session-created-")));
+
+    let (controller, _) = scenario_controller("conversation.idle-ready");
+    controller
+        .dispatch(AppAction::ForkSession)
+        .await
+        .expect("fork");
+    let fork = all(&controller).session_management.fork;
+    assert_eq!(fork.status, MutationStatus::Confirmed);
+    assert_eq!(fork.child_session_id.as_deref(), Some("session-idle-fork"));
+    assert_eq!(fork.working_directory.as_deref(), Some("/work/whalerein"));
+    assert_eq!(
+        fork.child.expect("fork child details").session_id,
+        "session-idle-fork"
+    );
+}
+
+#[tokio::test]
+async fn session_management_reads_details_agents_and_catalogs() {
+    let (controller, _) = scenario_controller("management.model-picker");
+    let session = SessionRef::new("host-local", "session-models");
+    controller
+        .dispatch(AppAction::LoadSessionDetails {
+            session: session.clone(),
+        })
+        .await
+        .expect("details");
+    let management = all(&controller).session_management;
+    assert_eq!(management.details_status, LoadStatus::Ready);
+    let details = management.details.expect("details");
+    assert_eq!(details.session_id, "session-models");
+    assert_eq!(details.host_id, "host-local");
+    assert!(details.can_fork);
+    assert!(details.capabilities.expect("capabilities").session_fork);
+
+    controller
+        .dispatch(AppAction::LoadSessionAgents {
+            host_id: "host-local".to_owned(),
+        })
+        .await
+        .expect("agents");
+    let management = all(&controller).session_management;
+    assert_eq!(management.agents_status, LoadStatus::Ready);
+    assert_eq!(management.agents.len(), 1);
+    assert_eq!(management.agents[0].agent_id, "agent-1");
+    assert_eq!(management.agents[0].availability, "online");
+
+    controller
+        .dispatch(AppAction::LoadSessionCreateAgents {
+            host_id: "host-local".to_owned(),
+        })
+        .await
+        .expect("create agents");
+    assert_eq!(all(&controller).session_management.agents.len(), 1);
+
+    controller
+        .dispatch(AppAction::LoadSessionCreateSupport {
+            host_id: "host-local".to_owned(),
+        })
+        .await
+        .expect("create support");
+    let management = all(&controller).session_management;
+    assert!(management.create_supported_known);
+    assert!(management.create_supported);
+    assert!(management.can_create);
+
+    controller
+        .dispatch(AppAction::SelectModelAt {
+            session: session.clone(),
+            provider: "openai".to_owned(),
+            model: "gpt-5".to_owned(),
+            effort: Some("low".to_owned()),
+        })
+        .await
+        .expect("select at session");
+    let selection = all(&controller).session_management.selection;
+    assert_eq!(selection.status, MutationStatus::Confirmed);
+    assert_eq!(selection.effect_scope.as_deref(), Some("session"));
+    assert!(selection.default_persistence_confirmed);
+    assert!(selection.submitted);
+
+    controller
+        .dispatch(AppAction::LoadSessionModelCatalog {
+            session: session.clone(),
+        })
+        .await
+        .expect("session catalog");
+    let management = all(&controller).session_management;
+    assert_eq!(management.catalog_status, LoadStatus::Ready);
+    assert_eq!(
+        management.catalog.expect("catalog").providers[0].id,
+        "openai"
+    );
+
+    controller
+        .dispatch(AppAction::LoadSessionModel {
+            session: session.clone(),
+        })
+        .await
+        .expect("session model");
+    let management = all(&controller).session_management;
+    assert_eq!(management.session_model_status, LoadStatus::Ready);
+    assert!(management.session_model.expect("model").pending_known);
+
+    controller
+        .dispatch(AppAction::LoadHostModelCatalog {
+            host_id: "host-local".to_owned(),
+            instance_id: None,
+        })
+        .await
+        .expect("host catalog");
+    assert_eq!(
+        all(&controller)
+            .session_management
+            .catalog
+            .expect("catalog")
+            .providers
+            .len(),
+        1
+    );
+}
+
+#[tokio::test]
+async fn attachment_metadata_is_described_without_fetching_bytes() {
+    let json = r#"{
+          "host_id":"studio-mac","active_session":"s-001",
+          "sessions":[{"session_id":"s-001","title":"t","cwd":"/w","created_at_unix_ms":1,
+            "updated_at_unix_ms":2,"running":false,"agent_available":true,"blank":false,
+            "parent_session_id":"","origin":"native","history_cursor":"",
+            "source_capabilities":null,"queued_prompts":0,"archived":false,"instance_id":""}],
+          "attachment_descriptors":[{"attachment_ref":"att-9","name":"diagram.png",
+            "media_type":"image/png","size":12}]
+        }"#;
+    let controller = AppController::for_fixture(json).expect("fixture");
+    let session = SessionRef::new("studio-mac", "s-001");
+    controller
+        .dispatch(AppAction::DescribeAttachment {
+            session: session.clone(),
+            attachment_ref: "att-9".to_owned(),
+        })
+        .await
+        .expect("describe");
+    let descriptor = all(&controller)
+        .attachments
+        .descriptors
+        .into_iter()
+        .next()
+        .expect("descriptor");
+    assert_eq!(descriptor.attachment_ref, "att-9");
+    assert_eq!(descriptor.name, "diagram.png");
+    assert_eq!(descriptor.size, 12);
+    assert!(descriptor.available);
+    assert!(descriptor.session == session);
+    // A known descriptor is reused without another metadata read.
+    controller
+        .dispatch(AppAction::DescribeAttachment {
+            session: session.clone(),
+            attachment_ref: "att-9".to_owned(),
+        })
+        .await
+        .expect("known descriptor");
+    let error = controller
+        .dispatch(AppAction::DescribeAttachment {
+            session,
+            attachment_ref: "missing".to_owned(),
+        })
+        .await
+        .expect_err("unknown reference");
+    assert_eq!(error.code, ErrorCode::NotFound);
+}
+
+#[tokio::test]
+async fn retained_operations_are_listed_and_recovered_in_place() {
+    let json = r#"{
+          "host_id":"studio-mac","active_session":"s-001",
+          "sessions":[{"session_id":"s-001","title":"t","cwd":"/w","created_at_unix_ms":1,
+            "updated_at_unix_ms":2,"running":false,"agent_available":true,"blank":false,
+            "parent_session_id":"","origin":"native","history_cursor":"",
+            "source_capabilities":null,"queued_prompts":0,"archived":false,"instance_id":""}],
+          "retained_operations":[{"operation_id":"send-1","kind":"send",
+            "host_id":"studio-mac","session_id":"s-001","status":"uncertain"}],
+          "pending_operations":[
+            {"operation_id":"cmd-1","kind":"control","host_id":"studio-mac"},
+            {"operation_id":"pair-1","kind":"pairing","host_id":"studio-mac"}
+          ]
+        }"#;
+    let controller = AppController::for_fixture(json).expect("fixture");
+    controller
+        .dispatch(AppAction::LoadRetainedOperations)
+        .await
+        .expect("operations");
+    let view = shell(&controller);
+    assert_eq!(view.retained_operations.len(), 1);
+    assert_eq!(view.retained_operations[0].operation_id, "send-1");
+    assert_eq!(view.retained_operations[0].status, "uncertain");
+    assert_eq!(view.pending_operations.len(), 2);
+
+    controller
+        .dispatch(AppAction::RecoverPendingCommand {
+            operation_id: "cmd-1".to_owned(),
+        })
+        .await
+        .expect("recover control");
+    let view = shell(&controller);
+    let recovered = view
+        .pending_operations
+        .iter()
+        .find(|operation| operation.operation_id == "cmd-1")
+        .expect("recovered control");
+    assert_eq!(recovered.status, "confirmed");
+    assert!(recovered.receipt.is_some());
+
+    controller
+        .dispatch(AppAction::RecoverPendingCommand {
+            operation_id: "pair-1".to_owned(),
+        })
+        .await
+        .expect("recover pairing");
+    assert_eq!(
+        shell(&controller)
+            .pending_operations
+            .iter()
+            .find(|operation| operation.operation_id == "pair-1")
+            .expect("recovered pairing")
+            .status,
+        "confirmed"
+    );
+    let error = controller
+        .dispatch(AppAction::RecoverPendingCommand {
+            operation_id: "missing".to_owned(),
+        })
+        .await
+        .expect_err("unknown operation");
+    assert_eq!(error.code, ErrorCode::NotFound);
+    let error = controller
+        .dispatch(AppAction::RecoverPendingCommand {
+            operation_id: String::new(),
+        })
+        .await
+        .expect_err("empty operation");
+    assert_eq!(error.code, ErrorCode::InvalidInput);
+}
+
+#[tokio::test]
+async fn retained_send_recovery_projects_the_reply_and_exact_content() {
+    let json = r#"{
+          "host_id":"studio-mac","active_session":"s-001",
+          "sessions":[{"session_id":"s-001","title":"t","cwd":"/w","created_at_unix_ms":1,
+            "updated_at_unix_ms":2,"running":false,"agent_available":true,"blank":false,
+            "parent_session_id":"","origin":"native","history_cursor":"",
+            "source_capabilities":null,"queued_prompts":0,"archived":false,"instance_id":""}],
+          "retained_operations":[{"operation_id":"send-1","kind":"send",
+            "host_id":"studio-mac","session_id":"s-001","status":"uncertain"}]
+        }"#;
+    let controller = AppController::for_fixture(json).expect("fixture");
+    let session = SessionRef::new("studio-mac", "s-001");
+    controller
+        .dispatch(AppAction::OpenConversation {
+            session: session.clone(),
+        })
+        .await
+        .expect("open");
+    controller
+        .dispatch(AppAction::LoadRetainedOperations)
+        .await
+        .expect("operations");
+    controller
+        .dispatch(AppAction::RecoverRetainedSend {
+            operation_id: "send-1".to_owned(),
+            follow: true,
+        })
+        .await
+        .expect("recover retained send");
+
+    let view = shell(&controller)
+        .retained_operations
+        .into_iter()
+        .find(|operation| operation.operation_id == "send-1")
+        .expect("retained send");
+    assert_eq!(view.status, "confirmed");
+    assert!(view.receipt.is_some());
+    assert!(matches!(
+        view.reply,
+        Some(crate::app_state::snapshot::AppSendReply::Committed { .. })
+    ));
+    assert!(view.content.is_some());
+    assert!(view.read_error.is_none());
+    // The open conversation receives the recovered canonical reply.
+    assert!(all(&controller)
+        .conversation
+        .timeline
+        .iter()
+        .any(|item| item.item_id.contains("send-1")));
+
+    // A status-only recovery keeps the shell entry without content.
+    controller
+        .dispatch(AppAction::RecoverRetainedSend {
+            operation_id: "send-1".to_owned(),
+            follow: false,
+        })
+        .await
+        .expect("status-only recovery");
+    let view = shell(&controller)
+        .retained_operations
+        .into_iter()
+        .find(|operation| operation.operation_id == "send-1")
+        .expect("retained send");
+    assert!(view.content.is_none());
+    assert!(view.reply.is_none());
+
+    let error = controller
+        .dispatch(AppAction::RecoverRetainedSend {
+            operation_id: "missing".to_owned(),
+            follow: true,
+        })
+        .await
+        .expect_err("unknown send");
+    assert_eq!(error.code, ErrorCode::NotFound);
+    let error = controller
+        .dispatch(AppAction::RecoverRetainedSend {
+            operation_id: String::new(),
+            follow: true,
+        })
+        .await
+        .expect_err("empty send");
+    assert_eq!(error.code, ErrorCode::InvalidInput);
+}
+
+#[tokio::test]
+async fn exact_message_read_projects_content_and_rejects_a_malformed_reference() {
+    let json = r#"{
+          "host_id":"studio-mac","active_session":"s-001",
+          "sessions":[{"session_id":"s-001","title":"t","cwd":"/w","created_at_unix_ms":1,
+            "updated_at_unix_ms":2,"running":false,"agent_available":true,"blank":false,
+            "parent_session_id":"","origin":"native","history_cursor":"",
+            "source_capabilities":null,"queued_prompts":0,"archived":false,"instance_id":""}]
+        }"#;
+    let controller = AppController::for_fixture(json).expect("fixture");
+    let session = SessionRef::new("studio-mac", "s-001");
+    controller
+        .dispatch(AppAction::OpenConversation {
+            session: session.clone(),
+        })
+        .await
+        .expect("open");
+    let reference = AppMessageReference {
+        session: session.clone(),
+        message_id: "message-7".to_owned(),
+        source_locator: "locator-1".to_owned(),
+        projection_id: "projection-1".to_owned(),
+    };
+    controller
+        .dispatch(AppAction::ReadHistoryMessage {
+            reference: reference.clone(),
+        })
+        .await
+        .expect("exact read");
+    let read = shell(&controller).last_read_message.expect("read result");
+    assert_eq!(read.reference.message_id, "message-7");
+    assert!(read.error.is_none());
+    assert!(read.message.is_some());
+    assert!(all(&controller)
+        .conversation
+        .timeline
+        .iter()
+        .any(|item| item.item_id == "message-7"));
+
+    let error = controller
+        .dispatch(AppAction::ReadHistoryMessage {
+            reference: AppMessageReference {
+                message_id: String::new(),
+                ..reference
+            },
+        })
+        .await
+        .expect_err("malformed reference");
+    assert_eq!(error.code, ErrorCode::InvalidInput);
+}
+
+#[tokio::test]
+async fn cached_message_count_projects_cold_launch_evidence() {
+    let controller = scenario_controller_with_behavior(
+        "conversation.idle-ready",
+        crate::app_state::scenario::ScenarioBehavior {
+            cached_history: true,
+            ..Default::default()
+        },
+    );
+    let session = SessionRef::new("host-local", "session-idle");
+    controller
+        .dispatch(AppAction::LoadCachedMessageCount {
+            session: session.clone(),
+        })
+        .await
+        .expect("cache evidence");
+    let evidence = shell(&controller).cached_message.expect("evidence");
+    assert_eq!(evidence.session, session);
+    assert!(evidence.count > 0);
+}
+
+#[tokio::test]
+async fn attachments_download_and_export_outcomes_are_recorded() {
+    let (controller, _) = scenario_controller("conversation.idle-ready");
+    controller
+        .dispatch(AppAction::BeginAttachmentDownload {
+            session: SessionRef::new("host-local", "session-idle"),
+            attachment_ref: "attachment-1".to_owned(),
+            destination: "/tmp".to_owned(),
+            file_name: Some("image.png".to_owned()),
+            overwrite: false,
+            media_type: "image/png".to_owned(),
+            name: "image.png".to_owned(),
+        })
+        .await
+        .expect("download");
+    wait_until(&controller, |controller| {
+        all(controller)
+            .attachments
+            .transfers
+            .first()
+            .is_some_and(|transfer| transfer.state == TransferState::Completed)
+    })
+    .await;
+    let transfer = all(&controller)
+        .attachments
+        .transfers
+        .into_iter()
+        .next()
+        .expect("transfer");
+    assert!(transfer.verified);
+    assert_eq!(transfer.local_path.as_deref(), Some("/tmp/image.png"));
+    controller
+        .dispatch(AppAction::RecordAttachmentExport {
+            attachment_ref: "attachment-1".to_owned(),
+            outcome: AppExportOutcome::Exported,
+        })
+        .await
+        .expect("export");
+    assert_eq!(
+        all(&controller)
+            .attachments
+            .transfers
+            .first()
+            .and_then(|transfer| transfer.export),
+        Some(AppExportOutcome::Exported)
+    );
+    controller
+        .dispatch(AppAction::CancelAttachment {
+            attachment_ref: "attachment-1".to_owned(),
+        })
+        .await
+        .expect("cancel");
+}
+
+#[tokio::test]
+async fn diagnostics_capture_and_export_are_projected() {
+    let (controller, _) = scenario_controller("conversation.idle-ready");
+    controller
+        .dispatch(AppAction::RefreshDiagnostics)
+        .await
+        .expect("capture");
+    let snapshot = all(&controller).diagnostics;
+    assert_eq!(snapshot.capture_id.as_deref(), Some("scenario-capture"));
+    assert_eq!(snapshot.host_labels, vec!["host-1".to_owned()]);
+    controller
+        .dispatch(AppAction::ExportDiagnostics {
+            path: "/tmp/report.json".to_owned(),
+        })
+        .await
+        .expect("export");
+    let snapshot = all(&controller).diagnostics;
+    assert_eq!(snapshot.export_path.as_deref(), Some("/tmp/report.json"));
+    assert_eq!(snapshot.exported_bytes, Some(15));
+}
+
+#[tokio::test]
+async fn closing_the_conversation_clears_the_scope() {
+    let (controller, _) = scenario_controller("conversation.idle-ready");
+    assert!(conversation(&controller).session.is_some());
+    controller
+        .dispatch(AppAction::CloseConversation)
+        .await
+        .expect("close");
+    let snapshot = conversation(&controller);
+    assert!(snapshot.session.is_none());
+    assert_eq!(snapshot.status, LoadStatus::Idle);
+    assert!(snapshot.timeline.is_empty());
+}
+
+#[tokio::test]
+async fn shell_hosts_sessions_and_search_are_dispatchable() {
+    let (controller, _) = scenario_controller("sessions.multi-workspace");
+    controller
+        .dispatch(AppAction::RefreshShell)
+        .await
+        .expect("shell");
+    assert_eq!(
+        shell(&controller).auth,
+        crate::app_state::snapshot::AuthState::Paired
+    );
+    controller
+        .dispatch(AppAction::LoadSessions {
+            host_id: "host-local".to_owned(),
+        })
+        .await
+        .expect("sessions");
+    assert_eq!(all(&controller).session_list.rows.len(), 3);
+    controller
+        .dispatch(AppAction::SearchSessions {
+            query: "alpha".to_owned(),
+        })
+        .await
+        .expect("search");
+    assert_eq!(all(&controller).session_list.rows.len(), 2);
+    controller
+        .dispatch(AppAction::SearchSessions {
+            query: String::new(),
+        })
+        .await
+        .expect("clear search");
+    controller
+        .dispatch(AppAction::SetShowsArchived {
+            shows_archived: true,
+        })
+        .await
+        .expect("archived");
+    let rows = all(&controller).session_list.rows;
+    assert_eq!(rows.len(), 4);
+    assert_eq!(rows.iter().filter(|row| row.archived).count(), 1);
+    controller
+        .dispatch(AppAction::SetActiveHost {
+            host_id: Some("host-local".to_owned()),
+        })
+        .await
+        .expect("active host");
+    assert_eq!(
+        shell(&controller).active_host.as_deref(),
+        Some("host-local")
+    );
+    controller
+        .dispatch(AppAction::DisconnectHost {
+            host_id: "host-local".to_owned(),
+        })
+        .await
+        .expect("disconnect");
+    assert!(shell(&controller).active_host.is_none());
+}
+
+#[tokio::test]
+async fn drafts_round_trip_through_the_shared_controller() {
+    let (controller, _) = scenario_controller("conversation.idle-ready");
+    let session = SessionRef::new("host-local", "session-idle");
+    controller
+        .dispatch(AppAction::SaveDraft {
+            session: session.clone(),
+            text: "unsent text".to_owned(),
+        })
+        .await
+        .expect("save draft");
+    assert_eq!(
+        conversation(&controller).draft.as_deref(),
+        Some("unsent text")
+    );
+    assert_eq!(
+        controller.read_draft(&session).await.expect("read draft"),
+        Some("unsent text".to_owned())
+    );
+
+    controller
+        .dispatch(AppAction::LoadDraft {
+            session: session.clone(),
+        })
+        .await
+        .expect("load draft");
+    assert_eq!(
+        conversation(&controller).draft.as_deref(),
+        Some("unsent text")
+    );
+
+    controller
+        .dispatch(AppAction::ClearDraft {
+            session: session.clone(),
+        })
+        .await
+        .expect("clear draft");
+    assert!(conversation(&controller).draft.is_none());
+    assert_eq!(controller.read_draft(&session).await.expect("read"), None);
+}
+
+#[tokio::test]
+async fn host_monitor_projects_connection_rows_and_stops() {
+    let (controller, _) = scenario_controller("conversation.idle-ready");
+    assert!(shell(&controller).hosts[0].connection_state.is_none());
+    controller
+        .dispatch(AppAction::StartHostMonitor {
+            host_ids: vec!["host-local".to_owned()],
+        })
+        .await
+        .expect("monitor");
+    wait_until(&controller, |controller| {
+        shell(controller).hosts[0].connection_state.as_deref() == Some("connected")
+    })
+    .await;
+    controller
+        .dispatch(AppAction::StopHostMonitor)
+        .await
+        .expect("stop monitor");
+}
+
+#[tokio::test]
+async fn device_lifecycle_and_default_host_are_applied() {
+    let (controller, _) = scenario_controller("conversation.idle-ready");
+    controller
+        .dispatch(AppAction::SelectDefaultHost {
+            host_id: "host-local".to_owned(),
+        })
+        .await
+        .expect("default host");
+    let snapshot = shell(&controller);
+    assert_eq!(snapshot.default_host.as_deref(), Some("host-local"));
+    assert_eq!(snapshot.active_host.as_deref(), Some("host-local"));
+    assert_eq!(snapshot.service, "whalerein_cloud");
+
+    controller
+        .dispatch(AppAction::ForgetDevice)
+        .await
+        .expect("forget");
+    let snapshot = shell(&controller);
+    assert_eq!(
+        snapshot.auth,
+        crate::app_state::snapshot::AuthState::SignedOut
+    );
+    assert!(snapshot.hosts.is_empty());
+    assert!(snapshot.default_host.is_none());
+
+    let (controller, _) = scenario_controller("conversation.idle-ready");
+    controller
+        .dispatch(AppAction::RevokeCloudHost {
+            host_id: "host-local".to_owned(),
+        })
+        .await
+        .expect("revoke host");
+    let snapshot = shell(&controller);
+    assert!(snapshot.hosts.is_empty());
+    assert_eq!(snapshot.last_revocation_state.as_deref(), Some("revoked"));
+
+    let (controller, _) = scenario_controller("conversation.idle-ready");
+    controller
+        .dispatch(AppAction::ForgetLocalDevice)
+        .await
+        .expect("forget local");
+    assert!(shell(&controller).hosts.is_empty());
+    let (controller, _) = scenario_controller("conversation.idle-ready");
+    controller
+        .dispatch(AppAction::RevokeDevice)
+        .await
+        .expect("revoke device");
+    assert!(shell(&controller).hosts.is_empty());
+}
+
+#[tokio::test]
+async fn diagnostics_clear_drops_the_capture() {
+    let (controller, _) = scenario_controller("conversation.idle-ready");
+    controller
+        .dispatch(AppAction::RefreshDiagnostics)
+        .await
+        .expect("diagnostics");
+    assert!(all(&controller).diagnostics.capture_id.is_some());
+    controller
+        .dispatch(AppAction::ClearDiagnostics)
+        .await
+        .expect("clear diagnostics");
+    let diagnostics = all(&controller).diagnostics;
+    assert!(diagnostics.capture_id.is_none());
+    assert!(diagnostics.summary.is_none());
+    assert_eq!(diagnostics.document_bytes, 0);
+}
+
+#[test]
+fn scenario_summaries_cover_every_resolvable_id() {
+    let summaries = crate::app_state::scenario::scenario_summaries();
+    assert!(!summaries.is_empty());
+    for summary in summaries {
+        assert!(crate::app_state::scenario::scenario_by_id(summary.id).is_some());
+    }
+}
+
+#[tokio::test]
+async fn cloud_actions_project_attempt_account_sessions_and_directory() {
+    let controller = AppController::for_scenario("conversation.idle-ready").expect("controller");
+    let seeded = shell(&controller).cloud;
+    assert!(seeded.account.is_some());
+    assert!(!seeded.directory.is_empty());
+
+    controller
+        .dispatch(AppAction::CloudAuthStart {
+            environment: "staging".to_owned(),
+        })
+        .await
+        .expect("auth start");
+    let cloud = shell(&controller).cloud;
+    assert_eq!(cloud.platform, "ios");
+    assert_eq!(cloud.environment, "staging");
+    assert!(cloud.auth_attempt.is_some());
+
+    controller
+        .dispatch(AppAction::CloudAuthRecover)
+        .await
+        .expect("recover");
+    let cloud = shell(&controller).cloud;
+    assert!(cloud.auth_attempt.is_none());
+    assert!(cloud.account.is_some());
+
+    controller
+        .dispatch(AppAction::RefreshCloudAccount)
+        .await
+        .expect("refresh account");
+    assert!(shell(&controller).cloud.account.is_some());
+    assert!(!shell(&controller).cloud.logout_pending);
+
+    controller
+        .dispatch(AppAction::CloudAuthStartAndroid {
+            environment: "production".to_owned(),
+        })
+        .await
+        .expect("android auth start");
+    let cloud = shell(&controller).cloud;
+    assert_eq!(cloud.platform, "android");
+    assert!(cloud.auth_attempt.is_some());
+
+    controller
+        .dispatch(AppAction::CloudAuthCancel)
+        .await
+        .expect("cancel");
+    assert!(shell(&controller).cloud.auth_attempt.is_none());
+
+    controller
+        .dispatch(AppAction::CloudAuthComplete {
+            callback_url: "whalerein://auth/callback?code=x&state=y".to_owned(),
+        })
+        .await
+        .expect("complete");
+    let cloud = shell(&controller).cloud;
+    assert!(cloud.auth_attempt.is_none());
+    assert!(cloud.account.is_some());
+
+    controller
+        .dispatch(AppAction::CloudDirectory)
+        .await
+        .expect("directory");
+    let hosts = shell(&controller).cloud.directory;
+    assert_eq!(hosts[0].host_id, "host-local");
+    assert_eq!(hosts[0].device_access, "granted");
+
+    controller
+        .dispatch(AppAction::ConnectCloud {
+            host_id: "host-local".to_owned(),
+        })
+        .await
+        .expect("connect");
+    let cloud = shell(&controller).cloud;
+    assert!(cloud.connecting_host_id.is_none());
+    assert_eq!(cloud.last_connect.expect("connect").host_id, "host-local");
+
+    controller
+        .dispatch(AppAction::CloudAccountSessions)
+        .await
+        .expect("sessions");
+    let cloud = shell(&controller).cloud;
+    assert_eq!(cloud.sessions.len(), 2);
+    assert_eq!(
+        cloud.current_session_id.as_deref(),
+        Some("session-scenario")
+    );
+
+    controller
+        .dispatch(AppAction::CloudRevokeSession {
+            session_id: "session-scenario".to_owned(),
+        })
+        .await
+        .expect("revoke current");
+    let cloud = shell(&controller).cloud;
+    assert!(cloud.account.is_none());
+    assert!(cloud.sessions.iter().any(|row| row.state == "revoked"));
+
+    controller
+        .dispatch(AppAction::CloudRevokeAllSessions)
+        .await
+        .expect("revoke all");
+    assert!(shell(&controller).cloud.logout_pending);
+
+    controller
+        .dispatch(AppAction::CloudSignOut)
+        .await
+        .expect("sign out");
+    // The deterministic backend reports a pending remote sign-out.
+    assert!(shell(&controller).cloud.logout_pending);
+    assert!(shell(&controller).cloud.account.is_none());
+}
+
+#[tokio::test]
+async fn cloud_failures_are_scoped_to_the_operation_that_failed() {
+    let controller = scenario_controller_with_behavior(
+        "conversation.idle-ready",
+        crate::app_state::scenario::ScenarioBehavior {
+            cloud_failure: true,
+            ..Default::default()
+        },
+    );
+    let actions = [
+        AppAction::CloudAuthStart {
+            environment: "production".to_owned(),
+        },
+        AppAction::CloudAuthStartAndroid {
+            environment: "production".to_owned(),
+        },
+        AppAction::CloudAuthRecover,
+        AppAction::CloudAuthComplete {
+            callback_url: "whalerein://auth/callback?code=x&state=y".to_owned(),
+        },
+        AppAction::CloudAuthCancel,
+        AppAction::CloudSignOut,
+        AppAction::CloudAccountSessions,
+        AppAction::CloudRevokeSession {
+            session_id: "session-scenario".to_owned(),
+        },
+        AppAction::CloudRevokeAllSessions,
+        AppAction::CloudDirectory,
+        AppAction::ConnectCloud {
+            host_id: "host-local".to_owned(),
+        },
+        AppAction::RevokeCloudHost {
+            host_id: "host-local".to_owned(),
+        },
+    ];
+    for action in actions {
+        let error = controller
+            .dispatch(action.clone())
+            .await
+            .expect_err("cloud failure");
+        assert_eq!(error.code, ErrorCode::HostOffline, "{action:?}");
+    }
+    let cloud = shell(&controller).cloud;
+    assert!(cloud.error.is_some());
+    assert_eq!(
+        cloud.error_scope,
+        crate::app_state::stores::cloud::SCOPE_REVOKE
+    );
+}
+
+#[tokio::test]
+async fn a_revoked_cloud_refresh_clears_the_local_account() {
+    let controller = scenario_controller_with_behavior(
+        "conversation.idle-ready",
+        crate::app_state::scenario::ScenarioBehavior {
+            cloud_unauthorized: true,
+            ..Default::default()
+        },
+    );
+    let error = controller
+        .dispatch(AppAction::RefreshCloudAccount)
+        .await
+        .expect_err("revoked");
+    assert_eq!(error.code, ErrorCode::Unauthorized);
+    let cloud = shell(&controller).cloud;
+    assert!(cloud.account.is_none());
+    assert!(cloud.logout_pending);
+    assert_eq!(
+        cloud.error_scope,
+        crate::app_state::stores::cloud::SCOPE_ACCOUNT
+    );
+}
+
+#[tokio::test]
+async fn cloud_actions_reject_invalid_input_before_io() {
+    let controller = AppController::for_scenario("conversation.idle-ready").expect("controller");
+    for action in [
+        AppAction::CloudAuthStart {
+            environment: "bad\u{0}".to_owned(),
+        },
+        AppAction::CloudAuthComplete {
+            callback_url: String::new(),
+        },
+        AppAction::CloudRevokeSession {
+            session_id: String::new(),
+        },
+        AppAction::ConnectCloud {
+            host_id: "bad\u{0}".to_owned(),
+        },
+    ] {
+        let error = controller.dispatch(action).await.expect_err("invalid");
+        assert_eq!(error.code, ErrorCode::InvalidInput);
+    }
+}
+
+#[tokio::test]
+async fn pairing_prompt_approve_projects_the_host_and_outcome() {
+    let controller = AppController::for_scenario("conversation.idle-ready").expect("controller");
+    controller
+        .dispatch(AppAction::PairingStart {
+            invitation: "whalerein://pair?v=1&host=host-local&token=t".to_owned(),
+        })
+        .await
+        .expect("start");
+    let prompt = wait_pairing(&controller, |pairing| pairing.prompt.is_some()).await;
+    let prompt = prompt.prompt.expect("prompt");
+    let scenario =
+        crate::app_state::scenario::scenario_by_id("conversation.idle-ready").expect("scenario");
+    assert_eq!(prompt.host_id, scenario.host_id);
+    assert_eq!(prompt.fingerprint, "ab".repeat(32));
+    assert_eq!(
+        prompt.expires_at_unix_ms,
+        scenario.now_unix_ms + crate::app_state::policy::PAIRING_DECISION_TIMEOUT_MS as i64
+    );
+    assert!(!prompt.fingerprint_display.is_empty());
+    assert_eq!(prompt.display_name, "Studio Mac");
+
+    controller
+        .dispatch(AppAction::PairingDecide {
+            approved: true,
+            expected_fingerprint: Some(prompt.fingerprint.clone()),
+        })
+        .await
+        .expect("approve");
+    let pairing = wait_pairing(&controller, |pairing| pairing.outcome.is_some()).await;
+    assert!(!pairing.loading);
+    assert!(pairing.prompt.is_none());
+    let outcome = pairing.outcome.expect("outcome");
+    assert_eq!(outcome.host_id.as_deref(), Some(scenario.host_id.as_str()));
+    assert!(outcome.code.is_none());
+}
+
+#[tokio::test]
+async fn pairing_reject_reports_cancelled_without_a_host() {
+    let (controller, _) = scenario_controller("conversation.idle-ready");
+    controller
+        .dispatch(AppAction::PairingStart {
+            invitation: "whalerein://pair?v=1&host=host-local&token=t".to_owned(),
+        })
+        .await
+        .expect("start");
+    wait_pairing(&controller, |pairing| pairing.prompt.is_some()).await;
+    controller
+        .dispatch(AppAction::PairingDecide {
+            approved: false,
+            expected_fingerprint: None,
+        })
+        .await
+        .expect("reject");
+    let pairing = wait_pairing(&controller, |pairing| pairing.outcome.is_some()).await;
+    let outcome = pairing.outcome.expect("outcome");
+    assert!(outcome.host_id.is_none());
+    assert_eq!(outcome.code.as_deref(), Some("cancelled"));
+}
+
+#[tokio::test]
+async fn pairing_cancel_clears_the_prompt_and_allows_a_new_attempt() {
+    let (controller, _) = scenario_controller("conversation.idle-ready");
+    controller
+        .dispatch(AppAction::PairingStart {
+            invitation: "whalerein://pair?v=1&host=host-local&token=t".to_owned(),
+        })
+        .await
+        .expect("start");
+    wait_pairing(&controller, |pairing| pairing.prompt.is_some()).await;
+    controller
+        .dispatch(AppAction::PairingCancel)
+        .await
+        .expect("cancel");
+    let pairing = wait_pairing(&controller, |pairing| pairing.outcome.is_some()).await;
+    assert!(pairing.prompt.is_none());
+    assert_eq!(
+        pairing.outcome.and_then(|outcome| outcome.code).as_deref(),
+        Some("cancelled")
+    );
+
+    controller
+        .dispatch(AppAction::PairingStart {
+            invitation: "whalerein://pair?v=1&host=host-local&token=t".to_owned(),
+        })
+        .await
+        .expect("retry after cancel");
+    wait_pairing(&controller, |pairing| pairing.prompt.is_some()).await;
+    controller
+        .dispatch(AppAction::PairingCancel)
+        .await
+        .expect("cancel retry");
+}
+
+#[tokio::test(start_paused = true)]
+async fn pairing_decision_timeout_rejects_the_prompt() {
+    let (controller, _) = scenario_controller("conversation.idle-ready");
+    controller
+        .dispatch(AppAction::PairingStart {
+            invitation: "whalerein://pair?v=1&host=host-local&token=t".to_owned(),
+        })
+        .await
+        .expect("start");
+    wait_pairing(&controller, |pairing| pairing.prompt.is_some()).await;
+    tokio::time::advance(Duration::from_millis(
+        crate::app_state::policy::PAIRING_DECISION_TIMEOUT_MS + 1,
+    ))
+    .await;
+    let pairing = wait_pairing(&controller, |pairing| pairing.outcome.is_some()).await;
+    assert!(pairing.prompt.is_none());
+    let outcome = pairing.outcome.expect("outcome");
+    assert!(outcome.host_id.is_none());
+    assert_eq!(outcome.code.as_deref(), Some("timeout"));
+}
+
+#[tokio::test(start_paused = true)]
+async fn pairing_start_timeout_fences_the_attempt_for_a_retry() {
+    let controller = scenario_controller_with_behavior(
+        "conversation.idle-ready",
+        crate::app_state::scenario::ScenarioBehavior {
+            pairing_silent: true,
+            ..Default::default()
+        },
+    );
+    controller
+        .dispatch(AppAction::PairingStart {
+            invitation: "whalerein://pair?v=1&host=host-local&token=t".to_owned(),
+        })
+        .await
+        .expect("start");
+    // Let the supervisor register its prompt window before advancing.
+    tokio::time::sleep(Duration::from_millis(1)).await;
+    tokio::time::advance(Duration::from_millis(
+        crate::app_state::policy::PAIRING_PROMPT_TIMEOUT_MS + 1,
+    ))
+    .await;
+    let pairing = wait_pairing(&controller, |pairing| pairing.outcome.is_some()).await;
+    let outcome = pairing.outcome.expect("outcome");
+    assert_eq!(outcome.code.as_deref(), Some("timeout"));
+
+    // A timed-out attempt never delivered a prompt, so a retry must not be
+    // refused as a conflict.
+    controller
+        .dispatch(AppAction::PairingStart {
+            invitation: "whalerein://pair?v=1&host=host-local&token=t".to_owned(),
+        })
+        .await
+        .expect("retry");
+    controller
+        .dispatch(AppAction::PairingCancel)
+        .await
+        .expect("cancel");
+}
+
+#[tokio::test]
+async fn pairing_inputs_and_conflicts_are_typed() {
+    let (controller, _) = scenario_controller("conversation.idle-ready");
+    for invitation in [
+        String::new(),
+        "x".repeat(crate::app_state::policy::MAX_INVITATION_BYTES + 1),
+    ] {
+        let error = controller
+            .dispatch(AppAction::PairingStart { invitation })
+            .await
+            .expect_err("invalid invitation");
+        assert_eq!(error.code, ErrorCode::InvalidInput);
+    }
+    let error = controller
+        .dispatch(AppAction::PairingDecide {
+            approved: true,
+            expected_fingerprint: None,
+        })
+        .await
+        .expect_err("no attempt");
+    assert_eq!(error.code, ErrorCode::Conflict);
+
+    controller
+        .dispatch(AppAction::PairingStart {
+            invitation: "whalerein://pair?v=1&host=host-local&token=t".to_owned(),
+        })
+        .await
+        .expect("start");
+    wait_pairing(&controller, |pairing| pairing.prompt.is_some()).await;
+    let error = controller
+        .dispatch(AppAction::PairingStart {
+            invitation: "whalerein://pair?v=1&host=host-local&token=t".to_owned(),
+        })
+        .await
+        .expect_err("already running");
+    assert_eq!(error.code, ErrorCode::Conflict);
+
+    let error = controller
+        .dispatch(AppAction::PairingDecide {
+            approved: true,
+            expected_fingerprint: Some("zz".to_owned()),
+        })
+        .await
+        .expect_err("malformed fingerprint");
+    assert_eq!(error.code, ErrorCode::InvalidInput);
+    assert!(pairing(&controller).prompt.is_some());
+
+    // The pending prompt still answers normally after the malformed call.
+    controller
+        .dispatch(AppAction::PairingDecide {
+            approved: true,
+            expected_fingerprint: None,
+        })
+        .await
+        .expect("approve");
+    wait_pairing(&controller, |pairing| pairing.outcome.is_some()).await;
+    let error = controller
+        .dispatch(AppAction::PairingDecide {
+            approved: true,
+            expected_fingerprint: None,
+        })
+        .await
+        .expect_err("already answered");
+    assert_eq!(error.code, ErrorCode::Conflict);
+}
+
+#[tokio::test]
+async fn forgetting_the_device_aborts_a_pending_pairing() {
+    let (controller, _) = scenario_controller("conversation.idle-ready");
+    controller
+        .dispatch(AppAction::PairingStart {
+            invitation: "whalerein://pair?v=1&host=host-local&token=t".to_owned(),
+        })
+        .await
+        .expect("start");
+    wait_pairing(&controller, |pairing| pairing.prompt.is_some()).await;
+    controller
+        .dispatch(AppAction::ForgetLocalDevice)
+        .await
+        .expect("forget");
+    let pairing = pairing(&controller);
+    assert!(pairing.prompt.is_none());
+    assert!(pairing.outcome.is_none());
+    assert!(!pairing.loading);
+}
+
+#[tokio::test]
+async fn pairing_failure_before_the_prompt_is_terminal() {
+    let controller = scenario_controller_with_behavior(
+        "conversation.idle-ready",
+        crate::app_state::scenario::ScenarioBehavior {
+            pairing_fails: true,
+            ..Default::default()
+        },
+    );
+    controller
+        .dispatch(AppAction::PairingStart {
+            invitation: "whalerein://pair?v=1&host=host-local&token=t".to_owned(),
+        })
+        .await
+        .expect("start");
+    let pairing = wait_pairing(&controller, |pairing| pairing.outcome.is_some()).await;
+    assert!(pairing.prompt.is_none());
+    assert_eq!(
+        pairing.outcome.and_then(|outcome| outcome.code).as_deref(),
+        Some("unavailable")
+    );
+}
+
+#[tokio::test]
+async fn pairing_expected_fingerprint_mismatch_is_reported() {
+    let (controller, _) = scenario_controller("conversation.idle-ready");
+    controller
+        .dispatch(AppAction::PairingStart {
+            invitation: "whalerein://pair?v=1&host=host-local&token=t".to_owned(),
+        })
+        .await
+        .expect("start");
+    wait_pairing(&controller, |pairing| pairing.prompt.is_some()).await;
+    controller
+        .dispatch(AppAction::PairingDecide {
+            approved: true,
+            expected_fingerprint: Some("cd".repeat(32)),
+        })
+        .await
+        .expect("decide");
+    let pairing = wait_pairing(&controller, |pairing| pairing.outcome.is_some()).await;
+    assert_eq!(
+        pairing.outcome.and_then(|outcome| outcome.code).as_deref(),
+        Some("host_fingerprint_mismatch")
+    );
+}
+
+#[tokio::test]
+async fn fixed_clock_and_scenario_backend_are_exposed() {
+    let controller = AppController::for_scenario("conversation.idle-ready").expect("controller");
+    controller
+        .dispatch(AppAction::SendMessage {
+            text: "hello".to_owned(),
+            delivery: AppDeliveryChoice::Queue,
+        })
+        .await
+        .expect("send");
+    assert_eq!(controller.now_unix_ms(), 1_700_000_500_000);
+    let _: Arc<dyn CoreBackend> = Arc::new(
+        crate::app_state::scenario::scenario_by_id("conversation.idle-ready")
+            .map(ScenarioBackend::new)
+            .expect("scenario"),
+    );
+}

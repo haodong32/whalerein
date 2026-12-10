@@ -1,0 +1,781 @@
+//! `AppController`: the one entry point every platform shell calls.
+//!
+//! The controller owns the stores, resolves policy, performs Core I/O through
+//! [`CoreBackend`] and publishes two update channels: store snapshots for
+//! structural changes and [`LiveDelta`] values for token output.
+
+use std::collections::HashMap;
+use std::sync::atomic::{AtomicI64, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use crate::api::{
+    Cancellation, CommandHandle, CoreError, CoreResult, CreateSessionInput, DownloadOutcome,
+    DownloadProgress, InputKind, ObservationInterests, PairingDecision, PairingOutcome,
+    PairingPrompt, PendingQueueAction, QuestionAnswer, SendReply, SessionCapabilities,
+    SessionEvent, WaitObservation, WaitReason,
+};
+use tokio::sync::mpsc;
+
+use crate::app_state::action::AppAction;
+use crate::app_state::backend::{AttachmentRequest, CoreBackend, SendFollowResult};
+use crate::app_state::delta::LiveDelta;
+use crate::app_state::error::{AppError, AppResult, ErrorCode};
+use crate::app_state::observer::{
+    AppEvent, AppEventReceiver, AppObserver, ObserverHub, SubscriptionHandle,
+};
+use crate::app_state::policy::resolve_delivery;
+use crate::app_state::snapshot::{
+    AppAttachmentDescriptor, AppCachedMessageEvidence, AppCommandStatus, AppDeliveryChoice,
+    AppMessageRead, AppMessageReference, AppRetainedOperation, AppSendReply, AppSessionDetail,
+    QuestionAnswerInput, SessionRef, StoreScope, StoreSnapshot, WaitPhase,
+};
+use crate::app_state::stores::conversation::core_queue_action;
+use crate::app_state::stores::AppState;
+use crate::app_state::timeline::item_from_message;
+
+/// Cross-platform clock so optimistic timestamps stay deterministic in tests.
+pub trait Clock: Send + Sync + 'static {
+    fn now_unix_ms(&self) -> i64;
+}
+
+/// Wall clock used by production shells.
+#[derive(Debug, Default)]
+pub struct SystemClock;
+
+impl Clock for SystemClock {
+    fn now_unix_ms(&self) -> i64 {
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|duration| duration.as_millis().min(i64::MAX as u128) as i64)
+            .unwrap_or(0)
+    }
+}
+
+/// Deterministic clock for scenarios and CLI replay.
+#[derive(Debug)]
+pub struct FixedClock {
+    now: AtomicI64,
+}
+
+impl FixedClock {
+    pub fn new(now_unix_ms: i64) -> Self {
+        Self {
+            now: AtomicI64::new(now_unix_ms),
+        }
+    }
+
+    pub fn set(&self, now_unix_ms: i64) {
+        self.now.store(now_unix_ms, Ordering::SeqCst);
+    }
+
+    pub fn advance(&self, delta_ms: i64) {
+        self.now.fetch_add(delta_ms, Ordering::SeqCst);
+    }
+}
+
+impl Clock for FixedClock {
+    fn now_unix_ms(&self) -> i64 {
+        self.now.load(Ordering::SeqCst)
+    }
+}
+
+struct Observation {
+    task: tokio::task::JoinHandle<()>,
+}
+
+/// One in-flight Standalone pairing attempt.
+struct PairingAttempt {
+    /// Feeds the synchronous Core decision callback. `None` once answered.
+    decision: Option<mpsc::UnboundedSender<PairingDecision>>,
+    task: tokio::task::JoinHandle<()>,
+}
+
+/// Generation-fenced pairing runtime shared by every controller clone.
+#[derive(Default)]
+struct PairingRuntime {
+    generation: u64,
+    attempt: Option<PairingAttempt>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ForgetMode {
+    Device,
+    LocalOnly,
+}
+
+/// State shared by every clone of the controller handle.
+struct Shared {
+    backend: Arc<dyn CoreBackend>,
+    state: Mutex<AppState>,
+    hub: ObserverHub,
+    clock: Arc<dyn Clock>,
+    observation: Mutex<Option<Observation>>,
+    host_monitor: Mutex<Option<tokio::task::JoinHandle<()>>>,
+    pairing: Mutex<PairingRuntime>,
+    downloads: Mutex<HashMap<String, Cancellation>>,
+    /// Wakes `AttachmentTransfer` waiters on every transfer transition.
+    attachment_changed: tokio::sync::Notify,
+    wait_task: Mutex<Option<tokio::task::JoinHandle<()>>>,
+    scenario: Option<String>,
+}
+
+const SCOPES: [StoreScope; 6] = [
+    StoreScope::Shell,
+    StoreScope::SessionList,
+    StoreScope::Conversation,
+    StoreScope::SessionManagement,
+    StoreScope::Attachments,
+    StoreScope::Diagnostics,
+];
+
+impl Shared {
+    fn mutate<T>(&self, change: impl FnOnce(&mut AppState) -> T) -> (T, Vec<StoreSnapshot>) {
+        let mut state = self.state.lock().expect("app state");
+        let before: Vec<u64> = SCOPES
+            .iter()
+            .map(|scope| crate::app_state::stores::revision_of(&state, *scope))
+            .collect();
+        let value = change(&mut state);
+        let mut snapshots = Vec::new();
+        for (index, scope) in SCOPES.iter().enumerate() {
+            if crate::app_state::stores::revision_of(&state, *scope) != before[index] {
+                snapshots.push(state.snapshot(*scope));
+            }
+        }
+        (value, snapshots)
+    }
+
+    fn publish(&self, snapshots: Vec<StoreSnapshot>, deltas: Vec<LiveDelta>) {
+        let mut events: Vec<AppEvent> = snapshots.into_iter().map(AppEvent::Snapshot).collect();
+        events.extend(deltas.into_iter().map(AppEvent::Delta));
+        self.hub.publish(&events);
+    }
+
+    fn update(&self, change: impl FnOnce(&mut AppState)) {
+        let (_, snapshots) = self.mutate(change);
+        self.publish(snapshots, Vec::new());
+    }
+
+    fn apply_event(&self, event: SessionEvent) {
+        let session = SessionRef::new(
+            event.session.host_id.clone(),
+            event.session.session_id.clone(),
+        );
+        let (deltas, snapshots) = self.mutate(|state| {
+            if state.conversation.session() == Some(&session) {
+                state.conversation.apply_event(&event)
+            } else {
+                Vec::new()
+            }
+        });
+        self.publish(snapshots, deltas);
+    }
+
+    fn end_watch(&self, session: &SessionRef) {
+        let (changed, snapshots) = self.mutate(|state| {
+            if state.conversation.session() == Some(session) {
+                state.conversation.watch_ended();
+                true
+            } else {
+                false
+            }
+        });
+        if changed {
+            self.publish(snapshots, Vec::new());
+        }
+    }
+
+    fn stop_host_monitor_task(&self) {
+        if let Some(task) = self.host_monitor.lock().expect("host monitor").take() {
+            task.abort();
+        }
+    }
+
+    fn stop_observation(&self) {
+        let mut observation = self.observation.lock().expect("observation lock");
+        if let Some(observation) = observation.take() {
+            observation.task.abort();
+        }
+    }
+
+    /// Abandon the attempt without publishing a result. Used by shutdown and by
+    /// identity resets, whose own transition publishes the next snapshot.
+    fn abort_pairing(&self) {
+        let mut runtime = self.pairing.lock().expect("pairing");
+        runtime.generation += 1;
+        if let Some(attempt) = runtime.attempt.take() {
+            if let Some(decision) = attempt.decision {
+                let _ = decision.send(PairingDecision::reject());
+            }
+            attempt.task.abort();
+        }
+    }
+
+    /// Publish one confirmed prompt while its attempt generation is current.
+    fn apply_pairing_prompt(
+        &self,
+        generation: u64,
+        prompt: PairingPrompt,
+        expires_at_unix_ms: i64,
+    ) {
+        let runtime = self.pairing.lock().expect("pairing");
+        if runtime.generation != generation {
+            return;
+        }
+        self.update(|state| {
+            state
+                .shell
+                .apply_pairing_prompt(crate::app_state::snapshot::AppPairingPrompt {
+                    host_id: prompt.host_id,
+                    access_url: prompt.access_url,
+                    fingerprint: prompt.fingerprint,
+                    fingerprint_display: prompt.fingerprint_display,
+                    display_name: prompt.display_name,
+                    os_family: prompt.os_family,
+                    expires_at_unix_ms,
+                })
+        });
+    }
+
+    /// Send one rejection to a prompt that is still waiting for a decision.
+    fn reject_pairing_decision(&self, generation: u64) -> bool {
+        let mut runtime = self.pairing.lock().expect("pairing");
+        if runtime.generation != generation {
+            return false;
+        }
+        let Some(attempt) = runtime.attempt.as_mut() else {
+            return false;
+        };
+        match attempt.decision.take() {
+            Some(decision) => {
+                let _ = decision.send(PairingDecision::reject());
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// Settle the attempt and publish its terminal outcome.
+    fn finish_pairing(&self, generation: u64, timed_out: bool, result: CoreResult<PairingOutcome>) {
+        let mut runtime = self.pairing.lock().expect("pairing");
+        if runtime.generation != generation || runtime.attempt.take().is_none() {
+            return;
+        }
+        runtime.generation += 1;
+        let outcome = match result {
+            Ok(outcome) => crate::app_state::snapshot::AppPairingOutcome {
+                host_id: Some(outcome.host_id),
+                code: None,
+            },
+            Err(error) => crate::app_state::snapshot::AppPairingOutcome {
+                host_id: None,
+                code: Some(if timed_out {
+                    ErrorCode::Timeout.as_str().to_owned()
+                } else {
+                    error.code().to_owned()
+                }),
+            },
+        };
+        self.update(|state| state.shell.finish_pairing(outcome));
+    }
+}
+
+/// Handle to the cross-platform application state machine.
+#[derive(Clone)]
+pub struct AppController {
+    shared: Arc<Shared>,
+}
+
+impl AppController {
+    /// Construct a controller over one backend.
+    pub fn new(backend: Arc<dyn CoreBackend>) -> Self {
+        Self::with_parts(backend, Arc::new(SystemClock), None)
+    }
+
+    pub fn with_clock(self, clock: Arc<dyn Clock>) -> Self {
+        Self {
+            shared: Arc::new(Shared {
+                backend: Arc::clone(&self.shared.backend),
+                state: Mutex::new(AppState::default()),
+                hub: ObserverHub::new(),
+                clock,
+                observation: Mutex::new(None),
+                host_monitor: Mutex::new(None),
+                pairing: Mutex::new(PairingRuntime::default()),
+                downloads: Mutex::new(HashMap::new()),
+                attachment_changed: tokio::sync::Notify::new(),
+                wait_task: Mutex::new(None),
+                scenario: self.shared.scenario.clone(),
+            }),
+        }
+    }
+
+    pub(crate) fn with_parts(
+        backend: Arc<dyn CoreBackend>,
+        clock: Arc<dyn Clock>,
+        scenario: Option<String>,
+    ) -> Self {
+        Self {
+            shared: Arc::new(Shared {
+                backend,
+                state: Mutex::new(AppState::default()),
+                hub: ObserverHub::new(),
+                clock,
+                observation: Mutex::new(None),
+                host_monitor: Mutex::new(None),
+                pairing: Mutex::new(PairingRuntime::default()),
+                downloads: Mutex::new(HashMap::new()),
+                attachment_changed: tokio::sync::Notify::new(),
+                wait_task: Mutex::new(None),
+                scenario,
+            }),
+        }
+    }
+
+    /// Scenario identity for `for_scenario` controllers.
+    pub fn scenario_id(&self) -> Option<&str> {
+        self.shared.scenario.as_deref()
+    }
+
+    /// Immutable snapshot of one store scope.
+    pub fn snapshot(&self, scope: StoreScope) -> StoreSnapshot {
+        let state = self.shared.state.lock().expect("app state");
+        state.snapshot(scope)
+    }
+
+    /// Register a platform observer.
+    pub fn subscribe(&self, observer: Arc<dyn AppObserver>) -> SubscriptionHandle {
+        self.shared.hub.register(observer)
+    }
+
+    pub fn unsubscribe(&self, handle: SubscriptionHandle) -> bool {
+        self.shared.hub.unregister(handle)
+    }
+
+    /// Rust event stream carrying the same events as the observer callbacks.
+    pub fn subscribe_events(&self) -> AppEventReceiver {
+        self.shared.hub.subscribe()
+    }
+
+    /// Apply one state transition without publishing. Reserved for scenario
+    /// seeding, where the initial snapshot is published by the caller.
+    pub(crate) fn update_state(&self, change: impl FnOnce(&mut AppState)) {
+        self.shared.update(change);
+    }
+
+    /// Current clock value, exposed for deterministic CLI output.
+    pub fn now_unix_ms(&self) -> i64 {
+        self.shared.clock.now_unix_ms()
+    }
+
+    /// Stop the active observation. Called by shells when the scene ends.
+    pub fn shutdown(&self) {
+        self.shared.stop_observation();
+        self.shared.stop_host_monitor_task();
+        self.shared.abort_pairing();
+        let backend = Arc::clone(&self.shared.backend);
+        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            handle.spawn(async move {
+                let _ = backend.stop_host_monitor().await;
+            });
+        }
+        self.cancel_wait();
+    }
+
+    async fn wait_for_quiescence(&self, timeout_ms: u64) -> AppResult<()> {
+        if timeout_ms == 0 {
+            return Err(AppError::new(ErrorCode::InvalidInput));
+        }
+        let session = self.session()?;
+        self.cancel_wait();
+        self.shared
+            .update(|state| state.conversation.begin_wait(None));
+        let shared = Arc::clone(&self.shared);
+        let key = session.key();
+        let task = tokio::spawn(async move {
+            let result = shared.backend.wait_for_quiescence(&key, timeout_ms).await;
+            let phase = wait_phase(result);
+            shared.update(|state| state.conversation.finish_wait(phase));
+        });
+        *self.shared.wait_task.lock().expect("wait task") = Some(task);
+        Ok(())
+    }
+
+    fn cancel_wait(&self) {
+        if let Some(task) = self.shared.wait_task.lock().expect("wait task").take() {
+            task.abort();
+            self.shared
+                .update(|state| state.conversation.finish_wait(WaitPhase::Cancelled));
+        }
+    }
+
+    fn session(&self) -> AppResult<SessionRef> {
+        let state = self.shared.state.lock().expect("app state");
+        state
+            .conversation
+            .session()
+            .cloned()
+            .ok_or_else(|| AppError::new(ErrorCode::NotOpen))
+    }
+
+    fn capabilities(&self) -> (Option<SessionCapabilities>, bool) {
+        let state = self.shared.state.lock().expect("app state");
+        (
+            state.conversation.capabilities().cloned(),
+            state.conversation.running(),
+        )
+    }
+
+    /// Execute one user intent.
+    pub async fn dispatch(&self, action: AppAction) -> AppResult<()> {
+        match action {
+            AppAction::RefreshShell => self.refresh_shell().await,
+            AppAction::ConnectHost { host_id } => self.connect_host(&host_id).await,
+            AppAction::DisconnectHost { host_id } => {
+                self.shared.backend.disconnect_host(&host_id);
+                self.shared.update(|state| {
+                    state.shell.set_active_host(None);
+                });
+                Ok(())
+            }
+            AppAction::SetActiveHost { host_id } => {
+                self.shared
+                    .update(|state| state.shell.set_active_host(host_id));
+                Ok(())
+            }
+            AppAction::SelectDefaultHost { host_id } => self.select_default_host(&host_id).await,
+            AppAction::StartHostMonitor { host_ids } => self.start_host_monitor(host_ids).await,
+            AppAction::StopHostMonitor => self.stop_host_monitor().await,
+            AppAction::ForgetDevice => self.forget_identity(ForgetMode::Device).await,
+            AppAction::ForgetLocalDevice => self.forget_identity(ForgetMode::LocalOnly).await,
+            AppAction::RevokeDevice => self.revoke_device().await,
+            AppAction::RevokeCloudHost { host_id } => self.revoke_cloud_host(&host_id).await,
+            AppAction::PairingStart { invitation } => self.pairing_start(&invitation).await,
+            AppAction::PairingDecide {
+                approved,
+                expected_fingerprint,
+            } => {
+                self.pairing_decide(approved, expected_fingerprint.as_deref())
+                    .await
+            }
+            AppAction::PairingCancel => self.pairing_cancel(),
+            AppAction::CloudAuthStart { environment } => {
+                self.cloud_auth_start(false, &environment).await
+            }
+            AppAction::CloudAuthStartAndroid { environment } => {
+                self.cloud_auth_start(true, &environment).await
+            }
+            AppAction::CloudAuthRecover => self.cloud_auth_recover().await,
+            AppAction::CloudAuthComplete { callback_url } => {
+                self.cloud_auth_complete(&callback_url).await
+            }
+            AppAction::CloudAuthCancel => self.cloud_auth_cancel().await,
+            AppAction::RefreshCloudAccount => self.refresh_cloud_account().await,
+            AppAction::CloudSignOut => self.cloud_sign_out().await,
+            AppAction::CloudAccountSessions => self.cloud_account_sessions().await,
+            AppAction::CloudRevokeSession { session_id } => {
+                self.cloud_revoke_session(Some(&session_id)).await
+            }
+            AppAction::CloudRevokeAllSessions => self.cloud_revoke_session(None).await,
+            AppAction::CloudDirectory => self.cloud_directory().await,
+            AppAction::ConnectCloud { host_id } => self.connect_cloud(&host_id).await,
+            AppAction::LoadSessions { host_id } => self.load_sessions(&host_id).await,
+            AppAction::SearchSessions { query } => {
+                self.shared
+                    .update(|state| state.session_list.set_query(&query));
+                Ok(())
+            }
+            AppAction::SetShowsArchived { shows_archived } => {
+                self.shared
+                    .update(|state| state.session_list.set_shows_archived(shows_archived));
+                Ok(())
+            }
+            AppAction::AttachSession { session } => {
+                self.shared
+                    .update(|state| state.conversation.attach(&session));
+                Ok(())
+            }
+            AppAction::OpenConversation { session } => self.open_conversation(&session).await,
+            AppAction::CloseConversation => {
+                self.shared.stop_observation();
+                self.shared.update(|state| state.conversation.close());
+                Ok(())
+            }
+            AppAction::LoadOlderHistory => self.load_older_history().await,
+            AppAction::LoadCachedHistory => self.load_cached_history().await,
+            AppAction::SetDelivery { delivery } => self.set_delivery(delivery),
+            AppAction::LoadDraft { session } => self.load_draft(&session).await,
+            AppAction::SaveDraft { session, text } => self.save_draft(&session, &text).await,
+            AppAction::ClearDraft { session } => self.clear_draft(&session).await,
+            AppAction::SendMessage { text, delivery } => self.send_message(&text, delivery).await,
+            AppAction::Interrupt => self.interrupt().await,
+            AppAction::RefreshCommand => self.refresh_command().await,
+            AppAction::RecoverSend => self.recover_send().await,
+            AppAction::RetryContentRead => self.retry_content_read().await,
+            AppAction::RecoverRetainedSend {
+                operation_id,
+                follow,
+            } => self.recover_retained_send(&operation_id, follow).await,
+            AppAction::ReadHistoryMessage { reference } => {
+                self.read_history_message(reference).await
+            }
+            AppAction::WaitForQuiescence { timeout_ms } => {
+                self.wait_for_quiescence(timeout_ms).await
+            }
+            AppAction::CancelWait => {
+                self.cancel_wait();
+                Ok(())
+            }
+            AppAction::RefreshQueue => self.refresh_queue().await,
+            AppAction::QueueAction {
+                item_id,
+                action,
+                text,
+            } => self.queue_action(&item_id, action, text.as_deref()).await,
+            AppAction::Approve { approval_id } => self.resolve_approval(&approval_id, true).await,
+            AppAction::Reject { approval_id } => self.resolve_approval(&approval_id, false).await,
+            AppAction::AnswerQuestions { batch_id, answers } => {
+                self.answer_questions(&batch_id, answers).await
+            }
+            AppAction::LoadModelCatalog => self.load_model_catalog().await,
+            AppAction::LoadSessionDetails { session } => self.load_session_details(&session).await,
+            AppAction::LoadSessionAgents { host_id } => self.load_session_agents(&host_id).await,
+            AppAction::LoadSessionCreateAgents { host_id } => {
+                self.load_session_create_agents(&host_id).await
+            }
+            AppAction::LoadSessionCreateSupport { host_id } => {
+                self.load_session_create_support(&host_id).await
+            }
+            AppAction::LoadHostModelCatalog {
+                host_id,
+                instance_id,
+            } => {
+                self.load_host_model_catalog(&host_id, instance_id.as_deref())
+                    .await
+            }
+            AppAction::LoadSessionModelCatalog { session } => {
+                self.load_session_model_catalog(&session).await
+            }
+            AppAction::LoadSessionModel { session } => self.load_session_model(&session).await,
+            AppAction::ReadSessionModel => self.read_session_model().await,
+            AppAction::SelectModel {
+                provider,
+                model,
+                effort,
+            } => {
+                self.select_model(&provider, &model, effort.as_deref())
+                    .await
+            }
+            AppAction::SelectModelAt {
+                session,
+                provider,
+                model,
+                effort,
+            } => {
+                self.shared.update(|state| {
+                    state
+                        .session_management
+                        .set_scope(&session.host_id, Some(&session.session_id));
+                });
+                self.select_model_at(&session, &provider, &model, effort.as_deref())
+                    .await
+            }
+            AppAction::ClearStaleCatalog => {
+                self.shared
+                    .update(|state| state.session_management.clear_stale());
+                Ok(())
+            }
+            AppAction::CreateSession { host_id, request } => {
+                self.create_session(&host_id, request).await
+            }
+            AppAction::ForkSession => self.fork_session().await,
+            AppAction::ForkSessionAt { session } => self.fork_session_at(&session).await,
+            AppAction::DescribeAttachment {
+                session,
+                attachment_ref,
+            } => self.describe_attachment(&session, &attachment_ref).await,
+            AppAction::BeginAttachmentDownload {
+                session,
+                attachment_ref,
+                destination,
+                file_name,
+                overwrite,
+                media_type,
+                name,
+            } => self.begin_attachment_download(
+                &session,
+                &attachment_ref,
+                destination,
+                file_name,
+                overwrite,
+                &media_type,
+                &name,
+            ),
+            AppAction::AttachmentTransfer {
+                attachment_ref,
+                timeout_ms,
+            } => self.attachment_transfer(&attachment_ref, timeout_ms).await,
+            AppAction::CancelAttachment { attachment_ref } => {
+                self.cancel_attachment(&attachment_ref);
+                Ok(())
+            }
+            AppAction::RecordAttachmentExport {
+                attachment_ref,
+                outcome,
+            } => {
+                self.shared.update(|state| {
+                    state.attachments.record_export(&attachment_ref, outcome);
+                });
+                Ok(())
+            }
+            AppAction::LoadRetainedOperations => self.load_retained_operations().await,
+            AppAction::RecoverPendingCommand { operation_id } => {
+                self.recover_pending_command(&operation_id).await
+            }
+            AppAction::LoadDiagnostics => self.load_diagnostics().await,
+            AppAction::RefreshDiagnostics => self.refresh_diagnostics().await,
+            AppAction::ClearDiagnostics => self.clear_diagnostics().await,
+            AppAction::ExportDiagnostics { path } => self.export_diagnostics(&path).await,
+            AppAction::LoadCachedMessageCount { session } => {
+                self.load_cached_message_count(&session).await
+            }
+        }
+    }
+}
+
+/// Map Core's proof-backed reply onto the snapshot vocabulary.
+fn send_reply_view(reply: &SendReply) -> AppSendReply {
+    match reply {
+        SendReply::Pending => AppSendReply::Pending,
+        SendReply::Committed { reference } => AppSendReply::Committed {
+            reference: AppMessageReference::from_core(reference),
+        },
+        SendReply::InputRequired {
+            kinds,
+            operation,
+            session,
+        } => AppSendReply::InputRequired {
+            kinds: kinds
+                .iter()
+                .map(|kind| {
+                    match kind {
+                        InputKind::Approval => "approval",
+                        InputKind::Question => "question",
+                        InputKind::Other => "other",
+                    }
+                    .to_owned()
+                })
+                .collect(),
+            operation: operation.clone(),
+            session: SessionRef::new(session.host_id.clone(), session.session_id.clone()),
+        },
+        SendReply::Uncertain => AppSendReply::Uncertain,
+    }
+}
+
+impl Shared {
+    fn mutate_mut<T>(&self, change: impl FnOnce(&mut AppState) -> T) -> T {
+        let (value, snapshots) = self.mutate(change);
+        self.publish(snapshots, Vec::new());
+        value
+    }
+
+    fn apply_attachment_progress(&self, attachment_ref: &str, progress: DownloadProgress) {
+        let (transfer, snapshots) = self.mutate(|state| {
+            if !state.attachments.is_active(attachment_ref) {
+                return None;
+            }
+            state
+                .attachments
+                .progress(attachment_ref, progress.received, progress.total);
+            state.attachments.get(attachment_ref).cloned()
+        });
+        if let Some(transfer) = transfer {
+            self.attachment_changed.notify_one();
+            self.publish(
+                snapshots,
+                vec![LiveDelta::TransferProgress {
+                    attachment_ref: attachment_ref.to_owned(),
+                    received: transfer.received,
+                    total: transfer.total,
+                    state: transfer.state,
+                }],
+            );
+        }
+    }
+
+    fn finish_download(
+        &self,
+        attachment_ref: &str,
+        result: crate::api::CoreResult<DownloadOutcome>,
+    ) {
+        self.downloads
+            .lock()
+            .expect("download lock")
+            .remove(attachment_ref);
+        let (state_after, snapshots) = self.mutate(|state| match result {
+            Ok(outcome) => {
+                state.attachments.complete(attachment_ref, &outcome);
+                state.attachments.get(attachment_ref).cloned()
+            }
+            Err(error) => {
+                let app_error = AppError::from(error);
+                if app_error.code == ErrorCode::Cancelled {
+                    state.attachments.cancel(attachment_ref);
+                } else {
+                    state.attachments.fail(attachment_ref, app_error);
+                }
+                state.attachments.get(attachment_ref).cloned()
+            }
+        });
+        if let Some(transfer) = state_after {
+            self.attachment_changed.notify_one();
+            self.publish(
+                snapshots,
+                vec![LiveDelta::TransferProgress {
+                    attachment_ref: attachment_ref.to_owned(),
+                    received: transfer.received,
+                    total: transfer.total,
+                    state: transfer.state,
+                }],
+            );
+        }
+    }
+}
+
+fn wait_phase(result: crate::api::CoreResult<WaitObservation>) -> WaitPhase {
+    match result {
+        Ok(observation) => match observation.reason {
+            WaitReason::Idle => WaitPhase::Quiescent,
+            WaitReason::Timeout => WaitPhase::TimedOut,
+            WaitReason::InputRequired => {
+                if observation
+                    .state
+                    .pending_input
+                    .contains(&InputKind::Approval)
+                {
+                    WaitPhase::ApprovalInput
+                } else if observation
+                    .state
+                    .pending_input
+                    .contains(&InputKind::Question)
+                {
+                    WaitPhase::QuestionInput
+                } else {
+                    WaitPhase::Quiescent
+                }
+            }
+        },
+        Err(crate::api::CoreError::Timeout) => WaitPhase::TimedOut,
+        Err(_) => WaitPhase::Failed,
+    }
+}
+
+mod attachments_and_diagnostics;
+mod conversation;
+mod session_management;
+mod shell;
+
+#[cfg(test)]
+mod tests;
