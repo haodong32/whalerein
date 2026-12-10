@@ -263,7 +263,7 @@ struct ShareSheet: UIViewControllerRepresentable {
         let directory = ScenarioBuilder.temporaryDirectory()
         DiagnosticsView(
             model: DiagnosticsModel(
-                service: ScenarioBuilder.service(for: scenario, directory: directory),
+                bridge: ScenarioBuilder.bridge(for: scenario),
                 stagingDirectory: directory
             )
         )

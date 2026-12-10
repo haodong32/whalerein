@@ -41,22 +41,13 @@ final class PairingModel {
         state = PairingReduce.reduce(state, event)
     }
 
-    private let service: any SessionService
-    /// Shared Rust controller when the service exposes one. Pairing then runs
-    /// through `AppStateBridge`; fixture and unavailable services keep their
-    /// own implementation behind `SessionService`.
-    private let appState: AppStateBridge?
+    private let bridge: AppStateBridge?
     var onPaired: ((String) -> Void)?
     private var lastSubmittedInvitation: String?
     private var pendingURL: URL?
 
-    init(service: any SessionService, onPaired: ((String) -> Void)? = nil) {
-        self.service = service
-        self.appState = (service as? any AppStateProviding).flatMap { provider in
-            provider.pairingUsesAppState
-                ? provider.appStateBridge(hostId: "", sessionId: "")
-                : nil
-        }
+    init(bridge: AppStateBridge?, onPaired: ((String) -> Void)? = nil) {
+        self.bridge = bridge
         self.onPaired = onPaired
     }
 
@@ -114,12 +105,8 @@ final class PairingModel {
         apply(.submitStarted)
         lastSubmittedInvitation = raw
         do {
-            let prompt: PairingPrompt
-            if let appState {
-                prompt = try await appState.pair(invitation: raw)
-            } else {
-                prompt = try await service.pairingStart(invitation: raw)
-            }
+            guard let bridge else { throw SessionServiceError(.integrationUnavailable) }
+            let prompt = try await bridge.pair(invitation: raw)
             apply(.submitSucceeded(prompt))
         } catch {
             fail(error)
@@ -136,17 +123,11 @@ final class PairingModel {
         guard case .awaitingConfirmation(let prompt) = phase, !isBusy else { return }
         apply(.confirmStarted)
         do {
-            if let appState {
-                try await appState.decidePairing(
-                    approved: true,
-                    expectedFingerprint: prompt.fingerprint
-                )
-            } else {
-                try await service.pairingDecide(
-                    approved: true,
-                    expectedFingerprint: prompt.fingerprint
-                )
-            }
+            guard let bridge else { throw SessionServiceError(.integrationUnavailable) }
+            try await bridge.decidePairing(
+                approved: true,
+                expectedFingerprint: prompt.fingerprint
+            )
             apply(.approved(hostId: prompt.hostId))
             pendingURL = nil
             onPaired?(prompt.hostId)
@@ -161,11 +142,7 @@ final class PairingModel {
     func decline() async {
         guard prompt != nil, !isBusy else { return }
         do {
-            if let appState {
-                try await appState.decidePairing(approved: false, expectedFingerprint: nil)
-            } else {
-                try await service.pairingDecide(approved: false, expectedFingerprint: nil)
-            }
+            try await bridge?.decidePairing(approved: false, expectedFingerprint: nil)
             apply(.declined)
         } catch {
             fail(error)
@@ -174,11 +151,7 @@ final class PairingModel {
     }
 
     func cancel() async {
-        if let appState {
-            await appState.cancelPairing()
-        } else {
-            await service.pairingCancel()
-        }
+        await bridge?.cancelPairing()
         apply(.cancelled)
         await drainPendingLinkIfPossible()
     }

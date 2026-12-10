@@ -1,6 +1,7 @@
 // Session details and its model section.
 
 import SwiftUI
+import WhaleReinMobile
 
 struct SessionDetailsView: View {
     @Environment(\.dismiss) private var dismiss
@@ -8,9 +9,11 @@ struct SessionDetailsView: View {
     let hostId: String
     let session: SessionSummary
     let cached: Bool
-    let management: SessionManagementModel
+    let bridge: AppStateBridge?
     var openConversation: (String, SessionSummary) -> Void = { _, _ in }
     var refresh: (() async -> Void)?
+
+    private var management: SessionManagementSnapshot? { bridge?.sessionManagement }
 
     var body: some View {
         NavigationStack {
@@ -33,7 +36,14 @@ struct SessionDetailsView: View {
                 }
 
                 detailSection
-                modelSection
+                if let bridge {
+                    SessionModelSection(
+                        hostId: hostId,
+                        sessionId: session.sessionId,
+                        supported: management?.details?.capabilities?.modelSelection ?? true,
+                        bridge: bridge
+                    )
+                }
             }
             .navigationTitle(L10nKey.sessionsDetailsTitle.string)
             .inlineNavigationTitle()
@@ -44,14 +54,14 @@ struct SessionDetailsView: View {
                 }
             }
             .task(id: "\(hostId)/\(session.sessionId)") {
-                await management.loadDetails(hostId: hostId, sessionId: session.sessionId)
+                await bridge?.loadSessionDetails(hostId: hostId, sessionId: session.sessionId)
             }
         }
     }
 
     @ViewBuilder
     private var detailSection: some View {
-        switch management.detailsState {
+        switch management?.detailsStatus ?? .idle {
         case .idle, .loading:
             Section {
                 HStack(spacing: 8) {
@@ -60,7 +70,8 @@ struct SessionDetailsView: View {
                 }
                 .accessibilityIdentifier("details.loading")
             }
-        case .unavailable(let code):
+        case .failed:
+            let code = management?.detailsError.map { AppStateBridge.appErrorCode($0.code) } ?? .unavailable
             Section {
                 Text(L10nKey.sessionsDetailsUnavailable.string)
                     .font(.headline)
@@ -70,62 +81,46 @@ struct SessionDetailsView: View {
                 Text(verbatim: session.title)
                     .foregroundStyle(.secondary)
             }
-        case .loaded(let detail):
-            Section {
-                LabeledContent(L10nKey.sessionsTitle.key) {
-                    Text(verbatim: detail.title)
-                }
-                if !detail.cwd.isEmpty {
-                    LabeledContent(L10nKey.sessionsDetailsCwd.key) {
-                        Text(verbatim: detail.cwd)
-                            .accessibilityIdentifier("details.cwd")
+        case .ready:
+            if let detail = management?.details {
+                Section {
+                    LabeledContent(L10nKey.sessionsTitle.key) {
+                        Text(verbatim: detail.title)
                     }
-                }
-                LabeledContent(L10nKey.sessionsDetailsCreated.key) {
-                    Text(detail.createdAt, format: .dateTime)
-                }
-                LabeledContent(L10nKey.sessionsDetailsUpdated.key) {
-                    Text(detail.updatedAt, format: .dateTime)
-                }
-                LabeledContent(L10nKey.sessionsRunning.key) {
-                    Text(detail.running ? L10nKey.sessionsRunning.string : L10nKey.sessionsStatusIdle.string)
-                }
-                if !detail.origin.isEmpty {
-                    LabeledContent(L10nKey.sessionsDetailsOrigin.key) {
-                        Text(verbatim: detail.origin)
+                    if !detail.cwd.isEmpty {
+                        LabeledContent(L10nKey.sessionsDetailsCwd.key) {
+                            Text(verbatim: detail.cwd)
+                                .accessibilityIdentifier("details.cwd")
+                        }
                     }
-                }
-                if !detail.parentSessionId.isEmpty {
-                    LabeledContent(L10nKey.sessionsDetailsParent.key) {
-                        Text(verbatim: detail.parentSessionId)
+                    LabeledContent(L10nKey.sessionsDetailsCreated.key) {
+                        Text(detail.createdAt, format: .dateTime)
                     }
-                }
-                if detail.queuedPrompts > 0 {
-                    LabeledContent(L10nKey.sessionsDetailsQueue.key) {
-                        Text(verbatim: String(detail.queuedPrompts))
+                    LabeledContent(L10nKey.sessionsDetailsUpdated.key) {
+                        Text(detail.updatedAt, format: .dateTime)
                     }
+                    LabeledContent(L10nKey.sessionsRunning.key) {
+                        Text(detail.running ? L10nKey.sessionsRunning.string : L10nKey.sessionsStatusIdle.string)
+                    }
+                    if !detail.origin.isEmpty {
+                        LabeledContent(L10nKey.sessionsDetailsOrigin.key) {
+                            Text(verbatim: detail.origin)
+                        }
+                    }
+                    if !detail.parentSessionId.isEmpty {
+                        LabeledContent(L10nKey.sessionsDetailsParent.key) {
+                            Text(verbatim: detail.parentSessionId)
+                        }
+                    }
+                    if detail.queuedPrompts > 0 {
+                        LabeledContent(L10nKey.sessionsDetailsQueue.key) {
+                            Text(verbatim: String(detail.queuedPrompts))
+                        }
+                    }
+                } header: {
+                    Text(cached ? L10nKey.sessionsDetailsCached.key : L10nKey.sessionsDetailsLive.key)
                 }
-            } header: {
-                Text(cached ? L10nKey.sessionsDetailsCached.key : L10nKey.sessionsDetailsLive.key)
             }
         }
     }
-
-    @ViewBuilder
-    private var modelSection: some View {
-        let supportsModel = {
-            if case .loaded(let detail) = management.detailsState {
-                return detail.management?.modelSelection ?? true
-            }
-            return true
-        }()
-        SessionModelSection(
-            hostId: hostId,
-            sessionId: session.sessionId,
-            supported: supportsModel,
-            management: management
-        )
-    }
 }
-
-// MARK: - Fork

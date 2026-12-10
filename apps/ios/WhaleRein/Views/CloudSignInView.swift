@@ -30,7 +30,7 @@ struct CloudSignInRootView: View {
     let serviceSelection: ServiceSelectionContext
     /// Authoritative Host status. Before the first snapshot exists the Cloud
     /// directory's own presence hint is the only available signal.
-    let connectivity: HostConnectivityModel
+    let appState: AppStateBridge?
     /// Injected by the shell so this screen never reads the app environment.
     var onPairSelfHosted: () -> Void = {}
 
@@ -38,7 +38,7 @@ struct CloudSignInRootView: View {
         NavigationStack {
             Group {
                 if let account = cloud.account {
-                    CloudDirectoryView(cloud: cloud, account: account, connectivity: connectivity)
+                    CloudDirectoryView(cloud: cloud, account: account, appState: appState)
                 } else {
                     CloudWelcomeView(cloud: cloud, serviceSelection: serviceSelection, onPairSelfHosted: onPairSelfHosted)
                 }
@@ -136,7 +136,7 @@ struct CloudWelcomeView: View {
 struct CloudDirectoryView: View {
     let cloud: CloudSignInModel
     let account: CloudAccount
-    let connectivity: HostConnectivityModel
+    let appState: AppStateBridge?
 
     var body: some View {
         List {
@@ -237,7 +237,7 @@ struct CloudDirectoryView: View {
                     cloud: cloud,
                     host: host,
                     hostIdLabel: shortIdCounts[shortId] == 1 ? shortId : host.hostId,
-                    connectivity: connectivity
+                    appState: appState
                 )
             }
         }

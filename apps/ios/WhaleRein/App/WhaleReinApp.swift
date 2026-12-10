@@ -26,12 +26,11 @@ struct WhaleReinApp: App {
         WindowGroup {
             Group {
                 if let runtime {
-                    RootView(app: runtime.legacy, runtime: runtime)
-                        .environment(runtime.legacy)
+                    RootView(runtime: runtime)
                         .environment(runtime)
                         .id(runtime.activationGeneration)
                         .modifier(DynamicTypeOverride(
-                            enabled: runtime.legacy.options.largeText
+                            enabled: runtime.options.largeText
                         ))
                 } else {
                     VStack(spacing: 16) {
@@ -80,7 +79,7 @@ struct WhaleReinApp: App {
                     canOpenApp: bootstrapFailed
                 )
                 .modifier(RuntimeContextMarker(
-                    environment: runtime?.legacy.activeInstance?.environment,
+                    environment: runtime?.activeInstance?.environment,
                     isFixture: runtime?.environment.usesFixtures ?? false,
                     hidesDeveloperStatus: runtime?.hidesDeveloperStatus ?? false
                 ))

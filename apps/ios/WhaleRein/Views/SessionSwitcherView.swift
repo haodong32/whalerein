@@ -1,4 +1,5 @@
 import SwiftUI
+import WhaleReinMobile
 
 /// Reusable Host/session list. Both presentations use the same actions, states
 /// and accessibility identifiers.
@@ -10,9 +11,13 @@ struct SessionSwitcherContent: View {
 
     @Environment(\.runtimeDisplayContext) private var runtimeDisplayContext
 
-    private var showsWorkspaceHeaders: Bool {
-        models.sessions.hasMultipleWorkspaces
-    }
+    private var listSnapshot: SessionListSnapshot? { models.appState?.sessionList }
+    private var visibleSessions: [SessionRow] { models.appState?.visibleSessions ?? [] }
+    private var workspaceGroups: [WorkspaceGroupView] { models.appState?.workspaceGroups ?? [] }
+    private var showsWorkspaceHeaders: Bool { workspaceGroups.count > 1 }
+    private var isShowingCached: Bool { listSnapshot?.showingCached ?? false }
+    private var archivedCount: Int { Int(listSnapshot?.archivedCount ?? 0) }
+    private var showsArchived: Bool { listSnapshot?.showsArchived ?? false }
 
     var body: some View {
         list
@@ -22,7 +27,7 @@ struct SessionSwitcherContent: View {
                 await loadSwitcherMetadata()
             }
             .task(id: models.hosts.selectedHostId) {
-                if models.hosts.loadState == .idle || models.sessions.loadState == .idle {
+                if models.hosts.loadState == .idle || listSnapshot?.status == .idle || listSnapshot == nil {
                     await actions.refresh()
                 }
                 guard !Task.isCancelled else { return }
@@ -34,7 +39,7 @@ struct SessionSwitcherContent: View {
                     case .create(let hostId):
                         SessionCreateView(
                             hostId: hostId,
-                            management: models.management,
+                            bridge: models.appState,
                             openConversation: actions.openConversation,
                             refresh: actions.refresh
                         )
@@ -43,7 +48,7 @@ struct SessionSwitcherContent: View {
                             hostId: hostId,
                             session: session,
                             cached: cached,
-                            management: models.management,
+                            bridge: models.appState,
                             openConversation: actions.openConversation,
                             refresh: actions.refresh
                         )
@@ -51,7 +56,7 @@ struct SessionSwitcherContent: View {
                         SessionForkView(
                             hostId: hostId,
                             session: session,
-                            management: models.management,
+                            bridge: models.appState,
                             openConversation: actions.openConversation,
                             refresh: actions.refresh
                         )
@@ -79,16 +84,16 @@ struct SessionSwitcherContent: View {
 
     private func loadSwitcherMetadata() async {
         guard let host = models.currentHost else { return }
-        let sessionList = models.sessions
-        async let agents: Void = sessionList.loadAgents(hostId: host.hostId)
-        await models.management.loadCreateSupport(hostId: host.hostId)
+        async let agents: Void = models.appState?.loadSessionAgents(hostId: host.hostId) ?? ()
+        await models.appState?.loadCreateSupport(hostId: host.hostId)
         await agents
     }
+
     // MARK: - Sessions
 
     @ViewBuilder
     private var sessionSections: some View {
-        if models.sessions.isShowingCached {
+        if isShowingCached {
             Section {
                 Label(L10n.sessionsCached.key, systemImage: "internaldrive")
                     .font(.callout)
@@ -97,9 +102,9 @@ struct SessionSwitcherContent: View {
             }
         }
 
-        if models.sessions.hasSavedSnapshot && models.sessions.loadState != .loaded {
-            if case .failed(let code) = models.sessions.loadState {
-                sessionError(code)
+        if !visibleSessions.isEmpty, listSnapshot?.status == .failed {
+            if let error = listSnapshot?.error {
+                sessionError(AppStateBridge.appErrorCode(error.code))
             }
             loadedSessionSections
         } else {
@@ -109,7 +114,7 @@ struct SessionSwitcherContent: View {
 
     @ViewBuilder
     private var sessionLoadState: some View {
-        switch models.sessions.loadState {
+        switch listSnapshot?.status ?? .idle {
         case .idle, .loading:
             Section {
                 HStack(spacing: 10) {
@@ -119,9 +124,10 @@ struct SessionSwitcherContent: View {
                 }
                 .accessibilityIdentifier("sessions.loading")
             }
-        case .failed(let code):
+        case .failed:
+            let code = listSnapshot?.error.map { AppStateBridge.appErrorCode($0.code) } ?? .internalError
             sessionError(code)
-        case .loaded:
+        case .ready:
             loadedSessionSections
         }
     }
@@ -146,19 +152,19 @@ struct SessionSwitcherContent: View {
     @ViewBuilder
     private var loadedSessionSections: some View {
         archivedToggle
-        if models.sessions.visibleSessions.isEmpty {
+        if visibleSessions.isEmpty {
             Section {
                 Text(L10n.sessionsEmpty.key)
                     .foregroundStyle(.secondary)
                     .accessibilityIdentifier("sessions.empty")
             }
         } else if showsWorkspaceHeaders {
-            ForEach(models.sessions.workspaceGroups) { group in
+            ForEach(workspaceGroups) { group in
                 Section {
                     sessionRows(in: group)
                 } header: {
                     Label {
-                        Text(verbatim: group.name)
+                        Text(verbatim: group.name.isEmpty ? L10n.sessionsWorkspaceOther.string : group.name)
                     } icon: {
                         Image(systemName: "folder")
                     }
@@ -167,7 +173,7 @@ struct SessionSwitcherContent: View {
             }
         } else {
             Section {
-                sessionRows(in: models.sessions.workspaceGroups.first)
+                sessionRows(in: workspaceGroups.first)
             } header: {
                 Text(L10n.sessionsTitle.key)
             }
@@ -176,11 +182,11 @@ struct SessionSwitcherContent: View {
 
     @ViewBuilder
     private var archivedToggle: some View {
-        if models.sessions.archivedCount > 0 || models.sessions.showsArchived {
+        if archivedCount > 0 || showsArchived {
             Section {
                 Toggle(isOn: Binding(
-                    get: { models.sessions.showsArchived },
-                    set: { models.sessions.setShowsArchived($0) }
+                    get: { showsArchived },
+                    set: { models.appState?.setShowsArchived($0) }
                 )) {
                     Label(L10n.sessionsShowArchived.key, systemImage: "archivebox")
                 }
@@ -190,19 +196,20 @@ struct SessionSwitcherContent: View {
     }
 
     @ViewBuilder
-    private func sessionRows(in group: WorkspaceGroup?) -> some View {
-        if let group {
-            ForEach(group.sessions) { session in
+    private func sessionRows(in group: WorkspaceGroupView?) -> some View {
+        if let group, let bridge = models.appState {
+            ForEach(bridge.sessions(in: group)) { session in
                 row(for: session)
             }
         }
     }
 
-    private func row(for session: SessionSummary) -> some View {
-        let hostId = models.sessions.hostId
-        let cached = models.sessions.isShowingCached
-        let showsAgent = models.sessions.agentChoices.count > 1 && models.sessions.selectedAgentId == nil
-        let agentName = showsAgent ? models.sessions.agentName(for: session) : nil
+    private func row(for session: SessionRow) -> some View {
+        let hostId = models.appState?.sessionHostId ?? ""
+        let cached = isShowingCached
+        let agents = models.appState?.sessionAgents ?? []
+        let showsAgent = agents.count > 1 && models.appState?.selectedAgentId == nil
+        let agentName = showsAgent ? models.appState?.agentName(for: session) : nil
         return HStack(spacing: 8) {
             Button {
                 actions.selectSession(session)
@@ -251,8 +258,9 @@ struct SessionSwitcherContent: View {
         }
     }
 
-    private func workspaceAccessibilityLabel(_ group: WorkspaceGroup) -> String {
-        guard let path = group.path else { return group.name }
-        return "\(group.name), \(path)"
+    private func workspaceAccessibilityLabel(_ group: WorkspaceGroupView) -> String {
+        let name = group.name.isEmpty ? L10n.sessionsWorkspaceOther.string : group.name
+        guard let path = group.path else { return name }
+        return "\(name), \(path)"
     }
 }

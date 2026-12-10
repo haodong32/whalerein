@@ -132,15 +132,6 @@ struct LocalizationTests {
         )
     }
 
-    @Test("command status labels are localized")
-    func commandLabels() {
-        for status in [CommandStatus.accepted, .uncertain, .confirmed, .rejected, .cancelled] {
-            let key = L10nKey.commandKey(for: status)
-            #expect(!key.string.isEmpty)
-            #expect(key.string != key.rawValue)
-        }
-    }
-
     @Test("every error code maps to a localized message")
     func errorLabels() {
         for code in AppErrorCode.allCases {

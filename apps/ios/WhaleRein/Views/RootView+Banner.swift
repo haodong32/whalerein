@@ -62,8 +62,7 @@ extension RootView {
                         Text(DeveloperText.restoringLive)
                     } else {
                         Button(DeveloperText.exitFixture) {
-                            let generation = app.activationGeneration
-                            Task { await runtime.exitFixture(for: app, generation: generation) }
+                            Task { await runtime.exitFixture() }
                         }
                         .disabled(runtime.isTransitioning)
                         .accessibilityIdentifier("developer.exitFixture")

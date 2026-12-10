@@ -1,85 +1,46 @@
-// The authoritative Host connection: mapping, seeding, event delivery and the
-// single place the app learns whether a Host is reachable.
+// Tests for HostConnectionStatus display mapping and AppStateBridge host status reads.
 
 import Testing
+import WhaleReinMobile
 @testable import WhaleRein
 
-@Suite("Host connectivity")
+@Suite("Host connectivity bridge")
 @MainActor
 struct HostConnectivityTests {
-    @Test("Core states map to one presentation status; nil is never opened")
-    func stateMapping() async throws {
+    @Test("HostConnectionStatus parses Core connection states and terminal codes")
+    func parsesStatesAndCodes() {
         #expect(HostConnectionStatus(state: "connected", code: nil) == .connected)
+        #expect(HostConnectionStatus(state: "connected", code: nil).isOnline)
+        #expect(HostConnectionStatus(state: "degraded", code: nil) == .degraded)
+        #expect(HostConnectionStatus(state: "degraded", code: nil).isOnline)
         #expect(HostConnectionStatus(state: "connecting", code: nil) == .connecting)
         #expect(HostConnectionStatus(state: "reconnecting", code: nil) == .reconnecting)
         #expect(HostConnectionStatus(state: "offline", code: nil) == .offline)
         #expect(HostConnectionStatus(state: "disconnected", code: nil) == .disconnected)
-        // A terminal code wins over the raw state: the UI must explain it.
+        #expect(HostConnectionStatus(state: "unknown_future", code: nil) == .unknown)
         #expect(
-            HostConnectionStatus(state: "offline", code: "revoked")
+            HostConnectionStatus(state: "disconnected", code: "REVOKED")
                 == .unavailable("revoked")
         )
-        #expect(
-            HostConnectionStatus(state: "offline", code: "protocol_version_incompatible")
-                == .unavailable("protocol_version_incompatible")
-        )
-
-        let model = HostConnectivityModel()
-        #expect(model.status(for: "studio-mac") == .unknown)
-        #expect(!model.isOnline("studio-mac"))
-        let bridge = try AppStateBridge.fixture(Self.fixtureJSON(state: "connected"))
-        model.startMonitoring(appState: bridge, hostIds: ["studio-mac"])
-        await waitUntil { model.status(for: "studio-mac") == .connected }
-        #expect(model.status(for: "studio-mac") == .connected)
-        #expect(model.status(for: "studio-mac", fallbackOnline: false) == .connected)
     }
 
-    @Test("Monitoring seeds the shell and follows app-state snapshots")
-    func monitoringSeedsAndFollowsSnapshots() async throws {
-        let bridge = try AppStateBridge.fixture(Self.fixtureJSON(state: "connecting"))
-        let model = HostConnectivityModel()
-        model.startMonitoring(appState: bridge, hostIds: ["studio-mac"])
-
-        await waitUntil { model.status(for: "studio-mac") == .connecting }
-        #expect(model.status(for: "studio-mac", fallbackOnline: false) == .connecting)
-
-        model.stopMonitoring()
-        // The last snapshot stays readable so returning to the foreground can
-        // render something until the fresh probe reports.
-        #expect(model.status(for: "studio-mac") == .connecting)
+    @Test("HostConnectionStatus maps symbols and presence keys")
+    func mapsSymbolsAndPresenceKeys() {
+        #expect(HostConnectionStatus.connected.symbol == "desktopcomputer")
+        #expect(HostConnectionStatus.unavailable("revoked").symbol == "exclamationmark.triangle")
+        #expect(HostConnectionStatus.offline.symbol == "wifi.slash")
+        #expect(HostConnectionStatus.connected.presenceKey == .hostsOnline)
+        #expect(HostConnectionStatus.connecting.presenceKey == .conversationConnectionConnecting)
+        #expect(HostConnectionStatus.reconnecting.presenceKey == .conversationConnectionReconnecting)
+        #expect(HostConnectionStatus.offline.presenceKey == .hostsOffline)
     }
 
-    @Test("Reset forgets every snapshot")
-    func resetForgetsSnapshots() async throws {
-        let bridge = try AppStateBridge.fixture(Self.fixtureJSON(state: "connected"))
-        let model = HostConnectivityModel()
-        model.startMonitoring(appState: bridge, hostIds: ["studio-mac"])
-        await waitUntil { model.status(for: "studio-mac") == .connected }
-
-        model.reset()
-        #expect(model.status(for: "studio-mac") == .unknown)
+    @Test("AppStateBridge falls back to presence hint before a host snapshot exists")
+    func fallbackWhenNoSnapshot() throws {
+        let bridge = try AppStateBridge.scenario("conversation.idle-ready")
+        #expect(!bridge.hasHostSnapshot("missing-host"))
+        #expect(bridge.hostStatus(for: "missing-host") == .unknown)
+        #expect(bridge.hostStatus(for: "missing-host", fallbackOnline: true) == .connected)
+        #expect(bridge.hostStatus(for: "missing-host", fallbackOnline: false) == .offline)
     }
-
-    private static func fixtureJSON(state: String) -> String {
-        """
-        {"host_id":"studio-mac","active_session":"s-001","sessions":[],
-         "host_connection_state":"\(state)"}
-        """
-    }
-
-    @Test("Directory fallback applies only before the first snapshot")
-    func presenceFallbackIsTemporary() async throws {
-        let model = HostConnectivityModel()
-        // No snapshot yet: the directory's discovery hint is better than a
-        // false offline flash.
-        #expect(model.status(for: "studio-mac", fallbackOnline: true) == .connected)
-        #expect(model.status(for: "studio-mac", fallbackOnline: false) == .offline)
-
-        let bridge = try AppStateBridge.fixture(Self.fixtureJSON(state: "offline"))
-        model.startMonitoring(appState: bridge, hostIds: ["studio-mac"])
-        await waitUntil { model.status(for: "studio-mac") == .offline }
-        // Once the authoritative value exists, presence never overrides it.
-        #expect(model.status(for: "studio-mac", fallbackOnline: true) == .offline)
-    }
-
 }

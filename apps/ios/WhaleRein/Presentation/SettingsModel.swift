@@ -93,13 +93,14 @@ final class SettingsModel {
     let isFixtureBacked: Bool
     let dataPath: String
 
-    private let service: any SessionService
+    private let bridge: AppStateBridge?
     private let preferences: PreferencesStore
     private let appLog: AppLog
     var onDeviceReset: () -> Void
 
     init(
-        service: any SessionService,
+        bridge: AppStateBridge?,
+        appVersion: String,
         preferences: PreferencesStore,
         dataDirectory: URL,
         isStaging: Bool,
@@ -107,15 +108,15 @@ final class SettingsModel {
         onDeviceReset: @escaping () -> Void,
         appLog: AppLog = AppLog.shared
     ) {
-        self.service = service
+        self.bridge = bridge
         self.preferences = preferences
         self.appLog = appLog
         self.dataPath = dataDirectory.path
         self.isStaging = isStaging
         self.isFixtureBacked = isFixtureBacked
         self.onDeviceReset = onDeviceReset
-        coreRevision = service.coreRevision
-        appVersion = service.appVersion
+        coreRevision = bridge?.coreRevision ?? "unknown"
+        self.appVersion = appVersion
     }
 
     /// Opens the confirmation dialog for `action`.
@@ -152,11 +153,12 @@ final class SettingsModel {
         state.statusKey = nil
         state.errorCode = nil
         do {
+            guard let bridge else { throw SessionServiceError(.integrationUnavailable) }
             switch action {
             case .forgetDevice:
-                try await service.forgetDevice()
+                try await bridge.forgetDevice()
             case .revokeDevice:
-                try await service.revoke()
+                try await bridge.revokeDevice()
             }
             preferences.update {
                 $0.paired = false

@@ -8,13 +8,13 @@ import Testing
 struct InvitationParserTests {
     @Test("parses a WhaleRein pair link with access, token and host hint")
     func parsesAppLink() {
-        let url = FixtureCatalog.invitationURL(hostId: "studio-mac")
-        let result = InvitationParser.parse(url.absoluteString)
+        let link = "whalerein://pair?access=https%3A%2F%2Fstudio-mac.access.whalerein.test&token=fixturetoken1234&host=studio-mac"
+        let result = InvitationParser.parse(link)
         guard case .success(let invitation) = result else {
             Issue.record("expected success, got \(result)")
             return
         }
-        #expect(invitation.token == FixtureCatalog.invitationToken)
+        #expect(invitation.token == "fixturetoken1234")
         #expect(invitation.hostHint == "studio-mac")
         #expect(invitation.accessURL.host == "studio-mac.access.whalerein.test")
     }
@@ -43,7 +43,7 @@ struct InvitationParserTests {
 
     @Test("trims surrounding whitespace from pasted text")
     func trimsWhitespace() {
-        let raw = "  \n" + FixtureCatalog.invitationURL(hostId: "studio-mac").absoluteString + "\n "
+        let raw = "  \nwhalerein://pair?access=https%3A%2F%2Fstudio-mac.access.whalerein.test&token=fixturetoken1234&host=studio-mac\n "
         guard case .success = InvitationParser.parse(raw) else {
             Issue.record("expected success")
             return

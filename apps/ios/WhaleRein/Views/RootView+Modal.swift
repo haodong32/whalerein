@@ -21,12 +21,8 @@ extension RootView {
         #if DEBUG
         let opensDeveloperTools = opensDeveloperToolsAfterSettings
         opensDeveloperToolsAfterSettings = false
-        Task {
-            await runtime.completePendingScenario()
-            await runtime.completePendingFixtureExit()
-            if opensDeveloperTools {
-                runtime.router.showsDeveloperTools = true
-            }
+        if opensDeveloperTools {
+            runtime.router.showsDeveloperTools = true
         }
         #endif
     }

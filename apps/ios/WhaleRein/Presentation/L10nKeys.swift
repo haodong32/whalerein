@@ -111,75 +111,6 @@ extension L10nKey {
         }
     }
 
-    static func commandKey(for status: CommandStatus) -> L10nKey {
-        switch status {
-        case .accepted:
-            return .conversationSendAccepted
-        case .uncertain:
-            return .conversationSendUncertain
-        case .confirmed:
-            return .conversationSendAccepted
-        case .rejected:
-            return .conversationSendRejected
-        case .cancelled:
-            return .errorCancelled
-        }
-    }
-
-    static func approvalStatusKey(for status: ApprovalStatusRefresh) -> L10nKey {
-        switch status {
-        case .refreshing, .current:
-            return .approvalStatusCurrent
-        case .changed:
-            return .approvalStatusChanged
-        case .resolved:
-            return .approvalStatusResolved
-        case .unavailable:
-            return .approvalStatusUnavailable
-        case .outOfScope:
-            return .approvalStatusOutOfScope
-        }
-    }
-
-    static func waitOutcomeKey(for outcome: WaitOutcome) -> L10nKey {
-        switch outcome {
-        case .idle: return .waitIdle
-        case .inputRequired: return .waitInputRequired
-        case .timeout: return .waitTimeout
-        case .cancelled: return .waitCancelled
-        case .failed: return .waitFailed
-        }
-    }
-
-    static func queueMutationKey(for status: CommandStatus) -> L10nKey {
-        switch status {
-        case .accepted, .confirmed: return .queueMutationSaved
-        case .uncertain: return .queueMutationUncertain
-        case .rejected, .cancelled: return .queueMutationFailed
-        }
-    }
-
-    static func approvalStateKey(for state: ApprovalState) -> L10nKey {
-        switch state {
-        case .pending:
-            return .approvalPending
-        case .allowed:
-            return .approvalAllowed
-        case .rejected:
-            return .approvalRejected
-        case .expired:
-            return .approvalExpired
-        case .changed:
-            return .approvalChanged
-        case .unavailable:
-            return .approvalUnavailable
-        case .resolvedElsewhere:
-            return .approvalResolvedElsewhere
-        case .unknown:
-            return .approvalUnavailable
-        }
-    }
-
     /// English distinguishes one from many. Simplified Chinese uses the same
     /// wording in both catalogs; selecting by count keeps the caller explicit
     /// and testable instead of embedding grammar in a view.
@@ -190,16 +121,4 @@ extension L10nKey {
     static func unreadCountKey(for count: Int) -> L10nKey {
         count == 1 ? .conversationUnreadCount : .conversationUnreadCountPlural
     }
-
-    static func deliveryKey(for delivery: DeliveryChoice) -> L10nKey {
-        switch delivery {
-        case .send:
-            return .conversationDeliverySend
-        case .steer:
-            return .conversationDeliverySteer
-        case .queue:
-            return .conversationDeliveryQueue
-        }
-    }
-
 }

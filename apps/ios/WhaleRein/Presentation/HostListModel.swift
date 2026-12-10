@@ -1,6 +1,5 @@
 // Host list presentation state: authorized Hosts, online state and the
-// remembered selection. Every read is a `RefreshShell` intent on the shared
-// Rust controller; the shell snapshot is the only source.
+// remembered selection. Every read is a `refreshShell` intent on AppStateBridge.
 
 import Foundation
 import Observation
@@ -16,11 +15,9 @@ final class HostListModel {
         case failed(AppErrorCode)
     }
 
-    /// One business state for the switcher lists; this model owns the Host part.
-    private(set) var state = SessionsState()
+    private(set) var selectedHostId: String?
 
-    var hosts: [HostSummary] { lastHosts ?? state.hosts.value ?? [] }
-    var selectedHostId: String? { state.selectedHostId }
+    var hosts: [HostSummary] { lastHosts ?? [] }
     var loadState: LoadState {
         if let failure = lastFailure { return .failed(failure) }
         if isLoading { return .loading }
@@ -30,19 +27,25 @@ final class HostListModel {
         lastFailure.map { L10nKey.errorKey(for: $0) }
     }
 
-    private let service: any SessionService
+    private let bridge: AppStateBridge?
     private let preferences: PreferencesStore
-    private var appState: AppStateBridge?
     private var snapshotObserver: UUID?
     private var lastHosts: [HostSummary]?
     private var lastFailure: AppErrorCode?
     private var isLoading = false
     private var cacheGeneration: UInt64 = 0
 
-    init(service: any SessionService, preferences: PreferencesStore) {
-        self.service = service
+    init(bridge: AppStateBridge?, preferences: PreferencesStore) {
+        self.bridge = bridge
         self.preferences = preferences
-        state.selectedHostId = preferences.value.lastHostId
+        self.selectedHostId = preferences.value.lastHostId
+        if let bridge {
+            apply(bridge.shell)
+            snapshotObserver = bridge.addSnapshotObserver { [weak self] snapshot in
+                guard case let .shell(shell) = snapshot else { return }
+                self?.apply(shell)
+            }
+        }
     }
 
     func load() async {
@@ -50,19 +53,7 @@ final class HostListModel {
         let generation = cacheGeneration
         isLoading = true
         defer { isLoading = false }
-        if let fallback = service as? any SessionInventoryFallback {
-            do {
-                let hosts = try await fallback.hosts()
-                guard generation == cacheGeneration else { return }
-                lastHosts = hosts
-                lastFailure = nil
-            } catch {
-                guard generation == cacheGeneration else { return }
-                lastFailure = Self.code(for: error)
-            }
-            return
-        }
-        guard let bridge = ensureBridge() else {
+        guard let bridge else {
             lastFailure = .integrationUnavailable
             return
         }
@@ -75,14 +66,14 @@ final class HostListModel {
             guard generation == cacheGeneration else { return }
             apply(bridge.shell)
             if lastHosts == nil {
-                lastFailure = Self.code(for: error)
+                lastFailure = error.appErrorCode
             }
         }
     }
 
     func select(_ hostId: String) {
         guard hosts.contains(where: { $0.hostId == hostId }) else { return }
-        state.selectedHostId = hostId
+        selectedHostId = hostId
         preferences.update { $0.lastHostId = hostId }
     }
 
@@ -91,23 +82,10 @@ final class HostListModel {
     }
 
     func reset() {
-        state = SessionsReduce.reduce(state, .reset)
+        selectedHostId = nil
         lastHosts = nil
         lastFailure = nil
         cacheGeneration &+= 1
-    }
-
-    private func ensureBridge() -> AppStateBridge? {
-        if let appState { return appState }
-        guard let provider = service as? any AppStateProviding,
-              let bridge = provider.appStateBridge(hostId: "", sessionId: "") else { return nil }
-        appState = bridge
-        apply(bridge.shell)
-        snapshotObserver = bridge.addSnapshotObserver { [weak self] snapshot in
-            guard case let .shell(shell) = snapshot else { return }
-            self?.apply(shell)
-        }
-        return bridge
     }
 
     private func apply(_ shell: ShellSnapshot?) {
@@ -122,15 +100,11 @@ final class HostListModel {
             fingerprint: "",
             protocolVersion: String(row.protocolVersion),
             displayName: row.displayName,
-            agentCount: row.agentCount,
+            agentCount: UInt64(row.agentCount),
             connectedClients: nil,
             summaryObservedAtUnixMs: nil,
             summaryStale: row.summaryStale,
             connectionState: row.connectionState
         )
-    }
-
-    private static func code(for error: Error) -> AppErrorCode {
-        error.appErrorCode
     }
 }

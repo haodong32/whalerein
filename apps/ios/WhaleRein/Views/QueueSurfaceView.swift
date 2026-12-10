@@ -1,234 +1,82 @@
-// Pending-queue surface for the composer. It renders Core's ordered items and
-// only offers actions the Source advertises for the exact item. Editing is a
-// whole-content replacement with an explicit attachment-removal warning.
+// Source queue surface backed directly by Core's QueueView snapshot.
 
 import SwiftUI
+import WhaleReinMobile
 
 struct QueueSurfaceView: View {
-    @Bindable var model: ConversationModel
+    let bridge: AppStateBridge
 
-    private var queue: PendingQueueModel { model.queue }
+    @State private var editingItem: QueueItemView?
+    @State private var editText = ""
+
+    private var items: [QueueItemView] { bridge.conversation?.queue?.items ?? [] }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 6) {
-            header
-            status
-            ForEach(queue.items) { item in
-                queueItem(item)
-            }
-            mutationStatus
-            if queue.editItemID != nil {
-                editSection
-            }
-        }
-        .padding(.horizontal, 12)
-        .padding(.vertical, 6)
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .accessibilityElement(children: .contain)
-        .accessibilityIdentifier("queue.surface")
-    }
-
-    private var header: some View {
-        HStack(spacing: 6) {
-            Image(systemName: "text.line.first.and.arrowtriangle.forward")
-                .accessibilityHidden(true)
-            Text(L10nKey.queueTitle.key)
-                .font(.caption.weight(.semibold))
-            if queue.isCurrent {
-                Text("\(queue.items.count)")
-                    .font(.caption2)
-                    .foregroundStyle(.secondary)
-                    .accessibilityIdentifier("queue.count")
-            }
-            Spacer(minLength: 0)
-            if queue.running {
-                Text(L10nKey.queueRunning.key)
-                    .font(.caption2)
-                    .foregroundStyle(.secondary)
-            }
-            Button {
-                Task { await queue.refresh() }
-            } label: {
-                Image(systemName: "arrow.clockwise")
-            }
-            .buttonStyle(.borderless)
-            .disabled(queue.isRefreshing || !queue.canRead)
-            .accessibilityIdentifier("queue.refresh")
-            .accessibilityLabel(L10nKey.queueRefresh.key)
-        }
-        .font(.caption)
-        .foregroundStyle(.secondary)
-    }
-
-    @ViewBuilder
-    private var status: some View {
-        switch queue.freshness {
-        case .idle, .loading:
-            Label(L10nKey.queueLoading.key, systemImage: "hourglass")
-                .font(.caption2)
-                .foregroundStyle(.secondary)
-                .accessibilityIdentifier("queue.status.loading")
-        case .current where queue.items.isEmpty:
-            Text(L10nKey.queueEmpty.key)
-                .font(.caption2)
-                .foregroundStyle(.secondary)
-                .accessibilityIdentifier("queue.status.empty")
-        case .current:
-            EmptyView()
-        case .stale:
-            Label(L10nKey.queueStale.key, systemImage: "clock.arrow.circlepath")
-                .font(.caption2)
-                .foregroundStyle(.secondary)
-                .accessibilityIdentifier("queue.status.stale")
-        case .unavailable:
-            Label(L10nKey.queueUnavailable.key, systemImage: "exclamationmark.triangle")
-                .font(.caption2)
-                .foregroundStyle(.secondary)
-                .accessibilityIdentifier("queue.status.unavailable")
-        case .unsupported:
-            Label(L10nKey.queueUnsupported.key, systemImage: "questionmark.circle")
-                .font(.caption2)
-                .foregroundStyle(.secondary)
-                .accessibilityIdentifier("queue.status.unsupported")
-        }
-    }
-
-    private func queueItem(_ item: QueueItem) -> some View {
-        HStack(alignment: .top, spacing: 8) {
-            VStack(alignment: .leading, spacing: 4) {
-                ForEach(Array(item.blocks.enumerated()), id: \.offset) { _, block in
-                    blockView(block)
-                }
-                if item.actions.isEmpty {
-                    Text(L10nKey.queueBlockUnavailable.key)
-                        .font(.caption2)
-                        .foregroundStyle(.secondary)
-                        .accessibilityIdentifier("queue.item.unavailable.\(item.itemID)")
-                }
-            }
-            Spacer(minLength: 0)
-            actions(item)
-        }
-        .padding(8)
-        .background(Color(.tertiarySystemFill), in: RoundedRectangle(cornerRadius: 10))
-        .accessibilityElement(children: .contain)
-        .accessibilityIdentifier("queue.item.\(item.itemID)")
-    }
-
-    @ViewBuilder
-    private func blockView(_ block: QueueBlock) -> some View {
-        switch block {
-        case .text(let text):
-            Text(text)
-                .font(.caption)
-                .textSelection(.enabled)
-        case .attachment(let mediaType, let name, let size, let available):
-            Label(
-                available
-                    ? "\(name) · \(mediaType) · \(size) B"
-                    : "\(name) · \(L10nKey.queueAttachmentUnavailable.string)",
-                systemImage: available ? "paperclip" : "exclamationmark.triangle"
-            )
-            .font(.caption2)
-            .foregroundStyle(.secondary)
-        case .unavailable:
-            Label(L10nKey.queueBlockUnavailable.key, systemImage: "doc.questionmark")
-                .font(.caption2)
-                .foregroundStyle(.secondary)
-        }
-    }
-
-    @ViewBuilder
-    private func actions(_ item: QueueItem) -> some View {
-        if !item.actions.isEmpty {
-            Menu {
-                if item.advertises(.edit), queue.supports(.edit) {
-                    Button(L10nKey.queueEdit.key) { queue.beginEdit(item.itemID) }
-                        .accessibilityIdentifier("queue.edit.\(item.itemID)")
-                }
-                if item.advertises(.remove), queue.supports(.remove) {
-                    Button(role: .destructive) {
-                        Task { await queue.withdraw(item.itemID) }
-                    } label: {
-                        Text(L10nKey.queueWithdraw.key)
+            ForEach(items) { item in
+                HStack(spacing: 8) {
+                    Text(verbatim: item.text)
+                        .font(.caption)
+                        .lineLimit(2)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                    if item.actions.contains(.promote) {
+                        Button {
+                            Task { await bridge.performQueueAction(itemId: item.itemId, action: .promote) }
+                        } label: {
+                            Image(systemName: "arrow.up.circle")
+                        }
+                        .accessibilityIdentifier("queue.promote.\(item.itemId)")
                     }
-                    .accessibilityIdentifier("queue.withdraw.\(item.itemID)")
-                }
-                if item.advertises(.promote), queue.supports(.promote) {
-                    Button(L10nKey.queuePromote.key) {
-                        Task { await queue.promote(item.itemID) }
+                    if item.actions.contains(.edit) {
+                        Button {
+                            editingItem = item
+                            editText = item.text
+                        } label: {
+                            Image(systemName: "pencil")
+                        }
+                        .accessibilityIdentifier("queue.edit.\(item.itemId)")
                     }
-                    .accessibilityIdentifier("queue.promote.\(item.itemID)")
+                    if item.actions.contains(.remove) {
+                        Button(role: .destructive) {
+                            Task { await bridge.performQueueAction(itemId: item.itemId, action: .remove) }
+                        } label: {
+                            Image(systemName: "trash")
+                        }
+                        .accessibilityIdentifier("queue.remove.\(item.itemId)")
+                    }
                 }
-            } label: {
-                Image(systemName: "ellipsis.circle")
+                .padding(.horizontal, 10)
+                .padding(.vertical, 6)
+                .background(Color(.secondarySystemBackground), in: RoundedRectangle(cornerRadius: 8))
+                .accessibilityIdentifier("queue.item.\(item.itemId)")
             }
-            .buttonStyle(.borderless)
-            .disabled(queue.isMutating)
-            .accessibilityIdentifier("queue.actions.\(item.itemID)")
-            .accessibilityLabel(L10nKey.queueTitle.key)
         }
-    }
-
-    @ViewBuilder
-    private var mutationStatus: some View {
-        if let status = queue.lastMutationStatus {
-            Label(
-                L10nKey.queueMutationKey(for: status).key,
-                systemImage: "arrow.triangle.2.circlepath"
-            )
-            .font(.caption2)
-            .foregroundStyle(.secondary)
-            .accessibilityIdentifier("queue.mutation.status")
-        }
-        if let error = queue.mutationErrorKey {
-            Text(error.key)
-                .font(.caption2)
-                .foregroundStyle(.red)
-                .accessibilityIdentifier("queue.mutation.error")
-        }
-    }
-
-    private var editSection: some View {
-        VStack(alignment: .leading, spacing: 6) {
-            if queue.editWarningVisible {
-                Label(L10nKey.queueEditWarning.key, systemImage: "exclamationmark.triangle")
-                    .font(.caption2)
-                    .foregroundStyle(.secondary)
-                    .accessibilityIdentifier("queue.edit.warning")
-            }
-            TextField(
-                L10nKey.queueEditPlaceholder.key,
-                text: Binding(
-                    get: { queue.editText },
-                    set: { queue.editText = $0 }
-                ),
-                axis: .vertical
-            )
-            .lineLimit(1...5)
-            .textFieldStyle(.roundedBorder)
-            .accessibilityIdentifier("queue.edit.field")
-            HStack(spacing: 8) {
-                Button(L10nKey.queueSaveEdit.key) {
-                    Task { await queue.submitEdit() }
+        .sheet(item: $editingItem) { item in
+            NavigationStack {
+                Form {
+                    TextEditor(text: $editText)
+                        .frame(minHeight: 120)
                 }
-                .buttonStyle(.borderedProminent)
-                .disabled(queue.isMutating)
-                .accessibilityIdentifier("queue.edit.save")
-                Button(L10nKey.queueCancelEdit.key) {
-                    queue.cancelEdit()
+                .navigationTitle(L10nKey.queueEdit.string)
+                .toolbar {
+                    ToolbarItem(placement: .cancellationAction) {
+                        Button(L10n.commonCancel.key) { editingItem = nil }
+                    }
+                    ToolbarItem(placement: .confirmationAction) {
+                        Button(L10nKey.queueSaveEdit.key) {
+                            let updated = editText
+                            editingItem = nil
+                            Task {
+                                await bridge.performQueueAction(
+                                    itemId: item.itemId,
+                                    action: .edit,
+                                    text: updated
+                                )
+                            }
+                        }
+                    }
                 }
-                .buttonStyle(.bordered)
-                .accessibilityIdentifier("queue.edit.cancel")
-            }
-            if let error = queue.editErrorKey {
-                Text(error.key)
-                    .font(.caption2)
-                    .foregroundStyle(.red)
-                    .accessibilityIdentifier("queue.edit.error")
             }
         }
-        .padding(8)
-        .background(Color(.secondarySystemBackground), in: RoundedRectangle(cornerRadius: 10))
     }
 }

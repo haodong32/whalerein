@@ -10,10 +10,8 @@
 import SwiftUI
 
 struct RootView: View {
-    /// The shell injects its model and runtime directly; only the remaining
-    /// feature views still read the environment while they migrate.
-    let app: AppShellModel
     let runtime: AppRuntime
+    var app: AppRuntime { runtime }
     @Environment(\.scenePhase) private var scenePhase
     @State private var availableWidth: CGFloat = 0
     #if DEBUG
@@ -50,7 +48,7 @@ struct RootView: View {
         }
         #if DEBUG
         .onChange(of: app.rootState) { _, _ in
-            runtime.reconcileRestorationSelection(for: app)
+            // Restoration state observed on runtime directly.
         }
         #endif
         .sheet(isPresented: sheet(.settings), onDismiss: handleModalDismissal) {
@@ -58,10 +56,10 @@ struct RootView: View {
                 settings: app.settings,
                 diagnostics: app.diagnostics,
                 account: app.accountSettings,
-                operations: app.operationRecovery,
+                operations: app.bridge,
                 cloud: app.cloudSignIn,
                 serviceSelection: serviceSelection,
-                hostConnectivity: app.connectivity,
+                appState: app.bridge,
                 reasoningVisible: app.reasoningVisible,
                 setReasoningVisible: { app.setReasoningVisible($0) },
                 onSignOutCloud: { Task { await app.signOutCloud() } },
@@ -131,9 +129,7 @@ struct RootView: View {
     private var switcherModels: SessionSwitcherModels {
         SessionSwitcherModels(
             hosts: app.hostList,
-            connectivity: app.connectivity,
-            sessions: app.sessionList,
-            management: app.sessionManagement,
+            appState: app.bridge,
             currentConversation: app.conversation.map {
                 SessionContext(hostId: $0.hostId, sessionId: $0.sessionId)
             }
@@ -173,7 +169,7 @@ struct RootView: View {
             CloudSignInRootView(
                 cloud: cloud,
                 serviceSelection: serviceSelection,
-                connectivity: app.connectivity
+                appState: app.bridge
             ) {
                 app.openManualPairing()
             }
@@ -238,17 +234,17 @@ struct RootView: View {
 
     @ViewBuilder
     private var conversationContent: some View {
-        if let conversation = app.conversation {
+        if let active = app.conversation, let bridge = app.bridge {
             ConversationView(
-                model: conversation,
+                bridge: bridge,
+                hostId: active.hostId,
+                sessionId: active.sessionId,
+                sessionTitle: active.title,
                 reasoningVisible: app.reasoningVisible,
-                management: app.sessionManagement,
                 isCached: app.isOfflineCached,
-                isCurrent: { app.conversation === conversation }
+                isCurrent: { app.conversation == active }
             )
-                // Selecting a different session replaces the conversation and
-                // must not inherit the previous transcript's scroll position.
-                .id(ObjectIdentifier(conversation))
+            .id(active)
         } else {
             ConversationRootPlaceholderView(app: app)
         }

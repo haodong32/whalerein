@@ -5,10 +5,8 @@ import Foundation
 
 struct SessionSwitcherModels {
     let hosts: HostListModel
-    /// Authoritative Host status shared with the conversation chrome.
-    let connectivity: HostConnectivityModel
-    let sessions: SessionListModel
-    let management: SessionManagementModel
+    /// Authoritative Host status and session list snapshot from Core.
+    let appState: AppStateBridge?
     /// The conversation currently on screen, if any.
     let currentConversation: SessionContext?
 }

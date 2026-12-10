@@ -89,7 +89,7 @@ final class AccountSettingsModel {
         }
     }
 
-    private let service: any SessionService
+    private let bridge: AppStateBridge?
     private let statusService: (any InstanceStatusService)?
     private let cloud: (any CloudAccountService)?
     private var currentSessionId: String?
@@ -98,10 +98,10 @@ final class AccountSettingsModel {
     /// revocation or any account-wide revocation).
     var onSignedOut: (() -> Void)?
 
-    init(service: any SessionService) {
-        self.service = service
-        self.statusService = service as? any InstanceStatusService
-        self.cloud = service as? any CloudAccountService
+    init(bridge: AppStateBridge?) {
+        self.bridge = bridge
+        self.statusService = bridge
+        self.cloud = bridge
     }
 
     var isCloud: Bool { status?.service == .cloud }
@@ -149,21 +149,7 @@ final class AccountSettingsModel {
             hosts = []
             return
         }
-        if let fallback = service as? any SessionInventoryFallback {
-            do {
-                hosts = try await fallback.hosts()
-                state = AccountReduce.reduce(state, .defaultHostSucceeded)
-            } catch {
-                hosts = []
-                let code = (error as? SessionServiceError)?.code ?? .internalError
-                if code != .notPaired {
-                    state = AccountReduce.reduce(state, .defaultHostFailed(code))
-                }
-            }
-            return
-        }
-        guard let bridge = (service as? any AppStateProviding)?
-            .appStateBridge(hostId: "", sessionId: "") else {
+        guard let bridge else {
             hosts = []
             state = AccountReduce.reduce(state, .defaultHostFailed(.integrationUnavailable))
             return

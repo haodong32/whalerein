@@ -150,12 +150,9 @@ struct MarkdownTableTests {
     @Test("a 320-message transcript parses each body at most once across renders")
     func transcriptCache() {
         MarkdownParser.resetCacheForTesting()
-        let messages = FixtureCatalog.conversation(
-            sessionId: "s-001",
-            hostId: "studio-mac",
-            now: Date(timeIntervalSince1970: 1_800_000_000)
-        )
-        let bodies = messages.flatMap { $0.blocks.map(\.text) }
+        let bodies = (0..<320).map { index in
+            "Message \(index): **status** `ok` with [link](https://example.com/\(index % 40))"
+        }
 
         for body in bodies {
             _ = MarkdownParser.cached(body)

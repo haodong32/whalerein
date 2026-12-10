@@ -71,7 +71,8 @@ final class DiagnosticsModel {
         capture != nil && state.isLoaded && state.share.allowsNewShare
     }
 
-    private let service: any SessionService
+    private let bridge: AppStateBridge?
+    private let appVersion: String
     private let fileManager: FileManager
     /// App-owned staging directory for the protected temporary copy.
     private let stagingDirectory: URL
@@ -79,11 +80,13 @@ final class DiagnosticsModel {
     private static let fileNamePrefix = "WhaleRein-diagnostics-"
 
     init(
-        service: any SessionService,
+        bridge: AppStateBridge?,
+        appVersion: String = "0.1.0",
         stagingDirectory: URL? = nil,
         fileManager: FileManager = .default
     ) {
-        self.service = service
+        self.bridge = bridge
+        self.appVersion = appVersion
         self.fileManager = fileManager
         self.stagingDirectory = stagingDirectory
             ?? fileManager.temporaryDirectory
@@ -117,7 +120,8 @@ final class DiagnosticsModel {
         summary = .empty
         localHosts = [:]
         do {
-            let fresh = try await service.diagnosticsCapture(refresh: refresh)
+            guard let bridge else { throw SessionServiceError(.integrationUnavailable) }
+            let fresh = try await bridge.diagnosticsCapture(refresh: refresh, appVersion: appVersion)
             guard generation == state.captureGeneration else { return }
             let parsed = DiagnosticsSummaryParser.parse(fresh.text)
             capture = fresh
@@ -126,7 +130,7 @@ final class DiagnosticsModel {
             // separately and never delays or alters the captured bytes.
             state = DiagnosticsReduce.reduce(state, .loadSucceeded)
             let decoration = await Self.uniqueLocalHosts(
-                await service.diagnosticsLocalHosts(for: fresh),
+                await bridge.diagnosticsLocalHosts(for: fresh),
                 for: parsed.hosts.map(\.label)
             )
             guard generation == state.captureGeneration else { return }

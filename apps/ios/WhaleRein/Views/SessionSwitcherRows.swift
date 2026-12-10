@@ -122,7 +122,7 @@ extension SessionSwitcherModels {
     /// first online Host, then the first Host.
     var currentHost: HostSummary? {
         hosts.hosts.first { $0.hostId == hosts.selectedHostId }
-            ?? hosts.hosts.first { connectivity.status(for: $0.hostId, fallbackOnline: $0.online).isOnline }
+            ?? hosts.hosts.first { (appState?.hostStatus(for: $0.hostId, fallbackOnline: $0.online) ?? ($0.online ? .connected : .offline)).isOnline }
             ?? hosts.hosts.first
     }
 }

@@ -1,0 +1,379 @@
+// Shell lifecycle, navigation, switcher, pairing, and instance switching actions
+// on AppRuntime.
+
+import Foundation
+import WhaleReinMobile
+
+@MainActor
+extension AppRuntime {
+    func start() async {
+        let generation = activationGeneration
+        await launchRestore()
+        guard generation == activationGeneration else { return }
+        applyScenarioEntry()
+        if let launchInterval {
+            AppSignposts.endLaunch(launchInterval)
+            self.launchInterval = nil
+        }
+        appLog.log(.info, .runtime, "app.launched")
+    }
+
+    private func applyScenarioEntry() {
+        switch environment.scenario.entry {
+        case .settings: router.present(.settings)
+        case .diagnostics: router.present(.diagnostics)
+        case .sessionSwitcher: router.present(.sessionSwitcher)
+        case .conversation, .invitation, .cloudSignIn, .serviceSelection: break
+        }
+    }
+
+    func launchRestore() async {
+        let generation = activationGeneration
+        if let cloud = cloudSignIn {
+            await cloud.restore()
+            guard generation == activationGeneration else { return }
+        }
+        if !isPaired, let bridge {
+            try? await bridge.dispatch(.refreshShell)
+            bridge.refresh(.shell)
+            if let firstHost = bridge.shell?.hosts.first {
+                isPaired = true
+                preferences.update {
+                    $0.paired = true
+                    $0.lastHostId = firstHost.hostId
+                }
+            }
+        }
+        if isPaired {
+            await bootstrapConversation()
+        }
+    }
+
+    func bootstrapConversation() async {
+        guard isPaired, conversation == nil, !didBootstrap, !isBootstrapping else { return }
+        let generation = activationGeneration
+        isBootstrapping = true
+        rootState = .restoring
+        defer { isBootstrapping = false }
+
+        await hostList.load()
+        guard generation == activationGeneration, isPaired else { return }
+
+        if case .failed(let code) = hostList.loadState {
+            if code == .revoked {
+                enterRevoked()
+            } else {
+                rootState = .failed(code)
+            }
+            return
+        }
+
+        let hosts = hostList.hosts
+        guard !hosts.isEmpty else {
+            rootState = .empty(.noHosts)
+            return
+        }
+
+        bridge?.startHostMonitor(hostIds: hosts.map(\.hostId))
+        let host = hosts.first(where: { $0.hostId == selectedHostId })
+            ?? hosts.first(where: { $0.online })
+            ?? hosts[0]
+        if let version = ProtocolCompatibility.incompatibility(for: host.protocolVersion) {
+            selectedHostId = host.hostId
+            rootState = .incompatible(hostId: host.hostId, version: version)
+            return
+        }
+        selectedHostId = host.hostId
+        hostList.select(host.hostId)
+
+        await bridge?.loadSessions(hostId: host.hostId)
+        guard generation == activationGeneration, isPaired else { return }
+        if bridge?.sessionList?.status == .failed,
+           let error = bridge?.sessionList?.error {
+            let code = AppStateBridge.appErrorCode(error.code)
+            if code == .revoked { enterRevoked() } else { rootState = .failed(code) }
+            return
+        }
+
+        let sessions = bridge?.visibleSessions ?? []
+        guard !sessions.isEmpty else {
+            rootState = .empty(.noSessions)
+            return
+        }
+        let session = sessions.first(where: { $0.sessionId == preferences.value.lastSessionId }) ?? sessions[0]
+        didBootstrap = true
+        openConversation(hostId: host.hostId, session: session)
+    }
+
+    func retryLaunch() async {
+        didBootstrap = false
+        await bootstrapConversation()
+    }
+
+    func openConversation(hostId: String, session: SessionSummary) {
+        bridge?.closeConversation()
+        bridge?.dataDirectory = activeInstance?.dataDirectory ?? dataDirectory
+        conversation = ActiveConversation(
+            hostId: hostId,
+            sessionId: session.sessionId,
+            title: session.title
+        )
+        selectedHostId = hostId
+        hostList.select(hostId)
+        preferences.update {
+            $0.paired = true
+            $0.lastHostId = hostId
+            $0.lastSessionId = session.sessionId
+            $0.lastSessionTitle = session.title
+        }
+        isOfflineCached = (bridge?.sessionList?.showingCached ?? false) && bridge?.sessionHostId == hostId
+        dismissSheet()
+        rootState = .ready
+    }
+
+    func refreshSwitcher() async {
+        await hostList.load()
+        guard let hostId = selectedHostId ?? hostList.hosts.first?.hostId else { return }
+        selectedHostId = hostId
+        hostList.select(hostId)
+        await bridge?.loadSessions(hostId: hostId)
+        isOfflineCached = (bridge?.sessionList?.showingCached ?? false) && bridge?.sessionHostId == conversation?.hostId
+    }
+
+    func selectHostInSwitcher(_ hostId: String) async {
+        guard isPaired, hostList.hosts.contains(where: { $0.hostId == hostId }) else { return }
+        selectedHostId = hostId
+        hostList.select(hostId)
+        await bridge?.loadSessions(hostId: hostId)
+    }
+
+    func selectSessionInSwitcher(_ session: SessionSummary) {
+        guard let hostId = selectedHostId ?? bridge?.sessionHostId, !hostId.isEmpty else { return }
+        openConversation(hostId: hostId, session: session)
+    }
+
+    func finishPairing(hostId: String) {
+        bridge?.closeConversation()
+        conversation = nil
+        isPaired = true
+        isRevoked = false
+        prefersInvitationAfterDeviceReset = false
+        selectedHostId = hostId
+        didBootstrap = false
+        preferences.update {
+            $0.paired = true
+            $0.lastHostId = hostId
+        }
+        dismissSheet()
+        Task { await bootstrapConversation() }
+    }
+
+    func deviceDidReset() {
+        bridge?.closeConversation()
+        bridge?.stopHostMonitor()
+        conversation = nil
+        hostList.reset()
+        isPaired = false
+        isRevoked = false
+        prefersInvitationAfterDeviceReset = true
+        didBootstrap = false
+        rootState = .restoring
+        dismissSheet()
+    }
+
+    func enterRevoked() {
+        bridge?.closeConversation()
+        bridge?.stopHostMonitor()
+        conversation = nil
+        isRevoked = true
+        dismissSheet()
+    }
+
+    func beginRepairAfterRevocation() {
+        isRevoked = false
+        isPaired = false
+        prefersInvitationAfterDeviceReset = true
+        dismissSheet()
+    }
+
+    func forgetAfterRevocation() async {
+        try? await bridge?.forgetDevice()
+        deviceDidReset()
+    }
+
+    @discardableResult
+    func setReasoningVisible(_ visible: Bool) -> AppErrorCode? {
+        reasoningVisible = visible
+        if let config = environment.configuration {
+            do {
+                _ = try config.setReasoningVisible(visible)
+            } catch {
+                return error.appErrorCode
+            }
+        }
+        return nil
+    }
+
+    func signOutCloud() async {
+        await cloudSignIn?.signOut()
+    }
+
+    func openManualPairing() {
+        router.present(.invitation)
+    }
+
+    func dismissInvitationSheet() {
+        router.dismiss()
+    }
+
+    func showSettings() {
+        router.present(.settings)
+    }
+
+    func openSettings() {
+        router.present(.settings)
+    }
+
+    func showSessionSwitcher() {
+        router.present(.sessionSwitcher)
+    }
+
+    func openSessionSwitcher() {
+        router.present(.sessionSwitcher)
+    }
+
+    func dismissSheet() {
+        router.dismiss()
+    }
+
+    @discardableResult
+    func scenePhaseDidChange(_ phase: AppScenePhase) -> Task<Void, Never> {
+        scenePhase = phase
+        switch phase {
+        case .inactive, .background:
+            isPrivacyShieldVisible = true
+        case .active:
+            isPrivacyShieldVisible = false
+        }
+        return Task { [weak self] in
+            guard let self else { return }
+            if phase == .background {
+                await self.appLog.flushPending()
+                self.bridge?.closeConversation()
+                self.bridge?.stopHostMonitor()
+            } else if phase == .active, let active = self.conversation, let bridge = self.bridge {
+                await bridge.openConversation(
+                    hostId: active.hostId,
+                    sessionId: active.sessionId,
+                    title: active.title
+                )
+            }
+        }
+    }
+
+    func handleScenePhase(_ phase: AppScenePhase) async {
+        await scenePhaseDidChange(phase).value
+    }
+
+    func handleOpenURL(_ url: URL) async {
+        pairing.invitationText = url.absoluteString
+        if !isPaired {
+            router.present(.invitation)
+        }
+    }
+
+    func switchInstance(id: String) async -> AppErrorCode? {
+        guard !isSwitchingInstance,
+              let config = environment.configuration,
+              let target = config.instances.first(where: { $0.id == id }) else {
+            return .unavailable
+        }
+        isSwitchingInstance = true
+        defer { isSwitchingInstance = false }
+        do {
+            let newBridge = try await environment.makeBridge(for: target)
+            _ = try config.activate(id: id)
+            bridge?.closeConversation()
+            bridge?.stopHostMonitor()
+            activationGeneration &+= 1
+            bridge = newBridge
+            activeInstance = target
+            dataDirectory = target.dataDirectory
+            preferences = environment.makePreferences(instanceId: target.id, fallback: target.id)
+            conversation = nil
+            didBootstrap = false
+            isPaired = preferences.value.paired
+            isRevoked = false
+            hostList = HostListModel(bridge: newBridge, preferences: preferences)
+            pairing = PairingModel(bridge: newBridge)
+            diagnostics = DiagnosticsModel(
+                bridge: newBridge,
+                appVersion: environment.appVersion,
+                stagingDirectory: target.dataDirectory.appendingPathComponent("diagnostics", isDirectory: true)
+            )
+            settings = SettingsModel(
+                bridge: newBridge,
+                appVersion: environment.appVersion,
+                preferences: preferences,
+                dataDirectory: target.dataDirectory,
+                isStaging: options.staging || target.environment == .staging,
+                isFixtureBacked: environment.usesFixtures,
+                onDeviceReset: {},
+                appLog: appLog
+            )
+            accountSettings = AccountSettingsModel(bridge: newBridge)
+            cloudSignIn = target.service == .cloud
+                ? CloudSignInModel(
+                    service: newBridge,
+                    fence: CloudSignInFence(instanceId: target.id, activationGeneration: activationGeneration),
+                    fenceIsCurrent: { true }
+                )
+                : nil
+            installCallbacks()
+            await launchRestore()
+            return nil
+        } catch {
+            return error.appErrorCode
+        }
+    }
+
+    #if DEBUG
+    @discardableResult
+    func apply(_ scenario: Scenario) async -> Bool {
+        guard let newBridge = AppComposition.makeScenarioBridge(for: scenario) else {
+            scenarioTransitionFailed = true
+            return false
+        }
+        bridge?.closeConversation()
+        bridge?.stopHostMonitor()
+        activationGeneration &+= 1
+        bridge = newBridge
+        conversation = nil
+        didBootstrap = false
+        isPaired = scenario.fixture.initiallyPaired
+        isRevoked = false
+        hostList = HostListModel(bridge: newBridge, preferences: preferences)
+        pairing = PairingModel(bridge: newBridge)
+        diagnostics = DiagnosticsModel(
+            bridge: newBridge,
+            appVersion: environment.appVersion,
+            stagingDirectory: dataDirectory.appendingPathComponent("diagnostics", isDirectory: true)
+        )
+        accountSettings = AccountSettingsModel(bridge: newBridge)
+        installCallbacks()
+        await start()
+        return true
+    }
+
+    func exitFixture(openDeveloperTools: Bool = false) async {
+        await apply(.normal)
+        if openDeveloperTools {
+            router.showsDeveloperTools = true
+        }
+    }
+
+    func resetCurrentFixture() async {
+        await apply(environment.scenario)
+    }
+    #endif
+}

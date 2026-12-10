@@ -13,14 +13,14 @@ private struct ConversationFixturePreview: View {
     let scenarioID: String
 
     var body: some View {
-        if let scenario = ScenarioCatalog.scenario(id: scenarioID) {
-            let directory = ScenarioBuilder.temporaryDirectory()
-            let service = ScenarioBuilder.service(for: scenario, directory: directory)
+        if let bridge = try? AppStateBridge.scenario("conversation.idle-ready") {
             NavigationStack {
                 ConversationView(
-                    model: ScenarioBuilder.conversationModel(for: scenario, directory: directory),
+                    bridge: bridge,
+                    hostId: "studio-mac",
+                    sessionId: "s-001",
+                    sessionTitle: "Release checklist",
                     reasoningVisible: false,
-                    management: SessionManagementModel(service: service),
                     isCached: false,
                     isCurrent: { true }
                 )
@@ -30,63 +30,38 @@ private struct ConversationFixturePreview: View {
 }
 
 #Preview("Approval request") {
-    if let scenario = ScenarioCatalog.scenario(id: "approvals.current") {
-        let directory = ScenarioBuilder.temporaryDirectory()
-        NavigationStack {
-            ConversationView(
-                model: ScenarioBuilder.conversationModel(for: scenario, directory: directory),
-                reasoningVisible: false,
-                isCached: false,
-                isCurrent: { true }
-            )
-        }
-    }
+    ConversationFixturePreview(scenarioID: "approvals.current")
 }
 
 #Preview("Conversation") {
-    if let scenario = ScenarioCatalog.scenario(id: "conversation.baseline") {
-        let directory = ScenarioBuilder.temporaryDirectory()
-        NavigationStack {
-            ConversationView(
-                model: ScenarioBuilder.conversationModel(for: scenario, directory: directory),
-                reasoningVisible: false,
-                isCached: false,
-                isCurrent: { true }
-            )
-        }
-    }
+    ConversationFixturePreview(scenarioID: "conversation.baseline")
 }
 
 #Preview("Session management") {
-    if let scenario = ScenarioCatalog.scenario(id: "sessions.compact") {
-        let directory = ScenarioBuilder.temporaryDirectory()
-        let service = ScenarioBuilder.service(for: scenario, directory: directory)
-        let preferences = PreferencesStore(directory: directory)
-        let hosts = HostListModel(service: service, preferences: preferences)
-        let sessions = SessionListModel(service: service, preferences: preferences)
-        SessionSwitcherView(
-            models: SessionSwitcherModels(
-                hosts: hosts,
-                connectivity: HostConnectivityModel(),
-                sessions: sessions,
-                management: SessionManagementModel(service: service),
-                currentConversation: SessionContext(hostId: "studio-mac", sessionId: "s-001")
-            ),
-            actions: SessionSwitcherActions(
-                refresh: {
-                    await hosts.load()
-                    hosts.select("studio-mac")
-                    await sessions.load(hostId: "studio-mac")
-                },
-                selectHost: { hostId in
-                    hosts.select(hostId)
-                    await sessions.load(hostId: hostId)
-                },
-                selectSession: { _ in },
-                openConversation: { _, _ in },
-                close: {}
-            )
+    let directory = ScenarioBuilder.temporaryDirectory()
+    let preferences = PreferencesStore(directory: directory)
+    let appState = try? AppStateBridge.scenario("sessions.multi-workspace")
+    let hosts = HostListModel(bridge: appState, preferences: preferences)
+    SessionSwitcherView(
+        models: SessionSwitcherModels(
+            hosts: hosts,
+            appState: appState,
+            currentConversation: SessionContext(hostId: "studio-mac", sessionId: "s-001")
+        ),
+        actions: SessionSwitcherActions(
+            refresh: {
+                await hosts.load()
+                hosts.select("studio-mac")
+                await appState?.loadSessions(hostId: "studio-mac")
+            },
+            selectHost: { hostId in
+                hosts.select(hostId)
+                await appState?.loadSessions(hostId: hostId)
+            },
+            selectSession: { _ in },
+            openConversation: { _, _ in },
+            close: {}
         )
-    }
+    )
 }
 #endif

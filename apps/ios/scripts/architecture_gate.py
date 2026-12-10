@@ -179,6 +179,8 @@ THIN_SHELL_FORBIDDEN_NAMES = {
 THIN_SHELL_FORBIDDEN_PREFIXES = (
     "ConversationModel",
     "LiveSessionService",
+    "AppShellModel",
+    "FixtureSessionService",
 )
 THIN_SHELL_POLICY_RE = re.compile(
     r"\b("
@@ -198,7 +200,7 @@ def is_thin_shell_forbidden_layer(path: str) -> bool:
     """Whether one legacy layer file must disappear after the cutover."""
     if path.startswith("Features/"):
         return True
-    if not path.startswith(("Domain/", "Presentation/")):
+    if not path.startswith(("Domain/", "Presentation/", "Bridge/", "Fixtures/")):
         return False
     name = path.rsplit("/", 1)[-1]
     if name in THIN_SHELL_FORBIDDEN_NAMES:

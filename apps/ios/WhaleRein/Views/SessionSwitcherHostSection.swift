@@ -8,7 +8,7 @@ struct SessionSwitcherCreateButton: View {
 
     @ViewBuilder
     var body: some View {
-        if let host = models.currentHost, models.management.canCreate(hostId: host.hostId) {
+        if let host = models.currentHost, models.appState?.canCreateSession(hostId: host.hostId) == true {
             Button {
                 managementSheet = .create(hostId: host.hostId)
             } label: {
@@ -70,16 +70,16 @@ struct SessionSwitcherHostSection: View {
 
     @ViewBuilder
     private var agentSelection: some View {
-        if models.sessions.hostId == models.currentHost?.hostId {
-            let agents = models.sessions.agentChoices
+        if let bridge = models.appState, bridge.sessionHostId == models.currentHost?.hostId {
+            let agents = bridge.sessionAgents
             if agents.count > 1 {
                 Picker(L10nKey.sessionsCreateAgent.key, selection: Binding(
-                    get: { models.sessions.selectedAgentId },
-                    set: { models.sessions.selectedAgentId = $0 }
+                    get: { bridge.selectedAgentId },
+                    set: { bridge.selectedAgentId = $0 }
                 )) {
                     Text(L10nKey.sessionsAllAgents.key).tag(nil as String?)
                     ForEach(agents) { agent in
-                        Text(verbatim: agent.name).tag(Optional(agent.id))
+                        Text(verbatim: agent.name).tag(Optional(agent.agentId))
                     }
                 }
                 .accessibilityIdentifier("sessions.agentPicker")
@@ -138,7 +138,8 @@ struct SessionSwitcherHostSection: View {
     /// One authoritative status: the Host connection once a snapshot exists,
     /// then the discovery presence hint only before the first snapshot.
     private func hostStatus(_ host: HostSummary) -> HostConnectionStatus {
-        models.connectivity.status(for: host.hostId, fallbackOnline: host.online)
+        models.appState?.hostStatus(for: host.hostId, fallbackOnline: host.online)
+            ?? (host.online ? .connected : .offline)
     }
 
     private var currentHostSymbol: String {

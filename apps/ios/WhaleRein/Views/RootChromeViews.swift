@@ -31,7 +31,7 @@ struct PrivacyShieldView: View {
 /// Blocking state after a remote revocation. Pairing and forgetting both leave
 /// this screen and clear navigation; neither requires finding Settings first.
 struct RevokedDeviceView: View {
-    let app: AppShellModel
+    let app: AppRuntime
     @State private var isForgetting = false
 
     var body: some View {
@@ -84,7 +84,7 @@ struct RevokedDeviceView: View {
 }
 
 struct ConversationRootPlaceholderView: View {
-    let app: AppShellModel
+    let app: AppRuntime
 
     var body: some View {
         Group {
