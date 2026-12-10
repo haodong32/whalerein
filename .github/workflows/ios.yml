@@ -285,7 +285,7 @@ jobs:
       - name: Check out source
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Enforce client architecture boundaries
-        run: python3 apps/ios/scripts/architecture_gate.py
+        run: python3 apps/ios/scripts/architecture_gate.py --thin-shell
 
   gate:
     name: iOS gate
