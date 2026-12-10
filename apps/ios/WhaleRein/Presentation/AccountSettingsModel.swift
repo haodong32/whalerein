@@ -60,7 +60,7 @@ final class AccountSettingsModel {
     /// One business state; the legacy names below are read-only projections.
     private(set) var state = AccountState()
 
-    private(set) var hosts: [HostSummary] = []
+    private(set) var hosts: [HostRow] = []
 
     var status: InstanceStatus? { state.status.value }
     var statusState: LoadState { Self.legacy(state.status) }
@@ -156,7 +156,7 @@ final class AccountSettingsModel {
         }
         do {
             try await bridge.dispatch(.refreshShell)
-            hosts = (bridge.shell?.hosts ?? []).map(HostListModel.summary)
+            hosts = bridge.shell?.hosts ?? []
             state = AccountReduce.reduce(state, .defaultHostSucceeded)
         } catch {
             hosts = []

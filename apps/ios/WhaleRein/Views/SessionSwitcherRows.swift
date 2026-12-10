@@ -1,6 +1,7 @@
 // Switcher list styling, session rows and activity text.
 
 import SwiftUI
+import WhaleReinMobile
 
 struct SwitcherListStyle: ViewModifier {
     let style: SessionSwitcherStyle
@@ -120,9 +121,10 @@ struct SessionActivityText: View {
 extension SessionSwitcherModels {
     /// The Host the session list belongs to: the remembered one, then the
     /// first online Host, then the first Host.
-    var currentHost: HostSummary? {
-        hosts.hosts.first { $0.hostId == hosts.selectedHostId }
-            ?? hosts.hosts.first { (appState?.hostStatus(for: $0.hostId, fallbackOnline: $0.online) ?? ($0.online ? .connected : .offline)).isOnline }
-            ?? hosts.hosts.first
+    var currentHost: HostRow? {
+        let hosts = appState?.hosts ?? []
+        return hosts.first { $0.hostId == appState?.selectedHostId }
+            ?? hosts.first { (appState?.hostStatus(for: $0.hostId, fallbackOnline: $0.online) ?? ($0.online ? .connected : .offline)).isOnline }
+            ?? hosts.first
     }
 }

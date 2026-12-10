@@ -56,19 +56,21 @@ extension AppRuntime {
         rootState = .restoring
         defer { isBootstrapping = false }
 
-        await hostList.load()
+        await bridge?.loadHosts()
         guard generation == activationGeneration, isPaired else { return }
 
-        if case .failed(let code) = hostList.loadState {
+        if bridge?.hostsLoadStatus == .failed, let code = bridge?.hostsLoadError {
             if code == .revoked {
                 enterRevoked()
+            } else if code == .protocolVersionIncompatible {
+                rootState = .upgradeRequired(code)
             } else {
                 rootState = .failed(code)
             }
             return
         }
 
-        let hosts = hostList.hosts
+        let hosts = bridge?.hosts ?? []
         guard !hosts.isEmpty else {
             rootState = .empty(.noHosts)
             return
@@ -78,20 +80,21 @@ extension AppRuntime {
         let host = hosts.first(where: { $0.hostId == selectedHostId })
             ?? hosts.first(where: { $0.online })
             ?? hosts[0]
-        if let version = ProtocolCompatibility.incompatibility(for: host.protocolVersion) {
-            selectedHostId = host.hostId
-            rootState = .incompatible(hostId: host.hostId, version: version)
-            return
-        }
         selectedHostId = host.hostId
-        hostList.select(host.hostId)
+        bridge?.selectHost(host.hostId)
 
         await bridge?.loadSessions(hostId: host.hostId)
         guard generation == activationGeneration, isPaired else { return }
         if bridge?.sessionList?.status == .failed,
            let error = bridge?.sessionList?.error {
             let code = AppStateBridge.appErrorCode(error.code)
-            if code == .revoked { enterRevoked() } else { rootState = .failed(code) }
+            if code == .revoked {
+                enterRevoked()
+            } else if code == .protocolVersionIncompatible {
+                rootState = .upgradeRequired(code)
+            } else {
+                rootState = .failed(code)
+            }
             return
         }
 
@@ -119,7 +122,7 @@ extension AppRuntime {
             title: session.title
         )
         selectedHostId = hostId
-        hostList.select(hostId)
+        bridge?.selectHost(hostId)
         preferences.update {
             $0.paired = true
             $0.lastHostId = hostId
@@ -132,18 +135,19 @@ extension AppRuntime {
     }
 
     func refreshSwitcher() async {
-        await hostList.load()
-        guard let hostId = selectedHostId ?? hostList.hosts.first?.hostId else { return }
+        await bridge?.loadHosts()
+        guard let hostId = selectedHostId ?? bridge?.hosts.first?.hostId else { return }
         selectedHostId = hostId
-        hostList.select(hostId)
+        bridge?.selectHost(hostId)
         await bridge?.loadSessions(hostId: hostId)
         isOfflineCached = (bridge?.sessionList?.showingCached ?? false) && bridge?.sessionHostId == conversation?.hostId
     }
 
     func selectHostInSwitcher(_ hostId: String) async {
-        guard isPaired, hostList.hosts.contains(where: { $0.hostId == hostId }) else { return }
+        guard isPaired, (bridge?.hosts ?? []).contains(where: { $0.hostId == hostId }) else { return }
         selectedHostId = hostId
-        hostList.select(hostId)
+        bridge?.selectHost(hostId)
+        preferences.update { $0.lastHostId = hostId }
         await bridge?.loadSessions(hostId: hostId)
     }
 
@@ -172,7 +176,7 @@ extension AppRuntime {
         bridge?.closeConversation()
         bridge?.stopHostMonitor()
         conversation = nil
-        hostList.reset()
+        bridge?.selectedHostId = nil
         isPaired = false
         isRevoked = false
         prefersInvitationAfterDeviceReset = true
@@ -276,9 +280,66 @@ extension AppRuntime {
     }
 
     func handleOpenURL(_ url: URL) async {
-        pairing.invitationText = url.absoluteString
+        await pairing.handleOpenURL(url)
         if !isPaired {
             router.present(.invitation)
+        }
+    }
+
+    // MARK: - Instance CA & Local configuration
+
+    func enableLocal(pem: String) async -> AppErrorCode? {
+        guard let config = environment.configuration else { return .configuration }
+        do {
+            _ = try config.enableLocal(pem: pem)
+            return await switchInstance(id: "cloud-local")
+        } catch {
+            return error.appErrorCode
+        }
+    }
+
+    func removeLocalCA() async -> AppErrorCode? {
+        guard let config = environment.configuration else { return .configuration }
+        do {
+            _ = try config.removeCloudCA(instanceID: "cloud-local")
+            if activeInstance?.id == "cloud-local" {
+                return await switchInstance(id: "cloud-local")
+            }
+            return nil
+        } catch {
+            return error.appErrorCode
+        }
+    }
+
+    func importStandaloneCA(_ pem: String) async -> AppErrorCode? {
+        guard let config = environment.configuration,
+              let standalone = config.instances.first(where: { $0.isStandalone }) else {
+            return .configuration
+        }
+        do {
+            _ = try config.importCA(instanceID: standalone.id, pem: pem)
+            if activeInstance?.id == standalone.id {
+                return await switchInstance(id: standalone.id)
+            }
+            return nil
+        } catch {
+            return error.appErrorCode
+        }
+    }
+
+    func removeStandaloneCA() async -> AppErrorCode? {
+        guard let config = environment.configuration,
+              let standalone = config.instances.first(where: { $0.isStandalone }) else {
+            return .configuration
+        }
+        do {
+            _ = try config.removeCA(instanceID: standalone.id)
+            if activeInstance?.id == standalone.id {
+                return await switchInstance(id: standalone.id)
+            }
+            return nil
+        } catch {
+            return error.appErrorCode
         }
     }
 
@@ -304,7 +365,7 @@ extension AppRuntime {
             didBootstrap = false
             isPaired = preferences.value.paired
             isRevoked = false
-            hostList = HostListModel(bridge: newBridge, preferences: preferences)
+            newBridge.selectedHostId = preferences.value.lastHostId
             pairing = PairingModel(bridge: newBridge)
             diagnostics = DiagnosticsModel(
                 bridge: newBridge,
@@ -352,7 +413,7 @@ extension AppRuntime {
         didBootstrap = false
         isPaired = scenario.fixture.initiallyPaired
         isRevoked = false
-        hostList = HostListModel(bridge: newBridge, preferences: preferences)
+        newBridge.selectedHostId = preferences.value.lastHostId
         pairing = PairingModel(bridge: newBridge)
         diagnostics = DiagnosticsModel(
             bridge: newBridge,

@@ -38,24 +38,20 @@ private struct ConversationFixturePreview: View {
 }
 
 #Preview("Session management") {
-    let directory = ScenarioBuilder.temporaryDirectory()
-    let preferences = PreferencesStore(directory: directory)
     let appState = try? AppStateBridge.scenario("sessions.multi-workspace")
-    let hosts = HostListModel(bridge: appState, preferences: preferences)
     SessionSwitcherView(
         models: SessionSwitcherModels(
-            hosts: hosts,
             appState: appState,
             currentConversation: SessionContext(hostId: "studio-mac", sessionId: "s-001")
         ),
         actions: SessionSwitcherActions(
             refresh: {
-                await hosts.load()
-                hosts.select("studio-mac")
+                await appState?.loadHosts()
+                appState?.selectHost("studio-mac")
                 await appState?.loadSessions(hostId: "studio-mac")
             },
             selectHost: { hostId in
-                hosts.select(hostId)
+                appState?.selectHost(hostId)
                 await appState?.loadSessions(hostId: hostId)
             },
             selectSession: { _ in },

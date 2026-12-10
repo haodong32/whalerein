@@ -13,27 +13,6 @@ enum AppScenePhase: Equatable, Sendable {
     case background
 }
 
-struct HostConnectionSnapshot: Equatable, Hashable, Sendable {
-    let hostId: String
-    let state: String
-    let code: String?
-    let sinceUnixMs: Int64?
-}
-
-struct HostSummary: Identifiable, Hashable, Codable, Sendable {
-    var id: String { hostId }
-    let hostId: String
-    let online: Bool
-    let fingerprint: String
-    let protocolVersion: String
-    let displayName: String?
-    let agentCount: UInt64?
-    let connectedClients: UInt64?
-    let summaryObservedAtUnixMs: Int64?
-    let summaryStale: Bool
-    let connectionState: String?
-}
-
 struct PairingPrompt: Identifiable, Hashable, Sendable {
     var id: String { hostId }
     let hostId: String
@@ -116,6 +95,33 @@ struct SessionServiceError: Error, Equatable, LocalizedError, Sendable {
 }
 
 // MARK: - UniFFI display extensions
+
+extension HostRow: @retroactive Identifiable {
+    public var id: String { hostId }
+}
+extension WorkspaceGroupView: @retroactive Identifiable {}
+extension AppSessionAgent: @retroactive Identifiable {
+    public var id: String { agentId }
+}
+extension TimelineItem: @retroactive Identifiable {
+    public var id: String { itemId }
+}
+extension TimelineBlock: @retroactive Identifiable {
+    public var id: String { blockId }
+}
+extension ApprovalItem: @retroactive Identifiable {
+    public var id: String { approvalId }
+}
+extension AppQuestionBatchView: @retroactive Identifiable {
+    public var id: String { batchId }
+}
+extension AppQuestionItemView: @retroactive Identifiable {}
+extension AppQuestionOptionView: @retroactive Identifiable {
+    public var id: String { label }
+}
+extension QueueItemView: @retroactive Identifiable {
+    public var id: String { itemId }
+}
 
 extension SessionRow: @retroactive Identifiable {
     public var id: String { sessionId }

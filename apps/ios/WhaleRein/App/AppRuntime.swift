@@ -39,7 +39,6 @@ final class AppRuntime {
     var dataDirectory: URL
     var appLog: AppLog
 
-    var hostList: HostListModel
     var pairing: PairingModel
     var diagnostics: DiagnosticsModel
     var settings: SettingsModel
@@ -95,9 +94,9 @@ final class AppRuntime {
         self.fileManager = fileManager
         self.isPaired = preferences.value.paired
         self.selectedHostId = preferences.value.lastHostId
+        bridge?.selectedHostId = preferences.value.lastHostId
         self.reasoningVisible = environment.configuration?.configuration.reasoningVisible ?? false
 
-        self.hostList = HostListModel(bridge: bridge, preferences: preferences)
         self.pairing = PairingModel(bridge: bridge)
         self.diagnostics = DiagnosticsModel(
             bridge: bridge,
@@ -257,10 +256,18 @@ final class AppRuntime {
                 switchToService: { [weak self] option in
                     await self?.switchInstance(id: option.id) ?? .unavailable
                 },
-                enableLocal: { _ in nil },
-                removeLocalCA: { nil },
-                importStandaloneCA: { _ in nil },
-                removeStandaloneCA: { nil }
+                enableLocal: { [weak self] pem in
+                    await self?.enableLocal(pem: pem)
+                },
+                removeLocalCA: { [weak self] in
+                    await self?.removeLocalCA()
+                },
+                importStandaloneCA: { [weak self] pem in
+                    await self?.importStandaloneCA(pem)
+                },
+                removeStandaloneCA: { [weak self] in
+                    await self?.removeStandaloneCA()
+                }
             ),
             isFixture: environment.usesFixtures,
             exitFixture: {

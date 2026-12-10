@@ -26,8 +26,8 @@ struct SessionSwitcherContent: View {
                 await actions.refresh()
                 await loadSwitcherMetadata()
             }
-            .task(id: models.hosts.selectedHostId) {
-                if models.hosts.loadState == .idle || listSnapshot?.status == .idle || listSnapshot == nil {
+            .task(id: models.appState?.selectedHostId) {
+                if models.appState?.hostsLoadStatus == .idle || listSnapshot?.status == .idle || listSnapshot == nil {
                     await actions.refresh()
                 }
                 guard !Task.isCancelled else { return }

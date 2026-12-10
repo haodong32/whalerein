@@ -41,10 +41,6 @@ enum HostConnectionStatus: Equatable, Sendable {
         }
     }
 
-    init(snapshot: HostConnectionSnapshot) {
-        self.init(state: snapshot.state, code: snapshot.code)
-    }
-
     var isOnline: Bool { self == .connected || self == .degraded }
 
     /// Symbol shared by every surface that renders this Host.

@@ -1,6 +1,7 @@
 // Host picker and create entry for the session switcher.
 
 import SwiftUI
+import WhaleReinMobile
 
 struct SessionSwitcherCreateButton: View {
     let models: SessionSwitcherModels
@@ -25,8 +26,9 @@ struct SessionSwitcherHostSection: View {
     let actions: SessionSwitcherActions
     var body: some View {
         Section {
-            if models.hosts.hosts.isEmpty {
-                switch models.hosts.loadState {
+            let hosts = models.appState?.hosts ?? []
+            if hosts.isEmpty {
+                switch models.appState?.hostsLoadStatus ?? .idle {
                 case .idle, .loading:
                     HStack(spacing: 10) {
                         ProgressView()
@@ -34,7 +36,8 @@ struct SessionSwitcherHostSection: View {
                             .foregroundStyle(.secondary)
                     }
                     .accessibilityIdentifier("hosts.loading")
-                case .failed(let code):
+                case .failed:
+                    let code = models.appState?.hostsLoadError ?? .unavailable
                     VStack(alignment: .leading, spacing: 8) {
                         Text(L10n.hostsLoadError.key)
                             .font(.headline)
@@ -46,7 +49,7 @@ struct SessionSwitcherHostSection: View {
                         }
                         .accessibilityIdentifier("hosts.retry")
                     }
-                case .loaded:
+                case .ready:
                     Text(L10n.hostsEmpty.key)
                         .foregroundStyle(.secondary)
                         .accessibilityIdentifier("hosts.empty")
@@ -54,7 +57,7 @@ struct SessionSwitcherHostSection: View {
             } else {
                 hostPicker
                 agentSelection
-                if case .failed = models.hosts.loadState {
+                if models.appState?.hostsLoadStatus == .failed {
                     HStack {
                         Text(L10n.hostsLoadError.key)
                             .font(.caption)
@@ -96,11 +99,11 @@ struct SessionSwitcherHostSection: View {
 
     private var hostPicker: some View {
         Menu {
-            ForEach(models.hosts.hosts) { host in
+            ForEach(models.appState?.hosts ?? []) { host in
                 Button {
                     Task { await actions.selectHost(host.hostId) }
                 } label: {
-                    if models.hosts.selectedHostId == host.hostId {
+                    if models.appState?.selectedHostId == host.hostId {
                         Label(host.hostId, systemImage: "checkmark")
                     } else {
                         Text(verbatim: host.hostId)
@@ -137,7 +140,7 @@ struct SessionSwitcherHostSection: View {
 
     /// One authoritative status: the Host connection once a snapshot exists,
     /// then the discovery presence hint only before the first snapshot.
-    private func hostStatus(_ host: HostSummary) -> HostConnectionStatus {
+    private func hostStatus(_ host: HostRow) -> HostConnectionStatus {
         models.appState?.hostStatus(for: host.hostId, fallbackOnline: host.online)
             ?? (host.online ? .connected : .offline)
     }
@@ -155,7 +158,7 @@ struct SessionSwitcherHostSection: View {
     private var hostPickerAccessibilityValue: String {
         guard let host = models.currentHost else { return "" }
         var parts = [host.hostId, hostStatus(host).presenceKey.string]
-        if models.hosts.selectedHostId == host.hostId {
+        if models.appState?.selectedHostId == host.hostId {
             parts.append(L10n.hostsSelected.string)
         }
         return parts.joined(separator: ", ")

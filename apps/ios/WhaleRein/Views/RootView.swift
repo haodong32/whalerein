@@ -128,7 +128,6 @@ struct RootView: View {
 
     private var switcherModels: SessionSwitcherModels {
         SessionSwitcherModels(
-            hosts: app.hostList,
             appState: app.bridge,
             currentConversation: app.conversation.map {
                 SessionContext(hostId: $0.hostId, sessionId: $0.sessionId)
