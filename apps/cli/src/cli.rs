@@ -839,8 +839,27 @@ pub enum AppCommand {
         session: String,
     },
     Models,
+    /// Select a model and optional reasoning effort for a session.
+    SelectModel {
+        provider: String,
+        model: String,
+        effort: Option<String>,
+        session: Option<String>,
+    },
+    /// Create a new session on the active Host.
+    Create {
+        cwd: Option<String>,
+        agent_preset: Option<String>,
+        instance_id: Option<String>,
+    },
     /// Fork the open conversation at its latest completed turn.
     Fork,
+    /// Load an older committed history page for the open conversation.
+    OlderHistory,
+    /// Refresh the pending prompt queue for the open conversation.
+    Queue,
+    /// Interrupt the running turn in the open conversation.
+    Interrupt,
     Send {
         text: String,
         delivery: Option<Delivery>,
@@ -849,6 +868,9 @@ pub enum AppCommand {
         seconds: f64,
     },
     Approve {
+        approval_id: String,
+    },
+    Reject {
         approval_id: String,
     },
     Answer {
@@ -866,10 +888,16 @@ impl AppCommand {
             Self::Sessions => "app.sessions",
             Self::Open { .. } => "app.open",
             Self::Models => "app.models",
+            Self::SelectModel { .. } => "app.select-model",
+            Self::Create { .. } => "app.create",
             Self::Fork => "app.fork",
+            Self::OlderHistory => "app.older-history",
+            Self::Queue => "app.queue",
+            Self::Interrupt => "app.interrupt",
             Self::Send { .. } => "app.send",
             Self::Watch { .. } => "app.watch",
             Self::Approve { .. } => "app.approve",
+            Self::Reject { .. } => "app.reject",
             Self::Answer { .. } => "app.answer",
             Self::Refresh => "app.refresh",
         }
@@ -895,8 +923,36 @@ enum AppArgs {
     },
     /// Load the model catalog for the open conversation.
     Models,
+    /// Select a model and optional reasoning effort for a session.
+    SelectModel {
+        #[arg(value_name = "PROVIDER")]
+        provider: String,
+        #[arg(value_name = "MODEL")]
+        model: String,
+        /// Optional reasoning effort id. Omit to inherit the model default.
+        #[arg(long, value_name = "EFFORT")]
+        effort: Option<String>,
+        /// Target an explicit session id instead of the open conversation.
+        #[arg(long, value_name = "SESSION_ID")]
+        session: Option<String>,
+    },
+    /// Create a new session on the active Host.
+    Create {
+        #[arg(long, value_name = "DIR")]
+        cwd: Option<String>,
+        #[arg(long = "agent", value_name = "PRESET")]
+        agent_preset: Option<String>,
+        #[arg(long = "instance", value_name = "INSTANCE_ID")]
+        instance_id: Option<String>,
+    },
     /// Fork the open conversation at its latest completed turn.
     Fork,
+    /// Load an older committed history page for the open conversation.
+    OlderHistory,
+    /// Refresh the pending prompt queue for the open conversation.
+    Queue,
+    /// Interrupt the running turn in the open conversation.
+    Interrupt,
     /// Send text through the shared composer.
     Send {
         #[arg(value_name = "TEXT")]
@@ -913,6 +969,11 @@ enum AppArgs {
     },
     /// Approve one pending approval.
     Approve {
+        #[arg(value_name = "APPROVAL_ID")]
+        approval_id: String,
+    },
+    /// Reject one pending approval.
+    Reject {
         #[arg(value_name = "APPROVAL_ID")]
         approval_id: String,
     },
@@ -935,10 +996,34 @@ impl AppArgs {
             Self::Sessions => AppCommand::Sessions,
             Self::Open { session } => AppCommand::Open { session },
             Self::Models => AppCommand::Models,
+            Self::SelectModel {
+                provider,
+                model,
+                effort,
+                session,
+            } => AppCommand::SelectModel {
+                provider,
+                model,
+                effort,
+                session,
+            },
+            Self::Create {
+                cwd,
+                agent_preset,
+                instance_id,
+            } => AppCommand::Create {
+                cwd,
+                agent_preset,
+                instance_id,
+            },
             Self::Fork => AppCommand::Fork,
+            Self::OlderHistory => AppCommand::OlderHistory,
+            Self::Queue => AppCommand::Queue,
+            Self::Interrupt => AppCommand::Interrupt,
             Self::Send { text, delivery } => AppCommand::Send { text, delivery },
             Self::Watch { seconds } => AppCommand::Watch { seconds },
             Self::Approve { approval_id } => AppCommand::Approve { approval_id },
+            Self::Reject { approval_id } => AppCommand::Reject { approval_id },
             Self::Answer { batch_id, answers } => AppCommand::Answer { batch_id, answers },
             Self::Refresh => AppCommand::Refresh,
         }

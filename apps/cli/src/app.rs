@@ -14,8 +14,8 @@ use tokio::sync::broadcast::error::RecvError;
 use whalerein_core::api::Core;
 use whalerein_core::app_state::{
     live_backend, scenario_by_id, scenario_summaries, AppAction, AppController, AppDeliveryChoice,
-    AppError, AppEvent, ErrorCode, ItemState, LoadStatus, QuestionAnswerInput, SessionRef,
-    StoreScope, StoreSnapshot, TimelineItem,
+    AppError, AppEvent, ErrorCode, ItemState, LoadStatus, QuestionAnswerInput,
+    SessionCreateRequest, SessionRef, StoreScope, StoreSnapshot, TimelineItem,
 };
 
 use crate::cli::{AppCommand, AppStore, Command, Delivery};
@@ -115,6 +115,52 @@ async fn execute(
             }
             completed(command, &controller.snapshot(StoreScope::SessionManagement))
         }
+        AppCommand::SelectModel {
+            provider,
+            model,
+            effort,
+            session,
+        } => {
+            let action = match session {
+                Some(session_id) => AppAction::SelectModelAt {
+                    session: SessionRef::new(host.to_owned(), session_id.clone()),
+                    provider: provider.clone(),
+                    model: model.clone(),
+                    effort: effort.clone(),
+                },
+                None => AppAction::SelectModel {
+                    provider: provider.clone(),
+                    model: model.clone(),
+                    effort: effort.clone(),
+                },
+            };
+            if let Err(error) = controller.dispatch(action).await {
+                return failure(command, &error);
+            }
+            completed(command, &controller.snapshot(StoreScope::SessionManagement))
+        }
+        AppCommand::Create {
+            cwd,
+            agent_preset,
+            instance_id,
+        } => {
+            if let Err(error) = controller
+                .dispatch(AppAction::CreateSession {
+                    host_id: host.to_owned(),
+                    request: SessionCreateRequest {
+                        cwd: cwd.clone(),
+                        workspace_id: None,
+                        agent_preset: agent_preset.clone(),
+                        preferred_session_id: None,
+                        instance_id: instance_id.clone(),
+                    },
+                })
+                .await
+            {
+                return failure(command, &error);
+            }
+            completed(command, &controller.snapshot(StoreScope::SessionManagement))
+        }
         AppCommand::Fork => {
             let session = match controller.snapshot(StoreScope::Conversation) {
                 StoreSnapshot::Conversation(snapshot) => snapshot.session,
@@ -133,6 +179,24 @@ async fn execute(
                 return failure(command, &error);
             }
             completed(command, &controller.snapshot(StoreScope::SessionManagement))
+        }
+        AppCommand::OlderHistory => {
+            if let Err(error) = controller.dispatch(AppAction::LoadOlderHistory).await {
+                return failure(command, &error);
+            }
+            completed(command, &controller.snapshot(StoreScope::Conversation))
+        }
+        AppCommand::Queue => {
+            if let Err(error) = controller.dispatch(AppAction::RefreshQueue).await {
+                return failure(command, &error);
+            }
+            completed(command, &controller.snapshot(StoreScope::Conversation))
+        }
+        AppCommand::Interrupt => {
+            if let Err(error) = controller.dispatch(AppAction::Interrupt).await {
+                return failure(command, &error);
+            }
+            completed(command, &controller.snapshot(StoreScope::Conversation))
         }
         AppCommand::Send { text, delivery } => {
             let delivery = match delivery {
@@ -153,6 +217,17 @@ async fn execute(
         AppCommand::Approve { approval_id } => {
             if let Err(error) = controller
                 .dispatch(AppAction::Approve {
+                    approval_id: approval_id.clone(),
+                })
+                .await
+            {
+                return failure(command, &error);
+            }
+            completed(command, &controller.snapshot(StoreScope::Conversation))
+        }
+        AppCommand::Reject { approval_id } => {
+            if let Err(error) = controller
+                .dispatch(AppAction::Reject {
                     approval_id: approval_id.clone(),
                 })
                 .await
@@ -916,5 +991,148 @@ mod tests {
             AppDeliveryChoice::Send
         );
         assert_eq!(delivery_choice(Delivery::Steer), AppDeliveryChoice::Steer);
+    }
+
+    #[tokio::test]
+    async fn extended_headless_commands_drive_the_controller() {
+        let controller = AppController::for_scenario("conversation.idle-ready").expect("scenario");
+        let host = "host-local";
+        let mut sink = Vec::new();
+
+        let open = AppCommand::Open {
+            session: "session-idle".to_owned(),
+        };
+        let opened = execute(
+            &controller,
+            host,
+            &open,
+            &Command::App {
+                scenario: None,
+                action: open.clone(),
+            },
+            true,
+            &mut sink,
+        )
+        .await;
+        assert_eq!(opened.exit, 0);
+
+        let models = AppCommand::Models;
+        let catalog = execute(
+            &controller,
+            host,
+            &models,
+            &Command::App {
+                scenario: None,
+                action: models.clone(),
+            },
+            true,
+            &mut sink,
+        )
+        .await;
+        assert_eq!(catalog.exit, 0);
+
+        let select = AppCommand::SelectModel {
+            provider: "deepseek-official".to_owned(),
+            model: "deepseek-flash".to_owned(),
+            effort: Some("high".to_owned()),
+            session: None,
+        };
+        assert_eq!(select.name(), "app.select-model");
+        let _ = execute(
+            &controller,
+            host,
+            &select,
+            &Command::App {
+                scenario: None,
+                action: select.clone(),
+            },
+            true,
+            &mut sink,
+        )
+        .await;
+
+        let queue = AppCommand::Queue;
+        assert_eq!(queue.name(), "app.queue");
+        let queued = execute(
+            &controller,
+            host,
+            &queue,
+            &Command::App {
+                scenario: None,
+                action: queue.clone(),
+            },
+            true,
+            &mut sink,
+        )
+        .await;
+        assert_eq!(queued.exit, 0);
+
+        let older = AppCommand::OlderHistory;
+        assert_eq!(older.name(), "app.older-history");
+        let _ = execute(
+            &controller,
+            host,
+            &older,
+            &Command::App {
+                scenario: None,
+                action: older.clone(),
+            },
+            true,
+            &mut sink,
+        )
+        .await;
+
+        let interrupt = AppCommand::Interrupt;
+        assert_eq!(interrupt.name(), "app.interrupt");
+        let _ = execute(
+            &controller,
+            host,
+            &interrupt,
+            &Command::App {
+                scenario: None,
+                action: interrupt.clone(),
+            },
+            true,
+            &mut sink,
+        )
+        .await;
+
+        let reject = AppCommand::Reject {
+            approval_id: "approval-1".to_owned(),
+        };
+        assert_eq!(reject.name(), "app.reject");
+        let rejected = execute(
+            &controller,
+            host,
+            &reject,
+            &Command::App {
+                scenario: None,
+                action: reject.clone(),
+            },
+            true,
+            &mut sink,
+        )
+        .await;
+        assert_eq!(rejected.exit, 0);
+
+        let create = AppCommand::Create {
+            cwd: Some("/workspace".to_owned()),
+            agent_preset: None,
+            instance_id: None,
+        };
+        assert_eq!(create.name(), "app.create");
+        let created = execute(
+            &controller,
+            host,
+            &create,
+            &Command::App {
+                scenario: None,
+                action: create.clone(),
+            },
+            true,
+            &mut sink,
+        )
+        .await;
+        assert_eq!(created.exit, 0);
     }
 }
