@@ -182,7 +182,7 @@ importers:
         specifier: 8.8.1
         version: 8.8.1
 
-  apps/desktop/ui:
+  host/desktop/ui:
     dependencies:
       '@tauri-apps/api':
         specifier: ^2.13.0

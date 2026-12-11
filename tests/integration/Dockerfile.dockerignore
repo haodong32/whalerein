@@ -8,7 +8,7 @@
 !package.json
 !pnpm-workspace.yaml
 !pnpm-lock.yaml
-!apps/desktop/ui/package.json
+!host/desktop/ui/package.json
 !ui/package.json
 !go.mod
 !go.sum

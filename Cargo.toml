@@ -10,7 +10,7 @@ members = [
   "host/adapters/codex",
   "host/adapters/dsh",
   "host/plugins/dsh-app-server/native",
-  "apps/desktop",
+  "host/desktop",
 ]
 
 [workspace.package]

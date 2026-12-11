@@ -1,4 +1,4 @@
 packages:
   - ui
-  - apps/desktop/ui
+  - host/desktop/ui
   - host/plugins/*
