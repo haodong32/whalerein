@@ -4,7 +4,7 @@
 // The tray application embeds its Svelte bundle, so a UI change needs a rebuild
 // before the app sees it. This script builds that bundle, starts the app in an
 // isolated state directory and pins the loopback diagnostics listener. See
-// apps/hub/README.md for the workflow.
+// apps/desktop/README.md for the workflow.
 
 import { spawn, spawnSync } from 'node:child_process';
 import { existsSync, mkdirSync } from 'node:fs';
@@ -18,7 +18,7 @@ const pnpm = windows ? 'pnpm.cmd' : 'pnpm';
 function usage() {
   console.log(`usage: pnpm hub [app|ui] [-- <app arguments>]
 
-  app (default)  build apps/hub/ui, then run the tray application
+  app (default)  build apps/desktop/ui, then run the tray application
   ui             run the Vite dev server for the browser-only mock bridge
 
 app arguments are forwarded to the binary, for example --autostart.`);
@@ -63,9 +63,9 @@ if (!existsSync(join(repoRoot, 'node_modules', '.modules.yaml'))) {
 }
 
 if (mode === 'ui') {
-  run(pnpm, ['--dir', 'apps/hub/ui', 'dev']);
+  run(pnpm, ['--dir', 'apps/desktop/ui', 'dev']);
 } else {
-  run(pnpm, ['--dir', 'apps/hub/ui', 'build']);
+  run(pnpm, ['--dir', 'apps/desktop/ui', 'build']);
 
   // An explicit override keeps an operator's own Hub namespace or metrics port.
   const stateDir = process.env.WHALEREIN_HUB_STATE_DIR ?? join(repoRoot, '.data', 'hub-dev');

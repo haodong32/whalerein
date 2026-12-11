@@ -205,7 +205,7 @@ jobs:
         if: contains(matrix.projects, 'hub-app')
         run: |
           pnpm install --frozen-lockfile
-          pnpm --dir apps/hub/ui build
+          pnpm --dir apps/desktop/ui build
       - name: Check, build and test selected projects
         if: ${{ !contains(matrix.projects, 'cli') }}
         env:
@@ -607,7 +607,7 @@ jobs:
         run: |
           npm install --global pnpm@12.21.0
           pnpm install --frozen-lockfile
-          pnpm --dir apps/hub/ui build
+          pnpm --dir apps/desktop/ui build
 
       - name: Build the Windows Hub pipe resource
         if: runner.os == 'Windows' && contains(matrix.projects, 'hub-app')

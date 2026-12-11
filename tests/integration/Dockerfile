@@ -58,7 +58,7 @@ RUN --mount=type=cache,id=whalerein-integration-pnpm,target=/cache/pnpm,sharing=
 FROM node-dependencies AS hub-ui-dependencies
 WORKDIR /opt/whalerein-hub-test
 COPY package.json pnpm-workspace.yaml pnpm-lock.yaml ./
-COPY apps/hub/ui/package.json ./apps/hub/ui/package.json
+COPY apps/desktop/ui/package.json ./apps/desktop/ui/package.json
 COPY ui/package.json ./ui/package.json
 RUN --mount=type=cache,id=whalerein-integration-pnpm,target=/cache/pnpm,sharing=locked \
     pnpm --filter @whalerein/hub-ui... install --frozen-lockfile --store-dir /cache/pnpm

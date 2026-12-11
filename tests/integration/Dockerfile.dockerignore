@@ -8,5 +8,5 @@
 !package.json
 !pnpm-workspace.yaml
 !pnpm-lock.yaml
-!apps/hub/ui/package.json
+!apps/desktop/ui/package.json
 !ui/package.json

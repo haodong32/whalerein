@@ -70,7 +70,7 @@ kind = "rust"
 [[projects]]
 id = "hub-app"
 depends_on = ["hub", "hub-codex", "hub-dsh"]
-path = "apps/hub"
+path = "apps/desktop"
 kind = "rust"
 
 [[projects]]
@@ -81,7 +81,7 @@ kind = "node"
 [[projects]]
 id = "hub-ui"
 depends_on = ["ui"]
-path = "apps/hub/ui"
+path = "apps/desktop/ui"
 kind = "node"
 coverage_source = "browser"
 

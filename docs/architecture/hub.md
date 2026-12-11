@@ -2,18 +2,18 @@
 
 WhaleRein Hub is a native tray application that shares several locally
 running agent instances through one Host identity. It is a Rust workspace:
-`apps/hub` owns the tray and utility windows, `host/hub` owns the Host
+`apps/desktop` owns the tray and utility windows, `host/hub` owns the Host
 service, and `host/adapters/*` own the product connectors. The Svelte
 windows consume the public `ui` package.
 
 Build and debug commands live in the
-[Hub application README](../../apps/hub/README.md).
+[Hub application README](../../apps/desktop/README.md).
 
 ## Boundaries
 
 | Component | Owns |
 |---|---|
-| `apps/hub` | Native tray, on-demand Hub, Advanced and Pairing windows, Cloud sign-in, relay reconfiguration, local owner view, and product UI extensions (`src/products.rs`). |
+| `apps/desktop` | Native tray, on-demand Hub, Advanced and Pairing windows, Cloud sign-in, relay reconfiguration, local owner view, and product UI extensions (`src/products.rs`). |
 | `host/hub` | Authority-scoped checked set, instance registry, opaque session and approval identities, inventory reconciliation, durable command journal, per-instance isolation and dispatch. |
 | `host/adapters/codex` | Codex App Server transport, thread/turn/item mapping, approvals and questions. |
 | `host/adapters/dsh` | DSH App Server discovery, protocol client, Host operation mapping, and per-profile installation. |

@@ -16,7 +16,7 @@ pnpm hub:ui   # browser-only UI on http://127.0.0.1:5175
 ```
 
 `pnpm hub` installs workspace dependencies when `node_modules` is missing,
-builds `apps/hub/ui`, then runs `cargo run -p whalerein-hub-app`. It isolates
+builds `apps/desktop/ui`, then runs `cargo run -p whalerein-hub-app`. It isolates
 the run:
 
 - `WHALEREIN_HUB_STATE_DIR` defaults to `.data/hub-dev`, so SQLite state, logs

@@ -21,7 +21,7 @@ flowchart LR
 
 | Component | Code | Architecture |
 |---|---|---|
-| Hub | `apps/hub/`, `host/hub/`, `host/adapters/` | [Tray, Host, adapters](architecture/hub.md) |
+| Hub | `apps/desktop/`, `host/hub/`, `host/adapters/` | [Tray, Host, adapters](architecture/hub.md) |
 | DSH App Server | `host/plugins/dsh-app-server/` | [Local Cordis protocol](architecture/dsh-plugin.md#dsh-app-server) |
 | Shared UI | `ui/` | [Soft Glass Svelte 5 package](../ui/README.md) |
 | Core | `crates/core/` | [Client protocol, cache, synchronization](architecture/core.md) |
