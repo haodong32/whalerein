@@ -53,7 +53,7 @@ test('a large opening snapshot keeps only the watch position', async () => {
   assert.equal(opening.payload.event.hasMore, true)
 })
 
-test('a small opening snapshot keeps its records', async () => {
+test('a small opening snapshot is metadata only too', async () => {
   const c = client()
   const watches = createSessionWatches(controller({
     type: 'snapshot',
@@ -65,5 +65,6 @@ test('a small opening snapshot keeps its records', async () => {
   await settle()
   const opening = c.frames.find(frame => frame.payload?.event?.type === 'snapshot')
   assert.ok(opening)
-  assert.equal(opening.payload.event.records.length, 1)
+  assert.deepEqual(opening.payload.event.records, [])
+  assert.equal(opening.payload.event.hasMore, true)
 })
