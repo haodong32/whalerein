@@ -175,7 +175,7 @@ async fn inline_body_below_and_at_the_budget_stays_inline_and_above_becomes_a_re
             assert!(request.body_reference.is_none());
             assert!(order.lock().unwrap().is_empty());
         }
-        assert_eq!(budget.packet_bytes, 64 * 1024);
+        assert_eq!(budget.packet_bytes, 512 * 1024);
     }
 }
 

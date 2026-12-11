@@ -29,8 +29,8 @@ var transportProfiles = map[string]TransportProfileValues{
 	"default": {
 		Name:                "default",
 		WireName:            "TRANSPORT_PROFILE_DEFAULT",
-		PacketBytes:         65536,
-		PacketOverheadBytes: 4096,
+		PacketBytes:         524288,
+		PacketOverheadBytes: 8192,
 		EnvelopeBytes:       16777216,
 		BulkConcurrency:     4,
 		ReservedBytes:       33554432,
@@ -39,8 +39,8 @@ var transportProfiles = map[string]TransportProfileValues{
 	"compact": {
 		Name:                "compact",
 		WireName:            "TRANSPORT_PROFILE_COMPACT",
-		PacketBytes:         32768,
-		PacketOverheadBytes: 4096,
+		PacketBytes:         262144,
+		PacketOverheadBytes: 8192,
 		EnvelopeBytes:       8388608,
 		BulkConcurrency:     2,
 		ReservedBytes:       8388608,
@@ -49,8 +49,8 @@ var transportProfiles = map[string]TransportProfileValues{
 	"roomy": {
 		Name:                "roomy",
 		WireName:            "TRANSPORT_PROFILE_ROOMY",
-		PacketBytes:         131072,
-		PacketOverheadBytes: 8192,
+		PacketBytes:         1048576,
+		PacketOverheadBytes: 16384,
 		EnvelopeBytes:       33554432,
 		BulkConcurrency:     8,
 		ReservedBytes:       67108864,

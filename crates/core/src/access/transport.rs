@@ -833,8 +833,8 @@ mod profile_tests {
     fn packaged_profiles_keep_the_shared_geometry() {
         let default = TransportBudget::resolve(&TransportSettings::default()).unwrap();
         assert_eq!(default.profile, TransportProfile::Default);
-        assert_eq!(default.packet_bytes, 64 * 1024);
-        assert_eq!(default.packet_overhead_bytes, 4096);
+        assert_eq!(default.packet_bytes, 512 * 1024);
+        assert_eq!(default.packet_overhead_bytes, 8192);
         assert_eq!(default.envelope_bytes, 16 * 1024 * 1024);
         for profile in [
             TransportProfile::Default,
@@ -928,7 +928,7 @@ mod profile_tests {
         assert_eq!(peer.packet_bytes, 48 * 1024);
         assert_eq!(peer.envelope_bytes, 8 * 1024 * 1024);
         assert_eq!(peer.bulk_concurrency, 3);
-        assert_eq!(peer.packet_overhead_bytes, 4096);
+        assert_eq!(peer.packet_overhead_bytes, 8192);
         // The packaged profile is only the base label, not a value clamp.
         assert_ne!(peer, TransportBudget::default());
     }

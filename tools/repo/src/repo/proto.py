@@ -169,8 +169,8 @@ def load_profiles(root: Path) -> dict:
     if (
         default_profile["packetBytes"],
         default_profile["envelopeBytes"],
-    ) != (65536, 16 * 1024 * 1024):
-        raise RepoError(f"{PROFILES_REL}: the default profile must retain 64 KiB / 16 MiB")
+    ) != (512 * 1024, 16 * 1024 * 1024):
+        raise RepoError(f"{PROFILES_REL}: the default profile must retain 512 KiB / 16 MiB")
     return data
 
 

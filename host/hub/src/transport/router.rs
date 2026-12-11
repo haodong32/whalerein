@@ -6,7 +6,7 @@
 //!
 //! Attachment environment contract (all optional):
 //!
-//! * `WHALEREIN_ATTACHMENT_OBJECT_TTL_MS`: object/cache lifetime, default 12 h.
+//! * `WHALEREIN_ATTACHMENT_OBJECT_TTL_MS`: object/cache lifetime, default 30 m.
 //! * `WHALEREIN_ATTACHMENT_MIN_REMAINING_MS`: cache-hit safety margin, default
 //!   5 min; a hit with less lifetime left is re-materialized.
 //! * `WHALEREIN_ATTACHMENT_MAX_BYTES`: plaintext admission limit, default 16 MiB less STREAM framing.
@@ -119,8 +119,19 @@ const LINK_STOPPED: u8 = 3;
 
 const MAX_PENDING_HANDSHAKES: usize = 32;
 const WATCH_PROJECTION: &str = "whalerein/hub/v1";
-/// Sealed results above this size are uploaded and referenced.
-const RESULT_INLINE_LIMIT: usize = 32 * 1024;
+/// Minimum download window (2 minutes) for S3 relay result objects so Host
+/// execution latency cannot starve the client's subsequent GET request.
+const RESULT_OBJECT_MIN_TTL_MS: i64 = 120_000;
+
+/// Sealed results above the packaged transport inline budget are uploaded and
+/// referenced via S3 relay. Derived directly from the shared transport profile
+/// so Core and Host never disagree on the inline threshold.
+fn result_inline_limit() -> usize {
+    let profile = whalerein_proto::default_transport_profile_values();
+    profile
+        .packet_bytes
+        .saturating_sub(profile.packet_overhead_bytes) as usize
+}
 
 /// A message the transport must publish outside the request/result exchange.
 pub enum Outbound {
@@ -226,10 +237,10 @@ pub struct CloudRoute {
 /// client and the durable cache row all derive their expiry from this single
 /// value. A cache hit therefore never outlives the Access object it names.
 ///
-/// Access retention defaults to 24 hours, so a 12-hour object lifetime keeps a
-/// two-times margin instead of producing a fresh Access row and COS object
-/// every 15 minutes. `WHALEREIN_ATTACHMENT_OBJECT_TTL_MS` overrides it.
-const ATTACHMENT_OBJECT_TTL_MS: i64 = 12 * 60 * 60 * 1000;
+/// A 30-minute default gives resumable downloads plenty of room while freeing
+/// S3 relay quota promptly instead of holding temporary ciphertext for half a
+/// day. `WHALEREIN_ATTACHMENT_OBJECT_TTL_MS` overrides it.
+const ATTACHMENT_OBJECT_TTL_MS: i64 = 30 * 60 * 1000;
 /// A cache hit with less than this much lifetime left is treated as stale: the
 /// client must have enough budget to fetch the object before Access expires it.
 const ATTACHMENT_MIN_REMAINING_MS: i64 = 5 * 60 * 1000;
@@ -2195,9 +2206,12 @@ impl HostRouter {
             result.error_code = response.error_code;
         }
         let sealed_bytes = sealed.encode_to_vec();
-        if sealed_bytes.len() > RESULT_INLINE_LIMIT {
+        if sealed_bytes.len() > result_inline_limit() {
             if let Some(access) = self.access() {
                 let session = String::new();
+                let object_expires_at = request
+                    .expires_at_unix_ms
+                    .max(crate::util::now_unix_ms() + RESULT_OBJECT_MIN_TTL_MS);
                 match access
                     .upload_result_object(
                         &sealed_bytes,
@@ -2206,7 +2220,7 @@ impl HostRouter {
                         &session,
                         &request.channel_id,
                         &request.request_id,
-                        request.expires_at_unix_ms,
+                        object_expires_at,
                         request.enrollment_generation,
                         &request.connection_ref,
                         &self.identity,
