@@ -59,7 +59,7 @@ fn reverse_page_must_attest_the_watch_projection_and_cut() {
 }
 
 #[tokio::test]
-async fn watch_cut_keeps_the_observation_byte_budget() {
+async fn watch_cut_uses_the_inline_reply_budget() {
     let (_directory, core, access) = paired().await;
     let (projection, cut) = {
         let mut host = access.host.lock().unwrap();
@@ -72,10 +72,9 @@ async fn watch_cut_keeps_the_observation_byte_budget() {
         .await
         .unwrap();
     assert_eq!(page.messages.len(), 1);
-    assert_eq!(
-        access.host.lock().unwrap().history_request_bytes,
-        [request.max_bytes],
-    );
+    let budget = access.host.lock().unwrap().history_request_bytes[0];
+    assert!(budget < 64 * 1024, "watch fallback fits one MQTT packet: {budget}");
+    assert!(budget >= 1024);
 }
 
 #[tokio::test]

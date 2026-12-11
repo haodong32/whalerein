@@ -573,6 +573,11 @@ impl Core {
         }
 
         let (max_messages, max_bytes) = bounded(request.max_messages, request.max_bytes);
+        // The watch snapshot is a notification and cannot use the Access
+        // result-reference path. Keep this first page inside the packet budget
+        // so an oversized recent window becomes a bounded page instead of a
+        // `payload_too_large` reply that leaves the observation stuck.
+        let max_bytes = max_bytes.min(self.first_page_inline_bytes(&request.session.host_id));
         self.history_page_online(request, max_messages, max_bytes, Some((projection, cut)))
             .await
     }
