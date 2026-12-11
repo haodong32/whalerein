@@ -294,8 +294,11 @@ func (s *Store) NodeSyncDigest(ctx context.Context, kind string) (string, error)
 	if kind == "" {
 		return "", errors.New("node sync digest: kind is required")
 	}
+	now := time.Now().UTC()
 	rows, err := s.db.Query(ctx,
-		`SELECT resource_id, revision FROM node_sync_applied WHERE kind=$1 ORDER BY resource_id`, kind)
+		`SELECT resource_id, revision FROM node_sync_applied
+		 WHERE kind=$1 AND (expires_at <= 0 OR expires_at > $2)
+		 ORDER BY resource_id`, kind, now.UnixMilli())
 	if err != nil {
 		return "", fmt.Errorf("compute node sync digest: %w", err)
 	}
