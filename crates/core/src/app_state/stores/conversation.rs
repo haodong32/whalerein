@@ -7,7 +7,7 @@ use crate::api::{
     SessionCapabilities, SessionEvent, SessionEventPayload,
 };
 use crate::conversation::{Approval, AttemptOutcome, ConversationMessage, RunPhase, ViewUpdate};
-use crate::history::HistoryPage;
+use crate::history::{HistoryPage, HistorySource};
 
 use crate::app_state::delta::LiveDelta;
 use crate::app_state::error::{AppError, ErrorCode};
@@ -317,10 +317,10 @@ impl ConversationStore {
                 let changed = self.running != running || self.approvals != approvals;
                 self.running = running;
                 self.approvals = approvals;
-                self.availability = ConversationAvailability::Live;
-                self.error = None;
-                self.history.cached = false;
-                self.mark_ready();
+                if self.status == LoadStatus::Ready && !self.history.cached {
+                    self.availability = ConversationAvailability::Live;
+                    self.error = None;
+                }
                 if changed {
                     self.bump();
                 }
@@ -466,9 +466,16 @@ impl ConversationStore {
         self.history.complete = snapshot.page.complete;
         self.history.loading = false;
         self.history.error = None;
-        self.history.cached = false;
-        self.availability = ConversationAvailability::Live;
-        self.error = None;
+        match snapshot.page.source {
+            HistorySource::Online => {
+                self.history.cached = false;
+                self.availability = ConversationAvailability::Live;
+                self.error = None;
+            }
+            HistorySource::Cache => {
+                self.history.cached = true;
+            }
+        }
         self.mark_ready();
     }
 
@@ -1348,6 +1355,59 @@ mod tests {
             store.snapshot().availability,
             ConversationAvailability::AgentOffline
         );
+    }
+
+    #[test]
+    fn cached_history_snapshot_does_not_promote_connecting_to_live() {
+        let mut store = opened();
+        assert_eq!(
+            store.snapshot().availability,
+            ConversationAvailability::Connecting
+        );
+
+        store.apply_event(&event(SessionEventPayload::HistorySnapshot(
+            HistorySnapshot {
+                page: HistoryPage {
+                    source: HistorySource::Cache,
+                    projection: "p1".into(),
+                    complete: true,
+                    messages: vec![message("cached-1", "local", MessageRole::Assistant, 1)],
+                    activities: Vec::new(),
+                    continuation: None,
+                },
+                continuity: HistoryContinuity::Replacement,
+            },
+        )));
+        let cached = store.snapshot();
+        assert_eq!(cached.status, LoadStatus::Ready);
+        assert!(cached.history.cached);
+        assert_eq!(cached.availability, ConversationAvailability::Connecting);
+        assert!(!cached.composer.can_send);
+
+        store.apply_event(&conversation(ViewUpdate::State(state(false, Vec::new()))));
+        assert_eq!(
+            store.snapshot().availability,
+            ConversationAvailability::Connecting
+        );
+
+        store.apply_event(&event(SessionEventPayload::HistorySnapshot(
+            HistorySnapshot {
+                page: HistoryPage {
+                    source: HistorySource::Online,
+                    projection: "p1".into(),
+                    complete: true,
+                    messages: vec![message("online-1", "live", MessageRole::Assistant, 2)],
+                    activities: Vec::new(),
+                    continuation: None,
+                },
+                continuity: HistoryContinuity::Replacement,
+            },
+        )));
+        let live = store.snapshot();
+        assert_eq!(live.status, LoadStatus::Ready);
+        assert!(!live.history.cached);
+        assert_eq!(live.availability, ConversationAvailability::Live);
+        assert!(live.composer.can_send);
     }
 
     #[test]

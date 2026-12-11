@@ -145,7 +145,12 @@ impl AppController {
                 state.shell.set_last_session(Some(last_session.clone()));
             });
         }
-        let interests = ObservationInterests::both();
+        // Always observe conversations through the bounded paged-history path.
+        // Watch establishes the live cursor; history loads a lightweight first
+        // page (30 messages) via one budgeted channel and always settles to
+        // HistorySnapshot or HistoryUnavailable.
+        let packet_bytes = whalerein_proto::default_transport_profile_values().packet_bytes;
+        let interests = ObservationInterests::paged_conversation(30, packet_bytes);
         match self.shared.backend.observe(&key, interests).await {
             Ok(subscription) => {
                 let shared = Arc::clone(&self.shared);

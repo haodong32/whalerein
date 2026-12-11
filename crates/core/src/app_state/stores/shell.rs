@@ -164,7 +164,9 @@ impl ShellStore {
     pub(crate) fn apply(&mut self, status: ShellStatus) {
         self.loading = false;
         self.error = None;
-        self.auth = if status.paired {
+        let cloud_signed_out = (status.service == "whalerein_cloud" && !status.signed_in)
+            || status.device_access == "sign_in_required";
+        self.auth = if status.paired && !cloud_signed_out {
             AuthState::Paired
         } else if status.signed_in {
             AuthState::SignedIn
@@ -495,6 +497,39 @@ mod tests {
             ..ShellStatus::default()
         });
         assert_eq!(store.snapshot().auth, AuthState::SignedIn);
+    }
+
+    #[test]
+    fn cloud_paired_without_sign_in_stays_signed_out() {
+        let mut store = ShellStore::default();
+        store.apply(ShellStatus {
+            paired: true,
+            signed_in: false,
+            service: "whalerein_cloud".into(),
+            device_access: "sign_in_required".into(),
+            ..ShellStatus::default()
+        });
+        assert_eq!(store.snapshot().auth, AuthState::SignedOut);
+
+        // Even before device_access transitions, a signed-out cloud instance
+        // must not enter Paired from stale local host records.
+        store.apply(ShellStatus {
+            paired: true,
+            signed_in: false,
+            service: "whalerein_cloud".into(),
+            device_access: "ready".into(),
+            ..ShellStatus::default()
+        });
+        assert_eq!(store.snapshot().auth, AuthState::SignedOut);
+
+        // Standalone has no cloud account, so local pairing remains Paired.
+        store.apply(ShellStatus {
+            paired: true,
+            signed_in: false,
+            service: "standalone".into(),
+            ..ShellStatus::default()
+        });
+        assert_eq!(store.snapshot().auth, AuthState::Paired);
     }
 
     #[test]
