@@ -5,6 +5,7 @@ package storetest
 
 import (
 	"context"
+	"fmt"
 	"path/filepath"
 	"testing"
 
@@ -29,15 +30,22 @@ func NewSQLite(t *testing.T) (*store.Store, *DB) {
 // restarts against the same persisted database.
 func (db *DB) Open(t *testing.T) *store.Store {
 	t.Helper()
-	ctx := context.Background()
-	instance, err := store.Open(ctx, db.SQLitePath)
+	instance, err := openSQLite(context.Background(), db.SQLitePath)
 	if err != nil {
-		t.Fatalf("open sqlite test store: %v", err)
-	}
-	if err := instance.Migrate(ctx); err != nil {
-		instance.Close()
-		t.Fatalf("migrate sqlite test store: %v", err)
+		t.Fatal(err)
 	}
 	t.Cleanup(instance.Close)
 	return instance
+}
+
+func openSQLite(ctx context.Context, path string) (*store.Store, error) {
+	instance, err := store.Open(ctx, path)
+	if err != nil {
+		return nil, fmt.Errorf("open sqlite test store: %w", err)
+	}
+	if err := instance.Migrate(ctx); err != nil {
+		instance.Close()
+		return nil, fmt.Errorf("migrate sqlite test store: %w", err)
+	}
+	return instance, nil
 }
