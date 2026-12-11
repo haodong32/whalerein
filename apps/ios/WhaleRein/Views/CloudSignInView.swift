@@ -126,7 +126,7 @@ struct CloudWelcomeView: View {
                 .resizable()
                 .scaledToFit()
                 .frame(width: 74, height: 74)
-                .foregroundStyle(.tint)
+                .foregroundStyle(.primary)
                 .accessibilityHidden(true)
             Text(L10n.appName.key)
                 .font(.title3.weight(.semibold))
@@ -141,16 +141,21 @@ struct CloudWelcomeView: View {
             } label: {
                 HStack(spacing: 8) {
                     if cloud.phase == .starting {
-                        ProgressView().controlSize(.small)
+                        ProgressView()
+                            .controlSize(.small)
+                            .tint(Color(.systemBackground))
                     }
                     Text(L10n.cloudSignIn.key)
-                        .fontWeight(.semibold)
+                        .font(.headline)
                 }
+                .foregroundStyle(Color(.systemBackground))
                 .frame(maxWidth: .infinity)
+                .padding(.vertical, 15)
+                .background(Color.primary, in: Capsule())
             }
-            .buttonStyle(.borderedProminent)
-            .controlSize(.large)
+            .buttonStyle(.plain)
             .disabled(cloud.isBusy)
+            .opacity(cloud.isBusy ? 0.65 : 1)
             .accessibilityIdentifier("cloud.signIn")
 
             Button {
@@ -158,7 +163,7 @@ struct CloudWelcomeView: View {
             } label: {
                 Text(L10n.onboardingConnectSelfHosted.key)
                     .font(.subheadline.weight(.medium))
-                    .foregroundStyle(.tint)
+                    .foregroundStyle(.secondary)
             }
             .buttonStyle(.plain)
             .disabled(cloud.isBusy)
