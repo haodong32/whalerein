@@ -1,7 +1,11 @@
 # iOS client rules
 
-`apps/ios` is the SwiftUI client. It talks to Core through the
-`WhaleReinMobile` UniFFI binding and must not reimplement Core policy.
+`apps/ios` is strictly a thin SwiftUI + Apple OS adapter shell. All client
+business logic, state machines, and policy rules live in `crates/core` (accessed
+through the unified `WhaleReinMobile` UniFFI binding); `apps/ios` must only
+render `StoreSnapshot`/`LiveDelta`, dispatch `AppAction`, and integrate
+platform-native capabilities (navigation, Keychain, `ASWebAuthenticationSession`,
+share sheet, logging). Never add or re-derive business logic in Swift.
 
 Architecture and rationale: [docs/architecture/ios.md](../../docs/architecture/ios.md).
 
