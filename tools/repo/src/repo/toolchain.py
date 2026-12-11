@@ -15,6 +15,7 @@ class Step:
     argv: tuple[str, ...]
     cwd: Path
     fail_on_output: bool = False
+    env: dict[str, str] | None = None
 
 
 def run(projects, runner, action, explicit=False):
@@ -32,7 +33,7 @@ def run(projects, runner, action, explicit=False):
     blocked = False
     for step in plans:
         runner.out.info(step.label)
-        result = runner.run(step.argv, step.cwd, timeout=1800)
+        result = runner.run(step.argv, step.cwd, env=step.env, timeout=1800)
         blocked |= result.missing
         ok = result.ok and not (step.fail_on_output and result.stdout.strip())
         if not ok:
