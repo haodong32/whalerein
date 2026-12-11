@@ -99,17 +99,20 @@ struct MarkdownTableView: View {
     let tableKey: String
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 0) {
-            row(headers, isHeader: true)
-            Divider()
-            ForEach(Array(rows.enumerated()), id: \.offset) { index, cells in
-                row(cells, isHeader: false)
-                if index < rows.count - 1 {
-                    Divider()
+        ScrollView(.horizontal, showsIndicators: false) {
+            VStack(alignment: .leading, spacing: 0) {
+                row(headers, isHeader: true)
+                Divider()
+                ForEach(Array(rows.enumerated()), id: \.offset) { index, cells in
+                    row(cells, isHeader: false)
+                    if index < rows.count - 1 {
+                        Divider()
+                    }
                 }
             }
+            .frame(minWidth: 420, alignment: .leading)
+            .padding(10)
         }
-        .padding(10)
         .background(Color(.tertiarySystemBackground), in: RoundedRectangle(cornerRadius: 10))
         .overlay(
             RoundedRectangle(cornerRadius: 10)
@@ -201,7 +204,7 @@ struct CodeBlockView: View {
             .padding(.vertical, 8)
 
             ScrollView(.horizontal, showsIndicators: false) {
-                Text(verbatim: content)
+                Text(CodeHighlighter.highlight(content, language: language))
                     .font(.system(.footnote, design: .monospaced))
                     .textSelection(.enabled)
                     .padding(12)

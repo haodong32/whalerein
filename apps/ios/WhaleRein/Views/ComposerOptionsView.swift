@@ -25,31 +25,26 @@ struct ComposerOptionsBar: View {
     }
 
     private var optionsScroll: some View {
-        ScrollView(.horizontal, showsIndicators: false) {
-            HStack(spacing: 6) {
-                Spacer(minLength: 0)
-                bubble(effective?.modelName ?? effective?.model ?? L10nKey.modelTitle.string)
-                    .accessibilityIdentifier("composer.model")
-                bubble(effective?.effortName ?? effective?.effort ?? L10nKey.commonUnknown.string)
-                    .accessibilityIdentifier("composer.reasoning")
-            }
-            .frame(maxWidth: .infinity, alignment: .trailing)
-            .padding(.vertical, 6)
-        }
-        .scrollClipDisabled()
-        .defaultScrollAnchor(.trailing)
-    }
-
-    private func bubble(_ value: String) -> some View {
-        Button(action: open) {
-            Text(verbatim: value)
+        HStack {
+            Spacer(minLength: 0)
+            Button(action: open) {
+                HStack(spacing: 4) {
+                    Text(verbatim: effective?.modelName ?? effective?.model ?? L10nKey.modelTitle.string)
+                    Text(verbatim: "·")
+                        .foregroundStyle(.tertiary)
+                    Text(verbatim: effective?.effortName ?? effective?.effort ?? L10nKey.commonUnknown.string)
+                }
                 .font(.caption.weight(.medium))
                 .foregroundStyle(Color(uiColor: .label))
-                .padding(.horizontal, 10)
+                .padding(.horizontal, 11)
                 .padding(.vertical, 6)
                 .liquidGlass(in: Capsule())
+            }
+            .buttonStyle(.plain)
+            .disabled(bridge.conversation?.composer.canSelectModel != true)
+            .accessibilityIdentifier("composer.model")
         }
-        .buttonStyle(.plain)
+        .padding(.vertical, 4)
     }
 }
 

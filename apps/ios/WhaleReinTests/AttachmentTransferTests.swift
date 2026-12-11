@@ -1,28 +1,14 @@
 // Tests for attachment transfer projection through AppStateBridge and
-// AttachmentBlockView helpers.
+// attachment error mapping.
 
 import Foundation
 import Testing
-import UniformTypeIdentifiers
 import WhaleReinMobile
 @testable import WhaleRein
 
 @Suite("Attachment transfer bridge")
 @MainActor
 struct AttachmentTransferTests {
-    @Test("export outcomes map to distinct localization keys")
-    func exportOutcomeKeys() {
-        #expect(AttachmentBlockView.exportKey(for: .exported) == .conversationAttachmentExported)
-        #expect(AttachmentBlockView.exportKey(for: .cancelled) == .conversationAttachmentExportCancelled)
-        #expect(AttachmentBlockView.exportKey(for: .failed) == .conversationAttachmentExportFailed)
-    }
-
-    @Test("media types map to UTTypes with data fallback")
-    func mediaTypeMapping() {
-        #expect(AttachmentBlockView.contentType(for: "text/plain") == .plainText)
-        #expect(AttachmentBlockView.contentType(for: "") == .data)
-    }
-
     @Test("attachment error codes map to localized keys")
     func attachmentErrorMapping() {
         #expect(AppStateBridge.attachmentErrorKey(for: nil) == nil)

@@ -1,5 +1,4 @@
-// Committed message rows, typed blocks (Markdown, reasoning, tool, notice,
-// attachment) and live preview rows backed directly by Core snapshots.
+// Committed and live message rows with iMessage-minimal send states.
 
 import SwiftUI
 import WhaleReinMobile
@@ -10,50 +9,128 @@ struct MessageRowView: View {
     let reasoningVisible: Bool
     let hostId: String
     let sessionId: String
+    @State private var showsFailure = false
 
     var body: some View {
-        VStack(alignment: item.role == .user ? .trailing : .leading, spacing: 6) {
+        VStack(alignment: item.role == .user ? .trailing : .leading, spacing: 5) {
             if item.role == .user {
-                userBubble
+                userRow
             } else {
-                ForEach(item.blocks) { block in
-                    blockView(block)
-                }
+                assistantBody
+            }
+            if item.state == .interrupted {
+                Text(L10n.conversationInterrupted.key)
+                    .font(.caption2)
+                    .foregroundStyle(.tertiary)
+                    .padding(item.role == .user ? .trailing : .leading, 6)
             }
         }
         .frame(maxWidth: .infinity, alignment: item.role == .user ? .trailing : .leading)
+        .contextMenu {
+            Button(L10n.conversationMessageCopy.key) {
+                PlatformPasteboard.setString(fullText)
+            }
+        }
+        .confirmationDialog(
+            item.state == .failed ? L10n.conversationMessageResend.string : L10n.conversationMessageCheck.string,
+            isPresented: $showsFailure,
+            titleVisibility: .visible
+        ) {
+            if isUncertain {
+                Button(L10n.conversationMessageCheck.key) {
+                    Task { await bridge.recoverCurrentSend() }
+                }
+                Button(L10n.conversationMessageResendAnyway.key) {
+                    Task { await bridge.resend(text: fullText) }
+                }
+            } else {
+                Button(L10n.conversationMessageResend.key) {
+                    Task { await bridge.resend(text: fullText) }
+                }
+                Button(L10n.conversationMessageEdit.key) {
+                    bridge.draftText = fullText
+                }
+                Button(L10n.conversationMessageDelete.key, role: .destructive) {
+                    bridge.discardLocalItem(item.itemId)
+                }
+            }
+            Button(L10n.commonCancel.key, role: .cancel) {}
+        }
         .accessibilityElement(children: .contain)
         .accessibilityIdentifier("message.\(item.itemId)")
     }
 
-    private var userText: String {
+    private var userRow: some View {
+        HStack(alignment: .bottom, spacing: 6) {
+            if isUncertain {
+                statusButton(symbol: "questionmark.circle.fill", color: .orange)
+            } else if item.state == .failed {
+                statusButton(symbol: "exclamationmark.circle.fill", color: .red)
+            }
+            Text(verbatim: fullText)
+                .font(.body)
+                .foregroundStyle(.white)
+                .textSelection(.enabled)
+                .padding(.horizontal, 14)
+                .padding(.vertical, 9)
+                .background(Color.accentColor, in: RoundedRectangle(cornerRadius: 18))
+                .opacity(item.state == .pending && !isUncertain ? 0.65 : 1)
+        }
+    }
+
+    private func statusButton(symbol: String, color: Color) -> some View {
+        Button {
+            showsFailure = true
+        } label: {
+            Image(systemName: symbol)
+                .font(.footnote)
+                .foregroundStyle(color)
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel(Text(isUncertain
+            ? L10n.conversationMessageCheck.key
+            : L10n.conversationMessageResend.key))
+    }
+
+    private var isUncertain: Bool {
+        item.state == .pending && bridge.conversation?.command.status == .uncertain
+    }
+
+    private var fullText: String {
         item.blocks.compactMap { block -> String? in
             if case .text(let text) = block.payload { return text }
             return nil
         }.joined(separator: "\n")
     }
 
-    private var userBubble: some View {
-        VStack(alignment: .trailing, spacing: 4) {
-            Text(verbatim: userText)
-                .font(.body)
-                .foregroundStyle(.white)
-                .textSelection(.enabled)
-                .padding(.horizontal, 14)
-                .padding(.vertical, 10)
-                .background(Color.accentColor, in: RoundedRectangle(cornerRadius: 16))
-            if item.state == .pending {
-                Text(L10nKey.conversationMessageSending.key)
-                    .font(.caption2)
-                    .foregroundStyle(.secondary)
-                    .accessibilityIdentifier("message.pending.\(item.itemId)")
-            } else if item.state == .failed {
-                Text(L10nKey.conversationMessageFailed.key)
-                    .font(.caption2)
-                    .foregroundStyle(.red)
-                    .accessibilityIdentifier("message.failed.\(item.itemId)")
+    private var workBlocks: [TimelineBlock] {
+        item.blocks.filter {
+            switch $0.payload {
+            case .reasoning, .tool: true
+            default: false
             }
         }
+    }
+
+    private var contentBlocks: [TimelineBlock] {
+        item.blocks.filter {
+            switch $0.payload {
+            case .reasoning, .tool: false
+            default: true
+            }
+        }
+    }
+
+    private var assistantBody: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            if reasoningVisible && !workBlocks.isEmpty {
+                WorkDisclosure(blocks: workBlocks)
+            }
+            ForEach(contentBlocks) { block in
+                blockView(block)
+            }
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
     }
 
     @ViewBuilder
@@ -61,29 +138,12 @@ struct MessageRowView: View {
         switch block.payload {
         case .text(let text):
             MarkdownView(text: text, messageId: item.itemId)
-        case .reasoning(let text):
-            if reasoningVisible {
-                ReasoningBlockView(blockId: block.blockId, text: text)
-            }
-        case .tool(let callId, let name, let summary, let state, let progress, let failureCode):
-            ToolBlockView(
-                bridge: bridge,
-                blockId: block.blockId,
-                callId: callId,
-                name: name,
-                summary: summary,
-                state: state,
-                progress: progress,
-                failureCode: failureCode
-            )
         case .notice(_, _, let summary):
             if let summary, !summary.isEmpty {
                 Text(verbatim: summary)
                     .font(.footnote)
                     .foregroundStyle(.secondary)
-                    .padding(10)
                     .frame(maxWidth: .infinity, alignment: .leading)
-                    .background(Color(.secondarySystemBackground), in: RoundedRectangle(cornerRadius: 10))
             }
         case .attachment(let mediaType, let name, let size, let available, let reference):
             AttachmentBlockView(
@@ -96,166 +156,136 @@ struct MessageRowView: View {
                 hostId: hostId,
                 sessionId: sessionId
             )
+        case .reasoning, .tool:
+            EmptyView()
         }
     }
 }
 
-struct ReasoningBlockView: View {
-    let blockId: String
-    let text: String
+private struct WorkDisclosure: View {
+    let blocks: [TimelineBlock]
+    @State private var expanded = false
+
+    private var toolCount: Int {
+        blocks.filter { if case .tool = $0.payload { return true }; return false }.count
+    }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 4) {
-            Label(L10n.settingsReasoning.key, systemImage: "brain")
-                .font(.caption.weight(.semibold))
+        DisclosureGroup(isExpanded: $expanded) {
+            VStack(alignment: .leading, spacing: 8) {
+                ForEach(blocks) { block in
+                    switch block.payload {
+                    case .reasoning(let text):
+                        Text(verbatim: text)
+                            .font(.callout)
+                            .foregroundStyle(.secondary)
+                            .textSelection(.enabled)
+                    case .tool(let callId, let name, let summary, let state, _, _):
+                        ToolLine(callId: callId, name: name, summary: summary, state: state)
+                    default:
+                        EmptyView()
+                    }
+                }
+            }
+            .padding(.top, 6)
+        } label: {
+            Text(verbatim: String(format: L10n.conversationWorkingSummary.string, Int64(toolCount)))
+                .font(.caption)
                 .foregroundStyle(.secondary)
-            Text(verbatim: text)
-                .font(.callout)
-                .foregroundStyle(.secondary)
-                .textSelection(.enabled)
-                .fixedSize(horizontal: false, vertical: true)
         }
-        .padding(10)
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .background(Color(.secondarySystemBackground), in: RoundedRectangle(cornerRadius: 10))
-        .accessibilityElement(children: .combine)
-        .accessibilityIdentifier("reasoning.\(blockId)")
+        .accessibilityIdentifier("message.workDisclosure")
     }
 }
 
-struct ToolBlockView: View {
-    let bridge: AppStateBridge
-    let blockId: String
+private struct ToolLine: View {
     let callId: String
     let name: String
     let summary: String?
     let state: ToolRunState
-    let progress: String?
-    let failureCode: String?
-    @AccessibilityFocusState private var detailsFocused: Bool
 
-    private var expanded: Bool { bridge.expandedBlockIds.contains(blockId) }
+    var body: some View {
+        HStack(alignment: .top, spacing: 8) {
+            Image(systemName: state == .succeeded ? "checkmark.circle.fill" : "circle.dotted")
+                .foregroundStyle(state == .failed ? Color.red : state == .succeeded ? Color.green : Color.secondary)
+            VStack(alignment: .leading, spacing: 1) {
+                Text(verbatim: name.isEmpty ? callId : name)
+                    .font(.caption.weight(.medium))
+                if let summary, !summary.isEmpty {
+                    Text(verbatim: summary)
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                        .lineLimit(2)
+                }
+            }
+        }
+    }
+}
+
+struct WorkingPreviewView: View {
+    let bridge: AppStateBridge
+    @State private var expanded = false
+
+    private var live: LiveReplyState { bridge.live }
+    private var runningTool: ToolView? {
+        live.tools.last { $0.state == .running || $0.state == .preparing }
+    }
+    private var status: String {
+        if let runningTool {
+            return runningTool.summary ?? runningTool.name
+        }
+        if !live.text.isEmpty { return L10n.conversationThinking.string }
+        return L10n.conversationThinking.string
+    }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
-            HStack(spacing: 8) {
-                Label {
-                    Text(verbatim: name.isEmpty ? L10n.conversationToolResult.string : name)
-                        .font(.subheadline.weight(.semibold))
-                } icon: {
-                    Image(systemName: "wrench.and.screwdriver")
+            Button {
+                withAnimation(.snappy(duration: 0.2)) { expanded.toggle() }
+            } label: {
+                HStack(spacing: 8) {
+                    Circle()
+                        .fill(Color.accentColor)
+                        .frame(width: 7, height: 7)
+                        .opacity(0.75)
+                    Text(verbatim: status)
+                        .font(.caption.weight(.medium))
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                    if !live.tools.isEmpty || !live.reasoning.isEmpty {
+                        Image(systemName: "chevron.right")
+                            .font(.caption2)
+                            .foregroundStyle(.tertiary)
+                            .rotationEffect(.degrees(expanded ? 90 : 0))
+                    }
+                    Spacer(minLength: 0)
+                }
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .accessibilityIdentifier("conversation.working")
+
+            if expanded {
+                ForEach(live.tools, id: \.callId) { tool in
+                    ToolLine(
+                        callId: tool.callId,
+                        name: tool.name,
+                        summary: tool.summary,
+                        state: tool.state
+                    )
+                }
+                if !live.reasoning.isEmpty {
+                    Text(verbatim: live.reasoning)
+                        .font(.callout)
                         .foregroundStyle(.secondary)
                 }
-                Spacer(minLength: 8)
-                Text(Self.stateKey(for: state).key)
-                    .font(.caption)
-                    .foregroundStyle(state == .failed ? .red : .secondary)
-                    .accessibilityIdentifier("tool.state.\(blockId)")
-                Button {
-                    bridge.toggleBlockExpansion(blockId)
-                } label: {
-                    Text(expanded ? L10n.conversationHideDetails.key : L10n.conversationShowDetails.key)
-                        .font(.caption)
-                }
-                .glassButtonStyle()
-                .controlSize(.small)
-                .accessibilityIdentifier("tool.expand.\(blockId)")
             }
-
-            if let failureCode, !failureCode.isEmpty {
-                Text(verbatim: failureCode)
-                    .font(.caption2.monospaced())
-                    .foregroundStyle(.red)
-                    .accessibilityIdentifier("tool.failure.\(blockId)")
-            }
-            if let progress, !progress.isEmpty {
-                Text(verbatim: progress)
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-                    .accessibilityIdentifier("tool.progress.\(blockId)")
-            }
-
-            if expanded, let summary, !summary.isEmpty {
-                ScrollView(.horizontal, showsIndicators: false) {
-                    Text(verbatim: summary)
-                        .font(.system(.footnote, design: .monospaced))
-                        .textSelection(.enabled)
-                        .padding(10)
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                        .accessibilityLabel(L10n.conversationToolOutput.key)
-                        .accessibilityIdentifier("tool.output.\(blockId)")
-                        .accessibilityFocused($detailsFocused)
-                        .onAppear { detailsFocused = true }
-                }
-                .background(Color(.tertiarySystemBackground), in: RoundedRectangle(cornerRadius: 8))
-                .accessibilityIdentifier("tool.details.\(blockId)")
-            } else if let summary, !summary.isEmpty {
-                Text(verbatim: summary)
-                    .font(.footnote)
-                    .foregroundStyle(.secondary)
-                    .lineLimit(2)
-                    .truncationMode(.tail)
+            if !live.text.isEmpty {
+                Text(verbatim: live.text)
+                    .font(.body)
+                    .textSelection(.enabled)
+                    .fixedSize(horizontal: false, vertical: true)
             }
         }
-        .padding(12)
         .frame(maxWidth: .infinity, alignment: .leading)
-        .background(Color(.secondarySystemBackground), in: RoundedRectangle(cornerRadius: 12))
-        .accessibilityElement(children: .contain)
-    }
-
-    static func stateKey(for state: ToolRunState) -> L10nKey {
-        switch state {
-        case .preparing: return .conversationToolPreparing
-        case .running: return .conversationToolRunning
-        case .succeeded: return .conversationToolSucceeded
-        case .failed: return .conversationToolFailed
-        case .interrupted: return .conversationToolInterrupted
-        case .abandoned: return .conversationToolAbandoned
-        case .unknown: return .conversationToolUnknown
-        }
-    }
-}
-
-struct LivePreviewRow: View {
-    let text: String
-
-    var body: some View {
-        VStack(alignment: .leading, spacing: 6) {
-            HStack(spacing: 8) {
-                ProgressView()
-                    .controlSize(.small)
-                Text(L10n.conversationPreview.key)
-                    .font(.caption.weight(.semibold))
-                    .foregroundStyle(.secondary)
-            }
-            Text(verbatim: text)
-                .font(.body)
-                .textSelection(.enabled)
-                .fixedSize(horizontal: false, vertical: true)
-        }
-        .padding(12)
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .background(Color(.secondarySystemBackground), in: RoundedRectangle(cornerRadius: 12))
-        .accessibilityIdentifier("conversation.livePreview")
-    }
-}
-
-struct LiveReasoningPreviewRow: View {
-    let text: String
-
-    var body: some View {
-        VStack(alignment: .leading, spacing: 4) {
-            Label(L10n.settingsReasoning.key, systemImage: "brain")
-                .font(.caption.weight(.semibold))
-                .foregroundStyle(.secondary)
-            Text(verbatim: text)
-                .font(.callout)
-                .foregroundStyle(.secondary)
-                .fixedSize(horizontal: false, vertical: true)
-        }
-        .padding(10)
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .background(Color(.secondarySystemBackground), in: RoundedRectangle(cornerRadius: 10))
-        .accessibilityIdentifier("conversation.liveReasoning")
     }
 }

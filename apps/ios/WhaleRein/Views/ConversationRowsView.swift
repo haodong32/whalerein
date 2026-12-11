@@ -17,7 +17,7 @@ struct ConversationRowsView: View {
             ConversationHistoryHeaderView(bridge: bridge)
 
             if let conversation {
-                ForEach(conversation.timeline) { item in
+                ForEach(conversation.timeline.filter { !bridge.discardedItemIds.contains($0.itemId) }) { item in
                     MessageRowView(
                         bridge: bridge,
                         item: item,
@@ -27,21 +27,8 @@ struct ConversationRowsView: View {
                     )
                 }
 
-                if reasoningVisible, !bridge.live.reasoning.isEmpty {
-                    LiveReasoningPreviewRow(text: bridge.live.reasoning)
-                }
-
-                if !bridge.live.text.isEmpty {
-                    LivePreviewRow(text: bridge.live.text)
-                }
-
-                ForEach(conversation.approvals) { approval in
-                    ApprovalCardView(bridge: bridge, approval: approval)
-                }
-
-                QuestionStatusView(bridge: bridge)
-                ForEach(conversation.questions.batches) { batch in
-                    QuestionCardView(bridge: bridge, batch: batch)
+                if !bridge.live.isEmpty {
+                    WorkingPreviewView(bridge: bridge)
                 }
             }
         }
