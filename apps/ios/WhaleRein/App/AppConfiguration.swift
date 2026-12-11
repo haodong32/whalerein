@@ -18,8 +18,7 @@ enum AppCloudEnvironment: String, CaseIterable, Sendable {
     case local
 }
 
-/// Which fixture instance a deterministic launch opens. The catalog selects it
-/// per scenario; legacy `-ui-cloud-*` flags imply the Cloud instance.
+/// Which fixture instance a deterministic launch opens.
 enum FixtureInstance: String, Sendable, CaseIterable {
     case standalone
     case cloudProduction = "cloud-production"

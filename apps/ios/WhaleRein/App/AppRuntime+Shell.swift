@@ -268,6 +268,10 @@ extension AppRuntime {
     }
 
     func handleOpenURL(_ url: URL) async {
+        if CloudSignInModel.isCloudCallback(url) {
+            await cloudSignIn?.receiveCallback(url)
+            return
+        }
         await pairing.handleOpenURL(url)
         if !isPaired {
             router.present(.invitation)

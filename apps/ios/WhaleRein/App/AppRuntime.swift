@@ -155,7 +155,8 @@ final class AppRuntime {
         let options = LaunchOptions(arguments: arguments)
         let appVersion = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "0.1.0"
         let rootDir = AppStorageLocations.applicationSupportDirectory(fileManager: fileManager)
-        let log = AppLog.shared
+        let log = AppLog.live(appVersion: appVersion)
+        AppLog.install(log)
 
         #if DEBUG
         let scenarioID: String? = {

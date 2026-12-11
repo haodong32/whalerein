@@ -79,13 +79,6 @@ enum ScenarioCatalog {
         }
     }
 
-    static func resolve(arguments: [String]) -> Scenario {
-        guard let id = argumentValue("-ui-scenario", in: arguments) else { return fallback }
-        if let scenario = scenario(id: id) { return scenario }
-        assertionFailure("Unknown -ui-scenario id: \(id)")
-        return fallback
-    }
-
     static func argumentValue(_ flag: String, in arguments: [String]) -> String? {
         guard let index = arguments.firstIndex(of: flag), index + 1 < arguments.count else {
             return nil

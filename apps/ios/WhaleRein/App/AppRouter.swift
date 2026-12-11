@@ -1,9 +1,5 @@
 // Navigation state only. Routes never hold business state or a service handle;
 // a screen derives what it shows from its own feature state.
-//
-// The legacy model still owns the sheet flags until each feature is rewritten
-// (tasks 3.x and 4.x). New surfaces — the Debug state gallery, and the routes
-// added by the rewrite — are owned here from the start.
 
 import Foundation
 import Observation
