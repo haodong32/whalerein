@@ -109,15 +109,12 @@ struct SessionListView: View {
         .accessibilityIdentifier("sessions.agent.\(section.id)")
     }
 
-    @ViewBuilder
     private func folderGroup(_ folder: SessionFolderGroup, agentId: String) -> some View {
-        folderHeader(folder, agentId: agentId)
-        if isExpanded(folder) {
+        DisclosureGroup(isExpanded: expansionBinding(folder)) {
             ForEach(bridge.rows(in: folder)) { session in
                 sessionRow(session)
                     .tag(scopedId(session))
                     .contentShape(Rectangle())
-                    .listRowInsets(EdgeInsets(top: 6, leading: 44, bottom: 6, trailing: 16))
                     .swipeActions(edge: .trailing, allowsFullSwipe: false) {
                         Button {
                             onFork(session)
@@ -131,47 +128,21 @@ struct SessionListView: View {
                         Button(L10n.sessionsForkAction.key) { onFork(session) }
                     }
             }
-        }
-    }
-
-    private func folderHeader(_ folder: SessionFolderGroup, agentId: String) -> some View {
-        HStack(spacing: 8) {
-            Button {
-                toggle(folder)
-            } label: {
-                HStack(spacing: 7) {
-                    Image(systemName: "folder")
-                        .foregroundStyle(.tint)
-                    Text(verbatim: folder.name)
-                        .lineLimit(1)
-                        .foregroundStyle(.primary)
-                    Spacer(minLength: 4)
-                    Text(verbatim: "\(folder.sessions.count)")
-                        .font(.callout.monospacedDigit())
-                        .foregroundStyle(.secondary)
-                }
-                .contentShape(Rectangle())
-            }
-            .buttonStyle(.plain)
-            .frame(maxWidth: .infinity, alignment: .leading)
-            .accessibilityLabel(Text(verbatim: "\(folder.name), \(folder.sessions.count)"))
-            .accessibilityIdentifier("sessions.folder.toggle.\(folder.id)")
-
-            Button {
-                toggle(folder)
-            } label: {
-                Image(systemName: isExpanded(folder) ? "chevron.down" : "chevron.right")
-                    .font(.caption.weight(.semibold))
+        } label: {
+            HStack(spacing: 7) {
+                Image(systemName: "folder")
+                    .foregroundStyle(.tint)
+                Text(verbatim: folder.name)
+                    .lineLimit(1)
+                Spacer(minLength: 4)
+                Text(verbatim: "\(folder.sessions.count)")
+                    .font(.callout.monospacedDigit())
                     .foregroundStyle(.secondary)
-                    .frame(width: 24, height: 24)
             }
-            .buttonStyle(.borderless)
-            .accessibilityLabel(Text(
-                isExpanded(folder)
-                    ? L10n.sessionsCollapseFolder.key
-                    : L10n.sessionsExpandFolder.key
-            ))
+            .accessibilityElement(children: .combine)
+            .accessibilityIdentifier("sessions.folder.toggle.\(folder.id)")
         }
+        .tint(.secondary)
         .swipeActions(edge: .leading, allowsFullSwipe: false) {
             if let host, bridge.canCreateSession(hostId: host.hostId) {
                 Button {
@@ -228,18 +199,19 @@ struct SessionListView: View {
         }
     }
 
-    private func isExpanded(_ folder: SessionFolderGroup) -> Bool {
-        isSearching || !collapsedFolderIds.contains(folder.id)
-    }
-
-    private func toggle(_ folder: SessionFolderGroup) {
-        var ids = collapsedFolderIds
-        if ids.contains(folder.id) {
-            ids.remove(folder.id)
-        } else {
-            ids.insert(folder.id)
-        }
-        collapsedFolders = ids.sorted().joined(separator: "\n")
+    private func expansionBinding(_ folder: SessionFolderGroup) -> Binding<Bool> {
+        Binding(
+            get: { isSearching || !collapsedFolderIds.contains(folder.id) },
+            set: { expanded in
+                var ids = collapsedFolderIds
+                if expanded {
+                    ids.remove(folder.id)
+                } else {
+                    ids.insert(folder.id)
+                }
+                collapsedFolders = ids.sorted().joined(separator: "\n")
+            }
+        )
     }
 
     private var collapsedFolderIds: Set<String> {
