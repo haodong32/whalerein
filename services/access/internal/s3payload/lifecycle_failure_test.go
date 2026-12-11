@@ -274,3 +274,43 @@ func TestFinishFailureAbortsMultipartPromptly(t *testing.T) {
 		})
 	}
 }
+
+func TestCleanupThrottlesIncompleteMultipartSweep(t *testing.T) {
+	f := newFixture(t)
+	if _, err := f.service.Cleanup(context.Background()); err != nil {
+		t.Fatalf("first cleanup: %v", err)
+	}
+	// Seed an orphan multipart upload older than UploadTimeout right after the
+	// first pass; a second cleanup 30s later should skip ListMultipartUploads.
+	f.fake.mu.Lock()
+	f.fake.uploads["up-orphan"] = &fakeUpload{
+		key:       "whalerein-relay/orphan",
+		initiated: f.now.Add(-10 * time.Minute),
+		parts:     map[int32]fakePart{},
+	}
+	f.fake.mu.Unlock()
+	f.now = f.now.Add(30 * time.Second)
+	res, err := f.service.Cleanup(context.Background())
+	if err != nil {
+		t.Fatalf("second cleanup: %v", err)
+	}
+	if res.Swept != 0 {
+		t.Fatalf("expected throttled sweep within 10m window, got swept=%d", res.Swept)
+	}
+	if _, ok := f.fake.upload("up-orphan"); !ok {
+		t.Fatal("expected orphan upload to wait for next 10m sweep window")
+	}
+
+	// Once 10 minutes elapse, Cleanup runs the multipart sweep and aborts it.
+	f.now = f.now.Add(10 * time.Minute)
+	res, err = f.service.Cleanup(context.Background())
+	if err != nil {
+		t.Fatalf("third cleanup: %v", err)
+	}
+	if res.Swept != 1 {
+		t.Fatalf("expected orphan upload swept after 10m, got swept=%d", res.Swept)
+	}
+	if _, ok := f.fake.upload("up-orphan"); ok {
+		t.Fatal("orphan upload survived the 10m sweep")
+	}
+}

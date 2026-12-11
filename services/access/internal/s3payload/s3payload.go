@@ -27,6 +27,7 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/aws/aws-sdk-go-v2/aws"
@@ -74,6 +75,10 @@ const (
 	recoverBatch = 100
 	// recoverRounds bounds how many reconciliation batches Recover processes.
 	recoverRounds = 5
+	// multipartSweepInterval throttles bucket-level ListMultipartUploads calls
+	// during periodic Cleanup passes while expired-object DeleteObject keeps
+	// running on every cleanup tick.
+	multipartSweepInterval = 10 * time.Minute
 )
 
 var objectIDPattern = regexp.MustCompile(`^[0-9a-f]{32}$`)
@@ -222,13 +227,15 @@ type Stats struct {
 // use: every lifecycle decision is fenced by a store state transition before
 // the corresponding provider call.
 type Service struct {
-	store       *store.Store
-	client      *s3.Client
-	presigner   *s3.PresignClient
-	logger      *slog.Logger
-	config      Config
-	now         func() time.Time
-	destination string
+	store           *store.Store
+	client          *s3.Client
+	presigner       *s3.PresignClient
+	logger          *slog.Logger
+	config          Config
+	now             func() time.Time
+	destination     string
+	sweepMu         sync.Mutex
+	lastUploadSweep time.Time
 }
 
 // New validates the configuration and builds the SigV4 client. It deliberately
