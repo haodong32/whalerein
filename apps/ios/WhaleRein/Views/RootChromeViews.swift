@@ -119,11 +119,6 @@ struct ConversationRootPlaceholderView: View {
                 } description: {
                     Text(L10n.sessionsEmpty.key)
                 } actions: {
-                    Button(L10n.conversationChooseSession.key) {
-                        app.showSessionSwitcher()
-                    }
-                    .accessibilityIdentifier("conversation.chooseSession")
-
                     Button(L10n.commonRetry.key) {
                         Task { await app.bootstrapConversation() }
                     }
@@ -163,7 +158,14 @@ struct ConversationRootPlaceholderView: View {
                 .accessibilityIdentifier("keychain.locked")
             case .failed(let code):
                 ContentUnavailableView {
-                    Label(L10n.commonError.key, systemImage: "exclamationmark.triangle")
+                    Label(
+                        code == .quotaExhausted
+                            ? L10n.conversationQuotaTitle.key
+                            : L10n.commonError.key,
+                        systemImage: code == .quotaExhausted
+                            ? "hourglass"
+                            : "exclamationmark.triangle"
+                    )
                 } description: {
                     Text(L10nKey.errorKey(for: code).key)
                 } actions: {

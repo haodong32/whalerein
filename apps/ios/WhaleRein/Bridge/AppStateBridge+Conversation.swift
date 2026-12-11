@@ -28,7 +28,13 @@ extension AppStateBridge {
     }
 
     var isConversationRunning: Bool {
-        conversation?.queue?.running ?? false
+        if conversation?.queue?.running == true { return true }
+        return conversation?.composer.canInterrupt == true
+    }
+
+    func agentName(forRow row: SessionRow?) -> String? {
+        guard let row, let id = row.agentId else { return nil }
+        return sessionAgents.first(where: { $0.agentId == id })?.name
     }
 
     func attachmentTransfer(for ref: String) -> AttachmentTransfer? {
@@ -89,14 +95,19 @@ extension AppStateBridge {
     }
 
     func sendDraft() async {
+        await send(delivery: effectiveDelivery)
+    }
+
+    /// Send the current draft with an explicit delivery choice. The choice is
+    /// policy input from Core's capability projection, never re-derived here.
+    func send(delivery: AppDeliveryChoice) async {
         let text = draftText.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !text.isEmpty, !isSending else { return }
         isSending = true
         conversationActionError = nil
         defer { isSending = false }
-        let choice = effectiveDelivery
         do {
-            try await dispatch(.sendMessage(text: text, delivery: choice))
+            try await dispatch(.sendMessage(text: text, delivery: delivery))
             draftText = ""
             refresh(.conversation)
         } catch {
@@ -108,6 +119,29 @@ extension AppStateBridge {
         conversationActionError = nil
         do {
             try await dispatch(.interrupt)
+            refresh(.conversation)
+        } catch {
+            conversationActionError = Self.errorKey(for: error)
+        }
+    }
+
+    func discardLocalItem(_ itemId: String) async {
+        do {
+            try await dispatch(.discardLocalItem(itemId: itemId))
+            refresh(.conversation)
+        } catch {
+            conversationActionError = Self.errorKey(for: error)
+        }
+    }
+
+    func resend(text: String) async {
+        draftText = text
+        await send(delivery: effectiveDelivery)
+    }
+
+    func recoverCurrentSend() async {
+        do {
+            try await dispatch(.recoverSend)
             refresh(.conversation)
         } catch {
             conversationActionError = Self.errorKey(for: error)

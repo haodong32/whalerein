@@ -8,7 +8,7 @@ use crate::app_state::backend::{RetainedOperation, RetainedOperations, ShellStat
 use crate::app_state::error::AppError;
 use crate::app_state::snapshot::{
     AppCachedMessageEvidence, AppMessageRead, AppPairingOutcome, AppPairingPrompt,
-    AppRetainedOperation, AuthState, HostRow, RecoverySignal, ShellSnapshot,
+    AppRetainedOperation, AuthState, HostRow, LastSessionRef, RecoverySignal, ShellSnapshot,
 };
 use crate::app_state::stores::cloud::CloudStore;
 use crate::app_state::stores::conversation::command_view;
@@ -21,6 +21,7 @@ pub(crate) struct ShellStore {
     hosts: Vec<HostRow>,
     active_host: Option<String>,
     default_host: Option<String>,
+    last_session: Option<LastSessionRef>,
     connections: HashMap<String, ConnectionSnapshot>,
     loading: bool,
     error: Option<AppError>,
@@ -70,6 +71,7 @@ impl ShellStore {
                 .collect(),
             active_host: self.active_host.clone(),
             default_host: self.default_host.clone(),
+            last_session: self.last_session.clone(),
             loading: self.loading,
             error: self.error.clone(),
             recovery: self.recovery.clone(),
@@ -162,7 +164,9 @@ impl ShellStore {
     pub(crate) fn apply(&mut self, status: ShellStatus) {
         self.loading = false;
         self.error = None;
-        self.auth = if status.paired {
+        let cloud_signed_out = (status.service == "whalerein_cloud" && !status.signed_in)
+            || status.device_access == "sign_in_required";
+        self.auth = if status.paired && !cloud_signed_out {
             AuthState::Paired
         } else if status.signed_in {
             AuthState::SignedIn
@@ -176,6 +180,7 @@ impl ShellStore {
             .map(|connection| (connection.host_id.clone(), connection))
             .collect();
         self.default_host = status.default_host;
+        self.last_session = status.last_session;
         let still_present = self
             .active_host
             .as_deref()
@@ -241,6 +246,14 @@ impl ShellStore {
         }
     }
 
+    /// Project the conversation Core persisted for cold-launch routing.
+    pub(crate) fn set_last_session(&mut self, session: Option<LastSessionRef>) {
+        if session != self.last_session {
+            self.last_session = session;
+            self.bump();
+        }
+    }
+
     /// Apply one authoritative connection transition.
     pub(crate) fn apply_connection(&mut self, snapshot: ConnectionSnapshot) {
         let known = self
@@ -296,6 +309,7 @@ impl ShellStore {
         self.connections.clear();
         self.active_host = None;
         self.default_host = None;
+        self.last_session = None;
         self.recovery.clear();
         self.cached_message = None;
         self.last_read_message = None;
@@ -483,6 +497,39 @@ mod tests {
             ..ShellStatus::default()
         });
         assert_eq!(store.snapshot().auth, AuthState::SignedIn);
+    }
+
+    #[test]
+    fn cloud_paired_without_sign_in_stays_signed_out() {
+        let mut store = ShellStore::default();
+        store.apply(ShellStatus {
+            paired: true,
+            signed_in: false,
+            service: "whalerein_cloud".into(),
+            device_access: "sign_in_required".into(),
+            ..ShellStatus::default()
+        });
+        assert_eq!(store.snapshot().auth, AuthState::SignedOut);
+
+        // Even before device_access transitions, a signed-out cloud instance
+        // must not enter Paired from stale local host records.
+        store.apply(ShellStatus {
+            paired: true,
+            signed_in: false,
+            service: "whalerein_cloud".into(),
+            device_access: "ready".into(),
+            ..ShellStatus::default()
+        });
+        assert_eq!(store.snapshot().auth, AuthState::SignedOut);
+
+        // Standalone has no cloud account, so local pairing remains Paired.
+        store.apply(ShellStatus {
+            paired: true,
+            signed_in: false,
+            service: "standalone".into(),
+            ..ShellStatus::default()
+        });
+        assert_eq!(store.snapshot().auth, AuthState::Paired);
     }
 
     #[test]

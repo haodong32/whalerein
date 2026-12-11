@@ -10,17 +10,14 @@ struct ConversationHistoryHeaderView: View {
 
     @ViewBuilder
     var body: some View {
-        if let history {
+        if let history, !(bridge.conversation?.timeline.isEmpty ?? true) {
             if history.loading {
-                HStack(spacing: 8) {
-                    ProgressView().controlSize(.small)
-                    Text(L10n.conversationLoadingEarlier.key)
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                }
-                .frame(maxWidth: .infinity)
-                .padding(.vertical, 8)
-                .accessibilityIdentifier("conversation.history.loading")
+                ProgressView()
+                    .controlSize(.small)
+                    .frame(maxWidth: .infinity)
+                    .padding(.vertical, 8)
+                    .accessibilityLabel(L10n.conversationLoadingEarlier.key)
+                    .accessibilityIdentifier("conversation.history.loading")
             } else if let error = history.error {
                 VStack(spacing: 6) {
                     Text(L10nKey.errorKey(for: AppStateBridge.appErrorCode(error.code)).key)
@@ -29,18 +26,26 @@ struct ConversationHistoryHeaderView: View {
                     Button(L10n.commonRetry.key) {
                         Task { await bridge.loadOlderHistory() }
                     }
-                    .font(.caption)
+                    .font(.caption.weight(.medium))
+                    .buttonStyle(.borderless)
                     .accessibilityIdentifier("conversation.history.retry")
                 }
                 .frame(maxWidth: .infinity)
                 .padding(.vertical, 8)
             } else if history.hasMore {
-                Button(L10n.conversationLoadingEarlier.key) {
+                Button {
                     Task { await bridge.loadOlderHistory() }
+                } label: {
+                    Text(L10n.conversationLoadEarlier.key)
+                        .font(.caption.weight(.medium))
+                        .foregroundStyle(.secondary)
+                        .padding(.horizontal, 12)
+                        .padding(.vertical, 6)
+                        .background(Color(.tertiarySystemFill), in: Capsule())
                 }
-                .font(.caption)
+                .buttonStyle(.plain)
                 .frame(maxWidth: .infinity)
-                .padding(.vertical, 8)
+                .padding(.vertical, 6)
                 .accessibilityIdentifier("conversation.history.loadOlder")
             }
         }

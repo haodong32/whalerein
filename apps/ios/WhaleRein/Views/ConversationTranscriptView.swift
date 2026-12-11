@@ -11,6 +11,7 @@ struct ConversationTranscriptView: View {
 
     private var conversation: ConversationSnapshot? { bridge.conversation }
     private var bottomAnchorId: String { "conversation.bottom" }
+    @State private var isNearBottom = true
 
     var body: some View {
         ScrollViewReader { proxy in
@@ -26,9 +27,39 @@ struct ConversationTranscriptView: View {
                     .id(bottomAnchorId)
             }
             .scrollDismissesKeyboard(.interactively)
+            .onScrollGeometryChange(for: Bool.self) { geometry in
+                geometry.contentOffset.y + geometry.containerSize.height
+                    >= geometry.contentSize.height - 120
+            } action: { _, nearBottom in
+                isNearBottom = nearBottom
+            }
             .onChange(of: conversation?.timeline.count ?? 0) { _, _ in
+                guard isNearBottom else { return }
                 withAnimation(.easeOut(duration: 0.2)) {
                     proxy.scrollTo(bottomAnchorId, anchor: .bottom)
+                }
+            }
+            .overlay(alignment: .bottomTrailing) {
+                if !isNearBottom {
+                    Button {
+                        withAnimation(.snappy) {
+                            proxy.scrollTo(bottomAnchorId, anchor: .bottom)
+                        }
+                        isNearBottom = true
+                    } label: {
+                        Image(systemName: "arrow.down")
+                            .font(.subheadline.weight(.semibold))
+                            .foregroundStyle(.primary)
+                            .frame(width: 40, height: 40)
+                            .liquidGlass(in: Circle())
+                            .contentShape(Circle())
+                    }
+                    .buttonStyle(.plain)
+                    .padding(.trailing, 16)
+                    .padding(.bottom, 12)
+                    .transition(.scale.combined(with: .opacity))
+                    .accessibilityLabel(Text(L10n.conversationScrollToBottom.key))
+                    .accessibilityIdentifier("conversation.jumpToBottom")
                 }
             }
         }

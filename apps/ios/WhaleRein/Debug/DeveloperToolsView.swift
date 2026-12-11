@@ -5,6 +5,7 @@ struct DeveloperToolsView: View {
     @Environment(\.dismiss) private var dismiss
     let runtime: AppRuntime
     let serviceSelection: ServiceSelectionContext
+    var onExitFixture: ((Bool) async -> Void)? = nil
     @State private var showsGallery = false
     @State private var showsDiagnostics = false
     @State private var confirmsReset = false
@@ -22,7 +23,11 @@ struct DeveloperToolsView: View {
                         )
                     )
                 }
-                DeveloperEnvironmentSection(runtime: runtime, serviceSelection: serviceSelection)
+                DeveloperEnvironmentSection(
+                    runtime: runtime,
+                    serviceSelection: serviceSelection,
+                    onExitFixture: onExitFixture
+                )
                 Section {
                     Toggle(DeveloperText.hideStatusBars, isOn: Bindable(runtime).hidesDeveloperStatus)
                         .accessibilityIdentifier("developer.hideStatusBars")
@@ -93,6 +98,7 @@ struct DeveloperToolsView: View {
 struct DeveloperEnvironmentSection: View {
     let runtime: AppRuntime
     let serviceSelection: ServiceSelectionContext
+    var onExitFixture: ((Bool) async -> Void)? = nil
     var reopenAfterExit = true
     @State private var configurationRetryFailed = false
 
@@ -101,11 +107,23 @@ struct DeveloperEnvironmentSection: View {
             if runtime.environment.usesFixtures {
                 Text(DeveloperText.fixture)
                 Button(DeveloperText.exitFixture) {
-                    Task { await runtime.exitFixture() }
+                    Task {
+                        if let onExitFixture {
+                            await onExitFixture(false)
+                        } else {
+                            await runtime.exitFixture()
+                        }
+                    }
                 }
                 .accessibilityIdentifier("developer.tools.exitFixture")
                 Button(DeveloperText.switchEnvironment) {
-                    Task { await runtime.exitFixture(openDeveloperTools: reopenAfterExit) }
+                    Task {
+                        if let onExitFixture {
+                            await onExitFixture(reopenAfterExit)
+                        } else {
+                            await runtime.exitFixture(openDeveloperTools: reopenAfterExit)
+                        }
+                    }
                 }
                 .accessibilityIdentifier("developer.tools.switchEnvironment")
             } else if serviceSelection.configuration != nil {
@@ -113,7 +131,7 @@ struct DeveloperEnvironmentSection: View {
             } else {
                 Text(DeveloperText.configurationUnavailable).foregroundStyle(.secondary)
                 Button(L10n.commonRetry.key) {
-                    Task { await runtime.retryLaunch() }
+                    Task { configurationRetryFailed = !(await runtime.retryConfiguration()) }
                 }
                 if configurationRetryFailed {
                     Text(DeveloperText.configurationUnavailable).foregroundStyle(.red)

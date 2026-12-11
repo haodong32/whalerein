@@ -67,9 +67,9 @@ func TestGeneratedTransportProfilesValidate(t *testing.T) {
 	if !ok {
 		t.Fatal("default profile missing")
 	}
-	if defaults.PacketBytes != 65536 ||
+	if defaults.PacketBytes != 524288 ||
 		defaults.EnvelopeBytes != 16*1024*1024 {
-		t.Fatal("default profile no longer retains 64 KiB / 16 MiB")
+		t.Fatal("default profile no longer retains 512 KiB / 16 MiB")
 	}
 	invalid := defaults
 	invalid.PacketBytes = 0

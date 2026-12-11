@@ -93,6 +93,13 @@ final class StubAppConfigurationBinding: AppConfigurationBinding {
         return configuration
     }
 
+    func setDefaultRunningDelivery(path: String, mode: String) throws -> AppConfiguration {
+        var next = configuration
+        next.defaultRunningDelivery = mode == "steer" ? .steer : .queue
+        configuration = next
+        return configuration
+    }
+
     func removeCA(path: String, id: String) throws -> AppConfiguration {
         if let removeCAError { throw removeCAError }
         return configuration
@@ -289,11 +296,83 @@ struct AppConfigurationTests {
         #expect(reopened.activeInstance.id == "standalone")
     }
 
+    @Test("default running delivery round-trips through the document store")
+    func defaultRunningDeliveryRoundTrips() throws {
+        let (store, _) = try makeStore()
+        #expect(store.defaultRunningDelivery == .queue)
+        try store.setDefaultRunningDelivery(.steer)
+        #expect(store.defaultRunningDelivery == .steer)
+        try store.setDefaultRunningDelivery(.queue)
+        #expect(store.defaultRunningDelivery == .queue)
+    }
+
     @Test("the fixture document contains Cloud production and Standalone")
     func fixtureDocumentInstances() {
         let configuration = fixtureConfiguration()
         #expect(configuration.instances.map(\.id) == ["cloud-production", "standalone"])
         #expect(configuration.activeInstanceID == "cloud-production")
         #expect(configuration.activeInstance?.environment == .production)
+    }
+
+    @Test("AppRuntime cold restart keeps Core data_dir clean of shell files")
+    func appRuntimeBootstrapAndRestartKeepsCoreDataDirClean() async throws {
+        let rootDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("WhaleReinRuntimeTest-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: rootDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: rootDir) }
+
+        let first = try #require(await AppRuntime.bootstrap(arguments: [], dataDirectory: rootDir))
+        #expect(first.environment.configuration != nil)
+        let active = try #require(first.activeInstance)
+
+        let coreState = active.dataDirectory.appendingPathComponent("state")
+        #expect(!FileManager.default.fileExists(atPath: coreState.path))
+
+        let diagDir = AppStorageLocations.diagnosticsStagingDirectory(in: rootDir, instanceId: active.id)
+        #expect(!diagDir.standardizedFileURL.path.hasPrefix(active.dataDirectory.standardizedFileURL.path))
+
+        let restarted = try #require(await AppRuntime.bootstrap(arguments: [], dataDirectory: rootDir))
+        #expect(restarted.environment.configuration != nil)
+        #expect(restarted.activeInstance?.id == active.id)
+        #expect(restarted.defaultRunningDelivery == .queue)
+    }
+
+    @Test("retryConfiguration reloads app configuration after a document error is resolved")
+    func appRuntimeRetryConfigurationRecovers() async throws {
+        let rootDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("WhaleReinRetryTest-\(UUID().uuidString)", isDirectory: true)
+        let document = AppStorageLocations.appConfigurationURL(in: rootDir)
+        try FileManager.default.createDirectory(
+            at: document.deletingLastPathComponent(),
+            withIntermediateDirectories: true
+        )
+        defer { try? FileManager.default.removeItem(at: rootDir) }
+
+        try "version = 1\n[app\n".write(to: document, atomically: true, encoding: .utf8)
+        let runtime = try #require(await AppRuntime.bootstrap(arguments: [], dataDirectory: rootDir))
+        #expect(runtime.environment.configuration == nil)
+        #expect(await runtime.retryConfiguration() == false)
+
+        try FileManager.default.removeItem(at: document)
+        #expect(await runtime.retryConfiguration() == true)
+        #expect(runtime.environment.configuration != nil)
+        #expect(runtime.serviceSelectionContext.configuration != nil)
+    }
+
+    @Test("control plane stays available when the active instance data_dir is polluted")
+    func appRuntimeControlPlaneSurvivesCorruptActiveDataDir() async throws {
+        let rootDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("WhaleReinCorruptDataTest-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: rootDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: rootDir) }
+
+        let first = try #require(await AppRuntime.bootstrap(arguments: [], dataDirectory: rootDir))
+        let active = try #require(first.activeInstance)
+        try FileManager.default.createDirectory(at: active.dataDirectory, withIntermediateDirectories: true)
+        try Data("{}".utf8).write(to: active.dataDirectory.appendingPathComponent("stray.json"))
+
+        let restarted = try #require(await AppRuntime.bootstrap(arguments: [], dataDirectory: rootDir))
+        #expect(restarted.environment.configuration != nil)
+        #expect(restarted.serviceSelectionContext.options.count >= 2)
     }
 }

@@ -15,7 +15,6 @@ struct AppRuntimeTests {
         let config = AppComposition.makeFixtureConfigurationStore(dataDirectory: dir)
         let bridge = try AppStateBridge.scenario(scenarioId)
         bridge.dataDirectory = dir
-        let prefs = PreferencesStore(directory: dir)
         let env = AppEnvironment(
             appVersion: "0.1.0-test",
             dataDirectory: dir,
@@ -25,13 +24,11 @@ struct AppRuntimeTests {
             configuration: config,
             activeInstance: config.activeInstance,
             usesFixtures: true,
-            bridgeFactory: { _ in try AppStateBridge.scenario(scenarioId) },
-            preferencesFactory: { _, _ in prefs }
+            bridgeFactory: { _ in try AppStateBridge.scenario(scenarioId) }
         )
         let runtime = AppRuntime(
             environment: env,
-            bridge: bridge,
-            preferences: prefs
+            bridge: bridge
         )
         return (runtime, dir)
     }
@@ -73,6 +70,18 @@ struct AppRuntimeTests {
         #expect(error == nil)
         #expect(runtime.reasoningVisible)
         #expect(runtime.environment.configuration?.reasoningVisible == true)
+    }
+
+    @Test("setDefaultRunningDelivery persists through AppConfigurationStore")
+    func runningDeliveryPersists() throws {
+        let (runtime, dir) = try makeRuntime()
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        #expect(runtime.defaultRunningDelivery == .queue)
+        let error = runtime.setDefaultRunningDelivery(.steer)
+        #expect(error == nil)
+        #expect(runtime.defaultRunningDelivery == .steer)
+        #expect(runtime.environment.configuration?.defaultRunningDelivery == .steer)
     }
 
     @Test("deviceDidReset clears conversation and pairing state")

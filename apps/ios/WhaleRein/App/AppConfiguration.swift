@@ -34,7 +34,8 @@ struct AppInstance: Identifiable, Equatable, Sendable {
     let id: String
     let service: AppService
     let environment: AppCloudEnvironment?
-    /// Absolute data directory resolved by the binding.
+    /// Core-exclusive data directory resolved by the binding.
+    /// The shell must never write files under this path.
     let dataDirectory: URL
     /// Absolute materialized Core TOML passed to `MobileAppController`.
     let configPath: URL
@@ -44,6 +45,11 @@ struct AppInstance: Identifiable, Equatable, Sendable {
     var hasCloudCA: Bool = false
     /// Absolute imported local Cloud CA bundle.
     var cloudCAPath: URL? = nil
+
+    /// Shell-owned per-instance directory beside `instance.toml`, outside Core's `data_dir`.
+    var shellDirectory: URL {
+        configPath.deletingLastPathComponent()
+    }
 
     var isStandalone: Bool { service == .standalone }
 
@@ -61,6 +67,7 @@ struct AppConfiguration: Equatable, Sendable {
     let version: UInt32
     let activeInstanceID: String
     let reasoningVisible: Bool
+    var defaultRunningDelivery: AppDeliveryChoice = .queue
     let instances: [AppInstance]
 
     var activeInstance: AppInstance? {
@@ -110,6 +117,7 @@ protocol AppConfigurationBinding {
     func activate(path: String, id: String) throws -> AppConfiguration
     func remove(path: String, id: String) throws -> AppConfiguration
     func setReasoningVisible(path: String, visible: Bool) throws -> AppConfiguration
+    func setDefaultRunningDelivery(path: String, mode: String) throws -> AppConfiguration
     func removeCA(path: String, id: String) throws -> AppConfiguration
     func removeCloudCA(path: String, id: String) throws -> AppConfiguration
 }
@@ -142,6 +150,12 @@ final class BindingAppConfigurationBinding: AppConfigurationBinding {
 
     func setReasoningVisible(path: String, visible: Bool) throws -> AppConfiguration {
         try map { try WhaleReinMobile.appConfigSetReasoningVisible(path: path, visible: visible) }
+    }
+
+    func setDefaultRunningDelivery(path: String, mode: String) throws -> AppConfiguration {
+        try map {
+            try WhaleReinMobile.appConfigSetDefaultRunningDelivery(path: path, mode: mode)
+        }
     }
 
     func removeCA(path: String, id: String) throws -> AppConfiguration {
@@ -224,6 +238,7 @@ final class AppConfigurationStore {
 
     var instances: [AppInstance] { configuration.instances }
     var reasoningVisible: Bool { configuration.reasoningVisible }
+    var defaultRunningDelivery: AppDeliveryChoice { configuration.defaultRunningDelivery }
 
     @discardableResult
     func save(_ input: AppInstanceInput) throws -> AppConfiguration {
@@ -264,6 +279,16 @@ final class AppConfigurationStore {
             return configuration
         }
         return try apply { try $0.setReasoningVisible(path: documentPath, visible: visible) }
+    }
+
+    @discardableResult
+    func setDefaultRunningDelivery(_ delivery: AppDeliveryChoice) throws -> AppConfiguration {
+        let mode = delivery == .steer ? "steer" : "queue"
+        guard binding != nil else {
+            configuration.defaultRunningDelivery = delivery == .steer ? .steer : .queue
+            return configuration
+        }
+        return try apply { try $0.setDefaultRunningDelivery(path: documentPath, mode: mode) }
     }
 
     /// Save the local Cloud instance with its imported mkcert root and select it.
@@ -547,6 +572,7 @@ extension AppConfiguration {
         self.version = view.version
         self.activeInstanceID = view.app.activeInstanceId
         self.reasoningVisible = view.app.reasoningVisible
+        self.defaultRunningDelivery = view.app.defaultRunningDelivery == "steer" ? .steer : .queue
         self.instances = instances
     }
 

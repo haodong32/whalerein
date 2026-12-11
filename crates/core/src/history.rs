@@ -500,11 +500,8 @@ impl Core {
         let (max_messages, max_bytes) = bounded(request.max_messages, request.max_bytes);
         let result = match request.mode {
             HistoryMode::Source => {
-                let max_bytes = if request.continuation.is_none() {
-                    max_bytes.min(self.first_page_inline_bytes(&request.session.host_id))
-                } else {
-                    max_bytes
-                };
+                let max_bytes =
+                    max_bytes.min(self.inline_history_byte_budget(&request.session.host_id));
                 self.history_page_online(request, max_messages, max_bytes, None)
                     .await
                     .map(|(page, _)| page)
@@ -543,7 +540,11 @@ impl Core {
         BROAD_FIRST_PAGE.with(|flag| flag.get())
     }
 
-    fn first_page_inline_bytes(&self, host_id: &str) -> u32 {
+    /// Single transport-aligned inline byte budget for every online history
+    /// read (first page, older continuation pages, forward repair, and sync).
+    /// The packet includes the HostResult envelope, HistoryPage, and batch
+    /// framing, so only the remainder is available to committed messages.
+    pub(crate) fn inline_history_byte_budget(&self, host_id: &str) -> u32 {
         #[cfg(test)]
         if Self::broad_first_page() {
             // Test-only comparator mode: reproduce the pre-change page target so
@@ -554,13 +555,12 @@ impl Core {
         let local = self.transport_budget();
         let receive = self.runtime.host_receive(host_id).unwrap_or(local);
         let packet = local.packet_bytes.min(receive.packet_bytes);
-        packet.saturating_sub(4 * 1024).clamp(1024, MAX_PAGE_BYTES)
+        let overhead = local.packet_overhead_bytes.max(4 * 1024);
+        packet.saturating_sub(overhead).clamp(1024, MAX_PAGE_BYTES)
     }
 
     /// Read the first reverse page at the exact forward position established
     /// by WatchReady. The Source validates and echoes that opaque position.
-    /// Keep the observation budget here because a replacement page may be
-    /// the first delivery of a committed message after an interrupted watch.
     pub(crate) async fn history_page_at(
         &self,
         request: &HistoryPageRequest,
@@ -573,6 +573,7 @@ impl Core {
         }
 
         let (max_messages, max_bytes) = bounded(request.max_messages, request.max_bytes);
+        let max_bytes = max_bytes.min(self.inline_history_byte_budget(&request.session.host_id));
         self.history_page_online(request, max_messages, max_bytes, Some((projection, cut)))
             .await
     }

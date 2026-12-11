@@ -34,8 +34,8 @@ pub const TRANSPORT_PROFILES: [TransportProfileValues; 3] = [
     TransportProfileValues {
         name: "default",
         wire_name: "TRANSPORT_PROFILE_DEFAULT",
-        packet_bytes: 65536,
-        packet_overhead_bytes: 4096,
+        packet_bytes: 524288,
+        packet_overhead_bytes: 8192,
         envelope_bytes: 16777216,
         bulk_concurrency: 4,
         reserved_bytes: 33554432,
@@ -44,8 +44,8 @@ pub const TRANSPORT_PROFILES: [TransportProfileValues; 3] = [
     TransportProfileValues {
         name: "compact",
         wire_name: "TRANSPORT_PROFILE_COMPACT",
-        packet_bytes: 32768,
-        packet_overhead_bytes: 4096,
+        packet_bytes: 262144,
+        packet_overhead_bytes: 8192,
         envelope_bytes: 8388608,
         bulk_concurrency: 2,
         reserved_bytes: 8388608,
@@ -54,8 +54,8 @@ pub const TRANSPORT_PROFILES: [TransportProfileValues; 3] = [
     TransportProfileValues {
         name: "roomy",
         wire_name: "TRANSPORT_PROFILE_ROOMY",
-        packet_bytes: 131072,
-        packet_overhead_bytes: 8192,
+        packet_bytes: 1048576,
+        packet_overhead_bytes: 16384,
         envelope_bytes: 33554432,
         bulk_concurrency: 8,
         reserved_bytes: 67108864,

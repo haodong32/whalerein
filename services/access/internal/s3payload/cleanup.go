@@ -259,11 +259,16 @@ func (s *Service) Cleanup(ctx context.Context) (CleanupResult, error) {
 	}
 	// Startup/periodic backstop: provider multipart uploads whose durable owner
 	// is gone or expired are aborted instead of waiting for a provider
-	// lifecycle rule.
-	swept, sweepErr := s.SweepIncompleteUploads(ctx, now)
-	result.Swept = swept
-	if sweepErr != nil {
-		errs = append(errs, sweepErr)
+	// lifecycle rule. Throttled to multipartSweepInterval so idle cleanup ticks
+	// do not burn ListMultipartUploads API calls every 30s.
+	if s.shouldSweepIncompleteUploads(now) {
+		swept, sweepErr := s.SweepIncompleteUploads(ctx, now)
+		result.Swept = swept
+		if sweepErr != nil {
+			errs = append(errs, sweepErr)
+		} else {
+			s.markUploadSweep(now)
+		}
 	}
 	if _, err := s.store.S3DeletePayloadTombstones(ctx, now.Add(-tombstoneRetention), cleanupBatch); err != nil {
 		errs = append(errs, fmt.Errorf("%w: tombstone sweep failed", ErrUnavailable))
@@ -295,6 +300,8 @@ func (s *Service) Recover(ctx context.Context) error {
 	}
 	if _, err := s.SweepIncompleteUploads(ctx, now); err != nil {
 		errs = append(errs, err)
+	} else {
+		s.markUploadSweep(now)
 	}
 	pending, err := s.store.S3PendingUploads(ctx, recoverBatch*recoverRounds)
 	if err != nil {
@@ -343,4 +350,16 @@ func (s *Service) Recover(ctx context.Context) error {
 		s.logger.Info("s3 payload recovered", "repairs", repairs)
 	}
 	return errors.Join(errs...)
+}
+
+func (s *Service) shouldSweepIncompleteUploads(now time.Time) bool {
+	s.sweepMu.Lock()
+	defer s.sweepMu.Unlock()
+	return s.lastUploadSweep.IsZero() || !now.Before(s.lastUploadSweep.Add(multipartSweepInterval))
+}
+
+func (s *Service) markUploadSweep(now time.Time) {
+	s.sweepMu.Lock()
+	s.lastUploadSweep = now
+	s.sweepMu.Unlock()
 }

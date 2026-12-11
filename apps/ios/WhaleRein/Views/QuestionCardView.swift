@@ -6,9 +6,11 @@ import WhaleReinMobile
 struct QuestionCardView: View {
     let bridge: AppStateBridge
     let batch: AppQuestionBatchView
+    var pager: PendingSlotPager? = nil
 
     @State private var selections: [String: Set<String>] = [:]
     @State private var customAnswers: [String: String] = [:]
+    @State private var feedback = 0
 
     private var isSubmitting: Bool {
         bridge.submittingQuestionBatchId == batch.batchId
@@ -24,12 +26,14 @@ struct QuestionCardView: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
-            HStack {
-                Label(L10nKey.questionsTitle.key, systemImage: "questionmark.circle")
+            HStack(spacing: 8) {
+                Label(L10nKey.questionsTitle.key, systemImage: "questionmark.circle.fill")
                     .font(.subheadline.weight(.semibold))
-                Spacer()
+                Spacer(minLength: 4)
                 if isSubmitting {
                     ProgressView().controlSize(.small)
+                } else if let pager {
+                    PendingSlotPagerControls(pager: pager)
                 }
             }
 
@@ -42,24 +46,37 @@ struct QuestionCardView: View {
                     questionSection(question)
                 }
 
-                Button(L10nKey.questionsSubmit.key) {
+                Button {
+                    feedback += 1
                     Task { await submit() }
+                } label: {
+                    Text(L10nKey.questionsSubmit.key)
+                        .font(.subheadline.weight(.semibold))
+                        .frame(maxWidth: .infinity)
                 }
-                .buttonStyle(.borderedProminent)
+                .glassButtonStyle(prominent: true)
                 .disabled(!canSubmit)
                 .accessibilityIdentifier("question.submit.\(batch.batchId)")
             }
         }
-        .padding(12)
+        .padding(14)
         .frame(maxWidth: .infinity, alignment: .leading)
-        .background(Color(.secondarySystemBackground), in: RoundedRectangle(cornerRadius: 12))
+        .background(
+            Color(.secondarySystemGroupedBackground),
+            in: RoundedRectangle(cornerRadius: 20, style: .continuous)
+        )
+        .overlay(
+            RoundedRectangle(cornerRadius: 20, style: .continuous)
+                .stroke(Color(.separator).opacity(0.35), lineWidth: 0.5)
+        )
         .accessibilityElement(children: .contain)
         .accessibilityIdentifier("question.batch.\(batch.batchId)")
+        .sensoryFeedback(.success, trigger: feedback)
     }
 
     @ViewBuilder
     private func questionSection(_ question: AppQuestionItemView) -> some View {
-        VStack(alignment: .leading, spacing: 6) {
+        VStack(alignment: .leading, spacing: 8) {
             if let header = question.header, !header.isEmpty {
                 Text(verbatim: header)
                     .font(.caption.weight(.semibold))
@@ -77,11 +94,10 @@ struct QuestionCardView: View {
                 Button {
                     toggle(option.label, for: question)
                 } label: {
-                    HStack(spacing: 8) {
-                        Image(systemName: selected ? "checkmark.circle.fill" : "circle")
-                            .foregroundStyle(selected ? Color.accentColor : Color.secondary)
+                    HStack(spacing: 10) {
                         VStack(alignment: .leading, spacing: 2) {
                             Text(verbatim: option.label)
+                                .font(.subheadline)
                                 .foregroundStyle(.primary)
                             if let desc = option.description, !desc.isEmpty {
                                 Text(verbatim: desc)
@@ -89,8 +105,19 @@ struct QuestionCardView: View {
                                     .foregroundStyle(.secondary)
                             }
                         }
-                        Spacer()
+                        Spacer(minLength: 8)
+                        if selected {
+                            Image(systemName: "checkmark")
+                                .font(.footnote.weight(.semibold))
+                                .foregroundStyle(.tint)
+                        }
                     }
+                    .padding(.horizontal, 12)
+                    .padding(.vertical, 9)
+                    .background(
+                        selected ? Color.accentColor.opacity(0.12) : Color(.tertiarySystemFill),
+                        in: RoundedRectangle(cornerRadius: 12, style: .continuous)
+                    )
                     .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
@@ -103,7 +130,11 @@ struct QuestionCardView: View {
                     set: { customAnswers[question.id] = $0 }
                 )
             )
-            .textFieldStyle(.roundedBorder)
+            .textFieldStyle(.plain)
+            .font(.subheadline)
+            .padding(.horizontal, 12)
+            .padding(.vertical, 9)
+            .background(Color(.tertiarySystemFill), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
             .accessibilityIdentifier("question.custom.\(question.id)")
         }
     }

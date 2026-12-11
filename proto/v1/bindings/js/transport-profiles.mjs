@@ -9,8 +9,8 @@ export const BROKER_PACKET_LIMIT_BYTES = 1048576
 export const TRANSPORT_PROFILES = Object.freeze({
   'default': Object.freeze({
     wireName: 'TRANSPORT_PROFILE_DEFAULT',
-    packetBytes: 65536,
-    packetOverheadBytes: 4096,
+    packetBytes: 524288,
+    packetOverheadBytes: 8192,
     envelopeBytes: 16777216,
     bulkConcurrency: 4,
     reservedBytes: 33554432,
@@ -18,8 +18,8 @@ export const TRANSPORT_PROFILES = Object.freeze({
   }),
   'compact': Object.freeze({
     wireName: 'TRANSPORT_PROFILE_COMPACT',
-    packetBytes: 32768,
-    packetOverheadBytes: 4096,
+    packetBytes: 262144,
+    packetOverheadBytes: 8192,
     envelopeBytes: 8388608,
     bulkConcurrency: 2,
     reservedBytes: 8388608,
@@ -27,8 +27,8 @@ export const TRANSPORT_PROFILES = Object.freeze({
   }),
   'roomy': Object.freeze({
     wireName: 'TRANSPORT_PROFILE_ROOMY',
-    packetBytes: 131072,
-    packetOverheadBytes: 8192,
+    packetBytes: 1048576,
+    packetOverheadBytes: 16384,
     envelopeBytes: 33554432,
     bulkConcurrency: 8,
     reservedBytes: 67108864,

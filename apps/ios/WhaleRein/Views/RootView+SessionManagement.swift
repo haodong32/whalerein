@@ -1,0 +1,43 @@
+// Session-scoped management sheets opened from the conversation title or list.
+
+import SwiftUI
+import WhaleReinMobile
+
+extension RootView {
+    func summary(for active: AppRuntime.ActiveConversation) -> SessionSummary? {
+        guard let row = app.bridge?.sessionRows.first(where: {
+            $0.hostId == active.hostId && $0.sessionId == active.sessionId
+        }) else { return nil }
+        return summary(for: row)
+    }
+
+    func summary(for row: SessionRow) -> SessionSummary {
+        SessionRow(
+            hostId: row.hostId,
+            sessionId: row.sessionId,
+            title: row.title,
+            cwd: row.cwd,
+            createdAtUnixMs: row.createdAtUnixMs,
+            updatedAtUnixMs: row.updatedAtUnixMs,
+            running: row.running,
+            agentAvailable: row.agentAvailable,
+            blank: row.blank,
+            archived: row.archived,
+            queuedPrompts: row.queuedPrompts,
+            instanceId: row.instanceId,
+            canFork: row.canFork
+        )
+    }
+}
+
+enum ConversationManagement: Identifiable {
+    case details(SessionSummary)
+    case fork(SessionSummary)
+
+    var id: String {
+        switch self {
+        case .details(let session): "details/\(session.sessionId)"
+        case .fork(let session): "fork/\(session.sessionId)"
+        }
+    }
+}

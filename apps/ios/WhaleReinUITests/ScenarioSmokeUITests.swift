@@ -27,7 +27,7 @@ final class ScenarioSmokeUITests: XCTestCase {
     func testIdleReadyScenarioLaunchesIntoConversation() {
         launchScenario("conversation.idle-ready")
         XCTAssertTrue(
-            element("conversation.composer.input").waitForExistence(timeout: 15),
+            element("composer.input").waitForExistence(timeout: 15),
             "Expected conversation composer to appear for conversation.idle-ready"
         )
     }
@@ -35,7 +35,7 @@ final class ScenarioSmokeUITests: XCTestCase {
     func testRunningToolsScenarioLaunchesIntoActiveConversation() {
         launchScenario("conversation.running-tools")
         XCTAssertTrue(
-            element("conversation.composer.input").waitForExistence(timeout: 15),
+            element("composer.input").waitForExistence(timeout: 15),
             "Expected conversation composer to appear for conversation.running-tools"
         )
     }
@@ -43,15 +43,15 @@ final class ScenarioSmokeUITests: XCTestCase {
     func testMultiWorkspaceScenarioOpensSessionSwitcher() {
         launchScenario("sessions.multi-workspace")
         XCTAssertTrue(
-            element("switcher.search").waitForExistence(timeout: 15),
-            "Expected session switcher search field to appear for sessions.multi-workspace"
+            element("sessions.create").waitForExistence(timeout: 15),
+            "Expected session list create control to appear for sessions.multi-workspace"
         )
     }
 
     func testModelPickerScenarioLaunchesIntoConversation() {
         launchScenario("management.model-picker")
         XCTAssertTrue(
-            element("conversation.composer.input").waitForExistence(timeout: 15),
+            element("composer.input").waitForExistence(timeout: 15),
             "Expected conversation composer to appear for management.model-picker"
         )
     }

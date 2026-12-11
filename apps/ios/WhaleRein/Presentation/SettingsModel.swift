@@ -84,14 +84,12 @@ final class SettingsModel {
     let dataPath: String
 
     private let bridge: AppStateBridge?
-    private let preferences: PreferencesStore
     private let appLog: AppLog
     var onDeviceReset: () -> Void
 
     init(
         bridge: AppStateBridge?,
         appVersion: String,
-        preferences: PreferencesStore,
         dataDirectory: URL,
         isStaging: Bool,
         isFixtureBacked: Bool,
@@ -99,7 +97,6 @@ final class SettingsModel {
         appLog: AppLog = AppLog.shared
     ) {
         self.bridge = bridge
-        self.preferences = preferences
         self.appLog = appLog
         self.dataPath = dataDirectory.path
         self.isStaging = isStaging
@@ -149,12 +146,6 @@ final class SettingsModel {
                 try await bridge.forgetDevice()
             case .revokeDevice:
                 try await bridge.revokeDevice()
-            }
-            preferences.update {
-                $0.paired = false
-                $0.lastHostId = nil
-                $0.lastSessionId = nil
-                $0.lastSessionTitle = nil
             }
             state.phase = .finished(action)
             state.statusKey = action == .forgetDevice ? .settingsForgotten : .settingsRevoked

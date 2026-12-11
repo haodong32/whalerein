@@ -4685,7 +4685,7 @@ async fn a_failed_result_upload_falls_back_to_inline() {
             authored_at_unix_ms: 0,
             message_id: format!("m{index}"),
             role: "user".into(),
-            text: "x".repeat(120),
+            text: "x".repeat(2000),
             blocks: Vec::new(),
         })
         .collect();

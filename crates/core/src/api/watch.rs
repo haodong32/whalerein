@@ -200,6 +200,7 @@ impl Core {
         if snapshot {
             sync.discard_stage(key)?;
         }
+        let page_bytes = self.inline_history_byte_budget(&key.host_id);
         for _ in 0..10000 {
             let result = self
                 .query(
@@ -210,7 +211,7 @@ impl Core {
                             snapshot,
                             after_cursor: after.clone(),
                             cut_cursor: cut.clone(),
-                            max_bytes: 256 * 1024,
+                            max_bytes: page_bytes,
                             max_messages: 100,
                             page: None,
                             exact: None,

@@ -7,7 +7,7 @@ use crate::api::{
     SessionCapabilities, SessionEvent, SessionEventPayload,
 };
 use crate::conversation::{Approval, AttemptOutcome, ConversationMessage, RunPhase, ViewUpdate};
-use crate::history::HistoryPage;
+use crate::history::{HistoryPage, HistorySource};
 
 use crate::app_state::delta::LiveDelta;
 use crate::app_state::error::{AppError, ErrorCode};
@@ -15,9 +15,10 @@ use crate::app_state::policy::CapabilityProjection;
 use crate::app_state::snapshot::{
     AppCommandStatus, AppCommandView, AppDeliveryChoice, AppQuestionBatchView,
     AppQuestionFreshness, AppQuestionItemView, AppQuestionOptionView, AppQuestionsView,
-    ApprovalItem, AttachmentSummary, ComposerCapabilities, ConversationSnapshot, HistoryView,
-    ItemState, LivePreview, LoadStatus, PreviewKind, QueueItemAction, QueueItemView, QueueView,
-    SessionRef, TimelineItem, WaitPhase, WaitView, WatchView,
+    ApprovalItem, AttachmentSummary, ComposerCapabilities, ConversationAvailability,
+    ConversationSnapshot, HistoryView, ItemState, LivePreview, LoadStatus, PreviewKind,
+    QueueItemAction, QueueItemView, QueueView, SessionRef, TimelineItem, WaitPhase, WaitView,
+    WatchView,
 };
 use crate::app_state::timeline::{
     apply_preview, insert_committed, is_optimistic, item_from_message, optimistic_user_item,
@@ -29,6 +30,8 @@ pub(crate) struct ConversationStore {
     session: Option<SessionRef>,
     status: LoadStatus,
     error: Option<AppError>,
+    availability: ConversationAvailability,
+    agent_name: Option<String>,
     capabilities: Option<SessionCapabilities>,
     running: bool,
     selected_delivery: Option<AppDeliveryChoice>,
@@ -55,6 +58,8 @@ impl Default for ConversationStore {
             session: None,
             status: LoadStatus::Idle,
             error: None,
+            availability: ConversationAvailability::Connecting,
+            agent_name: None,
             capabilities: None,
             running: false,
             selected_delivery: None,
@@ -87,13 +92,19 @@ impl ConversationStore {
 
     pub(crate) fn snapshot(&self) -> ConversationSnapshot {
         let projection = CapabilityProjection::from_session(self.capabilities.as_ref());
-        let composer: ComposerCapabilities = projection.composer(self.running);
+        let mut composer: ComposerCapabilities = projection.composer(self.running);
+        if self.availability != ConversationAvailability::Live {
+            composer.can_send = false;
+            composer.can_select_model = false;
+        }
         let delivery = projection.delivery_selection(self.running, self.selected_delivery);
         ConversationSnapshot {
             revision: self.revision,
             session: self.session.clone(),
             status: self.status,
             error: self.error.clone(),
+            availability: self.availability,
+            agent_name: self.agent_name.clone(),
             timeline: self.timeline.clone(),
             preview: self.preview.clone(),
             draft: self.draft.clone(),
@@ -127,6 +138,8 @@ impl ConversationStore {
         self.session = Some(session.clone());
         self.status = LoadStatus::Loading;
         self.error = None;
+        self.availability = ConversationAvailability::Connecting;
+        self.agent_name = None;
         self.capabilities = None;
         self.running = false;
         self.selected_delivery = None;
@@ -151,8 +164,40 @@ impl ConversationStore {
 
     pub(crate) fn open_failed(&mut self, error: AppError) {
         self.status = LoadStatus::Failed;
+        self.error = Some(error.clone());
+        self.availability = availability_for_error(&error);
+        self.watch.live = false;
+        self.bump();
+    }
+
+    /// Record the Agent display name without changing reachability.
+    pub(crate) fn set_agent_name(&mut self, name: Option<String>) {
+        let name = name.filter(|name| !name.trim().is_empty());
+        if self.agent_name != name {
+            self.agent_name = name;
+            self.bump();
+        }
+    }
+
+    /// Project a terminal availability transition while keeping any cached
+    /// transcript visible.
+    pub(crate) fn mark_unavailable(
+        &mut self,
+        availability: ConversationAvailability,
+        error: AppError,
+    ) {
+        self.availability = availability;
         self.error = Some(error);
         self.watch.live = false;
+        if self.timeline.is_empty() && self.status == LoadStatus::Loading {
+            self.status = LoadStatus::Failed;
+            self.history.loading = false;
+            self.history.error = Some(AppError::new(ErrorCode::HostOffline));
+        } else if !self.timeline.is_empty() {
+            self.status = LoadStatus::Ready;
+            self.history.cached = true;
+            self.history.loading = false;
+        }
         self.bump();
     }
 
@@ -236,7 +281,21 @@ impl ConversationStore {
                 Vec::new()
             }
             SessionEventPayload::HistoryUnavailable { code } => {
-                self.history.error = Some(AppError::from_code(code));
+                let error = AppError::from_code(code);
+                let availability = availability_for_history_code(code);
+                let has_cached = !self.timeline.is_empty();
+                if has_cached {
+                    self.status = LoadStatus::Ready;
+                    self.history.cached = true;
+                    self.history.loading = false;
+                } else if self.status == LoadStatus::Loading {
+                    self.status = LoadStatus::Failed;
+                    self.history.loading = false;
+                    self.history.error = Some(error.clone());
+                }
+                self.availability = availability;
+                self.error = Some(error);
+                self.watch.live = false;
                 self.bump();
                 vec![LiveDelta::Notice {
                     session: Some(session),
@@ -258,7 +317,10 @@ impl ConversationStore {
                 let changed = self.running != running || self.approvals != approvals;
                 self.running = running;
                 self.approvals = approvals;
-                self.mark_ready();
+                if self.status == LoadStatus::Ready && !self.history.cached {
+                    self.availability = ConversationAvailability::Live;
+                    self.error = None;
+                }
                 if changed {
                     self.bump();
                 }
@@ -404,6 +466,16 @@ impl ConversationStore {
         self.history.complete = snapshot.page.complete;
         self.history.loading = false;
         self.history.error = None;
+        match snapshot.page.source {
+            HistorySource::Online => {
+                self.history.cached = false;
+                self.availability = ConversationAvailability::Live;
+                self.error = None;
+            }
+            HistorySource::Cache => {
+                self.history.cached = true;
+            }
+        }
         self.mark_ready();
     }
 
@@ -534,6 +606,17 @@ impl ConversationStore {
         };
         self.bump();
         client_id
+    }
+
+    /// Drop one local-only optimistic row. Committed source messages are not
+    /// removable through this path.
+    pub(crate) fn discard_local_item(&mut self, item_id: &str) {
+        let before = self.timeline.len();
+        self.timeline
+            .retain(|item| item.item_id != item_id || item.state == ItemState::Committed);
+        if self.timeline.len() != before {
+            self.bump();
+        }
     }
 
     pub(crate) fn begin_interrupt(&mut self) {
@@ -679,6 +762,8 @@ impl ConversationStore {
         self.session = None;
         self.status = LoadStatus::Idle;
         self.error = None;
+        self.availability = ConversationAvailability::Connecting;
+        self.agent_name = None;
         self.capabilities = None;
         self.running = false;
         self.timeline.clear();
@@ -712,6 +797,26 @@ impl ConversationStore {
             wait_id: None,
         };
         self.bump();
+    }
+}
+
+pub(crate) fn availability_for_error(error: &AppError) -> ConversationAvailability {
+    match error.code {
+        ErrorCode::HostOffline | ErrorCode::NotPaired => ConversationAvailability::HostOffline,
+        ErrorCode::Conflict | ErrorCode::InstanceUnavailable | ErrorCode::Unavailable => {
+            ConversationAvailability::AgentOffline
+        }
+        _ => ConversationAvailability::Unavailable,
+    }
+}
+
+fn availability_for_history_code(code: &str) -> ConversationAvailability {
+    match code {
+        "host_offline" | "not_paired" => ConversationAvailability::HostOffline,
+        "conflict" | "instance_unavailable" | "agent_offline" | "unavailable" => {
+            ConversationAvailability::AgentOffline
+        }
+        _ => ConversationAvailability::Unavailable,
     }
 }
 
@@ -994,6 +1099,22 @@ mod tests {
     }
 
     #[test]
+    fn discard_local_item_removes_only_optimistic_rows() {
+        let mut store = opened();
+        let _ = store.begin_send("failed", 1, AppDeliveryChoice::Send);
+        let item_id = store.snapshot().timeline[0].item_id.clone();
+        store.discard_local_item(&item_id);
+        assert!(store.snapshot().timeline.is_empty());
+
+        store.timeline.push(item_from_message(
+            &message("server-1", "committed", MessageRole::Assistant, 2),
+            None,
+        ));
+        store.discard_local_item("server-1");
+        assert_eq!(store.snapshot().timeline.len(), 1);
+    }
+
+    #[test]
     fn open_and_close_reset_the_projection() {
         let mut store = opened();
         assert_eq!(store.snapshot().status, LoadStatus::Loading);
@@ -1198,10 +1319,95 @@ mod tests {
             code: "timeout".into(),
         }));
         assert!(matches!(deltas[0], LiveDelta::Notice { .. }));
+        let snapshot = store.snapshot();
         assert_eq!(
-            store.snapshot().history.error.expect("error").code,
+            snapshot.history.error.expect("error").code,
             ErrorCode::Timeout
         );
+        assert_eq!(snapshot.status, LoadStatus::Failed);
+        assert_eq!(snapshot.availability, ConversationAvailability::Unavailable);
+        assert!(!snapshot.composer.can_send);
+        assert!(!snapshot.composer.can_select_model);
+    }
+
+    #[test]
+    fn offline_history_keeps_a_cached_window_and_maps_availability() {
+        let mut store = opened();
+        store.apply_cached_history(&[message(
+            "cached-1",
+            "local history",
+            MessageRole::Assistant,
+            1,
+        )]);
+        store.apply_event(&event(SessionEventPayload::HistoryUnavailable {
+            code: "host_offline".into(),
+        }));
+        let snapshot = store.snapshot();
+        assert_eq!(snapshot.status, LoadStatus::Ready);
+        assert!(snapshot.history.cached);
+        assert_eq!(snapshot.availability, ConversationAvailability::HostOffline);
+        assert!(!snapshot.composer.can_send);
+
+        store.apply_event(&event(SessionEventPayload::HistoryUnavailable {
+            code: "conflict".into(),
+        }));
+        assert_eq!(
+            store.snapshot().availability,
+            ConversationAvailability::AgentOffline
+        );
+    }
+
+    #[test]
+    fn cached_history_snapshot_does_not_promote_connecting_to_live() {
+        let mut store = opened();
+        assert_eq!(
+            store.snapshot().availability,
+            ConversationAvailability::Connecting
+        );
+
+        store.apply_event(&event(SessionEventPayload::HistorySnapshot(
+            HistorySnapshot {
+                page: HistoryPage {
+                    source: HistorySource::Cache,
+                    projection: "p1".into(),
+                    complete: true,
+                    messages: vec![message("cached-1", "local", MessageRole::Assistant, 1)],
+                    activities: Vec::new(),
+                    continuation: None,
+                },
+                continuity: HistoryContinuity::Replacement,
+            },
+        )));
+        let cached = store.snapshot();
+        assert_eq!(cached.status, LoadStatus::Ready);
+        assert!(cached.history.cached);
+        assert_eq!(cached.availability, ConversationAvailability::Connecting);
+        assert!(!cached.composer.can_send);
+
+        store.apply_event(&conversation(ViewUpdate::State(state(false, Vec::new()))));
+        assert_eq!(
+            store.snapshot().availability,
+            ConversationAvailability::Connecting
+        );
+
+        store.apply_event(&event(SessionEventPayload::HistorySnapshot(
+            HistorySnapshot {
+                page: HistoryPage {
+                    source: HistorySource::Online,
+                    projection: "p1".into(),
+                    complete: true,
+                    messages: vec![message("online-1", "live", MessageRole::Assistant, 2)],
+                    activities: Vec::new(),
+                    continuation: None,
+                },
+                continuity: HistoryContinuity::Replacement,
+            },
+        )));
+        let live = store.snapshot();
+        assert_eq!(live.status, LoadStatus::Ready);
+        assert!(!live.history.cached);
+        assert_eq!(live.availability, ConversationAvailability::Live);
+        assert!(live.composer.can_send);
     }
 
     #[test]

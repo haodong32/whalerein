@@ -506,6 +506,11 @@ impl AppController {
             AppAction::SendMessage { text, delivery } => self.send_message(&text, delivery).await,
             AppAction::Interrupt => self.interrupt().await,
             AppAction::RefreshCommand => self.refresh_command().await,
+            AppAction::DiscardLocalItem { item_id } => {
+                self.shared
+                    .update(|state| state.conversation.discard_local_item(&item_id));
+                Ok(())
+            }
             AppAction::RecoverSend => self.recover_send().await,
             AppAction::RetryContentRead => self.retry_content_read().await,
             AppAction::RecoverRetainedSend {

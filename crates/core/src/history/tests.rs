@@ -59,7 +59,7 @@ fn reverse_page_must_attest_the_watch_projection_and_cut() {
 }
 
 #[tokio::test]
-async fn watch_cut_keeps_the_observation_byte_budget() {
+async fn watch_cut_uses_the_inline_reply_budget() {
     let (_directory, core, access) = paired().await;
     let (projection, cut) = {
         let mut host = access.host.lock().unwrap();
@@ -72,10 +72,41 @@ async fn watch_cut_keeps_the_observation_byte_budget() {
         .await
         .unwrap();
     assert_eq!(page.messages.len(), 1);
-    assert_eq!(
-        access.host.lock().unwrap().history_request_bytes,
-        [request.max_bytes],
+    let budget = access.host.lock().unwrap().history_request_bytes[0];
+    assert!(
+        budget < 512 * 1024,
+        "watch fallback fits one MQTT packet: {budget}"
     );
+    assert!(budget >= 1024);
+}
+
+#[tokio::test]
+async fn older_history_page_uses_the_inline_reply_budget() {
+    let (_directory, core, access) = paired().await;
+    {
+        let mut host = access.host.lock().unwrap();
+        host.history_messages = vec![
+            history_message("older", "one"),
+            history_message("recent", "two"),
+        ];
+    }
+    let mut first_req = HistoryPageRequest::new(key(&core));
+    first_req.max_messages = 1;
+    let first = core.history_page(&first_req).await.unwrap();
+    let continuation = first.continuation.expect("older continuation");
+
+    let next_req = HistoryPageRequest::new(key(&core)).continuation(continuation);
+    let older = core.history_page(&next_req).await.unwrap();
+    assert_eq!(older.messages.len(), 1);
+    let budgets = access.host.lock().unwrap().history_request_bytes.clone();
+    assert_eq!(budgets.len(), 2);
+    for budget in budgets {
+        assert!(
+            budget < 512 * 1024,
+            "every online history page fits one MQTT packet: {budget}"
+        );
+        assert!(budget >= 1024);
+    }
 }
 
 #[tokio::test]
@@ -503,12 +534,12 @@ async fn first_visible_page_fits_the_inline_reply_budget_and_continuations_keep_
     let session = key(&core);
     let mut first = HistoryPageRequest::new(session.clone());
     first.max_messages = 1;
-    first.max_bytes = 64 * 1024;
+    first.max_bytes = 512 * 1024;
     let page = core.history_page(&first).await.unwrap();
     let reads = access.host.lock().unwrap().history_request_bytes.clone();
     assert_eq!(reads.len(), 1);
     assert!(
-        reads[0] < 64 * 1024,
+        reads[0] < 512 * 1024,
         "first page is fitted to the MQTT reply budget: {}",
         reads[0]
     );

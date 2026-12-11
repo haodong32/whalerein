@@ -13,7 +13,7 @@ struct ConversationRowsView: View {
     private var conversation: ConversationSnapshot? { bridge.conversation }
 
     var body: some View {
-        LazyVStack(alignment: .leading, spacing: 12) {
+        LazyVStack(alignment: .leading, spacing: 16) {
             ConversationHistoryHeaderView(bridge: bridge)
 
             if let conversation {
@@ -27,25 +27,12 @@ struct ConversationRowsView: View {
                     )
                 }
 
-                if reasoningVisible, !bridge.live.reasoning.isEmpty {
-                    LiveReasoningPreviewRow(text: bridge.live.reasoning)
-                }
-
-                if !bridge.live.text.isEmpty {
-                    LivePreviewRow(text: bridge.live.text)
-                }
-
-                ForEach(conversation.approvals) { approval in
-                    ApprovalCardView(bridge: bridge, approval: approval)
-                }
-
-                QuestionStatusView(bridge: bridge)
-                ForEach(conversation.questions.batches) { batch in
-                    QuestionCardView(bridge: bridge, batch: batch)
+                if !bridge.live.isEmpty {
+                    WorkingPreviewView(bridge: bridge)
                 }
             }
         }
-        .padding(.horizontal, 12)
-        .padding(.vertical, 8)
+        .padding(.horizontal, 16)
+        .padding(.vertical, 12)
     }
 }

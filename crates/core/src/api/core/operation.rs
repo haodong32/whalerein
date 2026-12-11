@@ -3,9 +3,18 @@ use std::io::ErrorKind;
 use super::*;
 use crate::api::image_input::validate_message_images;
 use crate::api::{Environment, MessageImage};
+use crate::app_state::LastSessionRef;
 use crate::configuration::writer;
 
 const DEFAULT_HOST: &str = "default-host.json";
+const LAST_SESSION: &str = "last-session.json";
+const STATE_DIRECTORY: &str = "state";
+
+/// Persisted cold-launch routing state. Kept under Core's exclusive instance
+/// data directory and written with the same atomic lock as the default Host.
+fn last_session_path(data_dir: &std::path::Path) -> std::path::PathBuf {
+    data_dir.join(STATE_DIRECTORY).join(LAST_SESSION)
+}
 
 impl Core {
     pub fn default_host(&self) -> CoreResult<Option<String>> {
@@ -29,6 +38,48 @@ impl Core {
         // Only publish a target after its own authenticated query succeeds.
         self.runtime_snapshot(host).await?;
         self.set_default_host(host)
+    }
+
+    pub fn last_session(&self) -> CoreResult<Option<LastSessionRef>> {
+        let path = last_session_path(self.data_dir());
+        let bytes = match std::fs::read(&path) {
+            Ok(bytes) => bytes,
+            Err(error) if error.kind() == ErrorKind::NotFound => return Ok(None),
+            Err(_) => return Err(CoreError::Config("could not read last session".into())),
+        };
+        let session: LastSessionRef = serde_json::from_slice(&bytes)
+            .map_err(|_| CoreError::Config("last session record is invalid".into()))?;
+        if session.host_id.trim().is_empty() || session.session_id.trim().is_empty() {
+            return Ok(None);
+        }
+        Ok(Some(session))
+    }
+
+    pub fn set_last_session(&self, session: &LastSessionRef) -> CoreResult<()> {
+        if session.host_id.trim().is_empty() || session.session_id.trim().is_empty() {
+            return Err(CoreError::InvalidInput(
+                "last session needs Host and session identity".into(),
+            ));
+        }
+        self.ensure_instance_state()?;
+        let directory = self.data_dir().join(STATE_DIRECTORY);
+        std::fs::create_dir_all(&directory)
+            .map_err(|_| CoreError::Config("could not create state directory".into()))?;
+        let bytes = serde_json::to_vec(session)
+            .map_err(|_| CoreError::Internal("could not encode last session".into()))?;
+        let path = last_session_path(self.data_dir());
+        let _lock = writer::ConfigLock::acquire(&writer::lock_path(&path))?;
+        writer::write_atomically(&path, &bytes)?;
+        Ok(())
+    }
+
+    pub fn clear_last_session(&self) -> CoreResult<()> {
+        let path = last_session_path(self.data_dir());
+        match std::fs::remove_file(path) {
+            Ok(()) => Ok(()),
+            Err(error) if error.kind() == ErrorKind::NotFound => Ok(()),
+            Err(_) => Err(CoreError::Config("could not clear last session".into())),
+        }
     }
 
     pub(crate) fn set_default_host(&self, host: &str) -> CoreResult<()> {
@@ -761,6 +812,43 @@ mod tests {
             core.default_host(),
             Err(CoreError::Config(message)) if message.contains("could not read")
         ));
+    }
+
+    #[tokio::test]
+    async fn last_session_is_validated_persisted_and_cleared() {
+        let directory = tempfile::tempdir().unwrap();
+        let (core, _) = crate::api::core::test_support::core(directory.path());
+        assert_eq!(core.last_session().unwrap(), None);
+        let missing = LastSessionRef {
+            host_id: String::new(),
+            session_id: "session".into(),
+            title: "title".into(),
+        };
+        assert!(matches!(
+            core.set_last_session(&missing),
+            Err(CoreError::InvalidInput(_))
+        ));
+        let session = LastSessionRef {
+            host_id: "host-1".into(),
+            session_id: "session-1".into(),
+            title: "Fix the build".into(),
+        };
+        core.set_last_session(&session).unwrap();
+        assert!(directory.path().join("state/last-session.json").is_file());
+        assert_eq!(core.last_session().unwrap(), Some(session));
+
+        std::fs::write(
+            directory.path().join("state/last-session.json"),
+            b"{not valid",
+        )
+        .unwrap();
+        assert!(matches!(
+            core.last_session(),
+            Err(CoreError::Config(message)) if message.contains("invalid")
+        ));
+        core.clear_last_session().unwrap();
+        assert_eq!(core.last_session().unwrap(), None);
+        core.clear_last_session().unwrap();
     }
 
     #[tokio::test]

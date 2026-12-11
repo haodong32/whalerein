@@ -23,7 +23,7 @@ use crate::app_state::error::AppError;
 use crate::app_state::policy::{operation_status_name, PAIRING_DECISION_TIMEOUT_MS};
 use crate::app_state::snapshot::{
     CloudAccountProfile, CloudAccountSessionInfo, CloudAuthAttemptInfo, CloudConnectOutcome,
-    CloudDirectoryHostEntry, CloudSnapshot, RecoverySignal,
+    CloudDirectoryHostEntry, CloudSnapshot, LastSessionRef, RecoverySignal,
 };
 
 fn cloud_attempt(value: crate::api::CloudAuthAttempt) -> CloudAuthAttemptInfo {
@@ -79,12 +79,18 @@ fn cloud_connect(value: crate::api::PairingOutcome) -> CloudConnectOutcome {
     }
 }
 
+struct ActiveObservation {
+    cancel: Cancellation,
+    task: tokio::task::JoinHandle<()>,
+}
+
 /// Backend that drives the real Core instance.
 #[derive(Clone)]
 pub struct LiveCoreBackend {
     core: Arc<Core>,
     monitor: Arc<Mutex<Option<tokio::task::JoinHandle<()>>>>,
     monitored: Arc<Mutex<Vec<String>>>,
+    observation: Arc<tokio::sync::Mutex<Option<ActiveObservation>>>,
 }
 
 impl LiveCoreBackend {
@@ -93,6 +99,7 @@ impl LiveCoreBackend {
             core,
             monitor: Arc::new(Mutex::new(None)),
             monitored: Arc::new(Mutex::new(Vec::new())),
+            observation: Arc::new(tokio::sync::Mutex::new(None)),
         }
     }
 
@@ -154,6 +161,7 @@ impl CoreBackend for LiveCoreBackend {
             let default_host = status
                 .as_ref()
                 .and_then(|status| status.default_host.clone());
+            let last_session = self.core.last_session().ok().flatten();
             let service = status
                 .as_ref()
                 .map(|status| match status.service {
@@ -195,6 +203,7 @@ impl CoreBackend for LiveCoreBackend {
                 hosts,
                 recovery: recovery_signals(&self.core),
                 default_host,
+                last_session,
                 connections,
                 service,
                 config_path: status
@@ -592,19 +601,34 @@ impl CoreBackend for LiveCoreBackend {
     ) -> BoxFuture<'_, CoreResult<SessionSubscription>> {
         let core = (*self.core).clone();
         let key = key.clone();
+        let active_observation = Arc::clone(&self.observation);
         Box::pin(async move {
+            let mut slot = active_observation.lock().await;
+            if let Some(previous) = slot.take() {
+                previous.cancel.cancel();
+                let _ = previous.task.await;
+            }
+            let cancel = Cancellation::new();
             let mut observation = core
-                .observe_session(&key, interests, Cancellation::new())
+                .observe_session(&key, interests, cancel.clone())
                 .await?;
             let (sender, events) = mpsc::channel(256);
-            tokio::spawn(async move {
-                while let Some(event) = observation.next_event().await {
-                    if sender.send(event).await.is_err() {
-                        break;
+            let task = tokio::spawn(async move {
+                loop {
+                    tokio::select! {
+                        biased;
+                        _ = sender.closed() => break,
+                        event = observation.next_event() => {
+                            let Some(event) = event else { break; };
+                            if sender.send(event).await.is_err() {
+                                break;
+                            }
+                        }
                     }
                 }
                 observation.close().await;
             });
+            *slot = Some(ActiveObservation { cancel, task });
             Ok(SessionSubscription { events })
         })
     }
@@ -741,6 +765,14 @@ impl CoreBackend for LiveCoreBackend {
     fn select_default_host(&self, host_id: &str) -> BoxFuture<'_, CoreResult<()>> {
         let host_id = host_id.to_owned();
         Box::pin(async move { self.core.select_default_host(&host_id).await })
+    }
+
+    fn set_last_session(&self, session: LastSessionRef) -> BoxFuture<'_, CoreResult<()>> {
+        Box::pin(async move { self.core.set_last_session(&session) })
+    }
+
+    fn clear_last_session(&self) -> BoxFuture<'_, CoreResult<()>> {
+        Box::pin(async move { self.core.clear_last_session() })
     }
 
     fn load_diagnostics(&self) -> BoxFuture<'_, CoreResult<DiagnosticsSnapshot>> {

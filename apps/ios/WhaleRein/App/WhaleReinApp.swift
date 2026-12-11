@@ -26,7 +26,9 @@ struct WhaleReinApp: App {
         WindowGroup {
             Group {
                 if let runtime {
-                    RootView(runtime: runtime)
+                    RootView(runtime: runtime) { openDeveloperTools in
+                        await exitFixtureToLive(openDeveloperTools: openDeveloperTools)
+                    }
                         .environment(runtime)
                         .id(runtime.activationGeneration)
                         .modifier(DynamicTypeOverride(
@@ -122,6 +124,43 @@ struct WhaleReinApp: App {
     }
 
     #if DEBUG
+    /// Rebuild the normal instance shell after a scenario session. The fixture
+    /// runtime is replaced as a whole so no Core observation or fixture bridge
+    /// survives the transition.
+    private func exitFixtureToLive(openDeveloperTools: Bool) async {
+        guard let current = runtime, current.environment.usesFixtures else { return }
+        let arguments = liveArguments()
+        guard let live = await AppRuntime.bootstrap(arguments: arguments) else {
+            current.scenarioTransitionFailed = true
+            return
+        }
+        current.bridge?.closeConversation()
+        current.bridge?.stopHostMonitor()
+        live.router.showsDeveloperTools = openDeveloperTools
+        live.activationGeneration = current.activationGeneration &+ 1
+        bootstrapGeneration &+= 1
+        runtime = live
+    }
+
+    /// Preserve non-scenario launch options while dropping fixture selection.
+    private func liveArguments() -> [String] {
+        var result: [String] = []
+        var skipNext = false
+        for argument in CommandLine.arguments {
+            if skipNext {
+                skipNext = false
+                continue
+            }
+            if argument == "-ui-scenario" {
+                skipNext = true
+                continue
+            }
+            if argument.hasPrefix("-ui-scenario=") { continue }
+            result.append(argument)
+        }
+        return result
+    }
+
     private func enterFixtureFromBootstrap(_ scenario: Scenario) async {
         guard !isEnteringFixture else { return }
         isEnteringFixture = true

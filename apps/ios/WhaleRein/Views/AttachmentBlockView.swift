@@ -1,8 +1,11 @@
-// Verified attachment row. Core downloads into app-owned staging and verifies
-// the bytes; only then can the reader share or export the file.
+// Quiet attachment card with a layered native preview.
 
 import SwiftUI
+import QuickLook
 import UniformTypeIdentifiers
+#if canImport(UIKit)
+import UIKit
+#endif
 import WhaleReinMobile
 
 struct AttachmentBlockView: View {
@@ -15,161 +18,159 @@ struct AttachmentBlockView: View {
     let hostId: String
     let sessionId: String
 
-    @State private var exportDocument: VerifiedAttachmentDocument?
-    @State private var isExporting = false
-    @State private var localErrorKey: L10nKey?
+    @State private var previewURL: URL?
+    @State private var sheetURL: URL?
+    @State private var showsTextSheet = false
+    @State private var localError = false
 
-    private var transfer: AttachmentTransfer? {
-        bridge?.attachmentTransfer(for: attachmentRef)
-    }
-
+    private var transfer: AttachmentTransfer? { bridge?.attachmentTransfer(for: attachmentRef) }
     private var isDownloading: Bool {
         transfer?.state == .queued || transfer?.state == .running
     }
-
     private var verifiedURL: URL? {
         guard let transfer, transfer.state == .completed, transfer.verified,
               let path = transfer.localPath, !path.isEmpty
         else { return nil }
         return URL(fileURLWithPath: path)
     }
-
-    private var errorKey: L10nKey? {
-        localErrorKey ?? AppStateBridge.attachmentErrorKey(for: transfer?.error)
+    private var isImage: Bool { mediaType.hasPrefix("image/") || mediaType == "image" }
+    private var isText: Bool {
+        mediaType.hasPrefix("text/")
+            || mediaType.contains("json")
+            || mediaType.contains("xml")
+            || ["md", "markdown", "rs", "swift", "ts", "tsx", "js", "py", "go", "json", "toml", "yaml", "yml", "log", "txt", "sh", "sql", "diff"]
+                .contains(extensionName)
+    }
+    private var extensionName: String {
+        URL(fileURLWithPath: name).pathExtension.lowercased()
     }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 8) {
-            HStack(spacing: 8) {
-                Image(systemName: "paperclip")
-                    .foregroundStyle(.secondary)
+        Button(action: activate) {
+            HStack(spacing: 10) {
+                leading
                 VStack(alignment: .leading, spacing: 2) {
                     Text(verbatim: name.isEmpty ? L10n.conversationAttachment.string : name)
-                        .font(.subheadline.weight(.semibold))
+                        .font(.subheadline.weight(.medium))
+                        .foregroundStyle(.primary)
+                        .lineLimit(1)
+                        .truncationMode(.middle)
                     if size > 0 {
-                        Text(verbatim: ByteCountFormatter.string(
-                            fromByteCount: Int64(size),
-                            countStyle: .file
-                        ))
-                        .font(.caption2)
-                        .foregroundStyle(.secondary)
+                        Text(verbatim: ByteCountFormatter.string(fromByteCount: Int64(size), countStyle: .file))
+                            .font(.caption2)
+                            .foregroundStyle(.secondary)
                     }
                 }
-                Spacer(minLength: 8)
-                statusBadge
+                Spacer(minLength: 6)
+                trailing
             }
-
-            if !available {
-                Text(L10n.conversationAttachmentUnavailable.key)
-                    .font(.footnote)
-                    .foregroundStyle(.secondary)
-            } else if isDownloading {
-                if let transfer, transfer.total > 0 {
-                    let fraction = min(max(Double(transfer.received) / Double(transfer.total), 0), 1)
-                    ProgressView(value: fraction)
-                        .accessibilityIdentifier("attachment.progress.\(attachmentRef)")
-                        .accessibilityValue(Text("\(Int(fraction * 100))%"))
-                } else {
-                    ProgressView()
-                }
-                HStack {
-                    Text(L10n.conversationAttachmentDownloading.key)
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                    Spacer()
-                    Button(L10n.conversationAttachmentCancel.key) {
-                        bridge?.dispatchIgnoringFailure(.cancelAttachment(attachmentRef: attachmentRef))
-                    }
-                    .font(.caption)
-                    .accessibilityIdentifier("attachment.cancel.\(attachmentRef)")
-                }
-            } else if let url = verifiedURL {
-                HStack(spacing: 12) {
-                    ShareLink(item: url) {
-                        Label(L10n.conversationAttachmentShare.key, systemImage: "square.and.arrow.up")
-                            .font(.caption)
-                    }
-                    .accessibilityIdentifier("attachment.share.\(attachmentRef)")
-
-                    Button {
-                        exportDocument = VerifiedAttachmentDocument(sourceURL: url)
-                        isExporting = true
-                    } label: {
-                        Label(L10n.conversationAttachmentExport.key, systemImage: "folder")
-                            .font(.caption)
-                    }
-                    .accessibilityIdentifier("attachment.export.\(attachmentRef)")
-                }
-            } else {
-                HStack {
-                    Button(transfer?.state == .failed || transfer?.state == .cancelled
-                        ? L10n.commonRetry.key
-                        : L10n.conversationAttachmentDownload.key) {
-                        Task { await startDownload(overwrite: false) }
-                    }
-                    .font(.caption)
-                    .glassButtonStyle()
-                    .controlSize(.small)
-                    .accessibilityIdentifier("attachment.download.\(attachmentRef)")
-
-                    if errorKey == .conversationAttachmentConflict {
-                        Button(L10n.conversationAttachmentReplace.key) {
-                            Task { await startDownload(overwrite: true) }
-                        }
-                        .font(.caption)
-                        .accessibilityIdentifier("attachment.replace.\(attachmentRef)")
-                    }
-                }
-            }
-
-            if let errorKey, !isDownloading {
-                Text(errorKey.key)
-                    .font(.footnote)
-                    .foregroundStyle(Color.red)
-                    .accessibilityIdentifier("attachment.error.\(attachmentRef)")
-            }
-            if let outcome = transfer?.export {
-                Text(Self.exportKey(for: outcome).key)
-                    .font(.footnote)
-                    .foregroundStyle(outcome == .exported ? Color.secondary : Color.red)
-                    .accessibilityIdentifier("attachment.exportOutcome.\(attachmentRef)")
+            .padding(10)
+            .background(Color(.secondarySystemBackground), in: RoundedRectangle(cornerRadius: 12))
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .disabled(!available)
+        .opacity(available ? 1 : 0.55)
+        .quickLookPreview($previewURL)
+        .sheet(isPresented: $showsTextSheet) {
+            if let sheetURL {
+                AttachmentPreviewSheet(
+                    url: sheetURL,
+                    name: name,
+                    mediaType: mediaType,
+                    isMarkdown: extensionName == "md" || extensionName == "markdown"
+                )
             }
         }
-        .padding(12)
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .background(Color(.secondarySystemBackground), in: RoundedRectangle(cornerRadius: 12))
         .accessibilityElement(children: .contain)
         .accessibilityIdentifier("attachment.\(attachmentRef)")
-        .fileExporter(
-            isPresented: $isExporting,
-            document: exportDocument,
-            contentType: Self.contentType(for: mediaType),
-            defaultFilename: transfer?.name ?? name
-        ) { result in
-            isExporting = false
-            exportDocument = nil
-            let outcome: AppExportOutcome
-            switch result {
-            case .success:
-                outcome = .exported
-            case .failure(let error):
-                let nsError = error as NSError
-                outcome = (nsError.domain == NSCocoaErrorDomain && nsError.code == NSUserCancelledError)
-                    ? .cancelled
-                    : .failed
-            }
-            bridge?.dispatchIgnoringFailure(
-                .recordAttachmentExport(attachmentRef: attachmentRef, outcome: outcome)
-            )
+    }
+
+    @ViewBuilder
+    private var leading: some View {
+        if isImage, let verifiedURL, let image = UIImage(contentsOfFile: verifiedURL.path) {
+            Image(uiImage: image)
+                .resizable()
+                .scaledToFill()
+                .frame(width: 44, height: 44)
+                .clipShape(RoundedRectangle(cornerRadius: 8))
+                .accessibilityHidden(true)
+        } else {
+            Image(systemName: symbol)
+                .font(.title3)
+                .foregroundStyle(.secondary)
+                .frame(width: 36, height: 36)
+                .background(.quaternary, in: RoundedRectangle(cornerRadius: 8))
+                .accessibilityHidden(true)
         }
     }
 
-    private func startDownload(overwrite: Bool) async {
-        guard let bridge else {
-            localErrorKey = .errorUnsupportedCapability
+    @ViewBuilder
+    private var trailing: some View {
+        if isDownloading {
+            ZStack {
+                Circle()
+                    .stroke(Color.secondary.opacity(0.2), lineWidth: 2.5)
+                if let transfer, transfer.total > 0 {
+                    Circle()
+                        .trim(from: 0, to: progressFraction(transfer))
+                        .stroke(Color.accentColor, style: StrokeStyle(lineWidth: 2.5, lineCap: .round))
+                        .rotationEffect(.degrees(-90))
+                } else {
+                    ProgressView().controlSize(.mini)
+                }
+                Image(systemName: "xmark")
+                    .font(.system(size: 8, weight: .bold))
+                    .foregroundStyle(.secondary)
+            }
+            .frame(width: 26, height: 26)
+            .accessibilityLabel(Text(L10n.conversationAttachmentCancel.key))
+        } else if localError || transfer?.state == .failed {
+            Image(systemName: "exclamationmark.triangle.fill")
+                .foregroundStyle(.red)
+        } else if verifiedURL != nil {
+            Image(systemName: isImage ? "photo" : isText ? "doc.text" : "arrow.up.forward.app")
+                .foregroundStyle(.secondary)
+        } else {
+            Image(systemName: "arrow.down.circle")
+                .foregroundStyle(.secondary)
+        }
+    }
+
+    private var symbol: String {
+        if isImage { return "photo" }
+        if isText { return extensionName == "md" ? "text.document" : "chevron.left.forwardslash.chevron.right" }
+        if mediaType.contains("pdf") { return "doc.richtext" }
+        if mediaType.hasPrefix("audio/") { return "waveform" }
+        if mediaType.hasPrefix("video/") { return "play.rectangle" }
+        return "doc"
+    }
+
+    private func progressFraction(_ transfer: AttachmentTransfer) -> Double {
+        guard transfer.total > 0 else { return 0 }
+        return min(max(Double(transfer.received) / Double(transfer.total), 0), 1)
+    }
+
+    private func activate() {
+        if isDownloading {
+            bridge?.dispatchIgnoringFailure(.cancelAttachment(attachmentRef: attachmentRef))
             return
         }
-        localErrorKey = nil
+        guard let url = verifiedURL else {
+            Task { await download(overwrite: transfer?.state == .failed) }
+            return
+        }
+        if isText {
+            sheetURL = url
+            showsTextSheet = true
+        } else {
+            previewURL = url
+        }
+    }
+
+    private func download(overwrite: Bool) async {
+        guard let bridge else { return }
+        localError = false
         do {
             let staging = try AppStorageLocations.attachmentStagingDirectory(
                 in: bridge.dataDirectory,
@@ -187,50 +188,64 @@ struct AttachmentBlockView: View {
             ))
             bridge.refresh(.attachments)
         } catch {
-            localErrorKey = AppStateBridge.errorKey(for: error)
+            localError = true
         }
-    }
-
-    @ViewBuilder
-    private var statusBadge: some View {
-        if verifiedURL != nil {
-            Label(L10n.conversationAttachmentVerified.key, systemImage: "checkmark.seal")
-                .font(.caption2)
-                .foregroundStyle(.green)
-                .accessibilityIdentifier("attachment.verified.\(attachmentRef)")
-        } else if isDownloading {
-            ProgressView()
-                .controlSize(.small)
-        }
-    }
-
-    static func exportKey(for outcome: AppExportOutcome) -> L10nKey {
-        switch outcome {
-        case .exported: return .conversationAttachmentExported
-        case .cancelled: return .conversationAttachmentExportCancelled
-        case .failed: return .conversationAttachmentExportFailed
-        }
-    }
-
-    static func contentType(for mediaType: String) -> UTType {
-        UTType(mimeType: mediaType) ?? .data
     }
 }
 
-struct VerifiedAttachmentDocument: FileDocument {
-    static var readableContentTypes: [UTType] { [.data] }
+struct AttachmentPreviewSheet: View {
+    @Environment(\.dismiss) private var dismiss
+    let url: URL
+    let name: String
+    let mediaType: String
+    let isMarkdown: Bool
 
-    let sourceURL: URL
+    @State private var copied = false
 
-    init(sourceURL: URL) {
-        self.sourceURL = sourceURL
+    private var text: String {
+        (try? String(contentsOf: url, encoding: .utf8)) ?? ""
     }
 
-    init(configuration: ReadConfiguration) throws {
-        throw CocoaError(.fileReadUnsupportedScheme)
+    var body: some View {
+        NavigationStack {
+            Group {
+                if isMarkdown {
+                    ScrollView {
+                        MarkdownView(text: text, messageId: url.lastPathComponent)
+                            .padding()
+                    }
+                } else {
+                    ScrollView([.vertical, .horizontal]) {
+                        Text(CodeHighlighter.highlight(text, language: language))
+                            .font(.system(.callout, design: .monospaced))
+                            .textSelection(.enabled)
+                            .padding()
+                    }
+                }
+            }
+            .navigationTitle(name)
+            .inlineNavigationTitle()
+            .toolbar {
+                ToolbarItemGroup(placement: .topBarTrailing) {
+                    ShareLink(item: url) {
+                        Image(systemName: "square.and.arrow.up")
+                    }
+                    Button {
+                        PlatformPasteboard.setString(text)
+                        copied = true
+                    } label: {
+                        Image(systemName: copied ? "checkmark" : "doc.on.doc")
+                    }
+                    Button(L10n.commonDone.key) { dismiss() }
+                }
+            }
+        }
+        .presentationDetents([.medium, .large])
+        .presentationDragIndicator(.visible)
     }
 
-    func fileWrapper(configuration: WriteConfiguration) throws -> FileWrapper {
-        try FileWrapper(url: sourceURL, options: .immediate)
+    private var language: String? {
+        let ext = url.pathExtension
+        return ext.isEmpty ? mediaType : ext
     }
 }

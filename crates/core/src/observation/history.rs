@@ -26,7 +26,6 @@ const REPAIR_DEADLINE: Duration = Duration::from_secs(8);
 const SEEN_POSITIONS: usize = 256;
 const PENDING_BATCHES: usize = 256;
 const REPAIR_MESSAGES: u32 = 100;
-const REPAIR_BYTES: u32 = 256 * 1024;
 
 #[derive(Clone)]
 struct Position {
@@ -514,6 +513,7 @@ impl Core {
         position: &Position,
         cut: &str,
     ) -> CoreResult<Option<Vec<HistoryBatch>>> {
+        let page_bytes = self.inline_history_byte_budget(&key.host_id);
         let mut batches = Vec::new();
         let mut after = position.cursor.clone();
         let mut cut = cut.to_owned();
@@ -529,7 +529,7 @@ impl Core {
                             snapshot: false,
                             after_cursor: after.clone(),
                             cut_cursor: cut.clone(),
-                            max_bytes: REPAIR_BYTES,
+                            max_bytes: page_bytes,
                             max_messages: REPAIR_MESSAGES,
                             source: HistorySource::Online as i32,
                             ..Default::default()
@@ -562,7 +562,7 @@ impl Core {
             }
             validate_batch(&batch)?;
             bytes += batch.encoded_len();
-            if bytes > REPAIR_PAGES * REPAIR_BYTES as usize
+            if bytes > REPAIR_PAGES * page_bytes as usize
                 || batch.changes.len() > REPAIR_MESSAGES as usize
             {
                 return Ok(None);

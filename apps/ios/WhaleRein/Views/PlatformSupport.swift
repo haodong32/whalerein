@@ -23,6 +23,58 @@ extension View {
         self.navigationBarTitleDisplayMode(.inline)
         #endif
     }
+
+    /// Large navigation titles on top-level iOS list screens.
+    @ViewBuilder
+    func largeNavigationTitle() -> some View {
+        #if targetEnvironment(macCatalyst)
+        self
+        #else
+        self.navigationBarTitleDisplayMode(.large)
+        #endif
+    }
+
+    /// Native navigation subtitle on iOS 26+; falls back to a quiet floating
+    /// capsule on earlier OS versions so we never stack a heavy bar under the
+    /// Liquid Glass navigation chrome.
+    @ViewBuilder
+    func navigationSubtitleIfPresent(_ subtitle: String?) -> some View {
+        #if compiler(>=6.2)
+        if #available(iOS 26.0, *) {
+            if let subtitle, !subtitle.isEmpty {
+                self.navigationSubtitle(subtitle)
+            } else {
+                self
+            }
+        } else {
+            self.safeAreaInset(edge: .top, spacing: 0) {
+                if let subtitle, !subtitle.isEmpty {
+                    Text(verbatim: subtitle)
+                        .font(.caption.weight(.medium))
+                        .foregroundStyle(.secondary)
+                        .padding(.horizontal, 12)
+                        .padding(.vertical, 5)
+                        .background(.regularMaterial, in: Capsule())
+                        .padding(.top, 4)
+                        .accessibilityIdentifier("conversation.subtitle")
+                }
+            }
+        }
+        #else
+        self.safeAreaInset(edge: .top, spacing: 0) {
+            if let subtitle, !subtitle.isEmpty {
+                Text(verbatim: subtitle)
+                    .font(.caption.weight(.medium))
+                    .foregroundStyle(.secondary)
+                    .padding(.horizontal, 12)
+                    .padding(.vertical, 5)
+                    .background(.regularMaterial, in: Capsule())
+                    .padding(.top, 4)
+                    .accessibilityIdentifier("conversation.subtitle")
+            }
+        }
+        #endif
+    }
 }
 
 /// Clipboard access used by invitation paste and code-block copy. Catalyst and

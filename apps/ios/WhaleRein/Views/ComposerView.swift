@@ -1,4 +1,4 @@
-// Composer backed directly by Core's ConversationSnapshot and SessionManagementSnapshot.
+// Single-bar composer with one dynamic action and an optional queue strip.
 
 import SwiftUI
 import WhaleReinMobile
@@ -8,34 +8,55 @@ struct ComposerView: View {
     let hostId: String
     let sessionId: String
     var isCached: Bool = false
+    let defaultRunningDelivery: AppDeliveryChoice
     @FocusState.Binding var focused: Bool
 
     @State private var showsOptions = false
-    @State private var showsAttachments = false
+    @State private var feedback = 0
 
     private var conversation: ConversationSnapshot? { bridge.conversation }
-    private var availableDeliveries: [AppDeliveryChoice] { conversation?.delivery.choices ?? [.queue] }
+    private var running: Bool { bridge.isConversationRunning }
+    private var hasText: Bool {
+        !bridge.draftText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    }
+    private var isOffline: Bool {
+        guard let availability = conversation?.availability else { return true }
+        return availability != .live
+    }
+    private var showsOfflinePlaceholder: Bool {
+        guard let availability = conversation?.availability else { return false }
+        switch availability {
+        case .hostOffline, .agentOffline, .unavailable:
+            return true
+        case .live, .connecting:
+            return false
+        }
+    }
+    private var runningDelivery: AppDeliveryChoice {
+        let choices = conversation?.delivery.choices ?? [.queue]
+        if choices.contains(defaultRunningDelivery) { return defaultRunningDelivery }
+        return conversation?.delivery.defaultChoice ?? choices.first ?? .queue
+    }
+    private var canAct: Bool {
+        if running { return !isOffline && hasText }
+        return conversation?.composer.canSend == true && !isOffline && hasText
+    }
 
     var body: some View {
         VStack(spacing: 6) {
-            if let items = conversation?.queue?.items, !items.isEmpty {
-                ScrollView {
-                    QueueSurfaceView(bridge: bridge)
-                }
-                .frame(maxHeight: 160)
-            }
-            statusLines
-            ComposerOptionsBar(bridge: bridge) {
-                showsOptions = true
-            }
-            if conversation?.composer.canSend ?? true {
-                messageInput
-            } else {
-                Label(L10nKey.conversationReadOnly.key, systemImage: "eye")
+            if let errorKey = bridge.conversationActionError {
+                Label(errorKey.key, systemImage: "exclamationmark.triangle")
                     .font(.caption)
-                    .foregroundStyle(.secondary)
-                    .accessibilityIdentifier("composer.readOnly")
+                    .foregroundStyle(.red)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .accessibilityIdentifier("composer.error")
             }
+            PendingInputSlotView(bridge: bridge)
+            if !(conversation?.queue?.items.isEmpty ?? true) {
+                PendingQueueStrip(bridge: bridge)
+            }
+            ComposerOptionsBar(bridge: bridge) { showsOptions = true }
+            inputRow
         }
         .sheet(isPresented: $showsOptions) {
             ComposerOptionsView(bridge: bridge, hostId: hostId, sessionId: sessionId)
@@ -43,59 +64,18 @@ struct ComposerView: View {
         .task(id: "\(hostId)/\(sessionId)") {
             await bridge.loadSessionModel(hostId: hostId, sessionId: sessionId)
         }
-        .padding(.horizontal, 12)
-        .padding(.top, 4)
-        .padding(.bottom, 8)
+        .padding(.horizontal, 16)
+        .padding(.top, 6)
+        .padding(.bottom, 10)
+        .sensoryFeedback(.success, trigger: feedback)
     }
 
-    @ViewBuilder
-    private var statusLines: some View {
-        if let errorKey = bridge.conversationActionError {
-            Label(errorKey.key, systemImage: "exclamationmark.triangle")
-                .font(.caption)
-                .foregroundStyle(.red)
-                .frame(maxWidth: .infinity, alignment: .leading)
-                .accessibilityIdentifier("composer.error")
-        }
-        if isCached {
-            Label(L10n.sessionsCached.key, systemImage: "internaldrive")
-                .font(.caption)
-                .foregroundStyle(.secondary)
-                .frame(maxWidth: .infinity, alignment: .leading)
-                .accessibilityIdentifier("composer.cached")
-        }
-        if availableDeliveries.count > 1 {
-            Picker(L10n.conversationSend.key, selection: Binding(
-                get: { bridge.effectiveDelivery },
-                set: { bridge.selectedDelivery = $0 }
-            )) {
-                ForEach(availableDeliveries, id: \.self) { choice in
-                    Text(deliveryLabel(choice).key).tag(choice)
-                }
-            }
-            .pickerStyle(.segmented)
-            .accessibilityIdentifier("composer.delivery")
-        }
-    }
-
-    private var messageInput: some View {
+    private var inputRow: some View {
         HStack(alignment: .bottom, spacing: 8) {
-            Button {
-                showsAttachments = true
-            } label: {
-                Image(systemName: "plus")
-                    .font(.body.weight(.semibold))
-                    .frame(width: 32, height: 32)
-            }
-            .accessibilityLabel(Text("composer.attachments"))
-            .confirmationDialog(Text("composer.attachments"), isPresented: $showsAttachments) {
-                Button(L10n.commonCancel.key, role: .cancel) {}
-            } message: {
-                Text("composer.attachmentsUnavailable")
-            }
-
             TextField(
-                L10n.conversationDraftPlaceholder.key,
+                showsOfflinePlaceholder
+                    ? L10n.conversationOfflinePlaceholder.string
+                    : L10n.conversationDraftPlaceholder.string,
                 text: Binding(
                     get: { bridge.draftText },
                     set: {
@@ -108,40 +88,74 @@ struct ComposerView: View {
             .lineLimit(1...6)
             .focused($focused)
             .textFieldStyle(.plain)
-            .padding(.horizontal, 12)
-            .padding(.vertical, 8)
-            .background(Color(.secondarySystemBackground), in: RoundedRectangle(cornerRadius: 18))
+            .padding(.leading, 14)
+            .padding(.vertical, 9)
             .accessibilityIdentifier("composer.input")
 
-            if bridge.isConversationRunning, conversation?.composer.canInterrupt == true {
-                Button {
-                    Task { await bridge.interruptTurn() }
-                } label: {
-                    Image(systemName: "stop.circle.fill")
-                        .font(.title2)
-                        .foregroundStyle(.red)
-                }
-                .accessibilityLabel(L10n.conversationStop.key)
-                .accessibilityIdentifier("composer.stop")
-            }
+            actionButton
+                .padding(.trailing, 5)
+                .padding(.bottom, 5)
+        }
+        .frame(minHeight: 44)
+        .liquidGlass(in: RoundedRectangle(cornerRadius: 22, style: .continuous))
+    }
 
+    @ViewBuilder
+    private var actionButton: some View {
+        if running && !hasText {
             Button {
-                Task { await bridge.sendDraft() }
+                feedback += 1
+                Task { await bridge.interruptTurn() }
             } label: {
-                Image(systemName: "arrow.up.circle.fill")
-                    .font(.title2)
+                Image(systemName: "stop.fill")
+                    .font(.system(size: 13, weight: .bold))
+                    .foregroundStyle(.white)
+                    .frame(width: 34, height: 34)
+                    .background(Color.red, in: Circle())
+                    .contentShape(Circle())
             }
-            .disabled(!bridge.canSendDraft)
-            .accessibilityLabel(L10n.conversationSend.key)
+            .buttonStyle(.plain)
+            .accessibilityLabel(L10n.conversationStop.key)
+            .accessibilityIdentifier("composer.stop")
+        } else {
+            Button {
+                feedback += 1
+                Task { await bridge.send(delivery: running ? runningDelivery : .send) }
+            } label: {
+                Image(systemName: buttonSymbol)
+                    .font(.system(size: 15, weight: .semibold))
+                    .foregroundStyle(canAct ? .white : Color(.tertiaryLabel))
+                    .frame(width: 34, height: 34)
+                    .background(buttonBackground, in: Circle())
+                    .contentShape(Circle())
+            }
+            .buttonStyle(.plain)
+            .disabled(!canAct)
+            .accessibilityLabel(buttonLabel.key)
             .accessibilityIdentifier("composer.send")
+            .contextMenu {
+                if running && hasText {
+                    let alternate: AppDeliveryChoice = runningDelivery == .steer ? .queue : .steer
+                    Button(alternate == .steer ? L10n.conversationSteerNow.key : L10n.conversationAddQueue.key) {
+                        Task { await bridge.send(delivery: alternate) }
+                    }
+                }
+            }
         }
     }
 
-    private func deliveryLabel(_ choice: AppDeliveryChoice) -> L10nKey {
-        switch choice {
-        case .send: return .conversationDeliverySend
-        case .steer: return .conversationDeliverySteer
-        case .queue: return .conversationDeliveryQueue
-        }
+    private var buttonSymbol: String {
+        guard running else { return "arrow.up" }
+        return runningDelivery == .steer ? "arrowshape.turn.up.right.fill" : "text.badge.plus"
+    }
+
+    private var buttonBackground: Color {
+        guard canAct else { return Color(.quaternarySystemFill) }
+        return running && runningDelivery == .steer ? .orange : .accentColor
+    }
+
+    private var buttonLabel: L10nKey {
+        guard running else { return .conversationSend }
+        return runningDelivery == .steer ? .conversationSteerNow : .conversationAddQueue
     }
 }

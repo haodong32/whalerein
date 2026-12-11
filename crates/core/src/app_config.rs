@@ -36,6 +36,8 @@ const LOCAL_ENVIRONMENT: &str = "local";
 pub struct AppSettingsView {
     pub active_instance_id: String,
     pub reasoning_visible: bool,
+    /// Composer default while a turn is running: `queue` or `steer`.
+    pub default_running_delivery: String,
 }
 
 /// One typed instance entry with app-document-relative paths resolved.
@@ -99,6 +101,7 @@ struct ParsedDocument {
     doc: DocumentMut,
     active_instance: String,
     reasoning_visible: bool,
+    default_running_delivery: String,
     instances: BTreeMap<String, InstanceRecord>,
 }
 
@@ -120,6 +123,7 @@ impl ParsedDocument {
             app: AppSettingsView {
                 active_instance_id: self.active_instance.clone(),
                 reasoning_visible: self.reasoning_visible,
+                default_running_delivery: self.default_running_delivery.clone(),
             },
             instances: self
                 .instances
@@ -239,6 +243,16 @@ pub fn set_reasoning_visible(path: &Path, visible: bool) -> AppResult<AppConfigV
     read_document(path).map(|parsed| parsed.view())
 }
 
+/// Persist the composer's default delivery while a turn is running.
+pub fn set_default_running_delivery(path: &Path, mode: &str) -> AppResult<AppConfigView> {
+    let mode = parse_running_delivery(mode)?;
+    let mut parsed = read_document(path)?;
+    parsed.default_running_delivery = mode.to_owned();
+    app_table_mut(&mut parsed.doc)?["default_running_delivery"] = value(mode);
+    commit_document(&parsed, &write_document)?;
+    read_document(path).map(|parsed| parsed.view())
+}
+
 // ---------------------------------------------------------------------------
 // Document lifecycle
 // ---------------------------------------------------------------------------
@@ -268,8 +282,16 @@ fn write_document(path: &Path, bytes: &[u8]) -> AppResult<()> {
 
 /// Create the document on first launch and materialize its active instance.
 ///
+/// Create the document on first launch and materialize its active instance.
+///
 /// An existing document is never overwritten. Legacy `preferences.json` and
 /// `core/` paths are never read, migrated or deleted.
+///
+/// Control-plane isolation: once the authoritative document itself is valid,
+/// materializing the currently active instance is best-effort during bootstrap.
+/// A corrupt or polluted `data_dir` on one instance must not prevent the shell
+/// from loading the configuration document and switching to another healthy
+/// instance; opening or activating that instance still enforces full validation.
 pub fn bootstrap(path: &Path) -> AppResult<AppConfigView> {
     if validate_path(path).is_err() {
         return Err(invalid_input());
@@ -280,8 +302,8 @@ pub fn bootstrap(path: &Path) -> AppResult<AppConfigView> {
         write_document(&path, document.to_string().as_bytes())?;
     }
     let parsed = read_document(&path)?;
-    materialize(&parsed, &parsed.active_instance)?;
-    read_document(&path).map(|parsed| parsed.view())
+    let _ = materialize(&parsed, &parsed.active_instance);
+    Ok(parsed.view())
 }
 
 fn read_document(path: &Path) -> AppResult<ParsedDocument> {
@@ -320,6 +342,11 @@ fn parse_document(path: PathBuf, text: &str) -> AppResult<ParsedDocument> {
         None => false,
         Some(item) => item.as_bool().ok_or_else(invalid_input)?,
     };
+    let default_running_delivery = match app.get("default_running_delivery") {
+        None => "queue",
+        Some(item) => parse_running_delivery(item.as_str().ok_or_else(invalid_input)?)?,
+    }
+    .to_owned();
     let instances_table = doc
         .get("instances")
         .and_then(Item::as_table)
@@ -338,6 +365,7 @@ fn parse_document(path: PathBuf, text: &str) -> AppResult<ParsedDocument> {
         doc,
         active_instance,
         reasoning_visible,
+        default_running_delivery,
         instances,
     })
 }
@@ -405,6 +433,7 @@ fn default_document() -> DocumentMut {
     let mut app = Table::new();
     app["active_instance"] = value(ACTIVE_CLOUD_ID);
     app["reasoning_visible"] = value(false);
+    app["default_running_delivery"] = value("queue");
     doc["app"] = Item::Table(app);
 
     let mut instances = Table::new();
@@ -927,6 +956,13 @@ fn environment_name(value: Environment) -> &'static str {
     }
 }
 
+fn parse_running_delivery(value: &str) -> AppResult<&str> {
+    match value {
+        "queue" | "steer" => Ok(if value == "queue" { "queue" } else { "steer" }),
+        _ => Err(invalid_input()),
+    }
+}
+
 fn parse_environment(value: &str) -> AppResult<Environment> {
     match value {
         "production" => Ok(Environment::Production),
@@ -1333,6 +1369,27 @@ kg3kmwrRgJT2uxIVgusk+cBIKzWjxMwkC7uvy8RsrQ==
     }
 
     #[test]
+    fn running_delivery_defaults_to_queue_and_validates_values() {
+        let root = tempfile::tempdir().unwrap();
+        let view = bootstrap(root.path());
+        assert_eq!(view.app.default_running_delivery, "queue");
+
+        let path = document(root.path());
+        let updated = set_default_running_delivery(&path, "steer").unwrap();
+        assert_eq!(updated.app.default_running_delivery, "steer");
+        assert!(fs::read_to_string(&path)
+            .unwrap()
+            .contains("default_running_delivery = \"steer\""));
+        assert_eq!(
+            set_default_running_delivery(&path, "broadcast")
+                .unwrap_err()
+                .code,
+            ErrorCode::InvalidInput
+        );
+        assert_eq!(read(&path).unwrap().app.default_running_delivery, "steer");
+    }
+
+    #[test]
     fn absolute_document_path_and_relative_references_resolve_consistently() {
         let root = tempfile::tempdir().unwrap();
         bootstrap(root.path());
@@ -1350,6 +1407,41 @@ kg3kmwrRgJT2uxIVgusk+cBIKzWjxMwkC7uvy8RsrQ==
         assert_eq!(
             read(&document(root.path())).unwrap_err().code,
             ErrorCode::NotFound
+        );
+    }
+
+    #[test]
+    fn bootstrap_preserves_control_plane_when_active_instance_data_dir_is_corrupt() {
+        let root = tempfile::tempdir().unwrap();
+        let initial = bootstrap(root.path());
+        let active_data_dir = PathBuf::from(&initial.active_instance().unwrap().data_dir);
+        fs::create_dir_all(&active_data_dir).unwrap();
+        // Polluting Core's exclusive data_dir causes Instance::manifest() validation
+        // to fail during materialize(), but bootstrap() must still return the valid
+        // control-plane document so the user can switch to a healthy environment.
+        fs::write(active_data_dir.join("preferences.json"), b"{}").unwrap();
+
+        let recovered = super::bootstrap(&document(root.path())).unwrap();
+        assert_eq!(recovered.app.active_instance_id, "cloud-production");
+        assert_eq!(
+            recovered
+                .instances
+                .iter()
+                .map(|instance| instance.id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["cloud-production", "standalone"]
+        );
+
+        // Switching away to a healthy instance still succeeds.
+        let switched = set_active(&document(root.path()), "standalone").unwrap();
+        assert_eq!(switched.app.active_instance_id, "standalone");
+
+        // Switching back into the corrupt instance is still rejected.
+        assert_eq!(
+            set_active(&document(root.path()), "cloud-production")
+                .unwrap_err()
+                .code,
+            ErrorCode::InvalidInput
         );
     }
 }

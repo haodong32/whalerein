@@ -498,6 +498,12 @@ async fn run_owner(
         match result {
             Ok(End::Done) => break,
             Ok(End::Reconnect) => {
+                if let Some(paged) = paged.as_mut() {
+                    let mut sink = paged_sink(&core, &events, &key, &observation_id, generation);
+                    paged
+                        .transport_unavailable("observation_interrupted", &mut sink)
+                        .await;
+                }
                 signal_lost(questions.as_ref(), "observation_interrupted");
                 let _ = core
                     .runtime
@@ -530,6 +536,10 @@ async fn run_owner(
                 }
             }
             Err(error) => {
+                if let Some(paged) = paged.as_mut() {
+                    let mut sink = paged_sink(&core, &events, &key, &observation_id, generation);
+                    paged.transport_unavailable(error.code(), &mut sink).await;
+                }
                 signal_lost(questions.as_ref(), error.code());
                 *shared.terminal.lock().expect("observation error mutex") = Some(error);
                 break;

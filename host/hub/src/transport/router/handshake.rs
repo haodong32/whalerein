@@ -388,7 +388,7 @@ impl HostRouter {
             receive: Some(whalerein_proto::ReceiveAdvertisement {
                 profile: whalerein_proto::TransportProfile::Default as i32,
                 budget: Some(whalerein_proto::TransportBudget {
-                    packet_bytes: 65536,
+                    packet_bytes: whalerein_proto::default_transport_profile_values().packet_bytes,
                     envelope_bytes: 16 * 1024 * 1024,
                     bulk_concurrency: 4,
                     reserved_bytes: 32 * 1024 * 1024,

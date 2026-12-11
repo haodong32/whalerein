@@ -101,6 +101,9 @@ export function createSessionWatches(controller, previewTrace) {
         if (fromSeq !== undefined && (fromSeq > seq || (snapshot.hasMore && fromSeq < firstSeq - 1))) {
           gap('resume_unavailable')
         }
+        // Watch establishes the live cursor; history is always transferred
+        // through the byte-bounded page path, never a notification.
+        snapshot = { ...snapshot, records: [], hasMore: true }
         if (Buffer.byteLength(JSON.stringify(snapshot)) > PAGE_BUDGET) {
           gap('snapshot_too_large')
         } else {

@@ -34,7 +34,7 @@ final class AppStateBridge {
     private(set) var attachments: AttachmentsSnapshot?
     private(set) var diagnostics: DiagnosticsSnapshot?
     private(set) var live = LiveReplyState()
-    private(set) var lastErrorCode: ErrorCode?
+    var lastErrorCode: ErrorCode?
 
     /// App-owned root directory for staged attachment downloads on the active instance.
     var dataDirectory: URL = AppStorageLocations.applicationSupportDirectory()

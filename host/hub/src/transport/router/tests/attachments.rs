@@ -153,11 +153,11 @@ fn attachment_aad_is_domain_separated() {
 }
 
 #[test]
-fn attachment_ttl_defaults_to_twelve_hours_and_is_env_overridable() {
-    assert_eq!(super::super::ATTACHMENT_OBJECT_TTL_MS, 12 * 60 * 60 * 1000);
+fn attachment_ttl_defaults_to_thirty_minutes_and_is_env_overridable() {
+    assert_eq!(super::super::ATTACHMENT_OBJECT_TTL_MS, 30 * 60 * 1000);
     assert_eq!(
         super::super::parse_attachment_ttl(None).unwrap(),
-        12 * 60 * 60 * 1000
+        30 * 60 * 1000
     );
     assert_eq!(
         super::super::parse_attachment_ttl(Some("60000")).unwrap(),

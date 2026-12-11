@@ -23,7 +23,9 @@ use super::router::HostRouter;
 mod client_leases;
 use client_leases::{ClientLeases, LeaseRegistration};
 
-const RECEIVE_PACKET_BYTES: u32 = 64 * 1024;
+fn receive_packet_bytes() -> u32 {
+    whalerein_proto::default_transport_profile_values().packet_bytes
+}
 
 fn outgoing_epoch() -> u32 {
     super::router::relay_version()
@@ -299,7 +301,7 @@ pub async fn run(
         options.set_clean_start(false);
         // Access forwards inline requests up to this advertised limit. Keep
         // rumqttc's parser on the same budget so it accepts those requests.
-        options.set_max_packet_size(Some(RECEIVE_PACKET_BYTES));
+        options.set_max_packet_size(Some(receive_packet_bytes()));
         if !config.username.is_empty() {
             options.set_credentials(&config.username, &config.password);
         }
@@ -672,11 +674,13 @@ fn host_ready(router: &HostRouter, closing: bool, connection_generation: u64) ->
         receive: Some(whalerein_proto::ReceiveAdvertisement {
             profile: whalerein_proto::TransportProfile::Default as i32,
             budget: Some(whalerein_proto::TransportBudget {
-                packet_bytes: RECEIVE_PACKET_BYTES,
-                envelope_bytes: 16 * 1024 * 1024,
-                bulk_concurrency: 4,
-                reserved_bytes: 32 * 1024 * 1024,
-                transfer_timeout_ms: 120_000,
+                packet_bytes: receive_packet_bytes(),
+                envelope_bytes: whalerein_proto::default_transport_profile_values().envelope_bytes,
+                bulk_concurrency: whalerein_proto::default_transport_profile_values()
+                    .bulk_concurrency,
+                reserved_bytes: whalerein_proto::default_transport_profile_values().reserved_bytes,
+                transfer_timeout_ms: whalerein_proto::default_transport_profile_values()
+                    .transfer_timeout_ms,
             }),
             connection_generation,
             relay_version: outgoing_epoch(),

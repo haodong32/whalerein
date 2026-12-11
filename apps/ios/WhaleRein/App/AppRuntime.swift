@@ -33,7 +33,6 @@ final class AppRuntime {
     let router: AppRouter
     let options: LaunchOptions
     var bridge: AppStateBridge?
-    var preferences: PreferencesStore
     var activeInstance: AppInstance?
     var dataDirectory: URL
     var appLog: AppLog
@@ -53,17 +52,23 @@ final class AppRuntime {
     var isOfflineCached: Bool = false
     var prefersInvitationAfterDeviceReset: Bool = false
     var reasoningVisible: Bool = false
+    var defaultRunningDelivery: AppDeliveryChoice = .queue
+    var defaultRunningDeliveryError: L10nKey?
 
     var activationGeneration: UInt64 = 0
     var isSwitchingInstance = false
     var launchInterval: OSSignpostIntervalState?
-    private let fileManager: FileManager
+    let fileManager: FileManager
     var didBootstrap = false
     var isBootstrapping = false
+    var didFinishLaunchRestore = false
     var scenePhase: AppScenePhase = .active
 
     #if DEBUG
     var scenarioTransitionFailed = false
+    /// App-level replacement hook used when a fixture session must return to
+    /// the live instance. Injected by the app entry point.
+    @ObservationIgnored var exitFixtureHandler: ((Bool) async -> Void)?
     var hidesDeveloperStatus = false
     #endif
 
@@ -71,7 +76,6 @@ final class AppRuntime {
         environment: AppEnvironment,
         options: LaunchOptions = LaunchOptions(),
         bridge: AppStateBridge?,
-        preferences: PreferencesStore,
         router: AppRouter? = nil,
         appLog: AppLog = AppLog.shared,
         fileManager: FileManager = .default
@@ -79,28 +83,29 @@ final class AppRuntime {
         self.environment = environment
         self.options = options
         self.bridge = bridge
-        self.preferences = preferences
         self.activeInstance = environment.activeInstance
         self.dataDirectory = environment.dataDirectory
         self.router = router ?? AppRouter()
         self.appLog = appLog
         self.fileManager = fileManager
-        self.isPaired = preferences.value.paired
-        self.selectedHostId = preferences.value.lastHostId
-        bridge?.selectedHostId = preferences.value.lastHostId
+        self.isPaired = bridge?.shell?.auth == .paired
+        self.selectedHostId = bridge?.shell?.lastSession?.hostId
+            ?? bridge?.shell?.defaultHost
         self.reasoningVisible = environment.configuration?.configuration.reasoningVisible ?? false
+        self.defaultRunningDelivery = environment.configuration?.defaultRunningDelivery ?? .queue
 
         self.pairing = PairingModel(bridge: bridge)
         self.diagnostics = DiagnosticsModel(
             bridge: bridge,
             appVersion: environment.appVersion,
-            stagingDirectory: environment.dataDirectory
-                .appendingPathComponent("diagnostics", isDirectory: true)
+            stagingDirectory: AppStorageLocations.diagnosticsStagingDirectory(
+                in: environment.dataDirectory,
+                instanceId: environment.activeInstance?.id
+            )
         )
         self.settings = SettingsModel(
             bridge: bridge,
             appVersion: environment.appVersion,
-            preferences: preferences,
             dataDirectory: environment.dataDirectory,
             isStaging: options.staging || environment.activeInstance?.environment == .staging,
             isFixtureBacked: environment.usesFixtures,
@@ -121,6 +126,7 @@ final class AppRuntime {
             self.cloudSignIn = nil
         }
         self.launchInterval = AppSignposts.beginLaunch()
+        bridge?.selectedHostId = self.selectedHostId
         installCallbacks()
     }
 
@@ -150,11 +156,12 @@ final class AppRuntime {
 
     static func bootstrap(
         arguments: [String] = CommandLine.arguments,
-        fileManager: FileManager = .default
+        fileManager: FileManager = .default,
+        dataDirectory: URL? = nil
     ) async -> AppRuntime? {
         let options = LaunchOptions(arguments: arguments)
         let appVersion = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "0.1.0"
-        let rootDir = AppStorageLocations.applicationSupportDirectory(fileManager: fileManager)
+        let rootDir = dataDirectory ?? AppStorageLocations.applicationSupportDirectory(fileManager: fileManager)
         let log = AppLog.live(appVersion: appVersion)
         AppLog.install(log)
 
@@ -172,11 +179,7 @@ final class AppRuntime {
             let config = AppComposition.makeFixtureConfigurationStore(dataDirectory: fixtureDir)
             let active = config.activeInstance
             let bridge = AppComposition.makeScenarioBridge(for: scenario)
-            bridge?.dataDirectory = active.dataDirectory
-            let prefs = PreferencesStore(directory: active.dataDirectory)
-            if scenario.fixture.initiallyPaired {
-                prefs.update { $0.paired = true }
-            }
+            bridge?.dataDirectory = active.shellDirectory
             let env = AppEnvironment(
                 appVersion: appVersion,
                 dataDirectory: fixtureDir,
@@ -191,14 +194,12 @@ final class AppRuntime {
                         throw SessionServiceError(.unavailable)
                     }
                     return b
-                },
-                preferencesFactory: { _, _ in prefs }
+                }
             )
             return AppRuntime(
                 environment: env,
                 options: options,
                 bridge: bridge,
-                preferences: prefs,
                 appLog: log,
                 fileManager: fileManager
             )
@@ -207,14 +208,37 @@ final class AppRuntime {
         let scenario = Scenario.normal
         #endif
 
-        let config = try? AppComposition.makeConfigurationStore(dataDirectory: rootDir)
+        let config: AppConfigurationStore?
+        do {
+            config = try AppComposition.makeConfigurationStore(dataDirectory: rootDir)
+        } catch {
+            log.log(
+                .error,
+                .runtime,
+                "app.configuration.failed",
+                fields: ["stage": "bootstrap", "code": error.appErrorCode.rawValue]
+            )
+            config = nil
+        }
         let active = config?.activeInstance
+        let diagnosticSink = CoreDiagnosticBridge(log: log)
         var bridge: AppStateBridge?
         if let active {
-            bridge = try? await AppComposition.makeLiveBridge(for: active, options: options)
+            do {
+                bridge = try await AppComposition.makeLiveBridge(
+                    for: active,
+                    options: options,
+                    diagnosticSink: diagnosticSink
+                )
+            } catch {
+                log.log(
+                    .error,
+                    .runtime,
+                    "app.bridge.failed",
+                    fields: ["stage": "bootstrap", "code": error.appErrorCode.rawValue]
+                )
+            }
         }
-        let instanceDir = active?.dataDirectory ?? rootDir
-        let prefs = PreferencesStore(directory: instanceDir)
         let env = AppEnvironment(
             appVersion: appVersion,
             dataDirectory: rootDir,
@@ -225,18 +249,17 @@ final class AppRuntime {
             activeInstance: active,
             usesFixtures: false,
             bridgeFactory: { instance in
-                try await AppComposition.makeLiveBridge(for: instance, options: options)
-            },
-            preferencesFactory: { instanceId, _ in
-                let dir = config?.instances.first(where: { $0.id == instanceId })?.dataDirectory ?? rootDir
-                return PreferencesStore(directory: dir)
+                try await AppComposition.makeLiveBridge(
+                    for: instance,
+                    options: options,
+                    diagnosticSink: diagnosticSink
+                )
             }
         )
         return AppRuntime(
             environment: env,
             options: options,
             bridge: bridge,
-            preferences: prefs,
             appLog: log,
             fileManager: fileManager
         )
@@ -248,7 +271,7 @@ final class AppRuntime {
             activeInstance: activeInstance,
             actions: ServiceSelectionActions(
                 switchToService: { [weak self] option in
-                    await self?.switchInstance(id: option.id) ?? .unavailable
+                    await self?.switchToService(option) ?? .unavailable
                 },
                 enableLocal: { [weak self] pem in
                     await self?.enableLocal(pem: pem)
@@ -263,6 +286,9 @@ final class AppRuntime {
                     await self?.removeStandaloneCA()
                 }
             ),
+            retryConfiguration: { [weak self] in
+                await self?.retryConfiguration() ?? false
+            },
             isFixture: environment.usesFixtures,
             exitFixture: {
                 #if DEBUG

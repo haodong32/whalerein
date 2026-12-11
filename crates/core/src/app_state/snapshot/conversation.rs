@@ -108,6 +108,22 @@ pub struct TimelineItem {
     pub client_id: Option<String>,
 }
 
+/// Honest availability of the open conversation.
+///
+/// A visible cached transcript does not imply that the Agent is reachable.
+/// Shells render this value instead of inferring online state from the Host.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+#[cfg_attr(feature = "ffi", derive(uniffi::Enum))]
+pub enum ConversationAvailability {
+    Live,
+    #[default]
+    Connecting,
+    HostOffline,
+    AgentOffline,
+    Unavailable,
+}
+
 /// Streaming block kind of the reply preview.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -431,6 +447,10 @@ pub struct ConversationSnapshot {
     pub session: Option<SessionRef>,
     pub status: LoadStatus,
     pub error: Option<AppError>,
+    /// Reachability of the Host and Agent owning this conversation.
+    pub availability: ConversationAvailability,
+    /// Display name of the owning Agent, when known.
+    pub agent_name: Option<String>,
     pub timeline: Vec<TimelineItem>,
     pub preview: LivePreview,
     /// Persisted composer draft for the open session.
