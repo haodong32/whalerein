@@ -6,10 +6,10 @@ import org.junit.jupiter.api.Assertions.assertEquals
 import org.junit.jupiter.api.Assertions.assertNotNull
 import org.junit.jupiter.api.Assertions.assertTrue
 import org.junit.jupiter.api.Test
-import uniffi.WhaleReinAppState.AppAction
-import uniffi.WhaleReinAppState.AppDeliveryChoice
-import uniffi.WhaleReinAppState.StoreScope
-import uniffi.WhaleReinAppState.StoreSnapshot
+import com.whalerein.android.corebridge.AppAction
+import com.whalerein.android.corebridge.AppDeliveryChoice
+import com.whalerein.android.corebridge.StoreScope
+import com.whalerein.android.corebridge.StoreSnapshot
 
 class AppControllerBridgeTest {
     @Test

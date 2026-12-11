@@ -31,8 +31,8 @@ import com.whalerein.android.state.support.RetentionCertainty
 import com.whalerein.android.state.support.RevocationReport
 import com.whalerein.android.state.support.RevocationScope
 import com.whalerein.android.state.support.SignOutReport
-import uniffi.WhaleReinAppState.AppAction
-import uniffi.WhaleReinAppState.AppRetainedOperation
+import com.whalerein.android.corebridge.AppAction
+import com.whalerein.android.corebridge.AppRetainedOperation
 
 private fun AppRetainedOperation.kind(): RetainedOperationKind = when (kind) {
     "send" -> RetainedOperationKind.Send

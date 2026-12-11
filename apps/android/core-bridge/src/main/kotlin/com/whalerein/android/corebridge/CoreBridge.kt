@@ -6,8 +6,8 @@ import com.whalerein.android.corebridge.secret.AndroidSecretStore
 import com.whalerein.android.corebridge.secret.SecretStoreDiagnostics
 import com.whalerein.android.corebridge.trust.AndroidTrustRoots
 import java.io.File
-import uniffi.WhaleReinAppState.DiagnosticEventView
-import uniffi.WhaleReinAppState.MobileAppController
+import com.whalerein.android.corebridge.DiagnosticEventView
+import com.whalerein.android.corebridge.MobileAppController
 
 /**
  * Owns the installed application controller and the Android platform adapters.

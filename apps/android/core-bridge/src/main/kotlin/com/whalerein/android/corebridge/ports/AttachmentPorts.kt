@@ -12,12 +12,12 @@ import com.whalerein.android.state.attachments.StagingHandle
 import com.whalerein.android.state.attachments.VerifiedAttachment
 import com.whalerein.android.state.core.InstanceId
 import com.whalerein.android.state.core.Outcome
-import uniffi.WhaleReinAppState.AppAction
-import uniffi.WhaleReinAppState.AppAttachmentDescriptor
-import uniffi.WhaleReinAppState.AttachmentTransfer
-import uniffi.WhaleReinAppState.BlockPayload
-import uniffi.WhaleReinAppState.SessionRef as AppSessionRef
-import uniffi.WhaleReinAppState.TransferState
+import com.whalerein.android.corebridge.AppAction
+import com.whalerein.android.corebridge.AppAttachmentDescriptor
+import com.whalerein.android.corebridge.AttachmentTransfer
+import com.whalerein.android.corebridge.BlockPayload
+import com.whalerein.android.corebridge.SessionRef as AppSessionRef
+import com.whalerein.android.corebridge.TransferState
 import java.io.File
 import java.security.MessageDigest
 import java.util.UUID

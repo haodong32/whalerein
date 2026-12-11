@@ -9,7 +9,7 @@ import com.whalerein.android.state.support.ForgetReport
 import com.whalerein.android.state.support.RetentionCertainty
 import com.whalerein.android.state.support.RevocationReport
 import com.whalerein.android.state.support.RevocationScope
-import uniffi.WhaleReinAppState.AppAction
+import com.whalerein.android.corebridge.AppAction
 
 /** Result of one scoped Core revocation. */
 internal data class RevocationResult(

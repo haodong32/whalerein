@@ -16,13 +16,13 @@ import com.whalerein.android.state.core.CoreFailure
 import com.whalerein.android.state.core.HostRef
 import com.whalerein.android.state.core.Outcome
 import com.whalerein.android.state.core.SessionRef
-import uniffi.WhaleReinAppState.AppAction
-import uniffi.WhaleReinAppState.AppError
-import uniffi.WhaleReinAppState.MutationStatus
-import uniffi.WhaleReinAppState.SessionCreateRequest
-import uniffi.WhaleReinAppState.AppSessionDetail
-import uniffi.WhaleReinAppState.SessionRef as AppSessionRef
-import uniffi.WhaleReinAppState.SessionRow
+import com.whalerein.android.corebridge.AppAction
+import com.whalerein.android.corebridge.AppError
+import com.whalerein.android.corebridge.MutationStatus
+import com.whalerein.android.corebridge.SessionCreateRequest
+import com.whalerein.android.corebridge.AppSessionDetail
+import com.whalerein.android.corebridge.SessionRef as AppSessionRef
+import com.whalerein.android.corebridge.SessionRow
 
 /**
  * Session lifecycle adapter (AC-08) over the shared Rust application state.

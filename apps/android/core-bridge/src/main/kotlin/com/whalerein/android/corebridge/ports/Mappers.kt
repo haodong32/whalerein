@@ -3,9 +3,9 @@ package com.whalerein.android.corebridge.ports
 import com.whalerein.android.corebridge.BridgeFailure
 import com.whalerein.android.state.core.CoreFailure
 import com.whalerein.android.state.core.Outcome
-import uniffi.WhaleReinAppState.AppError
-import uniffi.WhaleReinAppState.ErrorCode
-import uniffi.WhaleReinAppState.FfiException
+import com.whalerein.android.corebridge.AppError
+import com.whalerein.android.corebridge.ErrorCode
+import com.whalerein.android.corebridge.FfiException
 
 /** Stable, redacted failure for any unexpected bridge throwable. */
 internal fun Throwable.toCoreFailure(): CoreFailure = when (this) {

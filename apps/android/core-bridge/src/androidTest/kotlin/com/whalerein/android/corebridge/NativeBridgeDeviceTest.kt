@@ -13,9 +13,9 @@ import org.junit.Assert.assertTrue
 import org.junit.Assert.fail
 import org.junit.Test
 import org.junit.runner.RunWith
-import uniffi.WhaleReinAppState.MobileAppController
-import uniffi.WhaleReinAppState.SecretStoreException
-import uniffi.WhaleReinAppState.appConfigBootstrap
+import com.whalerein.android.corebridge.MobileAppController
+import com.whalerein.android.corebridge.SecretStoreException
+import com.whalerein.android.corebridge.appConfigBootstrap
 
 /**
  * Device-only evidence. JVM tests cover the store state machine with a

@@ -1,9 +1,8 @@
-//! Build-time provenance for the mobile binding.
+//! Build-time provenance for the mobile FFI build.
 //!
 //! Records the workspace commit, whether the working tree was dirty, and the
-//! Core package version. The value is compiled into the library and also
-//! written as `WhaleReinMobile.revision` so the XCFramework carries it.
-//! The build never fails when git or the repository metadata is unavailable.
+//! Core package version. The build never fails when git or repository metadata
+//! is unavailable.
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -13,10 +12,8 @@ fn main() {
     let workspace_root = manifest_dir.join("../..");
 
     for path in [
-        manifest_dir.join("src"),
         manifest_dir.join("Cargo.toml"),
         workspace_root.join("Cargo.toml"),
-        workspace_root.join("crates/core/Cargo.toml"),
         workspace_root.join(".git/HEAD"),
         workspace_root.join(".git/index"),
     ] {
@@ -26,21 +23,12 @@ fn main() {
     }
 
     let version = workspace_version(&workspace_root.join("Cargo.toml"))
-        .or_else(|| core_package_version(&workspace_root.join("crates/core/Cargo.toml")))
+        .or_else(|| core_package_version(&manifest_dir.join("Cargo.toml")))
         .unwrap_or_else(|| "unknown".to_owned());
     println!("cargo:rerun-if-env-changed=WHALEREIN_MOBILE_SOURCE");
     let revision = revision(&workspace_root, &version);
     println!("cargo:rustc-env=WHALERIN_MOBILE_REVISION={revision}");
     println!("cargo:rustc-env=WHALERIN_CORE_VERSION={version}");
-
-    let out_dir = std::env::var_os("OUT_DIR").map(PathBuf::from);
-    if let Some(out_dir) = out_dir.as_deref() {
-        // The resource is informational; a write failure must not fail the build.
-        let _ = std::fs::write(
-            out_dir.join("WhaleReinMobile.revision"),
-            format!("{revision}\n"),
-        );
-    }
 }
 
 /// `<git shorthand>[-dirty] core:<version>`, with `unknown` fallbacks.
@@ -71,19 +59,16 @@ fn git(workspace_root: &Path, args: &[&str]) -> Option<String> {
     String::from_utf8(output.stdout).ok()
 }
 
-/// Read `version` from the `[workspace.package]` table.
 fn workspace_version(manifest: &Path) -> Option<String> {
     let manifest = std::fs::read_to_string(manifest).ok()?;
     section_value(&manifest, "workspace.package", "version")
 }
 
-/// Fall back to a Core manifest that carries a literal version.
 fn core_package_version(manifest: &Path) -> Option<String> {
     let manifest = std::fs::read_to_string(manifest).ok()?;
     section_value(&manifest, "package", "version")
 }
 
-/// Minimal TOML table lookup: only `key = "value"` lines inside `[section]`.
 fn section_value(manifest: &str, section: &str, key: &str) -> Option<String> {
     let header = format!("[{section}]");
     let mut in_section = false;

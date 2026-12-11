@@ -1,10 +1,18 @@
-//! UniFFI wrappers for the cross-platform policy primitives.
-//!
-//! Every decision is made by [`whalerein_core::app_state`]; these exports only
-//! translate argument and result shapes for Swift and Kotlin. Anything that
-//! needs controller state lives in `whalerein_core::ffi` instead.
+//! UniFFI wrappers for cross-platform stateless policy and provenance helpers.
 
-use whalerein_core::app_state as state;
+use crate::app_state as state;
+
+/// Unified Core version plus git provenance for this binding build.
+#[uniffi::export]
+pub fn core_revision() -> String {
+    env!("WHALERIN_MOBILE_REVISION").to_owned()
+}
+
+/// The pinned Android App Link callback for one official Cloud environment.
+#[uniffi::export]
+pub fn android_redirect_uri(environment: String) -> String {
+    crate::api::android_redirect_uri(&environment).to_owned()
+}
 
 /// Delivery modes a source advertises, in composer order. The capability rule
 /// lives in Rust; shells only render the returned labels.
@@ -53,13 +61,43 @@ pub fn resolved_effort_name(
 mod tests {
     use super::*;
 
+    const CORE_VERSION: &str = env!("WHALERIN_CORE_VERSION");
+
+    #[test]
+    fn revision_has_provenance_format() {
+        let revision = core_revision();
+        assert!(!revision.is_empty());
+        assert!(
+            revision.starts_with("git:") || revision.starts_with("source:"),
+            "{revision}"
+        );
+        assert!(revision.contains(" core:"), "{revision}");
+        assert!(revision.ends_with(CORE_VERSION), "{revision}");
+        assert_eq!(revision.matches(' ').count(), 1, "{revision}");
+    }
+
+    #[test]
+    fn android_redirect_uri_tracks_the_cloud_environment() {
+        assert_eq!(
+            android_redirect_uri("local".into()),
+            "https://app.whalerein.test/client/android/callback"
+        );
+        assert_eq!(
+            android_redirect_uri("staging".into()),
+            "https://app.staging.whalerein.com/client/android/callback"
+        );
+        assert_eq!(
+            android_redirect_uri("production".into()),
+            "https://app.whalerein.com/client/android/callback"
+        );
+    }
+
     #[test]
     fn delivery_modes_follow_the_capability_rules() {
         assert_eq!(
             delivery_modes(true, true, true, false),
             vec!["queue", "send", "steer"]
         );
-        // A running turn cannot start-if-idle, so only queue and steer remain.
         assert_eq!(delivery_modes(true, true, false, true), vec!["queue"]);
         assert!(delivery_modes(false, false, false, false).is_empty());
     }

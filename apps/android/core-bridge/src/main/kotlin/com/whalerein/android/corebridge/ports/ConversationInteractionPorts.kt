@@ -23,15 +23,15 @@ import com.whalerein.android.state.conversation.QuestionOption
 import com.whalerein.android.state.core.CoreFailure
 import com.whalerein.android.state.core.Outcome
 import com.whalerein.android.state.core.SessionRef
-import uniffi.WhaleReinAppState.AppAction
-import uniffi.WhaleReinAppState.AppCommandStatus
-import uniffi.WhaleReinAppState.AppQuestionBatchView
-import uniffi.WhaleReinAppState.ApprovalItem
-import uniffi.WhaleReinAppState.ConversationSnapshot
-import uniffi.WhaleReinAppState.QuestionAnswerInput
-import uniffi.WhaleReinAppState.SessionRef as AppSessionRef
+import com.whalerein.android.corebridge.AppAction
+import com.whalerein.android.corebridge.AppCommandStatus
+import com.whalerein.android.corebridge.AppQuestionBatchView
+import com.whalerein.android.corebridge.ApprovalItem
+import com.whalerein.android.corebridge.ConversationSnapshot
+import com.whalerein.android.corebridge.QuestionAnswerInput
+import com.whalerein.android.corebridge.SessionRef as AppSessionRef
 import kotlinx.serialization.json.Json
-import uniffi.WhaleReinAppState.StoreSnapshot
+import com.whalerein.android.corebridge.StoreSnapshot
 
 /**
  * Approvals and questions projected from the shared conversation snapshot.

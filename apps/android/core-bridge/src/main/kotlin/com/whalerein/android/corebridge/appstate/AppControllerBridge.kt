@@ -19,19 +19,19 @@ import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
-import uniffi.WhaleReinAppState.AppAction
-import uniffi.WhaleReinAppState.AppStateObserver
-import uniffi.WhaleReinAppState.AttachmentsSnapshot
-import uniffi.WhaleReinAppState.CloudSnapshot
-import uniffi.WhaleReinAppState.ConversationSnapshot
-import uniffi.WhaleReinAppState.DiagnosticsSnapshot
-import uniffi.WhaleReinAppState.LiveDelta
-import uniffi.WhaleReinAppState.MobileAppController
-import uniffi.WhaleReinAppState.SessionListSnapshot
-import uniffi.WhaleReinAppState.SessionManagementSnapshot
-import uniffi.WhaleReinAppState.ShellSnapshot
-import uniffi.WhaleReinAppState.StoreScope
-import uniffi.WhaleReinAppState.StoreSnapshot
+import com.whalerein.android.corebridge.AppAction
+import com.whalerein.android.corebridge.AppStateObserver
+import com.whalerein.android.corebridge.AttachmentsSnapshot
+import com.whalerein.android.corebridge.CloudSnapshot
+import com.whalerein.android.corebridge.ConversationSnapshot
+import com.whalerein.android.corebridge.DiagnosticsSnapshot
+import com.whalerein.android.corebridge.LiveDelta
+import com.whalerein.android.corebridge.MobileAppController
+import com.whalerein.android.corebridge.SessionListSnapshot
+import com.whalerein.android.corebridge.SessionManagementSnapshot
+import com.whalerein.android.corebridge.ShellSnapshot
+import com.whalerein.android.corebridge.StoreScope
+import com.whalerein.android.corebridge.StoreSnapshot
 
 /**
  * One cross-platform application controller for the Android client.

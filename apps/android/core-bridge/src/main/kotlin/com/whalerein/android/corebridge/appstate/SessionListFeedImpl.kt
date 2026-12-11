@@ -22,10 +22,10 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
-import uniffi.WhaleReinAppState.AppAction
-import uniffi.WhaleReinAppState.LoadStatus
-import uniffi.WhaleReinAppState.SessionListSnapshot as AppSessionListSnapshot
-import uniffi.WhaleReinAppState.StoreSnapshot
+import com.whalerein.android.corebridge.AppAction
+import com.whalerein.android.corebridge.LoadStatus
+import com.whalerein.android.corebridge.SessionListSnapshot as AppSessionListSnapshot
+import com.whalerein.android.corebridge.StoreSnapshot
 
 class SessionListFeedImpl(
     private val controller: AppControllerBridge,

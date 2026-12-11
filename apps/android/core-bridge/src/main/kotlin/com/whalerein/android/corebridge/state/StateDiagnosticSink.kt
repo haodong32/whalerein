@@ -4,8 +4,8 @@ import com.whalerein.android.corebridge.diagnostics.coreDiagnosticStage
 import com.whalerein.android.state.core.DiagnosticEvent
 import com.whalerein.android.state.core.DiagnosticLevel
 import com.whalerein.android.state.core.DiagnosticSink
-import uniffi.WhaleReinAppState.CoreDiagnosticSink
-import uniffi.WhaleReinAppState.DiagnosticEventView
+import com.whalerein.android.corebridge.CoreDiagnosticSink
+import com.whalerein.android.corebridge.DiagnosticEventView
 
 /**
  * Implements the existing `:state` diagnostic port over Core's callback.

@@ -6,6 +6,9 @@ license.workspace = true
 rust-version = "1.87"
 description = "WhaleRein client core"
 
+[lib]
+crate-type = ["lib", "staticlib", "cdylib"]
+
 [features]
 default = ["keyring"]
 keyring = ["dep:keyring", "dep:directories", "dep:windows-sys"]
@@ -15,10 +18,12 @@ test-support = ["whalerein-crypto/protocol-testing"]
 # Low-level drivers used by repository protocol and transport tests.
 protocol-testing = ["whalerein-crypto/protocol-testing"]
 # Compile the UniFFI export shell: `app_state`/`app_config` record derives plus
-# the `ffi` module (controller, secret store, diagnostics, configuration
-# wrappers). The mobile bindings crate enables this; the CLI and unit tests use
-# plain Rust values.
+# the `ffi` module (controller, secret store, diagnostics, configuration, and
+# policy wrappers). Mobile builds enable this; the CLI and unit tests use plain
+# Rust values.
 ffi = ["dep:uniffi"]
+# Bindings generator entry point; only needed when producing Swift/Kotlin sources.
+bindgen = ["ffi", "uniffi/cli"]
 
 [dependencies]
 whalerein-crypto.workspace = true
@@ -93,3 +98,13 @@ required-features = ["protocol-testing"]
 [[example]]
 name = "wait_concurrency_driver"
 required-features = ["protocol-testing"]
+
+[[bin]]
+name = "uniffi-bindgen"
+path = "src/bin/uniffi-bindgen.rs"
+required-features = ["bindgen"]
+
+[[bin]]
+name = "revision"
+path = "src/bin/revision.rs"
+required-features = ["ffi"]

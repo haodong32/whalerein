@@ -67,26 +67,26 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
-import uniffi.WhaleReinAppState.AppAction
-import uniffi.WhaleReinAppState.AppCommandStatus
-import uniffi.WhaleReinAppState.AppDeliveryChoice
-import uniffi.WhaleReinAppState.AppQuestionBatchView
-import uniffi.WhaleReinAppState.AppQuestionFreshness
-import uniffi.WhaleReinAppState.AppQuestionsView
-import uniffi.WhaleReinAppState.ApprovalItem
-import uniffi.WhaleReinAppState.BlockPayload
-import uniffi.WhaleReinAppState.ConversationSnapshot
-import uniffi.WhaleReinAppState.ItemRole
-import uniffi.WhaleReinAppState.LiveDelta
-import uniffi.WhaleReinAppState.PreviewKind
-import uniffi.WhaleReinAppState.QueueItemAction
-import uniffi.WhaleReinAppState.QueueItemView
-import uniffi.WhaleReinAppState.QueueView
-import uniffi.WhaleReinAppState.SessionRef as AppSessionRef
-import uniffi.WhaleReinAppState.StoreSnapshot
-import uniffi.WhaleReinAppState.TimelineItem
-import uniffi.WhaleReinAppState.ToolRunState
-import uniffi.WhaleReinAppState.WaitPhase
+import com.whalerein.android.corebridge.AppAction
+import com.whalerein.android.corebridge.AppCommandStatus
+import com.whalerein.android.corebridge.AppDeliveryChoice
+import com.whalerein.android.corebridge.AppQuestionBatchView
+import com.whalerein.android.corebridge.AppQuestionFreshness
+import com.whalerein.android.corebridge.AppQuestionsView
+import com.whalerein.android.corebridge.ApprovalItem
+import com.whalerein.android.corebridge.BlockPayload
+import com.whalerein.android.corebridge.ConversationSnapshot
+import com.whalerein.android.corebridge.ItemRole
+import com.whalerein.android.corebridge.LiveDelta
+import com.whalerein.android.corebridge.PreviewKind
+import com.whalerein.android.corebridge.QueueItemAction
+import com.whalerein.android.corebridge.QueueItemView
+import com.whalerein.android.corebridge.QueueView
+import com.whalerein.android.corebridge.SessionRef as AppSessionRef
+import com.whalerein.android.corebridge.StoreSnapshot
+import com.whalerein.android.corebridge.TimelineItem
+import com.whalerein.android.corebridge.ToolRunState
+import com.whalerein.android.corebridge.WaitPhase
 
 /**
  * Maps the Rust conversation store onto the existing Compose state.
@@ -410,7 +410,7 @@ class ConversationStateModel(
         _state.value = ConversationUiState(
             session = session,
             status = if (snapshot.history.cached &&
-                snapshot.status == uniffi.WhaleReinAppState.LoadStatus.READY
+                snapshot.status == com.whalerein.android.corebridge.LoadStatus.READY
             ) {
                 ConversationStatus.Cached
             } else {
@@ -754,14 +754,14 @@ private fun ItemRole.toRole(): MessageRole = when (this) {
     ItemRole.NOTICE, ItemRole.SYSTEM -> MessageRole.System
 }
 
-private fun uniffi.WhaleReinAppState.LoadStatus.toStatus(): ConversationStatus = when (this) {
-    uniffi.WhaleReinAppState.LoadStatus.LOADING -> ConversationStatus.Loading
-    uniffi.WhaleReinAppState.LoadStatus.IDLE -> ConversationStatus.Loading
-    uniffi.WhaleReinAppState.LoadStatus.READY -> ConversationStatus.Ready
-    uniffi.WhaleReinAppState.LoadStatus.FAILED -> ConversationStatus.Failed
+private fun com.whalerein.android.corebridge.LoadStatus.toStatus(): ConversationStatus = when (this) {
+    com.whalerein.android.corebridge.LoadStatus.LOADING -> ConversationStatus.Loading
+    com.whalerein.android.corebridge.LoadStatus.IDLE -> ConversationStatus.Loading
+    com.whalerein.android.corebridge.LoadStatus.READY -> ConversationStatus.Ready
+    com.whalerein.android.corebridge.LoadStatus.FAILED -> ConversationStatus.Failed
 }
 
-private fun uniffi.WhaleReinAppState.AppError.toFailure(): CoreFailure =
+private fun com.whalerein.android.corebridge.AppError.toFailure(): CoreFailure =
     CoreFailure(code = code.name.lowercase(), message = "", retryable = retryable)
 
 private fun ToolRunState.toActivityState(): ToolActivityState = when (this) {

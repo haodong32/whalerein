@@ -2,14 +2,13 @@
 //!
 //! Everything this module exports is a projection of plain Rust in
 //! [`crate::app_config`] and [`crate::app_state`]. It is compiled only with the
-//! `ffi` feature, which the `whalerein-mobile` crate enables, and it belongs to
-//! the crate-root `WhaleReinAppState` UniFFI component so both generated Swift
-//! files and Kotlin packages share one archive.
+//! `ffi` feature and belongs to the unified `WhaleReinMobile` UniFFI component.
 
 mod app_config;
 mod controller;
 mod diagnostics;
 mod error;
+mod policy;
 mod runtime;
 mod secret;
 
@@ -21,4 +20,7 @@ pub use app_config::{
 pub use controller::{AppStateObserver, MobileAppController};
 pub use diagnostics::{CoreDiagnosticSink, DiagnosticContext, DiagnosticEventView};
 pub use error::FfiError;
+pub use policy::{
+    android_redirect_uri, core_revision, delivery_modes, resolved_effort, resolved_effort_name,
+};
 pub use secret::{MemorySecretStore, SecretStore, SecretStoreError};

@@ -6599,18 +6599,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "whalerein-mobile"
-version = "0.1.0"
-dependencies = [
- "serde_json",
- "tempfile",
- "tokio",
- "uniffi",
- "whalerein-core",
- "whalerein-proto",
-]
-
-[[package]]
 name = "whalerein-proto"
 version = "0.1.0"
 dependencies = [

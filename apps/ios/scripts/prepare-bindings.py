@@ -10,7 +10,6 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[3]
 VENDOR = ROOT / "apps/ios/Vendor"
 XCFRAMEWORK = VENDOR / "WhaleReinMobile.xcframework/Info.plist"
-APPSTATE_XCFRAMEWORK = VENDOR / "WhaleReinAppState.xcframework/Info.plist"
 REVISION = VENDOR / "revision.txt"
 STAMP = VENDOR / ".binding-inputs"
 INPUTS = (
@@ -18,7 +17,6 @@ INPUTS = (
     "Cargo.lock",
     "rust-toolchain.toml",
     ".cargo",
-    "crates/mobile-bindings",
     "crates/core",
     "crates/crypto",
     "contracts/client-environment/catalog.json",
@@ -61,10 +59,8 @@ def ready(inputs, variant, source):
         for path in (
             STAMP,
             XCFRAMEWORK,
-            APPSTATE_XCFRAMEWORK,
             REVISION,
             VENDOR / "WhaleReinMobile/WhaleReinMobile.swift",
-            VENDOR / "WhaleReinAppState/WhaleReinAppState.swift",
         )
     ):
         return False
@@ -120,7 +116,7 @@ def main():
         if STAMP.exists():
             STAMP.unlink()
         subprocess.run(
-            ["bash", "crates/mobile-bindings/scripts/build-xcframework.sh"],
+            ["bash", "crates/core/scripts/build-xcframework.sh"],
             cwd=ROOT,
             env=environment,
             check=True,

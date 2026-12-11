@@ -17,10 +17,10 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
-import uniffi.WhaleReinAppState.AppAction
-import uniffi.WhaleReinAppState.MutationStatus
-import uniffi.WhaleReinAppState.SessionCreateRequest
-import uniffi.WhaleReinAppState.StoreSnapshot
+import com.whalerein.android.corebridge.AppAction
+import com.whalerein.android.corebridge.MutationStatus
+import com.whalerein.android.corebridge.SessionCreateRequest
+import com.whalerein.android.corebridge.StoreSnapshot
 
 class SessionCreateControllerImpl(
     private val controller: AppControllerBridge,
@@ -87,6 +87,6 @@ class SessionCreateControllerImpl(
         scope.cancel()
     }
 
-    private fun failure(error: uniffi.WhaleReinAppState.AppError?): CoreFailure =
+    private fun failure(error: com.whalerein.android.corebridge.AppError?): CoreFailure =
         CoreFailure(error?.code?.name?.lowercase() ?: "internal", "", error?.retryable ?: false)
 }

@@ -15,7 +15,6 @@ on:
       - main
     paths:
       - "apps/ios/**"
-      - "crates/mobile-bindings/**"
       - "crates/core/**"
       - "crates/crypto/**"
       - "proto/**"

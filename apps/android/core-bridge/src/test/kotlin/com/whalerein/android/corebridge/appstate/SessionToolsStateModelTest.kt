@@ -14,7 +14,7 @@ import kotlinx.coroutines.withTimeout
 import org.junit.jupiter.api.Assertions.assertEquals
 import org.junit.jupiter.api.Assertions.assertTrue
 import org.junit.jupiter.api.Test
-import uniffi.WhaleReinAppState.AppAction
+import com.whalerein.android.corebridge.AppAction
 
 class SessionToolsStateModelTest {
     private fun session(id: String) = SessionRef(
@@ -29,7 +29,7 @@ class SessionToolsStateModelTest {
         try {
             bridge.dispatch(
                 AppAction.OpenConversation(
-                    uniffi.WhaleReinAppState.SessionRef("host-local", "session-models"),
+                    com.whalerein.android.corebridge.SessionRef("host-local", "session-models"),
                 ),
             )
             model.open(session("session-models"))
@@ -58,7 +58,7 @@ class SessionToolsStateModelTest {
         try {
             bridge.dispatch(
                 AppAction.OpenConversation(
-                    uniffi.WhaleReinAppState.SessionRef("host-local", "session-idle"),
+                    com.whalerein.android.corebridge.SessionRef("host-local", "session-idle"),
                 ),
             )
             model.open(session("session-idle"))

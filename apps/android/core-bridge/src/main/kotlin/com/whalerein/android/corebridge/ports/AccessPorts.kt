@@ -30,15 +30,15 @@ import com.whalerein.android.state.access.StandaloneTarget
 import com.whalerein.android.state.access.StartupPort
 import com.whalerein.android.state.access.StartupSnapshot
 import com.whalerein.android.state.access.TransportValidation
-import uniffi.WhaleReinAppState.InstanceInput
-import uniffi.WhaleReinAppState.InstanceView
-import uniffi.WhaleReinAppState.appConfigRemoveInstance
-import uniffi.WhaleReinAppState.appConfigSaveInstance
-import uniffi.WhaleReinAppState.appConfigSetActive
-import uniffi.WhaleReinAppState.appConfigValidateInstance
+import com.whalerein.android.corebridge.InstanceInput
+import com.whalerein.android.corebridge.InstanceView
+import com.whalerein.android.corebridge.appConfigRemoveInstance
+import com.whalerein.android.corebridge.appConfigSaveInstance
+import com.whalerein.android.corebridge.appConfigSetActive
+import com.whalerein.android.corebridge.appConfigValidateInstance
 import com.whalerein.android.corebridge.appstate.AppControllerBridge
 import com.whalerein.android.corebridge.secret.AndroidSecretStore
-import uniffi.WhaleReinAppState.SecretStoreException
+import com.whalerein.android.corebridge.SecretStoreException
 import com.whalerein.android.state.core.AttemptId
 import com.whalerein.android.state.core.HostId
 import com.whalerein.android.state.core.HostRef
@@ -50,9 +50,9 @@ import com.whalerein.android.state.core.SessionRef
 import java.io.File
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
-import uniffi.WhaleReinAppState.AppAction
-import uniffi.WhaleReinAppState.PairingSnapshot
-import uniffi.WhaleReinAppState.SessionRef as AppSessionRef
+import com.whalerein.android.corebridge.AppAction
+import com.whalerein.android.corebridge.PairingSnapshot
+import com.whalerein.android.corebridge.SessionRef as AppSessionRef
 
 internal suspend fun <T> onIo(block: () -> T): T = withContext(Dispatchers.IO) { block() }
 
@@ -64,7 +64,7 @@ internal fun profileFor(owner: AndroidCore, instance: InstanceView): Profile = P
     backupExcluded = true,
 )
 
-internal fun uniffi.WhaleReinAppState.CloudAccountProfile.toSession(
+internal fun com.whalerein.android.corebridge.CloudAccountProfile.toSession(
     instance: InstanceId,
     environment: String,
 ): CloudSession = cloudSessionFrom(

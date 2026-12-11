@@ -1,13 +1,12 @@
 #!/usr/bin/env bash
 # Adds a Mac Catalyst slice to the generated WhaleRein XCFrameworks.
 #
-# The shared crates/mobile-bindings/scripts/build-xcframework.sh invocation
+# The shared crates/core/scripts/build-xcframework.sh invocation
 # documented for iOS produces device and Simulator slices only. Mac Catalyst
-# needs a fourth slice built for the Rust aarch64-apple-ios-macabi target.
+# needs a third slice built for the Rust aarch64-apple-ios-macabi target.
 # This script rebuilds only that slice, reuses the generated Swift bindings and
-# C headers from the existing XCFrameworks, and atomically replaces both
-# generated XCFrameworks. Re-run build-xcframework.sh first when the Rust
-# binding changes.
+# C headers from the existing XCFramework, and atomically replaces it. Re-run
+# build-xcframework.sh first when the Rust binding changes.
 #
 # Usage:
 #   bash apps/ios/scripts/build-catalyst-slice.sh
@@ -27,21 +26,17 @@ unset SDKROOT
 
 VENDOR_DIR="${IOS_DIR}/Vendor"
 XCFRAMEWORK="${VENDOR_DIR}/WhaleReinMobile.xcframework"
-APPSTATE_XCFRAMEWORK="${VENDOR_DIR}/WhaleReinAppState.xcframework"
 FRAMEWORK_NAME="WhaleReinMobileFFI"
-APPSTATE_FRAMEWORK_NAME="WhaleReinAppStateFFI"
 CATALYST_TARGET="aarch64-apple-ios-macabi"
 PROFILE="${PROFILE:-release}"
 MIN_IOS_VERSION="18.0"
 WORK_DIR="${REPO_ROOT}/target/ios-catalyst-slice"
 
-for framework in "${XCFRAMEWORK}" "${APPSTATE_XCFRAMEWORK}"; do
-  if [[ ! -d "${framework}" ]]; then
-    echo "error: ${framework} is missing" >&2
-    echo "error: run: bash crates/mobile-bindings/scripts/build-xcframework.sh" >&2
-    exit 1
-  fi
-done
+if [[ ! -d "${XCFRAMEWORK}" ]]; then
+  echo "error: ${XCFRAMEWORK} is missing" >&2
+  echo "error: run: bash crates/core/scripts/build-xcframework.sh" >&2
+  exit 1
+fi
 if [[ "${PROFILE}" == "release" ]]; then
   PROFILE_DIR="release"
   PROFILE_FLAG="--release"
@@ -67,28 +62,22 @@ simulator_framework() {
 
 MOBILE_DEVICE="$(device_framework "${XCFRAMEWORK}" "${FRAMEWORK_NAME}")"
 MOBILE_SIM="$(simulator_framework "${XCFRAMEWORK}" "${FRAMEWORK_NAME}")"
-APPSTATE_DEVICE="$(device_framework "${APPSTATE_XCFRAMEWORK}" "${APPSTATE_FRAMEWORK_NAME}")"
-APPSTATE_SIM="$(simulator_framework "${APPSTATE_XCFRAMEWORK}" "${APPSTATE_FRAMEWORK_NAME}")"
-for framework in "${MOBILE_DEVICE}" "${APPSTATE_DEVICE}"; do
-  if [[ ! -d "${framework}" ]]; then
-    echo "error: the existing XCFrameworks do not contain the expected iOS slices" >&2
-    echo "error: run: bash crates/mobile-bindings/scripts/build-xcframework.sh" >&2
-    exit 1
-  fi
-done
-for framework in "${MOBILE_SIM}" "${APPSTATE_SIM}"; do
-  if [[ -z "${framework}" ]]; then
-    echo "error: the existing XCFrameworks do not contain a Simulator slice" >&2
-    exit 1
-  fi
-done
+if [[ ! -d "${MOBILE_DEVICE}" ]]; then
+  echo "error: the existing XCFramework does not contain the expected iOS device slice" >&2
+  echo "error: run: bash crates/core/scripts/build-xcframework.sh" >&2
+  exit 1
+fi
+if [[ -z "${MOBILE_SIM}" ]]; then
+  echo "error: the existing XCFramework does not contain a Simulator slice" >&2
+  exit 1
+fi
 
 echo "Building ${CATALYST_TARGET} (${PROFILE})"
 # Match the app's iOS 18 deployment target so the linked objects do not claim a
 # newer minimum OS than the Catalyst app.
 (cd "${REPO_ROOT}" && MACOSX_DEPLOYMENT_TARGET=15.0 IPHONEOS_DEPLOYMENT_TARGET="${MIN_IOS_VERSION}" \
-  cargo build -p whalerein-mobile --lib --no-default-features "${PROFILE_FLAG}" --target "${CATALYST_TARGET}")
-CATALYST_LIB="${REPO_ROOT}/target/${CATALYST_TARGET}/${PROFILE_DIR}/libwhalerein_mobile.a"
+  cargo build -p whalerein-core --lib --no-default-features --features ffi "${PROFILE_FLAG}" --target "${CATALYST_TARGET}")
+CATALYST_LIB="${REPO_ROOT}/target/${CATALYST_TARGET}/${PROFILE_DIR}/libwhalerein_core.a"
 if [[ ! -f "${CATALYST_LIB}" ]]; then
   echo "error: Catalyst static library not found: ${CATALYST_LIB}" >&2
   exit 1
@@ -151,7 +140,5 @@ rebuild_xcframework() {
 rm -rf "${WORK_DIR}"
 mkdir -p "${WORK_DIR}"
 MOBILE_CATALYST="$(make_catalyst_framework "${MOBILE_DEVICE}" "${FRAMEWORK_NAME}" "mobile")"
-APPSTATE_CATALYST="$(make_catalyst_framework "${APPSTATE_DEVICE}" "${APPSTATE_FRAMEWORK_NAME}" "appstate")"
 
 rebuild_xcframework "${XCFRAMEWORK}" "mobile" "${MOBILE_DEVICE}" "${MOBILE_SIM}" "${MOBILE_CATALYST}"
-rebuild_xcframework "${APPSTATE_XCFRAMEWORK}" "appstate" "${APPSTATE_DEVICE}" "${APPSTATE_SIM}" "${APPSTATE_CATALYST}"

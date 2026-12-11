@@ -21,13 +21,13 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
-import uniffi.WhaleReinAppState.AppAction
-import uniffi.WhaleReinAppState.ConversationSnapshot
-import uniffi.WhaleReinAppState.LoadStatus
-import uniffi.WhaleReinAppState.QueueItemAction
-import uniffi.WhaleReinAppState.SessionManagementSnapshot
-import uniffi.WhaleReinAppState.SessionRef as AppSessionRef
-import uniffi.WhaleReinAppState.StoreSnapshot
+import com.whalerein.android.corebridge.AppAction
+import com.whalerein.android.corebridge.ConversationSnapshot
+import com.whalerein.android.corebridge.LoadStatus
+import com.whalerein.android.corebridge.QueueItemAction
+import com.whalerein.android.corebridge.SessionManagementSnapshot
+import com.whalerein.android.corebridge.SessionRef as AppSessionRef
+import com.whalerein.android.corebridge.StoreSnapshot
 
 class SessionToolsStateModel(
     private val controller: AppControllerBridge,
@@ -246,6 +246,6 @@ class SessionToolsStateModel(
     private fun failure(error: Throwable): CoreFailure =
         CoreFailure("internal", error.message.orEmpty(), retryable = false)
 
-    private fun failureOf(error: uniffi.WhaleReinAppState.AppError): CoreFailure =
+    private fun failureOf(error: com.whalerein.android.corebridge.AppError): CoreFailure =
         CoreFailure(error.code.name.lowercase(), "", retryable = error.retryable)
 }

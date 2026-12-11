@@ -5,7 +5,6 @@ members = [
   "crates/core",
   "crates/crypto",
   "apps/cli",
-  "crates/mobile-bindings",
   "host/hub",
   "host/adapters/jsonrpc",
   "host/adapters/codex",

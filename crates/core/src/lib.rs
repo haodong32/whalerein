@@ -32,14 +32,11 @@ pub(crate) mod util;
 pub use api::{Core, CoreError, MemorySecretStore, SecretError, SecretStore};
 pub use app_state::*;
 
-// UniFFI scaffolding for the app-state projection component.
-//
-// The mobile bindings crate re-uses these records directly instead of
-// mirroring them, so both components share one archive and XCFramework.
+// UniFFI scaffolding for the unified mobile FFI component.
 // This lives at the crate root because the generated derives reference
 // `crate::UniFfiTag`.
 #[cfg(feature = "ffi")]
-uniffi::setup_scaffolding!("WhaleReinAppState");
+uniffi::setup_scaffolding!("WhaleReinMobile");
 
 #[cfg(test)]
 pub use api::CoreOptions;

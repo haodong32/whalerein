@@ -12,7 +12,7 @@ import org.junit.jupiter.api.Assertions.assertTrue
 import org.junit.jupiter.api.DisplayName
 import org.junit.jupiter.api.Test
 import com.whalerein.android.corebridge.trust.AndroidTrustRoots
-import uniffi.WhaleReinAppState.SecretStoreException
+import com.whalerein.android.corebridge.SecretStoreException
 
 /**
  * Deterministic JVM coverage of the store state machine. The controlled

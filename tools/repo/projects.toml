@@ -22,13 +22,6 @@ path = "proto/v1/bindings/rust"
 kind = "rust"
 role = "bindings"
 
-[[projects]]
-id = "mobile-bindings"
-depends_on = ["core", "proto"]
-path = "crates/mobile-bindings"
-kind = "rust"
-role = "bindings"
-
 # The Android JVM state module is a standalone JDK-only Gradle build. It never
 # configures an Android plugin, so ordinary PR checks need no Android SDK, NDK
 # or device. Android instrumentation suites are explicit `./repo test` targets,

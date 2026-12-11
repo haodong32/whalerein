@@ -4,7 +4,7 @@ package com.whalerein.android.corebridge
  * Failure raised by the bridge adapters when a projected read or command cannot
  * complete.
  *
- * Rust throws `uniffi.WhaleReinAppState.FfiException`; this type is the
+ * Rust throws `com.whalerein.android.corebridge.FfiException`; this type is the
  * Kotlin-side carrier so an adapter never needs to construct a generated class.
  * `code` is the stable, redacted wire token `:state` renders; `message` is a
  * fixed explanation that never contains Host text, secrets or paths.
