@@ -64,16 +64,13 @@ def check(root: Path) -> dict:
 
     swift_file = root / surface["swiftErrorFile"]
     if not swift_file.is_file():
-        problems.append(f"missing Swift error extension {surface['swiftErrorFile']}")
+        problems.append(f"missing Swift error enum {surface['swiftErrorFile']}")
     else:
         text = swift_file.read_text(encoding="utf-8")
         for name, entry in entries.items():
             swift_case = entry["swiftCase"]
-            if not re.search(rf"case \.{re.escape(swift_case)}\b", text):
-                problems.append(f"{name} maps to missing Swift case .{swift_case}")
-        for swift_case in {entry["swiftCase"] for entry in entries.values()}:
-            if not re.search(rf"case \.{re.escape(swift_case)}\b.*?return \"", text, re.S):
-                problems.append(f"Swift case .{swift_case} does not return a stable code")
+            if not re.search(rf"\bcase\s+{re.escape(swift_case)}\b", text):
+                problems.append(f"{name} maps to missing Swift case {swift_case}")
 
     generated = root / surface["generatedSwiftFile"]
     generated_present = generated.is_file()

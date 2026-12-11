@@ -1,164 +1,161 @@
 {
   "schema": "whalerein/ios-surface/v1",
   "swiftModule": "WhaleReinMobile",
-  "swiftErrorFile": "crates/mobile-bindings/swift/WhaleReinMobileError.swift",
+  "swiftErrorFile": "apps/ios/WhaleRein/Domain/ClientTypes.swift",
   "generatedSwiftFile": "apps/ios/Vendor/WhaleReinMobile/WhaleReinMobile.swift",
   "requiredGeneratedSymbols": [
-    "MobileError"
+    "FfiError",
+    "ErrorCode",
+    "MobileAppController"
   ],
   "errorCodes": {
     "error_code_unspecified": {
-      "swiftCase": "Internal",
+      "swiftCase": "internalError",
       "wireAction": "none",
       "status": "mapped"
     },
     "invalid_argument": {
-      "swiftCase": "InvalidInput",
+      "swiftCase": "invalidInput",
       "wireAction": "fix_input",
       "status": "mapped"
     },
     "unauthorized": {
-      "swiftCase": "Security",
+      "swiftCase": "security",
       "wireAction": "reauth",
       "status": "mapped"
     },
     "forbidden": {
-      "swiftCase": "Security",
+      "swiftCase": "security",
       "wireAction": "reauth",
       "status": "mapped"
     },
     "not_found": {
-      "swiftCase": "NotFound",
+      "swiftCase": "unavailable",
       "wireAction": "refresh",
       "status": "mapped"
     },
     "conflict": {
-      "swiftCase": "Conflict",
+      "swiftCase": "conflict",
       "wireAction": "refresh",
       "status": "mapped"
     },
     "expired": {
-      "swiftCase": "Unavailable",
+      "swiftCase": "unavailable",
       "wireAction": "retry",
       "status": "mapped"
     },
     "unsupported_capability": {
-      "swiftCase": "UnsupportedCapability",
+      "swiftCase": "unsupportedCapability",
       "wireAction": "upgrade",
       "status": "mapped"
     },
     "protocol_version_incompatible": {
-      "swiftCase": "ProtocolVersionIncompatible",
+      "swiftCase": "protocolVersionIncompatible",
       "wireAction": "upgrade",
       "status": "mapped"
     },
     "payload_digest_mismatch": {
-      "swiftCase": "Security",
+      "swiftCase": "security",
       "wireAction": "refresh",
       "status": "mapped"
     },
     "approval_expired": {
-      "swiftCase": "Conflict",
+      "swiftCase": "conflict",
       "wireAction": "refresh",
       "status": "mapped"
     },
     "approval_version_mismatch": {
-      "swiftCase": "Conflict",
+      "swiftCase": "conflict",
       "wireAction": "refresh",
       "status": "mapped"
     },
     "approval_already_resolved": {
-      "swiftCase": "Conflict",
+      "swiftCase": "conflict",
       "wireAction": "refresh",
       "status": "mapped"
     },
-    "approval_rejected": {
-      "swiftCase": "Cancelled",
-      "wireAction": "restart_pairing",
-      "status": "mapped"
-    },
     "approval_unavailable": {
-      "swiftCase": "Conflict",
+      "swiftCase": "conflict",
       "wireAction": "retry",
       "status": "mapped"
     },
     "snapshot_required": {
-      "swiftCase": "Unavailable",
+      "swiftCase": "unavailable",
       "wireAction": "resync",
       "status": "mapped"
     },
     "revocations_pending": {
-      "swiftCase": "Unavailable",
+      "swiftCase": "unavailable",
       "wireAction": "retry",
       "status": "mapped"
     },
     "rate_limited": {
-      "swiftCase": "Unavailable",
+      "swiftCase": "unavailable",
       "wireAction": "retry",
       "status": "mapped"
     },
     "internal": {
-      "swiftCase": "Internal",
+      "swiftCase": "internalError",
       "wireAction": "retry",
       "status": "mapped"
     },
     "unavailable": {
-      "swiftCase": "Unavailable",
+      "swiftCase": "unavailable",
       "wireAction": "retry",
       "status": "mapped"
     },
     "payload_too_large": {
-      "swiftCase": "InvalidInput",
+      "swiftCase": "invalidInput",
       "wireAction": "fix_input",
       "status": "mapped"
     },
     "pairing_fenced": {
-      "swiftCase": "Cancelled",
+      "swiftCase": "cancelled",
       "wireAction": "restart_pairing",
       "status": "follow-up"
     },
     "pairing_committed_unavailable": {
-      "swiftCase": "Unavailable",
+      "swiftCase": "unavailable",
       "wireAction": "restart_pairing",
       "status": "follow-up"
     },
     "pairing_committed_unconfirmed": {
-      "swiftCase": "Unavailable",
+      "swiftCase": "unavailable",
       "wireAction": "review_pairing",
       "status": "follow-up"
     },
     "channel_replaced": {
-      "swiftCase": "Unavailable",
+      "swiftCase": "unavailable",
       "wireAction": "retry",
       "status": "mapped"
     },
     "route_stale": {
-      "swiftCase": "Unavailable",
+      "swiftCase": "unavailable",
       "wireAction": "refresh",
       "status": "follow-up"
     },
     "policy_denied": {
-      "swiftCase": "Security",
+      "swiftCase": "security",
       "wireAction": "reauth",
       "status": "follow-up"
     },
     "node_unavailable": {
-      "swiftCase": "Unavailable",
+      "swiftCase": "unavailable",
       "wireAction": "retry",
       "status": "mapped"
     },
     "selection_required": {
-      "swiftCase": "InvalidInput",
+      "swiftCase": "invalidInput",
       "wireAction": "fix_input",
       "status": "mapped"
     },
     "instance_unavailable": {
-      "swiftCase": "Unavailable",
+      "swiftCase": "unavailable",
       "wireAction": "resync",
       "status": "mapped"
     },
     "approval_rejected": {
-      "swiftCase": "Cancelled",
+      "swiftCase": "cancelled",
       "wireAction": "restart_pairing",
       "status": "follow-up"
     }
