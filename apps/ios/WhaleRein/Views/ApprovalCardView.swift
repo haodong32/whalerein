@@ -7,7 +7,9 @@ struct ApprovalCardView: View {
     let bridge: AppStateBridge
     let approval: ApprovalItem
 
-    private var isPending: Bool { approval.state == "pending" }
+    private var isPending: Bool {
+        approval.state.lowercased().contains("pending")
+    }
     private var isResolving: Bool { bridge.resolvingApprovalId == approval.approvalId }
     private var isOnline: Bool {
         let hostId = bridge.openHostId
@@ -24,10 +26,12 @@ struct ApprovalCardView: View {
                 Label(L10n.approvalTitle.key, systemImage: "hand.raised")
                     .font(.subheadline.weight(.semibold))
                 Spacer()
-                Text(verbatim: statusText)
-                    .font(.caption.weight(.medium))
-                    .foregroundStyle(statusColor)
-                    .accessibilityIdentifier("approval.state.\(approval.approvalId)")
+                if !isPending {
+                    Text(verbatim: statusText)
+                        .font(.caption.weight(.medium))
+                        .foregroundStyle(statusColor)
+                        .accessibilityIdentifier("approval.state.\(approval.approvalId)")
+                }
             }
 
             if !approval.toolName.isEmpty {
@@ -92,21 +96,23 @@ struct ApprovalCardView: View {
     }
 
     private var statusText: String {
-        switch approval.state {
-        case "pending": return L10n.approvalPending.string
-        case "allowed", "approved": return L10n.approvalAllowed.string
-        case "denied", "rejected": return L10n.approvalRejected.string
-        case "expired": return L10n.approvalExpired.string
-        default: return approval.state
+        let state = approval.state.lowercased()
+        if state.contains("pending") { return L10n.approvalPending.string }
+        if state.contains("allowed") || state.contains("approved") {
+            return L10n.approvalAllowed.string
         }
+        if state.contains("denied") || state.contains("rejected") {
+            return L10n.approvalRejected.string
+        }
+        if state.contains("expired") { return L10n.approvalExpired.string }
+        return L10n.approvalPending.string
     }
 
     private var statusColor: Color {
-        switch approval.state {
-        case "pending": return .orange
-        case "allowed", "approved": return .green
-        case "denied", "rejected": return .red
-        default: return .secondary
-        }
+        let state = approval.state.lowercased()
+        if state.contains("pending") { return .orange }
+        if state.contains("allowed") || state.contains("approved") { return .green }
+        if state.contains("denied") || state.contains("rejected") { return .red }
+        return .secondary
     }
 }
