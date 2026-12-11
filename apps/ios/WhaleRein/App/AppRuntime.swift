@@ -17,7 +17,6 @@ enum RootState: Equatable, Sendable {
     case ready
     case empty(RootEmptyReason)
     case failed(AppErrorCode)
-    case incompatible(hostId: String, version: String)
     case upgradeRequired(AppErrorCode)
 }
 

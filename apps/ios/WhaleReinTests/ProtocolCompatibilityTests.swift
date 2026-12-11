@@ -1,4 +1,5 @@
-// Host protocol compatibility and Host-qualified session accessibility.
+// Core protocol-incompatibility error classification and Host-qualified
+// session accessibility labels.
 
 import Foundation
 import Testing
@@ -8,28 +9,6 @@ import WhaleReinMobile
 @Suite("Protocol compatibility")
 @MainActor
 struct ProtocolCompatibilityTests {
-    @Test("major-version parsing accepts the supported line and rejects a newer one")
-    func versionParsing() {
-        #expect(ProtocolCompatibility.major(of: "1") == 1)
-        #expect(ProtocolCompatibility.major(of: "1.4") == 1)
-        #expect(ProtocolCompatibility.major(of: "2") == 2)
-        #expect(ProtocolCompatibility.major(of: "") == nil)
-        #expect(ProtocolCompatibility.major(of: "unknown") == nil)
-
-        #expect(ProtocolCompatibility.isCompatible("1"))
-        #expect(ProtocolCompatibility.isCompatible("1.9"))
-        #expect(!ProtocolCompatibility.isCompatible("2"))
-        #expect(!ProtocolCompatibility.isCompatible(""))
-        #expect(!ProtocolCompatibility.isCompatible("0"))
-        #expect(!ProtocolCompatibility.isCompatible("unknown"))
-        #expect(ProtocolCompatibility.incompatibility(for: "2") == "2")
-        #expect(ProtocolCompatibility.incompatibility(for: "") == "0")
-        #expect(ProtocolCompatibility.incompatibility(for: "0") == "0")
-        #expect(ProtocolCompatibility.isLegacyPeer(""))
-        #expect(ProtocolCompatibility.isLegacyPeer("0"))
-        #expect(!ProtocolCompatibility.isLegacyPeer("2"))
-    }
-
     @Test("AppStateBridge classifies protocol-incompatible error code")
     func protocolIncompatibleErrorCode() {
         #expect(AppStateBridge.appErrorCode(.protocolIncompatible) == .protocolVersionIncompatible)

@@ -172,25 +172,6 @@ struct ConversationRootPlaceholderView: View {
                     }
                     .accessibilityIdentifier("conversation.retry")
                 }
-            case .incompatible(_, let version):
-                ContentUnavailableView {
-                    Label(L10n.conversationIncompatibleTitle.key, systemImage: "arrow.triangle.2.circlepath")
-                } description: {
-                    VStack(spacing: 8) {
-                        Text(incompatibleDescription(version: version))
-                            .accessibilityIdentifier("conversation.incompatible")
-                        Text(L10n.conversationUpgradeGuidance.key)
-                            .font(.footnote)
-                            .accessibilityIdentifier("conversation.incompatibleGuidance")
-                    }
-                } actions: {
-                    Button(L10n.commonRetry.key) {
-                        Task {
-                            await app.bootstrapConversation()
-                        }
-                    }
-                    .accessibilityIdentifier("conversation.incompatibleRetry")
-                }
             case .upgradeRequired(let code):
                 ContentUnavailableView {
                     Label(L10n.conversationIncompatibleTitle.key, systemImage: "arrow.up.circle")
@@ -219,17 +200,6 @@ struct ConversationRootPlaceholderView: View {
         }
         .navigationTitle(L10nKey.appName.key)
         .inlineNavigationTitle()
-    }
-
-    private func incompatibleDescription(version: String) -> String {
-        if ProtocolCompatibility.isLegacyPeer(version) {
-            return L10n.conversationIncompatibleLegacyBody.string
-        }
-        return String(
-            format: L10n.conversationIncompatibleBody.string,
-            version,
-            ProtocolCompatibility.supportedDisplay
-        )
     }
 }
 

@@ -2890,6 +2890,142 @@
           }
         }
       }
+    },
+    "scenario.conversation.idle-ready.title": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Conversation (Idle Ready)"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "会话（空闲就绪）"
+          }
+        }
+      }
+    },
+    "scenario.conversation.idle-ready.notes": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Paired Core scenario with committed transcript, pending approval, and pending question."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "已配对的 Core 场景，包含历史消息、待审批项与待回答问题。"
+          }
+        }
+      }
+    },
+    "scenario.conversation.running-tools.title": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Conversation (Running Tools)"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "会话（工具运行中）"
+          }
+        }
+      }
+    },
+    "scenario.conversation.running-tools.notes": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Active turn with streaming tools and steer/queue delivery choices."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "进行中的对话回合，包含流式工具与引导/排队发送选项。"
+          }
+        }
+      }
+    },
+    "scenario.sessions.multi-workspace.title": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Session Switcher (Multi-Workspace)"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "会话切换器（多工作区）"
+          }
+        }
+      }
+    },
+    "scenario.sessions.multi-workspace.notes": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Multiple workspace groups projected by Core."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "由 Core 投影的多个工作区分组。"
+          }
+        }
+      }
+    },
+    "scenario.management.model-picker.title": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Model Picker"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "模型选择器"
+          }
+        }
+      }
+    },
+    "scenario.management.model-picker.notes": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Model catalog and effort selection projected by Core."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "由 Core 投影的模型目录与推理强度选择。"
+          }
+        }
+      }
     }
   },
   "version": "1.0"
