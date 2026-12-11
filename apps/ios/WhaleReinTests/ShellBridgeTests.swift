@@ -6,7 +6,7 @@ import WhaleReinMobile
 
 @Suite("Shell bridge")
 @MainActor
-struct AppShellModelTests {
+struct ShellBridgeTests {
     @Test("sessions.multi-workspace scenario exposes paired hosts and loads sessions")
     func multiWorkspaceLoadsHostsAndSessions() async throws {
         let bridge = try AppStateBridge.scenario("sessions.multi-workspace")

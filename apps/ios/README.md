@@ -1,8 +1,9 @@
 # WhaleRein iOS client
 
-Native SwiftUI client using `LiveSessionService` to access Rust Core through
-the UniFFI `WhaleReinMobile` module. Debug builds also include deterministic
-fixture services for the State Gallery, previews, and UI/unit tests.
+Thin native SwiftUI client using `AppStateBridge` to access Rust Core
+(`MobileAppController`) through the unified UniFFI `WhaleReinMobile` module.
+Debug builds use Rust's built-in deterministic scenarios for the State Gallery,
+previews, and UI/unit tests.
 
 - Product/app target: `WhaleRein`
 - Bundle identifier: `com.whalerein.ios` (staging `com.whalerein.ios.staging`)
@@ -115,11 +116,11 @@ stack environment; when it is absent every case skips with a message naming
 
 ```
 WhaleRein/
-  App/            App entry, composition root, launch options, preferences
-  Bridge/         AppStateBridge, service adapters, shell and projection models
-  Domain/         protocols, shared values, errors, DraftService, Keychain
-  Fixtures/       Deterministic FixtureSessionService and catalog
-  Presentation/   @Observable screen models, Markdown parser, L10n
+  App/            App entry, composition root, launch options, preferences, configuration
+  Bridge/         AppStateBridge (+Conversation, +Sessions, +Pairing, +Services)
+  Domain/         lightweight client values, UniFFI extensions, errors, Keychain/File secret stores
+  Fixtures/       ScenarioBuilder preview helper (#if DEBUG)
+  Presentation/   @Observable platform sheet models, Markdown parser, L10n
   Views/          SwiftUI screens and reusable rows
   Resources/      Localizable.xcstrings, Assets.xcassets
 WhaleReinTests/         Swift Testing unit tests
@@ -141,24 +142,18 @@ the conversation scrolls beneath the title and glass toolbar controls.
 Connection, running and watch-ended state sit with the composer instead of a
 header row under the title bar.
 
-### Service boundary
+### Core bridge boundary
 
-`SessionService` (`Domain/SessionService.swift`) is the only interface screens
-and presentation models depend on. It exposes pairing, Hosts, Host-scoped
-sessions, capabilities, watch start/stop, capability-aware send, stop,
-approval listing/resolution with version and digest, draft save/load/clear,
-diagnostics preview/export, connection state, forget/revoke, app version and
-Core revision. Session-management and attachment-transfer behavior live in
-their own feature adapters over the same service.
-
-`FixtureSessionService` implements it deterministically. `LiveSessionService`
-owns one `MobileAppController`, opens it off the main thread and maps
-`FfiError` to `AppErrorCode` without forwarding raw Core text. Pairing, the
-conversation transcript, history, queue, approvals, questions and Host
-connection rows come from `AppStateBridge`, which projects the shared Rust
-controller; pairing prompts and terminal outcomes arrive in the shell snapshot
-and no event-polling pump remains. Capabilities come
-from `SessionCapabilitiesView`: Source `deliveryModes` (`start_if_idle`,
+`AppStateBridge` (`Bridge/AppStateBridge.swift`) is the single seam between
+SwiftUI and Rust Core (`MobileAppController`). It opens the controller off the
+main thread, maps `FfiError` to `AppErrorCode` without forwarding raw Core
+text, stores immutable `StoreSnapshot` projections, applies streaming
+`LiveDelta` updates, and dispatches `AppAction` intents. Pairing, the
+conversation transcript, history, queue, approvals, questions, session
+management, attachments, diagnostics and Host connection rows all come from
+Rust Core. Debug scenarios use `MobileAppController.scenario(scenarioId:)`
+instead of a separate Swift fixture implementation. Capabilities come from
+Core's `AppSessionCapabilities`: Source `deliveryModes` (`start_if_idle`,
 `steer`, `enqueue_after_run`) and `interrupt`; missing capabilities are never
 defaulted. A conversation store ready state marks the screen online, while
 Host connection rows still report degraded, reconnecting and offline.
