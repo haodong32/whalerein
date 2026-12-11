@@ -2625,6 +2625,7 @@ mod command_tests {
 
     #[test]
     fn external_opener_only_reports_spawn_failures() {
+        let _guard = crate::test_support::env_lock();
         // The OS opener is spawned with one argument; a missing target is the
         // opener's error, not a spawn failure here.
         assert!(

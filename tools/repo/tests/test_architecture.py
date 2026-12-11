@@ -522,7 +522,7 @@ def test_rust_coverage_requires_native_success(tmp_path, probe, output, code):
         command = runner.calls[1][0]
         assert command[:4] == ("cargo", "llvm-cov", "--package", "sample")
         assert "--no-clean" not in command
-        assert command[-2:] == ("--", "--test-threads=1")
+        assert "--test-threads=1" not in command
 
 
 def test_coverage_exception_retains_successful_cases(registry, monkeypatch, out):

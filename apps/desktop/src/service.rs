@@ -702,6 +702,7 @@ mod tests {
 
     #[test]
     fn service_settings_project_the_runtime_selection() {
+        let _guard = crate::test_support::env_lock();
         let runtime = ServiceRuntime {
             data_dir: PathBuf::from("/tmp/hub"),
             installation_id: "installation-1".to_string(),

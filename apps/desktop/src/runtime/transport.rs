@@ -190,6 +190,12 @@ fn resolve_host_id(env_host_id: Option<String>, installation_id: &str) -> Option
 }
 
 #[cfg(test)]
+pub(super) fn transport_env_lock() -> std::sync::MutexGuard<'static, ()> {
+    static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    LOCK.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+#[cfg(test)]
 mod tests {
     use super::{resolve_host_id, TransportStart};
     use std::sync::Arc;
@@ -264,6 +270,7 @@ mod tests {
 
     #[test]
     fn standalone_transport_is_idle_without_a_relay() {
+        let _guard = super::transport_env_lock();
         let fixture = Fixture::new();
         let start = fixture.start(None, None, "transport-test");
         assert!(start.router.is_none());
@@ -276,6 +283,7 @@ mod tests {
 
     #[test]
     fn invalid_relay_and_mqtt_values_are_reported() {
+        let _guard = super::transport_env_lock();
         let fixture = Fixture::new();
         let start = fixture.start(None, Some("not-an-address"), "transport-test");
         assert_eq!(
@@ -307,7 +315,8 @@ mod tests {
 
     #[test]
     fn standalone_transport_reads_environment_credentials() {
-        let _guard = crate::test_support::env_lock();
+        let _env_guard = crate::test_support::env_lock();
+        let _guard = super::transport_env_lock();
         std::env::set_var("WHALEREIN_HUB_MQTT_USER", "env-user");
         std::env::set_var("WHALEREIN_HUB_MQTT_PASSWORD", "env-password");
         std::env::set_var("WHALEREIN_HUB_ACCESS", "https://access.example.test");
@@ -329,6 +338,7 @@ mod tests {
 
     #[test]
     fn cloud_transport_records_route_generation_and_secure_defaults() {
+        let _guard = super::transport_env_lock();
         let fixture = Fixture::new();
         let start = fixture.start(Some(&credential()), None, "transport-test");
         let config = start.config.expect("configured cloud relay");
@@ -366,7 +376,7 @@ mod tests {
 
     #[test]
     fn a_missing_cloud_ca_is_reported_before_any_connection() {
-        let _guard = crate::test_support::env_lock();
+        let _guard = super::transport_env_lock();
         let missing = std::env::temp_dir().join("whalerein-missing-mqtt-ca.pem");
         let _ = std::fs::remove_file(&missing);
         std::env::set_var("WHALEREIN_HUB_MQTT_CA", &missing);

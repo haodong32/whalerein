@@ -178,6 +178,8 @@ impl Runtime {
         standalone_relay: Option<&str>,
         installation_id: &str,
     ) -> Result<(), String> {
+        #[cfg(test)]
+        let _transport_env_guard = transport::transport_env_lock();
         let transport = transport::start(
             &self.hub,
             &self.identity,
@@ -591,7 +593,10 @@ mod tests {
         }
     }
 
+    static METRICS_ENV_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
     async fn test_runtime(state: &TempState) -> Arc<Runtime> {
+        let _metrics_guard = METRICS_ENV_LOCK.lock().await;
         let hub = Hub::open(HubConfig::new(state.path().join("host"))).unwrap();
         hub.set_authority(
             AuthorityId::standalone("runtime-test").unwrap(),
@@ -609,6 +614,7 @@ mod tests {
     }
 
     async fn test_cloud_runtime(state: &TempState, broker: SocketAddr) -> Arc<Runtime> {
+        let _metrics_guard = METRICS_ENV_LOCK.lock().await;
         let hub = Hub::open(HubConfig::new(state.path().join("host"))).unwrap();
         hub.set_authority(
             AuthorityId::cloud("ws", "local").unwrap(),
@@ -1160,13 +1166,25 @@ mod tests {
 
     #[tokio::test]
     async fn a_failed_diagnostics_listener_is_reported_without_stopping_the_runtime() {
-        {
-            let _guard = crate::test_support::env_lock();
-            std::env::set_var("WHALEREIN_HUB_METRICS_ADDR", "0.0.0.0:0");
-        }
+        let _metrics_guard = METRICS_ENV_LOCK.lock().await;
+        std::env::set_var("WHALEREIN_HUB_METRICS_ADDR", "0.0.0.0:0");
         let state = TempState::new();
-        let runtime = test_runtime(&state).await;
+        let hub = Hub::open(HubConfig::new(state.path().join("host"))).unwrap();
+        hub.set_authority(
+            AuthorityId::standalone("runtime-test").unwrap(),
+            ServiceMode::Standalone,
+        )
+        .unwrap();
+        let runtime = Runtime::start_async(
+            hub,
+            Arc::new(HostIdentity::generate()),
+            None,
+            "runtime-test",
+            None,
+        )
+        .await;
         std::env::remove_var("WHALEREIN_HUB_METRICS_ADDR");
+        drop(_metrics_guard);
         assert!(runtime.diagnostics_endpoint().is_none());
         let snapshot = runtime.snapshot();
         assert!(snapshot
