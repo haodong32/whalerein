@@ -11,6 +11,7 @@ struct InvitationView: View {
     @Environment(\.dismiss) private var dismiss
 
     @State private var pasteboardError: L10nKey?
+    @State private var showsAdvanced = false
     @FocusState private var fieldFocused: Bool
 
     var body: some View {
@@ -18,8 +19,6 @@ struct InvitationView: View {
         ScrollView {
             VStack(alignment: .leading, spacing: 20) {
                 header
-
-                ServiceSelectionView(context: serviceSelection)
 
                 VStack(alignment: .leading, spacing: 8) {
                     Text(L10n.invitationFieldPlaceholder.key)
@@ -123,6 +122,13 @@ struct InvitationView: View {
                     }
                     .accessibilityIdentifier("invitation.validating")
                 }
+
+                DisclosureGroup(L10n.onboardingConnectSelfHosted.key, isExpanded: $showsAdvanced) {
+                    ServiceSelectionView(context: serviceSelection)
+                        .padding(.top, 8)
+                }
+                .font(.footnote)
+                .accessibilityIdentifier("invitation.advanced")
             }
             .padding(24)
             .frame(maxWidth: 560, alignment: .leading)

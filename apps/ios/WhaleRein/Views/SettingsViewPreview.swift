@@ -10,7 +10,6 @@ import SwiftUI
         settings: SettingsModel(
             bridge: bridge,
             appVersion: "0.1.0",
-            preferences: PreferencesStore(directory: directory),
             dataDirectory: directory,
             isStaging: false,
             isFixtureBacked: true,
@@ -37,7 +36,9 @@ import SwiftUI
         ),
         appState: bridge,
         reasoningVisible: false,
+        defaultRunningDelivery: .queue,
         setReasoningVisible: { _ in nil },
+        setDefaultRunningDelivery: { _ in nil },
         onSignOutCloud: {},
         onAddHost: {}
     )

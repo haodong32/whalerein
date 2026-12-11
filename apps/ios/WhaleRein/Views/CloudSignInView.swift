@@ -65,9 +65,10 @@ struct CloudWelcomeView: View {
     private var welcome: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 20) {
+                Spacer(minLength: 32)
                 VStack(alignment: .leading, spacing: 8) {
                     Image(systemName: "cloud.fill")
-                        .font(.system(size: 40))
+                        .font(.system(size: 44))
                         .foregroundStyle(.tint)
                         .accessibilityHidden(true)
                     Text(L10n.cloudWelcomeTitle.key)
@@ -77,8 +78,6 @@ struct CloudWelcomeView: View {
                         .font(.body)
                         .foregroundStyle(.secondary)
                 }
-
-                ServiceSelectionView(context: serviceSelection)
 
                 if let errorKey = cloud.errorCode.map({ L10nKey.errorKey(for: $0) }) {
                     Label {
@@ -113,18 +112,20 @@ struct CloudWelcomeView: View {
                     Button {
                         onPairSelfHosted()
                     } label: {
-                        Label(L10n.cloudSelfHosted.key, systemImage: "desktopcomputer")
+                        Text(L10n.onboardingConnectSelfHosted.key)
+                            .font(.footnote)
+                            .foregroundStyle(.secondary)
                     }
-                    .glassButtonStyle()
-                    .controlSize(.large)
+                    .buttonStyle(.plain)
                     .disabled(cloud.isBusy)
                     .accessibilityIdentifier("cloud.selfHosted")
                 }
 
-                Text(L10n.cloudSignInNote.key)
-                    .font(.footnote)
-                    .foregroundStyle(.secondary)
+                Text(L10n.onboardingConnectSelfHostedNote.key)
+                    .font(.caption)
+                    .foregroundStyle(.tertiary)
                     .accessibilityIdentifier("cloud.signInNote")
+                Spacer(minLength: 0)
             }
             .padding(24)
             .frame(maxWidth: 560, alignment: .leading)
