@@ -59,8 +59,7 @@ also add the Catalyst slice. Build scripts and native `./repo test` targets
 generate the project as needed and use the same Xcode hook.
 
 The project has a `WhaleReinMobile` framework target that compiles the generated
-`WhaleReinMobile.swift`/`WhaleReinAppState.swift` and links
-`Vendor/WhaleReinMobile.xcframework` plus `Vendor/WhaleReinAppState.xcframework`.
+`WhaleReinMobile.swift` and links `Vendor/WhaleReinMobile.xcframework`.
 The app and integration test targets link that framework and
 `import WhaleReinMobile`. A dedicated module is required
 because the generated binding also defines `HostSummary` and `DeliveryChoice`,

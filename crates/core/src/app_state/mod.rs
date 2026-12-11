@@ -25,7 +25,7 @@
 
 // The projection records are exported through their own UniFFI component so the
 // bindings crate re-uses them directly instead of mirroring every record. The
-// `WhaleReinAppState` scaffolding lives at the crate root so the derives can use
+// `WhaleReinMobile` scaffolding lives at the crate root so the derives can use
 // `crate::UniFfiTag`; both components still share one archive and XCFramework.
 mod action;
 mod backend;
