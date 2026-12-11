@@ -1,19 +1,13 @@
-// Root: invitation while unpaired, otherwise the conversation root. Wide
-// layouts keep a persistent Host/session sidebar beside the conversation;
-// compact layouts keep the bottom-sheet switcher. Settings, diagnostics and
-// manual pairing remain sheets.
-//
-// The root also owns the privacy shield and the blocking revocation and
-// incompatible-Host states, so no stale conversation content or dead navigation
-// is visible in those cases.
-
 import SwiftUI
 
 struct RootView: View {
     let runtime: AppRuntime
     var app: AppRuntime { runtime }
     @Environment(\.scenePhase) private var scenePhase
-    @State private var availableWidth: CGFloat = 0
+    @State private var selectedSessionId: String?
+    @State private var columnVisibility: NavigationSplitViewVisibility = .all
+    @State private var showsCreate = false
+    @State private var management: ConversationManagement?
     #if DEBUG
     @State var opensDeveloperToolsAfterSettings = false
     #endif
@@ -27,30 +21,28 @@ struct RootView: View {
                     .zIndex(1)
             }
         }
-        // Presented sheets live in their own window, so they receive the same
-        // flag through the environment and each sheet content shields itself.
         .environment(\.privacyShieldVisible, app.isPrivacyShieldVisible)
         .environment(\.runtimeDisplayContext, RuntimeDisplayContext(
             environment: app.activeInstance?.environment, isFixture: runtime.environment.usesFixtures,
             hidesDeveloperStatus: developerStatusHidden
         ))
-        .modifier(FloatingDeveloperOverlay(bottomInset: 96) {
-            if !app.isPrivacyShieldVisible { runtimeBanner }
-        })
         .task {
             await runtime.start()
         }
-        // The shell applies the shield and the rendering pause synchronously
-        // inside this call, before the system can snapshot the app. No Task hop
-        // may delay the inactive transition.
         .onChange(of: scenePhase, initial: true) { _, phase in
             runtime.scenePhaseDidChange(AppScenePhase(phase))
         }
-        #if DEBUG
-        .onChange(of: app.rootState) { _, _ in
-            // Restoration state observed on runtime directly.
+        .developerShake(runtime: runtime)
+        .onChange(of: app.conversation) { _, active in
+            guard let active else { return }
+            selectedSessionId = "\(active.hostId)/\(active.sessionId)"
         }
-        #endif
+        .onChange(of: selectedSessionId) { _, value in
+            guard let value, value != currentScopedId,
+                  let row = app.bridge?.sessionRows.first(where: { "\($0.hostId)/\($0.sessionId)" == value })
+            else { return }
+            app.openConversation(hostId: row.hostId, session: row)
+        }
         .sheet(isPresented: sheet(.settings), onDismiss: handleModalDismissal) {
             SettingsView(
                 settings: app.settings,
@@ -61,7 +53,9 @@ struct RootView: View {
                 serviceSelection: serviceSelection,
                 appState: app.bridge,
                 reasoningVisible: app.reasoningVisible,
+                defaultRunningDelivery: app.defaultRunningDelivery,
                 setReasoningVisible: { app.setReasoningVisible($0) },
+                setDefaultRunningDelivery: { app.setDefaultRunningDelivery($0) },
                 onSignOutCloud: { Task { await app.signOutCloud() } },
                 onAddHost: { app.openManualPairing() },
                 onDeveloperTools: {
@@ -73,6 +67,47 @@ struct RootView: View {
             )
             .modifier(runtimeContextMarker)
             .privacyShield(app.isPrivacyShieldVisible)
+        }
+        .sheet(item: $management) { item in
+            if let bridge = app.bridge {
+                switch item {
+                case .details(let session):
+                    SessionDetailsView(
+                        hostId: session.hostId,
+                        session: session,
+                        cached: app.isOfflineCached,
+                        bridge: bridge,
+                        openConversation: { hostId, summary in
+                            app.openConversation(hostId: hostId, session: summary)
+                        },
+                        refresh: { await app.refreshSwitcher() }
+                    )
+                case .fork(let session):
+                    SessionForkView(
+                        hostId: session.hostId,
+                        session: session,
+                        bridge: bridge,
+                        openConversation: { hostId, summary in
+                            app.openConversation(hostId: hostId, session: summary)
+                        },
+                        refresh: { await app.refreshSwitcher() }
+                    )
+                }
+            }
+        }
+        .sheet(isPresented: $showsCreate) {
+            if let hostId = app.conversation?.hostId ?? app.bridge?.hosts.first?.hostId,
+               let bridge = app.bridge {
+                SessionCreateView(
+                    hostId: hostId,
+                    initialAgentId: nil,
+                    initialCwd: bridge.recentSessionFolders.first?.id,
+                    bridge: bridge,
+                    openConversation: { row in
+                        app.openConversation(hostId: row.hostId, session: row)
+                    }
+                )
+            }
         }
         .sheet(isPresented: sheet(.diagnostics), onDismiss: handleModalDismissal) {
             DiagnosticsView(model: app.diagnostics)
@@ -91,14 +126,6 @@ struct RootView: View {
             .modifier(runtimeContextMarker)
             .privacyShield(app.isPrivacyShieldVisible)
         }
-        .sheet(isPresented: sheet(.sessionSwitcher), onDismiss: handleModalDismissal) {
-            SessionSwitcherView(
-                models: switcherModels,
-                actions: switcherActions
-            )
-            .modifier(runtimeContextMarker)
-            .privacyShield(app.isPrivacyShieldVisible)
-        }
         #if DEBUG
         .sheet(isPresented: Bindable(runtime.router).showsDeveloperTools, onDismiss: handleModalDismissal) {
             DeveloperToolsView(runtime: runtime, serviceSelection: serviceSelection)
@@ -111,9 +138,15 @@ struct RootView: View {
         #endif
     }
 
+    private var currentScopedId: String? {
+        guard let active = app.conversation else { return nil }
+        return "\(active.hostId)/\(active.sessionId)"
+    }
+
     private var runtimeContextMarker: RuntimeContextMarker {
         RuntimeContextMarker(
-            environment: app.activeInstance?.environment, isFixture: runtime.environment.usesFixtures,
+            environment: app.activeInstance?.environment,
+            isFixture: runtime.environment.usesFixtures,
             hidesDeveloperStatus: developerStatusHidden
         )
     }
@@ -122,27 +155,6 @@ struct RootView: View {
         runtime.serviceSelectionContext
     }
 
-    private var switcherModels: SessionSwitcherModels {
-        SessionSwitcherModels(
-            appState: app.bridge,
-            currentConversation: app.conversation.map {
-                SessionContext(hostId: $0.hostId, sessionId: $0.sessionId)
-            }
-        )
-    }
-
-    private var switcherActions: SessionSwitcherActions {
-        SessionSwitcherActions(
-            refresh: { await app.refreshSwitcher() },
-            selectHost: { await app.selectHostInSwitcher($0) },
-            selectSession: { app.selectSessionInSwitcher($0) },
-            openConversation: { app.openConversation(hostId: $0, session: $1) },
-            close: { app.dismissSheet() }
-        )
-    }
-
-    /// Binds one route to a sheet presentation. Dismissing clears only the
-    /// route that is currently presented.
     private func sheet(_ route: AppRoute) -> Binding<Bool> {
         Binding(
             get: { canPresentRootSheet(route) },
@@ -154,13 +166,15 @@ struct RootView: View {
     private var content: some View {
         if app.isRevoked {
             RevokedDeviceView(app: app)
+        } else if app.bridge != nil && !app.didFinishLaunchRestore {
+            VStack(spacing: 12) {
+                ProgressView()
+                Text(L10n.conversationRestoring.key).foregroundStyle(.secondary)
+            }
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
         } else if app.isPaired {
             pairedRoot
         } else if let cloud = app.cloudSignIn, !app.prefersInvitationAfterDeviceReset {
-            // Cloud instances use the official hosted sign-in and computer
-            // directory; the self-hosted invitation flow remains reachable
-            // from the welcome surface. An explicit local forget/revoke
-            // returns to the invitation flow so the reset is visible.
             CloudSignInRootView(
                 cloud: cloud,
                 serviceSelection: serviceSelection,
@@ -178,52 +192,35 @@ struct RootView: View {
     }
 
     private var pairedRoot: some View {
-        let showsSidebar = AdaptiveLayout.showsSidebar(width: availableWidth)
-
-        return NavigationStack {
-            Group {
-                if showsSidebar {
-                    HStack(spacing: 0) {
-                        SessionSwitcherSidebar(
-                            models: switcherModels,
-                            actions: switcherActions
-                        )
-                            .frame(width: AdaptiveLayout.sidebarWidth)
-                        Divider()
-                        conversationContent
-                            .frame(maxWidth: .infinity, maxHeight: .infinity)
-                    }
-                } else {
-                    conversationContent
-                }
+        NavigationSplitView(columnVisibility: $columnVisibility) {
+            if let bridge = app.bridge {
+                SessionListView(
+                    bridge: bridge,
+                    selectedId: $selectedSessionId,
+                    currentSession: app.conversation.map {
+                        SessionContext(hostId: $0.hostId, sessionId: $0.sessionId)
+                    },
+                    onRefresh: { await app.refreshSwitcher() },
+                    onSelectHost: { await app.selectHostInSwitcher($0) },
+                    onSelect: { app.openConversation(hostId: $0.hostId, session: $0) },
+                    onFork: { row in
+                        management = .fork(summary(for: row))
+                    },
+                    onQuickCreate: { agentId, cwd, _ in
+                        Task { await app.createSessionInFolder(agentId: agentId, cwd: cwd) }
+                    },
+                    onSettings: { app.router.present(.settings) }
+                )
             }
-            .toolbar {
-                    if !showsSidebar {
-                        ToolbarItem(placement: .topBarLeading) {
-                            Button {
-                                app.showSessionSwitcher()
-                            } label: {
-                                Image(systemName: "sidebar.left")
-                            }
-                            .accessibilityLabel(L10n.switcherOpen.key)
-                            .accessibilityIdentifier("conversation.switcher")
-                        }
-                    }
-                    ToolbarItemGroup(placement: .topBarTrailing) {
-                        Button {
-                            runtime.router.present(.settings)
-                        } label: {
-                            Image(systemName: "gearshape")
-                        }
-                        .accessibilityLabel(L10n.hostsSettings.key)
-                        .accessibilityIdentifier("conversation.settings")
-                }
-            }
+        } detail: {
+            conversationContent
+                .toolbar { conversationToolbar }
         }
-        .onGeometryChange(for: CGFloat.self) { proxy in
-            proxy.size.width
-        } action: { width in
-            availableWidth = width
+        .navigationSplitViewStyle(.balanced)
+        .onAppear {
+            if let active = app.conversation {
+                selectedSessionId = "\(active.hostId)/\(active.sessionId)"
+            }
         }
     }
 
@@ -236,16 +233,44 @@ struct RootView: View {
                 sessionId: active.sessionId,
                 sessionTitle: active.title,
                 reasoningVisible: app.reasoningVisible,
+                defaultRunningDelivery: app.defaultRunningDelivery,
                 isCached: app.isOfflineCached,
-                isCurrent: { app.conversation == active }
+                isCurrent: { app.conversation == active },
+                onShowDetails: {
+                    if let summary = summary(for: active) {
+                        management = .details(summary)
+                    }
+                },
+                onFork: {
+                    if let summary = summary(for: active) {
+                        management = .fork(summary)
+                    }
+                }
             )
             .id(active)
         } else {
             ConversationRootPlaceholderView(app: app)
         }
     }
-}
 
-/// Opaque lock screen shown whenever the app is not active. It is rendered
-/// during the inactive transition so the app-switcher snapshot never contains
-/// conversation rows.
+    @ToolbarContentBuilder
+    private var conversationToolbar: some ToolbarContent {
+        ToolbarItem(placement: .topBarTrailing) {
+            Button {
+                showsCreate = true
+            } label: {
+                Image(systemName: "square.and.pencil")
+            }
+            .accessibilityLabel(Text(L10n.sessionsCreateTitle.key))
+            .accessibilityIdentifier("conversation.create")
+        }
+    }
+
+    private var developerStatusHidden: Bool {
+        #if DEBUG
+        runtime.hidesDeveloperStatus
+        #else
+        false
+        #endif
+    }
+}

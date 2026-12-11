@@ -34,7 +34,7 @@ final class AppStateBridge {
     private(set) var attachments: AttachmentsSnapshot?
     private(set) var diagnostics: DiagnosticsSnapshot?
     private(set) var live = LiveReplyState()
-    private(set) var lastErrorCode: ErrorCode?
+    var lastErrorCode: ErrorCode?
 
     /// App-owned root directory for staged attachment downloads on the active instance.
     var dataDirectory: URL = AppStorageLocations.applicationSupportDirectory()
@@ -49,6 +49,7 @@ final class AppStateBridge {
     var draftText: String = ""
     var selectedDelivery: AppDeliveryChoice?
     var expandedBlockIds: Set<String> = []
+    var discardedItemIds: Set<String> = []
     var isSending = false
     var resolvingApprovalId: String?
     var submittingQuestionBatchId: String?

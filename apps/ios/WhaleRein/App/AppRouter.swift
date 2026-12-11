@@ -8,7 +8,6 @@ enum AppRoute: Equatable, Sendable {
     case settings
     case diagnostics
     case invitation
-    case sessionSwitcher
     case serviceSelection
     case conversation
 }

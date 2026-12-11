@@ -119,11 +119,6 @@ struct ConversationRootPlaceholderView: View {
                 } description: {
                     Text(L10n.sessionsEmpty.key)
                 } actions: {
-                    Button(L10n.conversationChooseSession.key) {
-                        app.showSessionSwitcher()
-                    }
-                    .accessibilityIdentifier("conversation.chooseSession")
-
                     Button(L10n.commonRetry.key) {
                         Task { await app.bootstrapConversation() }
                     }

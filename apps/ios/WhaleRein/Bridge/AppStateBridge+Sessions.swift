@@ -169,9 +169,17 @@ extension AppStateBridge {
         refresh(.sessionManagement)
     }
 
-    func createSession(hostId: String, request: SessionCreateRequest) async {
-        try? await dispatch(.createSession(hostId: hostId, request: request))
-        refresh(.sessionManagement)
+    @discardableResult
+    func createSession(hostId: String, request: SessionCreateRequest) async -> String? {
+        do {
+            try await dispatch(.createSession(hostId: hostId, request: request))
+            refresh(.sessionManagement)
+            return sessionManagement?.create.sessionId
+        } catch {
+            refresh(.sessionManagement)
+            lastErrorCode = (error as? FfiError)?.code ?? .internal
+            return nil
+        }
     }
 
     func forkSession(hostId: String, sessionId: String) async {
