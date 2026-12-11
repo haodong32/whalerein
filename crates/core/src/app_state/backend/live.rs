@@ -79,12 +79,18 @@ fn cloud_connect(value: crate::api::PairingOutcome) -> CloudConnectOutcome {
     }
 }
 
+struct ActiveObservation {
+    cancel: Cancellation,
+    task: tokio::task::JoinHandle<()>,
+}
+
 /// Backend that drives the real Core instance.
 #[derive(Clone)]
 pub struct LiveCoreBackend {
     core: Arc<Core>,
     monitor: Arc<Mutex<Option<tokio::task::JoinHandle<()>>>>,
     monitored: Arc<Mutex<Vec<String>>>,
+    observation: Arc<tokio::sync::Mutex<Option<ActiveObservation>>>,
 }
 
 impl LiveCoreBackend {
@@ -93,6 +99,7 @@ impl LiveCoreBackend {
             core,
             monitor: Arc::new(Mutex::new(None)),
             monitored: Arc::new(Mutex::new(Vec::new())),
+            observation: Arc::new(tokio::sync::Mutex::new(None)),
         }
     }
 
@@ -592,19 +599,34 @@ impl CoreBackend for LiveCoreBackend {
     ) -> BoxFuture<'_, CoreResult<SessionSubscription>> {
         let core = (*self.core).clone();
         let key = key.clone();
+        let active_observation = Arc::clone(&self.observation);
         Box::pin(async move {
+            let mut slot = active_observation.lock().await;
+            if let Some(previous) = slot.take() {
+                previous.cancel.cancel();
+                let _ = previous.task.await;
+            }
+            let cancel = Cancellation::new();
             let mut observation = core
-                .observe_session(&key, interests, Cancellation::new())
+                .observe_session(&key, interests, cancel.clone())
                 .await?;
             let (sender, events) = mpsc::channel(256);
-            tokio::spawn(async move {
-                while let Some(event) = observation.next_event().await {
-                    if sender.send(event).await.is_err() {
-                        break;
+            let task = tokio::spawn(async move {
+                loop {
+                    tokio::select! {
+                        biased;
+                        _ = sender.closed() => break,
+                        event = observation.next_event() => {
+                            let Some(event) = event else { break; };
+                            if sender.send(event).await.is_err() {
+                                break;
+                            }
+                        }
                     }
                 }
                 observation.close().await;
             });
+            *slot = Some(ActiveObservation { cancel, task });
             Ok(SessionSubscription { events })
         })
     }

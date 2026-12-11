@@ -228,10 +228,15 @@ final class AppRuntime {
             config = nil
         }
         let active = config?.activeInstance
+        let diagnosticSink = CoreDiagnosticBridge(log: log)
         var bridge: AppStateBridge?
         if let active {
             do {
-                bridge = try await AppComposition.makeLiveBridge(for: active, options: options)
+                bridge = try await AppComposition.makeLiveBridge(
+                    for: active,
+                    options: options,
+                    diagnosticSink: diagnosticSink
+                )
             } catch {
                 log.log(
                     .error,
@@ -257,7 +262,11 @@ final class AppRuntime {
             activeInstance: active,
             usesFixtures: false,
             bridgeFactory: { instance in
-                try await AppComposition.makeLiveBridge(for: instance, options: options)
+                try await AppComposition.makeLiveBridge(
+                    for: instance,
+                    options: options,
+                    diagnosticSink: diagnosticSink
+                )
             },
             preferencesFactory: { instanceId, fallback in
                 let target = config?.instances.first(where: { $0.id == instanceId })

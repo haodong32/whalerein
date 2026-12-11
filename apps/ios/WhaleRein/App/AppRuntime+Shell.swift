@@ -145,6 +145,7 @@ extension AppRuntime {
         }
         let options = self.options
         let fileManager = self.fileManager
+        let diagnosticSink = CoreDiagnosticBridge(log: appLog)
         environment = AppEnvironment(
             appVersion: environment.appVersion,
             dataDirectory: rootDir,
@@ -155,7 +156,11 @@ extension AppRuntime {
             activeInstance: active,
             usesFixtures: false,
             bridgeFactory: { instance in
-                try await AppComposition.makeLiveBridge(for: instance, options: options)
+                try await AppComposition.makeLiveBridge(
+                    for: instance,
+                    options: options,
+                    diagnosticSink: diagnosticSink
+                )
             },
             preferencesFactory: { instanceId, fallback in
                 let target = config.instances.first(where: { $0.id == instanceId })
