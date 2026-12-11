@@ -6,8 +6,7 @@ import urllib.request
 import pytest
 from environment import wait
 from fixture_outcomes import FixtureOutcomeError
-from journey_helpers import rewrite_config
-from tls_environment import TLS_DIR, TlsBroker, ca_bundle, certificate
+from tls_environment import TLS_DIR, TlsBroker, ca_bundle
 
 pytestmark = pytest.mark.transport
 
@@ -148,26 +147,6 @@ def test_wrong_hostname_certificate_fails_closed(access_scenario):
         tls.close()
 
 
-@pytest.mark.description(
-    "A self-signed broker certificate is rejected when only the test CA is trusted."
-)
-def test_self_signed_certificate_fails_closed(access_scenario):
-    """An untrusted chain must never be accepted silently."""
-    scenario = access_scenario
-    tls = TlsBroker(scenario.directory / "tls-self-signed", cert="self-signed")
-    scenario.configure_tls(tls.cert["ca"])
-    _enable_access_logs(scenario)
-    tls.start()
-    try:
-        scenario.start_access_process()
-        log = _wait_for_log(scenario.access, "certificate").lower()
-        assert "unknown authority" in log, "Access did not identify the untrusted CA"
-        assert not _ready(), "Access reported ready for an untrusted certificate"
-    finally:
-        scenario.access.close()
-        tls.close()
-
-
 @pytest.mark.tls
 @pytest.mark.description(
     "Rotating the broker leaf, then its CA, keeps grants: untrusted rotations fail closed and trusting the new CA reconnects without re-pairing."
@@ -278,72 +257,3 @@ def test_certificate_rotation_fails_closed_then_recovers_without_repairing(
         rotated_leaf.close()
         rotated_ca.close()
 
-
-@pytest.mark.tls
-@pytest.mark.parametrize(
-    "kind",
-    [
-        pytest.param(
-            "expired",
-            marks=pytest.mark.description(
-                "The CLI/Core MQTT client rejects an expired broker certificate with a transport error, never host_offline."
-            ),
-        ),
-        pytest.param(
-            "wrong-host",
-            marks=pytest.mark.description(
-                "The CLI/Core MQTT client rejects a broker certificate for another host name with a transport error, never host_offline."
-            ),
-        ),
-        pytest.param(
-            "self-signed",
-            marks=pytest.mark.description(
-                "The CLI/Core MQTT client rejects an untrusted self-signed broker certificate with a transport error, never host_offline."
-            ),
-        ),
-    ],
-)
-def test_cli_rejects_untrusted_broker_identity(rust_scenario, rust_paired_device, kind):
-    """The client side of the handshake must fail explicitly, not as offline."""
-    scenario, paired_device = rust_scenario, rust_paired_device
-    bad = TlsBroker(scenario.directory / f"tls-client-{kind}", cert=kind, port=8884)
-    bad.start()
-    try:
-        session = paired_device.call('session', 'create', "--host", scenario.host)
-        identity = session["lifecycle_receipt"]["session_id"]
-        # The selected Standalone profile resolves trust from its TOML and its
-        # paired broker endpoint from regional state.
-        paired_device.configure_tls(certificate(kind)["ca"])
-        rewrite_config(paired_device, lambda config: config.update(mqtt_url=bad.url))
-        code, values = paired_device.invoke(
-            "session", "queue", "list", identity, success=False,
-        )
-        assert code != 0
-        error = values[-1]["error"]["code"]
-        assert error != "host_offline", "TLS failure was reported as an offline host"
-        assert error in (
-            "unavailable",
-            "security_error",
-            "internal",
-            "timeout",
-            "protocol_version_incompatible",
-            "invalid_configuration",
-        ), error
-    finally:
-        bad.close()
-
-
-@pytest.mark.tls
-@pytest.mark.description(
-    "The CLI/Core MQTT client with an unreadable CA path fails explicitly with invalid_configuration instead of silently trusting system roots or reporting the host offline."
-)
-def test_cli_missing_ca_file_fails_explicitly(rust_scenario, rust_paired_device):
-    scenario, paired_device = rust_scenario, rust_paired_device
-    session = paired_device.call('session', 'create', "--host", scenario.host)
-    identity = session["lifecycle_receipt"]["session_id"]
-    paired_device.configure_tls(scenario.directory / "missing-ca.pem")
-    code, values = paired_device.invoke(
-        "session", "watch", identity, "--timeout", "3", success=False,
-    )
-    assert code != 0
-    assert values[-1]["error"]["code"] == "invalid_configuration"

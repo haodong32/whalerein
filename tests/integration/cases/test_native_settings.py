@@ -2,7 +2,6 @@
 
 import pytest
 
-from hub_settings_browser import hub_settings_browser
 
 pytestmark = pytest.mark.__getattr__("native-dsh")
 

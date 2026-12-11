@@ -20,7 +20,7 @@ from environment import (
 )
 from sharding import parse_shard, partition
 
-pytest_plugins = ("integration_report",)
+pytest_plugins = ("integration_report", "hub_settings_browser")
 
 
 def pytest_addoption(parser):

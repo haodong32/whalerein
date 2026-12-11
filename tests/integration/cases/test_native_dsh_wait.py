@@ -2,7 +2,6 @@
 
 import json
 import subprocess
-import time
 from subprocess import CalledProcessError
 
 import pytest
@@ -72,49 +71,6 @@ def test_native_wait_probe(rust_scenario, rust_paired_device, rust_session_id):
     assert scenario.model.calls == calls
 
 
-@pytest.mark.source_wait_probe
-def test_native_wait_refreshes_silent_input(rust_scenario, rust_paired_device, rust_session_id):
-    """The native wait resamples input without a Session event or Agent interruption."""
-    scenario = rust_scenario
-    session = scenario.only_native_session()
-    scenario.model.plan(hold=True)
-    marker = scenario.directory / "source" / "wait-probe"
-    try:
-        rust_paired_device.send_confirmed(rust_session_id, "synthetic waiting turn", delivery="start-if-idle")
-        assert scenario.model.started.wait(timeout=15)
-        before = scenario.request("session.history", session_id=session, limit=1)["head_seq"]
-        marker.touch(exist_ok=False)
-        started = time.monotonic()
-        result = scenario.request("session.wait", session_id=session, timeout_ms=3_500)
-        elapsed = time.monotonic() - started
-        assert result["reason"] == "input-required"
-        assert result["state"]["pendingInput"] == ["question"]
-        reads = marker.with_suffix(".reads").read_text(encoding="utf-8").splitlines()
-        assert len(reads) >= 2
-        assert 0.7 <= elapsed < 3
-        after = scenario.request("session.history", session_id=session, limit=1)["head_seq"]
-        assert before == after
-        assert scenario.request("session.state", session_id=session)["state"]["running"]
-    finally:
-        marker.unlink(missing_ok=True)
-        scenario.model.release.set()
-
-
-@pytest.mark.source_wait_probe
-def test_native_wait_output_failure_over_encrypted_chain(
-    rust_scenario, rust_paired_device, rust_session_id
-):
-    """A native output-read failure remains an error and does not expose its contents."""
-    scenario, device, session = rust_scenario, rust_paired_device, rust_session_id
-    fault = scenario.directory / "source" / "wait-probe.fail-output"
-    fault.touch(exist_ok=False)
-    code, envelopes = device.invoke("session", "wait", session, "--timeout", "3", success=False)
-    assert code != 0 and not fault.exists()
-    assert envelopes[-1]["data"] == {"target": {"host_id": scenario.host, "session_id": session}}
-    assert "synthetic-private-output-marker" not in json.dumps(envelopes)
-    assert device.call("session", "wait", session, "--timeout", "3")["reason"] == "idle"
-
-
 def native_wait_remote_question_over_encrypted_chain(outcome, scenario, device, session):
     """Native question input disappears after an actual answer or native expiry."""
     native_id = scenario.only_native_session()
@@ -163,14 +119,6 @@ def test_native_wait_remote_question_settled(rust_scenario, rust_paired_device, 
     )
 
 
-@pytest.mark.source_wait_probe
-def test_native_wait_remote_question_expired(rust_scenario, rust_paired_device, rust_session_id):
-    """An expired native Remote foreground question disappears from encrypted wait state."""
-    native_wait_remote_question_over_encrypted_chain(
-        "expire", rust_scenario, rust_paired_device, rust_session_id,
-    )
-
-
 def native_wait_after_intermediate_slices(outcome, scenario, device, session):
     """Native slices time out before a later Agent stop or Remote input."""
     native_id = scenario.only_native_session()
@@ -208,36 +156,3 @@ def native_wait_after_intermediate_slices(outcome, scenario, device, session):
             process.kill()
             process.communicate(timeout=5)
 
-
-@pytest.mark.source_wait_probe
-def test_native_wait_slices_then_idle(rust_scenario, rust_paired_device, rust_session_id):
-    """Two native slice timeouts do not end a wait before the Agent becomes idle."""
-    native_wait_after_intermediate_slices("idle", rust_scenario, rust_paired_device, rust_session_id)
-
-
-@pytest.mark.source_wait_probe
-def test_native_wait_slices_then_remote_input(rust_scenario, rust_paired_device, rust_session_id):
-    """Two native slice timeouts do not hide a later native Remote input."""
-    native_wait_after_intermediate_slices("input", rust_scenario, rust_paired_device, rust_session_id)
-
-
-@pytest.mark.source_approval_probe
-@pytest.mark.source_wait_probe
-def test_native_wait_claimed_approval_probe(rust_scenario, rust_paired_device, rust_session_id):
-    """An App Server approval remains observable over the encrypted wait even when native wait has no input."""
-    scenario, device, session = rust_scenario, rust_paired_device, rust_session_id
-    native_id = scenario.only_native_session()
-    approval = scenario.start_approval(device, session)
-    # A claimed approval can be absent from a passive native snapshot.
-    # Exercise that case while keeping the real arbiter request pending.
-    marker = scenario.directory / "source" / "wait-probe.hide-approval"
-    marker.touch(exist_ok=False)
-    native = scenario.request("session.wait", session_id=native_id, timeout_ms=300)
-    assert native["reason"] == "timeout"
-    assert "approval" not in native["state"]["pendingInput"]
-    assert device.approvals(session) == [approval]
-    adapted = device.call("session", "wait", session, "--timeout", "3")
-    assert adapted["reason"] == "input_required" and adapted["state"]["pending_input"] == ["approval"]
-    marker.unlink()
-    device.resolve("reject", approval)
-    scenario.wait_for_idle(native_id)

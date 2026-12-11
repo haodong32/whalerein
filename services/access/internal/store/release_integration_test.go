@@ -56,20 +56,6 @@ func storeSucceededResult(t *testing.T, s *store.Store, hostID, deviceID, reques
 	}
 }
 
-func currentStamp(t *testing.T, s *store.Store, hostID, deviceID string, rawLimit int64) *store.GrantStamp {
-	t.Helper()
-	grant, err := s.AdmissionGrantFor(context.Background(), hostID, deviceID)
-	if err != nil {
-		t.Fatal(err)
-	}
-	return &store.GrantStamp{
-		GrantGeneration:            grant.GrantGeneration,
-		RevocationGeneration:       grant.RevocationGeneration,
-		DeviceRevocationGeneration: grant.DeviceRevocationGeneration,
-		ResultLimitBytes:           rawLimit,
-	}
-}
-
 // When a stored result is read, the release decision requires the exact durable grant and revocation revisions captured at admission, so a revoke or re-grant fences uncollected ciphertext while preserving command metadata.
 func TestReleaseRequestFencesStoredCiphertextByDurableRevision(t *testing.T) {
 	t.Run("stored and current", func(t *testing.T) {

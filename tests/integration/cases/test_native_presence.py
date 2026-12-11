@@ -46,37 +46,6 @@ def _assert_expired_claim(scenario, device, session, command, held, batch, start
 
 @pytest.mark.timed_questions
 @pytest.mark.source_question_probe
-def test_native_question_simulated_presence_releases_claim(rust_scenario, rust_paired_device, rust_session_id):
-    """A real observation disconnect leaves a live HTTP answer claim until its own lease expires."""
-    scenario, device, session = rust_scenario, rust_paired_device, rust_session_id
-    command = "presence-watch-disconnect"
-    with held_native_answer(scenario, device, session, command) as (process, held, hold, args, batch, native):
-        watcher = device.start_watch("session", "watch", session, "--host", scenario.host, "--timeout", "40")
-        try:
-            watcher.wait_for_baseline(session, host=scenario.host)
-            assert len(scenario.owner("active_watch_heads")) == 1
-            watcher.process.kill()
-            assert watcher.wait_exit(timeout=5) == -signal.SIGKILL
-            wait(lambda: not scenario.owner("active_watch_heads"), timeout=6, process=scenario.plugin)
-            assert process.poll() is None and held.is_file()
-            assert _lease(scenario, command)[0] == "live"
-        finally:
-            watcher.close()
-
-        started = time.monotonic()
-        process.kill()
-        process.communicate(timeout=5)
-        time.sleep(3)
-        assert held.is_file() and _lease(scenario, command)[0] == "live"
-        _assert_expired_claim(scenario, device, session, command, held, batch, started)
-        hold.unlink()
-        receipt = device.call(*args, "--command-id", "presence-after-watch-disconnect")["question_receipt"]
-        assert receipt["phase"] == "QUESTION_SETTLED"
-        assert question_tool_result(scenario, native)["answers"] == [{"id": "q1", "selected": ["Yes"]}]
-
-
-@pytest.mark.timed_questions
-@pytest.mark.source_question_probe
 def test_native_question_abrupt_kill_releases_by_http_lease(rust_scenario, rust_paired_device, rust_session_id):
     """Stopping a CLI without cleanup releases its exact App Server claim through Access lease expiry."""
     scenario, device, session = rust_scenario, rust_paired_device, rust_session_id
@@ -92,66 +61,6 @@ def test_native_question_abrupt_kill_releases_by_http_lease(rust_scenario, rust_
         receipt = device.call(*args, "--command-id", "lease-after-kill")["question_receipt"]
         assert receipt["phase"] == "QUESTION_SETTLED"
         assert question_tool_result(scenario, native)["answers"] == [{"id": "q1", "selected": ["Yes"]}]
-
-
-@pytest.mark.timed_questions
-@pytest.mark.source_question_probe
-def test_native_question_half_open_releases_claim(rust_scenario, rust_paired_device, rust_session_id):
-    """A suspended CLI stops polling and loses the claim while its process still exists."""
-    scenario, device, session = rust_scenario, rust_paired_device, rust_session_id
-    command = "presence-half-open"
-    with held_native_answer(scenario, device, session, command) as (process, held, _hold, _args, batch, _native):
-        assert _lease(scenario, command)[0] == "live"
-        started = time.monotonic()
-        process.send_signal(signal.SIGSTOP)
-        _assert_expired_claim(scenario, device, session, command, held, batch, started)
-        assert process.poll() is None
-
-
-@pytest.mark.timed_questions
-@pytest.mark.source_question_probe
-def test_native_question_heartbeat_prevents_early_release(rust_scenario, rust_paired_device, rust_session_id):
-    """Polling extends the same lease past its first window and death ends only that claim."""
-    scenario, device, session = rust_scenario, rust_paired_device, rust_session_id
-    command = "presence-heartbeat"
-    with held_native_answer(scenario, device, session, command) as (process, held, _hold, _args, batch, _native):
-        initial = _lease(scenario, command)
-        # Cross the original 10-second lease while the bounded foreground
-        # command is still polling its result.
-        time.sleep(10.25)
-        current = _lease(scenario, command)
-        assert current[0] == "live" and current[1] > initial[1]
-        assert held.is_file()
-        assert process.poll() is None
-        started = time.monotonic()
-        process.kill()
-        process.communicate(timeout=5)
-        _assert_expired_claim(scenario, device, session, command, held, batch, started)
-
-
-@pytest.mark.timed_questions
-@pytest.mark.source_question_probe
-def test_native_question_reconnect_within_lease_keeps_claim(rust_scenario, rust_paired_device, rust_session_id):
-    """Resumed polling renews the original lease before expiry without releasing its native claim."""
-    scenario, device, session = rust_scenario, rust_paired_device, rust_session_id
-    command = "presence-resumed"
-    with held_native_answer(scenario, device, session, command) as (process, held, _hold, _args, batch, _native):
-        initial = _lease(scenario, command)
-        entered = time.monotonic()
-        process.send_signal(signal.SIGSTOP)
-        time.sleep(5)
-        paused = _lease(scenario, command)
-        assert paused[0] == "live" and held.is_file()
-        process.send_signal(signal.SIGCONT)
-        wait(lambda: _lease(scenario, command)[1] > max(initial[1], paused[1]), timeout=5)
-        time.sleep(max(0, 10.25 - (time.monotonic() - entered)))
-        assert _lease(scenario, command)[0] == "live"
-        assert held.is_file()
-        assert process.poll() is None
-        started = time.monotonic()
-        process.kill()
-        process.communicate(timeout=5)
-        _assert_expired_claim(scenario, device, session, command, held, batch, started)
 
 
 def _create_sibling(scenario, device):

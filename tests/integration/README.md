@@ -136,23 +136,17 @@ cases. `test_relay_transport.py` exercises Access packet sizing, staged
 references, asymmetric hop budgets, and QoS behavior through Mosquitto. Its
 Rust Host cases verify retired-epoch rejection and invalid payload references
 at the request router. The CLI identity flow uses the Rust Host across the
-broker and checks reference delivery through Access.
-`test_relay_cutover.py` exercises epoch 6 on the durable command route and
-coordinated cohort quiesce and release. Access unit tests cover the HTTP
-version and representation checks. `test_relay_authorization.py` adds the
-Broker-level reserved-property rule (a Device-supplied `whalerein-connection`
-is denied while the same query without it is accepted) and the directed-reply
-target rule (a reply targeted at a replaced same-ID connection is dropped while
-the current target is delivered). In the `chain` leaf,
-`test_relay_chain.py` observes the real broker to prove a preview travels
+broker and checks reference delivery through Access. Access unit tests cover
+the HTTP version and representation checks. `test_relay_authorization.py` adds
+the Broker-level reserved-property rule (a Device-supplied
+`whalerein-connection` is denied while the same query without it is accepted)
+and the directed-reply target rule (a reply targeted at a replaced same-ID
+connection is dropped while the current target is delivered). In the `chain`
+leaf, `test_relay_chain.py` observes the real broker to prove a preview travels
 directly on the Device live topic at QoS 0 with no `whalerein-target` stamp and
 that the retired `h/{host}/live` topic stays empty; a committed message is
 delivered at QoS 1 over a missing preview; and a disconnected live receiver
-does not block a same-Device control send. `test_cli_contract.py` proves session
-list/history/watch traverse the four-hop MQTT query lane with Correlation Data,
-Response Topic and Message Expiry while creating no durable row, and that
-command submission and heartbeat stay on HTTPS. Existing same-Device watch+send
-and AC-18 wait/gap cases remain.
+does not block a same-Device control send.
 Access unit tests exercise ciphertext directory authorization, quota, and
 expiry. The Host-to-Access reference and exact-bytes resolution case is
 `test_relay_chain.py` in the `chain` leaf. The quota subcase remains explicitly

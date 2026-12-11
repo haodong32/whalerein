@@ -1,5 +1,3 @@
-//go:build integration
-
 package external_test
 
 // End-to-end acceptance for external account mode.

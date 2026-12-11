@@ -10,7 +10,7 @@ import urllib.error
 import urllib.request
 
 import pytest
-from environment import INTERNAL_TOKEN, ROOT, Device, http, wait
+from environment import INTERNAL_TOKEN, ROOT, Device, wait
 from journey_helpers import wait_online
 from native_creation_helpers import second_native_host
 from native_queue_helpers import native_user_messages

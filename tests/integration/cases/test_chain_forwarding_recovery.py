@@ -8,7 +8,6 @@ journal remains the authority for the original terminal outcome, and Core
 queries it without submitting the command again.
 """
 
-import json
 import threading
 import uuid
 
