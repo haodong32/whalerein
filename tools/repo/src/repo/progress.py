@@ -63,9 +63,14 @@ class Display:
         )
         self.progress.start()
         self.heartbeat = threading.Thread(target=self._heartbeat, daemon=True)
+        self._lock = threading.Lock()
         self.heartbeat.start()
 
     def event(self, event):
+        with self._lock:
+            self._handle_event(event)
+
+    def _handle_event(self, event):
         self.last_event = time.monotonic()
         kind = event["event"]
         self.count_cases = event.get("count_cases", self.count_cases)

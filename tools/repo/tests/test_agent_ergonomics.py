@@ -142,3 +142,59 @@ def test_ios_fast_builds_incremental_xcodebuild_command(monkeypatch, tmp_path):
     assert calls[1][0:2] == ["xcodebuild", "test"]
     assert "-only-testing:WhaleReinTests/AppStateBridgeTests" in calls[1]
     assert "CODE_SIGNING_ALLOWED=NO" in calls[1]
+
+
+def test_unit_runner_executes_distinct_languages_in_parallel(monkeypatch, tmp_path, out):
+    import threading
+    from types import SimpleNamespace
+
+    from repo import testing
+    from repo.projects import Project
+
+    barrier = threading.Barrier(2, timeout=2.0)
+    active_rust = 0
+    max_rust = 0
+    lock = threading.Lock()
+
+    def make_collector(kind):
+        def collect(project, runner, execute, only=None, **options):
+            nonlocal active_rust, max_rust
+            if kind == "rust":
+                with lock:
+                    active_rust += 1
+                    max_rust = max(max_rust, active_rust)
+                if project.id == "r1":
+                    barrier.wait()
+                with lock:
+                    active_rust -= 1
+            else:
+                barrier.wait()
+            return {
+                "completeness": "complete",
+                "exit_code": 0,
+                "tests": [{"id": "case", "status": "passed"}],
+            }
+
+        return SimpleNamespace(collect=collect)
+
+    monkeypatch.setitem(testing.RUNNERS, "rust", make_collector("rust"))
+    monkeypatch.setitem(testing.RUNNERS, "go", make_collector("go"))
+
+    projects = [
+        Project("r1", "rust", tmp_path, tmp_path / "Cargo.toml", tmp_path, "r1"),
+        Project("g1", "go", tmp_path, tmp_path / "go.mod", tmp_path, "g1"),
+        Project("r2", "rust", tmp_path, tmp_path / "Cargo.toml", tmp_path, "r2"),
+    ]
+    data, code = testing.run(
+        tmp_path,
+        projects,
+        SimpleNamespace(out=out),
+        testing.TestRequest(suite="unit", projects=("r1", "g1", "r2")),
+    )
+    import json
+    from pathlib import Path
+
+    assert code == 0
+    assert max_rust == 1
+    report = json.loads(Path(data["json"]).read_text())
+    assert [scope["project"] for scope in report["scopes"]] == ["r1", "g1", "r2"]
