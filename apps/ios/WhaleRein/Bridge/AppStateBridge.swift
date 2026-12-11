@@ -54,8 +54,6 @@ final class AppStateBridge {
     var submittingQuestionBatchId: String?
     var conversationActionError: L10nKey?
 
-    @ObservationIgnored var snapshotObservers: [UUID: (StoreSnapshot) -> Void] = [:]
-    @ObservationIgnored var deltaObservers: [UUID: (LiveDelta) -> Void] = [:]
     @ObservationIgnored var pairingWaiters: [UUID: PairingWaiter] = [:]
 
     struct PairingWaiter {
@@ -143,28 +141,6 @@ final class AppStateBridge {
     }
 
     var scenarioId: String? { controller.scenarioId() }
-
-    @discardableResult
-    func addSnapshotObserver(_ observer: @escaping (StoreSnapshot) -> Void) -> UUID {
-        let id = UUID()
-        snapshotObservers[id] = observer
-        return id
-    }
-
-    func removeSnapshotObserver(_ id: UUID) {
-        snapshotObservers.removeValue(forKey: id)
-    }
-
-    @discardableResult
-    func addDeltaObserver(_ observer: @escaping (LiveDelta) -> Void) -> UUID {
-        let id = UUID()
-        deltaObservers[id] = observer
-        return id
-    }
-
-    func removeDeltaObserver(_ id: UUID) {
-        deltaObservers.removeValue(forKey: id)
-    }
 
     func dispatch(_ action: AppAction) async throws {
         let controller = self.controller
@@ -268,9 +244,6 @@ final class AppStateBridge {
         if let shell {
             resolvePairingWaiters(shell.pairing)
         }
-        for observer in snapshotObservers.values {
-            observer(snapshot)
-        }
     }
 
     func apply(_ delta: LiveDelta) {
@@ -304,9 +277,6 @@ final class AppStateBridge {
             live.reset()
         default:
             break
-        }
-        for observer in deltaObservers.values {
-            observer(delta)
         }
     }
 

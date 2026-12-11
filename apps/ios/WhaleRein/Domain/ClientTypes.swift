@@ -5,7 +5,6 @@ import WhaleReinMobile
 
 typealias SessionSummary = SessionRow
 typealias SessionContext = SessionRef
-typealias SessionDetail = AppSessionDetail
 
 enum AppScenePhase: Equatable, Sendable {
     case active

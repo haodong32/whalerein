@@ -8,14 +8,6 @@ import Observation
 // an on-demand log export. The transitions live with the model; no cross-platform
 // policy is re-derived here.
 
-struct SettingsInfo: Equatable, Sendable {
-    let appVersion: String
-    let coreRevision: String
-    let dataPath: String
-    let isStaging: Bool
-    let isFixtureBacked: Bool
-}
-
 /// A destructive device action. Both clear local pairing state when they
 /// succeed; they differ in what Core is asked to do.
 enum SettingsAction: Equatable, Sendable {

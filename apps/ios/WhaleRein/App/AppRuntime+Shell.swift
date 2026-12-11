@@ -230,19 +230,7 @@ extension AppRuntime {
         router.dismiss()
     }
 
-    func showSettings() {
-        router.present(.settings)
-    }
-
-    func openSettings() {
-        router.present(.settings)
-    }
-
     func showSessionSwitcher() {
-        router.present(.sessionSwitcher)
-    }
-
-    func openSessionSwitcher() {
         router.present(.sessionSwitcher)
     }
 
@@ -431,10 +419,6 @@ extension AppRuntime {
         if openDeveloperTools {
             router.showsDeveloperTools = true
         }
-    }
-
-    func resetCurrentFixture() async {
-        await apply(environment.scenario)
     }
     #endif
 }
