@@ -38,4 +38,23 @@ extension SessionListView {
         }
         return date.formatted(.relative(presentation: .named))
     }
+
+    var archivedEntry: some View {
+        Section {
+            Button {
+                bridge.setShowsArchived(!(bridge.sessionList?.showsArchived ?? false))
+            } label: {
+                let title = bridge.sessionList?.showsArchived == true
+                    ? L10n.sessionsHideArchived.string
+                    : L10n.sessionsShowArchived.string
+                Label {
+                    Text(verbatim: "\(title) (\(bridge.sessionList?.archivedCount ?? 0))")
+                } icon: {
+                    Image(systemName: "archivebox")
+                }
+            }
+            .accessibilityIdentifier("sessions.archivedToggle")
+        }
+    }
+
 }

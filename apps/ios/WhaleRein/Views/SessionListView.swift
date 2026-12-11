@@ -77,7 +77,7 @@ struct SessionListView: View {
             ForEach(sections) { section in
                 Section {
                     ForEach(section.folders) { folder in
-                        folderGroup(folder, in: section)
+                        folderGroup(folder, agentId: section.id)
                     }
                 } header: {
                     agentHeader(section)
@@ -103,6 +103,22 @@ struct SessionListView: View {
                 .padding(.horizontal, 7)
                 .padding(.vertical, 2)
                 .background(.quaternary, in: Capsule())
+            if section.isOnline, let host, bridge.canCreateSession(hostId: host.hostId) {
+                Button {
+                    createContext = CreateContext(
+                        hostId: host.hostId,
+                        agentId: section.id,
+                        cwd: section.folders.first?.id
+                    )
+                } label: {
+                    Image(systemName: "plus")
+                        .font(.caption.weight(.semibold))
+                        .frame(width: 22, height: 22)
+                }
+                .buttonStyle(.borderless)
+                .accessibilityLabel(Text(L10n.sessionsCreateTitle.key))
+                .accessibilityIdentifier("sessions.agent.create.\(section.id)")
+            }
         }
         .textCase(nil)
         .opacity(section.isOnline ? 1 : 0.7)
@@ -110,11 +126,8 @@ struct SessionListView: View {
     }
 
     @ViewBuilder
-    private func folderGroup(
-        _ folder: SessionFolderGroup,
-        in section: AgentSessionSection
-    ) -> some View {
-        folderHeader(folder, section: section)
+    private func folderGroup(_ folder: SessionFolderGroup, agentId: String) -> some View {
+        folderHeader(folder, agentId: agentId)
         if isExpanded(folder) {
             ForEach(bridge.rows(in: folder)) { session in
                 sessionRow(session)
@@ -137,10 +150,7 @@ struct SessionListView: View {
         }
     }
 
-    private func folderHeader(
-        _ folder: SessionFolderGroup,
-        section: AgentSessionSection
-    ) -> some View {
+    private func folderHeader(_ folder: SessionFolderGroup, agentId: String) -> some View {
         HStack(spacing: 8) {
             Button {
                 toggle(folder)
@@ -163,19 +173,6 @@ struct SessionListView: View {
             .accessibilityLabel(Text(verbatim: "\(folder.name), \(folder.sessions.count)"))
             .accessibilityIdentifier("sessions.folder.toggle.\(folder.id)")
 
-            if section.isOnline, let host, bridge.canCreateSession(hostId: host.hostId) {
-                Button {
-                    onQuickCreate(section.id, folder.id, folder.name)
-                } label: {
-                    Image(systemName: "plus")
-                        .font(.caption.weight(.semibold))
-                        .frame(width: 24, height: 24)
-                }
-                .buttonStyle(.borderless)
-                .accessibilityLabel(Text(L10n.sessionsCreateTitle.key))
-                .accessibilityIdentifier("sessions.folder.create.\(folder.id)")
-            }
-
             Button {
                 toggle(folder)
             } label: {
@@ -191,23 +188,22 @@ struct SessionListView: View {
                     : L10n.sessionsExpandFolder.key
             ))
         }
-    }
-
-    private var archivedEntry: some View {
-        Section {
-            Button {
-                bridge.setShowsArchived(!(bridge.sessionList?.showsArchived ?? false))
-            } label: {
-                let title = bridge.sessionList?.showsArchived == true
-                    ? L10n.sessionsHideArchived.string
-                    : L10n.sessionsShowArchived.string
-                Label {
-                    Text(verbatim: "\(title) (\(bridge.sessionList?.archivedCount ?? 0))")
-                } icon: {
-                    Image(systemName: "archivebox")
+        .swipeActions(edge: .leading, allowsFullSwipe: false) {
+            if let host, bridge.canCreateSession(hostId: host.hostId) {
+                Button {
+                    onQuickCreate(agentId, folder.path ?? "", folder.name)
+                } label: {
+                    Label(L10n.sessionsCreateTitle.key, systemImage: "plus")
+                }
+                .tint(.accentColor)
+            }
+        }
+        .contextMenu {
+            if let host, bridge.canCreateSession(hostId: host.hostId) {
+                Button(L10n.sessionsCreateTitle.key) {
+                    onQuickCreate(agentId, folder.path ?? "", folder.name)
                 }
             }
-            .accessibilityIdentifier("sessions.archivedToggle")
         }
     }
 
