@@ -81,6 +81,41 @@ impl AppController {
         self.shared.stop_observation();
         self.shared.update(|state| state.conversation.open(session));
         let key = session.key();
+        let (title, agent_name) = {
+            let state = self.shared.state.lock().expect("app state");
+            let row =
+                state.session_list.snapshot().rows.into_iter().find(|row| {
+                    row.host_id == session.host_id && row.session_id == session.session_id
+                });
+            let title = row
+                .as_ref()
+                .map(|row| row.title.clone())
+                .filter(|title| !title.trim().is_empty())
+                .unwrap_or_else(|| session.session_id.clone());
+            let agent_name = state
+                .session_management
+                .snapshot()
+                .agents
+                .into_iter()
+                .find(|agent| {
+                    row.as_ref().is_some_and(|row| {
+                        !row.instance_id.is_empty() && row.instance_id == agent.agent_id
+                    })
+                })
+                .map(|agent| agent.name);
+            (title, agent_name)
+        };
+        self.shared.update(|state| {
+            state.conversation.set_agent_name(agent_name);
+        });
+        // Cached history is local-only and must be visible before the network
+        // observation starts. An offline Agent therefore opens instantly.
+        if let Ok(Some(messages)) = self.shared.backend.load_cached_history(&key).await {
+            if !messages.is_empty() {
+                self.shared
+                    .update(|state| state.conversation.apply_cached_history(&messages));
+            }
+        }
         let capabilities = self
             .shared
             .backend
@@ -94,6 +129,22 @@ impl AppController {
                 .session_management
                 .set_scope(&session.host_id, Some(&session.session_id));
         });
+        let last_session = crate::app_state::snapshot::LastSessionRef {
+            host_id: session.host_id.clone(),
+            session_id: session.session_id.clone(),
+            title,
+        };
+        if self
+            .shared
+            .backend
+            .set_last_session(last_session.clone())
+            .await
+            .is_ok()
+        {
+            self.shared.update(|state| {
+                state.shell.set_last_session(Some(last_session.clone()));
+            });
+        }
         let interests = ObservationInterests::both();
         match self.shared.backend.observe(&key, interests).await {
             Ok(subscription) => {
@@ -112,8 +163,20 @@ impl AppController {
             }
             Err(error) => {
                 let error = AppError::from(error);
-                self.shared
-                    .update(|state| state.conversation.open_failed(error.clone()));
+                let has_cache = {
+                    let state = self.shared.state.lock().expect("app state");
+                    !state.conversation.snapshot().timeline.is_empty()
+                };
+                self.shared.update(|state| {
+                    if has_cache {
+                        state.conversation.mark_unavailable(
+                            crate::app_state::stores::conversation::availability_for_error(&error),
+                            error.clone(),
+                        );
+                    } else {
+                        state.conversation.open_failed(error.clone());
+                    }
+                });
                 Err(error)
             }
         }

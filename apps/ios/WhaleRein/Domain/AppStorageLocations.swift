@@ -8,7 +8,6 @@ enum AppStorageLocations {
     static let dataDirectoryName = "WhaleRein"
     static let attachmentsDirectoryName = "downloads"
     static let diagnosticsDirectoryName = "diagnostics"
-    static let preferencesFileName = "preferences.json"
     static let clientDirectoryName = "client"
     static let instancesDirectoryName = "instances"
     static let appConfigurationFileName = "app.toml"
@@ -37,9 +36,9 @@ enum AppStorageLocations {
             .appendingPathComponent(instanceId, isDirectory: true)
     }
 
-    /// Shell-owned directory for per-instance preferences, always outside Core's
-    /// exclusive `data_dir`.
-    static func shellPreferencesDirectory(
+    /// Shell-owned per-instance directory beside the Core config, always outside
+    /// Core's exclusive `data_dir`.
+    static func shellInstanceDirectory(
         for instance: AppInstance?,
         rootDirectory: URL,
         fileManager: FileManager = .default

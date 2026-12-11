@@ -27,7 +27,6 @@ struct AppEnvironment {
     let usesFixtures: Bool
 
     private let bridgeFactory: @MainActor (AppInstance) async throws -> AppStateBridge
-    private let preferencesFactory: (String, String) -> PreferencesStore
 
     init(
         appVersion: String,
@@ -38,8 +37,7 @@ struct AppEnvironment {
         configuration: AppConfigurationStore?,
         activeInstance: AppInstance?,
         usesFixtures: Bool,
-        bridgeFactory: @escaping @MainActor (AppInstance) async throws -> AppStateBridge,
-        preferencesFactory: @escaping (String, String) -> PreferencesStore
+        bridgeFactory: @escaping @MainActor (AppInstance) async throws -> AppStateBridge
     ) {
         self.appVersion = appVersion
         self.dataDirectory = dataDirectory
@@ -50,14 +48,9 @@ struct AppEnvironment {
         self.activeInstance = activeInstance
         self.usesFixtures = usesFixtures
         self.bridgeFactory = bridgeFactory
-        self.preferencesFactory = preferencesFactory
     }
 
     func makeBridge(for instance: AppInstance) async throws -> AppStateBridge {
         try await bridgeFactory(instance)
-    }
-
-    func makePreferences(instanceId: String, fallback: String) -> PreferencesStore {
-        preferencesFactory(instanceId, fallback)
     }
 }

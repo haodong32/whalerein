@@ -86,6 +86,7 @@ impl AppController {
             ForgetMode::LocalOnly => self.shared.backend.forget_local_device().await,
         }
         .map_err(AppError::from)?;
+        self.clear_last_session().await;
         self.shared.update(|state| state.shell.reset_identity());
         self.refresh_shell().await
     }
@@ -97,8 +98,15 @@ impl AppController {
             .revoke_device()
             .await
             .map_err(AppError::from)?;
+        self.clear_last_session().await;
         self.shared.update(|state| state.shell.reset_identity());
         self.refresh_shell().await
+    }
+
+    async fn clear_last_session(&self) {
+        let _ = self.shared.backend.clear_last_session().await;
+        self.shared
+            .update(|state| state.shell.set_last_session(None));
     }
 
     pub(super) async fn revoke_cloud_host(&self, host_id: &str) -> AppResult<()> {
@@ -424,6 +432,7 @@ impl AppController {
                         .shell
                         .cloud_mutate(|cloud| cloud.signed_out(!confirmed));
                 });
+                self.clear_last_session().await;
                 Ok(())
             }
             Err(error) => {

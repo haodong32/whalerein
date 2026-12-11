@@ -33,7 +33,6 @@ final class AppRuntime {
     let router: AppRouter
     let options: LaunchOptions
     var bridge: AppStateBridge?
-    var preferences: PreferencesStore
     var activeInstance: AppInstance?
     var dataDirectory: URL
     var appLog: AppLog
@@ -53,6 +52,8 @@ final class AppRuntime {
     var isOfflineCached: Bool = false
     var prefersInvitationAfterDeviceReset: Bool = false
     var reasoningVisible: Bool = false
+    var defaultRunningDelivery: AppDeliveryChoice = .queue
+    var defaultRunningDeliveryError: L10nKey?
 
     var activationGeneration: UInt64 = 0
     var isSwitchingInstance = false
@@ -60,6 +61,7 @@ final class AppRuntime {
     let fileManager: FileManager
     var didBootstrap = false
     var isBootstrapping = false
+    var didFinishLaunchRestore = false
     var scenePhase: AppScenePhase = .active
 
     #if DEBUG
@@ -71,7 +73,6 @@ final class AppRuntime {
         environment: AppEnvironment,
         options: LaunchOptions = LaunchOptions(),
         bridge: AppStateBridge?,
-        preferences: PreferencesStore,
         router: AppRouter? = nil,
         appLog: AppLog = AppLog.shared,
         fileManager: FileManager = .default
@@ -79,16 +80,16 @@ final class AppRuntime {
         self.environment = environment
         self.options = options
         self.bridge = bridge
-        self.preferences = preferences
         self.activeInstance = environment.activeInstance
         self.dataDirectory = environment.dataDirectory
         self.router = router ?? AppRouter()
         self.appLog = appLog
         self.fileManager = fileManager
-        self.isPaired = preferences.value.paired
-        self.selectedHostId = preferences.value.lastHostId
-        bridge?.selectedHostId = preferences.value.lastHostId
+        self.isPaired = bridge?.shell?.auth == .paired
+        self.selectedHostId = bridge?.shell?.lastSession?.hostId
+            ?? bridge?.shell?.defaultHost
         self.reasoningVisible = environment.configuration?.configuration.reasoningVisible ?? false
+        self.defaultRunningDelivery = environment.configuration?.defaultRunningDelivery ?? .queue
 
         self.pairing = PairingModel(bridge: bridge)
         self.diagnostics = DiagnosticsModel(
@@ -102,7 +103,6 @@ final class AppRuntime {
         self.settings = SettingsModel(
             bridge: bridge,
             appVersion: environment.appVersion,
-            preferences: preferences,
             dataDirectory: environment.dataDirectory,
             isStaging: options.staging || environment.activeInstance?.environment == .staging,
             isFixtureBacked: environment.usesFixtures,
@@ -123,6 +123,7 @@ final class AppRuntime {
             self.cloudSignIn = nil
         }
         self.launchInterval = AppSignposts.beginLaunch()
+        bridge?.selectedHostId = self.selectedHostId
         installCallbacks()
     }
 
@@ -176,15 +177,6 @@ final class AppRuntime {
             let active = config.activeInstance
             let bridge = AppComposition.makeScenarioBridge(for: scenario)
             bridge?.dataDirectory = active.shellDirectory
-            let prefsDir = AppStorageLocations.shellPreferencesDirectory(
-                for: active,
-                rootDirectory: fixtureDir,
-                fileManager: fileManager
-            )
-            let prefs = PreferencesStore(directory: prefsDir, fileManager: fileManager)
-            if scenario.fixture.initiallyPaired {
-                prefs.update { $0.paired = true }
-            }
             let env = AppEnvironment(
                 appVersion: appVersion,
                 dataDirectory: fixtureDir,
@@ -199,14 +191,12 @@ final class AppRuntime {
                         throw SessionServiceError(.unavailable)
                     }
                     return b
-                },
-                preferencesFactory: { _, _ in prefs }
+                }
             )
             return AppRuntime(
                 environment: env,
                 options: options,
                 bridge: bridge,
-                preferences: prefs,
                 appLog: log,
                 fileManager: fileManager
             )
@@ -246,12 +236,6 @@ final class AppRuntime {
                 )
             }
         }
-        let prefsDir = AppStorageLocations.shellPreferencesDirectory(
-            for: active,
-            rootDirectory: rootDir,
-            fileManager: fileManager
-        )
-        let prefs = PreferencesStore(directory: prefsDir, fileManager: fileManager)
         let env = AppEnvironment(
             appVersion: appVersion,
             dataDirectory: rootDir,
@@ -267,23 +251,12 @@ final class AppRuntime {
                     options: options,
                     diagnosticSink: diagnosticSink
                 )
-            },
-            preferencesFactory: { instanceId, fallback in
-                let target = config?.instances.first(where: { $0.id == instanceId })
-                let dir = target?.shellDirectory
-                    ?? AppStorageLocations.instanceDirectory(
-                        in: rootDir,
-                        instanceId: instanceId.isEmpty ? fallback : instanceId
-                    )
-                try? fileManager.createDirectory(at: dir, withIntermediateDirectories: true)
-                return PreferencesStore(directory: dir, fileManager: fileManager)
             }
         )
         return AppRuntime(
             environment: env,
             options: options,
             bridge: bridge,
-            preferences: prefs,
             appLog: log,
             fileManager: fileManager
         )

@@ -23,7 +23,7 @@ use crate::app_state::error::AppError;
 use crate::app_state::policy::{operation_status_name, PAIRING_DECISION_TIMEOUT_MS};
 use crate::app_state::snapshot::{
     CloudAccountProfile, CloudAccountSessionInfo, CloudAuthAttemptInfo, CloudConnectOutcome,
-    CloudDirectoryHostEntry, CloudSnapshot, RecoverySignal,
+    CloudDirectoryHostEntry, CloudSnapshot, LastSessionRef, RecoverySignal,
 };
 
 fn cloud_attempt(value: crate::api::CloudAuthAttempt) -> CloudAuthAttemptInfo {
@@ -161,6 +161,7 @@ impl CoreBackend for LiveCoreBackend {
             let default_host = status
                 .as_ref()
                 .and_then(|status| status.default_host.clone());
+            let last_session = self.core.last_session().ok().flatten();
             let service = status
                 .as_ref()
                 .map(|status| match status.service {
@@ -202,6 +203,7 @@ impl CoreBackend for LiveCoreBackend {
                 hosts,
                 recovery: recovery_signals(&self.core),
                 default_host,
+                last_session,
                 connections,
                 service,
                 config_path: status
@@ -763,6 +765,14 @@ impl CoreBackend for LiveCoreBackend {
     fn select_default_host(&self, host_id: &str) -> BoxFuture<'_, CoreResult<()>> {
         let host_id = host_id.to_owned();
         Box::pin(async move { self.core.select_default_host(&host_id).await })
+    }
+
+    fn set_last_session(&self, session: LastSessionRef) -> BoxFuture<'_, CoreResult<()>> {
+        Box::pin(async move { self.core.set_last_session(&session) })
+    }
+
+    fn clear_last_session(&self) -> BoxFuture<'_, CoreResult<()>> {
+        Box::pin(async move { self.core.clear_last_session() })
     }
 
     fn load_diagnostics(&self) -> BoxFuture<'_, CoreResult<DiagnosticsSnapshot>> {

@@ -93,6 +93,13 @@ final class StubAppConfigurationBinding: AppConfigurationBinding {
         return configuration
     }
 
+    func setDefaultRunningDelivery(path: String, mode: String) throws -> AppConfiguration {
+        var next = configuration
+        next.defaultRunningDelivery = mode == "steer" ? .steer : .queue
+        configuration = next
+        return configuration
+    }
+
     func removeCA(path: String, id: String) throws -> AppConfiguration {
         if let removeCAError { throw removeCAError }
         return configuration
@@ -289,6 +296,16 @@ struct AppConfigurationTests {
         #expect(reopened.activeInstance.id == "standalone")
     }
 
+    @Test("default running delivery round-trips through the document store")
+    func defaultRunningDeliveryRoundTrips() throws {
+        let (store, _) = try makeStore()
+        #expect(store.defaultRunningDelivery == .queue)
+        try store.setDefaultRunningDelivery(.steer)
+        #expect(store.defaultRunningDelivery == .steer)
+        try store.setDefaultRunningDelivery(.queue)
+        #expect(store.defaultRunningDelivery == .queue)
+    }
+
     @Test("the fixture document contains Cloud production and Standalone")
     func fixtureDocumentInstances() {
         let configuration = fixtureConfiguration()
@@ -308,16 +325,8 @@ struct AppConfigurationTests {
         #expect(first.environment.configuration != nil)
         let active = try #require(first.activeInstance)
 
-        first.preferences.update {
-            $0.paired = true
-            $0.lastHostId = "host-1"
-            $0.lastSessionId = "session-1"
-        }
-
-        let shellPrefs = active.shellDirectory.appendingPathComponent(AppStorageLocations.preferencesFileName)
-        let pollutedPrefs = active.dataDirectory.appendingPathComponent(AppStorageLocations.preferencesFileName)
-        #expect(FileManager.default.fileExists(atPath: shellPrefs.path))
-        #expect(!FileManager.default.fileExists(atPath: pollutedPrefs.path))
+        let coreState = active.dataDirectory.appendingPathComponent("state")
+        #expect(!FileManager.default.fileExists(atPath: coreState.path))
 
         let diagDir = AppStorageLocations.diagnosticsStagingDirectory(in: rootDir, instanceId: active.id)
         #expect(!diagDir.standardizedFileURL.path.hasPrefix(active.dataDirectory.standardizedFileURL.path))
@@ -325,8 +334,7 @@ struct AppConfigurationTests {
         let restarted = try #require(await AppRuntime.bootstrap(arguments: [], dataDirectory: rootDir))
         #expect(restarted.environment.configuration != nil)
         #expect(restarted.activeInstance?.id == active.id)
-        #expect(restarted.preferences.value.lastHostId == "host-1")
-        #expect(restarted.preferences.value.lastSessionId == "session-1")
+        #expect(restarted.defaultRunningDelivery == .queue)
     }
 
     @Test("retryConfiguration reloads app configuration after a document error is resolved")

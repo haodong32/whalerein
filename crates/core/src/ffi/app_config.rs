@@ -75,3 +75,15 @@ pub fn app_config_set_reasoning_visible(
         visible,
     )?)
 }
+
+/// Persist the composer default while a turn is running.
+#[uniffi::export]
+pub fn app_config_set_default_running_delivery(
+    path: String,
+    mode: String,
+) -> Result<AppConfigView, FfiError> {
+    Ok(app_config::set_default_running_delivery(
+        Path::new(&path),
+        &mode,
+    )?)
+}

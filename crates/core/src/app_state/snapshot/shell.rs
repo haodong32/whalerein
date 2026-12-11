@@ -209,6 +209,18 @@ pub struct HostRow {
     pub connection_since_unix_ms: u64,
 }
 
+/// Last conversation Core restored for this instance.
+///
+/// This is durable client routing state, not a shell preference: Core writes it
+/// after a conversation opens and clears it with the identity it belongs to.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "ffi", derive(uniffi::Record))]
+pub struct LastSessionRef {
+    pub host_id: String,
+    pub session_id: String,
+    pub title: String,
+}
+
 /// One actionable recovery signal rendered in the shell banner.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -236,6 +248,8 @@ pub struct ShellSnapshot {
     pub active_host: Option<String>,
     /// Host persisted by Core as this instance's default.
     pub default_host: Option<String>,
+    /// Last conversation Core restored for this instance.
+    pub last_session: Option<LastSessionRef>,
     pub loading: bool,
     pub error: Option<AppError>,
     pub recovery: Vec<RecoverySignal>,

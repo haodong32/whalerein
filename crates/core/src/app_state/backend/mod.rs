@@ -23,7 +23,7 @@ use crate::history::HistoryPage;
 use crate::app_state::error::AppError;
 use crate::app_state::snapshot::{
     CloudAccountProfile, CloudAccountSessionInfo, CloudAuthAttemptInfo, CloudConnectOutcome,
-    CloudDirectoryHostEntry, CloudSnapshot, RecoverySignal,
+    CloudDirectoryHostEntry, CloudSnapshot, LastSessionRef, RecoverySignal,
 };
 
 mod live;
@@ -42,6 +42,8 @@ pub struct ShellStatus {
     pub recovery: Vec<RecoverySignal>,
     /// Persisted default Host.
     pub default_host: Option<String>,
+    /// Last conversation Core persisted for cold-launch routing.
+    pub last_session: Option<LastSessionRef>,
     /// Current device connection per Host.
     pub connections: Vec<ConnectionSnapshot>,
     pub service: String,
@@ -431,6 +433,14 @@ pub trait CoreBackend: Send + Sync + 'static {
     }
     /// Persist one authorized Host as this instance's default.
     fn select_default_host(&self, _host_id: &str) -> BoxFuture<'_, CoreResult<()>> {
+        Box::pin(async { Ok(()) })
+    }
+    /// Persist the last opened conversation for cold-launch routing.
+    fn set_last_session(&self, _session: LastSessionRef) -> BoxFuture<'_, CoreResult<()>> {
+        Box::pin(async { Ok(()) })
+    }
+    /// Clear the last opened conversation with the identity it belongs to.
+    fn clear_last_session(&self) -> BoxFuture<'_, CoreResult<()>> {
         Box::pin(async { Ok(()) })
     }
 
