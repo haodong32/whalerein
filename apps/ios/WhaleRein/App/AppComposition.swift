@@ -47,8 +47,7 @@ enum AppComposition {
     }
 
     static func secretsDirectory(for instance: AppInstance) -> URL {
-        instance.dataDirectory
-            .deletingLastPathComponent()
+        instance.shellDirectory
             .appendingPathComponent("secrets", isDirectory: true)
     }
 
@@ -75,7 +74,7 @@ enum AppComposition {
                 }
                 return keychain
             }
-            bridge.dataDirectory = instance.dataDirectory
+            bridge.dataDirectory = instance.shellDirectory
             return bridge
         } catch let error as SessionServiceError {
             throw error

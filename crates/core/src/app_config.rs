@@ -268,8 +268,16 @@ fn write_document(path: &Path, bytes: &[u8]) -> AppResult<()> {
 
 /// Create the document on first launch and materialize its active instance.
 ///
+/// Create the document on first launch and materialize its active instance.
+///
 /// An existing document is never overwritten. Legacy `preferences.json` and
 /// `core/` paths are never read, migrated or deleted.
+///
+/// Control-plane isolation: once the authoritative document itself is valid,
+/// materializing the currently active instance is best-effort during bootstrap.
+/// A corrupt or polluted `data_dir` on one instance must not prevent the shell
+/// from loading the configuration document and switching to another healthy
+/// instance; opening or activating that instance still enforces full validation.
 pub fn bootstrap(path: &Path) -> AppResult<AppConfigView> {
     if validate_path(path).is_err() {
         return Err(invalid_input());
@@ -280,8 +288,8 @@ pub fn bootstrap(path: &Path) -> AppResult<AppConfigView> {
         write_document(&path, document.to_string().as_bytes())?;
     }
     let parsed = read_document(&path)?;
-    materialize(&parsed, &parsed.active_instance)?;
-    read_document(&path).map(|parsed| parsed.view())
+    let _ = materialize(&parsed, &parsed.active_instance);
+    Ok(parsed.view())
 }
 
 fn read_document(path: &Path) -> AppResult<ParsedDocument> {
@@ -1350,6 +1358,41 @@ kg3kmwrRgJT2uxIVgusk+cBIKzWjxMwkC7uvy8RsrQ==
         assert_eq!(
             read(&document(root.path())).unwrap_err().code,
             ErrorCode::NotFound
+        );
+    }
+
+    #[test]
+    fn bootstrap_preserves_control_plane_when_active_instance_data_dir_is_corrupt() {
+        let root = tempfile::tempdir().unwrap();
+        let initial = bootstrap(root.path());
+        let active_data_dir = PathBuf::from(&initial.active_instance().unwrap().data_dir);
+        fs::create_dir_all(&active_data_dir).unwrap();
+        // Polluting Core's exclusive data_dir causes Instance::manifest() validation
+        // to fail during materialize(), but bootstrap() must still return the valid
+        // control-plane document so the user can switch to a healthy environment.
+        fs::write(active_data_dir.join("preferences.json"), b"{}").unwrap();
+
+        let recovered = super::bootstrap(&document(root.path())).unwrap();
+        assert_eq!(recovered.app.active_instance_id, "cloud-production");
+        assert_eq!(
+            recovered
+                .instances
+                .iter()
+                .map(|instance| instance.id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["cloud-production", "standalone"]
+        );
+
+        // Switching away to a healthy instance still succeeds.
+        let switched = set_active(&document(root.path()), "standalone").unwrap();
+        assert_eq!(switched.app.active_instance_id, "standalone");
+
+        // Switching back into the corrupt instance is still rejected.
+        assert_eq!(
+            set_active(&document(root.path()), "cloud-production")
+                .unwrap_err()
+                .code,
+            ErrorCode::InvalidInput
         );
     }
 }

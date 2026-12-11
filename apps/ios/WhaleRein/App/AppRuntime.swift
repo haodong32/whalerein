@@ -57,7 +57,7 @@ final class AppRuntime {
     var activationGeneration: UInt64 = 0
     var isSwitchingInstance = false
     var launchInterval: OSSignpostIntervalState?
-    private let fileManager: FileManager
+    let fileManager: FileManager
     var didBootstrap = false
     var isBootstrapping = false
     var scenePhase: AppScenePhase = .active
@@ -94,8 +94,10 @@ final class AppRuntime {
         self.diagnostics = DiagnosticsModel(
             bridge: bridge,
             appVersion: environment.appVersion,
-            stagingDirectory: environment.dataDirectory
-                .appendingPathComponent("diagnostics", isDirectory: true)
+            stagingDirectory: AppStorageLocations.diagnosticsStagingDirectory(
+                in: environment.dataDirectory,
+                instanceId: environment.activeInstance?.id
+            )
         )
         self.settings = SettingsModel(
             bridge: bridge,
@@ -150,11 +152,12 @@ final class AppRuntime {
 
     static func bootstrap(
         arguments: [String] = CommandLine.arguments,
-        fileManager: FileManager = .default
+        fileManager: FileManager = .default,
+        dataDirectory: URL? = nil
     ) async -> AppRuntime? {
         let options = LaunchOptions(arguments: arguments)
         let appVersion = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "0.1.0"
-        let rootDir = AppStorageLocations.applicationSupportDirectory(fileManager: fileManager)
+        let rootDir = dataDirectory ?? AppStorageLocations.applicationSupportDirectory(fileManager: fileManager)
         let log = AppLog.live(appVersion: appVersion)
         AppLog.install(log)
 
@@ -172,8 +175,13 @@ final class AppRuntime {
             let config = AppComposition.makeFixtureConfigurationStore(dataDirectory: fixtureDir)
             let active = config.activeInstance
             let bridge = AppComposition.makeScenarioBridge(for: scenario)
-            bridge?.dataDirectory = active.dataDirectory
-            let prefs = PreferencesStore(directory: active.dataDirectory)
+            bridge?.dataDirectory = active.shellDirectory
+            let prefsDir = AppStorageLocations.shellPreferencesDirectory(
+                for: active,
+                rootDirectory: fixtureDir,
+                fileManager: fileManager
+            )
+            let prefs = PreferencesStore(directory: prefsDir, fileManager: fileManager)
             if scenario.fixture.initiallyPaired {
                 prefs.update { $0.paired = true }
             }
@@ -207,14 +215,38 @@ final class AppRuntime {
         let scenario = Scenario.normal
         #endif
 
-        let config = try? AppComposition.makeConfigurationStore(dataDirectory: rootDir)
+        let config: AppConfigurationStore?
+        do {
+            config = try AppComposition.makeConfigurationStore(dataDirectory: rootDir)
+        } catch {
+            log.log(
+                .error,
+                .runtime,
+                "app.configuration.failed",
+                fields: ["stage": "bootstrap", "code": error.appErrorCode.rawValue]
+            )
+            config = nil
+        }
         let active = config?.activeInstance
         var bridge: AppStateBridge?
         if let active {
-            bridge = try? await AppComposition.makeLiveBridge(for: active, options: options)
+            do {
+                bridge = try await AppComposition.makeLiveBridge(for: active, options: options)
+            } catch {
+                log.log(
+                    .error,
+                    .runtime,
+                    "app.bridge.failed",
+                    fields: ["stage": "bootstrap", "code": error.appErrorCode.rawValue]
+                )
+            }
         }
-        let instanceDir = active?.dataDirectory ?? rootDir
-        let prefs = PreferencesStore(directory: instanceDir)
+        let prefsDir = AppStorageLocations.shellPreferencesDirectory(
+            for: active,
+            rootDirectory: rootDir,
+            fileManager: fileManager
+        )
+        let prefs = PreferencesStore(directory: prefsDir, fileManager: fileManager)
         let env = AppEnvironment(
             appVersion: appVersion,
             dataDirectory: rootDir,
@@ -227,9 +259,15 @@ final class AppRuntime {
             bridgeFactory: { instance in
                 try await AppComposition.makeLiveBridge(for: instance, options: options)
             },
-            preferencesFactory: { instanceId, _ in
-                let dir = config?.instances.first(where: { $0.id == instanceId })?.dataDirectory ?? rootDir
-                return PreferencesStore(directory: dir)
+            preferencesFactory: { instanceId, fallback in
+                let target = config?.instances.first(where: { $0.id == instanceId })
+                let dir = target?.shellDirectory
+                    ?? AppStorageLocations.instanceDirectory(
+                        in: rootDir,
+                        instanceId: instanceId.isEmpty ? fallback : instanceId
+                    )
+                try? fileManager.createDirectory(at: dir, withIntermediateDirectories: true)
+                return PreferencesStore(directory: dir, fileManager: fileManager)
             }
         )
         return AppRuntime(
@@ -248,7 +286,7 @@ final class AppRuntime {
             activeInstance: activeInstance,
             actions: ServiceSelectionActions(
                 switchToService: { [weak self] option in
-                    await self?.switchInstance(id: option.id) ?? .unavailable
+                    await self?.switchToService(option) ?? .unavailable
                 },
                 enableLocal: { [weak self] pem in
                     await self?.enableLocal(pem: pem)
@@ -263,6 +301,9 @@ final class AppRuntime {
                     await self?.removeStandaloneCA()
                 }
             ),
+            retryConfiguration: { [weak self] in
+                await self?.retryConfiguration() ?? false
+            },
             isFixture: environment.usesFixtures,
             exitFixture: {
                 #if DEBUG

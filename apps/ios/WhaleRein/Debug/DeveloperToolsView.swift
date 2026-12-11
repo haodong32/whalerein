@@ -113,7 +113,7 @@ struct DeveloperEnvironmentSection: View {
             } else {
                 Text(DeveloperText.configurationUnavailable).foregroundStyle(.secondary)
                 Button(L10n.commonRetry.key) {
-                    Task { await runtime.retryLaunch() }
+                    Task { configurationRetryFailed = !(await runtime.retryConfiguration()) }
                 }
                 if configurationRetryFailed {
                     Text(DeveloperText.configurationUnavailable).foregroundStyle(.red)

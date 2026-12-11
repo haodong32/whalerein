@@ -34,7 +34,8 @@ struct AppInstance: Identifiable, Equatable, Sendable {
     let id: String
     let service: AppService
     let environment: AppCloudEnvironment?
-    /// Absolute data directory resolved by the binding.
+    /// Core-exclusive data directory resolved by the binding.
+    /// The shell must never write files under this path.
     let dataDirectory: URL
     /// Absolute materialized Core TOML passed to `MobileAppController`.
     let configPath: URL
@@ -44,6 +45,11 @@ struct AppInstance: Identifiable, Equatable, Sendable {
     var hasCloudCA: Bool = false
     /// Absolute imported local Cloud CA bundle.
     var cloudCAPath: URL? = nil
+
+    /// Shell-owned per-instance directory beside `instance.toml`, outside Core's `data_dir`.
+    var shellDirectory: URL {
+        configPath.deletingLastPathComponent()
+    }
 
     var isStandalone: Bool { service == .standalone }
 

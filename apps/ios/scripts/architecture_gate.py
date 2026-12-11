@@ -146,6 +146,7 @@ RULE_VIEW_SIZE = "view-size"
 RULE_MODEL_SIZE = "model-size"
 RULE_STATE_SINGLE_TYPE = "state-single-type"
 RULE_DEBUG_ISOLATION = "debug-isolation"
+RULE_CORE_DATA_DIR_ISOLATION = "core-data-dir-isolation"
 RULE_THIN_SHELL_LAYERS = "thin-shell-layers"
 RULE_THIN_SHELL_POLICY = "thin-shell-policy"
 
@@ -159,6 +160,7 @@ RULES = (
     RULE_MODEL_SIZE,
     RULE_STATE_SINGLE_TYPE,
     RULE_DEBUG_ISOLATION,
+    RULE_CORE_DATA_DIR_ISOLATION,
     RULE_THIN_SHELL_LAYERS,
     RULE_THIN_SHELL_POLICY,
 )
@@ -237,6 +239,10 @@ DEFAULT_REASONS = {
     RULE_MODEL_SIZE: "Legacy model over the 500-line budget; deleted or split by the rewrite.",
     RULE_STATE_SINGLE_TYPE: "Legacy state file with more than one primary type; split by the rewrite.",
     RULE_DEBUG_ISOLATION: "Legacy Debug reference outside #if DEBUG; moved under Debug/ by task 5.x.",
+    RULE_CORE_DATA_DIR_ISOLATION: (
+        "Shell must not write files under Core's exclusive instance dataDirectory; "
+        "use AppInstance.shellDirectory or AppStorageLocations helpers instead."
+    ),
 }
 
 ALLOWLIST_COMMENT = (
@@ -253,6 +259,11 @@ DECLARATION_RE = re.compile(
 )
 TYPEALIAS_RE = re.compile(r"typealias\s+([A-Za-z_][A-Za-z0-9_]*)")
 CAST_RE = re.compile(r"\bas\s*\?")
+CORE_DATA_DIR_WRITE_RE = re.compile(
+    r"\.dataDirectory\s*\.appendingPathComponent\s*\("
+    r"|PreferencesStore\s*\([^)]*\.dataDirectory\b"
+    r"|bridge\??\.dataDirectory\s*=\s*[^\n]*\.dataDirectory\b"
+)
 ENVIRONMENT_RE = re.compile(
     r"@Environment\s*\(\s*("
     + "|".join(
@@ -674,6 +685,16 @@ def scan(root: Path, thin_shell: bool = False) -> list[Violation]:
                     relative,
                     f"{len(primary)} primary declared types: {names}",
                 )
+
+        # core-data-dir-isolation
+        for match in CORE_DATA_DIR_WRITE_RE.finditer(code):
+            line_number = code.count("\n", 0, match.start()) + 1
+            add(
+                RULE_CORE_DATA_DIR_ISOLATION,
+                relative,
+                f"line {line_number}: shell accesses Core's exclusive instance dataDirectory "
+                f"for file staging/storage; use shellDirectory or AppStorageLocations instead",
+            )
 
         # debug-isolation
         if not is_debug_path(relative) and "#if DEBUG" not in code:

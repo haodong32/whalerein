@@ -113,9 +113,119 @@ extension AppRuntime {
         await bootstrapConversation()
     }
 
+    @discardableResult
+    func retryConfiguration() async -> Bool {
+        guard !environment.usesFixtures, !isSwitchingInstance else {
+            return environment.configuration != nil
+        }
+        let rootDir = environment.dataDirectory
+        let config: AppConfigurationStore
+        do {
+            config = try AppComposition.makeConfigurationStore(dataDirectory: rootDir)
+        } catch {
+            appLog.log(
+                .error,
+                .runtime,
+                "app.configuration.failed",
+                fields: ["stage": "retry", "code": error.appErrorCode.rawValue]
+            )
+            return false
+        }
+        let active = config.activeInstance
+        var newBridge: AppStateBridge?
+        do {
+            newBridge = try await environment.makeBridge(for: active)
+        } catch {
+            appLog.log(
+                .error,
+                .runtime,
+                "app.bridge.failed",
+                fields: ["stage": "retry", "code": error.appErrorCode.rawValue]
+            )
+        }
+        let options = self.options
+        let fileManager = self.fileManager
+        environment = AppEnvironment(
+            appVersion: environment.appVersion,
+            dataDirectory: rootDir,
+            scenario: environment.scenario,
+            clock: environment.clock,
+            uuid: environment.uuid,
+            configuration: config,
+            activeInstance: active,
+            usesFixtures: false,
+            bridgeFactory: { instance in
+                try await AppComposition.makeLiveBridge(for: instance, options: options)
+            },
+            preferencesFactory: { instanceId, fallback in
+                let target = config.instances.first(where: { $0.id == instanceId })
+                let dir = target?.shellDirectory
+                    ?? AppStorageLocations.instanceDirectory(
+                        in: rootDir,
+                        instanceId: instanceId.isEmpty ? fallback : instanceId
+                    )
+                try? fileManager.createDirectory(at: dir, withIntermediateDirectories: true)
+                return PreferencesStore(directory: dir, fileManager: fileManager)
+            }
+        )
+        bridge?.closeConversation()
+        bridge?.stopHostMonitor()
+        activationGeneration &+= 1
+        bridge = newBridge
+        activeInstance = active
+        dataDirectory = rootDir
+        reasoningVisible = config.reasoningVisible
+        preferences = environment.makePreferences(instanceId: active.id, fallback: active.id)
+        conversation = nil
+        didBootstrap = false
+        isPaired = preferences.value.paired
+        isRevoked = false
+        selectedHostId = preferences.value.lastHostId
+        newBridge?.selectedHostId = preferences.value.lastHostId
+        pairing = PairingModel(bridge: newBridge)
+        diagnostics = DiagnosticsModel(
+            bridge: newBridge,
+            appVersion: environment.appVersion,
+            stagingDirectory: AppStorageLocations.diagnosticsStagingDirectory(
+                in: rootDir,
+                instanceId: active.id
+            )
+        )
+        settings = SettingsModel(
+            bridge: newBridge,
+            appVersion: environment.appVersion,
+            preferences: preferences,
+            dataDirectory: rootDir,
+            isStaging: options.staging || active.environment == .staging,
+            isFixtureBacked: false,
+            onDeviceReset: {},
+            appLog: appLog
+        )
+        accountSettings = newBridge != nil ? AccountSettingsModel(bridge: newBridge) : nil
+        cloudSignIn = if let newBridge, active.service == .cloud {
+            CloudSignInModel(
+                service: newBridge,
+                fence: CloudSignInFence(
+                    instanceId: active.id,
+                    activationGeneration: activationGeneration
+                ),
+                fenceIsCurrent: { true }
+            )
+        } else {
+            nil
+        }
+        installCallbacks()
+        await launchRestore()
+        return true
+    }
+
     func openConversation(hostId: String, session: SessionSummary) {
         bridge?.closeConversation()
-        bridge?.dataDirectory = activeInstance?.dataDirectory ?? dataDirectory
+        bridge?.dataDirectory = AppStorageLocations.shellPreferencesDirectory(
+            for: activeInstance,
+            rootDirectory: environment.dataDirectory,
+            fileManager: fileManager
+        )
         conversation = ActiveConversation(
             hostId: hostId,
             sessionId: session.sessionId,
@@ -335,6 +445,26 @@ extension AppRuntime {
         }
     }
 
+    func switchToService(_ option: AppServiceOption) async -> AppErrorCode? {
+        guard let config = environment.configuration else { return .configuration }
+        if option.kind == .createStaging {
+            do {
+                _ = try config.save(
+                    AppInstanceInput(
+                        id: option.id,
+                        service: .cloud,
+                        environment: .staging,
+                        dataDirectory: "instances/\(option.id)/data",
+                        standaloneCAPEM: nil
+                    )
+                )
+            } catch {
+                return error.appErrorCode
+            }
+        }
+        return await switchInstance(id: option.id)
+    }
+
     func switchInstance(id: String) async -> AppErrorCode? {
         guard !isSwitchingInstance,
               let config = environment.configuration,
@@ -362,7 +492,10 @@ extension AppRuntime {
             diagnostics = DiagnosticsModel(
                 bridge: newBridge,
                 appVersion: environment.appVersion,
-                stagingDirectory: target.dataDirectory.appendingPathComponent("diagnostics", isDirectory: true)
+                stagingDirectory: AppStorageLocations.diagnosticsStagingDirectory(
+                    in: environment.dataDirectory,
+                    instanceId: target.id
+                )
             )
             settings = SettingsModel(
                 bridge: newBridge,
@@ -410,7 +543,10 @@ extension AppRuntime {
         diagnostics = DiagnosticsModel(
             bridge: newBridge,
             appVersion: environment.appVersion,
-            stagingDirectory: dataDirectory.appendingPathComponent("diagnostics", isDirectory: true)
+            stagingDirectory: AppStorageLocations.diagnosticsStagingDirectory(
+                in: environment.dataDirectory,
+                instanceId: activeInstance?.id
+            )
         )
         accountSettings = AccountSettingsModel(bridge: newBridge)
         installCallbacks()
