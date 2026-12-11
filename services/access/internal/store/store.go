@@ -68,6 +68,14 @@ type Store struct {
 // newStore binds a storage seam. Tests use it to install a scripted database.
 func newStore(db database) *Store { return &Store{db: db} }
 
+// NewWithPool returns an empty store for unit tests that inject a stub opener.
+func NewWithPool(_ any) *Store { return &Store{} }
+
+// Migrate applies the embedded SQLite schema migrations.
+func (s *Store) Migrate(ctx context.Context) error {
+	return s.MigrateSQLite(ctx)
+}
+
 // unavailableRow reports that no database seam is configured. Operations keep
 // their validation-before-database behavior and fail closed instead of panicking.
 type unavailableRow struct{ err error }

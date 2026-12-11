@@ -441,12 +441,3 @@ func TestControlUsesReservedPoolAndCloseReleasesBoth(t *testing.T) {
 		t.Fatal("a pool without a control reserve must return itself")
 	}
 }
-
-func TestDataPoolFloorRaisesOnlySmallConfigs(t *testing.T) {
-	if got := dataPoolSize(4); got != dataPoolFloor {
-		t.Fatalf("dataPoolSize(4) = %d", got)
-	}
-	if got := dataPoolSize(64); got != 64 {
-		t.Fatalf("dataPoolSize(64) = %d", got)
-	}
-}

@@ -23,7 +23,6 @@ LEAVES = {
         ("acc02_host_auth_vectors", "observation_artifact", "proto_compat", "protocol"),
         ("node-dependencies", "noise-peer", "proto-peer"),
     ),
-    "storage": Leaf(("storage",), ("storage-tests",)),
     "transport": Leaf(
         (
             "relay_authorization",

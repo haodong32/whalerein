@@ -1,5 +1,3 @@
-//go:build integration
-
 package main
 
 import (
@@ -11,7 +9,6 @@ import (
 	"log/slog"
 	"net"
 	"net/http"
-	"net/url"
 
 	"strings"
 
@@ -203,7 +200,7 @@ func TestServeReturnsListenerFailure(t *testing.T) {
 
 // When cleanup receives a canceled context, the worker stops within the shutdown budget.
 func TestRunCleanupStopsPromptlyWhenContextIsCanceled(t *testing.T) {
-	s, _ := storetest.New(t)
+	s, _ := storetest.NewSQLite(t)
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
 	done := make(chan struct{})
@@ -221,7 +218,7 @@ func TestRunCleanupStopsPromptlyWhenContextIsCanceled(t *testing.T) {
 // When expired requests and pairing tokens exist, cleanup processes them and records cleanup
 // counts.
 func TestRunCleanupClearsExpiredDataAndLogsCleanupCounts(t *testing.T) {
-	s, _ := storetest.New(t)
+	s, _ := storetest.NewSQLite(t)
 	ctx := context.Background()
 	now := time.Now().UTC()
 	if _, err := s.EnsureHost(ctx, "h1"); err != nil {
@@ -265,7 +262,7 @@ func TestRunCleanupClearsExpiredDataAndLogsCleanupCounts(t *testing.T) {
 
 // When cleanup uses a closed store, it records the storage failure instead of silently succeeding.
 func TestRunCleanupLogsStoreFailures(t *testing.T) {
-	s, _ := storetest.New(t)
+	s, _ := storetest.NewSQLite(t)
 	s.Close()
 	var logs safeBuffer
 	logger := slog.New(slog.NewTextHandler(&logs, nil))
@@ -319,15 +316,7 @@ func TestRunServerRejectsInvalidStartupConfiguration(t *testing.T) {
 
 // When database migration fails, both migration-only and normal startup exit with failure.
 func TestMigrationFailureStopsServerStartup(t *testing.T) {
-	db := storetest.NewSchema(t)
-	parsed, err := url.Parse(db.DSN)
-	if err != nil {
-		t.Fatal(err)
-	}
-	query := parsed.Query()
-	query.Set("search_path", "missing_schema_for_test")
-	parsed.RawQuery = query.Encode()
-	path := writeConfig(t, configValues{publicPort: freePort(t), internalPort: freePort(t), databaseURL: parsed.String()})
+	path := writeConfig(t, configValues{publicPort: freePort(t), internalPort: freePort(t), databaseURL: t.TempDir()})
 	var stdout, stderr bytes.Buffer
 	if code := run(context.Background(), []string{"-config", path, "-migrate-only"}, &stdout, &stderr); code != 1 {
 		t.Fatalf("migrate-only failure code = %d stderr=%s", code, stderr.String())

@@ -3,11 +3,9 @@ package store
 import (
 	"context"
 	"errors"
-	"strings"
 	"testing"
 	"time"
 
-	"github.com/jackc/pgx/v5/pgxpool"
 	whalereinv1 "github.com/whalerein/whalerein/proto/v1/bindings/go"
 )
 
@@ -56,42 +54,4 @@ func TestStoreRejectsInvalidInputsBeforeDatabaseAccess(t *testing.T) {
 		t.Fatal("missing pool was accepted")
 	}
 	s.Close()
-}
-
-func TestInvalidDatabasePathDoesNotExposeCredentialsInError(t *testing.T) {
-	_, err := OpenPostgres(context.Background(), "postgres://fixture-user:fixture-password@%zz/fixture")
-	if err == nil {
-		t.Fatal("invalid database URL was accepted")
-	}
-	if user, password := strings.Contains(err.Error(), "fixture-user"), strings.Contains(err.Error(), "fixture-password"); user || password {
-		t.Fatalf("database error exposed credential fields: u:%t p:%t", user, password)
-	}
-}
-
-func TestStoreOwnsAndClosesItsSuppliedLazyPool(t *testing.T) {
-	cfg, err := pgxpool.ParseConfig("postgres://localhost:1/fixture?sslmode=disable")
-	if err != nil {
-		t.Fatal(err)
-	}
-	pool, err := pgxpool.NewWithConfig(context.Background(), cfg)
-	if err != nil {
-		t.Fatal(err)
-	}
-	s := NewWithPool(pool)
-	if s.Pool() != pool {
-		t.Fatal("store lost the supplied pool")
-	}
-	s.Close()
-	if _, err := pool.Acquire(context.Background()); err == nil {
-		t.Fatal("closed store left its pool usable")
-	}
-}
-
-func TestOpenCancelledContextDoesNotLeaveUsablePool(t *testing.T) {
-	ctx, cancel := context.WithCancel(context.Background())
-	cancel()
-	value, err := OpenPostgres(ctx, "postgres://localhost:1/fixture?sslmode=disable")
-	if value != nil || !errors.Is(err, context.Canceled) {
-		t.Fatalf("cancelled open returned store or wrong error: %v", err)
-	}
 }

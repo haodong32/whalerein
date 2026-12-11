@@ -2,7 +2,6 @@
 FROM rust:1.100.0-slim-trixie@sha256:e9d95b74296f7126a83ae3d041aeaba1ff4c478f13abc5cc034fcf7c131c3d4a AS rust
 FROM golang:1.27.4-trixie@sha256:b54b2639de8c1bfe538ec5ffc45f29b1932235ac5f6d63c059853646677112d9 AS go
 FROM node:26.13.1-trixie-slim@sha256:e6bedef217677b276c591795e169840edd9096dbf13f29df8ef8d1856b8820bc AS node
-FROM postgres:18.7-trixie@sha256:9f4fd4aa918f52ae3d6f3b687f1de90d8f867cd4d520021545a9a50c120eae3b AS postgres
 FROM python:3.15.2-slim-trixie@sha256:65a65fc7b30b06cb6df4930fd4650697cb23f4c2698ab81fc87e4b031bc36928 AS python
 
 # Build the pinned broker and install its matching headers for the product plug-in.
@@ -92,12 +91,9 @@ ENV PATH=/usr/local/go/bin:$PATH PYTHONPATH=/workspace/tools/repo/src WHALEREIN_
     GOMODCACHE=/opt/whalerein-go/pkg/mod GOCACHE=/tmp/go-build
 WORKDIR /workspace
 
-FROM postgres AS services
+FROM vectors AS services
 USER root
-COPY --from=vectors /usr/local /usr/local
-COPY --from=vectors /opt/whalerein-node /opt/whalerein-node
-COPY --from=vectors /opt/whalerein-go /opt/whalerein-go
-ENV DEBIAN_FRONTEND=noninteractive PATH=/usr/local/go/bin:/usr/local/bin:/usr/lib/postgresql/18/bin:$PATH \
+ENV DEBIAN_FRONTEND=noninteractive PATH=/usr/local/go/bin:/usr/local/bin:$PATH \
     LD_LIBRARY_PATH=/usr/local/lib WHALEREIN_INTEGRATION_CONTAINER=1 \
     PYTHONPATH=/workspace/tools/repo/src PYTHONDONTWRITEBYTECODE=1 \
     GOMODCACHE=/opt/whalerein-go/pkg/mod GOCACHE=/tmp/go-build

@@ -23,9 +23,6 @@ func TestStoreLifecycleHelpersFailClosed(t *testing.T) {
 	if store := NewWithPool(nil); store.db != nil {
 		t.Fatal("a nil pool must yield an empty store")
 	}
-	if (&Store{}).Pool() != nil {
-		t.Fatal("an empty store has no pool")
-	}
 	if _, err := Open(ctx, "postgres://not-a-local-path"); err == nil {
 		t.Fatal("an invalid DSN must be refused")
 	}

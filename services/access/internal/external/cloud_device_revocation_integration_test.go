@@ -1,13 +1,14 @@
-//go:build integration
-
 package external_test
 
 import (
 	"bytes"
 	"context"
+	"database/sql"
 	"errors"
 	"testing"
 	"time"
+
+	_ "modernc.org/sqlite"
 
 	"github.com/whalerein/whalerein/services/access/internal/external"
 	"github.com/whalerein/whalerein/services/access/internal/store"
@@ -17,18 +18,17 @@ import (
 // lostAckEnforcer applies the durable grant revocation, then reports the
 // regional acknowledgement as lost. A retry finds the grant already enforced.
 type lostAckEnforcer struct {
-	data      *store.Store
-	loseAck   bool
-	calls     int
-	effective int
+	data       *store.Store
+	sqlitePath string
+	loseAck    bool
+	calls      int
+	effective  int
 }
 
 func (e *lostAckEnforcer) EnforceRevocationScope(ctx context.Context, scope store.RevocationScope) (store.EnforcementReceipt, error) {
 	e.calls++
 	for _, grant := range scope.Grants {
-		var revoked bool
-		err := e.data.Pool().QueryRow(ctx, `SELECT COALESCE(revoked_at IS NOT NULL,true)
-			FROM grants WHERE host_id=$1 AND device_id=$2`, grant.HostID, grant.DeviceID).Scan(&revoked)
+		revoked, err := grantRevoked(ctx, e.sqlitePath, grant.HostID, grant.DeviceID)
 		if err != nil {
 			return store.EnforcementReceipt{Scope: scope}, err
 		}
@@ -74,7 +74,7 @@ func enrollIntegrationHost(t *testing.T, data *store.Store, workspace, hostID, r
 // revocation once and never revokes the sibling Host grant.
 func TestCloudDeviceRevocationRetryAfterLostAcknowledgementIsIdempotent(t *testing.T) {
 	ctx := context.Background()
-	data, _ := storetest.New(t)
+	data, db := storetest.NewSQLite(t)
 	now := time.Now().UTC()
 	const workspace, device = "workspace", "device"
 	enrollIntegrationHost(t, data, workspace, "host-a", "1", "enroll-a", now)
@@ -85,7 +85,7 @@ func TestCloudDeviceRevocationRetryAfterLostAcknowledgementIsIdempotent(t *testi
 		}
 	}
 
-	enforcer := &lostAckEnforcer{data: data, loseAck: true}
+	enforcer := &lostAckEnforcer{data: data, sqlitePath: db.SQLitePath, loseAck: true}
 	deps := externalDependencies(external.Trust{}, data, "")
 	deps.DeviceGrants, deps.DeviceEnforcer = data, enforcer
 	service, err := external.New(deps)
@@ -101,7 +101,7 @@ func TestCloudDeviceRevocationRetryAfterLostAcknowledgementIsIdempotent(t *testi
 	if state, err := data.CloudDeviceGrantStatus(ctx, workspace, "host-a", device); err != nil || state != "pending" {
 		t.Fatalf("pending status = %q, err=%v", state, err)
 	}
-	if revoked, err := grantRevoked(ctx, data, "host-b", device); err != nil || revoked {
+	if revoked, err := grantRevoked(ctx, db.SQLitePath, "host-b", device); err != nil || revoked {
 		t.Fatalf("sibling grant was revoked by the first attempt: %v, %v", revoked, err)
 	}
 
@@ -116,17 +116,22 @@ func TestCloudDeviceRevocationRetryAfterLostAcknowledgementIsIdempotent(t *testi
 	if state, err := data.CloudDeviceGrantStatus(ctx, workspace, "host-a", device); err != nil || state != "revoked" {
 		t.Fatalf("enforced status = %q, err=%v", state, err)
 	}
-	if revoked, err := grantRevoked(ctx, data, "host-a", device); err != nil || !revoked {
+	if revoked, err := grantRevoked(ctx, db.SQLitePath, "host-a", device); err != nil || !revoked {
 		t.Fatalf("target grant not revoked: %v, %v", revoked, err)
 	}
-	if revoked, err := grantRevoked(ctx, data, "host-b", device); err != nil || revoked {
+	if revoked, err := grantRevoked(ctx, db.SQLitePath, "host-b", device); err != nil || revoked {
 		t.Fatalf("sibling grant did not survive the retry: %v, %v", revoked, err)
 	}
 }
 
-func grantRevoked(ctx context.Context, data *store.Store, hostID, deviceID string) (bool, error) {
+func grantRevoked(ctx context.Context, sqlitePath, hostID, deviceID string) (bool, error) {
+	conn, err := sql.Open("sqlite", "file:"+sqlitePath+"?mode=ro")
+	if err != nil {
+		return false, err
+	}
+	defer conn.Close()
 	var revoked bool
-	err := data.Pool().QueryRow(ctx, `SELECT COALESCE(revoked_at IS NOT NULL,true)
-		FROM grants WHERE host_id=$1 AND device_id=$2`, hostID, deviceID).Scan(&revoked)
+	err = conn.QueryRowContext(ctx, `SELECT COALESCE(revoked_at IS NOT NULL, 1)
+		FROM grants WHERE host_id = ? AND device_id = ?`, hostID, deviceID).Scan(&revoked)
 	return revoked, err
 }

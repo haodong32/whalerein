@@ -471,15 +471,6 @@ def _expected_paths(artifacts):
         "server-tests": [".verification/bin/server-tests"],
         "dsh-host": ["target/debug/examples/relay_host"],
         "identity-host": ["target/debug/examples/identity_transport"],
-        "storage-tests": [
-            path
-            for package in ("store", "store-support", "server", "external")
-            for path in (
-                f".verification/bin/{package}-tests",
-                f"tests/integration/fixtures/{package}-cases.txt",
-                f"tests/integration/fixtures/{package}-descriptions.json",
-            )
-        ],
     }
     return {path for artifact in artifacts for path in paths[artifact]}
 
@@ -489,7 +480,7 @@ def prepare(context, runner, requirements, *, native=False):
     source = context.sources["public"]
     worktree = context.invocation.sources[0].root
     artifacts = tuple(artifact for artifact in requirements if artifact != "node-dependencies")
-    needs_services = "access" in artifacts or "storage-tests" in artifacts
+    needs_services = "access" in artifacts
     runtime = "services" if needs_services else "vectors"
     if native:
         runtime = "native"

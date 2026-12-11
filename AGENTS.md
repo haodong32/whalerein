@@ -5,7 +5,7 @@
 - **Core owns all client business logic.** State machines, policies, protocol rules, and persistence live in `crates/core` (`app_state` + `ffi`). Platform apps (`apps/ios`, `apps/android`, `apps/cli`) are thin UI/OS adapter shells: render `StoreSnapshot`, apply `LiveDelta`, dispatch `AppAction`, and integrate native OS capabilities (navigation, Keychain/Keystore, system OAuth/share sheets, logging).
 - **Keep Core self-contained Rust.** Inject only `SecretStore` and an optional `DiagnosticSink`. Keep `app_state` free of shell dependencies and keep CLI `whalerein app --json` projections identical to mobile.
 - **DSH owns sessions.** Access DSH APIs only through the plugin adapter (`host/plugins/dsh-app-server/`).
-- **Access stays node-local SQLite.** Keep PostgreSQL migration fixtures independent; review new infrastructure before adding it.
+- **Access stays node-local SQLite.** Review new infrastructure before adding it.
 - **Protect secrets and user content.** Keep credentials, message contents, tool parameters, private keys, and pairing tokens out of logs, tests, and commits.
 - **English for code, comments, and developer docs.** Use `WhaleRein` for display names and `whalerein` for packages, paths, and keys.
 - **Claim only verified behavior.** Skip OS-incompatible tests with an explicit platform gate (`cfg`, build tags, `t.Skip`, `pytest.mark.skipif`); never emulate or treat a skip as evidence.
