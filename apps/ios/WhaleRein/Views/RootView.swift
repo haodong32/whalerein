@@ -108,10 +108,6 @@ struct RootView: View {
         .alert(Text(DeveloperText.fixtureError), isPresented: Bindable(runtime).scenarioTransitionFailed) {
             Button(L10n.commonDone.key, role: .cancel) { }
         }
-        .alert(Text(DeveloperText.cleanupError), isPresented: Bindable(runtime).fixtureCleanupFailed) {
-            Button(L10n.commonDone.key, role: .cancel) { }
-        }
-        .modifier(FixtureRestorationNotice(runtime: runtime))
         #endif
     }
 

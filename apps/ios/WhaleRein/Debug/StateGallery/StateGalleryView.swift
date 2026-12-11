@@ -11,7 +11,7 @@ struct StateGalleryView: View {
         NavigationStack {
             StateGalleryContent(
                 currentScenario: runtime.environment.scenario.id,
-                isApplying: runtime.isTransitioning
+                isApplying: false
             ) { scenario in
                 Task {
                     if await runtime.apply(scenario) {

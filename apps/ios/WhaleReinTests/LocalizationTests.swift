@@ -31,8 +31,7 @@ struct LocalizationTests {
             "section", "title", "fixture", "exitFixture", "environment", "configurationUnavailable",
             "information", "fixtureError", "switchEnvironment", "fixtureData", "resetFixture",
             "resetFixtureConfirm", "build", "currentScenario", "galleryTitle", "searchScenarios",
-            "opensScenario", "stagingBuild", "continueApp", "retryStartup", "startupLoading", "restoringLive",
-            "cleanupError"
+            "opensScenario", "stagingBuild", "continueApp", "retryStartup", "startupLoading"
         ]
         for language in ["en", "zh-Hans"] {
             let localized = try #require(bundle(for: language))

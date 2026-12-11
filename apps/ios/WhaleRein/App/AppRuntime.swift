@@ -55,7 +55,6 @@ final class AppRuntime {
     var reasoningVisible: Bool = false
 
     var activationGeneration: UInt64 = 0
-    var isTransitioning = false
     var isSwitchingInstance = false
     var launchInterval: OSSignpostIntervalState?
     private let fileManager: FileManager
@@ -64,12 +63,7 @@ final class AppRuntime {
     var scenePhase: AppScenePhase = .active
 
     #if DEBUG
-    enum RestorationNotice: Equatable { case hostUnavailable, sessionUnavailable }
-    private(set) var restorationNotice: RestorationNotice?
-    var showsRestorationNotice = false
-    private(set) var isRestoringLive = false
     var scenarioTransitionFailed = false
-    var fixtureCleanupFailed = false
     var hidesDeveloperStatus = false
     #endif
 

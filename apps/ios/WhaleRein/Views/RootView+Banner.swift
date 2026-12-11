@@ -57,16 +57,10 @@ extension RootView {
                 if runtime.environment.usesFixtures {
                     Text(DeveloperText.fixture)
                         .accessibilityIdentifier("developer.fixture")
-                    if runtime.isRestoringLive {
-                        ProgressView().controlSize(.small)
-                        Text(DeveloperText.restoringLive)
-                    } else {
-                        Button(DeveloperText.exitFixture) {
-                            Task { await runtime.exitFixture() }
-                        }
-                        .disabled(runtime.isTransitioning)
-                        .accessibilityIdentifier("developer.exitFixture")
+                    Button(DeveloperText.exitFixture) {
+                        Task { await runtime.exitFixture() }
                     }
+                    .accessibilityIdentifier("developer.exitFixture")
                 }
                 if !app.isPaired || app.conversation == nil {
                     Button {

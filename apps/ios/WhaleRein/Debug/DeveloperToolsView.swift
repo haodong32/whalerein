@@ -1,22 +1,6 @@
 #if DEBUG
 import SwiftUI
 
-struct FixtureRestorationNotice: ViewModifier {
-    let runtime: AppRuntime
-
-    func body(content: Content) -> some View {
-        content.alert(Text(DeveloperText.restorationChanged), isPresented: Bindable(runtime).showsRestorationNotice) {
-            Button(L10n.commonDone.key, role: .cancel) { }
-        } message: {
-            switch runtime.restorationNotice {
-            case .hostUnavailable: Text(DeveloperText.previousHostUnavailable)
-            case .sessionUnavailable: Text(DeveloperText.previousSessionUnavailable)
-            case nil: EmptyView()
-            }
-        }
-    }
-}
-
 struct DeveloperToolsView: View {
     @Environment(\.dismiss) private var dismiss
     let runtime: AppRuntime
@@ -51,7 +35,6 @@ struct DeveloperToolsView: View {
                     } label: {
                         Label("State Gallery", systemImage: "square.grid.2x2")
                     }
-                    .disabled(runtime.isTransitioning)
                     .accessibilityIdentifier("developer.gallery")
                     Button {
                         showsDiagnostics = true
@@ -64,7 +47,6 @@ struct DeveloperToolsView: View {
                         Button(DeveloperText.resetFixture, role: .destructive) {
                             confirmsReset = true
                         }
-                        .disabled(runtime.isTransitioning)
                         .accessibilityIdentifier("developer.resetFixture")
                     }
                 }
@@ -118,30 +100,21 @@ struct DeveloperEnvironmentSection: View {
         Section(DeveloperText.environment) {
             if runtime.environment.usesFixtures {
                 Text(DeveloperText.fixture)
-                if runtime.isRestoringLive {
-                    ProgressView(DeveloperText.restoringLive)
-                }
                 Button(DeveloperText.exitFixture) {
                     Task { await runtime.exitFixture() }
                 }
-                .disabled(runtime.isTransitioning)
                 .accessibilityIdentifier("developer.tools.exitFixture")
                 Button(DeveloperText.switchEnvironment) {
                     Task { await runtime.exitFixture(openDeveloperTools: reopenAfterExit) }
                 }
-                .disabled(runtime.isTransitioning)
                 .accessibilityIdentifier("developer.tools.switchEnvironment")
             } else if serviceSelection.configuration != nil {
                 ServiceSelectionView(showsDeveloperOptions: true, context: serviceSelection)
-                    .disabled(runtime.isTransitioning)
-                if runtime.isTransitioning { ProgressView() }
             } else {
                 Text(DeveloperText.configurationUnavailable).foregroundStyle(.secondary)
                 Button(L10n.commonRetry.key) {
                     Task { await runtime.retryLaunch() }
                 }
-                .disabled(runtime.isTransitioning)
-                if runtime.isTransitioning { ProgressView() }
                 if configurationRetryFailed {
                     Text(DeveloperText.configurationUnavailable).foregroundStyle(.red)
                 }

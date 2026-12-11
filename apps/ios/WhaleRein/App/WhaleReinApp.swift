@@ -51,17 +51,12 @@ struct WhaleReinApp: App {
             }
             .onOpenURL { url in
                 pendingURLs.append(url)
-                if let runtime, !runtime.environment.usesFixtures, !runtime.isTransitioning {
+                if let runtime, !runtime.environment.usesFixtures {
                     Task { await deliverPendingURLs(to: runtime) }
                 }
             }
             .onChange(of: runtime?.environment.usesFixtures) { _, usesFixtures in
-                if usesFixtures == false, let runtime, !runtime.isTransitioning {
-                    Task { await deliverPendingURLs(to: runtime) }
-                }
-            }
-            .onChange(of: runtime?.isTransitioning) { _, transitioning in
-                if transitioning == false, let runtime, !runtime.environment.usesFixtures {
+                if usesFixtures == false, let runtime {
                     Task { await deliverPendingURLs(to: runtime) }
                 }
             }
@@ -118,7 +113,7 @@ struct WhaleReinApp: App {
         let urls = pendingURLs
         pendingURLs.removeAll()
         for (index, url) in urls.enumerated() {
-            guard self.runtime === runtime, !runtime.environment.usesFixtures, !runtime.isTransitioning else {
+            guard self.runtime === runtime, !runtime.environment.usesFixtures else {
                 pendingURLs.insert(contentsOf: urls[index...], at: 0)
                 return
             }
