@@ -70,24 +70,37 @@ COPY tests/integration/native/package.json tests/integration/native/package-lock
 RUN --mount=type=cache,id=whalerein-native-npm,target=/root/.npm,sharing=locked \
     npm ci --ignore-scripts --no-audit --no-fund
 
+# Pre-populate Go module cache so offline vector/service test containers can run `go test`.
+FROM go AS go-dependencies
+WORKDIR /src
+COPY go.mod go.sum ./
+RUN --mount=type=cache,id=whalerein-integration-gomod,target=/cache/gomod,sharing=locked \
+    GOMODCACHE=/cache/gomod go mod download && \
+    mkdir -p /opt/whalerein-go/pkg && \
+    cp -a /cache/gomod /opt/whalerein-go/pkg/mod
+
 FROM python AS vectors
 COPY --from=go /usr/local/go /usr/local/go
+COPY --from=go-dependencies /opt/whalerein-go /opt/whalerein-go
 COPY --from=rust-tools /usr/local/bin/protoc /usr/local/bin/protoc
 COPY --from=rust-tools /usr/local/include/google /usr/local/include/google
 COPY --from=node /usr/local/bin/node /usr/local/bin/node
 COPY --from=node-dependencies /opt/whalerein-node /opt/whalerein-node
 RUN apt-get update && apt-get install -y --no-install-recommends libatomic1 && rm -rf /var/lib/apt/lists/*
 RUN python3 -m pip install --no-cache-dir pytest==9.2.0
-ENV PATH=/usr/local/go/bin:$PATH PYTHONPATH=/workspace/tools/repo/src WHALEREIN_INTEGRATION_CONTAINER=1 PYTHONDONTWRITEBYTECODE=1
+ENV PATH=/usr/local/go/bin:$PATH PYTHONPATH=/workspace/tools/repo/src WHALEREIN_INTEGRATION_CONTAINER=1 PYTHONDONTWRITEBYTECODE=1 \
+    GOMODCACHE=/opt/whalerein-go/pkg/mod GOCACHE=/tmp/go-build
 WORKDIR /workspace
 
 FROM postgres AS services
 USER root
 COPY --from=vectors /usr/local /usr/local
 COPY --from=vectors /opt/whalerein-node /opt/whalerein-node
-ENV DEBIAN_FRONTEND=noninteractive PATH=/usr/local/bin:/usr/lib/postgresql/18/bin:$PATH \
+COPY --from=vectors /opt/whalerein-go /opt/whalerein-go
+ENV DEBIAN_FRONTEND=noninteractive PATH=/usr/local/go/bin:/usr/local/bin:/usr/lib/postgresql/18/bin:$PATH \
     LD_LIBRARY_PATH=/usr/local/lib WHALEREIN_INTEGRATION_CONTAINER=1 \
-    PYTHONPATH=/workspace/tools/repo/src PYTHONDONTWRITEBYTECODE=1
+    PYTHONPATH=/workspace/tools/repo/src PYTHONDONTWRITEBYTECODE=1 \
+    GOMODCACHE=/opt/whalerein-go/pkg/mod GOCACHE=/tmp/go-build
 RUN apt-get update && apt-get install -y --no-install-recommends \
     openssl libcjson1 libssl3t64 libnuma1 liburing2 libdbus-1-3 libatomic1 \
     dbus-daemon dbus-bin gnome-keyring libsecret-tools iproute2 && rm -rf /var/lib/apt/lists/*

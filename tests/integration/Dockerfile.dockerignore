@@ -10,3 +10,5 @@
 !pnpm-lock.yaml
 !apps/desktop/ui/package.json
 !ui/package.json
+!go.mod
+!go.sum
