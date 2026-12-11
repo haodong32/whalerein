@@ -12,7 +12,6 @@ final class PairingModel {
     typealias Phase = PairingPhase
 
     var invitationText: String = ""
-    /// One business state; the legacy names below are read-only projections.
     private(set) var state = PairingState()
 
     var phase: Phase { state.phase }

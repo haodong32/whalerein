@@ -72,8 +72,6 @@ final class SettingsModel {
         case revoke
     }
 
-    /// One business state for the screen. The legacy property names below are
-    /// read-only projections kept while the view migrates to `state`.
     private(set) var state = SettingsState()
 
     var isBusy: Bool { state.isBusy }

@@ -62,7 +62,6 @@ final class CloudSignInModel {
     /// Called after a local sign-out or a confirmed remote revocation.
     var onSignedOut: (() -> Void)?
 
-    /// One business state. The legacy names below are read-only projections.
     private(set) var state = CloudState()
 
     var phase: CloudSignInPhase { state.phase }

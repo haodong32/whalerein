@@ -19,14 +19,6 @@ struct DiagnosticsShareFile: Identifiable, Hashable {
 @MainActor
 @Observable
 final class DiagnosticsModel {
-    enum LoadState: Equatable {
-        case idle
-        case loading
-        case loaded
-        case failed(AppErrorCode)
-    }
-
-    /// One state value for the screen; the legacy names below project from it.
     private(set) var state = DiagnosticsState()
 
     /// The exact immutable capture. Every summary row parses `capture.text`,
@@ -36,15 +28,6 @@ final class DiagnosticsModel {
     private(set) var summary = DiagnosticsSummary.empty
     /// Local-only decoration keyed by the capture's anonymous label.
     private(set) var localHosts: [String: DiagnosticsLocalHost] = [:]
-
-    var loadState: LoadState {
-        switch state.load {
-        case .idle: .idle
-        case .loading: .loading
-        case .loaded: .loaded
-        case .failed(let code): .failed(code)
-        }
-    }
 
     var errorKey: L10nKey? {
         (state.loadError ?? state.shareError).map { L10nKey.errorKey(for: $0) }
@@ -100,14 +83,14 @@ final class DiagnosticsModel {
     /// Initial load. An existing capture is kept until the user refreshes, so a
     /// reappearing sheet does not silently replace the inspected document.
     func load() async {
-        guard loadState == .idle else { return }
+        guard state.load == .idle else { return }
         await captureNow(refresh: false)
     }
 
     /// Explicit refresh: always produces a new capture. The previous document
     /// and any prepared share file are discarded first.
     func refresh() async {
-        guard loadState != .loading else { return }
+        guard state.load != .loading else { return }
         await captureNow(refresh: true)
     }
 

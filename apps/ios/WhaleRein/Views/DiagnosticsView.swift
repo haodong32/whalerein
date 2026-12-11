@@ -15,7 +15,7 @@ struct DiagnosticsView: View {
     var body: some View {
         NavigationStack {
             Group {
-                switch model.loadState {
+                switch model.state.load {
                 case .idle, .loading:
                     loading
                 case .failed:
@@ -39,7 +39,7 @@ struct DiagnosticsView: View {
                     } label: {
                         Label(L10n.diagnosticsRefresh.key, systemImage: "arrow.clockwise")
                     }
-                    .disabled(model.loadState == .loading)
+                    .disabled(model.state.load == .loading)
                     .accessibilityIdentifier("diagnostics.refresh")
                 }
                 ToolbarItem(placement: .primaryAction) {

@@ -50,25 +50,15 @@ struct AccountSessionRevocation: Equatable, Sendable {
 @MainActor
 @Observable
 final class AccountSettingsModel {
-    enum LoadState: Equatable {
-        case idle
-        case loading
-        case loaded
-        case failed(AppErrorCode)
-    }
-
-    /// One business state; the legacy names below are read-only projections.
     private(set) var state = AccountState()
 
     private(set) var hosts: [HostRow] = []
 
     var status: InstanceStatus? { state.status.value }
-    var statusState: LoadState { Self.legacy(state.status) }
     var statusError: AppErrorCode? { state.status.error }
     var defaultHostId: String? { state.defaultHostId }
     var defaultHostError: AppErrorCode? { state.defaultHostError }
     var sessions: [AccountAppSession] { state.sessions.value ?? [] }
-    var sessionsState: LoadState { Self.legacy(state.sessions) }
     var sessionsError: AppErrorCode? { state.sessions.error }
     var revokingScope: AccountSessionScope? {
         if case .revoking(let scope) = state.revocation { return scope }
@@ -79,15 +69,6 @@ final class AccountSettingsModel {
         return nil
     }
     var statusKey: L10nKey? { state.statusKey }
-
-    private static func legacy<Value: Equatable & Sendable>(_ load: Load<Value>) -> LoadState {
-        switch load {
-        case .idle: .idle
-        case .loading: .loading
-        case .loaded: .loaded
-        case .failed(let code): .failed(code)
-        }
-    }
 
     private let bridge: AppStateBridge?
     private let statusService: (any InstanceStatusService)?

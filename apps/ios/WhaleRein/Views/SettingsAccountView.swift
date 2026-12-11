@@ -77,7 +77,7 @@ struct SettingsAccountView: View {
             }
         }
         .task {
-            if account?.statusState == .idle {
+            if account?.state.status == .idle {
                 await account?.load()
             }
         }
