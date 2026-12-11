@@ -49,20 +49,20 @@ so illegal combinations cannot be constructed. There is no second
 DomainState/ScreenState layer: Core is authoritative and the screens are 1:1, so
 a second layer would add reconciliation without a consumer.
 
-Cross-platform business state lives in `crates/core/src/app_state`. The bridge applies
-controller snapshots and deltas, and `ConversationViewState` keeps only the
-SwiftUI-facing projection plus small local view transitions that perform no IO
-and read no clock.
+Cross-platform business state lives in `crates/core/src/app_state`.
+`AppStateBridge` applies controller snapshots and deltas directly to
+`@Observable` properties, and SwiftUI views render those projections without a
+parallel Swift state machine.
 
 ## Feature shape
 
 ```
-Bridge/Conversation/
-  ConversationViewState.swift   one SwiftUI-facing state value
-  ConversationValues.swift      supporting value types
-  ConversationModel.swift       intents + snapshot projection
+Bridge/
+  AppStateBridge.swift          MobileAppController snapshots/deltas -> @Observable
+  AppStateBridge+Conversation.swift  conversation actions & timeline projection
+  AppStateBridge+Sessions.swift session list, grouping & management actions
 Views/
-  ConversationView.swift        renders model state only
+  ConversationView.swift        renders AppStateBridge snapshot state only
 ```
 
 File budgets: `*View.swift` ≤ 300 lines, `*Model.swift` ≤ 500 lines.
@@ -213,14 +213,11 @@ python3 apps/ios/scripts/architecture_gate.py --thin-shell --report
 The same Rust scenarios back iOS Debug, previews, UI tests and
 `whalerein app --scenario`, so a screen can be reproduced without a simulator.
 
-The live service exposes a shared `AppStateBridge`; opening a conversation
+`AppRuntime` owns a shared `AppStateBridge`; opening a conversation
 dispatches `OpenConversation`, which owns Core's single conversation
 observation. `WhaleRein/Bridge/AppStateBridge.swift` is the typed seam: it
-subscribes to
-`MobileAppController`, stores the immutable store snapshots, applies
-`LiveDelta` values for the streaming reply, and dispatches `AppAction` values.
-The generated Swift for `WhaleReinAppState.swift` is compiled into the
-`WhaleReinMobile` framework target together with `WhaleReinMobile.swift`, so the
-controller and its snapshots share one Swift module. The second static
-framework (`WhaleReinAppState.xcframework`) only supplies the C module for that
-generated file.
+subscribes to `MobileAppController`, stores the immutable store snapshots,
+applies `LiveDelta` values for the streaming reply, and dispatches `AppAction`
+values. The generated `WhaleReinMobile.swift` and `WhaleReinMobile.xcframework`
+(built directly from `crates/core` with `--features ffi`) provide the single
+`WhaleReinMobile` Swift module.

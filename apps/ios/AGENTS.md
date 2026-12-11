@@ -8,29 +8,21 @@ Architecture and rationale: [docs/architecture/ios.md](../../docs/architecture/i
 ## Layers
 
 ```
-App/          WhaleReinApp, AppEnvironment, AppRuntime, AppRouter
-Bridge/       AppStateBridge: AppController snapshots/deltas -> @Observable, AppAction intents.
-              Also hosts the shell layer: AppShellModel/AppSceneLifecycle (Bridge/Shell/),
-              the app-state service adapters (LiveSessionService*), the snapshot projections
-              (SessionListModel, PendingQueueModel, ConversationProjection) and the
-              platform screen state (Settings/Pairing/Cloud/Account/Diagnostics,
-              AttachmentTransferModel, HostConnectivityModel, OperationRecoveryModel).
-              Conversation projections live in Bridge/Conversation/, and the
-              remaining view value types in Bridge/ViewValues/ are being replaced
-              by FFI types with view extensions.
-Features/     one vertical slice per screen: State, Model, View, transitions table
-Domain/       protocols, FeatureSet, shared values, DTOs, errors
-Platform/     Core/UniFFI adapters, secret stores, storage locations, logging
-DesignSystem/ stateless view primitives
-Debug/        Scenario catalog, State gallery (compiled only in Debug)
-Fixtures/     deterministic services driven by a Scenario
+App/          WhaleReinApp, AppEnvironment, AppRuntime, AppRouter, AppConfiguration, PreferencesStore
+Bridge/       AppStateBridge (+Conversation, +Sessions, +Pairing, +Services):
+              MobileAppController snapshots/deltas -> @Observable, AppAction intents.
+Presentation/ Platform sheet/screen models (CloudSignIn, AccountSettings, Diagnostics, Pairing, Settings),
+              MarkdownParser, L10n, AdaptiveLayout.
+Views/        SwiftUI views rendering AppStateBridge snapshots and Presentation models only.
+Domain/       lightweight client value types, UniFFI Identifiable extensions, secret stores, storage paths.
+Platform/     AppLog, AppLogStore, CoreDiagnosticBridge, AppSignposts.
+DesignSystem/ stateless view primitives.
+Debug/        ScenarioCatalog (backed by Rust scenarios), DeveloperToolsView, StateGalleryView (#if DEBUG).
+Fixtures/     ScenarioBuilder preview helper (#if DEBUG).
 ```
 
-- App shell may import Features, Domain and Platform.
-- A feature may import Domain, DesignSystem and its own files only.
-- A feature must not import another feature's Model, View or State.
-- A view must not reference a service protocol, call a service or use `as?`.
-- `as? any Service` is allowed only while `FeatureSet` is built.
+- App shell may import Bridge, Presentation, Views, Domain and Platform.
+- Views must not reference a service protocol, call a service directly or use `as?`.
 
 ## Six invariants
 

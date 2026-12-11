@@ -31,7 +31,7 @@ Core enums; the versioned wire enums are converted at the protocol boundary.
 | `api` | Pairing, commands and the typed session-observation interface; one overall deadline. |
 | `app_state` | Cross-platform client state machine and policy on top of `api`, exported as `whalerein_core::app_state`. |
 | `app_config` | The authoritative versioned client-configuration document: instance entries, relative-path anchoring, atomic commit order and CA staging. |
-| `ffi` | UniFFI export shell (`ffi` feature): `MobileAppController`, foreign `SecretStore`/`CoreDiagnosticSink`, the diagnostic dispatcher, `app_config_*` wrappers and `FfiError`. Holds no policy. |
+| `ffi` | Unified `WhaleReinMobile` UniFFI export shell (`ffi` feature): `MobileAppController`, foreign `SecretStore`/`CoreDiagnosticSink`, `app_config_*`, stateless policy/provenance exports, and `FfiError`. Holds no policy. |
 | `observation` | One private observation owner: profile lease, transport pump, independent Conversation and Questions reconciliation. |
 | `runtime` | Channels, connection state and reconnect policy. |
 | `security`, `pairing` | Persistent device identity, SIGMA-I handshakes and authenticated payloads. |

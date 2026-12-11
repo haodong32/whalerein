@@ -27,7 +27,7 @@ flowchart LR
 | Core | `crates/core/` | [Client protocol, cache, synchronization](architecture/core.md) |
 | App state | `crates/core/src/app_state/` | [Cross-platform state machine and policy](architecture/app-state.md) |
 | CLI | `apps/cli/` | [Arguments, dispatch, output](architecture/cli.md) |
-| Mobile | `apps/ios/`, `apps/android/`, `crates/mobile-bindings/` | [iOS guide](ios.md) |
+| Mobile | `apps/ios/`, `apps/android/`, `crates/core/src/ffi/` | [iOS guide](ios.md) |
 | Access | `services/access/` | [Authorization, persistence, relay](architecture/access.md) |
 | Benchmark observation | `contracts/latency/` | [Boundaries, outlets, joins](architecture/latency-observation.md) |
 

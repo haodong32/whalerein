@@ -16,9 +16,8 @@ operates existing sessions over the existing encrypted transport.
 
 | Layer | Path | Responsibility |
 | --- | --- | --- |
-| App | `apps/ios/` | SwiftUI screens, conversation presentation, composer, approvals, diagnostics, Keychain adapter, localization, accessibility, test plans. |
-| Binding | `crates/mobile-bindings/` | `whalerein-mobile` crate, UniFFI exports, synchronous Swift facade, event pump, XCFramework assembly. |
-| Core | `crates/core/` | Pairing, watch orchestration, encrypted cache and drafts, command delivery and recovery, redacted diagnostics. |
+| App | `apps/ios/` | SwiftUI screens, `AppStateBridge` thin shell, Keychain adapter, localization, accessibility, test plans. |
+| Core & FFI | `crates/core/` | Cross-platform `app_state` state machine/policy, pairing, watch orchestration, encrypted cache and drafts, redacted diagnostics, and the unified `WhaleReinMobile` UniFFI export shell (`--features ffi`). |
 
 Dependencies run from the app to the binding to Core. Swift owns rendering,
 scroll position, selection and focus, and forwards explicit actions. Core owns
@@ -58,12 +57,10 @@ Keychain `SecretStore`. The hook writes
 `apps/ios/Vendor/WhaleReinMobile.xcframework`, matching Swift bindings, and a
 recorded revision.
 
-The project compiles the generated `WhaleReinMobile.swift` and
-`WhaleReinAppState.swift` into a dedicated `WhaleReinMobile` framework target
-and links both XCFrameworks there; the app and test targets import the resulting
-`WhaleReinMobile` module. The generated binding defines `HostSummary` and
-`DeliveryChoice`, so a separate module keeps them from colliding with the app's
-domain models. The generated project and bindings stay untracked.
+The project compiles the generated `WhaleReinMobile.swift` into a dedicated
+`WhaleReinMobile` framework target and links `WhaleReinMobile.xcframework`
+there; the app and test targets import the resulting `WhaleReinMobile` module.
+The generated project and bindings stay untracked.
 
 The deployment target is iOS 18.0. The project targets both iPhone and iPad
 (`TARGETED_DEVICE_FAMILY = "1,2"`) and enables Mac Catalyst for the app and test

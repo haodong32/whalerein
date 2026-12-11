@@ -91,16 +91,15 @@ local send and pending control/pairing journals, the cold-launch cache evidence
 and the last exact-message read; the shared controller lists and recovers them
 under their original identity without resubmitting.
 
-`crates/core/src/ffi` (compiled only with the `ffi` feature) is the whole
-UniFFI export shell. It owns `MobileAppController` (one constructor,
-`open`, plus the deterministic `scenario`/`fixture` paths), the foreign
-`SecretStore` and `CoreDiagnosticSink` interfaces with their bounded
-dispatchers, the `app_config_*` document operations and `FfiError`, which wraps
-`AppError` so the boundary has exactly one failure type. Nothing in that module
-decides behavior; it translates FFI values and keeps the runtime alive.
-`crates/mobile-bindings` keeps only the `WhaleReinMobile` UniFFI component
-(build provenance, the pinned Android redirect URI and three stateless policy
-wrappers) and re-exports the Core surface.
+`crates/core/src/ffi` (compiled only with the `ffi` feature) is the sole
+UniFFI export shell (`WhaleReinMobile`). It owns `MobileAppController` (one
+constructor, `open`, plus the deterministic `scenario`/`fixture` paths), the
+foreign `SecretStore` and `CoreDiagnosticSink` interfaces with their bounded
+dispatchers, the `app_config_*` document operations, `FfiError`, build
+provenance (`core_revision`), `android_redirect_uri`, and the three stateless
+policy wrappers (`delivery_modes`, `resolved_effort`, `resolved_effort_name`).
+Nothing in that module decides behavior; it translates FFI values and keeps the
+runtime alive.
 
 Every app domain crosses the boundary through `AppAction` and the snapshots
 above:
@@ -202,23 +201,22 @@ resolve a display value before a session exists:
 iOS `ModelEntry` uses them instead of re-deriving the rule; the architecture
 gate's session-management policy violations are gone.
 
-## UniFFI components
+## UniFFI component
 
 The exported records derive `uniffi::Record` / `uniffi::Enum` behind the `ffi`
-feature; the Core crate declares its own `WhaleReinAppState` component through
-its `ffi` feature, so both
-clients consume the Rust values directly with no hand-written mirror.
+feature; `crates/core` declares the single `WhaleReinMobile` UniFFI component
+at the crate root, so both mobile clients consume the Rust values directly with
+no hand-written mirror and no separate bindings crate.
 
-- **iOS**: `crates/mobile-bindings` re-exports the controller and types, and
-  `build-xcframework.sh` emits two static frameworks
-  (`WhaleReinMobileFFI`, `WhaleReinAppStateFFI`) plus `WhaleReinAppState.swift`.
-  Both generated Swift files compile into the `WhaleReinMobile` target, which is
-  why the exported type names avoid the legacy `*View` names.
-- **Android**: the same host library produces
-  `com.whalerein.android.corebridge.WhaleReinMobile` and
-  `uniffi.WhaleReinAppState.WhaleReinAppState`; generated Kotlin imports the
-  second package directly, and `:core-bridge` adds
-  `appstate/AppControllerBridge.kt` (StateFlow snapshot + SharedFlow deltas).
+- **iOS**: `crates/core/scripts/build-xcframework.sh` emits one static
+  XCFramework (`WhaleReinMobile.xcframework`, C module `WhaleReinMobileFFI`)
+  and one generated Swift source (`WhaleReinMobile.swift`), compiled into the
+  `WhaleReinMobile` target.
+- **Android**: `apps/android/core-bridge/build.gradle.kts` compiles
+  `whalerein-core` (`libwhalerein_core.so`) and generates one Kotlin package
+  (`com.whalerein.android.corebridge`) via `crates/core/uniffi.toml`;
+  `:core-bridge` adds `appstate/AppControllerBridge.kt` (StateFlow snapshot +
+  SharedFlow deltas).
 - **Tests**: `WhaleReinTests/AppStateBridgeTests` and
   `:core-bridge` `AppControllerBridgeTest` run the deterministic scenarios
   through the real native library.

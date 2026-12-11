@@ -82,10 +82,11 @@ has its own data directory, draft/cache state and Keychain service
 `com.whalerein.ios.staging.secrets.<instanceId>`). A failed switch returns an
 error and keeps the old runtime.
 
-Debug fixture scenarios use the deterministic `FixtureSessionService` with an
-in-memory app configuration. `-integration-fixtures` and a normal launch compose `LiveSessionService` from
-the active instance's materialized `config_path`. If Core cannot initialize,
-the app shows the localized unavailable state instead of crashing.
+Debug scenarios construct `AppStateBridge` from Core's built-in Rust scenarios
+(`MobileAppController.scenario(scenarioId:)`) with an in-memory app
+configuration. A normal launch constructs a live `AppStateBridge` from the
+active instance's materialized `config_path`. If Core cannot initialize, the
+app shows the localized unavailable state instead of crashing.
 
 A Cloud instance shows the official hosted sign-in as the primary welcome
 action and keeps self-hosted invitation pairing as the secondary path. Swift
