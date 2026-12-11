@@ -6,6 +6,10 @@ import {
 } from './session-values.js'
 
 const MAX_WATCHES_PER_CLIENT = 64
+// Watch is a notification stream, not a history transfer. Keep the opening
+// snapshot small enough for the Access MQTT packet path; clients load history
+// through the byte-bounded paged read.
+const WATCH_SNAPSHOT_BUDGET = 48 * 1024
 
 /**
  * Each subscription owns one native iterator and belongs to the client that
@@ -100,6 +104,11 @@ export function createSessionWatches(controller, previewTrace) {
         const firstSeq = snapshot.records?.[0]?.event?.seq ?? seq
         if (fromSeq !== undefined && (fromSeq > seq || (snapshot.hasMore && fromSeq < firstSeq - 1))) {
           gap('resume_unavailable')
+        }
+        if (Buffer.byteLength(JSON.stringify(snapshot)) > WATCH_SNAPSHOT_BUDGET) {
+          // The cursor and live position still establish the watch; history is
+          // fetched through the bounded page path instead of a large notify.
+          snapshot = { ...snapshot, records: [], hasMore: true }
         }
         if (Buffer.byteLength(JSON.stringify(snapshot)) > PAGE_BUDGET) {
           gap('snapshot_too_large')
