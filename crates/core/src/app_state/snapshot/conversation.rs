@@ -1,0 +1,449 @@
+//! Conversation timeline, live preview, queue, approvals, and questions snapshot types.
+
+use serde::{Deserialize, Serialize};
+
+use super::{AppDeliveryChoice, LoadStatus, SessionRef};
+use crate::app_state::error::AppError;
+
+// ---------------------------------------------------------------------------
+// Conversation
+// ---------------------------------------------------------------------------
+
+/// Author role of one timeline item.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+#[cfg_attr(feature = "ffi", derive(uniffi::Enum))]
+pub enum ItemRole {
+    User,
+    Assistant,
+    Tool,
+    Notice,
+    System,
+}
+
+/// Settlement state of one timeline item.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+#[cfg_attr(feature = "ffi", derive(uniffi::Enum))]
+pub enum ItemState {
+    /// Confirmed by the source.
+    Committed,
+    /// Locally submitted, not yet confirmed.
+    Pending,
+    /// Core proved the submission failed.
+    Failed,
+    /// The attempt ended without committing.
+    Interrupted,
+}
+
+/// Evidence state of one tool activity.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+#[cfg_attr(feature = "ffi", derive(uniffi::Enum))]
+pub enum ToolRunState {
+    Unknown,
+    Preparing,
+    Running,
+    Succeeded,
+    Failed,
+    Interrupted,
+    Abandoned,
+}
+
+/// Typed payload of one timeline block.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+#[cfg_attr(feature = "ffi", derive(uniffi::Enum))]
+pub enum BlockPayload {
+    Text {
+        text: String,
+    },
+    Reasoning {
+        text: String,
+    },
+    Tool {
+        call_id: String,
+        name: String,
+        summary: Option<String>,
+        state: ToolRunState,
+        progress: Option<String>,
+        failure_code: Option<String>,
+    },
+    Notice {
+        category: String,
+        state: String,
+        summary: Option<String>,
+    },
+    Attachment {
+        media_type: String,
+        name: String,
+        size: u64,
+        available: bool,
+        reference: String,
+    },
+}
+
+/// One ordered block of a timeline item.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "ffi", derive(uniffi::Record))]
+pub struct TimelineBlock {
+    pub block_id: String,
+    /// True while the block is still receiving preview deltas.
+    pub streaming: bool,
+    pub payload: BlockPayload,
+}
+
+/// One merged history/live/optimistic timeline item.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "ffi", derive(uniffi::Record))]
+pub struct TimelineItem {
+    /// Committed message id, or the local optimistic id while pending.
+    pub item_id: String,
+    pub role: ItemRole,
+    pub state: ItemState,
+    pub blocks: Vec<TimelineBlock>,
+    pub authored_at_unix_ms: i64,
+    pub attempt_id: Option<String>,
+    /// Stable client identity of an optimistic submission.
+    pub client_id: Option<String>,
+}
+
+/// Streaming block kind of the reply preview.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+#[cfg_attr(feature = "ffi", derive(uniffi::Enum))]
+pub enum PreviewKind {
+    Text,
+    Reasoning,
+}
+
+/// One streaming preview block.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "ffi", derive(uniffi::Record))]
+pub struct PreviewBlock {
+    pub block_id: String,
+    pub kind: PreviewKind,
+    pub text: String,
+    /// The preview lost a frame and the final message must repair it.
+    pub incomplete: bool,
+}
+
+/// One live tool activity shown before its committed block arrives.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "ffi", derive(uniffi::Record))]
+pub struct ToolView {
+    pub call_id: String,
+    pub name: String,
+    pub summary: Option<String>,
+    pub state: ToolRunState,
+    pub progress: Option<String>,
+    pub failure_code: Option<String>,
+}
+
+/// Reply currently streaming from the source.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[cfg_attr(feature = "ffi", derive(uniffi::Record))]
+pub struct LivePreview {
+    pub attempt_id: Option<String>,
+    pub blocks: Vec<PreviewBlock>,
+    pub tools: Vec<ToolView>,
+    pub incomplete: bool,
+}
+
+impl LivePreview {
+    pub fn is_empty(&self) -> bool {
+        self.blocks.is_empty() && self.tools.is_empty()
+    }
+}
+
+/// One queue row. Attachments are described, never fetched.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "ffi", derive(uniffi::Record))]
+pub struct QueueItemView {
+    pub item_id: String,
+    pub placement: String,
+    pub delivery_id: Option<String>,
+    pub text: String,
+    pub attachments: Vec<AttachmentSummary>,
+    pub actions: Vec<QueueItemAction>,
+}
+
+/// One queued attachment description.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "ffi", derive(uniffi::Record))]
+pub struct AttachmentSummary {
+    pub media_type: String,
+    pub name: String,
+    pub size: u64,
+    pub available: bool,
+}
+
+/// Queue mutation the source advertises for one item.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+#[cfg_attr(feature = "ffi", derive(uniffi::Enum))]
+pub enum QueueItemAction {
+    Edit,
+    Remove,
+    Promote,
+}
+
+/// Source queue observation.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "ffi", derive(uniffi::Record))]
+pub struct QueueView {
+    pub available: bool,
+    pub running: bool,
+    pub items: Vec<QueueItemView>,
+}
+
+/// One approval as rendered by the client.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "ffi", derive(uniffi::Record))]
+pub struct ApprovalItem {
+    pub approval_id: String,
+    pub session_id: String,
+    pub tool_name: String,
+    pub call_id: String,
+    pub reason: String,
+    pub version: i64,
+    pub expires_at_unix_ms: i64,
+    pub state: String,
+    pub decision: String,
+    pub instance_id: String,
+    pub review_action: String,
+    pub review_target: String,
+    pub review_impact: String,
+    /// `complete`, `incomplete` or `unavailable`.
+    pub review_availability: String,
+}
+
+impl ApprovalItem {
+    /// Only a pending approval with reviewed facts may be acted on.
+    pub fn is_actionable(&self) -> bool {
+        self.state.eq_ignore_ascii_case("APPROVAL_STATE_PENDING")
+    }
+}
+
+/// Readiness of the question facet.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+#[cfg_attr(feature = "ffi", derive(uniffi::Enum))]
+pub enum AppQuestionFreshness {
+    Loading,
+    Current,
+    Stale,
+    Unavailable,
+    Unsupported,
+}
+
+/// One selectable question option.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "ffi", derive(uniffi::Record))]
+pub struct AppQuestionOptionView {
+    pub label: String,
+    pub description: Option<String>,
+}
+
+/// One question inside a batch.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "ffi", derive(uniffi::Record))]
+pub struct AppQuestionItemView {
+    pub id: String,
+    pub question: String,
+    pub detail: Option<String>,
+    pub header: Option<String>,
+    pub options: Vec<AppQuestionOptionView>,
+    pub multi_select: bool,
+}
+
+/// One answerable question batch.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "ffi", derive(uniffi::Record))]
+pub struct AppQuestionBatchView {
+    pub batch_id: String,
+    pub phase: String,
+    pub answerable: bool,
+    pub content_unavailable: bool,
+    pub questions: Vec<AppQuestionItemView>,
+}
+
+/// Whole question facet for the open conversation.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "ffi", derive(uniffi::Record))]
+pub struct AppQuestionsView {
+    pub freshness: AppQuestionFreshness,
+    pub error: Option<AppError>,
+    pub batches: Vec<AppQuestionBatchView>,
+}
+
+impl Default for AppQuestionsView {
+    fn default() -> Self {
+        Self {
+            freshness: AppQuestionFreshness::Loading,
+            error: None,
+            batches: Vec::new(),
+        }
+    }
+}
+
+/// One answer supplied by the user.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "ffi", derive(uniffi::Record))]
+pub struct QuestionAnswerInput {
+    pub id: String,
+    pub selected: Vec<String>,
+    pub custom: Option<String>,
+}
+
+/// Lifecycle of the most recent send/stop command.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+#[cfg_attr(feature = "ffi", derive(uniffi::Enum))]
+pub enum AppCommandStatus {
+    Idle,
+    Submitted,
+    Accepted,
+    Settled,
+    Uncertain,
+    Rejected,
+}
+
+/// Command lifecycle rendered by the composer.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "ffi", derive(uniffi::Record))]
+pub struct AppCommandView {
+    pub status: AppCommandStatus,
+    pub command_id: Option<String>,
+    pub request_id: Option<String>,
+    pub message_id: Option<String>,
+    pub delivery: Option<AppDeliveryChoice>,
+    pub error: Option<AppError>,
+    /// The send settled but reading its exact reply content failed.
+    pub reply_error: Option<AppError>,
+}
+
+impl Default for AppCommandView {
+    fn default() -> Self {
+        Self {
+            status: AppCommandStatus::Idle,
+            command_id: None,
+            request_id: None,
+            message_id: None,
+            delivery: None,
+            error: None,
+            reply_error: None,
+        }
+    }
+}
+
+/// Older-history traversal state.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "ffi", derive(uniffi::Record))]
+pub struct HistoryView {
+    pub loading: bool,
+    /// The visible window came from the Host-scoped transcript cache.
+    pub cached: bool,
+    pub has_more: bool,
+    pub complete: bool,
+    pub error: Option<AppError>,
+}
+
+impl Default for HistoryView {
+    fn default() -> Self {
+        Self {
+            loading: false,
+            cached: false,
+            has_more: true,
+            complete: false,
+            error: None,
+        }
+    }
+}
+
+/// Live observation state.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[cfg_attr(feature = "ffi", derive(uniffi::Record))]
+pub struct WatchView {
+    pub live: bool,
+    pub ended: bool,
+    pub reconnecting: bool,
+}
+
+/// State of the native quiescence wait for the open conversation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+#[cfg_attr(feature = "ffi", derive(uniffi::Enum))]
+pub enum WaitPhase {
+    #[default]
+    Idle,
+    Waiting,
+    Quiescent,
+    ApprovalInput,
+    QuestionInput,
+    TimedOut,
+    Cancelled,
+    Failed,
+}
+
+/// One wait observation; `wait_id` is set only while a wait is active.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[cfg_attr(feature = "ffi", derive(uniffi::Record))]
+pub struct WaitView {
+    pub phase: WaitPhase,
+    pub wait_id: Option<String>,
+}
+
+/// Everything the composer needs to decide which controls to show.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[cfg_attr(feature = "ffi", derive(uniffi::Record))]
+pub struct ComposerCapabilities {
+    pub can_send: bool,
+    pub can_interrupt: bool,
+    pub can_approve: bool,
+    pub can_answer_questions: bool,
+    pub can_read_queue: bool,
+    pub can_edit_queue: bool,
+    pub can_remove_queue: bool,
+    pub can_promote_queue: bool,
+    pub can_fork: bool,
+    pub can_select_model: bool,
+    pub attachments: bool,
+    pub live_text: bool,
+    pub live_reasoning: bool,
+    pub tool_activity: bool,
+}
+
+/// Delivery choices plus the selected one.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[cfg_attr(feature = "ffi", derive(uniffi::Record))]
+pub struct DeliverySelection {
+    pub choices: Vec<AppDeliveryChoice>,
+    pub default_choice: Option<AppDeliveryChoice>,
+    pub selected: Option<AppDeliveryChoice>,
+}
+
+/// Conversation snapshot rendered by the timeline screen.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[cfg_attr(feature = "ffi", derive(uniffi::Record))]
+pub struct ConversationSnapshot {
+    pub revision: u64,
+    pub session: Option<SessionRef>,
+    pub status: LoadStatus,
+    pub error: Option<AppError>,
+    pub timeline: Vec<TimelineItem>,
+    pub preview: LivePreview,
+    /// Persisted composer draft for the open session.
+    pub draft: Option<String>,
+    pub composer: ComposerCapabilities,
+    pub delivery: DeliverySelection,
+    pub queue: Option<QueueView>,
+    pub queue_status: LoadStatus,
+    pub queue_error: Option<AppError>,
+    pub approvals: Vec<ApprovalItem>,
+    pub questions: AppQuestionsView,
+    pub command: AppCommandView,
+    pub history: HistoryView,
+    pub watch: WatchView,
+    pub wait: WaitView,
+}
