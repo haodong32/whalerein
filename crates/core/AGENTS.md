@@ -1,11 +1,12 @@
 # Core (`crates/core`)
 
-Project ID: `core`. Read the [README](README.md) and [Core architecture](../../docs/architecture/core.md) first.
+Project ID: `core`. Owns all cross-platform client business logic, state machines, policies, persistence, and the unified `WhaleReinMobile` UniFFI export (`--features ffi`).
 
-- Core stays self-contained Rust. Inject `SecretStore` for credentials and an optional `DiagnosticSink` for redacted events; add no other injected capability.
-- Public client surface is `api`, `conversation`, `history` and `app_state`; keep implementation modules private.
-- `app_state` owns all cross-platform client business logic and policy (`whalerein_core::app_state`); its `ffi` feature exports the unified `WhaleReinMobile` UniFFI component directly from `crates/core/src/ffi`.
-- `sync` is the only session/event cache writer.
-- Iterate: `./repo check core`, `./repo test core --only TEXT` (use `--only app_state` for the moved app-state suites). Finish once: `./repo test core --coverage` (≥90%).
-- Dependents (`cli`, `hub*`) are selected by `./repo plan`; run it before the final validation.
-- Never log message contents, tool parameters, private keys or pairing tokens.
+- **Self-contained Rust:** Inject only `SecretStore` and an optional `DiagnosticSink`.
+- **Public surface:** Expose `api`, `app_config`, `app_state`, `conversation`, `history`, and `route`; keep transport, cache, security, pairing, and runtime modules private.
+- **Single source of truth:** Put all client rules and projections in `app_state` (`AppController`, `AppAction`, `StoreSnapshot`, `LiveDelta`) and keep `ffi/` strictly a thin translation shell.
+- **Cache authority:** `sync` is the sole session/event cache writer.
+- **Privacy:** Keep message contents, tool parameters, private keys, and pairing tokens out of logs and tests.
+- **Validate:** Iterate with `./repo check core` and `./repo test core --only TEXT`; finish with `./repo test core --coverage` (≥90%) and dependents from `./repo plan`.
+
+Pointer: [crates/core/README.md](README.md) · [Core architecture](../../docs/architecture/core.md) · [AppState architecture](../../docs/architecture/app-state.md).

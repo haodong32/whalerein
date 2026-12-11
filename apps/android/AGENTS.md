@@ -1,10 +1,10 @@
 # Android (`apps/android`)
 
-Read the [README](README.md) first. Gradle 9.6.1 and JDK 21.
+Gradle 9.6.1 and JDK 21. Read [README.md](README.md) for environment setup.
 
-- Only `android-state` (JDK-only, no Android SDK) is a registered unit project: `./repo test android-state --only TEXT`.
-- `state` must never apply an Android plugin or import `android.*`.
-- All client business logic lives in `crates/core`; `apps/android` is a thin Compose/Android adapter shell. `:core-bridge` exposes the shared state machine as `appstate/AppControllerBridge.kt` (`StateFlow` snapshot + `SharedFlow` deltas). Screens must consume it and dispatch `AppAction` instead of adding business logic in Kotlin or calling `MobileAppController` directly.
-- The JVM `:core-bridge` tests load the host library through JNA, so they need the plain JNA JAR (the Android dependency is an AAR without a desktop `libjnidispatch`).
-- Device suites (`android-ui`, `android-integration`, `android-bridge-jvm`, `android-performance`) are explicit targets. Missing SDK or device exits with prerequisite status `3`; that is a blocked run, not a pass.
-- Do not start device suites unless the task requires them.
+- **Thin Android shell:** All client business logic lives in `crates/core`. Consume `AppControllerBridge` (`StateFlow` snapshot + `SharedFlow` deltas) and dispatch `AppAction`; keep Kotlin to Compose UI and Android OS integration.
+- **Pure JVM state module:** `android-state` (`apps/android/state`) is the only registered unit project (`./repo test android-state --only TEXT`); keep it free of Android plugins and `android.*` imports.
+- **JNA host tests:** JVM `:core-bridge` tests load `libwhalerein_core` via plain JNA JAR (the Android AAR omits desktop `libjnidispatch`).
+- **Device suites:** `android-ui`, `android-integration`, `android-bridge-jvm`, and `android-performance` are explicit targets; run only when required (missing SDK/device exits `3` = blocked, not pass).
+
+Pointer: [AppState architecture](../../docs/architecture/app-state.md).
