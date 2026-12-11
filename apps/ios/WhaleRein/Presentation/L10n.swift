@@ -119,6 +119,7 @@ enum L10nKey: String, CaseIterable, Sendable {
     case diagnosticsCapturedAt = "diagnostics.capturedAt"
     case cloudWelcomeTitle = "cloud.welcomeTitle"
     case cloudWelcomeSubtitle = "cloud.welcomeSubtitle"
+    case cloudLoginHeadline = "cloud.loginHeadline"
     case cloudSignIn = "cloud.signIn"
     case cloudCompleting = "cloud.completing"
     case cloudSigningIn = "cloud.signingIn"
@@ -535,6 +536,7 @@ enum L10n {
     static let diagnosticsCapturedAt = L10nKey.diagnosticsCapturedAt
     static let cloudWelcomeTitle = L10nKey.cloudWelcomeTitle
     static let cloudWelcomeSubtitle = L10nKey.cloudWelcomeSubtitle
+    static let cloudLoginHeadline = L10nKey.cloudLoginHeadline
     static let cloudSignIn = L10nKey.cloudSignIn
     static let cloudCompleting = L10nKey.cloudCompleting
     static let cloudSigningIn = L10nKey.cloudSigningIn

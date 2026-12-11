@@ -63,74 +63,108 @@ struct CloudWelcomeView: View {
     }
 
     private var welcome: some View {
-        ScrollView {
-            VStack(alignment: .leading, spacing: 20) {
-                Spacer(minLength: 32)
-                VStack(alignment: .leading, spacing: 8) {
-                    Image(systemName: "cloud.fill")
-                        .font(.system(size: 44))
-                        .foregroundStyle(.tint)
-                        .accessibilityHidden(true)
-                    Text(L10n.cloudWelcomeTitle.key)
-                        .font(.largeTitle.bold())
+        GeometryReader { proxy in
+            ScrollView {
+                VStack(spacing: 0) {
+                    Spacer(minLength: 24)
+                    brandHero
+                        .padding(.bottom, 38)
+
+                    Text(L10n.cloudLoginHeadline.key)
+                        .font(.title.bold())
+                        .multilineTextAlignment(.center)
                         .accessibilityIdentifier("cloud.welcome.title")
+
                     Text(L10n.cloudWelcomeSubtitle.key)
                         .font(.body)
                         .foregroundStyle(.secondary)
-                }
+                        .multilineTextAlignment(.center)
+                        .frame(maxWidth: 340)
+                        .padding(.top, 10)
 
-                if let errorKey = cloud.errorCode.map({ L10nKey.errorKey(for: $0) }) {
-                    Label {
-                        Text(errorKey.key)
-                    } icon: {
-                        Image(systemName: "exclamationmark.triangle.fill")
-                    }
-                    .font(.callout)
-                    .foregroundStyle(.red)
-                    .accessibilityIdentifier("cloud.error")
-                }
-
-                VStack(spacing: 12) {
-                    Button {
-                        Task { await cloud.signIn() }
-                    } label: {
-                        HStack {
-                            Spacer()
-                            if cloud.phase == .starting {
-                                ProgressView().controlSize(.small)
-                            }
-                            Text(L10n.cloudSignIn.key)
-                                .fontWeight(.semibold)
-                            Spacer()
+                    if let errorKey = cloud.errorCode.map({ L10nKey.errorKey(for: $0) }) {
+                        Label {
+                            Text(errorKey.key)
+                        } icon: {
+                            Image(systemName: "exclamationmark.triangle.fill")
                         }
+                        .font(.footnote)
+                        .foregroundStyle(.red)
+                        .multilineTextAlignment(.center)
+                        .padding(.top, 18)
+                        .accessibilityIdentifier("cloud.error")
                     }
-                    .glassButtonStyle(prominent: true)
-                    .controlSize(.large)
-                    .disabled(cloud.isBusy)
-                    .accessibilityIdentifier("cloud.signIn")
 
-                    Button {
-                        onPairSelfHosted()
-                    } label: {
-                        Text(L10n.onboardingConnectSelfHosted.key)
-                            .font(.footnote)
-                            .foregroundStyle(.secondary)
-                    }
-                    .buttonStyle(.plain)
-                    .disabled(cloud.isBusy)
-                    .accessibilityIdentifier("cloud.selfHosted")
+                    Spacer(minLength: 36)
+
+                    actionSection
+
+                    Text(L10n.onboardingConnectSelfHostedNote.key)
+                        .font(.caption)
+                        .foregroundStyle(.tertiary)
+                        .multilineTextAlignment(.center)
+                        .padding(.top, 28)
+                        .accessibilityIdentifier("cloud.signInNote")
+
+                    Spacer(minLength: 12)
                 }
-
-                Text(L10n.onboardingConnectSelfHostedNote.key)
-                    .font(.caption)
-                    .foregroundStyle(.tertiary)
-                    .accessibilityIdentifier("cloud.signInNote")
-                Spacer(minLength: 0)
+                .padding(.horizontal, 24)
+                .padding(.vertical, 24)
+                .frame(maxWidth: 480, minHeight: proxy.size.height)
+                .frame(maxWidth: .infinity)
             }
-            .padding(24)
-            .frame(maxWidth: 560, alignment: .leading)
-            .frame(maxWidth: .infinity)
+            .scrollBounceBehavior(.basedOnSize)
+            .background(Color(.systemBackground))
         }
+        .toolbar(.hidden, for: .navigationBar)
+    }
+
+    private var brandHero: some View {
+        VStack(spacing: 14) {
+            Image("WhaleReinMark")
+                .renderingMode(.template)
+                .resizable()
+                .scaledToFit()
+                .frame(width: 74, height: 74)
+                .foregroundStyle(.tint)
+                .accessibilityHidden(true)
+            Text(L10n.appName.key)
+                .font(.title3.weight(.semibold))
+                .foregroundStyle(.primary)
+        }
+    }
+
+    private var actionSection: some View {
+        VStack(spacing: 14) {
+            Button {
+                Task { await cloud.signIn() }
+            } label: {
+                HStack(spacing: 8) {
+                    if cloud.phase == .starting {
+                        ProgressView().controlSize(.small)
+                    }
+                    Text(L10n.cloudSignIn.key)
+                        .fontWeight(.semibold)
+                }
+                .frame(maxWidth: .infinity)
+            }
+            .buttonStyle(.borderedProminent)
+            .controlSize(.large)
+            .disabled(cloud.isBusy)
+            .accessibilityIdentifier("cloud.signIn")
+
+            Button {
+                onPairSelfHosted()
+            } label: {
+                Text(L10n.onboardingConnectSelfHosted.key)
+                    .font(.subheadline.weight(.medium))
+                    .foregroundStyle(.tint)
+            }
+            .buttonStyle(.plain)
+            .disabled(cloud.isBusy)
+            .accessibilityIdentifier("cloud.selfHosted")
+        }
+        .frame(maxWidth: .infinity)
     }
 }
 

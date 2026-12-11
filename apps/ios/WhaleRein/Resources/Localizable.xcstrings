@@ -7091,6 +7091,23 @@
           }
         }
       }
+    },
+    "cloud.loginHeadline": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Sign in to connect your computers"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "登录以连接你的电脑"
+          }
+        }
+      }
     }
   },
   "version": "1.0"
