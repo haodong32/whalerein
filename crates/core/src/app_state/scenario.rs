@@ -225,7 +225,7 @@ fn host() -> HostInfo {
         summary_observed_at_unix_ms: 0,
         summary_stale: false,
         online: true,
-        protocol_version: 8,
+        protocol_version: whalerein_proto::PROTOCOL_VERSION,
         fingerprint: "fingerprint".to_owned(),
     }
 }

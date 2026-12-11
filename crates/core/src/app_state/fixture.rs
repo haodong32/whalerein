@@ -360,7 +360,7 @@ impl FixtureSpec {
             summary_observed_at_unix_ms: now,
             summary_stale: false,
             online: true,
-            protocol_version: 1,
+            protocol_version: whalerein_proto::PROTOCOL_VERSION,
             fingerprint: "fixture".to_owned(),
         };
         let id: &'static str = Box::leak(format!("fixture-{}", self.host_id).into_boxed_str());
