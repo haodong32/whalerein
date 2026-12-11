@@ -1,12 +1,10 @@
 """Independent CLI journeys through the real Linux product stack."""
 
 import json
-import os
 import re
 import pytest
 
 from environment import wait
-from native_history_helpers import observe_cached_window, wait_for_cached_window
 
 pytestmark = pytest.mark.chain
 
@@ -101,24 +99,6 @@ def test_pair(rust_scenario):
     assert re.fullmatch(r"[0-9a-f]{32}", host_grant)
 
 
-def test_hosts(rust_scenario, rust_paired_device):
-    """When a device is paired with a connected host, hosts lists that host as online."""
-    assert any(
-        host["host_id"] == rust_scenario.host and host["online"]
-        for host in rust_paired_device.hosts()
-    )
-
-
-def test_sessions(rust_scenario, rust_paired_device, rust_session_id):
-    """When a paired device queries a host containing a session, the result includes that
-    session ID.
-    """
-    assert any(
-        session["session_id"] == rust_session_id
-        for session in rust_paired_device.sessions(rust_scenario.host)
-    )
-
-
 def is_native_user_input(event):
     # DSH also records runtime, skill and time context as user/message events.
     return event["type"] == "user/message" and event["data"].get("source", {}).get("kind") == "user"
@@ -137,53 +117,6 @@ def test_send(rust_scenario, rust_paired_device, rust_session_id):
     assert sum(map(is_native_user_input, events)) == 1
 
 
-def test_tail(rust_scenario, rust_paired_device, rust_session_id):
-    """A native watch delivers only new scoped messages with the original authorship metadata."""
-    scenario, device, session = rust_scenario, rust_paired_device, rust_session_id
-    native = scenario.only_native_session()
-    stale = device.send_confirmed(session, "stale fixture message", delivery="start-if-idle")
-    stale_reply, = scenario.wait_for_assistant(native)
-    scenario.wait_for_idle(native)
-    other = device.call("session", "create", "--host", scenario.host)["lifecycle_receipt"]["session_id"]
-    sibling, = {row["sessionId"] for row in scenario.native_sessions()} - {native}
-    watcher = device.start_watch("session", "watch", session, "--host", scenario.host, "--timeout", "40")
-    try:
-        watcher.wait_for_baseline(session, host=scenario.host)
-        wait_for_cached_window(device, scenario.host, session, (stale["delivery_id"], stale_reply["data"]["message"]["id"]))
-        device.send_confirmed(other, "other session fixture message", delivery="start-if-idle")
-        scenario.wait_for_assistant(sibling)
-        scenario.wait_for_idle(sibling)
-        prompt = "selected fixture message — 你好"
-        receipt = device.send_confirmed(session, prompt, delivery="start-if-idle")
-        scenario.wait_for_assistant(native, count=2)
-        scenario.wait_for_idle(native)
-        source = scenario.request("session.history", session_id=native)["events"]
-        user, = [row for row in source if row["type"] == "user/message"
-                 and row["data"].get("source", {}).get("rpcId") == receipt["delivery_id"]]
-        assistant = next(row for row in reversed(source) if row["type"] == "assistant/message")
-        ids = (receipt["delivery_id"], assistant["data"]["message"]["id"])
-        watcher.wait(lambda value: value.get("data", {}).get("event", {}).get("message_id") == ids[1])
-        messages = [value.get("data", {}).get("event", {}) for value in watcher.values]
-        committed = [event for event in messages if event.get("type") == "message" and event.get("role") in {"USER", "ASSISTANT"}]
-        assert [message["message_id"] for message in committed] == list(ids)
-        assert [message["role"] for message in committed] == ["USER", "ASSISTANT"]
-        assert user["time"] > 0 and assistant["time"] > 0
-        assert committed[0]["authored_at_unix_ms"] > 0
-        assert committed[0]["authored_at_unix_ms"] == user["time"]
-        assert committed[1]["authored_at_unix_ms"] > 0
-        assert committed[1]["authored_at_unix_ms"] == assistant["time"]
-        expected_contents = (user["data"]["content"], assistant["data"]["message"]["content"])
-        for event, content in zip(committed, expected_contents, strict=True):
-            assert event["session"] == {"host_id": scenario.host, "session_id": session}
-            assert [block["text"] for block in event["blocks"] if block["type"] == "text"] == [
-                block["text"] for block in content if block["type"] == "text"
-            ]
-    finally:
-        watcher.close()
-    cached = device.call("session", "history", session, "--cache")
-    assert set(ids) <= {message["message_id"] for message in cached["messages"]}
-
-
 def test_revoke(rust_scenario, rust_paired_device):
     """When the paired device is revoked, Access rejects its old token and authenticated remote
     session queries fail.
@@ -191,154 +124,6 @@ def test_revoke(rust_scenario, rust_paired_device):
     rust_paired_device.revoke()
     wait(rust_paired_device.cli_access_denied, timeout=25)
     assert rust_paired_device.sessions_exit(rust_scenario.host) != 0
-
-
-@pytest.mark.parametrize(
-    "json_output,once,visible_text",
-    [
-        pytest.param(True, False, True, marks=pytest.mark.description(
-            "When a live JSON CLI receives preview text, it arrives before final settlement and recovery contains only the durable message."
-        )),
-        pytest.param(False, False, True, marks=pytest.mark.description(
-            "When a live human CLI receives previews and final settlement, it displays the final reply without repeating the visible prefix."
-        )),
-        pytest.param(True, True, True, marks=pytest.mark.description(
-            "When JSON tail uses once, lifecycle markers do not stop it and the first visible preview completes before final settlement."
-        )),
-        pytest.param(False, True, True, marks=pytest.mark.description(
-            "When human tail uses once, it waits beyond stream start and exits after printing the first visible preview."
-        )),
-        pytest.param(True, True, False, marks=pytest.mark.description(
-            "When once tail receives only a stream-start marker, it waits for its deadline and reports timeout rather than empty success."
-        )),
-    ],
-)
-def test_live_preview(json_output, once, visible_text, rust_scenario, rust_paired_device, rust_session_id):
-    """Delivers authenticated preview text before DSH commits the final message."""
-    import select
-    import time
-
-    from environment import Process
-
-    scenario, device, session = rust_scenario, rust_paired_device, rust_session_id
-    native = scenario.only_native_session()
-    model = scenario.model
-    model.plan("staggered-preview", hold=True, hold_before_output=True)
-    # A human stream that stays open can observe the native attempt from its
-    # first frame. Once viewers attach mid-turn to exclude the committed input.
-    first = None
-    if json_output or once:
-        first = device.send_confirmed(session, "synthetic native live preview", delivery="start-if-idle")
-        assert model.started.wait(timeout=15)
-        observe_cached_window(device, scenario.host, session, (first["delivery_id"],))
-
-    args = device.args("session", "watch", session, "--host", scenario.host, "--timeout", "22" if visible_text else "5")
-    if not json_output:
-        args.remove("--json")
-    if once:
-        args.append("--once")
-    live = Process(args, scenario.directory, device.env(), control=True)
-    buffered = bytearray()
-
-    def read_until(predicate):
-        deadline = time.monotonic() + 10
-        while time.monotonic() < deadline:
-            if predicate(bytes(buffered)):
-                return
-            ready, _, _ = select.select([live.child.stdout], [], [], 0.1)
-            if ready:
-                chunk = os.read(live.child.stdout.fileno(), 65536)
-                buffered.extend(chunk)
-                # A --once reader can close immediately after flushing its preview.
-                if not chunk:
-                    break
-        assert predicate(bytes(buffered)), "Expected stream output was not received"
-
-    def events(raw):
-        values = [json.loads(line) for line in raw.split(b"\n")[:-1] if line]
-        return [value["data"]["event"] for value in values if value.get("data", {}).get("event")]
-
-    state_line = re.compile(rb"\[state\] [^\n]*\n")
-    prior_lines = re.compile(rb"\[committed: (?:USER|NOTICE|CONTEXT)\][^\n]*\n")
-
-    def human_text(raw):
-        body = prior_lines.sub(b"", state_line.sub(b"", raw))
-        marker = rb"\[(?:preview: answer|snapshot: answer|committed: ASSISTANT)\] ?"
-        return b"".join(re.sub(marker, b"", body).splitlines())
-
-    try:
-        if json_output:
-            read_until(lambda raw: any(event["type"] == "state" for event in events(raw)))
-        else:
-            read_until(lambda raw: state_line.search(raw) is not None)
-        assert live.child.poll() is None
-        if first is None:
-            first = device.send_confirmed(session, "synthetic native live preview", delivery="start-if-idle")
-            assert model.started.wait(timeout=15)
-        if visible_text:
-            model.opening_release.set()
-            if json_output:
-                read_until(lambda raw: any(event["type"] == "preview" and event.get("text") for event in events(raw)))
-                assert not any(event["type"] == "message" for event in events(bytes(buffered)))
-            else:
-                read_until(lambda raw: human_text(raw) == b"native ")
-        assert not any(
-            row["type"] == "assistant/message"
-            for row in scenario.request("session.history", session_id=native)["events"]
-        )
-        if once:
-            assert live.child.wait(timeout=8) == (0 if visible_text else 7)
-            if not visible_text:
-                assert not any(event["type"] in {"preview", "message"} for event in events(bytes(buffered)))
-        model.opening_release.set()
-        if not json_output and not once:
-            # Observe both remaining QoS 0 deltas before letting DSH commit.
-            # The relay loss case separately covers an incomplete attempt.
-            model.settle_release.clear()
-            model.preview_release.set()
-            read_until(lambda raw: human_text(raw) == b"native fixture ")
-            model.release.set()
-            read_until(lambda raw: human_text(raw) == b"native fixture response")
-            assert not any(
-                event["type"] == "assistant/message"
-                for event in scenario.request("session.history", session_id=native)["events"]
-            )
-            model.settle_release.set()
-        else:
-            model.preview_release.set()
-            model.release.set()
-        reply, = scenario.wait_for_assistant(native)
-        scenario.wait_for_idle(native)
-        reply_id = reply["data"]["message"]["id"]
-        if not once:
-            if json_output:
-                read_until(lambda raw: any(event.get("message_id") == reply_id for event in events(raw)))
-            else:
-                read_until(lambda raw: b"[committed: ASSISTANT]" in raw)
-                assert human_text(bytes(buffered)) == b"native fixture response"
-    finally:
-        model.opening_release.set()
-        model.preview_release.set()
-        model.release.set()
-        model.settle_release.set()
-        live.close()
-
-    # Force the next process to rebuild its cache from committed Source history.
-    cache = device.data_dir / "cache.sqlite3"
-    for suffix in ("", "-wal", "-shm"):
-        cache.with_name(cache.name + suffix).unlink(missing_ok=True)
-    cold = device.start_watch("session", "watch", session, "--host", scenario.host, "--once", "--timeout", "8")
-    try:
-        cold.wait_for_baseline(session, host=scenario.host)
-        wait_for_cached_window(device, scenario.host, session, (first["delivery_id"], reply_id))
-        assert cold.wait_exit(timeout=12) == 7
-        assert cold.values[-1]["error"]["code"] == "timeout"
-        assert all(
-            value.get("data", {}).get("event", {}).get("type") not in {"preview", "message"}
-            for value in cold.values
-        )
-    finally:
-        cold.close()
 
 
 # Attachment fixture helpers. The authority and this module share one

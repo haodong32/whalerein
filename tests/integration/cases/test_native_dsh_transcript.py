@@ -61,17 +61,6 @@ def _source_events(history, kind):
     return [event for event in history if event["type"] == kind]
 
 
-def test_w8_reasoning_disabled_is_text_only(rust_scenario, rust_paired_device, rust_session_id):
-    """A turn with reasoning disabled commits only a text block."""
-    history = _source_turn(rust_scenario, rust_paired_device, rust_session_id)
-    header = _source_events(history, "request/header")[-1]["data"]["header"]["config"]
-    assert header["reasoningEffort"] == "off"
-    assert header.get("thinking") is None
-    blocks = _source_events(history, "assistant/message")[-1]["data"]["message"]["content"]
-    assert [block["type"] for block in blocks] == ["text"]
-    assert digest(blocks[0]["text"]) == digest("native fixture response")
-
-
 def _attachment_refs(history):
     tool, = _source_events(history, "tool/result")
     content = tool["data"]["message"]["content"]

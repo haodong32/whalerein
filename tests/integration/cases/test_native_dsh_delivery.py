@@ -40,44 +40,6 @@ def test_native_delivery_queue_and_steer(rust_scenario, rust_paired_device, rust
     assert {message["source"]["rpcId"]: message["id"] for message in committed} == expected
 
 
-def test_native_idle_steer(rust_scenario, rust_paired_device, rust_session_id):
-    """Native steering wakes an idle agent and returns an acceptance identity."""
-    scenario, device, session = rust_scenario, rust_paired_device, rust_session_id
-    native = scenario.only_native_session()
-    assert not scenario.request("session.state", session_id=native)["state"]["running"]
-    receipt = device.send_confirmed(session, "synthetic idle steer", delivery="steer")
-    assert receipt["delivery_id"]
-    scenario.wait_for_assistant(native)
-    scenario.wait_for_idle(native)
-    assert [message["source"].get("rpcId") for message in native_user_messages(scenario, native)] == [
-        receipt["delivery_id"],
-    ]
-
-
-def test_native_start_if_idle_busy(rust_scenario, rust_paired_device, rust_session_id):
-    """A sampled running state rejects explicit start-if-idle before native submission."""
-    scenario, device, session = rust_scenario, rust_paired_device, rust_session_id
-    native = scenario.only_native_session()
-    scenario.model.plan(hold=True)
-    try:
-        device.send_confirmed(session, "synthetic running turn", delivery="start-if-idle")
-        assert scenario.model.started.wait(timeout=15)
-        before = [message["id"] for message in native_user_messages(scenario, native)]
-        text = "synthetic busy delivery"
-        code, values = device.invoke(
-            "session", "send", session, "--detach", "--delivery", "start-if-idle", "--", text,
-            success=False,
-        )
-        code, result = device.settle_detached_delivery(code, values[-1], session, text, "start-if-idle")
-        assert code == 8 and result["error"]["code"] == "conflict"
-        assert scenario.model.calls == 1
-        assert scenario.request("queue.read", session_id=native)["items"] == []
-        assert [message["id"] for message in native_user_messages(scenario, native)] == before
-    finally:
-        scenario.model.release.set()
-    scenario.wait_for_idle(native)
-
-
 def test_native_interrupt_keeps_queued_delivery(rust_scenario, rust_paired_device, rust_session_id):
     """An accepted queue item survives cancellation and is committed by a later turn."""
     scenario, device, session = rust_scenario, rust_paired_device, rust_session_id

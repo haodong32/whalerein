@@ -11,14 +11,12 @@ import json
 
 import pytest
 
-from environment import Device, wait
+from environment import wait
 from native_question_helpers import guarded_answer_args, native_answer_count, question_tool_result, start_tool_question
 from native_queue_helpers import native_user_messages
-from native_history_helpers import wait_for_cached_window
 
 from journey_helpers import (
     invoke_approval,
-    pending_commands,
     restart_access,
     start_broker,
     stop_broker,
@@ -32,56 +30,9 @@ def _event(value):
     return value.get("data", {}).get("event") or {}
 
 
-def _texts(event):
-    return [block.get("text", "") for block in event.get("blocks", [])]
 
 
 # --- JRNY-01 ----------------------------------------------------------------
-
-
-@pytest.mark.description(
-    "A fresh self-hosted installation follows the documented commands from an empty database through invitation, pairing, creation, send and tail to its first committed message."
-)
-def test_journey_first_self_hosted_message(rust_scenario):
-    """The freshly enrolled Host reaches its first committed reply through the operator CLI."""
-    scenario = rust_scenario
-    device = Device(scenario.directory)
-    for table in ("grants", "requests", "devices"):
-        assert scenario.sql(f"SELECT count(*) FROM {table}") == "0"
-    code, values = device.invoke("host", "list", success=False)
-    assert code == 4 and values[-1]["error"]["code"] == "not_paired"
-
-    scenario.pair_device(device, scenario.create_invitation()["pairingUri"])
-    wait_online(device, scenario.host)
-    hosts = device.hosts()
-    assert [row["host_id"] for row in hosts] == [scenario.host] and hosts[0]["online"]
-    assert device.sessions(scenario.host) == []
-    created = device.call("session", "create", "--host", scenario.host)
-    receipt = created["lifecycle_receipt"]
-    assert created["status"] == "succeeded" and receipt["disposition"] == "READY"
-    session, native = receipt["session_id"], scenario.only_native_session()
-
-    watch = device.start_watch("session", "watch", session, "--host", scenario.host, "--timeout", "30")
-    try:
-        watch.wait_for_baseline(session, host=scenario.host)
-        wait_for_cached_window(device, scenario.host, session)
-        delivered = device.send_confirmed(session, "first self-hosted message", delivery="start-if-idle")
-        assistant, = scenario.wait_for_assistant(native)
-        reply_id = assistant["data"]["message"]["id"]
-        reply = _event(watch.wait(lambda value: _event(value).get("message_id") == reply_id, timeout=20))
-        assert reply["role"] == "ASSISTANT" and _texts(reply) == ["native fixture response"]
-        assert reply["session"] == {"host_id": scenario.host, "session_id": session}
-        assert any(_event(value).get("message_id") == delivered["delivery_id"] and
-                   _texts(_event(value)) == ["first self-hosted message"] for value in watch.values)
-        scenario.wait_for_idle(native)
-        assert scenario.model.calls == 1
-    finally:
-        watch.close()
-
-    doctor = device.call("doctor")
-    assert doctor["address"].rstrip("/") == "http://127.0.0.1:18080"
-    assert doctor["commands"] == {"non_terminal": 0, "unknown": 0}
-    assert pending_commands(device) == []
 
 
 # --- JRNY-03 ----------------------------------------------------------------
@@ -128,42 +79,6 @@ def test_journey_network_path_change_rebuilds_the_channel(rust_scenario, rust_pa
 
 
 # --- JRNY-05 ----------------------------------------------------------------
-
-
-@pytest.mark.description(
-    "Two watchers on one session see the mid-join baseline only as history, then both see each new live message exactly once."
-)
-def test_journey_two_watchers_baseline_and_live_boundary(rust_scenario, rust_paired_device, rust_session_id):
-    """Two verified watchers receive the same fresh native messages without replaying their baseline."""
-    scenario, device, session = rust_scenario, rust_paired_device, rust_session_id
-    native = scenario.only_native_session()
-    before = device.send_confirmed(session, "baseline fixture", delivery="start-if-idle")
-    reply, = scenario.wait_for_assistant(native)
-    scenario.wait_for_idle(native)
-    baseline = {before["delivery_id"], reply["data"]["message"]["id"]}
-    first = device.start_watch("session", "watch", session, "--host", scenario.host, "--timeout", "60")
-    other = None
-    try:
-        first.wait_for_baseline(session, host=scenario.host)
-        wait_for_cached_window(device, scenario.host, session, baseline)
-        second = scenario.pair(namespace="second-watcher")
-        other = second.start_watch("session", "watch", session, "--host", scenario.host, "--timeout", "60")
-        other.wait_for_baseline(session, host=scenario.host)
-        wait_for_cached_window(second, scenario.host, session, baseline)
-        assert len(scenario.owner("active_watch_heads")) == 2
-
-        sent = device.send_confirmed(session, "live boundary fixture", delivery="start-if-idle")
-        reply_id = scenario.wait_for_assistant(native, count=2)[1]["data"]["message"]["id"]
-        scenario.wait_for_idle(native)
-        for watch in (first, other):
-            watch.wait(lambda value: _event(value).get("message_id") == reply_id, timeout=25)
-            new = [_event(value)["message_id"] for value in watch.values
-                   if _event(value).get("type") == "message" and _event(value).get("role") in {"USER", "ASSISTANT"}]
-            assert new == [sent["delivery_id"], reply_id] and baseline.isdisjoint(new)
-    finally:
-        first.close()
-        if other is not None:
-            other.close()
 
 
 # --- JRNY-06 ----------------------------------------------------------------

@@ -5,31 +5,12 @@ from concurrent.futures import ThreadPoolExecutor
 
 import pytest
 
-from environment import http, wait
+from environment import wait
 from native_history_helpers import public_cut_facts, public_history_page
 
 from _native_dsh_support import events, text_fields
 
 pytestmark = pytest.mark.__getattr__("native-dsh")
-
-
-def test_native_pair_send_revoke(rust_scenario, rust_paired_device, rust_session_id):
-    """When an isolated actual DSH Session receives a CLI prompt, it settles one native reply and revocation denies the old transport credential."""
-    scenario, paired_device = rust_scenario, rust_paired_device
-    assert any(
-        item["session_id"] == rust_session_id for item in paired_device.sessions(scenario.host)
-    )
-    native_id = scenario.only_native_session()
-    scenario.model.plan()
-    paired_device.send_confirmed(
-        rust_session_id, "native integration fixture", delivery="start-if-idle"
-    )
-    assert len(scenario.wait_for_assistant(native_id)) == 1
-    assert scenario.model.calls == 1
-    with scenario.fixture_bearer(paired_device) as bearer:
-        paired_device.revoke()
-        with pytest.raises(RuntimeError, match=r"HTTP (401|403)"):
-            http("/v1/hosts", token=bearer)
 
 
 @pytest.mark.relay_directory

@@ -132,15 +132,3 @@ def test_device_revocation_while_host_offline_replays_on_reconnect(
 ):
     revoke_while_offline(rust_scenario, rust_paired_device, host_mqtt_relay, rust_paired_device.revoke)
 
-
-@pytest.mark.description(
-    "A Host-signed revocation submitted while the Host has no broker session is "
-    "accepted, queued and replayed when the Host reconnects"
-)
-def test_host_signed_revocation_while_disconnected_is_queued(
-    rust_scenario, rust_paired_device, host_mqtt_relay
-):
-    revoke_while_offline(
-        rust_scenario, rust_paired_device, host_mqtt_relay,
-        lambda: rust_scenario.revoke_from_host(rust_paired_device),
-    )

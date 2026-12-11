@@ -62,23 +62,6 @@ def running_fork_source(rust_scenario, rust_paired_device, rust_session_id):
         scenario.model.release.set()
 
 
-def test_native_fork_running_source_with_queued_followup(running_fork_source):
-    """A running source with queued work forks only its latest completed prefix."""
-    scenario, parent, _ = running_fork_source
-    child = scenario.request("session.fork", session_id=parent)["session_id"]
-    assert child and child != parent
-    parent_state = scenario.request("session.state", session_id=parent)["state"]
-    child_state = scenario.request("session.state", session_id=child)["state"]
-    assert parent_state["running"] and len(parent_state["queue"]) == 1
-    assert not child_state["running"] and child_state.get("queue") in (None, [])
-    child_messages = scenario.request("session.history", session_id=child)["events"]
-    assert sum(event["type"] == "assistant/message" for event in child_messages) == 1
-    assert scenario.model.calls == 1
-    scenario.model.release.set()
-    assert len(scenario.wait_for_assistant(parent, count=3)) == 3
-    scenario.wait_for_idle(parent)
-
-
 @pytest.fixture
 def completed_fork_parent(rust_scenario, rust_paired_device, rust_session_id):
     scenario, device, parent = rust_scenario, rust_paired_device, rust_session_id

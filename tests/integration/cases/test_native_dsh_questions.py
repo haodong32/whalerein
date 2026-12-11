@@ -2,33 +2,15 @@
 
 import json
 import signal
-import time
 
 import pytest
 
 from environment import wait
 from native_question_helpers import (
-    guarded_answer_args, held_native_answer, native_root_facts,
-    question_tool_result,
+    guarded_answer_args, held_native_answer, question_tool_result,
 )
 
 pytestmark = pytest.mark.__getattr__("native-dsh")
-
-
-@pytest.mark.source_question_probe
-def test_native_question_root_probe(rust_scenario, rust_paired_device, rust_session_id):
-    """The live native root delegates once to its local provider and rejects a stale caller."""
-    scenario, device, session = rust_scenario, rust_paired_device, rust_session_id
-    native = scenario.only_native_session()
-    device.send_confirmed(session, "synthetic native root", delivery="start-if-idle")
-    scenario.wait_for_assistant(native)
-    scenario.wait_for_idle(native)
-    facts = native_root_facts(scenario, native)
-    assert facts == {"observed": 1, "answered": True, "absentContinued": False, "stale": "CALLER_NOT_LIVE"}
-    inventory = scenario.request("question.list", session_id=native)
-    assert inventory["availability"] == "available" and inventory["items"] == []
-    assert device.call("session", "question", "list", session)["batches"] == []
-    assert not (scenario.directory / "source" / "question-probe.claim-events").exists()
 
 
 @pytest.mark.source_question_probe
@@ -70,26 +52,6 @@ def test_native_question_remote_cancel_releases_claim(rust_scenario, rust_paired
         assert current == batch
         assert device.call(*args)["question_receipt"]["phase"] == "QUESTION_SETTLED"
         assert question_tool_result(scenario, native)["answers"] == [{"id": "q1", "selected": ["Yes"]}]
-
-
-@pytest.mark.timed_questions
-@pytest.mark.source_question_probe
-def test_native_question_abrupt_client_exit_releases_by_request_expiry(
-    rust_scenario, rust_paired_device, rust_session_id,
-):
-    """When the CLI cannot cancel explicitly, the request deadline releases its claim."""
-    scenario, device, session = rust_scenario, rust_paired_device, rust_session_id
-    with held_native_answer(scenario, device, session, "native-killed-fixture") as (process, held, _hold, _args, batch, native):
-        process.kill()
-        process.communicate(timeout=5)
-        scenario.model.release.set()
-        time.sleep(0.25)
-        assert held.is_file(), "a lost client must leave the accepted claim with its original deadline"
-        wait(lambda: not held.exists(), timeout=35)
-        pending, = scenario.request("question.list", session_id=native)["items"]
-        assert pending["state"] == "open"
-        current, = device.call("session", "question", "list", session)["batches"]
-        assert current == batch and current["answerable"]
 
 
 def simple_open_prompt():

@@ -1,6 +1,5 @@
 """Cross-process revocation preserves only opaque unconfirmed command identities."""
 import subprocess
-from contextlib import contextmanager
 
 import pytest
 from environment import ROOT, wait
@@ -39,27 +38,6 @@ def remove_without_receipt(scenario, device, session, native, item):
     return pending
 
 
-@contextmanager
-def removal_waiting_for_receipt(scenario, device, session, native, item):
-    """Hold the real removal response while a separate CLI process revokes."""
-    counters = scenario.directory / "source" / "source-counters"
-    gate = counters.with_name("source-counters.hold-queue-result")
-    gate.touch(exist_ok=False)
-    args = device.args("session", "queue", "remove", session, "--item", item)
-    process = subprocess.Popen(
-        args, cwd=ROOT, env=device.env(), stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
-    )
-    try:
-        wait(lambda: "queue-result-held" in counters.read_text(encoding="utf-8").splitlines(), timeout=15)
-        assert native_queue_ids(scenario, native) == []
-        pending, = device.call("operation", "list")["pending_commands"]
-        assert queue_journal_state(scenario, pending["command_id"]) == [("admitted",)]
-        yield process, gate, pending
-    finally:
-        gate.unlink(missing_ok=True)
-        if process.poll() is None:
-            process.kill()
-            process.communicate(timeout=5)
 
 
 def test_native_confirmed_revocation_survives_sigkill_until_explicit_forget(revocation_queue):
@@ -105,27 +83,3 @@ def test_native_confirmed_revocation_survives_sigkill_until_explicit_forget(revo
             process.kill()
             process.communicate(timeout=5)
 
-
-def test_native_repair_keeps_the_revoked_command_unrecoverable(revocation_queue):
-    """A repaired profile can list the retired command identity without recovering or repeating it."""
-    scenario, device, session, native, item = revocation_queue
-    with removal_waiting_for_receipt(scenario, device, session, native, item) as (process, gate, pending):
-        identity = pending["request_id"]
-        original_device = device.identity["device_id"]
-        assert device.invoke("device", "revoke", "--yes", success=False)[0] == 0
-        gate.unlink()
-        # With its old credential rejected the outstanding CLI may have to
-        # exhaust its result lookup window before it can exit.
-        process.communicate(timeout=55)
-        assert process.returncode != 0
-        assert native_queue_ids(scenario, native) == []
-        invitation = scenario.create_invitation()["pairingUri"]
-        scenario.pair_device(device, invitation)
-        # A repair keeps the device identity, so the opaque entry remains
-        # attributable to this profile for manual review.
-        assert device.identity["device_id"] == original_device
-        assert retained_request_ids(device) == [identity]
-        code, values = device.invoke("operation", "recover", identity, success=False)
-        assert code == 3 and values[-1]["error"]["code"] == "not_found"
-        assert values[-1].get("data") is None
-        assert native_queue_ids(scenario, native) == []

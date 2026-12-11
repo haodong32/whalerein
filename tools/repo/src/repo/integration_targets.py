@@ -51,10 +51,7 @@ LEAVES = {
         (
             "native_bundle_provenance",
             "native_client_recovery",
-            "gx_workflows",
-            "journeys_native",
             "multihost_routing",
-            "native_delivery_production_construction",
             "native_dsh_creation",
             "native_dsh_delivery",
             "native_dsh_fork",

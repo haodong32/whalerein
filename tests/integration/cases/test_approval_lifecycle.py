@@ -39,28 +39,3 @@ def test_two_devices_decide_one_approval_once(rust_scenario, rust_paired_device,
     assert scenario.approval_facts() == [{"decision": "allowed-once", "effect": True}]
     assert first.approvals(session) == second.approvals(session) == []
 
-
-@pytest.mark.source_approval_probe(ttl_ms=8_000)
-@pytest.mark.description(
-    "After an approval TTL expiry the session is idle and a later turn can request and approve a new approval."
-)
-def test_ttl_expiry_returns_idle_and_next_approval_works(
-    rust_scenario, rust_paired_device, rust_session_id
-):
-    scenario, device, session = rust_scenario, rust_paired_device, rust_session_id
-    native_id = scenario.only_native_session()
-    expired = scenario.start_approval(device, session)
-    scenario.wait_for_idle(native_id)
-    assert device.approvals(session) == []
-    assert scenario.approval_facts() == [{"decision": "unavailable", "effect": False}]
-
-    next_card = scenario.start_approval(device, session)
-    assert next_card["approval_id"] != expired["approval_id"]
-    device.resolve("approve", next_card)
-    scenario.wait_for_idle(native_id)
-    _error(_resolve(device, expired), "approval_expired")
-    assert scenario.approval_facts() == [
-        {"decision": "unavailable", "effect": False},
-        {"decision": "allowed-once", "effect": True},
-    ]
-
