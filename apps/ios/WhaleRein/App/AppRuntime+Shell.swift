@@ -594,10 +594,11 @@ extension AppRuntime {
     }
 
     func exitFixture(openDeveloperTools: Bool = false) async {
-        await apply(.normal)
-        if openDeveloperTools {
-            router.showsDeveloperTools = true
+        guard let exitFixtureHandler else {
+            scenarioTransitionFailed = true
+            return
         }
+        await exitFixtureHandler(openDeveloperTools)
     }
     #endif
 }

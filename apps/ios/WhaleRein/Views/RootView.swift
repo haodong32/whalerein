@@ -2,6 +2,7 @@ import SwiftUI
 
 struct RootView: View {
     let runtime: AppRuntime
+    var onExitFixture: ((Bool) async -> Void)? = nil
     var app: AppRuntime { runtime }
     @Environment(\.scenePhase) private var scenePhase
     @State private var selectedSessionId: String?
@@ -27,6 +28,7 @@ struct RootView: View {
             hidesDeveloperStatus: developerStatusHidden
         ))
         .task {
+            runtime.exitFixtureHandler = onExitFixture
             await runtime.start()
         }
         .onChange(of: scenePhase, initial: true) { _, phase in
@@ -128,7 +130,11 @@ struct RootView: View {
         }
         #if DEBUG
         .sheet(isPresented: Bindable(runtime.router).showsDeveloperTools, onDismiss: handleModalDismissal) {
-            DeveloperToolsView(runtime: runtime, serviceSelection: serviceSelection)
+            DeveloperToolsView(
+                runtime: runtime,
+                serviceSelection: serviceSelection,
+                onExitFixture: onExitFixture
+            )
                 .modifier(runtimeContextMarker)
                 .privacyShield(app.isPrivacyShieldVisible)
         }

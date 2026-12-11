@@ -66,6 +66,9 @@ final class AppRuntime {
 
     #if DEBUG
     var scenarioTransitionFailed = false
+    /// App-level replacement hook used when a fixture session must return to
+    /// the live instance. Injected by the app entry point.
+    @ObservationIgnored var exitFixtureHandler: ((Bool) async -> Void)?
     var hidesDeveloperStatus = false
     #endif
 
