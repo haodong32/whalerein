@@ -5,10 +5,17 @@ package storetest
 import (
 	"context"
 	"errors"
-
+	"os"
 	"strings"
 	"testing"
 )
+
+func defaultDSNForTest() string {
+	if value := os.Getenv("WHALEREIN_TEST_DATABASE_URL"); value != "" {
+		return value
+	}
+	return defaultDSN
+}
 
 // When a test schema is created and reopened, each store connects to that same isolated schema.
 func TestSchemaLifecycleCreatesAndReopensIsolatedSchema(t *testing.T) {
