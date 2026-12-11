@@ -45,11 +45,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     let identity = HostIdentity::generate();
     let access = AccessClient::new(std::env::var("WHALEREIN_ACCESS_URL")?);
-    let router = Arc::new(HostRouter::new(
-        Arc::clone(&hub),
-        HOST,
-        identity.clone(),
-    ));
+    let router = Arc::new(HostRouter::new(Arc::clone(&hub), HOST, identity.clone()));
     router.set_access(access.clone());
     let broker = std::env::var("WHALEREIN_TEST_MQTT_URL")?;
     let address = broker
