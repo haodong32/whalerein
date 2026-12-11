@@ -2,6 +2,7 @@ package sync
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"strings"
 	stdsync "sync"
@@ -12,6 +13,8 @@ import (
 	whalereinv1 "github.com/whalerein/whalerein/proto/v1/bindings/go"
 	"github.com/whalerein/whalerein/services/access/internal/store"
 )
+
+var errSnapshotApplyStalled = errors.New("sync: snapshot apply stalled")
 
 // Run starts the poll loop and the push worker and blocks until the context is
 // canceled. Cancellation aborts any in-flight long-poll, so shutdown never
@@ -121,14 +124,20 @@ func (c *Client) pollLoop(ctx context.Context) {
 			}
 			continue
 		}
-		c.noteSuccess()
 		if err := c.store.MarkNodeSyncAcksSent(ctx, inboxIDs(acks)); err != nil {
 			c.logger.Warn("node sync ack update failed", "error", err.Error())
 		}
 		if err := c.store.MarkNodeSyncOutboxDelivered(ctx, outboxIDs(events), c.clock()); err != nil {
 			c.logger.Warn("node sync outbox update failed", "error", err.Error())
 		}
-		c.handleResponse(ctx, response, false)
+		if c.handleResponse(ctx, response, false) {
+			c.noteFailure(errSnapshotApplyStalled)
+			if !sleepCtx(ctx, c.backoffDelay()) {
+				return
+			}
+			continue
+		}
+		c.noteSuccess()
 	}
 }
 
@@ -267,9 +276,9 @@ func (c *Client) buildRequest(ctx context.Context, push bool, acks []store.NodeS
 	return request, nil
 }
 
-func (c *Client) handleResponse(ctx context.Context, response *whalereinv1.NodeSyncResponse, push bool) {
+func (c *Client) handleResponse(ctx context.Context, response *whalereinv1.NodeSyncResponse, push bool) bool {
 	if response == nil {
-		return
+		return false
 	}
 	if !push {
 		c.handleCommands(ctx, response.Commands)
@@ -277,8 +286,11 @@ func (c *Client) handleResponse(ctx context.Context, response *whalereinv1.NodeS
 	// Queries are ephemeral reads. They are applied here and answered in the
 	// next request; pushing or polling later cannot change the outcome.
 	c.handleQueries(ctx, response.GetQueries())
+	snapshotApplied, snapshotFailed := 0, 0
 	for _, snapshot := range response.Snapshots {
-		c.handleSnapshot(ctx, snapshot)
+		applied, failed := c.handleSnapshot(ctx, snapshot)
+		snapshotApplied += applied
+		snapshotFailed += failed
 	}
 	if len(response.EventResults) > 0 {
 		ids := make([]string, 0, len(response.EventResults))
@@ -295,6 +307,7 @@ func (c *Client) handleResponse(ctx context.Context, response *whalereinv1.NodeS
 		c.completeRequest(item.GetRequestId(), item.GetPayload(), item.GetError())
 	}
 	c.applyHints(response.Hints)
+	return snapshotFailed > 0 && snapshotApplied == 0
 }
 
 func (c *Client) handleCommands(ctx context.Context, commands []*whalereinv1.NodeSyncCommand) {
@@ -427,11 +440,12 @@ func (c *Client) hasQueryResults() bool {
 	return len(c.queryResults) > 0
 }
 
-func (c *Client) handleSnapshot(ctx context.Context, snapshot *whalereinv1.NodeSyncSnapshot) {
+func (c *Client) handleSnapshot(ctx context.Context, snapshot *whalereinv1.NodeSyncSnapshot) (int, int) {
 	if snapshot.GetKind() == "" {
-		return
+		return 0, 0
 	}
 	handler, registered := c.handlerFor(snapshot.GetKind())
+	appliedCount, failedCount := 0, 0
 	for _, item := range snapshot.GetItems() {
 		if item.GetResourceId() == "" {
 			continue
@@ -439,6 +453,7 @@ func (c *Client) handleSnapshot(ctx context.Context, snapshot *whalereinv1.NodeS
 		applied, ok, err := c.store.NodeSyncAppliedRevision(ctx, snapshot.GetKind(), item.GetResourceId())
 		if err != nil {
 			c.logger.Warn("node sync snapshot read failed", "kind", snapshot.GetKind(), "error", err.Error())
+			failedCount++
 			continue
 		}
 		if ok && item.GetRevision() <= applied {
@@ -446,6 +461,7 @@ func (c *Client) handleSnapshot(ctx context.Context, snapshot *whalereinv1.NodeS
 		}
 		if !registered {
 			c.logger.Warn("node sync snapshot kind has no handler", "kind", snapshot.GetKind())
+			failedCount++
 			continue
 		}
 		if _, err := handler.Apply(ctx, Command{
@@ -453,12 +469,17 @@ func (c *Client) handleSnapshot(ctx context.Context, snapshot *whalereinv1.NodeS
 			Revision: item.GetRevision(), Payload: item.GetPayload(),
 		}); err != nil {
 			c.logger.Warn("node sync snapshot apply failed", "kind", snapshot.GetKind(), "error", err.Error())
+			failedCount++
 			continue
 		}
 		if _, err := c.store.AdvanceNodeSyncApplied(ctx, snapshot.GetKind(), item.GetResourceId(), item.GetRevision(), appliedExpiry(snapshot.GetKind(), item.GetPayload())); err != nil {
 			c.logger.Warn("node sync snapshot persist failed", "kind", snapshot.GetKind(), "error", err.Error())
+			failedCount++
+			continue
 		}
+		appliedCount++
 	}
+	return appliedCount, failedCount
 }
 
 func (c *Client) applyHints(hints *whalereinv1.NodeSyncHints) {
