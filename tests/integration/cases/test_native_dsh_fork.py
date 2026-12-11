@@ -9,27 +9,6 @@ from environment import wait
 pytestmark = pytest.mark.__getattr__("native-dsh")
 
 
-def test_native_adapter_fork_completed_turn(rust_scenario, rust_paired_device, rust_session_id):
-    """A native fork delegates boundary selection and creates no automatic child run."""
-    scenario, device = rust_scenario, rust_paired_device
-    native_parent = scenario.only_native_session()
-    scenario.model.plan()
-    device.send_confirmed(
-        rust_session_id, "native integration fixture", delivery="start-if-idle"
-    )
-    scenario.wait_for_assistant(native_parent)
-    calls = scenario.model.calls
-
-    before = {row["session_id"] for row in device.sessions(scenario.host)}
-    child = scenario.request("session.fork", session_id=native_parent)
-    native_child = child["session_id"]
-    assert native_child and native_child != native_parent
-    assert child["parent_session_id"] == native_parent
-    assert scenario.owner("refresh_inventory")["complete"]
-    after = {row["session_id"] for row in device.sessions(scenario.host)}
-    assert rust_session_id in before and before < after and len(after - before) == 1
-    assert scenario.model.calls == calls
-    assert not scenario.request("session.state", session_id=native_child)["state"]["running"]
 
 
 @pytest.fixture

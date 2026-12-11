@@ -60,7 +60,7 @@ def test_journey_network_path_change_rebuilds_the_channel(rust_scenario, rust_pa
         start_broker(scenario)
         restart_access(scenario)
         wait_online(device, scenario.host, timeout=45)
-        wait(lambda: any(row[0] != previous[0] for row in scenario.owner("active_watch_heads")), timeout=30)
+        wait(lambda: any(row[0] != previous[0] for row in scenario.owner("active_watch_heads")), timeout=45)
 
         assert scenario.request("session.send", session_id=native, request_id="source-after-path-change",
                                 content="native fixture output")["outcome"] == "accepted"

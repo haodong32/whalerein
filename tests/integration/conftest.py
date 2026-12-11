@@ -2,7 +2,6 @@
 
 import os
 import socket
-import subprocess
 import threading
 import uuid
 from contextlib import ExitStack
@@ -19,7 +18,7 @@ from environment import (
 )
 from sharding import parse_shard, partition
 
-pytest_plugins = ("integration_report", "hub_settings_browser")
+pytest_plugins = ("integration_report",)
 
 
 def pytest_addoption(parser):

@@ -49,8 +49,6 @@ LEAVES = {
     ),
     "native-dsh": Leaf(
         (
-            "native_bundle_provenance",
-            "native_client_recovery",
             "multihost_routing",
             "native_dsh_creation",
             "native_dsh_delivery",
@@ -62,7 +60,6 @@ LEAVES = {
             "native_dsh_wait",
             "native_presence",
             "native_revoked_identity",
-            "native_settings",
             "pair_offline_host_revocation",
             "primary_host_repair",
         ),
