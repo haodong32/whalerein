@@ -28,8 +28,8 @@ def make_root(tmp_path: Path) -> Path:
                 "profiles": {
                     "default": {
                         "wireName": "TRANSPORT_PROFILE_DEFAULT",
-                        "packetBytes": 65536,
-                        "packetOverheadBytes": 4096,
+                        "packetBytes": 524288,
+                        "packetOverheadBytes": 8192,
                         "envelopeBytes": 16777216,
                         "bulkConcurrency": 4,
                         "reservedBytes": 33554432,

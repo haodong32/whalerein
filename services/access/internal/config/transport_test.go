@@ -24,9 +24,9 @@ func TestResolveTransportPackagedProfiles(t *testing.T) {
 		transfer            time.Duration
 		httpBody            int64
 	}{
-		"default": {65536, 4, 16 << 20, 32 << 20, 120 * time.Second, 24 << 20},
-		"compact": {32768, 2, 8 << 20, 8 << 20, 120 * time.Second, 13 << 20},
-		"roomy":   {131072, 8, 32 << 20, 64 << 20, 300 * time.Second, 45 << 20},
+		"default": {524288, 4, 16 << 20, 32 << 20, 120 * time.Second, 24 << 20},
+		"compact": {262144, 2, 8 << 20, 8 << 20, 120 * time.Second, 13 << 20},
+		"roomy":   {1048576, 8, 32 << 20, 64 << 20, 300 * time.Second, 45 << 20},
 	}
 	for name, want := range cases {
 		t.Run(name, func(t *testing.T) {

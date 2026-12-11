@@ -113,7 +113,7 @@ func TestReceiverBudgetsTrackSiblingConnectionsSeparately(t *testing.T) {
 		t.Fatal("unknown device generation accepted")
 	}
 	budget, ok := registry.Lookup(DeviceEventTopic("h1", "d1"))
-	if !ok || budget.Profile != "compact" || budget.PacketBytes != 32768 {
+	if !ok || budget.Profile != "compact" || budget.PacketBytes != 262144 {
 		t.Fatalf("shared route budget = %+v/%v", budget, ok)
 	}
 	if registry.Connections(first) != 2 {
