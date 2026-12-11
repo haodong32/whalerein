@@ -37,20 +37,18 @@ struct CloudSignInRootView: View {
 
     var body: some View {
         NavigationStack {
-            Group {
-                if let account = cloud.account {
-                    CloudDirectoryView(cloud: cloud, account: account, appState: appState)
-                } else {
-                    CloudWelcomeView(
-                        cloud: cloud,
-                        serviceSelection: serviceSelection,
-                        onPairSelfHosted: onPairSelfHosted,
-                        onOpenDeveloperTools: onOpenDeveloperTools
-                    )
-                }
+            if let account = cloud.account {
+                CloudDirectoryView(cloud: cloud, account: account, appState: appState)
+                    .navigationTitle(L10n.appName.key)
+                    .largeNavigationTitle()
+            } else {
+                CloudWelcomeView(
+                    cloud: cloud,
+                    serviceSelection: serviceSelection,
+                    onPairSelfHosted: onPairSelfHosted,
+                    onOpenDeveloperTools: onOpenDeveloperTools
+                )
             }
-            .navigationTitle(L10n.appName.key)
-            .inlineNavigationTitle()
         }
     }
 }
@@ -70,118 +68,89 @@ struct CloudWelcomeView: View {
     }
 
     private var welcome: some View {
-        ZStack(alignment: .bottom) {
-            Color(.systemGroupedBackground)
-                .ignoresSafeArea()
-
-            VStack(spacing: 0) {
-                Color.clear
-                    .frame(height: 72)
-
+        GeometryReader { proxy in
+            ScrollView {
                 VStack(spacing: 0) {
-                    Capsule()
-                        .fill(.quaternary)
-                        .frame(width: 36, height: 5)
-                        .padding(.top, 8)
-                        .padding(.bottom, 4)
+                    Spacer(minLength: 32)
 
-                    GeometryReader { proxy in
-                        ScrollView {
-                            VStack(spacing: 0) {
-                                brandHero
-                                    .padding(.top, 18)
-                                    .padding(.bottom, 32)
+                    brandHero
+                        .padding(.bottom, 28)
 
-                                Text(L10n.cloudLoginHeadline.key)
-                                    .font(.title.bold())
-                                    .multilineTextAlignment(.center)
-                                    .accessibilityIdentifier("cloud.welcome.title")
+                    Text(L10n.cloudLoginHeadline.key)
+                        .font(.title2.bold())
+                        .multilineTextAlignment(.center)
+                        .accessibilityIdentifier("cloud.welcome.title")
 
-                                Text(L10n.cloudWelcomeSubtitle.key)
-                                    .font(.body)
-                                    .foregroundStyle(.secondary)
-                                    .multilineTextAlignment(.center)
-                                    .frame(maxWidth: 340)
-                                    .padding(.top, 10)
+                    Text(L10n.cloudWelcomeSubtitle.key)
+                        .font(.body)
+                        .foregroundStyle(.secondary)
+                        .multilineTextAlignment(.center)
+                        .frame(maxWidth: 320)
+                        .padding(.top, 10)
 
-                                if let errorKey = cloud.errorCode.map({ L10nKey.errorKey(for: $0) }) {
-                                    Label {
-                                        Text(errorKey.key)
-                                    } icon: {
-                                        Image(systemName: "exclamationmark.triangle.fill")
-                                    }
-                                    .font(.footnote)
-                                    .foregroundStyle(.red)
-                                    .multilineTextAlignment(.center)
-                                    .padding(.top, 18)
-                                    .accessibilityIdentifier("cloud.error")
-                                }
-
-                                Spacer(minLength: 28)
-
-                                CloudWelcomeActions(
-                                    cloud: cloud,
-                                    onPairSelfHosted: onPairSelfHosted
-                                )
-
-                                Text(L10n.onboardingConnectSelfHostedNote.key)
-                                    .font(.caption)
-                                    .foregroundStyle(.tertiary)
-                                    .multilineTextAlignment(.center)
-                                    .padding(.top, 24)
-                                    .accessibilityIdentifier("cloud.signInNote")
-
-                                #if DEBUG
-                                Button {
-                                    onOpenDeveloperTools()
-                                } label: {
-                                    Label(DeveloperText.title, systemImage: "wrench.and.screwdriver")
-                                        .font(.footnote.weight(.medium))
-                                        .foregroundStyle(.secondary)
-                                }
-                                .buttonStyle(.plain)
-                                .padding(.top, 12)
-                                .accessibilityIdentifier("cloud.developerTools")
-                                #endif
-                            }
-                            .padding(.horizontal, 24)
-                            .padding(.bottom, 38)
-                            .frame(maxWidth: 480, minHeight: proxy.size.height)
-                            .frame(maxWidth: .infinity)
+                    if let errorKey = cloud.errorCode.map({ L10nKey.errorKey(for: $0) }) {
+                        Label {
+                            Text(errorKey.key)
+                        } icon: {
+                            Image(systemName: "exclamationmark.triangle.fill")
                         }
-                        .scrollBounceBehavior(.basedOnSize)
+                        .font(.footnote)
+                        .foregroundStyle(.red)
+                        .multilineTextAlignment(.center)
+                        .padding(.top, 18)
+                        .accessibilityIdentifier("cloud.error")
                     }
-                }
-                .background(Color(.secondarySystemGroupedBackground))
-                .clipShape(
-                    UnevenRoundedRectangle(
-                        topLeadingRadius: 32,
-                        bottomLeadingRadius: 0,
-                        bottomTrailingRadius: 0,
-                        topTrailingRadius: 32,
-                        style: .continuous
+
+                    Spacer(minLength: 40)
+
+                    CloudWelcomeActions(
+                        cloud: cloud,
+                        onPairSelfHosted: onPairSelfHosted
                     )
-                )
-                .shadow(color: .black.opacity(0.14), radius: 28, y: -8)
-                .frame(maxHeight: .infinity)
+
+                    Text(L10n.onboardingConnectSelfHostedNote.key)
+                        .font(.caption)
+                        .foregroundStyle(.tertiary)
+                        .multilineTextAlignment(.center)
+                        .frame(maxWidth: 320)
+                        .padding(.top, 14)
+                        .accessibilityIdentifier("cloud.signInNote")
+                }
+                .padding(.horizontal, 24)
+                .padding(.bottom, 20)
+                .frame(maxWidth: 440, minHeight: proxy.size.height)
+                .frame(maxWidth: .infinity)
             }
-            .ignoresSafeArea(edges: .bottom)
+            .scrollBounceBehavior(.basedOnSize)
         }
-        .toolbar(.hidden, for: .navigationBar)
+        .background(Color(.systemBackground).ignoresSafeArea())
+        .navigationTitle("")
+        .inlineNavigationTitle()
+        .toolbar {
+            #if DEBUG
+            ToolbarItem(placement: .topBarTrailing) {
+                Button(action: onOpenDeveloperTools) {
+                    Image(systemName: "wrench.and.screwdriver")
+                }
+                .accessibilityLabel(Text(DeveloperText.title))
+                .accessibilityIdentifier("cloud.developerTools")
+            }
+            #endif
+        }
     }
 
     private var brandHero: some View {
-        VStack(spacing: 14) {
+        VStack(spacing: 12) {
             Image("WhaleReinMark")
                 .renderingMode(.template)
                 .resizable()
                 .scaledToFit()
-                .frame(width: 74, height: 74)
+                .frame(width: 72, height: 72)
                 .foregroundStyle(.primary)
                 .accessibilityHidden(true)
             Text(L10n.appName.key)
-                .font(.title3.weight(.semibold))
-                .foregroundStyle(.primary)
+                .font(.headline)
+                .foregroundStyle(.secondary)
         }
     }
 
@@ -234,6 +203,7 @@ struct CloudDirectoryView: View {
                 .accessibilityIdentifier("cloud.signOut")
             }
         }
+        .listStyle(.insetGrouped)
         .refreshable {
             await cloud.refreshDirectory()
         }

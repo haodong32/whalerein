@@ -25,26 +25,36 @@ struct ComposerOptionsBar: View {
     }
 
     private var optionsScroll: some View {
-        HStack {
-            Spacer(minLength: 0)
+        let canSelect = bridge.conversation?.composer.canSelectModel == true
+        return HStack {
             Button(action: open) {
-                HStack(spacing: 4) {
+                HStack(spacing: 5) {
                     Text(verbatim: effective?.modelName ?? effective?.model ?? L10nKey.modelTitle.string)
-                    Text(verbatim: "·")
+                        .lineLimit(1)
+                    if let effort = effective?.effortName ?? effective?.effort, !effort.isEmpty {
+                        Text(verbatim: "·")
+                            .foregroundStyle(.tertiary)
+                        Text(verbatim: effort)
+                            .foregroundStyle(.secondary)
+                    }
+                    Image(systemName: "chevron.up.chevron.down")
+                        .font(.system(size: 10, weight: .semibold))
                         .foregroundStyle(.tertiary)
-                    Text(verbatim: effective?.effortName ?? effective?.effort ?? L10nKey.commonUnknown.string)
+                        .accessibilityHidden(true)
                 }
                 .font(.caption.weight(.medium))
-                .foregroundStyle(Color(uiColor: .label))
-                .padding(.horizontal, 11)
+                .foregroundStyle(.primary)
+                .padding(.horizontal, 12)
                 .padding(.vertical, 6)
                 .liquidGlass(in: Capsule())
             }
             .buttonStyle(.plain)
-            .disabled(bridge.conversation?.composer.canSelectModel != true)
+            .disabled(!canSelect)
+            .opacity(canSelect ? 1 : 0.55)
             .accessibilityIdentifier("composer.model")
+            Spacer(minLength: 0)
         }
-        .padding(.vertical, 4)
+        .padding(.vertical, 2)
     }
 }
 
@@ -75,6 +85,7 @@ struct ComposerOptionsView: View {
                 effortSection
                 selectionStatus
             }
+            .listStyle(.insetGrouped)
             .navigationTitle(Text("composer.sessionOptions"))
             .inlineNavigationTitle()
             .toolbar {
@@ -113,12 +124,12 @@ struct ComposerOptionsView: View {
                                 Spacer()
                                 if isSelected {
                                     Image(systemName: "checkmark")
-                                        .foregroundStyle(Color(uiColor: .label))
+                                        .fontWeight(.semibold)
+                                        .foregroundStyle(.tint)
                                         .accessibilityHidden(true)
                                 }
                             }
                         }
-                        .tint(Color(uiColor: .label))
                         .disabled(isModelLoading || isSubmitting)
                         .accessibilityLabel(Text("\(provider.name), \(model.name)"))
                         .accessibilityAddTraits(isSelected ? .isSelected : [])
@@ -156,12 +167,12 @@ struct ComposerOptionsView: View {
                             Spacer()
                             if effective.effort == effort.id {
                                 Image(systemName: "checkmark")
-                                    .foregroundStyle(Color(uiColor: .label))
+                                    .fontWeight(.semibold)
+                                    .foregroundStyle(.tint)
                                     .accessibilityHidden(true)
                             }
                         }
                     }
-                    .tint(Color(uiColor: .label))
                     .disabled(isModelLoading || isSubmitting)
                     .accessibilityAddTraits(effective.effort == effort.id ? .isSelected : [])
                     .accessibilityIdentifier("composer.effort.\(effort.id)")
@@ -180,12 +191,12 @@ struct ComposerOptionsView: View {
                         Spacer()
                         if effective.effort == nil {
                             Image(systemName: "checkmark")
-                                .foregroundStyle(Color(uiColor: .label))
+                                .fontWeight(.semibold)
+                                .foregroundStyle(.tint)
                                 .accessibilityHidden(true)
                         }
                     }
                 }
-                .tint(Color(uiColor: .label))
                 .disabled(isModelLoading || isSubmitting)
                 .accessibilityAddTraits(effective.effort == nil ? .isSelected : [])
             } else {

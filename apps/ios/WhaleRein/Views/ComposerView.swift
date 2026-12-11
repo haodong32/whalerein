@@ -23,6 +23,15 @@ struct ComposerView: View {
         guard let availability = conversation?.availability else { return true }
         return availability != .live
     }
+    private var showsOfflinePlaceholder: Bool {
+        guard let availability = conversation?.availability else { return false }
+        switch availability {
+        case .hostOffline, .agentOffline, .unavailable:
+            return true
+        case .live, .connecting:
+            return false
+        }
+    }
     private var runningDelivery: AppDeliveryChoice {
         let choices = conversation?.delivery.choices ?? [.queue]
         if choices.contains(defaultRunningDelivery) { return defaultRunningDelivery }
@@ -55,16 +64,18 @@ struct ComposerView: View {
         .task(id: "\(hostId)/\(sessionId)") {
             await bridge.loadSessionModel(hostId: hostId, sessionId: sessionId)
         }
-        .padding(.horizontal, 12)
-        .padding(.top, 4)
-        .padding(.bottom, 8)
+        .padding(.horizontal, 16)
+        .padding(.top, 6)
+        .padding(.bottom, 10)
         .sensoryFeedback(.success, trigger: feedback)
     }
 
     private var inputRow: some View {
         HStack(alignment: .bottom, spacing: 8) {
             TextField(
-                isOffline ? L10n.conversationOfflinePlaceholder.string : L10n.conversationDraftPlaceholder.string,
+                showsOfflinePlaceholder
+                    ? L10n.conversationOfflinePlaceholder.string
+                    : L10n.conversationDraftPlaceholder.string,
                 text: Binding(
                     get: { bridge.draftText },
                     set: {
@@ -77,13 +88,16 @@ struct ComposerView: View {
             .lineLimit(1...6)
             .focused($focused)
             .textFieldStyle(.plain)
-            .padding(.horizontal, 14)
+            .padding(.leading, 14)
             .padding(.vertical, 9)
-            .background(Color(.secondarySystemBackground), in: RoundedRectangle(cornerRadius: 20))
             .accessibilityIdentifier("composer.input")
 
             actionButton
+                .padding(.trailing, 5)
+                .padding(.bottom, 5)
         }
+        .frame(minHeight: 44)
+        .liquidGlass(in: RoundedRectangle(cornerRadius: 22, style: .continuous))
     }
 
     @ViewBuilder
@@ -93,10 +107,14 @@ struct ComposerView: View {
                 feedback += 1
                 Task { await bridge.interruptTurn() }
             } label: {
-                Image(systemName: "stop.circle.fill")
-                    .font(.title2)
-                    .foregroundStyle(.red)
+                Image(systemName: "stop.fill")
+                    .font(.system(size: 13, weight: .bold))
+                    .foregroundStyle(.white)
+                    .frame(width: 34, height: 34)
+                    .background(Color.red, in: Circle())
+                    .contentShape(Circle())
             }
+            .buttonStyle(.plain)
             .accessibilityLabel(L10n.conversationStop.key)
             .accessibilityIdentifier("composer.stop")
         } else {
@@ -105,9 +123,13 @@ struct ComposerView: View {
                 Task { await bridge.send(delivery: running ? runningDelivery : .send) }
             } label: {
                 Image(systemName: buttonSymbol)
-                    .font(.title2)
-                    .foregroundStyle(buttonTint)
+                    .font(.system(size: 15, weight: .semibold))
+                    .foregroundStyle(canAct ? .white : Color(.tertiaryLabel))
+                    .frame(width: 34, height: 34)
+                    .background(buttonBackground, in: Circle())
+                    .contentShape(Circle())
             }
+            .buttonStyle(.plain)
             .disabled(!canAct)
             .accessibilityLabel(buttonLabel.key)
             .accessibilityIdentifier("composer.send")
@@ -123,12 +145,12 @@ struct ComposerView: View {
     }
 
     private var buttonSymbol: String {
-        guard running else { return "arrow.up.circle.fill" }
-        return runningDelivery == .steer ? "arrowshape.turn.up.right.circle.fill" : "text.badge.plus"
+        guard running else { return "arrow.up" }
+        return runningDelivery == .steer ? "arrowshape.turn.up.right.fill" : "text.badge.plus"
     }
 
-    private var buttonTint: Color {
-        guard canAct else { return Color.secondary }
+    private var buttonBackground: Color {
+        guard canAct else { return Color(.quaternarySystemFill) }
         return running && runningDelivery == .steer ? .orange : .accentColor
     }
 

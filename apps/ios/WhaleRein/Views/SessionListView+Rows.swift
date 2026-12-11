@@ -45,12 +45,15 @@ extension SessionListView {
                 bridge.setShowsArchived(!(bridge.sessionList?.showsArchived ?? false))
             } label: {
                 let title = bridge.sessionList?.showsArchived == true
-                    ? L10n.sessionsHideArchived.string
-                    : L10n.sessionsShowArchived.string
-                Label {
-                    Text(verbatim: "\(title) (\(bridge.sessionList?.archivedCount ?? 0))")
-                } icon: {
-                    Image(systemName: "archivebox")
+                    ? L10n.sessionsHideArchived.key
+                    : L10n.sessionsShowArchived.key
+                HStack {
+                    Label(title, systemImage: "archivebox")
+                        .foregroundStyle(.primary)
+                    Spacer()
+                    Text(verbatim: "\(bridge.sessionList?.archivedCount ?? 0)")
+                        .font(.callout.monospacedDigit())
+                        .foregroundStyle(.secondary)
                 }
             }
             .accessibilityIdentifier("sessions.archivedToggle")

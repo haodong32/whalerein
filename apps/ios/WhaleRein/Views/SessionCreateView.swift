@@ -101,7 +101,7 @@ struct SessionCreateView: View {
                 LabeledContent {
                     Text(verbatim: agent.name)
                 } label: {
-                    Label(agent.name, systemImage: "cpu")
+                    Label(L10n.sessionsCreateAgent.key, systemImage: "cpu")
                 }
             } else {
                 Picker(L10n.sessionsCreateAgent.key, selection: $agentId) {
@@ -118,11 +118,10 @@ struct SessionCreateView: View {
         Section {
             ForEach(recentFolders) { folder in
                 directoryRow(
-                    mode: .folder,
+                    selected: directoryMode == .folder && folderPath == folder.id,
                     title: folder.name,
                     subtitle: folder.path
-                )
-                .onTapGesture {
+                ) {
                     folderPath = folder.id
                     directoryMode = .folder
                 }
@@ -132,18 +131,20 @@ struct SessionCreateView: View {
                     .foregroundStyle(.secondary)
             }
             directoryRow(
-                mode: .agentDefault,
+                selected: directoryMode == .agentDefault,
                 title: L10n.sessionsCreateUseDefaults.string,
                 subtitle: nil
-            )
-            .onTapGesture { directoryMode = .agentDefault }
+            ) {
+                directoryMode = .agentDefault
+            }
 
             directoryRow(
-                mode: .custom,
+                selected: directoryMode == .custom,
                 title: L10n.sessionsCreateCustomPath.string,
                 subtitle: directoryMode == .custom ? nil : L10n.sessionsCreateCustomHint.string
-            )
-            .onTapGesture { directoryMode = .custom }
+            ) {
+                directoryMode = .custom
+            }
             if directoryMode == .custom {
                 TextField(L10n.sessionsCreateHostPath.key, text: $customPath)
                     .textInputAutocapitalization(.never)
@@ -158,13 +159,14 @@ struct SessionCreateView: View {
         }
     }
 
-    private func directoryRow(mode: DirectoryMode, title: String, subtitle: String?) -> some View {
-        Button {
-            directoryMode = mode
-        } label: {
+    private func directoryRow(
+        selected: Bool,
+        title: String,
+        subtitle: String?,
+        action: @escaping () -> Void
+    ) -> some View {
+        Button(action: action) {
             HStack(spacing: 10) {
-                Image(systemName: directoryMode == mode ? "checkmark.circle.fill" : "circle")
-                    .foregroundStyle(directoryMode == mode ? Color.accentColor : Color.secondary)
                 VStack(alignment: .leading, spacing: 2) {
                     Text(verbatim: title).foregroundStyle(.primary)
                     if let subtitle, !subtitle.isEmpty {
@@ -175,7 +177,12 @@ struct SessionCreateView: View {
                             .truncationMode(.middle)
                     }
                 }
-                Spacer(minLength: 0)
+                Spacer(minLength: 8)
+                if selected {
+                    Image(systemName: "checkmark")
+                        .fontWeight(.semibold)
+                        .foregroundStyle(.tint)
+                }
             }
             .contentShape(Rectangle())
         }

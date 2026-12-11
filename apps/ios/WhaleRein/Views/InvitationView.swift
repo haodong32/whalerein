@@ -39,8 +39,13 @@ struct InvitationView: View {
                         Task { await pairing.submit() }
                     }
                     .focused($fieldFocused)
-                    .padding(12)
-                    .background(Color(.secondarySystemBackground), in: RoundedRectangle(cornerRadius: 12))
+                    .padding(.horizontal, 14)
+                    .padding(.vertical, 12)
+                    .frame(minHeight: 44)
+                    .background(
+                        Color(.tertiarySystemFill),
+                        in: RoundedRectangle(cornerRadius: 14, style: .continuous)
+                    )
                     .accessibilityIdentifier("invitation.field")
                     .accessibilityLabel(L10n.invitationFieldPlaceholder.key)
                 }
@@ -102,6 +107,7 @@ struct InvitationView: View {
                         pasteFromClipboard()
                     } label: {
                         Label(L10n.invitationPaste.key, systemImage: "doc.on.clipboard")
+                            .frame(maxWidth: .infinity)
                     }
                     .glassButtonStyle()
                     .controlSize(.large)

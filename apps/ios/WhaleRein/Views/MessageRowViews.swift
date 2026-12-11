@@ -63,6 +63,7 @@ struct MessageRowView: View {
 
     private var userRow: some View {
         HStack(alignment: .bottom, spacing: 6) {
+            Spacer(minLength: 44)
             if isUncertain {
                 statusButton(symbol: "questionmark.circle.fill", color: .orange)
             } else if item.state == .failed {
@@ -72,9 +73,9 @@ struct MessageRowView: View {
                 .font(.body)
                 .foregroundStyle(.white)
                 .textSelection(.enabled)
-                .padding(.horizontal, 14)
-                .padding(.vertical, 9)
-                .background(Color.accentColor, in: RoundedRectangle(cornerRadius: 18))
+                .padding(.horizontal, 15)
+                .padding(.vertical, 10)
+                .background(Color.accentColor, in: RoundedRectangle(cornerRadius: 20, style: .continuous))
                 .opacity(item.state == .pending && !isUncertain ? 0.65 : 1)
         }
     }

@@ -28,9 +28,21 @@ struct SessionListView: View {
 
     var body: some View {
         List(selection: $selectedId) {
-            content
+            if !bridge.sessionRows.isEmpty {
+                ForEach(sections) { section in
+                    Section {
+                        ForEach(section.folders) { folder in
+                            folderGroup(folder, agentId: section.id)
+                        }
+                    } header: {
+                        agentHeader(section)
+                    }
+                }
+                archivedEntry
+            }
         }
         .listStyle(.insetGrouped)
+        .overlay { emptyOrLoadingOverlay }
         .searchable(text: $searchText, prompt: Text(L10n.sessionsSearch.key))
         .refreshable { await onRefresh() }
         .task(id: bridge.selectedHostId) { await loadMetadata() }
@@ -41,7 +53,7 @@ struct SessionListView: View {
             bridge.refresh(.sessionList)
         }
         .navigationTitle(L10n.switcherTitle.key)
-        .inlineNavigationTitle()
+        .largeNavigationTitle()
         .toolbar { toolbar }
         .sheet(item: $createContext) { context in
             SessionCreateView(
@@ -55,57 +67,44 @@ struct SessionListView: View {
     }
 
     @ViewBuilder
-    private var content: some View {
-        if bridge.sessionList?.status == .loading && bridge.sessionRows.isEmpty {
-            Section {
-                HStack(spacing: 10) {
-                    ProgressView()
-                    Text(L10n.sessionsLoading.key).foregroundStyle(.secondary)
+    private var emptyOrLoadingOverlay: some View {
+        if bridge.sessionRows.isEmpty {
+            if bridge.sessionList?.status == .loading || bridge.sessionList == nil {
+                ProgressView(L10n.sessionsLoading.key)
+                    .foregroundStyle(.secondary)
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    .accessibilityIdentifier("sessions.loading")
+            } else if isSearching {
+                ContentUnavailableView.search(text: searchText)
+            } else {
+                ContentUnavailableView {
+                    Label(L10n.conversationNoSessionsTitle.key, systemImage: "bubble.left.and.bubble.right")
+                } description: {
+                    Text(L10n.sessionsEmpty.key)
+                } actions: {
+                    Button(L10n.commonRetry.key) { Task { await onRefresh() } }
                 }
             }
-        } else if isSearching && bridge.sessionRows.isEmpty {
-            ContentUnavailableView.search(text: searchText)
-        } else if bridge.sessionRows.isEmpty {
-            ContentUnavailableView {
-                Label(L10n.conversationNoSessionsTitle.key, systemImage: "bubble.left.and.bubble.right")
-            } description: {
-                Text(L10n.sessionsEmpty.key)
-            } actions: {
-                Button(L10n.commonRetry.key) { Task { await onRefresh() } }
-            }
-        } else {
-            ForEach(sections) { section in
-                Section {
-                    ForEach(section.folders) { folder in
-                        folderGroup(folder, agentId: section.id)
-                    }
-                } header: {
-                    agentHeader(section)
-                }
-            }
-            archivedEntry
         }
     }
 
     private func agentHeader(_ section: AgentSessionSection) -> some View {
-        HStack(spacing: 8) {
+        HStack(spacing: 7) {
             Circle()
-                .fill(section.isOnline ? Color.green : Color.secondary)
+                .fill(section.isOnline ? Color.green : Color(.tertiaryLabel))
                 .frame(width: 7, height: 7)
                 .accessibilityHidden(true)
             Text(verbatim: section.name)
                 .font(.subheadline.weight(.semibold))
-                .foregroundStyle(section.isOnline ? .primary : .secondary)
+                .foregroundStyle(section.isOnline ? Color(.label) : .secondary)
             Spacer()
-            Text((section.isOnline ? L10n.sessionsAgentOnline : L10n.sessionsAgentOffline).key)
-                .font(.caption2.weight(.medium))
-                .foregroundStyle(section.isOnline ? Color.green : Color.secondary)
-                .padding(.horizontal, 7)
-                .padding(.vertical, 2)
-                .background(.quaternary, in: Capsule())
+            if !section.isOnline {
+                Text(L10n.sessionsAgentOffline.key)
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
         }
         .textCase(nil)
-        .opacity(section.isOnline ? 1 : 0.7)
         .accessibilityIdentifier("sessions.agent.\(section.id)")
     }
 
@@ -129,10 +128,11 @@ struct SessionListView: View {
                     }
             }
         } label: {
-            HStack(spacing: 7) {
+            HStack(spacing: 8) {
                 Image(systemName: "folder")
-                    .foregroundStyle(.tint)
+                    .foregroundStyle(Color.accentColor)
                 Text(verbatim: folder.name)
+                    .foregroundStyle(.primary)
                     .lineLimit(1)
                 Spacer(minLength: 4)
                 Text(verbatim: "\(folder.sessions.count)")

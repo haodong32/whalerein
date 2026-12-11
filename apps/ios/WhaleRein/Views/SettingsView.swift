@@ -32,7 +32,9 @@ struct SettingsView: View {
         NavigationStack {
             Form {
                 accountGroup
-                readingGroup
+                computersGroup
+                reasoningGroup
+                deliveryGroup
                 supportGroup
                 securityGroup
             }
@@ -82,12 +84,10 @@ struct SettingsView: View {
     }
     private var accountGroup: some View {
         Section(L10n.settingsAccountGroup.key) {
-            LabeledContent {
+            LabeledContent(L10n.settingsStatusAccount.key) {
                 Text(verbatim: accountEmail ?? L10n.cloudSignedOut.string)
                     .foregroundStyle(accountEmail == nil ? .secondary : .primary)
                     .accessibilityIdentifier("settings.cloudAccount")
-            } label: {
-                Text(accountEmail ?? L10n.settingsStatusAccount.string)
             }
             LabeledContent(L10n.settingsAccountEnvironment.key) {
                 Text(verbatim: environmentLabel)
@@ -99,10 +99,13 @@ struct SettingsView: View {
                     .foregroundStyle(.secondary)
             }
             ServiceSelectionView(showsStandaloneCA: true, context: serviceSelection)
+        }
+    }
+
+    @ViewBuilder
+    private var computersGroup: some View {
+        Section(L10n.settingsConnectedComputers.key) {
             if let appState, !appState.hosts.isEmpty {
-                Text(L10n.settingsConnectedComputers.key)
-                    .font(.footnote.weight(.semibold))
-                    .foregroundStyle(.secondary)
                 ForEach(appState.hosts) { host in
                     Button {
                         Task { await appState.selectDefaultHost(host.hostId) }
@@ -122,8 +125,8 @@ struct SettingsView: View {
                             }
                             Spacer()
                             if appState.shell?.defaultHost == host.hostId {
-                                Text(L10n.settingsDefaultCurrent.key)
-                                    .font(.caption)
+                                Image(systemName: "checkmark")
+                                    .fontWeight(.semibold)
                                     .foregroundStyle(.tint)
                             }
                         }
@@ -145,54 +148,50 @@ struct SettingsView: View {
             .accessibilityIdentifier("settings.addHost")
         }
     }
-    private var readingGroup: some View {
+
+    private var reasoningGroup: some View {
         Section {
             Toggle(
                 L10n.settingsReasoning.key,
                 isOn: Binding(
                     get: { reasoningVisible },
                     set: { visible in
-                        if let code = setReasoningVisible(visible) {
-                            reasoningErrorKey = L10nKey.errorKey(for: code)
-                        } else {
-                            reasoningErrorKey = nil
-                        }
+                        reasoningErrorKey = setReasoningVisible(visible).map { L10nKey.errorKey(for: $0) }
                     }
                 )
             )
             .accessibilityIdentifier("settings.reasoning")
-            Text(L10n.settingsReasoningNote.key)
-                .font(.footnote)
-                .foregroundStyle(.secondary)
             if let reasoningErrorKey {
                 Text(reasoningErrorKey.key).font(.footnote).foregroundStyle(.red)
             }
+        } header: {
+            Text(L10n.settingsReadingGroup.key)
+        } footer: {
+            Text(L10n.settingsReasoningNote.key)
+        }
+    }
+
+    private var deliveryGroup: some View {
+        Section {
             Picker(
                 L10n.settingsRunningDelivery.key,
                 selection: Binding(
                     get: { defaultRunningDelivery },
                     set: { choice in
-                        if let code = setDefaultRunningDelivery(choice) {
-                            deliveryErrorKey = L10nKey.errorKey(for: code)
-                        } else {
-                            deliveryErrorKey = nil
-                        }
+                        deliveryErrorKey = setDefaultRunningDelivery(choice).map { L10nKey.errorKey(for: $0) }
                     }
                 )
             ) {
                 Text(L10n.settingsRunningDeliveryQueue.key).tag(AppDeliveryChoice.queue)
                 Text(L10n.settingsRunningDeliverySteer.key).tag(AppDeliveryChoice.steer)
             }
-            .pickerStyle(.segmented)
+            .pickerStyle(.menu)
             .accessibilityIdentifier("settings.runningDelivery")
-            Text(L10n.settingsRunningDeliveryNote.key)
-                .font(.footnote)
-                .foregroundStyle(.secondary)
             if let deliveryErrorKey {
                 Text(deliveryErrorKey.key).font(.footnote).foregroundStyle(.red)
             }
-        } header: {
-            Text(L10n.settingsReadingGroup.key)
+        } footer: {
+            Text(L10n.settingsRunningDeliveryNote.key)
         }
     }
     private var supportGroup: some View {
@@ -235,7 +234,9 @@ struct SettingsView: View {
                 HStack {
                     Label(L10n.settingsDeveloper.key, systemImage: "hammer")
                     Spacer()
-                    Text("DEBUG").font(.caption.weight(.semibold))
+                    Text("DEBUG")
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(.secondary)
                 }
                 .contentShape(Rectangle())
             }

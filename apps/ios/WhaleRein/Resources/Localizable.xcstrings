@@ -1502,6 +1502,23 @@
         }
       }
     },
+    "conversation.loadEarlier": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Load Earlier Messages"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "加载更早消息"
+          }
+        }
+      }
+    },
     "conversation.loadingEarlier": {
       "extractionState": "manual",
       "localizations": {

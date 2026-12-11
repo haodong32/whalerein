@@ -44,9 +44,9 @@ struct PendingQueueStrip: View {
                 }
             }
         }
-        .padding(.horizontal, 10)
-        .padding(.vertical, 7)
-        .liquidGlass(in: RoundedRectangle(cornerRadius: 12))
+        .padding(.horizontal, 12)
+        .padding(.vertical, 8)
+        .liquidGlass(in: RoundedRectangle(cornerRadius: 16, style: .continuous))
         .accessibilityIdentifier("queue.strip")
     }
 

@@ -35,20 +35,10 @@ struct ConversationView: View {
         .background(Color(.systemBackground))
         .navigationTitle(sessionTitle)
         .inlineNavigationTitle()
+        .navigationSubtitleIfPresent(subtitle)
         .toolbarTitleMenu {
             Button(L10n.sessionsDetailsTitle.key, action: onShowDetails)
             Button(L10n.sessionsForkAction.key, action: onFork)
-        }
-        .safeAreaInset(edge: .top, spacing: 0) {
-            if let subtitle {
-                Text(verbatim: subtitle)
-                    .font(.caption.weight(.medium))
-                    .foregroundStyle(.secondary)
-                    .frame(maxWidth: .infinity)
-                    .padding(.vertical, 5)
-                    .background(.bar)
-                    .accessibilityIdentifier("conversation.subtitle")
-            }
         }
         .task(id: "\(hostId)/\(sessionId)") {
             await bridge.openConversation(
@@ -96,13 +86,10 @@ struct ConversationView: View {
     @ViewBuilder
     private var content: some View {
         if conversation == nil || (conversation?.status == .loading && isEmpty) {
-            VStack(spacing: 10) {
-                ProgressView()
-                Text(L10n.conversationConnecting.key)
-                    .font(.callout)
-                    .foregroundStyle(.secondary)
-            }
-            .accessibilityIdentifier("conversation.loading")
+            ProgressView()
+                .controlSize(.regular)
+                .accessibilityLabel(L10n.conversationConnecting.key)
+                .accessibilityIdentifier("conversation.loading")
         } else if conversation?.status == .failed && isEmpty {
             unavailable
         } else if isEmpty && conversation?.availability == .live {
@@ -169,14 +156,14 @@ struct ConversationView: View {
 
     private var transcript: some View {
         VStack(spacing: 0) {
-            if conversation?.history.cached == true && conversation?.availability != .live {
+            if conversation?.history.cached == true && conversation?.availability != .live && !isEmpty {
                 Text(L10n.conversationCachedOnly.key)
                     .font(.caption2.weight(.medium))
                     .foregroundStyle(.secondary)
                     .padding(.horizontal, 10)
                     .padding(.vertical, 4)
-                    .background(.thinMaterial, in: Capsule())
-                    .padding(.top, 6)
+                    .background(.ultraThinMaterial, in: Capsule())
+                    .padding(.top, 8)
                     .accessibilityIdentifier("conversation.cachedBanner")
             }
             ConversationTranscriptView(

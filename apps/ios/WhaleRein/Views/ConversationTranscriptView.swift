@@ -48,12 +48,16 @@ struct ConversationTranscriptView: View {
                         isNearBottom = true
                     } label: {
                         Image(systemName: "arrow.down")
-                            .font(.footnote.weight(.semibold))
-                            .frame(width: 34, height: 34)
+                            .font(.subheadline.weight(.semibold))
+                            .foregroundStyle(.primary)
+                            .frame(width: 40, height: 40)
                             .liquidGlass(in: Circle())
+                            .contentShape(Circle())
                     }
                     .buttonStyle(.plain)
-                    .padding(12)
+                    .padding(.trailing, 16)
+                    .padding(.bottom, 12)
+                    .transition(.scale.combined(with: .opacity))
                     .accessibilityLabel(Text(L10n.conversationScrollToBottom.key))
                     .accessibilityIdentifier("conversation.jumpToBottom")
                 }

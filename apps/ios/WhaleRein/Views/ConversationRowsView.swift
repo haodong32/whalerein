@@ -13,7 +13,7 @@ struct ConversationRowsView: View {
     private var conversation: ConversationSnapshot? { bridge.conversation }
 
     var body: some View {
-        LazyVStack(alignment: .leading, spacing: 12) {
+        LazyVStack(alignment: .leading, spacing: 16) {
             ConversationHistoryHeaderView(bridge: bridge)
 
             if let conversation {
@@ -32,7 +32,7 @@ struct ConversationRowsView: View {
                 }
             }
         }
-        .padding(.horizontal, 12)
-        .padding(.vertical, 8)
+        .padding(.horizontal, 16)
+        .padding(.vertical, 12)
     }
 }

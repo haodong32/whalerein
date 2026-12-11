@@ -62,7 +62,7 @@ struct CloudDirectoryHostRow: View {
             Button(L10n.cloudHostOpen.key) {
                 cloud.openHost(host)
             }
-            .buttonStyle(.bordered)
+            .glassButtonStyle(controlSize: .small)
             .accessibilityIdentifier("cloud.host.open.\(host.hostId)")
         case .eligible:
             Button {
@@ -74,7 +74,7 @@ struct CloudDirectoryHostRow: View {
                     Text(L10n.cloudHostConnect.key)
                 }
             }
-            .buttonStyle(.borderedProminent)
+            .glassButtonStyle(prominent: true, controlSize: .small)
             .disabled(cloud.isConnectingHostId != nil)
             .accessibilityIdentifier("cloud.host.connect.\(host.hostId)")
         case .unavailable:
