@@ -1,6 +1,5 @@
 """Native DSH integration scenarios for delivery."""
 
-from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
 import sqlite3
 
@@ -10,8 +9,6 @@ from environment import wait
 from native_queue_helpers import (
     held_native_queue,
     native_user_messages,
-    queue_journal_state,
-    queue_update_count,
     retained_native_queue,
 )
 
@@ -132,40 +129,4 @@ def test_native_delivery_receipt_identity_after_restart(rust_scenario, rust_pair
     assert recovered["command_id"] == recovered["delivery_id"] == command
     assert committed_occurrences() == [occurrence]
     assert scenario.model.calls == 2
-
-
-def _native_queue_revocation_barrier(scenario, device, session, *, before_mutation):
-    counters = scenario.directory / "source" / "source-counters"
-    stage = "queue-preflight" if before_mutation else "queue-result"
-    gate = counters.with_name(f"source-counters.hold-{stage}")
-    replay = scenario.delivery_replay
-    with held_native_queue(scenario, device, session, "synthetic pending") as (native, [queued]):
-        item = queued["id"]
-        original_updates = queue_update_count(scenario)
-
-        def native_ids():
-            return [entry["id"] for entry in scenario.request("queue.read", session_id=native)["items"]]
-
-        submitted = []
-        replay.before_next_command(submitted.append)
-        gate.touch(exist_ok=False)
-        with ThreadPoolExecutor(max_workers=1) as executor:
-            removal = executor.submit(device.invoke, "session", "queue", "remove", session, "--item", item, success=False)
-            try:
-                wait(lambda: f"{stage}-held" in counters.read_text(encoding="utf-8").splitlines(), timeout=12)
-                command, = submitted
-                assert queue_journal_state(scenario, command) == [("admitted",)]
-                assert (item in native_ids()) == before_mutation
-                assert queue_update_count(scenario) == original_updates + int(not before_mutation)
-                scenario.revoke_from_host(device)
-                wait(lambda: queue_journal_state(scenario, command) == [("unknown",)], timeout=10)
-            finally:
-                gate.unlink(missing_ok=True)
-            code, outcome = removal.result(timeout=45)
-        assert code == 7 and outcome[-1]["error"]["code"] == "unknown"
-        assert (item in native_ids()) == before_mutation
-        assert queue_update_count(scenario) == original_updates + int(not before_mutation)
-        assert queue_journal_state(scenario, command) == [("unknown",)]
-        pending, = device.call("operation", "list")["pending_commands"]
-        assert pending["command_id"] == command and pending["request_id"]
 

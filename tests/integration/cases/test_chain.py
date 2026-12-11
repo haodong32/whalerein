@@ -1,14 +1,11 @@
 """Independent CLI journeys through the real Linux product stack."""
 
-import hashlib
 import json
 import os
 import re
-import subprocess
-from pathlib import Path
 import pytest
 
-from environment import ROOT, wait
+from environment import wait
 from native_history_helpers import observe_cached_window, wait_for_cached_window
 
 pytestmark = pytest.mark.chain
@@ -196,14 +193,6 @@ def test_revoke(rust_scenario, rust_paired_device):
     assert rust_paired_device.sessions_exit(rust_scenario.host) != 0
 
 
-def committed_native_send(scenario, device, session, native):
-    """Wait for a real committed turn before sampling the history head."""
-    receipt = device.send_confirmed(session, "synthetic recorded turn", delivery="start-if-idle")
-    scenario.wait_for_assistant(native)
-    scenario.wait_for_idle(native)
-    return receipt
-
-
 @pytest.mark.parametrize(
     "json_output,once,visible_text",
     [
@@ -352,123 +341,7 @@ def test_live_preview(json_output, once, visible_text, rust_scenario, rust_paire
         cold.close()
 
 
-def _budget_at(device, scenario, session, *item):
-    estimate = subprocess.run(
-        ["node", str(ROOT / "tests/integration/drivers/delivery/budget-size.mjs"),
-         scenario.host, device.identity["device_id"], session, *item],
-        cwd=ROOT, capture_output=True, text=True, timeout=60, check=True,
-    )
-    budget = json.loads(estimate.stdout)
-    below, at, above = budget["sizes"]
-    assert below < at == budget["wire_limit"] < above
-    assert budget["reference_fits_packet"] and budget["over"] == above
-    return budget["at"]
-
-
-def _run_delivery_driver(device, scenario, session, size, *item):
-    result = subprocess.run(
-        [str(ROOT / "target/debug/examples/delivery_driver"), str(device.config_path),
-         scenario.host, session, str(size), *item],
-        cwd=ROOT, env=device.env(), capture_output=True, text=True, timeout=150, check=False,
-    )
-    return result.returncode, json.loads(result.stdout)
-
-
-def _read_large_native_queue(scenario, native):
-    result = scenario.request("fixture.bulk", target="queue.read", params={"session_id": native})
-    return [
-        (item["id"], sum(len(block["text"]) for block in item["content"] if block["type"] == "text"))
-        for item in result["items"]
-    ]
-
-
-def wait_after_channel_recovery(scenario, device, session, restart):
-    import time
-
-    native = scenario.only_native_session()
-    scenario.model.plan(hold=True)
-    device.send_confirmed(session, "synthetic channel recovery", delivery="start-if-idle")
-    assert scenario.model.started.wait(timeout=15)
-    observations = scenario.directory / "source" / "wait-probe.observations"
-    process = subprocess.Popen(
-        device.args("session", "wait", session, "--timeout", "20"), cwd=ROOT, env=device.env(),
-        stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
-    )
-    started = time.monotonic()
-    try:
-        wait(lambda: len(scenario.owner("active_waits")) == 1, timeout=10)
-        first, = scenario.owner("active_waits")
-        if restart:
-            scenario.plugin.close()
-            scenario.start_plugin()
-        else:
-            scenario.owner("close_wait_channel")
-            wait(lambda: "cancelled" in observations.read_text().splitlines(), timeout=5)
-
-        def replaced():
-            active = scenario.owner("active_waits")
-            return len(active) == 1 and active[0]["channel"] != first["channel"]
-
-        wait(replaced, timeout=12)
-        assert scenario.model.calls == 1
-        assert scenario.request("session.state", session_id=native)["state"]["running"]
-        scenario.model.release.set()
-        stdout, _ = process.communicate(timeout=12)
-        assert process.returncode == 0
-        assert json.loads(stdout)["data"]["reason"] == "idle"
-        assert time.monotonic() - started < 20
-        assert scenario.model.calls == 1
-    finally:
-        scenario.model.release.set()
-        if process.poll() is None:
-            process.kill()
-            process.communicate(timeout=5)
-
-
 # Attachment fixture helpers. The authority and this module share one
 # deterministic byte rule; the expected file is rebuilt locally rather than
 # trusting the relay's digest alone.
-def _fixture_attachment_bytes(size, seed):
-    return bytes(
-        (seed * 131 + index * 17 + ((index >> 8) * 7)) & 0xFF
-        for index in range(size)
-    )
-
-
-def _download_and_verify(device, reference, directory, session_id, host, expected, name, media_type):
-    directory.mkdir()
-    code, values, stderr = device.download(reference, directory, session_id, host=host)
-    assert code == 0, "verified attachment download failed"
-    assert len(values) == 1, "download must keep exactly one stdout envelope"
-    data = values[-1]["data"]
-    path = Path(data["path"])
-    assert path.parent == directory and path.name == name
-    assert data["name"] == name and data["media_type"] == media_type
-    assert data["bytes"] == len(expected)
-    assert data["sha256"] == hashlib.sha256(expected).hexdigest()
-    assert data["verified"] is True
-    assert path.read_bytes() == expected
-    progress = [json.loads(line) for line in stderr.splitlines() if line.strip()]
-    assert progress, "download must report progress on stderr"
-    assert all(event.get("event") == "download_progress" for event in progress)
-    assert progress[-1]["received"] == len(expected) == progress[-1]["total"]
-    return data
-
-
-def _attachment_row(history, name):
-    rows = [row for row in history["attachments"] if row["name"] == name]
-    assert len(rows) == 1, "history must expose exactly one attachment occurrence"
-    return rows[0]
-
-
-def _native_download_file(scenario, device, session, size, seed, name):
-    """Commit deterministic bytes via a tool executed by the actual DSH Agent."""
-    native = scenario.only_native_session()
-    fixture = scenario.directory / "source" / "transcript.download-file"
-    fixture.write_text(json.dumps({"size": size, "seed": seed, "name": name}), encoding="utf-8")
-    scenario.model.plan("tool-attachment")
-    device.send_confirmed(session, "synthetic attachment tool turn", delivery="start-if-idle")
-    scenario.wait_for_assistant(native, count=2)
-    scenario.wait_for_idle(native)
-    return native, _fixture_attachment_bytes(size, seed)
 

@@ -4,7 +4,6 @@ import json
 import pytest
 from environment import wait
 from native_question_helpers import guarded_answer_args, question_tool_result
-from native_queue_helpers import held_native_queue, native_user_messages, retained_native_queue
 
 pytestmark = pytest.mark.__getattr__("native-dsh")
 
@@ -107,38 +106,4 @@ def test_gx02_native_fork_model_and_independent_history(rust_scenario, rust_pair
         assert cached(parent) == parent_before
     finally:
         watcher.close()
-
-
-def run_gx03_queue_workflow(scenario, device, session, native):
-    with held_native_queue(scenario, device, session, *("synthetic pending",) * 4, native=native) as (_, queued):
-        ids = [item["id"] for item in queued]
-        initial = device.call("session", "queue", "list", session)
-        assert [item["item_id"] for item in initial["items"]] == ids and len(set(ids)) == 4
-        edit = device.call("session", "queue", "edit", session, "--item", ids[0], "replacement fixture")
-        assert edit["command"]["status"] == "succeeded"
-        edited = scenario.request("queue.read", session_id=native)["items"]
-        assert [item["id"] for item in edited] == ids
-        assert edited[0]["content"] == [{"type": "text", "text": "replacement fixture"}]
-        removed = device.call("session", "queue", "remove", session, "--item", ids[1])
-        assert removed["command"]["status"] == "succeeded"
-        remaining = device.call("session", "queue", "list", session)["items"]
-        assert [item["item_id"] for item in remaining] == [ids[0], ids[2], ids[3]]
-        promoted = device.call("session", "queue", "steer", session, "--item", ids[2])
-        assert promoted["command"]["status"] == "succeeded"
-        changed = scenario.request("queue.read", session_id=native)["items"]
-        assert next(item for item in changed if item["id"] == ids[2])["placement"] == "steering"
-        interruption = device.interrupt(session)
-        assert interruption["status"] in {"host_accepted", "succeeded"}
-        if interruption["status"] == "host_accepted":
-            wait(
-                lambda: device.call("operation", "recover", interruption["request_id"])["status"] == "succeeded",
-                timeout=15,
-            )
-        retained = set.union(*retained_native_queue(scenario, native))
-        assert {ids[0], ids[2], ids[3]} <= retained and ids[1] not in retained
-    assert device.call("session", "wait", session, "--timeout", "20")["reason"] == "idle"
-    scenario.model.plan()
-    steer = device.send_confirmed(session, "synthetic idle steer", delivery="steer")
-    assert device.call("session", "wait", session, "--timeout", "20")["reason"] == "idle"
-    assert steer["delivery_id"] in {message["source"]["rpcId"] for message in native_user_messages(scenario, native)}
 

@@ -82,12 +82,6 @@ def _attachment_read(scenario, native, reference):
     return scenario.request("fixture.read-attachment", session_id=native, attachment_ref=reference)
 
 
-def _transcript_action(scenario, native, kind, **fields):
-    marker = scenario.directory / "source" / "transcript.action"
-    marker.write_text(json.dumps({"kind": kind, **fields}), encoding="utf-8")
-    scenario.request("session.state", session_id=native)
-
-
 @pytest.mark.source_transcript_probe
 def test_w8_tool_result_attachment_hot_and_cold(rust_scenario, rust_paired_device, rust_session_id):
     """Stored image and exact file bytes resolve from hot and cold native history."""
@@ -107,31 +101,4 @@ def test_w8_tool_result_attachment_hot_and_cold(rust_scenario, rust_paired_devic
     assert cold == hot
     assert _attachment_read(scenario, native, cold["image"]) == image
     assert _attachment_read(scenario, native, cold["file"]) == file
-
-
-def _command_history(scenario, native, *, turns=0):
-    facts_file = scenario.directory / "source" / "transcript.commands"
-    _transcript_action(scenario, native, "compact", turns=turns)
-    wait(facts_file.is_file, timeout=95, process=scenario.source_process)
-    facts, = _facts(scenario, "commands")
-    assert facts["seeded"] == turns * 6 and facts["failure"] == "error" and facts["success"] == "success"
-    page = scenario.request("session.history", session_id=native, after_seq=facts["before"], limit=100)
-    assert not page["has_more"]
-    records = page["events"]
-    runs = _source_events(records, "command/run")
-    finished = _source_events(records, "command/done")
-    assert [event["data"]["name"] for event in runs] == ["compact", "compact"]
-    assert len(finished) == 2
-    assert runs[0]["seq"] < finished[0]["seq"] < runs[1]["seq"] < finished[1]["seq"]
-    return records
-
-
-def _exact_native_event(scenario, native, sequence):
-    page = scenario.request(
-        "session.history", session_id=native, after_seq=sequence - 1, through_seq=sequence, limit=1,
-    )
-    assert not page["has_more"]
-    event, = page["events"]
-    assert event["seq"] == sequence
-    return event
 

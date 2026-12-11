@@ -79,16 +79,6 @@ def test_native_fork_running_source_with_queued_followup(running_fork_source):
     scenario.wait_for_idle(parent)
 
 
-def _expect_fork_unknown(device, parent):
-    code, envelopes = device.invoke("session", "fork", parent, success=False)
-    assert code == 7 and envelopes[-1]["error"]["code"] == "unknown"
-    receipt = envelopes[-1]["data"]["lifecycle_receipt"]
-    assert receipt["disposition"] == "UNKNOWN" and not receipt["session_id"]
-    assert receipt["reconcile_mode"] == "PARENT_SESSION_ID"
-    assert receipt["reconcile_key"] == parent
-    return receipt
-
-
 @pytest.fixture
 def completed_fork_parent(rust_scenario, rust_paired_device, rust_session_id):
     scenario, device, parent = rust_scenario, rust_paired_device, rust_session_id

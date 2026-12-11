@@ -1,6 +1,5 @@
 """Native delivery capabilities through the ordinary production construction path."""
 
-from pathlib import Path
 
 import pytest
 from environment import wait
@@ -25,18 +24,4 @@ def test_native_delivery_production_construction_queue_and_steer(rust_scenario, 
     committed = native_user_messages(scenario, native)
     assert len(committed) == 3
     assert len({item["source"].get("rpcId") for item in committed}) == 3
-
-
-def assert_launcher_delivery(scenario, device, session, launcher):
-    command = Path(f"/proc/{scenario.source_process.child.pid}/cmdline").read_bytes().split(b"\0")
-    assert str(launcher).encode() in command
-    selected = next(item for item in device.sessions(scenario.host) if item["session_id"] == session)
-    assert selected["source_capabilities"]["delivery_modes"] == ["START_IF_IDLE", "ENQUEUE_AFTER_RUN", "STEER"]
-    native = scenario.only_native_session()
-    scenario.model.plan()
-    receipt = device.send_confirmed(session, "synthetic launcher delivery")
-    scenario.wait_for_assistant(native)
-    scenario.wait_for_idle(native)
-    assert [message["source"]["rpcId"] for message in native_user_messages(scenario, native)] == [receipt["delivery_id"]]
-    assert scenario.model.calls == 1
 

@@ -26,14 +26,6 @@ def active_slice(scenario, previous_channel=None):
     return None
 
 
-def begin_running_wait(scenario, device, session, seconds=8):
-    native = scenario.only_native_session()
-    scenario.model.plan(hold=True)
-    device.send_confirmed(session, "synthetic deadline turn", delivery="start-if-idle")
-    assert scenario.model.started.wait(timeout=15)
-    return native, start_wait(device, session, seconds)
-
-
 def after_first_wait_slice(scenario):
     # The Host counter advances only after it returns a full encrypted slice,
     # whereas the source probe also sees shorter internal DSH polls.

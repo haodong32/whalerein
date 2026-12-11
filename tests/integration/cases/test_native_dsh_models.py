@@ -39,18 +39,6 @@ def test_native_model_selection_adapter(rust_scenario, rust_paired_device, rust_
     assert receipt["selected"]["model"] == first["id"]
 
 
-def _alternative_native_model(request):
-    catalog = request("model.list")
-    default = catalog["default_selection"]
-    assert default
-    return next(
-        {"provider": group["id"], "model": model["id"]}
-        for group in catalog["groups"]
-        for model in group["models"]
-        if (group["id"], model["id"]) != (default["provider"], default["model"])
-    )
-
-
 def _model_facts(scenario):
     path = scenario.directory / "source" / "model-facts"
     return [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines()]
@@ -86,9 +74,4 @@ def test_model_extra_native_explicit_effort(rust_scenario, rust_session_id):
     receipt = scenario.request("model.select", session_id=session, **selection)
     assert receipt["selected"]["effort"] == selection["effort"]
     assert scenario.request("model.read", session_id=session)["next"]["effort"] == selection["effort"]
-
-
-def first_native_model(request):
-    group = request("model.list")["groups"][0]
-    return {"provider": group["id"], "model": group["models"][0]["id"]}
 

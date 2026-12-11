@@ -1,12 +1,11 @@
 """Native DSH integration scenarios for wait."""
 
 import json
-import subprocess
 from subprocess import CalledProcessError
 
 import pytest
 
-from environment import ROOT, wait
+from environment import wait
 
 pytestmark = pytest.mark.__getattr__("native-dsh")
 
@@ -117,42 +116,4 @@ def test_native_wait_remote_question_settled(rust_scenario, rust_paired_device, 
     native_wait_remote_question_over_encrypted_chain(
         "settle", rust_scenario, rust_paired_device, rust_session_id,
     )
-
-
-def native_wait_after_intermediate_slices(outcome, scenario, device, session):
-    """Native slices time out before a later Agent stop or Remote input."""
-    native_id = scenario.only_native_session()
-    question = outcome == "input"
-    scenario.model.plan(
-        "question-held" if question else "text", hold=True, question_gated=question,
-    )
-    device.send_confirmed(session, "synthetic multi-slice wait", delivery="start-if-idle")
-    assert scenario.model.started.wait(timeout=15)
-    timeouts = scenario.directory / "source" / "wait-probe.timeouts"
-    process = subprocess.Popen(
-        device.args("session", "wait", session, "--timeout", "10"),
-        cwd=ROOT, env=device.env(), stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
-    )
-    try:
-        wait(lambda: len(timeouts.read_text().splitlines()) >= 2, timeout=8, process=scenario.source_process)
-        assert process.poll() is None
-        assert scenario.request("session.state", session_id=native_id)["state"]["running"]
-        if question:
-            scenario.model.question_release.set()
-        else:
-            scenario.model.release.set()
-        output, _ = process.communicate(timeout=12)
-        assert process.returncode == 0
-        result = json.loads(output)["data"]
-        assert result["reason"] == ("input_required" if question else "idle")
-        if question:
-            assert "question" in result["state"]["pending_input"] and result["state"]["running"]
-            device.interrupt(session)
-            scenario.wait_for_idle(native_id)
-    finally:
-        scenario.model.question_release.set()
-        scenario.model.release.set()
-        if process.poll() is None:
-            process.kill()
-            process.communicate(timeout=5)
 

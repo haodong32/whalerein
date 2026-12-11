@@ -8,13 +8,10 @@ and reported with its owner domain instead of being weakened.
 """
 
 import json
-import subprocess
-import uuid
-from contextlib import contextmanager
 
 import pytest
 
-from environment import Device, ROOT, wait
+from environment import Device, wait
 from native_question_helpers import guarded_answer_args, native_answer_count, question_tool_result, start_tool_question
 from native_queue_helpers import native_user_messages
 from native_history_helpers import wait_for_cached_window
@@ -179,33 +176,6 @@ def test_journey_two_watchers_baseline_and_live_boundary(rust_scenario, rust_pai
 
 
 # --- JRNY-10 ----------------------------------------------------------------
-
-
-@contextmanager
-def _held_journey_send(scenario, device, session, prompt):
-    """Hold the real DSH prompt before admission so recovery cannot replay it silently."""
-    counters = scenario.directory / "source" / "source-counters"
-    gate = counters.with_suffix(".hold-prompt")
-    gate.touch(exist_ok=False)
-    command = uuid.uuid4().hex
-    process = None
-    try:
-        process = subprocess.Popen(
-            device.args(
-                "session", "send", session, "--delivery", "start-if-idle",
-                "--operation-id", command, "--timeout", "8", prompt,
-            ),
-            cwd=ROOT, env=device.env(), stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE, text=True, start_new_session=True,
-        )
-        wait(lambda: "prompt-held" in counters.read_text().splitlines(), timeout=20, process=scenario.source_process)
-        assert process.poll() is None
-        yield process, command, counters
-    finally:
-        if process is not None and process.poll() is None:
-            process.kill()
-            process.communicate(timeout=5)
-        gate.unlink(missing_ok=True)
 
 
 # --- JRNY-11 ----------------------------------------------------------------
