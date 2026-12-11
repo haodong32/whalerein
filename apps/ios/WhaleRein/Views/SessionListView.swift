@@ -103,22 +103,6 @@ struct SessionListView: View {
                 .padding(.horizontal, 7)
                 .padding(.vertical, 2)
                 .background(.quaternary, in: Capsule())
-            if section.isOnline, let host, bridge.canCreateSession(hostId: host.hostId) {
-                Button {
-                    createContext = CreateContext(
-                        hostId: host.hostId,
-                        agentId: section.id,
-                        cwd: section.folders.first?.id
-                    )
-                } label: {
-                    Image(systemName: "plus")
-                        .font(.caption.weight(.semibold))
-                        .frame(width: 22, height: 22)
-                }
-                .buttonStyle(.borderless)
-                .accessibilityLabel(Text(L10n.sessionsCreateTitle.key))
-                .accessibilityIdentifier("sessions.agent.create.\(section.id)")
-            }
         }
         .textCase(nil)
         .opacity(section.isOnline ? 1 : 0.7)
