@@ -21,8 +21,6 @@ mod drafts;
 pub mod ffi;
 mod observation;
 mod pairing;
-#[cfg(test)]
-mod profiles;
 pub mod route;
 mod runtime;
 mod security;
@@ -44,7 +42,7 @@ pub use app_state::*;
 uniffi::setup_scaffolding!("WhaleReinAppState");
 
 #[cfg(test)]
-pub use api::{CoreOptions, Profiles};
+pub use api::CoreOptions;
 
 pub mod attachments;
 pub mod conversation;

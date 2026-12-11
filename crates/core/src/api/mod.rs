@@ -49,10 +49,6 @@ pub use crate::account::native::{
     ANDROID_REDIRECT_URI,
 };
 pub use crate::account::Environment;
-#[cfg(test)]
-pub use crate::account::{
-    AccountBinding, CustomServiceInput, ProfileMode, ServiceDescriptor, ServiceKind,
-};
 pub use crate::attachments::{
     AttachmentLimits, AttachmentReference, DownloadOutcome, DownloadProgress, DownloadRequest,
 };
@@ -65,10 +61,6 @@ pub use crate::diagnostics::MetricSample;
 pub use crate::observation::bench;
 pub use crate::observation::SessionObservation;
 pub use crate::pairing::{PairingDecision, PairingError};
-#[cfg(test)]
-pub use crate::profiles::{
-    ActivationOutcome, ProfileContext, ProfileSelection, ProfileSummary, Profiles, RemovalOutcome,
-};
 pub use crate::route::{HostRoute, RecoveryDecision, RouteStatus};
 pub use crate::runtime::ConnectionState;
 #[cfg(unix)]

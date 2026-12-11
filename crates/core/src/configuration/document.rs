@@ -23,16 +23,6 @@ pub enum EnvironmentMode {
     Standalone,
 }
 
-#[cfg(test)]
-impl EnvironmentMode {
-    pub(crate) fn as_str(self) -> &'static str {
-        match self {
-            Self::Account => "account",
-            Self::Standalone => "standalone",
-        }
-    }
-}
-
 /// Certificate authority provider for one environment.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "lowercase")]

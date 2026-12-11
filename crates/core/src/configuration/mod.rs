@@ -11,8 +11,6 @@ use std::path::PathBuf;
 
 use serde::{Deserialize, Serialize};
 
-#[cfg(test)]
-pub use document::CONFIG_CATALOG_JSON;
 pub use document::{EnvironmentDefinition, EnvironmentMode, TlsConfig, TlsProvider};
 pub use error::ConfigurationError;
 pub use trust::TrustResolver;
@@ -21,8 +19,6 @@ pub use trust::TrustResolver;
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "lowercase")]
 pub enum SelectionSource {
-    #[cfg(test)]
-    Invocation,
     File,
     Default,
 }

@@ -46,8 +46,6 @@ pub(super) mod cloud_pairing;
 mod diagnostic_capture;
 use diagnostic_capture::DiagnosticCapture;
 mod account;
-#[cfg(test)]
-mod legacy_profile_fixture;
 mod lifecycle;
 mod messaging;
 mod models;
@@ -156,10 +154,6 @@ pub struct Core {
     /// from a store Rust cannot enumerate. System mode uses them instead of
     /// rediscovering the store through a process-global path.
     platform_roots: Option<Arc<Vec<u8>>>,
-    #[cfg(test)]
-    profile: Option<crate::profiles::ProfileContext>,
-    #[cfg(test)]
-    _activation: Option<Arc<crate::profiles::ActivationGuard>>,
     #[cfg(all(test, unix))]
     fail_waiting_marker: Arc<AtomicBool>,
     /// Test-only compatibility mode for fixtures written against the retired

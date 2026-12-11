@@ -14,8 +14,3 @@ pub enum Environment {
     Custom,
     Standalone,
 }
-
-#[cfg(test)]
-mod legacy;
-#[cfg(test)]
-pub use legacy::*;
