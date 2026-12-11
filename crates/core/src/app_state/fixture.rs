@@ -2,8 +2,8 @@
 //!
 //! The Swift fixture catalog keeps its product-shaped data; this module turns
 //! that data into the same `ScenarioBackend` production scenarios use, so
-//! fixture-driven conversations run through `AppController` instead of the
-//! legacy watch. Only data crosses the boundary, never policy.
+//! fixture-driven conversations run through `AppController`. Only data crosses
+//! the boundary, never policy.
 
 use std::collections::HashMap;
 use std::sync::Arc;

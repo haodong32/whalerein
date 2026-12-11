@@ -88,10 +88,6 @@ pub enum AppAction {
     /// Show or hide archived sessions.
     SetShowsArchived { shows_archived: bool },
 
-    /// Attach a session for auxiliary reads (queue, model catalog, wait)
-    /// without starting the conversation observation. Used while a legacy
-    /// transport still owns the single watch.
-    AttachSession { session: SessionRef },
     /// Open one conversation and start its observation.
     OpenConversation { session: SessionRef },
     /// Close the open conversation and stop its observation.

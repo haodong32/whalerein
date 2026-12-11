@@ -149,17 +149,6 @@ impl ConversationStore {
         self.bump();
     }
 
-    /// Attach a session for auxiliary reads without loading history or
-    /// observing it. A different session resets the store first.
-    pub(crate) fn attach(&mut self, session: &SessionRef) {
-        if self.session.as_ref() == Some(session) {
-            return;
-        }
-        self.open(session);
-        self.status = LoadStatus::Idle;
-        self.bump();
-    }
-
     pub(crate) fn open_failed(&mut self, error: AppError) {
         self.status = LoadStatus::Failed;
         self.error = Some(error);

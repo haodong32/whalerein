@@ -491,11 +491,6 @@ impl AppController {
                     .update(|state| state.session_list.set_shows_archived(shows_archived));
                 Ok(())
             }
-            AppAction::AttachSession { session } => {
-                self.shared
-                    .update(|state| state.conversation.attach(&session));
-                Ok(())
-            }
             AppAction::OpenConversation { session } => self.open_conversation(&session).await,
             AppAction::CloseConversation => {
                 self.shared.stop_observation();

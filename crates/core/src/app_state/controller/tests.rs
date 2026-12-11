@@ -160,34 +160,6 @@ async fn forking_an_explicit_session_reports_the_child() {
 }
 
 #[tokio::test]
-async fn attaching_a_session_enables_auxiliary_reads_without_observing() {
-    let (controller, _) = scenario_controller("conversation.idle-ready");
-    controller
-        .dispatch(AppAction::CloseConversation)
-        .await
-        .expect("close");
-    controller
-        .dispatch(AppAction::AttachSession {
-            session: SessionRef::new("host-local", "session-idle"),
-        })
-        .await
-        .expect("attach");
-    let snapshot = conversation(&controller);
-    assert_eq!(
-        snapshot
-            .session
-            .as_ref()
-            .map(|session| session.session_id.as_str()),
-        Some("session-idle")
-    );
-    assert_eq!(snapshot.status, LoadStatus::Idle);
-    controller
-        .dispatch(AppAction::RefreshQueue)
-        .await
-        .expect("queue");
-}
-
-#[tokio::test]
 async fn waiting_for_quiescence_publishes_the_terminal_phase() {
     let (controller, _) = scenario_controller("conversation.idle-ready");
     controller
