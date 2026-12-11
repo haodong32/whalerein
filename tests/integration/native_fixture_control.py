@@ -1,23 +1,8 @@
 """Private controls shared by the Benchmark and iOS stacks."""
 
 import json
-import socket
 import time
 from threading import Lock
-from pathlib import Path
-
-
-def source_control(runtime, method, **fields):
-    endpoint = Path(runtime) / "control.local"
-    with socket.socket(socket.AF_UNIX) as connection:
-        connection.settimeout(30)
-        connection.connect(str(endpoint))
-        connection.sendall((json.dumps({"method": method, **fields}) + "\n").encode())
-        with connection.makefile("rb") as reader:
-            reply = json.loads(reader.readline(1024 * 1024))
-    if "value" not in reply:
-        raise RuntimeError(f"Native DSH rejected fixture action {method}")
-    return reply["value"]
 
 
 class OwnerControl:

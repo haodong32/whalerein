@@ -174,12 +174,6 @@ pub fn split_relay(value: &str) -> Result<(&str, u16), String> {
     Ok((host, port))
 }
 
-const ENVIRONMENTS: [CloudEnvironment; 3] = [
-    CloudEnvironment::Local,
-    CloudEnvironment::Staging,
-    CloudEnvironment::Production,
-];
-
 fn credential_path(data_dir: &Path, environment: CloudEnvironment) -> PathBuf {
     data_dir.join(format!("broker-credential-{}.json", environment.as_str()))
 }
@@ -217,15 +211,6 @@ fn remove_file(path: &Path) -> Result<bool, String> {
 
 pub fn remove_credential(data_dir: &Path, environment: CloudEnvironment) -> Result<(), String> {
     remove_file(&credential_path(data_dir, environment)).map(|_| ())
-}
-
-pub fn remove_legacy_credentials(data_dir: &Path) -> Result<bool, String> {
-    let mut removed = false;
-    for environment in ENVIRONMENTS {
-        let path = data_dir.join(format!("cloud-credential-{}.json", environment.as_str()));
-        removed |= remove_file(&path)?;
-    }
-    Ok(removed)
 }
 
 pub fn enrollment_client(
@@ -629,27 +614,6 @@ mod tests {
     }
 
     #[test]
-    fn legacy_credentials_are_removed_for_every_environment() {
-        let dir = tempfile::tempdir().unwrap();
-        for environment in ENVIRONMENTS {
-            std::fs::write(
-                dir.path()
-                    .join(format!("cloud-credential-{}.json", environment.as_str())),
-                b"legacy",
-            )
-            .unwrap();
-        }
-        assert!(remove_legacy_credentials(dir.path()).unwrap());
-        for environment in ENVIRONMENTS {
-            assert!(!dir
-                .path()
-                .join(format!("cloud-credential-{}.json", environment.as_str()))
-                .exists());
-        }
-        assert!(!remove_legacy_credentials(dir.path()).unwrap());
-    }
-
-    #[test]
     fn enrollment_clients_cover_every_environment() {
         let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
         let identity = || HostIdentity::generate();
@@ -861,22 +825,6 @@ mod tests {
         };
         save_config(dir.path(), &config).unwrap();
         assert_eq!(load_config(dir.path()).unwrap(), Some(config));
-    }
-
-    #[test]
-    fn upgrade_removes_old_credentials_without_touching_host_state() {
-        let dir = tempfile::tempdir().unwrap();
-        let obsolete = dir.path().join("cloud-credential-production.json");
-        std::fs::write(&obsolete, b"obsolete-format").unwrap();
-        let host = dir.path().join("host");
-        std::fs::create_dir(&host).unwrap();
-        let sqlite = host.join("hub.sqlite3");
-        std::fs::write(&sqlite, b"untouched-agent-state").unwrap();
-
-        assert!(remove_legacy_credentials(dir.path()).unwrap());
-        assert!(!obsolete.exists());
-        assert_eq!(std::fs::read(&sqlite).unwrap(), b"untouched-agent-state");
-        assert!(!remove_legacy_credentials(dir.path()).unwrap());
     }
 
     #[test]

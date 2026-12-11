@@ -15,7 +15,6 @@ Rotation cases use two independent certificate authorities. `ca.pem` signs
 and trusting the new CA must recover without re-pairing.
 """
 
-import os
 import subprocess
 from pathlib import Path
 

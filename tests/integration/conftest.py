@@ -13,7 +13,6 @@ from access_environment import AccessEnvironment
 from environment import (
     BROKER_PASSWORD,
     INTERNAL_TOKEN,
-    ROOT,
     Process,
     device_keyring,
     wait,

@@ -592,7 +592,7 @@ pub fn initialize<R: tauri::Runtime>(app: &AppHandle<R>) -> Result<(), Box<dyn s
         }
     };
     let installation_id = installation_id(&data_dir)?;
-    let (config, initial, mut error) = match service::load_config(&data_dir) {
+    let (config, initial, error) = match service::load_config(&data_dir) {
         Ok(Some(config)) => (config, false, None),
         Ok(None) => {
             // An existing Standalone installation can predate service.json.
@@ -615,26 +615,15 @@ pub fn initialize<R: tauri::Runtime>(app: &AppHandle<R>) -> Result<(), Box<dyn s
         }
         Err(error) => (ServiceConfig::default(), false, Some(error)),
     };
-    let mut selected = Selection {
+    let selected = Selection {
         data_dir,
         installation_id,
         config,
     };
     let (mut account, mut view) = load_account(&selected);
-    let mut persist = initial;
-    if matches!(view.state, SignInState::Idle | SignInState::Expired) {
-        match service::remove_legacy_credentials(&selected.data_dir) {
-            Ok(true) => {
-                selected.config.mode = Mode::Cloud;
-                persist = true;
-            }
-            Ok(false) => (),
-            Err(failure) => error = Some(failure),
-        }
-    }
-    if persist {
+    if initial {
         // Persist the fresh Cloud selection before opening its local-only
-        // authority so a later startup cannot mistake it for legacy Standalone.
+        // authority so a later startup keeps the same mode.
         service::save_config(&selected.data_dir, &selected.config)?;
     }
     if selected.config.mode == Mode::Standalone {
@@ -1343,46 +1332,6 @@ mod harness_tests {
             settings.standalone_relay.as_deref(),
             Some("relay.example:1883")
         );
-        tauri::async_runtime::block_on(state.shutdown_gracefully());
-    }
-
-    #[test]
-    fn initialize_migrates_legacy_credentials_into_cloud_mode() {
-        let _guard = env_lock();
-        let app = MockApp::new();
-        let dir = app.state_dir();
-        std::fs::create_dir_all(&dir).unwrap();
-        let legacy = dir.join("cloud-credential-production.json");
-        std::fs::write(&legacy, b"legacy").unwrap();
-        std::env::set_var("WHALEREIN_HUB_STATE_DIR", &dir);
-        initialize(&app.handle()).expect("Hub initialization");
-        std::env::remove_var("WHALEREIN_HUB_STATE_DIR");
-
-        let state = app.app.state::<AppState>();
-        assert_eq!(state.service_settings().mode, "cloud");
-        assert!(!legacy.exists());
-        assert!(dir.join(service::SERVICE_FILE).is_file());
-        tauri::async_runtime::block_on(state.shutdown_gracefully());
-    }
-
-    #[test]
-    fn initialize_reports_a_legacy_credential_it_cannot_remove() {
-        let _guard = env_lock();
-        let app = MockApp::new();
-        let dir = app.state_dir();
-        std::fs::create_dir_all(&dir).unwrap();
-        std::fs::create_dir(dir.join("cloud-credential-local.json")).unwrap();
-        std::env::set_var("WHALEREIN_HUB_STATE_DIR", &dir);
-        initialize(&app.handle()).expect("Hub initialization");
-        std::env::remove_var("WHALEREIN_HUB_STATE_DIR");
-
-        let state = app.app.state::<AppState>();
-        assert!(state
-            .service_settings()
-            .error
-            .as_deref()
-            .unwrap_or_default()
-            .contains("could not be removed"));
         tauri::async_runtime::block_on(state.shutdown_gracefully());
     }
 
