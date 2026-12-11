@@ -9,6 +9,7 @@ import (
 	"net/http/httptest"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 	"unicode/utf8"
@@ -546,6 +547,35 @@ func TestSnapshotReleaseAndCommandFailuresAreNotFatal(t *testing.T) {
 		ItemId: "cmd-1", Kind: "workspace_block", ResourceId: "ws-1", Revision: 1,
 	}); err == nil {
 		t.Fatal("a command accepted against a closed store")
+	}
+}
+
+func TestPollLoopBacksOffWhenSnapshotApplyStalls(t *testing.T) {
+	db := newTestStore(t)
+	var polls atomic.Int32
+	cloud := newFakeCloud(t, func(_ *whalereinv1.NodeSyncRequest, _ int) *whalereinv1.NodeSyncResponse {
+		polls.Add(1)
+		return &whalereinv1.NodeSyncResponse{
+			Hints: &whalereinv1.NodeSyncHints{NextSyncAfterMs: 0, HoldMs: 1000},
+			Snapshots: []*whalereinv1.NodeSyncSnapshot{{
+				Kind: "session_permit",
+				Items: []*whalereinv1.NodeSyncSnapshotItem{{
+					ResourceId: "session:expired-1", Revision: 1, Payload: blockPayload(t, "ws-1"),
+				}},
+			}},
+		}
+	})
+	client := newTestClient(t, db, cloud, nil)
+	if err := client.RegisterCommand("session_permit", HandlerFunc(func(context.Context, Command) (Receipt, error) {
+		return Receipt{}, errors.New("authorization expired")
+	})); err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 350*time.Millisecond)
+	defer cancel()
+	client.pollLoop(ctx)
+	if got := polls.Load(); got > 2 {
+		t.Fatalf("stalled snapshot spin-looped: %d polls in 350ms", got)
 	}
 }
 
