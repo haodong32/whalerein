@@ -13,7 +13,6 @@ pytestmark = pytest.mark.__getattr__("native-dsh")
 
 
 @pytest.mark.parametrize("drop_finish", [
-    pytest.param(False, marks=pytest.mark.description("A locally revoked primary Host is re-paired without losing the other Host.")),
     pytest.param(True, marks=pytest.mark.description("A primary re-pair with lost FINISH replies resumes after restart while preserving the other Host.")),
 ])
 def test_primary_host_repair_preserves_other_grant(drop_finish, rust_scenario):

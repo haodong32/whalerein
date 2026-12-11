@@ -7,6 +7,7 @@
 // exactly scoped single or account-wide revocation with pending results.
 
 import Foundation
+import WhaleReinMobile
 import Observation
 
 enum AccountSessionScope: Equatable, Sendable {
@@ -49,25 +50,15 @@ struct AccountSessionRevocation: Equatable, Sendable {
 @MainActor
 @Observable
 final class AccountSettingsModel {
-    enum LoadState: Equatable {
-        case idle
-        case loading
-        case loaded
-        case failed(AppErrorCode)
-    }
-
-    /// One business state; the legacy names below are read-only projections.
     private(set) var state = AccountState()
 
-    private(set) var hosts: [HostSummary] = []
+    private(set) var hosts: [HostRow] = []
 
     var status: InstanceStatus? { state.status.value }
-    var statusState: LoadState { Self.legacy(state.status) }
     var statusError: AppErrorCode? { state.status.error }
     var defaultHostId: String? { state.defaultHostId }
     var defaultHostError: AppErrorCode? { state.defaultHostError }
     var sessions: [AccountAppSession] { state.sessions.value ?? [] }
-    var sessionsState: LoadState { Self.legacy(state.sessions) }
     var sessionsError: AppErrorCode? { state.sessions.error }
     var revokingScope: AccountSessionScope? {
         if case .revoking(let scope) = state.revocation { return scope }
@@ -79,16 +70,7 @@ final class AccountSettingsModel {
     }
     var statusKey: L10nKey? { state.statusKey }
 
-    private static func legacy<Value: Equatable & Sendable>(_ load: Load<Value>) -> LoadState {
-        switch load {
-        case .idle: .idle
-        case .loading: .loading
-        case .loaded: .loaded
-        case .failed(let code): .failed(code)
-        }
-    }
-
-    private let service: any SessionService
+    private let bridge: AppStateBridge?
     private let statusService: (any InstanceStatusService)?
     private let cloud: (any CloudAccountService)?
     private var currentSessionId: String?
@@ -97,10 +79,10 @@ final class AccountSettingsModel {
     /// revocation or any account-wide revocation).
     var onSignedOut: (() -> Void)?
 
-    init(service: any SessionService) {
-        self.service = service
-        self.statusService = service as? any InstanceStatusService
-        self.cloud = service as? any CloudAccountService
+    init(bridge: AppStateBridge?) {
+        self.bridge = bridge
+        self.statusService = bridge
+        self.cloud = bridge
     }
 
     var isCloud: Bool { status?.service == .cloud }
@@ -148,12 +130,18 @@ final class AccountSettingsModel {
             hosts = []
             return
         }
+        guard let bridge else {
+            hosts = []
+            state = AccountReduce.reduce(state, .defaultHostFailed(.integrationUnavailable))
+            return
+        }
         do {
-            hosts = try await service.hosts()
+            try await bridge.dispatch(.refreshShell)
+            hosts = bridge.shell?.hosts ?? []
             state = AccountReduce.reduce(state, .defaultHostSucceeded)
         } catch {
             hosts = []
-            let code = Self.code(for: error)
+            let code = error.appErrorCode
             if code != .notPaired {
                 state = AccountReduce.reduce(state, .defaultHostFailed(code))
             }
@@ -268,5 +256,113 @@ final class AccountSettingsModel {
 
     private static func code(for error: Error) -> AppErrorCode {
         (error as? SessionServiceError)?.code ?? .internalError
+    }
+}
+
+// MARK: - Screen state (platform UI flow)
+
+struct AccountState: Equatable, Sendable {
+    var status: Load<InstanceStatus> = .idle
+    var defaultHostId: String?
+    var defaultHostError: AppErrorCode?
+    var sessions: Load<[AccountAppSession]> = .idle
+    var revocation: RevocationPhase = .idle
+    var statusKey: L10nKey?
+
+    var isRevoking: Bool {
+        if case .revoking = revocation { return true }
+        return false
+    }
+}
+
+enum RevocationPhase: Equatable, Sendable {
+    case idle
+    case revoking(AccountSessionScope)
+    case settled(AccountSessionRevocation)
+    case failed(AppErrorCode)
+
+    var scope: AccountSessionScope? {
+        switch self {
+        case .revoking(let scope):
+            return scope
+        case .settled(let result):
+            return result.scope
+        case .idle, .failed:
+            return nil
+        }
+    }
+}
+
+enum AccountEvent: Equatable, Sendable {
+    case statusLoadStarted
+    case statusLoaded(InstanceStatus)
+    case statusFailed(AppErrorCode)
+    case defaultHostSelected(String)
+    case defaultHostSucceeded
+    case defaultHostFailed(AppErrorCode)
+    case sessionsLoadStarted
+    case sessionsLoaded([AccountAppSession])
+    case sessionsFailed(AppErrorCode)
+    case revokeStarted(AccountSessionScope)
+    case revokeSettled(AccountSessionRevocation)
+    case revokeFailed(AccountSessionScope, AppErrorCode)
+    case message(L10nKey?)
+}
+
+enum AccountReduce {
+    static func reduce(_ state: AccountState, _ event: AccountEvent) -> AccountState {
+        var state = state
+        switch event {
+        case .statusLoadStarted:
+            if !state.status.isLoaded { state.status = .loading }
+
+        case .statusLoaded(let status):
+            state.status = .loaded(status)
+            if let defaultHost = status.defaultHost {
+                state.defaultHostId = defaultHost
+            }
+
+        case .statusFailed(let code):
+            state.status = .failed(code)
+
+        case .defaultHostSelected(let hostId):
+            state.defaultHostId = hostId
+            state.defaultHostError = nil
+
+        case .defaultHostSucceeded:
+            state.defaultHostError = nil
+
+        case .defaultHostFailed(let code):
+            state.defaultHostError = code
+
+        case .sessionsLoadStarted:
+            state.sessions = .loading
+
+        case .sessionsLoaded(let sessions):
+            state.sessions = .loaded(sessions)
+
+        case .sessionsFailed(let code):
+            state.sessions = .failed(code)
+
+        case .revokeStarted(let scope):
+            state.revocation = .revoking(scope)
+
+        case .revokeSettled(let result):
+            state.revocation = .settled(result)
+            if var sessions = state.sessions.value {
+                for index in sessions.indices
+                where result.affectedSessionIds.contains(sessions[index].sessionId) {
+                    sessions[index].state = result.state
+                }
+                state.sessions = .loaded(sessions)
+            }
+
+        case .revokeFailed(_, let code):
+            state.revocation = .failed(code)
+
+        case .message(let key):
+            state.statusKey = key
+        }
+        return state
     }
 }

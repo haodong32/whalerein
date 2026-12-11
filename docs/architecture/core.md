@@ -29,6 +29,9 @@ Core enums; the versioned wire enums are converted at the protocol boundary.
 | Module | Responsibility |
 | --- | --- |
 | `api` | Pairing, commands and the typed session-observation interface; one overall deadline. |
+| `app_state` | Cross-platform client state machine and policy on top of `api`, exported as `whalerein_core::app_state`. |
+| `app_config` | The authoritative versioned client-configuration document: instance entries, relative-path anchoring, atomic commit order and CA staging. |
+| `ffi` | Unified `WhaleReinMobile` UniFFI export shell (`ffi` feature): `MobileAppController`, foreign `SecretStore`/`CoreDiagnosticSink`, `app_config_*`, stateless policy/provenance exports, and `FfiError`. Holds no policy. |
 | `observation` | One private observation owner: profile lease, transport pump, independent Conversation and Questions reconciliation. |
 | `runtime` | Channels, connection state and reconnect policy. |
 | `security`, `pairing` | Persistent device identity, SIGMA-I handshakes and authenticated payloads. |
@@ -42,8 +45,10 @@ Core enums; the versioned wire enums are converted at the protocol boundary.
 | `account` | Cloud App sessions, verified account scope, regional permission renewal, and durable sign-out retries. |
 | `api/instance.rs` | Explicit client TOML, instance manifests, scoped trust, and SecretStore namespaces. |
 
-`api/core.rs` owns the client facade. Native account orchestration and facade
-tests live in `api/core/`. The `observation/` module owns session observation,
+`api/core.rs` owns the client facade; its methods are split by domain across
+`api/core/{sessions,models,messaging,pairing,account,lifecycle}.rs` (one
+`impl Core` per file, same module path and public surface). Native account
+orchestration and facade tests live in `api/core/`. The `observation/` module owns session observation,
 including transport envelope validation. `api/watch.rs` provides shared key
 and history helpers and the CLI-facing adapter. Observation tests live with the module and in `api/tail_tests.rs`. Facade tests are grouped by cache, command recovery, pairing,
 diagnostics and approval/revocation behavior, with shared setup in `test_support.rs`.

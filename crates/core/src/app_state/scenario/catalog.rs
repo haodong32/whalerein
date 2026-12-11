@@ -1,0 +1,506 @@
+//! Built-in deterministic scenario definitions for CLI and iOS.
+
+use super::*;
+
+pub(super) fn capabilities(_running: bool) -> SessionCapabilities {
+    SessionCapabilities {
+        history: true,
+        resumable_history: true,
+        live_text: true,
+        interrupt: true,
+        approvals: true,
+        live_reasoning: true,
+        tool_activity: true,
+        conversation_notices: true,
+        attachments: true,
+        history_page: true,
+        history_exact: true,
+        send_followup: true,
+        delivery_modes: vec![
+            "START_IF_IDLE".to_owned(),
+            "ENQUEUE_AFTER_RUN".to_owned(),
+            "STEER".to_owned(),
+        ],
+        model_selection: true,
+        pending_queue_read: true,
+        pending_queue_edit: true,
+        pending_queue_remove: true,
+        pending_queue_steer: true,
+        questions_read: true,
+        questions_answer_open: true,
+        questions_answer_continued: true,
+        session_fork: true,
+    }
+}
+
+pub(super) fn session(
+    id: &str,
+    title: &str,
+    cwd: &str,
+    updated: i64,
+    running: bool,
+) -> SessionSummary {
+    SessionSummary {
+        session_id: id.to_owned(),
+        title: title.to_owned(),
+        cwd: cwd.to_owned(),
+        created_at_unix_ms: updated - 1_000,
+        updated_at_unix_ms: updated,
+        running,
+        agent_available: true,
+        blank: false,
+        parent_session_id: String::new(),
+        origin: "local".to_owned(),
+        history_cursor: String::new(),
+        source_capabilities: Some(capabilities(running)),
+        queued_prompts: 0,
+        archived: false,
+        instance_id: "agent-1".to_owned(),
+    }
+}
+
+pub(super) fn provider() -> ModelProvider {
+    ModelProvider {
+        id: "openai".to_owned(),
+        name: "OpenAI".to_owned(),
+        models: vec![
+            ModelEntry {
+                id: "gpt-5".to_owned(),
+                name: "GPT-5".to_owned(),
+                efforts: vec![
+                    ModelEffort {
+                        id: "low".to_owned(),
+                        name: "Low".to_owned(),
+                    },
+                    ModelEffort {
+                        id: "high".to_owned(),
+                        name: "High".to_owned(),
+                    },
+                ],
+                default_effort: "high".to_owned(),
+            },
+            ModelEntry {
+                id: "gpt-5-mini".to_owned(),
+                name: "GPT-5 mini".to_owned(),
+                efforts: vec![ModelEffort {
+                    id: "low".to_owned(),
+                    name: "Low".to_owned(),
+                }],
+                default_effort: "low".to_owned(),
+            },
+        ],
+    }
+}
+
+pub(super) fn catalog(failures: Vec<ModelProviderFailure>) -> ModelCatalog {
+    ModelCatalog {
+        default_selection: Some(ModelChoice {
+            provider: "openai".to_owned(),
+            model: "gpt-5".to_owned(),
+            effort: Some("high".to_owned()),
+        }),
+        groups: vec![provider()],
+        failures,
+        effect_scope: "session".to_owned(),
+        complete: true,
+    }
+}
+
+pub(super) fn session_model(next: Option<ModelChoice>, fallback: bool) -> SessionModel {
+    SessionModel {
+        pending: None,
+        last_used: None,
+        default_selection: Some(ModelChoice {
+            provider: "openai".to_owned(),
+            model: "gpt-5".to_owned(),
+            effort: Some("high".to_owned()),
+        }),
+        default_is_fallback: fallback,
+        next,
+        pending_known: true,
+    }
+}
+
+pub(crate) fn text_message(
+    id: &str,
+    role: crate::conversation::MessageRole,
+    text: &str,
+    at: i64,
+) -> ConversationMessage {
+    ConversationMessage {
+        message_id: id.to_owned(),
+        role,
+        blocks: vec![crate::conversation::ContentBlock {
+            block_id: format!("{id}-text"),
+            content: Some(crate::conversation::content_block::Content::Text(
+                crate::conversation::content_block::TextContent {
+                    text: text.to_owned(),
+                },
+            )),
+        }],
+        authored_at_unix_ms: at,
+        delivery_id: None,
+    }
+}
+
+pub(super) fn empty_queue(session_id: &str) -> PendingQueue {
+    PendingQueue {
+        session_id: session_id.to_owned(),
+        available: true,
+        running: false,
+        items: Vec::new(),
+    }
+}
+
+pub(super) fn host() -> HostInfo {
+    HostInfo {
+        host_id: "host-local".to_owned(),
+        display_name: "Local Host".to_owned(),
+        agent_count: 1,
+        connected_clients: 1,
+        summary_observed_at_unix_ms: 0,
+        summary_stale: false,
+        online: true,
+        protocol_version: whalerein_proto::PROTOCOL_VERSION,
+        fingerprint: "fingerprint".to_owned(),
+    }
+}
+
+pub(super) fn approval() -> ApprovalInfo {
+    ApprovalInfo {
+        approval_id: "approval-1".to_owned(),
+        session_id: "session-idle".to_owned(),
+        tool_name: "shell".to_owned(),
+        call_id: "call-1".to_owned(),
+        reason: "Run a command".to_owned(),
+        digest: vec![7; 32],
+        version: 3,
+        expires_at_unix_ms: 9_999_999_999_999,
+        state: "APPROVAL_STATE_PENDING".to_owned(),
+        decision: "APPROVAL_DECISION_UNSPECIFIED".to_owned(),
+        instance_id: "agent-1".to_owned(),
+        review_action: "Run `ls`".to_owned(),
+        review_target: "workspace".to_owned(),
+        review_impact: "read-only".to_owned(),
+        review_availability: "complete".to_owned(),
+    }
+}
+
+pub(super) fn question_batch(session_id: &str) -> QuestionBatchInfo {
+    QuestionBatchInfo {
+        session_id: session_id.to_owned(),
+        batch_id: "batch-1".to_owned(),
+        source_epoch: "epoch".to_owned(),
+        version: 1,
+        digest: vec![9; 32],
+        phase: "QUESTION_OPEN".to_owned(),
+        questions: vec![crate::api::QuestionItemInfo {
+            id: "q1".to_owned(),
+            question: "Continue?".to_owned(),
+            detail: None,
+            header: Some("Confirm".to_owned()),
+            options: vec![crate::api::QuestionOptionInfo {
+                label: "Yes".to_owned(),
+                description: None,
+            }],
+            multi_select: false,
+            intent: None,
+        }],
+        answerable: true,
+        content_unavailable: false,
+    }
+}
+
+/// Every deterministic scenario this build ships.
+pub fn scenario_summaries() -> Vec<ScenarioSummary> {
+    vec![
+        ScenarioSummary {
+            id: "conversation.idle-ready",
+            description: "Idle session with committed history, approvals and a question batch",
+        },
+        ScenarioSummary {
+            id: "conversation.running-tools",
+            description: "Running session with a live tool activity and steering enabled",
+        },
+        ScenarioSummary {
+            id: "sessions.multi-workspace",
+            description: "Two workspaces plus an archived session in the switcher",
+        },
+        ScenarioSummary {
+            id: "management.model-picker",
+            description: "Model catalog with efforts, a default fallback and one failed provider",
+        },
+    ]
+}
+
+/// Resolve one scenario id.
+#[allow(clippy::type_complexity)]
+pub fn scenario_by_id(id: &str) -> Option<Scenario> {
+    let (id, description, sessions, active, running, history, approvals, questions, failures): (
+        &'static str,
+        &'static str,
+        Vec<SessionSummary>,
+        Option<&str>,
+        bool,
+        Vec<ConversationMessage>,
+        Vec<ApprovalInfo>,
+        Vec<QuestionBatchInfo>,
+        Vec<ModelProviderFailure>,
+    ) = match id {
+        "conversation.idle-ready" => (
+            "conversation.idle-ready",
+            "Idle session with committed history, approvals and a question batch",
+            vec![
+                session(
+                    "session-idle",
+                    "Release checklist",
+                    "/work/whalerein",
+                    1_700_000_200_000,
+                    false,
+                ),
+                session(
+                    "session-other",
+                    "Investigate flake",
+                    "/work/whalerein",
+                    1_700_000_100_000,
+                    false,
+                ),
+            ],
+            Some("session-idle"),
+            false,
+            vec![
+                text_message(
+                    "m1",
+                    crate::conversation::MessageRole::User,
+                    "Summarise the release checklist",
+                    1_700_000_000_000,
+                ),
+                text_message(
+                    "m2",
+                    crate::conversation::MessageRole::Assistant,
+                    "Three items remain: docs, coverage and the iOS gate.",
+                    1_700_000_001_000,
+                ),
+            ],
+            vec![approval()],
+            vec![question_batch("session-idle")],
+            Vec::new(),
+        ),
+        "conversation.running-tools" => (
+            "conversation.running-tools",
+            "Running session with a live tool activity and steering enabled",
+            vec![session(
+                "session-running",
+                "Migrate the transcript",
+                "/work/whalerein",
+                1_700_000_300_000,
+                true,
+            )],
+            Some("session-running"),
+            true,
+            vec![
+                text_message(
+                    "m1",
+                    crate::conversation::MessageRole::User,
+                    "Read the transcript view",
+                    1_700_000_000_000,
+                ),
+                text_message(
+                    "m2",
+                    crate::conversation::MessageRole::Assistant,
+                    "Reading the file now.",
+                    1_700_000_001_000,
+                ),
+            ],
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+        ),
+        "sessions.multi-workspace" => {
+            let mut archived = session(
+                "session-archived",
+                "Old experiment",
+                "",
+                1_700_000_050_000,
+                false,
+            );
+            archived.archived = true;
+            (
+                "sessions.multi-workspace",
+                "Two workspaces plus an archived session in the switcher",
+                vec![
+                    session(
+                        "session-a",
+                        "Alpha task",
+                        "/work/alpha",
+                        1_700_000_200_000,
+                        false,
+                    ),
+                    session(
+                        "session-b",
+                        "Alpha follow-up",
+                        "/work/alpha",
+                        1_700_000_100_000,
+                        false,
+                    ),
+                    session(
+                        "session-c",
+                        "Beta port",
+                        "/work/beta",
+                        1_700_000_150_000,
+                        false,
+                    ),
+                    archived,
+                ],
+                None,
+                false,
+                Vec::new(),
+                Vec::new(),
+                Vec::new(),
+                Vec::new(),
+            )
+        }
+        "management.model-picker" => (
+            "management.model-picker",
+            "Model catalog with efforts, a default fallback and one failed provider",
+            vec![session(
+                "session-models",
+                "Tune the model",
+                "/work/whalerein",
+                1_700_000_400_000,
+                false,
+            )],
+            Some("session-models"),
+            false,
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            vec![ModelProviderFailure {
+                id: "anthropic".to_owned(),
+                name: "Anthropic".to_owned(),
+                code: "unsupported_capability".to_owned(),
+            }],
+        ),
+        _ => return None,
+    };
+    let host_id = "host-local".to_owned();
+    let capabilities = sessions
+        .iter()
+        .map(|session| (session.session_id.clone(), capabilities(session.running)))
+        .collect();
+    Some(Scenario {
+        id,
+        description,
+        shell: ShellStatus {
+            paired: true,
+            signed_in: true,
+            hosts: vec![host()],
+            recovery: if running {
+                vec![RecoverySignal::PendingCommands { count: 1 }]
+            } else {
+                Vec::new()
+            },
+            service: "whalerein_cloud".to_owned(),
+            device_access: "ready".to_owned(),
+            cloud: scenario_cloud(),
+            ..ShellStatus::default()
+        },
+        capabilities,
+        catalog: catalog(failures),
+        session_model: session_model(None, true),
+        history,
+        queue: empty_queue(active.unwrap_or_default()),
+        approvals,
+        questions,
+        running,
+        now_unix_ms: 1_700_000_500_000,
+        diagnostics_summary: "Scenario capture: one Host, no retained failures.".to_owned(),
+        host_id,
+        sessions,
+        active_session: active.map(str::to_owned),
+        retained_operations: RetainedOperations::default(),
+        attachment_descriptors: HashMap::new(),
+    })
+}
+
+pub(crate) fn scenario_cloud_account() -> CloudAccountProfile {
+    CloudAccountProfile {
+        account_id: "account-scenario".to_owned(),
+        email: "operator@whalerein.test".to_owned(),
+        issuer: "https://login.whalerein.com/oidc".to_owned(),
+        subject: "subject-scenario".to_owned(),
+        workspace_id: "workspace-scenario".to_owned(),
+    }
+}
+
+pub(super) fn scenario_cloud_directory() -> Vec<CloudDirectoryHostEntry> {
+    vec![CloudDirectoryHostEntry {
+        host_id: "host-local".to_owned(),
+        display_name: "Local Host".to_owned(),
+        agent_count: 1,
+        connected_clients: 1,
+        summary_observed_at_unix_ms: 1_700_000_500_000,
+        summary_stale: false,
+        enrolled: true,
+        online: true,
+        presence: "online".to_owned(),
+        observation: "observed".to_owned(),
+        enrollment_state: "enrolled".to_owned(),
+        pairing_eligible: false,
+        device_access: "granted".to_owned(),
+    }]
+}
+
+pub(super) fn scenario_cloud() -> CloudSnapshot {
+    CloudSnapshot {
+        account: Some(scenario_cloud_account()),
+        current_session_id: Some("session-scenario".to_owned()),
+        directory: scenario_cloud_directory(),
+        ..CloudSnapshot::default()
+    }
+}
+
+/// Default prompt a scenario pairing attempt confirms for `host_id`.
+pub(crate) fn scenario_pairing_prompt(host_id: &str) -> crate::api::PairingPrompt {
+    let fingerprint = "ab".repeat(32);
+    crate::api::PairingPrompt {
+        host_id: host_id.to_owned(),
+        access_url: "https://access.whalerein.test".to_owned(),
+        fingerprint_display: crate::util::format_fingerprint(&fingerprint),
+        fingerprint,
+        display_name: "Studio Mac".to_owned(),
+        os_family: "macOS".to_owned(),
+    }
+}
+
+pub(super) fn core_approval(approval: &ApprovalInfo) -> Approval {
+    Approval {
+        approval_id: approval.approval_id.clone(),
+        session_id: approval.session_id.clone(),
+        tool_name: approval.tool_name.clone(),
+        call_id: approval.call_id.clone(),
+        reason: approval.reason.clone(),
+        digest: approval.digest.clone(),
+        version: approval.version,
+        expires_at_unix_ms: approval.expires_at_unix_ms,
+        state: ApprovalState::from_str_name(&approval.state).unwrap_or(ApprovalState::Unspecified),
+        decision: ApprovalDecision::from_str_name(&approval.decision)
+            .unwrap_or(ApprovalDecision::Unspecified),
+        instance_id: approval.instance_id.clone(),
+        review_action: approval.review_action.clone(),
+        review_target: approval.review_target.clone(),
+        review_impact: approval.review_impact.clone(),
+        review_availability: approval.review_availability.clone(),
+    }
+}
+
+pub(super) fn event_payload(session: &SessionKey, payload: SessionEventPayload) -> SessionEvent {
+    SessionEvent {
+        session: session.clone(),
+        observation_id: SCENARIO_OBSERVATION.to_owned(),
+        generation: 1,
+        delivery: None,
+        preview_range: None,
+        payload,
+    }
+}

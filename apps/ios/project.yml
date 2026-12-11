@@ -74,9 +74,6 @@ targets:
       - path: Vendor/WhaleReinMobile/WhaleReinMobile.swift
         type: file
         optional: true
-      - path: Vendor/WhaleReinMobile/WhaleReinMobileError.swift
-        type: file
-        optional: true
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: com.whalerein.ios.mobile

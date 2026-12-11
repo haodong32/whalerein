@@ -9,29 +9,26 @@
 import Foundation
 
 struct AppPreferences: Codable, Equatable {
-    static let currentSchemaVersion = 2
+    static let currentSchemaVersion = 1
 
     var schemaVersion: Int = AppPreferences.currentSchemaVersion
     var paired: Bool = false
     var lastHostId: String?
     var lastSessionId: String?
     var lastSessionTitle: String?
-    var showsArchivedSessions: Bool = false
 
     init(
         schemaVersion: Int = AppPreferences.currentSchemaVersion,
         paired: Bool = false,
         lastHostId: String? = nil,
         lastSessionId: String? = nil,
-        lastSessionTitle: String? = nil,
-        showsArchivedSessions: Bool = false
+        lastSessionTitle: String? = nil
     ) {
         self.schemaVersion = schemaVersion
         self.paired = paired
         self.lastHostId = lastHostId
         self.lastSessionId = lastSessionId
         self.lastSessionTitle = lastSessionTitle
-        self.showsArchivedSessions = showsArchivedSessions
     }
 
     enum CodingKeys: String, CodingKey {
@@ -40,16 +37,13 @@ struct AppPreferences: Codable, Equatable {
         case lastHostId
         case lastSessionId
         case lastSessionTitle
-        case showsArchivedSessions
     }
 
-    /// Tolerant decoding with an explicit one-way migration from the original
-    /// version-less payload. Unknown future versions are rejected so the store
-    /// can surface a safe onboarding fallback rather than reading fields it does
-    /// not understand.
+    /// Rejects unknown future versions so the store can surface a safe
+    /// onboarding fallback rather than reading fields it does not understand.
     init(from decoder: Decoder) throws {
         let container = try decoder.container(keyedBy: CodingKeys.self)
-        let storedVersion = try container.decodeIfPresent(Int.self, forKey: .schemaVersion) ?? 1
+        let storedVersion = try container.decodeIfPresent(Int.self, forKey: .schemaVersion) ?? Self.currentSchemaVersion
         guard storedVersion <= Self.currentSchemaVersion else {
             throw PreferencesDecodingError.unsupportedVersion(storedVersion)
         }
@@ -63,7 +57,6 @@ struct AppPreferences: Codable, Equatable {
         lastHostId = Self.nonEmpty(host)
         lastSessionId = Self.nonEmpty(session)
         lastSessionTitle = Self.nonEmpty(title)
-        showsArchivedSessions = try container.decodeIfPresent(Bool.self, forKey: .showsArchivedSessions) ?? false
         if lastHostId == nil {
             lastSessionId = nil
             lastSessionTitle = nil

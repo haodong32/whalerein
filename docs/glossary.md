@@ -11,7 +11,7 @@ as DSH or Codex.
 _Avoid_: model provider
 
 **Hub**:
-The native local tray application (`apps/hub` + `host/hub`) that shares multiple
+The native local tray application (`host/desktop` + `host/hub`) that shares multiple
 local Agents under one Host identity and exposes the local-only owner view.
 _Avoid_: relay, account server
 

@@ -147,6 +147,14 @@ enum AccountArgs {
         #[command(subcommand)]
         action: OperationArgs,
     },
+    /// Drive the shared mobile state machine as a headless client.
+    App {
+        /// Deterministic scenario id. Omit to drive this profile's real Core.
+        #[arg(long, value_name = "ID", global = true)]
+        scenario: Option<String>,
+        #[command(subcommand)]
+        action: AppArgs,
+    },
 }
 
 #[derive(Debug, Subcommand)]
@@ -191,6 +199,13 @@ impl AccountArgs {
             Self::Session { action } => action.into_command(),
             Self::Device { action } => action.into_command(),
             Self::Operation { action } => action.into_command(),
+            Self::App { scenario, action } => (
+                Command::App {
+                    scenario,
+                    action: action.into_command(),
+                },
+                None,
+            ),
         }
     }
 }
@@ -800,6 +815,221 @@ impl QuestionArgs {
     }
 }
 
+/// Store scope for one headless snapshot.
+#[derive(Debug, Clone, Copy, ValueEnum)]
+pub enum AppStore {
+    All,
+    Shell,
+    Sessions,
+    Conversation,
+    Management,
+    Attachments,
+    Diagnostics,
+}
+
+/// One headless-client journey.
+#[derive(Debug, Clone)]
+pub enum AppCommand {
+    Scenarios,
+    Snapshot {
+        store: AppStore,
+    },
+    Sessions,
+    Open {
+        session: String,
+    },
+    Models,
+    /// Select a model and optional reasoning effort for a session.
+    SelectModel {
+        provider: String,
+        model: String,
+        effort: Option<String>,
+        session: Option<String>,
+    },
+    /// Create a new session on the active Host.
+    Create {
+        cwd: Option<String>,
+        agent_preset: Option<String>,
+        instance_id: Option<String>,
+    },
+    /// Fork the open conversation at its latest completed turn.
+    Fork,
+    /// Load an older committed history page for the open conversation.
+    OlderHistory,
+    /// Refresh the pending prompt queue for the open conversation.
+    Queue,
+    /// Interrupt the running turn in the open conversation.
+    Interrupt,
+    Send {
+        text: String,
+        delivery: Option<Delivery>,
+    },
+    Watch {
+        seconds: f64,
+    },
+    Approve {
+        approval_id: String,
+    },
+    Reject {
+        approval_id: String,
+    },
+    Answer {
+        batch_id: String,
+        answers: Vec<String>,
+    },
+    Refresh,
+}
+
+impl AppCommand {
+    pub fn name(&self) -> &'static str {
+        match self {
+            Self::Scenarios => "app.scenarios",
+            Self::Snapshot { .. } => "app.snapshot",
+            Self::Sessions => "app.sessions",
+            Self::Open { .. } => "app.open",
+            Self::Models => "app.models",
+            Self::SelectModel { .. } => "app.select-model",
+            Self::Create { .. } => "app.create",
+            Self::Fork => "app.fork",
+            Self::OlderHistory => "app.older-history",
+            Self::Queue => "app.queue",
+            Self::Interrupt => "app.interrupt",
+            Self::Send { .. } => "app.send",
+            Self::Watch { .. } => "app.watch",
+            Self::Approve { .. } => "app.approve",
+            Self::Reject { .. } => "app.reject",
+            Self::Answer { .. } => "app.answer",
+            Self::Refresh => "app.refresh",
+        }
+    }
+}
+
+#[derive(Debug, Subcommand)]
+enum AppArgs {
+    /// List deterministic scenarios available to the headless client.
+    Scenarios,
+    /// Print one store snapshot.
+    Snapshot {
+        /// Store scope to print.
+        #[arg(long, value_enum, default_value = "all", value_name = "SCOPE")]
+        store: AppStore,
+    },
+    /// Load the session switcher.
+    Sessions,
+    /// Open one conversation and start its observation.
+    Open {
+        #[arg(value_name = "SESSION_ID")]
+        session: String,
+    },
+    /// Load the model catalog for the open conversation.
+    Models,
+    /// Select a model and optional reasoning effort for a session.
+    SelectModel {
+        #[arg(value_name = "PROVIDER")]
+        provider: String,
+        #[arg(value_name = "MODEL")]
+        model: String,
+        /// Optional reasoning effort id. Omit to inherit the model default.
+        #[arg(long, value_name = "EFFORT")]
+        effort: Option<String>,
+        /// Target an explicit session id instead of the open conversation.
+        #[arg(long, value_name = "SESSION_ID")]
+        session: Option<String>,
+    },
+    /// Create a new session on the active Host.
+    Create {
+        #[arg(long, value_name = "DIR")]
+        cwd: Option<String>,
+        #[arg(long = "agent", value_name = "PRESET")]
+        agent_preset: Option<String>,
+        #[arg(long = "instance", value_name = "INSTANCE_ID")]
+        instance_id: Option<String>,
+    },
+    /// Fork the open conversation at its latest completed turn.
+    Fork,
+    /// Load an older committed history page for the open conversation.
+    OlderHistory,
+    /// Refresh the pending prompt queue for the open conversation.
+    Queue,
+    /// Interrupt the running turn in the open conversation.
+    Interrupt,
+    /// Send text through the shared composer.
+    Send {
+        #[arg(value_name = "TEXT")]
+        text: String,
+        /// Override the selected delivery mode.
+        #[arg(long, value_enum)]
+        delivery: Option<Delivery>,
+    },
+    /// Stream LiveDelta and snapshot events as NDJSON.
+    Watch {
+        /// Seconds to stream before exiting.
+        #[arg(long, default_value_t = 2.0, value_name = "SECONDS")]
+        seconds: f64,
+    },
+    /// Approve one pending approval.
+    Approve {
+        #[arg(value_name = "APPROVAL_ID")]
+        approval_id: String,
+    },
+    /// Reject one pending approval.
+    Reject {
+        #[arg(value_name = "APPROVAL_ID")]
+        approval_id: String,
+    },
+    /// Answer one question batch with repeatable ID=LABEL pairs.
+    Answer {
+        #[arg(value_name = "BATCH_ID")]
+        batch_id: String,
+        #[arg(long = "answer", value_name = "ID=LABEL")]
+        answers: Vec<String>,
+    },
+    /// Refresh the shell snapshot.
+    Refresh,
+}
+
+impl AppArgs {
+    fn into_command(self) -> AppCommand {
+        match self {
+            Self::Scenarios => AppCommand::Scenarios,
+            Self::Snapshot { store } => AppCommand::Snapshot { store },
+            Self::Sessions => AppCommand::Sessions,
+            Self::Open { session } => AppCommand::Open { session },
+            Self::Models => AppCommand::Models,
+            Self::SelectModel {
+                provider,
+                model,
+                effort,
+                session,
+            } => AppCommand::SelectModel {
+                provider,
+                model,
+                effort,
+                session,
+            },
+            Self::Create {
+                cwd,
+                agent_preset,
+                instance_id,
+            } => AppCommand::Create {
+                cwd,
+                agent_preset,
+                instance_id,
+            },
+            Self::Fork => AppCommand::Fork,
+            Self::OlderHistory => AppCommand::OlderHistory,
+            Self::Queue => AppCommand::Queue,
+            Self::Interrupt => AppCommand::Interrupt,
+            Self::Send { text, delivery } => AppCommand::Send { text, delivery },
+            Self::Watch { seconds } => AppCommand::Watch { seconds },
+            Self::Approve { approval_id } => AppCommand::Approve { approval_id },
+            Self::Reject { approval_id } => AppCommand::Reject { approval_id },
+            Self::Answer { batch_id, answers } => AppCommand::Answer { batch_id, answers },
+            Self::Refresh => AppCommand::Refresh,
+        }
+    }
+}
+
 #[derive(Debug, Subcommand)]
 enum DeviceArgs {
     /// Revoke this device and clear local authorization material.
@@ -1073,6 +1303,11 @@ pub enum Command {
         /// interactive overwrite confirmation.
         export: Option<PathBuf>,
     },
+    /// Drive the shared mobile state machine as a headless client.
+    App {
+        scenario: Option<String>,
+        action: AppCommand,
+    },
     Connect {
         host: Option<String>,
         invite_stdin: bool,
@@ -1256,6 +1491,7 @@ impl Command {
             Self::Forget { .. } => "device.forget",
             Self::RotateDevice => "device.rotate",
             Self::Doctor { .. } => "doctor",
+            Self::App { action, .. } => action.name(),
         }
     }
 }

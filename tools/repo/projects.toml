@@ -22,13 +22,6 @@ path = "proto/v1/bindings/rust"
 kind = "rust"
 role = "bindings"
 
-[[projects]]
-id = "mobile-bindings"
-depends_on = ["core", "proto"]
-path = "crates/mobile-bindings"
-kind = "rust"
-role = "bindings"
-
 # The Android JVM state module is a standalone JDK-only Gradle build. It never
 # configures an Android plugin, so ordinary PR checks need no Android SDK, NDK
 # or device. Android instrumentation suites are explicit `./repo test` targets,
@@ -77,7 +70,7 @@ kind = "rust"
 [[projects]]
 id = "hub-app"
 depends_on = ["hub", "hub-codex", "hub-dsh"]
-path = "apps/hub"
+path = "host/desktop"
 kind = "rust"
 
 [[projects]]
@@ -88,7 +81,7 @@ kind = "node"
 [[projects]]
 id = "hub-ui"
 depends_on = ["ui"]
-path = "apps/hub/ui"
+path = "host/desktop/ui"
 kind = "node"
 coverage_source = "browser"
 

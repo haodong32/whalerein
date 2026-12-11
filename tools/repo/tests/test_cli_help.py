@@ -155,7 +155,7 @@ def test_bare_test_and_check_keep_distinct_local_defaults(monkeypatch, capsys):
     assert json.loads(capsys.readouterr().out)["command"] == "check"
 
 
-@pytest.mark.parametrize("target", ["protocol-vectors", "storage", "protocol", "integration"])
+@pytest.mark.parametrize("target", ["protocol-vectors", "protocol", "integration"])
 def test_public_linux_targets_share_offline_report_contract(monkeypatch, capsys, tmp_path, target):
     from repo import testing, verification
 

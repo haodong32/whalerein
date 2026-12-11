@@ -32,7 +32,6 @@ ACCESS_FLOW = tuple(
 INTEGRATION_HINTS = (
     (("proto/",), "./repo check proto", "schema or generated bindings"),
     (("proto/",), "./repo test protocol", "cross-language wire vectors"),
-    (("services/access/internal/store/",), "./repo test storage", "persistence or migrations"),
     (
         ("deploy/mosquitto/", "services/access/internal/broker/"),
         "./repo test transport",

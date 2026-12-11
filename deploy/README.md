@@ -444,7 +444,7 @@ Build every artifact below from one release revision:
   topic policy;
 - shared Host runtime and DSH adapter (`host/hub`, `host/adapters/dsh`);
 - Core library and CLI (`core`, `apps/cli`);
-- mobile bindings and any shipped iOS build (`crates/mobile-bindings`,
+- mobile FFI bindings and any shipped iOS build (`crates/core`,
   `apps/ios`);
 - `proto/v1/transport_profiles.json` and the generated Go/Rust/Node profile
   artifacts from the same revision.

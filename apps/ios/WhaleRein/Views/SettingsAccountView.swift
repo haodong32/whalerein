@@ -8,7 +8,7 @@ import SwiftUI
 
 struct SettingsAccountView: View {
     let account: AccountSettingsModel?
-    let hostConnectivity: HostConnectivityModel
+    let appState: AppStateBridge?
     @State private var pendingScope: AccountSessionScope?
 
     @ViewBuilder
@@ -77,7 +77,7 @@ struct SettingsAccountView: View {
             }
         }
         .task {
-            if account?.statusState == .idle {
+            if account?.state.status == .idle {
                 await account?.load()
             }
         }
@@ -107,8 +107,8 @@ struct SettingsAccountView: View {
                                 VStack(alignment: .leading, spacing: 2) {
                                     Text(verbatim: host.hostId)
                                     Text(
-                                        hostConnectivity
-                                            .status(for: host.hostId, fallbackOnline: host.online)
+                                        (appState?.hostStatus(for: host.hostId, fallbackOnline: host.online)
+                                            ?? (host.online ? .connected : .offline))
                                             .presenceKey
                                             .key
                                     )

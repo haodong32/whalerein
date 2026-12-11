@@ -1095,3 +1095,40 @@ fn frame_reader_rejects_invalid_lengths_and_excess_plaintext() {
     let mut reader = FrameReader::new(&key, &nonce, aad.to_vec(), frames.len() as u64, 4).unwrap();
     assert!(reader.feed(&frames, &mut |_| Ok(())).is_err());
 }
+
+#[tokio::test]
+async fn metadata_is_readable_from_the_reference_alone() {
+    let (_directory, core, access) = paired().await;
+    access.host.lock().unwrap().put_attachment(attachment(
+        "session-1",
+        "attachment-1",
+        "report.pdf",
+        b"payload".to_vec(),
+    ));
+    let descriptor = core.attachment_metadata(&reference()).await.unwrap();
+    assert_eq!(descriptor.name, "report.pdf");
+    assert_eq!(descriptor.media_type, "application/octet-stream");
+    assert_eq!(descriptor.size, 7);
+    assert!(descriptor.available);
+    // Metadata never consumes the object bytes or starts a transfer.
+    assert_eq!(access.host.lock().unwrap().attachment_open_calls, 1);
+}
+
+#[tokio::test]
+async fn metadata_for_a_foreign_or_missing_reference_fails_typed() {
+    let (_directory, core, access) = paired().await;
+    let foreign = AttachmentReference::new(
+        SessionKey::new("host-2", "session-1").unwrap(),
+        "attachment-1",
+    );
+    let error = core.attachment_metadata(&foreign).await.unwrap_err();
+    assert_eq!(error.code(), "not_found");
+    assert_eq!(access.host.lock().unwrap().attachment_open_calls, 0);
+
+    let missing = AttachmentReference::new(
+        SessionKey::new("host-1", "session-1").unwrap(),
+        "attachment-missing",
+    );
+    let error = core.attachment_metadata(&missing).await.unwrap_err();
+    assert_eq!(error.code(), "not_found");
+}

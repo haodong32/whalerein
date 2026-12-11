@@ -200,7 +200,7 @@ impl AccessClient {
             self.part_deadline(grant.expires_at_unix_ms)?;
             let url = signed_url(&grant.url)?;
             let mut request = self
-                .http
+                .provider_http
                 .put(url)
                 .header(reqwest::header::CONTENT_LENGTH, part.len().to_string())
                 .timeout(self.part_timeout(grant.expires_at_unix_ms));
@@ -401,7 +401,7 @@ impl AccessClient {
         validate_download_plan(reference, plan)?;
         let url = signed_url(&plan.url)?;
         let mut request = self
-            .http
+            .provider_http
             .get(url)
             .timeout(self.plan_timeout(plan.expires_at_unix_ms));
         for header in &plan.headers {

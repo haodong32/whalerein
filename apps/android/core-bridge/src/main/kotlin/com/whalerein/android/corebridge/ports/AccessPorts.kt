@@ -1,14 +1,7 @@
 package com.whalerein.android.corebridge.ports
 
 import com.whalerein.android.corebridge.AndroidCore
-import com.whalerein.android.corebridge.CloudAccountView
-import com.whalerein.android.corebridge.InstanceInput
-import com.whalerein.android.corebridge.InstanceView
-import com.whalerein.android.corebridge.MobileException
-import com.whalerein.android.corebridge.appConfigRemoveInstance
-import com.whalerein.android.corebridge.appConfigSaveInstance
-import com.whalerein.android.corebridge.appConfigSetActive
-import com.whalerein.android.corebridge.appConfigValidateInstance
+import com.whalerein.android.corebridge.BridgeFailure
 import com.whalerein.android.state.access.CaImportState
 import com.whalerein.android.state.access.CloudAttempt
 import com.whalerein.android.state.access.CloudAuthPort
@@ -37,6 +30,13 @@ import com.whalerein.android.state.access.StandaloneTarget
 import com.whalerein.android.state.access.StartupPort
 import com.whalerein.android.state.access.StartupSnapshot
 import com.whalerein.android.state.access.TransportValidation
+import com.whalerein.android.corebridge.InstanceInput
+import com.whalerein.android.corebridge.InstanceView
+import com.whalerein.android.corebridge.appConfigRemoveInstance
+import com.whalerein.android.corebridge.appConfigSaveInstance
+import com.whalerein.android.corebridge.appConfigSetActive
+import com.whalerein.android.corebridge.appConfigValidateInstance
+import com.whalerein.android.corebridge.appstate.AppControllerBridge
 import com.whalerein.android.corebridge.secret.AndroidSecretStore
 import com.whalerein.android.corebridge.SecretStoreException
 import com.whalerein.android.state.core.AttemptId
@@ -50,6 +50,9 @@ import com.whalerein.android.state.core.SessionRef
 import java.io.File
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
+import com.whalerein.android.corebridge.AppAction
+import com.whalerein.android.corebridge.PairingSnapshot
+import com.whalerein.android.corebridge.SessionRef as AppSessionRef
 
 internal suspend fun <T> onIo(block: () -> T): T = withContext(Dispatchers.IO) { block() }
 
@@ -61,7 +64,7 @@ internal fun profileFor(owner: AndroidCore, instance: InstanceView): Profile = P
     backupExcluded = true,
 )
 
-internal fun CloudAccountView.toSession(
+internal fun com.whalerein.android.corebridge.CloudAccountProfile.toSession(
     instance: InstanceId,
     environment: String,
 ): CloudSession = cloudSessionFrom(
@@ -112,7 +115,9 @@ internal class CloudAuthAdapter(
             )
         }
         return suspendOutcome {
-            val attempt = owner.core().cloudAuthStartAndroid()
+            owner.appController().dispatch(AppAction.CloudAuthStartAndroid(active))
+            val attempt = owner.appController().cloudSnapshot()?.authAttempt
+                ?: throw IllegalStateException("missing cloud auth attempt")
             val view = cloudAttemptFrom(
                 attemptId = attempt.attemptId,
                 authorizationUrl = attempt.url,
@@ -145,7 +150,11 @@ internal class CloudAuthAdapter(
                 // recoverable through `recoverLostExchange` because Core keeps
                 // its own copy.
                 store.clearPending(instance)
-                when (val account = suspendOutcome { owner.core().cloudAuthComplete(callbackUri) }) {
+                when (val account = suspendOutcome {
+                    owner.appController().dispatch(AppAction.CloudAuthComplete(callbackUri))
+                    owner.appController().cloudSnapshot()?.account
+                        ?: throw IllegalStateException("missing cloud account")
+                }) {
                     is Outcome.Success -> CloudAuthResult.Success(
                         account.value.toSession(instance, expected.environment),
                     )
@@ -177,7 +186,11 @@ internal class CloudAuthAdapter(
     ): CloudAuthResult = try {
         val environment = store.readPending(instance)?.environment
             ?: owner.currentCloudEnvironment()
-        val account = suspendOutcome { owner.core().cloudAuthRecover() }
+        val account = suspendOutcome {
+            owner.appController().dispatch(AppAction.CloudAuthRecover)
+            owner.appController().cloudSnapshot()?.account
+                ?: throw IllegalStateException("missing cloud account")
+        }
         when (account) {
             is Outcome.Success -> CloudAuthResult.Success(
                 account.value.toSession(instance, environment),
@@ -201,12 +214,13 @@ internal class CloudAuthAdapter(
 
     override suspend fun cancel(instance: InstanceId, attemptId: AttemptId): Outcome<Unit> =
         outcomeOf {
-            owner.core().cloudAuthCancel()
+            owner.appController().dispatch(AppAction.CloudAuthCancel)
             store.clearPending(instance)
         }
 
     override suspend fun currentSession(instance: InstanceId): Outcome<CloudSession?> = suspendOutcome {
-        owner.core().cloudStatus().account?.toSession(instance, owner.currentCloudEnvironment())
+        owner.appController().cloudSnapshot()?.account
+            ?.toSession(instance, owner.currentCloudEnvironment())
     }
 }
 
@@ -284,7 +298,8 @@ internal class ProfileAdapter(private val owner: AndroidCore) : ProfilePort {
 
 internal class DirectoryAdapter(private val owner: AndroidCore) : DirectoryPort {
     override suspend fun list(instance: InstanceId): Outcome<List<DirectoryHostView>> = suspendOutcome {
-        owner.core().cloudHosts().map { host ->
+        owner.appController().dispatch(AppAction.CloudDirectory)
+        owner.appController().cloudSnapshot()?.directory.orEmpty().map { host ->
             DirectoryHostView(
                 hostId = HostId(host.hostId),
                 label = host.displayName,
@@ -308,8 +323,10 @@ internal class DirectoryAdapter(private val owner: AndroidCore) : DirectoryPort 
         instance: InstanceId,
         hostId: HostId,
     ): Outcome<HostConnection> = suspendOutcome {
-        val result = owner.core().connectCloud(hostId.value)
-        val session = owner.core().cloudStatus().account?.toSession(instance, owner.currentCloudEnvironment())
+        owner.appController().dispatch(AppAction.ConnectCloud(hostId.value))
+        val cloud = owner.appController().cloudSnapshot()
+        val result = cloud?.lastConnect ?: throw IllegalStateException("missing connect result")
+        val session = cloud.account?.toSession(instance, owner.currentCloudEnvironment())
             ?: throw IllegalStateException("missing account")
         HostConnection(
             host = DirectoryHostView(
@@ -326,14 +343,14 @@ internal class DirectoryAdapter(private val owner: AndroidCore) : DirectoryPort 
     override suspend fun selectDefault(
         instance: InstanceId,
         hostId: HostId,
-    ): Outcome<HostSelection> = outcomeOf {
-        owner.core().selectDefaultHost(hostId.value)
+    ): Outcome<HostSelection> = suspendOutcome {
+        owner.appController().dispatch(AppAction.SelectDefaultHost(hostId.value))
         HostSelection(hostId)
     }
 
     override suspend fun currentSession(instance: InstanceId): Outcome<CloudSession?> = suspendOutcome {
-        val status = owner.core().cloudStatus()
-        status.account?.toSession(instance, owner.currentCloudEnvironment())
+        owner.appController().cloudSnapshot()?.account
+            ?.toSession(instance, owner.currentCloudEnvironment())
     }
 }
 
@@ -348,7 +365,13 @@ internal class PairingAdapter(private val owner: AndroidCore) : PairingPort {
 
     override suspend fun reviewInvitation(encoded: String): Outcome<StandaloneInvitation> = suspendOutcome {
         val instance = owner.activeInstance
-        val prompt = owner.core().pairingStart(encoded)
+        val controller = owner.appController()
+        controller.dispatch(AppAction.PairingStart(encoded))
+        // Pairing dispatch returns before Core confirms the Host; the prompt
+        // arrives in the shell projection, so wait for it here.
+        val pairing = awaitPairing(controller) { it.prompt != null || it.outcome != null }
+        val prompt = pairing.prompt
+            ?: throw pairingFailure(pairing.outcome?.code)
         reviewed[instance] = ReviewedInvitation(
             hostId = prompt.hostId,
             fingerprint = prompt.fingerprint,
@@ -418,26 +441,26 @@ internal class PairingAdapter(private val owner: AndroidCore) : PairingPort {
             if (invitation == null) {
                 return@suspendOutcome PairingResult.Rejected("invitation_missing")
             }
+            val controller = owner.appController()
             val expected = invitation.fingerprint.lowercase().takeIf {
                 it.length == 64 && it.all { character -> character.isDigit() || character in 'a'..'f' }
             }
-            owner.core().pairingDecide(accept, expected)
-            if (accept) {
+            controller.dispatch(AppAction.PairingDecide(accept, expected))
+            if (!accept) {
                 reviewed.remove(instance)
-                val outcome = kotlinx.coroutines.withTimeoutOrNull(PAIRING_COMPLETION_MILLIS) {
-                    var result = owner.core().pairingOutcome()
-                    while (result == null) {
-                        kotlinx.coroutines.delay(PAIRING_COMPLETION_DELAY_MILLIS)
-                        result = owner.core().pairingOutcome()
-                    }
-                    result
-                }
-                val hostId = outcome?.hostId
-                if (hostId != null) PairingResult.Success(HostRef(instance, HostId(hostId)))
-                else PairingResult.Rejected(outcome?.code ?: "pairing_incomplete")
+                return@suspendOutcome PairingResult.Rejected("declined")
+            }
+            // The decision releases Core's synchronous callback; the terminal
+            // outcome arrives through the shell projection.
+            val pairing = awaitPairing(controller, PAIRING_COMPLETION_MILLIS) {
+                it.outcome != null
+            }
+            reviewed.remove(instance)
+            val hostId = pairing.outcome?.hostId
+            if (hostId != null) {
+                PairingResult.Success(HostRef(instance, HostId(hostId)))
             } else {
-                reviewed.remove(instance)
-                PairingResult.Rejected("declined")
+                PairingResult.Rejected(pairing.outcome?.code ?: "pairing_incomplete")
             }
         }
 
@@ -457,9 +480,45 @@ internal class PairingAdapter(private val owner: AndroidCore) : PairingPort {
         }
     }
 
+    /** Poll the shared shell until the pairing attempt reaches [predicate]. */
+    private suspend fun awaitPairing(
+        controller: AppControllerBridge,
+        timeoutMillis: Long = PAIRING_PROMPT_MILLIS,
+        predicate: (PairingSnapshot) -> Boolean,
+    ): PairingSnapshot {
+        val deadline = System.currentTimeMillis() + timeoutMillis
+        while (System.currentTimeMillis() < deadline) {
+            val pairing = controller.shellSnapshot()?.pairing
+            if (pairing != null && predicate(pairing)) return pairing
+            kotlinx.coroutines.delay(PAIRING_POLL_MILLIS)
+        }
+        // Never leave an attempt running after its caller gave up.
+        controller.dispatch(AppAction.PairingCancel)
+        throw BridgeFailure.Timeout("pairing did not settle")
+    }
+
+    /** Preserve the typed Core failure for a terminal pairing outcome. */
+    private fun pairingFailure(code: String?): Throwable = when (code) {
+        "timeout" -> BridgeFailure.Timeout("pairing timed out")
+        "cancelled" -> BridgeFailure.Cancelled("pairing cancelled")
+        "invalid_argument", "invalid_input" -> BridgeFailure.InvalidInput("invalid invitation")
+        "not_paired" -> BridgeFailure.NotPaired("not paired")
+        "revoked" -> BridgeFailure.Revoked("pairing revoked")
+        "conflict" -> BridgeFailure.Conflict("pairing conflict")
+        "host_offline" -> BridgeFailure.HostOffline("Host offline")
+        "unavailable" -> BridgeFailure.Unavailable("pairing unavailable")
+        "host_fingerprint_mismatch", "security_error" ->
+            BridgeFailure.Security("Host fingerprint mismatch")
+        "internal", "internal_error" -> BridgeFailure.Internal("pairing failed")
+        null -> BridgeFailure.Internal("pairing produced no prompt")
+        else -> BridgeFailure.Conflict("pairing rejected: $code")
+    }
+
     private companion object {
+        /** Prompt window plus controller bookkeeping; the controller owns 20 s. */
+        const val PAIRING_PROMPT_MILLIS = 30_000L
         const val PAIRING_COMPLETION_MILLIS = 610_000L
-        const val PAIRING_COMPLETION_DELAY_MILLIS = 500L
+        const val PAIRING_POLL_MILLIS = 20L
     }
 }
 
@@ -474,20 +533,20 @@ internal class StartupAdapter(
     override suspend fun restore(instance: InstanceId): Outcome<StartupSnapshot> = suspendOutcome {
         val record = owner.appConfig().instances.firstOrNull { it.id == instance.value }
         val kind = if (record?.service == "standalone") InstanceKind.Standalone else InstanceKind.Cloud
-        val status = owner.core().cloudStatus()
-        val signedIn = status.account != null
+        val signedIn = owner.appController().cloudSnapshot()?.account != null
         val lastTarget = store.readTarget(instance)
-        val pairedHosts = try {
-            owner.core().hosts().map { it.hostId }.toSet()
-        } catch (_: Exception) {
-            null
+        val controller = owner.appController()
+        try {
+            controller.dispatch(AppAction.RefreshShell)
+        } catch (_: Throwable) {
+            // A stale shell must not block startup evidence collection.
         }
+        val shell = controller.shellSnapshot()
+        val pairedHosts = shell?.hosts?.map { it.hostId }?.toSet()
         var hostRevoked = lastTarget?.let { target ->
-            try {
-                owner.core().hostConnection(target.host.hostId.value)?.state == "revoked"
-            } catch (_: Exception) {
-                false
-            }
+            shell?.hosts
+                ?.firstOrNull { it.hostId == target.host.hostId.value }
+                ?.connectionState == "revoked"
         } ?: false
         var sessionIds: Set<String>? = null
         var cachedSessionIds: Set<String> = emptySet()
@@ -495,35 +554,37 @@ internal class StartupAdapter(
         if (lastTarget != null && pairedHosts?.contains(lastTarget.host.hostId.value) == true) {
             val hostId = lastTarget.host.hostId.value
             val sessionId = lastTarget.sessionId.value
+            // The snapshot reports whether the inventory came from the Host or
+            // the local cache, so one read separates live from cached evidence.
             val reachable = try {
-                owner.core().sessions(hostId).map { it.sessionId }.toSet()
-            } catch (_: MobileException.Revoked) {
-                // A revoked grant must never fall through to the offline cache.
-                hostRevoked = true
-                null
-            } catch (_: MobileException.NotPaired) {
-                hostRevoked = true
-                null
-            } catch (_: MobileException.NotFound) {
-                hostRevoked = true
-                null
-            } catch (_: Exception) {
+                controller.dispatch(AppAction.LoadSessions(hostId))
+                controller.sessionListSnapshot()
+                    ?.takeIf { it.hostId == hostId }
+                    ?.let { list ->
+                        val ids = list.rows.map { it.sessionId }.toSet()
+                        if (list.showingCached) {
+                            cachedSessionIds = ids
+                            null
+                        } else {
+                            ids
+                        }
+                    }
+            } catch (_: Throwable) {
                 null
             }
-            // `sessions()` falls back to the local cache on a Host failure, so
-            // the connection state is the evidence that separates a live list
-            // from a read-only cached one.
-            val connection = runCatching {
-                owner.core().hostConnection(hostId)?.state.orEmpty()
-            }.getOrDefault("")
-            sessionIds = reachable?.takeIf { connection == "connected" }
-            cachedSessionIds = try {
-                owner.core().cachedSessions(hostId).map { it.sessionId }.toSet()
-            } catch (_: Exception) {
-                emptySet()
-            }
+            sessionIds = reachable
             cachedMessageCount = try {
-                owner.core().cachedMessages(hostId, sessionId).size
+                controller.dispatch(
+                    AppAction.LoadCachedMessageCount(
+                        AppSessionRef(hostId, sessionId),
+                    ),
+                )
+                controller.shellSnapshot()
+                    ?.cachedMessage
+                    ?.takeIf { it.session.hostId == hostId && it.session.sessionId == sessionId }
+                    ?.count
+                    ?.toInt()
+                    ?: 0
             } catch (_: Exception) {
                 0
             }
@@ -534,7 +595,7 @@ internal class StartupAdapter(
                 kind = kind,
                 signedIn = signedIn,
                 pairedHostIds = pairedHosts,
-                defaultHostId = runCatching { owner.core().defaultHost() }.getOrNull(),
+                defaultHostId = shell?.defaultHost,
                 lastTarget = lastTarget,
                 sessionIds = sessionIds,
                 cachedSessionIds = cachedSessionIds,
@@ -555,27 +616,27 @@ internal class ExternalEntryAdapter(private val owner: AndroidCore) : ExternalEn
         }
         val record = owner.appConfig().instances.firstOrNull { it.id == owner.activeInstance.value }
         val kind = if (record?.service == "standalone") InstanceKind.Standalone else InstanceKind.Cloud
-        val signedIn = try {
-            owner.core().cloudStatus().account != null
-        } catch (_: Exception) {
-            return ExternalAuthorization.Unauthorized
+        val signedIn = owner.appController().cloudSnapshot()?.account != null
+        val controller = owner.appController()
+        try {
+            controller.dispatch(AppAction.RefreshShell)
+        } catch (_: Throwable) {
+            // A stale shell must not block startup evidence collection.
         }
-        val pairedHosts = try {
-            owner.core().hosts().map { it.hostId }.toSet()
-        } catch (_: Exception) {
-            return ExternalAuthorization.Unauthorized
-        }
+        val shell = controller.shellSnapshot()
+        val pairedHosts = shell?.hosts?.map { it.hostId }?.toSet()
+            ?: return ExternalAuthorization.Unauthorized
         val hostId = target.hostId
         val hostRevoked = hostId?.let { host ->
-            try {
-                owner.core().hostConnection(host.value)?.state == "revoked"
-            } catch (_: Exception) {
-                false
-            }
+            shell?.hosts
+                ?.firstOrNull { it.hostId == host.value }
+                ?.connectionState == "revoked"
         } ?: false
         val hostGrantRevoked = if (kind == InstanceKind.Cloud && hostId != null) {
             try {
-                val grant = owner.core().cloudHosts().firstOrNull { it.hostId == hostId.value }
+                owner.appController().dispatch(AppAction.CloudDirectory)
+                val grant = owner.appController().cloudSnapshot()?.directory
+                    ?.firstOrNull { it.hostId == hostId.value }
                 grant == null || grant.deviceAccess != "granted"
             } catch (_: Exception) {
                 // The directory cannot confirm current authorization, so the
@@ -590,17 +651,13 @@ internal class ExternalEntryAdapter(private val owner: AndroidCore) : ExternalEn
             !hostRevoked && !hostGrantRevoked && hostId.value in pairedHosts
         ) {
             try {
-                owner.core().sessions(hostId.value).map { it.sessionId }.toSet()
-            } catch (_: MobileException.Revoked) {
-                sessionRevoked = true
-                null
-            } catch (_: MobileException.NotPaired) {
-                sessionRevoked = true
-                null
-            } catch (_: MobileException.NotFound) {
-                sessionRevoked = true
-                null
-            } catch (_: Exception) {
+                controller.dispatch(AppAction.LoadSessions(hostId.value))
+                controller.sessionListSnapshot()
+                    ?.takeIf { it.hostId == hostId.value }
+                    ?.rows
+                    ?.map { it.sessionId }
+                    ?.toSet()
+            } catch (_: Throwable) {
                 null
             }
         } else {

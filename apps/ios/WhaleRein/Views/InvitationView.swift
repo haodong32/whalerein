@@ -200,10 +200,8 @@ struct InvitationView: View {
 #if DEBUG
 #Preview("Invitation fixture") {
     if let scenario = ScenarioCatalog.scenario(id: "onboarding.unpaired") {
-        let directory = ScenarioBuilder.temporaryDirectory()
-        let service = ScenarioBuilder.service(for: scenario, directory: directory)
         InvitationView(
-            pairing: PairingModel(service: service),
+            pairing: PairingModel(bridge: ScenarioBuilder.bridge(for: scenario)),
             serviceSelection: ServiceSelectionContext(
                 configuration: nil,
                 activeInstance: nil,

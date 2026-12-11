@@ -1,14 +1,12 @@
 import SwiftUI
+import WhaleReinMobile
 
 struct ComposerOptionsBar: View {
-    let management: SessionManagementModel
+    let bridge: AppStateBridge
     let open: () -> Void
 
-    private var choice: ModelChoice? { management.sessionModel?.next }
-    private var entry: ModelEntry? {
-        guard let choice else { return nil }
-        return management.catalog?.providers.first { $0.id == choice.provider }?
-            .models.first { $0.id == choice.model }
+    private var effective: EffectiveModelView? {
+        bridge.sessionManagement?.picker?.effective
     }
 
     @ViewBuilder
@@ -30,10 +28,9 @@ struct ComposerOptionsBar: View {
         ScrollView(.horizontal, showsIndicators: false) {
             HStack(spacing: 6) {
                 Spacer(minLength: 0)
-                bubble(entry?.name ?? choice?.model ?? L10nKey.modelTitle.string)
+                bubble(effective?.modelName ?? effective?.model ?? L10nKey.modelTitle.string)
                     .accessibilityIdentifier("composer.model")
-                bubble(entry?.efforts.first { $0.id == choice?.effort }?.name
-                    ?? choice?.effort ?? L10nKey.commonUnknown.string)
+                bubble(effective?.effortName ?? effective?.effort ?? L10nKey.commonUnknown.string)
                     .accessibilityIdentifier("composer.reasoning")
             }
             .frame(maxWidth: .infinity, alignment: .trailing)
@@ -58,15 +55,22 @@ struct ComposerOptionsBar: View {
 
 struct ComposerOptionsView: View {
     @Environment(\.dismiss) private var dismiss
-    let management: SessionManagementModel
+    let bridge: AppStateBridge
     let hostId: String
     let sessionId: String
 
-    private var selectedChoice: ModelChoice? { management.sessionModel?.next }
-    private var selectedModel: ModelEntry? {
-        guard let choice = selectedChoice else { return nil }
-        return management.catalog?.providers.first { $0.id == choice.provider }?
-            .models.first { $0.id == choice.model }
+    private var management: SessionManagementSnapshot? { bridge.sessionManagement }
+    private var catalog: AppModelCatalogView? { management?.catalog }
+    private var effective: EffectiveModelView? { management?.picker?.effective }
+    private var isModelLoading: Bool {
+        management?.catalogStatus == .loading || management?.sessionModelStatus == .loading
+    }
+    private var isSubmitting: Bool { management?.selection.status == .submitting }
+
+    private var selectedModel: AppModelEntryView? {
+        guard let effective else { return nil }
+        return catalog?.providers.first { $0.id == effective.provider }?
+            .models.first { $0.id == effective.model }
     }
 
     var body: some View {
@@ -90,14 +94,14 @@ struct ComposerOptionsView: View {
 
     private var modelSection: some View {
         Section {
-            if management.isModelLoading && management.catalog == nil {
+            if isModelLoading && catalog == nil {
                 ProgressView()
-            } else if let catalog = management.catalog {
+            } else if let catalog {
                 ForEach(catalog.providers) { provider in
                     ForEach(provider.models) { model in
-                        let isSelected = selectedChoice?.provider == provider.id && selectedChoice?.model == model.id
+                        let isSelected = effective?.provider == provider.id && effective?.model == model.id
                         Button {
-                            select(model.defaultChoice(in: provider))
+                            select(provider: provider.id, model: model.id, effort: model.defaultEffort)
                         } label: {
                             HStack {
                                 VStack(alignment: .leading, spacing: 2) {
@@ -120,7 +124,7 @@ struct ComposerOptionsView: View {
                             }
                         }
                         .tint(Color(uiColor: .label))
-                        .disabled(management.isModelLoading || isSubmitting)
+                        .disabled(isModelLoading || isSubmitting)
                         .accessibilityLabel(Text("\(provider.name), \(model.name)"))
                         .accessibilityAddTraits(isSelected ? .isSelected : [])
                         .accessibilityIdentifier("composer.model.\(provider.id).\(model.id)")
@@ -130,30 +134,32 @@ struct ComposerOptionsView: View {
                     Text(L10nKey.modelPartial.key).foregroundStyle(.secondary)
                 }
             } else {
-                Text(management.catalogError.map { L10nKey.errorKey(for: $0).string }
-                    ?? L10nKey.modelUnavailable.string)
+                let errorKey = management?.catalogError.map {
+                    L10nKey.errorKey(for: AppStateBridge.appErrorCode($0.code))
+                } ?? .modelUnavailable
+                Text(errorKey.string)
                     .foregroundStyle(.secondary)
                 Button(L10nKey.modelReload.key) { reload() }
             }
         } header: {
             Text(L10nKey.modelTitle.key)
         } footer: {
-            Text(management.defaultEffectDisclosureKey.key)
+            Text(L10nKey.modelDefaultEffectDisclosure.key)
         }
     }
 
     private var effortSection: some View {
         Section("composer.reasoning") {
-            if let choice = selectedChoice, let model = selectedModel, !model.efforts.isEmpty {
+            if let effective, let model = selectedModel, !model.efforts.isEmpty {
                 ForEach(model.efforts) { effort in
                     Button {
-                        select(ModelChoice(provider: choice.provider, model: choice.model, effort: effort.id))
+                        select(provider: effective.provider, model: effective.model, effort: effort.id)
                     } label: {
                         HStack {
                             Text(verbatim: effort.name)
                                 .foregroundStyle(.primary)
                             Spacer()
-                            if choice.effort == effort.id {
+                            if effective.effort == effort.id {
                                 Image(systemName: "checkmark")
                                     .foregroundStyle(Color(uiColor: .label))
                                     .accessibilityHidden(true)
@@ -161,18 +167,23 @@ struct ComposerOptionsView: View {
                         }
                     }
                     .tint(Color(uiColor: .label))
-                    .disabled(management.isModelLoading || isSubmitting)
-                    .accessibilityAddTraits(choice.effort == effort.id ? .isSelected : [])
+                    .disabled(isModelLoading || isSubmitting)
+                    .accessibilityAddTraits(effective.effort == effort.id ? .isSelected : [])
                     .accessibilityIdentifier("composer.effort.\(effort.id)")
                 }
                 Button {
-                    select(ModelChoice(provider: choice.provider, model: choice.model, effort: nil))
+                    select(provider: effective.provider, model: effective.model, effort: nil)
                 } label: {
                     HStack {
-                        Text(L10nKey.modelDefaultEffort.key)
-                            .foregroundStyle(.primary)
+                        if let defaultName = model.defaultEffortDisplayName {
+                            Text(verbatim: "\(L10nKey.modelDefaultEffort.string) (\(defaultName))")
+                                .foregroundStyle(.primary)
+                        } else {
+                            Text(L10nKey.modelDefaultEffort.key)
+                                .foregroundStyle(.primary)
+                        }
                         Spacer()
-                        if choice.effort == nil {
+                        if effective.effort == nil {
                             Image(systemName: "checkmark")
                                 .foregroundStyle(Color(uiColor: .label))
                                 .accessibilityHidden(true)
@@ -180,61 +191,62 @@ struct ComposerOptionsView: View {
                     }
                 }
                 .tint(Color(uiColor: .label))
-                .disabled(management.isModelLoading || isSubmitting)
-                .accessibilityAddTraits(choice.effort == nil ? .isSelected : [])
+                .disabled(isModelLoading || isSubmitting)
+                .accessibilityAddTraits(effective.effort == nil ? .isSelected : [])
             } else {
                 Text("composer.reasoningUnavailable").foregroundStyle(.secondary)
             }
         }
     }
 
-    private var isSubmitting: Bool {
-        if case .submitting = management.selectionState { return true }
-        return false
-    }
-
     @ViewBuilder
     private var selectionStatus: some View {
-        switch management.selectionState {
-        case .idle:
-            EmptyView()
-        case .submitting:
-            ProgressView()
-        case .stale:
-            Section {
-                Text(L10nKey.modelStale.key)
-                Button(L10nKey.modelReload.key) { reload() }
-            }
-        case .failed(let code):
-            Text(L10nKey.errorKey(for: code).key).foregroundStyle(.red)
-        case .result(let outcome):
-            if !outcome.sessionAccepted || outcome.defaultPersistenceUnconfirmed || management.modelRefreshError != nil {
-                Section {
-                    if !outcome.sessionAccepted {
-                        MutationReceiptView(receipt: outcome.receipt)
-                        Text(L10nKey.modelSessionRejected.key)
-                            .foregroundStyle(.red)
+        if let selection = management?.selection {
+            switch selection.status {
+            case .idle:
+                EmptyView()
+            case .submitting:
+                ProgressView()
+            case .failed:
+                if management?.picker?.stale == true {
+                    Section {
+                        Text(L10nKey.modelStale.key)
+                        Button(L10nKey.modelReload.key) { reload() }
                     }
-                    if outcome.defaultPersistenceUnconfirmed {
-                        Text(L10nKey.modelDefaultUnconfirmed.key)
-                            .foregroundStyle(.orange)
-                    }
-                    if let error = management.modelRefreshError {
-                        Text(L10nKey.errorKey(for: error).key)
-                            .foregroundStyle(.red)
-                    }
+                } else if let error = selection.error {
+                    Text(L10nKey.errorKey(for: AppStateBridge.appErrorCode(error.code)).key)
+                        .foregroundStyle(.red)
                 }
-                .foregroundStyle(.secondary)
+            case .confirmed, .uncertain:
+                if selection.status == .uncertain || selection.defaultPersistence != "confirmed" {
+                    Section {
+                        if selection.status == .uncertain {
+                            MutationReceiptView(status: selection.status, operationId: selection.command?.commandId)
+                        }
+                        if selection.defaultPersistence != nil && selection.defaultPersistence != "confirmed" {
+                            Text(L10nKey.modelDefaultUnconfirmed.key)
+                                .foregroundStyle(.orange)
+                        }
+                    }
+                    .foregroundStyle(.secondary)
+                }
             }
         }
     }
 
-    private func select(_ choice: ModelChoice) {
-        Task { await management.selectModel(hostId: hostId, sessionId: sessionId, choice: choice) }
+    private func select(provider: String, model: String, effort: String?) {
+        Task {
+            await bridge.selectModel(
+                hostId: hostId,
+                sessionId: sessionId,
+                provider: provider,
+                model: model,
+                effort: effort
+            )
+        }
     }
 
     private func reload() {
-        management.clearStaleCatalog()
-        Task { await management.loadModel(hostId: hostId, sessionId: sessionId) }
+        Task { await bridge.loadSessionModel(hostId: hostId, sessionId: sessionId) }
     }
 }

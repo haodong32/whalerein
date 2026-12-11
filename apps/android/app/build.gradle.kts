@@ -176,6 +176,10 @@ kotlin {
 
 dependencies {
     implementation("com.whalerein.android:state")
+    // The debug gallery and its instrumentation fixtures reuse the legacy
+    // in-memory screen models and scripted ports. They live in the state test
+    // fixtures so release variants never compile them.
+    debugImplementation(testFixtures("com.whalerein.android:state"))
     implementation(project(":core-bridge"))
 
     implementation(platform(libs.androidx.compose.bom))

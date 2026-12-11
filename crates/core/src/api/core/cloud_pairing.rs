@@ -14,8 +14,6 @@ use crate::{
     security::device::DeviceIdentity,
 };
 
-const ACTIVE_PAIRING: &str = "cloud-pairing-active";
-const LEGACY_HOST_PAIRINGS: &str = "cloud-host-pairings";
 const HOST_PAIRING_INDEX: &str = "cloud-pending-pairings.json";
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -81,17 +79,6 @@ pub struct CloudRevocationOutcome {
 }
 
 impl Core {
-    fn legacy_cloud_pairings(&self) -> CoreResult<BTreeMap<String, CloudPairing>> {
-        if let Some(pairings) = self.load_cloud_pairing(LEGACY_HOST_PAIRINGS)? {
-            return Ok(pairings);
-        }
-        let mut pairings = BTreeMap::new();
-        if let Some(legacy) = self.load_cloud_pairing::<CloudPairing>(ACTIVE_PAIRING)? {
-            pairings.insert(legacy.host.clone(), legacy);
-        }
-        Ok(pairings)
-    }
-
     fn read_cloud_pairing_index(&self) -> CoreResult<Option<BTreeMap<String, String>>> {
         match std::fs::read(self.data_dir().join(HOST_PAIRING_INDEX)) {
             Ok(bytes) => serde_json::from_slice(&bytes)
@@ -114,26 +101,18 @@ impl Core {
         Ok(())
     }
 
-    // Migrate under the Device lock. Individual entries keep each pending
-    // FINISH below the native keyring's per-item size limit.
     fn ensure_cloud_pairing_index(&self) -> CoreResult<BTreeMap<String, String>> {
         if let Some(index) = self.read_cloud_pairing_index()? {
             return Ok(index);
         }
-        let mut index = BTreeMap::new();
-        for (host, pending) in self.legacy_cloud_pairings()? {
-            self.save_cloud_pairing(&pending_pairing_secret(&pending.id), &pending)?;
-            index.insert(host, pending.id);
-        }
+        let index = BTreeMap::new();
         self.write_cloud_pairing_index(&index)?;
-        self.options.secrets.delete(ACTIVE_PAIRING)?;
-        self.options.secrets.delete(LEGACY_HOST_PAIRINGS)?;
         Ok(index)
     }
 
     fn load_pending_cloud_pairing(&self, host: &str) -> CoreResult<Option<CloudPairing>> {
         let Some(index) = self.read_cloud_pairing_index()? else {
-            return Ok(self.legacy_cloud_pairings()?.remove(host));
+            return Ok(None);
         };
         let Some(id) = index.get(host) else {
             return Ok(None);
@@ -187,13 +166,11 @@ impl Core {
     }
 
     pub fn pending_cloud_pairings(&self) -> CoreResult<Vec<(String, String)>> {
-        if let Some(index) = self.read_cloud_pairing_index()? {
-            return Ok(index.into_iter().map(|(host, id)| (id, host)).collect());
-        }
         Ok(self
-            .legacy_cloud_pairings()?
-            .into_values()
-            .map(|operation| (operation.id, operation.host))
+            .read_cloud_pairing_index()?
+            .unwrap_or_default()
+            .into_iter()
+            .map(|(host, id)| (id, host))
             .collect())
     }
 
@@ -500,8 +477,6 @@ impl Core {
             for (id, _) in self.pending_cloud_pairings()? {
                 self.options.secrets.delete(&pending_pairing_secret(&id))?;
             }
-            self.options.secrets.delete(ACTIVE_PAIRING)?;
-            self.options.secrets.delete(LEGACY_HOST_PAIRINGS)?;
             match std::fs::remove_file(self.data_dir().join(HOST_PAIRING_INDEX)) {
                 Ok(()) => {}
                 Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
@@ -1152,30 +1127,6 @@ mod tests {
     }
 
     #[test]
-    fn legacy_pairing_material_migrates_into_the_index() {
-        let directory = tempfile::tempdir().unwrap();
-        let core = cloud_core(&directory);
-        let legacy = pairing_operation(&core, "legacy-host");
-        core.save_cloud_pairing(ACTIVE_PAIRING, &legacy).unwrap();
-        assert_eq!(
-            core.pending_cloud_pairings().unwrap(),
-            vec![(legacy.id.clone(), "legacy-host".into())]
-        );
-
-        let fresh = pairing_operation(&core, "fresh-host");
-        core.save_pending_cloud_pairing(&fresh).unwrap();
-        assert!(core.data_dir().join(HOST_PAIRING_INDEX).is_file());
-        assert_eq!(core.options.secrets.load(ACTIVE_PAIRING).unwrap(), None);
-        assert_eq!(
-            core.pending_cloud_pairings().unwrap(),
-            vec![
-                (fresh.id.clone(), "fresh-host".into()),
-                (legacy.id, "legacy-host".into())
-            ]
-        );
-    }
-
-    #[test]
     fn pending_pairing_index_write_failure_is_reported() {
         let directory = tempfile::tempdir().unwrap();
         let core = cloud_core(&directory);
@@ -1322,7 +1273,7 @@ mod tests {
                 finish: None,
             }
         };
-        core.save_cloud_pairing(ACTIVE_PAIRING, &operation).unwrap();
+        core.save_pending_cloud_pairing(&operation).unwrap();
         let first_host_lock = core.cloud_pairing_lock("pending-fixture-host").unwrap();
         let second_host_lock = core.cloud_pairing_lock("second-fixture-host").unwrap();
         assert!(core.cloud_pairing_lock("pending-fixture-host").is_err());

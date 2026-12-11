@@ -93,29 +93,3 @@ def held_native_answer(scenario, device, session, command_id, *, question_timeou
             process.communicate(timeout=5)
         scenario.model.release.set()
 
-
-def continued_page_question(scenario, device, session, native, name, padding=21_000):
-    # Inspect membership without pulling large detail over the source RPC.
-    prompt = f"{name} " + "x" * padding
-    scenario.model.plan("question", question_prompt=prompt, tool_call_id=f"page-fixture-{name}")
-    device.send_confirmed(session, "synthetic question page", delivery="start-if-idle")
-    assert scenario.model.started.wait(timeout=15)
-    wait(
-        lambda: any(
-            item["state"] == "continued" and item["call_id"] == f"page-fixture-{name}"
-            for item in scenario.request("question.list", session_id=native, defer_content=True)["items"]
-        ),
-        timeout=45,
-    )
-    scenario.wait_for_idle(native)
-    return prompt
-
-
-def listed_page(device, session, prompt, cursor=None):
-    args = ("session", "question", "list", session)
-    page = device.call(*args, "--cursor", cursor) if cursor else device.call(*args)
-    batch, = page["batches"]
-    question, = batch["questions"]
-    assert batch["phase"] == "QUESTION_CONTINUED" and batch["answerable"]
-    assert question["question"] == prompt
-    return page

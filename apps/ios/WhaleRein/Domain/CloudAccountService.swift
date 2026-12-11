@@ -1,9 +1,9 @@
 // Cloud account domain boundary.
 //
-// Presentation code only depends on this protocol. LiveSessionService owns the
-// real Core exchange; FixtureSessionService supplies deterministic directory
-// states. No raw credential, revocation token, PKCE verifier or Cloud state is
-// represented here: Core keeps all of them inside its SecretStore.
+// Presentation code only depends on this protocol. AppStateBridge forwards
+// every call to Rust Core. No raw credential, revocation token, PKCE verifier
+// or Cloud state is represented here: Core keeps all of them inside its
+// SecretStore.
 
 import Foundation
 
@@ -105,8 +105,7 @@ struct CloudConnectResult: Equatable, Sendable {
     let fingerprint: String
 }
 
-/// Cloud account operations. Implemented by LiveSessionService (Core binding)
-/// and FixtureSessionService (deterministic unit/UI fixtures).
+/// Cloud account operations, implemented by `AppStateBridge` over Rust Core.
 @MainActor
 protocol CloudAccountService: AnyObject {
     func cloudAuthStart() async throws -> CloudAuthAttempt

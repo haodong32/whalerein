@@ -63,9 +63,14 @@ class Display:
         )
         self.progress.start()
         self.heartbeat = threading.Thread(target=self._heartbeat, daemon=True)
+        self._lock = threading.Lock()
         self.heartbeat.start()
 
     def event(self, event):
+        with self._lock:
+            self._handle_event(event)
+
+    def _handle_event(self, event):
         self.last_event = time.monotonic()
         kind = event["event"]
         self.count_cases = event.get("count_cases", self.count_cases)
@@ -111,9 +116,16 @@ class Display:
             self.progress.update(self.task, description=self.scope)
             if status == "failed":
                 self.console.print(f"      Phase  {event.get('phase', 'test')}")
-                self.console.print(
-                    "      Reason Assertion or fixture failed; see report diagnostics"
-                )
+                reason = (event.get("reason") or "").strip()
+                if reason:
+                    lines = [line.rstrip() for line in reason.splitlines() if line.strip()][:4]
+                    self.console.print(f"      Reason {lines[0]}")
+                    for extra in lines[1:]:
+                        self.console.print(f"             {extra}")
+                else:
+                    self.console.print(
+                        "      Reason Assertion or fixture failed; see report diagnostics"
+                    )
                 self.console.print(f"      Case   {event.get('id', description)}", style="dim")
         elif kind == "unit_finish":
             status = "FAIL" if event.get("failed") or event.get("status") == "failed" else "PASS"

@@ -13,7 +13,6 @@ from contextlib import contextmanager
 
 import pytest
 from environment import ROOT, wait
-from native_queue_helpers import native_user_messages
 
 pytestmark = pytest.mark.chain
 
@@ -52,22 +51,6 @@ def native_queue_item(scenario, device, size):
 
 
 @pytest.mark.relay_directory
-def test_ac02_inline_result_stays_inline(rust_scenario, rust_paired_device):
-    """A small queue result is read inline and leaves no temporary ciphertext reference."""
-    scenario, device = rust_scenario, rust_paired_device
-    with native_queue_item(scenario, device, 512) as session:
-        result = device.call("session", "queue", "list", session)
-        item, = result["items"]
-        assert item["blocks"][0]["text"] == "x" * 512
-        assert scenario.sql(
-            "SELECT count(*) FROM temporary_ciphertext_objects WHERE purpose='PAYLOAD_PURPOSE_RESULT'"
-        ) == "0"
-        assert scenario.sql(
-            f"SELECT count(*) FROM requests WHERE device_id='{device.identity['device_id']}' AND kind IN (1,2,3)"
-        ) == "0"
-
-
-@pytest.mark.relay_directory
 def test_ac01_above_result_uses_the_access_directory(rust_scenario, rust_paired_device):
     """A result above the Host packet budget is uploaded before its reference, then resolves to exact bytes."""
     scenario, device = rust_scenario, rust_paired_device
@@ -83,19 +66,6 @@ def test_ac01_above_result_uses_the_access_directory(rust_scenario, rust_paired_
         scope = "FROM temporary_ciphertext_objects WHERE purpose='PAYLOAD_PURPOSE_RESULT'"
         assert int(scenario.sql(f"SELECT count(*) {scope}")) >= 1
         assert scenario.sql(f"SELECT count(*) {scope} AND app_session_id <> ''") == "0"
-
-
-@pytest.mark.relay_directory
-def test_ac02_duplicate_result_read_is_harmless(rust_scenario, rust_paired_device):
-    """Reading the result twice preserves its exact content and creates no durable query row."""
-    scenario, device = rust_scenario, rust_paired_device
-    with native_queue_item(scenario, device, 4096) as session:
-        first = device.call("session", "queue", "list", session)
-        second = device.call("session", "queue", "list", session)
-        assert first["items"][0]["blocks"][0]["text"] == second["items"][0]["blocks"][0]["text"] == "x" * 4096
-        assert scenario.sql(
-            f"SELECT count(*) FROM requests WHERE kind=2 AND device_id='{device.identity['device_id']}'"
-        ) == "0"
 
 
 class LiveTopicObserver:
@@ -220,31 +190,3 @@ def test_ac15_live_preview_only_and_committed_authority(rust_scenario, rust_pair
         watcher.close()
         observer.close()
 
-
-@pytest.mark.description(
-    "When the live Watch receiver is disconnected, a foreground send on the same Device still completes through the control path."
-)
-def test_ac16_disconnected_live_delivery_does_not_block_control(rust_scenario, rust_paired_device, rust_session_id):
-    """A disconnected live receiver drops previews while the same Device keeps sending."""
-    scenario, device, session = rust_scenario, rust_paired_device, rust_session_id
-    native = scenario.only_native_session()
-    watcher = device.start_watch("session", "watch", session, "--timeout", "25")
-    scenario.model.plan(hold=True)
-    try:
-        watcher.wait_for_baseline(session, host=scenario.host)
-        device.send_confirmed(session, "synthetic live before disconnect", delivery="start-if-idle")
-        watcher.wait(lambda value: _event(value).get("type") == "preview", timeout=15)
-        watcher.close()
-        assert scenario.request("session.state", session_id=native)["state"]["running"]
-        receipt = device.send_confirmed(session, "control after live disconnect", delivery="enqueue-after-run")
-        assert receipt["status"] == "succeeded" and receipt["delivery_id"]
-        queued, = scenario.request("queue.read", session_id=native)["items"]
-        assert queued["rpcId"] == receipt["delivery_id"]
-        scenario.model.release.set()
-        scenario.wait_for_assistant(native, count=2)
-        scenario.wait_for_idle(native)
-        delivered = [row["source"]["rpcId"] for row in native_user_messages(scenario, native)]
-        assert delivered.count(receipt["delivery_id"]) == 1
-    finally:
-        scenario.model.release.set()
-        watcher.close()

@@ -57,6 +57,7 @@ impl std::fmt::Debug for Invitation {
 pub struct AccessClient {
     base_url: String,
     http: reqwest::Client,
+    provider_http: reqwest::Client,
 }
 
 fn json_u64(value: &serde_json::Value) -> Option<u64> {
@@ -67,15 +68,17 @@ fn json_u64(value: &serde_json::Value) -> Option<u64> {
 
 impl AccessClient {
     pub fn new(base_url: impl Into<String>) -> Self {
+        let roots = super::mqtt::native_tls_roots();
         Self {
             base_url: base_url.into().trim_end_matches('/').to_string(),
             http: reqwest::Client::builder()
-                .use_preconfigured_tls(super::mqtt::hybrid_tls(
-                    super::mqtt::native_tls_roots(),
-                    Vec::new(),
-                ))
+                .use_preconfigured_tls(super::mqtt::hybrid_tls(roots.clone(), Vec::new()))
                 .build()
                 .expect("valid hybrid TLS client configuration"),
+            provider_http: reqwest::Client::builder()
+                .use_preconfigured_tls(super::mqtt::provider_tls(roots))
+                .build()
+                .expect("valid provider TLS client configuration"),
         }
     }
 
@@ -315,7 +318,7 @@ impl AccessClient {
                     .get("url")
                     .and_then(serde_json::Value::as_str)
                     .ok_or(AccessError::InvalidBody)?;
-                let mut request = self.http.put(url);
+                let mut request = self.provider_http.put(url);
                 if let Some(headers) = grant.get("headers").and_then(serde_json::Value::as_array) {
                     for header in headers {
                         let name = header
@@ -452,6 +455,135 @@ impl AccessClient {
         })
     }
 
+    /// Build the ordered S3 part manifest for one in-memory ciphertext buffer.
+    fn part_intents(bytes: &[u8]) -> Vec<serde_json::Value> {
+        use md5::Digest as _;
+        const UPLOAD_PART_BYTES: usize = 8 * 1024 * 1024;
+        bytes
+            .chunks(UPLOAD_PART_BYTES)
+            .enumerate()
+            .map(|(index, part)| {
+                let mut md5 = md5::Md5::new();
+                md5.update(part);
+                serde_json::json!({
+                    "partNumber": index + 1,
+                    "partBytes": part.len(),
+                    "md5": STANDARD.encode(md5.finalize()),
+                })
+            })
+            .collect()
+    }
+
+    /// Upload reserved ciphertext bytes using whichever backend Access returned:
+    /// direct signed S3 part PUTs (`uploadParts`) or node-scoped HTTP PUT
+    /// (`uploadPath`). Returns the `completedParts` manifest for `/finish`.
+    async fn upload_reserved_bytes(
+        &self,
+        reservation: &serde_json::Value,
+        object_id: &str,
+        bytes: &[u8],
+        sha256: &[u8],
+        identity: &HostIdentity,
+    ) -> Result<Vec<serde_json::Value>, AccessError> {
+        let mut completed = Vec::new();
+        let upload_parts = reservation
+            .get("uploadParts")
+            .and_then(serde_json::Value::as_array)
+            .filter(|parts| !parts.is_empty());
+        if let Some(parts) = upload_parts {
+            let mut offset = 0usize;
+            for grant in parts {
+                let length = grant
+                    .get("partBytes")
+                    .and_then(json_u64)
+                    .ok_or(AccessError::InvalidBody)? as usize;
+                let end = offset.checked_add(length).ok_or(AccessError::InvalidBody)?;
+                let part = bytes.get(offset..end).ok_or(AccessError::InvalidBody)?;
+                let url = grant
+                    .get("url")
+                    .and_then(serde_json::Value::as_str)
+                    .ok_or(AccessError::InvalidBody)?;
+                let mut request = self.provider_http.put(url);
+                if let Some(headers) = grant.get("headers").and_then(serde_json::Value::as_array) {
+                    for header in headers {
+                        let name = header
+                            .get("name")
+                            .and_then(serde_json::Value::as_str)
+                            .ok_or(AccessError::InvalidBody)?;
+                        let value = header
+                            .get("value")
+                            .and_then(serde_json::Value::as_str)
+                            .ok_or(AccessError::InvalidBody)?;
+                        request = request.header(name, value);
+                    }
+                }
+                let response = request
+                    .body(part.to_vec())
+                    .send()
+                    .await
+                    .map_err(|error| AccessError::Transport(error.to_string()))?;
+                if !response.status().is_success() {
+                    return Err(AccessError::Rejected {
+                        status: response.status().as_u16(),
+                    });
+                }
+                let etag = response
+                    .headers()
+                    .get(reqwest::header::ETAG)
+                    .and_then(|value| value.to_str().ok())
+                    .ok_or(AccessError::InvalidBody)?
+                    .to_string();
+                completed.push(serde_json::json!({
+                    "partNumber": grant.get("partNumber").and_then(json_u64),
+                    "etag": etag,
+                    "partBytes": length,
+                }));
+                offset = end;
+            }
+            if offset != bytes.len() {
+                return Err(AccessError::InvalidBody);
+            }
+        } else {
+            let upload_path = reservation
+                .get("uploadPath")
+                .and_then(serde_json::Value::as_str)
+                .filter(|path| !path.is_empty())
+                .ok_or(AccessError::InvalidBody)?;
+            let upload_url = if upload_path.starts_with("http") {
+                upload_path.to_string()
+            } else {
+                format!("{}{}", self.base_url, upload_path)
+            };
+            let upload_signed_at = crate::util::now_unix_ms();
+            let upload_message = format!(
+                "whalerein/v1/host-auth|relay|upload|6|{object_id}|{}|{}|{upload_signed_at}",
+                bytes.len(),
+                hex::encode(sha256)
+            );
+            let upload_signature =
+                URL_SAFE_NO_PAD.encode(identity.sign_authorization(upload_message.as_bytes()));
+            let response = self
+                .http
+                .put(upload_url)
+                .header("WhaleRein-Relay-Epoch", "6")
+                .header(
+                    "WhaleRein-Host-Signed-At-Unix-Ms",
+                    upload_signed_at.to_string(),
+                )
+                .header("WhaleRein-Host-Signature", upload_signature)
+                .body(bytes.to_vec())
+                .send()
+                .await
+                .map_err(|error| AccessError::Transport(error.to_string()))?;
+            if !response.status().is_success() {
+                return Err(AccessError::Rejected {
+                    status: response.status().as_u16(),
+                });
+            }
+        }
+        Ok(completed)
+    }
+
     /// Upload one complete encrypted attachment and return its object
     /// reference. Access chooses the deployment backend; the caller never
     /// observes HTTP versus S3.
@@ -467,8 +599,7 @@ impl AccessClient {
         expires_at_unix_ms: i64,
         identity: &HostIdentity,
     ) -> Result<whalerein_proto::PayloadReference, AccessError> {
-        use md5::Digest as _;
-        const UPLOAD_PART_BYTES: usize = 8 * 1024 * 1024;
+        use sha2::Digest as _;
         let mut hasher = sha2::Sha256::new();
         hasher.update(bytes);
         let sha256 = hasher.finalize().to_vec();
@@ -483,16 +614,7 @@ impl AccessClient {
                 hex::encode(&sha256)
             )
         };
-        let mut intents = Vec::new();
-        for (index, part) in bytes.chunks(UPLOAD_PART_BYTES).enumerate() {
-            let mut md5 = md5::Md5::new();
-            md5.update(part);
-            intents.push(serde_json::json!({
-                "partNumber": index + 1,
-                "partBytes": part.len(),
-                "md5": STANDARD.encode(md5.finalize()),
-            }));
-        }
+        let intents = Self::part_intents(bytes);
         let reserve = |signed_at: i64, intents: &[serde_json::Value]| {
             serde_json::json!({
                 "relayVersion": 6,
@@ -554,102 +676,9 @@ impl AccessClient {
             .and_then(serde_json::Value::as_str)
             .unwrap_or_default()
             .to_string();
-        let mut completed = Vec::new();
-        let upload_parts = reservation
-            .get("uploadParts")
-            .and_then(serde_json::Value::as_array)
-            .filter(|parts| !parts.is_empty());
-        if let Some(parts) = upload_parts {
-            let mut offset = 0usize;
-            for grant in parts {
-                let length = grant
-                    .get("partBytes")
-                    .and_then(json_u64)
-                    .ok_or(AccessError::InvalidBody)? as usize;
-                let end = offset.checked_add(length).ok_or(AccessError::InvalidBody)?;
-                let part = bytes.get(offset..end).ok_or(AccessError::InvalidBody)?;
-                let url = grant
-                    .get("url")
-                    .and_then(serde_json::Value::as_str)
-                    .ok_or(AccessError::InvalidBody)?;
-                let mut request = self.http.put(url);
-                if let Some(headers) = grant.get("headers").and_then(serde_json::Value::as_array) {
-                    for header in headers {
-                        let name = header
-                            .get("name")
-                            .and_then(serde_json::Value::as_str)
-                            .ok_or(AccessError::InvalidBody)?;
-                        let value = header
-                            .get("value")
-                            .and_then(serde_json::Value::as_str)
-                            .ok_or(AccessError::InvalidBody)?;
-                        request = request.header(name, value);
-                    }
-                }
-                let response = request
-                    .body(part.to_vec())
-                    .send()
-                    .await
-                    .map_err(|error| AccessError::Transport(error.to_string()))?;
-                if !response.status().is_success() {
-                    return Err(AccessError::Rejected {
-                        status: response.status().as_u16(),
-                    });
-                }
-                let etag = response
-                    .headers()
-                    .get(reqwest::header::ETAG)
-                    .and_then(|value| value.to_str().ok())
-                    .ok_or(AccessError::InvalidBody)?
-                    .to_string();
-                completed.push(serde_json::json!({
-                    "partNumber": grant.get("partNumber").and_then(json_u64),
-                    "etag": etag,
-                    "partBytes": length,
-                }));
-                offset = end;
-            }
-            if offset != bytes.len() {
-                return Err(AccessError::InvalidBody);
-            }
-        } else {
-            let upload_path = reservation
-                .get("uploadPath")
-                .and_then(serde_json::Value::as_str)
-                .filter(|path| !path.is_empty())
-                .ok_or(AccessError::InvalidBody)?;
-            let upload_url = if upload_path.starts_with("http") {
-                upload_path.to_string()
-            } else {
-                format!("{}{}", self.base_url, upload_path)
-            };
-            let upload_signed_at = crate::util::now_unix_ms();
-            let upload_message = format!(
-                "whalerein/v1/host-auth|relay|upload|6|{object_id}|{}|{}|{upload_signed_at}",
-                bytes.len(),
-                hex::encode(&sha256)
-            );
-            let upload_signature =
-                URL_SAFE_NO_PAD.encode(identity.sign_authorization(upload_message.as_bytes()));
-            let response = self
-                .http
-                .put(upload_url)
-                .header("WhaleRein-Relay-Epoch", "6")
-                .header(
-                    "WhaleRein-Host-Signed-At-Unix-Ms",
-                    upload_signed_at.to_string(),
-                )
-                .header("WhaleRein-Host-Signature", upload_signature)
-                .body(bytes.to_vec())
-                .send()
-                .await
-                .map_err(|error| AccessError::Transport(error.to_string()))?;
-            if !response.status().is_success() {
-                return Err(AccessError::Rejected {
-                    status: response.status().as_u16(),
-                });
-            }
-        }
+        let completed = self
+            .upload_reserved_bytes(&reservation, object_id, bytes, &sha256, identity)
+            .await?;
         let finish_signed_at = crate::util::now_unix_ms();
         let finish_message = format!(
             "whalerein/v1/host-auth|relay|finish|6|{object_id}|{}|{}|{finish_signed_at}",
@@ -691,7 +720,8 @@ impl AccessClient {
         })
     }
 
-    /// Upload one result body and return its payload reference.
+    /// Upload one result body and return its payload reference. Access chooses
+    /// the deployment backend; the caller never observes HTTP versus S3.
     #[allow(clippy::too_many_arguments)]
     pub async fn upload_result_object(
         &self,
@@ -710,38 +740,58 @@ impl AccessClient {
         let mut hasher = sha2::Sha256::new();
         hasher.update(bytes);
         let sha256 = hasher.finalize().to_vec();
-        let signed_at = crate::util::now_unix_ms();
-        let expires_at = expires_at_unix_ms.min(signed_at + 300_000);
-        let message = format!(
-            "whalerein/v1/host-auth|relay|reserve|6|{host_id}|{device_id}|{session_id}|{channel_id}|PAYLOAD_PURPOSE_RESULT||{}|{}|{expires_at}|{signed_at}",
-            bytes.len(),
-            hex::encode(&sha256)
-        );
-        let signature = URL_SAFE_NO_PAD.encode(identity.sign_authorization(message.as_bytes()));
-        let body = serde_json::json!({
-            "relayVersion": 6,
-            "hostId": host_id,
-            "deviceId": device_id,
-            "sessionId": session_id,
-            "channelId": channel_id,
-            "purpose": "PAYLOAD_PURPOSE_RESULT",
-            "ciphertextBytes": bytes.len(),
-            "sha256": STANDARD.encode(&sha256),
-            "expiresAtUnixMs": expires_at,
-            "signedAtUnixMs": signed_at,
-            "signature": signature,
-            "requestId": request_id,
-            "enrollmentGeneration": enrollment_generation,
-            "connectionRef": connection_ref,
-        });
-        let response = self
+        let reserve_at = crate::util::now_unix_ms();
+        let expires_at = expires_at_unix_ms.min(reserve_at + 300_000);
+        let intents = Self::part_intents(bytes);
+        let reserve = |signed_at: i64, intents: &[serde_json::Value]| {
+            let message = format!(
+                "whalerein/v1/host-auth|relay|reserve|6|{host_id}|{device_id}|{session_id}|{channel_id}|PAYLOAD_PURPOSE_RESULT||{}|{}|{expires_at}|{signed_at}",
+                bytes.len(),
+                hex::encode(&sha256)
+            );
+            let signature = URL_SAFE_NO_PAD.encode(identity.sign_authorization(message.as_bytes()));
+            serde_json::json!({
+                "relayVersion": 6,
+                "hostId": host_id,
+                "deviceId": device_id,
+                "sessionId": session_id,
+                "channelId": channel_id,
+                "purpose": "PAYLOAD_PURPOSE_RESULT",
+                "ciphertextBytes": bytes.len(),
+                "sha256": STANDARD.encode(&sha256),
+                "expiresAtUnixMs": expires_at,
+                "signedAtUnixMs": signed_at,
+                "signature": signature,
+                "requestId": request_id,
+                "enrollmentGeneration": enrollment_generation,
+                "connectionRef": connection_ref,
+                "partIntents": intents,
+            })
+        };
+        let mut response = self
             .http
             .post(format!("{}/v1/relay/objects", self.base_url))
             .header("content-type", "application/json")
-            .json(&body)
+            .json(&reserve(reserve_at, &intents))
             .send()
             .await
             .map_err(|error| AccessError::Transport(error.to_string()))?;
+        if !intents.is_empty()
+            && matches!(
+                response.status(),
+                reqwest::StatusCode::CONFLICT | reqwest::StatusCode::BAD_REQUEST
+            )
+        {
+            // access-http rejects the S3-only manifest; retry once without it.
+            response = self
+                .http
+                .post(format!("{}/v1/relay/objects", self.base_url))
+                .header("content-type", "application/json")
+                .json(&reserve(reserve_at, &[]))
+                .send()
+                .await
+                .map_err(|error| AccessError::Transport(error.to_string()))?;
+        }
         if !response.status().is_success() {
             return Err(AccessError::Rejected {
                 status: response.status().as_u16(),
@@ -755,47 +805,14 @@ impl AccessClient {
             .get("objectId")
             .and_then(serde_json::Value::as_str)
             .ok_or(AccessError::InvalidBody)?;
-        let upload_path = reservation
-            .get("uploadPath")
-            .and_then(serde_json::Value::as_str)
-            .filter(|path| !path.is_empty())
-            .ok_or(AccessError::InvalidBody)?;
         let owner_node_id = reservation
             .get("ownerNodeId")
             .and_then(serde_json::Value::as_str)
             .unwrap_or_default()
             .to_string();
-        let upload_url = if upload_path.starts_with("http") {
-            upload_path.to_string()
-        } else {
-            format!("{}{}", self.base_url, upload_path)
-        };
-        let upload_signed_at = crate::util::now_unix_ms();
-        let upload_message = format!(
-            "whalerein/v1/host-auth|relay|upload|6|{object_id}|{}|{}|{upload_signed_at}",
-            bytes.len(),
-            hex::encode(&sha256)
-        );
-        let upload_signature =
-            URL_SAFE_NO_PAD.encode(identity.sign_authorization(upload_message.as_bytes()));
-        let response = self
-            .http
-            .put(upload_url)
-            .header("WhaleRein-Relay-Epoch", "6")
-            .header(
-                "WhaleRein-Host-Signed-At-Unix-Ms",
-                upload_signed_at.to_string(),
-            )
-            .header("WhaleRein-Host-Signature", upload_signature)
-            .body(bytes.to_vec())
-            .send()
-            .await
-            .map_err(|error| AccessError::Transport(error.to_string()))?;
-        if !response.status().is_success() {
-            return Err(AccessError::Rejected {
-                status: response.status().as_u16(),
-            });
-        }
+        let completed = self
+            .upload_reserved_bytes(&reservation, object_id, bytes, &sha256, identity)
+            .await?;
         let finish_signed_at = crate::util::now_unix_ms();
         let finish_message = format!(
             "whalerein/v1/host-auth|relay|finish|6|{object_id}|{}|{}|{finish_signed_at}",
@@ -815,7 +832,7 @@ impl AccessClient {
                 "relayVersion": 6,
                 "ciphertextBytes": bytes.len(),
                 "sha256": STANDARD.encode(&sha256),
-                "completedParts": [],
+                "completedParts": completed,
                 "signedAtUnixMs": finish_signed_at,
                 "signature": finish_signature,
             }))

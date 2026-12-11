@@ -1,10 +1,6 @@
 package com.whalerein.android.corebridge.ports
 
 import com.whalerein.android.corebridge.AndroidCore
-import com.whalerein.android.corebridge.HostSummary
-import com.whalerein.android.corebridge.SessionCapabilitiesView
-import com.whalerein.android.corebridge.SessionCreateInputView
-import com.whalerein.android.corebridge.SessionSummaryView
 import com.whalerein.android.state.conversation.CreateSessionInput
 import com.whalerein.android.state.conversation.CreatedSession
 import com.whalerein.android.state.conversation.ForkSessionInput
@@ -20,164 +16,228 @@ import com.whalerein.android.state.core.CoreFailure
 import com.whalerein.android.state.core.HostRef
 import com.whalerein.android.state.core.Outcome
 import com.whalerein.android.state.core.SessionRef
+import com.whalerein.android.corebridge.AppAction
+import com.whalerein.android.corebridge.AppError
+import com.whalerein.android.corebridge.MutationStatus
+import com.whalerein.android.corebridge.SessionCreateRequest
+import com.whalerein.android.corebridge.AppSessionDetail
+import com.whalerein.android.corebridge.SessionRef as AppSessionRef
+import com.whalerein.android.corebridge.SessionRow
 
 /**
- * Session lifecycle adapter (AC-08). Every result is bound to the requested
- * Host/session; a list whose Host is no longer authorized is `foreign_host`.
+ * Session lifecycle adapter (AC-08) over the shared Rust application state.
+ *
+ * Every read is a `Load…` intent on the one `AppController` and the result is
+ * projected from its immutable snapshot. Identity checks stay here because a
+ * stale snapshot must never be rebound to another Host or session.
  */
 internal class SessionListAdapter(private val owner: AndroidCore) : SessionListPort {
+    private val controller get() = owner.appController()
+
     override suspend fun list(host: HostRef): Outcome<SessionListSnapshot> = suspendOutcome {
         requireHost(host)
-        try {
-            val sessions = owner.core().sessions(host.hostId.value)
-            val agents = try {
-                owner.core().sessionCreateAgents(host.hostId.value).map { SessionAgentChoice(it.agentId, it.name) }
-            } catch (_: Throwable) {
-                emptyList()
-            }
-            SessionListSnapshot(
-                host = host,
-                sessions = sessions.map { it.toSummary() },
-                cached = false,
-                capabilities = snapshotCapabilities(host, sessions, agents.isNotEmpty()),
-                agents = agents,
-            )
-        } catch (error: Throwable) {
-            val failure = error.toCoreFailure()
-            if (failure.code != "host_offline" && failure.code != "unavailable") throw error
-            val cached = owner.core().cachedSessions(host.hostId.value)
-            SessionListSnapshot(
-                host = host,
-                sessions = cached.map { it.toSummary() },
-                cached = true,
-                capabilities = snapshotCapabilities(host, cached, false),
-            )
+        val bridge = controller
+        bridge.dispatch(AppAction.LoadSessionAgents(host.hostId.value))
+        bridge.dispatch(AppAction.LoadSessionCreateSupport(host.hostId.value))
+        bridge.dispatch(AppAction.LoadSessions(host.hostId.value))
+        val list = bridge.sessionListSnapshot()
+            ?: throw CoreFailureException(notFound("The Host inventory is unavailable."))
+        if (list.hostId != host.hostId.value) {
+            throw ForeignResult(SessionListFailureCodes.FOREIGN_HOST)
         }
+        val management = bridge.sessionManagementSnapshot()
+        val agents = if (management?.agentsHostId == host.hostId.value) {
+            management.agents.map { SessionAgentChoice(it.agentId, it.name) }
+        } else {
+            emptyList()
+        }
+        SessionListSnapshot(
+            host = host,
+            sessions = list.rows.map { it.toSummary() },
+            cached = list.showingCached,
+            capabilities = SessionCapabilities(
+                canCreate = management?.canCreate == true,
+                canFork = list.rows.any { it.canFork },
+            ),
+            agents = agents,
+        )
     }
 
     override suspend fun details(session: SessionRef): Outcome<SessionDetails> = suspendOutcome {
-        val view = owner.core().sessionDetails(
-            session.host.hostId.value,
-            session.sessionId.value,
-        )
-        if (view.hostId != session.host.hostId.value || view.sessionId != session.sessionId.value) {
+        val bridge = controller
+        bridge.dispatch(AppAction.LoadSessionDetails(session.toAppRef()))
+        val management = bridge.sessionManagementSnapshot()
+        val detail = management?.details
+        if (detail == null) {
+            throw CoreFailureException(
+                management?.detailsError.toFailure()
+                    ?: CoreFailure(SessionListFailureCodes.DETAILS_REQUIRED, "The session is unavailable."),
+            )
+        }
+        if (detail.hostId != session.host.hostId.value ||
+            detail.sessionId != session.sessionId.value
+        ) {
             throw ForeignResult(SessionListFailureCodes.FOREIGN_SESSION)
         }
-        view.toDetails(session)
+        detail.toDetails(session)
     }
 
     override suspend fun create(
         host: HostRef,
         input: CreateSessionInput,
-    ): Outcome<CreatedSession> = suspendOutcome {
+    ): Outcome<CreatedSession> = suspendUnconfirmedOf {
         requireHost(host)
-        val view = owner.core().createSession(
-            host.hostId.value,
-            SessionCreateInputView(
-                agentId = input.agentId,
-                cwd = input.workingDirectory,
-                workspaceId = input.workspace,
-                agentPreset = input.preset,
-                preferredSessionId = input.preferredSessionId?.value,
+        val bridge = controller
+        bridge.dispatch(
+            AppAction.CreateSession(
+                hostId = host.hostId.value,
+                request = SessionCreateRequest(
+                    cwd = input.workingDirectory,
+                    workspaceId = input.workspace,
+                    agentPreset = input.preset,
+                    preferredSessionId = input.preferredSessionId?.value,
+                    instanceId = null,
+                ),
             ),
         )
-        val sessionId = view.sessionId
-            ?: throw CoreFailureException(
-                CoreFailure(
-                    SessionListFailureCodes.DETAILS_REQUIRED,
-                    "The Host did not confirm a created session.",
-                    retryable = true,
-                ),
-            )
-        val session = SessionRef(host, com.whalerein.android.state.core.SessionId(sessionId))
-        // The Host confirmed this identity. A failed details read must not
-        // discard it, otherwise a retry would create a second session.
-        val details = try {
-            owner.core().sessionDetails(host.hostId.value, sessionId).let { view ->
-                if (view.hostId == host.hostId.value && view.sessionId == sessionId) {
-                    view.toDetails(session)
-                } else {
-                    null
-                }
+        val create = bridge.sessionManagementSnapshot()?.create
+            ?: throw CoreFailureException(CoreFailure("internal", "The create result is unavailable."))
+        when (create.status) {
+            MutationStatus.CONFIRMED -> {
+                val sessionId = create.sessionId
+                    ?: throw CoreFailureException(
+                        CoreFailure(
+                            SessionListFailureCodes.DETAILS_REQUIRED,
+                            "The Host did not confirm a created session.",
+                            retryable = true,
+                        ),
+                    )
+                val session = SessionRef(host, com.whalerein.android.state.core.SessionId(sessionId))
+                // The Host confirmed this identity. A failed details read must
+                // not discard it, otherwise a retry would create a second
+                // session.
+                val details = runCatching {
+                    bridge.dispatch(AppAction.LoadSessionDetails(session.toAppRef()))
+                    val detail = bridge.sessionManagementSnapshot()?.details
+                    if (detail != null &&
+                        detail.hostId == host.hostId.value &&
+                        detail.sessionId == sessionId
+                    ) {
+                        detail.toDetails(session)
+                    } else {
+                        null
+                    }
+                }.getOrNull()
+                CreatedSession(session, details)
             }
-        } catch (_: Throwable) {
-            null
+
+            MutationStatus.UNCERTAIN -> throw CoreFailureException(
+                create.error.toFailure()
+                    ?: CoreFailure("uncertain", "The create result is unconfirmed.", retryable = true),
+            )
+
+            MutationStatus.FAILED -> throw CoreFailureException(
+                create.error.toFailure()
+                    ?: CoreFailure("internal", "The session could not be created."),
+            )
+
+            MutationStatus.IDLE, MutationStatus.SUBMITTING ->
+                throw CoreFailureException(
+                    CoreFailure("internal", "The create did not complete.", retryable = true),
+                )
         }
-        CreatedSession(session, details)
     }
 
     override suspend fun fork(
         session: SessionRef,
         input: ForkSessionInput,
-    ): Outcome<ForkedSession> = suspendOutcome {
-        // Core's fork request targets the session's latest completed turn.
-        // A resolved turn id from session details therefore selects the same
-        // operation; it is not a second wire field and must not be rejected.
-        val view = owner.core().forkSessionOutcome(
-            session.host.hostId.value,
-            session.sessionId.value,
-        )
-        val childId = view.sessionId
-            ?: throw CoreFailureException(
-                CoreFailure(
-                    SessionListFailureCodes.NO_COMPLETED_TURN,
-                    "The session has no completed turn to fork.",
-                ),
+    ): Outcome<ForkedSession> = suspendUnconfirmedOf {
+        // A resolved turn id from session details selects the same latest-turn
+        // fork; it is not a second wire field and must not be rejected.
+        val bridge = controller
+        bridge.dispatch(AppAction.ForkSessionAt(session.toAppRef()))
+        val fork = bridge.sessionManagementSnapshot()?.fork
+            ?: throw CoreFailureException(CoreFailure("internal", "The fork result is unavailable."))
+        when (fork.status) {
+            MutationStatus.CONFIRMED -> {
+                val childId = fork.childSessionId ?: throw CoreFailureException(
+                    CoreFailure(
+                        SessionListFailureCodes.NO_COMPLETED_TURN,
+                        "The session has no completed turn to fork.",
+                    ),
+                )
+                if (fork.parentSessionId != null &&
+                    fork.parentSessionId != session.sessionId.value
+                ) {
+                    throw ForeignResult(SessionListFailureCodes.FOREIGN_SESSION)
+                }
+                val child = SessionRef(
+                    session.host,
+                    com.whalerein.android.state.core.SessionId(childId),
+                )
+                val detail = fork.child?.takeIf {
+                    it.hostId == session.host.hostId.value && it.sessionId == childId
+                } ?: runCatching {
+                    bridge.dispatch(AppAction.LoadSessionDetails(child.toAppRef()))
+                    bridge.sessionManagementSnapshot()?.details?.takeIf {
+                        it.hostId == session.host.hostId.value && it.sessionId == childId
+                    }
+                }.getOrNull()
+                    ?: throw CoreFailureException(
+                        fork.childError.toFailure()
+                            ?: CoreFailure(
+                                SessionListFailureCodes.DETAILS_REQUIRED,
+                                "The forked session details could not be read.",
+                            ),
+                    )
+                ForkedSession(
+                    child = child,
+                    details = detail.toDetails(child),
+                    workingDirectoryAvailable =
+                    fork.workingDirectory != null && fork.workingDirectoryError == null,
+                )
+            }
+
+            MutationStatus.UNCERTAIN -> throw CoreFailureException(
+                fork.error.toFailure()
+                    ?: CoreFailure("uncertain", "The fork result is unconfirmed.", retryable = true),
             )
-        if (view.parentSessionId != null && view.parentSessionId != session.sessionId.value) {
-            throw ForeignResult(SessionListFailureCodes.FOREIGN_SESSION)
-        }
-        val child = SessionRef(session.host, com.whalerein.android.state.core.SessionId(childId))
-        val details = try {
-            owner.core().sessionDetails(session.host.hostId.value, childId)
-        } catch (_: Throwable) {
-            throw CoreFailureException(
-                CoreFailure(
-                    SessionListFailureCodes.DETAILS_REQUIRED,
-                    "The forked session details could not be read.",
-                ),
+
+            MutationStatus.FAILED -> throw CoreFailureException(
+                fork.error.toFailure()
+                    ?: CoreFailure("internal", "The session could not be forked."),
             )
+
+            MutationStatus.IDLE, MutationStatus.SUBMITTING ->
+                throw CoreFailureException(
+                    CoreFailure("internal", "The fork did not complete.", retryable = true),
+                )
         }
-        ForkedSession(
-            child = child,
-            details = details.toDetails(child),
-            workingDirectoryAvailable =
-                view.workingDirectory != null && view.workingDirectoryError == null,
-        )
     }
 
     private suspend fun requireHost(host: HostRef) {
-        val hosts: List<HostSummary> = owner.core().hosts()
-        if (hosts.none { it.hostId == host.hostId.value }) {
+        // The shell projection is the one Host authority. Refresh it so an
+        // app-state shell that was not loaded yet cannot reject a valid Host.
+        val bridge = controller
+        bridge.dispatch(AppAction.RefreshShell)
+        val paired = bridge.shellSnapshot()?.hosts.orEmpty()
+        if (paired.none { it.hostId == host.hostId.value }) {
             throw ForeignResult(SessionListFailureCodes.FOREIGN_HOST)
         }
     }
-
-    private suspend fun snapshotCapabilities(
-        host: HostRef,
-        sessions: List<SessionSummaryView>,
-        supportsCreate: Boolean,
-    ): SessionCapabilities {
-        val capabilities = sessions.firstNotNullOfOrNull { summary ->
-            try {
-                owner.core().capabilities(host.hostId.value, summary.sessionId)
-            } catch (_: Throwable) {
-                null
-            }
-        }
-        return capabilities.toStateCapabilities(supportsCreate)
-    }
 }
 
-private fun SessionSummaryView.toSummary(): SessionSummary = SessionSummary(
+private fun SessionRef.toAppRef(): AppSessionRef =
+    AppSessionRef(host.hostId.value, sessionId.value)
+
+private fun SessionRow.toSummary(): SessionSummary = SessionSummary(
     sessionId = com.whalerein.android.state.core.SessionId(sessionId),
     title = title.ifEmpty { null },
     updatedAtMillis = updatedAtUnixMs,
+    hasPendingInput = queuedPrompts > 0u,
 )
 
-internal fun com.whalerein.android.corebridge.SessionDetailView.toDetails(
-    session: SessionRef,
-): SessionDetails = SessionDetails(
+private fun AppSessionDetail.toDetails(session: SessionRef): SessionDetails = SessionDetails(
     session = session,
     title = title.ifEmpty { null },
     workingDirectory = cwd.ifEmpty { null },
@@ -191,19 +251,12 @@ internal fun com.whalerein.android.corebridge.SessionDetailView.toDetails(
     cached = false,
 )
 
-private fun SessionCapabilitiesView?.toStateCapabilities(canCreate: Boolean): SessionCapabilities =
-    if (this == null) {
-        SessionCapabilities(canCreate = canCreate)
-    } else {
-        SessionCapabilities(
-            canCreate = canCreate,
-            canFork = sessionFork,
-            supportsWorkingDirectory = true,
-            supportsWorkspace = true,
-            supportsPreset = true,
-            supportsPreferredSessionId = true,
-        )
-    }
+private fun AppError?.toFailure(): CoreFailure? = this?.let {
+    CoreFailure(it.code.name.lowercase(), "", it.retryable)
+}
+
+private fun notFound(message: String): CoreFailure =
+    CoreFailure(SessionListFailureCodes.DETAILS_REQUIRED, message)
 
 private class ForeignResult(code: String) : Exception(code)
 
@@ -214,3 +267,7 @@ internal fun Throwable.asCoreFailure(): CoreFailure = when (this) {
     is CoreFailureException -> failure
     else -> toCoreFailure()
 }
+
+/** Session details expose the latest committed history locator as fork target. */
+private fun latestCompletedTurn(historyCursor: String, blank: Boolean): String? =
+    if (blank) null else historyCursor.ifEmpty { null }

@@ -3,10 +3,12 @@ package com.whalerein.android.state.conversation
 import com.whalerein.android.state.core.CoreFailure
 import com.whalerein.android.state.core.Outcome
 import com.whalerein.android.state.core.SessionId
+import com.whalerein.android.state.core.SessionRef
 import com.whalerein.android.state.fixtures.conversation.ConversationFixtures
 import com.whalerein.android.state.fixtures.conversation.FakeSessionListPort
 import com.whalerein.android.state.fixtures.conversation.RecordingDiagnosticSink
 import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.test.advanceUntilIdle
 import kotlinx.coroutines.test.runTest
 import org.junit.jupiter.api.Assertions.assertEquals
@@ -625,6 +627,149 @@ class SessionListViewModelTest : ConversationTestBase() {
         assertEquals(1, gatedFork.port.forkCalls.size)
         gate.complete(Unit)
         advanceUntilIdle()
+    }
+
+    @Test
+    @DisplayName("AC-08.list-details feed supplies the inventory and cache marker")
+    fun feedSuppliesInventory() = runTest(dispatcher) {
+        val host = ConversationFixtures.host()
+        val port = FakeSessionListPort()
+        val feed = FakeSessionListFeed()
+        val model = SessionListViewModel(
+            port = port,
+            diagnostics = RecordingDiagnosticSink(),
+            feed = feed,
+        )
+        model.open(host)
+        advanceUntilIdle()
+        assertEquals(0, port.listCalls.size)
+
+        feed.publish(
+            SessionListFeedState(
+                host = host,
+                status = SessionListStatus.Cached,
+                sessions = listOf(ConversationFixtures.sessionSummary("feed-a")),
+                cached = true,
+            ),
+        )
+        advanceUntilIdle()
+        assertEquals(SessionListStatus.Cached, model.state.value.status)
+        assertEquals(1, model.state.value.sessions.size)
+        assertTrue(model.state.value.cached)
+
+        model.refresh()
+        advanceUntilIdle()
+        assertEquals(1, feed.refreshCalls)
+    }
+
+    @Test
+    @DisplayName("AC-08.list-details create uses the snapshot controller when present")
+    fun createUsesSnapshotController() = runTest(dispatcher) {
+        val host = ConversationFixtures.host()
+        val controller = FakeSessionCreateController()
+        val model = SessionListViewModel(
+            port = FakeSessionListPort(),
+            diagnostics = RecordingDiagnosticSink(),
+            createController = controller,
+        )
+        model.open(host)
+        advanceUntilIdle()
+
+        model.create(CreateSessionInput())
+        advanceUntilIdle()
+        assertEquals(1, controller.calls)
+        assertEquals(CreateSessionUiState.InFlight, model.state.value.create)
+
+        val created = SessionRef(host, SessionId("created-1"))
+        controller.publish(CreateSessionUiState.Created(created))
+        advanceUntilIdle()
+        assertEquals(CreateSessionUiState.Created(created), model.state.value.create)
+    }
+
+    @Test
+    @DisplayName("AC-08.list-details fork uses the snapshot controller when present")
+    fun forkUsesSnapshotController() = runTest(dispatcher) {
+        val host = ConversationFixtures.host()
+        val controller = FakeSessionForkController()
+        val model = SessionListViewModel(
+            port = FakeSessionListPort(),
+            diagnostics = RecordingDiagnosticSink(),
+            forkController = controller,
+        )
+        model.open(host)
+        advanceUntilIdle()
+        model.select(SessionId("session-a"))
+        advanceUntilIdle()
+
+        model.fork()
+        advanceUntilIdle()
+        assertEquals(1, controller.calls)
+        assertEquals(ForkSessionUiState.InFlight, model.state.value.fork)
+
+        val child = SessionRef(host, SessionId("child-1"))
+        controller.publish(ForkSessionUiState.Forked(child, true))
+        advanceUntilIdle()
+        assertEquals(ForkSessionUiState.Forked(child, true), model.state.value.fork)
+    }
+
+    private class FakeSessionForkController : SessionForkController {
+        private val flow = MutableStateFlow<ForkSessionUiState>(ForkSessionUiState.Idle)
+        override val state = flow
+        var calls = 0
+
+        override fun fork(session: SessionRef) {
+            calls += 1
+            flow.value = ForkSessionUiState.InFlight
+        }
+
+        override fun reset() {
+            flow.value = ForkSessionUiState.Idle
+        }
+
+        override fun close() = Unit
+
+        fun publish(outcome: ForkSessionUiState) {
+            flow.value = outcome
+        }
+    }
+
+    private class FakeSessionCreateController : SessionCreateController {
+        private val flow = MutableStateFlow<CreateSessionUiState>(CreateSessionUiState.Idle)
+        override val state = flow
+        var calls = 0
+
+        override fun create(host: com.whalerein.android.state.core.HostRef, input: CreateSessionInput) {
+            calls += 1
+            flow.value = CreateSessionUiState.InFlight
+        }
+
+        override fun reset() {
+            flow.value = CreateSessionUiState.Idle
+        }
+
+        override fun close() = Unit
+
+        fun publish(outcome: CreateSessionUiState) {
+            flow.value = outcome
+        }
+    }
+
+    private class FakeSessionListFeed : SessionListFeed {
+        private val flow = MutableStateFlow(SessionListFeedState())
+        override val state = flow
+        var refreshCalls = 0
+
+        override fun open(host: com.whalerein.android.state.core.HostRef) {
+            flow.value = flow.value.copy(host = host)
+        }
+
+        override fun refresh() {
+            refreshCalls += 1
+        }
+
+        fun publish(state: SessionListFeedState) {
+            flow.value = state
+        }
     }
 
     private class Harness {

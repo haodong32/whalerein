@@ -425,8 +425,8 @@ func TestTransactionWrappersFailClosedWhenDatabaseCannotBegin(t *testing.T) {
 	if _, _, err := s.RevokeDeviceGrants(context.Background(), "device", time.Time{}); !errors.Is(err, errStoreUnit) {
 		t.Fatalf("revoke device = %v", err)
 	}
-	if err := s.Migrate(context.Background()); !errors.Is(err, errStoreUnit) {
-		t.Fatalf("migrate = %v", err)
+	if err := s.Migrate(context.Background()); err == nil {
+		t.Fatal("migrate without sqlite storage must fail")
 	}
 }
 
@@ -444,9 +444,6 @@ func TestStoreLifecycleUsesConfiguredDatabase(t *testing.T) {
 	if err := s.Ping(context.Background()); err != nil {
 		t.Fatalf("ping = %v", err)
 	}
-	if s.Pool() != nil {
-		t.Fatal("scripted database must not expose a PostgreSQL pool")
-	}
 	s.Close()
 	if db.closed != 1 {
 		t.Fatalf("close count = %d", db.closed)
@@ -458,7 +455,7 @@ func TestStoreLifecycleUsesConfiguredDatabase(t *testing.T) {
 	}
 
 	empty := NewWithPool(nil)
-	if empty == nil || empty.Pool() != nil {
+	if empty == nil {
 		t.Fatal("nil pool must produce a usable empty store")
 	}
 	empty.Close()

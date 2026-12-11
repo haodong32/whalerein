@@ -8,15 +8,13 @@ struct StateGalleryView: View {
     @State private var showsFailure = false
 
     var body: some View {
-        let owner = runtime.legacy
-        let generation = owner.activationGeneration
-        return NavigationStack {
+        NavigationStack {
             StateGalleryContent(
                 currentScenario: runtime.environment.scenario.id,
-                isApplying: runtime.isTransitioning
+                isApplying: false
             ) { scenario in
                 Task {
-                    if await runtime.apply(scenario, for: owner, generation: generation) {
+                    if await runtime.apply(scenario) {
                         dismiss()
                     } else {
                         showsFailure = true

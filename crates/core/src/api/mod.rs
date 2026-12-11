@@ -49,10 +49,6 @@ pub use crate::account::native::{
     ANDROID_REDIRECT_URI,
 };
 pub use crate::account::Environment;
-#[cfg(test)]
-pub use crate::account::{
-    AccountBinding, CustomServiceInput, ProfileMode, ServiceDescriptor, ServiceKind,
-};
 pub use crate::attachments::{
     AttachmentLimits, AttachmentReference, DownloadOutcome, DownloadProgress, DownloadRequest,
 };
@@ -65,10 +61,6 @@ pub use crate::diagnostics::MetricSample;
 pub use crate::observation::bench;
 pub use crate::observation::SessionObservation;
 pub use crate::pairing::{PairingDecision, PairingError};
-#[cfg(test)]
-pub use crate::profiles::{
-    ActivationOutcome, ProfileContext, ProfileSelection, ProfileSummary, Profiles, RemovalOutcome,
-};
 pub use crate::route::{HostRoute, RecoveryDecision, RouteStatus};
 pub use crate::runtime::ConnectionState;
 #[cfg(unix)]
@@ -99,15 +91,16 @@ pub use types::{
     ApprovalInfo, Cancellation, CommandDiagnostics, CommandHandle, CreateSessionInput,
     DiagnosticExportMode, DiagnosticExportTarget, DiagnosticsHost, DiagnosticsSnapshot,
     DoctorReport, ExportManifest, HistoryContinuity, HistorySnapshot, HostCapabilities, HostInfo,
-    InputKind, LifecycleReceipt, ModelCatalog, ModelChoice, ModelSelectionReceipt,
-    ObservationInterests, OnlineStatus, PairingHistoryRecord, PairingOutcome, PairingPrompt,
-    PendingCommand, PendingQueue, PendingQueueAction, PendingQueueBlock, PendingQueueItem,
-    QuestionAnswer, QuestionBatchInfo, QuestionFreshness, QuestionItemInfo, QuestionOptionInfo,
-    QuestionPageInfo, QuestionReceiptInfo, QuestionStamp, QuestionView, RevocationOutcome,
-    RevocationRetention, RuntimeBuild, RuntimeChannel, RuntimeCloud, RuntimeError, RuntimeSnapshot,
-    RuntimeSource, RuntimeWatch, SessionCapabilities, SessionEvent, SessionEventPayload,
-    SessionList, SessionModel, SessionSummary, SourceAvailability, SourceCatalog, SourceInstance,
-    WaitInput, WaitObservation, WaitReason, WaitState, RUNTIME_SNAPSHOT_SCHEMA_VERSION,
+    InputKind, LifecycleReceipt, ModelCatalog, ModelChoice, ModelEffort, ModelEntry, ModelProvider,
+    ModelProviderFailure, ModelSelectionReceipt, ObservationInterests, OnlineStatus,
+    PairingHistoryRecord, PairingOutcome, PairingPrompt, PendingCommand, PendingQueue,
+    PendingQueueAction, PendingQueueBlock, PendingQueueItem, QuestionAnswer, QuestionBatchInfo,
+    QuestionFreshness, QuestionItemInfo, QuestionOptionInfo, QuestionPageInfo, QuestionReceiptInfo,
+    QuestionStamp, QuestionView, RevocationOutcome, RevocationRetention, RuntimeBuild,
+    RuntimeChannel, RuntimeCloud, RuntimeError, RuntimeSnapshot, RuntimeSource, RuntimeWatch,
+    SessionCapabilities, SessionEvent, SessionEventPayload, SessionList, SessionModel,
+    SessionSummary, SourceAvailability, SourceCatalog, SourceInstance, WaitInput, WaitObservation,
+    WaitReason, WaitState, RUNTIME_SNAPSHOT_SCHEMA_VERSION,
 };
 
 // Delivery choices are Core-owned; wire conversion stays internal.

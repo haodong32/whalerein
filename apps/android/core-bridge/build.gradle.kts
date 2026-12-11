@@ -8,7 +8,7 @@ plugins {
 }
 
 val repoRoot = rootProject.projectDir.parentFile.parentFile
-val crateDir = repoRoot.resolve("crates/mobile-bindings")
+val crateDir = repoRoot.resolve("crates/core")
 val androidTarget = "aarch64-linux-android"
 val ndkVersion = "28.2.13676358"
 
@@ -107,16 +107,16 @@ val llvmRanlib = toolchainBin.resolve("llvm-ranlib")
 val rustTargetDir = layout.buildDirectory.dir("rust-target")
 val uniffiDir = layout.buildDirectory.dir("generated/uniffi")
 val hostLibName = when {
-    System.getProperty("os.name").startsWith("Mac") -> "libwhalerein_mobile.dylib"
-    System.getProperty("os.name").startsWith("Windows") -> "whalerein_mobile.dll"
-    else -> "libwhalerein_mobile.so"
+    System.getProperty("os.name").startsWith("Mac") -> "libwhalerein_core.dylib"
+    System.getProperty("os.name").startsWith("Windows") -> "whalerein_core.dll"
+    else -> "libwhalerein_core.so"
 }
 val hostLib = rustTargetDir.map { it.file("debug/$hostLibName") }
 val androidDebugLibs = androidAbis.associate { (abi, target, _) ->
-    abi to rustTargetDir.map { it.file("$target/debug/libwhalerein_mobile.so") }
+    abi to rustTargetDir.map { it.file("$target/debug/libwhalerein_core.so") }
 }
 val androidReleaseLibs = androidAbis.associate { (abi, target, _) ->
-    abi to rustTargetDir.map { it.file("$target/release/libwhalerein_mobile.so") }
+    abi to rustTargetDir.map { it.file("$target/release/libwhalerein_core.so") }
 }
 val jniDebugDir = layout.buildDirectory.dir("generated/jniLibs/debug")
 val jniReleaseDir = layout.buildDirectory.dir("generated/jniLibs/release")
@@ -138,11 +138,11 @@ val rustInputs = files(
 
 val cargoBuildHost = tasks.register<Exec>("cargoBuildHost") {
     group = "rust"
-    description = "Build the host whalerein-mobile library used for UniFFI metadata"
+    description = "Build the host whalerein-core library used for UniFFI metadata"
     workingDir = repoRoot
     commandLine(
-        cargoExecutable, "build", "--locked", "-p", "whalerein-mobile", "--lib",
-        "--no-default-features", "--features", "cli",
+        cargoExecutable, "build", "--locked", "-p", "whalerein-core", "--lib",
+        "--no-default-features", "--features", "bindgen",
         "--target-dir", rustTargetDir.get().asFile.absolutePath,
     )
     environment("PATH", toolSearchPath)
@@ -159,12 +159,13 @@ val generateUniffiKotlin = tasks.register<Exec>("generateUniffiKotlin") {
     dependsOn(cargoBuildHost)
     workingDir = repoRoot
     commandLine(
-        cargoExecutable, "run", "--locked", "-q", "-p", "whalerein-mobile",
-        "--no-default-features", "--features", "cli",
+        cargoExecutable, "run", "--locked", "-q", "-p", "whalerein-core",
+        "--no-default-features", "--features", "bindgen",
         "--target-dir", rustTargetDir.get().asFile.absolutePath,
         "--bin", "uniffi-bindgen", "--", "generate",
         "--library", hostLib.get().asFile.absolutePath,
         "--language", "kotlin",
+        "--config", crateDir.resolve("uniffi.toml").absolutePath,
         "--out-dir", uniffiDir.get().asFile.absolutePath,
         "--no-format",
     )
@@ -186,7 +187,7 @@ fun registerCargoBuild(
 ): TaskProvider<Exec> = tasks.register<Exec>(name) {
     val profile = if (release) "release" else "debug"
     group = "rust"
-    description = "Compile whalerein-mobile for $target ($profile)"
+    description = "Compile whalerein-core for $target ($profile)"
     workingDir = repoRoot
     commandLine(
         buildList {
@@ -194,9 +195,11 @@ fun registerCargoBuild(
             add(if (release) "rustc" else "build")
             add("--locked")
             add("-p")
-            add("whalerein-mobile")
+            add("whalerein-core")
             add("--lib")
             add("--no-default-features")
+            add("--features")
+            add("ffi")
             add("--target")
             add(target)
             if (release) {
@@ -380,14 +383,21 @@ dependencies {
         }
     }
     testImplementation(libs.junit.jupiter)
+    // The Android artifact is an AAR without a desktop `libjnidispatch`; JVM
+    // adapter tests need the plain JAR to load the host library.
+    testImplementation("net.java.dev.jna:jna:${libs.versions.jna.get()}")
     testRuntimeOnly(libs.junit.platform.launcher)
     androidTestImplementation(libs.androidx.test.ext.junit)
     androidTestImplementation(libs.androidx.test.runner)
     androidTestImplementation(libs.androidx.test.core)
 }
 
+// JVM adapter tests exercise the same native library the app ships on Android.
+// The generated UniFFI code loads it through JNA, so point JNA at the host build.
 tasks.withType<Test>().configureEach {
     useJUnitPlatform()
+    dependsOn(cargoBuildHost)
+    systemProperty("jna.library.path", hostLib.get().asFile.parentFile.absolutePath)
 }
 
 // Wire generated sources and the native library before Kotlin compiles.

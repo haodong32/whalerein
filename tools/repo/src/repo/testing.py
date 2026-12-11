@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import json
+import threading
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import asdict, dataclass
 from datetime import UTC, datetime
 from pathlib import Path
@@ -122,122 +124,142 @@ def run(root, projects, runner, request, output=None):
     started = monotonic()
     scopes = []
     interrupted = False
-    blocked = False
+    stop_event = threading.Event()
+    blocked_flag = threading.Event()
     display = None if request.list_only else Display(verbose=runner.out.verbose)
     runner.progress = display
-    try:
-        for project in projects:
-            began = monotonic()
-            runner.out.info(f"Unit: {project.id}")
-            if display:
-                display.event({"event": "phase", "description": "Unit · " + project.id})
-            if interrupted:
-                scope = failure_scope(
-                    "unit:" + project.id, project.id, "Not executed after interruption"
-                )
-            else:
-                try:
-                    native_only = request.only
-                    if native_only:
-                        prefix = project.id + "::"
-                        for overlap in range(min(len(prefix), len(native_only)), 0, -1):
-                            if prefix.endswith(native_only[:overlap]):
-                                native_only = native_only[overlap:] or None
-                                break
-                    options = {}
-                    if project.kind != "rust":
-                        options["coverage"] = request.coverage
-                    if project.kind == "go" and request.coverage:
-                        options["coverage_output"] = (
-                            directory / f"coverage-{project.id}.coverprofile"
-                        )
-                    scope = RUNNERS[project.kind].collect(
-                        project,
-                        runner,
-                        not request.list_only,
-                        only=native_only,
-                        **options,
-                    )
-                    scope.update(suite_id="unit:" + project.id, project=project.id)
-                    scope.setdefault("coverage", [])
-                    scope.setdefault("errors", [])
-                    if scope.get("exit_code") not in (None, 0, 5):
-                        scope["errors"].append(
-                            "Native test command exited " + str(scope["exit_code"])
-                        )
-                    interrupted = scope.get("exit_code") == 130
-                    blocked |= scope.get("exit_code") == 127
-                    for case in scope["tests"]:
-                        case["id"] = project.id + "::" + case["id"]
-                        case["kind"] = "unit"
-                        describe(case)
-                    if (
-                        request.coverage
-                        and not interrupted
-                        and project.role != "bindings"
-                        and project.kind == "rust"
-                    ):
-                        measure_started = monotonic()
-                        if display:
-                            display.event(
-                                {
-                                    "event": "phase",
-                                    "description": "Coverage · " + project.id,
-                                    "count_cases": False,
-                                }
-                            )
-                        runner.out.info(f"Coverage measurement (separate execution): {project.id}")
-                        try:
-                            measured = rust.measure(project, runner)
-                        except (
-                            RepoError,
-                            OSError,
-                            ValueError,
-                            KeyError,
-                            TypeError,
-                            KeyboardInterrupt,
-                        ) as exc:
-                            if isinstance(exc, KeyboardInterrupt):
-                                interrupted = True
-                                scope["exit_code"] = 130
-                            measured = CoverageResult(
-                                project.name, project.kind, project.rel, error=sanitize(exc)
-                            )
-                        if getattr(runner, "interrupted", False):
-                            interrupted = True
-                            scope["exit_code"] = 130
-                        entry = measured.as_dict()
-                        entry.update(unit="lines", phase="separate_measurement")
-                        if entry.get("error"):
-                            entry["error"] = sanitize(entry["error"])
-                        scope["coverage"].append(entry)
-                        scope["coverage_duration_ms"] = round(
-                            (monotonic() - measure_started) * 1000, 3
-                        )
-                    validate_scope(scope)
-                except KeyboardInterrupt:
-                    interrupted = True
-                    scope = failure_scope("unit:" + project.id, project.id, "Interrupted")
-                    scope["exit_code"] = 130
-                except (RepoError, OSError, ValueError, KeyError, TypeError) as exc:
-                    scope = failure_scope("unit:" + project.id, project.id, exc)
-                    if isinstance(exc, ToolMissingError):
-                        scope["exit_code"] = 3
-                        blocked = True
-            scope.update(
-                kind="unit",
-                language=project.kind,
-                path=project.rel,
-                module=project.id,
-                duration_ms=round((monotonic() - began) * 1000, 3),
+
+    def run_project(project):
+        began = monotonic()
+        runner.out.info(f"Unit: {project.id}")
+        if display:
+            display.event({"event": "phase", "description": "Unit · " + project.id})
+        if stop_event.is_set():
+            scope = failure_scope(
+                "unit:" + project.id, project.id, "Not executed after interruption"
             )
-            scopes.append(scope)
+        else:
+            try:
+                native_only = request.only
+                if native_only:
+                    prefix = project.id + "::"
+                    for overlap in range(min(len(prefix), len(native_only)), 0, -1):
+                        if prefix.endswith(native_only[:overlap]):
+                            native_only = native_only[overlap:] or None
+                            break
+                options = {}
+                if project.kind != "rust":
+                    options["coverage"] = request.coverage
+                if project.kind == "go" and request.coverage:
+                    options["coverage_output"] = directory / f"coverage-{project.id}.coverprofile"
+                scope = RUNNERS[project.kind].collect(
+                    project,
+                    runner,
+                    not request.list_only,
+                    only=native_only,
+                    **options,
+                )
+                scope.update(suite_id="unit:" + project.id, project=project.id)
+                scope.setdefault("coverage", [])
+                scope.setdefault("errors", [])
+                if scope.get("exit_code") not in (None, 0, 5):
+                    scope["errors"].append("Native test command exited " + str(scope["exit_code"]))
+                if scope.get("exit_code") == 130:
+                    stop_event.set()
+                if scope.get("exit_code") == 127:
+                    blocked_flag.set()
+                for case in scope["tests"]:
+                    case["id"] = project.id + "::" + case["id"]
+                    case["kind"] = "unit"
+                    describe(case)
+                if (
+                    request.coverage
+                    and not stop_event.is_set()
+                    and project.role != "bindings"
+                    and project.kind == "rust"
+                ):
+                    measure_started = monotonic()
+                    if display:
+                        display.event(
+                            {
+                                "event": "phase",
+                                "description": "Coverage · " + project.id,
+                                "count_cases": False,
+                            }
+                        )
+                    runner.out.info(f"Coverage measurement (separate execution): {project.id}")
+                    try:
+                        measured = rust.measure(project, runner)
+                    except (
+                        RepoError,
+                        OSError,
+                        ValueError,
+                        KeyError,
+                        TypeError,
+                        KeyboardInterrupt,
+                    ) as exc:
+                        if isinstance(exc, KeyboardInterrupt):
+                            stop_event.set()
+                            scope["exit_code"] = 130
+                        measured = CoverageResult(
+                            project.name, project.kind, project.rel, error=sanitize(exc)
+                        )
+                    if getattr(runner, "interrupted", False):
+                        stop_event.set()
+                        scope["exit_code"] = 130
+                    entry = measured.as_dict()
+                    entry.update(unit="lines", phase="separate_measurement")
+                    if entry.get("error"):
+                        entry["error"] = sanitize(entry["error"])
+                    scope["coverage"].append(entry)
+                    scope["coverage_duration_ms"] = round((monotonic() - measure_started) * 1000, 3)
+                validate_scope(scope)
+            except KeyboardInterrupt:
+                stop_event.set()
+                scope = failure_scope("unit:" + project.id, project.id, "Interrupted")
+                scope["exit_code"] = 130
+            except (RepoError, OSError, ValueError, KeyError, TypeError) as exc:
+                scope = failure_scope("unit:" + project.id, project.id, exc)
+                if isinstance(exc, ToolMissingError):
+                    scope["exit_code"] = 3
+                    blocked_flag.set()
+        scope.update(
+            kind="unit",
+            language=project.kind,
+            path=project.rel,
+            module=project.id,
+            duration_ms=round((monotonic() - began) * 1000, 3),
+        )
+        return scope
+
+    lanes: dict[str, list] = {}
+    for project in projects:
+        lanes.setdefault(project.kind, []).append(project)
+
+    try:
+        if len(lanes) <= 1 or request.list_only:
+            for project in projects:
+                scopes.append(run_project(project))
+        else:
+            results_by_id: dict[str, dict] = {}
+            with ThreadPoolExecutor(max_workers=len(lanes)) as pool:
+                futures = [
+                    pool.submit(lambda group: [(p.id, run_project(p)) for p in group], group)
+                    for group in lanes.values()
+                ]
+                for future in futures:
+                    for project_id, scope in future.result():
+                        results_by_id[project_id] = scope
+            for project in projects:
+                scopes.append(results_by_id[project.id])
     except BaseException:
         if display:
             display.close()
         raise
     finally:
         runner.progress = None
+    interrupted = stop_event.is_set()
+    blocked = blocked_flag.is_set()
     unmatched = (
         request.only
         and all(

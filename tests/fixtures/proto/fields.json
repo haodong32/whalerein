@@ -2498,6 +2498,21 @@
           "number": 1,
           "repeated": true,
           "type": "TYPE_STRING"
+        },
+        {
+          "json_name": "presence",
+          "name": "presence",
+          "number": 2,
+          "repeated": false,
+          "type": "TYPE_STRING"
+        },
+        {
+          "json_name": "connected",
+          "name": "connected",
+          "number": 3,
+          "repeated": true,
+          "type": "TYPE_MESSAGE",
+          "type_name": "whalerein.v1.HostClients.ConnectedEntry"
         }
       ]
     },
@@ -4369,6 +4384,34 @@
           "number": 8,
           "repeated": false,
           "type": "TYPE_INT64"
+        },
+        {
+          "json_name": "version",
+          "name": "version",
+          "number": 9,
+          "repeated": false,
+          "type": "TYPE_STRING"
+        },
+        {
+          "json_name": "mqttConnectionsActive",
+          "name": "mqtt_connections_active",
+          "number": 10,
+          "repeated": false,
+          "type": "TYPE_UINT32"
+        },
+        {
+          "json_name": "cpuPercent",
+          "name": "cpu_percent",
+          "number": 11,
+          "repeated": false,
+          "type": "TYPE_DOUBLE"
+        },
+        {
+          "json_name": "memPercent",
+          "name": "mem_percent",
+          "number": 12,
+          "repeated": false,
+          "type": "TYPE_DOUBLE"
         }
       ]
     },

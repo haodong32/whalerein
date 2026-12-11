@@ -43,12 +43,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     hub.set_checked(&instance.public_id, true)?;
     hub.refresh_inventory(&instance.public_id).await?;
 
-    let router = Arc::new(HostRouter::new(
-        Arc::clone(&hub),
-        HOST,
-        HostIdentity::generate(),
-    ));
-    router.set_access(AccessClient::new(std::env::var("WHALEREIN_ACCESS_URL")?));
+    let identity = HostIdentity::generate();
+    let access = AccessClient::new(std::env::var("WHALEREIN_ACCESS_URL")?);
+    let router = Arc::new(HostRouter::new(Arc::clone(&hub), HOST, identity.clone()));
+    router.set_access(access.clone());
     let broker = std::env::var("WHALEREIN_TEST_MQTT_URL")?;
     let address = broker
         .split_once("://")
@@ -87,6 +85,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         if let Some(device) = line.strip_prefix("peer ") {
             let peer = hub.transport_peer(&DeviceId::parse(device)?)?.is_some();
             println!("peer:{}", u8::from(peer));
+        } else if line == "invite" {
+            let invitation = access.create_pairing_invitation(HOST, &identity).await?;
+            println!("invite:{}", invitation.pairing_uri);
         } else if line == "emit" {
             // Keep the Host publish under the isolated broker's 1 MiB limit
             // and above Access's 64 KiB packet budget for the Device hop.

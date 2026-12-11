@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import os
 import subprocess
+import sys
 import xml.etree.ElementTree as ET
 from pathlib import Path
 
@@ -34,6 +35,23 @@ def _revision(root: Path) -> str:
     except (OSError, subprocess.CalledProcessError):
         return ""
     return result.stdout.strip()
+
+
+def gradle_env(environ: dict[str, str] | None = None) -> dict[str, str] | None:
+    """Return a JAVA_HOME override from macOS Android Studio JBR when unset."""
+    env = os.environ if environ is None else environ
+    existing = env.get("JAVA_HOME", "").strip()
+    if existing and Path(existing).is_dir():
+        return None
+    if sys.platform != "darwin":
+        return None
+    for candidate in (
+        Path("/Applications/Android Studio.app/Contents/jbr/Contents/Home"),
+        Path.home() / "Applications/Android Studio.app/Contents/jbr/Contents/Home",
+    ):
+        if (candidate / "bin/java").is_file():
+            return {"JAVA_HOME": str(candidate)}
+    return None
 
 
 def _gradle(project) -> tuple[str, Path]:
@@ -140,7 +158,7 @@ def collect(project, runner, execute=False, only=None, coverage=False):
         argv.append(LIST_ARGUMENT)
     elif coverage:
         argv.append("jacocoTestCoverageVerification")
-    result = runner.run(argv, cwd, quiet=True, timeout=1800)
+    result = runner.run(argv, cwd, env=gradle_env(), quiet=True, timeout=1800)
     scope["exit_code"] = result.returncode
     cases = parse_junit_results(results)
     if not execute:
@@ -234,5 +252,6 @@ def steps(project, action):
             f"{project.id}: testClasses",
             (wrapper, "-p", DOM_WRAPPER, "testClasses", "--console=plain"),
             cwd,
+            env=gradle_env(),
         )
     ]

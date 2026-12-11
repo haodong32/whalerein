@@ -1,0 +1,568 @@
+//! Shell, host connectivity, pairing and cloud-account intents.
+
+use super::*;
+
+impl AppController {
+    pub(super) async fn refresh_shell(&self) -> AppResult<()> {
+        self.shared.update(|state| state.shell.begin_load());
+        match self.shared.backend.load_shell().await {
+            Ok(status) => {
+                self.shared.update(|state| state.shell.apply(status));
+                Ok(())
+            }
+            Err(error) => {
+                let error = AppError::from(error);
+                self.shared.update(|state| state.shell.fail(error.clone()));
+                Err(error)
+            }
+        }
+    }
+
+    pub(super) async fn connect_host(&self, host_id: &str) -> AppResult<()> {
+        match self.shared.backend.connect_host(host_id).await {
+            Ok(_) => {
+                self.shared.update(|state| {
+                    state.shell.set_active_host(Some(host_id.to_owned()));
+                });
+                self.refresh_shell().await
+            }
+            Err(error) => Err(AppError::from(error)),
+        }
+    }
+
+    pub(super) async fn select_default_host(&self, host_id: &str) -> AppResult<()> {
+        self.shared
+            .backend
+            .select_default_host(host_id)
+            .await
+            .map_err(AppError::from)?;
+        self.shared.update(|state| {
+            state.shell.set_default_host(Some(host_id.to_owned()));
+            state.shell.set_active_host(Some(host_id.to_owned()));
+        });
+        self.refresh_shell().await
+    }
+
+    pub(super) async fn start_host_monitor(&self, host_ids: Vec<String>) -> AppResult<()> {
+        let mut hosts = Vec::new();
+        for host_id in host_ids {
+            if !host_id.is_empty() && !hosts.contains(&host_id) {
+                hosts.push(host_id);
+            }
+        }
+        self.shared.stop_host_monitor_task();
+        if hosts.is_empty() {
+            return Ok(());
+        }
+        let mut subscription = self
+            .shared
+            .backend
+            .start_host_monitor(hosts)
+            .await
+            .map_err(AppError::from)?;
+        let shared = Arc::clone(&self.shared);
+        let task = tokio::spawn(async move {
+            while let Some(snapshot) = subscription.changes.recv().await {
+                shared.update(|state| state.shell.apply_connection(snapshot));
+            }
+        });
+        *self.shared.host_monitor.lock().expect("host monitor") = Some(task);
+        Ok(())
+    }
+
+    pub(super) async fn stop_host_monitor(&self) -> AppResult<()> {
+        self.shared.stop_host_monitor_task();
+        self.shared
+            .backend
+            .stop_host_monitor()
+            .await
+            .map_err(AppError::from)
+    }
+
+    pub(super) async fn forget_identity(&self, mode: ForgetMode) -> AppResult<()> {
+        self.shared.abort_pairing();
+        match mode {
+            ForgetMode::Device => self.shared.backend.forget_device().await,
+            ForgetMode::LocalOnly => self.shared.backend.forget_local_device().await,
+        }
+        .map_err(AppError::from)?;
+        self.shared.update(|state| state.shell.reset_identity());
+        self.refresh_shell().await
+    }
+
+    pub(super) async fn revoke_device(&self) -> AppResult<()> {
+        self.shared.abort_pairing();
+        self.shared
+            .backend
+            .revoke_device()
+            .await
+            .map_err(AppError::from)?;
+        self.shared.update(|state| state.shell.reset_identity());
+        self.refresh_shell().await
+    }
+
+    pub(super) async fn revoke_cloud_host(&self, host_id: &str) -> AppResult<()> {
+        let state = match self.shared.backend.revoke_cloud_host(host_id).await {
+            Ok(state) => state,
+            Err(error) => {
+                let error = AppError::from(error);
+                self.apply_cloud_failure(
+                    crate::app_state::stores::cloud::SCOPE_REVOKE,
+                    error.clone(),
+                );
+                return Err(error);
+            }
+        };
+        self.shared
+            .update(|app| app.shell.set_last_revocation(Some(state)));
+        self.refresh_shell().await
+    }
+
+    /// Start one Standalone pairing attempt.
+    ///
+    /// Dispatch returns as soon as the attempt is running and publishes the
+    /// shell transition; the confirmed prompt arrives later through the shell
+    /// projection because Core's decision callback is synchronous.
+    pub(super) async fn pairing_start(&self, invitation: &str) -> AppResult<()> {
+        crate::app_state::policy::validate_invitation(invitation)?;
+        let invitation = invitation.to_owned();
+        let clock = Arc::clone(&self.shared.clock);
+        let shared = Arc::clone(&self.shared);
+        let mut runtime = self.shared.pairing.lock().expect("pairing");
+        if runtime.attempt.is_some() {
+            return Err(AppError::new(ErrorCode::Conflict));
+        }
+        runtime.generation += 1;
+        let generation = runtime.generation;
+        let (prompt_sender, mut prompts) = mpsc::unbounded_channel();
+        let (decision_sender, decisions) = mpsc::unbounded_channel();
+        self.shared.update(|state| state.shell.begin_pairing());
+        let task = tokio::spawn(async move {
+            let backend = Arc::clone(&shared.backend);
+            let attempt = backend.pair_standalone(&invitation, prompt_sender, decisions);
+            tokio::pin!(attempt);
+            let prompt_deadline = tokio::time::Instant::now()
+                + Duration::from_millis(crate::app_state::policy::PAIRING_PROMPT_TIMEOUT_MS);
+            let mut prompt_open = true;
+            let mut decision_deadline: Option<tokio::time::Instant> = None;
+            let mut timed_out = false;
+            let result = loop {
+                tokio::select! {
+                    prompt = prompts.recv(), if prompt_open => {
+                        match prompt {
+                            Some(prompt) => {
+                                let expires_at =
+                                    crate::app_state::policy::pairing_prompt_expiry(
+                                        clock.now_unix_ms(),
+                                    );
+                                shared.apply_pairing_prompt(generation, prompt, expires_at);
+                                decision_deadline = Some(
+                                    tokio::time::Instant::now()
+                                        + Duration::from_millis(
+                                            crate::app_state::policy::PAIRING_DECISION_TIMEOUT_MS,
+                                        ),
+                                );
+                            }
+                            None => prompt_open = false,
+                        }
+                    }
+                    _ = tokio::time::sleep_until(prompt_deadline),
+                        if prompt_open && decision_deadline.is_none() =>
+                    {
+                        // No prompt inside the documented window: fence the
+                        // attempt so an immediate retry is not a conflict.
+                        timed_out = true;
+                        break Err(CoreError::Timeout);
+                    }
+                    _ = async {
+                        match decision_deadline {
+                            Some(deadline) => tokio::time::sleep_until(deadline).await,
+                            None => std::future::pending::<()>().await,
+                        }
+                    } => {
+                        // The user did not answer in time; reject through the
+                        // same channel PairingDecide uses so Core releases the
+                        // synchronous callback.
+                        timed_out = shared.reject_pairing_decision(generation);
+                        decision_deadline = None;
+                    }
+                    result = &mut attempt => break result,
+                }
+            };
+            shared.finish_pairing(generation, timed_out, result);
+        });
+        runtime.attempt = Some(PairingAttempt {
+            decision: Some(decision_sender),
+            task,
+        });
+        Ok(())
+    }
+
+    /// Answer the pending pairing prompt.
+    pub(super) async fn pairing_decide(
+        &self,
+        approved: bool,
+        expected_fingerprint: Option<&str>,
+    ) -> AppResult<()> {
+        if let Some(expected) = expected_fingerprint {
+            crate::app_state::policy::validate_pairing_fingerprint(expected)?;
+        }
+        let decision = if approved {
+            expected_fingerprint
+                .map(PairingDecision::expect)
+                .unwrap_or_else(PairingDecision::approve)
+        } else {
+            PairingDecision::reject()
+        };
+        let sender = {
+            let mut runtime = self.shared.pairing.lock().expect("pairing");
+            runtime
+                .attempt
+                .as_mut()
+                .and_then(|attempt| attempt.decision.take())
+        };
+        let Some(sender) = sender else {
+            return Err(AppError::new(ErrorCode::Conflict));
+        };
+        sender
+            .send(decision)
+            .map_err(|_| AppError::new(ErrorCode::Conflict))
+    }
+
+    /// Reject the pending prompt and abort the attempt.
+    pub(super) fn pairing_cancel(&self) -> AppResult<()> {
+        let mut runtime = self.shared.pairing.lock().expect("pairing");
+        let Some(attempt) = runtime.attempt.take() else {
+            return Ok(());
+        };
+        runtime.generation += 1;
+        if let Some(decision) = attempt.decision {
+            let _ = decision.send(PairingDecision::reject());
+        }
+        attempt.task.abort();
+        drop(runtime);
+        self.shared.update(|state| {
+            state
+                .shell
+                .finish_pairing(crate::app_state::snapshot::AppPairingOutcome {
+                    host_id: None,
+                    code: Some(ErrorCode::Cancelled.as_str().to_owned()),
+                })
+        });
+        Ok(())
+    }
+
+    pub(super) async fn cloud_auth_start(&self, android: bool, environment: &str) -> AppResult<()> {
+        if environment.len() > 64 || environment.chars().any(char::is_control) {
+            return Err(AppError::new(ErrorCode::InvalidInput));
+        }
+        let platform = if android { "android" } else { "ios" };
+        self.shared.update(|state| {
+            state
+                .shell
+                .cloud_mutate(|cloud| cloud.begin(crate::app_state::stores::cloud::SCOPE_AUTH));
+        });
+        let result = if android {
+            self.shared
+                .backend
+                .cloud_auth_start_android(environment)
+                .await
+        } else {
+            self.shared.backend.cloud_auth_start().await
+        };
+        match result {
+            Ok(attempt) => {
+                let environment = environment.to_owned();
+                self.shared.update(|state| {
+                    state.shell.cloud_mutate(|cloud| {
+                        cloud.attempt(platform, &environment, attempt);
+                    });
+                });
+                Ok(())
+            }
+            Err(error) => {
+                let error = AppError::from(error);
+                self.apply_cloud_failure(
+                    crate::app_state::stores::cloud::SCOPE_AUTH,
+                    error.clone(),
+                );
+                Err(error)
+            }
+        }
+    }
+
+    pub(super) async fn cloud_auth_recover(&self) -> AppResult<()> {
+        self.shared.update(|state| {
+            state
+                .shell
+                .cloud_mutate(|cloud| cloud.begin(crate::app_state::stores::cloud::SCOPE_AUTH));
+        });
+        match self.shared.backend.cloud_auth_recover().await {
+            Ok(account) => {
+                self.shared.update(|state| {
+                    state.shell.cloud_mutate(|cloud| {
+                        cloud.attempt_cleared();
+                        cloud.account(account);
+                    });
+                });
+                Ok(())
+            }
+            Err(error) => {
+                let error = AppError::from(error);
+                self.apply_cloud_failure(
+                    crate::app_state::stores::cloud::SCOPE_AUTH,
+                    error.clone(),
+                );
+                Err(error)
+            }
+        }
+    }
+
+    pub(super) async fn cloud_auth_complete(&self, callback_url: &str) -> AppResult<()> {
+        if callback_url.is_empty() || callback_url.len() > 8192 {
+            return Err(AppError::new(ErrorCode::InvalidInput));
+        }
+        self.shared.update(|state| {
+            state
+                .shell
+                .cloud_mutate(|cloud| cloud.begin(crate::app_state::stores::cloud::SCOPE_AUTH));
+        });
+        match self.shared.backend.cloud_auth_complete(callback_url).await {
+            Ok(account) => {
+                self.shared.update(|state| {
+                    state.shell.cloud_mutate(|cloud| {
+                        cloud.attempt_cleared();
+                        cloud.account(account);
+                    });
+                });
+                Ok(())
+            }
+            Err(error) => {
+                let error = AppError::from(error);
+                self.shared.update(|state| {
+                    state.shell.cloud_mutate(|cloud| cloud.attempt_cleared());
+                });
+                self.apply_cloud_failure(
+                    crate::app_state::stores::cloud::SCOPE_AUTH,
+                    error.clone(),
+                );
+                Err(error)
+            }
+        }
+    }
+
+    pub(super) async fn cloud_auth_cancel(&self) -> AppResult<()> {
+        self.shared.update(|state| {
+            state
+                .shell
+                .cloud_mutate(|cloud| cloud.begin(crate::app_state::stores::cloud::SCOPE_AUTH));
+        });
+        match self.shared.backend.cloud_auth_cancel().await {
+            Ok(()) => {
+                self.shared.update(|state| {
+                    state.shell.cloud_mutate(|cloud| cloud.attempt_cleared());
+                });
+                Ok(())
+            }
+            Err(error) => {
+                let error = AppError::from(error);
+                self.apply_cloud_failure(
+                    crate::app_state::stores::cloud::SCOPE_AUTH,
+                    error.clone(),
+                );
+                Err(error)
+            }
+        }
+    }
+
+    pub(super) async fn refresh_cloud_account(&self) -> AppResult<()> {
+        self.shared.update(|state| {
+            state
+                .shell
+                .cloud_mutate(|cloud| cloud.begin(crate::app_state::stores::cloud::SCOPE_ACCOUNT));
+        });
+        match self.shared.backend.refresh_cloud_account().await {
+            Ok(account) => {
+                self.shared.update(|state| {
+                    state.shell.cloud_mutate(|cloud| cloud.account(account));
+                });
+                Ok(())
+            }
+            Err(error) => {
+                let error = AppError::from(error);
+                if matches!(
+                    error.code,
+                    ErrorCode::Unauthorized
+                        | ErrorCode::AuthenticationRequired
+                        | ErrorCode::AuthorizationExpired
+                ) {
+                    // A revoked or expired session has no retained account; the
+                    // shell must show the sign-in state plus the failure.
+                    self.shared.update(|state| {
+                        state.shell.cloud_mutate(|cloud| cloud.signed_out(true));
+                    });
+                }
+                self.apply_cloud_failure(
+                    crate::app_state::stores::cloud::SCOPE_ACCOUNT,
+                    error.clone(),
+                );
+                Err(error)
+            }
+        }
+    }
+
+    pub(super) async fn cloud_sign_out(&self) -> AppResult<()> {
+        self.shared.update(|state| {
+            state
+                .shell
+                .cloud_mutate(|cloud| cloud.begin(crate::app_state::stores::cloud::SCOPE_SIGNOUT));
+        });
+        match self.shared.backend.cloud_sign_out().await {
+            Ok(confirmed) => {
+                self.shared.update(|state| {
+                    state
+                        .shell
+                        .cloud_mutate(|cloud| cloud.signed_out(!confirmed));
+                });
+                Ok(())
+            }
+            Err(error) => {
+                let error = AppError::from(error);
+                self.apply_cloud_failure(
+                    crate::app_state::stores::cloud::SCOPE_SIGNOUT,
+                    error.clone(),
+                );
+                Err(error)
+            }
+        }
+    }
+
+    pub(super) async fn cloud_account_sessions(&self) -> AppResult<()> {
+        self.shared.update(|state| {
+            state
+                .shell
+                .cloud_mutate(|cloud| cloud.begin(crate::app_state::stores::cloud::SCOPE_SESSIONS));
+        });
+        match self.shared.backend.cloud_account_sessions().await {
+            Ok(sessions) => {
+                self.shared.update(|state| {
+                    state.shell.cloud_mutate(|cloud| cloud.sessions(sessions));
+                });
+                Ok(())
+            }
+            Err(error) => {
+                let error = AppError::from(error);
+                self.apply_cloud_failure(
+                    crate::app_state::stores::cloud::SCOPE_SESSIONS,
+                    error.clone(),
+                );
+                Err(error)
+            }
+        }
+    }
+
+    pub(super) async fn cloud_revoke_session(&self, session_id: Option<&str>) -> AppResult<()> {
+        if let Some(session_id) = session_id {
+            if session_id.is_empty()
+                || session_id.len() > 512
+                || session_id.chars().any(char::is_control)
+            {
+                return Err(AppError::new(ErrorCode::InvalidInput));
+            }
+        }
+        self.shared.update(|state| {
+            state
+                .shell
+                .cloud_mutate(|cloud| cloud.begin(crate::app_state::stores::cloud::SCOPE_REVOKE));
+        });
+        let result = match session_id {
+            Some(session_id) => self.shared.backend.cloud_revoke_session(session_id).await,
+            None => self.shared.backend.cloud_revoke_all_sessions().await,
+        };
+        match result {
+            Ok(state_name) => {
+                let session_id = session_id.map(str::to_owned);
+                self.shared.update(|state| {
+                    state.shell.cloud_mutate(|cloud| {
+                        cloud.revoked(&state_name, session_id.as_deref());
+                    });
+                });
+                Ok(())
+            }
+            Err(error) => {
+                let error = AppError::from(error);
+                self.apply_cloud_failure(
+                    crate::app_state::stores::cloud::SCOPE_REVOKE,
+                    error.clone(),
+                );
+                Err(error)
+            }
+        }
+    }
+
+    pub(super) async fn cloud_directory(&self) -> AppResult<()> {
+        self.shared.update(|state| {
+            state.shell.cloud_mutate(|cloud| {
+                cloud.begin(crate::app_state::stores::cloud::SCOPE_DIRECTORY)
+            });
+        });
+        match self.shared.backend.cloud_directory().await {
+            Ok(hosts) => {
+                self.shared.update(|state| {
+                    state.shell.cloud_mutate(|cloud| cloud.directory(hosts));
+                });
+                Ok(())
+            }
+            Err(error) => {
+                let error = AppError::from(error);
+                self.apply_cloud_failure(
+                    crate::app_state::stores::cloud::SCOPE_DIRECTORY,
+                    error.clone(),
+                );
+                Err(error)
+            }
+        }
+    }
+
+    pub(super) async fn connect_cloud(&self, host_id: &str) -> AppResult<()> {
+        if host_id.is_empty() || host_id.len() > 512 || host_id.chars().any(char::is_control) {
+            return Err(AppError::new(ErrorCode::InvalidInput));
+        }
+        self.shared.update(|state| {
+            state
+                .shell
+                .cloud_mutate(|cloud| cloud.connect_started(host_id));
+        });
+        let outcome = match self.shared.backend.connect_cloud(host_id).await {
+            Ok(outcome) => outcome,
+            Err(error) => {
+                let error = AppError::from(error);
+                self.shared.update(|state| {
+                    state
+                        .shell
+                        .cloud_mutate(|cloud| cloud.connect_failed(error.clone()))
+                });
+                return Err(error);
+            }
+        };
+        self.shared.update(|state| {
+            state
+                .shell
+                .cloud_mutate(|cloud| cloud.connect_finished(outcome));
+        });
+        // Connecting grants directory visibility; refresh it so the caller sees
+        // the confirmed enrollment without a second user action.
+        if let Ok(hosts) = self.shared.backend.cloud_directory().await {
+            self.shared.update(|state| {
+                state.shell.cloud_mutate(|cloud| cloud.directory(hosts));
+            });
+        }
+        Ok(())
+    }
+
+    pub(super) fn apply_cloud_failure(&self, scope: &str, error: AppError) {
+        self.shared.update(|state| {
+            state.shell.cloud_mutate(|cloud| cloud.fail(scope, error));
+        });
+    }
+}

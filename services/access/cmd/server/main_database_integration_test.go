@@ -1,5 +1,3 @@
-//go:build integration
-
 package main
 
 import (
@@ -11,7 +9,6 @@ import (
 	"log/slog"
 	"net"
 	"net/http"
-	"net/url"
 
 	"strings"
 
@@ -28,9 +25,9 @@ import (
 // When configuration-check or migration-only mode succeeds, Access exits successfully without
 // starting the public listener.
 func TestCheckConfigAndMigrateOnlyExitWithoutServing(t *testing.T) {
-	db := storetest.NewSchema(t)
+	_, db := storetest.NewSQLite(t)
 	port := freePort(t)
-	path := writeConfig(t, configValues{publicPort: port, internalPort: freePort(t), databaseURL: db.DSN})
+	path := writeConfig(t, configValues{publicPort: port, internalPort: freePort(t), databaseURL: db.SQLitePath})
 	var stdout, stderr bytes.Buffer
 	if code := run(context.Background(), []string{"-config", path, "-check-config"}, &stdout, &stderr); code != 0 {
 		t.Fatalf("check-config code = %d stderr=%s", code, stderr.String())
@@ -49,10 +46,10 @@ func TestCheckConfigAndMigrateOnlyExitWithoutServing(t *testing.T) {
 // is 503; public unauthenticated hosts and wrong-token callbacks return 401, while
 // authenticated broker callbacks return 200 and no configured credential is logged.
 func TestRunHealthyServerAgainstDatabase(t *testing.T) {
-	db := storetest.NewSchema(t)
+	_, db := storetest.NewSQLite(t)
 	publicPort := freePort(t)
 	internalPort := freePort(t)
-	path := writeConfig(t, configValues{publicPort: publicPort, internalPort: internalPort, databaseURL: db.DSN})
+	path := writeConfig(t, configValues{publicPort: publicPort, internalPort: internalPort, databaseURL: db.SQLitePath})
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	var stdout, stderr safeBuffer
@@ -152,7 +149,7 @@ func TestRunReportsDatabaseAndListenerBindFailures(t *testing.T) {
 		t.Fatalf("database failure code = %d stderr=%s", code, stderr.String())
 	}
 
-	db := storetest.NewSchema(t)
+	_, db := storetest.NewSQLite(t)
 	occupied, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
 		t.Fatal(err)
@@ -160,7 +157,7 @@ func TestRunReportsDatabaseAndListenerBindFailures(t *testing.T) {
 	defer occupied.Close()
 	path = writeConfig(t, configValues{
 		publicPort:   occupied.Addr().(*net.TCPAddr).Port,
-		internalPort: freePort(t), databaseURL: db.DSN,
+		internalPort: freePort(t), databaseURL: db.SQLitePath,
 	})
 	stdout.Reset()
 	stderr.Reset()
@@ -168,7 +165,7 @@ func TestRunReportsDatabaseAndListenerBindFailures(t *testing.T) {
 		t.Fatalf("bind failure code = %d stderr=%s", code, stderr.String())
 	}
 
-	path = writeConfig(t, configValues{publicPort: freePort(t), internalPort: freePort(t), databaseURL: db.DSN, cleanup: "not-a-duration"})
+	path = writeConfig(t, configValues{publicPort: freePort(t), internalPort: freePort(t), databaseURL: db.SQLitePath, cleanup: "not-a-duration"})
 	stdout.Reset()
 	stderr.Reset()
 	if code := run(context.Background(), []string{"-config", path}, &stdout, &stderr); code != 2 {
@@ -203,7 +200,7 @@ func TestServeReturnsListenerFailure(t *testing.T) {
 
 // When cleanup receives a canceled context, the worker stops within the shutdown budget.
 func TestRunCleanupStopsPromptlyWhenContextIsCanceled(t *testing.T) {
-	s, _ := storetest.New(t)
+	s, _ := storetest.NewSQLite(t)
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
 	done := make(chan struct{})
@@ -221,7 +218,7 @@ func TestRunCleanupStopsPromptlyWhenContextIsCanceled(t *testing.T) {
 // When expired requests and pairing tokens exist, cleanup processes them and records cleanup
 // counts.
 func TestRunCleanupClearsExpiredDataAndLogsCleanupCounts(t *testing.T) {
-	s, _ := storetest.New(t)
+	s, _ := storetest.NewSQLite(t)
 	ctx := context.Background()
 	now := time.Now().UTC()
 	if _, err := s.EnsureHost(ctx, "h1"); err != nil {
@@ -265,7 +262,7 @@ func TestRunCleanupClearsExpiredDataAndLogsCleanupCounts(t *testing.T) {
 
 // When cleanup uses a closed store, it records the storage failure instead of silently succeeding.
 func TestRunCleanupLogsStoreFailures(t *testing.T) {
-	s, _ := storetest.New(t)
+	s, _ := storetest.NewSQLite(t)
 	s.Close()
 	var logs safeBuffer
 	logger := slog.New(slog.NewTextHandler(&logs, nil))
@@ -281,7 +278,7 @@ func TestRunCleanupLogsStoreFailures(t *testing.T) {
 func TestRunServerRejectsInvalidStartupConfiguration(t *testing.T) {
 	newConfig := func(t *testing.T, db *storetest.DB) config.Config {
 		t.Helper()
-		path := writeConfig(t, configValues{publicPort: freePort(t), internalPort: freePort(t), databaseURL: db.DSN})
+		path := writeConfig(t, configValues{publicPort: freePort(t), internalPort: freePort(t), databaseURL: db.SQLitePath})
 		cfg, err := config.Load(path)
 		if err != nil {
 			t.Fatal(err)
@@ -291,7 +288,7 @@ func TestRunServerRejectsInvalidStartupConfiguration(t *testing.T) {
 	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
 
 	t.Run("rejects server startup when broker connector is invalid", func(t *testing.T) {
-		db := storetest.NewSchema(t)
+		_, db := storetest.NewSQLite(t)
 		cfg := newConfig(t, db)
 		cfg.Broker.URL = "bad://host"
 		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
@@ -301,7 +298,7 @@ func TestRunServerRejectsInvalidStartupConfiguration(t *testing.T) {
 		}
 	})
 	t.Run("rejects server startup when internal listener cannot bind", func(t *testing.T) {
-		db := storetest.NewSchema(t)
+		_, db := storetest.NewSQLite(t)
 		occupied, err := net.Listen("tcp", "127.0.0.1:0")
 		if err != nil {
 			t.Fatal(err)
@@ -319,15 +316,7 @@ func TestRunServerRejectsInvalidStartupConfiguration(t *testing.T) {
 
 // When database migration fails, both migration-only and normal startup exit with failure.
 func TestMigrationFailureStopsServerStartup(t *testing.T) {
-	db := storetest.NewSchema(t)
-	parsed, err := url.Parse(db.DSN)
-	if err != nil {
-		t.Fatal(err)
-	}
-	query := parsed.Query()
-	query.Set("search_path", "missing_schema_for_test")
-	parsed.RawQuery = query.Encode()
-	path := writeConfig(t, configValues{publicPort: freePort(t), internalPort: freePort(t), databaseURL: parsed.String()})
+	path := writeConfig(t, configValues{publicPort: freePort(t), internalPort: freePort(t), databaseURL: t.TempDir()})
 	var stdout, stderr bytes.Buffer
 	if code := run(context.Background(), []string{"-config", path, "-migrate-only"}, &stdout, &stderr); code != 1 {
 		t.Fatalf("migrate-only failure code = %d stderr=%s", code, stderr.String())

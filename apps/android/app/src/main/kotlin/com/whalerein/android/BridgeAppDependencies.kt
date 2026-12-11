@@ -16,15 +16,14 @@ import com.whalerein.android.state.attachments.AttachmentAuthorizationPort
 import com.whalerein.android.state.attachments.AttachmentPort
 import com.whalerein.android.state.attachments.AttachmentStaging
 import com.whalerein.android.state.attachments.DestinationWriter
-import com.whalerein.android.state.conversation.CommandPort
-import com.whalerein.android.state.conversation.ComposerPort
+import com.whalerein.android.state.conversation.ConversationController
+import com.whalerein.android.state.conversation.SessionListFeed
+import com.whalerein.android.state.conversation.SessionCreateController
+import com.whalerein.android.state.conversation.SessionForkController
+import com.whalerein.android.state.conversation.SessionToolsController
 import com.whalerein.android.state.conversation.DraftPort
-import com.whalerein.android.state.conversation.HistoryPort
-import com.whalerein.android.state.conversation.ModelsQueuePort
-import com.whalerein.android.state.conversation.ObservationPort
 import com.whalerein.android.state.conversation.PendingInputPort
 import com.whalerein.android.state.conversation.SessionListPort
-import com.whalerein.android.state.conversation.WaitPort
 import com.whalerein.android.state.core.Clock
 import com.whalerein.android.state.core.CoreFailure
 import com.whalerein.android.state.core.DiagnosticSink
@@ -49,8 +48,9 @@ import java.io.File
  * Expected `:core-bridge` facade API (implemented by `AndroidCore`):
  * - `AndroidCore.open(context, appConfigPath, instance, journalSink, appVersion)`
  * - `accessPorts { cloudAuth, profiles, directory, pairing, startup, externalEntry }`
- * - `conversationPorts { observation, history, composer, wait, command,
- *   modelsQueue, pendingInput, draft, sessionList }`
+ * - `conversationPorts { pendingInput, draft, sessionList }`
+ * - `conversationController()`, `sessionListFeed()`, `sessionToolsController()`,
+ *   `sessionCreateController()`, `sessionForkController()`
  * - `supportPorts { operations, account, failureSummary }`
  * - `attachmentPorts { attachments, staging, authorization }`
  * - `activeInstance`, `provenance { coreVersion, appVersion }`,
@@ -74,15 +74,19 @@ class BridgeAppDependencies(
     override val startup: StartupPort get() = core.accessPorts.startup
     override val externalEntry: ExternalEntryPort get() = core.accessPorts.externalEntry
 
-    override val observation: ObservationPort get() = core.conversationPorts.observation
-    override val history: HistoryPort get() = core.conversationPorts.history
-    override val composer: ComposerPort get() = core.conversationPorts.composer
-    override val wait: WaitPort get() = core.conversationPorts.wait
-    override val commands: CommandPort get() = core.conversationPorts.command
     override val pendingInput: PendingInputPort get() = core.conversationPorts.pendingInput
     override val drafts: DraftPort get() = core.conversationPorts.draft
-    override val modelsQueue: ModelsQueuePort get() = core.conversationPorts.modelsQueue
     override val sessionList: SessionListPort get() = core.conversationPorts.sessionList
+
+    override fun conversationController(): ConversationController = core.conversationController()
+
+    override fun sessionListFeed(): SessionListFeed = core.sessionListFeed()
+
+    override fun sessionToolsController(): SessionToolsController = core.sessionToolsController()
+
+    override fun sessionCreateController(): SessionCreateController = core.sessionCreateController()
+
+    override fun sessionForkController(): SessionForkController = core.sessionForkController()
 
     override val operations: OperationsPort get() = core.supportPorts.operations
     override val account: AccountPort get() = core.supportPorts.account

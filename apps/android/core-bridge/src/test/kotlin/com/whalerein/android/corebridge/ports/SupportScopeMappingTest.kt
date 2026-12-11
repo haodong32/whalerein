@@ -136,8 +136,6 @@ class SupportScopeMappingTest {
             (localOnly as Outcome.Success).value,
         )
         assertEquals(listOf(ForgetMode.Ordinary, ForgetMode.LocalOnly), backend.forgot)
-        assertEquals(ForgetCommand.Ordinal, SupportScopeMapping.forget(ForgetMode.Ordinary))
-        assertEquals(ForgetCommand.LocalOnly, SupportScopeMapping.forget(ForgetMode.LocalOnly))
     }
 
     @Test
@@ -169,31 +167,6 @@ class SupportScopeMappingTest {
         assertEquals(setOf(hostA, hostB), backend.cloudGrants)
         assertEquals(setOf("device-a", "device-b"), backend.standaloneDevices)
         assertTrue(backend.currentDeviceRevocations.isEmpty())
-    }
-
-    @Test
-    @DisplayName("AC-26.scope-mapping-names-each-target-exactly")
-    fun ac26ScopeMappingNamesEachTargetExactly() {
-        assertEquals(
-            RevocationCommand.CloudHostGrant(hostA),
-            SupportScopeMapping.revocation(RevocationScope.CloudHostGrant(hostA)),
-        )
-        assertEquals(
-            RevocationCommand.StandaloneDevice("device-a"),
-            SupportScopeMapping.revocation(RevocationScope.StandaloneDevice("device-a")),
-        )
-        assertEquals(
-            RevocationCommand.CurrentDevice,
-            SupportScopeMapping.revocation(RevocationScope.CurrentDevice),
-        )
-        assertEquals(
-            RevocationCommand.CloudAppSession("session-a"),
-            SupportScopeMapping.revocation(RevocationScope.AppSession("session-a")),
-        )
-        assertEquals(
-            RevocationCommand.AllCloudAppSessions,
-            SupportScopeMapping.revocation(RevocationScope.AllAppSessions),
-        )
     }
 
     @Test

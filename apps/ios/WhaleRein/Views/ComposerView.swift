@@ -1,189 +1,147 @@
-// Composer with draft persistence, capability-aware delivery picker, Send, Stop
-// and explicit pending/uncertain status text.
+// Composer backed directly by Core's ConversationSnapshot and SessionManagementSnapshot.
 
 import SwiftUI
+import WhaleReinMobile
 
 struct ComposerView: View {
-    @Environment(\.colorScheme) private var colorScheme
-    @Bindable var model: ConversationModel
+    let bridge: AppStateBridge
+    let hostId: String
+    let sessionId: String
     var isCached: Bool = false
-    var management: SessionManagementModel? = nil
+    @FocusState.Binding var focused: Bool
+
     @State private var showsOptions = false
     @State private var showsAttachments = false
-    @FocusState.Binding var focused: Bool
+
+    private var conversation: ConversationSnapshot? { bridge.conversation }
+    private var availableDeliveries: [AppDeliveryChoice] { conversation?.delivery.choices ?? [.queue] }
 
     var body: some View {
         VStack(spacing: 6) {
-            if !model.queue.items.isEmpty {
+            if let items = conversation?.queue?.items, !items.isEmpty {
                 ScrollView {
-                    QueueSurfaceView(model: model)
+                    QueueSurfaceView(bridge: bridge)
                 }
                 .frame(maxHeight: 160)
             }
-            sessionStatusLine
             statusLines
-            if let management {
-                ComposerOptionsBar(management: management) {
-                    showsOptions = true
-                }
+            ComposerOptionsBar(bridge: bridge) {
+                showsOptions = true
             }
-            if model.capabilities?.supportsSending == true {
+            if conversation?.composer.canSend ?? true {
                 messageInput
             } else {
-                statusLabel(L10nKey.conversationReadOnly.key, systemImage: "eye", color: .secondary)
+                Label(L10nKey.conversationReadOnly.key, systemImage: "eye")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
                     .accessibilityIdentifier("composer.readOnly")
             }
         }
         .sheet(isPresented: $showsOptions) {
-            if let management {
-                ComposerOptionsView(management: management, hostId: model.hostId, sessionId: model.sessionId)
-            }
+            ComposerOptionsView(bridge: bridge, hostId: hostId, sessionId: sessionId)
         }
-        .task(id: "\(model.hostId)/\(model.sessionId)") {
-            await management?.loadModel(hostId: model.hostId, sessionId: model.sessionId)
+        .task(id: "\(hostId)/\(sessionId)") {
+            await bridge.loadSessionModel(hostId: hostId, sessionId: sessionId)
         }
         .padding(.horizontal, 12)
         .padding(.top, 4)
         .padding(.bottom, 8)
     }
 
+    @ViewBuilder
+    private var statusLines: some View {
+        if let errorKey = bridge.conversationActionError {
+            Label(errorKey.key, systemImage: "exclamationmark.triangle")
+                .font(.caption)
+                .foregroundStyle(.red)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .accessibilityIdentifier("composer.error")
+        }
+        if isCached {
+            Label(L10n.sessionsCached.key, systemImage: "internaldrive")
+                .font(.caption)
+                .foregroundStyle(.secondary)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .accessibilityIdentifier("composer.cached")
+        }
+        if availableDeliveries.count > 1 {
+            Picker(L10n.conversationSend.key, selection: Binding(
+                get: { bridge.effectiveDelivery },
+                set: { bridge.selectedDelivery = $0 }
+            )) {
+                ForEach(availableDeliveries, id: \.self) { choice in
+                    Text(deliveryLabel(choice).key).tag(choice)
+                }
+            }
+            .pickerStyle(.segmented)
+            .accessibilityIdentifier("composer.delivery")
+        }
+    }
+
     private var messageInput: some View {
-        HStack(alignment: .center, spacing: 12) {
+        HStack(alignment: .bottom, spacing: 8) {
             Button {
                 showsAttachments = true
             } label: {
                 Image(systemName: "plus")
-                    .font(.system(size: 19, weight: .medium))
-                    .foregroundStyle(Color(.label))
-                    .frame(width: 38, height: 36)
-                    .liquidGlass(in: Capsule())
+                    .font(.body.weight(.semibold))
+                    .frame(width: 32, height: 32)
             }
-            .buttonStyle(.plain)
             .accessibilityLabel(Text("composer.attachments"))
             .confirmationDialog(Text("composer.attachments"), isPresented: $showsAttachments) {
-                Button("composer.file") {}.disabled(true)
-                Button("composer.photo") {}.disabled(true)
-                Button("composer.camera") {}.disabled(true)
+                Button(L10n.commonCancel.key, role: .cancel) {}
             } message: {
                 Text("composer.attachmentsUnavailable")
             }
 
-            HStack(spacing: 8) {
-                TextField(
-                    L10n.conversationDraftPlaceholder.key,
-                    text: Binding(
-                        get: { model.composerDraft },
-                        set: { newValue in
-                            model.draft = newValue
-                            model.draftChanged()
-                        }
-                    ),
-                    axis: .vertical
-                )
-                .lineLimit(1...6)
-                .focused($focused)
-                .frame(maxWidth: .infinity, alignment: .leading)
-                .frame(minHeight: 24)
-                .accessibilityIdentifier("composer.field")
-                .accessibilityLabel(L10n.conversationDraftPlaceholder.key)
-                sendButton
-            }
-            .padding(.leading, 12)
-            .padding(.trailing, 6)
-            .padding(.vertical, 6)
-            .liquidGlass(in: RoundedRectangle(cornerRadius: 18))
-        }
-        .font(.subheadline)
-    }
+            TextField(
+                L10n.conversationDraftPlaceholder.key,
+                text: Binding(
+                    get: { bridge.draftText },
+                    set: {
+                        bridge.draftText = $0
+                        bridge.saveDraftDebounced()
+                    }
+                ),
+                axis: .vertical
+            )
+            .lineLimit(1...6)
+            .focused($focused)
+            .textFieldStyle(.plain)
+            .padding(.horizontal, 12)
+            .padding(.vertical, 8)
+            .background(Color(.secondarySystemBackground), in: RoundedRectangle(cornerRadius: 18))
+            .accessibilityIdentifier("composer.input")
 
-    /// Session-scoped exceptions only. The authoritative Host connection lives
-    /// in the chrome next to the session title, not in the composer.
-    private var sessionStatusLine: some View {
-        HStack(spacing: 6) {
-            if isCached {
-                Label(L10n.conversationCached.key, systemImage: "internaldrive")
-                    .font(.caption2)
-                    .foregroundStyle(.secondary)
-                    .labelStyle(.titleAndIcon)
-                    .accessibilityIdentifier("conversation.cached")
-            }
-            if model.isRunning {
-                Button(role: .destructive) {
-                    Task { await model.stopRun() }
+            if bridge.isConversationRunning, conversation?.composer.canInterrupt == true {
+                Button {
+                    Task { await bridge.interruptTurn() }
                 } label: {
-                    Label(L10n.conversationStop.key, systemImage: "stop.circle")
+                    Image(systemName: "stop.circle.fill")
+                        .font(.title2)
+                        .foregroundStyle(.red)
                 }
-                .font(.caption2.weight(.semibold))
-                .disabled(!model.canStop)
+                .accessibilityLabel(L10n.conversationStop.key)
                 .accessibilityIdentifier("composer.stop")
             }
-            if model.watchEnded {
-                Text(L10n.conversationWatchEnded.key)
-                    .font(.caption2)
-                    .foregroundStyle(.secondary)
-                    .accessibilityIdentifier("conversation.watchEnded")
-                Button(L10n.conversationReconnect.key) {
-                    Task { await model.reconnectWatch() }
-                }
-                .font(.caption2.weight(.semibold))
-                .buttonStyle(.borderless)
-                .disabled(model.isReconnecting)
-                .accessibilityIdentifier("composer.reconnect")
-                .accessibilityLabel(L10n.conversationReconnect.key)
-                .accessibilityValue(L10n.conversationWatchEndedHint.key)
+
+            Button {
+                Task { await bridge.sendDraft() }
+            } label: {
+                Image(systemName: "arrow.up.circle.fill")
+                    .font(.title2)
             }
-            // Keep the reconnect control clear of the floating debug chip,
-            // which occupies the trailing edge in fixture builds.
-            Spacer(minLength: 0)
+            .disabled(!bridge.canSendDraft)
+            .accessibilityLabel(L10n.conversationSend.key)
+            .accessibilityIdentifier("composer.send")
         }
-        .frame(maxWidth: .infinity, alignment: .leading)
     }
 
-    private var statusLines: some View {
-        VStack(alignment: .leading, spacing: 2) {
-            if let key = model.stopStatusKey {
-                statusLabel(key.key, systemImage: "stop.circle", color: .secondary)
-                    .accessibilityIdentifier("conversation.stopStatus")
-            }
-            if let key = model.draftStorageWarningKey {
-                // Non-blocking: the typed text stays usable, but the user is
-                // told it may not survive a restart when storage failed.
-                statusLabel(key.key, systemImage: "externaldrive.badge.exclamationmark", color: .orange)
-                    .accessibilityIdentifier("composer.draftStorageWarning")
-            }
+    private func deliveryLabel(_ choice: AppDeliveryChoice) -> L10nKey {
+        switch choice {
+        case .send: return .conversationDeliverySend
+        case .steer: return .conversationDeliverySteer
+        case .queue: return .conversationDeliveryQueue
         }
-        .frame(maxWidth: .infinity, alignment: .leading)
-    }
-
-    /// Status rows combine the icon and the localized text into one element so
-    /// the identifier never resolves to an SF Symbol accessibility label such as
-    /// "Send" or "Wi-Fi Off".
-    private func statusLabel(_ key: LocalizedStringKey, systemImage: String, color: Color) -> some View {
-        HStack(spacing: 4) {
-            Image(systemName: systemImage)
-                .accessibilityHidden(true)
-            Text(key)
-        }
-        .font(.caption)
-        .foregroundStyle(color)
-        .accessibilityElement(children: .combine)
-    }
-
-    private var sendButton: some View {
-        Button {
-            Task { await model.send() }
-        } label: {
-            Image(systemName: "arrow.up")
-                .font(.system(size: 14, weight: .semibold))
-                .foregroundStyle(model.canSend
-                    ? (colorScheme == .dark ? Color.black : Color.white)
-                    : Color(uiColor: .secondaryLabel))
-                .frame(width: 32, height: 26)
-                .background(model.canSend ? Color.accentColor : Color.secondary.opacity(0.35), in: Capsule())
-        }
-        .buttonStyle(.plain)
-        .disabled(!model.canSend)
-        .accessibilityIdentifier("composer.send")
-        .accessibilityLabel(L10n.conversationSend.key)
     }
 }

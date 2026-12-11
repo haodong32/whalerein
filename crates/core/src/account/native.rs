@@ -1,7 +1,5 @@
 //! Native App sessions owned by the configured Cloud account authority.
 
-#[cfg(test)]
-use std::path::Path;
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -1288,17 +1286,6 @@ fn verify_bound_scope(instance: &Instance, account: &SignedInAccount) -> CoreRes
         ));
     }
     Ok(())
-}
-
-#[cfg(test)]
-pub(crate) fn account_secret_slot(state_dir: &Path) -> CoreResult<String> {
-    let canonical = state_dir
-        .canonicalize()
-        .map_err(|_| CoreError::Config("account profile state is unavailable".into()))?;
-    Ok(format!(
-        "whalerein:v1:account:{}",
-        crate::util::sha256_hex(canonical.to_string_lossy().as_bytes())
-    ))
 }
 
 fn configured_url(value: Option<&str>) -> CoreResult<Url> {

@@ -2,7 +2,7 @@
 
 Project ID: `access` (Go module rooted at the repository `go.mod`). Read the [README](README.md) and [Access architecture](../../docs/architecture/access.md) first.
 
-- Access uses one node-local SQLite database. Review any additional infrastructure before introducing it; keep PostgreSQL migration fixtures independent.
+- Access uses one node-local SQLite database. Review any additional infrastructure before introducing it.
 - Access never parses encrypted payloads and never executes DSH business logic.
 - The wire contract is `proto/v1/WIRE.md` and `proto/v1/whalerein.proto`; regenerate bindings only with `./repo proto`.
 - Iterate: `./repo check access`, `./repo test access --only TEXT`. Finish once: `./repo test access --coverage` (≥90% per Go package).

@@ -200,6 +200,11 @@ Full reference: tools/repo/README.md""",
                 help="discover case IDs without executing test bodies",
             )
             sub.add_argument(
+                "--fast",
+                action="store_true",
+                help="fast local incremental run for ios-unit (skips mirror copy and packaging)",
+            )
+            sub.add_argument(
                 "--parallel",
                 type=int,
                 default=None,
@@ -602,6 +607,8 @@ def dispatch(args, root, runner):
                 list_only=args.list_only,
             )
             return testing.saved_test_result(result, runner.out)
+        if args.fast and (kind != "ios" or target.name != "ios-unit"):
+            raise UsageError("--fast is only supported for ios-unit")
         if kind == "ios":
             if any(
                 (
@@ -610,7 +617,20 @@ def dispatch(args, root, runner):
                     args.integration_timeout is not None,
                 )
             ):
-                raise UsageError("iOS targets support --only, --list, --output, and --simulator")
+                raise UsageError(
+                    "iOS targets support --only, --list, --output, --simulator, and --fast"
+                )
+            if args.fast:
+                if args.list_only or args.output is not None or shard:
+                    raise UsageError("--fast cannot be combined with --list, --output, or --shard")
+                from .runners.ios import run_ios_fast
+
+                return run_ios_fast(
+                    runner,
+                    root,
+                    case_filter=args.only,
+                    simulator=args.simulator,
+                )
             from .runners.ios import run_ios
 
             result = run_ios(

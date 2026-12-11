@@ -415,6 +415,134 @@ async fn result_objects_are_reserved_uploaded_and_finished() {
 }
 
 #[tokio::test]
+async fn result_objects_upload_s3_parts() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let part_url = format!("http://{address}/part/1");
+    let server = tokio::spawn(async move {
+        let mut requests = Vec::new();
+        for index in 0..3 {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut buffer = vec![0u8; 65536];
+            let read = stream.read(&mut buffer).await.unwrap();
+            requests.push(String::from_utf8_lossy(&buffer[..read]).to_string());
+            let response = match index {
+                0 => {
+                    let body = format!(
+                        r#"{{"objectId":"0123456789abcdef0123456789abcdef","ownerNodeId":"access","maxBytes":13,"expiresAtUnixMs":"99","uploadParts":[{{"partNumber":1,"partBytes":13,"md5":"x","url":"{part_url}","headers":[{{"name":"content-md5","value":"x"}}]}}]}}"#
+                    );
+                    format!("HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}", body.len())
+                }
+                1 => "HTTP/1.1 200 OK\r\netag: \"etag-1\"\r\ncontent-length: 0\r\nconnection: close\r\n\r\n".to_string(),
+                _ => {
+                    let body = r#"{"objectId":"0123456789abcdef0123456789abcdef","state":"ready"}"#;
+                    format!("HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}", body.len())
+                }
+            };
+            stream.write_all(response.as_bytes()).await.unwrap();
+            stream.shutdown().await.unwrap();
+        }
+        requests
+    });
+    let identity = HostIdentity::generate();
+    let reference = AccessClient::new(format!("http://{address}"))
+        .upload_result_object(
+            b"sealed-result",
+            "host-1",
+            "device-1",
+            "",
+            "channel-1",
+            "request-1",
+            crate::util::now_unix_ms() + 60_000,
+            0,
+            "",
+            &identity,
+        )
+        .await
+        .unwrap();
+    assert_eq!(reference.object_id, "0123456789abcdef0123456789abcdef");
+    assert_eq!(reference.ciphertext_bytes, 13);
+    assert_eq!(
+        reference.purpose,
+        whalerein_proto::PayloadPurpose::Result as i32
+    );
+    let requests = server.await.unwrap();
+    assert!(requests[0].starts_with("POST /v1/relay/objects"));
+    assert!(requests[0].contains("\"partIntents\":[{\"md5\":"));
+    assert!(requests[1].starts_with("PUT /part/1"));
+    assert!(requests[1].to_ascii_lowercase().contains("content-md5: x"));
+    assert!(!requests[1]
+        .to_ascii_lowercase()
+        .contains("whalerein-host-signature"));
+    assert!(
+        requests[2].starts_with("POST /v1/relay/objects/0123456789abcdef0123456789abcdef/finish")
+    );
+    assert!(requests[2].contains("\"completedParts\":[{\"etag\":\"\\\"etag-1\\\"\""));
+}
+
+#[tokio::test]
+async fn result_objects_upload_over_http_after_manifest_refusal() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move {
+        let mut requests = Vec::new();
+        for index in 0..4 {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut buffer = vec![0u8; 65536];
+            let read = stream.read(&mut buffer).await.unwrap();
+            requests.push(String::from_utf8_lossy(&buffer[..read]).to_string());
+            let response = match index {
+                0 => "HTTP/1.1 409 Conflict\r\ncontent-length: 0\r\nconnection: close\r\n\r\n"
+                    .to_string(),
+                1 => {
+                    let body = r#"{"objectId":"0123456789abcdef0123456789abcdef","ownerNodeId":"access","uploadPath":"/v1/relay/objects/0123456789abcdef0123456789abcdef","maxBytes":1024,"expiresAtUnixMs":"99"}"#;
+                    format!("HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}", body.len())
+                }
+                2 => "HTTP/1.1 204 No Content\r\ncontent-length: 0\r\nconnection: close\r\n\r\n"
+                    .to_string(),
+                _ => {
+                    let body = r#"{"objectId":"0123456789abcdef0123456789abcdef","state":"ready"}"#;
+                    format!("HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}", body.len())
+                }
+            };
+            stream.write_all(response.as_bytes()).await.unwrap();
+            stream.shutdown().await.unwrap();
+        }
+        requests
+    });
+    let identity = HostIdentity::generate();
+    let reference = AccessClient::new(format!("http://{address}"))
+        .upload_result_object(
+            b"sealed-result",
+            "host-1",
+            "device-1",
+            "",
+            "channel-1",
+            "request-1",
+            crate::util::now_unix_ms() + 60_000,
+            0,
+            "",
+            &identity,
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        reference.purpose,
+        whalerein_proto::PayloadPurpose::Result as i32
+    );
+    let requests = server.await.unwrap();
+    assert_eq!(requests.len(), 4);
+    assert!(requests[0].contains("\"partIntents\":[{\"md5\":"));
+    assert!(requests[1].contains("\"partIntents\":[]"));
+    assert!(requests[2].starts_with("PUT /v1/relay/objects/0123456789abcdef0123456789abcdef"));
+    assert!(
+        requests[3].starts_with("POST /v1/relay/objects/0123456789abcdef0123456789abcdef/finish")
+    );
+}
+
+#[tokio::test]
 async fn access_invitation_uses_only_the_host_proof() {
     let (url, captured) = serve_once(
         200,

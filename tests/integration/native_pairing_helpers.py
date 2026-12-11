@@ -2,11 +2,8 @@
 
 import subprocess
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import closing, contextmanager
 
 from environment import ROOT
-from journey_helpers import PairingInterruption
-from native_creation_helpers import second_native_host
 
 
 def connect_with_owner(host, device, invite, *, success=True):
@@ -57,12 +54,3 @@ def interrupt_lost_finish(host, device, fault):
     invite = fault.route(host.create_invitation()["pairingUri"])
     interrupt_connect_after(host, device, invite, reply_lost)
 
-
-@contextmanager
-def lost_secondary_finish(scenario, directory):
-    """Keep the Access address stable and drop only the secondary committed reply."""
-    with closing(PairingInterruption()) as fault:
-        device = scenario.pair(invitation=fault.route(scenario.create_invitation()["pairingUri"]))
-        with second_native_host(scenario, directory) as other:
-            interrupt_lost_finish(other, device, fault)
-            yield device, other, fault

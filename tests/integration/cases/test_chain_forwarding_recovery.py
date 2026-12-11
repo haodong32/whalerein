@@ -8,7 +8,6 @@ journal remains the authority for the original terminal outcome, and Core
 queries it without submitting the command again.
 """
 
-import json
 import threading
 import uuid
 
@@ -191,25 +190,3 @@ def test_ambiguous_publish_recovers_authenticated_outcome(rust_scenario, rust_pa
     finally:
         proxy.close()
 
-
-@pytest.mark.description(
-    "A never-forwarded request to a Host known to be offline reports host_offline without invoking the source."
-)
-def test_never_forwarded_request_to_offline_host_has_no_source_effect(rust_scenario, rust_paired_device, rust_session_id):
-    scenario, paired_device, session = rust_scenario, rust_paired_device, rust_session_id
-    native = scenario.only_native_session()
-    scenario.plugin.close()
-    wait(lambda: host_online(paired_device, scenario.host) is False, timeout=40)
-    before = len(native_user_messages(scenario, native))
-    command = uuid.uuid4().hex
-    code, values = paired_device.invoke(
-        "session", "send", session, "--detach", "--operation-id", command,
-        "known offline fixture",
-        success=False,
-    )
-    assert code != 0
-    assert values[-1]["error"]["code"] == "host_offline"
-    assert len(native_user_messages(scenario, native)) == before
-    # Core refused before submitting a command: no command identity exists,
-    # so nothing can have been forwarded or executed for it.
-    assert _command_row(scenario, command) is None

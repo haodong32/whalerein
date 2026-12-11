@@ -244,6 +244,7 @@ fn bounded_directory_field(value: &str, max_chars: usize) -> String {
 #[derive(Clone)]
 pub struct AccessClient {
     http: Client,
+    provider_http: Client,
     base: Url,
     token: Option<String>,
     request_timeout: Duration,
@@ -294,15 +295,23 @@ impl AccessClient {
         // One trust decision for both transports: platform verification by
         // default, or exactly the supplied CA bundle.
         let tls = super::tls::client_config(ca_pem, platform_roots, &[])?;
+        let provider_tls = super::tls::provider_client_config(ca_pem, platform_roots)?;
         let http = Client::builder()
             .timeout(DEFAULT_TIMEOUT)
             .user_agent(concat!("whalerein-core/", env!("CARGO_PKG_VERSION")))
             .use_preconfigured_tls((*tls).clone())
             .build()
             .map_err(|_| AccessError::transport("HTTP client initialization failed"))?;
+        let provider_http = Client::builder()
+            .timeout(DEFAULT_TIMEOUT)
+            .user_agent(concat!("whalerein-core/", env!("CARGO_PKG_VERSION")))
+            .use_preconfigured_tls((*provider_tls).clone())
+            .build()
+            .map_err(|_| AccessError::transport("provider HTTP client initialization failed"))?;
         let transport = TransportBudget::default();
         Ok(Self {
             http,
+            provider_http,
             base,
             token,
             request_timeout: DEFAULT_REQUEST_TIMEOUT,

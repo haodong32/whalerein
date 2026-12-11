@@ -1,7 +1,5 @@
 package com.whalerein.android.corebridge.secret
 
-import com.whalerein.android.corebridge.SecretStore
-import com.whalerein.android.corebridge.SecretStoreException
 import java.util.Base64
 import java.util.concurrent.locks.ReentrantLock
 import kotlin.concurrent.withLock
@@ -14,6 +12,8 @@ import kotlinx.serialization.json.intOrNull
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
 import kotlinx.serialization.json.put
+import com.whalerein.android.corebridge.SecretStore
+import com.whalerein.android.corebridge.SecretStoreException
 
 /**
  * Android Keystore backed implementation of the shared UniFFI [SecretStore].

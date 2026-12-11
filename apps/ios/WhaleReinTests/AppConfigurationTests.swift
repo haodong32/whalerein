@@ -260,7 +260,10 @@ struct AppConfigurationTests {
 
     @Test("the real binding bootstraps, activates, and restarts from the committed selection")
     func realBindingRoundTrip() throws {
-        let dataDirectory = makeTempDirectory()
+        let dataDirectory = FileManager.default.temporaryDirectory
+            .appendingPathComponent("WhaleReinTests-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: dataDirectory, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dataDirectory) }
         let document = AppStorageLocations.appConfigurationURL(in: dataDirectory)
         let store = try AppConfigurationStore(documentPath: document.path)
 

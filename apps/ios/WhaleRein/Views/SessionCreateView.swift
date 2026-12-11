@@ -1,9 +1,8 @@
-// Create, details, fork and model sheets for session management. Each sheet is
-// scoped to one Host/session pair from the switcher; mutation results are shown
-// from Core's typed receipt and a confirmed identity is never replaced by a
-// later read failure.
+// Create sheet for session management. Scoped to one Host; mutation results are
+// read directly from Core's SessionManagementSnapshot.
 
 import SwiftUI
+import WhaleReinMobile
 
 /// One management sheet. The scope is captured when the user opens the sheet so
 /// a Host switch cannot retarget an in-flight request.
@@ -24,26 +23,52 @@ enum SessionManagementSheet: Identifiable {
     }
 }
 
-// MARK: - Create
-
 struct SessionCreateView: View {
     @Environment(\.dismiss) private var dismiss
 
     let hostId: String
-    let management: SessionManagementModel
+    let bridge: AppStateBridge?
     var openConversation: (String, SessionSummary) -> Void = { _, _ in }
     var refresh: (() async -> Void)?
 
+    @State private var selectedAgentId: String?
+    @State private var useDefaults = true
+    @State private var workspaceId = ""
+    @State private var cwd = ""
+    @State private var agentPreset = ""
+    @State private var preferredSessionId = ""
+
+    private var createView: CreateSessionView? { bridge?.sessionManagement?.create }
+    private var agents: [AppSessionAgent] { bridge?.agents(for: hostId) ?? [] }
+    private var canCreate: Bool { bridge?.canCreateSession(hostId: hostId) ?? false }
+    private var supportKnown: Bool { bridge?.createSupportKnown(hostId: hostId) ?? false }
+
+    private var hasLocationConflict: Bool {
+        !useDefaults
+            && !workspaceId.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            && !cwd.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    }
+
+    private var effectiveAgentId: String? {
+        if agents.count == 1 { return agents[0].agentId }
+        return selectedAgentId
+    }
+
+    private var canSubmit: Bool {
+        !hasLocationConflict
+            && canCreate
+            && (agents.isEmpty || effectiveAgentId != nil)
+            && createView?.status != .submitting
+    }
+
     var body: some View {
-        @Bindable var management = management
         NavigationStack {
             Form {
-                let agents = management.agentChoices(hostId: hostId)
                 if agents.count > 1 {
-                    Picker(L10nKey.sessionsCreateAgent.key, selection: $management.createForm.agentId) {
+                    Picker(L10nKey.sessionsCreateAgent.key, selection: $selectedAgentId) {
                         Text(L10nKey.sessionsChooseAgent.key).tag(nil as String?)
                         ForEach(agents) { agent in
-                            Text(verbatim: agent.name).tag(Optional(agent.id))
+                            Text(verbatim: agent.name).tag(Optional(agent.agentId))
                         }
                     }
                     .accessibilityIdentifier("create.agent")
@@ -54,36 +79,24 @@ struct SessionCreateView: View {
                 }
 
                 Section {
-                    Toggle(
-                        L10nKey.sessionsCreateUseDefaults.key,
-                        isOn: $management.createForm.useDefaults
-                    )
-                    .accessibilityIdentifier("create.useDefaults")
+                    Toggle(L10nKey.sessionsCreateUseDefaults.key, isOn: $useDefaults)
+                        .accessibilityIdentifier("create.useDefaults")
                 }
 
-                if !management.createForm.useDefaults {
+                if !useDefaults {
                     Section {
-                        TextField(
-                            L10nKey.sessionsCreateWorkspace.key,
-                            text: $management.createForm.workspaceId
-                        )
-                        .textInputAutocapitalization(.never)
-                        .autocorrectionDisabled()
-                        .accessibilityIdentifier("create.workspace")
-                        TextField(
-                            L10nKey.sessionsCreateHostPath.key,
-                            text: $management.createForm.cwd
-                        )
-                        .textInputAutocapitalization(.never)
-                        .autocorrectionDisabled()
-                        .accessibilityIdentifier("create.cwd")
-                        TextField(
-                            L10nKey.sessionsCreatePreset.key,
-                            text: $management.createForm.agentPreset
-                        )
-                        .textInputAutocapitalization(.never)
-                        .autocorrectionDisabled()
-                        .accessibilityIdentifier("create.preset")
+                        TextField(L10nKey.sessionsCreateWorkspace.key, text: $workspaceId)
+                            .textInputAutocapitalization(.never)
+                            .autocorrectionDisabled()
+                            .accessibilityIdentifier("create.workspace")
+                        TextField(L10nKey.sessionsCreateHostPath.key, text: $cwd)
+                            .textInputAutocapitalization(.never)
+                            .autocorrectionDisabled()
+                            .accessibilityIdentifier("create.cwd")
+                        TextField(L10nKey.sessionsCreatePreset.key, text: $agentPreset)
+                            .textInputAutocapitalization(.never)
+                            .autocorrectionDisabled()
+                            .accessibilityIdentifier("create.preset")
                     } footer: {
                         Text(L10nKey.sessionsCreateLocationConflict.key)
                             .font(.caption)
@@ -91,17 +104,21 @@ struct SessionCreateView: View {
                     }
 
                     Section {
-                        TextField(
-                            L10nKey.sessionsCreatePreferredId.key,
-                            text: $management.createForm.preferredSessionId
-                        )
-                        .textInputAutocapitalization(.never)
-                        .autocorrectionDisabled()
-                        .accessibilityIdentifier("create.preferredId")
+                        TextField(L10nKey.sessionsCreatePreferredId.key, text: $preferredSessionId)
+                            .textInputAutocapitalization(.never)
+                            .autocorrectionDisabled()
+                            .accessibilityIdentifier("create.preferredId")
                     }
                 }
 
-                validationSection
+                if hasLocationConflict {
+                    Section {
+                        Label(L10nKey.sessionsCreateLocationConflict.string, systemImage: "exclamationmark.triangle")
+                            .foregroundStyle(.orange)
+                            .accessibilityIdentifier("create.validation")
+                    }
+                }
+
                 supportSection
                 resultSection
             }
@@ -121,43 +138,16 @@ struct SessionCreateView: View {
                 }
             }
             .task {
-                management.prepareCreate(hostId: hostId)
-                await management.loadCreateSupport(hostId: hostId)
-            }
-        }
-    }
-
-    private var canSubmit: Bool {
-        management.createForm.validation == nil
-            && management.canCreate(hostId: hostId)
-            && management.agentSelected(hostId: hostId)
-            && management.createState != .creating
-            && !management.isCreating
-    }
-
-    @ViewBuilder
-    private var validationSection: some View {
-        if let validation = management.createForm.validation {
-            Section {
-                Label(validation.messageKey.string, systemImage: "exclamationmark.triangle")
-                    .foregroundStyle(.orange)
-                    .accessibilityIdentifier("create.validation")
-            }
-        }
-        if case .rejected(let validation) = management.createState {
-            Section {
-                Label(validation.messageKey.string, systemImage: "exclamationmark.triangle")
-                    .foregroundStyle(.orange)
-                    .accessibilityIdentifier("create.rejected")
+                await bridge?.loadCreateSupport(hostId: hostId)
             }
         }
     }
 
     @ViewBuilder
     private var supportSection: some View {
-        if !management.canCreate(hostId: hostId) {
+        if !canCreate {
             Section {
-                if management.createSupportKnown(hostId: hostId) {
+                if supportKnown {
                     Text(L10nKey.sessionsCreateUnsupported.string)
                         .foregroundStyle(.secondary)
                         .accessibilityIdentifier("create.unsupported")
@@ -173,98 +163,94 @@ struct SessionCreateView: View {
 
     @ViewBuilder
     private var resultSection: some View {
-        switch management.createState {
-        case .idle, .creating:
-            if management.createState == .creating {
+        if let create = createView {
+            switch create.status {
+            case .idle:
+                EmptyView()
+            case .submitting:
                 Section {
                     HStack(spacing: 8) {
                         ProgressView()
                         Text(L10nKey.commonLoading.key)
                     }
                 }
-            }
-        case .failed(let code):
-            Section {
-                Text(L10nKey.errorKey(for: code).key)
-                    .foregroundStyle(.red)
-                    .accessibilityIdentifier("create.error")
-                Button(L10nKey.commonRetry.key) {
-                    Task { await submit() }
-                }
-                .accessibilityIdentifier("create.retry")
-            }
-        case .rejected:
-            EmptyView()
-        case .result(let outcome):
-            Section {
-                MutationReceiptView(receipt: outcome.receipt)
-                if let sessionId = outcome.sessionId {
-                    LabeledContent(L10nKey.sessionsCreateReturnedId.key) {
-                        Text(verbatim: sessionId)
-                    }
-                    .accessibilityIdentifier("create.returnedId")
-                }
-                if let detailError = outcome.detailError {
-                    Text(L10nKey.errorKey(for: detailError).key)
-                        .foregroundStyle(.secondary)
-                    // The Host already created the session. Only the follow-up
-                    // read failed, so retry that read instead of creating again.
-                    Button(L10n.commonRetry.key) {
-                        Task { await retryDetails(outcome) }
-                    }
-                    .accessibilityIdentifier("create.retryDetails")
-                }
-                if let summary = outcome.openableSummary {
-                    Button(L10nKey.sessionsOpen.key) {
-                        open(summary)
-                    }
-                    .accessibilityIdentifier("create.open")
-                } else if outcome.receipt.status == .uncertain {
-                    // Recovery uses the original command's reconcile key; it
-                    // never submits a second create.
-                    if let lookupKey = outcome.receipt.reconcileKey,
-                       !lookupKey.isEmpty {
-                        Button(L10nKey.sessionsReceiptLookup.string) {
-                            Task { await lookUp(create: outcome, key: lookupKey) }
+            case .failed:
+                Section {
+                    let code = create.error.map { AppStateBridge.appErrorCode($0.code) } ?? .internalError
+                    Text(L10nKey.errorKey(for: code).key)
+                        .foregroundStyle(.red)
+                        .accessibilityIdentifier("create.error")
+                    if create.retryable {
+                        Button(L10nKey.commonRetry.key) {
+                            Task { await submit() }
                         }
-                        .accessibilityIdentifier("create.lookup")
+                        .accessibilityIdentifier("create.retry")
                     }
-                } else if outcome.receipt.retryable {
-                    Button(L10nKey.commonRetry.key) {
-                        Task { await submit() }
+                }
+            case .confirmed, .uncertain:
+                Section {
+                    MutationReceiptView(
+                        status: create.status,
+                        warningCode: create.warningCode,
+                        phase: create.phase,
+                        operationId: create.operationId
+                    )
+                    if let sessionId = create.sessionId {
+                        LabeledContent(L10nKey.sessionsCreateReturnedId.key) {
+                            Text(verbatim: sessionId)
+                        }
+                        .accessibilityIdentifier("create.returnedId")
+                        if create.status == .confirmed {
+                            Button(L10nKey.sessionsOpen.key) {
+                                openSession(id: sessionId)
+                            }
+                            .accessibilityIdentifier("create.open")
+                        }
                     }
-                    .accessibilityIdentifier("create.retry")
                 }
             }
         }
     }
 
     private func submit() async {
-        let outcome = await management.submitCreate(hostId: hostId)
-        guard let summary = outcome?.openableSummary else { return }
-        open(summary)
-    }
-
-    /// Refreshes only the details of an already confirmed create. A failure
-    /// leaves the confirmed receipt and identity untouched.
-    private func retryDetails(_ outcome: SessionCreateOutcome) async {
-        guard let sessionId = outcome.sessionId else { return }
-        _ = await management.retryCreateDetails(hostId: hostId, sessionId: sessionId)
-    }
-
-    /// Looks the uncertain create up under the identity the Host asked the
-    /// client to reconcile with. A miss leaves the receipt intact.
-    private func lookUp(create outcome: SessionCreateOutcome, key: String) async {
-        guard let detail = await management.refreshDetails(hostId: hostId, sessionId: key) else {
-            return
+        guard let bridge else { return }
+        let trimmedCwd = cwd.trimmingCharacters(in: .whitespacesAndNewlines)
+        let trimmedWorkspace = workspaceId.trimmingCharacters(in: .whitespacesAndNewlines)
+        let trimmedPreset = agentPreset.trimmingCharacters(in: .whitespacesAndNewlines)
+        let trimmedPreferred = preferredSessionId.trimmingCharacters(in: .whitespacesAndNewlines)
+        let request = SessionCreateRequest(
+            cwd: useDefaults || trimmedCwd.isEmpty ? nil : trimmedCwd,
+            workspaceId: useDefaults || trimmedWorkspace.isEmpty ? nil : trimmedWorkspace,
+            agentPreset: useDefaults || trimmedPreset.isEmpty ? nil : trimmedPreset,
+            preferredSessionId: useDefaults || trimmedPreferred.isEmpty ? nil : trimmedPreferred,
+            instanceId: effectiveAgentId
+        )
+        await bridge.createSession(hostId: hostId, request: request)
+        if bridge.sessionManagement?.create.status == .confirmed,
+           let sessionId = bridge.sessionManagement?.create.sessionId {
+            openSession(id: sessionId)
         }
-        open(detail.summary)
     }
 
-    private func open(_ summary: SessionSummary) {
+    private func openSession(id: String) {
+        let nowMs = Int64(Date().timeIntervalSince1970 * 1000)
+        let summary = bridge?.sessionRows.first(where: { $0.sessionId == id })
+            ?? SessionRow(
+                hostId: hostId,
+                sessionId: id,
+                title: id,
+                cwd: "",
+                createdAtUnixMs: nowMs,
+                updatedAtUnixMs: nowMs,
+                running: false,
+                agentAvailable: true,
+                blank: false,
+                archived: false,
+                queuedPrompts: 0,
+                instanceId: effectiveAgentId ?? "",
+                canFork: false
+            )
         openConversation(hostId, summary)
         dismiss()
     }
 }
-
-// MARK: - Details

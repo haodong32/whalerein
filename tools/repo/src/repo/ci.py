@@ -55,7 +55,7 @@ def _project_entries(root: Path) -> list[dict]:
 
 def _mobile_project_inputs(root: Path) -> tuple[str, ...]:
     entries = {entry["id"]: entry for entry in _project_entries(root)}
-    pending = ["mobile-bindings"]
+    pending = ["core"]
     sources = {}
     while pending:
         identity = pending.pop()
@@ -141,12 +141,8 @@ def changed_paths(root: Path, base: str, head: str) -> list[str]:
 
 
 def native_plan(root: Path, paths: list[str]) -> dict:
-    # Mobile bindings are exercised on Linux and by the iOS build; the native
-    # jobs target Core/CLI/proto instead.
-    bindings = {"mobile-bindings"}
-    rust = [
-        identity
-        for identity in next(
+    rust = list(
+        next(
             (
                 group["projects"]
                 for group in plan(root, paths)["include"]
@@ -154,8 +150,7 @@ def native_plan(root: Path, paths: list[str]) -> dict:
             ),
             [],
         )
-        if identity not in bindings
-    ]
+    )
     # The standalone Windows workflow owns the pipe's native x64 and ARM64
     # tests. Here macOS exercises the executable's unsupported-platform path.
     windows = [identity for identity in rust if identity != "dsh-app-server-pipe"]

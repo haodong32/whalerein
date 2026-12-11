@@ -6,20 +6,22 @@ import com.whalerein.android.corebridge.secret.AndroidSecretStore
 import com.whalerein.android.corebridge.secret.SecretStoreDiagnostics
 import com.whalerein.android.corebridge.trust.AndroidTrustRoots
 import java.io.File
+import com.whalerein.android.corebridge.DiagnosticEventView
+import com.whalerein.android.corebridge.MobileAppController
 
 /**
- * Owns the installed Core handle and the Android platform adapters.
+ * Owns the installed application controller and the Android platform adapters.
  *
- * The screen-facing observation consumer lives in `ObservationAdapter`; this
- * handle only exposes the raw Core to those adapters and owns its lifetime.
+ * Screens consume the shared `AppController`; this handle exposes the raw
+ * controller to the remaining adapters and owns its lifetime.
  */
 class CoreBridge private constructor(
-    private val core: MobileCore,
+    private val controller: MobileAppController,
 ) : AutoCloseable {
-    internal val rawCore: MobileCore get() = core
+    internal val rawController: MobileAppController get() = controller
 
     val coreRevision: String
-        get() = core.coreRevision()
+        get() = com.whalerein.android.corebridge.coreRevision()
 
     val coreVersion: String
         get() = CoreProvenance.coreVersion
@@ -28,22 +30,20 @@ class CoreBridge private constructor(
         get() = CoreProvenance.appVersion
 
     override fun close() {
-        core.stopWatch()
-        core.close()
+        controller.close()
     }
 
     companion object {
         /**
          * Prepare Android trust, build the per-instance Keystore store and open
-         * Core. The diagnostic context is reserved before configuration loads
-         * so startup failures are observable; the receiver may be null when the
-         * app has not enabled the journal.
+         * the controller. The diagnostic context is reserved before configuration
+         * loads so startup failures are observable; the receiver may be null when
+         * the app has not enabled the journal.
          */
         fun open(
             configPath: String,
             instanceDirectory: File,
             diagnosticReceiver: CoreDiagnosticReceiver? = null,
-            appVersion: String = CoreProvenance.appVersion,
         ): CoreBridge {
             val context = diagnosticReceiver?.let { newDiagnosticContext(it) }
             val secretDiagnostics = diagnosticReceiver?.let { receiver ->
@@ -77,29 +77,13 @@ class CoreBridge private constructor(
                 null
             }
             val secrets = AndroidSecretStore.create(instanceDirectory, secretDiagnostics)
-            val core = when {
-                context != null && platformTrust != null -> MobileCore.newWithDiagnosticContextAndPlatformTrust(
-                    configPath,
-                    secrets,
-                    appVersion,
-                    context,
-                    platformTrust,
-                )
-                context != null -> MobileCore.newWithDiagnosticContext(
-                    configPath,
-                    secrets,
-                    appVersion,
-                    context,
-                )
-                platformTrust != null -> MobileCore.newWithPlatformTrust(
-                    configPath,
-                    secrets,
-                    appVersion,
-                    platformTrust,
-                )
-                else -> MobileCore(configPath, secrets, appVersion)
-            }
-            return CoreBridge(core)
+            val controller = MobileAppController.open(
+                configPath,
+                secrets,
+                context,
+                platformTrust,
+            )
+            return CoreBridge(controller)
         }
 
         private fun timeUnixMillis(): Long = System.currentTimeMillis()

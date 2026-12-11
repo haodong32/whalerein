@@ -4,8 +4,8 @@
   "packageManager": "pnpm@12.21.0",
   "license": "AGPL-3.0-only",
   "scripts": {
-    "hub": "node apps/hub/dev.mjs",
-    "hub:ui": "node apps/hub/dev.mjs ui",
+    "hub": "node host/desktop/dev.mjs",
+    "hub:ui": "node host/desktop/dev.mjs ui",
     "test": "pnpm -r test",
     "lint": "pnpm -r lint"
   },

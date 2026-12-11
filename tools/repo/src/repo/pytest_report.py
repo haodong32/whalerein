@@ -88,6 +88,20 @@ def pytest_runtest_logstart(nodeid, location):
         )
 
 
+def _failure_summary(diagnostics: list[dict]) -> tuple[str, str]:
+    """Return (phase, concise_summary) from the first diagnostic entry."""
+    if not diagnostics:
+        return "test", ""
+    diag = diagnostics[0]
+    phase = str(diag.get("phase") or "test")
+    message = str(diag.get("message") or "")
+    lines = [line.rstrip() for line in message.splitlines() if line.strip()]
+    error_lines = [line.lstrip() for line in lines if line.lstrip().startswith("E ")]
+    chosen = error_lines[:4] if error_lines else lines[-4:]
+    summary = "\n".join(chosen)[:400]
+    return phase, summary
+
+
 def pytest_runtest_logreport(report):
     case = _cases.setdefault(report.nodeid, {"id": report.nodeid, "status": "not_run"})
     if hasattr(report, "duration"):
@@ -115,14 +129,18 @@ def pytest_runtest_logreport(report):
     if report.when == "teardown" and _progress_enabled:
         from repo.progress import emit
 
-        emit(
-            {
-                "event": "finish",
-                "id": report.nodeid,
-                "description": case.get("description", report.nodeid),
-                "status": case["status"],
-            }
-        )
+        payload = {
+            "event": "finish",
+            "id": report.nodeid,
+            "description": case.get("description", report.nodeid),
+            "status": case["status"],
+        }
+        if case["status"] == "failed":
+            phase, reason = _failure_summary(case.get("diagnostics", []))
+            payload["phase"] = phase
+            if reason:
+                payload["reason"] = reason
+        emit(payload)
 
 
 @pytest.hookimpl(trylast=True)

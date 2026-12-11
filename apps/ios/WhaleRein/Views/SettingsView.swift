@@ -6,11 +6,11 @@ struct SettingsView: View {
     let settings: SettingsModel
     let diagnostics: DiagnosticsModel
     let account: AccountSettingsModel?
-    let operations: OperationRecoveryModel?
+    let operations: AppStateBridge?
     let cloud: CloudSignInModel?
     let serviceSelection: ServiceSelectionContext
     /// Authoritative Host status for the default-computer list.
-    let hostConnectivity: HostConnectivityModel
+    let appState: AppStateBridge?
     let reasoningVisible: Bool
     /// Returns a typed error when the preference could not be saved.
     let setReasoningVisible: (Bool) -> AppErrorCode?
@@ -66,7 +66,7 @@ struct SettingsView: View {
 
                 SettingsAccountView(
                     account: account,
-                    hostConnectivity: hostConnectivity
+                    appState: appState
                 )
 
                 Section {
@@ -158,7 +158,7 @@ struct SettingsView: View {
                 SettingsDiagnosticsSection(showDiagnostics: $showDiagnostics)
 
                 if operations != nil {
-                    SettingsOperationsView(model: operations)
+                    SettingsOperationsView(bridge: operations)
                 }
 
                 Section(L10n.settingsLogs.key) {

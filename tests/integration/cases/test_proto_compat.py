@@ -50,14 +50,16 @@ def test_schema_compatibility_baseline():
 def test_write_cannot_bless_a_breaking_change(tmp_path):
     (tmp_path / "proto/v1/compat").mkdir(parents=True)
     (tmp_path / "tests/fixtures/proto").mkdir(parents=True)
-    shutil.copy(PROTO, tmp_path / "proto/v1/whalerein.proto")
+    for proto_file in (ROOT / "proto/v1").glob("*.proto"):
+        shutil.copy(proto_file, tmp_path / "proto/v1" / proto_file.name)
     shutil.copy(BASELINE, tmp_path / "proto/v1/compat/baseline.json")
     shutil.copy(ROOT / "tests/fixtures/proto/fields.json", tmp_path / "tests/fixtures/proto/fields.json")
 
-    schema = (tmp_path / "proto/v1/whalerein.proto").read_text(encoding="utf-8")
+    session_proto = tmp_path / "proto/v1/session.proto"
+    schema = session_proto.read_text(encoding="utf-8")
     breaking = schema.replace("  bool running = 6;\n", "", 1)
     assert breaking != schema
-    (tmp_path / "proto/v1/whalerein.proto").write_text(breaking, encoding="utf-8")
+    session_proto.write_text(breaking, encoding="utf-8")
 
     write = run([sys.executable, str(DRIVER), "--root", str(tmp_path), "--write"])
     assert write.returncode != 0
@@ -91,14 +93,20 @@ def test_write_cannot_bless_a_breaking_change(tmp_path):
 def test_write_accepts_an_additive_field(tmp_path):
     (tmp_path / "proto/v1/compat").mkdir(parents=True)
     (tmp_path / "tests/fixtures/proto").mkdir(parents=True)
-    shutil.copy(PROTO, tmp_path / "proto/v1/whalerein.proto")
+    for proto_file in (ROOT / "proto/v1").glob("*.proto"):
+        shutil.copy(proto_file, tmp_path / "proto/v1" / proto_file.name)
     shutil.copy(BASELINE, tmp_path / "proto/v1/compat/baseline.json")
     shutil.copy(ROOT / "tests/fixtures/proto/fields.json", tmp_path / "tests/fixtures/proto/fields.json")
 
-    schema = (tmp_path / "proto/v1/whalerein.proto").read_text(encoding="utf-8")
-    additive = schema.replace("message ListSessions {}\n", "message ListSessions { string future_label = 99; }\n", 1)
+    session_proto = tmp_path / "proto/v1/session.proto"
+    schema = session_proto.read_text(encoding="utf-8")
+    additive = schema.replace(
+        "message ListSessions {\n",
+        "message ListSessions {\n  string future_label = 99;\n",
+        1,
+    )
     assert additive != schema
-    (tmp_path / "proto/v1/whalerein.proto").write_text(additive, encoding="utf-8")
+    session_proto.write_text(additive, encoding="utf-8")
 
     write = run([sys.executable, str(DRIVER), "--root", str(tmp_path), "--write"])
     assert write.returncode == 0, write.stderr[-2000:]
@@ -157,7 +165,7 @@ def test_error_code_golden_table():
     assert table["schema"] == "whalerein/error-codes/v1"
     documented = _wire_error_table()
     names = [entry["name"] for entry in table["codes"]]
-    assert len(names) == 27 and len(set(names)) == 27
+    assert len(names) == 30 and len(set(names)) == 30
     assert set(documented) == set(names)
     for entry in table["codes"]:
         assert documented[entry["name"]] == (entry["exitCode"], entry["action"])

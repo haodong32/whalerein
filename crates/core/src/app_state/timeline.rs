@@ -1,0 +1,634 @@
+//! Timeline and preview merge policies.
+//!
+//! The client keeps one ordered timeline built from three sources: committed
+//! history pages, committed live messages and optimistic local submissions. The
+//! merge rules are pure so every transition is unit-testable without a Host.
+
+use crate::conversation::{
+    AttemptOutcome, AttemptRef, ConversationMessage, MessageRole, ViewUpdate,
+};
+
+use crate::app_state::policy::{committed_block_payload, tool_state};
+use crate::app_state::snapshot::{
+    BlockPayload, ItemRole, ItemState, LivePreview, PreviewBlock, PreviewKind, TimelineBlock,
+    TimelineItem, ToolView,
+};
+
+/// Map one committed Core message into the display timeline item.
+pub(crate) fn item_from_message(
+    message: &ConversationMessage,
+    attempt: Option<&AttemptRef>,
+) -> TimelineItem {
+    let role = match message.role {
+        MessageRole::User => ItemRole::User,
+        MessageRole::Assistant => ItemRole::Assistant,
+        MessageRole::Tool => ItemRole::Tool,
+        MessageRole::Notice => ItemRole::Notice,
+        _ => ItemRole::System,
+    };
+    let blocks: Vec<TimelineBlock> = message
+        .blocks
+        .iter()
+        .filter_map(|block| {
+            let payload = committed_block_payload(block.content.as_ref())?;
+            Some(TimelineBlock {
+                block_id: block.block_id.clone(),
+                streaming: false,
+                payload,
+            })
+        })
+        .collect();
+    TimelineItem {
+        item_id: message.message_id.clone(),
+        role,
+        state: ItemState::Committed,
+        blocks,
+        authored_at_unix_ms: message.authored_at_unix_ms,
+        attempt_id: attempt.map(|attempt| attempt.attempt_id.clone()),
+        client_id: None,
+    }
+}
+
+/// Build the optimistic user item shown before the Host confirms it.
+pub(crate) fn optimistic_user_item(
+    client_id: &str,
+    text: &str,
+    authored_at_unix_ms: i64,
+) -> TimelineItem {
+    TimelineItem {
+        item_id: client_id.to_owned(),
+        role: ItemRole::User,
+        state: ItemState::Pending,
+        blocks: vec![TimelineBlock {
+            block_id: format!("{client_id}:text"),
+            streaming: false,
+            payload: BlockPayload::Text {
+                text: text.to_owned(),
+            },
+        }],
+        authored_at_unix_ms,
+        attempt_id: None,
+        client_id: Some(client_id.to_owned()),
+    }
+}
+
+/// Text of the first text block, used only for optimistic reconciliation.
+pub(crate) fn text_of(item: &TimelineItem) -> Option<&str> {
+    item.blocks.iter().find_map(|block| match &block.payload {
+        BlockPayload::Text { text } => Some(text.as_str()),
+        _ => None,
+    })
+}
+
+pub(crate) fn is_optimistic(item: &TimelineItem) -> bool {
+    item.client_id.is_some() && !matches!(item.state, ItemState::Committed)
+}
+
+/// Merge committed messages while keeping optimistic submissions at the end.
+fn resort(items: &mut [TimelineItem]) {
+    // Stable sort keeps optimistic submissions in arrival order while
+    // committed items follow their authoritative timestamp.
+    items.sort_by_key(|item| (is_optimistic(item), item.authored_at_unix_ms));
+}
+
+/// Insert a committed item, deduplicating by message id.
+///
+/// Returns `true` when the item was newly inserted, `false` when an existing
+/// item was replaced in place.
+pub(crate) fn insert_committed(items: &mut Vec<TimelineItem>, item: TimelineItem) -> bool {
+    if let Some(existing) = items.iter_mut().find(|entry| entry.item_id == item.item_id) {
+        *existing = TimelineItem {
+            client_id: existing.client_id.clone().filter(|id| item.item_id != *id),
+            ..item
+        };
+        return false;
+    }
+    items.push(item);
+    resort(items);
+    true
+}
+
+/// Replace one optimistic item with the committed message that proves it.
+///
+/// Matching order: the committed `delivery_id` equals the optimistic client id,
+/// then the first optimistic user item with identical text. Returns the
+/// reconciled client id.
+pub(crate) fn reconcile_optimistic(
+    items: &mut [TimelineItem],
+    committed: TimelineItem,
+    delivery_id: Option<&str>,
+) -> Option<String> {
+    let by_id = delivery_id.and_then(|delivery_id| {
+        items
+            .iter()
+            .position(|item| is_optimistic(item) && item.client_id.as_deref() == Some(delivery_id))
+    });
+    let position = by_id.or_else(|| {
+        text_of(&committed).and_then(|text| {
+            items.iter().position(|item| {
+                is_optimistic(item) && item.role == ItemRole::User && text_of(item) == Some(text)
+            })
+        })
+    })?;
+    let client_id = items[position].client_id.clone();
+    let mut replacement = committed;
+    replacement.client_id = None;
+    items[position] = replacement;
+    Some(client_id.unwrap_or_default())
+}
+
+/// Replace the committed range with a fresh history page.
+///
+/// Committed live items newer than the page survive: a page is a bounded
+/// window, not an instruction to forget messages received after its cut.
+pub(crate) fn replace_history(items: &mut Vec<TimelineItem>, incoming: Vec<TimelineItem>) {
+    let cutoff = incoming
+        .iter()
+        .map(|item| item.authored_at_unix_ms)
+        .max()
+        .unwrap_or(i64::MIN);
+    let incoming_ids: Vec<&str> = incoming.iter().map(|item| item.item_id.as_str()).collect();
+    let newer: Vec<TimelineItem> = items
+        .iter()
+        .filter(|item| {
+            !is_optimistic(item)
+                && item.authored_at_unix_ms > cutoff
+                && !incoming_ids.contains(&item.item_id.as_str())
+        })
+        .cloned()
+        .collect();
+    let optimistic: Vec<TimelineItem> = items.drain(..).filter(is_optimistic).collect();
+    items.extend(incoming);
+    items.extend(newer);
+    items.extend(optimistic);
+    resort(items);
+}
+
+/// Prepend older history messages, skipping identities already present.
+pub(crate) fn prepend_history(items: &mut Vec<TimelineItem>, incoming: Vec<TimelineItem>) {
+    let mut older: Vec<TimelineItem> = incoming
+        .into_iter()
+        .filter(|item| !items.iter().any(|entry| entry.item_id == item.item_id))
+        .collect();
+    older.append(items);
+    *items = older;
+    resort(items);
+}
+
+/// Apply one preview frame to the live preview.
+///
+/// Returns `true` when the preview changed. A frame for a new attempt resets
+/// the preview; an empty frame for the current attempt is a no-op.
+pub(crate) fn apply_preview(preview: &mut LivePreview, update: &ViewUpdate) -> bool {
+    match update {
+        ViewUpdate::Preview {
+            attempt,
+            block_id,
+            kind,
+            text,
+            replace,
+            incomplete,
+        } => {
+            if preview.attempt_id.as_deref() != Some(attempt.attempt_id.as_str()) {
+                preview.attempt_id = Some(attempt.attempt_id.clone());
+                preview.blocks.clear();
+                preview.tools.clear();
+                preview.incomplete = false;
+            }
+            let kind = match kind {
+                crate::conversation::BlockKind::Reasoning => PreviewKind::Reasoning,
+                _ => PreviewKind::Text,
+            };
+            if let Some(block) = preview
+                .blocks
+                .iter_mut()
+                .find(|block| block.block_id == *block_id && block.kind == kind)
+            {
+                if *replace {
+                    block.text = text.clone();
+                } else {
+                    block.text.push_str(text);
+                }
+                block.incomplete = *incomplete;
+            } else {
+                preview.blocks.push(PreviewBlock {
+                    block_id: block_id.clone(),
+                    kind,
+                    text: text.clone(),
+                    incomplete: *incomplete,
+                });
+            }
+            preview.incomplete |= *incomplete;
+            true
+        }
+        ViewUpdate::ToolActivity(activity) => {
+            let view = ToolView {
+                call_id: activity.id.call_id.clone(),
+                name: activity.name.clone(),
+                summary: activity.summary.clone(),
+                state: tool_state(activity),
+                progress: activity.progress.clone(),
+                failure_code: activity.failure_code.clone(),
+            };
+            match preview
+                .tools
+                .iter_mut()
+                .find(|tool| tool.call_id == view.call_id)
+            {
+                Some(existing) => *existing = view,
+                None => preview.tools.push(view),
+            }
+            true
+        }
+        ViewUpdate::Message { origin, .. } => {
+            if origin.as_ref().is_none_or(|origin| {
+                preview.attempt_id.as_deref() == Some(origin.attempt_id.as_str())
+            }) {
+                preview.blocks.clear();
+                preview.tools.clear();
+                preview.incomplete = false;
+            }
+            true
+        }
+        ViewUpdate::AttemptEnded { attempt, outcome } => {
+            if preview.attempt_id.as_deref() != Some(attempt.attempt_id.as_str()) {
+                return false;
+            }
+            if *outcome == AttemptOutcome::Committed {
+                preview.blocks.clear();
+                preview.tools.clear();
+            } else {
+                for block in &mut preview.blocks {
+                    block.incomplete = true;
+                }
+                preview.incomplete = true;
+            }
+            true
+        }
+        ViewUpdate::Reset => {
+            let changed = !preview.is_empty();
+            preview.blocks.clear();
+            preview.tools.clear();
+            preview.attempt_id = None;
+            preview.incomplete = false;
+            changed
+        }
+        ViewUpdate::State(_) => false,
+    }
+}
+
+/// One preview block streamed by a delta, resolved from its raw kind.
+pub(crate) fn preview_kind(kind: crate::conversation::BlockKind) -> PreviewKind {
+    match kind {
+        crate::conversation::BlockKind::Reasoning => PreviewKind::Reasoning,
+        _ => PreviewKind::Text,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::app_state::snapshot::{ItemRole, ItemState, PreviewKind, ToolRunState};
+    use crate::conversation::{content_block, ContentBlock, MessageRole};
+
+    fn message(id: &str, text: &str, at: i64) -> ConversationMessage {
+        ConversationMessage {
+            message_id: id.into(),
+            role: MessageRole::Assistant,
+            blocks: vec![ContentBlock {
+                block_id: format!("{id}:b"),
+                content: Some(content_block::Content::Text(content_block::TextContent {
+                    text: text.into(),
+                })),
+            }],
+            authored_at_unix_ms: at,
+            delivery_id: None,
+        }
+    }
+
+    fn committed(id: &str, text: &str, at: i64) -> TimelineItem {
+        item_from_message(&message(id, text, at), None)
+    }
+
+    fn attempt(id: &str) -> AttemptRef {
+        AttemptRef {
+            live_epoch: "epoch".into(),
+            attempt_id: id.into(),
+        }
+    }
+
+    fn preview_frame(id: &str, block: &str, text: &str, replace: bool) -> ViewUpdate {
+        ViewUpdate::Preview {
+            attempt: attempt(id),
+            block_id: block.into(),
+            kind: crate::conversation::BlockKind::Text,
+            text: text.into(),
+            replace,
+            incomplete: false,
+        }
+    }
+
+    #[test]
+    fn committed_items_are_inserted_in_authoritative_order() {
+        let mut items = vec![committed("b", "second", 20)];
+        assert!(insert_committed(&mut items, committed("a", "first", 10)));
+        assert_eq!(
+            items
+                .iter()
+                .map(|item| item.item_id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["a", "b"]
+        );
+        let mut refreshed = committed("b", "updated", 20);
+        refreshed.blocks.push(TimelineBlock {
+            block_id: "extra".into(),
+            streaming: false,
+            payload: BlockPayload::Text {
+                text: "more".into(),
+            },
+        });
+        assert!(!insert_committed(&mut items, refreshed));
+        assert_eq!(items[1].blocks.len(), 2);
+    }
+
+    #[test]
+    fn optimistic_items_stay_after_committed_ones() {
+        let mut items = vec![optimistic_user_item("local-1", "hello", 1)];
+        insert_committed(&mut items, committed("a", "older", 100));
+        assert_eq!(items[0].item_id, "a");
+        assert_eq!(items[1].item_id, "local-1");
+        assert_eq!(items[1].state, ItemState::Pending);
+    }
+
+    #[test]
+    fn optimistic_items_reconcile_by_delivery_id_then_text() {
+        let mut items = vec![
+            optimistic_user_item("local-1", "first", 1),
+            optimistic_user_item("local-2", "second", 2),
+        ];
+        let matched = reconcile_optimistic(&mut items, committed("m2", "second", 10), None);
+        assert_eq!(matched.as_deref(), Some("local-2"));
+        assert_eq!(items[1].item_id, "m2");
+        assert_eq!(items[1].state, ItemState::Committed);
+        assert_eq!(items[1].client_id, None);
+
+        let mut items = vec![optimistic_user_item("local-1", "first", 1)];
+        let matched = reconcile_optimistic(&mut items, committed("m1", "first", 20), Some("other"));
+        assert_eq!(matched.as_deref(), Some("local-1"));
+
+        let mut items = vec![optimistic_user_item("local-9", "first", 1)];
+        let matched =
+            reconcile_optimistic(&mut items, committed("m1", "first", 20), Some("local-9"));
+        assert_eq!(matched.as_deref(), Some("local-9"));
+        assert_eq!(items[0].item_id, "m1");
+    }
+
+    #[test]
+    fn reconciliation_without_a_match_leaves_optimistic_items_alone() {
+        let mut items = vec![optimistic_user_item("local-1", "first", 1)];
+        assert_eq!(
+            reconcile_optimistic(&mut items, committed("m1", "other", 20), None),
+            None
+        );
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0].item_id, "local-1");
+    }
+
+    #[test]
+    fn history_replacement_keeps_newer_live_items_and_optimistic_submissions() {
+        let mut items = vec![
+            committed("old", "old", 10),
+            committed("live", "live", 50),
+            optimistic_user_item("local-1", "pending", 60),
+        ];
+        replace_history(
+            &mut items,
+            vec![committed("h1", "h1", 20), committed("h2", "h2", 30)],
+        );
+        assert_eq!(
+            items
+                .iter()
+                .map(|item| item.item_id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["h1", "h2", "live", "local-1"]
+        );
+    }
+
+    #[test]
+    fn newer_pages_prepend_without_duplicating() {
+        let mut items = vec![committed("h2", "h2", 20)];
+        prepend_history(
+            &mut items,
+            vec![committed("h1", "h1", 10), committed("h2", "h2", 20)],
+        );
+        assert_eq!(
+            items
+                .iter()
+                .map(|item| item.item_id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["h1", "h2"]
+        );
+    }
+
+    #[test]
+    fn preview_accumulates_appends_and_replaces() {
+        let mut preview = LivePreview::default();
+        assert!(apply_preview(
+            &mut preview,
+            &preview_frame("a1", "b1", "Hel", false)
+        ));
+        assert!(apply_preview(
+            &mut preview,
+            &preview_frame("a1", "b1", "lo", false)
+        ));
+        assert_eq!(preview.blocks[0].text, "Hello");
+        assert_eq!(preview.blocks[0].kind, PreviewKind::Text);
+        assert!(apply_preview(
+            &mut preview,
+            &preview_frame("a1", "b1", "Hello!", true)
+        ));
+        assert_eq!(preview.blocks[0].text, "Hello!");
+        assert_eq!(preview.attempt_id.as_deref(), Some("a1"));
+    }
+
+    #[test]
+    fn a_new_attempt_resets_the_preview() {
+        let mut preview = LivePreview::default();
+        apply_preview(&mut preview, &preview_frame("a1", "b1", "first", false));
+        apply_preview(&mut preview, &preview_frame("a2", "b2", "second", false));
+        assert_eq!(preview.attempt_id.as_deref(), Some("a2"));
+        assert_eq!(preview.blocks.len(), 1);
+        assert_eq!(preview.blocks[0].block_id, "b2");
+    }
+
+    #[test]
+    fn reasoning_and_text_blocks_stay_distinct() {
+        let mut preview = LivePreview::default();
+        apply_preview(
+            &mut preview,
+            &ViewUpdate::Preview {
+                attempt: attempt("a1"),
+                block_id: "r1".into(),
+                kind: crate::conversation::BlockKind::Reasoning,
+                text: "think".into(),
+                replace: false,
+                incomplete: false,
+            },
+        );
+        apply_preview(&mut preview, &preview_frame("a1", "t1", "answer", false));
+        assert_eq!(preview.blocks.len(), 2);
+        assert_eq!(preview.blocks[0].kind, PreviewKind::Reasoning);
+        assert_eq!(preview.blocks[1].kind, PreviewKind::Text);
+    }
+
+    #[test]
+    fn attempt_end_clears_or_marks_the_preview() {
+        let mut preview = LivePreview::default();
+        apply_preview(&mut preview, &preview_frame("a1", "b1", "partial", false));
+        apply_preview(
+            &mut preview,
+            &ViewUpdate::AttemptEnded {
+                attempt: attempt("a1"),
+                outcome: AttemptOutcome::Abandoned,
+            },
+        );
+        assert_eq!(preview.blocks.len(), 1);
+        assert!(preview.blocks[0].incomplete);
+        assert!(preview.incomplete);
+        apply_preview(
+            &mut preview,
+            &ViewUpdate::AttemptEnded {
+                attempt: attempt("a1"),
+                outcome: AttemptOutcome::Committed,
+            },
+        );
+        assert!(preview.blocks.is_empty());
+    }
+
+    #[test]
+    fn attempt_end_for_another_attempt_is_ignored() {
+        let mut preview = LivePreview::default();
+        apply_preview(&mut preview, &preview_frame("a1", "b1", "partial", false));
+        assert!(!apply_preview(
+            &mut preview,
+            &ViewUpdate::AttemptEnded {
+                attempt: attempt("other"),
+                outcome: AttemptOutcome::Committed,
+            }
+        ));
+        assert_eq!(preview.blocks.len(), 1);
+    }
+
+    #[test]
+    fn committed_message_and_reset_clear_the_preview() {
+        let mut preview = LivePreview::default();
+        apply_preview(&mut preview, &preview_frame("a1", "b1", "partial", false));
+        apply_preview(
+            &mut preview,
+            &ViewUpdate::Message {
+                message: message("m1", "final", 10),
+                origin: Some(attempt("a1")),
+                preview_prefix: None,
+            },
+        );
+        assert!(preview.blocks.is_empty());
+
+        let mut preview = LivePreview::default();
+        apply_preview(&mut preview, &preview_frame("a1", "b1", "partial", false));
+        assert!(apply_preview(&mut preview, &ViewUpdate::Reset));
+        assert!(preview.is_empty());
+        assert!(!apply_preview(&mut preview, &ViewUpdate::Reset));
+    }
+
+    #[test]
+    fn tool_activity_updates_merge_by_call_id() {
+        use crate::conversation::{ToolActivity, ToolActivityId, ToolStage, ToolState};
+        let mut preview = LivePreview::default();
+        let activity = |state: ToolState| ToolActivity {
+            id: ToolActivityId {
+                call_id: "call-1".into(),
+            },
+            name: "read".into(),
+            summary: Some("file".into()),
+            order: 1,
+            state,
+            stages: vec![ToolStage::Execution],
+            progress: None,
+            failure_code: None,
+            result: vec![],
+            outcome: crate::conversation::ToolOutcome::Unspecified,
+            attempt: None,
+            call_missing: false,
+        };
+        apply_preview(
+            &mut preview,
+            &ViewUpdate::ToolActivity(activity(ToolState::Running)),
+        );
+        apply_preview(
+            &mut preview,
+            &ViewUpdate::ToolActivity(activity(ToolState::Succeeded)),
+        );
+        assert_eq!(preview.tools.len(), 1);
+        assert_eq!(preview.tools[0].state, ToolRunState::Succeeded);
+    }
+
+    #[test]
+    fn message_conversion_keeps_roles_blocks_and_attempt_identity() {
+        let mut message = message("m1", "hello", 42);
+        message.role = MessageRole::User;
+        let item = item_from_message(&message, Some(&attempt("a1")));
+        assert_eq!(item.role, ItemRole::User);
+        assert_eq!(item.state, ItemState::Committed);
+        assert_eq!(item.authored_at_unix_ms, 42);
+        assert_eq!(item.attempt_id.as_deref(), Some("a1"));
+        assert_eq!(
+            preview_kind(crate::conversation::BlockKind::Reasoning),
+            PreviewKind::Reasoning
+        );
+    }
+
+    #[test]
+    fn notice_and_attachment_blocks_project_without_transport_types() {
+        use crate::conversation::{NoticeCategory, NoticeState};
+        let notice = ConversationMessage {
+            message_id: "n1".into(),
+            role: MessageRole::Notice,
+            blocks: vec![
+                ContentBlock {
+                    block_id: "b1".into(),
+                    content: Some(content_block::Content::Notice(
+                        content_block::NoticeContent {
+                            category: NoticeCategory::Retry,
+                            state: NoticeState::Completed,
+                            summary: Some("retried".into()),
+                        },
+                    )),
+                },
+                ContentBlock {
+                    block_id: "b2".into(),
+                    content: Some(content_block::Content::Attachment(
+                        content_block::AttachmentContent {
+                            media_type: "image/png".into(),
+                            name: "image.png".into(),
+                            size: 12,
+                            available: true,
+                            attachment_ref: "ref".into(),
+                        },
+                    )),
+                },
+            ],
+            authored_at_unix_ms: 1,
+            delivery_id: None,
+        };
+        let item = item_from_message(&notice, None);
+        assert_eq!(item.role, ItemRole::Notice);
+        assert!(matches!(
+            item.blocks[0].payload,
+            BlockPayload::Notice { ref summary, .. } if summary.as_deref() == Some("retried")
+        ));
+        assert!(matches!(
+            item.blocks[1].payload,
+            BlockPayload::Attachment { ref name, size: 12, .. } if name == "image.png"
+        ));
+    }
+}

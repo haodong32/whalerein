@@ -1,0 +1,242 @@
+//! User intents dispatched to the controller.
+//!
+//! One action describes what the user asked for, never how to do it. The
+//! controller resolves scope, validates policy, calls the backend and applies
+//! the resulting state transition.
+
+use serde::{Deserialize, Serialize};
+
+use crate::app_state::snapshot::{
+    AppDeliveryChoice, AppExportOutcome, AppMessageReference, QuestionAnswerInput, QueueItemAction,
+    SessionCreateRequest, SessionRef,
+};
+
+/// One cross-platform user intent.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+#[cfg_attr(feature = "ffi", derive(uniffi::Enum))]
+pub enum AppAction {
+    /// Reload Hosts, auth and recovery signals.
+    RefreshShell,
+    /// Connect one Host and refresh the shell.
+    ConnectHost { host_id: String },
+    /// Disconnect one Host.
+    DisconnectHost { host_id: String },
+    /// Select the active Host.
+    SetActiveHost { host_id: Option<String> },
+    /// Persist one authorized Host as this instance's default.
+    SelectDefaultHost { host_id: String },
+    /// Start the app-level Host connection probe.
+    StartHostMonitor { host_ids: Vec<String> },
+    /// Stop the Host connection probe and close those connections.
+    StopHostMonitor,
+    /// Forget the local device identity and pairing material.
+    ForgetDevice,
+    /// Forget the local identity while leaving remote grants intact.
+    ForgetLocalDevice,
+    /// Revoke this device's grants while keeping the profile identity.
+    RevokeDevice,
+    /// Revoke this device's grant for exactly one Cloud Host.
+    RevokeCloudHost { host_id: String },
+
+    /// Start a Standalone pairing from one invitation URI.
+    ///
+    /// The action returns once the attempt is running; the confirmed Host
+    /// prompt arrives in the shell projection.
+    PairingStart { invitation: String },
+    /// Answer the pending pairing prompt.
+    ///
+    /// `expected_fingerprint` is checked by Core against the confirmed Host
+    /// fingerprint; a mismatch aborts the attempt without sending the final
+    /// pairing step.
+    PairingDecide {
+        approved: bool,
+        expected_fingerprint: Option<String>,
+    },
+    /// Reject the pending prompt and abort the attempt.
+    PairingCancel,
+
+    /// Begin the native iOS Cloud sign-in for one environment.
+    CloudAuthStart { environment: String },
+    /// Begin the native Android Cloud sign-in for one environment.
+    CloudAuthStartAndroid { environment: String },
+    /// Recover a lost Cloud exchange from the pending attempt.
+    CloudAuthRecover,
+    /// Complete the pending Cloud attempt from its callback URL.
+    CloudAuthComplete { callback_url: String },
+    /// Drop the pending Cloud attempt.
+    CloudAuthCancel,
+    /// Verify the retained Cloud session against Cloud.
+    RefreshCloudAccount,
+    /// End this Cloud app session.
+    CloudSignOut,
+    /// List the account's Cloud app sessions.
+    CloudAccountSessions,
+    /// Revoke one account app session.
+    CloudRevokeSession { session_id: String },
+    /// Revoke every account app session.
+    CloudRevokeAllSessions,
+    /// Read the account's Cloud computer directory.
+    CloudDirectory,
+    /// Connect one explicitly selected eligible Cloud computer.
+    ConnectCloud { host_id: String },
+
+    /// Reload one Host's session inventory.
+    LoadSessions { host_id: String },
+    /// Filter the switcher rows.
+    SearchSessions { query: String },
+    /// Show or hide archived sessions.
+    SetShowsArchived { shows_archived: bool },
+
+    /// Open one conversation and start its observation.
+    OpenConversation { session: SessionRef },
+    /// Close the open conversation and stop its observation.
+    CloseConversation,
+    /// Load one older committed history page.
+    LoadOlderHistory,
+    /// Replace the visible window with the Host-scoped cached transcript.
+    LoadCachedHistory,
+    /// Wait until the session is idle, needs input or the timeout elapses.
+    WaitForQuiescence { timeout_ms: u64 },
+    /// Cancel the active quiescence wait without touching Agent work.
+    CancelWait,
+    /// Change the composer delivery mode.
+    SetDelivery { delivery: AppDeliveryChoice },
+    /// Load the persisted composer draft for one session.
+    LoadDraft { session: SessionRef },
+    /// Persist the composer draft for one session. Empty text clears it.
+    SaveDraft { session: SessionRef, text: String },
+    /// Clear the persisted composer draft for one session.
+    ClearDraft { session: SessionRef },
+    /// Send text through the composer.
+    SendMessage {
+        text: String,
+        delivery: AppDeliveryChoice,
+    },
+    /// Interrupt the running turn.
+    Interrupt,
+    /// Re-read the current command receipt after an uncertain send.
+    RefreshCommand,
+    /// Recover an ambiguous send by its original operation identity.
+    RecoverSend,
+    /// Retry only the exact reply-content read for a settled send.
+    RetryContentRead,
+    /// Recover one retained send under its original identity.
+    ///
+    /// Used by Settings and recovery paths that cannot rely on an open
+    /// conversation. `follow` reads the proof-backed reply and its exact
+    /// content; without it only the status lookup runs.
+    RecoverRetainedSend { operation_id: String, follow: bool },
+    /// Read one exact committed message by its scoped reference.
+    ReadHistoryMessage { reference: AppMessageReference },
+    /// Reload the source queue.
+    RefreshQueue,
+    /// Apply one queue item action.
+    QueueAction {
+        item_id: String,
+        action: QueueItemAction,
+        text: Option<String>,
+    },
+    /// Allow one pending approval.
+    Approve { approval_id: String },
+    /// Reject one pending approval.
+    Reject { approval_id: String },
+    /// Answer one question batch.
+    AnswerQuestions {
+        batch_id: String,
+        answers: Vec<QuestionAnswerInput>,
+    },
+
+    /// Load the model catalog and session model for the open conversation.
+    LoadModelCatalog,
+    /// Read one Host-qualified session summary for management.
+    LoadSessionDetails { session: SessionRef },
+    /// List every visible Agent for one Host.
+    LoadSessionAgents { host_id: String },
+    /// List the Agents eligible for session creation on one Host.
+    LoadSessionCreateAgents { host_id: String },
+    /// Probe whether one Host advertises native session creation.
+    LoadSessionCreateSupport { host_id: String },
+    /// Read the model catalog for one Host (not a session).
+    LoadHostModelCatalog {
+        host_id: String,
+        instance_id: Option<String>,
+    },
+    /// Read the model catalog for the Agent that owns one session.
+    LoadSessionModelCatalog { session: SessionRef },
+    /// Read the passive session model for one session.
+    LoadSessionModel { session: SessionRef },
+    /// Re-read the passive session model observation.
+    ReadSessionModel,
+    /// Select a model for the open conversation.
+    SelectModel {
+        provider: String,
+        model: String,
+        effort: Option<String>,
+    },
+    /// Select a model for one explicit session without opening it.
+    SelectModelAt {
+        session: SessionRef,
+        provider: String,
+        model: String,
+        effort: Option<String>,
+    },
+    /// Clear a stale catalog marker.
+    ClearStaleCatalog,
+    /// Create a session on one Host.
+    CreateSession {
+        host_id: String,
+        request: SessionCreateRequest,
+    },
+    /// Fork the open conversation.
+    ForkSession,
+    /// Fork one explicit session without changing the open conversation.
+    ForkSessionAt { session: SessionRef },
+
+    /// Read display metadata for one committed attachment occurrence.
+    DescribeAttachment {
+        session: SessionRef,
+        attachment_ref: String,
+    },
+    /// Start one verified attachment download into an app-owned directory.
+    BeginAttachmentDownload {
+        session: SessionRef,
+        attachment_ref: String,
+        destination: String,
+        file_name: Option<String>,
+        overwrite: bool,
+        media_type: String,
+        name: String,
+    },
+    /// Wait for one transfer to reach its terminal state.
+    ///
+    /// A timeout leaves the transfer in its current state; callers keep
+    /// rendering progress from the attachment snapshot.
+    AttachmentTransfer {
+        attachment_ref: String,
+        timeout_ms: u64,
+    },
+    /// Cancel one in-flight attachment download.
+    CancelAttachment { attachment_ref: String },
+    /// Record the platform share-sheet outcome.
+    RecordAttachmentExport {
+        attachment_ref: String,
+        outcome: AppExportOutcome,
+    },
+
+    /// List retained sends and pending control/pairing operations.
+    LoadRetainedOperations,
+    /// Recover one pending control or Standalone pairing operation.
+    RecoverPendingCommand { operation_id: String },
+
+    /// Read the retained redacted diagnostics capture without replacing it.
+    LoadDiagnostics,
+    /// Capture a fresh redacted diagnostics document.
+    RefreshDiagnostics,
+    /// Clear Core's bounded diagnostic journal for this instance.
+    ClearDiagnostics,
+    /// Export the captured diagnostics document.
+    ExportDiagnostics { path: String },
+    /// Probe the local transcript cache for cold-launch evidence.
+    LoadCachedMessageCount { session: SessionRef },
+}

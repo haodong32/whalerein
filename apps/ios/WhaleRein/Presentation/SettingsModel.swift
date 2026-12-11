@@ -4,6 +4,66 @@
 import Foundation
 import Observation
 
+// Settings is platform UI state: version facts, one destructive-action phase and
+// an on-demand log export. The transitions live with the model; no cross-platform
+// policy is re-derived here.
+
+/// A destructive device action. Both clear local pairing state when they
+/// succeed; they differ in what Core is asked to do.
+enum SettingsAction: Equatable, Sendable {
+    case forgetDevice
+    case revokeDevice
+}
+
+/// Where the user is in a destructive action.
+enum SettingsPhase: Equatable, Sendable {
+    case idle
+    /// The confirmation dialog is open for this action.
+    case confirming(SettingsAction)
+    /// The service call is running for this action.
+    case performing(SettingsAction)
+    /// The action succeeded; the screen is about to leave the paired root.
+    case finished(SettingsAction)
+}
+
+/// On-demand log export. Export writes a bounded redacted snapshot to an
+/// app-private staging file and then offers the system share sheet.
+enum LogExportPhase: Equatable, Sendable {
+    case idle
+    case preparing
+    case ready(URL)
+    case failed
+
+    var fileURL: URL? {
+        if case .ready(let url) = self { return url }
+        return nil
+    }
+}
+
+struct SettingsState: Equatable, Sendable {
+    var phase: SettingsPhase = .idle
+    /// Localized status line after a successful action.
+    var statusKey: L10nKey?
+    var errorCode: AppErrorCode?
+    var logExport: LogExportPhase = .idle
+
+    var isBusy: Bool {
+        if case .performing = phase { return true }
+        return false
+    }
+
+    /// The action the confirmation dialog is currently asking about.
+    var pendingConfirmation: SettingsAction? {
+        if case .confirming(let action) = phase { return action }
+        return nil
+    }
+
+    var errorKey: L10nKey? {
+        errorCode.map { L10nKey.errorKey(for: $0) }
+    }
+}
+
+
 @MainActor
 @Observable
 final class SettingsModel {
@@ -12,8 +72,6 @@ final class SettingsModel {
         case revoke
     }
 
-    /// One business state for the screen. The legacy property names below are
-    /// read-only projections kept while the view migrates to `state`.
     private(set) var state = SettingsState()
 
     var isBusy: Bool { state.isBusy }
@@ -25,13 +83,14 @@ final class SettingsModel {
     let isFixtureBacked: Bool
     let dataPath: String
 
-    private let service: any SessionService
+    private let bridge: AppStateBridge?
     private let preferences: PreferencesStore
     private let appLog: AppLog
     var onDeviceReset: () -> Void
 
     init(
-        service: any SessionService,
+        bridge: AppStateBridge?,
+        appVersion: String,
         preferences: PreferencesStore,
         dataDirectory: URL,
         isStaging: Bool,
@@ -39,35 +98,38 @@ final class SettingsModel {
         onDeviceReset: @escaping () -> Void,
         appLog: AppLog = AppLog.shared
     ) {
-        self.service = service
+        self.bridge = bridge
         self.preferences = preferences
         self.appLog = appLog
         self.dataPath = dataDirectory.path
         self.isStaging = isStaging
         self.isFixtureBacked = isFixtureBacked
         self.onDeviceReset = onDeviceReset
-        coreRevision = service.coreRevision
-        appVersion = service.appVersion
+        coreRevision = bridge?.coreRevision ?? "unknown"
+        self.appVersion = appVersion
     }
 
     /// Opens the confirmation dialog for `action`.
     func requestConfirmation(_ action: SettingsAction) {
-        state = SettingsReduce.reduce(state, .confirmationRequested(action))
+        guard !state.isBusy else { return }
+        state.phase = .confirming(action)
+        state.errorCode = nil
     }
 
     func cancelConfirmation() {
-        state = SettingsReduce.reduce(state, .confirmationCancelled)
+        guard case .confirming = state.phase else { return }
+        state.phase = .idle
     }
 
     /// Prepares the redacted log snapshot on demand. Nothing leaves the device
     /// until the user picks a share destination.
     func prepareLogExport() async {
         guard state.logExport != .preparing else { return }
-        state = SettingsReduce.reduce(state, .logExportStarted)
+        state.logExport = .preparing
         if let url = try? await appLog.exportSnapshot() {
-            state = SettingsReduce.reduce(state, .logExportReady(url))
+            state.logExport = .ready(url)
         } else {
-            state = SettingsReduce.reduce(state, .logExportFailed)
+            state.logExport = .failed
         }
     }
 
@@ -76,15 +138,17 @@ final class SettingsModel {
     }
 
     func perform(_ action: SettingsAction) async {
-        guard !isBusy else { return }
-        state = SettingsReduce.reduce(state, .confirmationRequested(action))
-        state = SettingsReduce.reduce(state, .performStarted(action))
+        guard !state.isBusy else { return }
+        state.phase = .performing(action)
+        state.statusKey = nil
+        state.errorCode = nil
         do {
+            guard let bridge else { throw SessionServiceError(.integrationUnavailable) }
             switch action {
             case .forgetDevice:
-                try await service.forgetDevice()
+                try await bridge.forgetDevice()
             case .revokeDevice:
-                try await service.revoke()
+                try await bridge.revokeDevice()
             }
             preferences.update {
                 $0.paired = false
@@ -92,11 +156,13 @@ final class SettingsModel {
                 $0.lastSessionId = nil
                 $0.lastSessionTitle = nil
             }
-            state = SettingsReduce.reduce(state, .performSucceeded(action))
+            state.phase = .finished(action)
+            state.statusKey = action == .forgetDevice ? .settingsForgotten : .settingsRevoked
             onDeviceReset()
         } catch {
             let code = (error as? SessionServiceError)?.code ?? .internalError
-            state = SettingsReduce.reduce(state, .performFailed(code))
+            state.phase = .idle
+            state.errorCode = code
         }
     }
 }

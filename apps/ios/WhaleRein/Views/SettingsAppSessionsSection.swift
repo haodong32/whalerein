@@ -57,7 +57,7 @@ struct SettingsAppSessionsSection: View {
             }
         }
         .task {
-            if model.sessionsState == .idle {
+            if model.state.sessions == .idle {
                 await model.loadSessions()
             }
         }

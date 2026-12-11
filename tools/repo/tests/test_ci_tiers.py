@@ -383,7 +383,6 @@ def test_android_heavy_work_skips_unrelated_labeled_changes(tmp_path):
     "path",
     [
         "crates/core/src/api.rs",
-        "crates/mobile-bindings/src/client.rs",
         "proto/v1/whalerein.proto",
     ],
 )

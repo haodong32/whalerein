@@ -11,7 +11,7 @@ import com.whalerein.android.state.core.SessionRef
  * All requests are explicitly bound to one Host. A result whose Host/session
  * does not match the request is a foreign result and must never replace the
  * selected Host's list. This interface uses only `state/core` identities so
- * `:core-bridge` can adapt `MobileCore` without leaking UniFFI types.
+ * `:core-bridge` can adapt `MobileAppController` without leaking UniFFI types.
  */
 data class SessionCapabilities(
     val canCreate: Boolean = true,

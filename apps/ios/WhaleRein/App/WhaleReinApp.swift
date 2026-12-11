@@ -26,12 +26,11 @@ struct WhaleReinApp: App {
         WindowGroup {
             Group {
                 if let runtime {
-                    RootView(app: runtime.legacy, runtime: runtime)
-                        .environment(runtime.legacy)
+                    RootView(runtime: runtime)
                         .environment(runtime)
                         .id(runtime.activationGeneration)
                         .modifier(DynamicTypeOverride(
-                            enabled: runtime.legacy.options.largeText
+                            enabled: runtime.options.largeText
                         ))
                 } else {
                     VStack(spacing: 16) {
@@ -52,17 +51,12 @@ struct WhaleReinApp: App {
             }
             .onOpenURL { url in
                 pendingURLs.append(url)
-                if let runtime, !runtime.environment.usesFixtures, !runtime.isTransitioning {
+                if let runtime, !runtime.environment.usesFixtures {
                     Task { await deliverPendingURLs(to: runtime) }
                 }
             }
             .onChange(of: runtime?.environment.usesFixtures) { _, usesFixtures in
-                if usesFixtures == false, let runtime, !runtime.isTransitioning {
-                    Task { await deliverPendingURLs(to: runtime) }
-                }
-            }
-            .onChange(of: runtime?.isTransitioning) { _, transitioning in
-                if transitioning == false, let runtime, !runtime.environment.usesFixtures {
+                if usesFixtures == false, let runtime {
                     Task { await deliverPendingURLs(to: runtime) }
                 }
             }
@@ -80,7 +74,7 @@ struct WhaleReinApp: App {
                     canOpenApp: bootstrapFailed
                 )
                 .modifier(RuntimeContextMarker(
-                    environment: runtime?.legacy.activeInstance?.environment,
+                    environment: runtime?.activeInstance?.environment,
                     isFixture: runtime?.environment.usesFixtures ?? false,
                     hidesDeveloperStatus: runtime?.hidesDeveloperStatus ?? false
                 ))
@@ -119,7 +113,7 @@ struct WhaleReinApp: App {
         let urls = pendingURLs
         pendingURLs.removeAll()
         for (index, url) in urls.enumerated() {
-            guard self.runtime === runtime, !runtime.environment.usesFixtures, !runtime.isTransitioning else {
+            guard self.runtime === runtime, !runtime.environment.usesFixtures else {
                 pendingURLs.insert(contentsOf: urls[index...], at: 0)
                 return
             }

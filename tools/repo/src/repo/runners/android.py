@@ -13,7 +13,7 @@ from pathlib import Path
 
 from ..sources import SourceSelection
 from ..verification import Invocation, VerificationError, run_suite
-from .kotlin import parse_junit_files
+from .kotlin import gradle_env, parse_junit_files
 
 SUITES = {
     "android-ui": {
@@ -204,7 +204,7 @@ def _run_platform(ctx, runner, root: Path, target: str, case_filter: str | None,
             ctx.record_artifact("android-local-stack", {"access_url": stack})
         argv, cwd = _gradle_command(root, target, list_only=list_only)
         _clean_results(root)
-    environment = {"ANDROID_SERIAL": serial}
+    environment = {**(gradle_env() or {}), "ANDROID_SERIAL": serial}
 
     if list_only:
         with ctx.phase("collection"):
@@ -255,7 +255,7 @@ def _run_bridge(ctx, runner, root: Path, target: str, case_filter: str | None, l
         ctx.record_artifact("android-task", {"names": list(tasks_for(target))})
         argv, cwd = _gradle_command(root, target, list_only=False)
     with ctx.phase("execution"):
-        result = ctx.run(runner, argv, cwd)
+        result = ctx.run(runner, argv, cwd, env=gradle_env())
         cases = parse_junit_files(results.rglob("*.xml"))
         selected = [case for case in cases if case_filter is None or case_filter in case["id"]]
         if case_filter is not None and not selected:

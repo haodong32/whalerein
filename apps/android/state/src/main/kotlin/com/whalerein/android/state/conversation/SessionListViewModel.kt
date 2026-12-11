@@ -80,9 +80,45 @@ sealed interface ForkSessionUiState {
 class SessionListViewModel(
     private val port: SessionListPort,
     diagnostics: DiagnosticSink,
+    private val feed: SessionListFeed? = null,
+    private val createController: SessionCreateController? = null,
+    private val forkController: SessionForkController? = null,
 ) : ScreenModel<SessionListUiState>(SessionListUiState()) {
     private val diag = ConversationDiagnostics(diagnostics)
     private var loadedHost: HostRef? = null
+
+    init {
+        if (createController != null) {
+            scope.launch {
+                createController.state.collect { outcome ->
+                    edit { copy(create = outcome) }
+                }
+            }
+        }
+        if (forkController != null) {
+            scope.launch {
+                forkController.state.collect { outcome ->
+                    edit { copy(fork = outcome) }
+                }
+            }
+        }
+        if (feed != null) {
+            scope.launch {
+                feed.state.collect { snapshot ->
+                    if (snapshot.host != null && snapshot.host != state.value.host) return@collect
+                    edit {
+                        copy(
+                            status = snapshot.status,
+                            sessions = snapshot.sessions,
+                            cached = snapshot.cached,
+                            agents = snapshot.agents.ifEmpty { agents },
+                            failure = snapshot.failure,
+                        )
+                    }
+                }
+            }
+        }
+    }
 
     /** Opens one explicit Host. Reopening the same Host is a no-op. */
     fun open(host: HostRef) {
@@ -96,13 +132,21 @@ class SessionListViewModel(
                 status = SessionListStatus.Loading,
             ),
         )
-        loadList(host)
+        if (feed != null) {
+            feed.open(host)
+        } else {
+            loadList(host)
+        }
     }
 
     fun refresh() {
         val host = state.value.host ?: return
         edit { copy(status = SessionListStatus.Loading) }
-        loadList(host)
+        if (feed != null) {
+            feed.refresh()
+        } else {
+            loadList(host)
+        }
     }
 
     fun select(sessionId: SessionId) {
@@ -158,6 +202,10 @@ class SessionListViewModel(
 
     fun create(input: CreateSessionInput) {
         val host = state.value.host ?: return
+        if (createController != null) {
+            createController.create(host, input)
+            return
+        }
         if (state.value.create is CreateSessionUiState.InFlight) {
             return
         }
@@ -249,6 +297,10 @@ class SessionListViewModel(
             return
         }
         val sessionId = state.value.selectedSessionId ?: return
+        if (forkController != null && turnId == null) {
+            forkController.fork(SessionRef(host, sessionId))
+            return
+        }
         if (!state.value.capabilities.canFork) {
             edit { copy(fork = ForkSessionUiState.Unsupported) }
             return

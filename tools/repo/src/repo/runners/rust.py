@@ -126,7 +126,6 @@ def collect(project, runner, execute, only=None):
             result = runner.run(
                 [
                     *run_command,
-                    "--test-threads=1",
                     "--format=pretty",
                     *filters,
                 ],
@@ -218,8 +217,6 @@ def measure(project, runner):
                 *flags,
                 "--json",
                 "--summary-only",
-                "--",
-                "--test-threads=1",
             ],
             project.root,
             env={

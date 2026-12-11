@@ -1,6 +1,5 @@
 package com.whalerein.android.corebridge.secret
 
-import com.whalerein.android.corebridge.SecretStoreException
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
@@ -13,6 +12,7 @@ import org.junit.jupiter.api.Assertions.assertTrue
 import org.junit.jupiter.api.DisplayName
 import org.junit.jupiter.api.Test
 import com.whalerein.android.corebridge.trust.AndroidTrustRoots
+import com.whalerein.android.corebridge.SecretStoreException
 
 /**
  * Deterministic JVM coverage of the store state machine. The controlled

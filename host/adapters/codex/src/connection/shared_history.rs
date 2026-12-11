@@ -16,10 +16,6 @@ const BEFORE: &str = "codex-before:";
 const POLL_INTERVAL: Duration = Duration::from_secs(5);
 const UPDATE_MESSAGES: usize = 20;
 
-pub(super) fn is_position(cursor: &HistoryCursor) -> bool {
-    cursor.0 == EMPTY || cursor.0.starts_with(ITEM) || cursor.0.starts_with(BEFORE)
-}
-
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct ItemsPage {

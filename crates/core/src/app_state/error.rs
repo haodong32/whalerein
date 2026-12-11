@@ -1,0 +1,313 @@
+//! Stable, content-free failure codes shared by every platform shell.
+//!
+//! Cores and Hosts report failures with stable string codes. The projection
+//! layer maps them onto one closed enum so Swift, Kotlin and the CLI render the
+//! same state instead of re-deriving policy from raw strings. Messages never
+//! cross this boundary: only a code and a retryability bit do.
+
+use crate::api::CoreError;
+use serde::{Deserialize, Serialize};
+
+/// One cross-platform failure code.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+#[cfg_attr(feature = "ffi", derive(uniffi::Enum))]
+pub enum ErrorCode {
+    /// A request value failed local validation.
+    InvalidInput,
+    /// The addressed object does not exist.
+    NotFound,
+    /// The device is not authorized for the requested object.
+    Unauthorized,
+    /// Fresh Cloud authentication is required.
+    AuthenticationRequired,
+    /// Cloud authorization expired.
+    AuthorizationExpired,
+    /// The device grant was revoked.
+    Revoked,
+    /// A workspace traffic quota is used up.
+    QuotaExhausted,
+    /// The Host is not reachable.
+    HostOffline,
+    /// The Host rejected the request.
+    HostRejected,
+    /// A bounded request timed out.
+    Timeout,
+    /// A command may or may not have been applied.
+    UnknownResult,
+    /// Two authoritative facts conflict.
+    Conflict,
+    /// The peer does not support the requested capability.
+    Unsupported,
+    /// The peer speaks an incompatible contract version.
+    ProtocolIncompatible,
+    /// Several source instances are eligible and none was selected.
+    SelectionRequired,
+    /// The selected source instance is unavailable.
+    InstanceUnavailable,
+    /// The reviewed approval facts no longer match the live approval.
+    ApprovalDigestMismatch,
+    /// The operation was cancelled.
+    Cancelled,
+    /// The client has no committed pairing.
+    NotPaired,
+    /// The transport channel changed under an in-flight command.
+    ChannelMismatch,
+    /// The request exceeds a transport budget.
+    PayloadTooLarge,
+    /// The peer asked the client to slow down.
+    RateLimited,
+    /// A dependency is temporarily unavailable.
+    Unavailable,
+    /// An internal invariant failed.
+    Internal,
+    /// The model catalog changed since the picker loaded it.
+    StaleCatalog,
+    /// No conversation is open for the requested action.
+    NotOpen,
+    /// A scenario identifier is unknown to this build.
+    UnknownScenario,
+    /// A failure code this build does not classify.
+    Other,
+}
+
+impl ErrorCode {
+    /// Stable wire token. Kept identical to the Core vocabulary where one
+    /// exists so logs and CLI exit paths stay comparable.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::InvalidInput => "invalid_argument",
+            Self::NotFound => "not_found",
+            Self::Unauthorized => "unauthorized",
+            Self::AuthenticationRequired => "authentication_required",
+            Self::AuthorizationExpired => "authorization_expired",
+            Self::Revoked => "revoked",
+            Self::QuotaExhausted => "quota_exhausted",
+            Self::HostOffline => "host_offline",
+            Self::HostRejected => "rejected",
+            Self::Timeout => "timeout",
+            Self::UnknownResult => "unknown",
+            Self::Conflict => "conflict",
+            Self::Unsupported => "unsupported_capability",
+            Self::ProtocolIncompatible => "protocol_version_incompatible",
+            Self::SelectionRequired => "selection_required",
+            Self::InstanceUnavailable => "instance_unavailable",
+            Self::ApprovalDigestMismatch => "payload_digest_mismatch",
+            Self::Cancelled => "cancelled",
+            Self::NotPaired => "not_paired",
+            Self::ChannelMismatch => "channel_mismatch",
+            Self::PayloadTooLarge => "payload_too_large",
+            Self::RateLimited => "rate_limited",
+            Self::Unavailable => "unavailable",
+            Self::Internal => "internal_error",
+            Self::StaleCatalog => "stale_catalog",
+            Self::NotOpen => "not_open",
+            Self::UnknownScenario => "unknown_scenario",
+            Self::Other => "other",
+        }
+    }
+
+    /// Whether retrying the same action can succeed without a user change.
+    pub fn is_retryable(self) -> bool {
+        matches!(
+            self,
+            Self::HostOffline
+                | Self::Timeout
+                | Self::UnknownResult
+                | Self::Unavailable
+                | Self::RateLimited
+                | Self::QuotaExhausted
+                | Self::ChannelMismatch
+                | Self::AuthorizationExpired
+        )
+    }
+
+    /// Classify one Core or Host stable code.
+    pub fn from_wire(code: &str) -> Self {
+        match code {
+            "invalid_argument" => Self::InvalidInput,
+            "not_found" => Self::NotFound,
+            "unauthorized" => Self::Unauthorized,
+            "authentication_required" => Self::AuthenticationRequired,
+            "authorization_expired" => Self::AuthorizationExpired,
+            "revoked" => Self::Revoked,
+            "quota_exhausted" => Self::QuotaExhausted,
+            "host_offline" => Self::HostOffline,
+            "rejected" => Self::HostRejected,
+            "timeout" => Self::Timeout,
+            "unknown" => Self::UnknownResult,
+            "conflict" => Self::Conflict,
+            "unsupported_capability" => Self::Unsupported,
+            "unsupported" => Self::Unsupported,
+            "protocol_version_incompatible" => Self::ProtocolIncompatible,
+            "selection_required" => Self::SelectionRequired,
+            "instance_unavailable" => Self::InstanceUnavailable,
+            "payload_digest_mismatch" => Self::ApprovalDigestMismatch,
+            "cancelled" => Self::Cancelled,
+            "not_paired" => Self::NotPaired,
+            "channel_mismatch" => Self::ChannelMismatch,
+            "payload_too_large" => Self::PayloadTooLarge,
+            "rate_limited" => Self::RateLimited,
+            "unavailable" => Self::Unavailable,
+            "internal_error" => Self::Internal,
+            "stale_catalog" => Self::StaleCatalog,
+            "not_open" => Self::NotOpen,
+            "unknown_scenario" => Self::UnknownScenario,
+            _ => Self::Other,
+        }
+    }
+}
+
+/// One failure visible to a platform shell.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "ffi", derive(uniffi::Record))]
+pub struct AppError {
+    /// Stable classification; never a formatted Host message.
+    pub code: ErrorCode,
+    /// True only when the same action may succeed unchanged.
+    pub retryable: bool,
+}
+
+impl AppError {
+    pub fn new(code: ErrorCode) -> Self {
+        Self {
+            code,
+            retryable: code.is_retryable(),
+        }
+    }
+
+    /// Classify one stable wire code.
+    pub fn from_code(code: &str) -> Self {
+        Self::new(ErrorCode::from_wire(code))
+    }
+}
+
+impl std::fmt::Display for AppError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(self.code.as_str())
+    }
+}
+
+impl std::error::Error for AppError {}
+
+impl From<CoreError> for AppError {
+    fn from(error: CoreError) -> Self {
+        Self::from_code(error.code())
+    }
+}
+
+impl From<crate::api::CoreError> for ErrorCode {
+    fn from(error: crate::api::CoreError) -> Self {
+        Self::from_wire(error.code())
+    }
+}
+
+/// Result alias for projection-layer operations.
+pub type AppResult<T> = Result<T, AppError>;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn every_wire_code_round_trips_to_a_distinct_classification() {
+        assert_eq!(
+            ErrorCode::from_wire("invalid_argument"),
+            ErrorCode::InvalidInput
+        );
+        assert_eq!(ErrorCode::from_wire("host_offline"), ErrorCode::HostOffline);
+        assert_eq!(ErrorCode::from_wire("unknown"), ErrorCode::UnknownResult);
+        assert_eq!(
+            ErrorCode::from_wire("protocol_version_incompatible"),
+            ErrorCode::ProtocolIncompatible
+        );
+        assert_eq!(ErrorCode::from_wire("never-seen"), ErrorCode::Other);
+    }
+
+    const ALL: [ErrorCode; 27] = [
+        ErrorCode::InvalidInput,
+        ErrorCode::NotFound,
+        ErrorCode::Unauthorized,
+        ErrorCode::AuthenticationRequired,
+        ErrorCode::AuthorizationExpired,
+        ErrorCode::Revoked,
+        ErrorCode::QuotaExhausted,
+        ErrorCode::HostOffline,
+        ErrorCode::HostRejected,
+        ErrorCode::Timeout,
+        ErrorCode::UnknownResult,
+        ErrorCode::Conflict,
+        ErrorCode::Unsupported,
+        ErrorCode::ProtocolIncompatible,
+        ErrorCode::SelectionRequired,
+        ErrorCode::InstanceUnavailable,
+        ErrorCode::ApprovalDigestMismatch,
+        ErrorCode::Cancelled,
+        ErrorCode::NotPaired,
+        ErrorCode::ChannelMismatch,
+        ErrorCode::PayloadTooLarge,
+        ErrorCode::RateLimited,
+        ErrorCode::Unavailable,
+        ErrorCode::Internal,
+        ErrorCode::StaleCatalog,
+        ErrorCode::NotOpen,
+        ErrorCode::UnknownScenario,
+    ];
+
+    #[test]
+    fn every_code_has_a_unique_round_tripping_wire_token() {
+        let mut tokens = std::collections::BTreeSet::new();
+        for code in ALL {
+            let token = code.as_str();
+            assert!(tokens.insert(token), "duplicate token {token}");
+            assert_eq!(ErrorCode::from_wire(token), code, "token {token}");
+        }
+        assert_eq!(ErrorCode::from_wire("other"), ErrorCode::Other);
+        assert_eq!(ErrorCode::Other.as_str(), "other");
+    }
+
+    #[test]
+    fn retryability_is_limited_to_transient_failures() {
+        for code in [
+            ErrorCode::HostOffline,
+            ErrorCode::Timeout,
+            ErrorCode::UnknownResult,
+            ErrorCode::Unavailable,
+            ErrorCode::RateLimited,
+            ErrorCode::QuotaExhausted,
+            ErrorCode::ChannelMismatch,
+            ErrorCode::AuthorizationExpired,
+        ] {
+            assert!(code.is_retryable(), "{code:?} should be retryable");
+        }
+        for code in [
+            ErrorCode::InvalidInput,
+            ErrorCode::NotFound,
+            ErrorCode::Revoked,
+            ErrorCode::NotPaired,
+            ErrorCode::StaleCatalog,
+            ErrorCode::NotOpen,
+            ErrorCode::UnknownScenario,
+        ] {
+            assert!(!code.is_retryable(), "{code:?} should not be retryable");
+        }
+    }
+
+    #[test]
+    fn app_error_exposes_the_classified_code_only() {
+        let error = AppError::from_code("host_offline");
+        assert_eq!(error.code, ErrorCode::HostOffline);
+        assert!(error.retryable);
+        assert_eq!(error.to_string(), "host_offline");
+        assert_eq!(AppError::new(ErrorCode::NotFound).to_string(), "not_found");
+    }
+
+    #[test]
+    fn core_errors_are_classified_without_leaking_their_message() {
+        let error: AppError = CoreError::HostOffline.into();
+        assert_eq!(error.code, ErrorCode::HostOffline);
+        let error: AppError = CoreError::Unsupported.into();
+        assert_eq!(error.code, ErrorCode::Unsupported);
+        assert_eq!(ErrorCode::from(CoreError::NotPaired), ErrorCode::NotPaired);
+    }
+}

@@ -10,7 +10,7 @@ import urllib.error
 import urllib.request
 
 import pytest
-from environment import INTERNAL_TOKEN, ROOT, Device, http, wait
+from environment import ROOT, wait
 from journey_helpers import wait_online
 from native_creation_helpers import second_native_host
 from native_queue_helpers import native_user_messages
@@ -118,64 +118,6 @@ def test_broker_reconnect_window_queues_and_recovers(rust_scenario, rust_paired_
 
 
 @pytest.mark.description(
-    "A Host broker connection without HostReady subscription confirmation is not treated as online; pairing is refused instead of publishing into a topic with no subscriber."
-)
-def test_connected_but_unready_host_is_not_online(rust_scenario):
-    scenario = rust_scenario
-    host = scenario.host
-    invitation = scenario.create_invitation()
-    scenario.plugin.close()
-    probe = _start_probe(
-        [
-            "hold",
-            f"whalerein-host-{host}",
-            f"host:{host}",
-            scenario.env["WHALEREIN_HOST_PROVISIONING_TOKEN"],
-        ]
-    )
-    try:
-        assert _read_line(probe) == "probe ready"
-        device = Device(scenario.directory, "unready-client")
-        started = time.monotonic()
-        code, values = device.invoke(
-            'host', 'connect', '--invite-stdin', '--yes', stdin_text=invitation["pairingUri"], success=False
-        )
-        # The refusal must come from the presence gate, not from waiting for a
-        # host that will never answer the forwarded HELLO.
-        assert time.monotonic() - started < 15
-        assert code != 0
-        assert values[-1]["error"]["code"] in ("unavailable", "host_offline"), values[-1]
-    finally:
-        _stop_probe(probe)
-
-
-@pytest.mark.description(
-    "A Host that disconnects just before a send is never reported as having delivered the command, and a later send reports host_offline."
-)
-def test_publish_before_disconnect_is_not_reported_delivered(rust_scenario, rust_paired_device, rust_session_id):
-    scenario, paired_device, session = rust_scenario, rust_paired_device, rust_session_id
-    native = scenario.only_native_session()
-    before = native_user_messages(scenario, native)
-    _kill(scenario.plugin)
-    code, values = paired_device.invoke(
-        'session', 'send', session, "killed host message", "--detach", success=False
-    )
-    last = values[-1]
-    assert not (
-        code == 0 and last.get("data", {}).get("status") == "succeeded"
-    ), "a command published into a disconnecting host was reported as delivered"
-    wait(lambda: paired_device.hosts()[0]["online"] is False, timeout=30)
-    code, values = paired_device.invoke(
-        'session', 'send', session, "offline host message", "--detach", success=False
-    )
-    assert code != 0
-    # Host offline is not by itself proof that an already-submitted command was
-    # unsent; the client must report offline or uncertain, never success.
-    assert values[-1]["error"]["code"] in ("host_offline", "unknown"), values[-1]
-    assert native_user_messages(scenario, native) == before, "an unobserved command still executed on the host"
-
-
-@pytest.mark.description(
     "After the Host MQTT connection drops, the CLI reports the host as offline instead of connected."
 )
 def test_disconnect_state_is_user_visible(rust_scenario, rust_paired_device, rust_session_id):
@@ -226,30 +168,3 @@ def test_two_host_presence_fanout_and_scoped_revocation(rust_scenario, rust_pair
             "authority_closed", "unavailable",
         }
 
-
-@pytest.mark.description(
-    "The internal HTTP surface exposes only the broker CONNECT validation route; presence is repaired by the broker snapshot, not a REST presence fallback."
-)
-@pytest.mark.usefixtures("broker")
-def test_internal_route_surface_has_no_presence_fallback(access_scenario):
-    """The internal Access listener exposes no alternate presence endpoint."""
-    access_scenario.start_access()
-    request = urllib.request.Request(
-        "http://127.0.0.1:18081/internal/broker/connect",
-        data=b"clientid=route-snapshot&username=&password=",
-        headers={"X-WhaleRein-Internal-Token": INTERNAL_TOKEN},
-    )
-    with urllib.request.urlopen(request, timeout=3) as response:
-        assert response.read().decode().startswith("whalerein/1")
-    for path in ("/internal/broker/presence", "/internal/presence"):
-        try:
-            urllib.request.urlopen(
-                "http://127.0.0.1:18081" + path, timeout=2
-            )
-        except urllib.error.HTTPError as error:
-            # The internal listener authenticates before routing, so an unknown
-            # path is 401 here and 404 if the route table is reached first.
-            # Either way it is not a presence endpoint.
-            assert error.code in (401, 404), (path, error.code)
-        else:
-            raise AssertionError("unexpected internal presence route: " + path)

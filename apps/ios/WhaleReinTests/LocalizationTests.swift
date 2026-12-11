@@ -31,8 +31,7 @@ struct LocalizationTests {
             "section", "title", "fixture", "exitFixture", "environment", "configurationUnavailable",
             "information", "fixtureError", "switchEnvironment", "fixtureData", "resetFixture",
             "resetFixtureConfirm", "build", "currentScenario", "galleryTitle", "searchScenarios",
-            "opensScenario", "stagingBuild", "continueApp", "retryStartup", "startupLoading", "restoringLive",
-            "cleanupError"
+            "opensScenario", "stagingBuild", "continueApp", "retryStartup", "startupLoading"
         ]
         for language in ["en", "zh-Hans"] {
             let localized = try #require(bundle(for: language))
@@ -130,15 +129,6 @@ struct LocalizationTests {
             L10nKey.connectionKey(for: .unavailable("protocol_version_incompatible"))
                 == .errorProtocolIncompatible
         )
-    }
-
-    @Test("command status labels are localized")
-    func commandLabels() {
-        for status in [CommandStatus.accepted, .uncertain, .confirmed, .rejected, .cancelled] {
-            let key = L10nKey.commandKey(for: status)
-            #expect(!key.string.isEmpty)
-            #expect(key.string != key.rawValue)
-        }
     }
 
     @Test("every error code maps to a localized message")

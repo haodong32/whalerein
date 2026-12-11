@@ -54,9 +54,6 @@ for artifact in "$@"; do
             else
                 go_tests server services/access/cmd/server
             fi ;;
-        storage-tests)
-            mkdir -p /products/.verification/bin /products/tests/integration/fixtures
-            python3 tests/integration/drivers/go_descriptions.py --products /products ;;
         *) printf 'Unknown build artifact: %s\n' "$artifact" >&2; exit 2 ;;
     esac
 done

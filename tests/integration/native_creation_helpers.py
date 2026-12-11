@@ -1,6 +1,5 @@
 """Source placement and routing helpers for native creation journeys."""
 
-import json
 import sqlite3
 from contextlib import closing, contextmanager
 
@@ -22,37 +21,12 @@ def second_native_host(scenario, name, **source_options):
             yield other
 
 
-def native_workspace(scenario):
-    # A real source list completes the workspace setup before the test creates sessions.
-    scenario.native_sessions()
-    path = scenario.directory / "source" / "creation-probe"
-    return json.loads(path.read_text(encoding="utf-8"))
-
-
-def native_creation_facts(scenario):
-    path = scenario.directory / "source" / "creation-probe.facts"
-    return [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines()]
-
-
 def public_session_ids(device, scenario):
     return {item["session_id"] for item in device.sessions(scenario.host)}
 
 
 def native_session_ids(scenario):
     return {item["sessionId"] for item in scenario.native_sessions()}
-
-
-def arm_creation_fault(scenario, kind):
-    probe = scenario.directory / "source" / "creation-probe"
-    probe.with_name("creation-probe.fault").write_text(kind, encoding="utf-8")
-    return probe.with_name("creation-probe.fault-facts")
-
-
-def arm_fork_probe(scenario, mode, **fields):
-    control = scenario.directory / "source" / "fork-probe"
-    control.with_suffix(".facts").unlink(missing_ok=True)
-    control.write_text(json.dumps({"mode": mode, **fields}), encoding="utf-8")
-    return control.with_suffix(".facts")
 
 
 def shared_session_alias(primary, other, device, native_id):

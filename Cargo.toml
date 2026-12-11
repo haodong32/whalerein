@@ -5,13 +5,12 @@ members = [
   "crates/core",
   "crates/crypto",
   "apps/cli",
-  "crates/mobile-bindings",
   "host/hub",
   "host/adapters/jsonrpc",
   "host/adapters/codex",
   "host/adapters/dsh",
   "host/plugins/dsh-app-server/native",
-  "apps/hub",
+  "host/desktop",
 ]
 
 [workspace.package]

@@ -2,7 +2,6 @@
 
 import os
 import socket
-import subprocess
 import threading
 import uuid
 from contextlib import ExitStack
@@ -13,7 +12,6 @@ from access_environment import AccessEnvironment
 from environment import (
     BROKER_PASSWORD,
     INTERNAL_TOKEN,
-    ROOT,
     Process,
     device_keyring,
     wait,
@@ -86,71 +84,6 @@ def tmp_path(tmp_path_factory):
     # The disposable container owns cleanup. Avoid pytest's outcome-dependent
     # tmp_path finalizer, which can fail if setup is interrupted before a report.
     return tmp_path_factory.mktemp("case")
-
-
-@pytest.fixture(scope="session")
-def postgres(tmp_path_factory):
-    from integration_report import progress
-
-    progress({"event": "detail", "description": "Preparing PostgreSQL"})
-    directory = tmp_path_factory.mktemp("postgres")
-    directory.chmod(0o755)
-    # pytest temporary ancestors must be traversable by the database account.
-    for parent in list(directory.parents)[:2]:
-        parent.chmod(0o755)
-    data = directory / "data"
-    data.mkdir()
-    subprocess.run(["chown", "postgres:postgres", str(data)], check=True, timeout=10)
-    prefix = ["runuser", "-u", "postgres", "--"]
-    subprocess.run(
-        [*prefix, "/usr/lib/postgresql/18/bin/initdb", "-D", str(data), "-A", "trust"],
-        check=True,
-        capture_output=True,
-        timeout=30,
-    )
-    process = Process(
-        [
-            *prefix,
-            "/usr/lib/postgresql/18/bin/postgres",
-            "-D",
-            str(data),
-            "-p",
-            "55432",
-            "-h",
-            "127.0.0.1",
-        ],
-        directory,
-    )
-    try:
-        wait(
-            lambda: (
-                subprocess.run(
-                    ["pg_isready", "-h", "127.0.0.1", "-p", "55432"],
-                    capture_output=True,
-                    check=False,
-                    timeout=5,
-                ).returncode
-                == 0
-            )
-        )
-        subprocess.run(
-            [
-                "createdb",
-                "-h",
-                "127.0.0.1",
-                "-p",
-                "55432",
-                "-U",
-                "postgres",
-                "whalerein_test",
-            ],
-            check=True,
-            capture_output=True,
-            timeout=10,
-        )
-        yield
-    finally:
-        process.close()
 
 
 class Broker:

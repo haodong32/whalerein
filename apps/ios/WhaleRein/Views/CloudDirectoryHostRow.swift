@@ -7,7 +7,7 @@ struct CloudDirectoryHostRow: View {
     let cloud: CloudSignInModel
     let host: CloudDirectoryHost
     let hostIdLabel: String
-    let connectivity: HostConnectivityModel
+    let appState: AppStateBridge?
     @State private var showsHostID = false
 
     var body: some View {
@@ -87,8 +87,8 @@ struct CloudDirectoryHostRow: View {
         case .authorized(let online):
             // Once the Host connection has a snapshot, it is authoritative and
             // Cloud presence never overrides it.
-            if connectivity.hasSnapshot(host.hostId) {
-                switch connectivity.status(for: host.hostId) {
+            if let appState, appState.hasHostSnapshot(host.hostId) {
+                switch appState.hostStatus(for: host.hostId) {
                 case .connected, .degraded:
                     return .cloudHostOnline
                 case .unknown, .connecting:

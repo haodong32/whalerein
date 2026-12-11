@@ -19,16 +19,14 @@ ROOT = Path(__file__).resolve().parents[3]
         (["docs/testing.md", "README.md", ".local-docs/acceptance/result"], set()),
         (["apps/ios/WhaleRein/App/WhaleReinApp.swift"], set()),
         (["tools/ios-stack/ios_stack.py"], set()),
-        (["crates/core/src/api.rs"], {"core", "cli", "mobile-bindings"}),
+        (["crates/core/src/api.rs"], {"core", "cli"}),
         (["apps/cli/src/main.rs"], {"cli"}),
-        (["crates/mobile-bindings/src/lib.rs"], {"mobile-bindings"}),
         (
             ["crates/crypto/src/lib.rs"],
             {
                 "crypto",
                 "core",
                 "cli",
-                "mobile-bindings",
                 "hub",
                 "hub-codex",
                 "hub-dsh",
@@ -52,7 +50,7 @@ ROOT = Path(__file__).resolve().parents[3]
         (["go.sum"], {"access"}),
         (
             ["contracts/client-environment/catalog.json"],
-            {"core", "cli", "mobile-bindings"},
+            {"core", "cli"},
         ),
         (
             ["Cargo.lock"],
@@ -63,7 +61,6 @@ ROOT = Path(__file__).resolve().parents[3]
                 "core",
                 "cli",
                 "proto",
-                "mobile-bindings",
                 "hub",
                 "hub-codex",
                 "hub-dsh",
@@ -93,7 +90,6 @@ def test_plan_selects_only_affected_consumers(paths, expected):
         "apps/android/core-bridge/src/androidTest/kotlin/NativeBridgeDeviceTest.kt",
         "crates/core/src/api.rs",
         "crates/crypto/src/lib.rs",
-        "crates/mobile-bindings/src/client.rs",
         "proto/v1/whalerein.proto",
         "tools/repo/src/repo/runners/android.py",
         ".github/workflows/full-ci.yml",
@@ -122,7 +118,6 @@ def test_android_device_filter_ignores_unrelated_inputs(path):
         ("pull_request", "labeled", "other", ["crates/core/src/api.rs"], False),
         ("pull_request", "labeled", "run-full-ci", ["apps/android/app/build.gradle.kts"], True),
         ("pull_request", "labeled", "run-full-ci", ["crates/core/src/api.rs"], True),
-        ("pull_request", "labeled", "run-full-ci", ["crates/mobile-bindings/src/lib.rs"], True),
         ("pull_request", "labeled", "run-full-ci", ["proto/v1/whalerein.proto"], True),
         ("pull_request", "labeled", "run-full-ci", ["docs/testing.md"], False),
         ("merge_group", "", "", ["proto/v1/whalerein.proto"], True),
@@ -141,7 +136,6 @@ def test_android_device_policy_respects_labels_and_push_tiers(
     "path",
     [
         "apps/ios/WhaleRein/App/WhaleReinApp.swift",
-        "crates/mobile-bindings/src/client.rs",
         "crates/core/src/api.rs",
         "crates/crypto/src/lib.rs",
         "proto/v1/whalerein.proto",
@@ -282,7 +276,6 @@ def test_shared_and_unknown_inputs_select_every_project(path):
         "hub-codex",
         "hub-dsh",
         "hub-ui",
-        "mobile-bindings",
         "proto",
         "repo",
         "ui",
@@ -343,7 +336,6 @@ def test_native_commands_follow_the_affected_selection():
     commands = ci.native_commands(ROOT, matrix)
     assert ["cargo", "test", "--package", "whalerein-core"] in commands
     assert ["cargo", "test", "--package", "whalerein-cli"] in commands
-    assert ["cargo", "test", "--package", "whalerein-mobile"] in commands
     assert [
         "go",
         "test",

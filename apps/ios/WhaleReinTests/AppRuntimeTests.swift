@@ -1,0 +1,91 @@
+// Unit tests for the thin AppRuntime shell over AppStateBridge.
+
+import Foundation
+import Testing
+import WhaleReinMobile
+@testable import WhaleRein
+
+@Suite("AppRuntime thin shell")
+@MainActor
+struct AppRuntimeTests {
+    private func makeRuntime(scenarioId: String = "sessions.multi-workspace") throws -> (AppRuntime, URL) {
+        let dir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("WhaleReinRuntimeTest-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        let config = AppComposition.makeFixtureConfigurationStore(dataDirectory: dir)
+        let bridge = try AppStateBridge.scenario(scenarioId)
+        bridge.dataDirectory = dir
+        let prefs = PreferencesStore(directory: dir)
+        let env = AppEnvironment(
+            appVersion: "0.1.0-test",
+            dataDirectory: dir,
+            scenario: .normal,
+            clock: SystemClock(),
+            uuid: UUID.init,
+            configuration: config,
+            activeInstance: config.activeInstance,
+            usesFixtures: true,
+            bridgeFactory: { _ in try AppStateBridge.scenario(scenarioId) },
+            preferencesFactory: { _, _ in prefs }
+        )
+        let runtime = AppRuntime(
+            environment: env,
+            bridge: bridge,
+            preferences: prefs
+        )
+        return (runtime, dir)
+    }
+
+    @Test("launchRestore adopts paired hosts from Core and opens the first session")
+    func launchRestoreOpensSession() async throws {
+        let (runtime, dir) = try makeRuntime()
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        await runtime.launchRestore()
+        #expect(runtime.isPaired)
+        #expect(runtime.rootState == .ready)
+        #expect(runtime.conversation != nil)
+        #expect(runtime.selectedHostId != nil)
+    }
+
+    @Test("scene transitions toggle privacy shield immediately")
+    func scenePhaseTogglesPrivacyShield() async throws {
+        let (runtime, dir) = try makeRuntime()
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        await runtime.handleScenePhase(.inactive)
+        #expect(runtime.isPrivacyShieldVisible)
+
+        await runtime.handleScenePhase(.background)
+        #expect(runtime.isPrivacyShieldVisible)
+
+        await runtime.handleScenePhase(.active)
+        #expect(!runtime.isPrivacyShieldVisible)
+    }
+
+    @Test("setReasoningVisible persists through AppConfigurationStore")
+    func reasoningVisibilityPersists() throws {
+        let (runtime, dir) = try makeRuntime()
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        #expect(!runtime.reasoningVisible)
+        let error = runtime.setReasoningVisible(true)
+        #expect(error == nil)
+        #expect(runtime.reasoningVisible)
+        #expect(runtime.environment.configuration?.reasoningVisible == true)
+    }
+
+    @Test("deviceDidReset clears conversation and pairing state")
+    func deviceResetClearsShell() async throws {
+        let (runtime, dir) = try makeRuntime()
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        await runtime.launchRestore()
+        #expect(runtime.conversation != nil)
+
+        runtime.deviceDidReset()
+        #expect(!runtime.isPaired)
+        #expect(runtime.conversation == nil)
+        #expect(runtime.prefersInvitationAfterDeviceReset)
+    }
+}

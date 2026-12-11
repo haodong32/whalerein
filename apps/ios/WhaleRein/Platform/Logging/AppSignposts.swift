@@ -20,11 +20,4 @@ enum AppSignposts {
     static func endLaunch(_ state: OSSignpostIntervalState) {
         signposter.endInterval("app.launch", state)
     }
-
-    /// Marks the first rendered conversation content as a point event.
-    static func markFirstConversation(appLog: AppLog) {
-        signposter.emitEvent("conversation.first_render")
-        appLog.log(.info, .conversation, "conversation.first_render")
-    }
-
 }

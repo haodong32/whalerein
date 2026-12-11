@@ -82,10 +82,11 @@ has its own data directory, draft/cache state and Keychain service
 `com.whalerein.ios.staging.secrets.<instanceId>`). A failed switch returns an
 error and keeps the old runtime.
 
-Debug fixture scenarios use the deterministic `FixtureSessionService` with an
-in-memory app configuration. `-integration-fixtures` and a normal launch compose `LiveSessionService` from
-the active instance's materialized `config_path`. If Core cannot initialize,
-the app shows the localized unavailable state instead of crashing.
+Debug scenarios construct `AppStateBridge` from Core's built-in Rust scenarios
+(`MobileAppController.scenario(scenarioId:)`) with an in-memory app
+configuration. A normal launch constructs a live `AppStateBridge` from the
+active instance's materialized `config_path`. If Core cannot initialize, the
+app shows the localized unavailable state instead of crashing.
 
 A Cloud instance shows the official hosted sign-in as the primary welcome
 action and keeps self-hosted invitation pairing as the secondary path. Swift
@@ -104,11 +105,12 @@ sign-out plus a pending remote sign-out, and `-ui-cloud-signed-in`,
 fixtures. Live Staging, Passkey, email and signed-iPhone behavior is not
 verified in this environment.
 
-`LiveSessionService` restores the encrypted local transcript with
-`MobileCore.cachedMessages` on each watch reset, deduplicates committed message
-ids against live updates, maps Source `deliveryModes`
+`AppStateBridge` projects the shared Rust conversation store: committed
+messages, streaming deltas, history pages, queue, approvals and questions all
+come from one controller snapshot. Swift deduplicates committed message ids
+against live updates, maps Source `deliveryModes`
 (`start_if_idle`/`steer`/`enqueue_after_run`) and `interrupt` without inventing
-support, and treats Core's authoritative `state` event as the online signal.
+support, and treats the conversation store's ready state as the online signal.
 
 ## Composer submissions
 
@@ -149,11 +151,11 @@ depend on a debug-only shortcut.
 
 ## Session questions
 
-`MobileCore.startWatch` opens one Core observation selecting Conversation and
-Questions on the same device transport. Each queued event retains its producer
-Host/session, Core observation identity and binding generation; replacing the
-watch drops only output from the replaced watch while pairing and command events
-survive. Questions are `loading`, `current`, `stale`, `unavailable` or
+`AppController.OpenConversation` opens one Core observation selecting
+Conversation and Questions on the same device transport. The controller owns
+replacement and teardown, and app-level pairing and Host connection state stay
+in the shell snapshot. Questions are `loading`, `current`, `stale`,
+`unavailable` or
 `unsupported`, and only a complete current collection can mean that no pending
 questions exist. A batch carries its session, source epoch, version, digest,
 phase and answerable/content-unavailable flags; edits survive an unchanged guard

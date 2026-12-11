@@ -32,7 +32,8 @@ dependencies {
     testImplementation(libs.kotlinx.coroutines.test)
     testRuntimeOnly(libs.junit.platform.launcher)
     testFixturesApi(libs.kotlinx.coroutines.core)
-    testFixturesApi(libs.junit.jupiter)
+    // Test fixtures are also consumed by the Android debug gallery, so they must
+    // not export JUnit; fixture consumers declare their own test framework.
 }
 
 tasks.test {

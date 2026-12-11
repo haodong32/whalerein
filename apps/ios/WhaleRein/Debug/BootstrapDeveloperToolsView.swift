@@ -19,7 +19,7 @@ struct BootstrapDeveloperToolsView: View {
                     LabeledContent(
                         DeveloperText.build,
                         value: DeveloperText.buildLabel(
-                            staging: runtime?.legacy.options.staging == true
+                            staging: runtime?.options.staging == true
                                 || Bundle.main.bundleIdentifier?.hasSuffix(".staging") == true
                         )
                     )
@@ -33,7 +33,6 @@ struct BootstrapDeveloperToolsView: View {
                     DeveloperEnvironmentSection(
                         runtime: runtime,
                         serviceSelection: runtime.serviceSelectionContext,
-                        owner: runtime.legacy,
                         reopenAfterExit: false
                     )
                 } else {
@@ -70,9 +69,9 @@ struct BootstrapDeveloperToolsView: View {
             }
             .sheet(isPresented: $showsDiagnostics) {
                 if let runtime {
-                    DiagnosticsView(model: runtime.legacy.diagnostics)
+                    DiagnosticsView(model: runtime.diagnostics)
                         .modifier(RuntimeContextMarker(
-                            environment: runtime.legacy.activeInstance?.environment,
+                            environment: runtime.activeInstance?.environment,
                             isFixture: runtime.environment.usesFixtures,
                             hidesDeveloperStatus: runtime.hidesDeveloperStatus
                         ))

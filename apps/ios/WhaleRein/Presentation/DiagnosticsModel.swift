@@ -19,14 +19,6 @@ struct DiagnosticsShareFile: Identifiable, Hashable {
 @MainActor
 @Observable
 final class DiagnosticsModel {
-    enum LoadState: Equatable {
-        case idle
-        case loading
-        case loaded
-        case failed(AppErrorCode)
-    }
-
-    /// One state value for the screen; the legacy names below project from it.
     private(set) var state = DiagnosticsState()
 
     /// The exact immutable capture. Every summary row parses `capture.text`,
@@ -36,15 +28,6 @@ final class DiagnosticsModel {
     private(set) var summary = DiagnosticsSummary.empty
     /// Local-only decoration keyed by the capture's anonymous label.
     private(set) var localHosts: [String: DiagnosticsLocalHost] = [:]
-
-    var loadState: LoadState {
-        switch state.load {
-        case .idle: .idle
-        case .loading: .loading
-        case .loaded: .loaded
-        case .failed(let code): .failed(code)
-        }
-    }
 
     var errorKey: L10nKey? {
         (state.loadError ?? state.shareError).map { L10nKey.errorKey(for: $0) }
@@ -71,7 +54,8 @@ final class DiagnosticsModel {
         capture != nil && state.isLoaded && state.share.allowsNewShare
     }
 
-    private let service: any SessionService
+    private let bridge: AppStateBridge?
+    private let appVersion: String
     private let fileManager: FileManager
     /// App-owned staging directory for the protected temporary copy.
     private let stagingDirectory: URL
@@ -79,11 +63,13 @@ final class DiagnosticsModel {
     private static let fileNamePrefix = "WhaleRein-diagnostics-"
 
     init(
-        service: any SessionService,
+        bridge: AppStateBridge?,
+        appVersion: String = "0.1.0",
         stagingDirectory: URL? = nil,
         fileManager: FileManager = .default
     ) {
-        self.service = service
+        self.bridge = bridge
+        self.appVersion = appVersion
         self.fileManager = fileManager
         self.stagingDirectory = stagingDirectory
             ?? fileManager.temporaryDirectory
@@ -97,14 +83,14 @@ final class DiagnosticsModel {
     /// Initial load. An existing capture is kept until the user refreshes, so a
     /// reappearing sheet does not silently replace the inspected document.
     func load() async {
-        guard loadState == .idle else { return }
+        guard state.load == .idle else { return }
         await captureNow(refresh: false)
     }
 
     /// Explicit refresh: always produces a new capture. The previous document
     /// and any prepared share file are discarded first.
     func refresh() async {
-        guard loadState != .loading else { return }
+        guard state.load != .loading else { return }
         await captureNow(refresh: true)
     }
 
@@ -117,7 +103,8 @@ final class DiagnosticsModel {
         summary = .empty
         localHosts = [:]
         do {
-            let fresh = try await service.diagnosticsCapture(refresh: refresh)
+            guard let bridge else { throw SessionServiceError(.integrationUnavailable) }
+            let fresh = try await bridge.diagnosticsCapture(refresh: refresh, appVersion: appVersion)
             guard generation == state.captureGeneration else { return }
             let parsed = DiagnosticsSummaryParser.parse(fresh.text)
             capture = fresh
@@ -126,7 +113,7 @@ final class DiagnosticsModel {
             // separately and never delays or alters the captured bytes.
             state = DiagnosticsReduce.reduce(state, .loadSucceeded)
             let decoration = await Self.uniqueLocalHosts(
-                await service.diagnosticsLocalHosts(for: fresh),
+                await bridge.diagnosticsLocalHosts(for: fresh),
                 for: parsed.hosts.map(\.label)
             )
             guard generation == state.captureGeneration else { return }
@@ -243,5 +230,122 @@ final class DiagnosticsModel {
         for url in contents where url.lastPathComponent.hasPrefix(Self.fileNamePrefix) {
             try? fileManager.removeItem(at: url)
         }
+    }
+}
+
+// MARK: - Screen state (platform UI flow)
+
+struct DiagnosticsState: Equatable, Sendable {
+    var load: DiagnosticsLoad = .idle
+    var share: DiagnosticsShare = .none
+    var shareCount = 0
+    /// Identity of the capture the share was staged from. A new capture never
+    /// reuses a prepared file.
+    var captureGeneration = 0
+
+    var isLoaded: Bool {
+        if case .loaded = load { return true }
+        return false
+    }
+
+    var loadError: AppErrorCode? {
+        if case .failed(let code) = load { return code }
+        return nil
+    }
+
+    var shareError: AppErrorCode? {
+        if case .failed(let code) = share { return code }
+        return nil
+    }
+}
+
+enum DiagnosticsLoad: Equatable, Sendable {
+    case idle
+    case loading
+    case loaded
+    case failed(AppErrorCode)
+}
+
+enum DiagnosticsShare: Equatable, Sendable {
+    case none
+    /// The protected temporary copy is being written. No picker is open.
+    case staging
+    /// Exactly one system share sheet is presenting this file.
+    case presented(URL)
+    /// The sheet ended; `completed` distinguishes a destination from a cancel.
+    case finished(completed: Bool)
+    case failed(AppErrorCode)
+
+    var fileURL: URL? {
+        if case .presented(let url) = self { return url }
+        return nil
+    }
+
+    /// A second tap while staging or presenting must not open a second sheet.
+    var allowsNewShare: Bool {
+        switch self {
+        case .none, .finished, .failed: return true
+        case .staging, .presented: return false
+        }
+    }
+
+    var isPresented: Bool {
+        if case .presented = self { return true }
+        return false
+    }
+}
+
+enum DiagnosticsEvent: Equatable, Sendable {
+    case loadStarted
+    case loadSucceeded
+    case loadFailed(AppErrorCode)
+    case shareStarted
+    case shareStaged(URL)
+    case shareFailed(AppErrorCode)
+    case shareFinished(completed: Bool)
+    case shareDismissed
+}
+
+enum DiagnosticsReduce {
+    static func reduce(_ state: DiagnosticsState, _ event: DiagnosticsEvent) -> DiagnosticsState {
+        var state = state
+        switch event {
+        case .loadStarted:
+            state.load = .loading
+            // A new capture invalidates any prepared file and its picker.
+            state.share = .none
+            state.captureGeneration += 1
+
+        case .loadSucceeded:
+            state.load = .loaded
+
+        case .loadFailed(let code):
+            state.load = .failed(code)
+            state.share = .none
+
+        case .shareStarted:
+            guard state.isLoaded, state.share.allowsNewShare else { break }
+            state.share = .staging
+
+        case .shareStaged(let url):
+            guard state.share == .staging else { break }
+            state.share = .presented(url)
+            state.shareCount += 1
+
+        case .shareFailed(let code):
+            guard state.share == .staging else { break }
+            state.share = .failed(code)
+
+        case .shareFinished(let completed):
+            guard state.share.isPresented else { break }
+            state.share = .finished(completed: completed)
+
+        case .shareDismissed:
+            // Only a dismissal of the presented file returns to idle; a status
+            // recorded by `shareFinished` survives the sheet teardown.
+            guard state.share.isPresented else { break }
+            state.share = .none
+        }
+        return state
     }
 }

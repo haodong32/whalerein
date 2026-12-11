@@ -1,34 +1,39 @@
 // Scoped mutation receipts and the per-session model section.
 
 import SwiftUI
+import WhaleReinMobile
 
 struct MutationReceiptView: View {
-    let receipt: SessionMutationReceipt
+    let status: MutationStatus
+    var reasonCode: String? = nil
+    var warningCode: String? = nil
+    var phase: String? = nil
+    var operationId: String? = nil
 
     var body: some View {
         VStack(alignment: .leading, spacing: 4) {
-            Label(receipt.status.sessionLabelKey.string, systemImage: icon)
+            Label(labelKey.string, systemImage: icon)
                 .foregroundStyle(color)
                 .accessibilityIdentifier("receipt.status")
-            if let reason = receipt.reasonCode {
+            if let reason = reasonCode, !reason.isEmpty {
                 Text(verbatim: reason)
                     .font(.caption.monospaced())
                     .foregroundStyle(.secondary)
                     .accessibilityIdentifier("receipt.reason")
             }
-            if let warning = receipt.warningCode {
+            if let warning = warningCode, !warning.isEmpty {
                 Text(verbatim: warning)
                     .font(.caption.monospaced())
                     .foregroundStyle(.orange)
                     .accessibilityIdentifier("receipt.warning")
             }
-            if let phase = receipt.phase {
+            if let phase, !phase.isEmpty {
                 Text(verbatim: phase)
                     .font(.caption.monospaced())
                     .foregroundStyle(.tertiary)
             }
-            if !receipt.operationId.isEmpty {
-                Text(verbatim: receipt.operationId)
+            if let operationId, !operationId.isEmpty {
+                Text(verbatim: operationId)
                     .font(.caption2.monospaced())
                     .foregroundStyle(.tertiary)
                     .textSelection(.enabled)
@@ -39,35 +44,46 @@ struct MutationReceiptView: View {
         .accessibilityIdentifier("receipt")
     }
 
+    private var labelKey: L10nKey {
+        switch status {
+        case .confirmed: return .sessionsReceiptConfirmed
+        case .failed: return .sessionsReceiptFailed
+        case .uncertain: return .sessionsReceiptUncertain
+        case .idle, .submitting: return .sessionsReceiptSubmitted
+        }
+    }
+
     private var icon: String {
-        switch receipt.status {
+        switch status {
         case .confirmed: return "checkmark.circle"
         case .failed: return "xmark.octagon"
         case .uncertain: return "questionmark.circle"
-        case .accepted, .submitted: return "clock"
+        case .idle, .submitting: return "clock"
         }
     }
 
     private var color: Color {
-        switch receipt.status {
+        switch status {
         case .confirmed: return .green
         case .failed: return .red
         case .uncertain: return .orange
-        case .accepted, .submitted: return .secondary
+        case .idle, .submitting: return .secondary
         }
     }
 }
 
 // MARK: - Model picker
 
-/// Authoritative model picker. The source catalog, the recorded session choice
-/// and the source default are displayed as separate values. The DSH default
-/// effect is disclosed before any selection is submitted.
 struct SessionModelSection: View {
     let hostId: String
     let sessionId: String
     let supported: Bool
-    let management: SessionManagementModel
+    let bridge: AppStateBridge
+
+    private var management: SessionManagementSnapshot? { bridge.sessionManagement }
+    private var isModelLoading: Bool {
+        management?.catalogStatus == .loading || management?.sessionModelStatus == .loading
+    }
 
     var body: some View {
         Section {
@@ -75,7 +91,7 @@ struct SessionModelSection: View {
                 Label(L10nKey.modelUnavailable.string, systemImage: "questionmark.circle")
                     .foregroundStyle(.secondary)
                     .accessibilityIdentifier("model.unsupported")
-            } else if management.isModelLoading && management.catalog == nil {
+            } else if isModelLoading && management?.catalog == nil {
                 HStack(spacing: 8) {
                     ProgressView()
                     Text(L10nKey.commonLoading.key)
@@ -91,13 +107,13 @@ struct SessionModelSection: View {
         }
         .task(id: "\(hostId)/\(sessionId)") {
             guard supported else { return }
-            await management.loadModel(hostId: hostId, sessionId: sessionId)
+            await bridge.loadSessionModel(hostId: hostId, sessionId: sessionId)
         }
     }
 
     @ViewBuilder
     private var recordedChoiceRows: some View {
-        if let sessionModel = management.sessionModel {
+        if let sessionModel = management?.sessionModel {
             LabeledContent(L10nKey.modelNext.key) {
                 Text(verbatim: choiceLabel(sessionModel.next))
                     .accessibilityIdentifier("model.next")
@@ -124,12 +140,12 @@ struct SessionModelSection: View {
                     .accessibilityIdentifier("model.pendingUnknown")
             }
         }
-        if let error = management.sessionModelError {
+        if let error = management?.sessionModelError {
             Text(L10nKey.modelSessionUnavailable.string)
                 .font(.caption)
                 .foregroundStyle(.secondary)
                 .accessibilityIdentifier("model.sessionUnavailable")
-            Text(L10nKey.errorKey(for: error).key)
+            Text(L10nKey.errorKey(for: AppStateBridge.appErrorCode(error.code)).key)
                 .font(.caption2)
                 .foregroundStyle(.tertiary)
         }
@@ -137,7 +153,7 @@ struct SessionModelSection: View {
 
     @ViewBuilder
     private var catalogRows: some View {
-        if let catalog = management.catalog {
+        if let catalog = management?.catalog {
             Text(L10nKey.modelDefaultEffectDisclosure.string)
                 .font(.footnote)
                 .foregroundStyle(.secondary)
@@ -160,17 +176,18 @@ struct SessionModelSection: View {
                         .foregroundStyle(.secondary)
                 }
             }
-        } else if let error = management.catalogError {
+        } else if let error = management?.catalogError {
+            let code = AppStateBridge.appErrorCode(error.code)
             Text(
-                error == .unsupportedCapability
+                code == .unsupportedCapability
                     ? L10nKey.modelUnavailable.string
-                    : L10nKey.errorKey(for: error).string
+                    : L10nKey.errorKey(for: code).string
             )
             .font(.callout)
             .foregroundStyle(.secondary)
             .accessibilityIdentifier("model.unavailable")
             Button(L10nKey.modelReload.key) {
-                Task { await management.loadModel(hostId: hostId, sessionId: sessionId) }
+                Task { await bridge.loadSessionModel(hostId: hostId, sessionId: sessionId) }
             }
             .accessibilityIdentifier("model.reload")
         }
@@ -178,65 +195,63 @@ struct SessionModelSection: View {
 
     @ViewBuilder
     private var selectionRows: some View {
-        switch management.selectionState {
-        case .idle:
-            EmptyView()
-        case .submitting:
-            HStack(spacing: 8) {
-                ProgressView()
-                Text(L10nKey.commonLoading.key)
-            }
-            .accessibilityIdentifier("model.submitting")
-        case .stale:
-            Text(L10nKey.modelStale.string)
+        if let selection = management?.selection {
+            switch selection.status {
+            case .idle:
+                EmptyView()
+            case .submitting:
+                HStack(spacing: 8) {
+                    ProgressView()
+                    Text(L10nKey.commonLoading.key)
+                }
+                .accessibilityIdentifier("model.submitting")
+            case .failed:
+                if management?.picker?.stale == true {
+                    Text(L10nKey.modelStale.string)
+                        .font(.callout)
+                        .foregroundStyle(.orange)
+                        .accessibilityIdentifier("model.stale")
+                    Button(L10nKey.modelReload.key) {
+                        Task { await bridge.loadSessionModel(hostId: hostId, sessionId: sessionId) }
+                    }
+                    .accessibilityIdentifier("model.reloadStale")
+                } else if let error = selection.error {
+                    Text(L10nKey.errorKey(for: AppStateBridge.appErrorCode(error.code)).key)
+                        .font(.callout)
+                        .foregroundStyle(.red)
+                        .accessibilityIdentifier("model.selectionFailed")
+                }
+            case .confirmed, .uncertain:
+                MutationReceiptView(
+                    status: selection.status,
+                    operationId: selection.command?.commandId
+                )
+                Text(
+                    selection.status == .confirmed
+                        ? L10nKey.modelSessionAccepted.string
+                        : L10nKey.modelSessionRejected.string
+                )
                 .font(.callout)
-                .foregroundStyle(.orange)
-                .accessibilityIdentifier("model.stale")
-            Button(L10nKey.modelReload.key) {
-                management.clearStaleCatalog()
-                Task { await management.loadModel(hostId: hostId, sessionId: sessionId) }
-            }
-            .accessibilityIdentifier("model.reloadStale")
-        case .failed(let code):
-            Text(L10nKey.errorKey(for: code).key)
-                .font(.callout)
-                .foregroundStyle(.red)
-                .accessibilityIdentifier("model.selectionFailed")
-        case .result(let outcome):
-            MutationReceiptView(receipt: outcome.receipt)
-            Text(
-                outcome.sessionAccepted
-                    ? L10nKey.modelSessionAccepted.string
-                    : L10nKey.modelSessionRejected.string
-            )
-            .font(.callout)
-            .accessibilityIdentifier("model.sessionAccepted")
-            if outcome.defaultPersistenceUnconfirmed {
-                Text(L10nKey.modelDefaultUnconfirmed.string)
-                    .font(.callout)
-                    .foregroundStyle(.orange)
-                    .accessibilityIdentifier("model.defaultUnconfirmed")
-            }
-            if let error = management.modelRefreshError {
-                Text(L10nKey.errorKey(for: error).key)
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-                    .accessibilityIdentifier("model.refreshFailed")
+                .accessibilityIdentifier("model.sessionAccepted")
+                if selection.defaultPersistence != nil && selection.defaultPersistence != "confirmed" {
+                    Text(L10nKey.modelDefaultUnconfirmed.string)
+                        .font(.callout)
+                        .foregroundStyle(.orange)
+                        .accessibilityIdentifier("model.defaultUnconfirmed")
+                }
             }
         }
     }
 
-    private func modelMenu(provider: ModelProvider, model: ModelEntry) -> some View {
+    private func modelMenu(provider: AppModelProviderView, model: AppModelEntryView) -> some View {
         Menu {
             ForEach(model.efforts) { effort in
                 Button(effort.name) {
-                    select(
-                        ModelChoice(provider: provider.id, model: model.id, effort: effort.id)
-                    )
+                    select(provider: provider.id, model: model.id, effort: effort.id)
                 }
             }
             Button(L10nKey.modelDefaultEffort.string) {
-                select(ModelChoice(provider: provider.id, model: model.id, effort: nil))
+                select(provider: provider.id, model: model.id, effort: nil)
             }
         } label: {
             HStack(spacing: 8) {
@@ -250,7 +265,7 @@ struct SessionModelSection: View {
                     }
                 }
                 Spacer(minLength: 8)
-                if let next = management.sessionModel?.next,
+                if let next = management?.sessionModel?.next,
                    next.provider == provider.id, next.model == model.id {
                     Image(systemName: "checkmark")
                         .foregroundStyle(.tint)
@@ -259,21 +274,23 @@ struct SessionModelSection: View {
             }
             .contentShape(Rectangle())
         }
-        .disabled(management.isModelLoading)
+        .disabled(isModelLoading)
         .accessibilityIdentifier("model.row.\(provider.id).\(model.id)")
     }
 
-    private func select(_ choice: ModelChoice) {
+    private func select(provider: String, model: String, effort: String?) {
         Task {
-            await management.selectModel(
+            await bridge.selectModel(
                 hostId: hostId,
                 sessionId: sessionId,
-                choice: choice
+                provider: provider,
+                model: model,
+                effort: effort
             )
         }
     }
 
-    private func choiceLabel(_ choice: ModelChoice?) -> String {
+    private func choiceLabel(_ choice: AppModelChoiceView?) -> String {
         guard let choice else { return L10nKey.commonUnknown.string }
         if let effort = choice.effort {
             return "\(choice.provider)/\(choice.model) (\(effort))"

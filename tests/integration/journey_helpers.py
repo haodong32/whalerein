@@ -63,39 +63,6 @@ def sql(schema, statement):
     return lines[-1] if lines else ""
 
 
-def live_grants(schema, device_id):
-    return int(
-        sql(
-            schema,
-            "SELECT count(*) FROM grants "
-            f"WHERE device_id='{device_id}' AND revoked_at IS NULL",
-        )
-    )
-
-
-def row_count(schema, table):
-    return int(sql(schema, f"SELECT count(*) FROM {table}"))
-
-
-def rewind_for_next_day(schema):
-    """Move every retained record 25 hours into the past.
-
-    A real overnight gap is not schedulable in the suite. Rewinding the
-    persisted expiry/creation times exercises the same 24 hour retention and
-    recovery code on the next Access start without weakening it.
-    """
-    sql(
-        schema,
-        "UPDATE requests SET expires_at = now() - interval '25 hours', "
-        "created_at = now() - interval '25 hours'",
-    )
-    sql(
-        schema,
-        "UPDATE pairing_tokens SET expires_at = now() - interval '25 hours', "
-        "created_at = now() - interval '25 hours'",
-    )
-
-
 # --- host presence ----------------------------------------------------------
 
 
@@ -294,21 +261,6 @@ def restart_access(scenario):
     scenario.start_access()
 
 
-def restart_plugin(scenario, extra_env=None):
-    scenario.plugin.close()
-    options = {} if extra_env is None else {"extra_env": extra_env}
-    scenario.start_plugin(**options)
-
-
-def restart_broker(scenario):
-    """Restart the broker used by this case, keeping its configuration."""
-    broker = getattr(scenario, "broker", None)
-    assert broker is not None, "the scenario fixture must expose its broker"
-    broker.close()
-    broker.ensure_started()
-    return broker
-
-
 def stop_broker(scenario):
     broker = getattr(scenario, "broker", None)
     assert broker is not None, "the scenario fixture must expose its broker"
@@ -322,22 +274,3 @@ def start_broker(scenario):
     broker.ensure_started()
     return broker
 
-
-def rotate_tls_certificate(scenario):
-    """Restart the case TLS listener with a different leaf signed by the same CA."""
-    broker = getattr(scenario, "tls_broker", None)
-    assert broker is not None, "certificate rotation requires the tls marker"
-    broker.close()
-    from tls_environment import certificate
-
-    broker.cert = certificate("server-rotated")
-    broker.start()
-    return broker
-
-
-def rewrite_config(device, mutate):
-    """Rewrite the local pairing config through a mutation function."""
-    path = device.data_dir / "regional.json"
-    config = json.loads(path.read_text())
-    mutate(config)
-    path.write_text(json.dumps(config))

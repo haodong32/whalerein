@@ -209,8 +209,6 @@ def test_linux_leaves_are_a_partition_and_require_only_their_products():
         "noise-peer",
         "proto-peer",
     )
-    assert "storage-tests" not in selected_artifacts("protocol")
-    assert selected_artifacts("storage") == ("storage-tests",)
     for leaf in ("chain", "transport", "native-dsh"):
         artifacts = selected_artifacts(leaf)
         assert "dsh-host" in artifacts

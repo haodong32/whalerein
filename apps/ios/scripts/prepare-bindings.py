@@ -17,7 +17,6 @@ INPUTS = (
     "Cargo.lock",
     "rust-toolchain.toml",
     ".cargo",
-    "crates/mobile-bindings",
     "crates/core",
     "crates/crypto",
     "contracts/client-environment/catalog.json",
@@ -62,7 +61,6 @@ def ready(inputs, variant, source):
             XCFRAMEWORK,
             REVISION,
             VENDOR / "WhaleReinMobile/WhaleReinMobile.swift",
-            VENDOR / "WhaleReinMobile/WhaleReinMobileError.swift",
         )
     ):
         return False
@@ -118,7 +116,7 @@ def main():
         if STAMP.exists():
             STAMP.unlink()
         subprocess.run(
-            ["bash", "crates/mobile-bindings/scripts/build-xcframework.sh"],
+            ["bash", "crates/core/scripts/build-xcframework.sh"],
             cwd=ROOT,
             env=environment,
             check=True,

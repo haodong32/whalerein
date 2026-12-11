@@ -66,6 +66,8 @@ func TestIdentityAndEncryptedTransportAgainstIsolatedStack(t *testing.T) {
 	cfg.Storage.RootDir = t.TempDir()
 	cfg.Storage.NodeID = "identity-node"
 	cfg.Storage.FreeSpaceReserveBytes = 1 << 20
+	packetBytes := uint32(1 << 20)
+	cfg.Transport.PacketBytes = &packetBytes
 	ctx, cancel := context.WithTimeout(context.Background(), 90*time.Second)
 	defer cancel()
 	accessLog := io.Writer(io.Discard)
@@ -163,24 +165,17 @@ func TestIdentityAndEncryptedTransportAgainstIsolatedStack(t *testing.T) {
 		return stdout.Bytes()
 	}
 	invite := func() string {
-		request, err := http.NewRequest(http.MethodPost, base+"/v1/pairing/invitations", strings.NewReader(`{"hostId":"host-flow"}`))
-		if err != nil {
-			t.Fatal(err)
-		}
-		request.Header.Set("Authorization", "Bearer "+cfg.AdminToken)
-		request.Header.Set("Content-Type", "application/json")
-		response, err := http.DefaultClient.Do(request)
-		if err != nil {
+		if _, err := io.WriteString(input, "invite\n"); err != nil {
 			t.Fatal("invitation request failed")
 		}
-		defer response.Body.Close()
-		var body struct {
-			URI string `json:"pairingUri"`
-		}
-		if response.StatusCode != 200 || json.NewDecoder(response.Body).Decode(&body) != nil || body.URI == "" {
+		if !scan.Scan() {
 			t.Fatal("invitation unavailable")
 		}
-		return body.URI
+		uri, ok := strings.CutPrefix(scan.Text(), "invite:")
+		if !ok || uri == "" {
+			t.Fatal("invitation unavailable")
+		}
+		return uri
 	}
 	pair := func() string {
 		var result struct {
@@ -337,19 +332,29 @@ func TestIdentityAndEncryptedTransportAgainstIsolatedStack(t *testing.T) {
 	if err := os.Remove(filepath.Join(state, "regional.json")); err != nil {
 		t.Fatal(err)
 	}
-	if pair() != original {
-		t.Fatal("ordinary config loss replaced identity")
+	// An active grant on the Host fences duplicate re-pairing until revoked.
+	fencedCmd := exec.CommandContext(ctx, binary, "--json", "--config", selected, "host", "connect", "--invite-stdin", "--yes")
+	fencedCmd.Env = keyringEnv
+	fencedCmd.Stdin = strings.NewReader(invite())
+	var fencedOut bytes.Buffer
+	fencedCmd.Stdout = &fencedOut
+	fencedCmd.Stderr = io.Discard
+	if err := fencedCmd.Run(); err == nil || cliErrorCode(fencedOut.Bytes()) != "pairing_fenced" {
+		t.Fatalf("duplicate pairing while active grant exists: err=%v code=%s", err, cliErrorCode(fencedOut.Bytes()))
 	}
 	if _, err := fmt.Fprintf(input, "peer %s\n", original); err != nil {
 		t.Fatal(err)
 	}
 	if !scan.Scan() || scan.Text() != "peer:1" {
-		t.Fatal("recovery left duplicate active peer entries")
+		t.Fatal("fenced re-pairing altered the active peer entry")
 	}
 	if count, err := store.CountActiveGrants(ctx, original); err != nil || count != 1 {
-		t.Fatal("recovery duplicated or lost its grant")
+		t.Fatal("fenced re-pairing duplicated or lost its grant")
 	}
-	invoke("", "device", "revoke", "--yes")
+	// Revoke via store/device, then forget and verify fresh identity.
+	if err := store.RevokeGrant(ctx, "host-flow", original, time.Now().UTC()); err != nil {
+		t.Fatal(err)
+	}
 	invoke("", "device", "forget", "--yes")
 	if pair() == original {
 		t.Fatal("explicit forget retained the previous device identity")

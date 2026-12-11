@@ -26,11 +26,6 @@ enum DeveloperText {
     static var continueApp: String { String(localized: "developer.continueApp", table: "Developer") }
     static var retryStartup: String { String(localized: "developer.retryStartup", table: "Developer") }
     static var startupLoading: String { String(localized: "developer.startupLoading", table: "Developer") }
-    static var restoringLive: String { String(localized: "developer.restoringLive", table: "Developer") }
-    static var cleanupError: String { String(localized: "developer.cleanupError", table: "Developer") }
-    static var restorationChanged: String { String(localized: "developer.restorationChanged", table: "Developer") }
-    static var previousHostUnavailable: String { String(localized: "developer.previousHostUnavailable", table: "Developer") }
-    static var previousSessionUnavailable: String { String(localized: "developer.previousSessionUnavailable", table: "Developer") }
 
     static func buildLabel(staging: Bool) -> String {
         staging ? "DEBUG · \(stagingBuild)" : "DEBUG"

@@ -85,7 +85,7 @@ struct MarkdownParserTests {
     func plainText() {
         let segments = MarkdownParser.parse("Just a sentence with **bold**.")
         #expect(segments.count == 1)
-        #expect(segments[0].kind == .text("Just a sentence with **bold**."))
+        #expect(segments[0].kind == .text( "Just a sentence with **bold**."))
     }
 
     @Test("empty input produces no segments")
@@ -185,15 +185,15 @@ struct MarkdownParserTests {
     func paragraphSeparation() {
         let segments = MarkdownParser.parse("First paragraph.\n\nSecond paragraph.")
         #expect(segments.count == 2)
-        #expect(segments[0].kind == .text("First paragraph."))
-        #expect(segments[1].kind == .text("Second paragraph."))
+        #expect(segments[0].kind == .text( "First paragraph."))
+        #expect(segments[1].kind == .text( "Second paragraph."))
     }
 
     @Test("an ordered list without a blank line still closes the paragraph")
     func paragraphToListWithoutBlankLine() {
         let segments = MarkdownParser.parse("Steps:\n1. one\n2. two")
         #expect(segments.count == 2)
-        #expect(segments[0].kind == .text("Steps:"))
+        #expect(segments[0].kind == .text( "Steps:"))
         guard case .list(let ordered, let items) = segments[1].kind else {
             Issue.record("expected ordered list")
             return

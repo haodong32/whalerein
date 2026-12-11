@@ -126,25 +126,6 @@ final class KeychainSecretStore: SecretStore, @unchecked Sendable {
         }
     }
 
-    /// Number of items in this namespace, for isolated lifecycle assertions.
-    func itemCount() throws -> Int {
-        lock.lock()
-        defer { lock.unlock() }
-        var query = baseQuery(key: nil)
-        query[kSecReturnAttributes as String] = true
-        query[kSecMatchLimit as String] = kSecMatchLimitAll
-        var result: CFTypeRef?
-        let status = SecItemCopyMatching(query as CFDictionary, &result)
-        switch status {
-        case errSecSuccess:
-            return (result as? [[String: Any]])?.count ?? 0
-        case errSecItemNotFound:
-            return 0
-        default:
-            throw Self.error(for: status)
-        }
-    }
-
     private func baseQuery(key: String?) -> [String: Any] {
         var query: [String: Any] = [
             kSecClass as String: kSecClassGenericPassword,
