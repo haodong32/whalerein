@@ -63,58 +63,89 @@ struct CloudWelcomeView: View {
     }
 
     private var welcome: some View {
-        GeometryReader { proxy in
-            ScrollView {
+        ZStack(alignment: .bottom) {
+            Color(.systemGroupedBackground)
+                .ignoresSafeArea()
+
+            VStack(spacing: 0) {
+                Color.clear
+                    .frame(height: 72)
+
                 VStack(spacing: 0) {
-                    Spacer(minLength: 24)
-                    brandHero
-                        .padding(.bottom, 38)
+                    Capsule()
+                        .fill(.quaternary)
+                        .frame(width: 36, height: 5)
+                        .padding(.top, 8)
+                        .padding(.bottom, 4)
 
-                    Text(L10n.cloudLoginHeadline.key)
-                        .font(.title.bold())
-                        .multilineTextAlignment(.center)
-                        .accessibilityIdentifier("cloud.welcome.title")
+                    GeometryReader { proxy in
+                        ScrollView {
+                            VStack(spacing: 0) {
+                                brandHero
+                                    .padding(.top, 18)
+                                    .padding(.bottom, 32)
 
-                    Text(L10n.cloudWelcomeSubtitle.key)
-                        .font(.body)
-                        .foregroundStyle(.secondary)
-                        .multilineTextAlignment(.center)
-                        .frame(maxWidth: 340)
-                        .padding(.top, 10)
+                                Text(L10n.cloudLoginHeadline.key)
+                                    .font(.title.bold())
+                                    .multilineTextAlignment(.center)
+                                    .accessibilityIdentifier("cloud.welcome.title")
 
-                    if let errorKey = cloud.errorCode.map({ L10nKey.errorKey(for: $0) }) {
-                        Label {
-                            Text(errorKey.key)
-                        } icon: {
-                            Image(systemName: "exclamationmark.triangle.fill")
+                                Text(L10n.cloudWelcomeSubtitle.key)
+                                    .font(.body)
+                                    .foregroundStyle(.secondary)
+                                    .multilineTextAlignment(.center)
+                                    .frame(maxWidth: 340)
+                                    .padding(.top, 10)
+
+                                if let errorKey = cloud.errorCode.map({ L10nKey.errorKey(for: $0) }) {
+                                    Label {
+                                        Text(errorKey.key)
+                                    } icon: {
+                                        Image(systemName: "exclamationmark.triangle.fill")
+                                    }
+                                    .font(.footnote)
+                                    .foregroundStyle(.red)
+                                    .multilineTextAlignment(.center)
+                                    .padding(.top, 18)
+                                    .accessibilityIdentifier("cloud.error")
+                                }
+
+                                Spacer(minLength: 28)
+
+                                CloudWelcomeActions(
+                                    cloud: cloud,
+                                    onPairSelfHosted: onPairSelfHosted
+                                )
+
+                                Text(L10n.onboardingConnectSelfHostedNote.key)
+                                    .font(.caption)
+                                    .foregroundStyle(.tertiary)
+                                    .multilineTextAlignment(.center)
+                                    .padding(.top, 24)
+                                    .accessibilityIdentifier("cloud.signInNote")
+                            }
+                            .padding(.horizontal, 24)
+                            .padding(.bottom, 38)
+                            .frame(maxWidth: 480, minHeight: proxy.size.height)
+                            .frame(maxWidth: .infinity)
                         }
-                        .font(.footnote)
-                        .foregroundStyle(.red)
-                        .multilineTextAlignment(.center)
-                        .padding(.top, 18)
-                        .accessibilityIdentifier("cloud.error")
+                        .scrollBounceBehavior(.basedOnSize)
                     }
-
-                    Spacer(minLength: 36)
-
-                    actionSection
-
-                    Text(L10n.onboardingConnectSelfHostedNote.key)
-                        .font(.caption)
-                        .foregroundStyle(.tertiary)
-                        .multilineTextAlignment(.center)
-                        .padding(.top, 28)
-                        .accessibilityIdentifier("cloud.signInNote")
-
-                    Spacer(minLength: 12)
                 }
-                .padding(.horizontal, 24)
-                .padding(.vertical, 24)
-                .frame(maxWidth: 480, minHeight: proxy.size.height)
-                .frame(maxWidth: .infinity)
+                .background(Color(.secondarySystemGroupedBackground))
+                .clipShape(
+                    UnevenRoundedRectangle(
+                        topLeadingRadius: 32,
+                        bottomLeadingRadius: 0,
+                        bottomTrailingRadius: 0,
+                        topTrailingRadius: 32,
+                        style: .continuous
+                    )
+                )
+                .shadow(color: .black.opacity(0.14), radius: 28, y: -8)
+                .frame(maxHeight: .infinity)
             }
-            .scrollBounceBehavior(.basedOnSize)
-            .background(Color(.systemBackground))
+            .ignoresSafeArea(edges: .bottom)
         }
         .toolbar(.hidden, for: .navigationBar)
     }
@@ -134,43 +165,7 @@ struct CloudWelcomeView: View {
         }
     }
 
-    private var actionSection: some View {
-        VStack(spacing: 14) {
-            Button {
-                Task { await cloud.signIn() }
-            } label: {
-                HStack(spacing: 8) {
-                    if cloud.phase == .starting {
-                        ProgressView()
-                            .controlSize(.small)
-                            .tint(Color(.systemBackground))
-                    }
-                    Text(L10n.cloudSignIn.key)
-                        .font(.headline)
-                }
-                .foregroundStyle(Color(.systemBackground))
-                .frame(maxWidth: .infinity)
-                .padding(.vertical, 15)
-                .background(Color.primary, in: Capsule())
-            }
-            .buttonStyle(.plain)
-            .disabled(cloud.isBusy)
-            .opacity(cloud.isBusy ? 0.65 : 1)
-            .accessibilityIdentifier("cloud.signIn")
 
-            Button {
-                onPairSelfHosted()
-            } label: {
-                Text(L10n.onboardingConnectSelfHosted.key)
-                    .font(.subheadline.weight(.medium))
-                    .foregroundStyle(.secondary)
-            }
-            .buttonStyle(.plain)
-            .disabled(cloud.isBusy)
-            .accessibilityIdentifier("cloud.selfHosted")
-        }
-        .frame(maxWidth: .infinity)
-    }
 }
 
 struct CloudDirectoryView: View {
