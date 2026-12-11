@@ -188,6 +188,18 @@ struct RootView: View {
             ) {
                 app.openManualPairing()
             }
+        } else if app.activeInstance?.service == .cloud, !app.prefersInvitationAfterDeviceReset {
+            ContentUnavailableView {
+                Label(L10n.cloudWelcomeTitle.key, systemImage: "cloud.slash")
+            } description: {
+                Text(L10n.errorConfiguration.key)
+            } actions: {
+                Button(L10n.commonRetry.key) {
+                    Task { _ = await app.retryConfiguration() }
+                }
+                .accessibilityIdentifier("cloud.retry")
+            }
+            .accessibilityIdentifier("cloud.unavailable")
         } else {
             InvitationView(
                 pairing: app.pairing,
