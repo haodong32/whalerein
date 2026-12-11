@@ -198,3 +198,22 @@ def test_unit_runner_executes_distinct_languages_in_parallel(monkeypatch, tmp_pa
     assert max_rust == 1
     report = json.loads(Path(data["json"]).read_text())
     assert [scope["project"] for scope in report["scopes"]] == ["r1", "g1", "r2"]
+
+
+def test_integration_auto_parallel_defaults_for_large_targets(monkeypatch):
+    from repo.runners import integration
+    from repo.testing import TestRequest
+
+    monkeypatch.setattr(integration.os, "cpu_count", lambda: 8)
+    assert integration._effective_parallel("integration", TestRequest(suite="integration")) == 4
+    assert integration._effective_parallel("chain", TestRequest(suite="integration")) == 4
+    assert integration._effective_parallel("native-dsh", TestRequest(suite="integration")) == 4
+    assert integration._effective_parallel("protocol", TestRequest(suite="integration")) == 1
+    assert (
+        integration._effective_parallel("integration", TestRequest(suite="integration", only="foo"))
+        == 1
+    )
+    assert (
+        integration._effective_parallel("integration", TestRequest(suite="integration", parallel=2))
+        == 2
+    )

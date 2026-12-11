@@ -26,6 +26,17 @@ from ..verification import Invocation, VerificationError, run_suite
 DEFAULT_RUN_TIMEOUT_SECONDS = 7200
 OWNER_LABEL = "org.whalerein.verification.run"
 PLATFORM_LABEL = "org.whalerein.verification.platform-inputs"
+AUTO_PARALLEL_TARGETS = frozenset({"integration", "chain", "native-dsh"})
+
+
+def _effective_parallel(target: str, request) -> int:
+    if request.parallel is not None:
+        return request.parallel
+    if request.list_only or request.only:
+        return 1
+    if target in AUTO_PARALLEL_TARGETS:
+        return min(4, max(1, os.cpu_count() or 1))
+    return 1
 
 
 def collect(root, runner, request, directory):
@@ -52,7 +63,7 @@ def collect(root, runner, request, directory):
             configuration={
                 "group": request.group,
                 "only": request.only,
-                "parallel": request.parallel or 1,
+                "parallel": _effective_parallel(target, request),
                 "list_only": request.list_only,
                 "integration_timeout": timeout,
             },
@@ -667,7 +678,7 @@ def run_platform(context, runner, request, paths):
             context.record_scope(collected)
             return
 
-    parallel = request.parallel or 1
+    parallel = _effective_parallel(target, request)
     exports = [export_root / str(index) for index in range(parallel)]
     shards = [f"{index}/{parallel}" if parallel > 1 else None for index in range(parallel)]
     with context.phase("readiness"):

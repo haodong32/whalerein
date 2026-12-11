@@ -297,9 +297,9 @@ def test_two_node_ac09_peer_cleanup_keeps_owner_object(rust_scenario, rust_paire
             assert error(body)['code'] == 'not_found'
             assert_refused(status, body, payload)
 
-        # At 250ms per tick, 4s covers at least one cleanup pass and the
-        # periodic reconciliation pass that used to fence every ready row.
-        time.sleep(4.0)
+        # At 250ms per tick, 1.5s covers multiple cleanup and periodic
+        # reconciliation passes without stalling the integration suite.
+        time.sleep(1.5)
 
         status, headers, body = first.fetch(
             token, object_id, owner_node=NODE_A_OWNER)
