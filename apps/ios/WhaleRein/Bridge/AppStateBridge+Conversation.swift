@@ -125,8 +125,13 @@ extension AppStateBridge {
         }
     }
 
-    func discardLocalItem(_ itemId: String) {
-        discardedItemIds.insert(itemId)
+    func discardLocalItem(_ itemId: String) async {
+        do {
+            try await dispatch(.discardLocalItem(itemId: itemId))
+            refresh(.conversation)
+        } catch {
+            conversationActionError = Self.errorKey(for: error)
+        }
     }
 
     func resend(text: String) async {

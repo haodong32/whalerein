@@ -108,16 +108,22 @@ struct AttachmentBlockView: View {
     @ViewBuilder
     private var trailing: some View {
         if isDownloading {
-            HStack(spacing: 4) {
+            ZStack {
+                Circle()
+                    .stroke(Color.secondary.opacity(0.2), lineWidth: 2.5)
                 if let transfer, transfer.total > 0 {
-                    ProgressView(value: Double(transfer.received), total: Double(transfer.total))
-                        .frame(width: 30)
+                    Circle()
+                        .trim(from: 0, to: progressFraction(transfer))
+                        .stroke(Color.accentColor, style: StrokeStyle(lineWidth: 2.5, lineCap: .round))
+                        .rotationEffect(.degrees(-90))
                 } else {
-                    ProgressView().controlSize(.small)
+                    ProgressView().controlSize(.mini)
                 }
-                Image(systemName: "xmark.circle")
+                Image(systemName: "xmark")
+                    .font(.system(size: 8, weight: .bold))
                     .foregroundStyle(.secondary)
             }
+            .frame(width: 26, height: 26)
             .accessibilityLabel(Text(L10n.conversationAttachmentCancel.key))
         } else if localError || transfer?.state == .failed {
             Image(systemName: "exclamationmark.triangle.fill")
@@ -138,6 +144,11 @@ struct AttachmentBlockView: View {
         if mediaType.hasPrefix("audio/") { return "waveform" }
         if mediaType.hasPrefix("video/") { return "play.rectangle" }
         return "doc"
+    }
+
+    private func progressFraction(_ transfer: AttachmentTransfer) -> Double {
+        guard transfer.total > 0 else { return 0 }
+        return min(max(Double(transfer.received) / Double(transfer.total), 0), 1)
     }
 
     private func activate() {

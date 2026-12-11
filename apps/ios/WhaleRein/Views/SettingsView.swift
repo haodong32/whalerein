@@ -49,6 +49,12 @@ struct SettingsView: View {
                     .modifier(runtimeMarker)
                     .privacyShieldFromEnvironment()
             }
+            .sheet(item: Binding(
+                get: { diagnostics.shareFile },
+                set: { if $0 == nil { diagnostics.dismissShare() } }
+            )) { file in
+                ShareSheet(url: file.url) { diagnostics.shareCompleted(completed: $0) }
+            }
             .alert(
                 pendingAction == .revokeDevice
                     ? L10n.settingsRevokeConfirm.string
@@ -74,7 +80,6 @@ struct SettingsView: View {
             }
         }
     }
-
     private var accountGroup: some View {
         Section(L10n.settingsAccountGroup.key) {
             LabeledContent {
@@ -94,6 +99,40 @@ struct SettingsView: View {
                     .foregroundStyle(.secondary)
             }
             ServiceSelectionView(showsStandaloneCA: true, context: serviceSelection)
+            if let appState, !appState.hosts.isEmpty {
+                Text(L10n.settingsConnectedComputers.key)
+                    .font(.footnote.weight(.semibold))
+                    .foregroundStyle(.secondary)
+                ForEach(appState.hosts) { host in
+                    Button {
+                        Task { await appState.selectDefaultHost(host.hostId) }
+                    } label: {
+                        HStack(spacing: 10) {
+                            Image(systemName: "desktopcomputer")
+                                .foregroundStyle(.secondary)
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text(verbatim: host.displayName)
+                                    .foregroundStyle(.primary)
+                                Text(appState.hostStatus(
+                                    for: host.hostId,
+                                    fallbackOnline: host.online
+                                ).presenceKey.key)
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                            }
+                            Spacer()
+                            if appState.shell?.defaultHost == host.hostId {
+                                Text(L10n.settingsDefaultCurrent.key)
+                                    .font(.caption)
+                                    .foregroundStyle(.tint)
+                            }
+                        }
+                        .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityIdentifier("settings.host.\(host.hostId)")
+                }
+            }
             Button {
                 dismiss()
                 Task {
@@ -106,7 +145,6 @@ struct SettingsView: View {
             .accessibilityIdentifier("settings.addHost")
         }
     }
-
     private var readingGroup: some View {
         Section {
             Toggle(
@@ -157,7 +195,6 @@ struct SettingsView: View {
             Text(L10n.settingsReadingGroup.key)
         }
     }
-
     private var supportGroup: some View {
         Section(L10n.settingsSupportGroup.key) {
             Button {
@@ -166,6 +203,16 @@ struct SettingsView: View {
                 Label(L10n.settingsDiagnosticsOpen.key, systemImage: "stethoscope")
             }
             .accessibilityIdentifier("settings.diagnostics.open")
+            Button {
+                Task {
+                    await diagnostics.load()
+                    await diagnostics.share()
+                }
+            } label: {
+                Label(L10n.settingsExportDiagnostics.key, systemImage: "square.and.arrow.up")
+            }
+            .disabled(diagnostics.capture != nil && !diagnostics.canShare)
+            .accessibilityIdentifier("settings.exportDiagnostics")
             if let url = settings.state.logExport.fileURL {
                 ShareLink(item: url) {
                     Label(L10n.settingsShareLogs.key, systemImage: "square.and.arrow.up")
@@ -196,7 +243,6 @@ struct SettingsView: View {
             #endif
         }
     }
-
     private var securityGroup: some View {
         Section(L10n.settingsSecurityGroup.key) {
             if cloud?.account != nil {
@@ -228,7 +274,6 @@ struct SettingsView: View {
             }
         }
     }
-
     private var environmentLabel: String {
         guard let instance = serviceSelection.activeInstance else {
             return L10n.settingsStatusUnavailable.string
@@ -240,7 +285,6 @@ struct SettingsView: View {
         case nil: return L10n.serviceStandalone.string
         }
     }
-
     private var runtimeMarker: RuntimeContextMarker {
         RuntimeContextMarker(
             environment: runtimeDisplayContext.environment,

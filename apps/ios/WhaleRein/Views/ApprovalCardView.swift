@@ -6,6 +6,7 @@ import WhaleReinMobile
 struct ApprovalCardView: View {
     let bridge: AppStateBridge
     let approval: ApprovalItem
+    @State private var feedback = 0
 
     private var isPending: Bool {
         approval.state.lowercased().contains("pending")
@@ -64,6 +65,7 @@ struct ApprovalCardView: View {
             if isPending {
                 HStack(spacing: 12) {
                     Button(L10n.approvalAllowOnce.key) {
+                        feedback += 1
                         Task { await bridge.resolveApproval(id: approval.approvalId, allow: true) }
                     }
                     .buttonStyle(.borderedProminent)
@@ -71,6 +73,7 @@ struct ApprovalCardView: View {
                     .accessibilityIdentifier("approval.allow.\(approval.approvalId)")
 
                     Button(L10n.approvalReject.key, role: .destructive) {
+                        feedback += 1
                         Task { await bridge.resolveApproval(id: approval.approvalId, allow: false) }
                     }
                     .buttonStyle(.bordered)
@@ -93,6 +96,7 @@ struct ApprovalCardView: View {
         .background(Color(.secondarySystemBackground), in: RoundedRectangle(cornerRadius: 12))
         .accessibilityElement(children: .contain)
         .accessibilityIdentifier("approval.\(approval.approvalId)")
+        .sensoryFeedback(.success, trigger: feedback)
     }
 
     private var statusText: String {

@@ -17,7 +17,7 @@ struct ConversationRowsView: View {
             ConversationHistoryHeaderView(bridge: bridge)
 
             if let conversation {
-                ForEach(conversation.timeline.filter { !bridge.discardedItemIds.contains($0.itemId) }) { item in
+                ForEach(conversation.timeline) { item in
                     MessageRowView(
                         bridge: bridge,
                         item: item,

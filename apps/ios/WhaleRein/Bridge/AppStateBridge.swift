@@ -49,7 +49,6 @@ final class AppStateBridge {
     var draftText: String = ""
     var selectedDelivery: AppDeliveryChoice?
     var expandedBlockIds: Set<String> = []
-    var discardedItemIds: Set<String> = []
     var isSending = false
     var resolvingApprovalId: String?
     var submittingQuestionBatchId: String?

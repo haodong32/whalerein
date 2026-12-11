@@ -38,6 +38,16 @@ extension AppStateBridge {
         selectedHostId = hostId
     }
 
+    /// Persist Core's default computer and re-project the shell.
+    func selectDefaultHost(_ hostId: String) async {
+        do {
+            try await dispatch(.selectDefaultHost(hostId: hostId))
+            refresh(.shell)
+        } catch {
+            lastErrorCode = (error as? FfiError)?.code ?? .internal
+        }
+    }
+
     func hasHostSnapshot(_ hostId: String) -> Bool {
         guard let host = host(hostId) else { return false }
         return host.connectionState != nil || host.connectionCode != nil

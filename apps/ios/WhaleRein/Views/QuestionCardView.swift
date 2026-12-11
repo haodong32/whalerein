@@ -9,6 +9,7 @@ struct QuestionCardView: View {
 
     @State private var selections: [String: Set<String>] = [:]
     @State private var customAnswers: [String: String] = [:]
+    @State private var feedback = 0
 
     private var isSubmitting: Bool {
         bridge.submittingQuestionBatchId == batch.batchId
@@ -43,6 +44,7 @@ struct QuestionCardView: View {
                 }
 
                 Button(L10nKey.questionsSubmit.key) {
+                    feedback += 1
                     Task { await submit() }
                 }
                 .buttonStyle(.borderedProminent)
@@ -55,6 +57,7 @@ struct QuestionCardView: View {
         .background(Color(.secondarySystemBackground), in: RoundedRectangle(cornerRadius: 12))
         .accessibilityElement(children: .contain)
         .accessibilityIdentifier("question.batch.\(batch.batchId)")
+        .sensoryFeedback(.success, trigger: feedback)
     }
 
     @ViewBuilder

@@ -49,9 +49,10 @@ struct MessageRowView: View {
                 }
                 Button(L10n.conversationMessageEdit.key) {
                     bridge.draftText = fullText
+                    Task { await bridge.discardLocalItem(item.itemId) }
                 }
                 Button(L10n.conversationMessageDelete.key, role: .destructive) {
-                    bridge.discardLocalItem(item.itemId)
+                    Task { await bridge.discardLocalItem(item.itemId) }
                 }
             }
             Button(L10n.commonCancel.key, role: .cancel) {}
@@ -197,7 +198,7 @@ private struct WorkDisclosure: View {
     }
 }
 
-private struct ToolLine: View {
+struct ToolLine: View {
     let callId: String
     let name: String
     let summary: String?
@@ -218,74 +219,5 @@ private struct ToolLine: View {
                 }
             }
         }
-    }
-}
-
-struct WorkingPreviewView: View {
-    let bridge: AppStateBridge
-    @State private var expanded = false
-
-    private var live: LiveReplyState { bridge.live }
-    private var runningTool: ToolView? {
-        live.tools.last { $0.state == .running || $0.state == .preparing }
-    }
-    private var status: String {
-        if let runningTool {
-            return runningTool.summary ?? runningTool.name
-        }
-        if !live.text.isEmpty { return L10n.conversationThinking.string }
-        return L10n.conversationThinking.string
-    }
-
-    var body: some View {
-        VStack(alignment: .leading, spacing: 8) {
-            Button {
-                withAnimation(.snappy(duration: 0.2)) { expanded.toggle() }
-            } label: {
-                HStack(spacing: 8) {
-                    Circle()
-                        .fill(Color.accentColor)
-                        .frame(width: 7, height: 7)
-                        .opacity(0.75)
-                    Text(verbatim: status)
-                        .font(.caption.weight(.medium))
-                        .foregroundStyle(.secondary)
-                        .lineLimit(1)
-                    if !live.tools.isEmpty || !live.reasoning.isEmpty {
-                        Image(systemName: "chevron.right")
-                            .font(.caption2)
-                            .foregroundStyle(.tertiary)
-                            .rotationEffect(.degrees(expanded ? 90 : 0))
-                    }
-                    Spacer(minLength: 0)
-                }
-                .contentShape(Rectangle())
-            }
-            .buttonStyle(.plain)
-            .accessibilityIdentifier("conversation.working")
-
-            if expanded {
-                ForEach(live.tools, id: \.callId) { tool in
-                    ToolLine(
-                        callId: tool.callId,
-                        name: tool.name,
-                        summary: tool.summary,
-                        state: tool.state
-                    )
-                }
-                if !live.reasoning.isEmpty {
-                    Text(verbatim: live.reasoning)
-                        .font(.callout)
-                        .foregroundStyle(.secondary)
-                }
-            }
-            if !live.text.isEmpty {
-                Text(verbatim: live.text)
-                    .font(.body)
-                    .textSelection(.enabled)
-                    .fixedSize(horizontal: false, vertical: true)
-            }
-        }
-        .frame(maxWidth: .infinity, alignment: .leading)
     }
 }

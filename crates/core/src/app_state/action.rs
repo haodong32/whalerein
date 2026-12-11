@@ -117,6 +117,9 @@ pub enum AppAction {
     Interrupt,
     /// Re-read the current command receipt after an uncertain send.
     RefreshCommand,
+    /// Remove one failed or interrupted optimistic message from Core's
+    /// projection. Committed source messages are never affected.
+    DiscardLocalItem { item_id: String },
     /// Recover an ambiguous send by its original operation identity.
     RecoverSend,
     /// Retry only the exact reply-content read for a settled send.

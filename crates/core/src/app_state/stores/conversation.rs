@@ -601,6 +601,17 @@ impl ConversationStore {
         client_id
     }
 
+    /// Drop one local-only optimistic row. Committed source messages are not
+    /// removable through this path.
+    pub(crate) fn discard_local_item(&mut self, item_id: &str) {
+        let before = self.timeline.len();
+        self.timeline
+            .retain(|item| item.item_id != item_id || item.state == ItemState::Committed);
+        if self.timeline.len() != before {
+            self.bump();
+        }
+    }
+
     pub(crate) fn begin_interrupt(&mut self) {
         self.command = AppCommandView {
             status: AppCommandStatus::Submitted,
@@ -1078,6 +1089,22 @@ mod tests {
             false,
         );
         store
+    }
+
+    #[test]
+    fn discard_local_item_removes_only_optimistic_rows() {
+        let mut store = opened();
+        let _ = store.begin_send("failed", 1, AppDeliveryChoice::Send);
+        let item_id = store.snapshot().timeline[0].item_id.clone();
+        store.discard_local_item(&item_id);
+        assert!(store.snapshot().timeline.is_empty());
+
+        store.timeline.push(item_from_message(
+            &message("server-1", "committed", MessageRole::Assistant, 2),
+            None,
+        ));
+        store.discard_local_item("server-1");
+        assert_eq!(store.snapshot().timeline.len(), 1);
     }
 
     #[test]

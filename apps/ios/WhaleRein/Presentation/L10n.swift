@@ -417,6 +417,10 @@ enum L10nKey: String, CaseIterable, Sendable {
     case onboardingConnectSelfHosted = "onboarding.connectSelfHosted"
     case onboardingConnectSelfHostedNote = "onboarding.connectSelfHostedNote"
     case onboardingManualPairing = "onboarding.manualPairing"
+    case settingsConnectedComputers = "settings.connectedComputers"
+    case conversationResponding = "conversation.responding"
+    case conversationQuotaTitle = "conversation.quotaTitle"
+    case settingsExportDiagnostics = "settings.exportDiagnostics"
 }
 
 enum L10n {
@@ -727,6 +731,10 @@ enum L10n {
     static let onboardingConnectSelfHosted = L10nKey.onboardingConnectSelfHosted
     static let onboardingConnectSelfHostedNote = L10nKey.onboardingConnectSelfHostedNote
     static let onboardingManualPairing = L10nKey.onboardingManualPairing
+    static let settingsConnectedComputers = L10nKey.settingsConnectedComputers
+    static let conversationResponding = L10nKey.conversationResponding
+    static let conversationQuotaTitle = L10nKey.conversationQuotaTitle
+    static let settingsExportDiagnostics = L10nKey.settingsExportDiagnostics
 }
 
 // Selected-instance status, default computer and app sign-in sections.
