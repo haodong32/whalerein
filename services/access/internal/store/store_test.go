@@ -5,9 +5,7 @@ package store_test
 import (
 	"bytes"
 	"context"
-	"crypto/sha256"
 	"embed"
-	"encoding/hex"
 	"errors"
 	"fmt"
 	"google.golang.org/protobuf/proto"
@@ -19,6 +17,8 @@ import (
 	whalereinv1 "github.com/whalerein/whalerein/proto/v1/bindings/go"
 	"github.com/whalerein/whalerein/services/access/internal/store"
 	"github.com/whalerein/whalerein/services/access/internal/store/storetest"
+	"github.com/whalerein/whalerein/services/access/pkg/identity"
+	"github.com/whalerein/whalerein/services/access/pkg/identity/testfixture"
 )
 
 //go:embed migrations/*.sql
@@ -49,7 +49,7 @@ func TestMigrateCreatesVersionedTablesAndIndexes(t *testing.T) {
 	if err := rows.Err(); err != nil {
 		t.Fatal(err)
 	}
-	want := []string{"device_credentials", "device_sessions", "devices", "external_device_revocations", "external_enrollments", "external_operations", "external_removals", "grants", "host_proof_nonces", "host_signature_replays", "hosts", "pairing_device_sessions", "pairing_operations", "pairing_outcomes", "pairing_tokens", "requests", "schema_migrations", "temporary_ciphertext_leases", "temporary_ciphertext_objects"}
+	want := []string{"attachment_fences", "device_credentials", "device_sessions", "devices", "external_device_revocations", "external_enrollments", "external_operations", "external_removals", "grants", "host_proof_nonces", "host_signature_replays", "hosts", "pairing_device_sessions", "pairing_operations", "pairing_outcomes", "pairing_tokens", "pending_pairing_approvals", "requests", "schema_migrations", "temporary_ciphertext_leases", "temporary_ciphertext_objects"}
 	if len(tables) != len(want) {
 		t.Fatalf("tables = %v, want exactly %v", tables, want)
 	}
@@ -128,12 +128,14 @@ func TestHostDeviceAndGrantStoresPreserveRelationships(t *testing.T) {
 	if _, err := s.EnsureHost(ctx, "h1"); err != nil {
 		t.Fatal(err)
 	}
-	key := bytes.Repeat([]byte{9}, 32)
+	seed9 := bytes.Repeat([]byte{9}, 32)
+	key := identity.PublicKey(seed9, testfixture.PQKey(seed9))
 	if err := s.SetHostAuthorizationKey(ctx, "h1", key); err != nil {
 		t.Fatal(err)
 	}
-	if err := s.SetHostAuthorizationKey(ctx, "h1", bytes.Repeat([]byte{8}, 32)); err != nil {
-		t.Fatal(err)
+	seed8 := bytes.Repeat([]byte{8}, 32)
+	if err := s.SetHostAuthorizationKey(ctx, "h1", identity.PublicKey(seed8, testfixture.PQKey(seed8))); !errors.Is(err, store.ErrConflict) {
+		t.Fatalf("conflicting authorization key err = %v, want ErrConflict", err)
 	}
 	gotKey, err := s.HostAuthorizationKey(ctx, "h1")
 	if err != nil || !bytes.Equal(gotKey, key) {
@@ -940,21 +942,21 @@ func fixturePairingOperation(t *testing.T, s *store.Store, hash []byte, hostID, 
 		t.Fatal(err)
 	}
 	pub := bytes.Repeat([]byte{3}, 32)
-	op.FinishResponse, _ = proto.Marshal(&whalereinv1.PairingClaimResponse{ClaimId: claimID, HostId: hostID, DeviceId: deviceID, Phase: whalereinv1.PairingPhase_PAIRING_PHASE_FINISH, DevicePublicKey: pub, ProtocolVersion: 1})
+	pq := testfixture.PQKey(pub)
+	op.FinishResponse, _ = proto.Marshal(&whalereinv1.PairingClaimResponse{ClaimId: claimID, HostId: hostID, DeviceId: deviceID, Phase: whalereinv1.PairingPhase_PAIRING_PHASE_FINISH, DevicePublicKey: pub, DevicePqPublicKey: pq, ProtocolVersion: 1})
 	if notice == nil {
 		notice = &whalereinv1.HostRequest{RequestId: "fixture-" + claimID, HostId: hostID, DeviceId: deviceID, Kind: whalereinv1.RequestKind_REQUEST_KIND_PAIRING_AUTHORIZE, ProtocolVersion: 1, ExpiresAtUnixMs: op.ExpiresAt.UnixMilli()}
 	}
 	if notice.ProtocolVersion == 0 {
 		notice.ProtocolVersion = 1
 	}
-	notice.Body, _ = proto.Marshal(&whalereinv1.PairingClaim{ClaimId: claimID, DeviceId: deviceID, DevicePublicKey: pub, Phase: whalereinv1.PairingPhase_PAIRING_PHASE_COMMIT, ExpiresAtUnixMs: notice.ExpiresAtUnixMs})
+	notice.Body, _ = proto.Marshal(&whalereinv1.PairingClaim{ClaimId: claimID, DeviceId: deviceID, DevicePublicKey: pub, DevicePqPublicKey: pq, Phase: whalereinv1.PairingPhase_PAIRING_PHASE_COMMIT, ExpiresAtUnixMs: notice.ExpiresAtUnixMs})
 	return op, notice
 }
 
 func fixtureKeyPin(value byte) string {
 	key := bytes.Repeat([]byte{value}, 32)
-	hash := sha256.Sum256(key)
-	return hex.EncodeToString(hash[:])
+	return identity.Fingerprint(identity.PublicKey(key, testfixture.PQKey(key)))
 }
 
 // When pairing conflicts with a pinned identity, the transaction preserves the invitation and old
@@ -1323,12 +1325,12 @@ func TestPairingReceiptRequiresExactActiveGrantGeneration(t *testing.T) {
 		t.Fatal(err)
 	}
 	pub := bytes.Repeat([]byte{4}, 32)
-	digest := sha256.Sum256(pub)
-	devicePin := hex.EncodeToString(digest[:])
+	pq := testfixture.PQKey(pub)
+	devicePin := fixtureKeyPin(4)
 	response := &whalereinv1.PairingClaimResponse{ClaimId: op.ClaimID, HostId: op.HostID, DeviceId: op.DeviceID,
-		Phase: whalereinv1.PairingPhase_PAIRING_PHASE_FINISH, DevicePublicKey: pub, ProtocolVersion: 1, DeviceToken: "must-not-persist-fixture"}
+		Phase: whalereinv1.PairingPhase_PAIRING_PHASE_FINISH, DevicePublicKey: pub, DevicePqPublicKey: pq, ProtocolVersion: 1, DeviceToken: "must-not-persist-fixture"}
 	claimBody, _ := proto.Marshal(&whalereinv1.PairingClaim{ClaimId: op.ClaimID, DeviceId: op.DeviceID,
-		DevicePublicKey: pub, Phase: whalereinv1.PairingPhase_PAIRING_PHASE_COMMIT, ExpiresAtUnixMs: op.ExpiresAt.UnixMilli()})
+		DevicePublicKey: pub, DevicePqPublicKey: pq, Phase: whalereinv1.PairingPhase_PAIRING_PHASE_COMMIT, ExpiresAtUnixMs: op.ExpiresAt.UnixMilli()})
 	notice := &whalereinv1.HostRequest{RequestId: "receipt-commit", HostId: op.HostID, DeviceId: op.DeviceID,
 		Kind: whalereinv1.RequestKind_REQUEST_KIND_PAIRING_AUTHORIZE, Body: claimBody, ProtocolVersion: 1, ExpiresAtUnixMs: op.ExpiresAt.UnixMilli()}
 	authHash := bytes.Repeat([]byte{5}, 32)
@@ -1356,7 +1358,7 @@ func TestPairingReceiptRequiresExactActiveGrantGeneration(t *testing.T) {
 		t.Fatal("valid Host confirmation not saved")
 	}
 	outcome, err = s.PairingOutcome(ctx, op.ClaimID, op.DeviceID)
-	if err != nil || !outcome.HostConfirmed || !bytes.Equal(outcome.DevicePublicKey, pub) || outcome.ProtocolVersion != 1 {
+	if err != nil || !outcome.HostConfirmed || !bytes.Equal(outcome.DevicePublicKey, identity.PublicKey(pub, pq)) || outcome.ProtocolVersion != 1 {
 		t.Fatal("Host confirmation binding lost")
 	}
 
@@ -1446,9 +1448,10 @@ func TestPairingRevocationFenceOrdersAndPreservesFreshPairing(t *testing.T) {
 		op := store.PairingOperation{ClaimID: id, TokenHash: hash, HostID: "fence-secondary", DeviceID: "fence-device", DeviceGeneration: generation,
 			HelloHash: bytes.Repeat([]byte{2}, 32), HelloResponse: []byte("fixture"), ExpiresAt: now.Add(time.Hour), FinishHash: bytes.Repeat([]byte{3}, 32)}
 		pub := bytes.Repeat([]byte{4}, 32)
-		response := &whalereinv1.PairingClaimResponse{ClaimId: id, HostId: op.HostID, DeviceId: op.DeviceID, Phase: whalereinv1.PairingPhase_PAIRING_PHASE_FINISH, DevicePublicKey: pub, ProtocolVersion: 1}
+		pq := testfixture.PQKey(pub)
+		response := &whalereinv1.PairingClaimResponse{ClaimId: id, HostId: op.HostID, DeviceId: op.DeviceID, Phase: whalereinv1.PairingPhase_PAIRING_PHASE_FINISH, DevicePublicKey: pub, DevicePqPublicKey: pq, ProtocolVersion: 1}
 		op.FinishResponse, _ = proto.Marshal(response)
-		body, _ := proto.Marshal(&whalereinv1.PairingClaim{ClaimId: id, DeviceId: op.DeviceID, DevicePublicKey: pub, Phase: whalereinv1.PairingPhase_PAIRING_PHASE_COMMIT, ExpiresAtUnixMs: op.ExpiresAt.UnixMilli()})
+		body, _ := proto.Marshal(&whalereinv1.PairingClaim{ClaimId: id, DeviceId: op.DeviceID, DevicePublicKey: pub, DevicePqPublicKey: pq, Phase: whalereinv1.PairingPhase_PAIRING_PHASE_COMMIT, ExpiresAtUnixMs: op.ExpiresAt.UnixMilli()})
 		notice := &whalereinv1.HostRequest{RequestId: "commit-" + id, HostId: op.HostID, DeviceId: op.DeviceID, Kind: whalereinv1.RequestKind_REQUEST_KIND_PAIRING_AUTHORIZE, Body: body, ProtocolVersion: 1, ExpiresAtUnixMs: op.ExpiresAt.UnixMilli()}
 		return op, notice, hash
 	}
@@ -1604,8 +1607,9 @@ func TestPairingRevocationFenceIsScopedToHost(t *testing.T) {
 		t.Fatal(err)
 	}
 	pub := bytes.Repeat([]byte{4}, 32)
-	op.FinishResponse, _ = proto.Marshal(&whalereinv1.PairingClaimResponse{ClaimId: op.ClaimID, HostId: op.HostID, DeviceId: op.DeviceID, Phase: whalereinv1.PairingPhase_PAIRING_PHASE_FINISH, DevicePublicKey: pub, ProtocolVersion: 1})
-	body, _ := proto.Marshal(&whalereinv1.PairingClaim{ClaimId: op.ClaimID, DeviceId: op.DeviceID, DevicePublicKey: pub, Phase: whalereinv1.PairingPhase_PAIRING_PHASE_COMMIT, ExpiresAtUnixMs: op.ExpiresAt.UnixMilli()})
+	pq := testfixture.PQKey(pub)
+	op.FinishResponse, _ = proto.Marshal(&whalereinv1.PairingClaimResponse{ClaimId: op.ClaimID, HostId: op.HostID, DeviceId: op.DeviceID, Phase: whalereinv1.PairingPhase_PAIRING_PHASE_FINISH, DevicePublicKey: pub, DevicePqPublicKey: pq, ProtocolVersion: 1})
+	body, _ := proto.Marshal(&whalereinv1.PairingClaim{ClaimId: op.ClaimID, DeviceId: op.DeviceID, DevicePublicKey: pub, DevicePqPublicKey: pq, Phase: whalereinv1.PairingPhase_PAIRING_PHASE_COMMIT, ExpiresAtUnixMs: op.ExpiresAt.UnixMilli()})
 	notice := &whalereinv1.HostRequest{RequestId: "host-b-old-commit", HostId: op.HostID, DeviceId: op.DeviceID, Kind: whalereinv1.RequestKind_REQUEST_KIND_PAIRING_AUTHORIZE, Body: body, ProtocolVersion: 1, ExpiresAtUnixMs: op.ExpiresAt.UnixMilli()}
 	if err := s.RevokeGrant(ctx, "host-b", "device", now); err != nil {
 		t.Fatal(err)
@@ -1631,8 +1635,8 @@ func TestPairingRevocationFenceIsScopedToHost(t *testing.T) {
 	if err := s.SavePairingOperation(ctx, op2); err != nil {
 		t.Fatal(err)
 	}
-	op2.FinishResponse, _ = proto.Marshal(&whalereinv1.PairingClaimResponse{ClaimId: op2.ClaimID, HostId: op2.HostID, DeviceId: op2.DeviceID, Phase: whalereinv1.PairingPhase_PAIRING_PHASE_FINISH, DevicePublicKey: pub, ProtocolVersion: 1})
-	body2, _ := proto.Marshal(&whalereinv1.PairingClaim{ClaimId: op2.ClaimID, DeviceId: op2.DeviceID, DevicePublicKey: pub, Phase: whalereinv1.PairingPhase_PAIRING_PHASE_COMMIT, ExpiresAtUnixMs: op2.ExpiresAt.UnixMilli()})
+	op2.FinishResponse, _ = proto.Marshal(&whalereinv1.PairingClaimResponse{ClaimId: op2.ClaimID, HostId: op2.HostID, DeviceId: op2.DeviceID, Phase: whalereinv1.PairingPhase_PAIRING_PHASE_FINISH, DevicePublicKey: pub, DevicePqPublicKey: pq, ProtocolVersion: 1})
+	body2, _ := proto.Marshal(&whalereinv1.PairingClaim{ClaimId: op2.ClaimID, DeviceId: op2.DeviceID, DevicePublicKey: pub, DevicePqPublicKey: pq, Phase: whalereinv1.PairingPhase_PAIRING_PHASE_COMMIT, ExpiresAtUnixMs: op2.ExpiresAt.UnixMilli()})
 	notice2 := &whalereinv1.HostRequest{RequestId: "host-b-repeat-commit", HostId: op2.HostID, DeviceId: op2.DeviceID, Kind: whalereinv1.RequestKind_REQUEST_KIND_PAIRING_AUTHORIZE, Body: body2, ProtocolVersion: 1, ExpiresAtUnixMs: op2.ExpiresAt.UnixMilli()}
 	if err := s.RevokeGrant(ctx, "host-b", "device", now); err != nil {
 		t.Fatal(err)

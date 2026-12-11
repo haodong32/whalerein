@@ -13,6 +13,7 @@ import (
 	whalereinv1 "github.com/whalerein/whalerein/proto/v1/bindings/go"
 	"github.com/whalerein/whalerein/services/access/internal/store"
 	"github.com/whalerein/whalerein/services/access/internal/store/storetest"
+	"github.com/whalerein/whalerein/services/access/pkg/identity/testfixture"
 	"google.golang.org/protobuf/proto"
 )
 
@@ -42,9 +43,10 @@ func boundCloudOperation(t *testing.T, s *store.Store, hash []byte, workspace, h
 	if err := s.SavePairingOperation(ctx, op); err != nil {
 		t.Fatal(err)
 	}
+	pqKey := testfixture.PQKey(publicKey)
 	op.FinishResponse, err = proto.Marshal(&whalereinv1.PairingClaimResponse{
 		ClaimId: claimID, HostId: hostID, DeviceId: deviceID,
-		Phase: whalereinv1.PairingPhase_PAIRING_PHASE_FINISH, DevicePublicKey: publicKey, ProtocolVersion: 1,
+		Phase: whalereinv1.PairingPhase_PAIRING_PHASE_FINISH, DevicePublicKey: publicKey, DevicePqPublicKey: pqKey, ProtocolVersion: 1,
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -55,7 +57,7 @@ func boundCloudOperation(t *testing.T, s *store.Store, hash []byte, workspace, h
 		ExpiresAtUnixMs: op.ExpiresAt.UnixMilli(),
 	}
 	notice.Body, err = proto.Marshal(&whalereinv1.PairingClaim{
-		ClaimId: claimID, DeviceId: deviceID, DevicePublicKey: publicKey,
+		ClaimId: claimID, DeviceId: deviceID, DevicePublicKey: publicKey, DevicePqPublicKey: pqKey,
 		Phase: whalereinv1.PairingPhase_PAIRING_PHASE_COMMIT, ExpiresAtUnixMs: notice.ExpiresAtUnixMs,
 	})
 	if err != nil {

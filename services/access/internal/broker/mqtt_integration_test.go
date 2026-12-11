@@ -82,7 +82,14 @@ func TestMQTTIntegrationRoutesRequestsResultsEventsAndPresenceThroughMosquitto(t
 	}
 	// The line readiness hook applies a sequenced snapshot before external
 	// traffic. Presence stays unavailable until then.
-	service.SetReadyHook(func(context.Context) error {
+	service.SetReadyHook(func(ctx context.Context) error {
+		snapshot, err := service.Control().Request(ctx, "snapshot", nil)
+		if err != nil {
+			return err
+		}
+		if _, err := service.Control().Request(ctx, "ping", []string{"epoch " + snapshot.Epoch, "revision 1"}); err != nil {
+			return err
+		}
 		presence.ApplySnapshot(nil, 0)
 		return nil
 	})

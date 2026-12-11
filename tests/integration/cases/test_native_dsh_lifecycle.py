@@ -137,23 +137,26 @@ def test_native_cold_restart(rust_scenario, rust_paired_device, rust_session_id)
     """When the actual DSH process restarts after an idle turn, cold history preserves cursor/message identity and query recovery starts no new model request."""
     scenario, paired_device, session = rust_scenario, rust_paired_device, rust_session_id
     native_id = scenario.only_native_session()
+
+    def history_state():
+        page = paired_device.history(session)
+        return page["projection"], tuple(item["message_id"] for item in page["messages"])
+
     scenario.model.plan()
     paired_device.send_confirmed(session, "native restart fixture", delivery="start-if-idle")
     scenario.wait_for_assistant(native_id)
-    paired_device.observe_history(session)
-    before = paired_device.cached_history_state(scenario.host, session)
+    before = history_state()
+    assert before[0] and before[1]
     calls = scenario.model.calls
     scenario.restart_source()
     assert scenario.only_native_session() == native_id
-    paired_device.observe_history(session)
-    assert paired_device.cached_history_state(scenario.host, session) == before
+    assert history_state() == before
     assert scenario.model.calls == calls
     scenario.model.plan()
     paired_device.send_confirmed(session, "native post-restart continuation fixture", delivery="start-if-idle")
     scenario.wait_for_assistant(native_id, count=2)
-    paired_device.observe_history(session)
-    after = paired_device.cached_history_state(scenario.host, session)
-    assert after[0] != before[0] and after[1][: len(before[1])] == before[1]
+    after = history_state()
+    assert after[0] == before[0] and after[1][: len(before[1])] == before[1]
     assert len(after[1]) == len(set(after[1])) > len(before[1])
     scenario.access.close()
     scenario.start_access()

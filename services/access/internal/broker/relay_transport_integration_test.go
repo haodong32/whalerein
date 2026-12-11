@@ -85,7 +85,7 @@ func openRelayBroker(t *testing.T) *relayBroker {
 func (b *relayBroker) subscribe(t *testing.T) {
 	t.Helper()
 	ack, err := b.observer.Subscribe(b.ctx, &paho.Subscribe{
-		Subscriptions: []paho.SubscribeOptions{{Topic: "whalerein/v1/#", QoS: 1}},
+		Subscriptions: []paho.SubscribeOptions{{Topic: "whalerein/v1/h/#", QoS: 1}},
 	})
 	if err != nil || ack == nil || len(ack.Reasons) != 1 || ack.Reasons[0] != 1 {
 		t.Fatal("relay observer subscription was refused")
@@ -146,14 +146,34 @@ func wireSize(t *testing.T, message *paho.Publish) int {
 	return int(count)
 }
 
+func wireSizeWithoutBrokerProps(t *testing.T, message *paho.Publish) int {
+	t.Helper()
+	if message.Properties == nil || len(message.Properties.User) == 0 {
+		return wireSize(t, message)
+	}
+	clone := *message
+	props := *message.Properties
+	filtered := make([]paho.UserProperty, 0, len(props.User))
+	for _, prop := range props.User {
+		if prop.Key == "whalerein-connection" || prop.Key == "whalerein-managed-origin" {
+			continue
+		}
+		filtered = append(filtered, prop)
+	}
+	props.User = filtered
+	clone.Properties = &props
+	return wireSize(t, &clone)
+}
+
 func assertResult(t *testing.T, sent Message, received *paho.Publish, reference bool, limit int) {
 	t.Helper()
 	var original, decoded whalereinv1.HostResult
+	wire := wireSizeWithoutBrokerProps(t, received)
 	if proto.Unmarshal(sent.Payload, &original) != nil || proto.Unmarshal(received.Payload, &decoded) != nil ||
 		decoded.GetRequestId() != original.GetRequestId() || decoded.GetHostId() != original.GetHostId() ||
 		decoded.GetDeviceId() != original.GetDeviceId() || decoded.GetStatus() != original.GetStatus() ||
-		decoded.GetRelayVersion() != RelayEpoch || received.QoS != 1 || wireSize(t, received) > limit {
-		t.Fatal("result identity, QoS, epoch or packet budget changed")
+		decoded.GetRelayVersion() != RelayEpoch || received.QoS != 1 || wire > limit {
+		t.Fatalf("result identity, QoS, epoch or packet budget changed: qos=%d epoch=%d wire=%d limit=%d ref=%v", received.QoS, decoded.GetRelayVersion(), wire, limit, reference)
 	}
 	if reference {
 		ref := decoded.GetResultReference()

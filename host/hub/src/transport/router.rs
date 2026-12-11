@@ -2853,10 +2853,15 @@ impl HostRouter {
             .map(|message| history_change(message, &|native| self.seal_attachment(&scope, native)))
             .collect::<Vec<_>>();
         let continuation = page.next_cursor.map(|cursor| cursor.0);
+        let default_end = if changes.is_empty() {
+            "history-start"
+        } else {
+            "history-end"
+        };
         let end = continuation
             .as_deref()
             .or(page.head_cursor.as_ref().map(|head| head.0.as_str()))
-            .unwrap_or("history-end");
+            .unwrap_or(default_end);
         let cut = page
             .head_cursor
             .as_ref()

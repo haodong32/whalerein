@@ -5,8 +5,6 @@ package store_test
 import (
 	"bytes"
 	"context"
-	"crypto/sha256"
-	"encoding/hex"
 	"errors"
 	"strings"
 	"testing"
@@ -15,6 +13,7 @@ import (
 	whalereinv1 "github.com/whalerein/whalerein/proto/v1/bindings/go"
 	"github.com/whalerein/whalerein/services/access/internal/store"
 	"github.com/whalerein/whalerein/services/access/internal/store/storetest"
+	"github.com/whalerein/whalerein/services/access/pkg/identity"
 	"google.golang.org/protobuf/proto"
 )
 
@@ -36,8 +35,7 @@ func TestPairingCommitRejectsUnboundOutboxWithoutConsumingInvitation(t *testing.
 	if err := proto.Unmarshal(notice.Body, &original); err != nil {
 		t.Fatal(err)
 	}
-	keyHash := sha256.Sum256(original.DevicePublicKey)
-	fingerprint := hex.EncodeToString(keyHash[:])
+	fingerprint := identity.Fingerprint(identity.PublicKey(original.DevicePublicKey, original.DevicePqPublicKey))
 	authHash := bytes.Repeat([]byte{5}, 32)
 	assertUntouched := func(t *testing.T) {
 		t.Helper()

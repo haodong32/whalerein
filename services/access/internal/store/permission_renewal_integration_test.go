@@ -6,6 +6,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/sha256"
+	"database/sql"
 	"errors"
 	"testing"
 	"time"
@@ -32,11 +33,11 @@ func boundWatch(t *testing.T, s *store.Store, ctx context.Context, requestID, ho
 // leaves the previous permission usable through its deadline and unusable
 // afterwards.
 func TestPermissionRenewalKeepsTheWatchAndInterruptionExpiresAtTheDeadline(t *testing.T) {
-	s, _ := storetest.New(t)
+	s, db := storetest.NewSQLite(t)
 	ctx := context.Background()
 	// PostgreSQL timestamps keep microsecond precision; keep the expected
 	// value at that precision so the round trip compares exactly.
-	now := time.Now().UTC().Truncate(time.Microsecond)
+	now := time.Now().UTC().Truncate(time.Millisecond)
 	const workspace, host, device, revision, authority = "workspace", "host", "device", "1", "authority"
 	enrollCloudHost(t, s, workspace, host, revision, "enroll", now)
 	confirmCloudGrant(t, s, workspace, host, device, revision, "claim", now)
@@ -97,7 +98,12 @@ func TestPermissionRenewalKeepsTheWatchAndInterruptionExpiresAtTheDeadline(t *te
 		t.Fatalf("stale permission remained usable after its deadline: %v", err)
 	}
 	// Model the deadline passing for the database-clock forwarding gate.
-	if _, err := s.Pool().Exec(ctx, `UPDATE device_sessions SET expires_at=$2 WHERE session_id=$1`, stale.ID, now.Add(-time.Second)); err != nil {
+	raw, err := sql.Open("sqlite", db.SQLitePath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = raw.Close() }()
+	if _, err := raw.ExecContext(ctx, `UPDATE device_sessions SET expires_at=? WHERE session_id=?`, now.Add(-time.Second).UnixMilli(), stale.ID); err != nil {
 		t.Fatal(err)
 	}
 	if err := s.PublishDuringDeviceSession(scoped, interruptedWatch, func() error {

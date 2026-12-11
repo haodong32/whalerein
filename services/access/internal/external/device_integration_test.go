@@ -22,14 +22,17 @@ import (
 	"github.com/whalerein/whalerein/services/access/internal/pairing"
 	"github.com/whalerein/whalerein/services/access/internal/store"
 	"github.com/whalerein/whalerein/services/access/internal/store/storetest"
+	"github.com/whalerein/whalerein/services/access/pkg/identity"
+	"github.com/whalerein/whalerein/services/access/pkg/identity/testfixture"
 	"google.golang.org/protobuf/encoding/protojson"
 	"google.golang.org/protobuf/proto"
 )
 
 type regionalPairingPeer struct {
-	hostKey, deviceKey []byte
-	commitUnavailable  bool
-	commits            int
+	hostKey, hostPQKey     []byte
+	deviceKey, devicePQKey []byte
+	commitUnavailable      bool
+	commits                int
 }
 
 func (p *regionalPairingPeer) SupportsPairing(string) bool               { return true }
@@ -42,12 +45,13 @@ func (p *regionalPairingPeer) PublishAndAwait(_ context.Context, _ string, req *
 	if !bytes.Equal(claim.DevicePublicKey, p.deviceKey) {
 		return nil, errors.New("the relayed Device key was not the authorized key")
 	}
-	result := &whalereinv1.PairingClaimResult{DeviceId: claim.DeviceId, HostPublicKey: p.hostKey}
+	result := &whalereinv1.PairingClaimResult{DeviceId: claim.DeviceId, HostPublicKey: p.hostKey, HostPqPublicKey: p.hostPQKey}
 	switch claim.Phase {
 	case whalereinv1.PairingPhase_PAIRING_PHASE_HELLO:
 		result.NoiseMessage = []byte("scripted-noise-hello")
 	case whalereinv1.PairingPhase_PAIRING_PHASE_FINISH:
 		result.DevicePublicKey = p.deviceKey
+		result.DevicePqPublicKey = p.devicePQKey
 		result.DeviceAuthHash = claim.DeviceAuthHash
 	case whalereinv1.PairingPhase_PAIRING_PHASE_AUTHORIZE:
 		result.Authorized = true
@@ -95,8 +99,11 @@ func TestCloudDevicePairingActivationRecoveryAndRevocation(t *testing.T) {
 	ctx := context.Background()
 	database, _ := storetest.NewSQLite(t)
 	provider := newProvider(t)
+	hostKey := bytes.Repeat([]byte{1}, 32)
+	deviceKey := bytes.Repeat([]byte{2}, 32)
 	peer := &regionalPairingPeer{
-		hostKey: bytes.Repeat([]byte{1}, 32), deviceKey: bytes.Repeat([]byte{2}, 32),
+		hostKey: hostKey, hostPQKey: testfixture.PQKey(hostKey),
+		deviceKey: deviceKey, devicePQKey: testfixture.PQKey(deviceKey),
 		commitUnavailable: true,
 	}
 	enforcement := regionalGrantEnforcement{data: database}
@@ -131,10 +138,10 @@ func TestCloudDevicePairingActivationRecoveryAndRevocation(t *testing.T) {
 		Purpose: external.PurposeHostEnrollment, WorkspaceID: "workspace", RegionID: regionID,
 		HostID: "host", PayloadDigest: []byte{1}, EnrollmentRevision: "1", State: "operation_committed",
 	}
-	signingKey := bytes.Repeat([]byte{3}, 32)
+	signingKey := peer.hostKey
 	_, _, _, err = database.EnrollHost(ctx, operation, store.ExternalEnrollment{
 		HostID: "host", WorkspaceID: "workspace", EnrollmentRevision: "1", State: "enrollment_pending",
-		HostSigningPublicKey: signingKey, HostPqPublicKey: peer.hostKey,
+		HostSigningPublicKey: signingKey, HostPqPublicKey: peer.hostPQKey,
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -149,8 +156,8 @@ func TestCloudDevicePairingActivationRecoveryAndRevocation(t *testing.T) {
 		return provider.issue(t, &whalereinv1.ExternalAuthorization{
 			AuthVersion: external.AuthVersion, AuthorizationId: "auth-" + operation, Purpose: external.PurposeDevicePairing,
 			WorkspaceId: "workspace", RegionId: regionID, EnrollmentRevision: "1", HostId: "host",
-			OperationId: operation, DeviceId: device, DevicePublicKeys: [][]byte{peer.deviceKey},
-			HostPublicKeys: [][]byte{signingKey, peer.hostKey}, IssuedAtUnixMs: now.UnixMilli(),
+			OperationId: operation, DeviceId: device, DevicePublicKeys: [][]byte{identity.PublicKey(peer.deviceKey, peer.devicePQKey)},
+			HostPublicKeys: [][]byte{signingKey, peer.hostPQKey}, IssuedAtUnixMs: now.UnixMilli(),
 			ExpiresAtUnixMs: now.Add(time.Minute).UnixMilli(), Nonce: bytes.Repeat([]byte{4}, 16),
 		})
 	}
@@ -230,7 +237,7 @@ func TestCloudDevicePairingActivationRecoveryAndRevocation(t *testing.T) {
 	secondOperation.HostID, secondOperation.EnrollmentRevision = "another-host", "2"
 	_, _, _, err = database.EnrollHost(ctx, secondOperation, store.ExternalEnrollment{
 		HostID: "another-host", WorkspaceID: "workspace", EnrollmentRevision: "2", State: "enrollment_pending",
-		HostSigningPublicKey: signingKey, HostPqPublicKey: peer.hostKey,
+		HostSigningPublicKey: signingKey, HostPqPublicKey: peer.hostPQKey,
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -259,9 +266,13 @@ func TestCloudDevicePairingActivationRecoveryAndRevocation(t *testing.T) {
 	checkSibling()
 
 	path := "/v1/enrollments/hosts/host/devices/device"
-	webRequest(t, server.URL, http.MethodGet, path+"?workspaceId=workspace", "", nil, http.StatusUnauthorized)
-	webRequest(t, server.URL, http.MethodGet, path+"?workspaceId=another-workspace", adminToken, nil, http.StatusNotFound)
-	webRequest(t, server.URL, http.MethodPost, path+"/revocation?workspaceId=workspace", adminToken, nil, http.StatusNoContent)
+	webRequest(t, server.URL, http.MethodGet, path+"?workspaceId=workspace", "", nil, http.StatusNotFound)
+	if _, err := service.DeviceGrantStatus(ctx, "another-workspace", "host", "device"); !errors.Is(err, store.ErrNotFound) {
+		t.Fatalf("foreign workspace status err = %v, want store.ErrNotFound", err)
+	}
+	if err := service.RevokeDeviceGrant(ctx, "workspace", "host", "device"); err != nil {
+		t.Fatalf("RevokeDeviceGrant(device) = %v", err)
+	}
 	checkGrant("device", "revoked", false)
 	checkClients("")
 	checkSibling()
@@ -271,7 +282,9 @@ func TestCloudDevicePairingActivationRecoveryAndRevocation(t *testing.T) {
 	finish.ClaimId, finish.DeviceId = hello.ClaimId, hello.DeviceId
 	otherProof := auth(hello.DeviceId, hello.ClaimId)
 	wireClaim(otherProof, hello, http.StatusOK)
-	webRequest(t, server.URL, http.MethodPost, "/v1/enrollments/hosts/host/devices/another-device/revocation?workspaceId=workspace", adminToken, nil, http.StatusNoContent)
+	if err := service.RevokeDeviceGrant(ctx, "workspace", "host", "another-device"); err != nil {
+		t.Fatalf("RevokeDeviceGrant(another-device) = %v", err)
+	}
 	wireClaim(otherProof, finish, http.StatusConflict)
 	checkGrant("another-device", "revoked", false)
 }

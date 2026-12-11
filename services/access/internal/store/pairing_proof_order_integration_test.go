@@ -24,7 +24,7 @@ func proofTestStore(t *testing.T, db *storetest.DB, name string) *store.Store {
 	query := u.Query()
 	query.Set("application_name", name)
 	u.RawQuery = query.Encode()
-	s, err := store.Open(context.Background(), u.String())
+	s, err := store.OpenPostgres(context.Background(), u.String())
 	if err != nil {
 		t.Fatal("open isolated proof test connection")
 	}

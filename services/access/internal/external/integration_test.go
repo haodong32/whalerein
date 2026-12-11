@@ -35,6 +35,7 @@ import (
 	"github.com/whalerein/whalerein/services/access/internal/requests"
 	"github.com/whalerein/whalerein/services/access/internal/store"
 	"github.com/whalerein/whalerein/services/access/internal/store/storetest"
+	"github.com/whalerein/whalerein/services/access/pkg/identity"
 	"google.golang.org/protobuf/encoding/protojson"
 )
 
@@ -169,7 +170,7 @@ func (h harness) enroll(t *testing.T, hostID, workspace, operationID string, iss
 	if err != nil {
 		t.Fatal(err)
 	}
-	noisePublic := make([]byte, 32)
+	noisePublic := make([]byte, identity.PQPublicKeySize)
 	if _, err := rand.Read(noisePublic); err != nil {
 		t.Fatal(err)
 	}
@@ -482,7 +483,7 @@ func TestEnrollmentRejectsAMismatchedApproval(t *testing.T) {
 		OperationId:          "op-mismatch",
 		HostId:               "host-mismatch",
 		HostSigningPublicKey: other,
-		HostPqPublicKey:      make([]byte, 32),
+		HostPqPublicKey:      make([]byte, identity.PQPublicKeySize),
 	}
 	request.ProofSignature = ed25519.Sign(otherPrivate,
 		[]byte(external.ProofInput(authorization, "op-mismatch", other)))
@@ -516,7 +517,7 @@ func TestConflictingPayloadIsRefused(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	noise := make([]byte, 32)
+	noise := make([]byte, identity.PQPublicKeySize)
 	if _, err := rand.Read(noise); err != nil {
 		t.Fatal(err)
 	}
