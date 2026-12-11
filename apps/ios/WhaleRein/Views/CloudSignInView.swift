@@ -33,6 +33,7 @@ struct CloudSignInRootView: View {
     let appState: AppStateBridge?
     /// Injected by the shell so this screen never reads the app environment.
     var onPairSelfHosted: () -> Void = {}
+    var onOpenDeveloperTools: () -> Void = {}
 
     var body: some View {
         NavigationStack {
@@ -40,7 +41,12 @@ struct CloudSignInRootView: View {
                 if let account = cloud.account {
                     CloudDirectoryView(cloud: cloud, account: account, appState: appState)
                 } else {
-                    CloudWelcomeView(cloud: cloud, serviceSelection: serviceSelection, onPairSelfHosted: onPairSelfHosted)
+                    CloudWelcomeView(
+                        cloud: cloud,
+                        serviceSelection: serviceSelection,
+                        onPairSelfHosted: onPairSelfHosted,
+                        onOpenDeveloperTools: onOpenDeveloperTools
+                    )
                 }
             }
             .navigationTitle(L10n.appName.key)
@@ -53,6 +59,7 @@ struct CloudWelcomeView: View {
     let cloud: CloudSignInModel
     let serviceSelection: ServiceSelectionContext
     var onPairSelfHosted: () -> Void = {}
+    var onOpenDeveloperTools: () -> Void = {}
 
     var body: some View {
         if cloud.isBusy {
@@ -123,6 +130,19 @@ struct CloudWelcomeView: View {
                                     .multilineTextAlignment(.center)
                                     .padding(.top, 24)
                                     .accessibilityIdentifier("cloud.signInNote")
+
+                                #if DEBUG
+                                Button {
+                                    onOpenDeveloperTools()
+                                } label: {
+                                    Label(DeveloperText.title, systemImage: "wrench.and.screwdriver")
+                                        .font(.footnote.weight(.medium))
+                                        .foregroundStyle(.secondary)
+                                }
+                                .buttonStyle(.plain)
+                                .padding(.top, 12)
+                                .accessibilityIdentifier("cloud.developerTools")
+                                #endif
                             }
                             .padding(.horizontal, 24)
                             .padding(.bottom, 38)

@@ -187,6 +187,10 @@ struct RootView: View {
                 appState: app.bridge
             ) {
                 app.openManualPairing()
+            } onOpenDeveloperTools: {
+                #if DEBUG
+                runtime.router.showsDeveloperTools = true
+                #endif
             }
         } else if app.activeInstance?.service == .cloud, !app.prefersInvitationAfterDeviceReset {
             ContentUnavailableView {
