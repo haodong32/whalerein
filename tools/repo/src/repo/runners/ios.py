@@ -59,11 +59,7 @@ def _json(result, failure):
         raise VerificationError(failure) from exc
 
 
-def _simulator(ctx, runner, root, selected):
-    devices = _json(
-        ctx.run(runner, ["xcrun", "simctl", "list", "devices", "available", "-j"], root),
-        "simulator-inventory-failed",
-    )["devices"]
+def _select_simulator_device(devices, selected):
     available = [
         device for group in devices.values() for device in group if device.get("isAvailable")
     ]
@@ -79,6 +75,14 @@ def _simulator(ctx, runner, root, selected):
     if len(phones) == 1:
         return phones[0]
     raise VerificationError("select-simulator-udid", 3)
+
+
+def _simulator(ctx, runner, root, selected):
+    devices = _json(
+        ctx.run(runner, ["xcrun", "simctl", "list", "devices", "available", "-j"], root),
+        "simulator-inventory-failed",
+    )["devices"]
+    return _select_simulator_device(devices, selected)
 
 
 def _lease(ctx, udid):
@@ -543,6 +547,63 @@ def _run_platform(ctx, runner, root, target, simulator, shard):
             raise VerificationError("xctest-failed")
         if not any(status == "passed" for status in observed.values()):
             raise VerificationError("no-xctest-case-passed")
+
+
+def run_ios_fast(runner, root, *, case_filter=None, simulator=None):
+    """Fast local incremental iOS unit run directly against the working tree."""
+    if sys.platform != "darwin":
+        raise ToolMissingError("iOS unit tests require macOS and Xcode")
+    for tool in ("xcodebuild", "xcrun"):
+        runner.require(tool)
+    devices = _json(
+        runner.run(["xcrun", "simctl", "list", "devices", "available", "-j"], root, quiet=True),
+        "simulator-inventory-failed",
+    )["devices"]
+    try:
+        device = _select_simulator_device(devices, simulator)
+    except VerificationError:
+        if simulator:
+            raise
+        phones = [
+            d
+            for group in devices.values()
+            for d in group
+            if d.get("isAvailable") and d.get("name", "").startswith("iPhone")
+        ]
+        if not phones:
+            raise
+        device = next((d for d in phones if d.get("state") == "Booted"), phones[0])
+    udid = device["udid"]
+    project = root / "apps" / "ios" / "WhaleRein.xcodeproj"
+    if not project.is_dir():
+        generate_project(root, runner)
+    only_target = f"WhaleReinTests/{case_filter}" if case_filter else "WhaleReinTests"
+    argv = [
+        "xcodebuild",
+        "test",
+        "-project",
+        str(project),
+        "-scheme",
+        "WhaleRein",
+        "-destination",
+        f"id={udid}",
+        f"-only-testing:{only_target}",
+        "CODE_SIGNING_ALLOWED=NO",
+    ]
+    runner.out.info(f"ios-unit --fast ({device['name']}, {udid}): {only_target}")
+    result = runner.run(argv, root, timeout=1800)
+    if not result.ok:
+        runner.out.error(result.tail())
+    else:
+        runner.out.info(f"ios-unit --fast PASS ({only_target})")
+    data = {
+        "target": "ios-unit",
+        "fast": True,
+        "simulator": udid,
+        "only": only_target,
+        "ok": bool(result.ok),
+    }
+    return data, (0 if result.ok else 1)
 
 
 def run_ios(

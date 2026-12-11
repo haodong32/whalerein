@@ -92,3 +92,53 @@ def test_gradle_env_discovers_user_android_studio_jbr(monkeypatch, tmp_path):
 
     monkeypatch.setattr(kotlin.Path, "is_file", fake_is_file)
     assert kotlin.gradle_env({}) == {"JAVA_HOME": str(jbr_java.parent.parent)}
+
+
+def test_ios_fast_builds_incremental_xcodebuild_command(monkeypatch, tmp_path):
+    import json
+    from types import SimpleNamespace
+
+    from repo.runners import ios
+
+    (tmp_path / "apps/ios/WhaleRein.xcodeproj").mkdir(parents=True)
+    calls = []
+
+    class FakeOut:
+        def info(self, msg):
+            pass
+
+        def error(self, msg):
+            pass
+
+    class FakeRunner:
+        out = FakeOut()
+
+        def require(self, tool):
+            pass
+
+        def run(self, argv, cwd, **kwargs):
+            calls.append(argv)
+            if argv[0] == "xcrun":
+                payload = {
+                    "devices": {
+                        "iOS": [
+                            {
+                                "udid": "6335D414-21EA-42C2-B01A-6CD8EFD0B32F",
+                                "name": "iPhone 16",
+                                "state": "Booted",
+                                "isAvailable": True,
+                            }
+                        ]
+                    }
+                }
+                return SimpleNamespace(ok=True, stdout=json.dumps(payload), tail=lambda: "")
+            return SimpleNamespace(ok=True, stdout="", tail=lambda: "")
+
+    monkeypatch.setattr(ios.sys, "platform", "darwin")
+    data, code = ios.run_ios_fast(FakeRunner(), tmp_path, case_filter="AppStateBridgeTests")
+    assert code == 0
+    assert data["fast"] is True
+    assert data["ok"] is True
+    assert calls[1][0:2] == ["xcodebuild", "test"]
+    assert "-only-testing:WhaleReinTests/AppStateBridgeTests" in calls[1]
+    assert "CODE_SIGNING_ALLOWED=NO" in calls[1]

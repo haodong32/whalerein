@@ -16,7 +16,8 @@
 ```bash
 ./repo generate ios                                        # after editing project.yml
 python3 apps/ios/scripts/architecture_gate.py --thin-shell # enforced in CI
-./repo test ios-unit --only AppStateBridgeTests            # focused unit tests
+./repo test ios-unit --fast                                # fast local incremental unit run
+./repo test ios-unit --only AppStateBridgeTests            # full hermetic unit run
 ```
 
 ## Context pointers
