@@ -421,6 +421,8 @@ enum L10nKey: String, CaseIterable, Sendable {
     case conversationResponding = "conversation.responding"
     case conversationQuotaTitle = "conversation.quotaTitle"
     case settingsExportDiagnostics = "settings.exportDiagnostics"
+    case sessionsCollapseFolder = "sessions.folder.collapse"
+    case sessionsExpandFolder = "sessions.folder.expand"
 }
 
 enum L10n {
@@ -735,6 +737,8 @@ enum L10n {
     static let conversationResponding = L10nKey.conversationResponding
     static let conversationQuotaTitle = L10nKey.conversationQuotaTitle
     static let settingsExportDiagnostics = L10nKey.settingsExportDiagnostics
+    static let sessionsCollapseFolder = L10nKey.sessionsCollapseFolder
+    static let sessionsExpandFolder = L10nKey.sessionsExpandFolder
 }
 
 // Selected-instance status, default computer and app sign-in sections.

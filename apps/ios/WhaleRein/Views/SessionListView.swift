@@ -109,15 +109,18 @@ struct SessionListView: View {
         .accessibilityIdentifier("sessions.agent.\(section.id)")
     }
 
+    @ViewBuilder
     private func folderGroup(
         _ folder: SessionFolderGroup,
         in section: AgentSessionSection
     ) -> some View {
-        DisclosureGroup(isExpanded: expansionBinding(folder)) {
+        folderHeader(folder, section: section)
+        if isExpanded(folder) {
             ForEach(bridge.rows(in: folder)) { session in
                 sessionRow(session)
                     .tag(scopedId(session))
                     .contentShape(Rectangle())
+                    .listRowInsets(EdgeInsets(top: 6, leading: 44, bottom: 6, trailing: 16))
                     .swipeActions(edge: .trailing, allowsFullSwipe: false) {
                         Button {
                             onFork(session)
@@ -131,22 +134,35 @@ struct SessionListView: View {
                         Button(L10n.sessionsForkAction.key) { onFork(session) }
                     }
             }
-        } label: {
-            folderLabel(folder, section: section)
         }
-        .tint(.secondary)
     }
 
-    private func folderLabel(_ folder: SessionFolderGroup, section: AgentSessionSection) -> some View {
-        HStack(spacing: 6) {
-            Label {
-                Text(verbatim: folder.name)
-                    .lineLimit(1)
-            } icon: {
-                Image(systemName: "folder")
+    private func folderHeader(
+        _ folder: SessionFolderGroup,
+        section: AgentSessionSection
+    ) -> some View {
+        HStack(spacing: 8) {
+            Button {
+                toggle(folder)
+            } label: {
+                HStack(spacing: 7) {
+                    Image(systemName: "folder")
+                        .foregroundStyle(.tint)
+                    Text(verbatim: folder.name)
+                        .lineLimit(1)
+                        .foregroundStyle(.primary)
+                    Spacer(minLength: 4)
+                    Text(verbatim: "\(folder.sessions.count)")
+                        .font(.callout.monospacedDigit())
+                        .foregroundStyle(.secondary)
+                }
+                .contentShape(Rectangle())
             }
-            .badge(folder.sessions.count)
-            Spacer(minLength: 4)
+            .buttonStyle(.plain)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .accessibilityLabel(Text(verbatim: "\(folder.name), \(folder.sessions.count)"))
+            .accessibilityIdentifier("sessions.folder.toggle.\(folder.id)")
+
             if section.isOnline, let host, bridge.canCreateSession(hostId: host.hostId) {
                 Button {
                     onQuickCreate(section.id, folder.id, folder.name)
@@ -158,40 +174,23 @@ struct SessionListView: View {
                 .buttonStyle(.borderless)
                 .accessibilityLabel(Text(L10n.sessionsCreateTitle.key))
                 .accessibilityIdentifier("sessions.folder.create.\(folder.id)")
-                .contextMenu {
-                    Button(L10n.sessionsCreateTitle.key) {
-                        onQuickCreate(section.id, folder.id, folder.name)
-                    }
-                }
             }
-        }
-    }
 
-    private func sessionRow(_ session: SessionRow) -> some View {
-        HStack(spacing: 8) {
-            VStack(alignment: .leading, spacing: 2) {
-                Text(verbatim: session.title)
-                    .font(.body)
-                    .lineLimit(1)
-                Text(dateText(session.updatedAtUnixMs))
-                    .font(.caption)
+            Button {
+                toggle(folder)
+            } label: {
+                Image(systemName: isExpanded(folder) ? "chevron.down" : "chevron.right")
+                    .font(.caption.weight(.semibold))
                     .foregroundStyle(.secondary)
-                    .lineLimit(1)
+                    .frame(width: 24, height: 24)
             }
-            Spacer(minLength: 6)
-            if session.running {
-                Circle()
-                    .fill(Color.accentColor)
-                    .frame(width: 7, height: 7)
-                    .accessibilityLabel(Text(L10n.sessionsRunning.key))
-            } else if session.queuedPrompts > 0 {
-                Circle()
-                    .fill(Color.orange)
-                    .frame(width: 7, height: 7)
-                    .accessibilityLabel(Text(L10n.sessionsQueued.key))
-            }
+            .buttonStyle(.borderless)
+            .accessibilityLabel(Text(
+                isExpanded(folder)
+                    ? L10n.sessionsCollapseFolder.key
+                    : L10n.sessionsExpandFolder.key
+            ))
         }
-        .accessibilityIdentifier("session.row.\(session.sessionId)")
     }
 
     private var archivedEntry: some View {
@@ -249,15 +248,22 @@ struct SessionListView: View {
         }
     }
 
-    private func expansionBinding(_ folder: SessionFolderGroup) -> Binding<Bool> {
-        Binding(
-            get: { isSearching || !collapsedFolders.contains(folder.id) },
-            set: { expanded in
-                var ids = Set(collapsedFolders.split(separator: "\n").map(String.init))
-                if expanded { ids.remove(folder.id) } else { ids.insert(folder.id) }
-                collapsedFolders = ids.sorted().joined(separator: "\n")
-            }
-        )
+    private func isExpanded(_ folder: SessionFolderGroup) -> Bool {
+        isSearching || !collapsedFolderIds.contains(folder.id)
+    }
+
+    private func toggle(_ folder: SessionFolderGroup) {
+        var ids = collapsedFolderIds
+        if ids.contains(folder.id) {
+            ids.remove(folder.id)
+        } else {
+            ids.insert(folder.id)
+        }
+        collapsedFolders = ids.sorted().joined(separator: "\n")
+    }
+
+    private var collapsedFolderIds: Set<String> {
+        Set(collapsedFolders.split(separator: "\n").map(String.init))
     }
 
     private func scopedId(_ row: SessionRow) -> String? {
@@ -276,13 +282,7 @@ struct SessionListView: View {
         }
     }
 
-    private func dateText(_ milliseconds: Int64) -> String {
-        let date = Date(timeIntervalSince1970: TimeInterval(milliseconds) / 1000)
-        if Date().timeIntervalSince(date) > 7 * 24 * 60 * 60 {
-            return date.formatted(.dateTime.month(.abbreviated).day())
-        }
-        return date.formatted(.relative(presentation: .named))
-    }
+
 }
 
 private struct CreateContext: Identifiable {
