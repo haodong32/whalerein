@@ -12,27 +12,44 @@ struct ConversationRowsView: View {
 
     private var conversation: ConversationSnapshot? { bridge.conversation }
 
+    private var usesLazyStack: Bool {
+        (conversation?.timeline.count ?? 0) > 80
+    }
+
     var body: some View {
-        LazyVStack(alignment: .leading, spacing: 16) {
-            ConversationHistoryHeaderView(bridge: bridge)
-
-            if let conversation {
-                ForEach(conversation.timeline) { item in
-                    MessageRowView(
-                        bridge: bridge,
-                        item: item,
-                        reasoningVisible: reasoningVisible,
-                        hostId: hostId,
-                        sessionId: sessionId
-                    )
+        Group {
+            if usesLazyStack {
+                LazyVStack(alignment: .leading, spacing: 16) {
+                    rows
                 }
-
-                if !bridge.live.isEmpty || (bridge.isConversationRunning && !bridge.isSending) {
-                    WorkingPreviewView(bridge: bridge)
+            } else {
+                VStack(alignment: .leading, spacing: 16) {
+                    rows
                 }
             }
         }
         .padding(.horizontal, 16)
         .padding(.vertical, 12)
+    }
+
+    @ViewBuilder
+    private var rows: some View {
+        ConversationHistoryHeaderView(bridge: bridge)
+
+        if let conversation {
+            ForEach(conversation.timeline) { item in
+                MessageRowView(
+                    bridge: bridge,
+                    item: item,
+                    reasoningVisible: reasoningVisible,
+                    hostId: hostId,
+                    sessionId: sessionId
+                )
+            }
+
+            if !bridge.live.isEmpty || (bridge.isConversationRunning && !bridge.isSending) {
+                WorkingPreviewView(bridge: bridge)
+            }
+        }
     }
 }

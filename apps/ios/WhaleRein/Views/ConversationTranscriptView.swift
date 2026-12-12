@@ -30,10 +30,8 @@ struct ConversationTranscriptView: View {
                     .frame(height: 1)
                     .id(bottomAnchorId)
             }
+            .defaultScrollAnchor(.bottom)
             .scrollDismissesKeyboard(.interactively)
-            .onAppear {
-                proxy.scrollTo(bottomAnchorId, anchor: .bottom)
-            }
             .onScrollGeometryChange(for: Bool.self) { geometry in
                 geometry.contentOffset.y + geometry.containerSize.height
                     >= geometry.contentSize.height - 120
