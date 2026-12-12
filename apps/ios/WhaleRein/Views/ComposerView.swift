@@ -63,7 +63,7 @@ struct ComposerView: View {
         }
         .task(id: "\(hostId)/\(sessionId)/\(conversation?.availability == .live)") {
             guard conversation?.availability == .live else { return }
-            await bridge.loadSessionModel(hostId: hostId, sessionId: sessionId)
+            await bridge.loadSessionModel(hostId: hostId, sessionId: sessionId, includeCatalog: false)
         }
         .padding(.horizontal, 16)
         .padding(.top, 6)

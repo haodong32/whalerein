@@ -29,6 +29,7 @@ struct ConversationTranscriptView: View {
                     .frame(height: 1)
                     .id(bottomAnchorId)
             }
+            .defaultScrollAnchor(.bottom)
             .scrollDismissesKeyboard(.interactively)
             .onScrollGeometryChange(for: Bool.self) { geometry in
                 geometry.contentOffset.y + geometry.containerSize.height

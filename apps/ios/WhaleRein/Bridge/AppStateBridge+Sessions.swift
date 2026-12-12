@@ -156,9 +156,17 @@ extension AppStateBridge {
         refresh(.sessionManagement)
     }
 
-    func loadSessionModel(hostId: String, sessionId: String) async {
+    func loadSessionModel(hostId: String, sessionId: String, includeCatalog: Bool = true) async {
+        let key = "\(hostId)/\(sessionId)/\(includeCatalog)"
+        guard inFlightModelLoadKey != key else { return }
+        inFlightModelLoadKey = key
+        defer {
+            if inFlightModelLoadKey == key {
+                inFlightModelLoadKey = nil
+            }
+        }
         let ref = SessionRef(hostId: hostId, sessionId: sessionId)
-        if sessionManagement?.catalog == nil || sessionManagement?.hostId != hostId {
+        if includeCatalog, sessionManagement?.catalog == nil || sessionManagement?.hostId != hostId {
             try? await dispatch(.loadSessionModelCatalog(session: ref))
         }
         try? await dispatch(.loadSessionModel(session: ref))

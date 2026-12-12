@@ -1218,7 +1218,7 @@ async fn conversation_loop(
                     return Ok(End::Done);
                 }
             }
-            fresh = &mut baseline_approvals, if paged_state.is_some() => {
+            fresh = &mut baseline_approvals, if paged_state.is_some() && history_read.is_none() => {
                 let mut baseline = paged_state.take().expect("pending approvals baseline");
                 // An authoritative state event may have already superseded
                 // this bounded initial read while it was in flight.
