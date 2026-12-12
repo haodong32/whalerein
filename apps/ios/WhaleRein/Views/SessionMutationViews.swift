@@ -187,7 +187,7 @@ struct SessionModelSection: View {
             .foregroundStyle(.secondary)
             .accessibilityIdentifier("model.unavailable")
             Button(L10nKey.modelReload.key) {
-                Task { await bridge.loadSessionModel(hostId: hostId, sessionId: sessionId) }
+                Task { await bridge.loadSessionModel(hostId: hostId, sessionId: sessionId, forceCatalog: true) }
             }
             .accessibilityIdentifier("model.reload")
         }
@@ -212,7 +212,7 @@ struct SessionModelSection: View {
                         .foregroundStyle(.orange)
                         .accessibilityIdentifier("model.stale")
                     Button(L10nKey.modelReload.key) {
-                        Task { await bridge.loadSessionModel(hostId: hostId, sessionId: sessionId) }
+                        Task { await bridge.loadSessionModel(hostId: hostId, sessionId: sessionId, forceCatalog: true) }
                     }
                     .accessibilityIdentifier("model.reloadStale")
                 } else if let error = selection.error {
@@ -233,7 +233,7 @@ struct SessionModelSection: View {
                 )
                 .font(.callout)
                 .accessibilityIdentifier("model.sessionAccepted")
-                if selection.defaultPersistence != nil && selection.defaultPersistence != "confirmed" {
+                if selection.defaultPersistence != nil && !selection.defaultPersistenceConfirmed {
                     Text(L10nKey.modelDefaultUnconfirmed.string)
                         .font(.callout)
                         .foregroundStyle(.orange)

@@ -6,7 +6,7 @@ struct ComposerOptionsBar: View {
     let open: () -> Void
 
     private var effective: EffectiveModelView? {
-        bridge.sessionManagement?.picker?.effective
+        bridge.sessionManagement?.effectiveModel
     }
 
     @ViewBuilder
@@ -91,6 +91,11 @@ struct ComposerOptionsView: View {
             .toolbar {
                 ToolbarItem(placement: .confirmationAction) {
                     Button(L10nKey.commonDone.key) { dismiss() }
+                }
+            }
+            .task(id: "\(hostId)/\(sessionId)") {
+                if catalog == nil {
+                    await bridge.loadSessionModel(hostId: hostId, sessionId: sessionId)
                 }
             }
         }
@@ -224,12 +229,13 @@ struct ComposerOptionsView: View {
                         .foregroundStyle(.red)
                 }
             case .confirmed, .uncertain:
-                if selection.status == .uncertain || selection.defaultPersistence != "confirmed" {
+                let unconfirmedDefault = selection.defaultPersistence != nil && !selection.defaultPersistenceConfirmed
+                if selection.status == .uncertain || unconfirmedDefault {
                     Section {
                         if selection.status == .uncertain {
                             MutationReceiptView(status: selection.status, operationId: selection.command?.commandId)
                         }
-                        if selection.defaultPersistence != nil && selection.defaultPersistence != "confirmed" {
+                        if unconfirmedDefault {
                             Text(L10nKey.modelDefaultUnconfirmed.key)
                                 .foregroundStyle(.orange)
                         }
@@ -253,6 +259,6 @@ struct ComposerOptionsView: View {
     }
 
     private func reload() {
-        Task { await bridge.loadSessionModel(hostId: hostId, sessionId: sessionId) }
+        Task { await bridge.loadSessionModel(hostId: hostId, sessionId: sessionId, forceCatalog: true) }
     }
 }

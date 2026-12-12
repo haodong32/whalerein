@@ -10,14 +10,15 @@ struct CloudDirectoryAccessTests {
     private func host(
         enrolled: Bool,
         eligible: Bool,
-        access: String
+        access: String,
+        online: Bool = true
     ) -> CloudDirectoryHost {
         CloudDirectoryHost(
             hostId: "host",
             displayName: "Host",
             enrolled: enrolled,
-            online: true,
-            presence: "online",
+            online: online,
+            presence: online ? "online" : "offline",
             observation: "",
             enrollmentState: enrolled ? "enrolled" : "eligible",
             pairingEligible: eligible,
@@ -31,11 +32,15 @@ struct CloudDirectoryAccessTests {
         #expect(host(enrolled: true, eligible: true, access: "granted").access == .authorized(online: true))
     }
 
-    @Test("an enrolled host without a device grant needs connect")
+    @Test("an enrolled host without a device grant needs connect and preserves online state")
     func absentGrantNeedsConnect() {
-        #expect(host(enrolled: true, eligible: true, access: "absent").access == .eligible)
-        #expect(host(enrolled: true, eligible: true, access: "none").access == .eligible)
-        #expect(host(enrolled: false, eligible: true, access: "pending").access == .eligible)
+        #expect(host(enrolled: true, eligible: true, access: "absent").access == .eligible(online: true))
+        #expect(host(enrolled: true, eligible: true, access: "none").access == .eligible(online: true))
+        #expect(host(enrolled: false, eligible: true, access: "pending").access == .eligible(online: true))
+        #expect(
+            host(enrolled: true, eligible: true, access: "absent", online: false).access
+                == .eligible(online: false)
+        )
     }
 
     @Test("a revoked or unavailable device grant cannot be opened")

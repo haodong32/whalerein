@@ -10,6 +10,7 @@ struct SessionListView: View {
     let onRefresh: () async -> Void
     let onSelectHost: (String) async -> Void
     let onSelect: (SessionRow) -> Void
+    let onDetails: (SessionRow) -> Void
     let onFork: (SessionRow) -> Void
     let onQuickCreate: (String, String, String) -> Void
     let onSettings: () -> Void
@@ -25,6 +26,9 @@ struct SessionListView: View {
     private var isSearching: Bool {
         !searchText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
     }
+    private var hasArchivedControl: Bool {
+        (bridge.sessionList?.archivedCount ?? 0) > 0 || bridge.sessionList?.showsArchived == true
+    }
 
     var body: some View {
         List(selection: $selectedId) {
@@ -32,12 +36,14 @@ struct SessionListView: View {
                 ForEach(sections) { section in
                     Section {
                         ForEach(section.folders) { folder in
-                            folderGroup(folder, agentId: section.agentId)
+                            folderGroup(folder, agentId: section.agentId, isOnline: section.isOnline)
                         }
                     } header: {
                         agentHeader(section)
                     }
                 }
+            }
+            if hasArchivedControl {
                 archivedEntry
             }
         }
@@ -47,6 +53,7 @@ struct SessionListView: View {
         .refreshable { await onRefresh() }
         .task(id: bridge.selectedHostId) { await loadMetadata() }
         .task(id: searchText) {
+            guard searchText != (bridge.sessionList?.query ?? "") else { return }
             try? await Task.sleep(for: .milliseconds(180))
             guard !Task.isCancelled else { return }
             try? await bridge.dispatch(.searchSessions(query: searchText))
@@ -63,6 +70,7 @@ struct SessionListView: View {
                 bridge: bridge,
                 openConversation: onSelect
             )
+            .privacyShieldFromEnvironment()
         }
     }
 
@@ -74,9 +82,18 @@ struct SessionListView: View {
                     .foregroundStyle(.secondary)
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
                     .accessibilityIdentifier("sessions.loading")
+            } else if bridge.sessionList?.status == .failed {
+                let code = bridge.sessionList?.error.map { AppStateBridge.appErrorCode($0.code) } ?? .internalError
+                ContentUnavailableView {
+                    Label(L10n.commonError.key, systemImage: "exclamationmark.triangle")
+                } description: {
+                    Text(L10nKey.errorKey(for: code).key)
+                } actions: {
+                    Button(L10n.commonRetry.key) { Task { await onRefresh() } }
+                }
             } else if isSearching {
                 ContentUnavailableView.search(text: searchText)
-            } else {
+            } else if !hasArchivedControl {
                 ContentUnavailableView {
                     Label(L10n.conversationNoSessionsTitle.key, systemImage: "bubble.left.and.bubble.right")
                 } description: {
@@ -108,13 +125,18 @@ struct SessionListView: View {
         .accessibilityIdentifier("sessions.agent.\(section.id)")
     }
 
-    private func folderGroup(_ folder: SessionFolderGroup, agentId: String?) -> some View {
+    private func folderGroup(_ folder: SessionFolderGroup, agentId: String?, isOnline: Bool) -> some View {
         DisclosureGroup(isExpanded: expansionBinding(folder)) {
             ForEach(bridge.rows(in: folder)) { session in
-                sessionRow(session)
-                    .tag(scopedId(session))
-                    .contentShape(Rectangle())
-                    .swipeActions(edge: .trailing, allowsFullSwipe: false) {
+                NavigationLink(value: scopedId(session)) {
+                    sessionRow(session)
+                }
+                .tag(scopedId(session))
+                .simultaneousGesture(TapGesture().onEnded {
+                    onSelect(session)
+                })
+                .swipeActions(edge: .trailing, allowsFullSwipe: false) {
+                    if session.canFork {
                         Button {
                             onFork(session)
                         } label: {
@@ -122,10 +144,13 @@ struct SessionListView: View {
                         }
                         .tint(.indigo)
                     }
-                    .contextMenu {
-                        Button(L10n.sessionsDetailsTitle.key) { onSelect(session) }
+                }
+                .contextMenu {
+                    Button(L10n.sessionsDetailsTitle.key) { onDetails(session) }
+                    if session.canFork {
                         Button(L10n.sessionsForkAction.key) { onFork(session) }
                     }
+                }
             }
         } label: {
             HStack(spacing: 8) {
@@ -144,7 +169,7 @@ struct SessionListView: View {
         }
         .tint(.secondary)
         .swipeActions(edge: .leading, allowsFullSwipe: false) {
-            if let host, bridge.canCreateSession(hostId: host.hostId) {
+            if isOnline, let host, bridge.canCreateSession(hostId: host.hostId) {
                 Button {
                     triggerCreate(hostId: host.hostId, agentId: agentId, folder: folder)
                 } label: {
@@ -154,7 +179,7 @@ struct SessionListView: View {
             }
         }
         .contextMenu {
-            if let host, bridge.canCreateSession(hostId: host.hostId) {
+            if isOnline, let host, bridge.canCreateSession(hostId: host.hostId) {
                 Button(L10n.sessionsCreateTitle.key) {
                     triggerCreate(hostId: host.hostId, agentId: agentId, folder: folder)
                 }
@@ -192,7 +217,11 @@ struct SessionListView: View {
             }
             if let host, bridge.canCreateSession(hostId: host.hostId) {
                 Button {
-                    createContext = CreateContext(hostId: host.hostId, agentId: nil, cwd: bridge.recentSessionFolders.first?.id)
+                    createContext = CreateContext(
+                        hostId: host.hostId,
+                        agentId: nil,
+                        cwd: bridge.recentSessionFolders.compactMap(\.path).first
+                    )
                 } label: {
                     Image(systemName: "square.and.pencil")
                 }
@@ -226,15 +255,17 @@ struct SessionListView: View {
         Set(collapsedFolders.split(separator: "\n").map(String.init))
     }
 
-    private func scopedId(_ row: SessionRow) -> String? {
+    private func scopedId(_ row: SessionRow) -> String {
         "\(row.hostId)/\(row.sessionId)"
     }
 
     private func loadMetadata() async {
         guard let host else { return }
-        await bridge.loadSessionAgents(hostId: host.hostId)
-        await bridge.loadCreateSupport(hostId: host.hostId)
-        if bridge.sessionList?.status == .idle || bridge.sessionList == nil {
+        if !bridge.createSupportKnown(hostId: host.hostId) || bridge.agents(for: host.hostId).isEmpty {
+            await bridge.loadCreateSupport(hostId: host.hostId)
+        }
+        let status = bridge.sessionList?.status
+        if status == nil || status == .idle {
             await onRefresh()
         }
         if selectedId == nil, let active = currentSession {

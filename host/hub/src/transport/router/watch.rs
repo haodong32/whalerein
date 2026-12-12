@@ -155,6 +155,7 @@ impl HostRouter {
             host_id: self.host_id.clone(),
             session_id: session.as_str().to_string(),
         };
+        let run_phase = self.session_run_phase(device, session).await;
         let state = whalerein_proto::SessionState {
             session: Some(key.clone()),
             live_epoch: format!("watch:{watch_id}"),
@@ -163,7 +164,7 @@ impl HostRouter {
                 .baseline
                 .as_ref()
                 .map_or_else(|| "history-start".into(), |cut| cut.0.clone()),
-            run_phase: whalerein_proto::RunPhase::Idle as i32,
+            run_phase,
             questions: None,
             projection_id: WATCH_PROJECTION.into(),
         };
@@ -199,9 +200,18 @@ impl HostRouter {
         if let Some(cut) = handle.baseline {
             self.channel_registry.note_watch_history(&watch_id, cut.0);
         }
+        let question_interest = watch
+            .interests
+            .as_ref()
+            .is_some_and(|interests| interests.questions);
+        if question_interest {
+            self.channel_registry.set_watch_question_interest(&watch_id);
+        }
         let context = WatchContext {
             #[cfg(feature = "test-support")]
             fixture_watch_drops: Arc::clone(&self.fixture_watch_drops),
+            hub: Arc::clone(&self.hub),
+            device: device.clone(),
             registry: Arc::clone(&self.channel_registry),
             outbox,
             channel,
@@ -209,6 +219,7 @@ impl HostRouter {
             device_id: request.device_id.clone(),
             watch_id: watch_id.clone(),
             session: key,
+            public_session: session.clone(),
             identity: self.identity.clone(),
             authority: self
                 .hub
@@ -229,12 +240,7 @@ impl HostRouter {
             // removes itself so `CheckVersions` cannot observe a dead watch.
             registry.remove_watch(&cleanup_id, None);
         });
-        let questions = if watch
-            .interests
-            .as_ref()
-            .is_some_and(|interests| interests.questions)
-        {
-            self.channel_registry.set_watch_question_interest(&watch_id);
+        let questions = if question_interest {
             Some(self.question_descriptor(device, session).await)
         } else {
             None
@@ -287,13 +293,14 @@ impl HostRouter {
         } else {
             None
         };
+        let run_phase = self.session_run_phase(device, &session).await;
         Ok(ResponsePayload {
             payload: Some(response_payload::Payload::VersionChecks(
                 whalerein_proto::VersionChecks {
                     checks: vec![whalerein_proto::VersionCheck {
                         watch_id: watch_id.clone(),
                         revision: 0,
-                        run_phase: whalerein_proto::RunPhase::Idle as i32,
+                        run_phase,
                         live_epoch: format!("watch:{watch_id}"),
                         history_head: self
                             .channel_registry
@@ -306,6 +313,13 @@ impl HostRouter {
             )),
             ..Default::default()
         })
+    }
+
+    async fn session_run_phase(&self, device: &DeviceId, session: &PublicSessionId) -> i32 {
+        match self.hub.session_run_phase(device, session).await {
+            Ok(true) => whalerein_proto::RunPhase::Running as i32,
+            Ok(false) | Err(_) => whalerein_proto::RunPhase::Idle as i32,
+        }
     }
 
     pub(super) fn unwatch_session(

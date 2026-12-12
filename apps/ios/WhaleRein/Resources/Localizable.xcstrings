@@ -6548,6 +6548,23 @@
         }
       }
     },
+    "conversation.working.active": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Working…"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "工作中…"
+          }
+        }
+      }
+    },
     "conversation.working.thinking": {
       "extractionState": "manual",
       "localizations": {
@@ -6578,6 +6595,23 @@
           "stringUnit": {
             "state": "translated",
             "value": "已思考 · 调用了 %lld 个工具"
+          }
+        }
+      }
+    },
+    "conversation.working.thought": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Thought"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "已思考"
           }
         }
       }

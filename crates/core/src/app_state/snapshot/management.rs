@@ -453,6 +453,8 @@ pub struct SessionManagementSnapshot {
     pub catalog_status: LoadStatus,
     pub catalog_error: Option<AppError>,
     pub picker: Option<ModelPickerView>,
+    /// Resolved active model badge, available even before the catalog loads.
+    pub effective_model: Option<EffectiveModelView>,
     /// Passive session model observation for the scoped session.
     pub session_model: Option<AppSessionModelView>,
     pub session_model_status: LoadStatus,

@@ -409,7 +409,10 @@ pub fn scenario_by_id(id: &str) -> Option<Scenario> {
         catalog: catalog(failures),
         session_model: session_model(None, true),
         history,
-        queue: empty_queue(active.unwrap_or_default()),
+        queue: PendingQueue {
+            running,
+            ..empty_queue(active.unwrap_or_default())
+        },
         approvals,
         questions,
         running,

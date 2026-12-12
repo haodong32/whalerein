@@ -121,6 +121,15 @@ pub struct BatchAnswer {
     pub answers: Vec<BatchAnswerItem>,
 }
 
+/// The exact public guard supplied by the client to cancel an open question batch.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BatchCancel {
+    pub batch_id: crate::PublicQuestionId,
+    pub source_epoch: String,
+    pub version: u64,
+    pub digest: Vec<u8>,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum QuestionAnswerPhase {

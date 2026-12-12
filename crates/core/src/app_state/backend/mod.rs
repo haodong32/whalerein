@@ -286,6 +286,17 @@ pub trait CoreBackend: Send + Sync + 'static {
         text: &str,
         delivery: DeliveryMode,
     ) -> BoxFuture<'_, CoreResult<CommandHandle>>;
+    /// Submit a message with a caller-assigned operation identity so uncertain
+    /// sends can be recovered by that identity even if submission times out.
+    fn send_message_with_operation_id(
+        &self,
+        _operation_id: &str,
+        key: &SessionKey,
+        text: &str,
+        delivery: DeliveryMode,
+    ) -> BoxFuture<'_, CoreResult<CommandHandle>> {
+        self.send_message(key, text, delivery)
+    }
     /// Re-read one command receipt after an uncertain send. The default keeps
     /// read-only and test backends source-compatible.
     fn refresh_command(
@@ -323,6 +334,25 @@ pub trait CoreBackend: Send + Sync + 'static {
         batch: &QuestionBatchInfo,
         answers: Vec<QuestionAnswer>,
     ) -> BoxFuture<'_, CoreResult<CommandHandle>>;
+    fn cancel_question(
+        &self,
+        _key: &SessionKey,
+        _batch: &QuestionBatchInfo,
+    ) -> BoxFuture<'_, CoreResult<CommandHandle>> {
+        Box::pin(async { Err(crate::api::CoreError::Unsupported) })
+    }
+    fn refresh_questions(
+        &self,
+        _key: &SessionKey,
+    ) -> BoxFuture<'_, CoreResult<crate::api::QuestionView>> {
+        Box::pin(async { Err(crate::api::CoreError::Unsupported) })
+    }
+    fn refresh_approvals(
+        &self,
+        _key: &SessionKey,
+    ) -> BoxFuture<'_, CoreResult<Vec<crate::api::ApprovalInfo>>> {
+        Box::pin(async { Err(crate::api::CoreError::Unsupported) })
+    }
     fn observe(
         &self,
         key: &SessionKey,

@@ -12,7 +12,12 @@ struct SessionForkView: View {
     var openConversation: (String, SessionSummary) -> Void = { _, _ in }
     var refresh: (() async -> Void)?
 
-    private var fork: ForkSessionView? { bridge?.sessionManagement?.fork }
+    @State private var started = false
+
+    private var fork: ForkSessionView? {
+        guard started else { return nil }
+        return bridge?.sessionManagement?.fork
+    }
 
     var body: some View {
         NavigationStack {
@@ -37,7 +42,9 @@ struct SessionForkView: View {
                 }
             }
             .task(id: "\(hostId)/\(session.sessionId)") {
+                started = false
                 await bridge?.forkSession(hostId: hostId, sessionId: session.sessionId)
+                started = true
             }
         }
     }
@@ -103,23 +110,25 @@ struct SessionForkView: View {
                     if fork.status == .confirmed, let childId = fork.childSessionId {
                         Button(L10nKey.sessionsForkOpenChild.key) {
                             let nowMs = Int64(Date().timeIntervalSince1970 * 1000)
+                            let child = fork.child
                             let summary = bridge?.sessionRows.first(where: { $0.sessionId == childId })
                                 ?? SessionRow(
-                                    hostId: hostId,
-                                    sessionId: childId,
-                                    title: childId,
-                                    cwd: fork.workingDirectory ?? "",
-                                    createdAtUnixMs: nowMs,
-                                    updatedAtUnixMs: nowMs,
-                                    running: false,
-                                    agentAvailable: true,
-                                    blank: false,
+                                    hostId: child?.hostId ?? hostId,
+                                    sessionId: child?.sessionId ?? childId,
+                                    title: child.flatMap { $0.title.isEmpty ? nil : $0.title } ?? childId,
+                                    cwd: child?.cwd ?? fork.workingDirectory ?? "",
+                                    createdAtUnixMs: child?.createdAtUnixMs ?? nowMs,
+                                    updatedAtUnixMs: child?.updatedAtUnixMs ?? nowMs,
+                                    running: child?.running ?? false,
+                                    agentAvailable: child?.agentAvailable ?? true,
+                                    blank: child?.blank ?? false,
                                     archived: false,
-                                    queuedPrompts: 0,
-                                    instanceId: session.instanceId,
-                                    canFork: false
+                                    queuedPrompts: child?.queuedPrompts ?? 0,
+                                    instanceId: child?.instanceId ?? session.instanceId,
+                                    canFork: child?.canFork ?? false
                                 )
                             openConversation(hostId, summary)
+                            if let refresh { Task { await refresh() } }
                             dismiss()
                         }
                         .accessibilityIdentifier("fork.openChild")

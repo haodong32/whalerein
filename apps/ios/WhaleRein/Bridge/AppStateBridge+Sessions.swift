@@ -66,11 +66,27 @@ extension AppStateBridge {
     }
 
     func startHostMonitor(hostIds: [String]) {
-        dispatchIgnoringFailure(.startHostMonitor(hostIds: hostIds))
+        hostMonitorGeneration &+= 1
+        let generation = hostMonitorGeneration
+        let previous = hostMonitorTask
+        previous?.cancel()
+        hostMonitorTask = Task { [weak self] in
+            await previous?.value
+            guard let self, !Task.isCancelled, self.hostMonitorGeneration == generation else { return }
+            try? await self.dispatch(.startHostMonitor(hostIds: hostIds))
+        }
     }
 
     func stopHostMonitor() {
-        dispatchIgnoringFailure(.stopHostMonitor)
+        hostMonitorGeneration &+= 1
+        let generation = hostMonitorGeneration
+        let previous = hostMonitorTask
+        previous?.cancel()
+        hostMonitorTask = Task { [weak self] in
+            await previous?.value
+            guard let self, self.hostMonitorGeneration == generation else { return }
+            try? await self.dispatch(.stopHostMonitor)
+        }
     }
 
     // MARK: - Session list
@@ -156,9 +172,29 @@ extension AppStateBridge {
         refresh(.sessionManagement)
     }
 
-    func loadSessionModel(hostId: String, sessionId: String) async {
+    func loadSessionModel(
+        hostId: String,
+        sessionId: String,
+        includeCatalog: Bool = true,
+        forceCatalog: Bool = false
+    ) async {
+        let key = "\(hostId)/\(sessionId)/\(includeCatalog)/\(forceCatalog)"
+        guard inFlightModelLoadKey != key else { return }
+        inFlightModelLoadKey = key
+        defer {
+            if inFlightModelLoadKey == key {
+                inFlightModelLoadKey = nil
+            }
+        }
         let ref = SessionRef(hostId: hostId, sessionId: sessionId)
-        try? await dispatch(.loadSessionModelCatalog(session: ref))
+        let needsCatalog = forceCatalog
+            || sessionManagement?.catalog == nil
+            || sessionManagement?.hostId != hostId
+            || sessionManagement?.session?.sessionId != sessionId
+            || sessionManagement?.picker?.stale == true
+        if includeCatalog, needsCatalog {
+            try? await dispatch(.loadSessionModelCatalog(session: ref))
+        }
         try? await dispatch(.loadSessionModel(session: ref))
         refresh(.sessionManagement)
     }

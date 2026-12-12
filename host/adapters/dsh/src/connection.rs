@@ -974,6 +974,34 @@ impl AgentConnection for DshConnection {
         })
     }
 
+    async fn cancel_question_batch(
+        &self,
+        batch: &NativeQuestionBatch,
+    ) -> Result<ExecutionOutcome, AdapterError> {
+        if batch.phase != NativeQuestionPhase::Open {
+            return Ok(reject(
+                RejectCode::Unsupported,
+                "continued questions cannot be cancelled",
+            ));
+        }
+        let params = json!({
+            "question_id": batch.native_id,
+            "guard": batch.native_guard,
+        });
+        let value = match self.mutate("question.cancel", params).await {
+            Ok(value) => value,
+            Err(outcome) => return Ok(outcome),
+        };
+        Ok(match value["outcome"].as_str() {
+            Some("cancelled") => confirm("question cancel"),
+            Some("already_resolved" | "rejected") => {
+                reject(RejectCode::Conflict, "question is no longer open")
+            }
+            Some("expired") => reject(RejectCode::Expired, "question expired"),
+            _ => uncertain("DSH did not confirm the requested question cancellation"),
+        })
+    }
+
     async fn execute(&self, command: NativeCommand) -> Result<ExecutionOutcome, AdapterError> {
         let (method, params, receipt) = match command {
             NativeCommand::Send {
@@ -1462,6 +1490,11 @@ impl Watch {
                     }
                     _ => Vec::new(),
                 }
+            }
+            "question.changed" if self.matches(&params) && self.interests.questions => {
+                vec![SourceEvent::QuestionsChanged {
+                    session: self.session.clone(),
+                }]
             }
             "session.gap" if self.matches(&params) => {
                 self.projection = Projection::default();

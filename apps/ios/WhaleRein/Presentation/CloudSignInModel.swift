@@ -272,7 +272,7 @@ final class CloudSignInModel {
     /// Connects an eligible computer through Core and only opens it after the
     /// directory confirms enrollment and the device grant.
     func connect(_ host: CloudDirectoryHost) async {
-        guard case .signedIn = phase, host.access == .eligible else { return }
+        guard case .signedIn = phase, host.access == .eligible(online: true) else { return }
         guard isConnectingHostId == nil else { return }
         apply(.connectStarted(host.hostId))
         do {

@@ -1461,6 +1461,45 @@
         }
       ]
     },
+    "CancelQuestion": {
+      "fields": [
+        {
+          "json_name": "sessionId",
+          "name": "session_id",
+          "number": 1,
+          "repeated": false,
+          "type": "TYPE_STRING"
+        },
+        {
+          "json_name": "batchId",
+          "name": "batch_id",
+          "number": 2,
+          "repeated": false,
+          "type": "TYPE_STRING"
+        },
+        {
+          "json_name": "sourceEpoch",
+          "name": "source_epoch",
+          "number": 3,
+          "repeated": false,
+          "type": "TYPE_STRING"
+        },
+        {
+          "json_name": "expectedVersion",
+          "name": "expected_version",
+          "number": 4,
+          "repeated": false,
+          "type": "TYPE_UINT64"
+        },
+        {
+          "json_name": "expectedDigest",
+          "name": "expected_digest",
+          "number": 5,
+          "repeated": false,
+          "type": "TYPE_BYTES"
+        }
+      ]
+    },
     "CancelQuestionAnswer": {
       "fields": [
         {
@@ -6485,6 +6524,15 @@
           "repeated": false,
           "type": "TYPE_MESSAGE",
           "type_name": "whalerein.v1.CancelQuestionAnswer"
+        },
+        {
+          "json_name": "cancelQuestion",
+          "name": "cancel_question",
+          "number": 264,
+          "oneof": "payload",
+          "repeated": false,
+          "type": "TYPE_MESSAGE",
+          "type_name": "whalerein.v1.CancelQuestion"
         },
         {
           "json_name": "readPendingQueue",

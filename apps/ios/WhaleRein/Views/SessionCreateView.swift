@@ -32,7 +32,8 @@ struct SessionCreateView: View {
         (bridge?.agents(for: hostId) ?? []).filter { $0.availability == "online" }
     }
     private var recentFolders: [SessionFolderGroup] {
-        bridge?.recentSessionFolders ?? []
+        guard bridge?.sessionHostId == hostId else { return [] }
+        return (bridge?.recentSessionFolders ?? []).filter { $0.path != nil }
     }
     static func resolveAgentId(
         selected: String?,
@@ -99,7 +100,10 @@ struct SessionCreateView: View {
                 await bridge?.loadCreateSupport(hostId: hostId)
                 if agentId == nil { agentId = effectiveAgentId }
                 if folderPath.isEmpty {
-                    folderPath = initialCwd ?? recentFolders.first?.id ?? ""
+                    folderPath = initialCwd ?? recentFolders.compactMap(\.path).first ?? ""
+                }
+                if folderPath.isEmpty && directoryMode == .folder {
+                    directoryMode = .agentDefault
                 }
                 if customPath.isEmpty {
                     customPath = commonParent()
@@ -122,6 +126,7 @@ struct SessionCreateView: View {
                 }
             } else {
                 Picker(L10n.sessionsCreateAgent.key, selection: $agentId) {
+                    Text(L10n.sessionsCreateAgent.key).tag(Optional<String>.none)
                     ForEach(agents) { agent in
                         Text(verbatim: agent.name).tag(Optional(agent.agentId))
                     }
@@ -134,13 +139,15 @@ struct SessionCreateView: View {
     private var directorySection: some View {
         Section {
             ForEach(recentFolders) { folder in
-                directoryRow(
-                    selected: directoryMode == .folder && folderPath == folder.id,
-                    title: folder.name,
-                    subtitle: folder.path
-                ) {
-                    folderPath = folder.id
-                    directoryMode = .folder
+                if let path = folder.path {
+                    directoryRow(
+                        selected: directoryMode == .folder && folderPath == path,
+                        title: folder.name,
+                        subtitle: path
+                    ) {
+                        folderPath = path
+                        directoryMode = .folder
+                    }
                 }
             }
             if recentFolders.isEmpty {
@@ -257,6 +264,7 @@ struct SessionCreateView: View {
             canFork: false
         )
         openConversation(row)
+        Task { await bridge.loadSessions(hostId: hostId) }
         dismiss()
     }
 

@@ -39,6 +39,7 @@ pub enum LiveDelta {
     /// One live tool activity update.
     ToolDelta {
         session: SessionRef,
+        attempt_id: Option<String>,
         call_id: String,
         name: String,
         summary: Option<String>,
@@ -96,6 +97,10 @@ pub enum LiveDelta {
         total: u64,
         state: TransferState,
     },
+    /// Core cleared the active live preview (committed assistant reply, attempt
+    /// ended, disconnect, reset, or session close). Shells simply clear their
+    /// live accumulator without re-deriving clear rules.
+    PreviewCleared { session: SessionRef },
     /// A lifecycle notice a shell may surface without message content.
     Notice {
         session: Option<SessionRef>,

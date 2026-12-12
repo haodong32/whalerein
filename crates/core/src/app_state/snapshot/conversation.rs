@@ -30,6 +30,8 @@ pub enum ItemState {
     Committed,
     /// Locally submitted, not yet confirmed.
     Pending,
+    /// Submission timed out or lost connection; outcome can be checked without resending.
+    Uncertain,
     /// Core proved the submission failed.
     Failed,
     /// The attempt ended without committing.
@@ -106,21 +108,25 @@ pub struct TimelineItem {
     pub attempt_id: Option<String>,
     /// Stable client identity of an optimistic submission.
     pub client_id: Option<String>,
+    /// Recoverable operation identity when this submission is in flight or uncertain.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub operation_id: Option<String>,
 }
 
-/// Honest availability of the open conversation.
+/// Reachability of the open conversation.
 ///
-/// A visible cached transcript does not imply that the Agent is reachable.
-/// Shells render this value instead of inferring online state from the Host.
+/// History alignment progress is tracked separately in `history`
+/// (`history.cached` / `history.loading`), not here.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 #[cfg_attr(feature = "ffi", derive(uniffi::Enum))]
 pub enum ConversationAvailability {
-    Live,
     #[default]
-    Connecting,
+    Live,
+    Reconnecting,
     HostOffline,
     AgentOffline,
+    SessionDeleted,
     Unavailable,
 }
 
@@ -164,6 +170,9 @@ pub struct LivePreview {
     pub blocks: Vec<PreviewBlock>,
     pub tools: Vec<ToolView>,
     pub incomplete: bool,
+    /// Human-readable label of the currently running tool, computed by Core.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active_tool_label: Option<String>,
 }
 
 impl LivePreview {
@@ -280,6 +289,9 @@ pub struct AppQuestionBatchView {
     pub batch_id: String,
     pub phase: String,
     pub answerable: bool,
+    /// True when the batch is open and supports protocol-level cancellation.
+    #[serde(default)]
+    pub can_cancel: bool,
     pub content_unavailable: bool,
     pub questions: Vec<AppQuestionItemView>,
 }
@@ -361,6 +373,9 @@ pub struct HistoryView {
     /// The visible window came from the Host-scoped transcript cache.
     pub cached: bool,
     pub has_more: bool,
+    /// True when older history can currently be fetched (live, has_more, not loading).
+    #[serde(default)]
+    pub can_load_older: bool,
     pub complete: bool,
     pub error: Option<AppError>,
 }
@@ -371,6 +386,7 @@ impl Default for HistoryView {
             loading: false,
             cached: false,
             has_more: true,
+            can_load_older: false,
             complete: false,
             error: None,
         }
@@ -416,6 +432,12 @@ pub struct WaitView {
 pub struct ComposerCapabilities {
     pub can_send: bool,
     pub can_interrupt: bool,
+    /// True while an interrupt command is currently in flight.
+    #[serde(default)]
+    pub interrupting: bool,
+    /// True when the conversation is offline/paused and can be reconnected.
+    #[serde(default)]
+    pub can_reconnect: bool,
     pub can_approve: bool,
     pub can_answer_questions: bool,
     pub can_read_queue: bool,
@@ -451,6 +473,9 @@ pub struct ConversationSnapshot {
     pub availability: ConversationAvailability,
     /// Display name of the owning Agent, when known.
     pub agent_name: Option<String>,
+    /// Whether the Agent is actively running a turn in this session.
+    #[serde(default)]
+    pub running: bool,
     pub timeline: Vec<TimelineItem>,
     pub preview: LivePreview,
     /// Persisted composer draft for the open session.

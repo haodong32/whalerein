@@ -1180,6 +1180,51 @@ async fn drafts_round_trip_through_the_shared_controller() {
 }
 
 #[tokio::test]
+async fn send_message_clears_persisted_draft_immediately() {
+    let (controller, _) = scenario_controller("conversation.idle-ready");
+    let session = SessionRef::new("host-local", "session-idle");
+    controller
+        .dispatch(AppAction::SaveDraft {
+            session: session.clone(),
+            text: "hello world".to_owned(),
+        })
+        .await
+        .expect("save draft");
+    controller
+        .dispatch(AppAction::SendMessage {
+            text: "hello world".to_owned(),
+            delivery: AppDeliveryChoice::Send,
+        })
+        .await
+        .expect("send");
+    assert!(conversation(&controller).draft.is_none());
+    assert_eq!(
+        controller.read_draft(&session).await.expect("read draft"),
+        None,
+        "persisted draft must be cleared on send so reopening does not resurrect sent text"
+    );
+}
+
+#[tokio::test]
+async fn queued_send_refreshes_pending_queue_and_exposes_running_state() {
+    let (controller, _) = scenario_controller("conversation.running-tools");
+    assert!(conversation(&controller).running);
+    controller
+        .dispatch(AppAction::SendMessage {
+            text: "follow up while running".to_owned(),
+            delivery: AppDeliveryChoice::Queue,
+        })
+        .await
+        .expect("queued send");
+    let snap = conversation(&controller);
+    assert!(snap.running);
+    assert!(
+        snap.queue.is_some(),
+        "sending with Queue delivery must automatically refresh conversation.queue"
+    );
+}
+
+#[tokio::test]
 async fn host_monitor_projects_connection_rows_and_stops() {
     let (controller, _) = scenario_controller("conversation.idle-ready");
     assert!(shell(&controller).hosts[0].connection_state.is_none());

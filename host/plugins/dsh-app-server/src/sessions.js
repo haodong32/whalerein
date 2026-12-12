@@ -315,10 +315,12 @@ export function createSessions(ctx, { pendingQueueEnabled = true, previewTrace }
     return { outcome: 'cancelled' }
   })
 
+  let notifyQuestionsChanged
   if (typeof controller?.follow === 'function') {
-    const { watch, unwatch } = createSessionWatches(controller, previewTrace)
-    bind('session.watch', [], watch)
-    bind('session.unwatch', [], unwatch)
+    const watches = createSessionWatches(controller, previewTrace)
+    notifyQuestionsChanged = watches.notifyQuestionsChanged
+    bind('session.watch', [], watches.watch)
+    bind('session.unwatch', [], watches.unwatch)
   }
 
   bind('model.list', ['modelCatalog'], async () => {
@@ -450,7 +452,7 @@ export function createSessions(ctx, { pendingQueueEnabled = true, previewTrace }
     }
   })
 
-  const questions = createQuestions(ctx, controller)
+  const questions = createQuestions(ctx, controller, notifyQuestionsChanged)
   for (const [name, run] of Object.entries(questions.methods)) {
     bind(name, [], run)
   }

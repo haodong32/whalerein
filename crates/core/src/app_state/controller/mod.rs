@@ -177,19 +177,51 @@ impl Shared {
         applied
     }
 
-    fn apply_event(&self, generation: u64, event: SessionEvent) {
+    fn apply_event(self: &Arc<Self>, generation: u64, event: SessionEvent) {
         let session = SessionRef::new(
             event.session.host_id.clone(),
             event.session.session_id.clone(),
         );
-        let (deltas, snapshots) = self.mutate(|state| {
-            if state.conversation.is_current(generation, &session) {
-                state.conversation.apply_event(&event)
-            } else {
-                Vec::new()
+        let is_committed_message = matches!(
+            event.payload,
+            crate::api::SessionEventPayload::Conversation(
+                crate::conversation::ViewUpdate::Message { .. }
+            )
+        );
+        let ((deltas, should_refresh_queue), snapshots) = self.mutate(|state| {
+            if !state.conversation.is_current(generation, &session) {
+                return (Vec::new(), false);
             }
+            let was_running = state.conversation.running();
+            let had_queued_items = state
+                .conversation
+                .snapshot()
+                .queue
+                .is_some_and(|queue| !queue.items.is_empty());
+            let deltas = state.conversation.apply_event(&event);
+            let now_running = state.conversation.running();
+            let can_read_queue = state
+                .conversation
+                .capabilities()
+                .is_none_or(|caps| caps.pending_queue_read);
+            let refresh_queue = can_read_queue
+                && ((now_running && !was_running)
+                    || (had_queued_items && (!now_running || is_committed_message)));
+            (deltas, refresh_queue)
         });
         self.publish(snapshots, deltas);
+        if should_refresh_queue {
+            if let Ok(handle) = tokio::runtime::Handle::try_current() {
+                let shared = Arc::clone(self);
+                handle.spawn(async move {
+                    if let Ok(queue) = shared.backend.load_queue(&session.key()).await {
+                        shared.update_conversation(generation, &session, |conv| {
+                            conv.apply_queue(&queue);
+                        });
+                    }
+                });
+            }
+        }
     }
 
     fn end_watch(&self, generation: u64, session: &SessionRef) {
@@ -202,7 +234,12 @@ impl Shared {
             }
         });
         if changed {
-            self.publish(snapshots, Vec::new());
+            self.publish(
+                snapshots,
+                vec![LiveDelta::PreviewCleared {
+                    session: session.clone(),
+                }],
+            );
         }
     }
 
@@ -524,9 +561,32 @@ impl AppController {
                 Ok(())
             }
             AppAction::OpenConversation { session } => self.open_conversation(&session).await,
+            AppAction::PauseConversation => {
+                self.shared.stop_observation();
+                self.cancel_wait();
+                let (session, snapshots) = self.shared.mutate(|state| {
+                    let session = state.conversation.session().cloned();
+                    state.conversation.pause();
+                    session
+                });
+                let deltas = session
+                    .map(|session| vec![LiveDelta::PreviewCleared { session }])
+                    .unwrap_or_default();
+                self.shared.publish(snapshots, deltas);
+                Ok(())
+            }
+            AppAction::ReconnectConversation => self.reconnect_conversation().await,
             AppAction::CloseConversation => {
                 self.shared.stop_observation();
-                self.shared.update(|state| state.conversation.close());
+                let (session, snapshots) = self.shared.mutate(|state| {
+                    let session = state.conversation.session().cloned();
+                    state.conversation.close();
+                    session
+                });
+                let deltas = session
+                    .map(|session| vec![LiveDelta::PreviewCleared { session }])
+                    .unwrap_or_default();
+                self.shared.publish(snapshots, deltas);
                 Ok(())
             }
             AppAction::LoadOlderHistory => self.load_older_history().await,
@@ -570,6 +630,7 @@ impl AppController {
             AppAction::AnswerQuestions { batch_id, answers } => {
                 self.answer_questions(&batch_id, answers).await
             }
+            AppAction::CancelQuestion { batch_id } => self.cancel_question(&batch_id).await,
             AppAction::LoadModelCatalog => self.load_model_catalog().await,
             AppAction::LoadSessionDetails { session } => self.load_session_details(&session).await,
             AppAction::LoadSessionAgents { host_id } => self.load_session_agents(&host_id).await,

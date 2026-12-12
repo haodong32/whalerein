@@ -53,7 +53,9 @@ struct PendingInputSlotView: View {
     }
 
     private var items: [Item] {
-        let approvals = (bridge.conversation?.approvals ?? []).map(Item.approval)
+        let approvals = (bridge.conversation?.approvals ?? [])
+            .filter { $0.state.lowercased().contains("pending") }
+            .map(Item.approval)
         let questions = (bridge.conversation?.questions.batches ?? [])
             .filter { $0.answerable && !$0.contentUnavailable }
             .map(Item.question)
@@ -72,9 +74,14 @@ struct PendingInputSlotView: View {
                 )
                 : nil
             slot(items[safeIndex], pager: pager)
+                .id("\(bridge.openHostId)/\(bridge.openSessionId)/\(items[safeIndex].id)")
                 .onChange(of: items.count) { _, count in
                     if index >= count { index = max(0, count - 1) }
                 }
+                .onChange(of: "\(bridge.openHostId)/\(bridge.openSessionId)") { _, _ in
+                    index = 0
+                }
+                .sensoryFeedback(.impact(weight: .light), trigger: items.first?.id)
                 .accessibilityIdentifier("composer.pendingSlot")
         }
     }

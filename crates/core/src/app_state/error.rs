@@ -132,7 +132,7 @@ impl ErrorCode {
             "authorization_expired" => Self::AuthorizationExpired,
             "revoked" => Self::Revoked,
             "quota_exhausted" => Self::QuotaExhausted,
-            "host_offline" => Self::HostOffline,
+            "host_offline" | "observation_interrupted" => Self::HostOffline,
             "rejected" => Self::HostRejected,
             "timeout" => Self::Timeout,
             "unknown" => Self::UnknownResult,

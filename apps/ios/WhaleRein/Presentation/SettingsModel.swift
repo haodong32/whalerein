@@ -143,7 +143,7 @@ final class SettingsModel {
             guard let bridge else { throw SessionServiceError(.integrationUnavailable) }
             switch action {
             case .forgetDevice:
-                try await bridge.forgetDevice()
+                try await bridge.forgetLocalDevice()
             case .revokeDevice:
                 try await bridge.revokeDevice()
             }

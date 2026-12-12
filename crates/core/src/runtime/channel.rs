@@ -483,6 +483,7 @@ pub fn required_capability(payload: &RequestPayload) -> Option<Capability> {
         | Payload::ListQuestions(_)
         | Payload::GetQuestion(_)
         | Payload::AnswerQuestion(_)
+        | Payload::CancelQuestion(_)
         | Payload::CancelQuestionAnswer(_) => Some(Capability::Approvals),
         Payload::Interrupt(_) => Some(Capability::Interrupt),
         Payload::WaitSession(_) | Payload::CancelSessionWait(_) | Payload::ReadWaitState(_) => {

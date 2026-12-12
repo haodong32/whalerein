@@ -111,7 +111,8 @@ impl AppController {
                 source: "remote".to_owned(),
                 complete: true,
             };
-            app.session_list.apply(&state.host_id, &list);
+            let generation = app.session_list.begin_load(&state.host_id);
+            app.session_list.apply(generation, &state.host_id, &list);
             let Some(active) = state.active_session.as_deref() else {
                 return;
             };

@@ -84,30 +84,7 @@ impl HostRouter {
         device: &DeviceId,
         session: &PublicSessionId,
     ) -> whalerein_proto::QuestionDescriptor {
-        use whalerein_proto::{QuestionAvailability, QuestionDescriptor};
-        match self.hub.read_question_inventory(device, session).await {
-            Ok(view) => {
-                let stamp = view.map_or_else(
-                    || question_stamp(session.as_str()),
-                    |view| native_stamp(view.inventory.stamp),
-                );
-                QuestionDescriptor {
-                    availability: QuestionAvailability::Available as i32,
-                    stamp: Some(stamp),
-                    ..Default::default()
-                }
-            }
-            Err(HubError::Unsupported) => QuestionDescriptor {
-                availability: QuestionAvailability::Unsupported as i32,
-                unavailable_code: "unsupported_capability".into(),
-                stamp: None,
-            },
-            Err(_) => QuestionDescriptor {
-                availability: QuestionAvailability::Unavailable as i32,
-                unavailable_code: "questions_unavailable".into(),
-                stamp: None,
-            },
-        }
+        question_descriptor_for(&self.hub, device, session).await
     }
 
     pub(super) async fn get_question(
@@ -235,6 +212,22 @@ pub(super) fn parse_answer(
     })
 }
 
+pub(super) fn parse_cancel(
+    cancel: whalerein_proto::CancelQuestion,
+) -> Result<crate::question::BatchCancel, (ErrorCode, String)> {
+    let invalid = || (ErrorCode::InvalidArgument, "invalid question cancel".into());
+    let batch_id = PublicQuestionId::from_hex(&cancel.batch_id).map_err(|_| invalid())?;
+    if cancel.source_epoch.is_empty() || cancel.expected_digest.len() != 32 {
+        return Err(invalid());
+    }
+    Ok(crate::question::BatchCancel {
+        batch_id,
+        source_epoch: cancel.source_epoch,
+        version: cancel.expected_version,
+        digest: cancel.expected_digest,
+    })
+}
+
 pub(super) fn receipt_payload(result: &serde_json::Value) -> Option<ResponsePayload> {
     let receipt: QuestionCommandReceipt = serde_json::from_value(result.clone()).ok()?;
     let phase = match receipt.phase {
@@ -273,5 +266,36 @@ fn native_batch(
         answerable: batch.answerable && questions.is_some(),
         content_unavailable: questions.is_none(),
         questions: questions.unwrap_or_default(),
+    }
+}
+
+pub(super) async fn question_descriptor_for(
+    hub: &crate::Hub,
+    device: &DeviceId,
+    session: &PublicSessionId,
+) -> whalerein_proto::QuestionDescriptor {
+    use whalerein_proto::{QuestionAvailability, QuestionDescriptor};
+    match hub.read_question_inventory(device, session).await {
+        Ok(view) => {
+            let stamp = view.map_or_else(
+                || question_stamp(session.as_str()),
+                |view| native_stamp(view.inventory.stamp),
+            );
+            QuestionDescriptor {
+                availability: QuestionAvailability::Available as i32,
+                stamp: Some(stamp),
+                ..Default::default()
+            }
+        }
+        Err(HubError::Unsupported) => QuestionDescriptor {
+            availability: QuestionAvailability::Unsupported as i32,
+            unavailable_code: "unsupported_capability".into(),
+            stamp: None,
+        },
+        Err(_) => QuestionDescriptor {
+            availability: QuestionAvailability::Unavailable as i32,
+            unavailable_code: "questions_unavailable".into(),
+            stamp: None,
+        },
     }
 }
