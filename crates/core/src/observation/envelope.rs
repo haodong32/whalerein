@@ -310,6 +310,68 @@ pub(super) async fn handle_envelope(
                 delivered: false,
             });
         }
+        Ok(crate::sync::OpenedEvent::Duplicate) => {
+            // MQTT QoS 1 can legitimately redeliver an already-opened frame;
+            // drop it without tearing down the live observation.
+            emit_receipt(
+                core,
+                frame,
+                bytes,
+                crate::observation::bench::Decode::Rejected,
+                None,
+                None,
+                Some("duplicate"),
+            );
+            emit_dequeue(
+                core,
+                frame,
+                wait_ns,
+                DequeueDisposition::Duplicate,
+                Some("duplicate"),
+            );
+            return Ok(Handling {
+                flow: Flow::Continue,
+                disposition: DequeueDisposition::Duplicate,
+                reason: Some("duplicate"),
+                delivered: false,
+            });
+        }
+        Ok(crate::sync::OpenedEvent::StaleCounter) => {
+            // A shared channel receive window can advance past a delayed frame
+            // during dense live streaming. Drop stale live previews in place;
+            // re-attach on a stale control frame so authority is reconciled.
+            emit_receipt(
+                core,
+                frame,
+                bytes,
+                crate::observation::bench::Decode::Rejected,
+                None,
+                None,
+                Some("stale_counter"),
+            );
+            emit_dequeue(
+                core,
+                frame,
+                wait_ns,
+                DequeueDisposition::Stale,
+                Some("stale_counter"),
+            );
+            if class == DeliveryClass::Live {
+                conversation.mark_preview_incomplete();
+                return Ok(Handling {
+                    flow: Flow::Continue,
+                    disposition: DequeueDisposition::Stale,
+                    reason: Some("stale_counter"),
+                    delivered: false,
+                });
+            }
+            return Ok(Handling {
+                flow: Flow::Reconnect,
+                disposition: DequeueDisposition::Stale,
+                reason: Some("stale_counter"),
+                delivered: false,
+            });
+        }
         Err(error) => {
             emit_receipt(
                 core,

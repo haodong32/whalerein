@@ -92,11 +92,16 @@ impl SyncService {
     }
 }
 
-/// One decrypted event is either a content update or a Host-authored terminal
-/// close for one observation.
+/// One decrypted event is a content update, a Host-authored terminal close, or
+/// a non-fatal replay-window disposition for one observation.
+#[derive(Debug)]
 pub(crate) enum OpenedEvent {
     Update(SessionUpdate),
     Closed(whalerein_proto::WatchClosed),
+    /// The AEAD counter was already accepted (e.g. MQTT QoS 1 redelivery).
+    Duplicate,
+    /// The AEAD counter fell behind the channel's 128-frame receive window.
+    StaleCounter,
 }
 
 /// Decrypt and scope-check one typed event without touching the cache.
@@ -124,7 +129,12 @@ pub(crate) fn open_event(
         nonce: envelope.nonce.clone(),
         ciphertext: envelope.ciphertext.clone(),
     };
-    let bytes = channel.open_event(&aad, &frame)?;
+    let bytes = match channel.open_event(&aad, &frame) {
+        Ok(bytes) => bytes,
+        Err(crate::security::SecurityError::ReplayDetected) => return Ok(OpenedEvent::Duplicate),
+        Err(crate::security::SecurityError::StaleCounter) => return Ok(OpenedEvent::StaleCounter),
+        Err(error) => return Err(error.into()),
+    };
     let payload = EventPayload::decode(bytes.as_slice())
         .map_err(|_| CoreError::Security("invalid typed payload".into()))?;
     if let Some(closed) = payload.watch_closed {
@@ -327,5 +337,76 @@ mod tests {
                 "{expected}: {error:?}"
             );
         }
+    }
+
+    #[test]
+    fn open_event_classifies_duplicate_and_stale_frames_without_failing() {
+        let device_channel = SecureChannel::from_keys(
+            crate::security::channel::ChannelKeys::from_split(([7u8; 32], [9u8; 32])),
+            "chan-1",
+            "host-1",
+            "device-1",
+        )
+        .unwrap();
+
+        let seal = |created_at_unix_ms: i64| {
+            let payload = EventPayload {
+                update: Some(SessionUpdate {
+                    watch_id: "watch-1".into(),
+                    session: Some(whalerein_proto::SessionKey {
+                        host_id: "host-1".into(),
+                        session_id: "session-1".into(),
+                    }),
+                    payload: Some(whalerein_proto::session_update::Payload::Reset(
+                        whalerein_proto::HistoryReset {
+                            reason: "reset".into(),
+                        },
+                    )),
+                }),
+                watch_closed: None,
+            };
+            let aad = EventAad {
+                host_id: "host-1",
+                device_id: "device-1",
+                channel_id: device_channel.channel_id(),
+                created_at_unix_ms,
+            };
+            let frame = device_channel
+                .seal_event(&aad, &payload.encode_to_vec())
+                .unwrap();
+            EventEnvelope {
+                host_id: "host-1".into(),
+                device_id: "device-1".into(),
+                channel_id: frame.channel_id,
+                created_at_unix_ms,
+                nonce: frame.nonce,
+                ciphertext: frame.ciphertext,
+                ..Default::default()
+            }
+        };
+
+        let first = seal(1);
+        let delayed = seal(2);
+        assert!(matches!(
+            open_event(&device_channel, &first).unwrap(),
+            OpenedEvent::Update(_)
+        ));
+        assert!(matches!(
+            open_event(&device_channel, &first).unwrap(),
+            OpenedEvent::Duplicate
+        ));
+
+        // Advance past the 128-frame receive window before delivering `delayed`.
+        for index in 0..130 {
+            let envelope = seal(10 + index);
+            assert!(matches!(
+                open_event(&device_channel, &envelope).unwrap(),
+                OpenedEvent::Update(_)
+            ));
+        }
+        assert!(matches!(
+            open_event(&device_channel, &delayed).unwrap(),
+            OpenedEvent::StaleCounter
+        ));
     }
 }
