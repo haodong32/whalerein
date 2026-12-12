@@ -8,56 +8,35 @@ struct CloudWelcomeActions: View {
 
     var body: some View {
         VStack(spacing: 12) {
-            primaryButton
-            secondaryButton
+            Button {
+                Task { await cloud.signIn() }
+            } label: {
+                HStack(spacing: 8) {
+                    if cloud.phase == .starting {
+                        ProgressView()
+                            .controlSize(.small)
+                    }
+                    Text(L10n.cloudSignIn.key)
+                        .font(.headline)
+                }
+                .frame(maxWidth: .infinity)
+            }
+            .glassButtonStyle(prominent: true, controlSize: .large)
+            .disabled(cloud.isBusy)
+            .accessibilityIdentifier("cloud.signIn")
+
+            Button {
+                onPairSelfHosted()
+            } label: {
+                Text(L10n.onboardingConnectSelfHosted.key)
+                    .font(.body.weight(.medium))
+                    .frame(maxWidth: .infinity)
+            }
+            .glassButtonStyle(controlSize: .large)
+            .disabled(cloud.isBusy)
+            .accessibilityIdentifier("cloud.selfHosted")
         }
         .frame(maxWidth: .infinity)
-    }
-
-    @ViewBuilder
-    private var primaryButton: some View {
-        let button = Button {
-            Task { await cloud.signIn() }
-        } label: {
-            HStack(spacing: 8) {
-                if cloud.phase == .starting {
-                    ProgressView()
-                        .controlSize(.small)
-                }
-                Text(L10n.cloudSignIn.key)
-                    .font(.headline)
-            }
-            .frame(maxWidth: .infinity)
-        }
-        .controlSize(.large)
-        .disabled(cloud.isBusy)
-        .accessibilityIdentifier("cloud.signIn")
-
-        if #available(iOS 26.0, *) {
-            button.buttonStyle(.glassProminent)
-        } else {
-            button.buttonStyle(.borderedProminent)
-        }
-    }
-
-    @ViewBuilder
-    private var secondaryButton: some View {
-        let button = Button {
-            onPairSelfHosted()
-        } label: {
-            Text(L10n.onboardingConnectSelfHosted.key)
-                .font(.body.weight(.medium))
-                .frame(maxWidth: .infinity)
-        }
-        .controlSize(.large)
-        .disabled(cloud.isBusy)
-        .accessibilityIdentifier("cloud.selfHosted")
-
-        if #available(iOS 26.0, *) {
-            button.buttonStyle(.glass)
-        } else {
-            button.buttonStyle(.bordered)
-        }
     }
 }
 

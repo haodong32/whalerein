@@ -61,7 +61,11 @@ struct CloudSignInRootView: View {
         } description: {
             Text(L10n.cloudWelcomeSubtitle.key)
         } actions: {
-            reopenWelcomeButton
+            Button(L10n.cloudSignIn.key) {
+                showsWelcomeSheet = true
+            }
+            .glassButtonStyle(prominent: true, controlSize: .large)
+            .accessibilityIdentifier("cloud.reopenWelcome")
         }
         .navigationTitle(L10n.switcherTitle.key)
         .largeNavigationTitle()
@@ -75,21 +79,6 @@ struct CloudSignInRootView: View {
                 .accessibilityIdentifier("cloud.developerTools")
             }
             #endif
-        }
-    }
-
-    @ViewBuilder
-    private var reopenWelcomeButton: some View {
-        let button = Button(L10n.cloudSignIn.key) {
-            showsWelcomeSheet = true
-        }
-        .controlSize(.large)
-        .accessibilityIdentifier("cloud.reopenWelcome")
-
-        if #available(iOS 26.0, *) {
-            button.buttonStyle(.glassProminent)
-        } else {
-            button.buttonStyle(.borderedProminent)
         }
     }
 }

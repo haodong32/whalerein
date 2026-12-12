@@ -64,7 +64,7 @@ struct CloudDirectoryHostRow: View {
             }
             .glassButtonStyle(controlSize: .small)
             .accessibilityIdentifier("cloud.host.open.\(host.hostId)")
-        case .eligible:
+        case .eligible(let online) where online:
             Button {
                 Task { await cloud.connect(host) }
             } label: {
@@ -77,7 +77,7 @@ struct CloudDirectoryHostRow: View {
             .glassButtonStyle(prominent: true, controlSize: .small)
             .disabled(cloud.isConnectingHostId != nil)
             .accessibilityIdentifier("cloud.host.connect.\(host.hostId)")
-        case .unavailable:
+        case .eligible, .unavailable:
             EmptyView()
         }
     }
@@ -102,8 +102,8 @@ struct CloudDirectoryHostRow: View {
                 }
             }
             return online ? .cloudHostOnline : .cloudHostOffline
-        case .eligible:
-            return .cloudHostEligible
+        case .eligible(let online):
+            return online ? .cloudHostEligible : .cloudHostOffline
         case .unavailable:
             return .cloudHostUnavailable
         }
