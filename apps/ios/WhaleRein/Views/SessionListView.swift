@@ -236,8 +236,9 @@ struct SessionListView: View {
 
     private func loadMetadata() async {
         guard let host else { return }
-        await bridge.loadSessionAgents(hostId: host.hostId)
-        await bridge.loadCreateSupport(hostId: host.hostId)
+        if !bridge.createSupportKnown(hostId: host.hostId) || bridge.agents(for: host.hostId).isEmpty {
+            await bridge.loadCreateSupport(hostId: host.hostId)
+        }
         let status = bridge.sessionList?.status
         if status == nil || status == .idle {
             await onRefresh()

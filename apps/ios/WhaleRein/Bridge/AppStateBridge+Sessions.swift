@@ -158,7 +158,9 @@ extension AppStateBridge {
 
     func loadSessionModel(hostId: String, sessionId: String) async {
         let ref = SessionRef(hostId: hostId, sessionId: sessionId)
-        try? await dispatch(.loadSessionModelCatalog(session: ref))
+        if sessionManagement?.catalog == nil || sessionManagement?.hostId != hostId {
+            try? await dispatch(.loadSessionModelCatalog(session: ref))
+        }
         try? await dispatch(.loadSessionModel(session: ref))
         refresh(.sessionManagement)
     }

@@ -61,7 +61,8 @@ struct ComposerView: View {
         .sheet(isPresented: $showsOptions) {
             ComposerOptionsView(bridge: bridge, hostId: hostId, sessionId: sessionId)
         }
-        .task(id: "\(hostId)/\(sessionId)") {
+        .task(id: "\(hostId)/\(sessionId)/\(conversation?.availability == .live)") {
+            guard conversation?.availability == .live else { return }
             await bridge.loadSessionModel(hostId: hostId, sessionId: sessionId)
         }
         .padding(.horizontal, 16)
