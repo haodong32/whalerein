@@ -27,7 +27,7 @@ struct ConversationRowsView: View {
                     )
                 }
 
-                if !bridge.live.isEmpty {
+                if !bridge.live.isEmpty || bridge.isConversationRunning {
                     WorkingPreviewView(bridge: bridge)
                 }
             }

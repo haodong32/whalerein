@@ -109,6 +109,7 @@ impl ConversationStore {
             error: self.error.clone(),
             availability: self.availability,
             agent_name: self.agent_name.clone(),
+            running: self.running,
             timeline: self.timeline.clone(),
             preview: self.preview.clone(),
             draft: self.draft.clone(),
@@ -669,6 +670,13 @@ impl ConversationStore {
             {
                 item.state = ItemState::Failed;
             }
+        } else if self.selected_delivery == Some(AppDeliveryChoice::Queue)
+            && matches!(status, AppCommandStatus::Accepted | AppCommandStatus::Settled)
+        {
+            // A queued delivery without a committed message_id belongs in the
+            // pending queue strip until the Agent consumes it into a turn.
+            self.timeline
+                .retain(|item| item.client_id.as_deref() != Some(client_id));
         }
         self.command = AppCommandView {
             status,

@@ -62,6 +62,10 @@ struct ConversationTranscriptView: View {
                 guard isNearBottom, !bridge.live.isEmpty else { return }
                 proxy.scrollTo(bottomAnchorId, anchor: .bottom)
             }
+            .onChange(of: bridge.isConversationRunning) { _, running in
+                guard running, isNearBottom else { return }
+                proxy.scrollTo(bottomAnchorId, anchor: .bottom)
+            }
             .overlay(alignment: .bottomTrailing) {
                 if !isNearBottom {
                     Button {

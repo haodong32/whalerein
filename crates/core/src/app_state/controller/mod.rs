@@ -177,19 +177,51 @@ impl Shared {
         applied
     }
 
-    fn apply_event(&self, generation: u64, event: SessionEvent) {
+    fn apply_event(self: &Arc<Self>, generation: u64, event: SessionEvent) {
         let session = SessionRef::new(
             event.session.host_id.clone(),
             event.session.session_id.clone(),
         );
-        let (deltas, snapshots) = self.mutate(|state| {
-            if state.conversation.is_current(generation, &session) {
-                state.conversation.apply_event(&event)
-            } else {
-                Vec::new()
+        let is_committed_message = matches!(
+            event.payload,
+            crate::api::SessionEventPayload::Conversation(
+                crate::conversation::ViewUpdate::Message { .. }
+            )
+        );
+        let ((deltas, should_refresh_queue), snapshots) = self.mutate(|state| {
+            if !state.conversation.is_current(generation, &session) {
+                return (Vec::new(), false);
             }
+            let was_running = state.conversation.running();
+            let had_queued_items = state
+                .conversation
+                .snapshot()
+                .queue
+                .is_some_and(|queue| !queue.items.is_empty());
+            let deltas = state.conversation.apply_event(&event);
+            let now_running = state.conversation.running();
+            let can_read_queue = state
+                .conversation
+                .capabilities()
+                .is_none_or(|caps| caps.pending_queue_read);
+            let refresh_queue = can_read_queue
+                && ((now_running && !was_running)
+                    || (had_queued_items && (!now_running || is_committed_message)));
+            (deltas, refresh_queue)
         });
         self.publish(snapshots, deltas);
+        if should_refresh_queue {
+            if let Ok(handle) = tokio::runtime::Handle::try_current() {
+                let shared = Arc::clone(self);
+                handle.spawn(async move {
+                    if let Ok(queue) = shared.backend.load_queue(&session.key()).await {
+                        shared.update_conversation(generation, &session, |conv| {
+                            conv.apply_queue(&queue);
+                        });
+                    }
+                });
+            }
+        }
     }
 
     fn end_watch(&self, generation: u64, session: &SessionRef) {

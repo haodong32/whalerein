@@ -18,8 +18,7 @@ extension AppStateBridge {
     }
 
     var isConversationRunning: Bool {
-        if conversation?.queue?.running == true { return true }
-        return conversation?.composer.canInterrupt == true
+        conversation?.running == true || conversation?.queue?.running == true
     }
 
     func agentName(forRow row: SessionRow?) -> String? {

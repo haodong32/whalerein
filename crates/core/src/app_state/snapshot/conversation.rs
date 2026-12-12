@@ -450,6 +450,9 @@ pub struct ConversationSnapshot {
     pub availability: ConversationAvailability,
     /// Display name of the owning Agent, when known.
     pub agent_name: Option<String>,
+    /// Whether the Agent is actively running a turn in this session.
+    #[serde(default)]
+    pub running: bool,
     pub timeline: Vec<TimelineItem>,
     pub preview: LivePreview,
     /// Persisted composer draft for the open session.

@@ -514,6 +514,13 @@ impl AppController {
                         }],
                     );
                 }
+                if delivery == AppDeliveryChoice::Queue
+                    && capabilities
+                        .as_ref()
+                        .is_none_or(|caps| caps.pending_queue_read)
+                {
+                    let _ = self.refresh_queue().await;
+                }
                 Ok(())
             }
             Err(error) => {
