@@ -443,7 +443,13 @@ impl CoreBackend for LiveCoreBackend {
         key: &SessionKey,
     ) -> BoxFuture<'_, CoreResult<Option<Vec<ConversationMessage>>>> {
         let key = key.clone();
-        Box::pin(async move { self.core.cached_messages(&key).map(Some) })
+        Box::pin(async move {
+            let messages = self.core.cached_messages(&key)?;
+            if !messages.is_empty() {
+                return Ok(Some(messages));
+            }
+            Ok(Some(self.core.cached_recent_messages(&key)?))
+        })
     }
 
     fn recover_send(
@@ -500,7 +506,10 @@ impl CoreBackend for LiveCoreBackend {
     fn load_cached_message_count(&self, key: &SessionKey) -> BoxFuture<'_, CoreResult<u32>> {
         let key = key.clone();
         Box::pin(async move {
-            let messages = self.core.cached_messages(&key)?;
+            let mut messages = self.core.cached_messages(&key)?;
+            if messages.is_empty() {
+                messages = self.core.cached_recent_messages(&key)?;
+            }
             Ok(u32::try_from(messages.len()).unwrap_or(u32::MAX))
         })
     }

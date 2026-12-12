@@ -80,6 +80,62 @@ async fn sessions_fall_back_to_the_cache_when_the_host_is_offline() {
 }
 
 #[tokio::test]
+async fn cached_recent_messages_reads_paged_recent_history_when_full_cache_is_empty() {
+    let access = FakeAccess::start().await;
+    let dir = tempfile::tempdir().unwrap();
+    let (core, _) = core(dir.path());
+    core.pair(&access.pairing_uri(), |_| PairingDecision::approve())
+        .await
+        .unwrap();
+    let session_key = key("host-1", "session-1");
+    assert!(core.cached_messages(&session_key).unwrap().is_empty());
+    assert!(core.cached_recent_messages(&session_key).unwrap().is_empty());
+
+    let recent = whalerein_proto::HistoryPage {
+        session: Some(whalerein_proto::SessionKey::from(&session_key)),
+        projection_id: "proj-1".into(),
+        cut_cursor: "cur-1".into(),
+        complete: true,
+        snapshot: false,
+        source: whalerein_proto::HistorySource::Online as i32,
+        batch: Some(whalerein_proto::HistoryBatch {
+            batch_id: "batch-1".into(),
+            projection_id: "proj-1".into(),
+            from_cursor: "cur-0".into(),
+            to_cursor: "cur-1".into(),
+            changes: vec![whalerein_proto::MessageUpsert {
+                message: Some(whalerein_proto::ConversationMessage {
+                    message_id: "recent-msg-1".into(),
+                    role: whalerein_proto::MessageRole::Assistant as i32,
+                    blocks: vec![whalerein_proto::ContentBlock {
+                        block_id: "b-1".into(),
+                        content: Some(whalerein_proto::content_block::Content::Text(
+                            whalerein_proto::TextContent {
+                                text: "cached reply".into(),
+                            },
+                        )),
+                    }],
+                    ..Default::default()
+                }),
+                origin: None,
+            }],
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
+    core.cache()
+        .unwrap()
+        .store_recent_history(&session_key, &recent)
+        .unwrap();
+
+    // Full-sync cache stays empty while mobile paged recent cache is readable immediately.
+    assert!(core.cached_messages(&session_key).unwrap().is_empty());
+    let messages = core.cached_recent_messages(&session_key).unwrap();
+    assert_eq!(messages.len(), 1);
+    assert_eq!(messages[0].message_id, "recent-msg-1");
+}
+
+#[tokio::test]
 async fn a_confirmed_service_denial_never_serves_cached_sessions_as_authorized() {
     let access = FakeAccess::start().await;
     let dir = tempfile::tempdir().unwrap();
