@@ -19,10 +19,6 @@ struct ComposerView: View {
     private var hasText: Bool {
         !bridge.draftText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
     }
-    private var isConnecting: Bool {
-        guard let availability = conversation?.availability else { return true }
-        return availability == .connecting
-    }
     private var isOffline: Bool {
         guard let availability = conversation?.availability else { return false }
         switch availability {
@@ -39,7 +35,7 @@ struct ComposerView: View {
         return conversation?.delivery.defaultChoice ?? choices.first ?? .queue
     }
     private var canAct: Bool {
-        guard !bridge.isSending, !isOffline, !isConnecting, hasText else { return false }
+        guard !bridge.isSending, !isOffline, hasText else { return false }
         if running { return true }
         return conversation?.composer.canSend == true
     }
@@ -126,7 +122,7 @@ struct ComposerView: View {
                 Task { await bridge.send(delivery: running ? runningDelivery : .send) }
             } label: {
                 Group {
-                    if (isConnecting && hasText) || bridge.isSending {
+                    if bridge.isSending {
                         ProgressView()
                             .controlSize(.small)
                     } else {

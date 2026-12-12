@@ -97,7 +97,12 @@ impl ConversationStore {
     pub(crate) fn snapshot(&self) -> ConversationSnapshot {
         let projection = CapabilityProjection::from_session(self.capabilities.as_ref());
         let mut composer: ComposerCapabilities = projection.composer(self.running);
-        if self.availability != ConversationAvailability::Live {
+        if matches!(
+            self.availability,
+            ConversationAvailability::HostOffline
+                | ConversationAvailability::AgentOffline
+                | ConversationAvailability::Unavailable
+        ) {
             composer.can_send = false;
             composer.can_select_model = false;
         }
@@ -1433,7 +1438,7 @@ mod tests {
         assert_eq!(cached.status, LoadStatus::Ready);
         assert!(cached.history.cached);
         assert_eq!(cached.availability, ConversationAvailability::Connecting);
-        assert!(!cached.composer.can_send);
+        assert!(cached.composer.can_send);
 
         store.apply_event(&conversation(ViewUpdate::State(state(false, Vec::new()))));
         assert_eq!(
