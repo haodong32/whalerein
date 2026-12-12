@@ -222,6 +222,17 @@ pub(crate) fn apply_preview(preview: &mut LivePreview, update: &ViewUpdate) -> b
             true
         }
         ViewUpdate::ToolActivity(activity) => {
+            // Tool deltas carry the attempt that produced them. A tool from a
+            // new attempt must start a fresh preview; otherwise the attempt's
+            // first text frame resets the preview and silently drops the tool.
+            if let Some(attempt) = &activity.attempt {
+                if preview.attempt_id.as_deref() != Some(attempt.attempt_id.as_str()) {
+                    preview.attempt_id = Some(attempt.attempt_id.clone());
+                    preview.blocks.clear();
+                    preview.tools.clear();
+                    preview.incomplete = false;
+                }
+            }
             let view = ToolView {
                 call_id: activity.id.call_id.clone(),
                 name: activity.name.clone(),
@@ -570,6 +581,47 @@ mod tests {
         );
         assert_eq!(preview.tools.len(), 1);
         assert_eq!(preview.tools[0].state, ToolRunState::Succeeded);
+    }
+
+    #[test]
+    fn a_tool_from_the_next_attempt_starts_a_fresh_preview() {
+        use crate::conversation::{ToolActivity, ToolActivityId, ToolStage, ToolState};
+        let mut preview = LivePreview::default();
+        apply_preview(&mut preview, &preview_frame("a1", "b1", "old", false));
+        apply_preview(
+            &mut preview,
+            &ViewUpdate::AttemptEnded {
+                attempt: attempt("a1"),
+                outcome: AttemptOutcome::Committed,
+            },
+        );
+        let activity = ToolActivity {
+            id: ToolActivityId {
+                call_id: "call-2".into(),
+            },
+            name: "read".into(),
+            summary: None,
+            order: 1,
+            state: ToolState::Running,
+            stages: vec![ToolStage::Execution],
+            progress: None,
+            failure_code: None,
+            result: vec![],
+            outcome: crate::conversation::ToolOutcome::Unspecified,
+            attempt: Some(attempt("a2")),
+            call_missing: false,
+        };
+        assert!(apply_preview(
+            &mut preview,
+            &ViewUpdate::ToolActivity(activity)
+        ));
+        assert_eq!(preview.attempt_id.as_deref(), Some("a2"));
+        assert_eq!(preview.tools.len(), 1);
+
+        // The first text frame of the same attempt must not clear its tools.
+        apply_preview(&mut preview, &preview_frame("a2", "b2", "new", false));
+        assert_eq!(preview.attempt_id.as_deref(), Some("a2"));
+        assert_eq!(preview.tools.len(), 1);
     }
 
     #[test]

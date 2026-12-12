@@ -5,28 +5,39 @@ use super::*;
 impl AppController {
     pub(super) async fn load_model_catalog(&self) -> AppResult<()> {
         let session = self.session()?;
-        self.shared.update(|state| {
+        let (catalog_generation, model_generation) = self.shared.mutate_mut(|state| {
             state
                 .session_management
                 .set_scope(&session.host_id, Some(&session.session_id));
-            state.session_management.begin_catalog();
+            let catalog_generation = state.session_management.begin_catalog();
+            let model_generation = state.session_management.prepare_session_model_read();
+            (catalog_generation, model_generation)
         });
         let key = session.key();
         match self.shared.backend.load_model_catalog(&key).await {
             Ok(catalog) => {
-                self.shared
-                    .update(|state| state.session_management.apply_catalog(catalog));
+                self.shared.update(|state| {
+                    state
+                        .session_management
+                        .apply_catalog(catalog_generation, catalog)
+                });
             }
             Err(error) => {
                 let error = AppError::from(error);
-                self.shared
-                    .update(|state| state.session_management.fail_catalog(error.clone()));
+                self.shared.update(|state| {
+                    state
+                        .session_management
+                        .fail_catalog(catalog_generation, error.clone())
+                });
                 return Err(error);
             }
         }
         if let Ok(model) = self.shared.backend.read_session_model(&key).await {
-            self.shared
-                .update(|state| state.session_management.apply_session_model(model));
+            self.shared.update(|state| {
+                state
+                    .session_management
+                    .apply_session_model(model_generation, model)
+            });
         }
         Ok(())
     }
@@ -37,30 +48,37 @@ impl AppController {
     }
 
     pub(super) async fn load_session_model(&self, session: &SessionRef) -> AppResult<()> {
-        self.shared.update(|state| {
+        let generation = self.shared.mutate_mut(|state| {
             state
                 .session_management
                 .set_scope(&session.host_id, Some(&session.session_id));
-            state.session_management.begin_session_model();
+            state.session_management.begin_session_model()
         });
         match self.shared.backend.read_session_model(&session.key()).await {
             Ok(model) => {
-                self.shared
-                    .update(|state| state.session_management.apply_session_model(model));
+                self.shared.update(|state| {
+                    state
+                        .session_management
+                        .apply_session_model(generation, model)
+                });
                 Ok(())
             }
             Err(error) => {
                 let error = AppError::from(error);
-                self.shared
-                    .update(|state| state.session_management.fail_session_model(error.clone()));
+                self.shared.update(|state| {
+                    state
+                        .session_management
+                        .fail_session_model(generation, error.clone())
+                });
                 Err(error)
             }
         }
     }
 
     pub(super) async fn load_session_details(&self, session: &SessionRef) -> AppResult<()> {
-        self.shared
-            .update(|state| state.session_management.begin_details(session));
+        let generation = self
+            .shared
+            .mutate_mut(|state| state.session_management.begin_details(session));
         match self
             .shared
             .backend
@@ -70,13 +88,16 @@ impl AppController {
             Ok(summary) => {
                 let detail = AppSessionDetail::from_summary(&session.host_id, summary);
                 self.shared
-                    .update(|state| state.session_management.apply_details(detail));
+                    .update(|state| state.session_management.apply_details(generation, detail));
                 Ok(())
             }
             Err(error) => {
                 let error = AppError::from(error);
-                self.shared
-                    .update(|state| state.session_management.fail_details(error.clone()));
+                self.shared.update(|state| {
+                    state
+                        .session_management
+                        .fail_details(generation, error.clone())
+                });
                 Err(error)
             }
         }
@@ -154,15 +175,12 @@ impl AppController {
         host_id: &str,
         instance_id: Option<&str>,
     ) -> AppResult<()> {
-        self.shared.update(|state| {
-            let scoped = state.session_management.snapshot().session;
-            if !scoped
-                .as_ref()
-                .is_some_and(|session| session.host_id == host_id)
-            {
-                state.session_management.set_scope(host_id, None);
-            }
-            state.session_management.begin_catalog();
+        let generation = self.shared.mutate_mut(|state| {
+            // The action reads a Host catalog, not a session catalog. Rebind the
+            // scope even when the open session belongs to the same Host so its
+            // passive model and selection cannot stand in for a new session.
+            state.session_management.set_scope(host_id, None);
+            state.session_management.begin_catalog()
         });
         match self
             .shared
@@ -172,24 +190,27 @@ impl AppController {
         {
             Ok(catalog) => {
                 self.shared
-                    .update(|state| state.session_management.apply_catalog(catalog));
+                    .update(|state| state.session_management.apply_catalog(generation, catalog));
                 Ok(())
             }
             Err(error) => {
                 let error = AppError::from(error);
-                self.shared
-                    .update(|state| state.session_management.fail_catalog(error.clone()));
+                self.shared.update(|state| {
+                    state
+                        .session_management
+                        .fail_catalog(generation, error.clone())
+                });
                 Err(error)
             }
         }
     }
 
     pub(super) async fn load_session_model_catalog(&self, session: &SessionRef) -> AppResult<()> {
-        self.shared.update(|state| {
+        let generation = self.shared.mutate_mut(|state| {
             state
                 .session_management
                 .set_scope(&session.host_id, Some(&session.session_id));
-            state.session_management.begin_catalog();
+            state.session_management.begin_catalog()
         });
         match self
             .shared
@@ -199,13 +220,16 @@ impl AppController {
         {
             Ok(catalog) => {
                 self.shared
-                    .update(|state| state.session_management.apply_catalog(catalog));
+                    .update(|state| state.session_management.apply_catalog(generation, catalog));
                 Ok(())
             }
             Err(error) => {
                 let error = AppError::from(error);
-                self.shared
-                    .update(|state| state.session_management.fail_catalog(error.clone()));
+                self.shared.update(|state| {
+                    state
+                        .session_management
+                        .fail_catalog(generation, error.clone())
+                });
                 Err(error)
             }
         }
@@ -243,8 +267,10 @@ impl AppController {
                 .update(|state| state.session_management.begin_selection(&choice, false));
             return Err(AppError::new(ErrorCode::StaleCatalog));
         }
-        self.shared
-            .update(|state| state.session_management.begin_selection(&choice, true));
+        let model_generation = self.shared.mutate_mut(|state| {
+            state.session_management.begin_selection(&choice, true);
+            state.session_management.prepare_session_model_read()
+        });
         match self
             .shared
             .backend
@@ -255,8 +281,11 @@ impl AppController {
                 self.shared
                     .update(|state| state.session_management.apply_selection_receipt(&handle));
                 if let Ok(model) = self.shared.backend.read_session_model(&session.key()).await {
-                    self.shared
-                        .update(|state| state.session_management.apply_session_model(model));
+                    self.shared.update(|state| {
+                        state
+                            .session_management
+                            .apply_session_model(model_generation, model)
+                    });
                 }
                 Ok(())
             }

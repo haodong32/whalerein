@@ -22,7 +22,7 @@ fn generated_profiles_cover_the_packaged_vocabulary() {
 fn default_profile_retains_the_measured_geometry() {
     let default = default_transport_profile_values();
     assert_eq!(default.name, "default");
-    assert_eq!(default.packet_bytes, 65_536);
+    assert_eq!(default.packet_bytes, 524_288);
     assert_eq!(default.envelope_bytes, 16 * 1024 * 1024);
 }
 

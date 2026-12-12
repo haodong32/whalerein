@@ -249,6 +249,25 @@ fn normalize_effort(effort: &Option<String>) -> Option<&str> {
     effort.as_deref().filter(|value| !value.is_empty())
 }
 
+/// Whether one picker row is the choice the next turn will actually use.
+/// The effective effort may come from the model's catalog default when the
+/// choice itself omits an effort, so compare the resolved effort rather than
+/// the raw `ModelChoice`.
+fn matches_effective(
+    effective: &Option<(String, String, Option<String>)>,
+    provider: &str,
+    model: &str,
+    effort: Option<&str>,
+) -> bool {
+    effective
+        .as_ref()
+        .is_some_and(|(effective_provider, effective_model, effective_effort)| {
+            effective_provider == provider
+                && effective_model == model
+                && effective_effort.as_deref() == effort
+        })
+}
+
 /// Build the picker projection: one flattened row per model/effort pair, the
 /// effective badge, and the stale flag.
 pub(crate) fn picker_view(
@@ -259,6 +278,13 @@ pub(crate) fn picker_view(
     let effective_choice = session_model
         .and_then(SessionModel::effective_choice)
         .or(catalog.default_selection.as_ref());
+    let effective_key = effective_choice.map(|choice| {
+        (
+            choice.provider.clone(),
+            choice.model.clone(),
+            effective_effort(catalog, choice).map(str::to_owned),
+        )
+    });
     let mut choices = Vec::new();
     for provider in &catalog.groups {
         for model in &provider.models {
@@ -276,7 +302,12 @@ pub(crate) fn picker_view(
                     effort: None,
                     effort_name: None,
                     is_default: choice_matches(&choice, &catalog.default_selection),
-                    is_effective: choice_matches(&choice, &effective_choice.cloned()),
+                    is_effective: matches_effective(
+                        &effective_key,
+                        &choice.provider,
+                        &choice.model,
+                        None,
+                    ),
                 });
                 continue;
             }
@@ -294,7 +325,12 @@ pub(crate) fn picker_view(
                     effort: Some(effort.id.clone()),
                     effort_name: Some(effort.name.clone()),
                     is_default: choice_matches(&choice, &catalog.default_selection),
-                    is_effective: choice_matches(&choice, &effective_choice.cloned()),
+                    is_effective: matches_effective(
+                        &effective_key,
+                        &choice.provider,
+                        &choice.model,
+                        choice.effort.as_deref(),
+                    ),
                 });
             }
         }

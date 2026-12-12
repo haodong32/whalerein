@@ -289,7 +289,7 @@ fn swift_surface_classifies_every_wire_error_code() {
     );
     assert_eq!(
         entries["protocol_version_incompatible"]["swiftCase"].as_str(),
-        Some("ProtocolVersionIncompatible")
+        Some("protocolVersionIncompatible")
     );
     assert_eq!(
         entries["unsupported_capability"]["status"].as_str(),
@@ -297,7 +297,7 @@ fn swift_surface_classifies_every_wire_error_code() {
     );
     assert_eq!(
         entries["unsupported_capability"]["swiftCase"].as_str(),
-        Some("UnsupportedCapability")
+        Some("unsupportedCapability")
     );
 }
 

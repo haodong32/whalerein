@@ -143,9 +143,9 @@ impl AppController {
             app.conversation.mark_ready();
             app.session_management
                 .set_scope(&state.host_id, Some(active));
-            app.session_management.apply_catalog(state.catalog.clone());
+            app.session_management.seed_catalog(state.catalog.clone());
             app.session_management
-                .apply_session_model(state.session_model.clone());
+                .seed_session_model(state.session_model.clone());
         });
     }
 }

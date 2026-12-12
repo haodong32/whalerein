@@ -1,5 +1,7 @@
 //! Attachment store: verified downloads and native export outcomes.
 
+use std::collections::HashMap;
+
 use crate::api::DownloadOutcome;
 
 use crate::app_state::error::AppError;
@@ -13,6 +15,11 @@ pub(crate) struct AttachmentStore {
     revision: u64,
     transfers: Vec<AttachmentTransfer>,
     descriptors: Vec<AppAttachmentDescriptor>,
+    /// Monotonic identity of the current task for each reference. A restarted
+    /// download gets a new generation so the previous task's late progress or
+    /// terminal result cannot mutate it.
+    current_generation: HashMap<String, u64>,
+    next_generation: u64,
 }
 
 impl AttachmentStore {
@@ -41,24 +48,29 @@ impl AttachmentStore {
     /// Insert a queued download unless the same attachment is already running.
     ///
     /// A completed or failed transfer may be restarted; a queued or running one
-    /// is never duplicated.
+    /// is never duplicated. The returned generation fences late updates from a
+    /// previous task for the same reference.
     pub(crate) fn begin_download(
         &mut self,
         session: &SessionRef,
         attachment_ref: &str,
         name: &str,
         media_type: &str,
-    ) -> bool {
+    ) -> Option<u64> {
         if self.get(attachment_ref).is_some_and(|transfer| {
             matches!(
                 transfer.state,
                 TransferState::Queued | TransferState::Running
             )
         }) {
-            return false;
+            return None;
         }
+        self.next_generation += 1;
+        let generation = self.next_generation;
         self.transfers
             .retain(|transfer| transfer.attachment_ref != attachment_ref);
+        self.current_generation
+            .insert(attachment_ref.to_owned(), generation);
         self.transfers.push(AttachmentTransfer {
             attachment_ref: attachment_ref.to_owned(),
             session: Some(session.clone()),
@@ -75,10 +87,24 @@ impl AttachmentStore {
             export: None,
         });
         self.bump();
-        true
+        Some(generation)
     }
 
-    pub(crate) fn progress(&mut self, attachment_ref: &str, received: u64, total: u64) -> bool {
+    /// Whether `generation` still identifies the current task for the reference.
+    pub(crate) fn is_current_generation(&self, attachment_ref: &str, generation: u64) -> bool {
+        self.current_generation.get(attachment_ref) == Some(&generation)
+    }
+
+    pub(crate) fn progress(
+        &mut self,
+        attachment_ref: &str,
+        generation: u64,
+        received: u64,
+        total: u64,
+    ) -> bool {
+        if !self.is_current_generation(attachment_ref, generation) {
+            return false;
+        }
         let Some(transfer) = self
             .transfers
             .iter_mut()
@@ -99,7 +125,15 @@ impl AttachmentStore {
         true
     }
 
-    pub(crate) fn complete(&mut self, attachment_ref: &str, outcome: &DownloadOutcome) -> bool {
+    pub(crate) fn complete(
+        &mut self,
+        attachment_ref: &str,
+        generation: u64,
+        outcome: &DownloadOutcome,
+    ) -> bool {
+        if !self.is_current_generation(attachment_ref, generation) {
+            return false;
+        }
         let Some(transfer) = self
             .transfers
             .iter_mut()
@@ -107,6 +141,12 @@ impl AttachmentStore {
         else {
             return false;
         };
+        if matches!(
+            transfer.state,
+            TransferState::Completed | TransferState::Failed | TransferState::Cancelled
+        ) {
+            return false;
+        }
         transfer.state = TransferState::Completed;
         transfer.verified = outcome.verified;
         transfer.local_path = Some(outcome.path.to_string_lossy().into_owned());
@@ -122,11 +162,15 @@ impl AttachmentStore {
         if transfer.total > 0 {
             transfer.received = transfer.total;
         }
+        self.current_generation.remove(attachment_ref);
         self.bump();
         true
     }
 
-    pub(crate) fn fail(&mut self, attachment_ref: &str, error: AppError) -> bool {
+    pub(crate) fn fail(&mut self, attachment_ref: &str, generation: u64, error: AppError) -> bool {
+        if !self.is_current_generation(attachment_ref, generation) {
+            return false;
+        }
         let Some(transfer) = self
             .transfers
             .iter_mut()
@@ -134,10 +178,17 @@ impl AttachmentStore {
         else {
             return false;
         };
+        if matches!(
+            transfer.state,
+            TransferState::Completed | TransferState::Failed | TransferState::Cancelled
+        ) {
+            return false;
+        }
         transfer.state = TransferState::Failed;
         transfer.error = Some(error);
         transfer.local_path = None;
         transfer.verified = false;
+        self.current_generation.remove(attachment_ref);
         self.bump();
         true
     }
@@ -158,8 +209,17 @@ impl AttachmentStore {
         }
         transfer.state = TransferState::Cancelled;
         transfer.error = Some(AppError::new(crate::app_state::error::ErrorCode::Cancelled));
+        self.current_generation.remove(attachment_ref);
         self.bump();
         true
+    }
+
+    /// Cancel only when `generation` still identifies the active transfer.
+    pub(crate) fn cancel_generation(&mut self, attachment_ref: &str, generation: u64) -> bool {
+        if !self.is_current_generation(attachment_ref, generation) {
+            return false;
+        }
+        self.cancel(attachment_ref)
     }
 
     pub(crate) fn record_export(
@@ -237,13 +297,15 @@ mod tests {
     #[test]
     fn a_download_moves_through_progress_to_verified() {
         let mut store = AttachmentStore::default();
-        assert!(store.begin_download(&session(), "ref", "image.png", "image/png"));
+        let generation = store
+            .begin_download(&session(), "ref", "image.png", "image/png")
+            .expect("generation");
         assert!(store.is_active("ref"));
-        assert!(store.progress("ref", 4, 10));
+        assert!(store.progress("ref", generation, 4, 10));
         let transfer = store.get("ref").expect("transfer");
         assert_eq!(transfer.state, TransferState::Running);
         assert_eq!(transfer.received, 4);
-        assert!(store.complete("ref", &outcome("/tmp/image.png")));
+        assert!(store.complete("ref", generation, &outcome("/tmp/image.png")));
         let transfer = store.get("ref").expect("transfer");
         assert_eq!(transfer.state, TransferState::Completed);
         assert!(transfer.verified);
@@ -254,12 +316,18 @@ mod tests {
     #[test]
     fn duplicate_starts_are_ignored_while_active() {
         let mut store = AttachmentStore::default();
-        assert!(store.begin_download(&session(), "ref", "a", "text/plain"));
+        store
+            .begin_download(&session(), "ref", "a", "text/plain")
+            .expect("generation");
         let revision = store.revision();
-        assert!(!store.begin_download(&session(), "ref", "a", "text/plain"));
+        assert!(store
+            .begin_download(&session(), "ref", "a", "text/plain")
+            .is_none());
         assert_eq!(store.revision(), revision);
         store.cancel("ref");
-        assert!(store.begin_download(&session(), "ref", "a", "text/plain"));
+        assert!(store
+            .begin_download(&session(), "ref", "a", "text/plain")
+            .is_some());
         assert_eq!(
             store.get("ref").expect("transfer").state,
             TransferState::Queued
@@ -269,17 +337,66 @@ mod tests {
     #[test]
     fn terminal_states_ignore_late_progress() {
         let mut store = AttachmentStore::default();
-        store.begin_download(&session(), "ref", "a", "text/plain");
-        store.fail("ref", AppError::from_code("timeout"));
-        assert!(!store.progress("ref", 1, 2));
+        let generation = store
+            .begin_download(&session(), "ref", "a", "text/plain")
+            .expect("generation");
+        store.fail("ref", generation, AppError::from_code("timeout"));
+        assert!(!store.progress("ref", generation, 1, 2));
         assert!(store.get("ref").expect("transfer").error.is_some());
         assert!(!store.cancel("ref"));
     }
 
     #[test]
+    fn terminal_transfers_ignore_late_completion_and_failure() {
+        let mut store = AttachmentStore::default();
+        let cancelled = store
+            .begin_download(&session(), "cancelled", "a", "text/plain")
+            .expect("generation");
+        assert!(store.cancel("cancelled"));
+        assert!(!store.complete("cancelled", cancelled, &outcome("/tmp/a")));
+        assert!(!store.fail("cancelled", cancelled, AppError::from_code("timeout")));
+        let transfer = store.get("cancelled").expect("cancelled transfer");
+        assert_eq!(transfer.state, TransferState::Cancelled);
+        assert!(transfer.local_path.is_none());
+        assert!(transfer.result.is_none());
+
+        let completed = store
+            .begin_download(&session(), "completed", "a", "text/plain")
+            .expect("generation");
+        assert!(store.complete("completed", completed, &outcome("/tmp/a")));
+        assert!(!store.fail("completed", completed, AppError::from_code("timeout")));
+        let transfer = store.get("completed").expect("completed transfer");
+        assert_eq!(transfer.state, TransferState::Completed);
+        assert!(transfer.error.is_none());
+    }
+
+    #[test]
+    fn a_restarted_download_is_not_finished_by_the_previous_task() {
+        let mut store = AttachmentStore::default();
+        let old = store
+            .begin_download(&session(), "ref", "old", "text/plain")
+            .expect("old generation");
+        assert!(store.cancel("ref"));
+        let new = store
+            .begin_download(&session(), "ref", "new", "text/plain")
+            .expect("new generation");
+        assert_ne!(old, new);
+        assert!(!store.complete("ref", old, &outcome("/tmp/old")));
+        assert!(!store.progress("ref", old, 1, 2));
+        assert!(!store.fail("ref", old, AppError::from_code("timeout")));
+        assert!(!store.cancel_generation("ref", old));
+        let transfer = store.get("ref").expect("new transfer");
+        assert_eq!(transfer.state, TransferState::Queued);
+        assert!(transfer.result.is_none());
+        assert!(store.complete("ref", new, &outcome("/tmp/new")));
+    }
+
+    #[test]
     fn cancelling_marks_the_transfer_without_losing_it() {
         let mut store = AttachmentStore::default();
-        store.begin_download(&session(), "ref", "a", "text/plain");
+        store
+            .begin_download(&session(), "ref", "a", "text/plain")
+            .expect("generation");
         assert!(store.cancel("ref"));
         assert_eq!(
             store.get("ref").expect("transfer").state,
@@ -332,16 +449,18 @@ mod tests {
     #[test]
     fn export_outcomes_are_recorded_separately() {
         let mut store = AttachmentStore::default();
-        store.begin_download(&session(), "ref", "a", "text/plain");
-        store.complete("ref", &outcome("/tmp/a"));
+        let generation = store
+            .begin_download(&session(), "ref", "a", "text/plain")
+            .expect("generation");
+        store.complete("ref", generation, &outcome("/tmp/a"));
         assert!(store.record_export("ref", AppExportOutcome::Exported));
         assert_eq!(
             store.get("ref").expect("transfer").export,
             Some(AppExportOutcome::Exported)
         );
         assert!(!store.record_export("missing", AppExportOutcome::Failed));
-        assert!(!store.progress("missing", 1, 2));
-        assert!(!store.complete("missing", &outcome("/x")));
-        assert!(!store.fail("missing", AppError::from_code("internal_error")));
+        assert!(!store.progress("missing", 0, 1, 2));
+        assert!(!store.complete("missing", 0, &outcome("/x")));
+        assert!(!store.fail("missing", 0, AppError::from_code("internal_error")));
     }
 }

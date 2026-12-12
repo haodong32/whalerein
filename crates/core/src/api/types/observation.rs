@@ -518,6 +518,12 @@ impl Cancellation {
         self.0.cancelled.load(std::sync::atomic::Ordering::SeqCst)
     }
 
+    /// Whether two handles refer to the same cancellation operation. Clones
+    /// share the underlying state; a new transfer gets a distinct handle.
+    pub fn same(&self, other: &Self) -> bool {
+        std::sync::Arc::ptr_eq(&self.0, &other.0)
+    }
+
     pub(crate) async fn cancelled(&self) {
         if self.is_cancelled() {
             return;
@@ -715,6 +721,18 @@ mod type_projection_tests {
             pending_known: false,
         };
         assert_eq!(fallback_model.effective_choice(), Some(&implicit));
+    }
+
+    #[test]
+    fn cancellation_handles_keep_identity_through_clones() {
+        let first = Cancellation::new();
+        let clone = first.clone();
+        let second = Cancellation::new();
+        assert!(first.same(&clone));
+        assert!(!first.same(&second));
+        clone.cancel();
+        assert!(first.is_cancelled());
+        assert!(!second.is_cancelled());
     }
 
     #[test]

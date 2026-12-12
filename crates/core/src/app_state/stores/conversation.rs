@@ -44,6 +44,7 @@ pub(crate) struct ConversationStore {
     approvals: Vec<ApprovalInfo>,
     questions: QuestionView,
     command: AppCommandView,
+    active_send_client_id: Option<String>,
     history: HistoryView,
     history_continuation: Option<String>,
     watch: WatchView,
@@ -72,6 +73,7 @@ impl Default for ConversationStore {
             approvals: Vec::new(),
             questions: QuestionView::loading(),
             command: AppCommandView::default(),
+            active_send_client_id: None,
             history: HistoryView::default(),
             history_continuation: None,
             watch: WatchView::default(),
@@ -152,6 +154,7 @@ impl ConversationStore {
         self.approvals.clear();
         self.questions = QuestionView::loading();
         self.command = AppCommandView::default();
+        self.active_send_client_id = None;
         self.history = HistoryView::default();
         self.history_continuation = None;
         self.watch = WatchView {
@@ -587,8 +590,10 @@ impl ConversationStore {
             .rposition(|item| is_optimistic(item) && text_of(item) == Some(text))
         {
             // Retrying the same failed text reuses its optimistic row instead of
-            // rendering a duplicate bubble.
+            // rendering a duplicate bubble. The row reflects the new attempt,
+            // so a previously failed bubble becomes pending again.
             self.timeline[index].authored_at_unix_ms = now_unix_ms;
+            self.timeline[index].state = ItemState::Pending;
             self.timeline[index].client_id.clone().unwrap_or(new_id)
         } else {
             self.timeline
@@ -604,6 +609,7 @@ impl ConversationStore {
             error: None,
             reply_error: None,
         };
+        self.active_send_client_id = Some(client_id.clone());
         self.bump();
         client_id
     }
@@ -624,6 +630,7 @@ impl ConversationStore {
             status: AppCommandStatus::Submitted,
             ..AppCommandView::default()
         };
+        self.active_send_client_id = None;
         self.bump();
     }
 
@@ -683,7 +690,15 @@ impl ConversationStore {
     }
 
     pub(crate) fn fail_send(&mut self, client_id: &str, error: &AppError) {
+        let is_active = self.active_send_client_id.as_deref() == Some(client_id);
+        // A settled command for this same send is terminal. A late failure from
+        // a duplicate dispatch must not turn a confirmed message back into
+        // uncertain or rejected.
+        if is_active && self.command.status == AppCommandStatus::Settled {
+            return;
+        }
         let terminal = !matches!(error.code, ErrorCode::UnknownResult | ErrorCode::Timeout);
+        let mut changed = false;
         if let Some(item) = self
             .timeline
             .iter_mut()
@@ -694,14 +709,20 @@ impl ConversationStore {
             } else {
                 ItemState::Pending
             };
+            changed = true;
         }
-        self.command.status = if terminal {
-            AppCommandStatus::Rejected
-        } else {
-            AppCommandStatus::Uncertain
-        };
-        self.command.error = Some(error.clone());
-        self.bump();
+        if is_active {
+            self.command.status = if terminal {
+                AppCommandStatus::Rejected
+            } else {
+                AppCommandStatus::Uncertain
+            };
+            self.command.error = Some(error.clone());
+            changed = true;
+        }
+        if changed {
+            self.bump();
+        }
     }
 
     pub(crate) fn fail_command(&mut self, error: &AppError) {
@@ -774,6 +795,7 @@ impl ConversationStore {
         self.approvals.clear();
         self.questions = QuestionView::loading();
         self.command = AppCommandView::default();
+        self.active_send_client_id = None;
         self.history = HistoryView::default();
         self.history_continuation = None;
         self.watch = WatchView::default();
@@ -792,6 +814,9 @@ impl ConversationStore {
 
     /// Finish the active wait with its terminal phase.
     pub(crate) fn finish_wait(&mut self, phase: WaitPhase) {
+        if phase == WaitPhase::Cancelled && self.wait.phase != WaitPhase::Waiting {
+            return;
+        }
         self.wait = WaitView {
             phase,
             wait_id: None,
@@ -1499,6 +1524,82 @@ mod tests {
         assert_eq!(store.command_status(), AppCommandStatus::Uncertain);
         store.fail_command(&AppError::from_code("conflict"));
         assert_eq!(store.command_status(), AppCommandStatus::Rejected);
+    }
+
+    #[test]
+    fn a_late_failure_does_not_unsettle_a_confirmed_send() {
+        let mut store = opened();
+        let client = store.begin_send("hello", 3, AppDeliveryChoice::Queue);
+        let handle = CommandHandle {
+            request_id: "r".into(),
+            command_id: "c".into(),
+            status: OnlineStatus::Succeeded,
+            message_id: Some("m1".into()),
+            delivery_id: None,
+            model_selection: None,
+            lifecycle_receipt: None,
+            question_receipt: None,
+        };
+        store.apply_send_receipt(&client, &handle);
+        assert_eq!(store.command_status(), AppCommandStatus::Settled);
+
+        store.fail_send(&client, &AppError::from_code("timeout"));
+        assert_eq!(store.command_status(), AppCommandStatus::Settled);
+        assert_eq!(store.snapshot().timeline[0].state, ItemState::Committed);
+    }
+
+    #[test]
+    fn an_earlier_send_failure_still_marks_its_bubble_failed_after_a_newer_send_settles() {
+        let mut store = opened();
+        let first = store.begin_send("first", 3, AppDeliveryChoice::Queue);
+        let second = store.begin_send("second", 4, AppDeliveryChoice::Queue);
+        let handle = CommandHandle {
+            request_id: "r2".into(),
+            command_id: "c2".into(),
+            status: OnlineStatus::Succeeded,
+            message_id: Some("m2".into()),
+            delivery_id: None,
+            model_selection: None,
+            lifecycle_receipt: None,
+            question_receipt: None,
+        };
+        store.apply_send_receipt(&second, &handle);
+        assert_eq!(store.command_status(), AppCommandStatus::Settled);
+
+        // The earlier send fails after the newer send settled: its optimistic
+        // bubble must become Failed without unsettling the newer command view.
+        store.fail_send(&first, &AppError::from_code("conflict"));
+        let snapshot = store.snapshot();
+        assert_eq!(snapshot.command.status, AppCommandStatus::Settled);
+        assert_eq!(snapshot.timeline[0].state, ItemState::Failed);
+        assert_eq!(snapshot.timeline[1].state, ItemState::Committed);
+    }
+
+    #[test]
+    fn finish_wait_does_not_overwrite_a_terminal_phase_with_cancelled() {
+        let mut store = opened();
+        store.begin_wait(Some("w1".into()));
+        store.finish_wait(WaitPhase::Quiescent);
+        let revision = store.revision();
+        store.finish_wait(WaitPhase::Cancelled);
+        assert_eq!(store.snapshot().wait.phase, WaitPhase::Quiescent);
+        assert_eq!(store.revision(), revision);
+    }
+
+    #[test]
+    fn retrying_failed_text_reuses_the_bubble_as_pending() {
+        let mut store = opened();
+        let failed = store.begin_send("again", 4, AppDeliveryChoice::Queue);
+        store.fail_send(&failed, &AppError::from_code("conflict"));
+        assert_eq!(store.snapshot().timeline[0].state, ItemState::Failed);
+
+        let retried = store.begin_send("again", 6, AppDeliveryChoice::Queue);
+        let snapshot = store.snapshot();
+        assert_eq!(retried, failed);
+        assert_eq!(snapshot.timeline.len(), 1);
+        assert_eq!(snapshot.timeline[0].state, ItemState::Pending);
+        assert_eq!(snapshot.timeline[0].authored_at_unix_ms, 6);
+        assert_eq!(snapshot.command.status, AppCommandStatus::Submitted);
     }
 
     #[test]
