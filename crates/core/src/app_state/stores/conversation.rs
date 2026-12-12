@@ -100,6 +100,7 @@ impl ConversationStore {
         if self.availability != ConversationAvailability::Live {
             composer.can_send = false;
             composer.can_select_model = false;
+            composer.can_interrupt = false;
         }
         let delivery = projection.delivery_selection(self.running, self.selected_delivery);
         ConversationSnapshot {
@@ -335,6 +336,9 @@ impl ConversationStore {
                     state.approvals.iter().map(approval_info).collect();
                 let changed = self.running != running || self.approvals != approvals;
                 self.running = running;
+                if let Some(queue) = self.queue.as_mut() {
+                    queue.running = running;
+                }
                 self.approvals = approvals;
                 if self.status == LoadStatus::Ready && !self.history.cached {
                     self.availability = ConversationAvailability::Live;
@@ -357,8 +361,12 @@ impl ConversationStore {
                 incomplete,
             } => {
                 let first = self.preview.attempt_id.as_deref() != Some(attempt.attempt_id.as_str());
+                let started_running = !*incomplete && !self.running;
+                if started_running {
+                    self.running = true;
+                }
                 let changed = apply_preview(&mut self.preview, update);
-                if first {
+                if first || started_running {
                     self.bump();
                 }
                 if !changed {
@@ -391,8 +399,13 @@ impl ConversationStore {
                     .tools
                     .iter()
                     .any(|tool| tool.call_id == activity.id.call_id);
+                let started_running =
+                    activity.state == crate::conversation::ToolState::Running && !self.running;
+                if started_running {
+                    self.running = true;
+                }
                 apply_preview(&mut self.preview, update);
-                if first {
+                if first || started_running {
                     self.bump();
                 }
                 vec![LiveDelta::ToolDelta {
@@ -505,6 +518,9 @@ impl ConversationStore {
     // -- queue --------------------------------------------------------------
 
     pub(crate) fn apply_queue(&mut self, queue: &PendingQueue) {
+        if queue.running {
+            self.running = true;
+        }
         self.queue = Some(queue_view(queue));
         self.queue_status = LoadStatus::Ready;
         self.queue_error = None;
@@ -1892,5 +1908,38 @@ mod tests {
         assert_eq!(snapshot.timeline.len(), 1);
         assert_eq!(snapshot.timeline[0].item_id, "m-recovered");
         assert_eq!(snapshot.timeline[0].state, ItemState::Committed);
+    }
+
+    #[test]
+    fn active_preview_and_running_queue_enable_interrupt() {
+        let mut store = opened();
+        let attempt = crate::conversation::AttemptRef {
+            live_epoch: "epoch-1".into(),
+            attempt_id: "attempt-1".into(),
+        };
+        assert!(!store.snapshot().composer.can_interrupt);
+        store.apply_event(&conversation(ViewUpdate::Preview {
+            attempt,
+            block_id: "b1".into(),
+            kind: crate::conversation::BlockKind::Reasoning,
+            text: "thinking".into(),
+            replace: false,
+            incomplete: false,
+        }));
+        assert!(store.snapshot().running);
+        assert!(store.snapshot().composer.can_interrupt);
+
+        store.apply_event(&conversation(ViewUpdate::State(state(false, Vec::new()))));
+        assert!(!store.snapshot().running);
+        assert!(!store.snapshot().composer.can_interrupt);
+
+        store.apply_queue(&PendingQueue {
+            session_id: "session".into(),
+            available: true,
+            running: true,
+            items: Vec::new(),
+        });
+        assert!(store.snapshot().running);
+        assert!(store.snapshot().composer.can_interrupt);
     }
 }

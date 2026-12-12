@@ -53,7 +53,7 @@ struct ComposerView: View {
         return conversation?.composer.canSend == true
     }
     private var canStop: Bool {
-        running && !hasText && conversation?.composer.canInterrupt == true && !isOffline
+        running && conversation?.composer.canInterrupt == true && !isOffline
     }
 
     var body: some View {
@@ -117,50 +117,53 @@ struct ComposerView: View {
 
     @ViewBuilder
     private var actionButton: some View {
-        if canStop {
-            Button {
-                feedback += 1
-                Task { await bridge.interruptTurn() }
-            } label: {
-                Image(systemName: "stop.fill")
-                    .font(.system(size: 13, weight: .bold))
-                    .foregroundStyle(.white)
-                    .frame(width: 34, height: 34)
-                    .background(Color.red, in: Circle())
-                    .contentShape(Circle())
-            }
-            .buttonStyle(.plain)
-            .accessibilityLabel(L10n.conversationStop.key)
-            .accessibilityIdentifier("composer.stop")
-        } else {
-            Button {
-                feedback += 1
-                Task { await bridge.send(delivery: running ? runningDelivery : idleDelivery) }
-            } label: {
-                Group {
-                    if bridge.isSending {
-                        ProgressView()
-                            .controlSize(.small)
-                    } else {
-                        Image(systemName: buttonSymbol)
-                            .font(.system(size: 15, weight: .semibold))
-                            .foregroundStyle(canAct ? .white : Color(.tertiaryLabel))
-                    }
+        HStack(spacing: 6) {
+            if canStop {
+                Button {
+                    feedback += 1
+                    Task { await bridge.interruptTurn() }
+                } label: {
+                    Image(systemName: "stop.fill")
+                        .font(.system(size: 13, weight: .bold))
+                        .foregroundStyle(.white)
+                        .frame(width: 34, height: 34)
+                        .background(Color.red, in: Circle())
+                        .contentShape(Circle())
                 }
-                .frame(width: 34, height: 34)
-                .background(buttonBackground, in: Circle())
-                .contentShape(Circle())
+                .buttonStyle(.plain)
+                .accessibilityLabel(L10n.conversationStop.key)
+                .accessibilityIdentifier("composer.stop")
             }
-            .buttonStyle(.plain)
-            .disabled(!canAct)
-            .accessibilityLabel(buttonLabel.key)
-            .accessibilityIdentifier("composer.send")
-            .contextMenu {
-                if running && hasText && canAct {
-                    let alternate: AppDeliveryChoice = runningDelivery == .steer ? .queue : .steer
-                    if conversation?.delivery.choices.contains(alternate) == true {
-                        Button(alternate == .steer ? L10n.conversationSteerNow.key : L10n.conversationAddQueue.key) {
-                            Task { await bridge.send(delivery: alternate) }
+            if !canStop || hasText {
+                Button {
+                    feedback += 1
+                    Task { await bridge.send(delivery: running ? runningDelivery : idleDelivery) }
+                } label: {
+                    Group {
+                        if bridge.isSending {
+                            ProgressView()
+                                .controlSize(.small)
+                        } else {
+                            Image(systemName: buttonSymbol)
+                                .font(.system(size: 15, weight: .semibold))
+                                .foregroundStyle(canAct ? .white : Color(.tertiaryLabel))
+                        }
+                    }
+                    .frame(width: 34, height: 34)
+                    .background(buttonBackground, in: Circle())
+                    .contentShape(Circle())
+                }
+                .buttonStyle(.plain)
+                .disabled(!canAct)
+                .accessibilityLabel(buttonLabel.key)
+                .accessibilityIdentifier("composer.send")
+                .contextMenu {
+                    if running && hasText && canAct {
+                        let alternate: AppDeliveryChoice = runningDelivery == .steer ? .queue : .steer
+                        if conversation?.delivery.choices.contains(alternate) == true {
+                            Button(alternate == .steer ? L10n.conversationSteerNow.key : L10n.conversationAddQueue.key) {
+                                Task { await bridge.send(delivery: alternate) }
+                            }
                         }
                     }
                 }
