@@ -114,6 +114,10 @@ struct SessionListView: View {
                 NavigationLink(value: scopedId(session)) {
                     sessionRow(session)
                 }
+                .tag(scopedId(session))
+                .simultaneousGesture(TapGesture().onEnded {
+                    onSelect(session)
+                })
                 .swipeActions(edge: .trailing, allowsFullSwipe: false) {
                         Button {
                             onFork(session)
