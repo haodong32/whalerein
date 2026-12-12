@@ -271,6 +271,12 @@ impl ConversationStore {
             ended: true,
             reconnecting: false,
         };
+        if self.availability == ConversationAvailability::Live {
+            self.availability = ConversationAvailability::Unavailable;
+            if !self.timeline.is_empty() {
+                self.history.cached = true;
+            }
+        }
         self.running = false;
         if let Some(queue) = self.queue.as_mut() {
             queue.running = false;
@@ -1818,6 +1824,8 @@ mod tests {
         let snapshot = store.snapshot();
         assert!(snapshot.watch.ended);
         assert!(!snapshot.watch.live);
+        assert_eq!(snapshot.availability, ConversationAvailability::Unavailable);
+        assert!(!snapshot.running);
         store.open_failed(AppError::from_code("host_offline"));
         assert_eq!(store.snapshot().status, LoadStatus::Failed);
         assert!(store.snapshot().error.is_some());

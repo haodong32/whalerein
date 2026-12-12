@@ -490,6 +490,19 @@ async fn run_owner(
             result = connection => result,
         };
         if matches!(result, Err(CoreError::AuthenticationRequired)) {
+            core.diagnostics.record_stage(
+                "core",
+                "watch_ended",
+                "failed",
+                "authentication_required",
+            );
+            if let Some(paged) = paged.as_mut() {
+                let mut sink = paged_sink(&core, &events, &key, &observation_id, generation);
+                paged
+                    .unavailable("authentication_required", &mut sink)
+                    .await;
+            }
+            signal_lost(questions.as_ref(), "authentication_required");
             *shared.terminal.lock().expect("observation error mutex") =
                 Some(CoreError::AuthenticationRequired);
             shared.release_admission();
@@ -536,9 +549,11 @@ async fn run_owner(
                 }
             }
             Err(error) => {
+                core.diagnostics
+                    .record_stage("core", "watch_ended", "failed", error.code());
                 if let Some(paged) = paged.as_mut() {
                     let mut sink = paged_sink(&core, &events, &key, &observation_id, generation);
-                    paged.transport_unavailable(error.code(), &mut sink).await;
+                    paged.unavailable(error.code(), &mut sink).await;
                 }
                 signal_lost(questions.as_ref(), error.code());
                 *shared.terminal.lock().expect("observation error mutex") = Some(error);
