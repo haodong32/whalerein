@@ -272,8 +272,17 @@ extension TranscriptCollectionView {
         }
 
         func handleBoundsChange() {
-            guard isPinnedToBottom, let collectionView,
-                  !collectionView.isDragging, !collectionView.isDecelerating
+            guard !isApplyingUpdate, didInitialScrollToBottom, isPinnedToBottom,
+                  let collectionView,
+                  !collectionView.isDragging, !collectionView.isDecelerating, !collectionView.isTracking
+            else { return }
+            pinToBottom(animated: false)
+        }
+
+        func handleContentHeightGrew() {
+            guard !isApplyingUpdate, didInitialScrollToBottom, isPinnedToBottom,
+                  let collectionView,
+                  !collectionView.isDragging, !collectionView.isDecelerating, !collectionView.isTracking
             else { return }
             pinToBottom(animated: false)
         }
@@ -317,16 +326,36 @@ extension TranscriptCollectionView {
             )
         }
 
-        func scrollViewDidScroll(_ scrollView: UIScrollView) {
-            guard !isApplyingUpdate, didInitialScrollToBottom else { return }
-            let visibleBottom = scrollView.contentOffset.y + scrollView.bounds.height - scrollView.adjustedContentInset.bottom
-            let nearBottom = scrollView.contentSize.height - visibleBottom <= 100
-            if scrollView.isDragging || scrollView.isDecelerating || scrollView.isTracking {
-                isPinnedToBottom = nearBottom
-            } else if nearBottom {
+        func scrollViewShouldScrollToTop(_ scrollView: UIScrollView) -> Bool {
+            isPinnedToBottom = true
+            reportNearBottom(true)
+            pinToBottom(animated: true)
+            return false
+        }
+
+        func scrollViewWillEndDragging(
+            _ scrollView: UIScrollView,
+            withVelocity velocity: CGPoint,
+            targetContentOffset: UnsafeMutablePointer<CGPoint>
+        ) {
+            let targetY = targetContentOffset.pointee.y
+            let maxY = bottomOffsetY(for: scrollView)
+            if velocity.y < 0 || maxY - targetY > 40 {
+                isPinnedToBottom = false
+            } else {
                 isPinnedToBottom = true
             }
-            reportNearBottom(nearBottom)
+        }
+
+        func scrollViewDidScroll(_ scrollView: UIScrollView) {
+            guard !isApplyingUpdate, didInitialScrollToBottom else { return }
+            let maxY = bottomOffsetY(for: scrollView)
+            let distanceFromBottom = maxY - scrollView.contentOffset.y
+            let nearBottom = distanceFromBottom <= 40
+            if scrollView.isDragging || scrollView.isDecelerating || scrollView.isTracking {
+                isPinnedToBottom = nearBottom
+            }
+            reportNearBottom(distanceFromBottom <= 100)
         }
 
         private func reportNearBottom(_ value: Bool) {

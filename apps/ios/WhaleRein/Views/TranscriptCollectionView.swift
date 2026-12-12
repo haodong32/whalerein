@@ -38,6 +38,9 @@ struct TranscriptCollectionView: UIViewRepresentable {
         collectionView.onBoundsSizeChanged = { [weak coordinator = context.coordinator] in
             coordinator?.handleBoundsChange()
         }
+        collectionView.onContentHeightGrew = { [weak coordinator = context.coordinator] in
+            coordinator?.handleContentHeightGrew()
+        }
         context.coordinator.configure(collectionView: collectionView)
         return collectionView
     }
@@ -55,13 +58,23 @@ struct TranscriptCollectionView: UIViewRepresentable {
 
 final class TranscriptUIKitCollectionView: UICollectionView {
     var onBoundsSizeChanged: (() -> Void)?
+    var onContentHeightGrew: (() -> Void)?
     private var lastBoundsSize: CGSize = .zero
+    private var lastContentHeight: CGFloat = 0
 
     override func layoutSubviews() {
         super.layoutSubviews()
         if bounds.size != lastBoundsSize {
             lastBoundsSize = bounds.size
             onBoundsSizeChanged?()
+        }
+        let currentHeight = contentSize.height
+        if currentHeight != lastContentHeight {
+            let grew = currentHeight > lastContentHeight && lastContentHeight > 0
+            lastContentHeight = currentHeight
+            if grew {
+                onContentHeightGrew?()
+            }
         }
     }
 }
