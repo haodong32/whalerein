@@ -429,6 +429,7 @@ async fn watch_events_are_sealed_for_the_device_channel() {
     use chacha20poly1305::aead::{Aead, Payload as AeadPayload};
     use chacha20poly1305::{ChaCha20Poly1305, KeyInit, Nonce};
 
+    let (hub, _router, _device) = fixture().await;
     let channel = Arc::new(crate::transport::crypto::SecureChannel::new(
         "channel-1",
         ChannelKeys::from_split(([1u8; 32], [2u8; 32])),
@@ -447,6 +448,8 @@ async fn watch_events_are_sealed_for_the_device_channel() {
         super::super::WatchContext {
             #[cfg(feature = "test-support")]
             fixture_watch_drops: Arc::default(),
+            hub,
+            device: crate::DeviceId::parse(PHONE).unwrap(),
             registry: Arc::new(crate::runtime::channel::ChannelRegistry::new()),
             outbox: super::super::Outbox {
                 sender,
@@ -457,6 +460,7 @@ async fn watch_events_are_sealed_for_the_device_channel() {
             device_id: PHONE.into(),
             watch_id: "watch-1".into(),
             session: key.clone(),
+            public_session: session.clone(),
             identity: HostIdentity::generate(),
             authority: "authority".into(),
             instance: "instance".into(),

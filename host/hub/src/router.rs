@@ -279,6 +279,9 @@ pub enum RoutedEvent {
     QuestionResolved {
         question: PublicQuestionId,
     },
+    QuestionsChanged {
+        session: PublicSessionId,
+    },
     QueueChanged {
         session: PublicSessionId,
         entries: Vec<QueueEntry>,

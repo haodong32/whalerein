@@ -1491,6 +1491,11 @@ impl Watch {
                     _ => Vec::new(),
                 }
             }
+            "question.changed" if self.matches(&params) && self.interests.questions => {
+                vec![SourceEvent::QuestionsChanged {
+                    session: self.session.clone(),
+                }]
+            }
             "session.gap" if self.matches(&params) => {
                 self.projection = Projection::default();
                 self.history_head = None;

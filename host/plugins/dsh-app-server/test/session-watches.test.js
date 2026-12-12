@@ -68,3 +68,39 @@ test('a small opening snapshot is metadata only too', async () => {
   assert.deepEqual(opening.payload.event.records, [])
   assert.equal(opening.payload.event.hasMore, true)
 })
+
+test('notifyQuestionsChanged notifies only watches with questions interest', async () => {
+  const withQuestions = client()
+  const withoutQuestions = client()
+  const watches = createSessionWatches({
+    follow(_params, signal) {
+      let opened = false
+      return {
+        [Symbol.asyncIterator]() {
+          return {
+            async next() {
+              if (!opened) {
+                opened = true
+                return { done: false, value: { type: 'snapshot', cursor: 1, hasMore: false, records: [] } }
+              }
+              return await new Promise(resolve => {
+                signal.addEventListener('abort', () => resolve({ done: true, value: undefined }), { once: true })
+              })
+            },
+            async return() { return { done: true, value: undefined } },
+          }
+        },
+      }
+    },
+  })
+  const { watch_id } = await watches.watch({ session_id: 'session-q', interests: { questions: true } }, withQuestions)
+  await watches.watch({ session_id: 'session-q', interests: { questions: false } }, withoutQuestions)
+  watches.notifyQuestionsChanged('session-q')
+  watches.notifyQuestionsChanged('other-session')
+  const notices = withQuestions.frames.filter(frame => frame.topic === 'question.changed')
+  assert.deepEqual(notices, [{ topic: 'question.changed', payload: { watch_id, session_id: 'session-q' } }])
+  assert.equal(withoutQuestions.frames.filter(frame => frame.topic === 'question.changed').length, 0)
+  watches.unwatch({ watch_id }, withQuestions)
+  watches.notifyQuestionsChanged('session-q')
+  assert.equal(withQuestions.frames.filter(frame => frame.topic === 'question.changed').length, 1)
+})

@@ -3988,6 +3988,8 @@ fn event_batch(
 struct WatchContext {
     #[cfg(feature = "test-support")]
     fixture_watch_drops: Arc<watch::FixtureWatchDrops>,
+    hub: Arc<Hub>,
+    device: DeviceId,
     registry: Arc<ChannelRegistry>,
     outbox: Outbox,
     channel: Arc<SecureChannel>,
@@ -3995,6 +3997,7 @@ struct WatchContext {
     device_id: String,
     watch_id: String,
     session: whalerein_proto::SessionKey,
+    public_session: PublicSessionId,
     identity: HostIdentity,
     authority: String,
     instance: String,
@@ -4129,6 +4132,8 @@ async fn run_watch(
     let WatchContext {
         #[cfg(feature = "test-support")]
         fixture_watch_drops,
+        hub,
+        device,
         registry,
         outbox,
         channel,
@@ -4136,6 +4141,7 @@ async fn run_watch(
         device_id,
         watch_id,
         session,
+        public_session,
         identity,
         authority,
         instance,
@@ -4322,6 +4328,33 @@ async fn run_watch(
                             }),
                         }, false);
                         return;
+                    }
+                    Some(
+                        crate::RoutedEvent::QuestionsChanged { .. }
+                        | crate::RoutedEvent::QuestionRequested { .. }
+                        | crate::RoutedEvent::QuestionResolved { .. },
+                    ) => {
+                        if registry.watch_question_interest(&watch_id) {
+                            let descriptor =
+                                question::question_descriptor_for(&hub, &device, &public_session)
+                                    .await;
+                            let update = whalerein_proto::SessionUpdate {
+                                watch_id: watch_id.clone(),
+                                session: Some(session.clone()),
+                                payload: Some(
+                                    whalerein_proto::session_update::Payload::Questions(descriptor),
+                                ),
+                            };
+                            if !emit(
+                                whalerein_proto::EventPayload {
+                                    update: Some(update),
+                                    watch_closed: None,
+                                },
+                                false,
+                            ) {
+                                return;
+                            }
+                        }
                     }
                     Some(_) => {}
                 }

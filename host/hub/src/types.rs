@@ -910,6 +910,9 @@ pub enum SourceEvent {
     QuestionResolved {
         native_id: String,
     },
+    QuestionsChanged {
+        session: NativeSessionId,
+    },
     QueueChanged {
         session: NativeSessionId,
         entries: Vec<QueueEntry>,

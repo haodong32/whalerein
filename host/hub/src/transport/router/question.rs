@@ -84,30 +84,7 @@ impl HostRouter {
         device: &DeviceId,
         session: &PublicSessionId,
     ) -> whalerein_proto::QuestionDescriptor {
-        use whalerein_proto::{QuestionAvailability, QuestionDescriptor};
-        match self.hub.read_question_inventory(device, session).await {
-            Ok(view) => {
-                let stamp = view.map_or_else(
-                    || question_stamp(session.as_str()),
-                    |view| native_stamp(view.inventory.stamp),
-                );
-                QuestionDescriptor {
-                    availability: QuestionAvailability::Available as i32,
-                    stamp: Some(stamp),
-                    ..Default::default()
-                }
-            }
-            Err(HubError::Unsupported) => QuestionDescriptor {
-                availability: QuestionAvailability::Unsupported as i32,
-                unavailable_code: "unsupported_capability".into(),
-                stamp: None,
-            },
-            Err(_) => QuestionDescriptor {
-                availability: QuestionAvailability::Unavailable as i32,
-                unavailable_code: "questions_unavailable".into(),
-                stamp: None,
-            },
-        }
+        question_descriptor_for(&self.hub, device, session).await
     }
 
     pub(super) async fn get_question(
@@ -289,5 +266,36 @@ fn native_batch(
         answerable: batch.answerable && questions.is_some(),
         content_unavailable: questions.is_none(),
         questions: questions.unwrap_or_default(),
+    }
+}
+
+pub(super) async fn question_descriptor_for(
+    hub: &crate::Hub,
+    device: &DeviceId,
+    session: &PublicSessionId,
+) -> whalerein_proto::QuestionDescriptor {
+    use whalerein_proto::{QuestionAvailability, QuestionDescriptor};
+    match hub.read_question_inventory(device, session).await {
+        Ok(view) => {
+            let stamp = view.map_or_else(
+                || question_stamp(session.as_str()),
+                |view| native_stamp(view.inventory.stamp),
+            );
+            QuestionDescriptor {
+                availability: QuestionAvailability::Available as i32,
+                stamp: Some(stamp),
+                ..Default::default()
+            }
+        }
+        Err(HubError::Unsupported) => QuestionDescriptor {
+            availability: QuestionAvailability::Unsupported as i32,
+            unavailable_code: "unsupported_capability".into(),
+            stamp: None,
+        },
+        Err(_) => QuestionDescriptor {
+            availability: QuestionAvailability::Unavailable as i32,
+            unavailable_code: "questions_unavailable".into(),
+            stamp: None,
+        },
     }
 }

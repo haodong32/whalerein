@@ -200,9 +200,18 @@ impl HostRouter {
         if let Some(cut) = handle.baseline {
             self.channel_registry.note_watch_history(&watch_id, cut.0);
         }
+        let question_interest = watch
+            .interests
+            .as_ref()
+            .is_some_and(|interests| interests.questions);
+        if question_interest {
+            self.channel_registry.set_watch_question_interest(&watch_id);
+        }
         let context = WatchContext {
             #[cfg(feature = "test-support")]
             fixture_watch_drops: Arc::clone(&self.fixture_watch_drops),
+            hub: Arc::clone(&self.hub),
+            device: device.clone(),
             registry: Arc::clone(&self.channel_registry),
             outbox,
             channel,
@@ -210,6 +219,7 @@ impl HostRouter {
             device_id: request.device_id.clone(),
             watch_id: watch_id.clone(),
             session: key,
+            public_session: session.clone(),
             identity: self.identity.clone(),
             authority: self
                 .hub
@@ -230,12 +240,7 @@ impl HostRouter {
             // removes itself so `CheckVersions` cannot observe a dead watch.
             registry.remove_watch(&cleanup_id, None);
         });
-        let questions = if watch
-            .interests
-            .as_ref()
-            .is_some_and(|interests| interests.questions)
-        {
-            self.channel_registry.set_watch_question_interest(&watch_id);
+        let questions = if question_interest {
             Some(self.question_descriptor(device, session).await)
         } else {
             None

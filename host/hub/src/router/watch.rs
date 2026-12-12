@@ -431,6 +431,14 @@ fn map_event(context: &WatchContext, event: SourceEvent) -> Option<RoutedEvent> 
                 question: PublicQuestionId::from_hex(row.public_id).ok()?,
             })
         }
+        SourceEvent::QuestionsChanged { session } => {
+            if session.0 != context.native {
+                return None;
+            }
+            Some(RoutedEvent::QuestionsChanged {
+                session: context.session.clone(),
+            })
+        }
         SourceEvent::QueueChanged { session, entries } => {
             if session.0 != context.native {
                 return None;
