@@ -1132,6 +1132,18 @@ impl ConversationStore {
             .cloned()
     }
 
+    pub(crate) fn remove_question(&mut self, batch_id: &str) -> bool {
+        let before = self.questions.batches.len();
+        self.questions
+            .batches
+            .retain(|batch| batch.batch_id != batch_id);
+        let removed = before != self.questions.batches.len();
+        if removed {
+            self.bump();
+        }
+        removed
+    }
+
     pub(crate) fn replace_approvals(&mut self, approvals: Vec<ApprovalInfo>) {
         self.approvals = approvals;
         self.bump();
@@ -2544,5 +2556,10 @@ mod tests {
         let batches = store.snapshot().questions.batches;
         assert!(batches[0].can_cancel);
         assert!(!batches[1].can_cancel);
+
+        assert!(store.remove_question("b-open"));
+        assert!(!store.remove_question("b-open"));
+        assert_eq!(store.snapshot().questions.batches.len(), 1);
+        assert_eq!(store.snapshot().questions.batches[0].batch_id, "b-cont");
     }
 }

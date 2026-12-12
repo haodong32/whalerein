@@ -848,7 +848,25 @@ impl AppController {
             .await
         {
             Ok(handle) => {
-                self.apply_command_for(generation, &session, &handle);
+                let (status, snapshots) = self.shared.mutate(|state| {
+                    if !state.conversation.is_current(generation, &session) {
+                        return None;
+                    }
+                    state.conversation.remove_question(batch_id);
+                    state.conversation.apply_command_receipt(&handle);
+                    Some(state.conversation.command_status())
+                });
+                if let Some(status) = status {
+                    self.shared.publish(
+                        snapshots,
+                        vec![LiveDelta::CommandSettled {
+                            session,
+                            status,
+                            command_id: Some(handle.command_id.clone()),
+                            message_id: None,
+                        }],
+                    );
+                }
                 Ok(())
             }
             Err(error) => {
@@ -887,12 +905,24 @@ impl AppController {
             .await
         {
             Ok(handle) => {
-                self.apply_command_for(generation, &session, &handle);
-                if let Ok(questions) = self.shared.backend.refresh_questions(&session.key()).await {
-                    self.shared
-                        .update_conversation(generation, &session, |conv| {
-                            conv.replace_questions(questions);
-                        });
+                let (status, snapshots) = self.shared.mutate(|state| {
+                    if !state.conversation.is_current(generation, &session) {
+                        return None;
+                    }
+                    state.conversation.remove_question(batch_id);
+                    state.conversation.apply_command_receipt(&handle);
+                    Some(state.conversation.command_status())
+                });
+                if let Some(status) = status {
+                    self.shared.publish(
+                        snapshots,
+                        vec![LiveDelta::CommandSettled {
+                            session,
+                            status,
+                            command_id: Some(handle.command_id.clone()),
+                            message_id: None,
+                        }],
+                    );
                 }
                 Ok(())
             }
