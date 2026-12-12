@@ -22,6 +22,10 @@ extension TranscriptCollectionView {
         private var lastHistoryFingerprint: TranscriptHistoryFingerprint?
         private var lastFirstMessageId: String?
         private var lastMessageIds: [String] = []
+        private var lastConversationRevision: UInt64?
+        private var lastReasoningVisible: Bool?
+        private var lastExpandedBlockIds: Set<String> = []
+        private var lastShowsWorking = false
         private var lastScrollTrigger = 0
         private var lastLiveLength = 0
         private var didInitialScrollToBottom = false
@@ -111,11 +115,42 @@ extension TranscriptCollectionView {
             }
 
             let conversation = bridge.conversation
+            let showsWorking = !bridge.live.isEmpty || (bridge.isConversationRunning && !bridge.isSending)
+            let forceScroll = scrollToBottomTrigger != lastScrollTrigger
+            lastScrollTrigger = scrollToBottomTrigger
+
+            let liveLength = bridge.live.text.count + bridge.live.reasoning.count + bridge.live.tools.count
+            let liveGrew = liveLength != lastLiveLength && liveLength > 0
+            lastLiveLength = liveLength
+
+            // O(1) fast path during high-frequency live streaming: when Core's
+            // conversation revision and presentation flags are unchanged, skip
+            // timeline scanning and DiffableDataSource work completely.
+            if !sessionChanged,
+               didInitialScrollToBottom,
+               conversation?.revision == lastConversationRevision,
+               reasoningVisible == lastReasoningVisible,
+               bridge.expandedBlockIds == lastExpandedBlockIds,
+               showsWorking == lastShowsWorking {
+                if forceScroll {
+                    isPinnedToBottom = true
+                    reportNearBottom(true)
+                    pinToBottom(animated: true)
+                } else if isPinnedToBottom && liveGrew {
+                    scheduleBottomPin()
+                }
+                return
+            }
+
+            lastConversationRevision = conversation?.revision
+            lastReasoningVisible = reasoningVisible
+            lastExpandedBlockIds = bridge.expandedBlockIds
+            lastShowsWorking = showsWorking
+
             let timeline = conversation?.timeline ?? []
             let history = conversation?.history
             let showsHeader = history != nil && !timeline.isEmpty
                 && (history?.loading == true || history?.error != nil || history?.hasMore == true)
-            let showsWorking = !bridge.live.isEmpty || (bridge.isConversationRunning && !bridge.isSending)
 
             var nextItemsById: [String: TimelineItem] = Dictionary(minimumCapacity: timeline.count)
             var nextMessageIds: [String] = []
@@ -185,22 +220,15 @@ extension TranscriptCollectionView {
             lastFirstMessageId = newFirstMessageId
             lastMessageIds = nextMessageIds
 
-            let forceScroll = scrollToBottomTrigger != lastScrollTrigger
-            lastScrollTrigger = scrollToBottomTrigger
-
-            let liveLength = bridge.live.text.count + bridge.live.reasoning.count + bridge.live.tools.count
-            let liveGrew = liveLength != lastLiveLength && liveLength > 0
-            lastLiveLength = liveLength
-
             if !didInitialScrollToBottom && !rowIds.isEmpty {
                 didInitialScrollToBottom = true
                 isPinnedToBottom = true
                 reportNearBottom(true)
-                scrollToBottomNow(animated: false)
+                scrollToBottomInitial()
             } else if forceScroll {
                 isPinnedToBottom = true
                 reportNearBottom(true)
-                scrollToBottomNow(animated: true)
+                pinToBottom(animated: true)
             } else if isPinnedToBottom && !isPrepend && (didAppendOrToggleWorking || liveGrew) {
                 scheduleBottomPin()
             }
@@ -211,6 +239,10 @@ extension TranscriptCollectionView {
             isPinnedToBottom = true
             lastFirstMessageId = nil
             lastMessageIds = []
+            lastConversationRevision = nil
+            lastReasoningVisible = nil
+            lastExpandedBlockIds.removeAll()
+            lastShowsWorking = false
             itemsById.removeAll()
             messageFingerprints.removeAll()
             lastHistoryFingerprint = nil
@@ -243,7 +275,7 @@ extension TranscriptCollectionView {
             guard isPinnedToBottom, let collectionView,
                   !collectionView.isDragging, !collectionView.isDecelerating
             else { return }
-            scrollToBottomNow(animated: false)
+            pinToBottom(animated: false)
         }
 
         private func scheduleBottomPin() {
@@ -253,34 +285,36 @@ extension TranscriptCollectionView {
                 guard let self else { return }
                 self.pendingBottomPin = false
                 guard self.isPinnedToBottom else { return }
-                self.scrollToBottomNow(animated: false)
+                self.pinToBottom(animated: false)
             }
         }
 
-        private func scrollToBottomNow(animated: Bool) {
+        private func scrollToBottomInitial() {
             guard let collectionView, let dataSource else { return }
             let count = dataSource.snapshot().numberOfItems
             guard count > 0 else { return }
-            if !animated {
-                CATransaction.begin()
-                CATransaction.setDisableActions(true)
-                collectionView.layoutIfNeeded()
-                let lastIndex = IndexPath(item: count - 1, section: 0)
-                collectionView.scrollToItem(at: lastIndex, at: .bottom, animated: false)
-                collectionView.layoutIfNeeded()
-                let maxY = max(
-                    -collectionView.adjustedContentInset.top,
-                    collectionView.contentSize.height - collectionView.bounds.height + collectionView.adjustedContentInset.bottom
-                )
-                collectionView.setContentOffset(CGPoint(x: 0, y: maxY), animated: false)
-                CATransaction.commit()
-            } else {
-                let maxY = max(
-                    -collectionView.adjustedContentInset.top,
-                    collectionView.contentSize.height - collectionView.bounds.height + collectionView.adjustedContentInset.bottom
-                )
-                collectionView.setContentOffset(CGPoint(x: 0, y: maxY), animated: true)
-            }
+            CATransaction.begin()
+            CATransaction.setDisableActions(true)
+            collectionView.layoutIfNeeded()
+            let lastIndex = IndexPath(item: count - 1, section: 0)
+            collectionView.scrollToItem(at: lastIndex, at: .bottom, animated: false)
+            collectionView.layoutIfNeeded()
+            collectionView.setContentOffset(CGPoint(x: 0, y: bottomOffsetY(for: collectionView)), animated: false)
+            CATransaction.commit()
+        }
+
+        private func pinToBottom(animated: Bool) {
+            guard let collectionView else { return }
+            let targetY = bottomOffsetY(for: collectionView)
+            guard abs(collectionView.contentOffset.y - targetY) > 0.5 else { return }
+            collectionView.setContentOffset(CGPoint(x: 0, y: targetY), animated: animated)
+        }
+
+        private func bottomOffsetY(for scrollView: UIScrollView) -> CGFloat {
+            max(
+                -scrollView.adjustedContentInset.top,
+                scrollView.contentSize.height - scrollView.bounds.height + scrollView.adjustedContentInset.bottom
+            )
         }
 
         func scrollViewDidScroll(_ scrollView: UIScrollView) {
