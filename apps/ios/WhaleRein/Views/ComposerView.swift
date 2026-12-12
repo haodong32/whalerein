@@ -139,19 +139,12 @@ struct ComposerView: View {
                     feedback += 1
                     Task { await bridge.send(delivery: running ? runningDelivery : idleDelivery) }
                 } label: {
-                    Group {
-                        if bridge.isSending {
-                            ProgressView()
-                                .controlSize(.small)
-                        } else {
-                            Image(systemName: buttonSymbol)
-                                .font(.system(size: 15, weight: .semibold))
-                                .foregroundStyle(canAct ? .white : Color(.tertiaryLabel))
-                        }
-                    }
-                    .frame(width: 34, height: 34)
-                    .background(buttonBackground, in: Circle())
-                    .contentShape(Circle())
+                    Image(systemName: buttonSymbol)
+                        .font(.system(size: 15, weight: .semibold))
+                        .foregroundStyle(canAct ? .white : Color(.tertiaryLabel))
+                        .frame(width: 34, height: 34)
+                        .background(buttonBackground, in: Circle())
+                        .contentShape(Circle())
                 }
                 .buttonStyle(.plain)
                 .disabled(!canAct)

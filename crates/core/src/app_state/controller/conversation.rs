@@ -507,14 +507,17 @@ impl AppController {
             .await
         {
             Ok(handle) => {
-                let (status, snapshots) = self.shared.mutate(|state| {
+                let (result, snapshots) = self.shared.mutate(|state| {
                     if !state.conversation.is_current(generation, &session) {
                         return None;
                     }
-                    state.conversation.apply_send_receipt(&client_id, &handle);
-                    Some(state.conversation.command_status())
+                    let should_interrupt =
+                        state.conversation.apply_send_receipt(&client_id, &handle);
+                    Some((state.conversation.command_status(), should_interrupt))
                 });
-                if let Some(status) = status {
+                let mut should_interrupt = false;
+                if let Some((status, deferred_interrupt)) = result {
+                    should_interrupt = deferred_interrupt;
                     self.shared.publish(
                         snapshots,
                         vec![LiveDelta::CommandSettled {
@@ -525,7 +528,9 @@ impl AppController {
                         }],
                     );
                 }
-                if delivery == AppDeliveryChoice::Queue
+                if should_interrupt {
+                    let _ = self.interrupt().await;
+                } else if delivery == AppDeliveryChoice::Queue
                     && capabilities
                         .as_ref()
                         .is_none_or(|caps| caps.pending_queue_read)
@@ -590,11 +595,35 @@ impl AppController {
 
     pub(super) async fn interrupt(&self) -> AppResult<()> {
         let (session, generation) = self.session_scope()?;
-        self.shared
-            .update_conversation(generation, &session, |conv| conv.begin_interrupt());
+        let dispatch_now = self.shared.mutate_mut(|state| {
+            if !state.conversation.is_current(generation, &session) {
+                return false;
+            }
+            state.conversation.request_interrupt()
+        });
+        if !dispatch_now {
+            return Ok(());
+        }
         match self.shared.backend.interrupt(&session.key()).await {
             Ok(handle) => {
-                self.apply_command_for(generation, &session, &handle);
+                let (status, snapshots) = self.shared.mutate(|state| {
+                    if !state.conversation.is_current(generation, &session) {
+                        return None;
+                    }
+                    state.conversation.finish_interrupt(&handle);
+                    Some(state.conversation.command_status())
+                });
+                if let Some(status) = status {
+                    self.shared.publish(
+                        snapshots,
+                        vec![LiveDelta::CommandSettled {
+                            session,
+                            status,
+                            command_id: Some(handle.command_id.clone()),
+                            message_id: handle.message_id.clone(),
+                        }],
+                    );
+                }
                 Ok(())
             }
             Err(error) => {

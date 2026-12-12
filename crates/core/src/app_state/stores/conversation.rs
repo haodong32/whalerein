@@ -46,6 +46,7 @@ pub(crate) struct ConversationStore {
     questions: QuestionView,
     command: AppCommandView,
     active_send_client_id: Option<String>,
+    interrupt_after_send: bool,
     history: HistoryView,
     history_continuation: Option<String>,
     watch: WatchView,
@@ -76,6 +77,7 @@ impl Default for ConversationStore {
             questions: QuestionView::loading(),
             command: AppCommandView::default(),
             active_send_client_id: None,
+            interrupt_after_send: false,
             history: HistoryView::default(),
             history_continuation: None,
             watch: WatchView::default(),
@@ -168,6 +170,7 @@ impl ConversationStore {
         self.questions = QuestionView::loading();
         self.command = AppCommandView::default();
         self.active_send_client_id = None;
+        self.interrupt_after_send = false;
         self.history = HistoryView::default();
         self.history_continuation = None;
         self.watch = WatchView {
@@ -667,6 +670,10 @@ impl ConversationStore {
             reply_error: None,
         };
         self.active_send_client_id = Some(client_id.clone());
+        self.interrupt_after_send = false;
+        if delivery != AppDeliveryChoice::Queue {
+            self.running = true;
+        }
         self.bump();
         client_id
     }
@@ -688,11 +695,49 @@ impl ConversationStore {
             ..AppCommandView::default()
         };
         self.active_send_client_id = None;
+        self.interrupt_after_send = false;
         self.bump();
     }
 
-    pub(crate) fn apply_send_receipt(&mut self, client_id: &str, handle: &CommandHandle) {
+    /// Returns `true` when the caller should dispatch `backend.interrupt` now.
+    /// If a turn-starting send is still in flight, defers the RPC until the
+    /// send settles so the interrupt cannot race ahead of the turn start.
+    pub(crate) fn request_interrupt(&mut self) -> bool {
+        let send_in_flight = self.active_send_client_id.is_some()
+            && self.command.status == AppCommandStatus::Submitted
+            && self.command.delivery != Some(AppDeliveryChoice::Queue);
+        if send_in_flight {
+            self.interrupt_after_send = true;
+            self.running = false;
+            if let Some(queue) = self.queue.as_mut() {
+                queue.running = false;
+            }
+            self.bump();
+            return false;
+        }
+        self.begin_interrupt();
+        true
+    }
+
+    pub(crate) fn finish_interrupt(&mut self, handle: &CommandHandle) {
+        self.apply_command_receipt(handle);
+        if matches!(
+            command_status(handle.status),
+            AppCommandStatus::Accepted | AppCommandStatus::Settled
+        ) && self.running
+        {
+            self.running = false;
+            if let Some(queue) = self.queue.as_mut() {
+                queue.running = false;
+            }
+            self.bump();
+        }
+    }
+
+    pub(crate) fn apply_send_receipt(&mut self, client_id: &str, handle: &CommandHandle) -> bool {
         let status = command_status(handle.status);
+        let delivery = self.command.delivery;
+        let should_interrupt = std::mem::take(&mut self.interrupt_after_send);
         if let Some(message_id) = handle.message_id.as_deref().filter(|id| !id.is_empty()) {
             if let Some(item) = self
                 .timeline
@@ -725,9 +770,19 @@ impl ConversationStore {
         let accepted_turn = matches!(
             status,
             AppCommandStatus::Accepted | AppCommandStatus::Settled
-        ) && self.command.delivery != Some(AppDeliveryChoice::Queue);
+        ) && delivery != Some(AppDeliveryChoice::Queue);
         if accepted_turn {
-            self.running = true;
+            self.running = !should_interrupt;
+        } else if status == AppCommandStatus::Rejected && delivery != Some(AppDeliveryChoice::Queue)
+        {
+            self.running = false;
+        }
+        if matches!(
+            status,
+            AppCommandStatus::Accepted | AppCommandStatus::Settled | AppCommandStatus::Rejected
+        ) && self.active_send_client_id.as_deref() == Some(client_id)
+        {
+            self.active_send_client_id = None;
         }
         self.command = AppCommandView {
             status,
@@ -739,6 +794,7 @@ impl ConversationStore {
             reply_error: None,
         };
         self.bump();
+        accepted_turn && should_interrupt
     }
 
     pub(crate) fn set_active_send_operation_id(&mut self, operation_id: String) {
@@ -808,6 +864,10 @@ impl ConversationStore {
             changed = true;
         }
         if is_active {
+            self.interrupt_after_send = false;
+            if terminal && self.command.delivery != Some(AppDeliveryChoice::Queue) {
+                self.running = false;
+            }
             self.command.status = if terminal {
                 AppCommandStatus::Rejected
             } else {
@@ -895,6 +955,7 @@ impl ConversationStore {
         self.questions = QuestionView::loading();
         self.command = AppCommandView::default();
         self.active_send_client_id = None;
+        self.interrupt_after_send = false;
         self.history = HistoryView::default();
         self.history_continuation = None;
         self.watch = WatchView::default();
@@ -1998,5 +2059,34 @@ mod tests {
         }));
         assert!(!store.snapshot().running);
         assert!(!store.snapshot().composer.can_interrupt);
+    }
+
+    #[test]
+    fn interrupt_during_in_flight_send_defers_until_receipt_and_clears_running() {
+        let mut store = opened();
+        let client_id = store.begin_send("cancel me", 10, AppDeliveryChoice::Send);
+        assert!(store.snapshot().running);
+        assert!(store.snapshot().composer.can_interrupt);
+
+        assert!(!store.request_interrupt());
+        assert!(!store.snapshot().running);
+        assert!(!store.snapshot().composer.can_interrupt);
+
+        let should_interrupt = store.apply_send_receipt(
+            &client_id,
+            &CommandHandle {
+                command_id: "cmd-1".into(),
+                request_id: "req-1".into(),
+                status: OnlineStatus::Succeeded,
+                message_id: Some("m-user".into()),
+                delivery_id: None,
+                model_selection: None,
+                lifecycle_receipt: None,
+                question_receipt: None,
+            },
+        );
+        assert!(should_interrupt);
+        assert!(!store.snapshot().running);
+        assert!(store.request_interrupt());
     }
 }
