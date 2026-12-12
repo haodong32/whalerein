@@ -841,51 +841,13 @@ impl AppController {
                 custom: answer.custom,
             })
             .collect();
-        match self
+        let result = self
             .shared
             .backend
             .answer_questions(&session.key(), &batch, answers)
+            .await;
+        self.finish_question_mutation(generation, session, batch_id, result)
             .await
-        {
-            Ok(handle) => {
-                let (status, snapshots) = self.shared.mutate(|state| {
-                    if !state.conversation.is_current(generation, &session) {
-                        return None;
-                    }
-                    state.conversation.remove_question(batch_id);
-                    state.conversation.apply_command_receipt(&handle);
-                    Some(state.conversation.command_status())
-                });
-                if let Some(status) = status {
-                    self.shared.publish(
-                        snapshots,
-                        vec![LiveDelta::CommandSettled {
-                            session,
-                            status,
-                            command_id: Some(handle.command_id.clone()),
-                            message_id: None,
-                        }],
-                    );
-                }
-                Ok(())
-            }
-            Err(error) => {
-                let error = AppError::from(error);
-                self.shared
-                    .update_conversation(generation, &session, |conv| conv.fail_command(&error));
-                if error.code == ErrorCode::Conflict {
-                    if let Ok(questions) =
-                        self.shared.backend.refresh_questions(&session.key()).await
-                    {
-                        self.shared
-                            .update_conversation(generation, &session, |conv| {
-                                conv.replace_questions(questions);
-                            });
-                    }
-                }
-                Err(error)
-            }
-        }
     }
 
     pub(super) async fn cancel_question(&self, batch_id: &str) -> AppResult<()> {
@@ -898,12 +860,23 @@ impl AppController {
         if batch.phase_value() != Some(crate::api::QuestionPhase::Open) {
             return Err(AppError::new(ErrorCode::Unsupported));
         }
-        match self
+        let result = self
             .shared
             .backend
             .cancel_question(&session.key(), &batch)
+            .await;
+        self.finish_question_mutation(generation, session, batch_id, result)
             .await
-        {
+    }
+
+    async fn finish_question_mutation(
+        &self,
+        generation: u64,
+        session: SessionRef,
+        batch_id: &str,
+        result: Result<crate::api::CommandHandle, crate::CoreError>,
+    ) -> AppResult<()> {
+        match result {
             Ok(handle) => {
                 let (status, snapshots) = self.shared.mutate(|state| {
                     if !state.conversation.is_current(generation, &session) {

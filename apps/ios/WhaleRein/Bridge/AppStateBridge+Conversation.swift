@@ -166,10 +166,6 @@ extension AppStateBridge {
         }
     }
 
-    func sendDraft() async {
-        await send(delivery: effectiveDelivery)
-    }
-
     /// Send the current draft with an explicit delivery choice. The choice is
     /// policy input from Core's capability projection, never re-derived here.
     func send(delivery: AppDeliveryChoice) async {

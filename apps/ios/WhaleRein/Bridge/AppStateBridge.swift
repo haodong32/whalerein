@@ -108,13 +108,8 @@ final class AppStateBridge {
         }
     }
 
-    init(controller: MobileAppController) {
-        self.controllerHandle = ControllerHandle(controller)
-        let observer = BridgeObserver()
-        self.observer = observer
-        observer.bridge = self
-        subscription = controller.subscribe(observer: observer)
-        apply(controller.snapshot(scope: .all))
+    convenience init(controller: MobileAppController) {
+        self.init(controllerHandle: ControllerHandle(controller))
     }
 
     private init(controllerHandle: ControllerHandle) {
@@ -250,6 +245,13 @@ final class AppStateBridge {
 
     // MARK: - Snapshot & delta ingestion
 
+    private func applyConversation(_ value: ConversationSnapshot) {
+        guard value.revision >= (conversation?.revision ?? 0) else { return }
+        let becameLive = conversation?.availability != .live && value.availability == .live
+        conversation = value
+        if becameLive { conversationActionError = nil }
+    }
+
     func apply(_ snapshot: StoreSnapshot) {
         switch snapshot {
         case let .shell(value):
@@ -257,11 +259,7 @@ final class AppStateBridge {
         case let .sessionList(value):
             if value.revision >= (sessionList?.revision ?? 0) { sessionList = value }
         case let .conversation(value):
-            if value.revision >= (conversation?.revision ?? 0) {
-                let becameLive = conversation?.availability != .live && value.availability == .live
-                conversation = value
-                if becameLive { conversationActionError = nil }
-            }
+            applyConversation(value)
         case let .sessionManagement(value):
             if value.revision >= (sessionManagement?.revision ?? 0) { sessionManagement = value }
         case let .attachments(value):
@@ -271,7 +269,7 @@ final class AppStateBridge {
         case let .all(value):
             if value.shell.revision >= (shell?.revision ?? 0) { shell = value.shell }
             if value.sessionList.revision >= (sessionList?.revision ?? 0) { sessionList = value.sessionList }
-            if value.conversation.revision >= (conversation?.revision ?? 0) { conversation = value.conversation }
+            applyConversation(value.conversation)
             if value.sessionManagement.revision >= (sessionManagement?.revision ?? 0) {
                 sessionManagement = value.sessionManagement
             }
