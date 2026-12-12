@@ -59,6 +59,8 @@ final class AppStateBridge {
     @ObservationIgnored var draftSaveTask: Task<Void, Never>?
     @ObservationIgnored var conversationLifecycleTask: Task<Void, Never>?
     @ObservationIgnored var conversationGeneration: UInt64 = 0
+    @ObservationIgnored var hostMonitorTask: Task<Void, Never>?
+    @ObservationIgnored var hostMonitorGeneration: UInt64 = 0
     @ObservationIgnored var inFlightModelLoadKey: String?
 
     struct PairingWaiter {

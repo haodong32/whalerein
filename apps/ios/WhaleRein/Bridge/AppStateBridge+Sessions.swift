@@ -66,11 +66,27 @@ extension AppStateBridge {
     }
 
     func startHostMonitor(hostIds: [String]) {
-        dispatchIgnoringFailure(.startHostMonitor(hostIds: hostIds))
+        hostMonitorGeneration &+= 1
+        let generation = hostMonitorGeneration
+        let previous = hostMonitorTask
+        previous?.cancel()
+        hostMonitorTask = Task { [weak self] in
+            await previous?.value
+            guard let self, !Task.isCancelled, self.hostMonitorGeneration == generation else { return }
+            try? await self.dispatch(.startHostMonitor(hostIds: hostIds))
+        }
     }
 
     func stopHostMonitor() {
-        dispatchIgnoringFailure(.stopHostMonitor)
+        hostMonitorGeneration &+= 1
+        let generation = hostMonitorGeneration
+        let previous = hostMonitorTask
+        previous?.cancel()
+        hostMonitorTask = Task { [weak self] in
+            await previous?.value
+            guard let self, self.hostMonitorGeneration == generation else { return }
+            try? await self.dispatch(.stopHostMonitor)
+        }
     }
 
     // MARK: - Session list

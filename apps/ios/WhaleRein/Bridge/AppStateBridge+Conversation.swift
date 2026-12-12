@@ -17,16 +17,6 @@ extension AppStateBridge {
         return conversation?.delivery.defaultChoice ?? available.first ?? .queue
     }
 
-    var canSendDraft: Bool {
-        guard let conv = conversation else { return false }
-        return conv.composer.canSend
-            && !draftText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-            && !isSending
-            && !conv.watch.ended
-            && !conv.watch.reconnecting
-            && hostStatus(for: openHostId, fallbackOnline: true).isOnline
-    }
-
     var isConversationRunning: Bool {
         if conversation?.queue?.running == true { return true }
         return conversation?.composer.canInterrupt == true

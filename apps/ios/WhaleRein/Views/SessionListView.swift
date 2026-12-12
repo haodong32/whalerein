@@ -47,6 +47,7 @@ struct SessionListView: View {
         .refreshable { await onRefresh() }
         .task(id: bridge.selectedHostId) { await loadMetadata() }
         .task(id: searchText) {
+            guard searchText != (bridge.sessionList?.query ?? "") else { return }
             try? await Task.sleep(for: .milliseconds(180))
             guard !Task.isCancelled else { return }
             try? await bridge.dispatch(.searchSessions(query: searchText))
