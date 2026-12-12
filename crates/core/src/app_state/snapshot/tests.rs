@@ -65,7 +65,7 @@ fn a_store_snapshot_reports_its_revision_and_scope() {
             session: None,
             status: LoadStatus::Idle,
             error: None,
-            availability: ConversationAvailability::Connecting,
+            availability: ConversationAvailability::Live,
             agent_name: None,
             timeline: Vec::new(),
             preview: LivePreview::default(),

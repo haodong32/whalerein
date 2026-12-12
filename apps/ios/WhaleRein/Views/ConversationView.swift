@@ -48,15 +48,14 @@ struct ConversationView: View {
     }
 
     private var subtitle: String? {
-        let hostOnline = bridge.hostStatus(for: hostId, fallbackOnline: false).isOnline
         guard let conversation else {
-            return hostOnline ? nil : L10n.conversationConnecting.string
+            return bridge.hostStatus(for: hostId, fallbackOnline: false).isOnline
+                ? nil
+                : L10n.conversationConnecting.string
         }
         switch conversation.availability {
         case .live:
             return nil
-        case .connecting:
-            return hostOnline ? nil : L10n.conversationConnecting.string
         case .hostOffline:
             return L10n.conversationOfflineHost.string
         case .agentOffline:
@@ -148,11 +147,7 @@ struct ConversationView: View {
 
     private var transcript: some View {
         VStack(spacing: 0) {
-            if conversation?.history.cached == true
-                && conversation?.availability != .live
-                && conversation?.availability != .connecting
-                && !isEmpty
-            {
+            if conversation?.history.cached == true && conversation?.availability != .live && !isEmpty {
                 Text(L10n.conversationCachedOnly.key)
                     .font(.caption2.weight(.medium))
                     .foregroundStyle(.secondary)

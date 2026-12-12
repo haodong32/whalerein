@@ -108,17 +108,16 @@ pub struct TimelineItem {
     pub client_id: Option<String>,
 }
 
-/// Honest availability of the open conversation.
+/// Reachability of the open conversation.
 ///
-/// A visible cached transcript does not imply that the Agent is reachable.
-/// Shells render this value instead of inferring online state from the Host.
+/// History alignment progress is tracked separately in `history`
+/// (`history.cached` / `history.loading`), not here.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 #[cfg_attr(feature = "ffi", derive(uniffi::Enum))]
 pub enum ConversationAvailability {
-    Live,
     #[default]
-    Connecting,
+    Live,
     HostOffline,
     AgentOffline,
     Unavailable,

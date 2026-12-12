@@ -61,7 +61,7 @@ impl Default for ConversationStore {
             session: None,
             status: LoadStatus::Idle,
             error: None,
-            availability: ConversationAvailability::Connecting,
+            availability: ConversationAvailability::Live,
             agent_name: None,
             capabilities: None,
             running: false,
@@ -97,12 +97,7 @@ impl ConversationStore {
     pub(crate) fn snapshot(&self) -> ConversationSnapshot {
         let projection = CapabilityProjection::from_session(self.capabilities.as_ref());
         let mut composer: ComposerCapabilities = projection.composer(self.running);
-        if matches!(
-            self.availability,
-            ConversationAvailability::HostOffline
-                | ConversationAvailability::AgentOffline
-                | ConversationAvailability::Unavailable
-        ) {
+        if self.availability != ConversationAvailability::Live {
             composer.can_send = false;
             composer.can_select_model = false;
         }
@@ -156,7 +151,7 @@ impl ConversationStore {
         self.session = Some(session.clone());
         self.status = LoadStatus::Loading;
         self.error = None;
-        self.availability = ConversationAvailability::Connecting;
+        self.availability = ConversationAvailability::Live;
         self.agent_name = None;
         self.capabilities = None;
         self.running = false;
@@ -812,7 +807,7 @@ impl ConversationStore {
         self.session = None;
         self.status = LoadStatus::Idle;
         self.error = None;
-        self.availability = ConversationAvailability::Connecting;
+        self.availability = ConversationAvailability::Live;
         self.agent_name = None;
         self.capabilities = None;
         self.running = false;
@@ -1418,7 +1413,7 @@ mod tests {
         let mut store = opened();
         assert_eq!(
             store.snapshot().availability,
-            ConversationAvailability::Connecting
+            ConversationAvailability::Live
         );
 
         store.apply_event(&event(SessionEventPayload::HistorySnapshot(
@@ -1437,13 +1432,13 @@ mod tests {
         let cached = store.snapshot();
         assert_eq!(cached.status, LoadStatus::Ready);
         assert!(cached.history.cached);
-        assert_eq!(cached.availability, ConversationAvailability::Connecting);
+        assert_eq!(cached.availability, ConversationAvailability::Live);
         assert!(cached.composer.can_send);
 
         store.apply_event(&conversation(ViewUpdate::State(state(false, Vec::new()))));
         assert_eq!(
             store.snapshot().availability,
-            ConversationAvailability::Connecting
+            ConversationAvailability::Live
         );
 
         store.apply_event(&event(SessionEventPayload::HistorySnapshot(

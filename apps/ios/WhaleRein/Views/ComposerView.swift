@@ -21,14 +21,14 @@ struct ComposerView: View {
     }
     private var isOffline: Bool {
         guard let availability = conversation?.availability else { return false }
-        switch availability {
-        case .hostOffline, .agentOffline, .unavailable:
-            return true
-        case .live, .connecting:
-            return false
-        }
+        return availability != .live
     }
     private var showsOfflinePlaceholder: Bool { isOffline }
+    private var isOnlineSynced: Bool {
+        conversation?.status == .ready
+            && conversation?.history.cached == false
+            && conversation?.availability == .live
+    }
     private var runningDelivery: AppDeliveryChoice {
         let choices = conversation?.delivery.choices ?? [.queue]
         if choices.contains(defaultRunningDelivery) { return defaultRunningDelivery }
@@ -59,8 +59,8 @@ struct ComposerView: View {
         .sheet(isPresented: $showsOptions) {
             ComposerOptionsView(bridge: bridge, hostId: hostId, sessionId: sessionId)
         }
-        .task(id: "\(hostId)/\(sessionId)/\(conversation?.availability == .live)") {
-            guard conversation?.availability == .live else { return }
+        .task(id: "\(hostId)/\(sessionId)/\(isOnlineSynced)") {
+            guard isOnlineSynced else { return }
             await bridge.loadSessionModel(hostId: hostId, sessionId: sessionId, includeCatalog: false)
         }
         .padding(.horizontal, 16)
