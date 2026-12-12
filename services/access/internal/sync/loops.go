@@ -169,33 +169,42 @@ func (c *Client) pushLoop(ctx context.Context) {
 				break
 			}
 			claimed = true
-			events, requests, overflow := partitionOutbox(items, maxRequestsPerEnvelope)
-			if len(overflow) > 0 {
-				// Keep the rest durable for the next iteration instead of
-				// building an envelope the account service must reject.
-				c.releaseOutbox(overflow)
-			}
-			request, err := c.buildRequest(ctx, true, nil, events, requests)
-			if err != nil {
-				c.releaseOutbox(items)
-				c.logger.Warn("node sync push build failed", "error", err.Error())
-				break
-			}
-			response, err := c.post(ctx, request, c.config.PushTimeout)
-			if err != nil {
-				c.releaseOutbox(items)
-				c.restoreQueryResults(request.GetQueryResults())
-				if ctx.Err() != nil {
-					return
+			remaining := items
+			pushFailed := false
+			for len(remaining) > 0 && ctx.Err() == nil {
+				events, requests, overflow := partitionOutbox(remaining, maxRequestsPerEnvelope)
+				sent := make([]store.NodeSyncOutboxItem, 0, len(events)+len(requests))
+				sent = append(sent, events...)
+				sent = append(sent, requests...)
+				request, err := c.buildRequest(ctx, true, nil, events, requests)
+				if err != nil {
+					c.releaseOutbox(remaining)
+					c.logger.Warn("node sync push build failed", "error", err.Error())
+					pushFailed = true
+					break
 				}
-				c.logger.Warn("node sync push failed", "error", err.Error())
+				response, err := c.post(ctx, request, c.config.PushTimeout)
+				if err != nil {
+					c.releaseOutbox(remaining)
+					c.restoreQueryResults(request.GetQueryResults())
+					if ctx.Err() != nil {
+						return
+					}
+					c.logger.Warn("node sync push failed", "error", err.Error())
+					pushFailed = true
+					break
+				}
+				if err := c.store.MarkNodeSyncOutboxDelivered(ctx, outboxIDs(sent), c.clock()); err != nil {
+					c.logger.Warn("node sync outbox update failed", "error", err.Error())
+				}
+				c.handleResponse(ctx, response, true)
+				remaining = overflow
+			}
+			if len(remaining) > 0 && !pushFailed {
+				c.releaseOutbox(remaining)
 				break
 			}
-			if err := c.store.MarkNodeSyncOutboxDelivered(ctx, outboxIDs(items), c.clock()); err != nil {
-				c.logger.Warn("node sync outbox update failed", "error", err.Error())
-			}
-			c.handleResponse(ctx, response, true)
-			if len(items) < maxBatch {
+			if pushFailed || len(items) < maxBatch {
 				break
 			}
 		}

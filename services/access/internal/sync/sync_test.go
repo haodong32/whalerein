@@ -454,6 +454,47 @@ func TestPushCarriesRequestsWithoutDrainingCommands(t *testing.T) {
 	}
 }
 
+func TestRedeliveredAppliedCommandPreservesReceipt(t *testing.T) {
+	db := newTestStore(t)
+	cloud := newFakeCloud(t, nil)
+	client := newTestClient(t, db, cloud, nil)
+	wantReceipt := blockPayload(t, "ws-receipt")
+	calls := 0
+	if err := client.RegisterCommand("workspace_block", HandlerFunc(func(context.Context, Command) (Receipt, error) {
+		calls++
+		return Receipt{Payload: wantReceipt}, nil
+	})); err != nil {
+		t.Fatal(err)
+	}
+	cmd := &whalereinv1.NodeSyncCommand{
+		ItemId: "cmd-redeliver-1", Kind: "workspace_block", ResourceId: "ws-receipt",
+		Revision: 5, Payload: blockPayload(t, "ws-receipt"),
+	}
+	ctx := context.Background()
+	if err := client.acceptCommand(ctx, cmd); err != nil {
+		t.Fatalf("first acceptCommand: %v", err)
+	}
+	if err := client.acceptCommand(ctx, cmd); err != nil {
+		t.Fatalf("redelivered acceptCommand: %v", err)
+	}
+	if calls != 1 {
+		t.Fatalf("handler calls = %d, want 1", calls)
+	}
+	acks, err := db.NodeSyncPendingAcks(ctx, 10)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(acks) != 1 {
+		t.Fatalf("acks = %+v", acks)
+	}
+	if acks[0].State != store.NodeSyncCommandApplied {
+		t.Fatalf("state = %q, want %q", acks[0].State, store.NodeSyncCommandApplied)
+	}
+	if len(acks[0].Receipt) == 0 {
+		t.Fatalf("saved receipt was wiped on redelivery: %+v", acks[0])
+	}
+}
+
 func TestRestartReplaysPersistedEvent(t *testing.T) {
 	cloud := newFakeCloud(t, nil)
 	db := newTestStore(t)

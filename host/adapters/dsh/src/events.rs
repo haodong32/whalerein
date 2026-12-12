@@ -175,8 +175,10 @@ pub(crate) fn project_one(event: &WireSessionEvent) -> Option<HistoryMessage> {
         "assistant/message" => {
             let message = data.get("message")?;
             let id = message.get("id")?.as_str()?.to_string();
-            let text = content_text(message.get("content")?);
-            if text.trim().is_empty() && data.get("interrupted").is_none() {
+            let content = message.get("content")?;
+            let text = content_text(content);
+            let blocks = content_blocks(content);
+            if text.trim().is_empty() && blocks.is_empty() && data.get("interrupted").is_none() {
                 return None;
             }
             Some(HistoryMessage {
@@ -184,7 +186,7 @@ pub(crate) fn project_one(event: &WireSessionEvent) -> Option<HistoryMessage> {
                 authored_at_unix_ms: event.created_at_unix_ms.max(0),
                 message_id: id,
                 role: "assistant".into(),
-                blocks: content_blocks(message.get("content")?),
+                blocks,
                 text,
             })
         }
@@ -1302,5 +1304,56 @@ mod projection_tests {
                     && attachment.name.is_empty()
                     && attachment.size == 9
         ));
+    }
+
+    #[test]
+    fn assistant_message_without_text_preserves_non_text_blocks() {
+        let reasoning_only = message_from_event(&event(
+            "assistant/message",
+            serde_json::json!({
+                "message": {
+                    "id": "m-reason",
+                    "content": [
+                        {"type": "thinking", "thinking": "checking state"}
+                    ]
+                }
+            }),
+        ))
+        .expect("reasoning-only assistant message must not be dropped");
+        assert!(!reasoning_only.blocks.is_empty());
+
+        let tool_only = message_from_event(&event(
+            "assistant/message",
+            serde_json::json!({
+                "message": {
+                    "id": "m-tool",
+                    "content": [
+                        {"type": "tool_use", "id": "call-1", "name": "read_file", "input": {}}
+                    ]
+                }
+            }),
+        ))
+        .expect("tool-call-only assistant message must not be dropped");
+        assert!(!tool_only.blocks.is_empty());
+
+        let attachment_only = message_from_event(&event(
+            "assistant/message",
+            serde_json::json!({
+                "message": {
+                    "id": "m-img",
+                    "content": [
+                        {
+                            "type": "image",
+                            "attachment": {
+                                "mediaType": "image/png",
+                                "bytes": 12
+                            }
+                        }
+                    ]
+                }
+            }),
+        ))
+        .expect("attachment-only assistant message must not be dropped");
+        assert!(!attachment_only.blocks.is_empty());
     }
 }

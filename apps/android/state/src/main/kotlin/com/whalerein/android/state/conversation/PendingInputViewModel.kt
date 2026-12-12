@@ -98,6 +98,7 @@ class PendingInputViewModel(
      * list drops the item once.
      */
     private val locallyResolvedItemIds = mutableSetOf<String>()
+    private var cancelledAnswerId: String? = null
 
     fun open(session: SessionRef) {
         if (loadedSession == session) {
@@ -105,6 +106,7 @@ class PendingInputViewModel(
         }
         loadedSession = session
         locallyResolvedItemIds.clear()
+        cancelledAnswerId = null
         setState(PendingInputUiState(session = session))
         refresh()
     }
@@ -306,7 +308,7 @@ class PendingInputViewModel(
             } catch (throwable: Throwable) {
                 PendingActionOutcome.Failed(unexpectedFailure())
             }
-            if (loadedSession != session) {
+            if (loadedSession != session || cancelledAnswerId == answerRef.answerId) {
                 return@launch
             }
             applyAction(PendingAction.Answer, item.itemId, outcome)
@@ -321,7 +323,6 @@ class PendingInputViewModel(
         }
         val session = loadedSession ?: return
         val answerRef = AnswerRef(answerId)
-        edit { copy(answerInFlight = false) }
         scope.launch {
             val outcome = try {
                 port.cancelAnswer(session, answerRef)
@@ -332,6 +333,9 @@ class PendingInputViewModel(
             }
             if (loadedSession != session) {
                 return@launch
+            }
+            if (outcome is PendingActionOutcome.Applied) {
+                cancelledAnswerId = answerId
             }
             applyAction(PendingAction.CancelAnswer, null, outcome)
         }
@@ -461,7 +465,7 @@ class PendingInputViewModel(
                 edit {
                     copy(
                         action = PendingActionUiState.Failed(outcome.failure),
-                        answerInFlight = false,
+                        answerInFlight = if (action == PendingAction.CancelAnswer) answerInFlight else false,
                     )
                 }
             }

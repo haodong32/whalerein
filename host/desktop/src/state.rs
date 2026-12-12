@@ -18,13 +18,20 @@ pub struct Discovered {
     pub source: whalerein_hub::DiscoveredSource,
 }
 
+/// Active Standalone pairing state shown by the tray UI.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct PendingPairing {
+    pub(crate) expires_at_unix_ms: i64,
+    pub(crate) local_invitation_id: Option<String>,
+}
+
 /// Shared tray state. The Hub is absent only when startup failed; the error is
 /// kept so the UI can explain the failure instead of crashing.
 pub struct AppState {
     runtime: Mutex<Option<Arc<Runtime>>>,
     startup_error: Mutex<Option<String>>,
     pub(crate) discovery: Mutex<Vec<Discovered>>,
-    pub(crate) pairing_expiry: Mutex<Option<i64>>,
+    pub(crate) pending_pairing: Mutex<Option<PendingPairing>>,
     service: Mutex<ServiceRuntime>,
     service_ops: tokio::sync::Mutex<()>,
     cloud_wake: tokio::sync::Notify,
@@ -58,7 +65,7 @@ impl AppState {
             runtime: Mutex::new(None),
             startup_error: Mutex::new(None),
             discovery: Mutex::new(Vec::new()),
-            pairing_expiry: Mutex::new(None),
+            pending_pairing: Mutex::new(None),
             service: Mutex::new(ServiceRuntime::default()),
             service_ops: tokio::sync::Mutex::new(()),
             cloud_wake: tokio::sync::Notify::new(),
@@ -134,6 +141,14 @@ impl AppState {
         self.sign_in
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    pub fn is_standalone_mode(&self) -> bool {
+        self.service_settings().mode == "standalone"
+            && self
+                .hub()
+                .ok()
+                .is_some_and(|hub| hub.service_status().mode == Some(ServiceMode::Standalone))
     }
 
     pub fn service_settings(&self) -> service::ServiceSettings {
@@ -620,15 +635,15 @@ pub fn initialize<R: tauri::Runtime>(app: &AppHandle<R>) -> Result<(), Box<dyn s
         installation_id,
         config,
     };
-    let (mut account, mut view) = load_account(&selected);
+    let (account, view) = if selected.config.mode == Mode::Cloud {
+        load_account(&selected)
+    } else {
+        (None, SignInView::default())
+    };
     if initial {
         // Persist the fresh Cloud selection before opening its local-only
         // authority so a later startup keeps the same mode.
         service::save_config(&selected.data_dir, &selected.config)?;
-    }
-    if selected.config.mode == Mode::Standalone {
-        account = None;
-        view = SignInView::default();
     }
     hub.set_authority(
         AuthorityId::standalone(&selected.installation_id)?,

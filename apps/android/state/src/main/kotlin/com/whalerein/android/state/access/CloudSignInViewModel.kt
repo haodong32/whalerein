@@ -183,6 +183,18 @@ class CloudSignInViewModel(
                 rejectCallback("callback_replayed", "This sign-in callback was already used.")
                 return@launch
             }
+            if (state.value.phase == CloudSignInPhase.Completing ||
+                state.value.phase == CloudSignInPhase.Recovering
+            ) {
+                diagnostics.accessEvent(
+                    level = DiagnosticLevel.Info,
+                    event = "login_callback_already_completing",
+                    stage = AccessStage.Login,
+                    code = "callback_in_flight",
+                    instanceId = instance,
+                )
+                return@launch
+            }
             val attempt = state.value.attempt
             if (attempt == null) {
                 rejectCallback("callback_no_attempt", "There is no pending sign-in.")

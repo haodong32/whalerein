@@ -794,11 +794,9 @@ async fn enable_source(state: &AppState, id: &str) -> Result<Vec<SourceView>, Co
     let mut candidate = cached_source(state, id);
     let catalog = hub.owner_catalog()?;
     if candidate.is_none() {
-        candidate = hub
-            .discover()
-            .await?
-            .into_iter()
-            .find(|source| hub.agent_for_source(source).as_deref() == Some(id));
+        candidate = hub.discover().await?.into_iter().find(|source| {
+            hub.agent_for_source(source).as_deref() == Some(id) || source_owner_id(source) == id
+        });
     }
     if let Some(source) = candidate.as_ref() {
         if let Some(ext) = products.get(&source.product_key) {
@@ -931,12 +929,13 @@ async fn begin_pairing<R: tauri::Runtime>(
 ) -> Result<PairingView, CommandError> {
     let hub = state.hub()?;
     let status = hub.service_status();
-    if status.mode != Some(whalerein_hub::ServiceMode::Standalone) {
+    if !state.is_standalone_mode() {
         return Err("Standalone pairing requires Standalone mode".into());
     }
     if let Some((access_url, host_id)) = access {
-        state.runtime()?.router()?;
-        let host_id = host_id
+        let runtime = state.runtime()?;
+        runtime.router()?;
+        let host_id = crate::runtime::resolve_host_id(host_id, &runtime.installation_id())
             .ok_or_else(|| "WHALEREIN_HUB_HOST_ID is required for Access pairing".to_string())?;
         let identity = state
             .identity()
@@ -948,12 +947,13 @@ async fn begin_pairing<R: tauri::Runtime>(
                 code: "unavailable",
                 message: "Access could not create the pairing invitation.".into(),
             })?;
-        let mut pending = state
-            .pairing_expiry
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        *pending = Some(invitation.expires_at_unix_ms);
-        drop(pending);
+        replace_pending_pairing(
+            &state,
+            Some(crate::state::PendingPairing {
+                expires_at_unix_ms: invitation.expires_at_unix_ms,
+                local_invitation_id: None,
+            }),
+        );
         notify_changed(&app);
         return Ok(PairingView {
             invitation: invitation.pairing_uri,
@@ -977,15 +977,30 @@ async fn begin_pairing<R: tauri::Runtime>(
         fingerprint,
         expires_at_unix_ms: Some(invitation.expires_at_unix_ms),
     };
-    {
-        let mut pending = state
-            .pairing_expiry
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        *pending = Some(invitation.expires_at_unix_ms);
-    }
+    replace_pending_pairing(
+        &state,
+        Some(crate::state::PendingPairing {
+            expires_at_unix_ms: invitation.expires_at_unix_ms,
+            local_invitation_id: Some(invitation.invitation_id),
+        }),
+    );
     notify_changed(&app);
     Ok(view)
+}
+
+fn replace_pending_pairing(state: &AppState, next: Option<crate::state::PendingPairing>) {
+    let previous = {
+        let mut pending = state
+            .pending_pairing
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        std::mem::replace(&mut *pending, next)
+    };
+    if let Some(invitation_id) = previous.and_then(|pending| pending.local_invitation_id) {
+        if let Ok(hub) = state.hub() {
+            let _ = hub.cancel_pairing_invitation(&invitation_id);
+        }
+    }
 }
 
 #[tauri::command]
@@ -993,12 +1008,7 @@ pub fn cancel_standalone_pairing<R: tauri::Runtime>(
     app: tauri::AppHandle<R>,
     state: State<'_, AppState>,
 ) -> Result<(), CommandError> {
-    let mut pending = state
-        .pairing_expiry
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
-    *pending = None;
-    drop(pending);
+    replace_pending_pairing(&state, None);
     notify_changed(&app);
     Ok(())
 }
@@ -1006,16 +1016,16 @@ pub fn cancel_standalone_pairing<R: tauri::Runtime>(
 #[tauri::command]
 pub fn pairing_status(state: State<'_, AppState>) -> PairingStatus {
     let pending = state
-        .pairing_expiry
+        .pending_pairing
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
-    match pending.as_ref() {
+    match pending.as_ref().map(|entry| entry.expires_at_unix_ms) {
         None => PairingStatus {
             state: "idle".to_string(),
             detail: None,
         },
         Some(expires_at) => {
-            if *expires_at <= whalerein_hub::util::now_unix_ms() {
+            if expires_at <= whalerein_hub::util::now_unix_ms() {
                 PairingStatus {
                     state: "expired".to_string(),
                     detail: Some("The invitation expired; create a new one.".to_string()),
@@ -1880,7 +1890,7 @@ mod command_tests {
     }
 
     #[tokio::test]
-    async fn access_pairing_requires_a_host_id_and_reports_rejection() {
+    async fn access_pairing_falls_back_to_installation_id_and_reports_rejection() {
         let (app, _runtime) = crate::test_support::standalone_app().await;
         let state = app.state();
         state
@@ -1889,24 +1899,30 @@ mod command_tests {
             .reconfigure(crate::test_support::INSTALLATION, None, Some("127.0.0.1:1"))
             .await
             .unwrap();
-        let error = super::begin_pairing(
+        // When WHALEREIN_HUB_HOST_ID is absent or whitespace-only, Access
+        // pairing falls back to the runtime installation id (matching MQTT
+        // transport host-id resolution) instead of failing with a missing-id
+        // error.
+        let (origin, server) = access_server(
+            "200 OK",
+            r#"{"token":"fallback","hostId":"test-installation","pairingUri":"whalerein://pair?v=1&access=http%3A%2F%2F127.0.0.1&token=fallback","expiresAtUnixMs":4102444800000}"#,
+        )
+        .await;
+        let view = super::begin_pairing(
             app.handle(),
             state.clone(),
-            Some(("http://127.0.0.1:1".into(), None)),
+            Some((origin, Some("   ".into()))),
         )
         .await
-        .map(|_| ())
-        .expect_err("missing host id");
-        assert_eq!(
-            error.message,
-            "WHALEREIN_HUB_HOST_ID is required for Access pairing"
-        );
+        .expect("fallback to installation id");
+        assert!(view.invitation.contains("token=fallback"));
+        server.await.unwrap();
 
         let (origin, server) = access_server("500 Internal Server Error", "{}").await;
         let error = super::begin_pairing(
             app.handle(),
             state,
-            Some((origin, Some("access-host".into()))),
+            Some((origin, Some("  access-host  ".into()))),
         )
         .await
         .map(|_| ())
@@ -1933,13 +1949,40 @@ mod command_tests {
         assert!(view.expires_at_unix_ms.unwrap() > whalerein_hub::util::now_unix_ms());
         assert_eq!(super::pairing_status(state.clone()).state, "waiting");
 
+        let query = view
+            .invitation
+            .strip_prefix("whalerein://pair?")
+            .expect("pair query");
+        let (inv_part, secret_part) = query.split_once("&secret=").expect("secret param");
+        let invitation_id = inv_part
+            .strip_prefix("invitation=")
+            .expect("invitation param");
+
         super::cancel_standalone_pairing(app.handle(), state.clone()).unwrap();
         assert_eq!(super::pairing_status(state.clone()).state, "idle");
 
+        // Cancelling Standalone pairing must revoke the issued local
+        // invitation so it can no longer be redeemed.
+        let hub = state.hub().unwrap();
+        let redeemed = hub.redeem_pairing_invitation(
+            invitation_id,
+            secret_part,
+            &whalerein_hub::DeviceId::parse("phone-1").unwrap(),
+            whalerein_hub::PublicKeyRef::from_public_key(b"pk-1"),
+        );
+        assert!(
+            matches!(redeemed, Err(whalerein_hub::HubError::InvitationInvalid)),
+            "expected cancelled invitation to be rejected, got {redeemed:?}"
+        );
+
         *state
-            .pairing_expiry
+            .pending_pairing
             .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(1);
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) =
+            Some(crate::state::PendingPairing {
+                expires_at_unix_ms: 1,
+                local_invitation_id: None,
+            });
         let expired = super::pairing_status(state.clone());
         assert_eq!(expired.state, "expired");
         assert_eq!(
@@ -2710,5 +2753,32 @@ mod command_tests {
             .map(|_| ())
             .expect_err("no standalone authority");
         assert_eq!(error.message, "Standalone pairing requires Standalone mode");
+    }
+
+    #[tokio::test]
+    async fn signed_out_cloud_hub_with_local_standalone_authority_rejects_standalone_pairing() {
+        let (app, _runtime) = crate::test_support::standalone_app().await;
+        app.configure(Mode::Cloud, None);
+        let state = app.state();
+        let error = super::begin_standalone_pairing(app.handle(), state)
+            .await
+            .map(|_| ())
+            .expect_err("signed-out Cloud Hub must not issue Standalone pairing invitations");
+        assert_eq!(error.message, "Standalone pairing requires Standalone mode");
+    }
+
+    #[tokio::test]
+    async fn enable_source_finds_unregistered_candidate_with_cold_discovery_cache() {
+        let (app, _runtime) = crate::test_support::standalone_app().await;
+        let state = app.state();
+        let hub = synthetic_hub(state.inner());
+        let source = hub.discover().await.unwrap().remove(0);
+        let owner_id = super::source_owner_id(&source);
+        // Discovery cache in state is intentionally cold (list_sources was not called).
+        let rows = super::enable_source(state.inner(), &owner_id)
+            .await
+            .expect("enable_source must discover unregistered candidate by source_owner_id");
+        assert_eq!(rows.len(), 1);
+        assert!(rows[0].remote_enabled);
     }
 }

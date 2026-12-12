@@ -3503,6 +3503,7 @@ impl HostRouter {
         pending.retain(|_, request| {
             request.device != device_id || request.connection_ref != connection_ref
         });
+        self.waits.cancel_connection(device_id, connection_ref);
         self.channel_registry.close_connection(
             device_id,
             connection_ref,
@@ -3545,6 +3546,7 @@ impl HostRouter {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .clear();
+        self.waits.cancel_all();
         self.channel_registry.reset();
     }
 
@@ -3902,12 +3904,13 @@ fn history_blocks(
 }
 
 fn fit_history_page(page: &mut whalerein_proto::HistoryPage, max_bytes: usize) -> bool {
-    if max_bytes == 0 || page.encoded_len() <= max_bytes {
-        return false;
-    }
     let Some(batch) = page.batch.as_mut() else {
         return false;
     };
+    if max_bytes == 0 || batch.encoded_len() <= max_bytes {
+        return false;
+    }
+    let mut truncated = false;
     while batch.encoded_len() > max_bytes {
         let Some(change) = batch.changes.last_mut() else {
             break;
@@ -3919,24 +3922,28 @@ fn fit_history_page(page: &mut whalerein_proto::HistoryPage, max_bytes: usize) -
         let message = change.message.as_mut().expect("checked above");
         if message.blocks.len() > 1 {
             message.blocks.pop();
+            truncated = true;
         } else if !message.blocks.is_empty() {
             message.blocks.clear();
+            truncated = true;
         } else {
             // Dropping this change would lose a committed message. The caller
             // must report the page as too large instead.
             return true;
         }
     }
-    if let Some(change) = batch.changes.last_mut() {
-        if let Some(message) = change.message.as_mut() {
-            message.blocks.push(whalerein_proto::ContentBlock {
-                block_id: "truncated".into(),
-                content: Some(whalerein_proto::content_block::Content::Text(
-                    whalerein_proto::TextContent {
-                        text: "Content truncated to the history page budget".into(),
-                    },
-                )),
-            });
+    if truncated {
+        if let Some(change) = batch.changes.last_mut() {
+            if let Some(message) = change.message.as_mut() {
+                message.blocks.push(whalerein_proto::ContentBlock {
+                    block_id: "truncated".into(),
+                    content: Some(whalerein_proto::content_block::Content::Text(
+                        whalerein_proto::TextContent {
+                            text: "Content truncated to the history page budget".into(),
+                        },
+                    )),
+                });
+            }
         }
     }
     // The marker itself must fit; without it the client cannot tell that the
@@ -4270,7 +4277,10 @@ async fn run_watch(
                             return;
                         }
                     }
-                    Some(crate::RoutedEvent::HistoryReset { reason, .. }) => {
+                    Some(
+                        crate::RoutedEvent::HistoryReset { reason, .. }
+                        | crate::RoutedEvent::Gap { reason, .. },
+                    ) => {
                         let update = whalerein_proto::SessionUpdate {
                             watch_id: watch_id.clone(),
                             session: Some(session.clone()),

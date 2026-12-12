@@ -216,6 +216,7 @@ class ConversationStateModel(
     override fun detach() {
         if (!attached) return
         attached = false
+        clearLivePreview()
         scoped?.let(::syncWatch)
     }
 
@@ -683,7 +684,29 @@ class ConversationStateModel(
         steerable = item.actions.contains(QueueItemAction.PROMOTE),
     )
 
+    @Synchronized
+    private fun clearLivePreview() {
+        live.reset()
+        refreshPreview()
+    }
+
+    @Synchronized
     private fun applyDelta(delta: LiveDelta) {
+        val session = when (delta) {
+            is LiveDelta.TextDelta -> delta.session
+            is LiveDelta.ReasoningDelta -> delta.session
+            is LiveDelta.ToolDelta -> delta.session
+            is LiveDelta.BlockFinished -> delta.session
+            is LiveDelta.AttemptEnded -> delta.session
+            is LiveDelta.MessageCommitted -> delta.session
+            else -> null
+        }
+        val active = scoped ?: return
+        if (session != null &&
+            (session.hostId != active.host.hostId.value || session.sessionId != active.sessionId.value)
+        ) {
+            return
+        }
         when (delta) {
             is LiveDelta.TextDelta -> {
                 live.text(delta.attemptId, delta.blockId, delta.chunk, delta.replace)

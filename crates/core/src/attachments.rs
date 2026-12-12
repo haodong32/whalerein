@@ -404,6 +404,9 @@ impl Downloads {
     ) -> CoreResult<DownloadSlot> {
         let max_concurrent = max_concurrent.max(1);
         loop {
+            let notified = self.notify.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
             {
                 let mut state = self.state.lock().expect("download mutex");
                 if state.active < max_concurrent {
@@ -416,7 +419,7 @@ impl Downloads {
             }
             tokio::select! {
                 _ = cancellation.cancelled() => return Err(CoreError::Cancelled),
-                _ = self.notify.notified() => {}
+                _ = notified => {}
             }
         }
     }
@@ -444,7 +447,7 @@ impl DownloadSlot {
             ));
         }
         state.reserved += bytes;
-        self.reserved = bytes;
+        self.reserved = self.reserved.saturating_add(bytes);
         Ok(())
     }
 }
@@ -456,7 +459,7 @@ impl Drop for DownloadSlot {
             state.active = state.active.saturating_sub(1);
             state.reserved = state.reserved.saturating_sub(self.reserved);
         }
-        self.manager.notify.notify_one();
+        self.manager.notify.notify_waiters();
     }
 }
 

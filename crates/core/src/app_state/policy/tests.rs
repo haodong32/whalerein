@@ -407,3 +407,23 @@ fn delivery_modes_follow_capabilities_and_run_state() {
     assert_eq!(delivery_modes(false, false, true, false), vec!["steer"]);
     assert!(delivery_modes(false, false, false, false).is_empty());
 }
+
+#[test]
+fn picker_marks_default_choice_using_model_default_effort_when_effort_omitted() {
+    let mut catalog = catalog();
+    catalog.default_selection = Some(ModelChoice {
+        provider: "openai".into(),
+        model: "gpt".into(),
+        effort: None,
+    });
+    let view = picker_view(&catalog, None, false);
+    let default_rows: Vec<_> = view
+        .choices
+        .iter()
+        .filter(|choice| choice.is_default)
+        .collect();
+    assert_eq!(default_rows.len(), 1);
+    assert_eq!(default_rows[0].provider, "openai");
+    assert_eq!(default_rows[0].model, "gpt");
+    assert_eq!(default_rows[0].effort.as_deref(), Some("high"));
+}

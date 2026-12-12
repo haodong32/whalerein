@@ -414,6 +414,15 @@ impl Store {
         )?;
         Ok(changed > 0)
     }
+
+    pub fn cancel_invitation(&self, authority: &str, invitation_id: &str) -> StoreResult<bool> {
+        let changed = self.lock().execute(
+            "DELETE FROM invitations
+             WHERE authority = ?1 AND invitation_id = ?2 AND redeemed_at IS NULL",
+            params![authority, invitation_id],
+        )?;
+        Ok(changed > 0)
+    }
 }
 
 fn grant_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<GrantRow> {

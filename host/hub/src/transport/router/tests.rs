@@ -5703,6 +5703,71 @@ fn history_byte_fit_handles_missing_batches_and_multiple_blocks() {
     );
 }
 
+#[test]
+fn fit_history_page_measures_full_page_and_respects_page_budget() {
+    let mut page = whalerein_proto::HistoryPage {
+        session: Some(whalerein_proto::SessionKey {
+            host_id: "host-local-1234567890".into(),
+            session_id: "session-1234567890abcdef".into(),
+        }),
+        cut_cursor: "seq:999999999999999999999999999999".into(),
+        continuation: "cursor:999999999999999999999999999999".into(),
+        projection_id: "projection-v1".into(),
+        batch: Some(whalerein_proto::HistoryBatch {
+            from_cursor: "a".into(),
+            to_cursor: "b".into(),
+            batch_id: "batch".into(),
+            projection_id: "view".into(),
+            changes: vec![whalerein_proto::MessageUpsert {
+                message: Some(whalerein_proto::ConversationMessage {
+                    message_id: "m".into(),
+                    role: whalerein_proto::MessageRole::Assistant as i32,
+                    blocks: vec![
+                        whalerein_proto::ContentBlock {
+                            block_id: "one".into(),
+                            content: Some(whalerein_proto::content_block::Content::Text(
+                                whalerein_proto::TextContent {
+                                    text: "x".repeat(40),
+                                },
+                            )),
+                        },
+                        whalerein_proto::ContentBlock {
+                            block_id: "two".into(),
+                            content: Some(whalerein_proto::content_block::Content::Text(
+                                whalerein_proto::TextContent {
+                                    text: "y".repeat(40),
+                                },
+                            )),
+                        },
+                    ],
+                    ..Default::default()
+                }),
+                origin: None,
+            }],
+        }),
+        ..Default::default()
+    };
+    let batch_len = page.batch.as_ref().unwrap().encoded_len();
+    let full_len = page.encoded_len();
+    assert!(batch_len < full_len);
+    // Pick a budget strictly between batch.encoded_len() and page.encoded_len().
+    // Because the batch itself fits within max_bytes, fit_history_page must not
+    // append a false truncation marker onto the untruncated message.
+    let max_bytes = batch_len + (full_len - batch_len) / 2;
+    let too_large = super::fit_history_page(&mut page, max_bytes);
+    assert!(!too_large);
+    let blocks = &page.batch.as_ref().unwrap().changes[0]
+        .message
+        .as_ref()
+        .unwrap()
+        .blocks;
+    assert!(
+        blocks.iter().all(|b| b.block_id != "truncated"),
+        "fit_history_page must not append a false truncation marker when batch fits"
+    );
+    assert_eq!(blocks.len(), 2);
+}
+
 #[tokio::test]
 async fn runtime_snapshot_reads_installed_diagnostics_metrics_and_channels() {
     use crate::observe::metrics::HubMetrics;
@@ -7053,6 +7118,91 @@ async fn remote_wait_routes_read_state_and_each_native_outcome() {
             assert_eq!(result.unwrap_err().0, ErrorCode::ChannelReplaced);
         }
     }
+}
+
+#[tokio::test]
+async fn close_device_connection_and_reset_connection_cancel_active_waits() {
+    let (hub, router, mut device) = fixture().await;
+    let adapter = std::sync::Arc::new(crate::synthetic::SyntheticAdapter::new(vec![
+        crate::synthetic::SyntheticInstanceSpec::new(
+            "reg-wait-cancel",
+            "Wait Cancel",
+            "fp-wait-cancel",
+            crate::StoreKind::Isolated,
+        )
+        .with_session(crate::synthetic::session(
+            "native-wait-cancel",
+            "Wait Cancel",
+            true,
+            true,
+            None,
+        ))
+        .with_wait_state(crate::WaitState {
+            active: true,
+            running: true,
+            queue_available: true,
+            pending_input: Vec::new(),
+        }),
+    ]));
+    let candidate = adapter.candidate("reg-wait-cancel").unwrap();
+    hub.register_adapter(adapter).unwrap();
+    let instance = hub.attach_candidate("synthetic", &candidate).await.unwrap();
+    hub.set_checked(&instance.public_id, true).unwrap();
+    hub.refresh_inventory(&instance.public_id).await.unwrap();
+    establish(&router, &mut device).await;
+    let session = only_session(&router, &mut device).await;
+    let device_id = DeviceId::parse(PHONE).unwrap();
+
+    // 1. close_device_connection must cancel active waits for that (device, connection_ref) immediately.
+    let wait = whalerein_proto::WaitSession {
+        session_id: session.clone(),
+        wait_id: "wait-close-conn".into(),
+        timeout_ms: 10_000,
+    };
+    let request = HostRequest {
+        channel_id: device.channel_id.clone(),
+        device_id: device.id.clone(),
+        connection_ref: "conn-1".into(),
+        expires_at_unix_ms: crate::util::now_unix_ms() + 10_000,
+        ..Default::default()
+    };
+    let close_task = async {
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        router.close_device_connection(&device.id, "conn-1");
+    };
+    let (result, ()) = tokio::time::timeout(Duration::from_millis(500), async {
+        tokio::join!(router.wait_session(&request, &device_id, wait), close_task)
+    })
+    .await
+    .expect("close_device_connection must cancel active wait immediately");
+    assert!(result.is_err());
+
+    // 2. reset_connection (fence_connection) must cancel all active waits immediately.
+    let wait2 = whalerein_proto::WaitSession {
+        session_id: session,
+        wait_id: "wait-reset-conn".into(),
+        timeout_ms: 10_000,
+    };
+    let request2 = HostRequest {
+        channel_id: device.channel_id.clone(),
+        device_id: device.id.clone(),
+        connection_ref: "conn-2".into(),
+        expires_at_unix_ms: crate::util::now_unix_ms() + 10_000,
+        ..Default::default()
+    };
+    let reset_task = async {
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        router.reset_connection();
+    };
+    let (result2, ()) = tokio::time::timeout(Duration::from_millis(500), async {
+        tokio::join!(
+            router.wait_session(&request2, &device_id, wait2),
+            reset_task
+        )
+    })
+    .await
+    .expect("reset_connection must cancel active wait immediately");
+    assert_eq!(result2.unwrap_err().0, ErrorCode::ChannelReplaced);
 }
 
 #[tokio::test]

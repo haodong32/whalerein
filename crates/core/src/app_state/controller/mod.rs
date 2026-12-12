@@ -157,13 +157,33 @@ impl Shared {
         self.publish(snapshots, Vec::new());
     }
 
-    fn apply_event(&self, event: SessionEvent) {
+    pub(super) fn update_conversation(
+        &self,
+        generation: u64,
+        session: &SessionRef,
+        change: impl FnOnce(&mut crate::app_state::stores::conversation::ConversationStore),
+    ) -> bool {
+        let (applied, snapshots) = self.mutate(|state| {
+            if state.conversation.is_current(generation, session) {
+                change(&mut state.conversation);
+                true
+            } else {
+                false
+            }
+        });
+        if applied {
+            self.publish(snapshots, Vec::new());
+        }
+        applied
+    }
+
+    fn apply_event(&self, generation: u64, event: SessionEvent) {
         let session = SessionRef::new(
             event.session.host_id.clone(),
             event.session.session_id.clone(),
         );
         let (deltas, snapshots) = self.mutate(|state| {
-            if state.conversation.session() == Some(&session) {
+            if state.conversation.is_current(generation, &session) {
                 state.conversation.apply_event(&event)
             } else {
                 Vec::new()
@@ -172,9 +192,9 @@ impl Shared {
         self.publish(snapshots, deltas);
     }
 
-    fn end_watch(&self, session: &SessionRef) {
+    fn end_watch(&self, generation: u64, session: &SessionRef) {
         let (changed, snapshots) = self.mutate(|state| {
-            if state.conversation.session() == Some(session) {
+            if state.conversation.is_current(generation, session) {
                 state.conversation.watch_ended();
                 true
             } else {
@@ -387,16 +407,16 @@ impl AppController {
         if timeout_ms == 0 {
             return Err(AppError::new(ErrorCode::InvalidInput));
         }
-        let session = self.session()?;
+        let (session, generation) = self.session_scope()?;
         self.cancel_wait();
         self.shared
-            .update(|state| state.conversation.begin_wait(None));
+            .update_conversation(generation, &session, |conv| conv.begin_wait(None));
         let shared = Arc::clone(&self.shared);
         let key = session.key();
         let task = tokio::spawn(async move {
             let result = shared.backend.wait_for_quiescence(&key, timeout_ms).await;
             let phase = wait_phase(result);
-            shared.update(|state| state.conversation.finish_wait(phase));
+            shared.update_conversation(generation, &session, |conv| conv.finish_wait(phase));
         });
         *self.shared.wait_task.lock().expect("wait task") = Some(task);
         Ok(())
@@ -418,11 +438,16 @@ impl AppController {
     }
 
     fn session(&self) -> AppResult<SessionRef> {
+        self.session_scope().map(|(session, _)| session)
+    }
+
+    fn session_scope(&self) -> AppResult<(SessionRef, u64)> {
         let state = self.shared.state.lock().expect("app state");
         state
             .conversation
             .session()
             .cloned()
+            .map(|session| (session, state.conversation.generation()))
             .ok_or_else(|| AppError::new(ErrorCode::NotOpen))
     }
 
@@ -711,7 +736,7 @@ impl Shared {
             state.attachments.get(attachment_ref).cloned()
         });
         if let Some(transfer) = transfer {
-            self.attachment_changed.notify_one();
+            self.attachment_changed.notify_waiters();
             self.publish(
                 snapshots,
                 vec![LiveDelta::TransferProgress {
@@ -767,7 +792,7 @@ impl Shared {
             }
         });
         if let Some(transfer) = state_after {
-            self.attachment_changed.notify_one();
+            self.attachment_changed.notify_waiters();
             self.publish(
                 snapshots,
                 vec![LiveDelta::TransferProgress {

@@ -42,7 +42,7 @@ func TestSessionObservationAC29RenewIsAnExactConditionalUpdate(t *testing.T) {
 						t.Fatalf("renewal SQL lost %q: %s", fragment, sql)
 					}
 				}
-				if len(args) != 4 || args[0] != "r1" || args[1] != "d1" || args[2] != 10*time.Second || args[3] != "" {
+				if len(args) != 5 || args[0] != "r1" || args[1] != "d1" || args[2] != 10*time.Second || args[3] != "" || args[4] != "" {
 					t.Fatalf("renewal args = %#v", args)
 				}
 				return updateTag(tc.rows), tc.execErr
@@ -55,6 +55,23 @@ func TestSessionObservationAC29RenewIsAnExactConditionalUpdate(t *testing.T) {
 				t.Fatalf("renewal error = %v", err)
 			}
 		})
+	}
+}
+
+func TestRenewClientLeaseChecksServingDeviceSessionAuthority(t *testing.T) {
+	ctx := WithDeviceSessionAuthority(WithRequestDeviceSession(context.Background(), "sess-1"), "auth-v2")
+	db := &fakeDB{t: t, execFn: func(_ context.Context, sql string, args ...any) (pgconn.CommandTag, error) {
+		if !strings.Contains(sql, "($5='' OR s.authority_revision=$5)") {
+			t.Fatalf("renewal SQL must check serving device session authority: %s", sql)
+		}
+		if len(args) != 5 || args[3] != "sess-1" || args[4] != "auth-v2" {
+			t.Fatalf("renewal args = %#v, want 5 args with session and authority revision", args)
+		}
+		return updateTag(1), nil
+	}}
+	renewed, err := newStore(db).RenewClientLease(ctx, "d1", "r1", 10*time.Second)
+	if err != nil || !renewed {
+		t.Fatalf("renewed=%v err=%v", renewed, err)
 	}
 }
 

@@ -213,6 +213,18 @@ struct Execution {
     show_reasoning: bool,
 }
 
+impl Execution {
+    /// Interactive prompts are allowed only when stdin is a terminal and
+    /// structured `--json` output was not requested.
+    fn is_interactive_with_tty(&self, stdin_is_terminal: bool) -> bool {
+        !self.json && stdin_is_terminal
+    }
+
+    fn is_interactive(&self) -> bool {
+        self.is_interactive_with_tty(std::io::stdin().is_terminal())
+    }
+}
+
 pub async fn run(
     cli: Cli,
     diagnostics: &CliDiagnosticSink,
@@ -440,19 +452,9 @@ where
     };
     let mut signal = std::pin::pin!(signal);
     let cancellation = Cancellation::new();
+    let resolved_connect_host = std::sync::Mutex::new(None::<String>);
     let result = if matches!(command, Command::Answer { .. }) {
-        dispatch(
-            &core,
-            &cli,
-            &command,
-            key,
-            deadline,
-            &cancellation,
-            output,
-            #[cfg(any(test, feature = "bench"))]
-            &cli_bench,
-        )
-        .await
+        run_answer(&core, &cli, &command, key, signal).await
     } else if matches!(command, Command::SessionDownload { .. }) {
         // A download owns a local cancellation token so Core drops its Host
         // transfer, releases reservations and removes staging before the
@@ -465,6 +467,7 @@ where
             key,
             deadline,
             &cancellation,
+            &resolved_connect_host,
             output,
             #[cfg(any(test, feature = "bench"))]
             &cli_bench,
@@ -482,6 +485,7 @@ where
                     Err(_) => Ok(finish_core_result(
                         &core,
                         &command,
+                        None,
                         Err(CoreError::Cancelled),
                     )),
                 }
@@ -498,6 +502,7 @@ where
             key,
             deadline,
             &cancellation,
+            &resolved_connect_host,
             output,
             #[cfg(any(test, feature = "bench"))]
             &cli_bench,
@@ -515,7 +520,13 @@ where
                 }
                 if matches!(command, Command::Connect { .. }) {
                     drop(work);
-                    if let Ok(Some((id, host))) = pending_pairing(&core, &command) {
+                    let resolved = resolved_connect_host
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .clone();
+                    if let Ok(Some((id, host))) =
+                        pending_pairing(&core, &command, resolved.as_deref())
+                    {
                         return uncertain_pairing(&core, &command, &id, &host);
                     }
                     return CliOutcome::local_failure(&command, "cancelled", "Host connection cancelled.", 2);
@@ -559,7 +570,11 @@ where
         }
         result => result,
     };
-    let mut outcome = finish_core_result(&core, &command, result);
+    let resolved = resolved_connect_host
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone();
+    let mut outcome = finish_core_result(&core, &command, resolved.as_deref(), result);
     if let Some(key) = key {
         outcome.set_session_target(&command, key);
     }
@@ -625,19 +640,23 @@ fn fork_directory_sentence(
     }
 }
 
-fn pending_pairing(core: &Core, command: &Command) -> Result<Option<(String, String)>, CoreError> {
+fn pending_pairing(
+    core: &Core,
+    command: &Command,
+    resolved_host: Option<&str>,
+) -> Result<Option<(String, String)>, CoreError> {
     match core.client_config().service {
         ClientService::WhaleReinCloud => {
-            let Command::Connect {
-                host: Some(target), ..
-            } = command
-            else {
+            let Command::Connect { host, .. } = command else {
+                return Ok(None);
+            };
+            let Some(target) = resolved_host.or(host.as_deref()) else {
                 return Ok(None);
             };
             Ok(core
                 .pending_cloud_pairings()?
                 .into_iter()
-                .find(|(_, host)| host == target))
+                .find(|(_, id)| id == target))
         }
         ClientService::Standalone => core.pending_standalone_pairing(),
     }
@@ -650,6 +669,7 @@ fn pending_commands(core: &Core) -> Vec<whalerein_core::api::PendingCommand> {
 fn finish_core_result(
     core: &Core,
     command: &Command,
+    resolved_host: Option<&str>,
     result: Result<CliOutcome, CoreError>,
 ) -> CliOutcome {
     match result {
@@ -665,7 +685,7 @@ fn finish_core_result(
                         | CoreError::PairingCommittedUnavailable
                 )
             {
-                if let Ok(Some((id, host))) = pending_pairing(core, command) {
+                if let Ok(Some((id, host))) = pending_pairing(core, command, resolved_host) {
                     return uncertain_pairing(core, command, &id, &host);
                 }
             }
@@ -719,6 +739,7 @@ async fn dispatch(
     key: Option<&SessionKey>,
     deadline: Option<tokio::time::Instant>,
     cancellation: &Cancellation,
+    resolved_connect_host: &std::sync::Mutex<Option<String>>,
     output: &mut (impl std::io::Write + Send),
     #[cfg(any(test, feature = "bench"))] cli_bench: &BenchContext,
 ) -> Result<CliOutcome, CoreError> {
@@ -780,6 +801,9 @@ async fn dispatch(
         Command::Connect { host, .. } => {
             if core.client_config().service == ClientService::WhaleReinCloud {
                 let selected = resolve_cloud_connect_host(core, host.as_deref()).await?;
+                *resolved_connect_host
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner()) = Some(selected.clone());
                 let outcome = core.connect_cloud(&selected).await?;
                 let data = json!({"host_id": selected, "connection": outcome});
                 finish_host_connect(core, command, cli, &selected, data, HOST_CONNECT_TIMEOUT).await
@@ -1045,11 +1069,16 @@ async fn dispatch(
                     let human = match &handle.lifecycle_receipt {
                         Some(receipt) if receipt.disposition == "READY_WITH_WARNING" => format!(
                             "Session {} is ready with a warning: {}.\nThe session was created; do not retry or delete it.\n",
-                            receipt.session_id,
-                            receipt.warning_code.as_deref().unwrap_or("workspace attach incomplete")
+                            sanitize_field(&receipt.session_id),
+                            sanitize_field(
+                                receipt
+                                    .warning_code
+                                    .as_deref()
+                                    .unwrap_or("workspace attach incomplete")
+                            )
                         ),
                         Some(receipt) if receipt.disposition == "READY" => {
-                            format!("Session {} is ready.\n", receipt.session_id)
+                            format!("Session {} is ready.\n", sanitize_field(&receipt.session_id))
                         }
                         _ => render_lifecycle_outcome(&handle)
                             .unwrap_or_else(|| render_command(&handle)),
@@ -1082,7 +1111,9 @@ async fn dispatch(
             for send in &sends {
                 human.push_str(&format!(
                     "{}  {}  {}\n",
-                    send.operation_id, send.target.host_id, send.target.session_id
+                    sanitize_field(&send.operation_id),
+                    sanitize_field(&send.target.host_id),
+                    sanitize_field(&send.target.session_id)
                 ));
             }
             for entry in &commands {
@@ -1092,14 +1123,18 @@ async fn dispatch(
                 {
                     human.push_str(&format!(
                         "{}  {}  {}\n",
-                        entry.request_id,
-                        entry.host_id,
+                        sanitize_field(&entry.request_id),
+                        sanitize_field(&entry.host_id),
                         entry.status.as_str()
                     ));
                 }
             }
             for (id, host) in &pairings {
-                human.push_str(&format!("{id}  {host}  pairing\n"));
+                human.push_str(&format!(
+                    "{}  {}  pairing\n",
+                    sanitize_field(id),
+                    sanitize_field(host)
+                ));
             }
             let pairing_history = if core.data_dir().is_dir() {
                 core.pairing_history()?
@@ -1421,122 +1456,8 @@ async fn dispatch(
                 Err(error) => Err(error),
             }
         }
-        Command::Answer {
-            batch,
-            epoch,
-            version,
-            digest,
-            phase,
-            input,
-            command_id,
-            ..
-        } => {
-            let expected = match (epoch.as_ref(), version, digest.as_deref(), phase.as_deref()) {
-                (Some(epoch), Some(version), Some(digest), Some(phase)) => {
-                    validate_requested_question_phase(phase)?;
-                    let digest = parse_digest(digest)
-                        .map_err(|error| CoreError::InvalidInput(error.message))?;
-                    Some((epoch, *version, digest, phase))
-                }
-                _ => None,
-            };
-            let key = resolved_key(key)?;
-            if input.is_none() && (cli.json || !std::io::stdin().is_terminal()) {
-                return Err(CoreError::InvalidInput(
-                    "Run in a terminal to answer interactively, or supply --input FILE.".into(),
-                ));
-            }
-            match core.read_question(key, batch).await {
-                Ok(current) => {
-                    validate_source_question_phase(&current.phase)?;
-                    if expected
-                        .as_ref()
-                        .is_some_and(|(epoch, version, digest, phase)| {
-                            &current.source_epoch != *epoch
-                                || current.version != *version
-                                || &current.digest != digest
-                                || current.phase != *phase
-                        })
-                    {
-                        return Err(CoreError::Conflict(
-                            "question changed; refresh before answering".into(),
-                        ));
-                    }
-                    if current.content_unavailable {
-                        return Err(CoreError::payload_too_large(
-                            "Question detail exceeds the transport budget.",
-                        ));
-                    }
-                    if !current.answerable {
-                        return Err(CoreError::Conflict("Question content is unavailable or cannot be answered. Refresh the question list.".into()));
-                    }
-                    let answers = if let Some(path) = input {
-                        let answers = read_question_answers(path)
-                            .map_err(|error| CoreError::InvalidInput(error.message))?;
-                        if expected.is_none() {
-                            if !cli.yes {
-                                for question in &current.questions {
-                                    eprint!("{}", crate::output::render_question_item(question));
-                                }
-                            }
-                            if let Err(outcome) = require_destructive_confirmation(
-                                command,
-                                cli,
-                                "Submit answers to this question batch?",
-                            ) {
-                                return Ok(outcome);
-                            }
-                        }
-                        answers
-                    } else {
-                        let answers = prompt_question_answers(&current)?;
-                        if let Err(outcome) =
-                            require_destructive_confirmation(command, cli, "Submit these answers?")
-                        {
-                            return Ok(outcome);
-                        }
-                        answers
-                    };
-                    let actual_id = command_id.clone().unwrap_or_else(Core::new_command_id);
-                    let answer =
-                        core.answer_question_with_id(key, &current, answers, Some(&actual_id));
-                    let (outcome, interrupted) = if current.phase == "QUESTION_OPEN" {
-                        match wait_open_answer(answer, crate::signal::interrupt(), || core.cancel_question_answer(key, &actual_id),
-                            Duration::from_millis(whalerein_core::api::CONTROL_REQUEST_TTL_MS), Duration::from_millis(250)).await {
-                            OpenAnswerWait::Finished(result, interrupted) => (*result, interrupted),
-                            OpenAnswerWait::CancellationRequested => {
-                                return Ok(unknown_outcome(core, command, format!("Cancellation requested for command {actual_id}; recover its result with `whalerein operation list` and `whalerein operation recover <request-id>`.")))
-                            }
-                            OpenAnswerWait::CancellationUnconfirmed => {
-                                return Ok(unknown_outcome(core, command, format!("Cancellation was not confirmed for command {actual_id}; recover its result with `whalerein operation list` and `whalerein operation recover <request-id>`.")))
-                            }
-                        }
-                    } else {
-                        (answer.await, false)
-                    };
-                    match outcome {
-                        Ok(handle) => Ok(CliOutcome::success(
-                            command,
-                            command_data(&handle),
-                            render_command(&handle),
-                        )),
-                        Err(error)
-                            if interrupted
-                                && matches!(
-                                    error.code(),
-                                    "unknown" | "channel_mismatch" | "unavailable" | "timeout"
-                                ) =>
-                        {
-                            return Ok(unknown_outcome(core, command, format!("Outcome of command {actual_id} is unconfirmed; recover its result with `whalerein operation list` and `whalerein operation recover <request-id>`.")));
-                        }
-                        Err(error) => Err(error),
-                    }
-                }
-                Err(error) if error.code() == "not_found" => Err(CoreError::Conflict(
-                    "question unavailable; refresh before answering".into(),
-                )),
-                Err(error) => Err(error),
-            }
+        Command::Answer { .. } => {
+            unreachable!("Command::Answer is handled directly by run_answer")
         }
         Command::QuestionCancel {
             command: command_id,
@@ -1575,7 +1496,7 @@ async fn dispatch(
                 )),
                 _ => None,
             };
-            if explicit_guard.is_none() && (cli.json || !std::io::stdin().is_terminal()) {
+            if explicit_guard.is_none() && !cli.is_interactive() {
                 return Err(CoreError::InvalidInput(
                     "Review and decide in a terminal, or supply the reviewed --digest and --version.".into(),
                 ));
@@ -1893,6 +1814,188 @@ fn pairing_preview_field(value: &str) -> String {
         .to_owned()
 }
 
+async fn run_answer<S>(
+    core: &Core,
+    cli: &Execution,
+    command: &Command,
+    key: Option<&SessionKey>,
+    mut signal: std::pin::Pin<&mut S>,
+) -> Result<CliOutcome, CoreError>
+where
+    S: std::future::Future<Output = ()>,
+{
+    let Command::Answer {
+        batch,
+        epoch,
+        version,
+        digest,
+        phase,
+        input,
+        command_id,
+        ..
+    } = command
+    else {
+        unreachable!("run_answer called for non-Answer command");
+    };
+    let expected = match (epoch.as_ref(), version, digest.as_deref(), phase.as_deref()) {
+        (Some(epoch), Some(version), Some(digest), Some(phase)) => {
+            validate_requested_question_phase(phase)?;
+            let digest =
+                parse_digest(digest).map_err(|error| CoreError::InvalidInput(error.message))?;
+            Some((epoch, *version, digest, phase))
+        }
+        _ => None,
+    };
+    let key = resolved_key(key)?;
+    if input.is_none() && !cli.is_interactive() {
+        return Err(CoreError::InvalidInput(
+            "Run in a terminal to answer interactively, or supply --input FILE.".into(),
+        ));
+    }
+    let read_result = tokio::select! {
+        biased;
+        _ = &mut signal => {
+            return Ok(CliOutcome::local_failure(
+                command,
+                "cancelled",
+                "Question answer cancelled before submission.",
+                2,
+            ));
+        }
+        result = core.read_question(key, batch) => result,
+    };
+    let current = match read_result {
+        Ok(current) => current,
+        Err(error) if error.code() == "not_found" => {
+            return Err(CoreError::Conflict(
+                "question unavailable; refresh before answering".into(),
+            ));
+        }
+        Err(error) => return Err(error),
+    };
+    validate_source_question_phase(&current.phase)?;
+    if expected
+        .as_ref()
+        .is_some_and(|(epoch, version, digest, phase)| {
+            &current.source_epoch != *epoch
+                || current.version != *version
+                || &current.digest != digest
+                || current.phase != *phase
+        })
+    {
+        return Err(CoreError::Conflict(
+            "question changed; refresh before answering".into(),
+        ));
+    }
+    if current.content_unavailable {
+        return Err(CoreError::payload_too_large(
+            "Question detail exceeds the transport budget.",
+        ));
+    }
+    if !current.answerable {
+        return Err(CoreError::Conflict(
+            "Question content is unavailable or cannot be answered. Refresh the question list."
+                .into(),
+        ));
+    }
+    let answers = if let Some(path) = input {
+        let answers =
+            read_question_answers(path).map_err(|error| CoreError::InvalidInput(error.message))?;
+        if expected.is_none() {
+            if !cli.yes {
+                for question in &current.questions {
+                    eprint!("{}", crate::output::render_question_item(question));
+                }
+            }
+            if let Err(outcome) = require_destructive_confirmation(
+                command,
+                cli,
+                "Submit answers to this question batch?",
+            ) {
+                return Ok(outcome);
+            }
+        }
+        answers
+    } else {
+        let answers = prompt_question_answers(&current)?;
+        if let Err(outcome) =
+            require_destructive_confirmation(command, cli, "Submit these answers?")
+        {
+            return Ok(outcome);
+        }
+        answers
+    };
+    let actual_id = command_id.clone().unwrap_or_else(Core::new_command_id);
+    let answer = core.answer_question_with_id(key, &current, answers, Some(&actual_id));
+    let (outcome, interrupted) = if current.phase == "QUESTION_OPEN" {
+        match wait_open_answer(
+            answer,
+            signal,
+            || core.cancel_question_answer(key, &actual_id),
+            Duration::from_millis(whalerein_core::api::CONTROL_REQUEST_TTL_MS),
+            Duration::from_millis(250),
+        )
+        .await
+        {
+            OpenAnswerWait::Finished(result, interrupted) => (*result, interrupted),
+            OpenAnswerWait::CancellationRequested => {
+                return Ok(unknown_outcome(
+                    core,
+                    command,
+                    format!(
+                        "Cancellation requested for command {actual_id}; recover its result with `whalerein operation list` and `whalerein operation recover <request-id>`."
+                    ),
+                ));
+            }
+            OpenAnswerWait::CancellationUnconfirmed => {
+                return Ok(unknown_outcome(
+                    core,
+                    command,
+                    format!(
+                        "Cancellation was not confirmed for command {actual_id}; recover its result with `whalerein operation list` and `whalerein operation recover <request-id>`."
+                    ),
+                ));
+            }
+        }
+    } else {
+        tokio::select! {
+            result = answer => (result, false),
+            _ = &mut signal => {
+                return Ok(unknown_outcome(
+                    core,
+                    command,
+                    format!(
+                        "Outcome of command {actual_id} is unconfirmed; recover its result with `whalerein operation list` and `whalerein operation recover <request-id>`."
+                    ),
+                ));
+            }
+        }
+    };
+    match outcome {
+        Ok(handle) => Ok(CliOutcome::success(
+            command,
+            command_data(&handle),
+            render_command(&handle),
+        )),
+        Err(error)
+            if interrupted
+                && matches!(
+                    error.code(),
+                    "unknown" | "channel_mismatch" | "unavailable" | "timeout"
+                ) =>
+        {
+            Ok(unknown_outcome(
+                core,
+                command,
+                format!(
+                    "Outcome of command {actual_id} is unconfirmed; recover its result with `whalerein operation list` and `whalerein operation recover <request-id>`."
+                ),
+            ))
+        }
+        Err(error) => Err(error),
+    }
+}
+
 /// Human label for the advisory pre-pair directory preview.
 ///
 /// The preview is decoration only: it is printed, never used for trust or a
@@ -1913,9 +2016,12 @@ fn pairing_prompt_lines(prompt: &PairingPrompt) -> Vec<String> {
     if let Some(preview) = pairing_host_preview(prompt) {
         lines.push(preview);
     }
-    lines.push(format!("Host ID: {}", prompt.host_id));
-    lines.push(format!("Access: {}", prompt.access_url));
-    lines.push(format!("Fingerprint: {}", prompt.fingerprint_display));
+    lines.push(format!("Host ID: {}", sanitize_field(&prompt.host_id)));
+    lines.push(format!("Access: {}", sanitize_field(&prompt.access_url)));
+    lines.push(format!(
+        "Fingerprint: {}",
+        sanitize_field(&prompt.fingerprint_display)
+    ));
     lines
 }
 
@@ -1973,7 +2079,7 @@ async fn pair(
         },
         None => None,
     };
-    let interactive = std::io::stdin().is_terminal();
+    let interactive = cli.is_interactive();
     if !cli.yes && fingerprint.is_none() && !interactive {
         return Ok(CliOutcome::local_failure(
             command,
@@ -2163,6 +2269,7 @@ async fn tail(
     let mut visible = false;
     let mut closed = false;
     let mut stopped = false;
+    let mut write_error: Option<std::io::Error> = None;
     let mut attached = false;
     let mut emitted = 0u64;
     // Keep the live stream independent of a full history replay.
@@ -2224,7 +2331,7 @@ async fn tail(
                         break;
                     }
                 }
-                Err(failure) if failure.is_closed() => {
+                Err(crate::stream::WriteFailure::Closed) => {
                     // The consumer closed the pipe (`tail | head -1`): stop the
                     // stream cleanly instead of panicking on the next write.
                     closed = true;
@@ -2232,7 +2339,8 @@ async fn tail(
                     observation.close().await;
                     break;
                 }
-                Err(_) => {
+                Err(crate::stream::WriteFailure::Failed(error)) => {
+                    write_error = Some(error);
                     stopped = true;
                     observation.close().await;
                     break;
@@ -2256,6 +2364,9 @@ async fn tail(
             json!({ "session_id": session, "events": 0, "closed": true }),
             String::new(),
         ));
+    }
+    if let Some(error) = write_error {
+        return Err(CoreError::Internal(format!("output write failed: {error}")));
     }
     if !json_output {
         let tail = renderer.finish_line();
@@ -2330,7 +2441,7 @@ async fn doctor(
             let mode = match export_consent(
                 command,
                 cli.yes,
-                std::io::stdin().is_terminal(),
+                cli.is_interactive(),
                 target,
                 prompt_yes_no,
             ) {
@@ -2482,7 +2593,7 @@ fn require_destructive_confirmation(
     cli: &Execution,
     prompt: &str,
 ) -> Result<(), CliOutcome> {
-    match destructive_decision(cli.yes, !cli.json && std::io::stdin().is_terminal()) {
+    match destructive_decision(cli.yes, cli.is_interactive()) {
         DestructiveDecision::Proceed => Ok(()),
         DestructiveDecision::RefuseNonInteractive => Err(CliOutcome::local_failure(
             command,

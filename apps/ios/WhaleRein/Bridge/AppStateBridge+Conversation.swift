@@ -51,6 +51,7 @@ extension AppStateBridge {
 
     func openConversation(hostId: String, sessionId: String, title: String) async {
         openSessionTitle = title
+        resetLivePreview()
         expandedBlockIds.removeAll()
         conversationActionError = nil
         let ref = SessionRef(hostId: hostId, sessionId: sessionId)
@@ -67,6 +68,7 @@ extension AppStateBridge {
     }
 
     func closeConversation() {
+        resetLivePreview()
         let hostId = openHostId
         let sessionId = openSessionId
         let text = draftText
@@ -135,8 +137,17 @@ extension AppStateBridge {
     }
 
     func resend(text: String) async {
-        draftText = text
-        await send(delivery: effectiveDelivery)
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, !isSending else { return }
+        isSending = true
+        conversationActionError = nil
+        defer { isSending = false }
+        do {
+            try await dispatch(.sendMessage(text: trimmed, delivery: effectiveDelivery))
+            refresh(.conversation)
+        } catch {
+            conversationActionError = Self.errorKey(for: error)
+        }
     }
 
     func recoverCurrentSend() async {

@@ -1011,7 +1011,15 @@ async fn run_connection(
         // pending approvals a later event or lease tick will restore, so the
         // baseline is emitted only with what Core actually read.
         if paged.is_none() {
-            approvals.items = fetch_approvals(core, key).await.unwrap_or_default();
+            match fetch_approvals(core, key).await {
+                Some(items) => {
+                    approvals.items = items;
+                    approvals.stale = false;
+                }
+                None => {
+                    approvals.stale = true;
+                }
+            }
         } else {
             approvals.stale = true;
         }

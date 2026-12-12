@@ -200,6 +200,7 @@ impl AppController {
         self.shared.update(|state| {
             state.attachments.cancel(attachment_ref);
         });
+        self.shared.attachment_changed.notify_waiters();
     }
 
     pub(super) async fn load_diagnostics(&self) -> AppResult<()> {

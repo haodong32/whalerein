@@ -97,4 +97,22 @@ struct AppRuntimeTests {
         #expect(runtime.conversation == nil)
         #expect(runtime.prefersInvitationAfterDeviceReset)
     }
+
+    @Test("inactive to active transition does not reload conversation or clear expanded blocks")
+    func inactiveToActivePreservesConversationUIState() async throws {
+        let (runtime, dir) = try makeRuntime()
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        await runtime.launchRestore()
+        let bridge = try #require(runtime.bridge)
+        bridge.toggleBlockExpansion("block-1")
+        #expect(bridge.expandedBlockIds.contains("block-1"))
+
+        await runtime.handleScenePhase(.inactive)
+        await runtime.handleScenePhase(.active)
+        #expect(
+            bridge.expandedBlockIds.contains("block-1"),
+            "returning from .inactive (e.g. Control Center) must not reload conversation and wipe expanded blocks"
+        )
+    }
 }

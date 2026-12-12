@@ -479,6 +479,50 @@ class CloudSignInViewModelTest : AccessTest() {
         assertFalse(rendered.contains("fingerprint"))
     }
 
+    @Test
+    fun duplicateCallbackWhileCompletingDoesNotReexchange() = runTest(dispatcher) {
+        val gate = kotlinx.coroutines.CompletableDeferred<CloudAuthResult>()
+        val delegate = FakeCloudAuthPort()
+        var completeCalls = 0
+        val auth = object : CloudAuthPort by delegate {
+            override suspend fun complete(
+                instance: InstanceId,
+                attemptId: com.whalerein.android.state.core.AttemptId,
+                callbackUri: String,
+            ): CloudAuthResult {
+                completeCalls += 1
+                return gate.await()
+            }
+        }
+        val model = CloudSignInViewModel(
+            instance = instance,
+            auth = auth,
+            clock = FakeClock(),
+            diagnostics = RecordingDiagnosticSink(),
+            dispatcher = dispatcher,
+        )
+        advanceUntilIdle()
+        model.start()
+        advanceUntilIdle()
+        val attempt = requireNotNull(model.state.value.attempt)
+        val uri = callback(attempt)
+
+        model.handleCallback(uri)
+        testScheduler.runCurrent()
+        assertEquals(CloudSignInPhase.Completing, model.state.value.phase)
+        assertEquals(1, completeCalls)
+
+        // Second callback for the same attempt while exchange is in flight must be ignored.
+        model.handleCallback(uri)
+        testScheduler.runCurrent()
+        assertEquals(1, completeCalls)
+
+        gate.complete(CloudAuthResult.Success(cloudSession(instance)))
+        advanceUntilIdle()
+        assertEquals(CloudSignInPhase.Succeeded, model.state.value.phase)
+        assertEquals(1, completeCalls)
+    }
+
     private fun newViewModel(
         auth: FakeCloudAuthPort,
         clock: FakeClock = FakeClock(),

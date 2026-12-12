@@ -14,6 +14,8 @@ struct SessionFolderGroup: Identifiable, Equatable {
 
 struct AgentSessionSection: Identifiable, Equatable {
     let id: String
+    /// Canonical Agent ID for dispatch actions; `nil` for synthetic fallback sections.
+    let agentId: String?
     let name: String
     let isOnline: Bool
     let folders: [SessionFolderGroup]
@@ -35,6 +37,7 @@ extension AppStateBridge {
         var sections: [AgentSessionSection] = agents.map { agent in
             AgentSessionSection(
                 id: agent.agentId,
+                agentId: agent.agentId,
                 name: agent.name,
                 isOnline: hostOnline && agent.availability == "online",
                 folders: folders(for: grouped.removeValue(forKey: agent.agentId) ?? [])
@@ -44,6 +47,7 @@ extension AppStateBridge {
         for (agentId, agentRows) in grouped {
             sections.append(AgentSessionSection(
                 id: agentId.isEmpty ? "agent.unknown" : agentId,
+                agentId: agentId.isEmpty ? nil : agentId,
                 name: agentId.isEmpty ? "DSH" : agentId,
                 isOnline: hostOnline,
                 folders: folders(for: agentRows)
@@ -52,6 +56,7 @@ extension AppStateBridge {
         if sections.isEmpty, !rows.isEmpty {
             sections = [AgentSessionSection(
                 id: "agent.known",
+                agentId: nil,
                 name: "DSH",
                 isOnline: hostOnline,
                 folders: folders(for: rows)

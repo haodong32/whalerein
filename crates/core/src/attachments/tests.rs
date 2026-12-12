@@ -89,6 +89,44 @@ fn safe_names_reject_bidi_and_zero_width_format_characters() {
     );
 }
 
+#[tokio::test]
+async fn download_slot_release_wakes_eligible_waiter_behind_stricter_waiter() {
+    let downloads = Arc::new(Downloads::new());
+    let cancel = Cancellation::new();
+    let _slot1 = downloads.acquire(1, &cancel).await.unwrap();
+    let slot2 = downloads.acquire(2, &cancel).await.unwrap();
+
+    // First waiter requires active < 1 (cannot proceed while _slot1 is held).
+    let d_low = Arc::clone(&downloads);
+    let c_low = cancel.clone();
+    let low = tokio::spawn(async move { d_low.acquire(1, &c_low).await });
+
+    // Yield so `low` registers on `notify` before `high`.
+    for _ in 0..8 {
+        tokio::task::yield_now().await;
+    }
+
+    // Second waiter only requires active < 2 (eligible as soon as slot2 drops).
+    let d_high = Arc::clone(&downloads);
+    let c_high = cancel.clone();
+    let high = tokio::spawn(async move { d_high.acquire(2, &c_high).await });
+
+    for _ in 0..8 {
+        tokio::task::yield_now().await;
+    }
+
+    drop(slot2);
+
+    let result = tokio::time::timeout(Duration::from_millis(200), high).await;
+    cancel.cancel();
+    let _ = low.await;
+    assert!(
+        result.is_ok(),
+        "eligible download waiter starved behind stricter waiter on notify_one"
+    );
+    assert!(result.unwrap().unwrap().is_ok());
+}
+
 #[test]
 fn no_overwrite_commit_falls_back_when_hard_links_are_unsupported() {
     let directory = tempfile::tempdir().unwrap();

@@ -489,24 +489,21 @@ impl CodexConnection {
                 {
                     if let Some(request_id) = params.request_id {
                         let thread = params.thread_id.as_deref();
-                        if self
+                        let resolved_approvals = self
                             .state
                             .approvals
                             .native_resolved(&request_id, thread)
-                            .await
-                        {
-                            self.publish(SourceEvent::ApprovalResolved {
-                                native_id: format!("request:{request_id}"),
-                            });
-                        } else if self
+                            .await;
+                        for native_id in resolved_approvals {
+                            self.publish(SourceEvent::ApprovalResolved { native_id });
+                        }
+                        let resolved_questions = self
                             .state
                             .questions
                             .native_resolved(&request_id, thread)
-                            .await
-                        {
-                            self.publish(SourceEvent::QuestionResolved {
-                                native_id: format!("request:{request_id}"),
-                            });
+                            .await;
+                        for native_id in resolved_questions {
+                            self.publish(SourceEvent::QuestionResolved { native_id });
                         }
                     }
                 }
@@ -1327,6 +1324,11 @@ impl crate::AgentConnection for CodexConnection {
                                 "thread/fork returned the parent identity",
                             ));
                         }
+                        self.state
+                            .created
+                            .write()
+                            .unwrap_or_else(|poisoned| poisoned.into_inner())
+                            .insert(response.thread.id.clone());
                         let summary = self.summarize(&response.thread);
                         self.cache_thread(&response.thread, summary.clone()).await;
                         self.cache_selection(

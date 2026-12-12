@@ -278,6 +278,9 @@ async fn watch(
     json: bool,
     output: &mut (impl Write + Send),
 ) -> CliOutcome {
+    if !seconds.is_finite() {
+        return failure(command, &AppError::new(ErrorCode::InvalidInput));
+    }
     let mut events = controller.subscribe_events();
     let deadline =
         tokio::time::Instant::now() + Duration::from_secs_f64(seconds.clamp(0.05, 900.0));
@@ -1134,5 +1137,30 @@ mod tests {
         )
         .await;
         assert_eq!(created.exit, 0);
+    }
+
+    #[tokio::test]
+    async fn watch_rejects_non_finite_seconds_without_panicking() {
+        let mut sink = Vec::new();
+        for bad in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            let action = AppCommand::Watch { seconds: bad };
+            let command = Command::App {
+                scenario: Some("conversation.idle-ready".to_owned()),
+                action: action.clone(),
+            };
+            let outcome = run_scenario(
+                "conversation.idle-ready",
+                &action,
+                &command,
+                true,
+                &mut sink,
+            )
+            .await;
+            assert_eq!(outcome.exit, 2);
+            assert_eq!(
+                outcome.error.as_ref().map(|err| err.code.as_str()),
+                Some("invalid_argument")
+            );
+        }
     }
 }

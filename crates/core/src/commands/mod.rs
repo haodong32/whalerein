@@ -847,6 +847,8 @@ impl CommandService {
                                 tokio::time::sleep(backoff.min(remaining - final_reserve)).await;
                                 recovery_attempt = recovery_attempt.saturating_add(1);
                                 read_now = true;
+                            } else {
+                                tokio::time::sleep(slice).await;
                             }
                         }
                     },
@@ -856,6 +858,8 @@ impl CommandService {
                             tokio::time::sleep(backoff.min(remaining - final_reserve)).await;
                             recovery_attempt = recovery_attempt.saturating_add(1);
                             read_now = true;
+                        } else {
+                            tokio::time::sleep(slice).await;
                         }
                     }
                 }

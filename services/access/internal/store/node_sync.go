@@ -146,13 +146,26 @@ func (s *Store) FinishNodeSyncCommand(ctx context.Context, itemID, kind, resourc
 	tag, err := tx.Exec(ctx, `
 		UPDATE node_sync_inbox
 		SET state=$2, ack_pending=1, receipt=$3, error=$4, applied_at=$5
-		WHERE item_id=$1`,
-		itemID, state, receipt, applyError, now)
+		WHERE item_id=$1 AND state=$6`,
+		itemID, state, receipt, applyError, now, NodeSyncCommandPending)
 	if err != nil {
 		return fmt.Errorf("finish node sync command: %w", err)
 	}
 	if tag.RowsAffected() != 1 {
-		return fmt.Errorf("finish node sync command: item %q is not in the inbox", itemID)
+		var existing string
+		err := tx.QueryRow(ctx, `SELECT state FROM node_sync_inbox WHERE item_id=$1`, itemID).Scan(&existing)
+		if errors.Is(err, pgx.ErrNoRows) {
+			return fmt.Errorf("finish node sync command: item %q is not in the inbox", itemID)
+		}
+		if err != nil {
+			return fmt.Errorf("finish node sync command: %w", err)
+		}
+		// Already finished: preserve the original terminal state and receipt so
+		// a redelivered command never wipes a persisted receipt before ack.
+		if err := tx.Commit(ctx); err != nil {
+			return fmt.Errorf("finish node sync command: %w", err)
+		}
+		return nil
 	}
 	if state == NodeSyncCommandApplied {
 		if _, err := tx.Exec(ctx, `
@@ -604,8 +617,8 @@ func (s *Store) PruneNodeSync(ctx context.Context, now time.Time, retention time
 	// outbox. Drop them as a terminal local loss instead.
 	result, err = s.db.Exec(ctx, `
 		DELETE FROM node_sync_outbox
-		WHERE state=$1 AND kind='usage_batch' AND created_at < $2`,
-		NodeSyncOutboxPending, cutoff)
+		WHERE state IN ($1,$2) AND kind='usage_batch' AND created_at < $3`,
+		NodeSyncOutboxPending, NodeSyncOutboxDelivered, cutoff)
 	if err != nil {
 		return 0, fmt.Errorf("prune expired usage events: %w", err)
 	}

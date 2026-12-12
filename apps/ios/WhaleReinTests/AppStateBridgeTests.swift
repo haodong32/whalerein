@@ -56,6 +56,81 @@ final class AppStateBridgeTests: XCTestCase {
         XCTAssertEqual(bridge.live.attemptId, "attempt-1")
     }
 
+    func testLiveDeltaIgnoresOtherSessionsAndResetsOnConversationSwitch() async throws {
+        let bridge = try AppStateBridge.scenario("conversation.running-tools")
+        let active = SessionRef(hostId: "host-local", sessionId: "session-running")
+        let foreign = SessionRef(hostId: "host-local", sessionId: "session-other")
+
+        bridge.apply(
+            .textDelta(
+                session: active,
+                attemptId: "attempt-1",
+                blockId: "block-1",
+                chunk: "Active",
+                replace: false,
+                incomplete: false
+            )
+        )
+        // A delayed delta from another session must not leak into the open conversation.
+        bridge.apply(
+            .textDelta(
+                session: foreign,
+                attemptId: "attempt-foreign",
+                blockId: "block-1",
+                chunk: "Foreign",
+                replace: false,
+                incomplete: false
+            )
+        )
+        XCTAssertEqual(bridge.live.text, "Active")
+        XCTAssertEqual(bridge.live.attemptId, "attempt-1")
+
+        // Opening another conversation must reset any streaming live reply state.
+        await bridge.openConversation(hostId: "host-local", sessionId: "session-other", title: "Other")
+        XCTAssertEqual(bridge.live.text, "")
+        XCTAssertTrue(bridge.live.tools.isEmpty)
+        XCTAssertNil(bridge.live.attemptId)
+    }
+
+    func testToolOnlyTurnClearsOnCommittedAttemptEnd() throws {
+        let bridge = try AppStateBridge.scenario("conversation.running-tools")
+        let active = SessionRef(hostId: "host-local", sessionId: "session-running")
+
+        bridge.apply(
+            .toolDelta(
+                session: active,
+                callId: "call-1",
+                name: "shell",
+                summary: "ls",
+                state: .running,
+                progress: nil,
+                failureCode: nil
+            )
+        )
+        XCTAssertEqual(bridge.live.tools.count, 1)
+
+        bridge.apply(
+            .attemptEnded(
+                session: active,
+                attemptId: "attempt-tools-only",
+                outcome: "ATTEMPT_OUTCOME_COMMITTED",
+                committed: true
+            )
+        )
+        XCTAssertTrue(bridge.live.tools.isEmpty, "tool-only turn must clear on committed attemptEnded")
+    }
+
+    func testResendDoesNotOverwriteUnrelatedComposerDraft() async throws {
+        let bridge = try AppStateBridge.scenario("conversation.idle-ready")
+        bridge.draftText = "unsent work in progress"
+        await bridge.resend(text: "retry failed message")
+        XCTAssertEqual(
+            bridge.draftText,
+            "unsent work in progress",
+            "resending a failed message must not destroy the user's current composer draft"
+        )
+    }
+
     func testUnknownScenarioReportsATypedCode() {
         XCTAssertThrowsError(try AppStateBridge.scenario("missing")) { error in
             XCTAssertEqual((error as? FfiError)?.code, .unknownScenario)
@@ -132,6 +207,41 @@ final class AppStateBridgeTests: XCTestCase {
             XCTFail("empty invitation must fail")
         } catch let error as SessionServiceError {
             XCTAssertEqual(error.code, .invalidInput)
+        }
+    }
+
+    func testSessionCreateResolveAgentIdPrefersExplicitSelectionOverInitial() {
+        let both = ["agent-a", "agent-b"]
+
+        XCTAssertEqual(
+            SessionCreateView.resolveAgentId(selected: "agent-b", initial: "agent-a", onlineAgentIds: both),
+            "agent-b"
+        )
+        XCTAssertEqual(
+            SessionCreateView.resolveAgentId(selected: nil, initial: "agent-a", onlineAgentIds: both),
+            "agent-a"
+        )
+        XCTAssertNil(
+            SessionCreateView.resolveAgentId(selected: nil, initial: nil, onlineAgentIds: both)
+        )
+        XCTAssertEqual(
+            SessionCreateView.resolveAgentId(selected: nil, initial: nil, onlineAgentIds: ["agent-a"]),
+            "agent-a"
+        )
+        XCTAssertEqual(
+            SessionCreateView.resolveAgentId(selected: "offline-agent", initial: "agent-a", onlineAgentIds: both),
+            "agent-a"
+        )
+    }
+
+    func testAgentSessionSectionsLeaveSyntheticAgentIdsNil() throws {
+        let bridge = try AppStateBridge.scenario("conversation.idle-ready")
+        for section in bridge.agentSessionSections {
+            if section.id == "agent.unknown" || section.id == "agent.known" {
+                XCTAssertNil(section.agentId)
+            } else {
+                XCTAssertEqual(section.agentId, section.id)
+            }
         }
     }
 }

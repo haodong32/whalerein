@@ -1027,6 +1027,12 @@ fn sanitize_field_drops_whole_escape_sequences_including_unknown_prefixes() {
 }
 
 #[test]
+fn sanitize_field_preserves_text_after_st_terminated_osc_hyperlinks() {
+    let hyperlink = "\u{1b}]8;;https://example.com\u{1b}\\Click here\u{1b}]8;;\u{1b}\\";
+    assert_eq!(sanitize_field(hyperlink), "Click here");
+}
+
+#[test]
 fn snapshot_preview_and_data_keep_every_captured_section() {
     let snapshot = DiagnosticsSnapshot {
         schema: "whalerein/v1".into(),

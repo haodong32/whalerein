@@ -481,6 +481,38 @@ func TestPruneNodeSyncRemovesOnlyAcknowledgedOldRows(t *testing.T) {
 	}
 }
 
+func TestPruneNodeSyncDropsExpiredDeliveredUsageBatch(t *testing.T) {
+	data := openNodeSyncStore(t)
+	ctx := context.Background()
+	now := time.Date(2027, time.February, 20, 12, 0, 0, 0, time.UTC)
+	old := now.Add(-8 * 24 * time.Hour)
+	if err := data.EnqueueNodeSyncOutboxItem(ctx, NodeSyncOutboxItem{
+		EventID: "old-usage-delivered", Kind: "usage_batch", Payload: []byte(`{}`), CreatedAt: old,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := data.ClaimNodeSyncOutbox(ctx, old, time.Second, false, 10); err != nil {
+		t.Fatal(err)
+	}
+	if err := data.MarkNodeSyncOutboxDelivered(ctx, []string{"old-usage-delivered"}, old); err != nil {
+		t.Fatal(err)
+	}
+	state, err := data.NodeSyncOutboxItemState(ctx, "old-usage-delivered")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if state != NodeSyncOutboxDelivered {
+		t.Fatalf("state = %q, want %q", state, NodeSyncOutboxDelivered)
+	}
+	removed, err := data.PruneNodeSync(ctx, now, NodeSyncRetention)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if removed != 1 {
+		t.Fatalf("removed = %d, want 1", removed)
+	}
+}
+
 func TestAppliedExpiryPrunesEphemeralPermitsOnly(t *testing.T) {
 	db := openNodeSyncStore(t)
 	ctx := context.Background()

@@ -1,6 +1,7 @@
 package com.whalerein.android.state.conversation
 
 import com.whalerein.android.state.core.Outcome
+import com.whalerein.android.state.core.SessionRef
 import com.whalerein.android.state.fixtures.conversation.ConversationFixtures
 import com.whalerein.android.state.fixtures.conversation.FakeDraftPort
 import kotlinx.coroutines.CompletableDeferred
@@ -77,6 +78,43 @@ class DraftStoreTest {
         clear.join()
         assertEquals(listOf("save-start", "save-finish", "clear"), port.writeOrder)
         assertNull(port.drafts[session])
+    }
+
+    @Test
+    @DisplayName("clearIfCurrent does not erase newer text typed while port.clear is suspended")
+    fun clearIfCurrentKeepsTextTypedDuringSuspendedClear() = runTest {
+        val backing = FakeDraftPort()
+        val clearEntered = CompletableDeferred<Unit>()
+        val clearRelease = CompletableDeferred<Unit>()
+        val gatedPort = object : DraftPort by backing {
+            override suspend fun clear(scope: SessionRef): Outcome<Unit> {
+                clearEntered.complete(Unit)
+                clearRelease.await()
+                return backing.clear(scope)
+            }
+        }
+        val store = DraftStore(gatedPort)
+        val claim = (store.claim(session) as Outcome.Success).value
+        store.update(claim.lease, "submitted")
+
+        val clearing = launch { store.clearIfCurrent(claim.lease, matching = "submitted") }
+        clearEntered.await()
+
+        // User starts typing a new draft while the previous send's clear is in flight.
+        store.update(claim.lease, "new draft")
+        clearRelease.complete(Unit)
+        clearing.join()
+        backing.drafts[session] = "new draft"
+
+        // entry.text must still be "new draft", NOT overwritten to "" by the stale clear.
+        // Therefore clearIfCurrent(matching = "new draft") must match and clear it.
+        val secondClear = launch { store.clearIfCurrent(claim.lease, matching = "new draft") }
+        advanceUntilIdle()
+        secondClear.join()
+        assertNull(
+            backing.drafts[session],
+            "stale clearIfCurrent overwrote in-memory draft text with empty string",
+        )
     }
 
     private fun assertTrueSuccess(outcome: Outcome<Unit>) {

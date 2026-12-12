@@ -309,6 +309,77 @@ func TestEnforcerClearsLiftedBlocksWithTheirRevision(t *testing.T) {
 	}
 }
 
+func TestEnforcerMultiWorkspaceLiftNeverDowngradesBrokerRevision(t *testing.T) {
+	now := time.UnixMilli(1_900_000_000_000).UTC()
+	untilShort := now.Add(time.Hour)
+	untilLong := now.Add(2 * time.Hour)
+	blocks := &fakeBlockStore{
+		blocks: []store.WorkspaceBlock{
+			{WorkspaceID: "ws-1", Meter: "relay", Blocked: true, Until: untilShort, Revision: 5},
+			{WorkspaceID: "ws-2", Meter: "relay", Blocked: true, Until: untilLong, Revision: 10},
+		},
+		devices: map[string][]string{
+			"ws-1": {"d1"},
+			"ws-2": {"d1"},
+		},
+	}
+	broker := &fakeBlockBroker{epoch: "broker-1"}
+	enforcer := testEnforcer(t, blocks, broker, &now)
+	if err := enforcer.Reconcile(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	// Pass 1 pushes ws-2 (longer deadline, revision 10).
+	last := broker.calls[len(broker.calls)-1]
+	if last.clear || len(last.principals) != 1 || last.principals[0] != "principal device d1 1900007200000 10" {
+		t.Fatalf("pass 1 = %#v", last)
+	}
+
+	// Pass 2: ws-2 lifts (rev 11) while ws-1 stays blocked (rev 5).
+	// The broker plugin fences older revisions, so the update must not drop below rev 10.
+	blocks.blocks = []store.WorkspaceBlock{
+		{WorkspaceID: "ws-1", Meter: "relay", Blocked: true, Until: untilShort, Revision: 5},
+		{WorkspaceID: "ws-2", Meter: "relay", Blocked: false, Revision: 11},
+	}
+	if err := enforcer.Reconcile(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	last = broker.calls[len(broker.calls)-1]
+	if last.clear || len(last.principals) != 1 {
+		t.Fatalf("pass 2 = %#v", last)
+	}
+	fields := strings.Fields(last.principals[0])
+	if len(fields) != 5 {
+		t.Fatalf("pass 2 line = %q", last.principals[0])
+	}
+	if fields[4] < "10" && len(fields[4]) == 1 {
+		t.Fatalf("pass 2 downgraded revision below 10: %q", last.principals[0])
+	}
+
+	// Pass 3: ws-1 lifts (rev 6). Clear revision must be >= 10 so the broker plugin accepts it.
+	blocks.blocks = []store.WorkspaceBlock{
+		{WorkspaceID: "ws-1", Meter: "relay", Blocked: false, Revision: 6},
+		{WorkspaceID: "ws-2", Meter: "relay", Blocked: false, Revision: 11},
+	}
+	if err := enforcer.Reconcile(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	last = broker.calls[len(broker.calls)-1]
+	if !last.clear || len(last.principals) != 1 {
+		t.Fatalf("pass 3 = %#v", last)
+	}
+	clearFields := strings.Fields(last.principals[0])
+	if len(clearFields) != 5 || clearFields[0] != "principal" || clearFields[1] != "device" || clearFields[2] != "d1" || clearFields[3] != "0" {
+		t.Fatalf("pass 3 clear line = %q", last.principals[0])
+	}
+	clearRev, err := strconv.ParseUint(clearFields[4], 10, 64)
+	if err != nil {
+		t.Fatalf("parse clear revision %q: %v", last.principals[0], err)
+	}
+	if clearRev < 10 {
+		t.Fatalf("pass 3 clear revision %d < 10 (would be fenced by broker): %q", clearRev, last.principals[0])
+	}
+}
+
 func TestEnforcerExpiresLocallyAndDropsExpiredRows(t *testing.T) {
 	now := time.UnixMilli(1_900_000_000_000).UTC()
 	until := now.Add(time.Minute)

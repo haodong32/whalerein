@@ -142,11 +142,14 @@ impl ApprovalRegistry {
 
     /// Mark a request resolved through native evidence
     /// (`serverRequest/resolved`). Any pending copy becomes unusable.
-    /// Returns true when at least one pending approval matched the native
-    /// resolution notification.
-    pub(crate) async fn native_resolved(&self, json_id: &JsonId, thread: Option<&str>) -> bool {
+    /// Returns the matched `native_id`s in deterministic order.
+    pub(crate) async fn native_resolved(
+        &self,
+        json_id: &JsonId,
+        thread: Option<&str>,
+    ) -> Vec<String> {
         let mut state = self.state.lock().await;
-        let matches: Vec<String> = state
+        let mut matches: Vec<String> = state
             .pending
             .iter()
             .filter(|(_, entry)| {
@@ -157,13 +160,13 @@ impl ApprovalRegistry {
             })
             .map(|(id, _)| id.clone())
             .collect();
-        let found = !matches.is_empty();
-        for id in matches {
-            state.pending.remove(&id);
-            state.settling.remove(&id);
-            state.resolved.insert(id);
+        matches.sort();
+        for id in &matches {
+            state.pending.remove(id);
+            state.settling.remove(id);
+            state.resolved.insert(id.clone());
         }
-        found
+        matches
     }
 
     pub(crate) async fn resolve(
@@ -329,11 +332,15 @@ impl QuestionRegistry {
         requests
     }
 
-    /// Returns true when at least one pending approval matched the native
-    /// resolution notification.
-    pub(crate) async fn native_resolved(&self, json_id: &JsonId, thread: Option<&str>) -> bool {
+    /// Returns the matched `native_id`s in deterministic order when pending
+    /// questions matched the native resolution notification.
+    pub(crate) async fn native_resolved(
+        &self,
+        json_id: &JsonId,
+        thread: Option<&str>,
+    ) -> Vec<String> {
         let mut state = self.state.lock().await;
-        let matches: Vec<String> = state
+        let mut matches: Vec<String> = state
             .pending
             .iter()
             .filter(|(_, entry)| {
@@ -344,13 +351,13 @@ impl QuestionRegistry {
             })
             .map(|(id, _)| id.clone())
             .collect();
-        let found = !matches.is_empty();
-        for id in matches {
-            state.pending.remove(&id);
-            state.settling.remove(&id);
-            state.resolved.insert(id);
+        matches.sort();
+        for id in &matches {
+            state.pending.remove(id);
+            state.settling.remove(id);
+            state.resolved.insert(id.clone());
         }
-        found
+        matches
     }
 
     pub(crate) async fn answer(
@@ -897,22 +904,21 @@ mod tests {
     async fn native_resolution_honors_the_thread_filter() {
         let registry = ApprovalRegistry::default();
         registry.insert(approval("a", 1), JsonId::Number(1)).await;
-        assert!(
-            !registry
-                .native_resolved(&JsonId::Number(1), Some("other"))
-                .await
-        );
+        assert!(registry
+            .native_resolved(&JsonId::Number(1), Some("other"))
+            .await
+            .is_empty());
         assert_eq!(registry.snapshot(None).await.len(), 1);
-        assert!(
+        assert_eq!(
             registry
                 .native_resolved(&JsonId::Number(1), Some("s1"))
-                .await
+                .await,
+            vec!["a".to_string()]
         );
-        assert!(
-            !registry
-                .native_resolved(&JsonId::Number(1), Some("s1"))
-                .await
-        );
+        assert!(registry
+            .native_resolved(&JsonId::Number(1), Some("s1"))
+            .await
+            .is_empty());
         assert!(registry.snapshot(None).await.is_empty());
     }
 

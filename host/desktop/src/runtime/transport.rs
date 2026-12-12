@@ -179,7 +179,10 @@ pub(super) fn start(
 
 /// Resolve the MQTT Host id: an explicit environment override wins, otherwise
 /// the installation id used by Cloud enrollment is the Host id.
-fn resolve_host_id(env_host_id: Option<String>, installation_id: &str) -> Option<String> {
+pub(crate) fn resolve_host_id(
+    env_host_id: Option<String>,
+    installation_id: &str,
+) -> Option<String> {
     env_host_id
         .map(|value| value.trim().to_string())
         .filter(|value| !value.is_empty())

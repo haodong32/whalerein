@@ -230,13 +230,6 @@ impl AccountClient {
             self.save(&state)?;
             return Err(CoreError::ProtocolIncompatible);
         }
-        // The instance manifest is the local scope authority. A response for a
-        // different account or workspace cannot replace an existing binding.
-        if let Err(error) = self.instance.bind_account(&active.account.scope()) {
-            state.ios = None;
-            self.save(&state)?;
-            return Err(error);
-        }
         self.install_native_session(&mut state, &mut attempt, active)
     }
 
@@ -270,7 +263,6 @@ impl AccountClient {
         let _lock = self.lock("account.lock").await?;
         let mut state = load_state(&self.secrets)?;
         self.check_native_attempt(&mut state, &attempt, &active.session_id)?;
-        self.instance.bind_account(&active.account.scope())?;
         self.install_native_session(&mut state, &mut attempt, active)
     }
 
@@ -293,6 +285,18 @@ impl AccountClient {
         attempt: &mut IOSAttempt,
         active: ActiveSession,
     ) -> CoreResult<SignedInAccount> {
+        // The instance manifest is the local scope authority. A response for a
+        // different account or workspace cannot replace an existing binding,
+        // and the already-committed remote session must be queued for revocation.
+        if let Err(error) = self.instance.bind_account(&active.account.scope()) {
+            state.ios = None;
+            state.logouts.push(Logout {
+                id: active.session_id,
+                revocation: std::mem::take(&mut attempt.revocation),
+            });
+            self.save(state)?;
+            return Err(error);
+        }
         state.ios = None;
         if let Some(mut previous) = state.active.take() {
             if previous.id != active.session_id {

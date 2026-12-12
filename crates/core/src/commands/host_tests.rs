@@ -410,3 +410,45 @@ async fn accepted_command_result_query_rejection_remains_unknown() {
     assert_eq!(pending[0].request_id, "original-request");
     assert_eq!(pending[0].command_id, "original-command");
 }
+
+#[test]
+fn await_command_result_without_notices_does_not_busy_spin_after_backoff() {
+    let (done_tx, done_rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let outcome = rt.block_on(async {
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let addr = listener.local_addr().unwrap();
+            drop(listener);
+            let dead_url = format!("http://{addr}");
+            let cache = Arc::new(Cache::open_in_memory([7; 32]).unwrap());
+            cache
+                .record_command_intent("req-spin", "cmd-spin", "h-1", "d-1", &dead_url, "")
+                .unwrap();
+            let service = CommandService::new(
+                Arc::new(AccessClient::new(url::Url::parse(&dead_url).unwrap(), None).unwrap()),
+                cache,
+            );
+            tokio::time::pause();
+            service
+                .await_command_result(
+                    "h-1",
+                    "d-1",
+                    &SecureChannel::from_split(([5u8; 32], [6u8; 32]), "chan", "h-1", "d-1")
+                        .unwrap(),
+                    "req-spin",
+                    "cmd-spin",
+                )
+                .await
+        });
+        let _ = done_tx.send(outcome.is_err());
+    });
+
+    let completed = done_rx
+        .recv_timeout(std::time::Duration::from_secs(2))
+        .expect("await_command_result busy-spun instead of sleeping after backoff exhaustion");
+    assert!(completed);
+}

@@ -40,6 +40,7 @@ pub(super) struct ScopedWaits {
 }
 
 struct WaitEntry {
+    connection_ref: String,
     cancel: Option<oneshot::Sender<()>>,
     #[cfg(feature = "test-support")]
     timeout_ms: u64,
@@ -68,6 +69,7 @@ impl ScopedWaits {
     fn begin(
         &self,
         key: WaitKey,
+        connection_ref: String,
         timeout: Duration,
     ) -> Result<(WaitPermit<'_>, oneshot::Receiver<()>), (ErrorCode, String)> {
         let mut active = self.active();
@@ -83,6 +85,7 @@ impl ScopedWaits {
         active.insert(
             key.clone(),
             WaitEntry {
+                connection_ref,
                 cancel: Some(cancel),
                 #[cfg(feature = "test-support")]
                 timeout_ms: timeout.as_millis() as u64,
@@ -105,17 +108,23 @@ impl ScopedWaits {
 
     pub(super) fn cancel_devices(&self, devices: &[String]) {
         if !devices.is_empty() {
-            self.cancel_matching(|key| devices.contains(&key.device));
+            self.cancel_matching(|key, _| devices.contains(&key.device));
         }
     }
 
-    pub(super) fn cancel_all(&self) {
-        self.cancel_matching(|_| true);
+    pub(super) fn cancel_connection(&self, device: &str, connection_ref: &str) {
+        self.cancel_matching(|key, entry| {
+            key.device == device && entry.connection_ref == connection_ref
+        });
     }
 
-    fn cancel_matching(&self, matches: impl Fn(&WaitKey) -> bool) {
+    pub(super) fn cancel_all(&self) {
+        self.cancel_matching(|_, _| true);
+    }
+
+    fn cancel_matching(&self, matches: impl Fn(&WaitKey, &WaitEntry) -> bool) {
         for (key, entry) in self.active().iter_mut() {
-            if matches(key) {
+            if matches(key, entry) {
                 if let Some(sender) = entry.cancel.take() {
                     let _ = sender.send(());
                 }
@@ -146,7 +155,9 @@ impl HostRouter {
         let timeout = timeout.min(Duration::from_millis(
             self.fixture_wait_limit_ms.load(Ordering::Relaxed),
         ));
-        let (_permit, cancel) = self.waits.begin(key.clone(), timeout)?;
+        let (_permit, cancel) =
+            self.waits
+                .begin(key.clone(), request.connection_ref.clone(), timeout)?;
         let result = self
             .hub
             .wait_session(device, &key.session, timeout, cancel)
@@ -328,8 +339,8 @@ mod tests {
             wait: "wait".into(),
         };
         let timeout = Duration::from_secs(1);
-        let (permit, mut receiver) = waits.begin(key.clone(), timeout).unwrap();
-        let duplicate = waits.begin(key.clone(), timeout);
+        let (permit, mut receiver) = waits.begin(key.clone(), "conn-1".into(), timeout).unwrap();
+        let duplicate = waits.begin(key.clone(), "conn-1".into(), timeout);
         assert!(matches!(duplicate, Err((ErrorCode::Conflict, _))));
         for update in [
             WaitKey {
@@ -357,9 +368,9 @@ mod tests {
         }
         waits.cancel(&key);
         assert_eq!(receiver.await, Ok(()));
-        assert!(waits.begin(key.clone(), timeout).is_err());
+        assert!(waits.begin(key.clone(), "conn-1".into(), timeout).is_err());
         drop(permit);
-        assert!(waits.begin(key, timeout).is_ok());
+        assert!(waits.begin(key, "conn-1".into(), timeout).is_ok());
     }
 
     #[tokio::test]
@@ -376,8 +387,12 @@ mod tests {
             channel: "second".into(),
             ..revoked.clone()
         };
-        let (_first, cancelled) = waits.begin(revoked, Duration::from_secs(1)).unwrap();
-        let (_second, mut active) = waits.begin(remaining, Duration::from_secs(1)).unwrap();
+        let (_first, cancelled) = waits
+            .begin(revoked, "conn-1".into(), Duration::from_secs(1))
+            .unwrap();
+        let (_second, mut active) = waits
+            .begin(remaining, "conn-2".into(), Duration::from_secs(1))
+            .unwrap();
         waits.cancel_devices(&["revoked".into()]);
         assert_eq!(cancelled.await, Ok(()));
         assert_eq!(active.try_recv(), Err(oneshot::error::TryRecvError::Empty));

@@ -32,7 +32,7 @@ struct SessionListView: View {
                 ForEach(sections) { section in
                     Section {
                         ForEach(section.folders) { folder in
-                            folderGroup(folder, agentId: section.id)
+                            folderGroup(folder, agentId: section.agentId)
                         }
                     } header: {
                         agentHeader(section)
@@ -108,7 +108,7 @@ struct SessionListView: View {
         .accessibilityIdentifier("sessions.agent.\(section.id)")
     }
 
-    private func folderGroup(_ folder: SessionFolderGroup, agentId: String) -> some View {
+    private func folderGroup(_ folder: SessionFolderGroup, agentId: String?) -> some View {
         DisclosureGroup(isExpanded: expansionBinding(folder)) {
             ForEach(bridge.rows(in: folder)) { session in
                 sessionRow(session)
@@ -146,7 +146,7 @@ struct SessionListView: View {
         .swipeActions(edge: .leading, allowsFullSwipe: false) {
             if let host, bridge.canCreateSession(hostId: host.hostId) {
                 Button {
-                    onQuickCreate(agentId, folder.path ?? "", folder.name)
+                    triggerCreate(hostId: host.hostId, agentId: agentId, folder: folder)
                 } label: {
                     Label(L10n.sessionsCreateTitle.key, systemImage: "plus")
                 }
@@ -156,9 +156,17 @@ struct SessionListView: View {
         .contextMenu {
             if let host, bridge.canCreateSession(hostId: host.hostId) {
                 Button(L10n.sessionsCreateTitle.key) {
-                    onQuickCreate(agentId, folder.path ?? "", folder.name)
+                    triggerCreate(hostId: host.hostId, agentId: agentId, folder: folder)
                 }
             }
+        }
+    }
+
+    private func triggerCreate(hostId: String, agentId: String?, folder: SessionFolderGroup) {
+        if let agentId {
+            onQuickCreate(agentId, folder.path ?? "", folder.name)
+        } else {
+            createContext = CreateContext(hostId: hostId, agentId: nil, cwd: folder.path)
         }
     }
 

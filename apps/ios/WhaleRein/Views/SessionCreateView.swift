@@ -34,13 +34,30 @@ struct SessionCreateView: View {
     private var recentFolders: [SessionFolderGroup] {
         bridge?.recentSessionFolders ?? []
     }
+    static func resolveAgentId(
+        selected: String?,
+        initial: String?,
+        onlineAgentIds: [String]
+    ) -> String? {
+        if let selected, onlineAgentIds.contains(selected) {
+            return selected
+        }
+        if let initial, onlineAgentIds.contains(initial) {
+            return initial
+        }
+        return onlineAgentIds.count == 1 ? onlineAgentIds[0] : nil
+    }
+
     private var effectiveAgentId: String? {
-        initialAgentId.flatMap { id in agents.first(where: { $0.agentId == id })?.agentId }
-            ?? (agents.count == 1 ? agents[0].agentId : agentId)
+        Self.resolveAgentId(
+            selected: agentId,
+            initial: initialAgentId,
+            onlineAgentIds: agents.map(\.agentId)
+        )
     }
     private var canSubmit: Bool {
         guard !isSubmitting, bridge?.canCreateSession(hostId: hostId) == true else { return false }
-        guard !agents.isEmpty else { return false }
+        guard effectiveAgentId != nil else { return false }
         if directoryMode == .custom {
             return !customPath.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
         }

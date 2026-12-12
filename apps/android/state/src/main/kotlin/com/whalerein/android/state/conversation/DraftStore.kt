@@ -33,13 +33,20 @@ class DraftStore(private val port: DraftPort) {
     suspend fun claim(session: SessionRef): Outcome<Claim> {
         val entry = entry(session)
         return entry.mutex.withLock {
-            entry.generation += 1
-            entry.revision += 1
+            val generation = synchronized(entry) {
+                entry.generation += 1
+                entry.revision += 1
+                entry.generation
+            }
             when (val loaded = port.load(session)) {
                 is Outcome.Success -> {
                     val text = loaded.value.orEmpty()
-                    entry.text = text
-                    Outcome.Success(Claim(Lease(session, entry.generation), loaded.value))
+                    synchronized(entry) {
+                        if (entry.generation == generation) {
+                            entry.text = text
+                        }
+                    }
+                    Outcome.Success(Claim(Lease(session, generation), loaded.value))
                 }
 
                 is Outcome.Failure -> loaded
@@ -49,21 +56,30 @@ class DraftStore(private val port: DraftPort) {
         }
     }
 
-    fun update(lease: Lease, text: String): Long = synchronized(entries) {
+    fun update(lease: Lease, text: String): Long {
         val entry = entry(lease.session)
-        if (entry.generation != lease.generation) return entry.revision
-        entry.text = text
-        entry.revision += 1
-        entry.revision
+        return synchronized(entry) {
+            if (entry.generation != lease.generation) return entry.revision
+            entry.text = text
+            entry.revision += 1
+            entry.revision
+        }
     }
 
     suspend fun setAndFlush(lease: Lease, text: String, revision: Long): Outcome<Unit> {
         val entry = entry(lease.session)
         return entry.mutex.withLock {
-            if (entry.generation != lease.generation || entry.revision != revision) {
+            val current = synchronized(entry) {
+                if (entry.generation != lease.generation || entry.revision != revision) {
+                    false
+                } else {
+                    entry.text = text
+                    true
+                }
+            }
+            if (!current) {
                 return@withLock Outcome.Success(Unit)
             }
-            entry.text = text
             when (val saved = port.save(lease.session, text)) {
                 is Outcome.Success -> Outcome.Success(Unit)
 
@@ -77,13 +93,20 @@ class DraftStore(private val port: DraftPort) {
     suspend fun clearIfCurrent(lease: Lease, matching: String): Outcome<Unit> {
         val entry = entry(lease.session)
         return entry.mutex.withLock {
-            if (entry.generation != lease.generation || entry.text != matching) {
-                return@withLock Outcome.Success(Unit)
+            val clearRevision = synchronized(entry) {
+                if (entry.generation != lease.generation || entry.text != matching) {
+                    return@withLock Outcome.Success(Unit)
+                }
+                entry.revision += 1
+                entry.revision
             }
-            entry.revision += 1
             when (val cleared = port.clear(lease.session)) {
                 is Outcome.Success -> {
-                    entry.text = ""
+                    synchronized(entry) {
+                        if (entry.generation == lease.generation && entry.revision == clearRevision) {
+                            entry.text = ""
+                        }
+                    }
                     Outcome.Success(Unit)
                 }
 

@@ -63,3 +63,81 @@ fn image_paths_become_bounded_proto_images() {
     std::fs::write(&text, b"no").unwrap();
     assert!(whalerein_core::api::load_message_images(&[text.display().to_string()]).is_err());
 }
+
+#[test]
+fn pairing_prompt_lines_sanitizes_host_id_access_url_and_fingerprint() {
+    let hostile = PairingPrompt {
+        host_id: "host-\u{1b}[31m1\u{1b}[0m".into(),
+        access_url: "https://access.example.test/\u{1b}]8;;http://evil\u{7}click".into(),
+        fingerprint: "ab".repeat(32),
+        fingerprint_display: "AB:\u{1b}[2JCD".into(),
+        display_name: "Studio".into(),
+        os_family: "macos".into(),
+    };
+    let lines = pairing_prompt_lines(&hostile);
+    for line in &lines {
+        assert!(
+            !line.contains('\u{1b}') && !line.chars().any(char::is_control),
+            "unsanitized control/escape sequence leaked in pairing prompt line: {line:?}"
+        );
+    }
+}
+
+#[test]
+fn cloud_connect_pending_pairing_recovers_when_host_omitted_or_display_name() {
+    let dir = tempfile::tempdir().unwrap();
+    let config_path = dir.path().join("client.toml");
+    let data_dir = dir.path().join("data");
+    std::fs::create_dir_all(&data_dir).unwrap();
+    std::fs::write(
+        &config_path,
+        format!(
+            "version = 1\nservice = \"whalerein_cloud\"\ndata_dir = {:?}\n",
+            data_dir.to_str().unwrap()
+        ),
+    )
+    .unwrap();
+    let secrets = std::sync::Arc::new(whalerein_core::MemorySecretStore::new());
+    let core = Core::open(&config_path, secrets).unwrap();
+    std::fs::create_dir_all(core.data_dir()).unwrap();
+    let host_a = "0123456789abcdef0123456789abcdef";
+    let host_b = "fedcba9876543210fedcba9876543210";
+    let op_a = "op-cloud-a";
+    let op_b = "op-cloud-b";
+    std::fs::write(
+        core.data_dir().join("cloud-pending-pairings.json"),
+        serde_json::json!({ host_a: op_a, host_b: op_b }).to_string(),
+    )
+    .unwrap();
+
+    // 1. Omitted host (`whalerein host connect`) with resolved host_id recovers the exact pairing
+    //    even when multiple Cloud pairings are pending.
+    let omitted = Command::Connect {
+        host: None,
+        invite_stdin: false,
+        fingerprint: None,
+        name: None,
+    };
+    assert_eq!(
+        pending_pairing(&core, &omitted, Some(host_b)).unwrap(),
+        Some((op_b.into(), host_b.into())),
+        "omitted host in Cloud connect must recover the exact resolved host_id"
+    );
+
+    // 2. Display-name selector (`whalerein host connect "Studio Mac"`) with resolved host_id
+    //    recovers the exact pairing without guessing.
+    let by_name = Command::Connect {
+        host: Some("Studio Mac".into()),
+        invite_stdin: false,
+        fingerprint: None,
+        name: None,
+    };
+    assert_eq!(
+        pending_pairing(&core, &by_name, Some(host_b)).unwrap(),
+        Some((op_b.into(), host_b.into())),
+        "display-name selector in Cloud connect must recover the exact resolved host_id"
+    );
+
+    // 3. Without a resolved host_id, an unresolved display name does not guess across pairings.
+    assert_eq!(pending_pairing(&core, &by_name, None).unwrap(), None);
+}

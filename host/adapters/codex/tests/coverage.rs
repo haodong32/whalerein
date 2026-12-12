@@ -1435,6 +1435,106 @@ async fn resolution_notifications_without_pending_requests_are_ignored() {
 }
 
 #[tokio::test]
+async fn native_server_request_resolved_emits_real_approval_and_question_native_ids() {
+    let directory = tempfile::tempdir().unwrap();
+    let (store, server, _adapter, connection) = external_harness(directory.path()).await;
+    let thread = store.seed_thread("/tmp/project", "seed").await;
+    let mut watch = connection
+        .watch(
+            &session(&thread),
+            Interests {
+                conversation: false,
+                questions: true,
+                approvals: true,
+            },
+        )
+        .await
+        .unwrap();
+
+    let approval_call = server
+        .request_approval(&thread, "turn-1", "item-1", None)
+        .await;
+    let approval_event = next_event(&mut watch).await;
+    let approval_native_id = match approval_event {
+        SourceEvent::ApprovalRequested(req) => req.native_id,
+        other => panic!("expected ApprovalRequested, got {other:?}"),
+    };
+    server.resolve_pending_request(approval_call.id).await;
+    let resolved_approval = next_event(&mut watch).await;
+    assert_eq!(
+        resolved_approval,
+        SourceEvent::ApprovalResolved {
+            native_id: approval_native_id,
+        }
+    );
+
+    let question_call = server
+        .request_user_input(&thread, "turn-1", "item-2", "q1", false)
+        .await;
+    let question_event = next_event(&mut watch).await;
+    let question_native_id = match question_event {
+        SourceEvent::QuestionRequested(req) => req.native_id,
+        other => panic!("expected QuestionRequested, got {other:?}"),
+    };
+    server.resolve_pending_request(question_call.id).await;
+    let resolved_question = next_event(&mut watch).await;
+    assert_eq!(
+        resolved_question,
+        SourceEvent::QuestionResolved {
+            native_id: question_native_id,
+        }
+    );
+}
+
+#[tokio::test]
+async fn fork_in_shared_store_marks_forked_session_verified_target() {
+    let directory = tempfile::tempdir().unwrap();
+    let store = FakeStore::new(directory.path().join("codex-home"));
+    let server = FakeServer::start(Arc::clone(&store)).await;
+    let binary = fake_binary(directory.path());
+    let adapter = CodexAdapter::new(CodexAdapterConfig {
+        binary: Some(binary),
+        data_root: Some(directory.path().join("managed-root")),
+        label: "Shared Codex".into(),
+        externals: vec![ExternalEndpoint {
+            label: "Shared Codex".into(),
+            descriptor: format!("unix:{}", server.socket.display()),
+            data_root: store.home.clone(),
+            store_id: Some("shared-store".into()),
+            opt_in: true,
+            expected_account: None,
+        }],
+        allow_unverified_version: false,
+        request_timeout: Duration::from_secs(3),
+        approval_ttl: Duration::from_secs(300),
+        launch_timeout: Duration::from_secs(3),
+    });
+    let connection = attach_connection(&adapter, &server.socket).await;
+    let parent = store.seed_thread("/tmp/project", "seed").await;
+
+    let outcome = connection
+        .execute(NativeCommand::Fork {
+            session: session(&parent),
+            from_turn: None,
+        })
+        .await
+        .unwrap();
+    let ExecutionOutcome::Confirmed(receipt) = outcome else {
+        panic!("fork should be confirmed");
+    };
+    let page = connection.list_sessions(None).await.unwrap();
+    let forked = page
+        .sessions
+        .iter()
+        .find(|summary| summary.native_id == session(&receipt.native_receipt))
+        .expect("forked session should be listed");
+    assert!(
+        forked.verified_target,
+        "forked session in a shared store must be marked verified_target"
+    );
+}
+
+#[tokio::test]
 async fn watch_filters_other_sessions_and_reports_lag() {
     let directory = tempfile::tempdir().unwrap();
     let (store, server, _adapter, connection) = external_harness(directory.path()).await;

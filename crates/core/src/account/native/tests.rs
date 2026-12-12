@@ -1495,6 +1495,10 @@ async fn native_ios_wrong_scope_keeps_the_previous_binding_and_never_stores_a_se
         Err(CoreError::Conflict(_))
     ));
     assert!(load_state(&secrets).unwrap().ios.is_none());
+    assert!(
+        AccountClient::local_logout_pending(&secrets).unwrap(),
+        "committed remote Cloud session rejected by bind_account must be queued for revocation"
+    );
     assert!(AccountClient::local_status(&instance, &secrets)
         .unwrap()
         .is_none());

@@ -159,7 +159,10 @@ impl HostRouter {
                 self.metrics.flight_finished();
             }
         }
-        Ok(attachment_open_response(result?))
+        let mut metadata = result?;
+        metadata.session = Some(session);
+        metadata.attachment_ref = open.attachment_ref;
+        Ok(attachment_open_response(metadata))
     }
 
     /// Return one attachment object, using the durable cache when possible.

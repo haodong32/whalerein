@@ -56,11 +56,6 @@ pub fn registered_interrupt() -> impl std::future::Future<Output = ()> {
     }
 }
 
-/// Resolve when SIGINT or SIGTERM arrives.
-pub async fn interrupt() {
-    registered_interrupt().await
-}
-
 /// Request identities that were still unfinished when a snapshot was taken.
 pub fn pending_requests(commands: &[PendingCommand]) -> BTreeSet<String> {
     commands

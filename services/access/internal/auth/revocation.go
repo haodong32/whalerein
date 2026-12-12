@@ -180,12 +180,15 @@ func (s *Service) ReplayPendingRevocations(ctx context.Context, hostID string) e
 	if hostID == "" {
 		return ErrBadRequest
 	}
-	pending, err := s.store.PendingRevocations(ctx, hostID)
-	if err != nil {
-		return fmt.Errorf("replay revocations: %w", err)
-	}
-	now := s.now()
-	if len(pending) > 0 {
+	for {
+		pending, err := s.store.PendingRevocations(ctx, hostID)
+		if err != nil {
+			return fmt.Errorf("replay revocations: %w", err)
+		}
+		if len(pending) == 0 {
+			break
+		}
+		now := s.now()
 		deviceIDs := make([]string, 0, len(pending))
 		generations := make(map[string]uint64, len(pending))
 		var oldest time.Time

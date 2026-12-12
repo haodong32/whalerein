@@ -400,8 +400,9 @@ func (s *Store) RenewClientLease(ctx context.Context, deviceID, requestID string
 		  AND (client_lease_until IS NULL OR client_lease_until > clock_timestamp())
 		  AND ((device_session_id IS NULL AND $4='') OR (device_session_id=$4 AND EXISTS (
 			SELECT 1 FROM device_sessions s WHERE s.session_id=$4 AND NOT s.revoked AND s.expires_at>clock_timestamp()
-			AND s.authority_revision=device_session_authority)))`,
-		requestID, deviceID, lease, id)
+			AND s.authority_revision=device_session_authority
+			AND ($5='' OR s.authority_revision=$5))))`,
+		requestID, deviceID, lease, id, servingDeviceSessionAuthority(ctx))
 	if err != nil {
 		return false, fmt.Errorf("renew client lease: %w", err)
 	}

@@ -341,6 +341,7 @@ func (s *Server) handleGetRequest(w http.ResponseWriter, r *http.Request, params
 		s.writeError(w, r, err)
 		return
 	}
+	params["host_id"] = hostID
 	if s.denyRelayQuota(w, r, identity.DeviceID, hostID) {
 		return
 	}
@@ -372,6 +373,7 @@ func (s *Server) handleHeartbeat(w http.ResponseWriter, r *http.Request, params 
 		s.writeError(w, r, err)
 		return
 	}
+	params["host_id"] = hostID
 	if s.denyRelayQuota(w, r, identity.DeviceID, hostID) {
 		return
 	}
