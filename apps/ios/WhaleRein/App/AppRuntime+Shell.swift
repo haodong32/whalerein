@@ -44,6 +44,7 @@ extension AppRuntime {
             bridge.selectedHostId = selectedHostId
         }
         if isPaired {
+            didFinishLaunchRestore = true
             await bootstrapConversation()
         }
     }

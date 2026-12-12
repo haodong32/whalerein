@@ -134,6 +134,8 @@ struct ConversationView: View {
             Text(verbatim: emptyContext)
                 .font(.callout)
                 .foregroundStyle(.secondary)
+                .multilineTextAlignment(.center)
+                .padding(.horizontal, 24)
             Text(L10n.conversationEmptyPrompt.key)
                 .font(.headline)
         }
@@ -147,9 +149,11 @@ struct ConversationView: View {
         let row = bridge.sessionRows.first {
             $0.hostId == hostId && $0.sessionId == sessionId
         }
-        let folder = row.map { URL(fileURLWithPath: $0.cwd).lastPathComponent } ?? "~"
-        let agent = bridge.agentName(forRow: row) ?? sessionTitle
-        return "\(folder) · \(agent)"
+        let folder = row.map { $0.cwd.isEmpty ? "~" : URL(fileURLWithPath: $0.cwd).lastPathComponent } ?? "~"
+        if let agent = bridge.agentName(forRow: row), !agent.isEmpty {
+            return "\(folder) · \(agent)"
+        }
+        return folder
     }
 
     private var transcript: some View {
