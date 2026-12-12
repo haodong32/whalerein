@@ -438,6 +438,7 @@ impl Core {
             Some(whalerein_proto::request_payload::Payload::ListQuestions(_)) => "list_questions",
             Some(whalerein_proto::request_payload::Payload::GetQuestion(_)) => "get_question",
             Some(whalerein_proto::request_payload::Payload::AnswerQuestion(_)) => "answer_question",
+            Some(whalerein_proto::request_payload::Payload::CancelQuestion(_)) => "cancel_question",
             Some(whalerein_proto::request_payload::Payload::CancelQuestionAnswer(_)) => {
                 "cancel_question_answer"
             }
@@ -1278,6 +1279,52 @@ impl Core {
             }
         }
         Ok(handle)
+    }
+
+    /// Cancels an open pending question batch on the Host, notifying the Agent
+    /// that the user dismissed the prompt.
+    pub async fn cancel_question(
+        &self,
+        key: &SessionKey,
+        batch: &QuestionBatchInfo,
+    ) -> CoreResult<CommandHandle> {
+        self.authorized_session(key)?;
+        if batch.session_id != key.session_id {
+            return Err(CoreError::Conflict(
+                "question batch belongs to another session".into(),
+            ));
+        }
+        if batch.phase_value() != Some(QuestionPhase::Open) {
+            return Err(CoreError::Unsupported);
+        }
+        if !batch.answerable || batch.source_epoch.is_empty() || batch.digest.len() != 32 {
+            return Err(CoreError::InvalidInput(
+                "question guard is unavailable".into(),
+            ));
+        }
+        let host = key.host_id.as_str();
+        let handle = self
+            .control_with_id(
+                host,
+                RequestPayload {
+                    payload: Some(whalerein_proto::request_payload::Payload::CancelQuestion(
+                        whalerein_proto::CancelQuestion {
+                            session_id: batch.session_id.clone(),
+                            batch_id: batch.batch_id.clone(),
+                            source_epoch: batch.source_epoch.clone(),
+                            expected_version: batch.version,
+                            expected_digest: batch.digest.clone(),
+                        },
+                    )),
+                },
+                None,
+            )
+            .await?;
+        if handle.status == OnlineStatus::HostAccepted {
+            self.await_command_terminal(host, handle).await
+        } else {
+            Ok(handle)
+        }
     }
 
     /// Requests cancellation of an in-flight open answer owned by this device.

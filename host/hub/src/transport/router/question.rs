@@ -235,6 +235,22 @@ pub(super) fn parse_answer(
     })
 }
 
+pub(super) fn parse_cancel(
+    cancel: whalerein_proto::CancelQuestion,
+) -> Result<crate::question::BatchCancel, (ErrorCode, String)> {
+    let invalid = || (ErrorCode::InvalidArgument, "invalid question cancel".into());
+    let batch_id = PublicQuestionId::from_hex(&cancel.batch_id).map_err(|_| invalid())?;
+    if cancel.source_epoch.is_empty() || cancel.expected_digest.len() != 32 {
+        return Err(invalid());
+    }
+    Ok(crate::question::BatchCancel {
+        batch_id,
+        source_epoch: cancel.source_epoch,
+        version: cancel.expected_version,
+        digest: cancel.expected_digest,
+    })
+}
+
 pub(super) fn receipt_payload(result: &serde_json::Value) -> Option<ResponsePayload> {
     let receipt: QuestionCommandReceipt = serde_json::from_value(result.clone()).ok()?;
     let phase = match receipt.phase {

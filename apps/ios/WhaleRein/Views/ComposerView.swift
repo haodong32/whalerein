@@ -58,11 +58,22 @@ struct ComposerView: View {
     var body: some View {
         VStack(spacing: 6) {
             if let errorKey = bridge.conversationActionError {
-                Label(errorKey.key, systemImage: "exclamationmark.triangle")
-                    .font(.caption)
-                    .foregroundStyle(.red)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .accessibilityIdentifier("composer.error")
+                HStack(spacing: 6) {
+                    Label(errorKey.key, systemImage: "exclamationmark.triangle")
+                        .font(.caption)
+                        .foregroundStyle(.red)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                    Button {
+                        bridge.conversationActionError = nil
+                    } label: {
+                        Image(systemName: "xmark")
+                            .font(.caption2.weight(.semibold))
+                            .foregroundStyle(.secondary)
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel(L10n.commonClose.key)
+                }
+                .accessibilityIdentifier("composer.error")
             }
             PendingInputSlotView(bridge: bridge)
             if !(conversation?.queue?.items.isEmpty ?? true) {

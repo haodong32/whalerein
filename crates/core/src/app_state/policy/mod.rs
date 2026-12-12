@@ -111,6 +111,8 @@ impl CapabilityProjection {
         ComposerCapabilities {
             can_send: !choices.is_empty(),
             can_interrupt: self.interrupt && running,
+            interrupting: false,
+            can_reconnect: false,
             can_approve: self.approvals,
             can_answer_questions: self.questions_read && self.questions_answer,
             can_read_queue: self.queue_read,

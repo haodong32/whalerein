@@ -91,6 +91,29 @@ extension AppStateBridge {
         await startOpeningConversation(hostId: hostId, sessionId: sessionId, title: title).value
     }
 
+    func pauseConversation() {
+        draftSaveTask?.cancel()
+        draftSaveTask = nil
+        resetLivePreview()
+        flushCurrentDraftIfNeeded(nextHostId: nil, nextSessionId: nil)
+        Task { [weak self] in
+            guard let self else { return }
+            try? await self.dispatch(.pauseConversation)
+            self.refresh(.conversation)
+        }
+    }
+
+    func reconnectConversation() async {
+        conversationActionError = nil
+        do {
+            try await dispatch(.reconnectConversation)
+            refresh(.conversation)
+        } catch {
+            refresh(.conversation)
+            conversationActionError = Self.errorKey(for: error)
+        }
+    }
+
     func closeConversation() {
         draftSaveTask?.cancel()
         draftSaveTask = nil
@@ -179,6 +202,7 @@ extension AppStateBridge {
     }
 
     func interruptTurn() async {
+        guard conversation?.composer.interrupting != true else { return }
         conversationActionError = nil
         do {
             try await dispatch(.interrupt)
@@ -211,9 +235,13 @@ extension AppStateBridge {
         }
     }
 
-    func recoverCurrentSend() async {
+    func recoverCurrentSend(operationId: String? = nil) async {
         do {
-            try await dispatch(.recoverSend)
+            if let operationId, !operationId.isEmpty {
+                try await dispatch(.recoverRetainedSend(operationId: operationId, follow: true))
+            } else {
+                try await dispatch(.recoverSend)
+            }
             refresh(.conversation)
         } catch {
             conversationActionError = Self.errorKey(for: error)
@@ -251,6 +279,21 @@ extension AppStateBridge {
             try await dispatch(.answerQuestions(batchId: batchId, answers: answers))
             refresh(.conversation)
         } catch {
+            refresh(.conversation)
+            conversationActionError = Self.errorKey(for: error)
+        }
+    }
+
+    func cancelQuestion(batchId: String) async {
+        guard submittingQuestionBatchId == nil else { return }
+        submittingQuestionBatchId = batchId
+        conversationActionError = nil
+        defer { submittingQuestionBatchId = nil }
+        do {
+            try await dispatch(.cancelQuestion(batchId: batchId))
+            refresh(.conversation)
+        } catch {
+            refresh(.conversation)
             conversationActionError = Self.errorKey(for: error)
         }
     }

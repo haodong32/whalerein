@@ -4576,6 +4576,14 @@ fn map_operation(
                 OperationPayload::BatchQuestion(question::parse_answer(answer)?),
             ))
         }
+        P::CancelQuestion(cancel) => {
+            let target = session(&cancel.session_id)?;
+            Ok((
+                OperationKind::AnswerQuestion,
+                target,
+                OperationPayload::CancelBatchQuestion(question::parse_cancel(cancel)?),
+            ))
+        }
         P::ListModels(models) => Ok((
             OperationKind::ListModels,
             agent(models.agent_id)?,
@@ -4649,9 +4657,10 @@ fn direct_operation_kind(payload: &RequestPayload) -> Option<OperationKind> {
         P::WaitSession(_) => Some(OperationKind::Wait),
         P::ReadWaitState(_) => Some(OperationKind::ReadState),
         P::ListApprovals(_) | P::GetApproval(_) => Some(OperationKind::Approve),
-        P::ListQuestions(_) | P::GetQuestion(_) | P::CancelQuestionAnswer(_) => {
-            Some(OperationKind::AnswerQuestion)
-        }
+        P::ListQuestions(_)
+        | P::GetQuestion(_)
+        | P::CancelQuestionAnswer(_)
+        | P::CancelQuestion(_) => Some(OperationKind::AnswerQuestion),
         P::OpenAttachment(_) => Some(OperationKind::AttachmentOpen),
         _ => None,
     }

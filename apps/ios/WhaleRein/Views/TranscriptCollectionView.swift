@@ -19,9 +19,16 @@ struct TranscriptCollectionView: UIViewRepresentable {
     let sessionId: String
     let scrollToBottomTrigger: Int
     @Binding var isNearBottom: Bool
+    @Binding var hasUnreadBelow: Bool
 
     func makeCoordinator() -> Coordinator {
-        Coordinator(bridge: bridge, hostId: hostId, sessionId: sessionId, isNearBottom: $isNearBottom)
+        Coordinator(
+            bridge: bridge,
+            hostId: hostId,
+            sessionId: sessionId,
+            isNearBottom: $isNearBottom,
+            hasUnreadBelow: $hasUnreadBelow
+        )
     }
 
     func makeUIView(context: Context) -> TranscriptUIKitCollectionView {
@@ -88,6 +95,9 @@ struct TranscriptMessageFingerprint: Equatable {
         self.item = item
         self.reasoningVisible = reasoningVisible
         var hasher = Hasher()
+        if expandedBlockIds.contains(item.itemId) {
+            hasher.combine(item.itemId)
+        }
         for block in item.blocks where expandedBlockIds.contains(block.blockId) {
             hasher.combine(block.blockId)
         }
@@ -98,11 +108,13 @@ struct TranscriptMessageFingerprint: Equatable {
 struct TranscriptHistoryFingerprint: Equatable {
     let loading: Bool
     let hasMore: Bool
+    let canLoadOlder: Bool
     let errorCode: ErrorCode?
 
     init(history: HistoryView?) {
         self.loading = history?.loading ?? false
         self.hasMore = history?.hasMore ?? false
+        self.canLoadOlder = history?.canLoadOlder ?? false
         self.errorCode = history?.error?.code
     }
 }

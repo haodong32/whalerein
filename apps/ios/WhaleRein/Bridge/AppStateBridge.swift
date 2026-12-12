@@ -216,9 +216,12 @@ final class AppStateBridge {
             return .security
         case .notOpen, .unknownScenario: return .invalidInput
         case .selectionRequired, .instanceUnavailable, .unavailable: return .unavailable
-        case .approvalDigestMismatch, .unknownResult, .payloadTooLarge,
-             .rateLimited, .channelMismatch, .hostRejected,
-             .internal, .other:
+        case .approvalDigestMismatch: return .staleApproval
+        case .payloadTooLarge: return .invalidInput
+        case .rateLimited: return .quotaExhausted
+        case .unknownResult: return .timeout
+        case .channelMismatch: return .hostOffline
+        case .hostRejected, .internal, .other:
             return .internalError
         }
     }
@@ -254,7 +257,11 @@ final class AppStateBridge {
         case let .sessionList(value):
             if value.revision >= (sessionList?.revision ?? 0) { sessionList = value }
         case let .conversation(value):
-            if value.revision >= (conversation?.revision ?? 0) { conversation = value }
+            if value.revision >= (conversation?.revision ?? 0) {
+                let becameLive = conversation?.availability != .live && value.availability == .live
+                conversation = value
+                if becameLive { conversationActionError = nil }
+            }
         case let .sessionManagement(value):
             if value.revision >= (sessionManagement?.revision ?? 0) { sessionManagement = value }
         case let .attachments(value):
@@ -311,22 +318,9 @@ final class AppStateBridge {
             } else {
                 live.tools.append(view)
             }
-        case let .attemptEnded(session, attemptId, _, committed):
-            guard matchesOpenSession(session) else { return }
-            guard live.attemptId == attemptId || live.attemptId == nil else { return }
-            if committed {
-                live.reset()
-            } else {
-                live.incomplete = true
-            }
-        case let .messageCommitted(session, _):
+        case let .previewCleared(session):
             guard matchesOpenSession(session) else { return }
             live.reset()
-        case let .notice(session, code):
-            guard code == "live_reset" else { return }
-            if session == nil || session.map(matchesOpenSession) == true {
-                live.reset()
-            }
         default:
             break
         }

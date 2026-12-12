@@ -164,6 +164,23 @@ impl AppController {
         // Watch establishes the live cursor; history loads a lightweight first
         // page (30 messages) via one budgeted channel and always settles to
         // HistorySnapshot or HistoryUnavailable.
+        self.start_observation(generation, session).await
+    }
+
+    pub(super) async fn reconnect_conversation(&self) -> AppResult<()> {
+        self.shared.stop_observation();
+        self.cancel_wait();
+        let Some((session, generation)) = self
+            .shared
+            .mutate_mut(|state| state.conversation.begin_reconnect())
+        else {
+            return Err(AppError::new(ErrorCode::NotOpen));
+        };
+        self.start_observation(generation, &session).await
+    }
+
+    async fn start_observation(&self, generation: u64, session: &SessionRef) -> AppResult<()> {
+        let key = session.key();
         let packet_bytes = whalerein_proto::default_transport_profile_values().packet_bytes;
         let interests = ObservationInterests::paged_conversation(30, packet_bytes);
         match self.shared.backend.observe(&key, interests).await {
@@ -491,7 +508,7 @@ impl AppController {
             let client_id = state.conversation.begin_send(text, now, delivery);
             state
                 .conversation
-                .set_active_send_operation_id(operation_id.clone());
+                .set_send_operation_id(&client_id, operation_id.clone());
             client_id
         });
         let _ = self.shared.backend.clear_draft(&session.key()).await;
@@ -779,7 +796,23 @@ impl AppController {
                 }
                 Ok(())
             }
-            Err(error) => Err(AppError::from(error)),
+            Err(error) => {
+                let error = AppError::from(error);
+                if matches!(
+                    error.code,
+                    ErrorCode::Conflict | ErrorCode::ApprovalDigestMismatch
+                ) {
+                    if let Ok(approvals) =
+                        self.shared.backend.refresh_approvals(&session.key()).await
+                    {
+                        self.shared
+                            .update_conversation(generation, &session, |conv| {
+                                conv.replace_approvals(approvals);
+                            });
+                    }
+                }
+                Err(error)
+            }
         }
     }
 
@@ -822,6 +855,61 @@ impl AppController {
                 let error = AppError::from(error);
                 self.shared
                     .update_conversation(generation, &session, |conv| conv.fail_command(&error));
+                if error.code == ErrorCode::Conflict {
+                    if let Ok(questions) =
+                        self.shared.backend.refresh_questions(&session.key()).await
+                    {
+                        self.shared
+                            .update_conversation(generation, &session, |conv| {
+                                conv.replace_questions(questions);
+                            });
+                    }
+                }
+                Err(error)
+            }
+        }
+    }
+
+    pub(super) async fn cancel_question(&self, batch_id: &str) -> AppResult<()> {
+        let (session, generation) = self.session_scope()?;
+        let batch = {
+            let state = self.shared.state.lock().expect("app state");
+            state.conversation.question_batch(batch_id)
+        };
+        let batch = batch.ok_or_else(|| AppError::new(ErrorCode::NotFound))?;
+        if batch.phase_value() != Some(crate::api::QuestionPhase::Open) {
+            return Err(AppError::new(ErrorCode::Unsupported));
+        }
+        match self
+            .shared
+            .backend
+            .cancel_question(&session.key(), &batch)
+            .await
+        {
+            Ok(handle) => {
+                self.apply_command_for(generation, &session, &handle);
+                if let Ok(questions) = self.shared.backend.refresh_questions(&session.key()).await {
+                    self.shared
+                        .update_conversation(generation, &session, |conv| {
+                            conv.replace_questions(questions);
+                        });
+                }
+                Ok(())
+            }
+            Err(error) => {
+                let error = AppError::from(error);
+                self.shared
+                    .update_conversation(generation, &session, |conv| conv.fail_command(&error));
+                if error.code == ErrorCode::Conflict {
+                    if let Ok(questions) =
+                        self.shared.backend.refresh_questions(&session.key()).await
+                    {
+                        self.shared
+                            .update_conversation(generation, &session, |conv| {
+                                conv.replace_questions(questions);
+                            });
+                    }
+                }
                 Err(error)
             }
         }

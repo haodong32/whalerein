@@ -15,12 +15,18 @@ struct WorkingPreviewView: View {
     private var runningTool: ToolView? {
         live.tools.last { $0.state == .running || $0.state == .preparing }
     }
+    private var activeToolLabel: String? {
+        if let runningTool {
+            return runningTool.summary ?? runningTool.name
+        }
+        return bridge.conversation?.preview.activeToolLabel
+    }
     private var status: String {
         if !isActivelyStreaming && live.incomplete {
             return L10n.conversationInterrupted.string
         }
-        if let runningTool {
-            return runningTool.summary ?? runningTool.name
+        if let activeToolLabel, !activeToolLabel.isEmpty {
+            return activeToolLabel
         }
         if !live.text.isEmpty { return L10n.conversationResponding.string }
         if !live.reasoning.isEmpty { return L10n.conversationThinking.string }

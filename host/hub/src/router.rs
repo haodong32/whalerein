@@ -150,6 +150,7 @@ pub enum OperationPayload {
         answer: QuestionAnswer,
     },
     BatchQuestion(crate::question::BatchAnswer),
+    CancelBatchQuestion(crate::question::BatchCancel),
     QueueEdit {
         item: String,
         text: String,
@@ -2056,6 +2057,20 @@ impl Hub {
                     .await
                     .unwrap_or_else(|_| NativeCallOutcome::Unknown("deadline exceeded".into()))
             }
+            (OperationPayload::CancelBatchQuestion(cancel), Some(session)) => {
+                let call = self.cancel_batch(
+                    &binding,
+                    device,
+                    &grant,
+                    &resolved.instance,
+                    session,
+                    &attached,
+                    cancel,
+                );
+                tokio::time::timeout(deadline, call)
+                    .await
+                    .unwrap_or_else(|_| NativeCallOutcome::Unknown("deadline exceeded".into()))
+            }
             _ => {
                 let invoke = self.invoke(&authority, &operation, &resolved, &attached, deadline);
                 if matches!(
@@ -3630,7 +3645,9 @@ fn payload_matches(kind: &OperationKind, payload: &OperationPayload) -> bool {
             | (OperationKind::Approve, OperationPayload::Approval { .. })
             | (
                 OperationKind::AnswerQuestion,
-                OperationPayload::Question { .. } | OperationPayload::BatchQuestion(_)
+                OperationPayload::Question { .. }
+                    | OperationPayload::BatchQuestion(_)
+                    | OperationPayload::CancelBatchQuestion(_)
             )
             | (OperationKind::QueueEdit, OperationPayload::QueueEdit { .. })
             | (

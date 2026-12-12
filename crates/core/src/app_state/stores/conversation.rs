@@ -25,6 +25,13 @@ use crate::app_state::timeline::{
     prepend_history, reconcile_optimistic, replace_history, text_of,
 };
 
+#[derive(Debug, Clone)]
+struct InFlightSend {
+    operation_id: Option<String>,
+    delivery: AppDeliveryChoice,
+    interrupt_after_send: bool,
+}
+
 pub(crate) struct ConversationStore {
     revision: u64,
     open_generation: u64,
@@ -35,6 +42,7 @@ pub(crate) struct ConversationStore {
     agent_name: Option<String>,
     capabilities: Option<SessionCapabilities>,
     running: bool,
+    interrupting: bool,
     selected_delivery: Option<AppDeliveryChoice>,
     timeline: Vec<TimelineItem>,
     preview: LivePreview,
@@ -45,8 +53,7 @@ pub(crate) struct ConversationStore {
     approvals: Vec<ApprovalInfo>,
     questions: QuestionView,
     command: AppCommandView,
-    active_send_client_id: Option<String>,
-    interrupt_after_send: bool,
+    in_flight_sends: std::collections::HashMap<String, InFlightSend>,
     history: HistoryView,
     history_continuation: Option<String>,
     watch: WatchView,
@@ -66,6 +73,7 @@ impl Default for ConversationStore {
             agent_name: None,
             capabilities: None,
             running: false,
+            interrupting: false,
             selected_delivery: None,
             timeline: Vec::new(),
             preview: LivePreview::default(),
@@ -76,8 +84,7 @@ impl Default for ConversationStore {
             approvals: Vec::new(),
             questions: QuestionView::loading(),
             command: AppCommandView::default(),
-            active_send_client_id: None,
-            interrupt_after_send: false,
+            in_flight_sends: std::collections::HashMap::new(),
             history: HistoryView::default(),
             history_continuation: None,
             watch: WatchView::default(),
@@ -101,11 +108,18 @@ impl ConversationStore {
         let is_live = self.availability == ConversationAvailability::Live;
         let running = is_live && self.running;
         let mut composer: ComposerCapabilities = projection.composer(running);
+        composer.interrupting = self.interrupting;
+        composer.can_reconnect =
+            !is_live && self.availability != ConversationAvailability::SessionDeleted;
         if !is_live {
             composer.can_send = false;
             composer.can_select_model = false;
             composer.can_interrupt = false;
+        } else if self.interrupting {
+            composer.can_interrupt = false;
         }
+        let mut history = self.history.clone();
+        history.can_load_older = is_live && history.has_more && !history.loading;
         let delivery = projection.delivery_selection(running, self.selected_delivery);
         ConversationSnapshot {
             revision: self.revision,
@@ -126,7 +140,7 @@ impl ConversationStore {
             approvals: self.approvals.iter().map(approval_item).collect(),
             questions: questions_view(&self.questions),
             command: self.command.clone(),
-            history: self.history.clone(),
+            history,
             watch: self.watch.clone(),
             wait: self.wait.clone(),
         }
@@ -161,6 +175,7 @@ impl ConversationStore {
         self.agent_name = None;
         self.capabilities = None;
         self.running = false;
+        self.interrupting = false;
         self.selected_delivery = None;
         self.timeline.clear();
         self.preview = LivePreview::default();
@@ -171,8 +186,7 @@ impl ConversationStore {
         self.approvals.clear();
         self.questions = QuestionView::loading();
         self.command = AppCommandView::default();
-        self.active_send_client_id = None;
-        self.interrupt_after_send = false;
+        self.in_flight_sends.clear();
         self.history = HistoryView::default();
         self.history_continuation = None;
         self.watch = WatchView {
@@ -265,19 +279,65 @@ impl ConversationStore {
         self.set_draft(None);
     }
 
+    /// Pause live observation (e.g. app backgrounded) without clearing the
+    /// visible timeline, draft, or session identity.
+    pub(crate) fn pause(&mut self) {
+        if self.session.is_none() {
+            return;
+        }
+        self.open_generation = self.open_generation.wrapping_add(1);
+        self.availability = ConversationAvailability::Reconnecting;
+        self.watch = WatchView {
+            live: false,
+            ended: false,
+            reconnecting: true,
+        };
+        self.running = false;
+        self.interrupting = false;
+        self.preview = LivePreview::default();
+        self.bump();
+    }
+
+    /// Begin reconnecting the currently open session without clearing timeline or draft.
+    pub(crate) fn begin_reconnect(&mut self) -> Option<(SessionRef, u64)> {
+        let session = self.session.clone()?;
+        self.open_generation = self.open_generation.wrapping_add(1);
+        self.availability = ConversationAvailability::Reconnecting;
+        self.error = None;
+        self.history.error = None;
+        if self.timeline.is_empty() {
+            self.status = LoadStatus::Loading;
+        }
+        self.watch = WatchView {
+            live: false,
+            ended: false,
+            reconnecting: true,
+        };
+        self.running = false;
+        self.interrupting = false;
+        self.preview = LivePreview::default();
+        self.bump();
+        Some((session, self.open_generation))
+    }
+
     pub(crate) fn watch_ended(&mut self) {
         self.watch = WatchView {
             live: false,
             ended: true,
             reconnecting: false,
         };
-        if self.availability == ConversationAvailability::Live {
+        if matches!(
+            self.availability,
+            ConversationAvailability::Live | ConversationAvailability::Reconnecting
+        ) {
             self.availability = ConversationAvailability::Unavailable;
             if !self.timeline.is_empty() {
                 self.history.cached = true;
             }
         }
         self.running = false;
+        self.interrupting = false;
+        self.preview = LivePreview::default();
         if let Some(queue) = self.queue.as_mut() {
             queue.running = false;
         }
@@ -339,16 +399,26 @@ impl ConversationStore {
                 self.availability = availability;
                 self.error = Some(error);
                 self.watch.live = false;
+                self.watch.reconnecting = false;
                 self.running = false;
+                self.interrupting = false;
                 if let Some(queue) = self.queue.as_mut() {
                     queue.running = false;
                 }
+                let had_preview = !self.preview.is_empty();
                 self.preview = LivePreview::default();
                 self.bump();
-                vec![LiveDelta::Notice {
+                let mut deltas = Vec::new();
+                if had_preview {
+                    deltas.push(LiveDelta::PreviewCleared {
+                        session: session.clone(),
+                    });
+                }
+                deltas.push(LiveDelta::Notice {
                     session: Some(session),
                     code: code.clone(),
-                }]
+                });
+                deltas
             }
         }
     }
@@ -360,18 +430,21 @@ impl ConversationStore {
                     state.run_phase,
                     RunPhase::Idle | RunPhase::SourceUnavailable | RunPhase::Unspecified
                 );
+                let has_in_flight_turn_send = self.in_flight_sends.values().any(|send| {
+                    send.delivery != AppDeliveryChoice::Queue && !send.interrupt_after_send
+                });
+                let effective_running = running || has_in_flight_turn_send;
                 let approvals: Vec<ApprovalInfo> =
                     state.approvals.iter().map(approval_info).collect();
-                let changed = self.running != running || self.approvals != approvals;
-                self.running = running;
+                let recovered_live = self.restore_live_on_event();
+                let changed = self.running != effective_running
+                    || self.approvals != approvals
+                    || recovered_live;
+                self.running = effective_running;
                 if let Some(queue) = self.queue.as_mut() {
-                    queue.running = running;
+                    queue.running = effective_running;
                 }
                 self.approvals = approvals;
-                if self.status == LoadStatus::Ready && !self.history.cached {
-                    self.availability = ConversationAvailability::Live;
-                    self.error = None;
-                }
                 if changed {
                     self.bump();
                 }
@@ -459,16 +532,29 @@ impl ConversationStore {
             } => {
                 let item = item_from_message(message, origin.as_ref());
                 let mut deltas = Vec::new();
-                for block in &self.preview.blocks {
-                    if let Some(attempt_id) = self.preview.attempt_id.clone() {
-                        deltas.push(LiveDelta::BlockFinished {
-                            session: session.clone(),
-                            attempt_id,
-                            block_id: block.block_id.clone(),
-                        });
+                let prev_blocks = if message.role == crate::conversation::MessageRole::Assistant {
+                    self.preview
+                        .attempt_id
+                        .clone()
+                        .map(|attempt_id| (attempt_id, self.preview.blocks.clone()))
+                } else {
+                    None
+                };
+                let cleared_preview = apply_preview(&mut self.preview, update);
+                if cleared_preview {
+                    if let Some((attempt_id, blocks)) = prev_blocks {
+                        for block in blocks {
+                            deltas.push(LiveDelta::BlockFinished {
+                                session: session.clone(),
+                                attempt_id: attempt_id.clone(),
+                                block_id: block.block_id,
+                            });
+                        }
                     }
+                    deltas.push(LiveDelta::PreviewCleared {
+                        session: session.clone(),
+                    });
                 }
-                apply_preview(&mut self.preview, update);
                 let delivery_id = message.delivery_id.as_deref();
                 let reconciled =
                     reconcile_optimistic(&mut self.timeline, item.clone(), delivery_id);
@@ -479,19 +565,6 @@ impl ConversationStore {
                     session: session.clone(),
                     item,
                 });
-                if message.role == crate::conversation::MessageRole::Assistant
-                    && self.preview.blocks.is_empty()
-                    && !self
-                        .preview
-                        .tools
-                        .iter()
-                        .any(|tool| tool.state == crate::app_state::snapshot::ToolRunState::Running)
-                {
-                    self.running = false;
-                    if let Some(queue) = self.queue.as_mut() {
-                        queue.running = false;
-                    }
-                }
                 self.restore_live_on_event();
                 self.mark_ready();
                 self.bump();
@@ -499,6 +572,8 @@ impl ConversationStore {
             }
             ViewUpdate::AttemptEnded { attempt, outcome } => {
                 let preview_changed = apply_preview(&mut self.preview, update);
+                let had_preview = !self.preview.is_empty();
+                self.preview = LivePreview::default();
                 let was_running = self.running;
                 if was_running {
                     self.running = false;
@@ -506,26 +581,39 @@ impl ConversationStore {
                         queue.running = false;
                     }
                 }
-                if !preview_changed && !was_running {
+                if !preview_changed && !had_preview && !was_running {
                     return Vec::new();
                 }
                 self.bump();
-                vec![LiveDelta::AttemptEnded {
+                let mut deltas = vec![LiveDelta::AttemptEnded {
                     session: session.clone(),
                     attempt_id: attempt.attempt_id.clone(),
                     outcome: outcome.as_str_name().to_owned(),
                     committed: *outcome == AttemptOutcome::Committed,
-                }]
+                }];
+                if preview_changed || had_preview {
+                    deltas.push(LiveDelta::PreviewCleared {
+                        session: session.clone(),
+                    });
+                }
+                deltas
             }
             ViewUpdate::Reset => {
                 let changed = apply_preview(&mut self.preview, update);
                 if changed {
                     self.bump();
                 }
-                vec![LiveDelta::Notice {
+                let mut deltas = Vec::new();
+                if changed {
+                    deltas.push(LiveDelta::PreviewCleared {
+                        session: session.clone(),
+                    });
+                }
+                deltas.push(LiveDelta::Notice {
                     session: Some(session.clone()),
                     code: "live_reset".to_owned(),
-                }]
+                });
+                deltas
             }
         }
     }
@@ -533,13 +621,19 @@ impl ConversationStore {
     fn restore_live_on_event(&mut self) -> bool {
         if self.availability != ConversationAvailability::Live
             || !self.watch.live
+            || self.watch.ended
+            || self.watch.reconnecting
             || self.history.cached
+            || self.error.is_some()
+            || self.history.error.is_some()
         {
             self.availability = ConversationAvailability::Live;
             self.error = None;
             self.watch.live = true;
             self.watch.ended = false;
+            self.watch.reconnecting = false;
             self.history.cached = false;
+            self.history.error = None;
             return true;
         }
         false
@@ -571,9 +665,7 @@ impl ConversationStore {
         self.history.error = None;
         match snapshot.page.source {
             HistorySource::Online => {
-                self.history.cached = false;
-                self.availability = ConversationAvailability::Live;
-                self.error = None;
+                self.restore_live_on_event();
             }
             HistorySource::Cache => {
                 self.history.cached = true;
@@ -585,7 +677,12 @@ impl ConversationStore {
     // -- queue --------------------------------------------------------------
 
     pub(crate) fn apply_queue(&mut self, queue: &PendingQueue) {
-        if queue.running {
+        if queue.available {
+            let has_in_flight_turn_send = self.in_flight_sends.values().any(|send| {
+                send.delivery != AppDeliveryChoice::Queue && !send.interrupt_after_send
+            });
+            self.running = queue.running || has_in_flight_turn_send;
+        } else if queue.running {
             self.running = true;
         }
         self.queue = Some(queue_view(queue));
@@ -678,7 +775,8 @@ impl ConversationStore {
 
     // -- commands -----------------------------------------------------------
 
-    /// Insert the optimistic user bubble and return its stable client id.
+    /// Insert the optimistic user bubble (for non-Queue deliveries) and return
+    /// its stable client id.
     pub(crate) fn begin_send(
         &mut self,
         text: &str,
@@ -687,7 +785,12 @@ impl ConversationStore {
     ) -> String {
         self.client_counter += 1;
         let new_id = format!("local-{}", self.client_counter);
-        let client_id = if let Some(index) = self
+        let queues_behind_running_turn = delivery == AppDeliveryChoice::Queue && self.running;
+        let client_id = if queues_behind_running_turn {
+            // Messages queued behind an active turn live in PendingQueueStrip;
+            // never insert a transient optimistic bubble into the transcript.
+            new_id
+        } else if let Some(index) = self
             .timeline
             .iter()
             .rposition(|item| is_optimistic(item) && text_of(item) == Some(text))
@@ -712,8 +815,14 @@ impl ConversationStore {
             error: None,
             reply_error: None,
         };
-        self.active_send_client_id = Some(client_id.clone());
-        self.interrupt_after_send = false;
+        self.in_flight_sends.insert(
+            client_id.clone(),
+            InFlightSend {
+                operation_id: None,
+                delivery,
+                interrupt_after_send: false,
+            },
+        );
         if delivery != AppDeliveryChoice::Queue {
             self.running = true;
         }
@@ -727,6 +836,7 @@ impl ConversationStore {
         let before = self.timeline.len();
         self.timeline
             .retain(|item| item.item_id != item_id || item.state == ItemState::Committed);
+        self.in_flight_sends.remove(item_id);
         if self.timeline.len() != before {
             self.bump();
         }
@@ -737,20 +847,25 @@ impl ConversationStore {
             status: AppCommandStatus::Submitted,
             ..AppCommandView::default()
         };
-        self.active_send_client_id = None;
-        self.interrupt_after_send = false;
+        self.interrupting = true;
         self.bump();
     }
 
     /// Returns `true` when the caller should dispatch `backend.interrupt` now.
-    /// If a turn-starting send is still in flight, defers the RPC until the
-    /// send settles so the interrupt cannot race ahead of the turn start.
+    /// Guards against double-taps while an interrupt is in flight, and defers
+    /// the RPC when a turn-starting send is still in flight.
     pub(crate) fn request_interrupt(&mut self) -> bool {
-        let send_in_flight = self.active_send_client_id.is_some()
-            && self.command.status == AppCommandStatus::Submitted
-            && self.command.delivery != Some(AppDeliveryChoice::Queue);
-        if send_in_flight {
-            self.interrupt_after_send = true;
+        if self.interrupting {
+            return false;
+        }
+        let mut deferred = false;
+        for send in self.in_flight_sends.values_mut() {
+            if send.delivery != AppDeliveryChoice::Queue {
+                send.interrupt_after_send = true;
+                deferred = true;
+            }
+        }
+        if deferred {
             self.running = false;
             if let Some(queue) = self.queue.as_mut() {
                 queue.running = false;
@@ -763,6 +878,7 @@ impl ConversationStore {
     }
 
     pub(crate) fn finish_interrupt(&mut self, handle: &CommandHandle) {
+        self.interrupting = false;
         self.apply_command_receipt(handle);
         if matches!(
             command_status(handle.status),
@@ -779,8 +895,21 @@ impl ConversationStore {
 
     pub(crate) fn apply_send_receipt(&mut self, client_id: &str, handle: &CommandHandle) -> bool {
         let status = command_status(handle.status);
-        let delivery = self.command.delivery;
-        let should_interrupt = std::mem::take(&mut self.interrupt_after_send);
+        let in_flight = if matches!(
+            status,
+            AppCommandStatus::Accepted | AppCommandStatus::Settled | AppCommandStatus::Rejected
+        ) {
+            self.in_flight_sends.remove(client_id)
+        } else {
+            self.in_flight_sends.get(client_id).cloned()
+        };
+        let delivery = in_flight
+            .as_ref()
+            .map(|send| send.delivery)
+            .or(self.command.delivery);
+        let should_interrupt = in_flight
+            .as_ref()
+            .is_some_and(|send| send.interrupt_after_send);
         if let Some(message_id) = handle.message_id.as_deref().filter(|id| !id.is_empty()) {
             if let Some(item) = self
                 .timeline
@@ -790,6 +919,7 @@ impl ConversationStore {
                 item.item_id = message_id.to_owned();
                 item.state = ItemState::Committed;
                 item.client_id = None;
+                item.operation_id = None;
             }
         } else if status == AppCommandStatus::Rejected {
             if let Some(item) = self
@@ -799,14 +929,20 @@ impl ConversationStore {
             {
                 item.state = ItemState::Failed;
             }
-        } else if self.selected_delivery == Some(AppDeliveryChoice::Queue)
+        } else if status == AppCommandStatus::Uncertain {
+            if let Some(item) = self
+                .timeline
+                .iter_mut()
+                .find(|item| item.client_id.as_deref() == Some(client_id))
+            {
+                item.state = ItemState::Uncertain;
+            }
+        } else if delivery == Some(AppDeliveryChoice::Queue)
             && matches!(
                 status,
                 AppCommandStatus::Accepted | AppCommandStatus::Settled
             )
         {
-            // A queued delivery without a committed message_id belongs in the
-            // pending queue strip until the Agent consumes it into a turn.
             self.timeline
                 .retain(|item| item.client_id.as_deref() != Some(client_id));
         }
@@ -818,21 +954,16 @@ impl ConversationStore {
             self.running = !should_interrupt;
         } else if status == AppCommandStatus::Rejected && delivery != Some(AppDeliveryChoice::Queue)
         {
-            self.running = false;
-        }
-        if matches!(
-            status,
-            AppCommandStatus::Accepted | AppCommandStatus::Settled | AppCommandStatus::Rejected
-        ) && self.active_send_client_id.as_deref() == Some(client_id)
-        {
-            self.active_send_client_id = None;
+            self.running = self.in_flight_sends.values().any(|send| {
+                send.delivery != AppDeliveryChoice::Queue && !send.interrupt_after_send
+            });
         }
         self.command = AppCommandView {
             status,
             command_id: Some(handle.command_id.clone()).filter(|id| !id.is_empty()),
             request_id: Some(handle.request_id.clone()).filter(|id| !id.is_empty()),
             message_id: handle.message_id.clone(),
-            delivery: self.selected_delivery,
+            delivery,
             error: None,
             reply_error: None,
         };
@@ -840,14 +971,43 @@ impl ConversationStore {
         accepted_turn && should_interrupt
     }
 
-    pub(crate) fn set_active_send_operation_id(&mut self, operation_id: String) {
-        if self.command.request_id.is_none() && !operation_id.is_empty() {
-            self.command.request_id = Some(operation_id);
+    pub(crate) fn set_send_operation_id(&mut self, client_id: &str, operation_id: String) {
+        if operation_id.is_empty() {
+            return;
+        }
+        if self.command.request_id.is_none() {
+            self.command.request_id = Some(operation_id.clone());
+        }
+        if let Some(send) = self.in_flight_sends.get_mut(client_id) {
+            send.operation_id = Some(operation_id.clone());
+        }
+        if let Some(item) = self
+            .timeline
+            .iter_mut()
+            .find(|item| item.client_id.as_deref() == Some(client_id))
+        {
+            item.operation_id = Some(operation_id);
         }
     }
 
     pub(crate) fn apply_recovered_receipt(&mut self, handle: &CommandHandle) {
-        if let Some(client_id) = self.active_send_client_id.clone() {
+        let client_id = self
+            .in_flight_sends
+            .iter()
+            .find(|(_, send)| {
+                !handle.request_id.is_empty()
+                    && send.operation_id.as_deref() == Some(handle.request_id.as_str())
+            })
+            .or_else(|| self.in_flight_sends.iter().next())
+            .map(|(id, _)| id.clone())
+            .or_else(|| {
+                self.timeline
+                    .iter()
+                    .rev()
+                    .find(|item| is_optimistic(item))
+                    .and_then(|item| item.client_id.clone())
+            });
+        if let Some(client_id) = client_id {
             self.apply_send_receipt(&client_id, handle);
         } else {
             self.apply_command_receipt(handle);
@@ -885,38 +1045,43 @@ impl ConversationStore {
     }
 
     pub(crate) fn fail_send(&mut self, client_id: &str, error: &AppError) {
-        let is_active = self.active_send_client_id.as_deref() == Some(client_id);
-        // A settled command for this same send is terminal. A late failure from
-        // a duplicate dispatch must not turn a confirmed message back into
-        // uncertain or rejected.
-        if is_active && self.command.status == AppCommandStatus::Settled {
-            return;
-        }
         let terminal = !matches!(error.code, ErrorCode::UnknownResult | ErrorCode::Timeout);
+        let in_flight = if terminal {
+            self.in_flight_sends.remove(client_id)
+        } else {
+            self.in_flight_sends.get(client_id).cloned()
+        };
         let mut changed = false;
         if let Some(item) = self
             .timeline
             .iter_mut()
             .find(|item| item.client_id.as_deref() == Some(client_id))
         {
-            item.state = if terminal {
-                ItemState::Failed
-            } else {
-                ItemState::Pending
-            };
-            changed = true;
-        }
-        if is_active {
-            self.interrupt_after_send = false;
-            if terminal && self.command.delivery != Some(AppDeliveryChoice::Queue) {
-                self.running = false;
+            if item.state != ItemState::Committed {
+                item.state = if terminal {
+                    ItemState::Failed
+                } else {
+                    ItemState::Uncertain
+                };
+                changed = true;
             }
-            self.command.status = if terminal {
-                AppCommandStatus::Rejected
-            } else {
-                AppCommandStatus::Uncertain
-            };
-            self.command.error = Some(error.clone());
+        }
+        if let Some(send) = in_flight {
+            if terminal && send.delivery != AppDeliveryChoice::Queue {
+                self.running = self.in_flight_sends.values().any(|other| {
+                    other.delivery != AppDeliveryChoice::Queue && !other.interrupt_after_send
+                });
+            }
+            // Only overwrite the global command banner if no newer send has
+            // already settled it.
+            if self.command.status != AppCommandStatus::Settled {
+                self.command.status = if terminal {
+                    AppCommandStatus::Rejected
+                } else {
+                    AppCommandStatus::Uncertain
+                };
+                self.command.error = Some(error.clone());
+            }
             changed = true;
         }
         if changed {
@@ -925,6 +1090,7 @@ impl ConversationStore {
     }
 
     pub(crate) fn fail_command(&mut self, error: &AppError) {
+        self.interrupting = false;
         self.command.status = if matches!(error.code, ErrorCode::UnknownResult | ErrorCode::Timeout)
         {
             AppCommandStatus::Uncertain
@@ -966,6 +1132,16 @@ impl ConversationStore {
             .cloned()
     }
 
+    pub(crate) fn replace_approvals(&mut self, approvals: Vec<ApprovalInfo>) {
+        self.approvals = approvals;
+        self.bump();
+    }
+
+    pub(crate) fn replace_questions(&mut self, questions: QuestionView) {
+        self.questions = questions;
+        self.bump();
+    }
+
     /// Seed a scenario with already-known approvals.
     pub(crate) fn seed_approvals(&mut self, approvals: Vec<ApprovalInfo>) {
         self.approvals = approvals;
@@ -987,6 +1163,7 @@ impl ConversationStore {
         self.agent_name = None;
         self.capabilities = None;
         self.running = false;
+        self.interrupting = false;
         self.selected_delivery = None;
         self.timeline.clear();
         self.preview = LivePreview::default();
@@ -997,8 +1174,7 @@ impl ConversationStore {
         self.approvals.clear();
         self.questions = QuestionView::loading();
         self.command = AppCommandView::default();
-        self.active_send_client_id = None;
-        self.interrupt_after_send = false;
+        self.in_flight_sends.clear();
         self.history = HistoryView::default();
         self.history_continuation = None;
         self.watch = WatchView::default();
@@ -1046,6 +1222,7 @@ fn availability_for_history_code(code: &str) -> ConversationAvailability {
         "conflict" | "instance_unavailable" | "agent_offline" | "unavailable" => {
             ConversationAvailability::AgentOffline
         }
+        "authority_closed" | "session_deleted" => ConversationAvailability::SessionDeleted,
         _ => ConversationAvailability::Unavailable,
     }
 }
@@ -1134,6 +1311,9 @@ fn questions_view(view: &QuestionView) -> AppQuestionsView {
                 batch_id: batch.batch_id.clone(),
                 phase: batch.phase.clone(),
                 answerable: batch.answerable,
+                can_cancel: batch.answerable
+                    && !batch.content_unavailable
+                    && batch.phase.eq_ignore_ascii_case("QUESTION_OPEN"),
                 content_unavailable: batch.content_unavailable,
                 questions: batch
                     .questions
@@ -1719,7 +1899,7 @@ mod tests {
         let client = store.begin_send("maybe", 5, AppDeliveryChoice::Queue);
         store.fail_send(&client, &AppError::from_code("unknown"));
         assert_eq!(store.command_status(), AppCommandStatus::Uncertain);
-        assert_eq!(store.snapshot().timeline[2].state, ItemState::Pending);
+        assert_eq!(store.snapshot().timeline[2].state, ItemState::Uncertain);
 
         store.begin_interrupt();
         handle.status = OnlineStatus::HostAccepted;
@@ -2021,13 +2201,17 @@ mod tests {
         ));
 
         let client_id = store.begin_send("retry me", 10, AppDeliveryChoice::Send);
-        store.set_active_send_operation_id("op-123".into());
+        store.set_send_operation_id(&client_id, "op-123".into());
         store.fail_send(&client_id, &AppError::from_code("timed_out"));
         assert_eq!(
             store.snapshot().command.request_id.as_deref(),
             Some("op-123")
         );
         assert_eq!(store.snapshot().timeline[0].state, ItemState::Failed);
+        assert_eq!(
+            store.snapshot().timeline[0].operation_id.as_deref(),
+            Some("op-123")
+        );
 
         store.apply_recovered_receipt(&CommandHandle {
             command_id: "cmd-recovered".into(),
@@ -2104,6 +2288,20 @@ mod tests {
             origin: None,
             preview_prefix: None,
         }));
+        // Assistant message commit alone (e.g. a tool-call step) keeps running
+        // active; authoritative State(Idle) or AttemptEnded clears running.
+        assert!(store.snapshot().running);
+        store.apply_event(&conversation(ViewUpdate::State(
+            crate::conversation::SessionState {
+                session: None,
+                live_epoch: "epoch".into(),
+                revision: 2,
+                history_head: "h2".into(),
+                projection_id: "p1".into(),
+                run_phase: crate::conversation::RunPhase::Idle,
+                approvals: vec![],
+            },
+        )));
         assert!(!store.snapshot().running);
         assert!(!store.snapshot().composer.can_interrupt);
     }
@@ -2187,5 +2385,164 @@ mod tests {
         assert_eq!(recovered.availability, ConversationAvailability::Live);
         assert!(recovered.error.is_none());
         assert!(!recovered.history.cached);
+    }
+
+    #[test]
+    fn pause_and_reconnect_preserve_timeline_and_draft_and_clear_preview() {
+        let mut store = opened();
+        store.set_draft(Some("unsent draft".into()));
+        store.apply_event(&conversation(ViewUpdate::Message {
+            message: message("m1", "hello", MessageRole::User, 10),
+            origin: None,
+            preview_prefix: None,
+        }));
+        store.apply_event(&conversation(ViewUpdate::Preview {
+            attempt: crate::conversation::AttemptRef {
+                live_epoch: "epoch".into(),
+                attempt_id: "att-1".into(),
+            },
+            block_id: "b1".into(),
+            kind: crate::conversation::BlockKind::Text,
+            text: "streaming...".into(),
+            replace: false,
+            incomplete: false,
+        }));
+        store.pause();
+        let paused = store.snapshot();
+        assert_eq!(paused.availability, ConversationAvailability::Reconnecting);
+        assert_eq!(paused.timeline.len(), 1);
+        assert_eq!(paused.draft.as_deref(), Some("unsent draft"));
+        assert!(paused.preview.is_empty());
+        assert!(paused.composer.can_reconnect);
+
+        let reconnected = store.begin_reconnect();
+        assert!(reconnected.is_some());
+        assert_eq!(store.snapshot().timeline.len(), 1);
+        assert_eq!(store.snapshot().draft.as_deref(), Some("unsent draft"));
+    }
+
+    #[test]
+    fn user_message_commit_never_clears_assistant_live_preview() {
+        let mut store = opened();
+        store.apply_event(&conversation(ViewUpdate::Preview {
+            attempt: crate::conversation::AttemptRef {
+                live_epoch: "epoch".into(),
+                attempt_id: "att-1".into(),
+            },
+            block_id: "b1".into(),
+            kind: crate::conversation::BlockKind::Text,
+            text: "assistant typing".into(),
+            replace: false,
+            incomplete: false,
+        }));
+        let deltas = store.apply_event(&conversation(ViewUpdate::Message {
+            message: message("m-user", "follow-up", MessageRole::User, 15),
+            origin: None,
+            preview_prefix: None,
+        }));
+        assert!(
+            !deltas
+                .iter()
+                .any(|delta| matches!(delta, LiveDelta::PreviewCleared { .. })),
+            "user message commit must never clear assistant live preview"
+        );
+        assert_eq!(store.snapshot().preview.blocks.len(), 1);
+    }
+
+    #[test]
+    fn session_deleted_disables_reconnect_and_offline_disables_load_older() {
+        let mut store = opened();
+        store.apply_event(&event(SessionEventPayload::HistoryUnavailable {
+            code: "session_deleted".into(),
+        }));
+        let deleted = store.snapshot();
+        assert_eq!(
+            deleted.availability,
+            ConversationAvailability::SessionDeleted
+        );
+        assert!(!deleted.composer.can_reconnect);
+        assert!(!deleted.history.can_load_older);
+    }
+
+    #[test]
+    fn queued_send_while_running_skips_optimistic_bubble_and_interrupt_guards_double_tap() {
+        let mut store = opened();
+        store.apply_event(&conversation(ViewUpdate::State(
+            crate::conversation::SessionState {
+                session: None,
+                live_epoch: "epoch".into(),
+                revision: 1,
+                history_head: "h1".into(),
+                projection_id: "p1".into(),
+                run_phase: crate::conversation::RunPhase::Running,
+                approvals: vec![],
+            },
+        )));
+        let _ = store.begin_send("queued item", 10, AppDeliveryChoice::Queue);
+        assert!(
+            store.snapshot().timeline.is_empty(),
+            "queued send while running must not insert an optimistic bubble"
+        );
+        assert!(store.request_interrupt());
+        assert!(store.snapshot().composer.interrupting);
+        assert!(!store.snapshot().composer.can_interrupt);
+        assert!(!store.request_interrupt());
+    }
+
+    #[test]
+    fn active_tool_label_and_question_can_cancel_projection() {
+        let mut store = opened();
+        store.apply_event(&conversation(ViewUpdate::ToolActivity(
+            crate::conversation::ToolActivity {
+                id: crate::conversation::ToolActivityId {
+                    call_id: "c1".into(),
+                },
+                name: "bash".into(),
+                summary: Some("cargo test".into()),
+                order: 1,
+                state: crate::conversation::ToolState::Running,
+                stages: vec![crate::conversation::ToolStage::Execution],
+                progress: None,
+                failure_code: None,
+                result: Vec::new(),
+                outcome: crate::conversation::ToolOutcome::Unspecified,
+                attempt: Some(crate::conversation::AttemptRef {
+                    live_epoch: "epoch".into(),
+                    attempt_id: "att-1".into(),
+                }),
+                call_missing: false,
+            },
+        )));
+        assert_eq!(
+            store.snapshot().preview.active_tool_label.as_deref(),
+            Some("cargo test")
+        );
+
+        let open_batch = crate::api::QuestionBatchInfo {
+            session_id: "s1".into(),
+            batch_id: "b-open".into(),
+            source_epoch: "e1".into(),
+            version: 1,
+            digest: vec![1; 32],
+            phase: "QUESTION_OPEN".into(),
+            answerable: true,
+            content_unavailable: false,
+            questions: vec![],
+        };
+        let continued_batch = crate::api::QuestionBatchInfo {
+            batch_id: "b-cont".into(),
+            phase: "QUESTION_CONTINUED".into(),
+            ..open_batch.clone()
+        };
+        store.seed_questions(crate::api::QuestionView::current(
+            crate::api::QuestionStamp {
+                observation_epoch: "e1".into(),
+                revision: 1,
+            },
+            vec![open_batch, continued_batch],
+        ));
+        let batches = store.snapshot().questions.batches;
+        assert!(batches[0].can_cancel);
+        assert!(!batches[1].can_cancel);
     }
 }

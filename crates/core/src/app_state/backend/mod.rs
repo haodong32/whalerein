@@ -334,6 +334,25 @@ pub trait CoreBackend: Send + Sync + 'static {
         batch: &QuestionBatchInfo,
         answers: Vec<QuestionAnswer>,
     ) -> BoxFuture<'_, CoreResult<CommandHandle>>;
+    fn cancel_question(
+        &self,
+        _key: &SessionKey,
+        _batch: &QuestionBatchInfo,
+    ) -> BoxFuture<'_, CoreResult<CommandHandle>> {
+        Box::pin(async { Err(crate::api::CoreError::Unsupported) })
+    }
+    fn refresh_questions(
+        &self,
+        _key: &SessionKey,
+    ) -> BoxFuture<'_, CoreResult<crate::api::QuestionView>> {
+        Box::pin(async { Err(crate::api::CoreError::Unsupported) })
+    }
+    fn refresh_approvals(
+        &self,
+        _key: &SessionKey,
+    ) -> BoxFuture<'_, CoreResult<Vec<crate::api::ApprovalInfo>>> {
+        Box::pin(async { Err(crate::api::CoreError::Unsupported) })
+    }
     fn observe(
         &self,
         key: &SessionKey,

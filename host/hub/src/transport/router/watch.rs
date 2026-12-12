@@ -155,6 +155,7 @@ impl HostRouter {
             host_id: self.host_id.clone(),
             session_id: session.as_str().to_string(),
         };
+        let run_phase = self.session_run_phase(device, session).await;
         let state = whalerein_proto::SessionState {
             session: Some(key.clone()),
             live_epoch: format!("watch:{watch_id}"),
@@ -163,7 +164,7 @@ impl HostRouter {
                 .baseline
                 .as_ref()
                 .map_or_else(|| "history-start".into(), |cut| cut.0.clone()),
-            run_phase: whalerein_proto::RunPhase::Idle as i32,
+            run_phase,
             questions: None,
             projection_id: WATCH_PROJECTION.into(),
         };
@@ -287,13 +288,14 @@ impl HostRouter {
         } else {
             None
         };
+        let run_phase = self.session_run_phase(device, &session).await;
         Ok(ResponsePayload {
             payload: Some(response_payload::Payload::VersionChecks(
                 whalerein_proto::VersionChecks {
                     checks: vec![whalerein_proto::VersionCheck {
                         watch_id: watch_id.clone(),
                         revision: 0,
-                        run_phase: whalerein_proto::RunPhase::Idle as i32,
+                        run_phase,
                         live_epoch: format!("watch:{watch_id}"),
                         history_head: self
                             .channel_registry
@@ -306,6 +308,13 @@ impl HostRouter {
             )),
             ..Default::default()
         })
+    }
+
+    async fn session_run_phase(&self, device: &DeviceId, session: &PublicSessionId) -> i32 {
+        match self.hub.session_run_phase(device, session).await {
+            Ok(true) => whalerein_proto::RunPhase::Running as i32,
+            Ok(false) | Err(_) => whalerein_proto::RunPhase::Idle as i32,
+        }
     }
 
     pub(super) fn unwatch_session(

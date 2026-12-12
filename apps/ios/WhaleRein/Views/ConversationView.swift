@@ -24,6 +24,14 @@ struct ConversationView: View {
         return current
     }
 
+    private var resolvedTitle: String {
+        if let row = bridge.sessionRows.first(where: { $0.hostId == hostId && $0.sessionId == sessionId }),
+           !row.title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            return row.title
+        }
+        return sessionTitle
+    }
+
     var body: some View {
         VStack(spacing: 0) {
             content
@@ -38,7 +46,7 @@ struct ConversationView: View {
             )
         }
         .background(Color(.systemBackground))
-        .navigationTitle(sessionTitle)
+        .navigationTitle(resolvedTitle)
         .inlineNavigationTitle()
         .navigationSubtitleIfPresent(subtitle)
         .toolbarTitleMenu {
@@ -67,6 +75,8 @@ struct ConversationView: View {
         switch conversation.availability {
         case .live:
             return nil
+        case .reconnecting:
+            return L10n.conversationConnecting.string
         case .hostOffline:
             return L10n.conversationOfflineHost.string
         case .agentOffline:
@@ -74,6 +84,8 @@ struct ConversationView: View {
                 return "\(name) \(L10n.sessionsAgentOffline.string)"
             }
             return L10n.conversationOfflineAgent.string
+        case .sessionDeleted:
+            return L10n.errorUnavailable.string
         case .unavailable:
             return conversation.error.map {
                 L10nKey.errorKey(for: AppStateBridge.appErrorCode($0.code)).string
@@ -158,15 +170,36 @@ struct ConversationView: View {
 
     private var transcript: some View {
         VStack(spacing: 0) {
-            if conversation?.history.cached == true && conversation?.availability != .live && !isEmpty {
-                Text(L10n.conversationCachedOnly.key)
-                    .font(.caption2.weight(.medium))
-                    .foregroundStyle(.secondary)
-                    .padding(.horizontal, 10)
-                    .padding(.vertical, 4)
-                    .background(.ultraThinMaterial, in: Capsule())
+            if let conversation, conversation.availability != .live, !isEmpty {
+                if conversation.composer.canReconnect {
+                    Button {
+                        Task { await bridge.reconnectConversation() }
+                    } label: {
+                        HStack(spacing: 6) {
+                            Text(L10n.conversationCachedOnly.key)
+                            Text(verbatim: "·")
+                            Text(L10n.conversationReconnect.key)
+                                .foregroundStyle(.tint)
+                        }
+                        .font(.caption2.weight(.medium))
+                        .foregroundStyle(.secondary)
+                        .padding(.horizontal, 12)
+                        .padding(.vertical, 5)
+                        .background(.ultraThinMaterial, in: Capsule())
+                    }
+                    .buttonStyle(.plain)
                     .padding(.top, 8)
                     .accessibilityIdentifier("conversation.cachedBanner")
+                } else {
+                    Text(L10n.conversationCachedOnly.key)
+                        .font(.caption2.weight(.medium))
+                        .foregroundStyle(.secondary)
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 4)
+                        .background(.ultraThinMaterial, in: Capsule())
+                        .padding(.top, 8)
+                        .accessibilityIdentifier("conversation.cachedBanner")
+                }
             }
             ConversationTranscriptView(
                 bridge: bridge,

@@ -32,7 +32,7 @@ struct ConversationHistoryHeaderView: View {
                 }
                 .frame(maxWidth: .infinity)
                 .padding(.vertical, 8)
-            } else if history.hasMore {
+            } else if history.canLoadOlder {
                 Button {
                     Task { await bridge.loadOlderHistory() }
                 } label: {

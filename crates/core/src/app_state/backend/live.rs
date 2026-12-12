@@ -614,6 +614,53 @@ impl CoreBackend for LiveCoreBackend {
         Box::pin(async move { self.core.answer_question(&key, &batch, answers).await })
     }
 
+    fn cancel_question(
+        &self,
+        key: &SessionKey,
+        batch: &QuestionBatchInfo,
+    ) -> BoxFuture<'_, CoreResult<CommandHandle>> {
+        let key = key.clone();
+        let batch = batch.clone();
+        Box::pin(async move { self.core.cancel_question(&key, &batch).await })
+    }
+
+    fn refresh_questions(
+        &self,
+        key: &SessionKey,
+    ) -> BoxFuture<'_, CoreResult<crate::api::QuestionView>> {
+        let key = key.clone();
+        Box::pin(async move {
+            let mut batches = Vec::new();
+            let mut cursor = String::new();
+            let stamp;
+            loop {
+                let page = self.core.read_questions(&key, &cursor).await?;
+                batches.extend(page.batches);
+                if page.complete || page.next_cursor.is_empty() {
+                    stamp = page.stamp;
+                    break;
+                }
+                cursor = page.next_cursor;
+            }
+            Ok(match stamp {
+                Some(stamp) => crate::api::QuestionView::current(stamp, batches),
+                None => crate::api::QuestionView::loading(),
+            })
+        })
+    }
+
+    fn refresh_approvals(
+        &self,
+        key: &SessionKey,
+    ) -> BoxFuture<'_, CoreResult<Vec<crate::api::ApprovalInfo>>> {
+        let key = key.clone();
+        Box::pin(async move {
+            self.core
+                .list_approvals(&key.host_id, &key.session_id)
+                .await
+        })
+    }
+
     fn observe(
         &self,
         key: &SessionKey,

@@ -124,6 +124,7 @@ fn load_status_and_empty_helpers_agree() {
         }],
         tools: Vec::new(),
         incomplete: false,
+        active_tool_label: None,
     }
     .is_empty());
 }

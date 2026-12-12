@@ -19,7 +19,6 @@ struct QuestionCardView: View {
 
     private var isLive: Bool {
         bridge.conversation?.availability == .live
-            && bridge.conversation?.watch.ended != true
     }
 
     private var hasAnswer: Bool {
@@ -125,6 +124,24 @@ struct QuestionCardView: View {
                     ForEach(batch.questions) { question in
                         questionSection(question)
                     }
+                    if batch.canCancel {
+                        Section {
+                            Button(role: .destructive) {
+                                feedback += 1
+                                Task {
+                                    await bridge.cancelQuestion(batchId: batch.batchId)
+                                    if bridge.conversationActionError == nil {
+                                        showsSheet = false
+                                    }
+                                }
+                            } label: {
+                                Text(L10nKey.commonCancel.key)
+                                    .frame(maxWidth: .infinity)
+                            }
+                            .disabled(!isLive || isSubmitting || bridge.submittingQuestionBatchId != nil)
+                            .accessibilityIdentifier("question.skip.\(batch.batchId)")
+                        }
+                    }
                 }
             }
             .listStyle(.insetGrouped)
@@ -132,7 +149,7 @@ struct QuestionCardView: View {
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
-                    Button(L10nKey.commonCancel.key) {
+                    Button(L10nKey.commonClose.key) {
                         showsSheet = false
                     }
                     .accessibilityIdentifier("question.cancel.\(batch.batchId)")

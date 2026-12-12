@@ -92,7 +92,7 @@ final class AppStateBridgeTests: XCTestCase {
         XCTAssertNil(bridge.live.attemptId)
     }
 
-    func testToolOnlyTurnClearsOnCommittedAttemptEnd() throws {
+    func testToolOnlyTurnClearsOnPreviewCleared() throws {
         let bridge = try AppStateBridge.scenario("conversation.running-tools")
         let active = SessionRef(hostId: "host-local", sessionId: "session-running")
 
@@ -111,18 +111,11 @@ final class AppStateBridgeTests: XCTestCase {
         XCTAssertEqual(bridge.live.tools.count, 1)
         XCTAssertEqual(bridge.live.attemptId, "attempt-tools-only")
 
-        bridge.apply(
-            .attemptEnded(
-                session: active,
-                attemptId: "attempt-tools-only",
-                outcome: "ATTEMPT_OUTCOME_COMMITTED",
-                committed: true
-            )
-        )
-        XCTAssertTrue(bridge.live.tools.isEmpty, "tool-only turn must clear on committed attemptEnded")
+        bridge.apply(.previewCleared(session: active))
+        XCTAssertTrue(bridge.live.tools.isEmpty, "tool-only turn must clear on Core previewCleared")
     }
 
-    func testMultiBlockLiveStreamingAndLiveResetNotice() throws {
+    func testMultiBlockLiveStreamingAndPreviewCleared() throws {
         let bridge = try AppStateBridge.scenario("conversation.running-tools")
         let active = SessionRef(hostId: "host-local", sessionId: "session-running")
 
@@ -133,7 +126,7 @@ final class AppStateBridgeTests: XCTestCase {
         bridge.apply(LiveDelta.textDelta(session: active, attemptId: "a1", blockId: "b1", chunk: " part", replace: false, incomplete: false))
         XCTAssertEqual(bridge.live.text, "First part\n\nSecond")
 
-        bridge.apply(LiveDelta.notice(session: active, code: "live_reset"))
+        bridge.apply(LiveDelta.previewCleared(session: active))
         XCTAssertTrue(bridge.live.isEmpty)
     }
 

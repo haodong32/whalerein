@@ -42,6 +42,7 @@ message RequestPayload {
     GetQuestion get_question = 261;
     AnswerQuestion answer_question = 262;
     CancelQuestionAnswer cancel_question_answer = 263;
+    CancelQuestion cancel_question = 264;
     ForkSession fork_session = 300;
     // Authorized attachment reads over the existing encrypted query path.
     OpenAttachment open_attachment = 320;
@@ -244,6 +245,13 @@ message AnswerQuestion {
   bytes expected_digest = 5;
   QuestionPhase expected_phase = 6;
   repeated QuestionAnswerItem answers = 7;
+}
+message CancelQuestion {
+  string session_id = 1;
+  string batch_id = 2;
+  string source_epoch = 3;
+  uint64 expected_version = 4;
+  bytes expected_digest = 5;
 }
 message QuestionReceipt { string batch_id = 1; QuestionPhase phase = 2; }
 

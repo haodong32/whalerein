@@ -436,7 +436,7 @@ extension AppRuntime {
             if phase == .background {
                 await self.appLog.flushPending()
                 guard self.scenePhase == .background, self.scenePhaseGeneration == generation else { return }
-                self.bridge?.closeConversation()
+                self.bridge?.pauseConversation()
                 self.bridge?.stopHostMonitor()
             } else if phase == .active, self.wasBackgrounded {
                 self.wasBackgrounded = false
@@ -446,12 +446,8 @@ extension AppRuntime {
                     if !hostIds.isEmpty {
                         bridge.startHostMonitor(hostIds: hostIds)
                     }
-                    if let active = self.conversation {
-                        await bridge.openConversation(
-                            hostId: active.hostId,
-                            sessionId: active.sessionId,
-                            title: active.title
-                        )
+                    if self.conversation != nil {
+                        await bridge.reconnectConversation()
                     }
                 }
             }

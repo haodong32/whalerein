@@ -1,4 +1,4 @@
-// Collapsible pending-queue strip above the composer.
+// Collapsible pending-queue strip above the composer with in-place editing.
 
 import SwiftUI
 import WhaleReinMobile
@@ -6,6 +6,8 @@ import WhaleReinMobile
 struct PendingQueueStrip: View {
     let bridge: AppStateBridge
     @State private var expanded = false
+    @State private var editingItem: QueueItemView?
+    @State private var editingText = ""
 
     private var items: [QueueItemView] { bridge.conversation?.queue?.items ?? [] }
     private var title: String {
@@ -48,6 +50,38 @@ struct PendingQueueStrip: View {
         .padding(.vertical, 8)
         .liquidGlass(in: RoundedRectangle(cornerRadius: 16, style: .continuous))
         .accessibilityIdentifier("queue.strip")
+        .sheet(item: $editingItem) { item in
+            NavigationStack {
+                Form {
+                    TextField(L10n.conversationDraftPlaceholder.key, text: $editingText, axis: .vertical)
+                        .lineLimit(2...8)
+                }
+                .navigationTitle(L10nKey.queueEdit.key)
+                .navigationBarTitleDisplayMode(.inline)
+                .toolbar {
+                    ToolbarItem(placement: .cancellationAction) {
+                        Button(L10n.commonCancel.key) { editingItem = nil }
+                    }
+                    ToolbarItem(placement: .confirmationAction) {
+                        Button(L10nKey.queueSaveEdit.key) {
+                            let trimmed = editingText.trimmingCharacters(in: .whitespacesAndNewlines)
+                            guard !trimmed.isEmpty else { return }
+                            editingItem = nil
+                            Task {
+                                await bridge.performQueueAction(
+                                    itemId: item.itemId,
+                                    action: .edit,
+                                    text: trimmed
+                                )
+                            }
+                        }
+                        .disabled(editingText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                    }
+                }
+            }
+            .presentationDetents([.medium])
+            .presentationDragIndicator(.visible)
+        }
     }
 
     private func row(_ item: QueueItemView) -> some View {
@@ -65,15 +99,10 @@ struct PendingQueueStrip: View {
                 .accessibilityLabel(L10n.conversationSteerNow.key)
                 .accessibilityIdentifier("queue.promote.\(item.itemId)")
             }
-            if item.actions.contains(.remove) {
+            if item.actions.contains(.edit) {
                 Button {
-                    Task {
-                        await bridge.performQueueAction(itemId: item.itemId, action: .remove)
-                        if bridge.draftText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                            bridge.draftText = item.text
-                            bridge.saveDraftDebounced()
-                        }
-                    }
+                    editingText = item.text
+                    editingItem = item
                 } label: {
                     Image(systemName: "pencil")
                 }

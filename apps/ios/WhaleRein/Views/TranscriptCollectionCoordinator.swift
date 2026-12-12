@@ -13,6 +13,7 @@ extension TranscriptCollectionView {
         private var sessionId: String
         private var reasoningVisible = false
         private var isNearBottomBinding: Binding<Bool>
+        private var hasUnreadBelowBinding: Binding<Bool>
 
         private weak var collectionView: TranscriptUIKitCollectionView?
         private var dataSource: UICollectionViewDiffableDataSource<Int, TranscriptRowID>?
@@ -37,61 +38,83 @@ extension TranscriptCollectionView {
             bridge: AppStateBridge,
             hostId: String,
             sessionId: String,
-            isNearBottom: Binding<Bool>
+            isNearBottom: Binding<Bool>,
+            hasUnreadBelow: Binding<Bool>
         ) {
             self.bridge = bridge
             self.hostId = hostId
             self.sessionId = sessionId
             self.isNearBottomBinding = isNearBottom
+            self.hasUnreadBelowBinding = hasUnreadBelow
         }
 
         func configure(collectionView: TranscriptUIKitCollectionView) {
             self.collectionView = collectionView
 
-            let cellRegistration = UICollectionView.CellRegistration<UICollectionViewCell, TranscriptRowID> {
-                [weak self] cell, _, rowId in
+            let historyRegistration = UICollectionView.CellRegistration<UICollectionViewCell, Void> {
+                [weak self] cell, _, _ in
                 guard let self else { return }
                 cell.backgroundConfiguration = .clear()
-                switch rowId {
-                case .historyHeader:
-                    cell.contentConfiguration = UIHostingConfiguration {
-                        ConversationHistoryHeaderView(bridge: self.bridge)
-                    }
-                    .margins(.all, EdgeInsets(top: 6, leading: 16, bottom: 6, trailing: 16))
-                case .message(let itemId):
-                    if let item = self.itemsById[itemId] {
-                        let bridge = self.bridge
-                        let reasoningVisible = self.reasoningVisible
-                        let hostId = self.hostId
-                        let sessionId = self.sessionId
-                        cell.contentConfiguration = UIHostingConfiguration {
-                            MessageRowView(
-                                bridge: bridge,
-                                item: item,
-                                reasoningVisible: reasoningVisible,
-                                hostId: hostId,
-                                sessionId: sessionId
-                            )
-                        }
-                        .margins(.all, EdgeInsets(top: 8, leading: 16, bottom: 8, trailing: 16))
-                    }
-                case .working:
-                    let bridge = self.bridge
-                    cell.contentConfiguration = UIHostingConfiguration {
-                        WorkingPreviewView(bridge: bridge)
-                    }
-                    .margins(.all, EdgeInsets(top: 8, leading: 16, bottom: 8, trailing: 16))
+                cell.contentConfiguration = UIHostingConfiguration {
+                    ConversationHistoryHeaderView(bridge: self.bridge)
                 }
+                .margins(.all, EdgeInsets(top: 6, leading: 16, bottom: 6, trailing: 16))
+            }
+
+            let messageRegistration = UICollectionView.CellRegistration<UICollectionViewCell, String> {
+                [weak self] cell, _, itemId in
+                guard let self, let item = self.itemsById[itemId] else { return }
+                cell.backgroundConfiguration = .clear()
+                let bridge = self.bridge
+                let reasoningVisible = self.reasoningVisible
+                let hostId = self.hostId
+                let sessionId = self.sessionId
+                cell.contentConfiguration = UIHostingConfiguration {
+                    MessageRowView(
+                        bridge: bridge,
+                        item: item,
+                        reasoningVisible: reasoningVisible,
+                        hostId: hostId,
+                        sessionId: sessionId
+                    )
+                }
+                .margins(.all, EdgeInsets(top: 8, leading: 16, bottom: 8, trailing: 16))
+            }
+
+            let workingRegistration = UICollectionView.CellRegistration<UICollectionViewCell, Void> {
+                [weak self] cell, _, _ in
+                guard let self else { return }
+                cell.backgroundConfiguration = .clear()
+                let bridge = self.bridge
+                cell.contentConfiguration = UIHostingConfiguration {
+                    WorkingPreviewView(bridge: bridge)
+                }
+                .margins(.all, EdgeInsets(top: 8, leading: 16, bottom: 8, trailing: 16))
             }
 
             dataSource = UICollectionViewDiffableDataSource<Int, TranscriptRowID>(
                 collectionView: collectionView
             ) { collectionView, indexPath, itemIdentifier in
-                collectionView.dequeueConfiguredReusableCell(
-                    using: cellRegistration,
-                    for: indexPath,
-                    item: itemIdentifier
-                )
+                switch itemIdentifier {
+                case .historyHeader:
+                    collectionView.dequeueConfiguredReusableCell(
+                        using: historyRegistration,
+                        for: indexPath,
+                        item: ()
+                    )
+                case .message(let itemId):
+                    collectionView.dequeueConfiguredReusableCell(
+                        using: messageRegistration,
+                        for: indexPath,
+                        item: itemId
+                    )
+                case .working:
+                    collectionView.dequeueConfiguredReusableCell(
+                        using: workingRegistration,
+                        for: indexPath,
+                        item: ()
+                    )
+                }
             }
         }
 
@@ -136,9 +159,12 @@ extension TranscriptCollectionView {
                 if forceScroll {
                     isPinnedToBottom = true
                     reportNearBottom(true)
+                    reportUnreadBelow(false)
                     pinToBottom(animated: true)
                 } else if isPinnedToBottom && liveGrew {
                     scheduleBottomPin()
+                } else if !isPinnedToBottom && liveGrew {
+                    reportUnreadBelow(true)
                 }
                 return
             }
@@ -225,13 +251,17 @@ extension TranscriptCollectionView {
                 didInitialScrollToBottom = true
                 isPinnedToBottom = true
                 reportNearBottom(true)
+                reportUnreadBelow(false)
                 scrollToBottomInitial()
             } else if forceScroll {
                 isPinnedToBottom = true
                 reportNearBottom(true)
+                reportUnreadBelow(false)
                 pinToBottom(animated: true)
             } else if isPinnedToBottom && !isPrepend && (didAppendOrToggleWorking || liveGrew) {
                 scheduleBottomPin()
+            } else if !isPinnedToBottom && !isPrepend && (didAppendOrToggleWorking || liveGrew) {
+                reportUnreadBelow(true)
             }
         }
 
@@ -249,6 +279,7 @@ extension TranscriptCollectionView {
             lastHistoryFingerprint = nil
             lastLiveLength = 0
             reportNearBottom(true)
+            reportUnreadBelow(false)
         }
 
         private func applyPrependPreservingOffset(
@@ -330,6 +361,7 @@ extension TranscriptCollectionView {
         func scrollViewShouldScrollToTop(_ scrollView: UIScrollView) -> Bool {
             isPinnedToBottom = true
             reportNearBottom(true)
+            reportUnreadBelow(false)
             pinToBottom(animated: true)
             return false
         }
@@ -357,6 +389,9 @@ extension TranscriptCollectionView {
                 isPinnedToBottom = nearBottom
             }
             reportNearBottom(distanceFromBottom <= 100)
+            if nearBottom {
+                reportUnreadBelow(false)
+            }
         }
 
         private func reportNearBottom(_ value: Bool) {
@@ -364,6 +399,15 @@ extension TranscriptCollectionView {
             DispatchQueue.main.async { [isNearBottomBinding] in
                 if isNearBottomBinding.wrappedValue != value {
                     isNearBottomBinding.wrappedValue = value
+                }
+            }
+        }
+
+        private func reportUnreadBelow(_ value: Bool) {
+            guard hasUnreadBelowBinding.wrappedValue != value else { return }
+            DispatchQueue.main.async { [hasUnreadBelowBinding] in
+                if hasUnreadBelowBinding.wrappedValue != value {
+                    hasUnreadBelowBinding.wrappedValue = value
                 }
             }
         }

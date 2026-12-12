@@ -234,7 +234,12 @@ impl Shared {
             }
         });
         if changed {
-            self.publish(snapshots, Vec::new());
+            self.publish(
+                snapshots,
+                vec![LiveDelta::PreviewCleared {
+                    session: session.clone(),
+                }],
+            );
         }
     }
 
@@ -556,9 +561,32 @@ impl AppController {
                 Ok(())
             }
             AppAction::OpenConversation { session } => self.open_conversation(&session).await,
+            AppAction::PauseConversation => {
+                self.shared.stop_observation();
+                self.cancel_wait();
+                let (session, snapshots) = self.shared.mutate(|state| {
+                    let session = state.conversation.session().cloned();
+                    state.conversation.pause();
+                    session
+                });
+                let deltas = session
+                    .map(|session| vec![LiveDelta::PreviewCleared { session }])
+                    .unwrap_or_default();
+                self.shared.publish(snapshots, deltas);
+                Ok(())
+            }
+            AppAction::ReconnectConversation => self.reconnect_conversation().await,
             AppAction::CloseConversation => {
                 self.shared.stop_observation();
-                self.shared.update(|state| state.conversation.close());
+                let (session, snapshots) = self.shared.mutate(|state| {
+                    let session = state.conversation.session().cloned();
+                    state.conversation.close();
+                    session
+                });
+                let deltas = session
+                    .map(|session| vec![LiveDelta::PreviewCleared { session }])
+                    .unwrap_or_default();
+                self.shared.publish(snapshots, deltas);
                 Ok(())
             }
             AppAction::LoadOlderHistory => self.load_older_history().await,
@@ -602,6 +630,7 @@ impl AppController {
             AppAction::AnswerQuestions { batch_id, answers } => {
                 self.answer_questions(&batch_id, answers).await
             }
+            AppAction::CancelQuestion { batch_id } => self.cancel_question(&batch_id).await,
             AppAction::LoadModelCatalog => self.load_model_catalog().await,
             AppAction::LoadSessionDetails { session } => self.load_session_details(&session).await,
             AppAction::LoadSessionAgents { host_id } => self.load_session_agents(&host_id).await,

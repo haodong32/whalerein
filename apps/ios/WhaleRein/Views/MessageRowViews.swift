@@ -10,6 +10,7 @@ struct MessageRowView: View {
     let hostId: String
     let sessionId: String
     @State private var showsFailure = false
+    @State private var showsSelectText = false
 
     var body: some View {
         VStack(alignment: item.role == .user ? .trailing : .leading, spacing: 5) {
@@ -27,9 +28,35 @@ struct MessageRowView: View {
         }
         .frame(maxWidth: .infinity, alignment: item.role == .user ? .trailing : .leading)
         .contextMenu {
-            Button(L10n.conversationMessageCopy.key) {
-                PlatformPasteboard.setString(fullText)
+            if !fullText.isEmpty {
+                Button(L10n.conversationMessageCopy.key) {
+                    PlatformPasteboard.setString(fullText)
+                }
+                Button {
+                    showsSelectText = true
+                } label: {
+                    Label("选择文本", systemImage: "text.cursor")
+                }
             }
+        }
+        .sheet(isPresented: $showsSelectText) {
+            NavigationStack {
+                ScrollView {
+                    Text(verbatim: fullText)
+                        .font(.body)
+                        .textSelection(.enabled)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .padding()
+                }
+                .navigationTitle("选择文本")
+                .navigationBarTitleDisplayMode(.inline)
+                .toolbar {
+                    ToolbarItem(placement: .confirmationAction) {
+                        Button(L10n.commonDone.key) { showsSelectText = false }
+                    }
+                }
+            }
+            .presentationDetents([.medium, .large])
         }
         .confirmationDialog(
             item.state == .failed ? L10n.conversationMessageResend.string : L10n.conversationMessageCheck.string,
@@ -38,7 +65,7 @@ struct MessageRowView: View {
         ) {
             if isUncertain {
                 Button(L10n.conversationMessageCheck.key) {
-                    Task { await bridge.recoverCurrentSend() }
+                    Task { await bridge.recoverCurrentSend(operationId: item.operationId) }
                 }
                 Button(L10n.conversationMessageResendAnyway.key) {
                     Task { await bridge.resend(text: fullText) }
@@ -108,7 +135,7 @@ struct MessageRowView: View {
     }
 
     private var isUncertain: Bool {
-        item.state == .pending && bridge.conversation?.command.status == .uncertain
+        item.state == .uncertain
     }
 
     private var fullText: String {
@@ -139,7 +166,7 @@ struct MessageRowView: View {
     private var assistantBody: some View {
         VStack(alignment: .leading, spacing: 8) {
             if reasoningVisible && !workBlocks.isEmpty {
-                WorkDisclosure(blocks: workBlocks)
+                WorkDisclosure(itemId: item.itemId, bridge: bridge, blocks: workBlocks)
             }
             ForEach(contentBlocks) { block in
                 blockView(block)
@@ -178,15 +205,27 @@ struct MessageRowView: View {
 }
 
 private struct WorkDisclosure: View {
+    let itemId: String
+    let bridge: AppStateBridge
     let blocks: [TimelineBlock]
-    @State private var expanded = false
+
+    private var isExpanded: Binding<Bool> {
+        Binding(
+            get: { bridge.expandedBlockIds.contains(itemId) },
+            set: { newValue in
+                if bridge.expandedBlockIds.contains(itemId) != newValue {
+                    bridge.toggleBlockExpansion(itemId)
+                }
+            }
+        )
+    }
 
     private var toolCount: Int {
         blocks.filter { if case .tool = $0.payload { return true }; return false }.count
     }
 
     var body: some View {
-        DisclosureGroup(isExpanded: $expanded) {
+        DisclosureGroup(isExpanded: isExpanded) {
             VStack(alignment: .leading, spacing: 8) {
                 ForEach(blocks) { block in
                     switch block.payload {
@@ -220,10 +259,27 @@ struct ToolLine: View {
     let summary: String?
     let state: ToolRunState
 
+    private var iconName: String {
+        switch state {
+        case .succeeded: "checkmark.circle.fill"
+        case .failed: "xmark.circle.fill"
+        case .interrupted, .abandoned: "stop.circle"
+        case .preparing, .running, .unknown: "circle.dotted"
+        }
+    }
+
+    private var iconColor: Color {
+        switch state {
+        case .succeeded: .green
+        case .failed: .red
+        case .interrupted, .abandoned, .preparing, .running, .unknown: .secondary
+        }
+    }
+
     var body: some View {
         HStack(alignment: .top, spacing: 8) {
-            Image(systemName: state == .succeeded ? "checkmark.circle.fill" : "circle.dotted")
-                .foregroundStyle(state == .failed ? Color.red : state == .succeeded ? Color.green : Color.secondary)
+            Image(systemName: iconName)
+                .foregroundStyle(iconColor)
             VStack(alignment: .leading, spacing: 1) {
                 Text(verbatim: name.isEmpty ? callId : name)
                     .font(.caption.weight(.medium))

@@ -396,8 +396,8 @@ mod tests {
             OpenedEvent::Duplicate
         ));
 
-        // Advance past the 128-frame receive window before delivering `delayed`.
-        for index in 0..130 {
+        // Advance past the receive window before delivering `delayed`.
+        for index in 0..(whalerein_crypto::REPLAY_WINDOW as i64 + 2) {
             let envelope = seal(10 + index);
             assert!(matches!(
                 open_event(&device_channel, &envelope).unwrap(),

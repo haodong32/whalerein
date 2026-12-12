@@ -74,10 +74,14 @@ struct PendingInputSlotView: View {
                 )
                 : nil
             slot(items[safeIndex], pager: pager)
-                .id(items[safeIndex].id)
+                .id("\(bridge.openHostId)/\(bridge.openSessionId)/\(items[safeIndex].id)")
                 .onChange(of: items.count) { _, count in
                     if index >= count { index = max(0, count - 1) }
                 }
+                .onChange(of: "\(bridge.openHostId)/\(bridge.openSessionId)") { _, _ in
+                    index = 0
+                }
+                .sensoryFeedback(.impact(weight: .light), trigger: items.first?.id)
                 .accessibilityIdentifier("composer.pendingSlot")
         }
     }
