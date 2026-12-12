@@ -397,6 +397,10 @@ impl ConversationStore {
                 }
                 vec![LiveDelta::ToolDelta {
                     session: session.clone(),
+                    attempt_id: activity
+                        .attempt
+                        .as_ref()
+                        .map(|attempt| attempt.attempt_id.clone()),
                     call_id: activity.id.call_id.clone(),
                     name: activity.name.clone(),
                     summary: activity.summary.clone(),
@@ -671,7 +675,10 @@ impl ConversationStore {
                 item.state = ItemState::Failed;
             }
         } else if self.selected_delivery == Some(AppDeliveryChoice::Queue)
-            && matches!(status, AppCommandStatus::Accepted | AppCommandStatus::Settled)
+            && matches!(
+                status,
+                AppCommandStatus::Accepted | AppCommandStatus::Settled
+            )
         {
             // A queued delivery without a committed message_id belongs in the
             // pending queue strip until the Agent consumes it into a turn.
@@ -688,6 +695,20 @@ impl ConversationStore {
             reply_error: None,
         };
         self.bump();
+    }
+
+    pub(crate) fn set_active_send_operation_id(&mut self, operation_id: String) {
+        if self.command.request_id.is_none() && !operation_id.is_empty() {
+            self.command.request_id = Some(operation_id);
+        }
+    }
+
+    pub(crate) fn apply_recovered_receipt(&mut self, handle: &CommandHandle) {
+        if let Some(client_id) = self.active_send_client_id.clone() {
+            self.apply_send_receipt(&client_id, handle);
+        } else {
+            self.apply_command_receipt(handle);
+        }
     }
 
     pub(crate) fn command_view(&self) -> &AppCommandView {
@@ -1812,5 +1833,64 @@ mod tests {
         let snapshot = store.snapshot();
         assert!(store.selected_delivery.is_none());
         assert!(snapshot.queue_error.is_none());
+    }
+
+    #[test]
+    fn tool_delta_carries_attempt_id_and_recovered_receipt_reconciles_optimistic_item() {
+        let mut store = opened();
+        let attempt = crate::conversation::AttemptRef {
+            live_epoch: "epoch-1".into(),
+            attempt_id: "attempt-1".into(),
+        };
+        let activity = crate::conversation::ToolActivity {
+            id: crate::conversation::ToolActivityId {
+                call_id: "call-1".into(),
+            },
+            name: "shell".into(),
+            summary: Some("ls".into()),
+            order: 1,
+            state: crate::conversation::ToolState::Running,
+            stages: vec![crate::conversation::ToolStage::Execution],
+            progress: None,
+            failure_code: None,
+            result: Vec::new(),
+            outcome: crate::conversation::ToolOutcome::Unspecified,
+            attempt: Some(attempt),
+            call_missing: false,
+        };
+        let deltas = store.apply_event(&conversation(ViewUpdate::ToolActivity(activity)));
+        assert!(matches!(
+            &deltas[0],
+            LiveDelta::ToolDelta {
+                attempt_id: Some(id),
+                call_id,
+                ..
+            } if id == "attempt-1" && call_id == "call-1"
+        ));
+
+        let client_id = store.begin_send("retry me", 10, AppDeliveryChoice::Send);
+        store.set_active_send_operation_id("op-123".into());
+        store.fail_send(&client_id, &AppError::from_code("timed_out"));
+        assert_eq!(
+            store.snapshot().command.request_id.as_deref(),
+            Some("op-123")
+        );
+        assert_eq!(store.snapshot().timeline[0].state, ItemState::Failed);
+
+        store.apply_recovered_receipt(&CommandHandle {
+            command_id: "cmd-recovered".into(),
+            request_id: "req-recovered".into(),
+            status: OnlineStatus::Succeeded,
+            message_id: Some("m-recovered".into()),
+            delivery_id: None,
+            model_selection: None,
+            lifecycle_receipt: None,
+            question_receipt: None,
+        });
+        let snapshot = store.snapshot();
+        assert_eq!(snapshot.command.status, AppCommandStatus::Settled);
+        assert_eq!(snapshot.timeline.len(), 1);
+        assert_eq!(snapshot.timeline[0].item_id, "m-recovered");
+        assert_eq!(snapshot.timeline[0].state, ItemState::Committed);
     }
 }

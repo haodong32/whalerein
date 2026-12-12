@@ -89,7 +89,10 @@ async fn cached_recent_messages_reads_paged_recent_history_when_full_cache_is_em
         .unwrap();
     let session_key = key("host-1", "session-1");
     assert!(core.cached_messages(&session_key).unwrap().is_empty());
-    assert!(core.cached_recent_messages(&session_key).unwrap().is_empty());
+    assert!(core
+        .cached_recent_messages(&session_key)
+        .unwrap()
+        .is_empty());
 
     let recent = whalerein_proto::HistoryPage {
         session: Some(whalerein_proto::SessionKey::from(&session_key)),
@@ -119,7 +122,6 @@ async fn cached_recent_messages_reads_paged_recent_history_when_full_cache_is_em
                 }),
                 origin: None,
             }],
-            ..Default::default()
         }),
         ..Default::default()
     };

@@ -39,6 +39,7 @@ pub enum LiveDelta {
     /// One live tool activity update.
     ToolDelta {
         session: SessionRef,
+        attempt_id: Option<String>,
         call_id: String,
         name: String,
         summary: Option<String>,

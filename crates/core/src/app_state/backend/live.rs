@@ -520,10 +520,21 @@ impl CoreBackend for LiveCoreBackend {
         text: &str,
         delivery: DeliveryMode,
     ) -> BoxFuture<'_, CoreResult<CommandHandle>> {
+        let operation_id = Core::new_command_id();
+        self.send_message_with_operation_id(&operation_id, key, text, delivery)
+    }
+
+    fn send_message_with_operation_id(
+        &self,
+        operation_id: &str,
+        key: &SessionKey,
+        text: &str,
+        delivery: DeliveryMode,
+    ) -> BoxFuture<'_, CoreResult<CommandHandle>> {
+        let operation_id = operation_id.to_owned();
         let key = key.clone();
         let text = text.to_owned();
         Box::pin(async move {
-            let operation_id = Core::new_command_id();
             let operation = self
                 .core
                 .submit_message_operation(&operation_id, &key, &text, delivery)

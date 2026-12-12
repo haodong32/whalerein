@@ -167,6 +167,15 @@ impl SessionManagementStore {
         self.catalog_status = LoadStatus::Ready;
         self.catalog_error = None;
         self.stale = false;
+        if self.selection.status == MutationStatus::Failed
+            && self
+                .selection
+                .error
+                .as_ref()
+                .is_some_and(|error| error.code == crate::app_state::error::ErrorCode::StaleCatalog)
+        {
+            self.selection = ModelSelectionView::default();
+        }
         self.bump();
     }
 
@@ -1138,5 +1147,23 @@ mod tests {
         );
         store.fail_fork(AppError::from_code("conflict"));
         assert_eq!(store.snapshot().fork.status, MutationStatus::Failed);
+    }
+
+    #[test]
+    fn apply_catalog_clears_stale_selection_error() {
+        let mut store = SessionManagementStore::default();
+        store.set_scope("host", Some("s1"));
+        let generation = store.begin_catalog();
+        store.apply_catalog(generation, catalog());
+        store.begin_selection(&choice(), false);
+        assert_eq!(store.snapshot().selection.status, MutationStatus::Failed);
+        assert!(store.snapshot().picker.expect("picker").stale);
+
+        let next = store.begin_catalog();
+        store.apply_catalog(next, catalog());
+        let snapshot = store.snapshot();
+        assert_eq!(snapshot.selection.status, MutationStatus::Idle);
+        assert!(snapshot.selection.error.is_none());
+        assert!(!snapshot.picker.expect("picker").stale);
     }
 }

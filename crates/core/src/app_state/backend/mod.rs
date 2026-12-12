@@ -286,6 +286,17 @@ pub trait CoreBackend: Send + Sync + 'static {
         text: &str,
         delivery: DeliveryMode,
     ) -> BoxFuture<'_, CoreResult<CommandHandle>>;
+    /// Submit a message with a caller-assigned operation identity so uncertain
+    /// sends can be recovered by that identity even if submission times out.
+    fn send_message_with_operation_id(
+        &self,
+        _operation_id: &str,
+        key: &SessionKey,
+        text: &str,
+        delivery: DeliveryMode,
+    ) -> BoxFuture<'_, CoreResult<CommandHandle>> {
+        self.send_message(key, text, delivery)
+    }
     /// Re-read one command receipt after an uncertain send. The default keeps
     /// read-only and test backends source-compatible.
     fn refresh_command(

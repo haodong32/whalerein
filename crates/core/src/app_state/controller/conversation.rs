@@ -60,18 +60,19 @@ impl AppController {
     }
 
     pub(super) async fn load_sessions(&self, host_id: &str) -> AppResult<()> {
-        self.shared
-            .update(|state| state.session_list.begin_load(host_id));
+        let generation = self
+            .shared
+            .mutate_mut(|state| state.session_list.begin_load(host_id));
         match self.shared.backend.load_sessions(host_id).await {
             Ok(list) => {
                 self.shared
-                    .update(|state| state.session_list.apply(host_id, &list));
+                    .update(|state| state.session_list.apply(generation, host_id, &list));
                 Ok(())
             }
             Err(error) => {
                 let error = AppError::from(error);
                 self.shared
-                    .update(|state| state.session_list.fail(error.clone()));
+                    .update(|state| state.session_list.fail(generation, error.clone()));
                 Err(error)
             }
         }
@@ -434,7 +435,7 @@ impl AppController {
                 return None;
             }
             if let Some(receipt) = result.receipt.as_ref() {
-                state.conversation.apply_command_receipt(receipt);
+                state.conversation.apply_recovered_receipt(receipt);
             }
             if let Some(message) = result.message.as_ref() {
                 state.conversation.apply_recovered_reply(message);
@@ -483,16 +484,26 @@ impl AppController {
         let (capabilities, running) = self.capabilities();
         let delivery = resolve_delivery(delivery, capabilities.as_ref(), running)?;
         let now = self.shared.clock.now_unix_ms();
+        let operation_id = crate::api::Core::new_command_id();
         let client_id = self.shared.mutate_mut(|state| {
             state.conversation.set_delivery(delivery);
             state.conversation.clear_draft();
-            state.conversation.begin_send(text, now, delivery)
+            let client_id = state.conversation.begin_send(text, now, delivery);
+            state
+                .conversation
+                .set_active_send_operation_id(operation_id.clone());
+            client_id
         });
         let _ = self.shared.backend.clear_draft(&session.key()).await;
         match self
             .shared
             .backend
-            .send_message(&session.key(), text, delivery.core_mode())
+            .send_message_with_operation_id(
+                &operation_id,
+                &session.key(),
+                text,
+                delivery.core_mode(),
+            )
             .await
         {
             Ok(handle) => {
