@@ -111,10 +111,10 @@ struct SessionListView: View {
     private func folderGroup(_ folder: SessionFolderGroup, agentId: String?) -> some View {
         DisclosureGroup(isExpanded: expansionBinding(folder)) {
             ForEach(bridge.rows(in: folder)) { session in
-                sessionRow(session)
-                    .tag(scopedId(session))
-                    .contentShape(Rectangle())
-                    .swipeActions(edge: .trailing, allowsFullSwipe: false) {
+                NavigationLink(value: scopedId(session)) {
+                    sessionRow(session)
+                }
+                .swipeActions(edge: .trailing, allowsFullSwipe: false) {
                         Button {
                             onFork(session)
                         } label: {
@@ -226,7 +226,7 @@ struct SessionListView: View {
         Set(collapsedFolders.split(separator: "\n").map(String.init))
     }
 
-    private func scopedId(_ row: SessionRow) -> String? {
+    private func scopedId(_ row: SessionRow) -> String {
         "\(row.hostId)/\(row.sessionId)"
     }
 
