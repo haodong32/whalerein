@@ -19,7 +19,7 @@ struct ConversationTranscriptView: View {
 
     var body: some View {
         ScrollViewReader { proxy in
-            ScrollView {
+            List {
                 ConversationRowsView(
                     bridge: bridge,
                     reasoningVisible: reasoningVisible,
@@ -29,7 +29,13 @@ struct ConversationTranscriptView: View {
                 Color.clear
                     .frame(height: 1)
                     .id(bottomAnchorId)
+                    .listRowSeparator(.hidden)
+                    .listRowBackground(Color.clear)
+                    .listRowInsets(EdgeInsets())
             }
+            .listStyle(.plain)
+            .scrollContentBackground(.hidden)
+            .environment(\.defaultMinListRowHeight, 1)
             .defaultScrollAnchor(.bottom)
             .scrollDismissesKeyboard(.interactively)
             .onScrollGeometryChange(for: Bool.self) { geometry in
