@@ -173,6 +173,24 @@ async fn waiting_for_quiescence_publishes_the_terminal_phase() {
 }
 
 #[tokio::test]
+async fn cancelling_an_already_finished_wait_keeps_the_terminal_phase() {
+    let (controller, _) = scenario_controller("conversation.idle-ready");
+    controller
+        .dispatch(AppAction::WaitForQuiescence { timeout_ms: 5_000 })
+        .await
+        .expect("wait");
+    wait_until(&controller, |controller| {
+        conversation(controller).wait.phase == WaitPhase::Quiescent
+    })
+    .await;
+    controller
+        .dispatch(AppAction::CancelWait)
+        .await
+        .expect("cancel");
+    assert_eq!(conversation(&controller).wait.phase, WaitPhase::Quiescent);
+}
+
+#[tokio::test]
 async fn cancelling_an_active_wait_reports_it() {
     let (controller, _) = scenario_controller("conversation.idle-ready");
     controller
@@ -188,6 +206,32 @@ async fn cancelling_an_active_wait_reports_it() {
         snapshot.wait.phase,
         WaitPhase::Cancelled | WaitPhase::Quiescent
     ));
+}
+
+#[tokio::test]
+async fn host_catalog_load_clears_the_session_scope() {
+    let (controller, _) = scenario_controller("conversation.idle-ready");
+    let session = SessionRef::new("host-local", "session-idle");
+    controller
+        .dispatch(AppAction::LoadSessionModel {
+            session: session.clone(),
+        })
+        .await
+        .expect("session model");
+    assert!(all(&controller).session_management.session.is_some());
+    assert!(all(&controller).session_management.session_model.is_some());
+
+    controller
+        .dispatch(AppAction::LoadHostModelCatalog {
+            host_id: "host-local".to_owned(),
+            instance_id: None,
+        })
+        .await
+        .expect("host catalog");
+    let management = all(&controller).session_management;
+    assert_eq!(management.host_id, "host-local");
+    assert!(management.session.is_none());
+    assert!(management.session_model.is_none());
 }
 
 #[test]
@@ -1053,6 +1097,44 @@ async fn shell_hosts_sessions_and_search_are_dispatchable() {
         })
         .await
         .expect("disconnect");
+    assert!(shell(&controller).active_host.is_none());
+}
+
+#[tokio::test]
+async fn disconnecting_an_inactive_host_keeps_the_active_host() {
+    let (controller, _) = scenario_controller("conversation.idle-ready");
+    let host = |id: &str| crate::api::HostInfo {
+        host_id: id.into(),
+        display_name: format!("Host {id}"),
+        online: true,
+        ..crate::api::HostInfo::default()
+    };
+    controller.update_state(|state| {
+        state.shell.apply(crate::app_state::backend::ShellStatus {
+            paired: true,
+            hosts: vec![host("host-a"), host("host-b")],
+            ..crate::app_state::backend::ShellStatus::default()
+        });
+    });
+    controller
+        .dispatch(AppAction::SetActiveHost {
+            host_id: Some("host-b".to_owned()),
+        })
+        .await
+        .expect("active host");
+    controller
+        .dispatch(AppAction::DisconnectHost {
+            host_id: "host-a".to_owned(),
+        })
+        .await
+        .expect("disconnect inactive");
+    assert_eq!(shell(&controller).active_host.as_deref(), Some("host-b"));
+    controller
+        .dispatch(AppAction::DisconnectHost {
+            host_id: "host-b".to_owned(),
+        })
+        .await
+        .expect("disconnect active");
     assert!(shell(&controller).active_host.is_none());
 }
 

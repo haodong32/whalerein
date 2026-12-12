@@ -96,6 +96,7 @@ impl DiagnosticsStore {
     pub(crate) fn apply_export(&mut self, manifest: &ExportManifest) {
         self.export_path = Some(manifest.path.clone());
         self.exported_bytes = Some(manifest.bytes);
+        self.error = None;
         self.bump();
     }
 
@@ -178,6 +179,23 @@ mod tests {
             crate::app_state::error::ErrorCode::Timeout
         );
         assert_eq!(snapshot.capture_id.as_deref(), Some("capture"));
+    }
+
+    #[test]
+    fn a_successful_export_clears_a_previous_export_error() {
+        let mut store = DiagnosticsStore::default();
+        store.fail_export(AppError::from_code("conflict"));
+        assert!(store.snapshot().error.is_some());
+        store.apply_export(&ExportManifest {
+            schema: "whalerein/diagnostics/v1".into(),
+            path: "/tmp/report.json".into(),
+            fields: vec![],
+            redactions: vec![],
+            bytes: 128,
+            capture_id: "capture".into(),
+            capture_time_unix_ms: 42,
+        });
+        assert!(store.snapshot().error.is_none());
     }
 
     #[test]

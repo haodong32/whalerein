@@ -8,6 +8,7 @@ import (
 	"strings"
 	"testing"
 	"time"
+	"unicode/utf8"
 
 	whalereinv1 "github.com/whalerein/whalerein/proto/v1/bindings/go"
 	"github.com/whalerein/whalerein/services/access/internal/store"
@@ -172,6 +173,23 @@ func TestBlockHandlerUsesCommandRevisionAndTruncatesReason(t *testing.T) {
 	got := blocks.applied[0]
 	if got.Revision != 7 || len(got.Reason) != maxBlockReasonBytes {
 		t.Fatalf("applied = %#v", got)
+	}
+}
+
+func TestBlockHandlerTruncatesReasonOnAUTF8Boundary(t *testing.T) {
+	blocks := &fakeBlockStore{}
+	handler, _ := NewBlockHandler(blocks, nil)
+	command := blockCommand("ws-1", "relay", true, time.UnixMilli(1).UTC(), 2)
+	command.Payload.GetWorkspaceBlock().Reason = strings.Repeat("a", maxBlockReasonBytes-1) + "é"
+	if _, err := handler.Apply(context.Background(), command); err != nil {
+		t.Fatal(err)
+	}
+	got := blocks.applied[0]
+	if !utf8.ValidString(got.Reason) {
+		t.Fatalf("truncated reason is not valid UTF-8: %q", got.Reason)
+	}
+	if len(got.Reason) > maxBlockReasonBytes {
+		t.Fatalf("reason has %d bytes", len(got.Reason))
 	}
 }
 

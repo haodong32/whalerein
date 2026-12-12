@@ -404,6 +404,13 @@ impl AppController {
 
     fn cancel_wait(&self) {
         if let Some(task) = self.shared.wait_task.lock().expect("wait task").take() {
+            // A completed task has already published its terminal phase. The
+            // handle stays in the slot until the next wait or cancellation, so
+            // aborting it here would overwrite Quiescent/TimedOut/Failed with
+            // Cancelled even though there was nothing left to cancel.
+            if task.is_finished() {
+                return;
+            }
             task.abort();
             self.shared
                 .update(|state| state.conversation.finish_wait(WaitPhase::Cancelled));
@@ -435,7 +442,7 @@ impl AppController {
             AppAction::DisconnectHost { host_id } => {
                 self.shared.backend.disconnect_host(&host_id);
                 self.shared.update(|state| {
-                    state.shell.set_active_host(None);
+                    state.shell.disconnect_host(&host_id);
                 });
                 Ok(())
             }
@@ -681,14 +688,26 @@ impl Shared {
         value
     }
 
-    fn apply_attachment_progress(&self, attachment_ref: &str, progress: DownloadProgress) {
+    fn apply_attachment_progress(
+        &self,
+        attachment_ref: &str,
+        generation: u64,
+        progress: DownloadProgress,
+    ) {
         let (transfer, snapshots) = self.mutate(|state| {
-            if !state.attachments.is_active(attachment_ref) {
+            if !state.attachments.is_active(attachment_ref)
+                || !state
+                    .attachments
+                    .is_current_generation(attachment_ref, generation)
+            {
                 return None;
             }
-            state
-                .attachments
-                .progress(attachment_ref, progress.received, progress.total);
+            state.attachments.progress(
+                attachment_ref,
+                generation,
+                progress.received,
+                progress.total,
+            );
             state.attachments.get(attachment_ref).cloned()
         });
         if let Some(transfer) = transfer {
@@ -708,25 +727,43 @@ impl Shared {
     fn finish_download(
         &self,
         attachment_ref: &str,
+        generation: u64,
+        cancellation: &Cancellation,
         result: crate::api::CoreResult<DownloadOutcome>,
     ) {
-        self.downloads
-            .lock()
-            .expect("download lock")
-            .remove(attachment_ref);
+        {
+            let mut downloads = self.downloads.lock().expect("download lock");
+            match downloads.get(attachment_ref) {
+                Some(current) if current.same(cancellation) => {
+                    downloads.remove(attachment_ref);
+                }
+                _ => return,
+            }
+        }
         let (state_after, snapshots) = self.mutate(|state| match result {
             Ok(outcome) => {
-                state.attachments.complete(attachment_ref, &outcome);
+                if !state
+                    .attachments
+                    .complete(attachment_ref, generation, &outcome)
+                {
+                    return None;
+                }
                 state.attachments.get(attachment_ref).cloned()
             }
             Err(error) => {
                 let app_error = AppError::from(error);
-                if app_error.code == ErrorCode::Cancelled {
-                    state.attachments.cancel(attachment_ref);
+                let applied = if app_error.code == ErrorCode::Cancelled {
+                    state
+                        .attachments
+                        .cancel_generation(attachment_ref, generation)
                 } else {
-                    state.attachments.fail(attachment_ref, app_error);
-                }
-                state.attachments.get(attachment_ref).cloned()
+                    state
+                        .attachments
+                        .fail(attachment_ref, generation, app_error)
+                };
+                applied
+                    .then(|| state.attachments.get(attachment_ref).cloned())
+                    .flatten()
             }
         });
         if let Some(transfer) = state_after {

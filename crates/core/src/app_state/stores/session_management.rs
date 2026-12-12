@@ -1,8 +1,8 @@
 //! Session-management store: model catalog, effective model badge, create/fork.
 
 use crate::api::{
-    CommandHandle, ForkOutcome, ModelCatalog, ModelChoice, ModelSelectionReceipt, OnlineStatus,
-    SessionModel,
+    CommandHandle, ForkOutcome, LifecycleReceipt, ModelCatalog, ModelChoice, ModelSelectionReceipt,
+    OnlineStatus, SessionModel,
 };
 
 use crate::app_state::error::AppError;
@@ -42,9 +42,11 @@ pub(crate) struct SessionManagementStore {
     revision: u64,
     scope: Scope,
     catalog: Option<ModelCatalog>,
+    catalog_generation: u64,
     catalog_status: LoadStatus,
     catalog_error: Option<AppError>,
     session_model: Option<SessionModel>,
+    session_model_generation: u64,
     session_model_status: LoadStatus,
     session_model_error: Option<AppError>,
     stale: bool,
@@ -52,6 +54,7 @@ pub(crate) struct SessionManagementStore {
     create: CreateSessionView,
     fork: ForkSessionView,
     details: Option<AppSessionDetail>,
+    details_generation: u64,
     details_status: LoadStatus,
     details_error: Option<AppError>,
     agents: Vec<AppSessionAgent>,
@@ -119,15 +122,19 @@ impl SessionManagementStore {
                 session_id: session_id.to_owned(),
             };
             self.catalog = None;
+            self.catalog_generation += 1;
             self.catalog_status = LoadStatus::Idle;
             self.catalog_error = None;
             self.session_model = None;
+            self.session_model_generation += 1;
             self.session_model_status = LoadStatus::Idle;
             self.session_model_error = None;
             self.stale = false;
             self.selection = ModelSelectionView::default();
+            self.create = CreateSessionView::default();
             self.fork = ForkSessionView::default();
             self.details = None;
+            self.details_generation += 1;
             self.details_status = LoadStatus::Idle;
             self.details_error = None;
             self.bump();
@@ -144,13 +151,18 @@ impl SessionManagementStore {
         }
     }
 
-    pub(crate) fn begin_catalog(&mut self) {
+    pub(crate) fn begin_catalog(&mut self) -> u64 {
+        self.catalog_generation += 1;
         self.catalog_status = LoadStatus::Loading;
         self.catalog_error = None;
         self.bump();
+        self.catalog_generation
     }
 
-    pub(crate) fn apply_catalog(&mut self, catalog: ModelCatalog) {
+    pub(crate) fn apply_catalog(&mut self, generation: u64, catalog: ModelCatalog) {
+        if generation != self.catalog_generation {
+            return;
+        }
         self.catalog = Some(catalog);
         self.catalog_status = LoadStatus::Ready;
         self.catalog_error = None;
@@ -158,53 +170,126 @@ impl SessionManagementStore {
         self.bump();
     }
 
-    pub(crate) fn begin_session_model(&mut self) {
-        self.session_model_status = LoadStatus::Loading;
-        self.session_model_error = None;
+    /// Seed the catalog directly for offline scenario fixtures.
+    pub(crate) fn seed_catalog(&mut self, catalog: ModelCatalog) {
+        self.catalog_generation += 1;
+        self.apply_catalog(self.catalog_generation, catalog);
+    }
+
+    pub(crate) fn fail_catalog(&mut self, generation: u64, error: AppError) {
+        if generation != self.catalog_generation {
+            return;
+        }
+        self.catalog_status = LoadStatus::Failed;
+        self.catalog_error = Some(error);
         self.bump();
     }
 
-    pub(crate) fn apply_session_model(&mut self, model: SessionModel) {
+    pub(crate) fn begin_session_model(&mut self) -> u64 {
+        self.session_model_generation += 1;
+        self.session_model_status = LoadStatus::Loading;
+        self.session_model_error = None;
+        self.bump();
+        self.session_model_generation
+    }
+
+    /// Bind a passive-model read that is part of another action (such as a
+    /// catalog load or model selection) without changing the visible load
+    /// status.
+    pub(crate) fn prepare_session_model_read(&mut self) -> u64 {
+        self.session_model_generation += 1;
+        self.session_model_generation
+    }
+
+    pub(crate) fn apply_session_model(&mut self, generation: u64, model: SessionModel) {
+        if generation != self.session_model_generation {
+            return;
+        }
         self.session_model = Some(model);
         self.session_model_status = LoadStatus::Ready;
         self.session_model_error = None;
         self.bump();
     }
 
-    pub(crate) fn fail_session_model(&mut self, error: AppError) {
+    /// Seed the passive session model directly for offline scenario fixtures.
+    pub(crate) fn seed_session_model(&mut self, model: SessionModel) {
+        self.session_model_generation += 1;
+        self.apply_session_model(self.session_model_generation, model);
+    }
+
+    pub(crate) fn fail_session_model(&mut self, generation: u64, error: AppError) {
+        if generation != self.session_model_generation {
+            return;
+        }
         self.session_model_status = LoadStatus::Failed;
         self.session_model_error = Some(error);
         self.bump();
     }
 
-    pub(crate) fn begin_details(&mut self, session: &SessionRef) {
+    pub(crate) fn begin_details(&mut self, session: &SessionRef) -> u64 {
         self.set_scope(&session.host_id, Some(&session.session_id));
+        self.details_generation += 1;
         self.details_status = LoadStatus::Loading;
         self.details_error = None;
         self.bump();
+        self.details_generation
     }
 
-    pub(crate) fn apply_details(&mut self, detail: AppSessionDetail) {
+    pub(crate) fn apply_details(&mut self, generation: u64, detail: AppSessionDetail) {
+        if generation != self.details_generation
+            || detail.host_id != self.scope.host_id
+            || detail.session_id != self.scope.session_id
+        {
+            return;
+        }
         self.details = Some(detail);
         self.details_status = LoadStatus::Ready;
         self.details_error = None;
         self.bump();
     }
 
-    pub(crate) fn fail_details(&mut self, error: AppError) {
+    pub(crate) fn fail_details(&mut self, generation: u64, error: AppError) {
+        if generation != self.details_generation {
+            return;
+        }
         self.details_status = LoadStatus::Failed;
         self.details_error = Some(error);
         self.bump();
     }
 
-    pub(crate) fn begin_agents(&mut self, host_id: &str) {
+    /// Rebind the Agent projection to one Host.
+    ///
+    /// Agent rows and create support are Host-scoped. Keeping the previous
+    /// Host's rows while a different Host loads would pair one Host's identity
+    /// with another Host's Agents, and `can_create` would stay true with a
+    /// stale support flag. Reset both whenever the Host changes.
+    fn switch_agents_host(&mut self, host_id: &str) {
+        if !host_id.is_empty() && self.agents_host_id != host_id {
+            self.agents.clear();
+            self.agents_status = LoadStatus::Idle;
+            self.agents_error = None;
+            self.create_supported = false;
+            self.create_supported_known = false;
+            self.create_supported_error = None;
+        }
         self.agents_host_id = host_id.to_owned();
+    }
+
+    fn accepts_agents_result(&self, host_id: &str) -> bool {
+        self.agents_host_id.is_empty() || self.agents_host_id == host_id
+    }
+
+    pub(crate) fn begin_agents(&mut self, host_id: &str) {
+        self.switch_agents_host(host_id);
         self.agents_status = LoadStatus::Loading;
         self.agents_error = None;
         self.bump();
     }
 
     pub(crate) fn apply_agents(&mut self, host_id: &str, agents: Vec<AppSessionAgent>) {
+        if !self.accepts_agents_result(host_id) {
+            return;
+        }
         self.agents = agents;
         self.agents_host_id = host_id.to_owned();
         self.agents_status = LoadStatus::Ready;
@@ -213,6 +298,9 @@ impl SessionManagementStore {
     }
 
     pub(crate) fn fail_agents(&mut self, host_id: &str, error: AppError) {
+        if !self.accepts_agents_result(host_id) {
+            return;
+        }
         self.agents.clear();
         self.agents_host_id = host_id.to_owned();
         self.agents_status = LoadStatus::Failed;
@@ -221,13 +309,16 @@ impl SessionManagementStore {
     }
 
     pub(crate) fn begin_create_support(&mut self, host_id: &str) {
-        self.agents_host_id = host_id.to_owned();
+        self.switch_agents_host(host_id);
         self.create_supported_known = false;
         self.create_supported_error = None;
         self.bump();
     }
 
     pub(crate) fn apply_create_support(&mut self, host_id: &str, supported: bool) {
+        if !self.accepts_agents_result(host_id) {
+            return;
+        }
         self.agents_host_id = host_id.to_owned();
         self.create_supported = supported;
         self.create_supported_known = true;
@@ -236,16 +327,13 @@ impl SessionManagementStore {
     }
 
     pub(crate) fn fail_create_support(&mut self, host_id: &str, error: AppError) {
+        if !self.accepts_agents_result(host_id) {
+            return;
+        }
         self.agents_host_id = host_id.to_owned();
         self.create_supported = false;
         self.create_supported_known = true;
         self.create_supported_error = Some(error);
-        self.bump();
-    }
-
-    pub(crate) fn fail_catalog(&mut self, error: AppError) {
-        self.catalog_status = LoadStatus::Failed;
-        self.catalog_error = Some(error);
         self.bump();
     }
 
@@ -341,18 +429,17 @@ impl SessionManagementStore {
 
     pub(crate) fn apply_create(&mut self, handle: &CommandHandle) {
         let receipt = handle.lifecycle_receipt.as_ref();
-        let has_identity = handle.status == OnlineStatus::Succeeded
-            && receipt.is_some_and(|receipt| {
-                !receipt.session_id.is_empty()
-                    && matches!(receipt.disposition.as_str(), "READY" | "READY_WITH_WARNING")
-            });
+        let has_identity = receipt.is_some_and(|receipt| {
+            !receipt.session_id.is_empty()
+                && matches!(receipt.disposition.as_str(), "READY" | "READY_WITH_WARNING")
+        });
         let session_id = receipt
             .map(|receipt| receipt.session_id.clone())
             .filter(|id| !id.is_empty());
         self.create = CreateSessionView {
-            status: mutation_status(handle.status),
+            status: lifecycle_status(handle.status, receipt),
             session_id: has_identity.then_some(session_id).flatten(),
-            error: None,
+            error: failed_lifecycle_error(receipt),
             retryable: receipt.is_some_and(|receipt| receipt.retryable),
             command: Some(command_view(handle)),
             disposition: receipt.map(|receipt| receipt.disposition.clone()),
@@ -391,7 +478,7 @@ impl SessionManagementStore {
                 && matches!(receipt.disposition.as_str(), "READY" | "READY_WITH_WARNING")
         });
         self.fork = ForkSessionView {
-            status: mutation_status(outcome.handle.status),
+            status: lifecycle_status(outcome.handle.status, receipt),
             child_session_id: created
                 .then(|| receipt.map(|receipt| receipt.session_id.clone()))
                 .flatten(),
@@ -400,7 +487,7 @@ impl SessionManagementStore {
                 .working_directory_error
                 .as_deref()
                 .map(AppError::from_code),
-            error: None,
+            error: failed_lifecycle_error(receipt),
             parent_session_id: receipt.and_then(|receipt| receipt.parent_session_id.clone()),
             command: Some(command_view(&outcome.handle)),
             disposition: receipt.map(|receipt| receipt.disposition.clone()),
@@ -439,6 +526,25 @@ impl SessionManagementStore {
         };
         self.bump();
     }
+}
+
+/// Project the operation outcome, not only the command transport status.
+/// A host can settle a command successfully (`Succeeded`) while the lifecycle
+/// receipt says the operation itself was `FAILED` or `UNKNOWN`.
+fn lifecycle_status(status: OnlineStatus, receipt: Option<&LifecycleReceipt>) -> MutationStatus {
+    match receipt.map(|receipt| receipt.disposition.as_str()) {
+        Some("READY" | "READY_WITH_WARNING") => MutationStatus::Confirmed,
+        Some("FAILED") => MutationStatus::Failed,
+        Some("UNKNOWN") => MutationStatus::Uncertain,
+        _ => mutation_status(status),
+    }
+}
+
+fn failed_lifecycle_error(receipt: Option<&LifecycleReceipt>) -> Option<AppError> {
+    let receipt = receipt.filter(|receipt| receipt.disposition == "FAILED")?;
+    Some(AppError::from_code(
+        receipt.reason_code.as_deref().unwrap_or("failed"),
+    ))
 }
 
 fn mutation_status(status: OnlineStatus) -> MutationStatus {
@@ -497,7 +603,7 @@ mod tests {
     fn scope_changes_clear_previous_projection() {
         let mut store = SessionManagementStore::default();
         store.set_scope("host", Some("s1"));
-        store.apply_catalog(catalog());
+        store.seed_catalog(catalog());
         assert!(store.snapshot().catalog.is_some());
         store.set_scope("host", Some("s2"));
         let snapshot = store.snapshot();
@@ -507,6 +613,26 @@ mod tests {
             snapshot.session.as_ref().map(|s| s.session_id.as_str()),
             Some("s2")
         );
+    }
+
+    #[test]
+    fn a_scope_change_clears_a_previous_create_result() {
+        let mut store = SessionManagementStore::default();
+        store.set_scope("host", None);
+        store.begin_create();
+        store.apply_create(&handle(
+            OnlineStatus::Succeeded,
+            Some(receipt("READY", "created", false)),
+        ));
+        assert_eq!(
+            store.snapshot().create.session_id.as_deref(),
+            Some("created")
+        );
+
+        store.set_scope("host", Some("other"));
+        let snapshot = store.snapshot();
+        assert_eq!(snapshot.create.status, MutationStatus::Idle);
+        assert!(snapshot.create.session_id.is_none());
     }
 
     #[test]
@@ -524,8 +650,8 @@ mod tests {
     fn catalog_failure_keeps_the_picker_empty_but_reports_state() {
         let mut store = SessionManagementStore::default();
         store.set_scope("host", Some("s1"));
-        store.begin_catalog();
-        store.fail_catalog(AppError::from_code("unsupported_capability"));
+        let generation = store.begin_catalog();
+        store.fail_catalog(generation, AppError::from_code("unsupported_capability"));
         let snapshot = store.snapshot();
         assert_eq!(snapshot.catalog_status, LoadStatus::Failed);
         assert!(snapshot.catalog.is_none());
@@ -539,7 +665,7 @@ mod tests {
     fn selection_requires_a_contained_choice() {
         let mut store = SessionManagementStore::default();
         store.set_scope("host", Some("s1"));
-        store.apply_catalog(catalog());
+        store.seed_catalog(catalog());
         assert!(store.contains(&choice()));
         store.begin_selection(&choice(), false);
         assert!(store.snapshot().picker.expect("picker").stale);
@@ -574,7 +700,7 @@ mod tests {
     fn uncertain_selection_is_distinct_from_failure() {
         let mut store = SessionManagementStore::default();
         store.set_scope("host", Some("s1"));
-        store.apply_catalog(catalog());
+        store.seed_catalog(catalog());
         store.begin_selection(&choice(), true);
         store.fail_selection(AppError::from_code("unknown"));
         assert_eq!(store.snapshot().selection.status, MutationStatus::Uncertain);
@@ -586,7 +712,7 @@ mod tests {
     fn stale_selection_can_be_cleared() {
         let mut store = SessionManagementStore::default();
         store.set_scope("host", Some("s1"));
-        store.apply_catalog(catalog());
+        store.seed_catalog(catalog());
         store.begin_selection(&choice(), false);
         store.clear_stale();
         let snapshot = store.snapshot();
@@ -643,7 +769,8 @@ mod tests {
         ));
         let snapshot = store.snapshot();
         assert!(snapshot.create.session_id.is_none());
-        assert_eq!(snapshot.create.status, MutationStatus::Confirmed);
+        assert_eq!(snapshot.create.status, MutationStatus::Failed);
+        assert!(snapshot.create.error.is_some());
     }
 
     #[test]
@@ -659,8 +786,8 @@ mod tests {
     #[test]
     fn details_agents_and_create_support_keep_independent_load_states() {
         let mut store = SessionManagementStore::default();
-        store.begin_details(&SessionRef::new("host", "s1"));
-        store.fail_details(AppError::from_code("host_offline"));
+        let details_gen = store.begin_details(&SessionRef::new("host", "s1"));
+        store.fail_details(details_gen, AppError::from_code("host_offline"));
         let snapshot = store.snapshot();
         assert_eq!(snapshot.details_status, LoadStatus::Failed);
         assert!(snapshot.details.is_none());
@@ -697,6 +824,176 @@ mod tests {
             }],
         );
         assert!(store.snapshot().can_create);
+    }
+
+    #[test]
+    fn late_catalog_and_session_model_do_not_replace_the_new_scope() {
+        let mut store = SessionManagementStore::default();
+        store.set_scope("host", Some("a"));
+        let cat_a = store.begin_catalog();
+        let model_a = store.begin_session_model();
+        let details_a = store.begin_details(&SessionRef::new("host", "a"));
+        store.set_scope("host", Some("b"));
+
+        // Late failures from the previous scope must be ignored too.
+        store.fail_catalog(cat_a, AppError::from_code("timeout"));
+        store.fail_session_model(model_a, AppError::from_code("timeout"));
+        store.fail_details(details_a, AppError::from_code("timeout"));
+        let snapshot = store.snapshot();
+        assert_eq!(snapshot.catalog_status, LoadStatus::Idle);
+        assert_eq!(snapshot.session_model_status, LoadStatus::Idle);
+        assert_eq!(snapshot.details_status, LoadStatus::Idle);
+
+        // Even after the new scope starts its own reads, the previous scope's
+        // late success or failure must not overwrite the active request.
+        let cat_b = store.begin_catalog();
+        let model_b = store.begin_session_model();
+        store.apply_catalog(cat_a, catalog());
+        store.fail_catalog(cat_a, AppError::from_code("timeout"));
+        store.apply_session_model(
+            model_a,
+            crate::api::SessionModel {
+                pending: None,
+                last_used: None,
+                default_selection: None,
+                default_is_fallback: false,
+                next: Some(choice()),
+                pending_known: true,
+            },
+        );
+        store.fail_session_model(model_a, AppError::from_code("timeout"));
+        let snapshot = store.snapshot();
+        assert!(snapshot.catalog.is_none());
+        assert_eq!(snapshot.catalog_status, LoadStatus::Loading);
+        assert!(snapshot.session_model.is_none());
+        assert_eq!(snapshot.session_model_status, LoadStatus::Loading);
+
+        // Overlapping reads for the same scope are also generation-fenced.
+        let cat_b2 = store.begin_catalog();
+        let model_b2 = store.begin_session_model();
+        store.apply_catalog(cat_b, catalog());
+        store.apply_session_model(
+            model_b,
+            crate::api::SessionModel {
+                pending: None,
+                last_used: None,
+                default_selection: None,
+                default_is_fallback: false,
+                next: Some(choice()),
+                pending_known: true,
+            },
+        );
+        assert!(store.snapshot().catalog.is_none());
+        assert!(store.snapshot().session_model.is_none());
+
+        store.apply_catalog(cat_b2, catalog());
+        store.apply_session_model(
+            model_b2,
+            crate::api::SessionModel {
+                pending: None,
+                last_used: None,
+                default_selection: None,
+                default_is_fallback: false,
+                next: Some(choice()),
+                pending_known: true,
+            },
+        );
+        let snapshot = store.snapshot();
+        assert!(snapshot.catalog.is_some());
+        assert_eq!(snapshot.catalog_status, LoadStatus::Ready);
+        assert!(snapshot.session_model.is_some());
+        assert_eq!(snapshot.session_model_status, LoadStatus::Ready);
+    }
+
+    #[test]
+    fn switching_agent_hosts_drops_the_previous_rows_and_support() {
+        let mut store = SessionManagementStore::default();
+        store.begin_agents("host-a");
+        store.apply_create_support("host-a", true);
+        store.apply_agents("host-a", vec![agent("a1")]);
+        assert!(store.snapshot().can_create);
+
+        store.begin_agents("host-b");
+        let snapshot = store.snapshot();
+        assert_eq!(snapshot.agents_host_id, "host-b");
+        assert!(snapshot.agents.is_empty());
+        assert!(!snapshot.can_create);
+
+        // A late response for the previous host must not rebind the projection.
+        store.apply_agents("host-a", vec![agent("a1")]);
+        store.apply_create_support("host-a", true);
+        let snapshot = store.snapshot();
+        assert_eq!(snapshot.agents_host_id, "host-b");
+        assert!(snapshot.agents.is_empty());
+        assert!(!snapshot.can_create);
+
+        store.apply_agents("host-b", vec![agent("b1")]);
+        store.apply_create_support("host-b", true);
+        let snapshot = store.snapshot();
+        assert_eq!(snapshot.agents_host_id, "host-b");
+        assert_eq!(snapshot.agents.len(), 1);
+        assert_eq!(snapshot.agents[0].agent_id, "b1");
+        assert!(snapshot.can_create);
+    }
+
+    #[test]
+    fn late_session_details_do_not_replace_the_new_scope() {
+        let mut store = SessionManagementStore::default();
+        let gen_a = store.begin_details(&SessionRef::new("host", "a"));
+        let gen_b = store.begin_details(&SessionRef::new("host", "b"));
+        store.apply_details(gen_a, detail("host", "a"));
+        store.fail_details(gen_a, AppError::from_code("timeout"));
+        let snapshot = store.snapshot();
+        assert_eq!(snapshot.details_status, LoadStatus::Loading);
+        assert!(snapshot.details.is_none());
+        assert!(snapshot.details_error.is_none());
+
+        store.apply_details(gen_b, detail("host", "b"));
+        let snapshot = store.snapshot();
+        assert_eq!(snapshot.details_status, LoadStatus::Ready);
+        assert_eq!(snapshot.details.expect("details").session_id.as_str(), "b");
+    }
+
+    fn detail(host: &str, session: &str) -> AppSessionDetail {
+        AppSessionDetail {
+            host_id: host.into(),
+            session_id: session.into(),
+            title: format!("session {session}"),
+            cwd: "/work".into(),
+            created_at_unix_ms: 1,
+            updated_at_unix_ms: 2,
+            running: false,
+            agent_available: true,
+            blank: false,
+            parent_session_id: String::new(),
+            origin: "local".into(),
+            instance_id: "agent".into(),
+            history_cursor: String::new(),
+            queued_prompts: 0,
+            capabilities: None,
+            can_fork: false,
+        }
+    }
+
+    fn agent(id: &str) -> AppSessionAgent {
+        AppSessionAgent {
+            agent_id: id.into(),
+            product: "dsh".into(),
+            name: "DSH".into(),
+            profile: "default".into(),
+            status: "online".into(),
+            availability: "online".into(),
+            conflict: false,
+            checked: true,
+            sessions: 1,
+            clients: 1,
+            last_seen_unix_ms: 1,
+            current_instance_id: None,
+            store_scope: "shared".into(),
+            capabilities: crate::app_state::snapshot::AppSessionCapabilities::from(
+                catalog_capabilities(),
+            ),
+        }
     }
 
     fn catalog_capabilities() -> crate::api::SessionCapabilities {
@@ -772,6 +1069,36 @@ mod tests {
         assert!(selection.default_persistence_confirmed);
         assert!(selection.submitted);
         assert!(selection.command.expect("command").command_id.is_some());
+    }
+
+    #[test]
+    fn fork_failure_and_unknown_dispositions_are_not_confirmed() {
+        let mut store = SessionManagementStore::default();
+        store.set_scope("host", Some("parent"));
+        store.begin_fork();
+        let mut failed = receipt("FAILED", "", false);
+        failed.operation = "fork".into();
+        failed.reason_code = Some("SOURCE_NO_COMPLETE_TURN".into());
+        store.apply_fork(&ForkOutcome {
+            handle: handle(OnlineStatus::Succeeded, Some(failed)),
+            working_directory: None,
+            working_directory_error: None,
+        });
+        let snapshot = store.snapshot();
+        assert_eq!(snapshot.fork.status, MutationStatus::Failed);
+        assert!(snapshot.fork.child_session_id.is_none());
+        assert!(snapshot.fork.error.is_some());
+
+        store.begin_fork();
+        let mut unknown = receipt("UNKNOWN", "", true);
+        unknown.operation = "fork".into();
+        unknown.reconcile_mode = Some("PARENT_SESSION_ID".into());
+        store.apply_fork(&ForkOutcome {
+            handle: handle(OnlineStatus::Succeeded, Some(unknown)),
+            working_directory: None,
+            working_directory_error: None,
+        });
+        assert_eq!(store.snapshot().fork.status, MutationStatus::Uncertain);
     }
 
     #[test]

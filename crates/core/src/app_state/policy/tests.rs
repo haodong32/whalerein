@@ -276,6 +276,28 @@ fn picker_flattens_models_and_marks_the_effective_choice() {
 }
 
 #[test]
+fn picker_marks_the_catalog_default_effort_for_an_implicit_choice() {
+    let mut catalog = catalog();
+    catalog.default_selection = Some(ModelChoice {
+        provider: "openai".into(),
+        model: "gpt".into(),
+        effort: None,
+    });
+    let picker = picker_view(&catalog, None, false);
+    let effective = picker
+        .choices
+        .iter()
+        .filter(|choice| choice.is_effective)
+        .collect::<Vec<_>>();
+    assert_eq!(effective.len(), 1);
+    assert_eq!(effective[0].effort.as_deref(), Some("high"));
+    assert_eq!(
+        picker.effective.expect("effective").effort.as_deref(),
+        Some("high")
+    );
+}
+
+#[test]
 fn picker_marks_a_fallback_default() {
     let catalog = catalog();
     let session = SessionModel {

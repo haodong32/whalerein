@@ -19,11 +19,11 @@ impl AppController {
                 .attachments
                 .begin_download(session, attachment_ref, name, media_type)
         });
-        let (started, snapshots) = started;
+        let (generation, snapshots) = started;
         self.shared.publish(snapshots, Vec::new());
-        if !started {
+        let Some(generation) = generation else {
             return Ok(());
-        }
+        };
         let cancellation = Cancellation::new();
         self.shared
             .downloads
@@ -45,15 +45,16 @@ impl AppController {
             let forward_ref = attachment_ref.clone();
             let forwarder = tokio::spawn(async move {
                 while let Some(progress) = receiver.recv().await {
-                    forward_shared.apply_attachment_progress(&forward_ref, progress);
+                    forward_shared.apply_attachment_progress(&forward_ref, generation, progress);
                 }
             });
+            let finish_cancellation = cancellation.clone();
             let result = shared
                 .backend
                 .download_attachment(request, sender, cancellation)
                 .await;
             forwarder.await.ok();
-            shared.finish_download(&attachment_ref, result);
+            shared.finish_download(&attachment_ref, generation, &finish_cancellation, result);
         });
         Ok(())
     }

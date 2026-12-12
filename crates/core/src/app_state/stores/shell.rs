@@ -239,6 +239,14 @@ impl ShellStore {
         }
     }
 
+    /// Clear the active Host only when the disconnected Host owned it.
+    pub(crate) fn disconnect_host(&mut self, host_id: &str) {
+        if self.active_host.as_deref() == Some(host_id) {
+            self.active_host = None;
+            self.bump();
+        }
+    }
+
     pub(crate) fn set_default_host(&mut self, host_id: Option<String>) {
         if host_id != self.default_host {
             self.default_host = host_id;

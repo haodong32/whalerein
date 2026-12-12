@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"log/slog"
 	"sort"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -99,7 +100,9 @@ func (h *BlockHandler) Apply(ctx context.Context, command accesssync.Command) (a
 	}
 	reason := payload.GetReason()
 	if len(reason) > maxBlockReasonBytes {
-		reason = reason[:maxBlockReasonBytes]
+		// A byte slice can split a multi-byte rune. The reason is persisted and
+		// later encoded as JSON/protobuf, whose encoders reject invalid UTF-8.
+		reason = strings.ToValidUTF8(reason[:maxBlockReasonBytes], "")
 	}
 	until := time.Time{}
 	if payload.GetUntilUnixMs() > 0 {
