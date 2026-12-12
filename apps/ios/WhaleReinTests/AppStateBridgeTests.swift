@@ -263,4 +263,14 @@ final class AppStateBridgeTests: XCTestCase {
             XCTAssertNotEqual(bridge.conversation?.status, .idle)
         }
     }
+
+    func testSendClearsDraftAndBumpsScrollNonce() async throws {
+        let bridge = try AppStateBridge.scenario("conversation.idle-ready")
+        let initialNonce = bridge.scrollToBottomNonce
+        bridge.draftText = "hello from ios"
+        await bridge.send(delivery: .send)
+        XCTAssertEqual(bridge.draftText, "")
+        XCTAssertEqual(bridge.scrollToBottomNonce, initialNonce + 1)
+        XCTAssertNil(bridge.conversationActionError)
+    }
 }

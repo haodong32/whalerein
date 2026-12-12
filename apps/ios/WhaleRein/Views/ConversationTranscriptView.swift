@@ -15,6 +15,7 @@ struct ConversationTranscriptView: View {
         bridge.live.text.count + bridge.live.reasoning.count + bridge.live.tools.count
     }
     @State private var isNearBottom = true
+    @State private var olderHistoryAnchorId: String?
 
     var body: some View {
         ScrollViewReader { proxy in
@@ -42,6 +43,20 @@ struct ConversationTranscriptView: View {
             .onChange(of: conversation?.timeline.last?.id) { _, _ in
                 guard isNearBottom else { return }
                 proxy.scrollTo(bottomAnchorId, anchor: .bottom)
+            }
+            .onChange(of: bridge.scrollToBottomNonce) { _, _ in
+                isNearBottom = true
+                proxy.scrollTo(bottomAnchorId, anchor: .bottom)
+            }
+            .onChange(of: conversation?.history.loading ?? false) { _, loading in
+                if loading {
+                    olderHistoryAnchorId = conversation?.timeline.first?.id
+                } else if let anchorId = olderHistoryAnchorId {
+                    olderHistoryAnchorId = nil
+                    if conversation?.timeline.first?.id != anchorId {
+                        proxy.scrollTo(anchorId, anchor: .top)
+                    }
+                }
             }
             .onChange(of: liveScrollTrigger) { _, _ in
                 guard isNearBottom, !bridge.live.isEmpty else { return }

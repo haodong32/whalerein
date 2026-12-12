@@ -156,17 +156,29 @@ extension AppStateBridge {
     func send(delivery: AppDeliveryChoice) async {
         let text = draftText.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !text.isEmpty, !isSending else { return }
+        let hostId = openHostId
+        let sessionId = openSessionId
         draftSaveTask?.cancel()
         draftSaveTask = nil
+        draftText = ""
+        scrollToBottomNonce &+= 1
         isSending = true
         conversationActionError = nil
         defer { isSending = false }
         do {
             try await dispatch(.sendMessage(text: text, delivery: delivery))
-            draftText = ""
+            guard openHostId == hostId, openSessionId == sessionId else { return }
             refresh(.conversation)
         } catch {
+            guard openHostId == hostId, openSessionId == sessionId else { return }
+            refresh(.conversation)
             conversationActionError = Self.errorKey(for: error)
+            let hasLocalBubble = conversation?.timeline.contains(where: { item in
+                item.state == .failed || item.state == .pending
+            }) ?? false
+            if !hasLocalBubble && draftText.isEmpty {
+                draftText = text
+            }
         }
     }
 

@@ -485,8 +485,10 @@ impl AppController {
         let now = self.shared.clock.now_unix_ms();
         let client_id = self.shared.mutate_mut(|state| {
             state.conversation.set_delivery(delivery);
+            state.conversation.clear_draft();
             state.conversation.begin_send(text, now, delivery)
         });
+        let _ = self.shared.backend.clear_draft(&session.key()).await;
         match self
             .shared
             .backend

@@ -19,11 +19,11 @@ struct ComposerView: View {
     private var hasText: Bool {
         !bridge.draftText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
     }
-    private var isOffline: Bool {
+    private var isConnecting: Bool {
         guard let availability = conversation?.availability else { return true }
-        return availability != .live
+        return availability == .connecting
     }
-    private var showsOfflinePlaceholder: Bool {
+    private var isOffline: Bool {
         guard let availability = conversation?.availability else { return false }
         switch availability {
         case .hostOffline, .agentOffline, .unavailable:
@@ -32,14 +32,16 @@ struct ComposerView: View {
             return false
         }
     }
+    private var showsOfflinePlaceholder: Bool { isOffline }
     private var runningDelivery: AppDeliveryChoice {
         let choices = conversation?.delivery.choices ?? [.queue]
         if choices.contains(defaultRunningDelivery) { return defaultRunningDelivery }
         return conversation?.delivery.defaultChoice ?? choices.first ?? .queue
     }
     private var canAct: Bool {
-        if running { return !isOffline && hasText }
-        return conversation?.composer.canSend == true && !isOffline && hasText
+        guard !bridge.isSending, !isOffline, !isConnecting, hasText else { return false }
+        if running { return true }
+        return conversation?.composer.canSend == true
     }
 
     var body: some View {
@@ -123,12 +125,19 @@ struct ComposerView: View {
                 feedback += 1
                 Task { await bridge.send(delivery: running ? runningDelivery : .send) }
             } label: {
-                Image(systemName: buttonSymbol)
-                    .font(.system(size: 15, weight: .semibold))
-                    .foregroundStyle(canAct ? .white : Color(.tertiaryLabel))
-                    .frame(width: 34, height: 34)
-                    .background(buttonBackground, in: Circle())
-                    .contentShape(Circle())
+                Group {
+                    if (isConnecting && hasText) || bridge.isSending {
+                        ProgressView()
+                            .controlSize(.small)
+                    } else {
+                        Image(systemName: buttonSymbol)
+                            .font(.system(size: 15, weight: .semibold))
+                            .foregroundStyle(canAct ? .white : Color(.tertiaryLabel))
+                    }
+                }
+                .frame(width: 34, height: 34)
+                .background(buttonBackground, in: Circle())
+                .contentShape(Circle())
             }
             .buttonStyle(.plain)
             .disabled(!canAct)

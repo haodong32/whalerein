@@ -53,6 +53,7 @@ final class AppStateBridge {
     var resolvingApprovalId: String?
     var submittingQuestionBatchId: String?
     var conversationActionError: L10nKey?
+    var scrollToBottomNonce: Int = 0
 
     @ObservationIgnored var pairingWaiters: [UUID: PairingWaiter] = [:]
     @ObservationIgnored var draftSaveTask: Task<Void, Never>?
