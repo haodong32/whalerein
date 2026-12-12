@@ -598,6 +598,27 @@ async fn watch_events_are_sealed_for_the_device_channel() {
     assert_eq!(reset.reason, "projection changed");
 
     events
+        .send(crate::RoutedEvent::Gap {
+            instance: "i".into(),
+            reason: "overflow".into(),
+        })
+        .await
+        .unwrap();
+    let envelope = take_envelope(
+        tokio::time::timeout(Duration::from_millis(500), published.recv())
+            .await
+            .expect("RoutedEvent::Gap must notify the watching client")
+            .unwrap(),
+    );
+    let payload = decrypt(&envelope);
+    let whalerein_proto::session_update::Payload::Reset(gap_reset) =
+        payload.update.unwrap().payload.unwrap()
+    else {
+        panic!("gap must emit HistoryReset");
+    };
+    assert_eq!(gap_reset.reason, "overflow");
+
+    events
         .send(crate::RoutedEvent::SessionWithdrawn {
             instance: "i".into(),
             session: session.clone(),

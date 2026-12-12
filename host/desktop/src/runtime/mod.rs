@@ -58,9 +58,12 @@ fn install_logging(hub: &Hub) {
     });
 }
 
+pub(crate) use transport::resolve_host_id;
+
 /// Process-wide runtime. Construct it once during app setup.
 pub(crate) struct Runtime {
     hub: Arc<Hub>,
+    installation_id: Mutex<String>,
     relay: Mutex<Relay>,
     transition: tokio::sync::Mutex<()>,
     stopped: AtomicBool,
@@ -137,6 +140,7 @@ impl Runtime {
         );
         let runtime = Arc::new(Self {
             hub,
+            installation_id: Mutex::new(installation_id.to_string()),
             relay: Mutex::new(Relay::default()),
             transition: tokio::sync::Mutex::new(()),
             stopped: AtomicBool::new(false),
@@ -291,11 +295,22 @@ impl Runtime {
         if self.stopped.load(Ordering::Acquire) {
             return Err("The Hub is shutting down.".to_string());
         }
+        *self
+            .installation_id
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = installation_id.to_string();
         self.hub
             .set_authority(authority, mode)
             .map_err(|error| error.to_string())?;
         self.wake_supervisor();
         self.start_relay(cloud, standalone_relay, installation_id)
+    }
+
+    pub(crate) fn installation_id(&self) -> String {
+        self.installation_id
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone()
     }
 
     pub(crate) fn credential_rejected(&self) -> bool {

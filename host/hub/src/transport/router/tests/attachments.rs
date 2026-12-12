@@ -3280,9 +3280,19 @@ async fn concurrent_opens_with_fresh_references_share_one_upload() {
             &handles[3],
         ),
     );
-    let keys: Vec<Vec<u8>> = [first, second, third, fourth]
+    let responses: Vec<_> = [first, second, third, fourth]
         .into_iter()
-        .map(|result| result.unwrap().object.unwrap().key)
+        .map(Result::unwrap)
+        .collect();
+    for (index, response) in responses.iter().enumerate() {
+        assert_eq!(
+            response.attachment_ref, handles[index],
+            "each concurrent waiter must receive its own requested attachment_ref"
+        );
+    }
+    let keys: Vec<Vec<u8>> = responses
+        .into_iter()
+        .map(|response| response.object.unwrap().key)
         .collect();
     for key in &keys[1..] {
         assert_eq!(key, &keys[0], "waiters reuse the leader's object");

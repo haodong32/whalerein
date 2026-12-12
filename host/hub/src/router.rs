@@ -1654,6 +1654,13 @@ impl Hub {
         self.grants.create_invitation(&binding, rights, ttl)
     }
 
+    /// Cancel an unredeemed Standalone invitation so it can no longer be redeemed.
+    pub fn cancel_pairing_invitation(&self, invitation_id: &str) -> HubResult<bool> {
+        self.ensure_open()?;
+        let binding = self.authority.require()?;
+        self.grants.cancel_invitation(&binding, invitation_id)
+    }
+
     /// Redeem a Standalone invitation.
     pub fn redeem_pairing_invitation(
         &self,

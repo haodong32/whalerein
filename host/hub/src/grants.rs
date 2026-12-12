@@ -258,6 +258,20 @@ impl Grants {
         })
     }
 
+    /// Cancel an unredeemed Standalone invitation so it can no longer be redeemed.
+    pub fn cancel_invitation(
+        &self,
+        binding: &AuthorityBinding,
+        invitation_id: &str,
+    ) -> HubResult<bool> {
+        if binding.mode != ServiceMode::Standalone {
+            return Err(HubError::PairingRequired);
+        }
+        Ok(self
+            .store
+            .cancel_invitation(binding.authority.as_str(), invitation_id)?)
+    }
+
     /// Redeem a Standalone invitation exactly once.
     pub fn redeem_invitation(
         &self,
@@ -712,5 +726,33 @@ mod tests {
             .create_invitation(&standalone, Rights::FULL, Duration::from_secs(60))
             .expect("invitation");
         assert!(!format!("{invitation:?}").contains(invitation.secret()));
+    }
+
+    #[test]
+    fn cancelling_an_invitation_invalidates_it_before_redemption() {
+        let (_dir, grants, _cloud) = fixture();
+        let standalone = AuthorityBinding {
+            authority: AuthorityId::parse("standalone:local").expect("authority"),
+            mode: ServiceMode::Standalone,
+        };
+        let invitation = grants
+            .create_invitation(&standalone, Rights::FULL, Duration::from_secs(60))
+            .expect("invitation");
+        assert!(grants
+            .cancel_invitation(&standalone, &invitation.invitation_id)
+            .expect("cancel"));
+        assert!(!grants
+            .cancel_invitation(&standalone, &invitation.invitation_id)
+            .expect("second cancel"));
+        assert!(matches!(
+            grants.redeem_invitation(
+                &standalone,
+                &invitation.invitation_id,
+                invitation.secret(),
+                &device("phone"),
+                key(b"pk")
+            ),
+            Err(HubError::InvitationInvalid)
+        ));
     }
 }
