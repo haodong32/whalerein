@@ -210,15 +210,16 @@ func TestManagedBrokerPolicyRequiresDeliveredAuthority(t *testing.T) {
 		t.Fatalf("pending authority was advertised: %+v", result)
 	}
 
-	service.authority = &authorityDeliveryFixture{publications: map[string]authority.Publication{
+	failed := &authorityDeliveryFixture{publications: map[string]authority.Publication{
 		"host|device|session": {
 			HostID: "host", DeviceID: "device", SessionID: "session",
 			GrantGeneration: 1, State: authority.PublicationFailed, Reason: "host timeout",
 		},
 	}}
+	service.authority = failed
 	result = service.ManagedBrokerPolicy(ctx, "session", "device")
-	if result.Outcome != policy.ManagedUnavailable || !strings.Contains(result.Reason, "host timeout") {
-		t.Fatalf("failed authority was not visible: %+v", result)
+	if result.Outcome != policy.ManagedUnavailable || !strings.Contains(result.Reason, "host timeout") || failed.wakes != 1 {
+		t.Fatalf("failed authority was not visible or did not request renewal: %+v wakes=%d", result, failed.wakes)
 	}
 
 	// A delivered record for a superseded grant does not authorize the current

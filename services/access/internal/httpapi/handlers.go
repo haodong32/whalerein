@@ -686,7 +686,7 @@ func (s *Server) handleBrokerConnect(w http.ResponseWriter, r *http.Request, _ m
 	}
 	connection, err := s.deps.Auth.BrokerPolicy(r.Context(), identity)
 	if err != nil {
-		s.deps.Logger.Warn("broker policy projection failed")
+		s.deps.Logger.Warn("broker policy projection failed", "error", err.Error())
 		writeBrokerConnectFailure(w, err)
 		return
 	}
