@@ -333,6 +333,11 @@ impl ConversationStore {
                 self.availability = availability;
                 self.error = Some(error);
                 self.watch.live = false;
+                self.running = false;
+                if let Some(queue) = self.queue.as_mut() {
+                    queue.running = false;
+                }
+                self.preview = LivePreview::default();
                 self.bump();
                 vec![LiveDelta::Notice {
                     session: Some(session),
@@ -378,12 +383,13 @@ impl ConversationStore {
                 incomplete,
             } => {
                 let first = self.preview.attempt_id.as_deref() != Some(attempt.attempt_id.as_str());
+                let recovered_live = self.restore_live_on_event();
                 let started_running = !*incomplete && !self.running;
                 if started_running {
                     self.running = true;
                 }
                 let changed = apply_preview(&mut self.preview, update);
-                if first || started_running {
+                if first || started_running || recovered_live {
                     self.bump();
                 }
                 if !changed {
@@ -416,13 +422,14 @@ impl ConversationStore {
                     .tools
                     .iter()
                     .any(|tool| tool.call_id == activity.id.call_id);
+                let recovered_live = self.restore_live_on_event();
                 let started_running =
                     activity.state == crate::conversation::ToolState::Running && !self.running;
                 if started_running {
                     self.running = true;
                 }
                 apply_preview(&mut self.preview, update);
-                if first || started_running {
+                if first || started_running || recovered_live {
                     self.bump();
                 }
                 vec![LiveDelta::ToolDelta {
@@ -479,6 +486,7 @@ impl ConversationStore {
                         queue.running = false;
                     }
                 }
+                self.restore_live_on_event();
                 self.mark_ready();
                 self.bump();
                 deltas
@@ -514,6 +522,21 @@ impl ConversationStore {
                 }]
             }
         }
+    }
+
+    fn restore_live_on_event(&mut self) -> bool {
+        if self.availability != ConversationAvailability::Live
+            || !self.watch.live
+            || self.history.cached
+        {
+            self.availability = ConversationAvailability::Live;
+            self.error = None;
+            self.watch.live = true;
+            self.watch.ended = false;
+            self.history.cached = false;
+            return true;
+        }
+        false
     }
 
     fn apply_questions(&mut self, view: QuestionView) {
@@ -1011,7 +1034,9 @@ pub(crate) fn availability_for_error(error: &AppError) -> ConversationAvailabili
 
 fn availability_for_history_code(code: &str) -> ConversationAvailability {
     match code {
-        "host_offline" | "not_paired" => ConversationAvailability::HostOffline,
+        "host_offline" | "not_paired" | "observation_interrupted" => {
+            ConversationAvailability::HostOffline
+        }
         "conflict" | "instance_unavailable" | "agent_offline" | "unavailable" => {
             ConversationAvailability::AgentOffline
         }
@@ -2117,5 +2142,42 @@ mod tests {
         let snapshot = store.snapshot();
         assert!(!snapshot.running);
         assert!(!snapshot.composer.can_interrupt);
+    }
+
+    #[test]
+    fn observation_interrupted_maps_to_host_offline_and_recovers_on_live_events() {
+        let mut store = opened();
+        let _ = store.begin_send("hello", 10, AppDeliveryChoice::Send);
+        store.apply_event(&SessionEvent {
+            session: SessionRef::new("host", "session").key(),
+            observation_id: "obs".into(),
+            generation: 1,
+            delivery: None,
+            preview_range: None,
+            payload: SessionEventPayload::HistoryUnavailable {
+                code: "observation_interrupted".into(),
+            },
+        });
+        let interrupted = store.snapshot();
+        assert_eq!(
+            interrupted.availability,
+            ConversationAvailability::HostOffline
+        );
+        assert_eq!(
+            interrupted.error.expect("error").code,
+            ErrorCode::HostOffline
+        );
+        assert!(!interrupted.running);
+        assert!(interrupted.preview.is_empty());
+
+        store.apply_event(&conversation(ViewUpdate::Message {
+            message: message("m-reply", "recovered", MessageRole::Assistant, 20),
+            origin: None,
+            preview_prefix: None,
+        }));
+        let recovered = store.snapshot();
+        assert_eq!(recovered.availability, ConversationAvailability::Live);
+        assert!(recovered.error.is_none());
+        assert!(!recovered.history.cached);
     }
 }

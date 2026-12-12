@@ -115,7 +115,8 @@ extension TranscriptCollectionView {
             }
 
             let conversation = bridge.conversation
-            let showsWorking = !bridge.live.isEmpty || (bridge.isConversationRunning && !bridge.isSending)
+            let isLive = conversation?.availability == .live
+            let showsWorking = isLive && (!bridge.live.isEmpty || (bridge.isConversationRunning && !bridge.isSending))
             let forceScroll = scrollToBottomTrigger != lastScrollTrigger
             lastScrollTrigger = scrollToBottomTrigger
 
