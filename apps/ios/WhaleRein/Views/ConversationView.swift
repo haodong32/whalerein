@@ -17,7 +17,13 @@ struct ConversationView: View {
     var onFork: () -> Void = {}
 
     @FocusState private var composerFocused: Bool
-    private var conversation: ConversationSnapshot? { bridge.conversation }
+    private var conversation: ConversationSnapshot? {
+        guard let current = bridge.conversation,
+              current.session?.hostId == hostId,
+              current.session?.sessionId == sessionId
+        else { return nil }
+        return current
+    }
 
     var body: some View {
         VStack(spacing: 0) {
@@ -46,14 +52,6 @@ struct ConversationView: View {
                 sessionId: sessionId,
                 title: sessionTitle
             )
-            if conversation?.timeline.isEmpty == true {
-                composerFocused = true
-            }
-        }
-        .onChange(of: conversation?.timeline.count ?? 0) { _, _ in
-            if conversation?.timeline.isEmpty == true {
-                composerFocused = true
-            }
         }
         .onDisappear {
             if isCurrent() {
@@ -92,7 +90,7 @@ struct ConversationView: View {
                 .accessibilityIdentifier("conversation.loading")
         } else if conversation?.status == .failed && isEmpty {
             unavailable
-        } else if isEmpty && conversation?.availability == .live {
+        } else if isEmpty {
             emptyConversation
         } else {
             transcript

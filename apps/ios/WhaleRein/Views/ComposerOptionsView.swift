@@ -93,6 +93,11 @@ struct ComposerOptionsView: View {
                     Button(L10nKey.commonDone.key) { dismiss() }
                 }
             }
+            .task(id: "\(hostId)/\(sessionId)") {
+                if catalog == nil {
+                    await bridge.loadSessionModel(hostId: hostId, sessionId: sessionId)
+                }
+            }
         }
         .presentationDetents([.medium, .large])
         .presentationDragIndicator(.visible)

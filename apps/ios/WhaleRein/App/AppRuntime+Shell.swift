@@ -210,7 +210,6 @@ extension AppRuntime {
     }
 
     func openConversation(hostId: String, session: SessionSummary) {
-        bridge?.closeConversation()
         bridge?.dataDirectory = AppStorageLocations.shellInstanceDirectory(
             for: activeInstance,
             rootDirectory: environment.dataDirectory,

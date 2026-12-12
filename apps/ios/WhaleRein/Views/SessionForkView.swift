@@ -12,7 +12,12 @@ struct SessionForkView: View {
     var openConversation: (String, SessionSummary) -> Void = { _, _ in }
     var refresh: (() async -> Void)?
 
-    private var fork: ForkSessionView? { bridge?.sessionManagement?.fork }
+    @State private var started = false
+
+    private var fork: ForkSessionView? {
+        guard started else { return nil }
+        return bridge?.sessionManagement?.fork
+    }
 
     var body: some View {
         NavigationStack {
@@ -37,7 +42,9 @@ struct SessionForkView: View {
                 }
             }
             .task(id: "\(hostId)/\(session.sessionId)") {
+                started = false
                 await bridge?.forkSession(hostId: hostId, sessionId: session.sessionId)
+                started = true
             }
         }
     }

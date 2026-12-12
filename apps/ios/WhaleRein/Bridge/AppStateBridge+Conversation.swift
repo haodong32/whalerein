@@ -50,6 +50,9 @@ extension AppStateBridge {
     }
 
     func openConversation(hostId: String, sessionId: String, title: String) async {
+        draftSaveTask?.cancel()
+        draftSaveTask = nil
+        flushCurrentDraftIfNeeded(nextHostId: hostId, nextSessionId: sessionId)
         openSessionTitle = title
         resetLivePreview()
         expandedBlockIds.removeAll()
@@ -60,6 +63,7 @@ extension AppStateBridge {
             refresh(.conversation)
             try? await dispatch(.loadDraft(session: ref))
             refresh(.conversation)
+            guard openHostId == hostId, openSessionId == sessionId else { return }
             draftText = conversation?.draft ?? ""
             selectedDelivery = conversation?.delivery.selected ?? conversation?.delivery.defaultChoice
         } catch {
@@ -68,18 +72,10 @@ extension AppStateBridge {
     }
 
     func closeConversation() {
+        draftSaveTask?.cancel()
+        draftSaveTask = nil
         resetLivePreview()
-        let hostId = openHostId
-        let sessionId = openSessionId
-        let text = draftText
-        if !hostId.isEmpty, !sessionId.isEmpty {
-            let ref = SessionRef(hostId: hostId, sessionId: sessionId)
-            if text.isEmpty {
-                dispatchIgnoringFailure(.clearDraft(session: ref))
-            } else {
-                dispatchIgnoringFailure(.saveDraft(session: ref, text: text))
-            }
-        }
+        flushCurrentDraftIfNeeded(nextHostId: nil, nextSessionId: nil)
         dispatchIgnoringFailure(.closeConversation)
     }
 
@@ -87,6 +83,26 @@ extension AppStateBridge {
         let hostId = openHostId
         let sessionId = openSessionId
         guard !hostId.isEmpty, !sessionId.isEmpty else { return }
+        let text = draftText
+        draftSaveTask?.cancel()
+        draftSaveTask = Task { [weak self] in
+            try? await Task.sleep(for: .milliseconds(300))
+            guard !Task.isCancelled, let self else { return }
+            guard self.openHostId == hostId, self.openSessionId == sessionId else { return }
+            let ref = SessionRef(hostId: hostId, sessionId: sessionId)
+            if text.isEmpty {
+                try? await self.dispatch(.clearDraft(session: ref))
+            } else {
+                try? await self.dispatch(.saveDraft(session: ref, text: text))
+            }
+        }
+    }
+
+    private func flushCurrentDraftIfNeeded(nextHostId: String?, nextSessionId: String?) {
+        let hostId = openHostId
+        let sessionId = openSessionId
+        guard !hostId.isEmpty, !sessionId.isEmpty else { return }
+        if hostId == nextHostId && sessionId == nextSessionId { return }
         let ref = SessionRef(hostId: hostId, sessionId: sessionId)
         let text = draftText
         if text.isEmpty {
@@ -105,6 +121,8 @@ extension AppStateBridge {
     func send(delivery: AppDeliveryChoice) async {
         let text = draftText.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !text.isEmpty, !isSending else { return }
+        draftSaveTask?.cancel()
+        draftSaveTask = nil
         isSending = true
         conversationActionError = nil
         defer { isSending = false }

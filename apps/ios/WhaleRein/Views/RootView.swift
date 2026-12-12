@@ -7,7 +7,7 @@ struct RootView: View {
     @Environment(\.scenePhase) private var scenePhase
     @State private var selectedSessionId: String?
     @State private var columnVisibility: NavigationSplitViewVisibility = .all
-    @State private var showsCreate = false
+    @State var showsCreate = false
     @State private var management: ConversationManagement?
     #if DEBUG
     @State var opensDeveloperToolsAfterSettings = false
@@ -40,7 +40,14 @@ struct RootView: View {
             selectedSessionId = "\(active.hostId)/\(active.sessionId)"
         }
         .onChange(of: selectedSessionId) { _, value in
-            guard let value, value != currentScopedId,
+            guard let value else {
+                if app.conversation != nil {
+                    app.conversation = nil
+                    app.bridge?.closeConversation()
+                }
+                return
+            }
+            guard value != currentScopedId,
                   let row = app.bridge?.sessionRows.first(where: { "\($0.hostId)/\($0.sessionId)" == value })
             else { return }
             app.openConversation(hostId: row.hostId, session: row)
@@ -103,7 +110,7 @@ struct RootView: View {
                 SessionCreateView(
                     hostId: hostId,
                     initialAgentId: nil,
-                    initialCwd: bridge.recentSessionFolders.first?.id,
+                    initialCwd: bridge.recentSessionFolders.compactMap(\.path).first,
                     bridge: bridge,
                     openConversation: { row in
                         app.openConversation(hostId: row.hostId, session: row)
@@ -272,19 +279,6 @@ struct RootView: View {
             .id(active)
         } else {
             ConversationRootPlaceholderView(app: app)
-        }
-    }
-
-    @ToolbarContentBuilder
-    private var conversationToolbar: some ToolbarContent {
-        ToolbarItem(placement: .topBarTrailing) {
-            Button {
-                showsCreate = true
-            } label: {
-                Image(systemName: "square.and.pencil")
-            }
-            .accessibilityLabel(Text(L10n.sessionsCreateTitle.key))
-            .accessibilityIdentifier("conversation.create")
         }
     }
 

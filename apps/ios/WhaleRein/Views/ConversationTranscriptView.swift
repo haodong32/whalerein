@@ -11,6 +11,9 @@ struct ConversationTranscriptView: View {
 
     private var conversation: ConversationSnapshot? { bridge.conversation }
     private var bottomAnchorId: String { "conversation.bottom" }
+    private var liveScrollTrigger: Int {
+        bridge.live.text.count + bridge.live.reasoning.count + bridge.live.tools.count
+    }
     @State private var isNearBottom = true
 
     var body: some View {
@@ -38,6 +41,10 @@ struct ConversationTranscriptView: View {
                 withAnimation(.easeOut(duration: 0.2)) {
                     proxy.scrollTo(bottomAnchorId, anchor: .bottom)
                 }
+            }
+            .onChange(of: liveScrollTrigger) { _, _ in
+                guard isNearBottom, !bridge.live.isEmpty else { return }
+                proxy.scrollTo(bottomAnchorId, anchor: .bottom)
             }
             .overlay(alignment: .bottomTrailing) {
                 if !isNearBottom {

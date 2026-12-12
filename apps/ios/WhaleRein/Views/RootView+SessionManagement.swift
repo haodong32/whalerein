@@ -28,6 +28,19 @@ extension RootView {
             canFork: row.canFork
         )
     }
+
+    @ToolbarContentBuilder
+    var conversationToolbar: some ToolbarContent {
+        ToolbarItem(placement: .topBarTrailing) {
+            Button {
+                showsCreate = true
+            } label: {
+                Image(systemName: "square.and.pencil")
+            }
+            .accessibilityLabel(Text(L10n.sessionsCreateTitle.key))
+            .accessibilityIdentifier("conversation.create")
+        }
+    }
 }
 
 enum ConversationManagement: Identifiable {

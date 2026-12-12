@@ -192,7 +192,11 @@ struct SessionListView: View {
             }
             if let host, bridge.canCreateSession(hostId: host.hostId) {
                 Button {
-                    createContext = CreateContext(hostId: host.hostId, agentId: nil, cwd: bridge.recentSessionFolders.first?.id)
+                    createContext = CreateContext(
+                        hostId: host.hostId,
+                        agentId: nil,
+                        cwd: bridge.recentSessionFolders.compactMap(\.path).first
+                    )
                 } label: {
                     Image(systemName: "square.and.pencil")
                 }
@@ -234,7 +238,8 @@ struct SessionListView: View {
         guard let host else { return }
         await bridge.loadSessionAgents(hostId: host.hostId)
         await bridge.loadCreateSupport(hostId: host.hostId)
-        if bridge.sessionList?.status == .idle || bridge.sessionList == nil {
+        let status = bridge.sessionList?.status
+        if status == nil || status == .idle {
             await onRefresh()
         }
         if selectedId == nil, let active = currentSession {
