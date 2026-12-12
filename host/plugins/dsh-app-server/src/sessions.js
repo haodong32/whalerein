@@ -240,9 +240,23 @@ export function createSessions(ctx, { pendingQueueEnabled = true, previewTrace }
     }
     const state = await nativeState(sessionId, signal)
     if (state.running) {
-      const page = await controller.events({ address: addressOf(sessionId), maxMessages: 200 }, signal)
-      const latest = page.records.findLast(record => record.event?.type === 'turn/start')
-      if (latest?.event?.data?.turn === turn) return
+      const address = addressOf(sessionId)
+      let throughSeq
+      let beforeSeq
+      for (let pages = 0; pages < 100; pages++) {
+        const page = await controller.events({ address, throughSeq, beforeSeq, maxMessages: 200 }, signal)
+        const latest = page.records.findLast(record => record.event?.type === 'turn/start')
+        if (latest) {
+          if (latest.event?.data?.turn === turn) return
+          break
+        }
+        const firstSeq = page.records[0]?.event?.seq
+        if (!page.hasMore || firstSeq === undefined || (beforeSeq !== undefined && firstSeq >= beforeSeq)) {
+          break
+        }
+        throughSeq ??= page.cursor
+        beforeSeq = firstSeq
+      }
     }
     throw rpcError(ERROR.GUARD_MISMATCH, 'target turn is no longer running')
   }

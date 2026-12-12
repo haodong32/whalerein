@@ -1418,6 +1418,9 @@ impl Watch {
             let events = match next {
                 Ok(notification) => self.project(notification),
                 Err(broadcast::error::RecvError::Lagged(_)) => {
+                    self.projection = Projection::default();
+                    self.history_head = None;
+                    self.live_revisions.clear();
                     vec![self.gap("app-server-watch-overflow")]
                 }
                 Err(broadcast::error::RecvError::Closed) => break,
@@ -1839,5 +1842,173 @@ mod tests {
             watch.follow(&live)[..],
             [SourceEvent::Live { .. }]
         ));
+    }
+
+    #[tokio::test]
+    async fn watch_lag_resets_history_head_and_live_revisions() {
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+
+        let (client_io, server_io) = tokio::io::duplex(4096);
+        let server_task = tokio::spawn(async move {
+            let (read_half, mut write_half) = tokio::io::split(server_io);
+            let mut reader = BufReader::new(read_half);
+            let mut line = String::new();
+            if reader.read_line(&mut line).await.unwrap_or(0) > 0 {
+                let req: Value = serde_json::from_str(&line).unwrap();
+                let resp = json!({
+                    "jsonrpc": "2.0",
+                    "id": req["id"],
+                    "result": {
+                        "protocol_version": crate::protocol::PROTOCOL_VERSION,
+                        "server_version": "0.1.0",
+                        "profile": "default",
+                        "profile_id": "p1",
+                        "profile_dir": "/tmp/dsh",
+                        "dsh_home": "/tmp/dsh",
+                        "incarnation_id": "inc-1",
+                        "capabilities": [],
+                        "features": {
+                            "live_text": true,
+                            "live_reasoning": true,
+                            "tool_activity": true,
+                            "conversation_notices": true,
+                            "attachments": true
+                        }
+                    }
+                });
+                let mut payload = serde_json::to_string(&resp).unwrap();
+                payload.push('\n');
+                let _ = write_half.write_all(payload.as_bytes()).await;
+            }
+            // Keep pipe open until client drops it.
+            let _ = reader.read_line(&mut line).await;
+        });
+
+        let (rpc, _) = Transport::initialize(client_io).await.unwrap();
+        let (notif_tx, notif_rx) = broadcast::channel(1);
+        let (event_tx, mut event_rx) = mpsc::channel(16);
+        let watch = Watch {
+            id: "watch".into(),
+            session: NativeSessionId("session".into()),
+            scope: "scope".into(),
+            approval_id: None,
+            projection: Projection::default(),
+            history_head: None,
+            live_revisions: HashMap::new(),
+            interests: Interests {
+                conversation: true,
+                questions: false,
+                approvals: false,
+            },
+        };
+        let watch_task = tokio::spawn(watch.run(Arc::clone(&rpc), notif_rx, event_tx, Vec::new()));
+
+        // Establish history_head = seq:1 and live_revisions["attempt"] = 5.
+        notif_tx
+            .send(Notification {
+                method: "session.event".into(),
+                params: json!({
+                    "watch_id": "watch",
+                    "session_id": "session",
+                    "event": {"type": "snapshot", "cursor": 1, "records": []}
+                }),
+            })
+            .unwrap();
+        assert!(matches!(
+            event_rx.recv().await,
+            Some(SourceEvent::HistoryBatch { from: None, .. })
+        ));
+        notif_tx
+            .send(Notification {
+                method: "session.event".into(),
+                params: json!({
+                    "watch_id": "watch",
+                    "session_id": "session",
+                    "event": {
+                        "type": "assistant-stream",
+                        "frame": {"type": "start", "attemptId": "attempt", "turn": 1, "step": 1, "revision": 5}
+                    }
+                }),
+            })
+            .unwrap();
+        assert!(matches!(
+            event_rx.recv().await,
+            Some(SourceEvent::Live { .. })
+        ));
+
+        // Overflow the capacity-1 broadcast channel so Watch::run sees RecvError::Lagged.
+        for seq in 2..=4 {
+            let _ = notif_tx.send(Notification {
+                method: "session.event".into(),
+                params: json!({
+                    "watch_id": "watch",
+                    "session_id": "session",
+                    "event": {"type": "event", "event": {"type": "turn/start", "seq": seq, "data": {}}}
+                }),
+            });
+        }
+
+        // First event after lag must be the overflow gap.
+        let gap = event_rx.recv().await.expect("gap event");
+        assert!(matches!(
+            gap,
+            SourceEvent::Gap { ref reason, .. } if reason == "app-server-watch-overflow"
+        ));
+
+        // Next committed event must have from: None (stale history_head must be cleared).
+        notif_tx
+            .send(Notification {
+                method: "session.event".into(),
+                params: json!({
+                    "watch_id": "watch",
+                    "session_id": "session",
+                    "event": {
+                        "type": "event",
+                        "event": {
+                            "type": "user/message",
+                            "seq": 10,
+                            "data": {
+                                "id": "m10",
+                                "role": "user",
+                                "source": {"kind": "user", "rpcId": "rpc10"},
+                                "content": [{"type": "text", "text": "after lag"}]
+                            }
+                        }
+                    }
+                }),
+            })
+            .unwrap();
+        let batch = event_rx.recv().await.expect("batch after lag");
+        match batch {
+            SourceEvent::HistoryBatch { from, cursor, .. } => {
+                assert_eq!(from, None, "history_head must be reset after broadcast lag");
+                assert_eq!(cursor.0, "seq:10");
+            }
+            other => panic!("expected HistoryBatch, got {other:?}"),
+        }
+
+        // Lower revision live frame must not be dropped by stale live_revisions.
+        notif_tx
+            .send(Notification {
+                method: "session.event".into(),
+                params: json!({
+                    "watch_id": "watch",
+                    "session_id": "session",
+                    "event": {
+                        "type": "assistant-stream",
+                        "frame": {"type": "start", "attemptId": "attempt", "turn": 1, "step": 1, "revision": 1}
+                    }
+                }),
+            })
+            .unwrap();
+        let live = tokio::time::timeout(std::time::Duration::from_millis(500), event_rx.recv())
+            .await
+            .expect("live frame must not be dropped after broadcast lag");
+        assert!(matches!(live, Some(SourceEvent::Live { .. })));
+
+        drop(event_rx);
+        rpc.close();
+        let _ = watch_task.await;
+        let _ = server_task.await;
     }
 }

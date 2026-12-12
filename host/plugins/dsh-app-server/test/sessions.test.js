@@ -416,3 +416,31 @@ test('history repairs advance from an exclusive sequence to the same fixed head'
   await assert.rejects(call('session.history', { ...session, after_seq: 10, through_seq: 9 }), { code: ERROR.INVALID_PARAMS })
   await assert.rejects(call('session.history', { ...session, after_seq: 5, cursor: 'older' }), { code: ERROR.INVALID_PARAMS })
 })
+
+test('expected_turn paginates backwards when a running turn has more than 200 events', async () => {
+  const { call, controller, session } = makeFixture()
+  const allRecords = [
+    { event: { seq: 1, type: 'turn/start', data: { turn: 3 } } },
+    ...Array.from({ length: 205 }, (_, index) => ({
+      event: { seq: index + 2, type: 'tool/result', data: { callId: `call-${index}` } },
+    })),
+  ]
+  controller.events = async ({ throughSeq, beforeSeq, maxMessages = 200 }) => {
+    const upper = throughSeq ?? allRecords.at(-1).event.seq
+    const filtered = allRecords.filter(record =>
+      record.event.seq <= upper && (beforeSeq === undefined || record.event.seq < beforeSeq),
+    )
+    const slice = filtered.slice(-maxMessages)
+    return {
+      cursor: upper,
+      records: slice,
+      hasMore: filtered.length > slice.length,
+    }
+  }
+  assert.deepEqual(await call('session.send', {
+    ...session, content: 'steer long turn', request_id: 'req-long', mode: 'steer', expected_turn: 3,
+  }), { outcome: 'accepted', message_id: 'req-long' })
+  await assert.rejects(call('session.cancel', { ...session, expected_turn: 2 }), {
+    code: ERROR.GUARD_MISMATCH,
+  })
+})
