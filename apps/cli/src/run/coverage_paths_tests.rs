@@ -1199,7 +1199,7 @@ async fn tail_treats_a_closed_consumer_pipe_as_a_clean_stop() {
 }
 
 #[tokio::test]
-async fn tail_stops_on_a_generic_write_failure_and_keeps_the_stream_clean() {
+async fn tail_reports_internal_error_on_generic_write_failure() {
     let (_directory, core, access) = watch_core().await;
     access.host.lock().unwrap().history_advance = Some((
         vec![whalerein_core::api::test_support::history_message(
@@ -1211,7 +1211,7 @@ async fn tail_stops_on_a_generic_write_failure_and_keeps_the_stream_clean() {
     let key = SessionKey::new("host-1", "session-1").unwrap();
     let command = command(&["session", "watch", "session-1"]);
     let bench = bench_context();
-    let outcome = tail(
+    let error = tail(
         &core,
         &command,
         &execution(true, false),
@@ -1222,9 +1222,11 @@ async fn tail_stops_on_a_generic_write_failure_and_keeps_the_stream_clean() {
         &bench,
     )
     .await
-    .unwrap();
-    assert_eq!(outcome.to_json()["command"], "session.watch");
-    assert!(outcome.to_json()["error"].is_null());
+    .unwrap_err();
+    assert!(
+        matches!(error, CoreError::Internal(ref message) if message.contains("disk full")),
+        "expected internal write failure, got {error:?}"
+    );
 }
 
 #[tokio::test]
@@ -1349,4 +1351,47 @@ async fn pairing_human_output_marks_the_waiting_stage() {
     .unwrap();
     assert_eq!(outcome.exit, 0, "{outcome:?}");
     assert!(outcome.human.contains("Connected Host host-1."));
+}
+
+#[tokio::test]
+async fn question_answer_honors_interrupt_during_read_question() {
+    let f = Fixture::paired().await;
+    let directory = f.directory.path().join("answers");
+    std::fs::create_dir(&directory).unwrap();
+    let answers = directory.join("answers.json");
+    std::fs::write(
+        &answers,
+        r#"{"answers":[{"id":"q","selected":["A"],"custom":null}]}"#,
+    )
+    .unwrap();
+    let outcome = f
+        .run_with_interrupt(
+            &[
+                "session",
+                "question",
+                "answer",
+                "session-1",
+                "batch-1",
+                "--input",
+                answers.to_str().unwrap(),
+                "--yes",
+                "--host",
+                "host-1",
+            ],
+            std::future::ready(()),
+        )
+        .await;
+    assert_eq!(outcome.exit, 2, "{outcome:?}");
+    assert_eq!(outcome.to_json()["error"]["code"], "cancelled");
+}
+
+#[test]
+fn json_mode_disables_interactive_prompts_even_on_a_terminal() {
+    let json_exec = execution(true, false);
+    assert!(!json_exec.is_interactive_with_tty(true));
+    assert!(!json_exec.is_interactive_with_tty(false));
+
+    let human_exec = execution(false, false);
+    assert!(human_exec.is_interactive_with_tty(true));
+    assert!(!human_exec.is_interactive_with_tty(false));
 }

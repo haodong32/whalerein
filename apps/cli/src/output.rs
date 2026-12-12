@@ -1186,10 +1186,12 @@ pub fn sanitize_field(value: &str) -> String {
                         }
                     }
                     Some(']') => {
+                        let mut prev_esc = false;
                         for next in chars.by_ref() {
-                            if next == '\u{7}' {
+                            if next == '\u{7}' || (prev_esc && next == '\\') {
                                 break;
                             }
+                            prev_esc = next == '\u{1b}';
                         }
                     }
                     _ => {}

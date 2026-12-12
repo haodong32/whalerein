@@ -773,7 +773,7 @@ async fn lost_standalone_confirmation_renders_and_recovers_the_exact_operation()
         Some("fixture"),
     ))
     .await;
-    let uncertain = finish_core_result(&core, &command, result);
+    let uncertain = finish_core_result(&core, &command, None, result);
     assert_eq!(uncertain.exit, 7, "{uncertain:?}");
     let output = uncertain.to_json();
     let operation = output["data"]["operation_id"].as_str().unwrap();
