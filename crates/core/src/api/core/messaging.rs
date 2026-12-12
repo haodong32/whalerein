@@ -196,6 +196,19 @@ impl Core {
         force_new: bool,
         stale_channel_id: Option<&str>,
     ) -> CoreResult<crate::security::SecureChannel> {
+        if !force_new
+            && stale_channel_id.is_none()
+            && !self.runtime.is_revoked()
+            && self.connections.running(host_id).is_some()
+        {
+            if let Some(channel) = self
+                .runtime
+                .channel(host_id)
+                .filter(|channel| !channel.rotation_required())
+            {
+                return Ok(channel);
+            }
+        }
         self.diagnostics
             .record_stage("core", "handshake", "started", "none");
         #[cfg(test)]
