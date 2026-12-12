@@ -489,3 +489,456 @@ pub trait CoreBackend: Send + Sync + 'static {
         Box::pin(async { Err(crate::api::CoreError::Unsupported) })
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::api::CoreError;
+
+    struct MinimalBackend;
+
+    impl CoreBackend for MinimalBackend {
+        fn load_shell(&self) -> BoxFuture<'_, CoreResult<ShellStatus>> {
+            Box::pin(async { Err(CoreError::Unsupported) })
+        }
+        fn connect_host(&self, _host_id: &str) -> BoxFuture<'_, CoreResult<ConnectionSnapshot>> {
+            Box::pin(async { Err(CoreError::Unsupported) })
+        }
+        fn disconnect_host(&self, _host_id: &str) {}
+        fn load_sessions(&self, _host_id: &str) -> BoxFuture<'_, CoreResult<SessionList>> {
+            Box::pin(async { Err(CoreError::Unsupported) })
+        }
+        fn load_session_capabilities(
+            &self,
+            _key: &SessionKey,
+        ) -> BoxFuture<'_, CoreResult<Option<SessionCapabilities>>> {
+            Box::pin(async { Err(CoreError::Unsupported) })
+        }
+        fn load_model_catalog(&self, _key: &SessionKey) -> BoxFuture<'_, CoreResult<ModelCatalog>> {
+            Box::pin(async { Err(CoreError::Unsupported) })
+        }
+        fn read_session_model(&self, _key: &SessionKey) -> BoxFuture<'_, CoreResult<SessionModel>> {
+            Box::pin(async { Err(CoreError::Unsupported) })
+        }
+        fn select_session_model(
+            &self,
+            _key: &SessionKey,
+            _provider: &str,
+            _model: &str,
+            _effort: Option<&str>,
+        ) -> BoxFuture<'_, CoreResult<CommandHandle>> {
+            Box::pin(async { Err(CoreError::Unsupported) })
+        }
+        fn create_session(
+            &self,
+            _host_id: &str,
+            _input: CreateSessionInput,
+            _instance_id: Option<&str>,
+        ) -> BoxFuture<'_, CoreResult<CommandHandle>> {
+            Box::pin(async { Err(CoreError::Unsupported) })
+        }
+        fn fork_session(&self, _key: &SessionKey) -> BoxFuture<'_, CoreResult<ForkOutcome>> {
+            Box::pin(async { Err(CoreError::Unsupported) })
+        }
+        fn load_history(
+            &self,
+            _key: &SessionKey,
+            _continuation: Option<String>,
+        ) -> BoxFuture<'_, CoreResult<HistoryPage>> {
+            Box::pin(async { Err(CoreError::Unsupported) })
+        }
+        fn send_message(
+            &self,
+            _key: &SessionKey,
+            _text: &str,
+            _delivery: DeliveryMode,
+        ) -> BoxFuture<'_, CoreResult<CommandHandle>> {
+            Box::pin(async { Err(CoreError::Unsupported) })
+        }
+        fn load_queue(&self, _key: &SessionKey) -> BoxFuture<'_, CoreResult<PendingQueue>> {
+            Box::pin(async { Err(CoreError::Unsupported) })
+        }
+        fn mutate_queue(
+            &self,
+            _key: &SessionKey,
+            _item_id: &str,
+            _action: PendingQueueAction,
+            _text: &str,
+        ) -> BoxFuture<'_, CoreResult<CommandHandle>> {
+            Box::pin(async { Err(CoreError::Unsupported) })
+        }
+        fn interrupt(&self, _key: &SessionKey) -> BoxFuture<'_, CoreResult<CommandHandle>> {
+            Box::pin(async { Err(CoreError::Unsupported) })
+        }
+        fn wait_for_quiescence(
+            &self,
+            _key: &SessionKey,
+            _timeout_ms: u64,
+        ) -> BoxFuture<'_, CoreResult<crate::api::WaitObservation>> {
+            Box::pin(async { Err(CoreError::Unsupported) })
+        }
+        fn resolve_approval(
+            &self,
+            _host_id: &str,
+            _approval_id: &str,
+            _approve: bool,
+            _digest: &[u8],
+            _version: i64,
+        ) -> BoxFuture<'_, CoreResult<CommandHandle>> {
+            Box::pin(async { Err(CoreError::Unsupported) })
+        }
+        fn answer_questions(
+            &self,
+            _key: &SessionKey,
+            _batch: &QuestionBatchInfo,
+            _answers: Vec<QuestionAnswer>,
+        ) -> BoxFuture<'_, CoreResult<CommandHandle>> {
+            Box::pin(async { Err(CoreError::Unsupported) })
+        }
+        fn observe(
+            &self,
+            _key: &SessionKey,
+            _interests: ObservationInterests,
+        ) -> BoxFuture<'_, CoreResult<SessionSubscription>> {
+            Box::pin(async { Err(CoreError::Unsupported) })
+        }
+        fn load_diagnostics(&self) -> BoxFuture<'_, CoreResult<DiagnosticsSnapshot>> {
+            Box::pin(async { Err(CoreError::Unsupported) })
+        }
+        fn export_diagnostics(&self, _path: &str) -> BoxFuture<'_, CoreResult<ExportManifest>> {
+            Box::pin(async { Err(CoreError::Unsupported) })
+        }
+        fn download_attachment(
+            &self,
+            _request: AttachmentRequest,
+            _progress: mpsc::UnboundedSender<DownloadProgress>,
+            _cancellation: Cancellation,
+        ) -> BoxFuture<'_, CoreResult<DownloadOutcome>> {
+            Box::pin(async { Err(CoreError::Unsupported) })
+        }
+    }
+
+    #[tokio::test]
+    async fn default_backend_methods_preserve_read_only_contracts() {
+        let backend = MinimalBackend;
+        let key = SessionKey {
+            host_id: "host-1".into(),
+            session_id: "session-1".into(),
+        };
+
+        let mut monitor = backend
+            .start_host_monitor(vec!["host-1".into()])
+            .await
+            .expect("default monitor");
+        assert_eq!(format!("{monitor:?}"), "HostMonitorSubscription(..)");
+        assert!(monitor.changes.recv().await.is_none());
+        backend.stop_host_monitor().await.expect("stop monitor");
+
+        let (_tx, events) = mpsc::channel(1);
+        let subscription = SessionSubscription { events };
+        assert_eq!(format!("{subscription:?}"), "SessionSubscription(..)");
+
+        assert!(matches!(
+            backend.load_session_details(&key).await,
+            Err(CoreError::Unsupported)
+        ));
+        assert!(backend
+            .load_session_agents("host-1")
+            .await
+            .expect("agents")
+            .is_empty());
+        assert!(backend
+            .load_session_create_agents("host-1")
+            .await
+            .expect("create agents")
+            .is_empty());
+        assert!(!backend
+            .session_create_supported("host-1")
+            .await
+            .expect("create support"));
+        assert!(matches!(
+            backend.load_host_model_catalog("host-1", None).await,
+            Err(CoreError::Unsupported)
+        ));
+        assert!(matches!(
+            backend.load_session_model_catalog(&key).await,
+            Err(CoreError::Unsupported)
+        ));
+        assert!(backend
+            .load_cached_history(&key)
+            .await
+            .expect("cached history")
+            .is_none());
+        assert!(backend
+            .recover_send(&key, "op-1")
+            .await
+            .expect("recover send")
+            .is_none());
+        assert!(backend
+            .recover_retained_send("op-1", true)
+            .await
+            .expect("recover retained")
+            .is_none());
+        let reference =
+            crate::history::MessageReference::new(key.clone(), "m-1", "loc-1", "proj-1")
+                .expect("reference");
+        assert!(matches!(
+            backend.read_history_message(&reference).await,
+            Err(CoreError::Unsupported)
+        ));
+        assert_eq!(
+            backend
+                .load_cached_message_count(&key)
+                .await
+                .expect("cached count"),
+            0
+        );
+        assert!(backend
+            .refresh_command(&key, "cmd-1")
+            .await
+            .expect("refresh command")
+            .is_none());
+        assert!(backend
+            .load_draft(&key)
+            .await
+            .expect("load draft")
+            .is_none());
+        backend.save_draft(&key, "draft").await.expect("save draft");
+        backend.clear_draft(&key).await.expect("clear draft");
+        backend.forget_device().await.expect("forget device");
+        backend
+            .forget_local_device()
+            .await
+            .expect("forget local device");
+        backend.revoke_device().await.expect("revoke device");
+        assert_eq!(
+            backend
+                .revoke_cloud_host("host-1")
+                .await
+                .expect("revoke cloud host"),
+            "revoked"
+        );
+
+        let (prompt_tx, _prompt_rx) = mpsc::unbounded_channel();
+        let (_decision_tx, decision_rx) = mpsc::unbounded_channel();
+        assert!(matches!(
+            backend
+                .pair_standalone("invite", prompt_tx, decision_rx)
+                .await,
+            Err(CoreError::Unsupported)
+        ));
+        assert!(matches!(
+            backend.cloud_auth_start().await,
+            Err(CoreError::Unsupported)
+        ));
+        assert!(matches!(
+            backend.cloud_auth_start_android("prod").await,
+            Err(CoreError::Unsupported)
+        ));
+        assert!(matches!(
+            backend.cloud_auth_recover().await,
+            Err(CoreError::Unsupported)
+        ));
+        assert!(matches!(
+            backend.cloud_auth_complete("https://cb").await,
+            Err(CoreError::Unsupported)
+        ));
+        backend.cloud_auth_cancel().await.expect("auth cancel");
+        assert!(matches!(
+            backend.refresh_cloud_account().await,
+            Err(CoreError::Unsupported)
+        ));
+        assert!(backend.cloud_sign_out().await.expect("cloud sign out"));
+        assert!(backend
+            .cloud_account_sessions()
+            .await
+            .expect("account sessions")
+            .is_empty());
+        assert_eq!(
+            backend
+                .cloud_revoke_session("s-1")
+                .await
+                .expect("revoke session"),
+            "revoked"
+        );
+        assert_eq!(
+            backend
+                .cloud_revoke_all_sessions()
+                .await
+                .expect("revoke all"),
+            "revoked"
+        );
+        assert!(backend
+            .cloud_directory()
+            .await
+            .expect("cloud directory")
+            .is_empty());
+        assert!(matches!(
+            backend.connect_cloud("host-1").await,
+            Err(CoreError::Unsupported)
+        ));
+        backend
+            .select_default_host("host-1")
+            .await
+            .expect("default host");
+        backend
+            .set_last_session(LastSessionRef {
+                host_id: "host-1".into(),
+                session_id: "session-1".into(),
+                title: "Title".into(),
+            })
+            .await
+            .expect("set last session");
+        backend
+            .clear_last_session()
+            .await
+            .expect("clear last session");
+        assert!(matches!(
+            backend.refresh_diagnostics().await,
+            Err(CoreError::Unsupported)
+        ));
+        backend
+            .clear_diagnostics()
+            .await
+            .expect("clear diagnostics");
+        assert!(matches!(
+            backend.describe_attachment(&key, "att-1").await,
+            Err(CoreError::Unsupported)
+        ));
+        assert_eq!(
+            backend
+                .load_retained_operations()
+                .await
+                .expect("retained ops"),
+            RetainedOperations::default()
+        );
+        assert!(matches!(
+            backend.recover_pending_command("op-1").await,
+            Err(CoreError::Unsupported)
+        ));
+    }
+
+    #[tokio::test]
+    async fn minimal_backend_controller_error_paths_project_failures() {
+        use std::sync::Arc;
+
+        use crate::app_state::{
+            AppAction, AppController, LoadStatus, MutationStatus, SessionCreateRequest, SessionRef,
+            StoreScope, StoreSnapshot,
+        };
+
+        let controller = AppController::new(Arc::new(MinimalBackend));
+        let session = SessionRef::new("host-1", "session-1");
+
+        assert!(controller.dispatch(AppAction::RefreshShell).await.is_err());
+        assert!(controller
+            .dispatch(AppAction::ConnectHost {
+                host_id: "host-1".into(),
+            })
+            .await
+            .is_err());
+        controller
+            .dispatch(AppAction::DisconnectHost {
+                host_id: "host-1".into(),
+            })
+            .await
+            .expect("disconnect");
+        assert!(controller
+            .dispatch(AppAction::LoadSessions {
+                host_id: "host-1".into(),
+            })
+            .await
+            .is_err());
+        let management = || {
+            let StoreSnapshot::All(all) = controller.snapshot(StoreScope::All) else {
+                panic!("expected All snapshot");
+            };
+            all.session_management
+        };
+
+        assert!(controller
+            .dispatch(AppAction::LoadSessionDetails {
+                session: session.clone(),
+            })
+            .await
+            .is_err());
+        assert_eq!(management().details_status, LoadStatus::Failed);
+
+        assert!(controller
+            .dispatch(AppAction::LoadHostModelCatalog {
+                host_id: "host-1".into(),
+                instance_id: None,
+            })
+            .await
+            .is_err());
+        assert_eq!(management().catalog_status, LoadStatus::Failed);
+
+        assert!(controller
+            .dispatch(AppAction::LoadSessionModelCatalog {
+                session: session.clone(),
+            })
+            .await
+            .is_err());
+        assert_eq!(management().catalog_status, LoadStatus::Failed);
+
+        assert!(controller
+            .dispatch(AppAction::LoadSessionModel {
+                session: session.clone(),
+            })
+            .await
+            .is_err());
+        assert_eq!(management().session_model_status, LoadStatus::Failed);
+
+        assert!(controller
+            .dispatch(AppAction::CreateSession {
+                host_id: "host-1".into(),
+                request: SessionCreateRequest {
+                    cwd: None,
+                    workspace_id: None,
+                    agent_preset: None,
+                    preferred_session_id: None,
+                    instance_id: None,
+                },
+            })
+            .await
+            .is_err());
+        assert_eq!(management().create.status, MutationStatus::Failed);
+
+        assert!(controller
+            .dispatch(AppAction::ForkSessionAt {
+                session: session.clone(),
+            })
+            .await
+            .is_err());
+        assert_eq!(management().fork.status, MutationStatus::Failed);
+
+        assert!(controller
+            .dispatch(AppAction::LoadDiagnostics)
+            .await
+            .is_err());
+        assert!(controller
+            .dispatch(AppAction::ExportDiagnostics {
+                path: "/tmp/diag.json".into(),
+            })
+            .await
+            .is_err());
+        assert!(controller
+            .dispatch(AppAction::DescribeAttachment {
+                session: session.clone(),
+                attachment_ref: "att-1".into(),
+            })
+            .await
+            .is_err());
+        assert!(controller
+            .dispatch(AppAction::OpenConversation {
+                session: session.clone(),
+            })
+            .await
+            .is_err());
+
+        let StoreSnapshot::All(all) = controller.snapshot(StoreScope::All) else {
+            panic!("expected All snapshot");
+        };
+        assert!(all.diagnostics.error.is_some());
+    }
+}
