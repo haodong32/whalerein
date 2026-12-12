@@ -191,7 +191,9 @@ private struct WorkDisclosure: View {
             }
             .padding(.top, 6)
         } label: {
-            Text(verbatim: String(format: L10n.conversationWorkingSummary.string, Int64(toolCount)))
+            Text(verbatim: toolCount > 0
+                ? String(format: L10n.conversationWorkingSummary.string, Int64(toolCount))
+                : L10n.conversationWorkingThought.string)
                 .font(.caption)
                 .foregroundStyle(.secondary)
         }

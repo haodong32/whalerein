@@ -394,6 +394,7 @@ enum L10nKey: String, CaseIterable, Sendable {
     case conversationInterrupted = "conversation.interrupted"
     case conversationThinking = "conversation.working.thinking"
     case conversationWorkingSummary = "conversation.working.summary"
+    case conversationWorkingThought = "conversation.working.thought"
     case conversationScrollToBottom = "conversation.scrollToBottom"
     case conversationShowWork = "conversation.working.show"
     case conversationHideWork = "conversation.working.hide"
@@ -712,6 +713,7 @@ enum L10n {
     static let conversationInterrupted = L10nKey.conversationInterrupted
     static let conversationThinking = L10nKey.conversationThinking
     static let conversationWorkingSummary = L10nKey.conversationWorkingSummary
+    static let conversationWorkingThought = L10nKey.conversationWorkingThought
     static let conversationScrollToBottom = L10nKey.conversationScrollToBottom
     static let conversationShowWork = L10nKey.conversationShowWork
     static let conversationHideWork = L10nKey.conversationHideWork
