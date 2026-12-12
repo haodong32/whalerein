@@ -21,6 +21,7 @@ struct QuestionCardView: View {
             && !batch.contentUnavailable
             && !isSubmitting
             && bridge.submittingQuestionBatchId == nil
+            && bridge.conversation?.availability == .live
             && bridge.conversation?.watch.ended != true
     }
 

@@ -115,4 +115,18 @@ struct AppRuntimeTests {
             "returning from .inactive (e.g. Control Center) must not reload conversation and wipe expanded blocks"
         )
     }
+
+    @Test("cloudDidSignOut clears pairing without forcing self-hosted invitation screen")
+    func cloudSignOutKeepsCloudSignInRoot() async throws {
+        let (runtime, dir) = try makeRuntime()
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        await runtime.launchRestore()
+        #expect(runtime.isPaired)
+
+        runtime.cloudDidSignOut()
+        #expect(!runtime.isPaired)
+        #expect(runtime.conversation == nil)
+        #expect(!runtime.prefersInvitationAfterDeviceReset)
+    }
 }

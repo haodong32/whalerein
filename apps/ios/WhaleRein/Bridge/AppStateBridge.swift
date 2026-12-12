@@ -11,13 +11,28 @@ import WhaleReinMobile
 
 /// Streaming reply state assembled from `LiveDelta` values.
 struct LiveReplyState: Sendable {
+    struct Block: Sendable, Equatable {
+        let blockId: String
+        let reasoning: Bool
+        var text: String
+    }
+
     var attemptId: String?
-    var text: String = ""
-    var reasoning: String = ""
+    var blocks: [Block] = []
     var tools: [ToolView] = []
     var incomplete = false
 
-    var isEmpty: Bool { text.isEmpty && reasoning.isEmpty && tools.isEmpty }
+    var text: String {
+        blocks.filter { !$0.reasoning }.map(\.text).joined(separator: "\n\n")
+    }
+
+    var reasoning: String {
+        blocks.filter(\.reasoning).map(\.text).joined(separator: "\n\n")
+    }
+
+    var isEmpty: Bool {
+        blocks.allSatisfy { $0.text.isEmpty } && tools.isEmpty
+    }
 
     mutating func reset() {
         self = LiveReplyState()
@@ -76,7 +91,7 @@ final class AppStateBridge {
 
     private nonisolated static let coreQueue = DispatchQueue(
         label: "com.whalerein.ios.core-lifecycle",
-        qos: .default
+        qos: .userInitiated
     )
 
     private final class ControllerHandle: @unchecked Sendable {
@@ -198,7 +213,7 @@ final class AppStateBridge {
         case .unsupported: return .unsupportedCapability
         case .protocolIncompatible: return .protocolVersionIncompatible
         case .unauthorized, .authenticationRequired, .authorizationExpired:
-            return .unavailable
+            return .security
         case .notOpen, .unknownScenario: return .invalidInput
         case .selectionRequired, .instanceUnavailable, .unavailable: return .unavailable
         case .approvalDigestMismatch, .unknownResult, .payloadTooLarge,
@@ -234,19 +249,27 @@ final class AppStateBridge {
 
     func apply(_ snapshot: StoreSnapshot) {
         switch snapshot {
-        case let .shell(value): shell = value
-        case let .sessionList(value): sessionList = value
-        case let .conversation(value): conversation = value
-        case let .sessionManagement(value): sessionManagement = value
-        case let .attachments(value): attachments = value
-        case let .diagnostics(value): diagnostics = value
+        case let .shell(value):
+            if value.revision >= (shell?.revision ?? 0) { shell = value }
+        case let .sessionList(value):
+            if value.revision >= (sessionList?.revision ?? 0) { sessionList = value }
+        case let .conversation(value):
+            if value.revision >= (conversation?.revision ?? 0) { conversation = value }
+        case let .sessionManagement(value):
+            if value.revision >= (sessionManagement?.revision ?? 0) { sessionManagement = value }
+        case let .attachments(value):
+            if value.revision >= (attachments?.revision ?? 0) { attachments = value }
+        case let .diagnostics(value):
+            if value.revision >= (diagnostics?.revision ?? 0) { diagnostics = value }
         case let .all(value):
-            shell = value.shell
-            sessionList = value.sessionList
-            conversation = value.conversation
-            sessionManagement = value.sessionManagement
-            attachments = value.attachments
-            diagnostics = value.diagnostics
+            if value.shell.revision >= (shell?.revision ?? 0) { shell = value.shell }
+            if value.sessionList.revision >= (sessionList?.revision ?? 0) { sessionList = value.sessionList }
+            if value.conversation.revision >= (conversation?.revision ?? 0) { conversation = value.conversation }
+            if value.sessionManagement.revision >= (sessionManagement?.revision ?? 0) {
+                sessionManagement = value.sessionManagement
+            }
+            if value.attachments.revision >= (attachments?.revision ?? 0) { attachments = value.attachments }
+            if value.diagnostics.revision >= (diagnostics?.revision ?? 0) { diagnostics = value.diagnostics }
         }
         if let shell {
             resolvePairingWaiters(shell.pairing)
@@ -263,14 +286,18 @@ final class AppStateBridge {
 
     func apply(_ delta: LiveDelta) {
         switch delta {
-        case let .textDelta(session, attemptId, _, chunk, replace, incomplete):
+        case let .textDelta(session, attemptId, blockId, chunk, replace, incomplete):
             guard matchesOpenSession(session) else { return }
-            applyText(attemptId: attemptId, chunk: chunk, replace: replace, incomplete: incomplete, reasoning: false)
-        case let .reasoningDelta(session, attemptId, _, chunk, replace, incomplete):
+            applyText(attemptId: attemptId, blockId: blockId, chunk: chunk, replace: replace, incomplete: incomplete, reasoning: false)
+        case let .reasoningDelta(session, attemptId, blockId, chunk, replace, incomplete):
             guard matchesOpenSession(session) else { return }
-            applyText(attemptId: attemptId, chunk: chunk, replace: replace, incomplete: incomplete, reasoning: true)
-        case let .toolDelta(session, callId, name, summary, state, progress, failureCode):
+            applyText(attemptId: attemptId, blockId: blockId, chunk: chunk, replace: replace, incomplete: incomplete, reasoning: true)
+        case let .toolDelta(session, attemptId, callId, name, summary, state, progress, failureCode):
             guard matchesOpenSession(session) else { return }
+            if let attemptId, live.attemptId != attemptId {
+                live.reset()
+                live.attemptId = attemptId
+            }
             let view = ToolView(
                 callId: callId,
                 name: name,
@@ -295,6 +322,11 @@ final class AppStateBridge {
         case let .messageCommitted(session, _):
             guard matchesOpenSession(session) else { return }
             live.reset()
+        case let .notice(session, code):
+            guard code == "live_reset" else { return }
+            if session == nil || session.map(matchesOpenSession) == true {
+                live.reset()
+            }
         default:
             break
         }
@@ -302,6 +334,7 @@ final class AppStateBridge {
 
     private func applyText(
         attemptId: String,
+        blockId: String,
         chunk: String,
         replace: Bool,
         incomplete: Bool,
@@ -311,10 +344,10 @@ final class AppStateBridge {
             live.reset()
             live.attemptId = attemptId
         }
-        if reasoning {
-            live.reasoning = replace ? chunk : live.reasoning + chunk
+        if let index = live.blocks.firstIndex(where: { $0.blockId == blockId && $0.reasoning == reasoning }) {
+            live.blocks[index].text = replace ? chunk : live.blocks[index].text + chunk
         } else {
-            live.text = replace ? chunk : live.text + chunk
+            live.blocks.append(LiveReplyState.Block(blockId: blockId, reasoning: reasoning, text: chunk))
         }
         live.incomplete = incomplete
     }

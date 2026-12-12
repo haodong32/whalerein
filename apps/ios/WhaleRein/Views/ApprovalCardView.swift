@@ -15,7 +15,9 @@ struct ApprovalCardView: View {
     private var isResolving: Bool { bridge.resolvingApprovalId == approval.approvalId }
     private var isOnline: Bool {
         let hostId = bridge.openHostId
-        return !hostId.isEmpty && bridge.hostStatus(for: hostId, fallbackOnline: true).isOnline
+        return !hostId.isEmpty
+            && bridge.hostStatus(for: hostId, fallbackOnline: true).isOnline
+            && bridge.conversation?.availability == .live
             && bridge.conversation?.watch.ended != true
     }
     private var canAct: Bool {
@@ -37,7 +39,8 @@ struct ApprovalCardView: View {
                         .font(.caption.weight(.medium))
                         .foregroundStyle(statusColor)
                         .accessibilityIdentifier("approval.state.\(approval.approvalId)")
-                } else if let pager {
+                }
+                if let pager {
                     PendingSlotPagerControls(pager: pager)
                 }
             }

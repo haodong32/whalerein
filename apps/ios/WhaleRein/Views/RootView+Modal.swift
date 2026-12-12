@@ -13,7 +13,11 @@ extension RootView {
         guard !runtime.router.bootstrapToolsPresented else { return }
         #endif
         if !presented, runtime.router.presented == route {
-            runtime.router.dismiss()
+            if route == .invitation {
+                runtime.dismissInvitationSheet()
+            } else {
+                runtime.router.dismiss()
+            }
         }
     }
 

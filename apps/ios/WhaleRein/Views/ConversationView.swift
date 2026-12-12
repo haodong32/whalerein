@@ -43,8 +43,19 @@ struct ConversationView: View {
         .navigationSubtitleIfPresent(subtitle)
         .toolbarTitleMenu {
             Button(L10n.sessionsDetailsTitle.key, action: onShowDetails)
-            Button(L10n.sessionsForkAction.key, action: onFork)
+            if canFork {
+                Button(L10n.sessionsForkAction.key, action: onFork)
+            }
         }
+    }
+
+    private var canFork: Bool {
+        if let conversation {
+            return conversation.composer.canFork
+        }
+        return bridge.sessionRows.first {
+            $0.hostId == hostId && $0.sessionId == sessionId
+        }?.canFork == true
     }
 
     private var subtitle: String? {

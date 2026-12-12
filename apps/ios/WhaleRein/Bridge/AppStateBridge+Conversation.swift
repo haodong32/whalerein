@@ -42,7 +42,11 @@ extension AppStateBridge {
     func startOpeningConversation(hostId: String, sessionId: String, title: String) -> Task<Void, Never> {
         draftSaveTask?.cancel()
         draftSaveTask = nil
+        let switchingSession = openHostId != hostId || openSessionId != sessionId
         flushCurrentDraftIfNeeded(nextHostId: hostId, nextSessionId: sessionId)
+        if switchingSession {
+            draftText = ""
+        }
         openSessionTitle = title
         resetLivePreview()
         expandedBlockIds.removeAll()
@@ -61,21 +65,23 @@ extension AppStateBridge {
                 try await self.dispatch(.openConversation(session: ref))
                 self.refresh(.conversation)
                 self.refresh(.sessionManagement)
-                guard !Task.isCancelled, self.conversationGeneration == generation else { return }
-                try? await self.dispatch(.loadDraft(session: ref))
-                self.refresh(.conversation)
-                guard self.conversationGeneration == generation,
-                      self.openHostId == hostId,
-                      self.openSessionId == sessionId
-                else { return }
-                self.draftText = self.conversation?.draft ?? ""
-                self.selectedDelivery = self.conversation?.delivery.selected ?? self.conversation?.delivery.defaultChoice
             } catch {
                 self.refresh(.conversation)
                 if self.conversationGeneration == generation {
                     self.conversationActionError = Self.errorKey(for: error)
                 }
             }
+            guard !Task.isCancelled, self.conversationGeneration == generation else { return }
+            try? await self.dispatch(.loadDraft(session: ref))
+            self.refresh(.conversation)
+            guard self.conversationGeneration == generation,
+                  self.openHostId == hostId,
+                  self.openSessionId == sessionId
+            else { return }
+            if self.draftText.isEmpty {
+                self.draftText = self.conversation?.draft ?? ""
+            }
+            self.selectedDelivery = self.conversation?.delivery.selected ?? self.conversation?.delivery.defaultChoice
         }
         conversationLifecycleTask = task
         return task
@@ -90,6 +96,7 @@ extension AppStateBridge {
         draftSaveTask = nil
         resetLivePreview()
         flushCurrentDraftIfNeeded(nextHostId: nil, nextSessionId: nil)
+        draftText = ""
         conversationGeneration &+= 1
         let generation = conversationGeneration
         let previous = conversationLifecycleTask

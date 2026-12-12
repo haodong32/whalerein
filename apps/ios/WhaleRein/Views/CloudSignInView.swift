@@ -18,6 +18,7 @@ struct CloudSignInRootView: View {
     var onOpenDeveloperTools: () -> Void = {}
 
     @State private var showsWelcomeSheet = true
+    @State private var opensSelfHostedAfterWelcome = false
 
     var body: some View {
         NavigationStack {
@@ -29,16 +30,19 @@ struct CloudSignInRootView: View {
                 signedOutShell
             }
         }
-        .sheet(isPresented: welcomeSheetBinding) {
+        .sheet(isPresented: welcomeSheetBinding, onDismiss: {
+            if opensSelfHostedAfterWelcome {
+                opensSelfHostedAfterWelcome = false
+                onPairSelfHosted()
+            }
+        }) {
             NavigationStack {
                 CloudWelcomeView(
                     cloud: cloud,
                     serviceSelection: serviceSelection,
                     onPairSelfHosted: {
+                        opensSelfHostedAfterWelcome = true
                         showsWelcomeSheet = false
-                        Task { @MainActor in
-                            onPairSelfHosted()
-                        }
                     },
                     onDismiss: { showsWelcomeSheet = false }
                 )

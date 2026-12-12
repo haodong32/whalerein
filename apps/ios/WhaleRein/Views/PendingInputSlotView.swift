@@ -53,7 +53,9 @@ struct PendingInputSlotView: View {
     }
 
     private var items: [Item] {
-        let approvals = (bridge.conversation?.approvals ?? []).map(Item.approval)
+        let approvals = (bridge.conversation?.approvals ?? [])
+            .filter { $0.state.lowercased().contains("pending") }
+            .map(Item.approval)
         let questions = (bridge.conversation?.questions.batches ?? [])
             .filter { $0.answerable && !$0.contentUnavailable }
             .map(Item.question)
@@ -72,6 +74,7 @@ struct PendingInputSlotView: View {
                 )
                 : nil
             slot(items[safeIndex], pager: pager)
+                .id(items[safeIndex].id)
                 .onChange(of: items.count) { _, count in
                     if index >= count { index = max(0, count - 1) }
                 }

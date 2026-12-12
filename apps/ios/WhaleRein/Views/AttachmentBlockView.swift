@@ -157,7 +157,7 @@ struct AttachmentBlockView: View {
             return
         }
         guard let url = verifiedURL else {
-            Task { await download(overwrite: transfer?.state == .failed) }
+            Task { await download(overwrite: true) }
             return
         }
         if isText {
@@ -172,11 +172,17 @@ struct AttachmentBlockView: View {
         guard let bridge else { return }
         localError = false
         do {
-            let staging = try AppStorageLocations.attachmentStagingDirectory(
+            let base = try AppStorageLocations.attachmentStagingDirectory(
                 in: bridge.dataDirectory,
                 hostId: hostId,
                 sessionId: sessionId
             )
+            let slot = attachmentRef
+                .unicodeScalars
+                .map { CharacterSet.alphanumerics.contains($0) ? String($0) : "_" }
+                .joined()
+            let staging = base.appendingPathComponent(slot.isEmpty ? "item" : String(slot.prefix(64)), isDirectory: true)
+            try FileManager.default.createDirectory(at: staging, withIntermediateDirectories: true)
             try await bridge.dispatch(.beginAttachmentDownload(
                 session: SessionRef(hostId: hostId, sessionId: sessionId),
                 attachmentRef: attachmentRef,

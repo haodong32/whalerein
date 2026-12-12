@@ -9,10 +9,16 @@ struct WorkingPreviewView: View {
     @State private var expanded = false
 
     private var live: LiveReplyState { bridge.live }
+    private var isActivelyStreaming: Bool {
+        bridge.isConversationRunning && !live.incomplete
+    }
     private var runningTool: ToolView? {
         live.tools.last { $0.state == .running || $0.state == .preparing }
     }
     private var status: String {
+        if !isActivelyStreaming && live.incomplete {
+            return L10n.conversationInterrupted.string
+        }
         if let runningTool {
             return runningTool.summary ?? runningTool.name
         }
@@ -26,7 +32,14 @@ struct WorkingPreviewView: View {
                 withAnimation(.snappy(duration: 0.2)) { expanded.toggle() }
             } label: {
                 HStack(spacing: 8) {
-                    PulsingDot()
+                    if isActivelyStreaming {
+                        PulsingDot()
+                    } else {
+                        Circle()
+                            .fill(Color(.tertiaryLabel))
+                            .frame(width: 7, height: 7)
+                            .accessibilityHidden(true)
+                    }
                     Text(verbatim: status)
                         .font(.caption.weight(.medium))
                         .foregroundStyle(.secondary)
@@ -65,7 +78,9 @@ struct WorkingPreviewView: View {
                         .font(.body)
                         .textSelection(.enabled)
                         .fixedSize(horizontal: false, vertical: true)
-                    BreathingCursor()
+                    if isActivelyStreaming {
+                        BreathingCursor()
+                    }
                 }
             }
         }

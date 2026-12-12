@@ -32,7 +32,8 @@ struct SessionCreateView: View {
         (bridge?.agents(for: hostId) ?? []).filter { $0.availability == "online" }
     }
     private var recentFolders: [SessionFolderGroup] {
-        (bridge?.recentSessionFolders ?? []).filter { $0.path != nil }
+        guard bridge?.sessionHostId == hostId else { return [] }
+        return (bridge?.recentSessionFolders ?? []).filter { $0.path != nil }
     }
     static func resolveAgentId(
         selected: String?,
@@ -125,6 +126,7 @@ struct SessionCreateView: View {
                 }
             } else {
                 Picker(L10n.sessionsCreateAgent.key, selection: $agentId) {
+                    Text(L10n.sessionsCreateAgent.key).tag(Optional<String>.none)
                     ForEach(agents) { agent in
                         Text(verbatim: agent.name).tag(Optional(agent.agentId))
                     }
@@ -262,6 +264,7 @@ struct SessionCreateView: View {
             canFork: false
         )
         openConversation(row)
+        Task { await bridge.loadSessions(hostId: hostId) }
         dismiss()
     }
 

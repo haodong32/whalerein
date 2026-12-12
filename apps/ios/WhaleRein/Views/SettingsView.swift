@@ -52,7 +52,7 @@ struct SettingsView: View {
                     .privacyShieldFromEnvironment()
             }
             .sheet(item: Binding(
-                get: { diagnostics.shareFile },
+                get: { showDiagnostics ? nil : diagnostics.shareFile },
                 set: { if $0 == nil { diagnostics.dismissShare() } }
             )) { file in
                 ShareSheet(url: file.url) { diagnostics.shareCompleted(completed: $0) }
@@ -212,6 +212,9 @@ struct SettingsView: View {
             }
             .disabled(diagnostics.capture != nil && !diagnostics.canShare)
             .accessibilityIdentifier("settings.exportDiagnostics")
+            if let errorKey = diagnostics.errorKey {
+                Text(errorKey.key).font(.footnote).foregroundStyle(.red)
+            }
             if let url = settings.state.logExport.fileURL {
                 ShareLink(item: url) {
                     Label(L10n.settingsShareLogs.key, systemImage: "square.and.arrow.up")

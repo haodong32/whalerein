@@ -110,23 +110,25 @@ struct SessionForkView: View {
                     if fork.status == .confirmed, let childId = fork.childSessionId {
                         Button(L10nKey.sessionsForkOpenChild.key) {
                             let nowMs = Int64(Date().timeIntervalSince1970 * 1000)
+                            let child = fork.child
                             let summary = bridge?.sessionRows.first(where: { $0.sessionId == childId })
                                 ?? SessionRow(
-                                    hostId: hostId,
-                                    sessionId: childId,
-                                    title: childId,
-                                    cwd: fork.workingDirectory ?? "",
-                                    createdAtUnixMs: nowMs,
-                                    updatedAtUnixMs: nowMs,
-                                    running: false,
-                                    agentAvailable: true,
-                                    blank: false,
+                                    hostId: child?.hostId ?? hostId,
+                                    sessionId: child?.sessionId ?? childId,
+                                    title: child.flatMap { $0.title.isEmpty ? nil : $0.title } ?? childId,
+                                    cwd: child?.cwd ?? fork.workingDirectory ?? "",
+                                    createdAtUnixMs: child?.createdAtUnixMs ?? nowMs,
+                                    updatedAtUnixMs: child?.updatedAtUnixMs ?? nowMs,
+                                    running: child?.running ?? false,
+                                    agentAvailable: child?.agentAvailable ?? true,
+                                    blank: child?.blank ?? false,
                                     archived: false,
-                                    queuedPrompts: 0,
-                                    instanceId: session.instanceId,
-                                    canFork: false
+                                    queuedPrompts: child?.queuedPrompts ?? 0,
+                                    instanceId: child?.instanceId ?? session.instanceId,
+                                    canFork: child?.canFork ?? false
                                 )
                             openConversation(hostId, summary)
+                            if let refresh { Task { await refresh() } }
                             dismiss()
                         }
                         .accessibilityIdentifier("fork.openChild")

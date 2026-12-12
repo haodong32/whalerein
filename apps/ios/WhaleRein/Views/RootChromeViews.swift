@@ -194,10 +194,10 @@ struct ConversationRootPlaceholderView: View {
                     .accessibilityIdentifier("conversation.upgradeRetry")
                 }
             case .ready:
-                // A ready root always has a conversation; keep a typed fallback
-                // instead of showing a blank page if they ever diverge.
-                ProgressView()
-                    .accessibilityIdentifier("conversation.restoring")
+                ContentUnavailableView {
+                    Label(L10n.switcherTitle.key, systemImage: "bubble.left.and.bubble.right")
+                }
+                .accessibilityIdentifier("conversation.placeholder")
             }
         }
         .navigationTitle(L10nKey.appName.key)

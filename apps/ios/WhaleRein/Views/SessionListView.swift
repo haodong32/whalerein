@@ -10,6 +10,7 @@ struct SessionListView: View {
     let onRefresh: () async -> Void
     let onSelectHost: (String) async -> Void
     let onSelect: (SessionRow) -> Void
+    let onDetails: (SessionRow) -> Void
     let onFork: (SessionRow) -> Void
     let onQuickCreate: (String, String, String) -> Void
     let onSettings: () -> Void
@@ -25,6 +26,9 @@ struct SessionListView: View {
     private var isSearching: Bool {
         !searchText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
     }
+    private var hasArchivedControl: Bool {
+        (bridge.sessionList?.archivedCount ?? 0) > 0 || bridge.sessionList?.showsArchived == true
+    }
 
     var body: some View {
         List(selection: $selectedId) {
@@ -32,12 +36,14 @@ struct SessionListView: View {
                 ForEach(sections) { section in
                     Section {
                         ForEach(section.folders) { folder in
-                            folderGroup(folder, agentId: section.agentId)
+                            folderGroup(folder, agentId: section.agentId, isOnline: section.isOnline)
                         }
                     } header: {
                         agentHeader(section)
                     }
                 }
+            }
+            if hasArchivedControl {
                 archivedEntry
             }
         }
@@ -64,6 +70,7 @@ struct SessionListView: View {
                 bridge: bridge,
                 openConversation: onSelect
             )
+            .privacyShieldFromEnvironment()
         }
     }
 
@@ -75,9 +82,18 @@ struct SessionListView: View {
                     .foregroundStyle(.secondary)
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
                     .accessibilityIdentifier("sessions.loading")
+            } else if bridge.sessionList?.status == .failed {
+                let code = bridge.sessionList?.error.map { AppStateBridge.appErrorCode($0.code) } ?? .internalError
+                ContentUnavailableView {
+                    Label(L10n.commonError.key, systemImage: "exclamationmark.triangle")
+                } description: {
+                    Text(L10nKey.errorKey(for: code).key)
+                } actions: {
+                    Button(L10n.commonRetry.key) { Task { await onRefresh() } }
+                }
             } else if isSearching {
                 ContentUnavailableView.search(text: searchText)
-            } else {
+            } else if !hasArchivedControl {
                 ContentUnavailableView {
                     Label(L10n.conversationNoSessionsTitle.key, systemImage: "bubble.left.and.bubble.right")
                 } description: {
@@ -109,7 +125,7 @@ struct SessionListView: View {
         .accessibilityIdentifier("sessions.agent.\(section.id)")
     }
 
-    private func folderGroup(_ folder: SessionFolderGroup, agentId: String?) -> some View {
+    private func folderGroup(_ folder: SessionFolderGroup, agentId: String?, isOnline: Bool) -> some View {
         DisclosureGroup(isExpanded: expansionBinding(folder)) {
             ForEach(bridge.rows(in: folder)) { session in
                 NavigationLink(value: scopedId(session)) {
@@ -120,6 +136,7 @@ struct SessionListView: View {
                     onSelect(session)
                 })
                 .swipeActions(edge: .trailing, allowsFullSwipe: false) {
+                    if session.canFork {
                         Button {
                             onFork(session)
                         } label: {
@@ -127,10 +144,13 @@ struct SessionListView: View {
                         }
                         .tint(.indigo)
                     }
-                    .contextMenu {
-                        Button(L10n.sessionsDetailsTitle.key) { onSelect(session) }
+                }
+                .contextMenu {
+                    Button(L10n.sessionsDetailsTitle.key) { onDetails(session) }
+                    if session.canFork {
                         Button(L10n.sessionsForkAction.key) { onFork(session) }
                     }
+                }
             }
         } label: {
             HStack(spacing: 8) {
@@ -149,7 +169,7 @@ struct SessionListView: View {
         }
         .tint(.secondary)
         .swipeActions(edge: .leading, allowsFullSwipe: false) {
-            if let host, bridge.canCreateSession(hostId: host.hostId) {
+            if isOnline, let host, bridge.canCreateSession(hostId: host.hostId) {
                 Button {
                     triggerCreate(hostId: host.hostId, agentId: agentId, folder: folder)
                 } label: {
@@ -159,7 +179,7 @@ struct SessionListView: View {
             }
         }
         .contextMenu {
-            if let host, bridge.canCreateSession(hostId: host.hostId) {
+            if isOnline, let host, bridge.canCreateSession(hostId: host.hostId) {
                 Button(L10n.sessionsCreateTitle.key) {
                     triggerCreate(hostId: host.hostId, agentId: agentId, folder: folder)
                 }

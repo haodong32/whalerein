@@ -65,10 +65,15 @@ struct PendingQueueStrip: View {
                 .accessibilityLabel(L10n.conversationSteerNow.key)
                 .accessibilityIdentifier("queue.promote.\(item.itemId)")
             }
-            if item.actions.contains(.edit) {
+            if item.actions.contains(.remove) {
                 Button {
-                    bridge.draftText = item.text
-                    Task { await bridge.performQueueAction(itemId: item.itemId, action: .remove) }
+                    Task {
+                        await bridge.performQueueAction(itemId: item.itemId, action: .remove)
+                        if bridge.draftText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                            bridge.draftText = item.text
+                            bridge.saveDraftDebounced()
+                        }
+                    }
                 } label: {
                     Image(systemName: "pencil")
                 }

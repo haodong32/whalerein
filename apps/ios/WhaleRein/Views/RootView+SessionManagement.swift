@@ -5,10 +5,26 @@ import WhaleReinMobile
 
 extension RootView {
     func summary(for active: AppRuntime.ActiveConversation) -> SessionSummary? {
-        guard let row = app.bridge?.sessionRows.first(where: {
+        if let row = app.bridge?.sessionRows.first(where: {
             $0.hostId == active.hostId && $0.sessionId == active.sessionId
-        }) else { return nil }
-        return summary(for: row)
+        }) {
+            return summary(for: row)
+        }
+        return SessionRow(
+            hostId: active.hostId,
+            sessionId: active.sessionId,
+            title: active.title,
+            cwd: "",
+            createdAtUnixMs: 0,
+            updatedAtUnixMs: 0,
+            running: app.bridge?.conversation?.running ?? false,
+            agentAvailable: app.bridge?.conversation?.availability == .live,
+            blank: false,
+            archived: false,
+            queuedPrompts: UInt32(app.bridge?.conversation?.queue?.items.count ?? 0),
+            instanceId: "",
+            canFork: app.bridge?.conversation?.composer.canFork ?? false
+        )
     }
 
     func summary(for row: SessionRow) -> SessionSummary {
@@ -29,16 +45,22 @@ extension RootView {
         )
     }
 
+    var createTargetHostId: String? {
+        app.conversation?.hostId ?? app.selectedHostId ?? app.bridge?.hosts.first?.hostId
+    }
+
     @ToolbarContentBuilder
     var conversationToolbar: some ToolbarContent {
-        ToolbarItem(placement: .topBarTrailing) {
-            Button {
-                showsCreate = true
-            } label: {
-                Image(systemName: "square.and.pencil")
+        if let hostId = createTargetHostId, app.bridge?.canCreateSession(hostId: hostId) == true {
+            ToolbarItem(placement: .topBarTrailing) {
+                Button {
+                    showsCreate = true
+                } label: {
+                    Image(systemName: "square.and.pencil")
+                }
+                .accessibilityLabel(Text(L10n.sessionsCreateTitle.key))
+                .accessibilityIdentifier("conversation.create")
             }
-            .accessibilityLabel(Text(L10n.sessionsCreateTitle.key))
-            .accessibilityIdentifier("conversation.create")
         }
     }
 }

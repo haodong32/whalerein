@@ -14,8 +14,17 @@ struct ComposerView: View {
     @State private var showsOptions = false
     @State private var feedback = 0
 
-    private var conversation: ConversationSnapshot? { bridge.conversation }
-    private var running: Bool { bridge.isConversationRunning }
+    private var conversation: ConversationSnapshot? {
+        guard let current = bridge.conversation,
+              current.session?.hostId == hostId,
+              current.session?.sessionId == sessionId
+        else { return nil }
+        return current
+    }
+    private var running: Bool {
+        guard let conversation else { return false }
+        return conversation.running || conversation.queue?.running == true
+    }
     private var hasText: Bool {
         !bridge.draftText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
     }
@@ -34,10 +43,17 @@ struct ComposerView: View {
         if choices.contains(defaultRunningDelivery) { return defaultRunningDelivery }
         return conversation?.delivery.defaultChoice ?? choices.first ?? .queue
     }
+    private var idleDelivery: AppDeliveryChoice {
+        let choices = conversation?.delivery.choices ?? [.send]
+        if choices.contains(.send) { return .send }
+        return conversation?.delivery.defaultChoice ?? choices.first ?? .queue
+    }
     private var canAct: Bool {
         guard !bridge.isSending, !isOffline, hasText else { return false }
-        if running { return true }
         return conversation?.composer.canSend == true
+    }
+    private var canStop: Bool {
+        running && !hasText && conversation?.composer.canInterrupt == true && !isOffline
     }
 
     var body: some View {
@@ -101,7 +117,7 @@ struct ComposerView: View {
 
     @ViewBuilder
     private var actionButton: some View {
-        if running && !hasText {
+        if canStop {
             Button {
                 feedback += 1
                 Task { await bridge.interruptTurn() }
@@ -119,7 +135,7 @@ struct ComposerView: View {
         } else {
             Button {
                 feedback += 1
-                Task { await bridge.send(delivery: running ? runningDelivery : .send) }
+                Task { await bridge.send(delivery: running ? runningDelivery : idleDelivery) }
             } label: {
                 Group {
                     if bridge.isSending {
@@ -140,10 +156,12 @@ struct ComposerView: View {
             .accessibilityLabel(buttonLabel.key)
             .accessibilityIdentifier("composer.send")
             .contextMenu {
-                if running && hasText {
+                if running && hasText && canAct {
                     let alternate: AppDeliveryChoice = runningDelivery == .steer ? .queue : .steer
-                    Button(alternate == .steer ? L10n.conversationSteerNow.key : L10n.conversationAddQueue.key) {
-                        Task { await bridge.send(delivery: alternate) }
+                    if conversation?.delivery.choices.contains(alternate) == true {
+                        Button(alternate == .steer ? L10n.conversationSteerNow.key : L10n.conversationAddQueue.key) {
+                            Task { await bridge.send(delivery: alternate) }
+                        }
                     }
                 }
             }

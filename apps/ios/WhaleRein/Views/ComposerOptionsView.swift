@@ -229,12 +229,13 @@ struct ComposerOptionsView: View {
                         .foregroundStyle(.red)
                 }
             case .confirmed, .uncertain:
-                if selection.status == .uncertain || selection.defaultPersistence != "confirmed" {
+                let unconfirmedDefault = selection.defaultPersistence != nil && !selection.defaultPersistenceConfirmed
+                if selection.status == .uncertain || unconfirmedDefault {
                     Section {
                         if selection.status == .uncertain {
                             MutationReceiptView(status: selection.status, operationId: selection.command?.commandId)
                         }
-                        if selection.defaultPersistence != nil && selection.defaultPersistence != "confirmed" {
+                        if unconfirmedDefault {
                             Text(L10nKey.modelDefaultUnconfirmed.key)
                                 .foregroundStyle(.orange)
                         }
@@ -258,6 +259,6 @@ struct ComposerOptionsView: View {
     }
 
     private func reload() {
-        Task { await bridge.loadSessionModel(hostId: hostId, sessionId: sessionId) }
+        Task { await bridge.loadSessionModel(hostId: hostId, sessionId: sessionId, forceCatalog: true) }
     }
 }

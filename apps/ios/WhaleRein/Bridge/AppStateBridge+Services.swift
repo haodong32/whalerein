@@ -13,6 +13,10 @@ extension AppStateBridge: CloudAccountService, InstanceStatusService {
         try await dispatchMapped(.forgetDevice)
     }
 
+    func forgetLocalDevice() async throws {
+        try await dispatchMapped(.forgetLocalDevice)
+    }
+
     func revokeDevice() async throws {
         try await dispatchMapped(.revokeDevice)
     }
@@ -136,6 +140,7 @@ extension AppStateBridge: CloudAccountService, InstanceStatusService {
     }
 
     func cloudRefreshStatus() async throws -> CloudAccount {
+        defer { refresh(.shell) }
         try await dispatchMapped(.refreshCloudAccount)
         refresh(.shell)
         guard let account = shell?.cloud.account else {
