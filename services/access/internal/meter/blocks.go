@@ -320,6 +320,13 @@ func (e *Enforcer) Reconcile(ctx context.Context) error {
 	var setLines, setKeys, clearLines, clearKeys []string
 	for key, principal := range desired {
 		previous, ok := e.pushed[key]
+		if ok && !epochChanged && principal.revision < previous.revision {
+			// The broker plugin fences any revision below the last one pushed
+			// for this principal. Keep the monotonic high-water mark so a
+			// shorter remaining block or its later clear is never ignored.
+			principal.revision = previous.revision
+			desired[key] = principal
+		}
 		if epochChanged || !ok || previous.revision != principal.revision || !previous.until.Equal(principal.until) {
 			setLines = append(setLines, principal.line())
 			setKeys = append(setKeys, key)

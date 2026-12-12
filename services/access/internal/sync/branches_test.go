@@ -656,3 +656,64 @@ func TestPushPartitionBoundsRequestsPerEnvelope(t *testing.T) {
 		t.Fatalf("partition = %d events, %d requests, %d overflow", len(events), len(requests), len(overflow))
 	}
 }
+
+func TestPushLoopDrainsOverflowRequestsWithoutStalling(t *testing.T) {
+	total := maxRequestsPerEnvelope + 3
+	var seen atomic.Int32
+	done := make(chan struct{})
+	cloud := newFakeCloud(t, func(request *whalereinv1.NodeSyncRequest, index int) *whalereinv1.NodeSyncResponse {
+		if !request.GetPush() || len(request.GetRequests()) == 0 {
+			return nil
+		}
+		if len(request.GetRequests()) > maxRequestsPerEnvelope {
+			t.Errorf("envelope exceeded maxRequestsPerEnvelope: %d", len(request.GetRequests()))
+		}
+		responses := make([]*whalereinv1.NodeSyncResponseItem, 0, len(request.GetRequests()))
+		for _, item := range request.GetRequests() {
+			responses = append(responses, &whalereinv1.NodeSyncResponseItem{
+				RequestId: item.GetRequestId(),
+				Payload:   blockPayload(t, "ws-overflow"),
+			})
+		}
+		if int(seen.Add(int32(len(responses)))) >= total {
+			select {
+			case <-done:
+			default:
+				close(done)
+			}
+		}
+		return &whalereinv1.NodeSyncResponse{Responses: responses}
+	})
+	db := newTestStore(t)
+	now := time.Now().UTC()
+	payload, err := commandPayload(&whalereinv1.NodeSyncPayload{Body: &whalereinv1.NodeSyncPayload_AuthorityRenewal{
+		AuthorityRenewal: &whalereinv1.AuthorityRenewalBatch{},
+	}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	expires := now.Add(time.Minute)
+	for i := 0; i < total; i++ {
+		if err := db.EnqueueNodeSyncOutboxItem(context.Background(), store.NodeSyncOutboxItem{
+			EventID:   fmt.Sprintf("overflow-req-%03d", i),
+			Kind:      "authority_renewal",
+			Payload:   payload,
+			CreatedAt: now,
+			Request:   true,
+			Deadline:  expires,
+		}); err != nil {
+			t.Fatalf("enqueue %d: %v", i, err)
+		}
+	}
+	client := newTestClient(t, db, cloud, nil)
+	client.config.PushTimeout = time.Second
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	go client.pushLoop(ctx)
+	client.kickPush()
+	select {
+	case <-done:
+	case <-time.After(500 * time.Millisecond):
+		t.Fatalf("pushLoop stalled overflow requests: only %d/%d delivered", seen.Load(), total)
+	}
+}

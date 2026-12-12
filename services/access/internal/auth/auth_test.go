@@ -1279,3 +1279,40 @@ func TestDisableHostScopeFencesAdmissionAndClosesTheHost(t *testing.T) {
 		t.Fatal("an enforcement failure must be surfaced")
 	}
 }
+
+func TestReplayPendingRevocationsDrainsConcurrentRevocationBeforeFinal(t *testing.T) {
+	service, fs, _, transport := newService(t)
+	ctx := context.Background()
+	now := time.Now()
+	fs.pending = []store.Revocation{{DeviceID: "d1", RevokedAt: now.Add(-time.Minute), GrantGeneration: 1}}
+	injected := false
+	transport.awaitFn = func(req *whalereinv1.HostRequest) (*whalereinv1.HostResult, error) {
+		var notice whalereinv1.RevocationNotice
+		if err := proto.Unmarshal(req.GetBody(), &notice); err == nil && !notice.GetFinal() && !injected {
+			injected = true
+			// A concurrent revocation commits while batch 1 is awaiting Host ack.
+			fs.pending = []store.Revocation{{DeviceID: "d2", RevokedAt: now, GrantGeneration: 2}}
+		}
+		return successAck(req)
+	}
+	if err := service.ReplayPendingRevocations(ctx, "h1"); err != nil {
+		t.Fatal(err)
+	}
+	// Expect 3 notices: batch 1 (d1), batch 2 (d2), then Final: true.
+	if len(transport.awaited) != 3 {
+		t.Fatalf("awaited = %d notices, want 3 (d1, d2, final)", len(transport.awaited))
+	}
+	var second, final whalereinv1.RevocationNotice
+	if err := proto.Unmarshal(transport.awaited[1].GetBody(), &second); err != nil {
+		t.Fatal(err)
+	}
+	if second.GetFinal() || len(second.GetDeviceIds()) != 1 || second.GetDeviceIds()[0] != "d2" {
+		t.Fatalf("second notice = %+v, want non-final d2", &second)
+	}
+	if err := proto.Unmarshal(transport.awaited[2].GetBody(), &final); err != nil {
+		t.Fatal(err)
+	}
+	if !final.GetFinal() {
+		t.Fatalf("third notice = %+v, want final=true", &final)
+	}
+}

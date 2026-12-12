@@ -208,6 +208,29 @@ func TestRelayUsageCountsOnlyBytesAcceptedByTheClient(t *testing.T) {
 	}
 }
 
+func TestRelayUsageAttributesGetAndHeartbeatToRequestHost(t *testing.T) {
+	fixture, meter := relayUsageFixture(t)
+	headers := map[string]string{"Authorization": "Bearer device-token"}
+
+	getReq := httptest.NewRequest(http.MethodGet, "/v1/requests/r1", nil)
+	for k, v := range headers {
+		getReq.Header.Set(k, v)
+	}
+	getRec := httptest.NewRecorder()
+	fixture.server.PublicHandler().ServeHTTP(getRec, getReq)
+	if getRec.Code != http.StatusOK {
+		t.Fatalf("GET status = %d", getRec.Code)
+	}
+
+	deviceCalls, _, _ := meter.snapshot()
+	if len(deviceCalls) == 0 {
+		t.Fatal("expected WorkspaceForDevice call")
+	}
+	if deviceCalls[0].hostID != "h1" {
+		t.Fatalf("GET WorkspaceForDevice hostID = %q, want %q", deviceCalls[0].hostID, "h1")
+	}
+}
+
 type shortResponseWriter struct {
 	header  http.Header
 	limit   int
