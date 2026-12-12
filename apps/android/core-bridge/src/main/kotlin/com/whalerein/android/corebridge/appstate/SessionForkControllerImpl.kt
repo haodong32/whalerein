@@ -29,7 +29,10 @@ class SessionForkControllerImpl(
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
     private val _state = MutableStateFlow<ForkSessionUiState>(ForkSessionUiState.Idle)
     override val state: StateFlow<ForkSessionUiState> = _state.asStateFlow()
+    @Volatile
     private var target: SessionRef? = null
+    @Volatile
+    private var minRevision: ULong = 0uL
 
     init {
         scope.launch {
@@ -40,6 +43,7 @@ class SessionForkControllerImpl(
                     else -> return@collect
                 }
                 val parent = target ?: return@collect
+                if (management.revision <= minRevision) return@collect
                 if (management.session?.hostId != parent.host.hostId.value ||
                     management.session?.sessionId != parent.sessionId.value
                 ) {
@@ -69,6 +73,7 @@ class SessionForkControllerImpl(
     }
 
     override fun fork(session: SessionRef) {
+        minRevision = currentManagementRevision()
         target = session
         _state.value = ForkSessionUiState.InFlight
         scope.launch {
@@ -81,7 +86,15 @@ class SessionForkControllerImpl(
     }
 
     override fun reset() {
+        target = null
+        minRevision = currentManagementRevision()
         _state.value = ForkSessionUiState.Idle
+    }
+
+    private fun currentManagementRevision(): ULong = when (val snap = controller.snapshot.value) {
+        is StoreSnapshot.All -> snap.v1.sessionManagement.revision
+        is StoreSnapshot.SessionManagement -> snap.v1.revision
+        else -> 0uL
     }
 
     override fun close() {

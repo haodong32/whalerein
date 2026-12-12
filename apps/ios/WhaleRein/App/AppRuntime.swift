@@ -57,6 +57,7 @@ final class AppRuntime {
 
     var activationGeneration: UInt64 = 0
     var isSwitchingInstance = false
+    var wasBackgrounded = false
     var launchInterval: OSSignpostIntervalState?
     let fileManager: FileManager
     var didBootstrap = false
@@ -113,19 +114,9 @@ final class AppRuntime {
             appLog: appLog
         )
         self.accountSettings = bridge != nil ? AccountSettingsModel(bridge: bridge) : nil
-        if let bridge, environment.activeInstance?.service == .cloud {
-            self.cloudSignIn = CloudSignInModel(
-                service: bridge,
-                fence: CloudSignInFence(
-                    instanceId: environment.activeInstance?.id ?? "cloud",
-                    activationGeneration: 0
-                ),
-                fenceIsCurrent: { true }
-            )
-        } else {
-            self.cloudSignIn = nil
-        }
+        self.cloudSignIn = nil
         self.launchInterval = AppSignposts.beginLaunch()
+        self.cloudSignIn = makeCloudSignIn(bridge: bridge, instance: environment.activeInstance)
         bridge?.selectedHostId = self.selectedHostId
         installCallbacks()
     }

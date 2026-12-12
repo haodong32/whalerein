@@ -180,15 +180,22 @@ class AttachmentSaveViewModel(
                             fields = mapOf("bytes" to verified.bytes.size.toString()),
                         )
                     }
-                    is Outcome.Failure -> failTransfer(
-                        staged.failure,
-                        AttachmentNotice.StagingFailed(staged.failure),
-                    )
-                    is Outcome.Unconfirmed -> failTransfer(
-                        staged.failure,
-                        AttachmentNotice.StagingFailed(staged.failure),
-                    )
+                    is Outcome.Failure -> {
+                        if (generation != transferGeneration) return
+                        failTransfer(
+                            staged.failure,
+                            AttachmentNotice.StagingFailed(staged.failure),
+                        )
+                    }
+                    is Outcome.Unconfirmed -> {
+                        if (generation != transferGeneration) return
+                        failTransfer(
+                            staged.failure,
+                            AttachmentNotice.StagingFailed(staged.failure),
+                        )
+                    }
                     is Outcome.Cancelled -> {
+                        if (generation != transferGeneration) return
                         setState(
                             state.value.copy(
                                 phase = AttachmentPhase.Cancelled,
@@ -401,6 +408,8 @@ class AttachmentSaveViewModel(
 
     suspend fun onInstanceChanged(newInstance: InstanceId) {
         if (newInstance == attachmentScope.instanceId) return
+        transferGeneration += 1
+        saveGeneration += 1
         staging.discardInstance(attachmentScope.instanceId)
         handle = null
         setState(

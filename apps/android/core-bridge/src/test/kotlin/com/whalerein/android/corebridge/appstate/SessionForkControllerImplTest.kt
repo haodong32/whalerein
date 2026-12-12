@@ -26,6 +26,19 @@ class SessionForkControllerImplTest {
             } as ForkSessionUiState.Forked
             assertEquals("session-a-fork", forked.child.sessionId.value)
             assertTrue(forked.workingDirectoryAvailable)
+            controller.reset()
+            // Any subsequent SessionManagement update for the same session must not re-emit Forked.
+            bridge.dispatch(
+                com.whalerein.android.corebridge.AppAction.LoadSessionDetails(
+                    com.whalerein.android.corebridge.SessionRef("host-local", "session-a"),
+                ),
+            )
+            kotlinx.coroutines.delay(150)
+            assertEquals(
+                ForkSessionUiState.Idle,
+                controller.state.value,
+                "reset must clear scope so later session management snapshots do not re-emit Forked",
+            )
         } finally {
             controller.close()
             bridge.close()

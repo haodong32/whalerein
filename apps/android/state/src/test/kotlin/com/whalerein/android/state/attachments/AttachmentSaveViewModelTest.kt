@@ -312,4 +312,38 @@ class AttachmentSaveViewModelTest {
         assertTrue(viewModel.state.value.notice is AttachmentNotice.SaveUnconfirmed)
         assertTrue(viewModel.state.value.stagingAvailable)
     }
+
+    @Test
+    fun staleStagingFailureAfterCancelDoesNotOverwriteCancelledState() = runTest {
+        val delegate = FakeAttachmentStaging()
+        lateinit var viewModel: AttachmentSaveViewModel
+        val staging = object : AttachmentStaging by delegate {
+            override suspend fun stage(
+                scope: AttachmentScope,
+                operationId: String,
+                descriptor: AttachmentDescriptor,
+                bytes: ByteArray,
+            ): Outcome<StagingHandle> {
+                viewModel.cancelTransfer()
+                return Outcome.Failure(CoreFailure("disk_full", "Staging failed"))
+            }
+        }
+        viewModel = AttachmentSaveViewModel(
+            attachmentScope = scope,
+            operationId = "operation-a",
+            port = portWithSuccess(),
+            staging = staging,
+            authorization = FakeAttachmentAuthorizationPort(),
+            writer = FakeDestinationWriter(),
+            clock = FakeClock(),
+            diagnostics = DiagnosticReceiver(),
+            processId = "process-1",
+        )
+        viewModel.load()
+        viewModel.startTransfer()
+
+        assertEquals(AttachmentPhase.Cancelled, viewModel.state.value.phase)
+        assertEquals(TransferOutcome.Cancelled, viewModel.state.value.transfer)
+        assertNull(viewModel.state.value.notice)
+    }
 }

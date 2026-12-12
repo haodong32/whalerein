@@ -203,18 +203,7 @@ extension AppRuntime {
             appLog: appLog
         )
         accountSettings = newBridge != nil ? AccountSettingsModel(bridge: newBridge) : nil
-        cloudSignIn = if let newBridge, active.service == .cloud {
-            CloudSignInModel(
-                service: newBridge,
-                fence: CloudSignInFence(
-                    instanceId: active.id,
-                    activationGeneration: activationGeneration
-                ),
-                fenceIsCurrent: { true }
-            )
-        } else {
-            nil
-        }
+        cloudSignIn = makeCloudSignIn(bridge: newBridge, instance: active)
         installCallbacks()
         await launchRestore()
         return true
@@ -388,8 +377,11 @@ extension AppRuntime {
     func scenePhaseDidChange(_ phase: AppScenePhase) -> Task<Void, Never> {
         scenePhase = phase
         switch phase {
-        case .inactive, .background:
+        case .inactive:
             isPrivacyShieldVisible = true
+        case .background:
+            isPrivacyShieldVisible = true
+            wasBackgrounded = true
         case .active:
             isPrivacyShieldVisible = false
         }
@@ -399,12 +391,21 @@ extension AppRuntime {
                 await self.appLog.flushPending()
                 self.bridge?.closeConversation()
                 self.bridge?.stopHostMonitor()
-            } else if phase == .active, let active = self.conversation, let bridge = self.bridge {
-                await bridge.openConversation(
-                    hostId: active.hostId,
-                    sessionId: active.sessionId,
-                    title: active.title
-                )
+            } else if phase == .active, self.wasBackgrounded {
+                self.wasBackgrounded = false
+                if let bridge = self.bridge {
+                    let hostIds = bridge.hosts.map(\.hostId)
+                    if !hostIds.isEmpty {
+                        bridge.startHostMonitor(hostIds: hostIds)
+                    }
+                    if let active = self.conversation {
+                        await bridge.openConversation(
+                            hostId: active.hostId,
+                            sessionId: active.sessionId,
+                            title: active.title
+                        )
+                    }
+                }
             }
         }
     }
@@ -545,19 +546,34 @@ extension AppRuntime {
                 appLog: appLog
             )
             accountSettings = AccountSettingsModel(bridge: newBridge)
-            cloudSignIn = target.service == .cloud
-                ? CloudSignInModel(
-                    service: newBridge,
-                    fence: CloudSignInFence(instanceId: target.id, activationGeneration: activationGeneration),
-                    fenceIsCurrent: { true }
-                )
-                : nil
+            cloudSignIn = makeCloudSignIn(bridge: newBridge, instance: target)
             installCallbacks()
             await launchRestore()
             return nil
         } catch {
             return error.appErrorCode
         }
+    }
+
+    func makeCloudSignIn(
+        bridge: AppStateBridge?,
+        instance: AppInstance?
+    ) -> CloudSignInModel? {
+        guard let bridge, let instance, instance.service == .cloud else {
+            return nil
+        }
+        let instanceId = instance.id
+        let generation = activationGeneration
+        return CloudSignInModel(
+            service: bridge,
+            fence: CloudSignInFence(
+                instanceId: instanceId,
+                activationGeneration: generation
+            ),
+            fenceIsCurrent: { [weak self] in
+                self?.activationGeneration == generation && self?.activeInstance?.id == instanceId
+            }
+        )
     }
 
     #if DEBUG

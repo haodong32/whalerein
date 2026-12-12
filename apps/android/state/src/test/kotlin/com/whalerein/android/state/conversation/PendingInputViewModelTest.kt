@@ -455,4 +455,53 @@ class PendingInputViewModelTest : ConversationTestBase() {
         assertEquals(PendingDetailUiState.Missing, h.model.state.value.detail)
         assertFalse(h.model.state.value.sheetRequested)
     }
+
+    @Test
+    @DisplayName("cancelAnswer stays retryable on failure and ignores late answer completion")
+    fun cancelAnswerRemainsRetryableOnFailureAndIgnoresLateAnswerCompletion() = runTest(dispatcher) {
+        val h = Harness()
+        val item = PendingItem.Questions(ConversationFixtures.questionBatch())
+        h.port.listResult = PendingListResult.Current(listOf(item))
+        h.port.detailResult = PendingDetailResult.Found(item)
+        val gate = CompletableDeferred<Unit>()
+        h.port.answerGate = gate
+        h.port.cancelOutcome = PendingActionOutcome.Failed(CoreFailure("unavailable", "try again"))
+
+        h.model.open(h.scope)
+        advanceUntilIdle()
+        h.model.openItem(item.itemId, PendingFocusOrigin.Live)
+        advanceUntilIdle()
+        h.model.setAnswer("question-1", emptyList(), "will be cancelled")
+        h.model.submitAnswers()
+        advanceUntilIdle()
+        assertTrue(h.model.state.value.answerInFlight)
+
+        // First cancel fails: answer is still in flight, so retry must remain enabled.
+        h.model.cancelAnswer()
+        advanceUntilIdle()
+        assertEquals(1, h.port.cancelCalls.size)
+        assertTrue(
+            h.model.state.value.answerInFlight,
+            "failed cancelAnswer must keep answerInFlight=true so the user can retry",
+        )
+
+        // Retry cancel succeeds.
+        h.port.cancelOutcome = PendingActionOutcome.Applied("")
+        h.model.cancelAnswer()
+        advanceUntilIdle()
+        assertEquals(2, h.port.cancelCalls.size)
+        assertFalse(h.model.state.value.answerInFlight)
+        assertEquals(
+            PendingActionUiState.Applied(PendingAction.CancelAnswer),
+            h.model.state.value.action,
+        )
+
+        // Late completion of the cancelled answerQuestion call must not overwrite CancelAnswer.
+        gate.complete(Unit)
+        advanceUntilIdle()
+        assertEquals(
+            PendingActionUiState.Applied(PendingAction.CancelAnswer),
+            h.model.state.value.action,
+        )
+    }
 }

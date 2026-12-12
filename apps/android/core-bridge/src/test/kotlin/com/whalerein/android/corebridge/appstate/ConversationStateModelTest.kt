@@ -306,6 +306,62 @@ class ConversationStateModelTest {
             bridge.close()
         }
     }
+
+    @Test
+    fun `foreign live delta does not leak and detach clears stale streaming preview`() = runBlocking {
+        val bridge = AppControllerBridge.scenario("conversation.idle-ready")
+        val model = ConversationStateModel(bridge)
+        try {
+            model.open(session())
+            withTimeout(5_000) { model.state.first { it.status == ConversationStatus.Ready } }
+
+            val liveField = bridge.javaClass.getDeclaredField("_live").apply { isAccessible = true }
+            @Suppress("UNCHECKED_CAST")
+            val liveFlow = liveField.get(bridge) as kotlinx.coroutines.flow.MutableSharedFlow<com.whalerein.android.corebridge.LiveDelta>
+
+            // 1. Foreign session delta must be ignored.
+            liveFlow.tryEmit(
+                com.whalerein.android.corebridge.LiveDelta.TextDelta(
+                    session = com.whalerein.android.corebridge.SessionRef("host-local", "other-session"),
+                    attemptId = "a-foreign",
+                    blockId = "b-foreign",
+                    chunk = "leaked",
+                    replace = false,
+                    incomplete = false,
+                ),
+            )
+            delay(150)
+            assertTrue(
+                model.state.value.items.none { it is StreamingPreviewItem },
+                "foreign session LiveDelta must not leak into active conversation: ${model.state.value.items}",
+            )
+
+            // 2. Active session delta renders preview, and detach + reopen clears stale preview.
+            liveFlow.tryEmit(
+                com.whalerein.android.corebridge.LiveDelta.TextDelta(
+                    session = com.whalerein.android.corebridge.SessionRef("host-local", "session-idle"),
+                    attemptId = "a-active",
+                    blockId = "b-active",
+                    chunk = "streaming",
+                    replace = false,
+                    incomplete = false,
+                ),
+            )
+            withTimeout(2_000) {
+                model.state.first { state -> state.items.any { it is StreamingPreviewItem } }
+            }
+            model.detach()
+            model.open(session())
+            delay(150)
+            assertTrue(
+                model.state.value.items.none { it is StreamingPreviewItem },
+                "detach + reopen must clear stale StreamingPreviewItem: ${model.state.value.items}",
+            )
+        } finally {
+            model.close()
+            bridge.close()
+        }
+    }
 }
 
 /** Minimal encrypted-store stand-in shared across model lifetimes. */

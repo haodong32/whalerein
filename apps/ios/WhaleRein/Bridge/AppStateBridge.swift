@@ -246,13 +246,24 @@ final class AppStateBridge {
         }
     }
 
+    func resetLivePreview() {
+        live.reset()
+    }
+
+    private func matchesOpenSession(_ session: SessionRef) -> Bool {
+        session.hostId == openHostId && session.sessionId == openSessionId
+    }
+
     func apply(_ delta: LiveDelta) {
         switch delta {
-        case let .textDelta(_, attemptId, _, chunk, replace, incomplete):
+        case let .textDelta(session, attemptId, _, chunk, replace, incomplete):
+            guard matchesOpenSession(session) else { return }
             applyText(attemptId: attemptId, chunk: chunk, replace: replace, incomplete: incomplete, reasoning: false)
-        case let .reasoningDelta(_, attemptId, _, chunk, replace, incomplete):
+        case let .reasoningDelta(session, attemptId, _, chunk, replace, incomplete):
+            guard matchesOpenSession(session) else { return }
             applyText(attemptId: attemptId, chunk: chunk, replace: replace, incomplete: incomplete, reasoning: true)
-        case let .toolDelta(_, callId, name, summary, state, progress, failureCode):
+        case let .toolDelta(session, callId, name, summary, state, progress, failureCode):
+            guard matchesOpenSession(session) else { return }
             let view = ToolView(
                 callId: callId,
                 name: name,
@@ -266,14 +277,16 @@ final class AppStateBridge {
             } else {
                 live.tools.append(view)
             }
-        case let .attemptEnded(_, attemptId, _, committed):
-            guard live.attemptId == attemptId else { return }
+        case let .attemptEnded(session, attemptId, _, committed):
+            guard matchesOpenSession(session) else { return }
+            guard live.attemptId == attemptId || live.attemptId == nil else { return }
             if committed {
                 live.reset()
             } else {
                 live.incomplete = true
             }
-        case .messageCommitted(_, _):
+        case let .messageCommitted(session, _):
+            guard matchesOpenSession(session) else { return }
             live.reset()
         default:
             break

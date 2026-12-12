@@ -28,7 +28,10 @@ class SessionCreateControllerImpl(
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
     private val _state = MutableStateFlow<CreateSessionUiState>(CreateSessionUiState.Idle)
     override val state: StateFlow<CreateSessionUiState> = _state.asStateFlow()
+    @Volatile
     private var host: HostRef? = null
+    @Volatile
+    private var minRevision: ULong = 0uL
 
     init {
         scope.launch {
@@ -39,6 +42,7 @@ class SessionCreateControllerImpl(
                     else -> return@collect
                 }
                 val scoped = host ?: return@collect
+                if (management.revision <= minRevision) return@collect
                 if (management.hostId != scoped.hostId.value) return@collect
                 val create = management.create
                 _state.value = when (create.status) {
@@ -61,6 +65,7 @@ class SessionCreateControllerImpl(
     }
 
     override fun create(host: HostRef, input: CreateSessionInput) {
+        this.minRevision = currentManagementRevision()
         this.host = host
         _state.value = CreateSessionUiState.InFlight
         scope.launch {
@@ -80,7 +85,15 @@ class SessionCreateControllerImpl(
     }
 
     override fun reset() {
+        host = null
+        minRevision = currentManagementRevision()
         _state.value = CreateSessionUiState.Idle
+    }
+
+    private fun currentManagementRevision(): ULong = when (val snap = controller.snapshot.value) {
+        is StoreSnapshot.All -> snap.v1.sessionManagement.revision
+        is StoreSnapshot.SessionManagement -> snap.v1.revision
+        else -> 0uL
     }
 
     override fun close() {
