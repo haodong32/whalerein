@@ -1,12 +1,16 @@
 //! Session-management store: model catalog, effective model badge, create/fork.
 
+use std::collections::HashMap;
+
 use crate::api::{
     CommandHandle, ForkOutcome, LifecycleReceipt, ModelCatalog, ModelChoice, ModelSelectionReceipt,
     OnlineStatus, SessionModel,
 };
 
 use crate::app_state::error::AppError;
-use crate::app_state::policy::{catalog_view, is_choice_contained, picker_view};
+use crate::app_state::policy::{
+    catalog_view, effective_model_view, is_choice_contained, picker_view,
+};
 use crate::app_state::snapshot::{
     AppSessionAgent, AppSessionDetail, CreateSessionView, ForkSessionView, LoadStatus,
     ModelSelectionView, MutationStatus, SessionManagementSnapshot, SessionRef,
@@ -64,6 +68,8 @@ pub(crate) struct SessionManagementStore {
     create_supported: bool,
     create_supported_known: bool,
     create_supported_error: Option<AppError>,
+    cached_catalogs: HashMap<(String, String), ModelCatalog>,
+    cached_session_models: HashMap<(String, String), SessionModel>,
 }
 
 impl SessionManagementStore {
@@ -81,6 +87,10 @@ impl SessionManagementStore {
             .catalog
             .as_ref()
             .map(|catalog| picker_view(catalog, self.session_model.as_ref(), self.stale));
+        let effective_model = picker
+            .as_ref()
+            .and_then(|picker| picker.effective.clone())
+            .or_else(|| effective_model_view(None, self.session_model.as_ref()));
         SessionManagementSnapshot {
             revision: self.revision,
             host_id: self.scope.host_id.clone(),
@@ -89,6 +99,7 @@ impl SessionManagementStore {
             catalog_status: self.catalog_status,
             catalog_error: self.catalog_error.clone(),
             picker,
+            effective_model,
             session_model: self
                 .session_model
                 .as_ref()
@@ -121,13 +132,30 @@ impl SessionManagementStore {
                 host_id: host_id.to_owned(),
                 session_id: session_id.to_owned(),
             };
-            self.catalog = None;
+            let cache_key = if !host_id.is_empty() && !session_id.is_empty() {
+                Some((host_id.to_owned(), session_id.to_owned()))
+            } else {
+                None
+            };
+            self.catalog = cache_key
+                .as_ref()
+                .and_then(|key| self.cached_catalogs.get(key).cloned());
             self.catalog_generation += 1;
-            self.catalog_status = LoadStatus::Idle;
+            self.catalog_status = if self.catalog.is_some() {
+                LoadStatus::Ready
+            } else {
+                LoadStatus::Idle
+            };
             self.catalog_error = None;
-            self.session_model = None;
+            self.session_model = cache_key
+                .as_ref()
+                .and_then(|key| self.cached_session_models.get(key).cloned());
             self.session_model_generation += 1;
-            self.session_model_status = LoadStatus::Idle;
+            self.session_model_status = if self.session_model.is_some() {
+                LoadStatus::Ready
+            } else {
+                LoadStatus::Idle
+            };
             self.session_model_error = None;
             self.stale = false;
             self.selection = ModelSelectionView::default();
@@ -162,6 +190,12 @@ impl SessionManagementStore {
     pub(crate) fn apply_catalog(&mut self, generation: u64, catalog: ModelCatalog) {
         if generation != self.catalog_generation {
             return;
+        }
+        if !self.scope.host_id.is_empty() && !self.scope.session_id.is_empty() {
+            self.cached_catalogs.insert(
+                (self.scope.host_id.clone(), self.scope.session_id.clone()),
+                catalog.clone(),
+            );
         }
         self.catalog = Some(catalog);
         self.catalog_status = LoadStatus::Ready;
@@ -213,6 +247,12 @@ impl SessionManagementStore {
     pub(crate) fn apply_session_model(&mut self, generation: u64, model: SessionModel) {
         if generation != self.session_model_generation {
             return;
+        }
+        if !self.scope.host_id.is_empty() && !self.scope.session_id.is_empty() {
+            self.cached_session_models.insert(
+                (self.scope.host_id.clone(), self.scope.session_id.clone()),
+                model.clone(),
+            );
         }
         self.session_model = Some(model);
         self.session_model_status = LoadStatus::Ready;
@@ -1165,5 +1205,50 @@ mod tests {
         assert_eq!(snapshot.selection.status, MutationStatus::Idle);
         assert!(snapshot.selection.error.is_none());
         assert!(!snapshot.picker.expect("picker").stale);
+    }
+
+    #[test]
+    fn effective_model_projects_without_catalog_and_restores_from_cache() {
+        let mut store = SessionManagementStore::default();
+        store.set_scope("host", Some("s1"));
+        let model_gen = store.begin_session_model();
+        store.apply_session_model(
+            model_gen,
+            SessionModel {
+                pending: None,
+                last_used: None,
+                default_selection: None,
+                default_is_fallback: false,
+                next: Some(choice()),
+                pending_known: true,
+            },
+        );
+        let without_catalog = store.snapshot();
+        assert!(without_catalog.picker.is_none());
+        assert_eq!(
+            without_catalog
+                .effective_model
+                .as_ref()
+                .map(|view| view.model.as_str()),
+            Some("gpt")
+        );
+
+        let cat_gen = store.begin_catalog();
+        store.apply_catalog(cat_gen, catalog());
+        store.set_scope("host", Some("s2"));
+        assert!(store.snapshot().effective_model.is_none());
+        assert!(store.snapshot().catalog.is_none());
+
+        store.set_scope("host", Some("s1"));
+        let restored = store.snapshot();
+        assert_eq!(restored.catalog_status, LoadStatus::Ready);
+        assert_eq!(restored.session_model_status, LoadStatus::Ready);
+        assert_eq!(
+            restored
+                .effective_model
+                .as_ref()
+                .map(|view| view.model_name.as_str()),
+            Some("GPT")
+        );
     }
 }

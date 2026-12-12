@@ -340,24 +340,7 @@ pub(crate) fn picker_view(
             }
         }
     }
-    let effective = effective_choice.map(|choice| {
-        let effort = effective_effort(catalog, choice).map(str::to_owned);
-        EffectiveModelView {
-            provider: choice.provider.clone(),
-            model: choice.model.clone(),
-            model_name: model_name(catalog, choice).unwrap_or_else(|| choice.model.clone()),
-            effort_name: effort
-                .as_deref()
-                .and_then(|effort| effort_name(catalog, choice, effort)),
-            effort,
-            is_fallback: session_model.is_some_and(|model| {
-                model.default_is_fallback
-                    && model.next.is_none()
-                    && model.default_selection.is_some()
-            }),
-            pending: session_model.is_some_and(|model| model.pending.is_some()),
-        }
-    });
+    let effective = effective_model_view(Some(catalog), session_model);
     let default_note = effective.as_ref().and_then(|view| {
         view.effort_name
             .as_ref()
@@ -369,4 +352,38 @@ pub(crate) fn picker_view(
         stale,
         default_note,
     }
+}
+
+/// Resolve the active model badge from the catalog and/or passive session
+/// model. Works even before the full catalog is loaded.
+pub(crate) fn effective_model_view(
+    catalog: Option<&ModelCatalog>,
+    session_model: Option<&SessionModel>,
+) -> Option<EffectiveModelView> {
+    let effective_choice = session_model
+        .and_then(SessionModel::effective_choice)
+        .or_else(|| catalog.and_then(|catalog| catalog.default_selection.as_ref()))?;
+    let effort = match catalog {
+        Some(catalog) => effective_effort(catalog, effective_choice).map(str::to_owned),
+        None => effective_choice.effort.clone(),
+    };
+    let model_name = catalog
+        .and_then(|catalog| model_name(catalog, effective_choice))
+        .unwrap_or_else(|| effective_choice.model.clone());
+    let effort_name = match (catalog, effort.as_deref()) {
+        (Some(catalog), Some(effort)) => effort_name(catalog, effective_choice, effort),
+        (None, Some(effort)) => Some(effort.to_owned()),
+        (_, None) => None,
+    };
+    Some(EffectiveModelView {
+        provider: effective_choice.provider.clone(),
+        model: effective_choice.model.clone(),
+        model_name,
+        effort_name,
+        effort,
+        is_fallback: session_model.is_some_and(|model| {
+            model.default_is_fallback && model.next.is_none() && model.default_selection.is_some()
+        }),
+        pending: session_model.is_some_and(|model| model.pending.is_some()),
+    })
 }
