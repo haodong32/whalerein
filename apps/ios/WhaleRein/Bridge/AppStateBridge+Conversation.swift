@@ -17,19 +17,8 @@ extension AppStateBridge {
         return conversation?.delivery.defaultChoice ?? available.first ?? .queue
     }
 
-    var canSendDraft: Bool {
-        guard let conv = conversation else { return false }
-        return conv.composer.canSend
-            && !draftText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-            && !isSending
-            && !conv.watch.ended
-            && !conv.watch.reconnecting
-            && hostStatus(for: openHostId, fallbackOnline: true).isOnline
-    }
-
     var isConversationRunning: Bool {
-        if conversation?.queue?.running == true { return true }
-        return conversation?.composer.canInterrupt == true
+        conversation?.running == true
     }
 
     func agentName(forRow row: SessionRow?) -> String? {
@@ -49,44 +38,125 @@ extension AppStateBridge {
         }
     }
 
-    func openConversation(hostId: String, sessionId: String, title: String) async {
+    @discardableResult
+    func startOpeningConversation(hostId: String, sessionId: String, title: String) -> Task<Void, Never> {
+        draftSaveTask?.cancel()
+        draftSaveTask = nil
+        let switchingSession = openHostId != hostId || openSessionId != sessionId
+        flushCurrentDraftIfNeeded(nextHostId: hostId, nextSessionId: sessionId)
+        if switchingSession {
+            draftText = ""
+        }
         openSessionTitle = title
         resetLivePreview()
         expandedBlockIds.removeAll()
         conversationActionError = nil
+        conversationGeneration &+= 1
+        let generation = conversationGeneration
+        let previous = conversationLifecycleTask
+        previous?.cancel()
         let ref = SessionRef(hostId: hostId, sessionId: sessionId)
+        let task = Task { [weak self] in
+            // Let any in-flight close finish before opening the replacement so
+            // a stale CloseConversation can never race ahead of or abort OpenConversation.
+            await previous?.value
+            guard let self, !Task.isCancelled, self.conversationGeneration == generation else { return }
+            do {
+                try await self.dispatch(.openConversation(session: ref))
+                self.refresh(.conversation)
+                self.refresh(.sessionManagement)
+            } catch {
+                self.refresh(.conversation)
+                if self.conversationGeneration == generation {
+                    self.conversationActionError = Self.errorKey(for: error)
+                }
+            }
+            guard !Task.isCancelled, self.conversationGeneration == generation else { return }
+            try? await self.dispatch(.loadDraft(session: ref))
+            self.refresh(.conversation)
+            guard self.conversationGeneration == generation,
+                  self.openHostId == hostId,
+                  self.openSessionId == sessionId
+            else { return }
+            if self.draftText.isEmpty {
+                self.draftText = self.conversation?.draft ?? ""
+            }
+            self.selectedDelivery = self.conversation?.delivery.selected ?? self.conversation?.delivery.defaultChoice
+        }
+        conversationLifecycleTask = task
+        return task
+    }
+
+    func openConversation(hostId: String, sessionId: String, title: String) async {
+        await startOpeningConversation(hostId: hostId, sessionId: sessionId, title: title).value
+    }
+
+    func pauseConversation() {
+        draftSaveTask?.cancel()
+        draftSaveTask = nil
+        resetLivePreview()
+        flushCurrentDraftIfNeeded(nextHostId: nil, nextSessionId: nil)
+        Task { [weak self] in
+            guard let self else { return }
+            try? await self.dispatch(.pauseConversation)
+            self.refresh(.conversation)
+        }
+    }
+
+    func reconnectConversation() async {
+        conversationActionError = nil
         do {
-            try await dispatch(.openConversation(session: ref))
+            try await dispatch(.reconnectConversation)
             refresh(.conversation)
-            try? await dispatch(.loadDraft(session: ref))
-            refresh(.conversation)
-            draftText = conversation?.draft ?? ""
-            selectedDelivery = conversation?.delivery.selected ?? conversation?.delivery.defaultChoice
         } catch {
+            refresh(.conversation)
             conversationActionError = Self.errorKey(for: error)
         }
     }
 
     func closeConversation() {
+        draftSaveTask?.cancel()
+        draftSaveTask = nil
         resetLivePreview()
-        let hostId = openHostId
-        let sessionId = openSessionId
-        let text = draftText
-        if !hostId.isEmpty, !sessionId.isEmpty {
-            let ref = SessionRef(hostId: hostId, sessionId: sessionId)
-            if text.isEmpty {
-                dispatchIgnoringFailure(.clearDraft(session: ref))
-            } else {
-                dispatchIgnoringFailure(.saveDraft(session: ref, text: text))
+        flushCurrentDraftIfNeeded(nextHostId: nil, nextSessionId: nil)
+        draftText = ""
+        conversationGeneration &+= 1
+        let generation = conversationGeneration
+        let previous = conversationLifecycleTask
+        previous?.cancel()
+        conversationLifecycleTask = Task { [weak self] in
+            guard let self, self.conversationGeneration == generation else { return }
+            try? await self.dispatch(.closeConversation)
+            if self.conversationGeneration == generation {
+                self.refresh(.conversation)
             }
         }
-        dispatchIgnoringFailure(.closeConversation)
     }
 
     func saveDraftDebounced() {
         let hostId = openHostId
         let sessionId = openSessionId
         guard !hostId.isEmpty, !sessionId.isEmpty else { return }
+        let text = draftText
+        draftSaveTask?.cancel()
+        draftSaveTask = Task { [weak self] in
+            try? await Task.sleep(for: .milliseconds(300))
+            guard !Task.isCancelled, let self else { return }
+            guard self.openHostId == hostId, self.openSessionId == sessionId else { return }
+            let ref = SessionRef(hostId: hostId, sessionId: sessionId)
+            if text.isEmpty {
+                try? await self.dispatch(.clearDraft(session: ref))
+            } else {
+                try? await self.dispatch(.saveDraft(session: ref, text: text))
+            }
+        }
+    }
+
+    private func flushCurrentDraftIfNeeded(nextHostId: String?, nextSessionId: String?) {
+        let hostId = openHostId
+        let sessionId = openSessionId
+        guard !hostId.isEmpty, !sessionId.isEmpty else { return }
+        if hostId == nextHostId && sessionId == nextSessionId { return }
         let ref = SessionRef(hostId: hostId, sessionId: sessionId)
         let text = draftText
         if text.isEmpty {
@@ -96,28 +166,39 @@ extension AppStateBridge {
         }
     }
 
-    func sendDraft() async {
-        await send(delivery: effectiveDelivery)
-    }
-
     /// Send the current draft with an explicit delivery choice. The choice is
     /// policy input from Core's capability projection, never re-derived here.
     func send(delivery: AppDeliveryChoice) async {
         let text = draftText.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !text.isEmpty, !isSending else { return }
+        let hostId = openHostId
+        let sessionId = openSessionId
+        draftSaveTask?.cancel()
+        draftSaveTask = nil
+        draftText = ""
+        scrollToBottomNonce &+= 1
         isSending = true
         conversationActionError = nil
         defer { isSending = false }
         do {
             try await dispatch(.sendMessage(text: text, delivery: delivery))
-            draftText = ""
+            guard openHostId == hostId, openSessionId == sessionId else { return }
             refresh(.conversation)
         } catch {
+            guard openHostId == hostId, openSessionId == sessionId else { return }
+            refresh(.conversation)
             conversationActionError = Self.errorKey(for: error)
+            let hasLocalBubble = conversation?.timeline.contains(where: { item in
+                item.state == .failed || item.state == .pending
+            }) ?? false
+            if !hasLocalBubble && draftText.isEmpty {
+                draftText = text
+            }
         }
     }
 
     func interruptTurn() async {
+        guard conversation?.composer.interrupting != true else { return }
         conversationActionError = nil
         do {
             try await dispatch(.interrupt)
@@ -150,9 +231,13 @@ extension AppStateBridge {
         }
     }
 
-    func recoverCurrentSend() async {
+    func recoverCurrentSend(operationId: String? = nil) async {
         do {
-            try await dispatch(.recoverSend)
+            if let operationId, !operationId.isEmpty {
+                try await dispatch(.recoverRetainedSend(operationId: operationId, follow: true))
+            } else {
+                try await dispatch(.recoverSend)
+            }
             refresh(.conversation)
         } catch {
             conversationActionError = Self.errorKey(for: error)
@@ -190,6 +275,21 @@ extension AppStateBridge {
             try await dispatch(.answerQuestions(batchId: batchId, answers: answers))
             refresh(.conversation)
         } catch {
+            refresh(.conversation)
+            conversationActionError = Self.errorKey(for: error)
+        }
+    }
+
+    func cancelQuestion(batchId: String) async {
+        guard submittingQuestionBatchId == nil else { return }
+        submittingQuestionBatchId = batchId
+        conversationActionError = nil
+        defer { submittingQuestionBatchId = nil }
+        do {
+            try await dispatch(.cancelQuestion(batchId: batchId))
+            refresh(.conversation)
+        } catch {
+            refresh(.conversation)
             conversationActionError = Self.errorKey(for: error)
         }
     }

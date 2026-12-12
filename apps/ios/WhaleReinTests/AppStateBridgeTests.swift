@@ -92,13 +92,14 @@ final class AppStateBridgeTests: XCTestCase {
         XCTAssertNil(bridge.live.attemptId)
     }
 
-    func testToolOnlyTurnClearsOnCommittedAttemptEnd() throws {
+    func testToolOnlyTurnClearsOnPreviewCleared() throws {
         let bridge = try AppStateBridge.scenario("conversation.running-tools")
         let active = SessionRef(hostId: "host-local", sessionId: "session-running")
 
         bridge.apply(
             .toolDelta(
                 session: active,
+                attemptId: "attempt-tools-only",
                 callId: "call-1",
                 name: "shell",
                 summary: "ls",
@@ -108,16 +109,25 @@ final class AppStateBridgeTests: XCTestCase {
             )
         )
         XCTAssertEqual(bridge.live.tools.count, 1)
+        XCTAssertEqual(bridge.live.attemptId, "attempt-tools-only")
 
-        bridge.apply(
-            .attemptEnded(
-                session: active,
-                attemptId: "attempt-tools-only",
-                outcome: "ATTEMPT_OUTCOME_COMMITTED",
-                committed: true
-            )
-        )
-        XCTAssertTrue(bridge.live.tools.isEmpty, "tool-only turn must clear on committed attemptEnded")
+        bridge.apply(.previewCleared(session: active))
+        XCTAssertTrue(bridge.live.tools.isEmpty, "tool-only turn must clear on Core previewCleared")
+    }
+
+    func testMultiBlockLiveStreamingAndPreviewCleared() throws {
+        let bridge = try AppStateBridge.scenario("conversation.running-tools")
+        let active = SessionRef(hostId: "host-local", sessionId: "session-running")
+
+        bridge.apply(LiveDelta.textDelta(session: active, attemptId: "a1", blockId: "b1", chunk: "First", replace: true, incomplete: false))
+        bridge.apply(LiveDelta.textDelta(session: active, attemptId: "a1", blockId: "b2", chunk: "Second", replace: true, incomplete: false))
+        XCTAssertEqual(bridge.live.text, "First\n\nSecond")
+
+        bridge.apply(LiveDelta.textDelta(session: active, attemptId: "a1", blockId: "b1", chunk: " part", replace: false, incomplete: false))
+        XCTAssertEqual(bridge.live.text, "First part\n\nSecond")
+
+        bridge.apply(LiveDelta.previewCleared(session: active))
+        XCTAssertTrue(bridge.live.isEmpty)
     }
 
     func testResendDoesNotOverwriteUnrelatedComposerDraft() async throws {
@@ -243,5 +253,47 @@ final class AppStateBridgeTests: XCTestCase {
                 XCTAssertEqual(section.agentId, section.id)
             }
         }
+    }
+
+    func testUnavailableErrorCodeMapsToUnavailableNotInternalError() {
+        XCTAssertEqual(AppStateBridge.appErrorCode(.unavailable), .unavailable)
+    }
+
+    func testCloseFollowedImmediatelyByOpenKeepsTargetConversationOpen() async throws {
+        let bridge = try AppStateBridge.scenario("conversation.idle-ready")
+        for _ in 0..<5 {
+            bridge.closeConversation()
+            await bridge.openConversation(
+                hostId: "host-local",
+                sessionId: "session-idle",
+                title: "Idle"
+            )
+            XCTAssertEqual(bridge.openHostId, "host-local")
+            XCTAssertEqual(bridge.openSessionId, "session-idle")
+            XCTAssertNotEqual(bridge.conversation?.status, .idle)
+        }
+    }
+
+    func testSendClearsDraftAndBumpsScrollNonce() async throws {
+        let bridge = try AppStateBridge.scenario("conversation.idle-ready")
+        let initialNonce = bridge.scrollToBottomNonce
+        bridge.draftText = "hello from ios"
+        await bridge.send(delivery: .send)
+        XCTAssertEqual(bridge.draftText, "")
+        XCTAssertEqual(bridge.scrollToBottomNonce, initialNonce + 1)
+        XCTAssertNil(bridge.conversationActionError)
+    }
+
+    func testAuthErrorCodesMapToSecurity() {
+        XCTAssertEqual(AppStateBridge.appErrorCode(.unauthorized), .security)
+        XCTAssertEqual(AppStateBridge.appErrorCode(.authenticationRequired), .security)
+        XCTAssertEqual(AppStateBridge.appErrorCode(.authorizationExpired), .security)
+    }
+
+    func testCloseConversationClearsDraftText() async throws {
+        let bridge = try AppStateBridge.scenario("conversation.idle-ready")
+        bridge.draftText = "unsent draft"
+        bridge.closeConversation()
+        XCTAssertEqual(bridge.draftText, "")
     }
 }

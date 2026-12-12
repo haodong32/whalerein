@@ -111,6 +111,8 @@ impl CapabilityProjection {
         ComposerCapabilities {
             can_send: !choices.is_empty(),
             can_interrupt: self.interrupt && running,
+            interrupting: false,
+            can_reconnect: false,
             can_approve: self.approvals,
             can_answer_questions: self.questions_read && self.questions_answer,
             can_read_queue: self.queue_read,
@@ -216,7 +218,7 @@ pub use model::{
     resolved_effort_name, validate_invitation, validate_pairing_fingerprint,
     PAIRING_DECISION_TIMEOUT_MS, PAIRING_PROMPT_TIMEOUT_MS,
 };
-pub(crate) use model::{catalog_view, is_choice_contained, picker_view};
+pub(crate) use model::{catalog_view, effective_model_view, is_choice_contained, picker_view};
 pub(crate) use session_list::project_session_list;
 
 // ---------------------------------------------------------------------------

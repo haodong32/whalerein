@@ -65,8 +65,9 @@ fn a_store_snapshot_reports_its_revision_and_scope() {
             session: None,
             status: LoadStatus::Idle,
             error: None,
-            availability: ConversationAvailability::Connecting,
+            availability: ConversationAvailability::Live,
             agent_name: None,
+            running: false,
             timeline: Vec::new(),
             preview: LivePreview::default(),
             draft: None,
@@ -123,6 +124,7 @@ fn load_status_and_empty_helpers_agree() {
         }],
         tools: Vec::new(),
         incomplete: false,
+        active_tool_label: None,
     }
     .is_empty());
 }

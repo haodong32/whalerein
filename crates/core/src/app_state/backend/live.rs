@@ -443,7 +443,13 @@ impl CoreBackend for LiveCoreBackend {
         key: &SessionKey,
     ) -> BoxFuture<'_, CoreResult<Option<Vec<ConversationMessage>>>> {
         let key = key.clone();
-        Box::pin(async move { self.core.cached_messages(&key).map(Some) })
+        Box::pin(async move {
+            let messages = self.core.cached_messages(&key)?;
+            if !messages.is_empty() {
+                return Ok(Some(messages));
+            }
+            Ok(Some(self.core.cached_recent_messages(&key)?))
+        })
     }
 
     fn recover_send(
@@ -500,7 +506,10 @@ impl CoreBackend for LiveCoreBackend {
     fn load_cached_message_count(&self, key: &SessionKey) -> BoxFuture<'_, CoreResult<u32>> {
         let key = key.clone();
         Box::pin(async move {
-            let messages = self.core.cached_messages(&key)?;
+            let mut messages = self.core.cached_messages(&key)?;
+            if messages.is_empty() {
+                messages = self.core.cached_recent_messages(&key)?;
+            }
             Ok(u32::try_from(messages.len()).unwrap_or(u32::MAX))
         })
     }
@@ -511,10 +520,21 @@ impl CoreBackend for LiveCoreBackend {
         text: &str,
         delivery: DeliveryMode,
     ) -> BoxFuture<'_, CoreResult<CommandHandle>> {
+        let operation_id = Core::new_command_id();
+        self.send_message_with_operation_id(&operation_id, key, text, delivery)
+    }
+
+    fn send_message_with_operation_id(
+        &self,
+        operation_id: &str,
+        key: &SessionKey,
+        text: &str,
+        delivery: DeliveryMode,
+    ) -> BoxFuture<'_, CoreResult<CommandHandle>> {
+        let operation_id = operation_id.to_owned();
         let key = key.clone();
         let text = text.to_owned();
         Box::pin(async move {
-            let operation_id = Core::new_command_id();
             let operation = self
                 .core
                 .submit_message_operation(&operation_id, &key, &text, delivery)
@@ -592,6 +612,53 @@ impl CoreBackend for LiveCoreBackend {
         let key = key.clone();
         let batch = batch.clone();
         Box::pin(async move { self.core.answer_question(&key, &batch, answers).await })
+    }
+
+    fn cancel_question(
+        &self,
+        key: &SessionKey,
+        batch: &QuestionBatchInfo,
+    ) -> BoxFuture<'_, CoreResult<CommandHandle>> {
+        let key = key.clone();
+        let batch = batch.clone();
+        Box::pin(async move { self.core.cancel_question(&key, &batch).await })
+    }
+
+    fn refresh_questions(
+        &self,
+        key: &SessionKey,
+    ) -> BoxFuture<'_, CoreResult<crate::api::QuestionView>> {
+        let key = key.clone();
+        Box::pin(async move {
+            let mut batches = Vec::new();
+            let mut cursor = String::new();
+            let stamp;
+            loop {
+                let page = self.core.read_questions(&key, &cursor).await?;
+                batches.extend(page.batches);
+                if page.complete || page.next_cursor.is_empty() {
+                    stamp = page.stamp;
+                    break;
+                }
+                cursor = page.next_cursor;
+            }
+            Ok(match stamp {
+                Some(stamp) => crate::api::QuestionView::current(stamp, batches),
+                None => crate::api::QuestionView::loading(),
+            })
+        })
+    }
+
+    fn refresh_approvals(
+        &self,
+        key: &SessionKey,
+    ) -> BoxFuture<'_, CoreResult<Vec<crate::api::ApprovalInfo>>> {
+        let key = key.clone();
+        Box::pin(async move {
+            self.core
+                .list_approvals(&key.host_id, &key.session_id)
+                .await
+        })
     }
 
     fn observe(

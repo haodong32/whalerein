@@ -1658,6 +1658,7 @@ fn event_matches(event: &SourceEvent, session: &NativeSessionId) -> bool {
         // Resolved events only carry the native reference; the Host maps it
         // back. Deliver them to every watcher rather than dropping the signal.
         SourceEvent::ApprovalResolved { .. } | SourceEvent::QuestionResolved { .. } => true,
+        SourceEvent::QuestionsChanged { session: event } => event == session,
         SourceEvent::QueueChanged { session: event, .. } => event == session,
         SourceEvent::Gap { scope, .. } => scope.as_str() == session.0 || scope == "codex",
     }

@@ -14,42 +14,66 @@ struct ComposerView: View {
     @State private var showsOptions = false
     @State private var feedback = 0
 
-    private var conversation: ConversationSnapshot? { bridge.conversation }
-    private var running: Bool { bridge.isConversationRunning }
+    private var conversation: ConversationSnapshot? {
+        guard let current = bridge.conversation,
+              current.session?.hostId == hostId,
+              current.session?.sessionId == sessionId
+        else { return nil }
+        return current
+    }
+    private var running: Bool {
+        conversation?.running == true
+    }
     private var hasText: Bool {
         !bridge.draftText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
     }
     private var isOffline: Bool {
-        guard let availability = conversation?.availability else { return true }
+        guard let availability = conversation?.availability else { return false }
         return availability != .live
     }
-    private var showsOfflinePlaceholder: Bool {
-        guard let availability = conversation?.availability else { return false }
-        switch availability {
-        case .hostOffline, .agentOffline, .unavailable:
-            return true
-        case .live, .connecting:
-            return false
-        }
+    private var showsOfflinePlaceholder: Bool { isOffline }
+    private var isOnlineSynced: Bool {
+        conversation?.status == .ready
+            && conversation?.history.cached == false
+            && conversation?.availability == .live
     }
     private var runningDelivery: AppDeliveryChoice {
         let choices = conversation?.delivery.choices ?? [.queue]
         if choices.contains(defaultRunningDelivery) { return defaultRunningDelivery }
         return conversation?.delivery.defaultChoice ?? choices.first ?? .queue
     }
+    private var idleDelivery: AppDeliveryChoice {
+        let choices = conversation?.delivery.choices ?? [.send]
+        if choices.contains(.send) { return .send }
+        return conversation?.delivery.defaultChoice ?? choices.first ?? .queue
+    }
     private var canAct: Bool {
-        if running { return !isOffline && hasText }
-        return conversation?.composer.canSend == true && !isOffline && hasText
+        guard !bridge.isSending, !isOffline, hasText else { return false }
+        return conversation?.composer.canSend == true
+    }
+    private var canStop: Bool {
+        running && conversation?.composer.canInterrupt == true && !isOffline
     }
 
     var body: some View {
         VStack(spacing: 6) {
             if let errorKey = bridge.conversationActionError {
-                Label(errorKey.key, systemImage: "exclamationmark.triangle")
-                    .font(.caption)
-                    .foregroundStyle(.red)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .accessibilityIdentifier("composer.error")
+                HStack(spacing: 6) {
+                    Label(errorKey.key, systemImage: "exclamationmark.triangle")
+                        .font(.caption)
+                        .foregroundStyle(.red)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                    Button {
+                        bridge.conversationActionError = nil
+                    } label: {
+                        Image(systemName: "xmark")
+                            .font(.caption2.weight(.semibold))
+                            .foregroundStyle(.secondary)
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel(L10n.commonClose.key)
+                }
+                .accessibilityIdentifier("composer.error")
             }
             PendingInputSlotView(bridge: bridge)
             if !(conversation?.queue?.items.isEmpty ?? true) {
@@ -61,8 +85,9 @@ struct ComposerView: View {
         .sheet(isPresented: $showsOptions) {
             ComposerOptionsView(bridge: bridge, hostId: hostId, sessionId: sessionId)
         }
-        .task(id: "\(hostId)/\(sessionId)") {
-            await bridge.loadSessionModel(hostId: hostId, sessionId: sessionId)
+        .task(id: "\(hostId)/\(sessionId)/\(isOnlineSynced)") {
+            guard isOnlineSynced else { return }
+            await bridge.loadSessionModel(hostId: hostId, sessionId: sessionId, includeCatalog: false)
         }
         .padding(.horizontal, 16)
         .padding(.top, 6)
@@ -102,42 +127,47 @@ struct ComposerView: View {
 
     @ViewBuilder
     private var actionButton: some View {
-        if running && !hasText {
-            Button {
-                feedback += 1
-                Task { await bridge.interruptTurn() }
-            } label: {
-                Image(systemName: "stop.fill")
-                    .font(.system(size: 13, weight: .bold))
-                    .foregroundStyle(.white)
-                    .frame(width: 34, height: 34)
-                    .background(Color.red, in: Circle())
-                    .contentShape(Circle())
+        HStack(spacing: 6) {
+            if canStop {
+                Button {
+                    feedback += 1
+                    Task { await bridge.interruptTurn() }
+                } label: {
+                    Image(systemName: "stop.fill")
+                        .font(.system(size: 13, weight: .bold))
+                        .foregroundStyle(.white)
+                        .frame(width: 34, height: 34)
+                        .background(Color.red, in: Circle())
+                        .contentShape(Circle())
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel(L10n.conversationStop.key)
+                .accessibilityIdentifier("composer.stop")
             }
-            .buttonStyle(.plain)
-            .accessibilityLabel(L10n.conversationStop.key)
-            .accessibilityIdentifier("composer.stop")
-        } else {
-            Button {
-                feedback += 1
-                Task { await bridge.send(delivery: running ? runningDelivery : .send) }
-            } label: {
-                Image(systemName: buttonSymbol)
-                    .font(.system(size: 15, weight: .semibold))
-                    .foregroundStyle(canAct ? .white : Color(.tertiaryLabel))
-                    .frame(width: 34, height: 34)
-                    .background(buttonBackground, in: Circle())
-                    .contentShape(Circle())
-            }
-            .buttonStyle(.plain)
-            .disabled(!canAct)
-            .accessibilityLabel(buttonLabel.key)
-            .accessibilityIdentifier("composer.send")
-            .contextMenu {
-                if running && hasText {
-                    let alternate: AppDeliveryChoice = runningDelivery == .steer ? .queue : .steer
-                    Button(alternate == .steer ? L10n.conversationSteerNow.key : L10n.conversationAddQueue.key) {
-                        Task { await bridge.send(delivery: alternate) }
+            if !canStop || hasText {
+                Button {
+                    feedback += 1
+                    Task { await bridge.send(delivery: running ? runningDelivery : idleDelivery) }
+                } label: {
+                    Image(systemName: buttonSymbol)
+                        .font(.system(size: 15, weight: .semibold))
+                        .foregroundStyle(canAct ? .white : Color(.tertiaryLabel))
+                        .frame(width: 34, height: 34)
+                        .background(buttonBackground, in: Circle())
+                        .contentShape(Circle())
+                }
+                .buttonStyle(.plain)
+                .disabled(!canAct)
+                .accessibilityLabel(buttonLabel.key)
+                .accessibilityIdentifier("composer.send")
+                .contextMenu {
+                    if running && hasText && canAct {
+                        let alternate: AppDeliveryChoice = runningDelivery == .steer ? .queue : .steer
+                        if conversation?.delivery.choices.contains(alternate) == true {
+                            Button(alternate == .steer ? L10n.conversationSteerNow.key : L10n.conversationAddQueue.key) {
+                                Task { await bridge.send(delivery: alternate) }
+                            }
+                        }
                     }
                 }
             }

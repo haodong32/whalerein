@@ -60,18 +60,19 @@ impl AppController {
     }
 
     pub(super) async fn load_sessions(&self, host_id: &str) -> AppResult<()> {
-        self.shared
-            .update(|state| state.session_list.begin_load(host_id));
+        let generation = self
+            .shared
+            .mutate_mut(|state| state.session_list.begin_load(host_id));
         match self.shared.backend.load_sessions(host_id).await {
             Ok(list) => {
                 self.shared
-                    .update(|state| state.session_list.apply(host_id, &list));
+                    .update(|state| state.session_list.apply(generation, host_id, &list));
                 Ok(())
             }
             Err(error) => {
                 let error = AppError::from(error);
                 self.shared
-                    .update(|state| state.session_list.fail(error.clone()));
+                    .update(|state| state.session_list.fail(generation, error.clone()));
                 Err(error)
             }
         }
@@ -163,6 +164,23 @@ impl AppController {
         // Watch establishes the live cursor; history loads a lightweight first
         // page (30 messages) via one budgeted channel and always settles to
         // HistorySnapshot or HistoryUnavailable.
+        self.start_observation(generation, session).await
+    }
+
+    pub(super) async fn reconnect_conversation(&self) -> AppResult<()> {
+        self.shared.stop_observation();
+        self.cancel_wait();
+        let Some((session, generation)) = self
+            .shared
+            .mutate_mut(|state| state.conversation.begin_reconnect())
+        else {
+            return Err(AppError::new(ErrorCode::NotOpen));
+        };
+        self.start_observation(generation, &session).await
+    }
+
+    async fn start_observation(&self, generation: u64, session: &SessionRef) -> AppResult<()> {
+        let key = session.key();
         let packet_bytes = whalerein_proto::default_transport_profile_values().packet_bytes;
         let interests = ObservationInterests::paged_conversation(30, packet_bytes);
         match self.shared.backend.observe(&key, interests).await {
@@ -434,7 +452,7 @@ impl AppController {
                 return None;
             }
             if let Some(receipt) = result.receipt.as_ref() {
-                state.conversation.apply_command_receipt(receipt);
+                state.conversation.apply_recovered_receipt(receipt);
             }
             if let Some(message) = result.message.as_ref() {
                 state.conversation.apply_recovered_reply(message);
@@ -483,25 +501,40 @@ impl AppController {
         let (capabilities, running) = self.capabilities();
         let delivery = resolve_delivery(delivery, capabilities.as_ref(), running)?;
         let now = self.shared.clock.now_unix_ms();
+        let operation_id = crate::api::Core::new_command_id();
         let client_id = self.shared.mutate_mut(|state| {
             state.conversation.set_delivery(delivery);
-            state.conversation.begin_send(text, now, delivery)
+            state.conversation.clear_draft();
+            let client_id = state.conversation.begin_send(text, now, delivery);
+            state
+                .conversation
+                .set_send_operation_id(&client_id, operation_id.clone());
+            client_id
         });
+        let _ = self.shared.backend.clear_draft(&session.key()).await;
         match self
             .shared
             .backend
-            .send_message(&session.key(), text, delivery.core_mode())
+            .send_message_with_operation_id(
+                &operation_id,
+                &session.key(),
+                text,
+                delivery.core_mode(),
+            )
             .await
         {
             Ok(handle) => {
-                let (status, snapshots) = self.shared.mutate(|state| {
+                let (result, snapshots) = self.shared.mutate(|state| {
                     if !state.conversation.is_current(generation, &session) {
                         return None;
                     }
-                    state.conversation.apply_send_receipt(&client_id, &handle);
-                    Some(state.conversation.command_status())
+                    let should_interrupt =
+                        state.conversation.apply_send_receipt(&client_id, &handle);
+                    Some((state.conversation.command_status(), should_interrupt))
                 });
-                if let Some(status) = status {
+                let mut should_interrupt = false;
+                if let Some((status, deferred_interrupt)) = result {
+                    should_interrupt = deferred_interrupt;
                     self.shared.publish(
                         snapshots,
                         vec![LiveDelta::CommandSettled {
@@ -511,6 +544,15 @@ impl AppController {
                             message_id: handle.message_id.clone(),
                         }],
                     );
+                }
+                if should_interrupt {
+                    let _ = self.interrupt().await;
+                } else if delivery == AppDeliveryChoice::Queue
+                    && capabilities
+                        .as_ref()
+                        .is_none_or(|caps| caps.pending_queue_read)
+                {
+                    let _ = self.refresh_queue().await;
                 }
                 Ok(())
             }
@@ -570,11 +612,35 @@ impl AppController {
 
     pub(super) async fn interrupt(&self) -> AppResult<()> {
         let (session, generation) = self.session_scope()?;
-        self.shared
-            .update_conversation(generation, &session, |conv| conv.begin_interrupt());
+        let dispatch_now = self.shared.mutate_mut(|state| {
+            if !state.conversation.is_current(generation, &session) {
+                return false;
+            }
+            state.conversation.request_interrupt()
+        });
+        if !dispatch_now {
+            return Ok(());
+        }
         match self.shared.backend.interrupt(&session.key()).await {
             Ok(handle) => {
-                self.apply_command_for(generation, &session, &handle);
+                let (status, snapshots) = self.shared.mutate(|state| {
+                    if !state.conversation.is_current(generation, &session) {
+                        return None;
+                    }
+                    state.conversation.finish_interrupt(&handle);
+                    Some(state.conversation.command_status())
+                });
+                if let Some(status) = status {
+                    self.shared.publish(
+                        snapshots,
+                        vec![LiveDelta::CommandSettled {
+                            session,
+                            status,
+                            command_id: Some(handle.command_id.clone()),
+                            message_id: handle.message_id.clone(),
+                        }],
+                    );
+                }
                 Ok(())
             }
             Err(error) => {
@@ -730,7 +796,23 @@ impl AppController {
                 }
                 Ok(())
             }
-            Err(error) => Err(AppError::from(error)),
+            Err(error) => {
+                let error = AppError::from(error);
+                if matches!(
+                    error.code,
+                    ErrorCode::Conflict | ErrorCode::ApprovalDigestMismatch
+                ) {
+                    if let Ok(approvals) =
+                        self.shared.backend.refresh_approvals(&session.key()).await
+                    {
+                        self.shared
+                            .update_conversation(generation, &session, |conv| {
+                                conv.replace_approvals(approvals);
+                            });
+                    }
+                }
+                Err(error)
+            }
         }
     }
 
@@ -759,20 +841,78 @@ impl AppController {
                 custom: answer.custom,
             })
             .collect();
-        match self
+        let result = self
             .shared
             .backend
             .answer_questions(&session.key(), &batch, answers)
+            .await;
+        self.finish_question_mutation(generation, session, batch_id, result)
             .await
-        {
+    }
+
+    pub(super) async fn cancel_question(&self, batch_id: &str) -> AppResult<()> {
+        let (session, generation) = self.session_scope()?;
+        let batch = {
+            let state = self.shared.state.lock().expect("app state");
+            state.conversation.question_batch(batch_id)
+        };
+        let batch = batch.ok_or_else(|| AppError::new(ErrorCode::NotFound))?;
+        if batch.phase_value() != Some(crate::api::QuestionPhase::Open) {
+            return Err(AppError::new(ErrorCode::Unsupported));
+        }
+        let result = self
+            .shared
+            .backend
+            .cancel_question(&session.key(), &batch)
+            .await;
+        self.finish_question_mutation(generation, session, batch_id, result)
+            .await
+    }
+
+    async fn finish_question_mutation(
+        &self,
+        generation: u64,
+        session: SessionRef,
+        batch_id: &str,
+        result: Result<crate::api::CommandHandle, crate::CoreError>,
+    ) -> AppResult<()> {
+        match result {
             Ok(handle) => {
-                self.apply_command_for(generation, &session, &handle);
+                let (status, snapshots) = self.shared.mutate(|state| {
+                    if !state.conversation.is_current(generation, &session) {
+                        return None;
+                    }
+                    state.conversation.remove_question(batch_id);
+                    state.conversation.apply_command_receipt(&handle);
+                    Some(state.conversation.command_status())
+                });
+                if let Some(status) = status {
+                    self.shared.publish(
+                        snapshots,
+                        vec![LiveDelta::CommandSettled {
+                            session,
+                            status,
+                            command_id: Some(handle.command_id.clone()),
+                            message_id: None,
+                        }],
+                    );
+                }
                 Ok(())
             }
             Err(error) => {
                 let error = AppError::from(error);
                 self.shared
                     .update_conversation(generation, &session, |conv| conv.fail_command(&error));
+                if error.code == ErrorCode::Conflict {
+                    if let Ok(questions) =
+                        self.shared.backend.refresh_questions(&session.key()).await
+                    {
+                        self.shared
+                            .update_conversation(generation, &session, |conv| {
+                                conv.replace_questions(questions);
+                            });
+                    }
+                }
                 Err(error)
             }
         }

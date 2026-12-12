@@ -1,4 +1,5 @@
-// Scrollable conversation transcript with automatic scroll-to-latest behavior.
+// Scrollable conversation transcript backed by a native UIKit UICollectionView
+// with a floating Jump-to-Bottom control.
 
 import SwiftUI
 import WhaleReinMobile
@@ -9,59 +10,50 @@ struct ConversationTranscriptView: View {
     let hostId: String
     let sessionId: String
 
-    private var conversation: ConversationSnapshot? { bridge.conversation }
-    private var bottomAnchorId: String { "conversation.bottom" }
     @State private var isNearBottom = true
+    @State private var hasUnreadBelow = false
+    @State private var jumpNonce = 0
 
     var body: some View {
-        ScrollViewReader { proxy in
-            ScrollView {
-                ConversationRowsView(
-                    bridge: bridge,
-                    reasoningVisible: reasoningVisible,
-                    hostId: hostId,
-                    sessionId: sessionId
-                )
-                Color.clear
-                    .frame(height: 1)
-                    .id(bottomAnchorId)
-            }
-            .scrollDismissesKeyboard(.interactively)
-            .onScrollGeometryChange(for: Bool.self) { geometry in
-                geometry.contentOffset.y + geometry.containerSize.height
-                    >= geometry.contentSize.height - 120
-            } action: { _, nearBottom in
-                isNearBottom = nearBottom
-            }
-            .onChange(of: conversation?.timeline.count ?? 0) { _, _ in
-                guard isNearBottom else { return }
-                withAnimation(.easeOut(duration: 0.2)) {
-                    proxy.scrollTo(bottomAnchorId, anchor: .bottom)
-                }
-            }
-            .overlay(alignment: .bottomTrailing) {
-                if !isNearBottom {
-                    Button {
-                        withAnimation(.snappy) {
-                            proxy.scrollTo(bottomAnchorId, anchor: .bottom)
+        TranscriptCollectionView(
+            bridge: bridge,
+            reasoningVisible: reasoningVisible,
+            hostId: hostId,
+            sessionId: sessionId,
+            scrollToBottomTrigger: bridge.scrollToBottomNonce + jumpNonce,
+            isNearBottom: $isNearBottom,
+            hasUnreadBelow: $hasUnreadBelow
+        )
+        .overlay(alignment: .bottomTrailing) {
+            if !isNearBottom {
+                Button {
+                    jumpNonce &+= 1
+                    isNearBottom = true
+                    hasUnreadBelow = false
+                } label: {
+                    Image(systemName: "arrow.down")
+                        .font(.subheadline.weight(.semibold))
+                        .foregroundStyle(.primary)
+                        .frame(width: 40, height: 40)
+                        .liquidGlass(in: Circle())
+                        .overlay(alignment: .topTrailing) {
+                            if hasUnreadBelow {
+                                Circle()
+                                    .fill(Color.accentColor)
+                                    .frame(width: 9, height: 9)
+                                    .offset(x: -1, y: 1)
+                            }
                         }
-                        isNearBottom = true
-                    } label: {
-                        Image(systemName: "arrow.down")
-                            .font(.subheadline.weight(.semibold))
-                            .foregroundStyle(.primary)
-                            .frame(width: 40, height: 40)
-                            .liquidGlass(in: Circle())
-                            .contentShape(Circle())
-                    }
-                    .buttonStyle(.plain)
-                    .padding(.trailing, 16)
-                    .padding(.bottom, 12)
-                    .transition(.scale.combined(with: .opacity))
-                    .accessibilityLabel(Text(L10n.conversationScrollToBottom.key))
-                    .accessibilityIdentifier("conversation.jumpToBottom")
+                        .contentShape(Circle())
                 }
+                .buttonStyle(.plain)
+                .padding(.trailing, 16)
+                .padding(.bottom, 12)
+                .transition(.scale.combined(with: .opacity))
+                .accessibilityLabel(Text(L10n.conversationScrollToBottom.key))
+                .accessibilityIdentifier("conversation.jumpToBottom")
             }
         }
+        .animation(.snappy(duration: 0.2), value: isNearBottom)
     }
 }

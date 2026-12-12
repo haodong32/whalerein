@@ -10,6 +10,7 @@ struct MessageRowView: View {
     let hostId: String
     let sessionId: String
     @State private var showsFailure = false
+    @State private var showsSelectText = false
 
     var body: some View {
         VStack(alignment: item.role == .user ? .trailing : .leading, spacing: 5) {
@@ -27,9 +28,35 @@ struct MessageRowView: View {
         }
         .frame(maxWidth: .infinity, alignment: item.role == .user ? .trailing : .leading)
         .contextMenu {
-            Button(L10n.conversationMessageCopy.key) {
-                PlatformPasteboard.setString(fullText)
+            if !fullText.isEmpty {
+                Button(L10n.conversationMessageCopy.key) {
+                    PlatformPasteboard.setString(fullText)
+                }
+                Button {
+                    showsSelectText = true
+                } label: {
+                    Label("选择文本", systemImage: "text.cursor")
+                }
             }
+        }
+        .sheet(isPresented: $showsSelectText) {
+            NavigationStack {
+                ScrollView {
+                    Text(verbatim: fullText)
+                        .font(.body)
+                        .textSelection(.enabled)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .padding()
+                }
+                .navigationTitle("选择文本")
+                .navigationBarTitleDisplayMode(.inline)
+                .toolbar {
+                    ToolbarItem(placement: .confirmationAction) {
+                        Button(L10n.commonDone.key) { showsSelectText = false }
+                    }
+                }
+            }
+            .presentationDetents([.medium, .large])
         }
         .confirmationDialog(
             item.state == .failed ? L10n.conversationMessageResend.string : L10n.conversationMessageCheck.string,
@@ -38,7 +65,7 @@ struct MessageRowView: View {
         ) {
             if isUncertain {
                 Button(L10n.conversationMessageCheck.key) {
-                    Task { await bridge.recoverCurrentSend() }
+                    Task { await bridge.recoverCurrentSend(operationId: item.operationId) }
                 }
                 Button(L10n.conversationMessageResendAnyway.key) {
                     Task { await bridge.resend(text: fullText) }
@@ -61,22 +88,35 @@ struct MessageRowView: View {
         .accessibilityIdentifier("message.\(item.itemId)")
     }
 
+    private var userAttachments: [TimelineBlock] {
+        contentBlocks.filter { if case .attachment = $0.payload { return true }; return false }
+    }
+
     private var userRow: some View {
-        HStack(alignment: .bottom, spacing: 6) {
-            Spacer(minLength: 44)
-            if isUncertain {
-                statusButton(symbol: "questionmark.circle.fill", color: .orange)
-            } else if item.state == .failed {
-                statusButton(symbol: "exclamationmark.circle.fill", color: .red)
+        VStack(alignment: .trailing, spacing: 6) {
+            if !fullText.isEmpty || isUncertain || item.state == .failed {
+                HStack(alignment: .bottom, spacing: 6) {
+                    Spacer(minLength: 44)
+                    if isUncertain {
+                        statusButton(symbol: "questionmark.circle.fill", color: .orange)
+                    } else if item.state == .failed {
+                        statusButton(symbol: "exclamationmark.circle.fill", color: .red)
+                    }
+                    if !fullText.isEmpty {
+                        Text(verbatim: fullText)
+                            .font(.body)
+                            .foregroundStyle(.white)
+                            .textSelection(.enabled)
+                            .padding(.horizontal, 15)
+                            .padding(.vertical, 10)
+                            .background(Color.accentColor, in: RoundedRectangle(cornerRadius: 20, style: .continuous))
+                            .opacity(item.state == .pending && !isUncertain ? 0.65 : 1)
+                    }
+                }
             }
-            Text(verbatim: fullText)
-                .font(.body)
-                .foregroundStyle(.white)
-                .textSelection(.enabled)
-                .padding(.horizontal, 15)
-                .padding(.vertical, 10)
-                .background(Color.accentColor, in: RoundedRectangle(cornerRadius: 20, style: .continuous))
-                .opacity(item.state == .pending && !isUncertain ? 0.65 : 1)
+            ForEach(userAttachments) { block in
+                blockView(block)
+            }
         }
     }
 
@@ -95,7 +135,7 @@ struct MessageRowView: View {
     }
 
     private var isUncertain: Bool {
-        item.state == .pending && bridge.conversation?.command.status == .uncertain
+        item.state == .uncertain
     }
 
     private var fullText: String {
@@ -126,7 +166,7 @@ struct MessageRowView: View {
     private var assistantBody: some View {
         VStack(alignment: .leading, spacing: 8) {
             if reasoningVisible && !workBlocks.isEmpty {
-                WorkDisclosure(blocks: workBlocks)
+                WorkDisclosure(itemId: item.itemId, bridge: bridge, blocks: workBlocks)
             }
             ForEach(contentBlocks) { block in
                 blockView(block)
@@ -165,15 +205,27 @@ struct MessageRowView: View {
 }
 
 private struct WorkDisclosure: View {
+    let itemId: String
+    let bridge: AppStateBridge
     let blocks: [TimelineBlock]
-    @State private var expanded = false
+
+    private var isExpanded: Binding<Bool> {
+        Binding(
+            get: { bridge.expandedBlockIds.contains(itemId) },
+            set: { newValue in
+                if bridge.expandedBlockIds.contains(itemId) != newValue {
+                    bridge.toggleBlockExpansion(itemId)
+                }
+            }
+        )
+    }
 
     private var toolCount: Int {
         blocks.filter { if case .tool = $0.payload { return true }; return false }.count
     }
 
     var body: some View {
-        DisclosureGroup(isExpanded: $expanded) {
+        DisclosureGroup(isExpanded: isExpanded) {
             VStack(alignment: .leading, spacing: 8) {
                 ForEach(blocks) { block in
                     switch block.payload {
@@ -191,7 +243,9 @@ private struct WorkDisclosure: View {
             }
             .padding(.top, 6)
         } label: {
-            Text(verbatim: String(format: L10n.conversationWorkingSummary.string, Int64(toolCount)))
+            Text(verbatim: toolCount > 0
+                ? String(format: L10n.conversationWorkingSummary.string, Int64(toolCount))
+                : L10n.conversationWorkingThought.string)
                 .font(.caption)
                 .foregroundStyle(.secondary)
         }
@@ -205,10 +259,27 @@ struct ToolLine: View {
     let summary: String?
     let state: ToolRunState
 
+    private var iconName: String {
+        switch state {
+        case .succeeded: "checkmark.circle.fill"
+        case .failed: "xmark.circle.fill"
+        case .interrupted, .abandoned: "stop.circle"
+        case .preparing, .running, .unknown: "circle.dotted"
+        }
+    }
+
+    private var iconColor: Color {
+        switch state {
+        case .succeeded: .green
+        case .failed: .red
+        case .interrupted, .abandoned, .preparing, .running, .unknown: .secondary
+        }
+    }
+
     var body: some View {
         HStack(alignment: .top, spacing: 8) {
-            Image(systemName: state == .succeeded ? "checkmark.circle.fill" : "circle.dotted")
-                .foregroundStyle(state == .failed ? Color.red : state == .succeeded ? Color.green : Color.secondary)
+            Image(systemName: iconName)
+                .foregroundStyle(iconColor)
             VStack(alignment: .leading, spacing: 1) {
                 Text(verbatim: name.isEmpty ? callId : name)
                     .font(.caption.weight(.medium))

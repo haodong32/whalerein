@@ -9,6 +9,7 @@ use crate::app_state::snapshot::{LoadStatus, SessionListSnapshot, SessionRow};
 #[derive(Default)]
 pub(crate) struct SessionListStore {
     revision: u64,
+    load_generation: u64,
     host_id: String,
     status: LoadStatus,
     error: Option<AppError>,
@@ -46,7 +47,8 @@ impl SessionListStore {
         }
     }
 
-    pub(crate) fn begin_load(&mut self, host_id: &str) {
+    pub(crate) fn begin_load(&mut self, host_id: &str) -> u64 {
+        self.load_generation = self.load_generation.wrapping_add(1);
         if self.host_id != host_id {
             self.rows.clear();
             self.error = None;
@@ -57,9 +59,13 @@ impl SessionListStore {
         self.status = LoadStatus::Loading;
         self.error = None;
         self.bump();
+        self.load_generation
     }
 
-    pub(crate) fn apply(&mut self, host_id: &str, list: &SessionList) {
+    pub(crate) fn apply(&mut self, generation: u64, host_id: &str, list: &SessionList) {
+        if generation != self.load_generation {
+            return;
+        }
         if self.host_id != host_id {
             self.host_id = host_id.to_owned();
         }
@@ -75,7 +81,10 @@ impl SessionListStore {
         self.bump();
     }
 
-    pub(crate) fn fail(&mut self, error: AppError) {
+    pub(crate) fn fail(&mut self, generation: u64, error: AppError) {
+        if generation != self.load_generation {
+            return;
+        }
         self.status = LoadStatus::Failed;
         self.error = Some(error);
         self.bump();
@@ -132,9 +141,10 @@ mod tests {
     #[test]
     fn load_applies_rows_and_grouping() {
         let mut store = SessionListStore::default();
-        store.begin_load("host");
+        let gen = store.begin_load("host");
         assert_eq!(store.snapshot().status, LoadStatus::Loading);
         store.apply(
+            gen,
             "host",
             &list(
                 vec![
@@ -155,9 +165,15 @@ mod tests {
     #[test]
     fn cached_lists_are_marked_and_failures_keep_rows() {
         let mut store = SessionListStore::default();
-        store.apply("host", &list(vec![summary("a", "/w", 1, false)], "cache"));
+        let gen = store.begin_load("host");
+        store.apply(
+            gen,
+            "host",
+            &list(vec![summary("a", "/w", 1, false)], "cache"),
+        );
         assert!(store.snapshot().showing_cached);
-        store.fail(AppError::from_code("host_offline"));
+        let fail_gen = store.begin_load("host");
+        store.fail(fail_gen, AppError::from_code("host_offline"));
         let snapshot = store.snapshot();
         assert_eq!(snapshot.status, LoadStatus::Failed);
         assert_eq!(snapshot.rows.len(), 1);
@@ -165,23 +181,50 @@ mod tests {
     }
 
     #[test]
-    fn a_new_host_drops_the_previous_rows() {
+    fn a_new_host_drops_the_previous_rows_and_ignores_stale_results() {
         let mut store = SessionListStore::default();
+        let gen_a = store.begin_load("host-a");
         store.apply(
+            gen_a,
             "host-a",
             &list(vec![summary("a", "/w", 1, false)], "remote"),
         );
-        store.begin_load("host-b");
+        let gen_b = store.begin_load("host-b");
         let snapshot = store.snapshot();
         assert_eq!(snapshot.host_id, "host-b");
         assert!(snapshot.rows.is_empty());
         assert_eq!(snapshot.status, LoadStatus::Loading);
+
+        // A late result or failure from host-a must not overwrite host-b.
+        store.apply(
+            gen_a,
+            "host-a",
+            &list(vec![summary("stale", "/w", 2, false)], "remote"),
+        );
+        store.fail(gen_a, AppError::from_code("host_offline"));
+        assert_eq!(store.snapshot().host_id, "host-b");
+        assert!(store.snapshot().rows.is_empty());
+        assert_eq!(store.snapshot().status, LoadStatus::Loading);
+
+        store.apply(
+            gen_b,
+            "host-b",
+            &list(vec![summary("b", "/w", 3, false)], "remote"),
+        );
+        assert_eq!(store.snapshot().host_id, "host-b");
+        assert_eq!(store.snapshot().rows.len(), 1);
+        assert_eq!(store.snapshot().rows[0].session_id, "b");
     }
 
     #[test]
     fn query_and_archive_toggles_bump_only_once() {
         let mut store = SessionListStore::default();
-        store.apply("host", &list(vec![summary("a", "/w", 1, true)], "remote"));
+        let gen = store.begin_load("host");
+        store.apply(
+            gen,
+            "host",
+            &list(vec![summary("a", "/w", 1, true)], "remote"),
+        );
         let revision = store.revision();
         store.set_query("a");
         store.set_query("a");

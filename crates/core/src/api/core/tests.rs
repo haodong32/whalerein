@@ -1365,3 +1365,60 @@ async fn a_paired_host_observation_returns_the_live_snapshot_without_a_probe_err
         Some(crate::runtime::ConnectionState::Connected)
     );
 }
+
+#[tokio::test]
+async fn warm_mqtt_queries_reuse_cached_channel_without_reentering_handshake() {
+    use crate::api::{DiagnosticEvent, DiagnosticSink};
+    use crate::diagnostics::journal::{DiagnosticKind, Diagnostics};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    struct HandshakeCounter(AtomicUsize);
+    impl DiagnosticSink for HandshakeCounter {
+        fn on_event(&self, event: &DiagnosticEvent) {
+            if matches!(
+                event.kind,
+                DiagnosticKind::OperationStage {
+                    stage: "handshake",
+                    outcome: "started",
+                    ..
+                }
+            ) {
+                self.0.fetch_add(1, Ordering::SeqCst);
+            }
+        }
+    }
+
+    let access = FakeAccess::start().await;
+    let dir = tempfile::tempdir().unwrap();
+    let counter = Arc::new(HandshakeCounter(AtomicUsize::new(0)));
+    let (mut core, _) = core(dir.path());
+    core.diagnostics = Arc::new(Diagnostics::new(Some(counter.clone())));
+    core.pair(&access.pairing_uri(), |_| PairingDecision::approve())
+        .await
+        .unwrap();
+    core.use_mqtt_queries();
+
+    // First query establishes the shared MQTT transport and Noise channel.
+    assert_eq!(
+        core.list_sessions("host-1").await.unwrap().sessions.len(),
+        1
+    );
+    let after_first = counter.0.load(Ordering::SeqCst);
+    assert!(after_first >= 1, "expected initial handshake");
+
+    // Subsequent queries on the warm channel must reuse it directly with zero
+    // additional handshake stages.
+    assert_eq!(
+        core.list_sessions("host-1").await.unwrap().sessions.len(),
+        1
+    );
+    assert_eq!(
+        core.list_sessions("host-1").await.unwrap().sessions.len(),
+        1
+    );
+    assert_eq!(
+        counter.0.load(Ordering::SeqCst),
+        after_first,
+        "warm queries must not re-enter ensure_channel handshake path"
+    );
+}

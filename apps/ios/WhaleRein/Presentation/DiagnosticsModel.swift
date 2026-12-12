@@ -83,7 +83,7 @@ final class DiagnosticsModel {
     /// Initial load. An existing capture is kept until the user refreshes, so a
     /// reappearing sheet does not silently replace the inspected document.
     func load() async {
-        guard state.load == .idle else { return }
+        guard state.load == .idle || state.loadError != nil else { return }
         await captureNow(refresh: false)
     }
 

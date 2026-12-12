@@ -7,7 +7,7 @@ struct RootView: View {
     @Environment(\.scenePhase) private var scenePhase
     @State private var selectedSessionId: String?
     @State private var columnVisibility: NavigationSplitViewVisibility = .all
-    @State private var showsCreate = false
+    @State var showsCreate = false
     @State private var management: ConversationManagement?
     #if DEBUG
     @State var opensDeveloperToolsAfterSettings = false
@@ -36,11 +36,16 @@ struct RootView: View {
         }
         .developerShake(runtime: runtime)
         .onChange(of: app.conversation) { _, active in
-            guard let active else { return }
-            selectedSessionId = "\(active.hostId)/\(active.sessionId)"
+            selectedSessionId = active.map { "\($0.hostId)/\($0.sessionId)" }
         }
         .onChange(of: selectedSessionId) { _, value in
-            guard let value, value != currentScopedId,
+            guard let value else {
+                if app.conversation != nil {
+                    app.closeConversation()
+                }
+                return
+            }
+            guard value != currentScopedId,
                   let row = app.bridge?.sessionRows.first(where: { "\($0.hostId)/\($0.sessionId)" == value })
             else { return }
             app.openConversation(hostId: row.hostId, session: row)
@@ -72,43 +77,49 @@ struct RootView: View {
         }
         .sheet(item: $management) { item in
             if let bridge = app.bridge {
-                switch item {
-                case .details(let session):
-                    SessionDetailsView(
-                        hostId: session.hostId,
-                        session: session,
-                        cached: app.isOfflineCached,
-                        bridge: bridge,
-                        openConversation: { hostId, summary in
-                            app.openConversation(hostId: hostId, session: summary)
-                        },
-                        refresh: { await app.refreshSwitcher() }
-                    )
-                case .fork(let session):
-                    SessionForkView(
-                        hostId: session.hostId,
-                        session: session,
-                        bridge: bridge,
-                        openConversation: { hostId, summary in
-                            app.openConversation(hostId: hostId, session: summary)
-                        },
-                        refresh: { await app.refreshSwitcher() }
-                    )
+                Group {
+                    switch item {
+                    case .details(let session):
+                        SessionDetailsView(
+                            hostId: session.hostId,
+                            session: session,
+                            cached: app.isOfflineCached,
+                            bridge: bridge,
+                            openConversation: { hostId, summary in
+                                app.openConversation(hostId: hostId, session: summary)
+                            },
+                            refresh: { await app.refreshSwitcher() }
+                        )
+                    case .fork(let session):
+                        SessionForkView(
+                            hostId: session.hostId,
+                            session: session,
+                            bridge: bridge,
+                            openConversation: { hostId, summary in
+                                app.openConversation(hostId: hostId, session: summary)
+                            },
+                            refresh: { await app.refreshSwitcher() }
+                        )
+                    }
                 }
+                .modifier(runtimeContextMarker)
+                .privacyShield(app.isPrivacyShieldVisible)
             }
         }
         .sheet(isPresented: $showsCreate) {
-            if let hostId = app.conversation?.hostId ?? app.bridge?.hosts.first?.hostId,
+            if let hostId = createTargetHostId,
                let bridge = app.bridge {
                 SessionCreateView(
                     hostId: hostId,
                     initialAgentId: nil,
-                    initialCwd: bridge.recentSessionFolders.first?.id,
+                    initialCwd: bridge.sessionHostId == hostId ? bridge.recentSessionFolders.compactMap(\.path).first : nil,
                     bridge: bridge,
                     openConversation: { row in
                         app.openConversation(hostId: row.hostId, session: row)
                     }
                 )
+                .modifier(runtimeContextMarker)
+                .privacyShield(app.isPrivacyShieldVisible)
             }
         }
         .sheet(isPresented: sheet(.diagnostics), onDismiss: handleModalDismissal) {
@@ -192,11 +203,14 @@ struct RootView: View {
                 runtime.router.showsDeveloperTools = true
                 #endif
             }
-        } else if app.activeInstance?.service == .cloud, !app.prefersInvitationAfterDeviceReset {
+        } else if app.bridge == nil, !app.prefersInvitationAfterDeviceReset {
             ContentUnavailableView {
-                Label(L10n.cloudWelcomeTitle.key, systemImage: "cloud.slash")
+                Label(
+                    app.activeInstance?.service == .cloud ? L10n.cloudWelcomeTitle.key : L10n.appName.key,
+                    systemImage: app.activeInstance?.service == .cloud ? "icloud.slash" : "exclamationmark.triangle"
+                )
             } description: {
-                Text(L10n.errorConfiguration.key)
+                Text(L10nKey.errorKey(for: app.bootstrapError ?? .configuration).key)
             } actions: {
                 Button(L10n.commonRetry.key) {
                     Task { _ = await app.retryConfiguration() }
@@ -225,9 +239,8 @@ struct RootView: View {
                     onRefresh: { await app.refreshSwitcher() },
                     onSelectHost: { await app.selectHostInSwitcher($0) },
                     onSelect: { app.openConversation(hostId: $0.hostId, session: $0) },
-                    onFork: { row in
-                        management = .fork(summary(for: row))
-                    },
+                    onDetails: { management = .details(summary(for: $0)) },
+                    onFork: { management = .fork(summary(for: $0)) },
                     onQuickCreate: { agentId, cwd, _ in
                         Task { await app.createSessionInFolder(agentId: agentId, cwd: cwd) }
                     },
@@ -257,7 +270,6 @@ struct RootView: View {
                 reasoningVisible: app.reasoningVisible,
                 defaultRunningDelivery: app.defaultRunningDelivery,
                 isCached: app.isOfflineCached,
-                isCurrent: { app.conversation == active },
                 onShowDetails: {
                     if let summary = summary(for: active) {
                         management = .details(summary)
@@ -272,19 +284,6 @@ struct RootView: View {
             .id(active)
         } else {
             ConversationRootPlaceholderView(app: app)
-        }
-    }
-
-    @ToolbarContentBuilder
-    private var conversationToolbar: some ToolbarContent {
-        ToolbarItem(placement: .topBarTrailing) {
-            Button {
-                showsCreate = true
-            } label: {
-                Image(systemName: "square.and.pencil")
-            }
-            .accessibilityLabel(Text(L10n.sessionsCreateTitle.key))
-            .accessibilityIdentifier("conversation.create")
         }
     }
 

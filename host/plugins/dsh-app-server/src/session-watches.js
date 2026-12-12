@@ -14,7 +14,17 @@ const MAX_WATCHES_PER_CLIENT = 64
  */
 export function createSessionWatches(controller, previewTrace) {
   const watches = new WeakMap()
+  const bySession = new Map()
   const watchEpoch = randomUUID()
+
+  function notifyQuestionsChanged(sessionId) {
+    const entries = bySession.get(sessionId)
+    if (!entries) return
+    for (const entry of entries) {
+      if (!entry.questions || entry.signal.aborted) continue
+      entry.client.notify('question.changed', { watch_id: entry.id, session_id: sessionId })
+    }
+  }
 
   async function watch(params, client) {
     const sessionId = sessionIdOf(params)
@@ -32,12 +42,26 @@ export function createSessionWatches(controller, previewTrace) {
       maxMessages: 100,
       ...(params.interests?.conversation === false ? {} : { assistantStream: true }),
     }, signal)[Symbol.asyncIterator]()
+    const entry = {
+      id,
+      client,
+      signal,
+      questions: params.interests?.questions === true,
+    }
     const close = () => {
       subscriptions.delete(id)
+      const sessionEntries = bySession.get(sessionId)
+      if (sessionEntries) {
+        sessionEntries.delete(entry)
+        if (sessionEntries.size === 0) bySession.delete(sessionId)
+      }
       client.cleanups.delete(close)
       stop.abort()
     }
     subscriptions.set(id, close)
+    let sessionEntries = bySession.get(sessionId)
+    if (!sessionEntries) bySession.set(sessionId, sessionEntries = new Set())
+    sessionEntries.add(entry)
     client.cleanups.add(close)
     let snapshot
     try {
@@ -128,5 +152,5 @@ export function createSessionWatches(controller, previewTrace) {
     return { ok: true }
   }
 
-  return { watch, unwatch }
+  return { watch, unwatch, notifyQuestionsChanged }
 }

@@ -56,6 +56,8 @@ final class AppRuntime {
     var defaultRunningDeliveryError: L10nKey?
 
     var activationGeneration: UInt64 = 0
+    var scenePhaseGeneration: UInt64 = 0
+    var bootstrapError: AppErrorCode?
     var isSwitchingInstance = false
     var wasBackgrounded = false
     var launchInterval: OSSignpostIntervalState?
@@ -77,6 +79,7 @@ final class AppRuntime {
         environment: AppEnvironment,
         options: LaunchOptions = LaunchOptions(),
         bridge: AppStateBridge?,
+        bootstrapError: AppErrorCode? = nil,
         router: AppRouter? = nil,
         appLog: AppLog = AppLog.shared,
         fileManager: FileManager = .default
@@ -84,6 +87,7 @@ final class AppRuntime {
         self.environment = environment
         self.options = options
         self.bridge = bridge
+        self.bootstrapError = bootstrapError
         self.activeInstance = environment.activeInstance
         self.dataDirectory = environment.dataDirectory
         self.router = router ?? AppRouter()
@@ -137,11 +141,11 @@ final class AppRuntime {
         }
         cloudSignIn?.onSignedOut = { [weak self] in
             guard let self, self.activationGeneration == generation else { return }
-            self.deviceDidReset()
+            self.cloudDidSignOut()
         }
         accountSettings?.onSignedOut = { [weak self] in
             guard let self, self.activationGeneration == generation else { return }
-            self.deviceDidReset()
+            self.cloudDidSignOut()
         }
     }
 
@@ -200,9 +204,11 @@ final class AppRuntime {
         #endif
 
         let config: AppConfigurationStore?
+        var bootstrapError: AppErrorCode?
         do {
             config = try AppComposition.makeConfigurationStore(dataDirectory: rootDir)
         } catch {
+            bootstrapError = error.appErrorCode
             log.log(
                 .error,
                 .runtime,
@@ -222,6 +228,7 @@ final class AppRuntime {
                     diagnosticSink: diagnosticSink
                 )
             } catch {
+                bootstrapError = error.appErrorCode
                 log.log(
                     .error,
                     .runtime,
@@ -251,6 +258,7 @@ final class AppRuntime {
             environment: env,
             options: options,
             bridge: bridge,
+            bootstrapError: bootstrapError,
             appLog: log,
             fileManager: fileManager
         )

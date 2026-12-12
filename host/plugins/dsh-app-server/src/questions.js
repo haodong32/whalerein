@@ -50,7 +50,7 @@ function nativeCancellation() {
   return error
 }
 
-export function createQuestions(ctx, controller) {
+export function createQuestions(ctx, controller, onChanged) {
   const service = ctx.get?.('userQuestions') ?? ctx.userQuestions
   const agents = ctx.get?.('agents') ?? ctx.agents
   if (typeof service?.answer !== 'function' || typeof service.attachWait !== 'function' ||
@@ -125,6 +125,7 @@ export function createQuestions(ctx, controller) {
       remote, stop, completion, busy: false,
     }
     open.set(id, record)
+    onChanged?.(sessionId)
     const abort = () => stop.resolve({ kind: 'abort', error: signal.reason })
     signal?.addEventListener('abort', abort, { once: true })
     const runLocal = Promise.resolve().then(next)
@@ -150,6 +151,7 @@ export function createQuestions(ctx, controller) {
       throw error
     } finally {
       open.delete(id)
+      onChanged?.(sessionId)
       signal?.removeEventListener('abort', abort)
       local.abort()
     }
@@ -386,6 +388,7 @@ export function createQuestions(ctx, controller) {
     const answer = validateAnswer(current.questions, params.answer, preserveNativeSelection)
     client.signal.throwIfAborted()
     if (!await service.answer(agent, callId, answer)) return { outcome: 'already_resolved' }
+    onChanged?.(sessionId)
     // Native admission enqueues the reply; the Agent can commit it later.
     // Clients that need this distinction can request the admission receipt.
     if (admissionOnly) return { outcome: 'reply_queued' }

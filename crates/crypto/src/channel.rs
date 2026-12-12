@@ -13,16 +13,25 @@ pub const REQUEST_AAD_DOMAIN: &str = "whalerein/v1/request";
 pub const EVENT_AAD_DOMAIN: &str = "whalerein/v1/event";
 pub const NONCE_LEN: usize = 12;
 pub const NONCE_COUNTER_OFFSET: usize = 4;
-pub const REPLAY_WINDOW: u64 = 128;
+const WINDOW_WORDS: usize = 64;
+pub const REPLAY_WINDOW: u64 = (WINDOW_WORDS * 64) as u64;
 pub const MAX_CHANNEL_AGE: Duration = Duration::from_secs(24 * 60 * 60);
 pub const MAX_DIRECTION_FRAMES: u64 = 1 << 20;
 
-/// Authenticated receive window for one direction.
-#[derive(Default)]
+/// Authenticated receive window for one direction (4096 frames).
 struct ReceiveWindow {
     highest: Option<u64>,
-    /// Bit 0 is `highest`; bit N is `highest - N`.
-    seen: u128,
+    /// Bit 0 of `seen[0]` is `highest`; bit N is `highest - N`.
+    seen: [u64; WINDOW_WORDS],
+}
+
+impl Default for ReceiveWindow {
+    fn default() -> Self {
+        Self {
+            highest: None,
+            seen: [0; WINDOW_WORDS],
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -44,7 +53,9 @@ impl ReceiveWindow {
         if delta >= REPLAY_WINDOW {
             return WindowVerdict::Stale;
         }
-        if self.seen & (1u128 << delta) != 0 {
+        let word = (delta / 64) as usize;
+        let bit = (delta % 64) as u32;
+        if self.seen[word] & (1u64 << bit) != 0 {
             WindowVerdict::Replay
         } else {
             WindowVerdict::Accept
@@ -56,21 +67,38 @@ impl ReceiveWindow {
         match self.highest {
             None => {
                 self.highest = Some(counter);
-                self.seen = 1;
+                self.seen = [0; WINDOW_WORDS];
+                self.seen[0] = 1;
             }
             Some(highest) if counter > highest => {
                 let shift = counter - highest;
-                self.seen = if shift >= 128 {
-                    1
+                if shift >= REPLAY_WINDOW {
+                    self.seen = [0; WINDOW_WORDS];
+                    self.seen[0] = 1;
                 } else {
-                    (self.seen << shift) | 1
-                };
+                    let word_shift = (shift / 64) as usize;
+                    let bit_shift = (shift % 64) as u32;
+                    for i in (0..WINDOW_WORDS).rev() {
+                        if i < word_shift {
+                            self.seen[i] = 0;
+                        } else {
+                            let mut val = self.seen[i - word_shift] << bit_shift;
+                            if bit_shift > 0 && i > word_shift {
+                                val |= self.seen[i - word_shift - 1] >> (64 - bit_shift);
+                            }
+                            self.seen[i] = val;
+                        }
+                    }
+                    self.seen[0] |= 1;
+                }
                 self.highest = Some(counter);
             }
             Some(highest) => {
                 let delta = highest - counter;
-                if delta < 128 {
-                    self.seen |= 1u128 << delta;
+                if delta < REPLAY_WINDOW {
+                    let word = (delta / 64) as usize;
+                    let bit = (delta % 64) as u32;
+                    self.seen[word] |= 1u64 << bit;
                 }
             }
         }

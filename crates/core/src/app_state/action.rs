@@ -90,6 +90,10 @@ pub enum AppAction {
 
     /// Open one conversation and start its observation.
     OpenConversation { session: SessionRef },
+    /// Pause observation when backgrounding while preserving visible timeline and draft.
+    PauseConversation,
+    /// Re-establish observation for the open conversation without clearing timeline or draft.
+    ReconnectConversation,
     /// Close the open conversation and stop its observation.
     CloseConversation,
     /// Load one older committed history page.
@@ -149,6 +153,8 @@ pub enum AppAction {
         batch_id: String,
         answers: Vec<QuestionAnswerInput>,
     },
+    /// Cancel/skip one open pending question batch on the Host.
+    CancelQuestion { batch_id: String },
 
     /// Load the model catalog and session model for the open conversation.
     LoadModelCatalog,

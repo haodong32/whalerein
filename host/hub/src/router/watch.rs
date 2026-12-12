@@ -34,6 +34,31 @@ impl Hub {
         self.watch_target(device, session).map(|_| ())
     }
 
+    /// Read the authoritative native running state for one watched session.
+    /// Bounded to a short timeout so watch/check_versions never stalls.
+    pub(crate) async fn session_run_phase(
+        &self,
+        device: &DeviceId,
+        session: &PublicSessionId,
+    ) -> HubResult<bool> {
+        let target = self.watch_target(device, session)?;
+        let attached = self.registry.fence(
+            &target.binding.authority,
+            &target.instance.public_id,
+            &target.instance.incarnation,
+            target.instance.visibility_generation,
+        )?;
+        let native = NativeSessionId(target.session.native_id);
+        let state = tokio::time::timeout(
+            std::time::Duration::from_millis(750),
+            attached.connection.read_state(&native),
+        )
+        .await
+        .map_err(|_| HubError::Offline)?
+        .map_err(|_| HubError::Offline)?;
+        Ok(state.phase == "running")
+    }
+
     fn watch_target(
         &self,
         device: &DeviceId,
@@ -404,6 +429,14 @@ fn map_event(context: &WatchContext, event: SourceEvent) -> Option<RoutedEvent> 
             }
             Some(RoutedEvent::QuestionResolved {
                 question: PublicQuestionId::from_hex(row.public_id).ok()?,
+            })
+        }
+        SourceEvent::QuestionsChanged { session } => {
+            if session.0 != context.native {
+                return None;
+            }
+            Some(RoutedEvent::QuestionsChanged {
+                session: context.session.clone(),
             })
         }
         SourceEvent::QueueChanged { session, entries } => {

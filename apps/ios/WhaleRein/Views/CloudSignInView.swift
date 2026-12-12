@@ -7,24 +7,6 @@
 
 import SwiftUI
 
-/// Blocking sign-in progress. Signing out returns to this screen, and a completed
-/// provider sheet lands here until the exchanged account is ready, so the
-/// welcome page never doubles as a half-signed-in state.
-struct CloudSignInProgressView: View {
-    let phase: CloudSignInPhase
-
-    var body: some View {
-        VStack(spacing: 12) {
-            ProgressView()
-            Text(phase == .completing ? L10n.cloudCompleting.key : L10n.cloudSigningIn.key)
-                .foregroundStyle(.secondary)
-        }
-        .frame(maxWidth: .infinity, maxHeight: .infinity)
-        .accessibilityElement(children: .combine)
-        .accessibilityIdentifier("cloud.signingIn")
-    }
-}
-
 struct CloudSignInRootView: View {
     let cloud: CloudSignInModel
     let serviceSelection: ServiceSelectionContext
@@ -35,6 +17,9 @@ struct CloudSignInRootView: View {
     var onPairSelfHosted: () -> Void = {}
     var onOpenDeveloperTools: () -> Void = {}
 
+    @State private var showsWelcomeSheet = true
+    @State private var opensSelfHostedAfterWelcome = false
+
     var body: some View {
         NavigationStack {
             if let account = cloud.account {
@@ -42,90 +27,52 @@ struct CloudSignInRootView: View {
                     .navigationTitle(L10n.appName.key)
                     .largeNavigationTitle()
             } else {
+                signedOutShell
+            }
+        }
+        .sheet(isPresented: welcomeSheetBinding, onDismiss: {
+            if opensSelfHostedAfterWelcome {
+                opensSelfHostedAfterWelcome = false
+                onPairSelfHosted()
+            }
+        }) {
+            NavigationStack {
                 CloudWelcomeView(
                     cloud: cloud,
                     serviceSelection: serviceSelection,
-                    onPairSelfHosted: onPairSelfHosted,
-                    onOpenDeveloperTools: onOpenDeveloperTools
+                    onPairSelfHosted: {
+                        opensSelfHostedAfterWelcome = true
+                        showsWelcomeSheet = false
+                    },
+                    onDismiss: { showsWelcomeSheet = false }
                 )
             }
-        }
-    }
-}
-
-struct CloudWelcomeView: View {
-    let cloud: CloudSignInModel
-    let serviceSelection: ServiceSelectionContext
-    var onPairSelfHosted: () -> Void = {}
-    var onOpenDeveloperTools: () -> Void = {}
-
-    var body: some View {
-        if cloud.isBusy {
-            CloudSignInProgressView(phase: cloud.phase)
-        } else {
-            welcome
+            .presentationDetents([.large])
+            .presentationDragIndicator(.visible)
         }
     }
 
-    private var welcome: some View {
-        GeometryReader { proxy in
-            ScrollView {
-                VStack(spacing: 0) {
-                    Spacer(minLength: 32)
+    private var welcomeSheetBinding: Binding<Bool> {
+        Binding(
+            get: { cloud.account == nil && showsWelcomeSheet },
+            set: { showsWelcomeSheet = $0 }
+        )
+    }
 
-                    brandHero
-                        .padding(.bottom, 28)
-
-                    Text(L10n.cloudLoginHeadline.key)
-                        .font(.title2.bold())
-                        .multilineTextAlignment(.center)
-                        .accessibilityIdentifier("cloud.welcome.title")
-
-                    Text(L10n.cloudWelcomeSubtitle.key)
-                        .font(.body)
-                        .foregroundStyle(.secondary)
-                        .multilineTextAlignment(.center)
-                        .frame(maxWidth: 320)
-                        .padding(.top, 10)
-
-                    if let errorKey = cloud.errorCode.map({ L10nKey.errorKey(for: $0) }) {
-                        Label {
-                            Text(errorKey.key)
-                        } icon: {
-                            Image(systemName: "exclamationmark.triangle.fill")
-                        }
-                        .font(.footnote)
-                        .foregroundStyle(.red)
-                        .multilineTextAlignment(.center)
-                        .padding(.top, 18)
-                        .accessibilityIdentifier("cloud.error")
-                    }
-
-                    Spacer(minLength: 40)
-
-                    CloudWelcomeActions(
-                        cloud: cloud,
-                        onPairSelfHosted: onPairSelfHosted
-                    )
-
-                    Text(L10n.onboardingConnectSelfHostedNote.key)
-                        .font(.caption)
-                        .foregroundStyle(.tertiary)
-                        .multilineTextAlignment(.center)
-                        .frame(maxWidth: 320)
-                        .padding(.top, 14)
-                        .accessibilityIdentifier("cloud.signInNote")
-                }
-                .padding(.horizontal, 24)
-                .padding(.bottom, 20)
-                .frame(maxWidth: 440, minHeight: proxy.size.height)
-                .frame(maxWidth: .infinity)
+    private var signedOutShell: some View {
+        ContentUnavailableView {
+            Label(L10n.appName.key, systemImage: "bubble.left.and.bubble.right")
+        } description: {
+            Text(L10n.cloudWelcomeSubtitle.key)
+        } actions: {
+            Button(L10n.cloudSignIn.key) {
+                showsWelcomeSheet = true
             }
-            .scrollBounceBehavior(.basedOnSize)
+            .glassButtonStyle(prominent: true, controlSize: .large)
+            .accessibilityIdentifier("cloud.reopenWelcome")
         }
-        .background(Color(.systemBackground).ignoresSafeArea())
-        .navigationTitle("")
-        .inlineNavigationTitle()
+        .navigationTitle(L10n.switcherTitle.key)
+        .largeNavigationTitle()
         .toolbar {
             #if DEBUG
             ToolbarItem(placement: .topBarTrailing) {
@@ -138,23 +85,91 @@ struct CloudWelcomeView: View {
             #endif
         }
     }
+}
 
-    private var brandHero: some View {
-        VStack(spacing: 12) {
-            Image("WhaleReinMark")
-                .renderingMode(.template)
-                .resizable()
-                .scaledToFit()
-                .frame(width: 72, height: 72)
-                .foregroundStyle(.primary)
-                .accessibilityHidden(true)
-            Text(L10n.appName.key)
-                .font(.headline)
-                .foregroundStyle(.secondary)
+struct CloudWelcomeView: View {
+    let cloud: CloudSignInModel
+    let serviceSelection: ServiceSelectionContext
+    var onPairSelfHosted: () -> Void = {}
+    var onDismiss: (() -> Void)? = nil
+
+    var body: some View {
+        if cloud.isBusy {
+            CloudSignInProgressView(phase: cloud.phase)
+        } else {
+            welcome
         }
     }
 
+    private var welcome: some View {
+        VStack(spacing: 0) {
+            Spacer()
 
+            VStack(spacing: 16) {
+                Image("WhaleReinMark")
+                    .renderingMode(.template)
+                    .resizable()
+                    .scaledToFit()
+                    .frame(width: 64, height: 64)
+                    .foregroundStyle(.primary)
+                    .accessibilityHidden(true)
+
+                Text(L10n.appName.key)
+                    .font(.largeTitle.bold())
+                    .multilineTextAlignment(.center)
+                    .accessibilityIdentifier("cloud.welcome.title")
+
+                Text(L10n.cloudWelcomeSubtitle.key)
+                    .font(.body)
+                    .foregroundStyle(.secondary)
+                    .multilineTextAlignment(.center)
+                    .frame(maxWidth: 300)
+            }
+            .padding(.horizontal, 28)
+
+            if let errorKey = cloud.errorCode.map({ L10nKey.errorKey(for: $0) }) {
+                Label {
+                    Text(errorKey.key)
+                } icon: {
+                    Image(systemName: "exclamationmark.triangle.fill")
+                }
+                .font(.footnote)
+                .foregroundStyle(.red)
+                .multilineTextAlignment(.center)
+                .padding(.top, 20)
+                .padding(.horizontal, 28)
+                .accessibilityIdentifier("cloud.error")
+            }
+
+            Spacer()
+        }
+        .frame(maxWidth: 440)
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .safeAreaInset(edge: .bottom, spacing: 0) {
+            CloudWelcomeActions(
+                cloud: cloud,
+                onPairSelfHosted: onPairSelfHosted
+            )
+            .padding(.horizontal, 24)
+            .padding(.bottom, 16)
+            .frame(maxWidth: 440)
+            .frame(maxWidth: .infinity)
+        }
+        .background(Color(.systemBackground).ignoresSafeArea())
+        .navigationTitle("")
+        .inlineNavigationTitle()
+        .toolbar {
+            if let onDismiss {
+                ToolbarItem(placement: .topBarTrailing) {
+                    Button(role: .cancel, action: onDismiss) {
+                        Image(systemName: "xmark")
+                    }
+                    .accessibilityLabel(L10n.commonCancel.key)
+                    .accessibilityIdentifier("cloud.welcome.dismiss")
+                }
+            }
+        }
+    }
 }
 
 struct CloudDirectoryView: View {

@@ -13,6 +13,8 @@ struct SessionDetailsView: View {
     var openConversation: (String, SessionSummary) -> Void = { _, _ in }
     var refresh: (() async -> Void)?
 
+    @State private var hasLoaded = false
+
     private var management: SessionManagementSnapshot? { bridge?.sessionManagement }
 
     var body: some View {
@@ -54,14 +56,17 @@ struct SessionDetailsView: View {
                 }
             }
             .task(id: "\(hostId)/\(session.sessionId)") {
+                hasLoaded = false
                 await bridge?.loadSessionDetails(hostId: hostId, sessionId: session.sessionId)
+                hasLoaded = true
             }
         }
     }
 
     @ViewBuilder
     private var detailSection: some View {
-        switch management?.detailsStatus ?? .idle {
+        let status = hasLoaded ? (management?.detailsStatus ?? .idle) : .loading
+        switch status {
         case .idle, .loading:
             Section {
                 HStack(spacing: 8) {
@@ -82,7 +87,7 @@ struct SessionDetailsView: View {
                     .foregroundStyle(.secondary)
             }
         case .ready:
-            if let detail = management?.details {
+            if let detail = management?.details, detail.sessionId == session.sessionId {
                 Section {
                     LabeledContent(L10nKey.sessionsTitle.key) {
                         Text(verbatim: detail.title)

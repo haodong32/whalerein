@@ -46,6 +46,7 @@ pub(crate) fn item_from_message(
         authored_at_unix_ms: message.authored_at_unix_ms,
         attempt_id: attempt.map(|attempt| attempt.attempt_id.clone()),
         client_id: None,
+        operation_id: None,
     }
 }
 
@@ -69,6 +70,7 @@ pub(crate) fn optimistic_user_item(
         authored_at_unix_ms,
         attempt_id: None,
         client_id: Some(client_id.to_owned()),
+        operation_id: None,
     }
 }
 
@@ -241,6 +243,7 @@ pub(crate) fn apply_preview(preview: &mut LivePreview, update: &ViewUpdate) -> b
                     preview.blocks.clear();
                     preview.tools.clear();
                     preview.incomplete = false;
+                    preview.active_tool_label = None;
                 }
             }
             let view = ToolView {
@@ -259,17 +262,42 @@ pub(crate) fn apply_preview(preview: &mut LivePreview, update: &ViewUpdate) -> b
                 Some(existing) => *existing = view,
                 None => preview.tools.push(view),
             }
+            preview.active_tool_label = preview
+                .tools
+                .iter()
+                .rev()
+                .find(|tool| {
+                    matches!(
+                        tool.state,
+                        crate::app_state::snapshot::ToolRunState::Running
+                            | crate::app_state::snapshot::ToolRunState::Preparing
+                    )
+                })
+                .and_then(|tool| {
+                    tool.summary
+                        .as_deref()
+                        .filter(|s| !s.trim().is_empty())
+                        .or_else(|| (!tool.name.trim().is_empty()).then_some(tool.name.as_str()))
+                        .map(str::to_owned)
+                });
             true
         }
-        ViewUpdate::Message { origin, .. } => {
-            if origin.as_ref().is_none_or(|origin| {
-                preview.attempt_id.as_deref() == Some(origin.attempt_id.as_str())
-            }) {
+        ViewUpdate::Message {
+            message, origin, ..
+        } => {
+            if message.role == MessageRole::Assistant
+                && origin.as_ref().is_none_or(|origin| {
+                    preview.attempt_id.as_deref() == Some(origin.attempt_id.as_str())
+                })
+            {
                 preview.blocks.clear();
                 preview.tools.clear();
                 preview.incomplete = false;
+                preview.active_tool_label = None;
+                true
+            } else {
+                false
             }
-            true
         }
         ViewUpdate::AttemptEnded { attempt, outcome } => {
             if preview.attempt_id.as_deref() != Some(attempt.attempt_id.as_str()) {

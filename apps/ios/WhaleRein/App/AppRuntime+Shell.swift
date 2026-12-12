@@ -44,6 +44,7 @@ extension AppRuntime {
             bridge.selectedHostId = selectedHostId
         }
         if isPaired {
+            didFinishLaunchRestore = true
             await bootstrapConversation()
         }
     }
@@ -140,9 +141,11 @@ extension AppRuntime {
         }
         let active = config.activeInstance
         var newBridge: AppStateBridge?
+        var nextBootstrapError: AppErrorCode?
         do {
             newBridge = try await environment.makeBridge(for: active)
         } catch {
+            nextBootstrapError = error.appErrorCode
             appLog.log(
                 .error,
                 .runtime,
@@ -173,6 +176,7 @@ extension AppRuntime {
         bridge?.stopHostMonitor()
         activationGeneration &+= 1
         bridge = newBridge
+        bootstrapError = nextBootstrapError
         activeInstance = active
         dataDirectory = rootDir
         reasoningVisible = config.reasoningVisible
@@ -181,6 +185,7 @@ extension AppRuntime {
         didBootstrap = false
         isPaired = newBridge?.shell?.auth == .paired
         isRevoked = false
+        prefersInvitationAfterDeviceReset = false
         selectedHostId = newBridge?.shell?.lastSession?.hostId
             ?? newBridge?.shell?.defaultHost
         newBridge?.selectedHostId = selectedHostId
@@ -210,22 +215,38 @@ extension AppRuntime {
     }
 
     func openConversation(hostId: String, session: SessionSummary) {
-        bridge?.closeConversation()
         bridge?.dataDirectory = AppStorageLocations.shellInstanceDirectory(
             for: activeInstance,
             rootDirectory: environment.dataDirectory,
             fileManager: fileManager
         )
-        conversation = ActiveConversation(
+        let next = ActiveConversation(
             hostId: hostId,
             sessionId: session.sessionId,
             title: session.title
         )
+        let alreadyOpen = conversation == next
+            && bridge?.openHostId == hostId
+            && bridge?.openSessionId == session.sessionId
+            && bridge?.conversation?.status != .failed
+        conversation = next
         selectedHostId = hostId
         bridge?.selectHost(hostId)
         isOfflineCached = (bridge?.sessionList?.showingCached ?? false) && bridge?.sessionHostId == hostId
         dismissSheet()
         rootState = .ready
+        if !alreadyOpen {
+            bridge?.startOpeningConversation(
+                hostId: hostId,
+                sessionId: session.sessionId,
+                title: session.title
+            )
+        }
+    }
+
+    func closeConversation() {
+        conversation = nil
+        bridge?.closeConversation()
     }
 
     func refreshSwitcher() async {
@@ -263,6 +284,12 @@ extension AppRuntime {
             instanceId: agentId
         )
         guard let sessionId = await bridge.createSession(hostId: hostId, request: request) else {
+            appLog.log(
+                .error,
+                .runtime,
+                "session.quickCreate.failed",
+                fields: ["code": bridge.lastErrorCode.map { AppStateBridge.appErrorCode($0).rawValue } ?? AppErrorCode.internalError.rawValue]
+            )
             return
         }
         let now = Int64(Date().timeIntervalSince1970 * 1000)
@@ -282,6 +309,7 @@ extension AppRuntime {
             canFork: false
         )
         openConversation(hostId: hostId, session: row)
+        Task { await bridge.loadSessions(hostId: hostId) }
     }
 
     func finishPairing(hostId: String) {
@@ -304,6 +332,19 @@ extension AppRuntime {
         isPaired = false
         isRevoked = false
         prefersInvitationAfterDeviceReset = true
+        didBootstrap = false
+        rootState = .restoring
+        dismissSheet()
+    }
+
+    func cloudDidSignOut() {
+        bridge?.closeConversation()
+        bridge?.stopHostMonitor()
+        conversation = nil
+        bridge?.selectedHostId = nil
+        isPaired = false
+        isRevoked = false
+        prefersInvitationAfterDeviceReset = false
         didBootstrap = false
         rootState = .restoring
         dismissSheet()
@@ -366,6 +407,9 @@ extension AppRuntime {
     }
 
     func dismissInvitationSheet() {
+        if pairing.isBusy || pairing.prompt != nil {
+            Task { await pairing.cancel() }
+        }
         router.dismiss()
     }
 
@@ -376,6 +420,8 @@ extension AppRuntime {
     @discardableResult
     func scenePhaseDidChange(_ phase: AppScenePhase) -> Task<Void, Never> {
         scenePhase = phase
+        scenePhaseGeneration &+= 1
+        let generation = scenePhaseGeneration
         switch phase {
         case .inactive:
             isPrivacyShieldVisible = true
@@ -389,21 +435,19 @@ extension AppRuntime {
             guard let self else { return }
             if phase == .background {
                 await self.appLog.flushPending()
-                self.bridge?.closeConversation()
+                guard self.scenePhase == .background, self.scenePhaseGeneration == generation else { return }
+                self.bridge?.pauseConversation()
                 self.bridge?.stopHostMonitor()
             } else if phase == .active, self.wasBackgrounded {
                 self.wasBackgrounded = false
+                guard self.scenePhase == .active, self.scenePhaseGeneration == generation else { return }
                 if let bridge = self.bridge {
                     let hostIds = bridge.hosts.map(\.hostId)
                     if !hostIds.isEmpty {
                         bridge.startHostMonitor(hostIds: hostIds)
                     }
-                    if let active = self.conversation {
-                        await bridge.openConversation(
-                            hostId: active.hostId,
-                            sessionId: active.sessionId,
-                            title: active.title
-                        )
+                    if self.conversation != nil {
+                        await bridge.reconnectConversation()
                     }
                 }
             }
@@ -419,10 +463,8 @@ extension AppRuntime {
             await cloudSignIn?.receiveCallback(url)
             return
         }
+        router.present(.invitation)
         await pairing.handleOpenURL(url)
-        if !isPaired {
-            router.present(.invitation)
-        }
     }
 
     // MARK: - Instance CA & Local configuration
@@ -517,12 +559,14 @@ extension AppRuntime {
             bridge?.stopHostMonitor()
             activationGeneration &+= 1
             bridge = newBridge
+            bootstrapError = nil
             activeInstance = target
             dataDirectory = target.dataDirectory
             conversation = nil
             didBootstrap = false
             isPaired = newBridge.shell?.auth == .paired
             isRevoked = false
+            prefersInvitationAfterDeviceReset = false
             selectedHostId = newBridge.shell?.lastSession?.hostId
                 ?? newBridge.shell?.defaultHost
             defaultRunningDelivery = config.defaultRunningDelivery

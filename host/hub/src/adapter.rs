@@ -313,6 +313,15 @@ pub trait AgentConnection: Send + Sync {
         Err(AdapterError::Unsupported)
     }
 
+    /// Cancel an open guarded question batch, notifying the Agent that the user
+    /// dismissed the prompt. Continued batches cannot be cancelled.
+    async fn cancel_question_batch(
+        &self,
+        _batch: &crate::question::NativeQuestionBatch,
+    ) -> Result<crate::types::ExecutionOutcome, AdapterError> {
+        Err(AdapterError::Unsupported)
+    }
+
     /// Execute one exact, already-authorized native command. This must not
     /// retry: a transport loss after invocation is reported as `Unknown`.
     async fn execute(

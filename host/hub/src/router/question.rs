@@ -425,6 +425,86 @@ impl Hub {
             Err(error) => NativeCallOutcome::from_error(error),
         }
     }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) async fn cancel_batch(
+        &self,
+        binding: &AuthorityBinding,
+        device: &DeviceId,
+        grant: &Grant,
+        instance: &InstanceRow,
+        session: &SessionRow,
+        attached: &crate::AttachedInstance,
+        cancel: &crate::question::BatchCancel,
+    ) -> NativeCallOutcome {
+        if !attached.connection.supports_question_batches() {
+            return NativeCallOutcome::Rejected(
+                RejectCode::Unsupported,
+                "unsupported_capability".into(),
+            );
+        }
+        let Ok(public) = PublicSessionId::from_hex(&session.public_id) else {
+            return NativeCallOutcome::Rejected(
+                RejectCode::InvalidRequest,
+                "invalid_request".into(),
+            );
+        };
+        let native = NativeSessionId(session.native_id.clone());
+        let scope = QuestionScope::new(public, instance);
+        let inventory = match attached.connection.question_batches(&native).await {
+            Ok(inventory) => inventory,
+            Err(error) => return NativeCallOutcome::from_error(error),
+        };
+        let Some(batch) = inventory.batches.iter().find(|batch| {
+            batch.session == native
+                && scope.batch_id(binding.authority.as_str(), batch) == cancel.batch_id
+        }) else {
+            return NativeCallOutcome::Rejected(RejectCode::Conflict, "conflict".into());
+        };
+        if batch.phase != NativeQuestionPhase::Open {
+            return NativeCallOutcome::Rejected(
+                RejectCode::Unsupported,
+                "unsupported_capability".into(),
+            );
+        }
+        if !batch.answerable
+            || batch.source_epoch != cancel.source_epoch
+            || batch.version != cancel.version
+            || !bool::from(question_guard(batch).ct_eq(&cancel.digest))
+        {
+            return NativeCallOutcome::Rejected(RejectCode::Conflict, "conflict".into());
+        }
+        if self.authority.require().ok().as_ref() != Some(binding)
+            || self
+                .grants
+                .authenticate(binding, device)
+                .ok()
+                .as_ref()
+                .map(|current| &current.grant_id)
+                != Some(&grant.grant_id)
+            || self
+                .registry
+                .fence(
+                    &binding.authority,
+                    &instance.public_id,
+                    &instance.incarnation,
+                    instance.visibility_generation,
+                )
+                .is_err()
+        {
+            return NativeCallOutcome::Rejected(RejectCode::StaleTarget, "stale_target".into());
+        }
+        match attached.connection.cancel_question_batch(batch).await {
+            Ok(crate::ExecutionOutcome::Confirmed(_)) => {
+                question_outcome(&cancel.batch_id, QuestionAnswerPhase::Settled)
+            }
+            Ok(crate::ExecutionOutcome::Rejected { code, .. }) => {
+                NativeCallOutcome::Rejected(code, code.wire_code().into())
+            }
+            Ok(outcome) => NativeCallOutcome::from(outcome),
+            Err(error) => NativeCallOutcome::from_error(error),
+        }
+    }
 }
 
 pub(super) fn question_outcome(

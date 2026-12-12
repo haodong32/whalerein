@@ -490,6 +490,19 @@ async fn run_owner(
             result = connection => result,
         };
         if matches!(result, Err(CoreError::AuthenticationRequired)) {
+            core.diagnostics.record_stage(
+                "core",
+                "watch_ended",
+                "failed",
+                "authentication_required",
+            );
+            if let Some(paged) = paged.as_mut() {
+                let mut sink = paged_sink(&core, &events, &key, &observation_id, generation);
+                paged
+                    .unavailable("authentication_required", &mut sink)
+                    .await;
+            }
+            signal_lost(questions.as_ref(), "authentication_required");
             *shared.terminal.lock().expect("observation error mutex") =
                 Some(CoreError::AuthenticationRequired);
             shared.release_admission();
@@ -536,9 +549,11 @@ async fn run_owner(
                 }
             }
             Err(error) => {
+                core.diagnostics
+                    .record_stage("core", "watch_ended", "failed", error.code());
                 if let Some(paged) = paged.as_mut() {
                     let mut sink = paged_sink(&core, &events, &key, &observation_id, generation);
-                    paged.transport_unavailable(error.code(), &mut sink).await;
+                    paged.unavailable(error.code(), &mut sink).await;
                 }
                 signal_lost(questions.as_ref(), error.code());
                 *shared.terminal.lock().expect("observation error mutex") = Some(error);
@@ -1156,6 +1171,7 @@ async fn conversation_loop(
     let mut baseline_approvals = Box::pin(fetch_approvals(core, key));
     let mut live_open = true;
     let mut state_revision = initial_revision;
+    let mut last_run_phase = paged_state.as_ref().map(|state| state.run_phase);
     let mut first_update = true;
     let mut interval = tokio::time::interval(Duration::from_secs(5));
     interval.tick().await;
@@ -1218,7 +1234,7 @@ async fn conversation_loop(
                     return Ok(End::Done);
                 }
             }
-            fresh = &mut baseline_approvals, if paged_state.is_some() => {
+            fresh = &mut baseline_approvals, if paged_state.is_some() && history_read.is_none() => {
                 let mut baseline = paged_state.take().expect("pending approvals baseline");
                 // An authoritative state event may have already superseded
                 // this bounded initial read while it was in flight.
@@ -1417,21 +1433,33 @@ async fn conversation_loop(
                 // state event is retried here for the same revision. Rebuild
                 // the same bounded state the event would have carried: markers
                 // from the lease and approvals from their own paged query.
+                let lease_phase =
+                    crate::conversation::RunPhase::try_from(lease.run_phase).unwrap_or_default();
+                let phase_changed = last_run_phase != Some(lease_phase);
                 let rebuild = lease.revision > state_revision
                     || (approvals.stale && lease.revision >= state_revision);
-                if rebuild {
-                    if let Some(fresh) = fetch_approvals(core, key).await {
-                        approvals.items = fresh;
-                        approvals.stale = false;
-                        state_revision = lease.revision;
+                if rebuild || phase_changed {
+                    let approvals_ready = if rebuild {
+                        if let Some(fresh) = fetch_approvals(core, key).await {
+                            approvals.items = fresh;
+                            approvals.stale = false;
+                            state_revision = lease.revision;
+                            true
+                        } else {
+                            false
+                        }
+                    } else {
+                        true
+                    };
+                    if approvals_ready {
+                        last_run_phase = Some(lease_phase);
                         let state = crate::conversation::SessionState {
                             session: Some(wire_key.clone().into()),
                             live_epoch: lease.live_epoch.clone(),
                             revision: lease.revision as i64,
                             history_head: lease.history_head.clone(),
                             projection_id: lease.projection_id.clone(),
-                            run_phase: crate::conversation::RunPhase::try_from(lease.run_phase)
-                                .unwrap_or_default(),
+                            run_phase: lease_phase,
                             approvals: approvals.items.clone(),
                         };
                         if !send_event(

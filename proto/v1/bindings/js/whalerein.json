@@ -1624,6 +1624,7 @@
                     "get_question",
                     "answer_question",
                     "cancel_question_answer",
+                    "cancel_question",
                     "fork_session",
                     "open_attachment",
                     "list_sources",
@@ -1743,6 +1744,10 @@
                 "cancel_question_answer": {
                   "type": "CancelQuestionAnswer",
                   "id": 263
+                },
+                "cancel_question": {
+                  "type": "CancelQuestion",
+                  "id": 264
                 },
                 "fork_session": {
                   "type": "ForkSession",
@@ -2687,6 +2692,30 @@
                   "rule": "repeated",
                   "type": "QuestionAnswerItem",
                   "id": 7
+                }
+              }
+            },
+            "CancelQuestion": {
+              "fields": {
+                "session_id": {
+                  "type": "string",
+                  "id": 1
+                },
+                "batch_id": {
+                  "type": "string",
+                  "id": 2
+                },
+                "source_epoch": {
+                  "type": "string",
+                  "id": 3
+                },
+                "expected_version": {
+                  "type": "uint64",
+                  "id": 4
+                },
+                "expected_digest": {
+                  "type": "bytes",
+                  "id": 5
                 }
               }
             },

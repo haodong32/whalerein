@@ -746,6 +746,19 @@ impl Core {
         Ok(self.cache()?.history_messages(key)?)
     }
 
+    /// Read the locally cached recent-history window written by paged
+    /// observation, falling back to an empty list when none is persisted.
+    pub(crate) fn cached_recent_messages(
+        &self,
+        key: &SessionKey,
+    ) -> CoreResult<Vec<crate::conversation::ConversationMessage>> {
+        let Some(recent) = self.cache()?.recent_history(key)? else {
+            return Ok(Vec::new());
+        };
+        let request = crate::history::HistoryPageRequest::new(key.clone());
+        Ok(self.cached_recent_page(&request, &recent)?.messages)
+    }
+
     // -----------------------------------------------------------------
     // Conversation drafts
     // -----------------------------------------------------------------

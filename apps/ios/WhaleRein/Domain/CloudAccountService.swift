@@ -71,13 +71,13 @@ struct CloudDirectoryHost: Identifiable, Equatable, Sendable {
                 return .authorized(online: online)
             }
         }
-        return pairingEligible ? .eligible : .unavailable
+        return pairingEligible ? .eligible(online: online) : .unavailable
     }
 }
 
 enum CloudHostAccess: Equatable, Sendable {
     case authorized(online: Bool)
-    case eligible
+    case eligible(online: Bool)
     case unavailable
 }
 
