@@ -48,12 +48,15 @@ struct ConversationView: View {
     }
 
     private var subtitle: String? {
-        guard let conversation else { return L10n.conversationConnecting.string }
+        let hostOnline = bridge.hostStatus(for: hostId, fallbackOnline: false).isOnline
+        guard let conversation else {
+            return hostOnline ? nil : L10n.conversationConnecting.string
+        }
         switch conversation.availability {
         case .live:
             return nil
         case .connecting:
-            return L10n.conversationConnecting.string
+            return hostOnline ? nil : L10n.conversationConnecting.string
         case .hostOffline:
             return L10n.conversationOfflineHost.string
         case .agentOffline:
