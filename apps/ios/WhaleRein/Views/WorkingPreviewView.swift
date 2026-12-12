@@ -23,7 +23,8 @@ struct WorkingPreviewView: View {
             return runningTool.summary ?? runningTool.name
         }
         if !live.text.isEmpty { return L10n.conversationResponding.string }
-        return L10n.conversationThinking.string
+        if !live.reasoning.isEmpty { return L10n.conversationThinking.string }
+        return L10n.conversationWorking.string
     }
 
     var body: some View {
