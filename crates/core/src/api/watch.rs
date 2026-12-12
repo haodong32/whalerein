@@ -339,10 +339,10 @@ impl Core {
                             if !sink.emit(&update).await {
                                 return Ok(emitted);
                             }
-                            for activity in conversation.take_activity_updates() {
-                                if !sink.emit(&activity).await {
-                                    return Ok(emitted);
-                                }
+                        }
+                        for activity in conversation.take_activity_updates() {
+                            if !sink.emit(&activity).await {
+                                return Ok(emitted);
                             }
                         }
                     } else {
@@ -356,12 +356,11 @@ impl Core {
                 return Ok(emitted);
             } else if installed {
                 for change in &batch.changes {
-                    let Some(update) = conversation.committed_once(change)? else {
-                        continue;
-                    };
-                    emitted += 1;
-                    if !sink.emit(&update).await {
-                        return Ok(emitted);
+                    if let Some(update) = conversation.committed_once(change)? {
+                        emitted += 1;
+                        if !sink.emit(&update).await {
+                            return Ok(emitted);
+                        }
                     }
                     for activity in conversation.take_activity_updates() {
                         if !sink.emit(&activity).await {

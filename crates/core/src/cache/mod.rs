@@ -255,13 +255,17 @@ impl Cache {
     /// created without touching pairing configuration or credentials.
     fn quarantine(path: &Path) -> Result<(), CacheError> {
         let target = path.with_file_name("cache.sqlite3.quarantine");
-        if target.symlink_metadata().is_ok_and(|meta| meta.is_file()) {
-            std::fs::remove_file(&target).map_err(|_| CacheError::Database)?;
-        }
         let mut moved = false;
         for suffix in ["", "-wal", "-shm", "-journal"] {
             let source = PathBuf::from(format!("{}{suffix}", path.display()));
-            match std::fs::rename(&source, format!("{}{suffix}", target.display())) {
+            let destination = PathBuf::from(format!("{}{suffix}", target.display()));
+            if destination
+                .symlink_metadata()
+                .is_ok_and(|meta| meta.is_file())
+            {
+                std::fs::remove_file(&destination).map_err(|_| CacheError::Database)?;
+            }
+            match std::fs::rename(&source, &destination) {
                 Ok(()) => moved = true,
                 Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
                 Err(_) => return Err(CacheError::Database),
@@ -1668,5 +1672,39 @@ mod storage_error_tests {
             std::fs::read(dir.path().join("cache.sqlite3.quarantine")).unwrap(),
             b"database"
         );
+    }
+
+    #[test]
+    fn quarantine_removes_stale_sidecars_from_previous_quarantine() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("cache.sqlite3");
+        std::fs::write(&path, b"first-db").unwrap();
+        std::fs::write(dir.path().join("cache.sqlite3-wal"), b"first-wal").unwrap();
+        std::fs::write(dir.path().join("cache.sqlite3-shm"), b"first-shm").unwrap();
+        std::fs::write(dir.path().join("cache.sqlite3-journal"), b"first-journal").unwrap();
+        Cache::quarantine(&path).unwrap();
+        assert!(dir.path().join("cache.sqlite3.quarantine-wal").is_file());
+        assert!(dir.path().join("cache.sqlite3.quarantine-shm").is_file());
+        assert!(dir
+            .path()
+            .join("cache.sqlite3.quarantine-journal")
+            .is_file());
+
+        // Second quarantine has only a new main file and a new -wal file;
+        // stale -shm and -journal from the previous quarantine must be removed
+        // and the previous -wal destination must be cleared before renaming.
+        std::fs::write(&path, b"second-db").unwrap();
+        std::fs::write(dir.path().join("cache.sqlite3-wal"), b"second-wal").unwrap();
+        Cache::quarantine(&path).unwrap();
+        assert_eq!(
+            std::fs::read(dir.path().join("cache.sqlite3.quarantine")).unwrap(),
+            b"second-db"
+        );
+        assert_eq!(
+            std::fs::read(dir.path().join("cache.sqlite3.quarantine-wal")).unwrap(),
+            b"second-wal"
+        );
+        assert!(!dir.path().join("cache.sqlite3.quarantine-shm").exists());
+        assert!(!dir.path().join("cache.sqlite3.quarantine-journal").exists());
     }
 }

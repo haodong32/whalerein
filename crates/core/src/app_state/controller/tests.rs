@@ -1789,3 +1789,444 @@ async fn fixed_clock_and_scenario_backend_are_exposed() {
             .expect("scenario"),
     );
 }
+
+struct BarrierBackend {
+    history_entered: Arc<tokio::sync::Notify>,
+    history_release: Arc<tokio::sync::Notify>,
+    send_entered: Arc<tokio::sync::Notify>,
+    send_release: Arc<tokio::sync::Notify>,
+    download_release: Arc<tokio::sync::Notify>,
+}
+
+impl BarrierBackend {
+    fn new() -> Self {
+        Self {
+            history_entered: Arc::new(tokio::sync::Notify::new()),
+            history_release: Arc::new(tokio::sync::Notify::new()),
+            send_entered: Arc::new(tokio::sync::Notify::new()),
+            send_release: Arc::new(tokio::sync::Notify::new()),
+            download_release: Arc::new(tokio::sync::Notify::new()),
+        }
+    }
+}
+
+impl CoreBackend for BarrierBackend {
+    fn load_shell(
+        &self,
+    ) -> crate::app_state::backend::BoxFuture<
+        '_,
+        crate::api::CoreResult<crate::app_state::backend::ShellStatus>,
+    > {
+        Box::pin(async { Err(crate::api::CoreError::Unsupported) })
+    }
+    fn connect_host(
+        &self,
+        _host_id: &str,
+    ) -> crate::app_state::backend::BoxFuture<
+        '_,
+        crate::api::CoreResult<crate::api::ConnectionSnapshot>,
+    > {
+        Box::pin(async { Err(crate::api::CoreError::Unsupported) })
+    }
+    fn disconnect_host(&self, _host_id: &str) {}
+    fn load_sessions(
+        &self,
+        _host_id: &str,
+    ) -> crate::app_state::backend::BoxFuture<'_, crate::api::CoreResult<crate::api::SessionList>>
+    {
+        Box::pin(async { Err(crate::api::CoreError::Unsupported) })
+    }
+    fn load_session_capabilities(
+        &self,
+        _key: &crate::api::SessionKey,
+    ) -> crate::app_state::backend::BoxFuture<
+        '_,
+        crate::api::CoreResult<Option<crate::api::SessionCapabilities>>,
+    > {
+        Box::pin(async { Ok(None) })
+    }
+    fn load_model_catalog(
+        &self,
+        _key: &crate::api::SessionKey,
+    ) -> crate::app_state::backend::BoxFuture<'_, crate::api::CoreResult<crate::api::ModelCatalog>>
+    {
+        Box::pin(async { Err(crate::api::CoreError::Unsupported) })
+    }
+    fn read_session_model(
+        &self,
+        _key: &crate::api::SessionKey,
+    ) -> crate::app_state::backend::BoxFuture<'_, crate::api::CoreResult<crate::api::SessionModel>>
+    {
+        Box::pin(async { Err(crate::api::CoreError::Unsupported) })
+    }
+    fn select_session_model(
+        &self,
+        _key: &crate::api::SessionKey,
+        _provider: &str,
+        _model: &str,
+        _effort: Option<&str>,
+    ) -> crate::app_state::backend::BoxFuture<'_, crate::api::CoreResult<crate::api::CommandHandle>>
+    {
+        Box::pin(async { Err(crate::api::CoreError::Unsupported) })
+    }
+    fn create_session(
+        &self,
+        _host_id: &str,
+        _input: crate::api::CreateSessionInput,
+        _instance_id: Option<&str>,
+    ) -> crate::app_state::backend::BoxFuture<'_, crate::api::CoreResult<crate::api::CommandHandle>>
+    {
+        Box::pin(async { Err(crate::api::CoreError::Unsupported) })
+    }
+    fn fork_session(
+        &self,
+        _key: &crate::api::SessionKey,
+    ) -> crate::app_state::backend::BoxFuture<'_, crate::api::CoreResult<crate::api::ForkOutcome>>
+    {
+        Box::pin(async { Err(crate::api::CoreError::Unsupported) })
+    }
+    fn load_history(
+        &self,
+        session: &crate::api::SessionKey,
+        _continuation: Option<String>,
+    ) -> crate::app_state::backend::BoxFuture<'_, crate::api::CoreResult<crate::history::HistoryPage>>
+    {
+        let session = session.clone();
+        let entered = Arc::clone(&self.history_entered);
+        let release = Arc::clone(&self.history_release);
+        Box::pin(async move {
+            entered.notify_one();
+            release.notified().await;
+            Ok(crate::history::HistoryPage {
+                projection: "proj".into(),
+                messages: vec![crate::conversation::ConversationMessage {
+                    message_id: format!("{}-old", session.session_id),
+                    role: crate::conversation::MessageRole::Assistant,
+                    blocks: vec![crate::conversation::ContentBlock {
+                        block_id: "b1".into(),
+                        content: Some(crate::conversation::content_block::Content::Text(
+                            crate::conversation::content_block::TextContent {
+                                text: "stale history".into(),
+                            },
+                        )),
+                    }],
+                    authored_at_unix_ms: 1,
+                    delivery_id: None,
+                }],
+                activities: Vec::new(),
+                continuation: Some("stale-cursor".parse().expect("continuation")),
+                complete: false,
+                source: crate::history::HistorySource::Online,
+            })
+        })
+    }
+    fn send_message(
+        &self,
+        session: &crate::api::SessionKey,
+        _text: &str,
+        _mode: crate::api::DeliveryMode,
+    ) -> crate::app_state::backend::BoxFuture<'_, crate::api::CoreResult<crate::api::CommandHandle>>
+    {
+        let session = session.clone();
+        let entered = Arc::clone(&self.send_entered);
+        let release = Arc::clone(&self.send_release);
+        Box::pin(async move {
+            entered.notify_one();
+            release.notified().await;
+            Ok(crate::api::CommandHandle {
+                command_id: format!("cmd-{}", session.session_id),
+                request_id: format!("req-{}", session.session_id),
+                status: crate::api::OnlineStatus::Succeeded,
+                message_id: Some(format!("msg-{}", session.session_id)),
+                delivery_id: None,
+                model_selection: None,
+                lifecycle_receipt: None,
+                question_receipt: None,
+            })
+        })
+    }
+    fn load_queue(
+        &self,
+        _key: &crate::api::SessionKey,
+    ) -> crate::app_state::backend::BoxFuture<'_, crate::api::CoreResult<crate::api::PendingQueue>>
+    {
+        Box::pin(async { Err(crate::api::CoreError::Unsupported) })
+    }
+    fn mutate_queue(
+        &self,
+        _key: &crate::api::SessionKey,
+        _item_id: &str,
+        _action: crate::api::PendingQueueAction,
+        _text: &str,
+    ) -> crate::app_state::backend::BoxFuture<'_, crate::api::CoreResult<crate::api::CommandHandle>>
+    {
+        Box::pin(async { Err(crate::api::CoreError::Unsupported) })
+    }
+    fn interrupt(
+        &self,
+        _key: &crate::api::SessionKey,
+    ) -> crate::app_state::backend::BoxFuture<'_, crate::api::CoreResult<crate::api::CommandHandle>>
+    {
+        Box::pin(async { Err(crate::api::CoreError::Unsupported) })
+    }
+    fn wait_for_quiescence(
+        &self,
+        _key: &crate::api::SessionKey,
+        _timeout_ms: u64,
+    ) -> crate::app_state::backend::BoxFuture<'_, crate::api::CoreResult<crate::api::WaitObservation>>
+    {
+        Box::pin(async { Err(crate::api::CoreError::Unsupported) })
+    }
+    fn resolve_approval(
+        &self,
+        _host_id: &str,
+        _approval_id: &str,
+        _approve: bool,
+        _digest: &[u8],
+        _version: i64,
+    ) -> crate::app_state::backend::BoxFuture<'_, crate::api::CoreResult<crate::api::CommandHandle>>
+    {
+        Box::pin(async { Err(crate::api::CoreError::Unsupported) })
+    }
+    fn answer_questions(
+        &self,
+        _key: &crate::api::SessionKey,
+        _batch: &crate::api::QuestionBatchInfo,
+        _answers: Vec<crate::api::QuestionAnswer>,
+    ) -> crate::app_state::backend::BoxFuture<'_, crate::api::CoreResult<crate::api::CommandHandle>>
+    {
+        Box::pin(async { Err(crate::api::CoreError::Unsupported) })
+    }
+    fn observe(
+        &self,
+        _session: &crate::api::SessionKey,
+        _interests: crate::api::ObservationInterests,
+    ) -> crate::app_state::backend::BoxFuture<
+        '_,
+        crate::api::CoreResult<crate::app_state::backend::SessionSubscription>,
+    > {
+        Box::pin(async {
+            let (_tx, rx) = tokio::sync::mpsc::channel(4);
+            Ok(crate::app_state::backend::SessionSubscription { events: rx })
+        })
+    }
+    fn load_diagnostics(
+        &self,
+    ) -> crate::app_state::backend::BoxFuture<
+        '_,
+        crate::api::CoreResult<crate::api::DiagnosticsSnapshot>,
+    > {
+        Box::pin(async { Err(crate::api::CoreError::Unsupported) })
+    }
+    fn export_diagnostics(
+        &self,
+        _path: &str,
+    ) -> crate::app_state::backend::BoxFuture<'_, crate::api::CoreResult<crate::api::ExportManifest>>
+    {
+        Box::pin(async { Err(crate::api::CoreError::Unsupported) })
+    }
+    fn download_attachment(
+        &self,
+        _request: crate::app_state::backend::AttachmentRequest,
+        _progress: tokio::sync::mpsc::UnboundedSender<crate::api::DownloadProgress>,
+        _cancel: crate::api::Cancellation,
+    ) -> crate::app_state::backend::BoxFuture<'_, crate::api::CoreResult<crate::api::DownloadOutcome>>
+    {
+        let release = Arc::clone(&self.download_release);
+        Box::pin(async move {
+            release.notified().await;
+            Err(crate::api::CoreError::Cancelled)
+        })
+    }
+}
+
+#[tokio::test]
+async fn stale_older_history_and_send_do_not_corrupt_newly_opened_conversation() {
+    let backend = Arc::new(BarrierBackend::new());
+    let controller = AppController::new(backend.clone());
+    let session_a = SessionRef::new("host", "session-a");
+    let session_b = SessionRef::new("host", "session-b");
+
+    controller
+        .dispatch(AppAction::OpenConversation {
+            session: session_a.clone(),
+        })
+        .await
+        .expect("open a");
+
+    let c1 = controller.clone();
+    let history_task = tokio::spawn(async move { c1.dispatch(AppAction::LoadOlderHistory).await });
+    backend.history_entered.notified().await;
+
+    let c2 = controller.clone();
+    let send_task = tokio::spawn(async move {
+        c2.dispatch(AppAction::SendMessage {
+            text: "from a".into(),
+            delivery: AppDeliveryChoice::Send,
+        })
+        .await
+    });
+    backend.send_entered.notified().await;
+
+    // User switches to session B while session A's history load and send are in flight.
+    controller
+        .dispatch(AppAction::OpenConversation {
+            session: session_b.clone(),
+        })
+        .await
+        .expect("open b");
+
+    backend.history_release.notify_one();
+    backend.send_release.notify_one();
+    let _ = history_task.await.expect("history join");
+    let _ = send_task.await.expect("send join");
+
+    let snap = conversation(&controller);
+    assert_eq!(snap.session, Some(session_b));
+    assert!(
+        snap.timeline.is_empty(),
+        "stale session-a history leaked into session-b: {:?}",
+        snap.timeline
+    );
+    assert!(!snap.history.loading);
+    assert!(
+        snap.command.command_id.is_none(),
+        "stale session-a command receipt leaked into session-b: {:?}",
+        snap.command
+    );
+}
+
+#[tokio::test]
+async fn forgetting_identity_closes_the_open_conversation() {
+    let (controller, _) = scenario_controller("conversation.idle-ready");
+    assert!(conversation(&controller).session.is_some());
+    controller
+        .dispatch(AppAction::ForgetLocalDevice)
+        .await
+        .expect("forget");
+    let snap = conversation(&controller);
+    assert!(snap.session.is_none());
+    assert!(snap.timeline.is_empty());
+}
+
+#[tokio::test]
+async fn cancelling_attachment_wakes_transfer_waiter_immediately() {
+    let backend = Arc::new(BarrierBackend::new());
+    let controller = AppController::new(backend.clone());
+    let session = SessionRef::new("host", "session-a");
+
+    controller
+        .dispatch(AppAction::BeginAttachmentDownload {
+            session,
+            attachment_ref: "att-1".into(),
+            destination: "/tmp/att-1".into(),
+            file_name: None,
+            overwrite: true,
+            media_type: "text/plain".into(),
+            name: "a.txt".into(),
+        })
+        .await
+        .expect("begin");
+
+    let waiter_ctrl = controller.clone();
+    let waiter = tokio::spawn(async move {
+        waiter_ctrl
+            .dispatch(AppAction::AttachmentTransfer {
+                attachment_ref: "att-1".into(),
+                timeout_ms: 5_000,
+            })
+            .await
+    });
+    tokio::task::yield_now().await;
+
+    controller
+        .dispatch(AppAction::CancelAttachment {
+            attachment_ref: "att-1".into(),
+        })
+        .await
+        .expect("cancel");
+
+    let result = tokio::time::timeout(Duration::from_millis(200), waiter).await;
+    backend.download_release.notify_waiters();
+    assert!(
+        result.is_ok(),
+        "AttachmentTransfer did not wake promptly after CancelAttachment"
+    );
+    result.unwrap().expect("join").expect("transfer");
+}
+
+#[tokio::test]
+async fn close_and_reopen_same_session_fences_stale_generation_deltas() {
+    let (controller, _) = scenario_controller("conversation.idle-ready");
+    let deltas = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let recorded = Arc::clone(&deltas);
+    let _sub = controller.subscribe(Arc::new(move |event: AppEvent| {
+        if let AppEvent::Delta(delta) = event {
+            recorded.lock().expect("deltas").push(delta);
+        }
+    }));
+
+    let session = SessionRef::new("host-local", "session-idle");
+    controller
+        .dispatch(AppAction::OpenConversation {
+            session: session.clone(),
+        })
+        .await
+        .expect("open 1");
+    let gen1 = controller
+        .shared
+        .state
+        .lock()
+        .expect("state")
+        .conversation
+        .generation();
+
+    // Close and immediately reopen the exact same session (ABA).
+    controller
+        .dispatch(AppAction::CloseConversation)
+        .await
+        .expect("close");
+    controller
+        .dispatch(AppAction::OpenConversation {
+            session: session.clone(),
+        })
+        .await
+        .expect("open 2");
+    let gen2 = controller
+        .shared
+        .state
+        .lock()
+        .expect("state")
+        .conversation
+        .generation();
+    assert_ne!(gen1, gen2);
+
+    let before_deltas = deltas.lock().expect("deltas").len();
+    // A late event from the old observation task (gen1) for the SAME session
+    // must be dropped at the Core boundary without emitting any LiveDelta.
+    controller.shared.apply_event(
+        gen1,
+        crate::api::SessionEvent {
+            session: session.key(),
+            observation_id: "obs-old".into(),
+            generation: 1,
+            delivery: None,
+            preview_range: None,
+            payload: crate::api::SessionEventPayload::Conversation(
+                crate::conversation::ViewUpdate::AttemptEnded {
+                    attempt: whalerein_proto::AttemptRef {
+                        attempt_id: "old-attempt".into(),
+                        ..Default::default()
+                    }
+                    .into(),
+                    outcome: crate::conversation::AttemptOutcome::Committed,
+                },
+            ),
+        },
+    );
+    let after_deltas = deltas.lock().expect("deltas").len();
+    assert_eq!(
+        before_deltas, after_deltas,
+        "stale observation generation must not emit LiveDelta even for the same session"
+    );
+}

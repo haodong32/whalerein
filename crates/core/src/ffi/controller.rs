@@ -219,6 +219,7 @@ impl MobileAppController {
 
     /// Stop the active observation.
     pub fn shutdown(&self) {
+        let _guard = self.runtime.handle().enter();
         self.controller.shutdown();
     }
 }
@@ -539,5 +540,198 @@ mod tests {
         // Drop without calling `shutdown()` explicitly: `MobileAppController::drop`
         // must abort background tasks before `RuntimeHost::drop` joins.
         drop(controller);
+    }
+
+    #[test]
+    fn shutdown_enters_runtime_and_stops_host_monitor() {
+        use std::future::Future;
+        use std::pin::Pin;
+        use std::sync::atomic::{AtomicBool, Ordering};
+        type BF<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
+        struct MonitorStopBackend {
+            inner: state::ScenarioBackend,
+            stopped: Arc<AtomicBool>,
+        }
+        impl state::CoreBackend for MonitorStopBackend {
+            fn load_shell(&self) -> BF<'_, crate::api::CoreResult<state::ShellStatus>> {
+                self.inner.load_shell()
+            }
+            fn connect_host(
+                &self,
+                host_id: &str,
+            ) -> BF<'_, crate::api::CoreResult<crate::api::ConnectionSnapshot>> {
+                self.inner.connect_host(host_id)
+            }
+            fn disconnect_host(&self, host_id: &str) {
+                self.inner.disconnect_host(host_id)
+            }
+            fn load_sessions(
+                &self,
+                host_id: &str,
+            ) -> BF<'_, crate::api::CoreResult<crate::api::SessionList>> {
+                self.inner.load_sessions(host_id)
+            }
+            fn load_session_capabilities(
+                &self,
+                key: &crate::api::SessionKey,
+            ) -> BF<'_, crate::api::CoreResult<Option<crate::api::SessionCapabilities>>>
+            {
+                self.inner.load_session_capabilities(key)
+            }
+            fn load_model_catalog(
+                &self,
+                key: &crate::api::SessionKey,
+            ) -> BF<'_, crate::api::CoreResult<crate::api::ModelCatalog>> {
+                self.inner.load_model_catalog(key)
+            }
+            fn read_session_model(
+                &self,
+                key: &crate::api::SessionKey,
+            ) -> BF<'_, crate::api::CoreResult<crate::api::SessionModel>> {
+                self.inner.read_session_model(key)
+            }
+            fn select_session_model(
+                &self,
+                key: &crate::api::SessionKey,
+                provider: &str,
+                model: &str,
+                effort: Option<&str>,
+            ) -> BF<'_, crate::api::CoreResult<crate::api::CommandHandle>> {
+                self.inner
+                    .select_session_model(key, provider, model, effort)
+            }
+            fn create_session(
+                &self,
+                host_id: &str,
+                input: crate::api::CreateSessionInput,
+                instance_id: Option<&str>,
+            ) -> BF<'_, crate::api::CoreResult<crate::api::CommandHandle>> {
+                self.inner.create_session(host_id, input, instance_id)
+            }
+            fn fork_session(
+                &self,
+                key: &crate::api::SessionKey,
+            ) -> BF<'_, crate::api::CoreResult<crate::api::ForkOutcome>> {
+                self.inner.fork_session(key)
+            }
+            fn load_history(
+                &self,
+                key: &crate::api::SessionKey,
+                continuation: Option<String>,
+            ) -> BF<'_, crate::api::CoreResult<crate::history::HistoryPage>> {
+                self.inner.load_history(key, continuation)
+            }
+            fn send_message(
+                &self,
+                key: &crate::api::SessionKey,
+                text: &str,
+                delivery: crate::api::DeliveryMode,
+            ) -> BF<'_, crate::api::CoreResult<crate::api::CommandHandle>> {
+                self.inner.send_message(key, text, delivery)
+            }
+            fn load_queue(
+                &self,
+                key: &crate::api::SessionKey,
+            ) -> BF<'_, crate::api::CoreResult<crate::api::PendingQueue>> {
+                self.inner.load_queue(key)
+            }
+            fn mutate_queue(
+                &self,
+                key: &crate::api::SessionKey,
+                item_id: &str,
+                action: crate::api::PendingQueueAction,
+                text: &str,
+            ) -> BF<'_, crate::api::CoreResult<crate::api::CommandHandle>> {
+                self.inner.mutate_queue(key, item_id, action, text)
+            }
+            fn interrupt(
+                &self,
+                key: &crate::api::SessionKey,
+            ) -> BF<'_, crate::api::CoreResult<crate::api::CommandHandle>> {
+                self.inner.interrupt(key)
+            }
+            fn wait_for_quiescence(
+                &self,
+                key: &crate::api::SessionKey,
+                timeout_ms: u64,
+            ) -> BF<'_, crate::api::CoreResult<crate::api::WaitObservation>> {
+                self.inner.wait_for_quiescence(key, timeout_ms)
+            }
+            fn resolve_approval(
+                &self,
+                host_id: &str,
+                approval_id: &str,
+                approve: bool,
+                digest: &[u8],
+                version: i64,
+            ) -> BF<'_, crate::api::CoreResult<crate::api::CommandHandle>> {
+                self.inner
+                    .resolve_approval(host_id, approval_id, approve, digest, version)
+            }
+            fn answer_questions(
+                &self,
+                key: &crate::api::SessionKey,
+                batch: &crate::api::QuestionBatchInfo,
+                answers: Vec<crate::api::QuestionAnswer>,
+            ) -> BF<'_, crate::api::CoreResult<crate::api::CommandHandle>> {
+                self.inner.answer_questions(key, batch, answers)
+            }
+            fn observe(
+                &self,
+                key: &crate::api::SessionKey,
+                interests: crate::api::ObservationInterests,
+            ) -> BF<'_, crate::api::CoreResult<state::SessionSubscription>> {
+                self.inner.observe(key, interests)
+            }
+            fn load_diagnostics(
+                &self,
+            ) -> BF<'_, crate::api::CoreResult<crate::api::DiagnosticsSnapshot>> {
+                self.inner.load_diagnostics()
+            }
+            fn export_diagnostics(
+                &self,
+                path: &str,
+            ) -> BF<'_, crate::api::CoreResult<crate::api::ExportManifest>> {
+                self.inner.export_diagnostics(path)
+            }
+            fn download_attachment(
+                &self,
+                request: state::AttachmentRequest,
+                progress: tokio::sync::mpsc::UnboundedSender<crate::api::DownloadProgress>,
+                cancellation: crate::api::Cancellation,
+            ) -> BF<'_, crate::api::CoreResult<crate::api::DownloadOutcome>> {
+                self.inner
+                    .download_attachment(request, progress, cancellation)
+            }
+            fn stop_host_monitor(&self) -> BF<'_, crate::api::CoreResult<()>> {
+                let stopped = Arc::clone(&self.stopped);
+                Box::pin(async move {
+                    stopped.store(true, Ordering::SeqCst);
+                    Ok(())
+                })
+            }
+        }
+
+        let scenario = state::scenario_by_id("conversation.idle-ready").expect("scenario");
+        let stopped = Arc::new(AtomicBool::new(false));
+        let backend = Arc::new(MonitorStopBackend {
+            inner: state::ScenarioBackend::new(scenario),
+            stopped: Arc::clone(&stopped),
+        });
+        let controller = MobileAppController {
+            controller: AppController::new(backend),
+            runtime: RuntimeHost::start().expect("runtime"),
+        };
+        controller.shutdown();
+        for _ in 0..50 {
+            if stopped.load(Ordering::SeqCst) {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(
+            stopped.load(Ordering::SeqCst),
+            "MobileAppController::shutdown did not enter the runtime to stop host monitor"
+        );
     }
 }

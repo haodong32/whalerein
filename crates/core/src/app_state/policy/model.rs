@@ -237,18 +237,6 @@ pub(crate) fn catalog_view(catalog: &ModelCatalog) -> AppModelCatalogView {
     }
 }
 
-fn choice_matches(left: &ModelChoice, right: &Option<ModelChoice>) -> bool {
-    right.as_ref().is_some_and(|right| {
-        left.provider == right.provider
-            && left.model == right.model
-            && normalize_effort(&left.effort) == normalize_effort(&right.effort)
-    })
-}
-
-fn normalize_effort(effort: &Option<String>) -> Option<&str> {
-    effort.as_deref().filter(|value| !value.is_empty())
-}
-
 /// Whether one picker row is the choice the next turn will actually use.
 /// The effective effort may come from the model's catalog default when the
 /// choice itself omits an effort, so compare the resolved effort rather than
@@ -278,6 +266,13 @@ pub(crate) fn picker_view(
     let effective_choice = session_model
         .and_then(SessionModel::effective_choice)
         .or(catalog.default_selection.as_ref());
+    let default_key = catalog.default_selection.as_ref().map(|choice| {
+        (
+            choice.provider.clone(),
+            choice.model.clone(),
+            effective_effort(catalog, choice).map(str::to_owned),
+        )
+    });
     let effective_key = effective_choice.map(|choice| {
         (
             choice.provider.clone(),
@@ -301,7 +296,12 @@ pub(crate) fn picker_view(
                     model_name: model.name.clone(),
                     effort: None,
                     effort_name: None,
-                    is_default: choice_matches(&choice, &catalog.default_selection),
+                    is_default: matches_effective(
+                        &default_key,
+                        &choice.provider,
+                        &choice.model,
+                        None,
+                    ),
                     is_effective: matches_effective(
                         &effective_key,
                         &choice.provider,
@@ -324,7 +324,12 @@ pub(crate) fn picker_view(
                     model_name: model.name.clone(),
                     effort: Some(effort.id.clone()),
                     effort_name: Some(effort.name.clone()),
-                    is_default: choice_matches(&choice, &catalog.default_selection),
+                    is_default: matches_effective(
+                        &default_key,
+                        &choice.provider,
+                        &choice.model,
+                        choice.effort.as_deref(),
+                    ),
                     is_effective: matches_effective(
                         &effective_key,
                         &choice.provider,

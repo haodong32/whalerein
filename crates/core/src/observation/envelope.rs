@@ -545,29 +545,28 @@ async fn handle_update(
             match outcome {
                 BatchOutcome::Applied => {
                     for change in &batch.changes {
-                        let Some(view) = conversation.committed_once(change)? else {
-                            continue;
-                        };
-                        let (sent, _) = send_conversation(
-                            bench.as_ref(),
-                            events,
-                            key,
-                            observation_id,
-                            generation,
-                            view,
-                            frame,
-                            None,
-                        )
-                        .await;
-                        if !sent {
-                            return Ok(Handling {
-                                flow: Flow::Done,
-                                disposition: DequeueDisposition::Applied,
-                                reason: None,
-                                delivered: true,
-                            });
+                        if let Some(view) = conversation.committed_once(change)? {
+                            let (sent, _) = send_conversation(
+                                bench.as_ref(),
+                                events,
+                                key,
+                                observation_id,
+                                generation,
+                                view,
+                                frame,
+                                None,
+                            )
+                            .await;
+                            if !sent {
+                                return Ok(Handling {
+                                    flow: Flow::Done,
+                                    disposition: DequeueDisposition::Applied,
+                                    reason: None,
+                                    delivered: true,
+                                });
+                            }
+                            delivered = true;
                         }
-                        delivered = true;
                         for activity in conversation.take_activity_updates() {
                             if !send_event(
                                 events,
@@ -585,6 +584,7 @@ async fn handle_update(
                                     delivered: true,
                                 });
                             }
+                            delivered = true;
                         }
                     }
                     Ok(Handling {
@@ -976,5 +976,150 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(handled.disposition, DequeueDisposition::Applied);
+    }
+
+    #[tokio::test]
+    async fn upserted_message_emits_tool_activity_even_when_message_id_already_delivered() {
+        use whalerein_proto::{
+            content_block, ContentBlock, ConversationMessage, HistoryBatch, MessageRole,
+            MessageUpsert, ToolActivity, ToolOutcome, ToolStage,
+        };
+
+        let mut fixture = fixture();
+        let all = ObservationInterests {
+            conversation: true,
+            questions: false,
+            recent_page: None,
+        };
+        let sync = crate::sync::SyncService::new(Arc::new(
+            crate::cache::Cache::open_in_memory([1; 32]).unwrap(),
+        ));
+        let seed_page = whalerein_proto::HistoryPage {
+            session: Some(fixture.wire_key.clone()),
+            batch: Some(HistoryBatch {
+                batch_id: "seed".into(),
+                from_cursor: "c0".into(),
+                to_cursor: "c1".into(),
+                projection_id: "projection".into(),
+                changes: vec![MessageUpsert {
+                    message: Some(ConversationMessage {
+                        message_id: "m0".into(),
+                        role: MessageRole::User as i32,
+                        blocks: vec![ContentBlock {
+                            block_id: "t0".into(),
+                            content: Some(content_block::Content::Text(
+                                whalerein_proto::TextContent {
+                                    text: "seed".into(),
+                                },
+                            )),
+                        }],
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                }],
+            }),
+            snapshot: true,
+            complete: true,
+            cut_cursor: "c1".into(),
+            projection_id: "projection".into(),
+            ..Default::default()
+        };
+        sync.apply_page(&fixture.key, &seed_page).unwrap();
+
+        let make_batch =
+            |batch_id: &str, from: &str, to: &str, outcome: ToolOutcome| HistoryBatch {
+                batch_id: batch_id.into(),
+                from_cursor: from.into(),
+                to_cursor: to.into(),
+                projection_id: "projection".into(),
+                changes: vec![MessageUpsert {
+                    message: Some(ConversationMessage {
+                        message_id: "m1".into(),
+                        role: MessageRole::Assistant as i32,
+                        blocks: vec![ContentBlock {
+                            block_id: "tool-1".into(),
+                            content: Some(content_block::Content::ToolActivity(ToolActivity {
+                                call_id: "call-1".into(),
+                                name: "bash".into(),
+                                stages: vec![ToolStage::Execution as i32],
+                                outcome: outcome as i32,
+                                ..Default::default()
+                            })),
+                        }],
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                }],
+            };
+
+        // First batch delivers m1 with ToolOutcome::Unspecified (running).
+        handle_update(
+            &fixture.core,
+            &fixture.key,
+            "observation",
+            1,
+            all,
+            &fixture.wire_key,
+            &fixture.epoch,
+            &mut fixture.state_revision,
+            &mut fixture.projection,
+            &mut fixture.conversation,
+            &mut fixture.approvals,
+            &fixture.sender,
+            None,
+            Some(&sync),
+            None,
+            1024,
+            session_update::Payload::History(make_batch(
+                "b1",
+                "c1",
+                "c2",
+                ToolOutcome::Unspecified,
+            )),
+            "frame-1",
+        )
+        .await
+        .unwrap();
+        while fixture.events.try_recv().is_ok() {}
+
+        // Second batch upserts the same message_id m1 with ToolOutcome::Succeeded.
+        // committed_once deduplicates the message bubble, but the ToolActivity update
+        // must still be emitted immediately.
+        handle_update(
+            &fixture.core,
+            &fixture.key,
+            "observation",
+            1,
+            all,
+            &fixture.wire_key,
+            &fixture.epoch,
+            &mut fixture.state_revision,
+            &mut fixture.projection,
+            &mut fixture.conversation,
+            &mut fixture.approvals,
+            &fixture.sender,
+            None,
+            Some(&sync),
+            None,
+            1024,
+            session_update::Payload::History(make_batch("b2", "c2", "c3", ToolOutcome::Succeeded)),
+            "frame-2",
+        )
+        .await
+        .unwrap();
+
+        let mut saw_activity = false;
+        while let Ok(event) = fixture.events.try_recv() {
+            if matches!(
+                event.payload,
+                SessionEventPayload::Conversation(crate::conversation::ViewUpdate::ToolActivity(_))
+            ) {
+                saw_activity = true;
+            }
+        }
+        assert!(
+            saw_activity,
+            "ToolActivity update on an upserted message_id must not be dropped"
+        );
     }
 }

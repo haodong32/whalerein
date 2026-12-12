@@ -515,11 +515,10 @@ impl Cache {
                 }
             } else if self.open_blob(&receipt_aad, &known)? != digest {
                 return Err(CacheError::Corrupt);
-            } else if page.snapshot {
-                // The receipt proves this exact snapshot batch already
-                // committed in this namespace, so every page of it is a
-                // replay. Re-applying would replace the committed view,
-                // including newer deltas, with whatever is staged now.
+            } else {
+                // The receipt proves this exact batch already committed in this
+                // projection namespace, so any replay (snapshot or out-of-order
+                // delta redelivery) is an idempotent duplicate rather than a gap.
                 return Ok(false);
             }
         }
@@ -929,6 +928,22 @@ mod tests {
             cache.apply_history_page(&page("a", "missing", "three", "three", true, false, "c")),
             Err(CacheError::HistoryGap)
         ));
+    }
+
+    #[test]
+    fn redelivered_older_delta_after_newer_delta_is_duplicate_not_gap() {
+        let cache = Cache::open_in_memory([1; 32]).unwrap();
+        cache
+            .apply_history_page(&page("a", "start", "one", "one", true, true, "m1"))
+            .unwrap();
+        let delta1 = page("a", "one", "two", "two", true, false, "m2");
+        let delta2 = page("a", "two", "three", "three", true, false, "m3");
+        assert!(cache.apply_history_page(&delta1).unwrap());
+        assert!(cache.apply_history_page(&delta2).unwrap());
+        // Redelivery of an already-committed older delta must be treated as a duplicate.
+        assert!(!cache
+            .apply_history_page(&delta1)
+            .expect("older committed delta replay must not be treated as a HistoryGap"));
     }
     #[test]
     fn replaying_existing_history_with_delivery_identity_keeps_the_cached_view() {

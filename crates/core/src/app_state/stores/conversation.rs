@@ -27,6 +27,7 @@ use crate::app_state::timeline::{
 
 pub(crate) struct ConversationStore {
     revision: u64,
+    open_generation: u64,
     session: Option<SessionRef>,
     status: LoadStatus,
     error: Option<AppError>,
@@ -56,6 +57,7 @@ impl Default for ConversationStore {
     fn default() -> Self {
         Self {
             revision: 0,
+            open_generation: 0,
             session: None,
             status: LoadStatus::Idle,
             error: None,
@@ -128,6 +130,14 @@ impl ConversationStore {
         self.session.as_ref()
     }
 
+    pub(crate) fn generation(&self) -> u64 {
+        self.open_generation
+    }
+
+    pub(crate) fn is_current(&self, generation: u64, session: &SessionRef) -> bool {
+        self.open_generation == generation && self.session.as_ref() == Some(session)
+    }
+
     pub(crate) fn capabilities(&self) -> Option<&SessionCapabilities> {
         self.capabilities.as_ref()
     }
@@ -137,6 +147,7 @@ impl ConversationStore {
     }
 
     pub(crate) fn open(&mut self, session: &SessionRef) {
+        self.open_generation = self.open_generation.wrapping_add(1);
         self.session = Some(session.clone());
         self.status = LoadStatus::Loading;
         self.error = None;
@@ -162,6 +173,7 @@ impl ConversationStore {
             ended: false,
             reconnecting: false,
         };
+        self.wait = WaitView::default();
         self.bump();
     }
 
@@ -266,6 +278,9 @@ impl ConversationStore {
         let Some(session) = self.session.clone() else {
             return Vec::new();
         };
+        if event.session != session.key() {
+            return Vec::new();
+        }
         match &event.payload {
             SessionEventPayload::Conversation(update) => self.apply_view_update(&session, update),
             SessionEventPayload::Questions(view) => {
@@ -646,6 +661,14 @@ impl ConversationStore {
                 item.state = ItemState::Committed;
                 item.client_id = None;
             }
+        } else if status == AppCommandStatus::Rejected {
+            if let Some(item) = self
+                .timeline
+                .iter_mut()
+                .find(|item| item.client_id.as_deref() == Some(client_id))
+            {
+                item.state = ItemState::Failed;
+            }
         }
         self.command = AppCommandView {
             status,
@@ -780,6 +803,7 @@ impl ConversationStore {
     }
 
     pub(crate) fn close(&mut self) {
+        self.open_generation = self.open_generation.wrapping_add(1);
         self.session = None;
         self.status = LoadStatus::Idle;
         self.error = None;
@@ -787,11 +811,13 @@ impl ConversationStore {
         self.agent_name = None;
         self.capabilities = None;
         self.running = false;
+        self.selected_delivery = None;
         self.timeline.clear();
         self.preview = LivePreview::default();
         self.draft = None;
         self.queue = None;
         self.queue_status = LoadStatus::Idle;
+        self.queue_error = None;
         self.approvals.clear();
         self.questions = QuestionView::loading();
         self.command = AppCommandView::default();
@@ -1627,9 +1653,9 @@ mod tests {
     }
 
     #[test]
-    fn events_for_another_session_are_ignored_by_the_controller() {
-        let store = opened();
-        let mut other = SessionEvent {
+    fn events_for_another_session_are_ignored_by_the_store() {
+        let mut store = opened();
+        let other = SessionEvent {
             session: crate::api::SessionKey {
                 host_id: "host".into(),
                 session_id: "other".into(),
@@ -1638,11 +1664,15 @@ mod tests {
             generation: 1,
             delivery: None,
             preview_range: None,
-            payload: SessionEventPayload::HistoryUnavailable { code: "x".into() },
+            payload: SessionEventPayload::HistoryUnavailable {
+                code: "host_offline".into(),
+            },
         };
+        let deltas = store.apply_event(&other);
+        assert!(deltas.is_empty());
         assert!(store.snapshot().history.error.is_none());
-        other.generation = 2;
-        assert!(store.snapshot().history.error.is_none());
+        assert!(store.snapshot().error.is_none());
+        assert_eq!(store.snapshot().status, LoadStatus::Loading);
     }
 
     #[test]
@@ -1692,5 +1722,87 @@ mod tests {
         );
         assert!(queue_action("QUEUE_ACTION_EDIT").is_some());
         assert!(queue_action("nonsense").is_none());
+    }
+
+    #[test]
+    fn already_committed_message_does_not_steal_second_optimistic_send_with_same_text() {
+        let mut store = opened();
+        let first = store.begin_send("yes", 10, AppDeliveryChoice::Send);
+        store.apply_send_receipt(
+            &first,
+            &CommandHandle {
+                command_id: "cmd-1".into(),
+                request_id: "req-1".into(),
+                status: OnlineStatus::Succeeded,
+                message_id: Some("m1".into()),
+                delivery_id: None,
+                model_selection: None,
+                lifecycle_receipt: None,
+                question_receipt: None,
+            },
+        );
+        let second = store.begin_send("yes", 20, AppDeliveryChoice::Send);
+
+        // Live event for the first already-committed message arrives while the
+        // second send of identical text is still pending.
+        store.apply_event(&conversation(ViewUpdate::Message {
+            message: message("m1", "yes", MessageRole::User, 11),
+            origin: None,
+            preview_prefix: None,
+        }));
+
+        let timeline = store.snapshot().timeline;
+        assert_eq!(timeline.len(), 2);
+        assert_eq!(timeline[0].item_id, "m1");
+        assert_eq!(timeline[0].state, ItemState::Committed);
+        assert_eq!(timeline[1].item_id, second);
+        assert_eq!(timeline[1].state, ItemState::Pending);
+    }
+
+    #[test]
+    fn rejected_send_receipt_marks_optimistic_item_failed() {
+        let mut store = opened();
+        let client_id = store.begin_send("hello", 10, AppDeliveryChoice::Send);
+        store.apply_send_receipt(
+            &client_id,
+            &CommandHandle {
+                command_id: "cmd-1".into(),
+                request_id: "req-1".into(),
+                status: OnlineStatus::Rejected,
+                message_id: None,
+                delivery_id: None,
+                model_selection: None,
+                lifecycle_receipt: None,
+                question_receipt: None,
+            },
+        );
+
+        let snapshot = store.snapshot();
+        assert_eq!(snapshot.command.status, AppCommandStatus::Rejected);
+        assert_eq!(snapshot.timeline.len(), 1);
+        assert_eq!(snapshot.timeline[0].state, ItemState::Failed);
+    }
+
+    #[test]
+    fn open_resets_wait_and_close_clears_delivery_and_queue_error() {
+        let mut store = opened();
+        store.begin_wait(Some("w1".into()));
+        store.finish_wait(WaitPhase::TimedOut);
+        store.open(&SessionRef::new("host", "session-2"));
+        assert_eq!(store.snapshot().wait.phase, WaitPhase::Idle);
+
+        store.apply_capabilities(
+            Some(SessionCapabilities {
+                delivery_modes: vec!["ENQUEUE_AFTER_RUN".into()],
+                ..SessionCapabilities::default()
+            }),
+            true,
+        );
+        assert!(store.set_delivery(AppDeliveryChoice::Queue));
+        store.fail_queue(AppError::from_code("host_offline"));
+        store.close();
+        let snapshot = store.snapshot();
+        assert!(store.selected_delivery.is_none());
+        assert!(snapshot.queue_error.is_none());
     }
 }

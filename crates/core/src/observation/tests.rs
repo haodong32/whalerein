@@ -1820,6 +1820,51 @@ async fn a_transient_approvals_read_failure_keeps_visible_pending_approvals() {
     peer.abort();
 }
 
+#[tokio::test]
+async fn transient_initial_approvals_failure_on_attach_recovers_on_lease_tick() {
+    let (_dir, core, access, listener) = setup(false).await;
+    {
+        let mut host = access.host.lock().unwrap();
+        host.approvals = vec![pending_approval("approval-1")];
+        host.approval_list_error_once = Some(whalerein_proto::ErrorCode::Unavailable);
+    }
+    let key = core.session_key("session-1").await.unwrap();
+    let peer = tokio::spawn(async move {
+        let _stream = subscribe(&listener).await;
+        tokio::time::sleep(Duration::from_secs(10)).await;
+    });
+    let mut observation = core
+        .observe_session(
+            &key,
+            ObservationInterests::conversation(),
+            Cancellation::new(),
+        )
+        .await
+        .unwrap();
+    // Wait for the initial baseline (with 0 approvals because the initial fetch failed),
+    // then wait for the 5s lease tick to retry fetch_approvals and deliver the approval.
+    let recovered = tokio::time::timeout(Duration::from_secs(7), async {
+        loop {
+            let Some(event) = observation.events.recv().await else {
+                return false;
+            };
+            if let SessionEventPayload::Conversation(ViewUpdate::State(state)) = event.payload {
+                if state.approvals.len() == 1 {
+                    return true;
+                }
+            }
+        }
+    })
+    .await
+    .unwrap_or(false);
+    assert!(
+        recovered,
+        "a transient ListApprovals failure during watch attach must mark approvals stale and recover on lease tick"
+    );
+    observation.close().await;
+    peer.abort();
+}
+
 /// WIRE.md says a deterministic refusal ends the observation with its own code
 /// instead of reconnecting. A Host that does not know the renewal payload
 /// rejects it with `invalid_argument` ("RequestPayload carries no known payload

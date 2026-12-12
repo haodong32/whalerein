@@ -547,6 +547,8 @@ pub struct FakeHost {
     pub extra_host_approvals: Vec<whalerein_proto::Approval>,
     /// Forces `GetApproval` to fail with this code instead of answering.
     pub approval_error: Option<ErrorCode>,
+    /// Forces the next `ListApprovals` query to fail once with this code.
+    pub approval_list_error_once: Option<ErrorCode>,
     /// Host ids that actually served an approval query, in order.
     pub approval_queries: Vec<String>,
     /// Session filters received by `ListApprovals`, in order.
@@ -916,6 +918,7 @@ impl FakeHost {
             approvals: Vec::new(),
             extra_host_approvals: Vec::new(),
             approval_error: None,
+            approval_list_error_once: None,
             approval_queries: Vec::new(),
             approval_filters: Vec::new(),
             approval_resolutions: Vec::new(),
@@ -2362,6 +2365,13 @@ impl FakeHost {
             Some(Payload::ListApprovals(list)) => {
                 self.approval_queries.push(host_id.to_owned());
                 self.approval_filters.push(list.session_id.clone());
+                if let Some(code) = self.approval_list_error_once.take() {
+                    return Ok(ResponsePayload {
+                        error_code: code as i32,
+                        error_detail: "transient approvals failure".into(),
+                        ..Default::default()
+                    });
+                }
                 let rows = if host_id == "host-2" {
                     self.extra_host_approvals.clone()
                 } else {

@@ -818,7 +818,15 @@ impl AccountClient {
             self.save(&state)?;
             return Err(CoreError::Unauthorized);
         }
-        self.instance.bind_account(&active.account.scope())?;
+        if let Err(error) = self.instance.bind_account(&active.account.scope()) {
+            state.attempt = None;
+            state.logouts.push(Logout {
+                id: active.session_id,
+                revocation: std::mem::take(&mut attempt.revocation),
+            });
+            self.save(&state)?;
+            return Err(error);
+        }
         state.attempt = None;
         let verified = active.account;
         state.active = Some(Session {

@@ -118,6 +118,15 @@ pub(crate) fn reconcile_optimistic(
     committed: TimelineItem,
     delivery_id: Option<&str>,
 ) -> Option<String> {
+    if committed.role != ItemRole::User {
+        return None;
+    }
+    if items
+        .iter()
+        .any(|item| !is_optimistic(item) && item.item_id == committed.item_id)
+    {
+        return None;
+    }
     let by_id = delivery_id.and_then(|delivery_id| {
         items
             .iter()
@@ -134,6 +143,7 @@ pub(crate) fn reconcile_optimistic(
     let mut replacement = committed;
     replacement.client_id = None;
     items[position] = replacement;
+    resort(items);
     Some(client_id.unwrap_or_default())
 }
 
@@ -373,23 +383,33 @@ mod tests {
 
     #[test]
     fn optimistic_items_reconcile_by_delivery_id_then_text() {
+        let user_committed = |id: &str, text: &str, at: i64| {
+            let mut msg = message(id, text, at);
+            msg.role = MessageRole::User;
+            item_from_message(&msg, None)
+        };
         let mut items = vec![
             optimistic_user_item("local-1", "first", 1),
             optimistic_user_item("local-2", "second", 2),
         ];
-        let matched = reconcile_optimistic(&mut items, committed("m2", "second", 10), None);
+        let matched = reconcile_optimistic(&mut items, user_committed("m2", "second", 10), None);
         assert_eq!(matched.as_deref(), Some("local-2"));
-        assert_eq!(items[1].item_id, "m2");
-        assert_eq!(items[1].state, ItemState::Committed);
-        assert_eq!(items[1].client_id, None);
+        assert_eq!(items[0].item_id, "m2");
+        assert_eq!(items[0].state, ItemState::Committed);
+        assert_eq!(items[0].client_id, None);
+        assert_eq!(items[1].item_id, "local-1");
 
         let mut items = vec![optimistic_user_item("local-1", "first", 1)];
-        let matched = reconcile_optimistic(&mut items, committed("m1", "first", 20), Some("other"));
+        let matched =
+            reconcile_optimistic(&mut items, user_committed("m1", "first", 20), Some("other"));
         assert_eq!(matched.as_deref(), Some("local-1"));
 
         let mut items = vec![optimistic_user_item("local-9", "first", 1)];
-        let matched =
-            reconcile_optimistic(&mut items, committed("m1", "first", 20), Some("local-9"));
+        let matched = reconcile_optimistic(
+            &mut items,
+            user_committed("m1", "first", 20),
+            Some("local-9"),
+        );
         assert_eq!(matched.as_deref(), Some("local-9"));
         assert_eq!(items[0].item_id, "m1");
     }
@@ -403,6 +423,34 @@ mod tests {
         );
         assert_eq!(items.len(), 1);
         assert_eq!(items[0].item_id, "local-1");
+    }
+
+    #[test]
+    fn non_user_committed_message_does_not_reconcile_optimistic_user_item() {
+        let mut items = vec![optimistic_user_item("local-1", "ok", 1)];
+        let assistant_echo = committed("m-assistant", "ok", 20);
+        assert_eq!(assistant_echo.role, ItemRole::Assistant);
+        assert_eq!(reconcile_optimistic(&mut items, assistant_echo, None), None);
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0].item_id, "local-1");
+        assert_eq!(items[0].role, ItemRole::User);
+        assert_eq!(items[0].state, ItemState::Pending);
+    }
+
+    #[test]
+    fn reconciling_later_optimistic_item_keeps_committed_items_before_optimistic_ones() {
+        let mut items = vec![
+            optimistic_user_item("local-1", "first", 10),
+            optimistic_user_item("local-2", "second", 20),
+        ];
+        let mut user_msg = message("m2", "second", 15);
+        user_msg.role = MessageRole::User;
+        let matched = reconcile_optimistic(&mut items, item_from_message(&user_msg, None), None);
+        assert_eq!(matched.as_deref(), Some("local-2"));
+        assert_eq!(items[0].item_id, "m2");
+        assert_eq!(items[0].state, ItemState::Committed);
+        assert_eq!(items[1].item_id, "local-1");
+        assert_eq!(items[1].state, ItemState::Pending);
     }
 
     #[test]
