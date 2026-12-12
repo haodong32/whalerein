@@ -449,12 +449,33 @@ impl ConversationStore {
                     session: session.clone(),
                     item,
                 });
+                if message.role == crate::conversation::MessageRole::Assistant
+                    && self.preview.blocks.is_empty()
+                    && !self
+                        .preview
+                        .tools
+                        .iter()
+                        .any(|tool| tool.state == crate::app_state::snapshot::ToolRunState::Running)
+                {
+                    self.running = false;
+                    if let Some(queue) = self.queue.as_mut() {
+                        queue.running = false;
+                    }
+                }
                 self.mark_ready();
                 self.bump();
                 deltas
             }
             ViewUpdate::AttemptEnded { attempt, outcome } => {
-                if !apply_preview(&mut self.preview, update) {
+                let preview_changed = apply_preview(&mut self.preview, update);
+                let was_running = self.running;
+                if was_running {
+                    self.running = false;
+                    if let Some(queue) = self.queue.as_mut() {
+                        queue.running = false;
+                    }
+                }
+                if !preview_changed && !was_running {
                     return Vec::new();
                 }
                 self.bump();
@@ -700,6 +721,13 @@ impl ConversationStore {
             // pending queue strip until the Agent consumes it into a turn.
             self.timeline
                 .retain(|item| item.client_id.as_deref() != Some(client_id));
+        }
+        let accepted_turn = matches!(
+            status,
+            AppCommandStatus::Accepted | AppCommandStatus::Settled
+        ) && self.command.delivery != Some(AppDeliveryChoice::Queue);
+        if accepted_turn {
+            self.running = true;
         }
         self.command = AppCommandView {
             status,
@@ -1941,5 +1969,34 @@ mod tests {
         });
         assert!(store.snapshot().running);
         assert!(store.snapshot().composer.can_interrupt);
+    }
+
+    #[test]
+    fn accepted_send_starts_running_and_assistant_commit_finishes_it() {
+        let mut store = opened();
+        let client_id = store.begin_send("hello", 10, AppDeliveryChoice::Send);
+        store.apply_send_receipt(
+            &client_id,
+            &CommandHandle {
+                command_id: "cmd-1".into(),
+                request_id: "req-1".into(),
+                status: OnlineStatus::Succeeded,
+                message_id: Some("m-user".into()),
+                delivery_id: None,
+                model_selection: None,
+                lifecycle_receipt: None,
+                question_receipt: None,
+            },
+        );
+        assert!(store.snapshot().running);
+        assert!(store.snapshot().composer.can_interrupt);
+
+        store.apply_event(&conversation(ViewUpdate::Message {
+            message: message("m-assistant", "hi there", MessageRole::Assistant, 20),
+            origin: None,
+            preview_prefix: None,
+        }));
+        assert!(!store.snapshot().running);
+        assert!(!store.snapshot().composer.can_interrupt);
     }
 }
