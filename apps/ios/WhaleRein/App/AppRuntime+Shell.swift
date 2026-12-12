@@ -216,16 +216,33 @@ extension AppRuntime {
             rootDirectory: environment.dataDirectory,
             fileManager: fileManager
         )
-        conversation = ActiveConversation(
+        let next = ActiveConversation(
             hostId: hostId,
             sessionId: session.sessionId,
             title: session.title
         )
+        let alreadyOpen = conversation == next
+            && bridge?.openHostId == hostId
+            && bridge?.openSessionId == session.sessionId
+            && bridge?.conversation?.status != .failed
+        conversation = next
         selectedHostId = hostId
         bridge?.selectHost(hostId)
         isOfflineCached = (bridge?.sessionList?.showingCached ?? false) && bridge?.sessionHostId == hostId
         dismissSheet()
         rootState = .ready
+        if !alreadyOpen {
+            bridge?.startOpeningConversation(
+                hostId: hostId,
+                sessionId: session.sessionId,
+                title: session.title
+            )
+        }
+    }
+
+    func closeConversation() {
+        conversation = nil
+        bridge?.closeConversation()
     }
 
     func refreshSwitcher() async {

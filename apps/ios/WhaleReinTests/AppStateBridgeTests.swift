@@ -248,4 +248,19 @@ final class AppStateBridgeTests: XCTestCase {
     func testUnavailableErrorCodeMapsToUnavailableNotInternalError() {
         XCTAssertEqual(AppStateBridge.appErrorCode(.unavailable), .unavailable)
     }
+
+    func testCloseFollowedImmediatelyByOpenKeepsTargetConversationOpen() async throws {
+        let bridge = try AppStateBridge.scenario("conversation.idle-ready")
+        for _ in 0..<5 {
+            bridge.closeConversation()
+            await bridge.openConversation(
+                hostId: "host-local",
+                sessionId: "session-idle",
+                title: "Idle"
+            )
+            XCTAssertEqual(bridge.openHostId, "host-local")
+            XCTAssertEqual(bridge.openSessionId, "session-idle")
+            XCTAssertNotEqual(bridge.conversation?.status, .idle)
+        }
+    }
 }

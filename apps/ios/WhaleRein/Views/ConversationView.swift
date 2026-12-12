@@ -12,7 +12,6 @@ struct ConversationView: View {
     let reasoningVisible: Bool
     let defaultRunningDelivery: AppDeliveryChoice
     let isCached: Bool
-    let isCurrent: () -> Bool
     var onShowDetails: () -> Void = {}
     var onFork: () -> Void = {}
 
@@ -45,18 +44,6 @@ struct ConversationView: View {
         .toolbarTitleMenu {
             Button(L10n.sessionsDetailsTitle.key, action: onShowDetails)
             Button(L10n.sessionsForkAction.key, action: onFork)
-        }
-        .task(id: "\(hostId)/\(sessionId)") {
-            await bridge.openConversation(
-                hostId: hostId,
-                sessionId: sessionId,
-                title: sessionTitle
-            )
-        }
-        .onDisappear {
-            if isCurrent() {
-                bridge.closeConversation()
-            }
         }
     }
 

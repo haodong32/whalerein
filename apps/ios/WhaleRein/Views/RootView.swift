@@ -36,14 +36,12 @@ struct RootView: View {
         }
         .developerShake(runtime: runtime)
         .onChange(of: app.conversation) { _, active in
-            guard let active else { return }
-            selectedSessionId = "\(active.hostId)/\(active.sessionId)"
+            selectedSessionId = active.map { "\($0.hostId)/\($0.sessionId)" }
         }
         .onChange(of: selectedSessionId) { _, value in
             guard let value else {
                 if app.conversation != nil {
-                    app.conversation = nil
-                    app.bridge?.closeConversation()
+                    app.closeConversation()
                 }
                 return
             }
@@ -264,7 +262,6 @@ struct RootView: View {
                 reasoningVisible: app.reasoningVisible,
                 defaultRunningDelivery: app.defaultRunningDelivery,
                 isCached: app.isOfflineCached,
-                isCurrent: { app.conversation == active },
                 onShowDetails: {
                     if let summary = summary(for: active) {
                         management = .details(summary)

@@ -56,6 +56,8 @@ final class AppStateBridge {
 
     @ObservationIgnored var pairingWaiters: [UUID: PairingWaiter] = [:]
     @ObservationIgnored var draftSaveTask: Task<Void, Never>?
+    @ObservationIgnored var conversationLifecycleTask: Task<Void, Never>?
+    @ObservationIgnored var conversationGeneration: UInt64 = 0
 
     struct PairingWaiter {
         let predicate: (PairingSnapshot) -> Bool
