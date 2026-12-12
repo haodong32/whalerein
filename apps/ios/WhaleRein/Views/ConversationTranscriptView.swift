@@ -29,19 +29,19 @@ struct ConversationTranscriptView: View {
                     .frame(height: 1)
                     .id(bottomAnchorId)
             }
-            .defaultScrollAnchor(.bottom)
             .scrollDismissesKeyboard(.interactively)
+            .onAppear {
+                proxy.scrollTo(bottomAnchorId, anchor: .bottom)
+            }
             .onScrollGeometryChange(for: Bool.self) { geometry in
                 geometry.contentOffset.y + geometry.containerSize.height
                     >= geometry.contentSize.height - 120
             } action: { _, nearBottom in
                 isNearBottom = nearBottom
             }
-            .onChange(of: conversation?.timeline.count ?? 0) { _, _ in
+            .onChange(of: conversation?.timeline.last?.id) { _, _ in
                 guard isNearBottom else { return }
-                withAnimation(.easeOut(duration: 0.2)) {
-                    proxy.scrollTo(bottomAnchorId, anchor: .bottom)
-                }
+                proxy.scrollTo(bottomAnchorId, anchor: .bottom)
             }
             .onChange(of: liveScrollTrigger) { _, _ in
                 guard isNearBottom, !bridge.live.isEmpty else { return }

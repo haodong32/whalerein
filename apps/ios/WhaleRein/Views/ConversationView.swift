@@ -145,7 +145,11 @@ struct ConversationView: View {
 
     private var transcript: some View {
         VStack(spacing: 0) {
-            if conversation?.history.cached == true && conversation?.availability != .live && !isEmpty {
+            if conversation?.history.cached == true
+                && conversation?.availability != .live
+                && conversation?.availability != .connecting
+                && !isEmpty
+            {
                 Text(L10n.conversationCachedOnly.key)
                     .font(.caption2.weight(.medium))
                     .foregroundStyle(.secondary)
