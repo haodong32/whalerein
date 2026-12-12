@@ -193,9 +193,9 @@ final class AppStateBridge {
         case .unauthorized, .authenticationRequired, .authorizationExpired:
             return .unavailable
         case .notOpen, .unknownScenario: return .invalidInput
-        case .selectionRequired, .instanceUnavailable: return .unavailable
+        case .selectionRequired, .instanceUnavailable, .unavailable: return .unavailable
         case .approvalDigestMismatch, .unknownResult, .payloadTooLarge,
-             .rateLimited, .channelMismatch, .unavailable, .hostRejected,
+             .rateLimited, .channelMismatch, .hostRejected,
              .internal, .other:
             return .internalError
         }

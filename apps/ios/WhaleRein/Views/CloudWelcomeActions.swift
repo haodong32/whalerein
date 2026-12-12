@@ -7,50 +7,74 @@ struct CloudWelcomeActions: View {
     var onPairSelfHosted: () -> Void = {}
 
     var body: some View {
-        VStack(spacing: 10) {
-            Button {
-                Task { await cloud.signIn() }
-            } label: {
-                HStack(spacing: 8) {
-                    if cloud.phase == .starting {
-                        ProgressView()
-                            .controlSize(.small)
-                            .tint(Color(.systemBackground))
-                    }
-                    Text(L10n.cloudSignIn.key)
-                        .font(.body.weight(.semibold))
-                }
-                .foregroundStyle(Color(.systemBackground))
-                .frame(maxWidth: .infinity, minHeight: 50)
-                .background(Color.primary, in: Capsule())
-            }
-            .buttonStyle(MonochromeCapsuleButtonStyle())
-            .disabled(cloud.isBusy)
-            .opacity(cloud.isBusy ? 0.65 : 1)
-            .accessibilityIdentifier("cloud.signIn")
-
-            Button {
-                onPairSelfHosted()
-            } label: {
-                Text(L10n.onboardingConnectSelfHosted.key)
-                    .font(.subheadline.weight(.medium))
-                    .foregroundStyle(.secondary)
-                    .frame(maxWidth: .infinity, minHeight: 44)
-                    .contentShape(Rectangle())
-            }
-            .buttonStyle(.plain)
-            .disabled(cloud.isBusy)
-            .accessibilityIdentifier("cloud.selfHosted")
+        VStack(spacing: 12) {
+            primaryButton
+            secondaryButton
         }
         .frame(maxWidth: .infinity)
     }
+
+    @ViewBuilder
+    private var primaryButton: some View {
+        let button = Button {
+            Task { await cloud.signIn() }
+        } label: {
+            HStack(spacing: 8) {
+                if cloud.phase == .starting {
+                    ProgressView()
+                        .controlSize(.small)
+                }
+                Text(L10n.cloudSignIn.key)
+                    .font(.headline)
+            }
+            .frame(maxWidth: .infinity)
+        }
+        .controlSize(.large)
+        .disabled(cloud.isBusy)
+        .accessibilityIdentifier("cloud.signIn")
+
+        if #available(iOS 26.0, *) {
+            button.buttonStyle(.glassProminent)
+        } else {
+            button.buttonStyle(.borderedProminent)
+        }
+    }
+
+    @ViewBuilder
+    private var secondaryButton: some View {
+        let button = Button {
+            onPairSelfHosted()
+        } label: {
+            Text(L10n.onboardingConnectSelfHosted.key)
+                .font(.body.weight(.medium))
+                .frame(maxWidth: .infinity)
+        }
+        .controlSize(.large)
+        .disabled(cloud.isBusy)
+        .accessibilityIdentifier("cloud.selfHosted")
+
+        if #available(iOS 26.0, *) {
+            button.buttonStyle(.glass)
+        } else {
+            button.buttonStyle(.bordered)
+        }
+    }
 }
 
-private struct MonochromeCapsuleButtonStyle: ButtonStyle {
-    func makeBody(configuration: Configuration) -> some View {
-        configuration.label
-            .scaleEffect(configuration.isPressed ? 0.985 : 1)
-            .opacity(configuration.isPressed ? 0.85 : 1)
-            .animation(.easeOut(duration: 0.14), value: configuration.isPressed)
+/// Blocking sign-in progress. Signing out returns to this screen, and a completed
+/// provider sheet lands here until the exchanged account is ready, so the
+/// welcome page never doubles as a half-signed-in state.
+struct CloudSignInProgressView: View {
+    let phase: CloudSignInPhase
+
+    var body: some View {
+        VStack(spacing: 12) {
+            ProgressView()
+            Text(phase == .completing ? L10n.cloudCompleting.key : L10n.cloudSigningIn.key)
+                .foregroundStyle(.secondary)
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .accessibilityElement(children: .combine)
+        .accessibilityIdentifier("cloud.signingIn")
     }
 }

@@ -244,4 +244,8 @@ final class AppStateBridgeTests: XCTestCase {
             }
         }
     }
+
+    func testUnavailableErrorCodeMapsToUnavailableNotInternalError() {
+        XCTAssertEqual(AppStateBridge.appErrorCode(.unavailable), .unavailable)
+    }
 }
