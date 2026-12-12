@@ -98,13 +98,15 @@ impl ConversationStore {
 
     pub(crate) fn snapshot(&self) -> ConversationSnapshot {
         let projection = CapabilityProjection::from_session(self.capabilities.as_ref());
-        let mut composer: ComposerCapabilities = projection.composer(self.running);
-        if self.availability != ConversationAvailability::Live {
+        let is_live = self.availability == ConversationAvailability::Live;
+        let running = is_live && self.running;
+        let mut composer: ComposerCapabilities = projection.composer(running);
+        if !is_live {
             composer.can_send = false;
             composer.can_select_model = false;
             composer.can_interrupt = false;
         }
-        let delivery = projection.delivery_selection(self.running, self.selected_delivery);
+        let delivery = projection.delivery_selection(running, self.selected_delivery);
         ConversationSnapshot {
             revision: self.revision,
             session: self.session.clone(),
@@ -112,7 +114,7 @@ impl ConversationStore {
             error: self.error.clone(),
             availability: self.availability,
             agent_name: self.agent_name.clone(),
-            running: self.running,
+            running,
             timeline: self.timeline.clone(),
             preview: self.preview.clone(),
             draft: self.draft.clone(),
@@ -187,6 +189,10 @@ impl ConversationStore {
         self.error = Some(error.clone());
         self.availability = availability_for_error(&error);
         self.watch.live = false;
+        self.running = false;
+        if let Some(queue) = self.queue.as_mut() {
+            queue.running = false;
+        }
         self.bump();
     }
 
@@ -209,6 +215,10 @@ impl ConversationStore {
         self.availability = availability;
         self.error = Some(error);
         self.watch.live = false;
+        self.running = false;
+        if let Some(queue) = self.queue.as_mut() {
+            queue.running = false;
+        }
         if self.timeline.is_empty() && self.status == LoadStatus::Loading {
             self.status = LoadStatus::Failed;
             self.history.loading = false;
@@ -261,6 +271,10 @@ impl ConversationStore {
             ended: true,
             reconnecting: false,
         };
+        self.running = false;
+        if let Some(queue) = self.queue.as_mut() {
+            queue.running = false;
+        }
         self.bump();
     }
 
@@ -2088,5 +2102,20 @@ mod tests {
         assert!(should_interrupt);
         assert!(!store.snapshot().running);
         assert!(store.request_interrupt());
+    }
+
+    #[test]
+    fn unavailable_or_failed_conversation_clears_running_state() {
+        let mut store = opened();
+        let _ = store.begin_send("hi", 10, AppDeliveryChoice::Send);
+        assert!(store.snapshot().running);
+
+        store.mark_unavailable(
+            ConversationAvailability::Unavailable,
+            AppError::from_code("internal"),
+        );
+        let snapshot = store.snapshot();
+        assert!(!snapshot.running);
+        assert!(!snapshot.composer.can_interrupt);
     }
 }

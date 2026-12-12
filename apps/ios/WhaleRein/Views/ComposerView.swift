@@ -22,8 +22,7 @@ struct ComposerView: View {
         return current
     }
     private var running: Bool {
-        guard let conversation else { return false }
-        return conversation.running || conversation.queue?.running == true
+        conversation?.running == true
     }
     private var hasText: Bool {
         !bridge.draftText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty

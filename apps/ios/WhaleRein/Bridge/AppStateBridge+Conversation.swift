@@ -18,7 +18,7 @@ extension AppStateBridge {
     }
 
     var isConversationRunning: Bool {
-        conversation?.running == true || conversation?.queue?.running == true
+        conversation?.running == true
     }
 
     func agentName(forRow row: SessionRow?) -> String? {
