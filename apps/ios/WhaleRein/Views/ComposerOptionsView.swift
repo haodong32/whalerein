@@ -8,6 +8,16 @@ struct ComposerOptionsBar: View {
     private var effective: EffectiveModelView? {
         bridge.sessionManagement?.picker?.effective
     }
+    private var sessionChoice: AppModelChoiceView? {
+        guard let model = bridge.sessionManagement?.sessionModel else { return nil }
+        return model.next ?? model.pending ?? model.lastUsed ?? model.defaultSelection
+    }
+    private var modelLabel: String {
+        effective?.modelName ?? effective?.model ?? sessionChoice?.model ?? L10nKey.modelTitle.string
+    }
+    private var effortLabel: String? {
+        effective?.effortName ?? effective?.effort ?? sessionChoice?.effort
+    }
 
     @ViewBuilder
     var body: some View {
@@ -29,9 +39,9 @@ struct ComposerOptionsBar: View {
         return HStack {
             Button(action: open) {
                 HStack(spacing: 5) {
-                    Text(verbatim: effective?.modelName ?? effective?.model ?? L10nKey.modelTitle.string)
+                    Text(verbatim: modelLabel)
                         .lineLimit(1)
-                    if let effort = effective?.effortName ?? effective?.effort, !effort.isEmpty {
+                    if let effort = effortLabel, !effort.isEmpty {
                         Text(verbatim: "·")
                             .foregroundStyle(.tertiary)
                         Text(verbatim: effort)
