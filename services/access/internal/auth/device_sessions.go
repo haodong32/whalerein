@@ -107,15 +107,14 @@ func (s *Service) authorityDelivered(permission store.DeviceSession, grants []st
 	for _, grant := range grants {
 		publication, ok := s.authority.Publication(grant.HostID, permission.DeviceID, permission.ID)
 		if !ok || publication.GrantGeneration != grant.GrantGeneration {
-			if renewal, ok := s.authority.(interface{ RequestRenewal() }); ok {
-				renewal.RequestRenewal()
-			}
+			s.requestAuthorityRenewal()
 			return policy.ManagedUnavailableResult("managed session authority is pending for Host " + grant.HostID), false
 		}
 		switch publication.State {
 		case authority.PublicationDelivered:
 			continue
 		case authority.PublicationFailed:
+			s.requestAuthorityRenewal()
 			return policy.ManagedUnavailableResult(
 				"managed session authority delivery failed for Host " + grant.HostID + ": " + publication.Reason), false
 		default:
@@ -123,4 +122,10 @@ func (s *Service) authorityDelivered(permission store.DeviceSession, grants []st
 		}
 	}
 	return policy.ManagedResult{}, true
+}
+
+func (s *Service) requestAuthorityRenewal() {
+	if renewal, ok := s.authority.(interface{ RequestRenewal() }); ok {
+		renewal.RequestRenewal()
+	}
 }

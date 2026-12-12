@@ -202,7 +202,9 @@ func (s *Service) publishHostRequest(
 	ctx context.Context, hostID string, kind whalereinv1.RequestKind,
 	deviceID, channelID string, body []byte,
 ) error {
-	const timeout = 2 * time.Second
+	// Allow enough headroom for cross-region RTT jitter when delivering
+	// authority permits and session proofs to a remote Host.
+	const timeout = 5 * time.Second
 	request := &whalereinv1.HostRequest{
 		RequestId:       store.NewOperationID(),
 		HostId:          hostID,

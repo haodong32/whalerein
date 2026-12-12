@@ -109,7 +109,7 @@ func (w *Worker) Renew(ctx context.Context) error {
 			w.Publications.Failed(scope, err.Error(), now)
 			errs = append(errs, err)
 			if w.Logger != nil {
-				w.Logger.Warn("authority delivery failed", "code", "authority_delivery_unavailable")
+				w.Logger.Warn("authority delivery failed", "code", "authority_delivery_unavailable", "error", err.Error())
 			}
 			continue
 		}
