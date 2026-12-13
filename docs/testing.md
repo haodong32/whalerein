@@ -94,6 +94,11 @@ builds still run there, while only the listed platforms run tests and coverage.
   `ubuntu-26.04`, `macos-26` (including temporary-keychain SecretStore tests)
   and `windows-2025` (file-lock/sharing, reparse points, Windows pipes/process
   trees).
+- **macOS keychain tests**: the Hub keychain tests run only when
+  `WHALEREIN_KEYCHAIN_TESTS=1` is set. They skip (with a message) otherwise, so a
+  locked or headless login keychain cannot stall or silently pass them; CI and
+  any local run that should exercise the real keychain must set the variable in
+  an unlocked session.
 - **Android**: `android-state` (JDK-only) runs on ordinary PRs; `android-bridge-jvm`,
   `android-ui`, `android-integration` and `android-performance` are opt-in. Missing
   SDK/device exits with prerequisite status `3`. See

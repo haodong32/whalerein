@@ -164,10 +164,10 @@ def run(root, projects, runner, request, output=None):
                 scope.setdefault("errors", [])
                 if scope.get("exit_code") not in (None, 0, 5):
                     scope["errors"].append("Native test command exited " + str(scope["exit_code"]))
+                if scope.get("exit_code") == 3 and not scope["tests"]:
+                    blocked_flag.set()
                 if scope.get("exit_code") == 130:
                     stop_event.set()
-                if scope.get("exit_code") == 127:
-                    blocked_flag.set()
                 for case in scope["tests"]:
                     case["id"] = project.id + "::" + case["id"]
                     case["kind"] = "unit"

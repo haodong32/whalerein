@@ -943,8 +943,10 @@ mod protocol_tests {
     #[cfg(target_os = "macos")]
     #[test]
     fn native_account_credentials_round_trip_through_the_os_keychain() {
-        if !crate::test_support::keychain_available() {
-            eprintln!("keychain test skipped: OS keychain unavailable in this session");
+        if std::env::var_os("WHALEREIN_KEYCHAIN_TESTS").is_none() {
+            eprintln!(
+                "keychain test skipped: set WHALEREIN_KEYCHAIN_TESTS=1 in an unlocked session"
+            );
             return;
         }
         let _keychain = crate::test_support::keychain_lock();
@@ -1066,8 +1068,10 @@ mod protocol_tests {
     #[cfg(target_os = "macos")]
     #[test]
     fn corrupt_keychain_entries_are_keychain_errors() {
-        if !crate::test_support::keychain_available() {
-            eprintln!("keychain test skipped: OS keychain unavailable in this session");
+        if std::env::var_os("WHALEREIN_KEYCHAIN_TESTS").is_none() {
+            eprintln!(
+                "keychain test skipped: set WHALEREIN_KEYCHAIN_TESTS=1 in an unlocked session"
+            );
             return;
         }
         let _keychain = crate::test_support::keychain_lock();

@@ -1267,8 +1267,10 @@ mod harness_tests {
     #[cfg(target_os = "macos")]
     #[test]
     fn initialize_reports_an_unreadable_keychain_session() {
-        if !crate::test_support::keychain_available() {
-            eprintln!("keychain test skipped: OS keychain unavailable in this session");
+        if std::env::var_os("WHALEREIN_KEYCHAIN_TESTS").is_none() {
+            eprintln!(
+                "keychain test skipped: set WHALEREIN_KEYCHAIN_TESTS=1 in an unlocked session"
+            );
             return;
         }
         let _keychain = keychain_lock();
@@ -1306,8 +1308,10 @@ mod harness_tests {
     #[cfg(target_os = "macos")]
     #[test]
     fn initialize_restores_a_keychain_account() {
-        if !crate::test_support::keychain_available() {
-            eprintln!("keychain test skipped: OS keychain unavailable in this session");
+        if std::env::var_os("WHALEREIN_KEYCHAIN_TESTS").is_none() {
+            eprintln!(
+                "keychain test skipped: set WHALEREIN_KEYCHAIN_TESTS=1 in an unlocked session"
+            );
             return;
         }
         let _keychain = keychain_lock();
@@ -1346,8 +1350,10 @@ mod harness_tests {
     #[cfg(target_os = "macos")]
     #[test]
     fn initialize_discards_an_expired_keychain_session() {
-        if !crate::test_support::keychain_available() {
-            eprintln!("keychain test skipped: OS keychain unavailable in this session");
+        if std::env::var_os("WHALEREIN_KEYCHAIN_TESTS").is_none() {
+            eprintln!(
+                "keychain test skipped: set WHALEREIN_KEYCHAIN_TESTS=1 in an unlocked session"
+            );
             return;
         }
         let _keychain = keychain_lock();

@@ -63,6 +63,13 @@ def collect(project, runner, execute, only=None):
         # succeeds moments later. Retry once before treating it as a failure.
         build = runner.run(build_argv, project.path, quiet=True, timeout=1800)
     scope["exit_code"] = build.returncode
+    if build.missing:
+        # A tool that cannot be spawned before any test runs is a missing
+        # tool, not a failing suite: report it distinctly so the CLI can block
+        # the run instead of pretending the project had test failures.
+        scope["exit_code"] = 3
+        scope["errors"] = ["required tool not found: cargo"]
+        return scope
     if not build.ok:
         scope["errors"] = [sanitize(build.tail()) or "Rust test compilation failed"]
         return scope
@@ -96,6 +103,11 @@ def collect(project, runner, execute, only=None):
             listed = runner.run(listed_argv, project.path, quiet=True, timeout=1800)
         names = [line[:-6] for line in listed.stdout.splitlines() if line.endswith(": test")]
         if not listed.ok or len(names) != len(set(names)):
+            complete = False
+        elif listed.ok and not names and target != "doctest":
+            # A compiled test target that lists no cases is a harness failure,
+            # not a project with zero tests: doctest targets may legitimately
+            # be empty, everything else must contribute cases.
             complete = False
         cases = {name: {"id": target + "::" + name, "status": "not_run"} for name in names}
         if only:

@@ -36,29 +36,6 @@ pub(crate) fn keychain_lock() -> std::sync::MutexGuard<'static, ()> {
         .unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
-/// Probe the OS keychain with a bounded wait.
-///
-/// A headless full-suite run can reach a locked or prompting login keychain,
-/// where the SecurityAgent dialog blocks the calling thread indefinitely. The
-/// OS keychain is exercised when it answers promptly; otherwise the calling
-/// test reports why it did not run instead of stalling the suite.
-pub(crate) fn keychain_available() -> bool {
-    let (sender, receiver) = std::sync::mpsc::channel();
-    std::thread::spawn(move || {
-        let account = format!("probe:{}", std::process::id());
-        let available = keyring::Entry::new("com.whalerein.hub", &account)
-            .and_then(|entry| {
-                entry.set_secret(b"probe")?;
-                entry.delete_credential()
-            })
-            .is_ok();
-        let _ = sender.send(available);
-    });
-    receiver
-        .recv_timeout(std::time::Duration::from_secs(5))
-        .unwrap_or(false)
-}
-
 /// Headless Tauri application with the plugins the tray registers.
 pub(crate) struct MockApp {
     pub(crate) app: tauri::App<tauri::test::MockRuntime>,
