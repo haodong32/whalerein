@@ -36,7 +36,7 @@ identity, consent and runtime ownership.
 
 The DSH App Server binds the native Cordis services. The Rust DSH adapter
 discovers it, fences operations to its current incarnation, and maps source
-replies into the Hub adapter contract. The Rust Hub owns Access and MQTT
+replies into the Hub adapter contract. The Rust Hub owns Access and WebSocket
 connections, grants, public identities and the command journal.
 
 DSH remains authoritative for its sessions. The adapter listens to committed
@@ -165,7 +165,7 @@ claim field.
 ## HTTP claim lease
 
 One-shot CLI commands submit and read results through the Access HTTP API; they
-do not depend on a renewable MQTT lease. Liveness is exact and durable on the
+do not depend on a renewable WebSocket lease. Liveness is exact and durable on the
 request row: only the authenticated device's own
 `POST /v1/requests/{id}/heartbeat` renews that request's 10-second lease, bounded
 by its original deadline, using database time. A status `GET`, another request,
@@ -178,8 +178,8 @@ after restart or broker failure. Host validates the exact
 host/device/request/command/digest/deadline binding, fences a not-yet-admitted
 request through its command journal, and cancels only that execution. The hard
 request deadline remains the final fallback. Notice handling may share the Host's
-MQTT connection owner, but a command lifetime is independent of any observation
-and of MQTT keepalive.
+WebSocket connection owner, but a command lifetime is independent of any observation
+and of WebSocket keepalive.
 
 ## Connection configuration
 

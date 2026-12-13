@@ -174,7 +174,7 @@ payload_expired_backlog_seconds
 ```
 
 When the reserve is reached in `access-http` mode, admission fails closed
-(`429 quota_exceeded` or `503 storage_pressure`); MQTT delivery is not paused by
+(`429 quota_exceeded` or `503 storage_pressure`); WebSocket delivery is not paused by
 a full payload volume. Disabling storage in `access-http` mode removes the
 `/readyz` storage check but also disables reference resolution, so keep it
 enabled whenever the envelope can exceed the packet budget. Access does not
@@ -226,7 +226,7 @@ curl --fail --silent --show-error http://127.0.0.1:8080/healthz
 curl --fail --silent --show-error http://127.0.0.1:8080/readyz
 ```
 
-`/readyz` requires the SQLite write probe, the subscribed MQTT session and
+`/readyz` requires the SQLite write probe, the subscribed WebSocket session and
 broker policy reconciliation; when storage is enabled it also requires a
 writable payload directory with headroom. It does not prove that a historical
 restore or a matching Host/client relay epoch was handled; use the deployment

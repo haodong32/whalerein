@@ -35,7 +35,7 @@ type sendFlow struct {
 	closed bool
 }
 
-// publisher owns the bounded ordered submission queues of one MQTT connection.
+// publisher owns the bounded ordered submission queues of one transport connection.
 type publisher struct {
 	publish  publishFunc
 	metrics  *diagnostics.Metrics

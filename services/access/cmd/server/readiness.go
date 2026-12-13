@@ -26,7 +26,7 @@ type readinessStorage interface {
 func addReadinessChecks(registry *diagnostics.Readiness, session readinessSession, presence readinessPresence, storage readinessStorage) {
 	registry.Add("broker", func(context.Context) error {
 		if !session.Ready() {
-			return errors.New("mqtt session is not ready")
+			return errors.New("transport is not ready")
 		}
 		if !presence.Available() {
 			return errors.New("broker presence is not reconciled")

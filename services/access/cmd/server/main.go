@@ -1,5 +1,5 @@
 // Command server runs WhaleRein Access as one modular Go process: HTTPS API,
-// internal broker callbacks, node-local SQLite state and one MQTT 5 session.
+// internal callbacks, node-local SQLite state and one WebSocket data plane.
 package main
 
 import (

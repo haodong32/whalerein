@@ -57,7 +57,7 @@ _Avoid_: complete native audit log, model context
 
 **Message**:
 An authoritative conversation item belonging to a History View.
-_Avoid_: token, MQTT packet, generation attempt
+_Avoid_: token, WebSocket packet, generation attempt
 
 **Attempt**:
 One attempt to produce an assistant response; an interrupted or retried Attempt

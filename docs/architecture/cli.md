@@ -90,10 +90,10 @@ selector from silently producing a different Host's local diagnostics.
 `session show` reads live metadata and labels the cached summary if a
 transport failure requires fallback. `session history` is the
 independent committed-history entry point. It performs one bounded Core page
-read with no watch lease, MQTT subscription or cache write, starts with the
+read with no watch lease, WebSocket subscription or cache write, starts with the
 latest page and walks older pages only through the opaque Core continuation.
 The first visible page packs the largest in-order prefix that fits the encoded
-MQTT result packet; when the leading record alone does not fit, Core returns it
+WebSocket result packet; when the leading record alone does not fit, Core returns it
 through the authorized ciphertext reference without changing the command. The
 CLI renders the same page either way, and bulk history may carry a larger page
 by reference.

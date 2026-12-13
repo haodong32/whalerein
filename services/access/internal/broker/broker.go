@@ -1,5 +1,6 @@
-// Package broker owns the MQTT 5 transport, broker callbacks, presence and
-// event routing for WhaleRein Access.
+// Package broker owns transport callbacks, presence and event routing for
+// WhaleRein Access. The WebSocket server is the only data plane; this package
+// routes messages to and from it in process.
 //
 // The package never imports the auth package. Authentication and ACL decisions
 // are injected by cmd/server, which keeps database-derived authorization out
@@ -21,7 +22,7 @@ import (
 	"github.com/whalerein/whalerein/services/access/internal/ws"
 )
 
-// ErrUnavailable is returned when the Access MQTT session is down.
+// ErrUnavailable is returned when the Access transport session is down.
 var ErrUnavailable = errors.New("broker unavailable")
 
 // ErrTimeout is returned when a transient host result does not arrive.
@@ -74,7 +75,7 @@ type Dependencies struct {
 	Observation *observation.Sink
 }
 
-// Service owns the Access MQTT session and routes inbound broker messages.
+// Service owns the Access transport session and routes inbound messages.
 type Service struct {
 	cfg         config.BrokerConfig
 	transport   config.TransportEffective
@@ -245,7 +246,7 @@ func (s *Service) Ready() bool {
 	return s.connected
 }
 
-// Run maintains one MQTT 5 session, reconnecting with capped exponential
+// Run maintains one transport session, retrying with capped exponential
 // backoff until ctx is cancelled.
 func (s *Service) Run(ctx context.Context) error {
 	defer s.waitForReadinessWork()

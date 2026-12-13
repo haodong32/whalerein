@@ -199,7 +199,7 @@ func TestMetricsExposeExpectedSeriesWithoutIdentityLabels(t *testing.T) {
 	}
 	for _, want := range []string{
 		"http_request_duration_ms", "http_request_errors_total", "host_request_duration_ms",
-		"host_request_errors_total", "mqtt_route_errors_total", "connected_hosts",
+		"host_request_errors_total", "ws_route_errors_total", "connected_hosts",
 		"connected_devices", "revocation_latency_ms",
 	} {
 		if !names[want] {

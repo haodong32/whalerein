@@ -139,7 +139,7 @@ switch to local unrestricted authorization.
 
 Managed workspaces are assigned to a region on creation. Host registration and
 client discovery use that assignment, not client-IP routing to an arbitrary
-region. Each region has stable HTTPS and MQTT names independent of instance
+region. Each region has stable HTTPS and WebSocket names independent of instance
 addresses. All Hosts in a workspace initially use the same region, keeping
 quota allocation local. Cross-region workspace migration is a separate operation.
 
@@ -262,9 +262,9 @@ is not.
 
 **API** owns HTTP admission, broker authentication/ACL callbacks, regional
 management admission and operation status reads. API instances use PostgreSQL;
-they do not need a process-local MQTT waiter or pairing claim to answer a request.
+they do not need a process-local WebSocket waiter or pairing claim to answer a request.
 
-**Relay** owns the regional Access MQTT session, opaque envelope reconstruction,
+**Relay** owns the regional Access WebSocket session, opaque envelope reconstruction,
 Host result/event processing, pairing exchanges, forwarding and revocation
 replay. Start with one active relay per region and optional standby instances.
 Multiple API instances can serve the same region. An `all` role runs API and
@@ -278,12 +278,12 @@ be discarded on restart; the durable operation explicitly requests a fresh
 handshake attempt without discarding established identity or grants.
 
 This design scales API capacity and supports relay replacement; it does not
-claim horizontal MQTT throughput scaling. Host-based relay shards can be added
-after measured demand. Shared MQTT subscriptions alone do not solve waiter,
+claim horizontal WebSocket throughput scaling. Host-based relay shards can be added
+after measured demand. Shared WebSocket subscriptions alone do not solve waiter,
 fragment, presence, ordering or revocation ownership.
 
 Relay failover requires a lease and monotonically increasing ownership epoch.
-Database mutations reject stale epochs. MQTT publication and Host readiness /
+Database mutations reject stale epochs. WebSocket publication and Host readiness /
 revocation gates need authenticated epoch enforcement too: a database lease
 alone cannot prevent a paused old relay from resuming publication. Define and
 test that protocol before enabling automatic standby promotion. Until then,

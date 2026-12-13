@@ -108,7 +108,7 @@ func (s *Service) handleResult(topicHost string, message Message) {
 	var result whalereinv1.HostResult
 	if err := proto.Unmarshal(message.Payload, &result); err != nil {
 		s.metrics.RouteError()
-		s.logger.Warn("mqtt result decode failed", "error", err.Error())
+		s.logger.Warn("result decode failed", "error", err.Error())
 		return
 	}
 	if !s.requireRelayEpoch("result", result.GetHostId(), result.GetRelayVersion()) {
@@ -118,7 +118,7 @@ func (s *Service) handleResult(topicHost string, message Message) {
 		result.HostId = topicHost
 	} else if result.GetHostId() != topicHost {
 		s.metrics.RouteError()
-		s.logger.Warn("mqtt result host mismatch")
+		s.logger.Warn("result host mismatch")
 		return
 	}
 	if result.GetRequestId() == "" {
@@ -379,7 +379,7 @@ func (s *Service) handleEvent(topicHost string, payload []byte) {
 	var event whalereinv1.EventEnvelope
 	if err := proto.Unmarshal(payload, &event); err != nil {
 		s.metrics.RouteError()
-		s.logger.Warn("mqtt event decode failed", "error", err.Error())
+		s.logger.Warn("event decode failed", "error", err.Error())
 		return
 	}
 	if !s.requireRelayEpoch("event", topicHost, event.GetRelayVersion()) {

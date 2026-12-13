@@ -3,7 +3,7 @@
 //
 // The exchange is a service-only lane: an unauthenticated HTTPS submission is
 // admitted only for the exact SELF_STATUS purpose, relayed to one Host on a
-// private MQTT service topic, and answered by that Host. Access never answers a
+// private service channel, and answered by that Host. Access never answers a
 // status itself, never persists a row and never creates ordinary broker
 // admission. A Host reply is accepted only for the exact one-shot tuple that
 // created the waiter; every other reply is indistinguishable from an
@@ -44,7 +44,7 @@ const (
 	MaxChallengeBytes = 64
 	// MaxGrantIDBytes bounds the claimed grant identity.
 	MaxGrantIDBytes = 128
-	// ExchangeTimeout bounds one full HTTPS -> MQTT -> Host -> HTTPS exchange.
+	// ExchangeTimeout bounds one full HTTPS -> WebSocket -> Host exchange.
 	ExchangeTimeout = 5 * time.Second
 	// ReplayTTL is how long a used challenge stays unusable.
 	ReplayTTL = 10 * time.Minute
@@ -89,7 +89,7 @@ type Presence interface {
 	HostPresence(hostID string) (online, known bool)
 }
 
-// Publisher publishes one complete MQTT 5 message.
+// Publisher publishes one complete transport message.
 type Publisher interface {
 	PublishMessage(ctx context.Context, message broker.Message) error
 }
@@ -520,7 +520,7 @@ func ValidateExchange(grantID string, challenge []byte, deviceID string, frame [
 	return nil
 }
 
-// remainingSeconds renders the positive remaining whole seconds for the MQTT
+// remainingSeconds renders the positive remaining whole seconds for the
 // expiry interval, rounded up.
 func remainingSeconds(timeout time.Duration) *uint32 {
 	if timeout <= 0 {

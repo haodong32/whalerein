@@ -28,9 +28,8 @@ func runServices(ctx context.Context, publicServer, internalServer *http.Server,
 	runCtx, cancel := context.WithCancel(context.WithoutCancel(ctx))
 	defer cancel()
 
-	// Start the HTTP listeners before the MQTT loop: the broker plugin posts
-	// CONNECT validation to the internal listener while Access establishes its
-	// own broker connection, so the endpoint must already be serving.
+	// Start the HTTP listeners before the transport session: callbacks and
+	// probes need the internal endpoint to be serving before traffic starts.
 	errCh := make(chan error, 3)
 	go serve(publicServer, publicListener, "public", errCh)
 	go serve(internalServer, internalListener, "internal", errCh)

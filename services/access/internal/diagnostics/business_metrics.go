@@ -34,7 +34,7 @@ func (m *Metrics) RegisterBusinessMetrics(version, ring string, counts func() (h
 			return float64(hosts)
 		}),
 		prometheus.NewGaugeFunc(prometheus.GaugeOpts{
-			Name: "whalerein_access_mqtt_connections_active", Help: "Authenticated live MQTT connections.",
+			Name: "whalerein_access_ws_connections_active", Help: "Authenticated live WebSocket connections.",
 		}, func() float64 {
 			_, connections := counts()
 			return float64(connections)

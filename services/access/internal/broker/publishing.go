@@ -280,7 +280,7 @@ func (s *Service) handleDeviceOffline(deviceID, reason string, observedAt time.T
 	session, ok := s.currentSession()
 	if !ok || session == nil {
 		s.metrics.DeviceOfflinePublishFailed()
-		s.logger.Warn("device offline could not publish without an mqtt session")
+		s.logger.Warn("device offline could not publish without a transport session")
 		return
 	}
 	publishCtx, publishCancel := context.WithTimeout(ctx, s.publishTimeout())
@@ -307,7 +307,7 @@ func (s *Service) PublishPresence(ctx context.Context, hostID string, payload []
 	}
 	session, ok := s.currentSession()
 	if !ok || session == nil {
-		return errors.New("mqtt session unavailable")
+		return errors.New("transport session unavailable")
 	}
 	publishCtx, cancel := context.WithTimeout(ctx, s.publishTimeout())
 	defer cancel()

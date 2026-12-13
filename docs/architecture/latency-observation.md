@@ -15,7 +15,7 @@ the case-facts shape and ownership rules are summarized in the
 | --- | --- |
 | Fixture | Source emission, scheduled work, socket/runtime samples, public stdout observation, clock admission. |
 | DSH adapter | Native callback receipt and normalized handoff. |
-| Host runtime | Coalescing, queueing, local MQTT submission, command handling, object staging. |
+| Host runtime | Coalescing, queueing, local WebSocket submission, command handling, object staging. |
 | Access | Query admission/forward/reply, durable receipts and recovery, relay staging and transfer. |
 | Core | Authenticated frame receipt, queue enqueue/dequeue, scoped handling disposition, delivery to the observation stream. |
 | CLI | Successful completion of each public output record write. |

@@ -9,7 +9,7 @@ and [Hub architecture](architecture/hub.md)).
 | Boundary/material | Protection / authority |
 |---|---|
 | Core ↔ Host | Hybrid SIGMA-I authenticates both identities and derives application record keys. |
-| Public HTTPS/MQTT | TLS 1.3 with the `X25519MLKEM768` group. |
+| Public HTTPS/WebSocket | TLS 1.3 with the `X25519MLKEM768` group. |
 | Device ↔ Access | Transport token and live host grant. |
 | Host ↔ broker | Deployment provisioning credential (outbound-only, no inbound listener). |
 | Hub ↔ `@whalerein/dsh-app-server` | Same-user `0700` non-symlink runtime dir, `0600` UDS + `peer_cred` UID check (Windows: Owner-DACL Named Pipe); opt-in loopback TCP requires `0600` bearer token and closes on auth failure. |
@@ -55,7 +55,7 @@ per-user mkcert root for built-in `local`, or an explicit public CA file. The
 configuration path never installs a CA, copies a CA private key, runs a shell
 helper, or changes a process-global TLS store. A missing or wrong CA fails with
 `invalid_tls` and does not change the selected environment. Existing Standalone
-`WHALEREIN_CA_FILE` and `WHALEREIN_MQTT_URL` transport overrides are separate
+`WHALEREIN_CA_FILE` and `WHALEREIN_WebSocket_URL` transport overrides are separate
 and outside this contract.
 
 Legacy import is read-only until confirmation. Preview reports literal secrets

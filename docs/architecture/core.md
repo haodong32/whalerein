@@ -40,7 +40,7 @@ Core enums; the versioned wire enums are converted at the protocol boundary.
 | `conversation` | Bounded provisional Attempts, typed blocks, one tool activity per call, order, resets and final-message precedence. |
 | `history` | Independent bounded committed-history pages, exact message references, source/cache selection and projection fencing. |
 | `cache` | Encrypted Host-scoped messages, summaries, snapshot staging and command metadata. |
-| `access` | HTTPS for the durable command lane, plus the single device MQTT connection with the MQTT 5 query lane, the complete-message inline/reference control relay and direct QoS 0 live preview reception. |
+| `access` | HTTPS for the durable command lane, plus the single device WebSocket connection with the WebSocket query lane, the complete-message inline/reference control relay and direct QoS 0 live preview reception. |
 | `diagnostics` | Redacted live events, bounded operation history and exports. |
 | `account` | Cloud App sessions, verified account scope, regional permission renewal, and durable sign-out retries. |
 | `api/instance.rs` | Explicit client TOML, instance manifests, scoped trust, and SecretStore namespaces. |
@@ -106,7 +106,7 @@ through an OS-released instance lock.
 
 Core uses the live Cloud session to obtain a renewable signed regional permit.
 It proves possession of the existing Device key for issuance, and the returned
-permit is the bearer credential Access verifies locally. HTTP and MQTT present
+permit is the bearer credential Access verifies locally. HTTP and WebSocket present
 that permit alongside the existing Host grant and pin. A regional outage may interrupt an
 eligible connection while the Cloud login stays valid. Cached permission works
 through its current deadline. Route changes require the selected authority to
@@ -216,7 +216,7 @@ authoritative pages only when that stamp changes and installs a collection only
 when every page certifies the same complete stamp. Stale, Unavailable,
 Unsupported, Loading and Current-empty remain distinct, and observing or listing
 never acquires a native answer claim.
-Watching subscribes MQTT before registering a source Watch and synchronizing its
+Watching subscribes WebSocket before registering a source Watch and synchronizing its
 fixed history cut. A bounded background pump continues processing control and
 query traffic while HTTPS object reads run. Channel/watch replacement rejects
 old updates. A paged Conversation observer requests a bounded recent window
@@ -257,7 +257,7 @@ staging and scoped delivery while a separate answer command can continue.
 ## Independent history reads
 
 `history_page` reads one latest-first bounded page through the same `HistoryRead`
-request and validation used by synchronization. It creates no watch lease, MQTT
+request and validation used by synchronization. It creates no watch lease, WebSocket
 subscription, `SyncService` state or cache write. The first response fixes a
 Source cut; Core binds the validated Host/session scope, projection, cut, next
 position and origin into an opaque continuation. Later pages keep that scope and
@@ -313,7 +313,7 @@ surface is reserved for that path; in this build it reports the capability as
 unavailable and reads no bytes.
 
 The client `[transport]` profile is loaded from the packaged generated Rust
-artifact and validated before any connection use: the complete MQTT packet
+artifact and validated before any connection use: the complete WebSocket packet
 budget, logical envelope, aggregate reservations, timeout ordering and the
 minimum control message must all fit. Invalid relations fail `Core::open`.
 Changes take effect on restart. The relay uses one coordinated epoch
@@ -344,7 +344,7 @@ matching `payload_digest`. `result_max_bytes` is bound to the request and every
 stored result is read under that exact bound. No content is written to transport
 diagnostics.
 
-Within one Core instance there is exactly one MQTT connection owner per Host. It
+Within one Core instance there is exactly one WebSocket connection owner per Host. It
 carries command notices, control events, direct previews and query replies for
 every consumer of that Host, including a foreground command wait; it no longer
 opens an auxiliary foreground receiver. The owner subscribes to
@@ -371,11 +371,11 @@ A late or missing reply is a transport error. Cancellation addresses the same
 session, wait ID and Noise channel as the native wait.
 
 The initial device transport has one active watch per Core instance. Competing
-calls fail explicitly rather than opening clients with the same MQTT identity.
+calls fail explicitly rather than opening clients with the same WebSocket identity.
 Timeout/callback cancellation releases admission and aborts the pump; normal
 completion attempts bounded Unwatch cleanup, and connection close, ordered
 disconnect or snapshot reconciliation bounds abandoned observations.
-Multi-session MQTT multiplexing is deferred until required by a real consumer.
+Multi-session WebSocket multiplexing is deferred until required by a real consumer.
 
 A client installation identity is the per-instance id plus its Noise static
 keypair. It is created lazily on first pairing and persisted before any network
@@ -448,7 +448,7 @@ Pairing creates the cache encryption key under the instance identity lock
 before publishing regional state. SQLite schema inspection and updates run in
 one write transaction so concurrent Core processes serialize initialization.
 
-A foreground send attaches its scoped MQTT receiver before submission, then
+A foreground send attaches its scoped WebSocket receiver before submission, then
 waits for state changes instead of polling status. It reconciles the original
 request once on attach and on reconnect, reads the complete result over HTTPS
 only on a matching notice, and reserves one final authoritative lookup before an

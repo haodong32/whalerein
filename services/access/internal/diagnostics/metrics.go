@@ -193,7 +193,7 @@ func NewMetrics() *Metrics {
 			Help: "HostRequest operations that failed.",
 		}),
 		MQTTRouteErrors: prometheus.NewCounter(prometheus.CounterOpts{
-			Name: "mqtt_route_errors_total",
+			Name: "ws_route_errors_total",
 			Help: "MQTT messages that could not be validated or routed.",
 		}),
 		EventRouteDropped: prometheus.NewCounter(prometheus.CounterOpts{
