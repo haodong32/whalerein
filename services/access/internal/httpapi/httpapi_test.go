@@ -695,3 +695,16 @@ func TestDedicatedMetricsRemovesTheLegacyApplicationRoute(t *testing.T) {
 		}
 	}
 }
+
+func TestRetiredHTTPRequestLaneIsGone(t *testing.T) {
+	f := newAPIFixture(t)
+	device := map[string]string{"Authorization": "Bearer device-token"}
+	for _, tc := range []struct{ method, path string }{
+		{http.MethodPost, "/v1/hosts/h1/requests"},
+		{http.MethodGet, "/v1/requests/r1"},
+		{http.MethodPost, "/v1/requests/r1/heartbeat"},
+	} {
+		recorder := doRequest(t, f.server.PublicHandler(), tc.method, tc.path, nil, device)
+		assertError(t, recorder, http.StatusNotFound, whalereinv1.ErrorCode_not_found)
+	}
+}
