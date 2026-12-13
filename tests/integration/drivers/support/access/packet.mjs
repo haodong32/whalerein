@@ -6,7 +6,7 @@
 // payload. Callers must never estimate from ciphertext alone.
 
 import { PluginError } from '../errors.mjs'
-import { BROKER_PACKET_LIMIT_BYTES } from '../contracts/transport.mjs'
+import { FRAME_LIMIT_BYTES } from '../contracts/transport.mjs'
 
 /** Bytes needed to encode an MQTT variable-byte integer. */
 export function varintBytes(value) {
@@ -59,7 +59,7 @@ export function effectivePacketBytes(...limits) {
     }
     effective = Math.min(effective, limit)
   }
-  return Number.isFinite(effective) ? effective : BROKER_PACKET_LIMIT_BYTES
+  return Number.isFinite(effective) ? effective : FRAME_LIMIT_BYTES
 }
 
 /**

@@ -4,7 +4,7 @@ export const TRANSPORT_PROFILES_SCHEMA = 'whalerein/transport-profiles/v1'
 
 export const DEFAULT_TRANSPORT_PROFILE = 'default'
 
-export const BROKER_PACKET_LIMIT_BYTES = 1048576
+export const FRAME_LIMIT_BYTES = 1048576
 
 export const TRANSPORT_PROFILES = Object.freeze({
   'default': Object.freeze({

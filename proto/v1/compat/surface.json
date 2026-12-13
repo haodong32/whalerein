@@ -281,19 +281,21 @@
     "whalerein.v1.WatchReady",
     "whalerein.v1.WatchSession"
   ],
-  "mqttTopics": [
-    "whalerein/v1/h/{host_id}/request",
-    "whalerein/v1/h/{host_id}/result",
-    "whalerein/v1/h/{host_id}/event",
-    "whalerein/v1/h/{host_id}/presence",
-    "whalerein/v1/h/{host_id}/svc/self-status/request",
-    "whalerein/v1/h/{host_id}/svc/self-status/reply",
-    "whalerein/v1/h/{host_id}/d/{device_id}/event",
-    "whalerein/v1/h/{host_id}/d/{device_id}/notice",
-    "whalerein/v1/h/{host_id}/d/{device_id}/ready",
-    "whalerein/v1/h/{host_id}/d/{device_id}/query",
-    "whalerein/v1/h/{host_id}/d/{device_id}/reply",
-    "whalerein/v1/h/{host_id}/d/{device_id}/live"
+  "channels": [
+    "host/{host_id}/request",
+    "host/{host_id}/result",
+    "host/{host_id}/event",
+    "host/{host_id}/live",
+    "presence/{host_id}",
+    "presence/device/{device_id}",
+    "host/{host_id}/svc/self-status/request",
+    "host/{host_id}/svc/self-status/reply",
+    "host/{host_id}/device/{device_id}/event",
+    "host/{host_id}/device/{device_id}/notice",
+    "host/{host_id}/device/{device_id}/ready",
+    "host/{host_id}/device/{device_id}/query",
+    "host/{host_id}/device/{device_id}/reply",
+    "host/{host_id}/device/{device_id}/live"
   ],
   "protocolWindow": {
     "max": 1,

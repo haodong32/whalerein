@@ -7,7 +7,7 @@
 
 import { AdapterError } from '../errors.mjs'
 import {
-  BROKER_PACKET_LIMIT_BYTES,
+  FRAME_LIMIT_BYTES,
   DEFAULT_TRANSPORT_PROFILE,
   TRANSPORT_PROFILES,
   TRANSPORT_PROFILES_SCHEMA,
@@ -15,7 +15,7 @@ import {
 } from '../../../../../proto/v1/bindings/js/transport-profiles.mjs'
 
 export {
-  BROKER_PACKET_LIMIT_BYTES,
+  FRAME_LIMIT_BYTES,
   DEFAULT_TRANSPORT_PROFILE,
   TRANSPORT_PROFILES,
   TRANSPORT_PROFILES_SCHEMA,
@@ -104,7 +104,7 @@ function validateProfileValues(name, profile) {
   if (!positive(packetBytes) || !safe(packetOverheadBytes)) {
     throw new AdapterError('invalid_argument', `transport profile ${name} packet budget invalid`)
   }
-  if (packetBytes > BROKER_PACKET_LIMIT_BYTES) {
+  if (packetBytes > FRAME_LIMIT_BYTES) {
     throw new AdapterError(
       'invalid_argument',
       `transport profile ${name} packet budget exceeds the broker ceiling`,
@@ -156,7 +156,7 @@ export function validateTransportBudget(budget) {
   const concurrency = wireUint32(bulkConcurrency)
   const transferTimeout = wireUint32(transferTimeoutMs)
   if (packet === null) throw new AdapterError('invalid_argument', 'transport packet budget invalid')
-  if (packet > BROKER_PACKET_LIMIT_BYTES) {
+  if (packet > FRAME_LIMIT_BYTES) {
     throw new AdapterError('invalid_argument', 'transport packet budget exceeds the broker ceiling')
   }
   if (envelope === null || envelope <= 0 || envelope < packet) {

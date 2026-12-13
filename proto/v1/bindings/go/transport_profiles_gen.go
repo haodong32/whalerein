@@ -10,8 +10,8 @@ const TransportProfilesSchema = "whalerein/transport-profiles/v1"
 // DefaultTransportProfile names the packaged default profile.
 const DefaultTransportProfile = "default"
 
-// BrokerPacketLimitBytes is the checked broker PUBLISH ceiling.
-const BrokerPacketLimitBytes uint64 = 1048576
+// FrameLimitBytes is the checked frame ceiling.
+const FrameLimitBytes uint64 = 1048576
 
 // TransportProfileValues is one validated packaged transport profile.
 type TransportProfileValues struct {
@@ -77,7 +77,7 @@ func ValidateTransportProfile(profile TransportProfileValues) error {
 	if profile.PacketOverheadBytes >= profile.PacketBytes {
 		return fmt.Errorf("transport profile %s: packet overhead must be below the packet budget", profile.Name)
 	}
-	if uint64(profile.PacketBytes) > BrokerPacketLimitBytes {
+	if uint64(profile.PacketBytes) > FrameLimitBytes {
 		return fmt.Errorf("transport profile %s: packet budget exceeds the broker limit", profile.Name)
 	}
 	if profile.EnvelopeBytes < uint64(profile.PacketBytes) {

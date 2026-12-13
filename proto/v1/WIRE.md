@@ -483,7 +483,7 @@ handshake and session-query path is not an alternative ingress: `HANDSHAKE` and
 4. for a command, looks up `(host_id, device_id, command_id)`:
    same digest returns the existing row, different digest returns
    `payload_digest_mismatch` without forwarding;
-5. if the host has no broker connection, writes `host_offline` with
+5. if the host has no WebSocket connection, writes `host_offline` with
    `forward_state=none` and returns;
 6. otherwise inserts `received`, `forward_state=pending`, publishes after the
    transaction commits, and records `published_once`.
@@ -808,10 +808,10 @@ mode, Access admits an enrollment only after two independent checks:
    refused.
 
 `POST /v1/enrollments/hosts` commits the operation row, the enrollment row and
-a hashed broker credential in one transaction, so a lost reply is recoverable:
+a hashed transport credential in one transaction, so a lost reply is recoverable:
 the same authorization with the same payload returns the recorded status and
 **no** second credential, while a changed payload reports
-`operation_conflict`. The broker credential is delivered only by the call that
+`operation_conflict`. The transport credential is delivered only by the call that
 commits the enrollment, and the enrollment stays `enrollment_pending` until an
 authenticated connection is observed.
 
@@ -820,7 +820,7 @@ never returns a credential.
 
 Cloud reads enrollment state over the node-sync `enrollment_status` query. Its
 result carries `presence` with `online`, `offline`, or `unavailable`, the
-Broker-derived observation repaired by ordered lifecycle events and a
+Connection-derived observation repaired by ordered lifecycle events and a
 sequence-bounded snapshot. It is not derived from a Device Will, and a
 device-only network loss does not change the Host directory presence. An older
 Access without this field leaves live presence unknown.
@@ -976,7 +976,7 @@ The reservation binds the object to `host_id`, `device_id`, `session_id`,
 `revocation_generation`, and a single reserved upload. A query-scoped
 reservation additionally carries `request_id = 13`, `enrollment_generation =
 14` and `connection_ref = 15`; these bind a referenced query result to the
-original admitted waiter and Broker connection. They are empty for durable
+original admitted waiter and connection instance. They are empty for durable
 command objects and attachment objects. `sha256` and `ciphertext_bytes` describe
 the ciphertext, never plaintext. `finish` requires the uploaded bytes (or the
 provider manifest) to equal the reserved length and digest; in `s3` mode Access
@@ -1682,7 +1682,7 @@ restarts.
 
 For a query-lane request, Access additionally fills the top-level
 `HostRequest.connection_ref`, `HostRequest.grant_generation` and
-`HostRequest.enrollment_generation` from the admitted Broker connection and
+`HostRequest.enrollment_generation` from the admitted connection and
 current authority. Those fields are immutable for the life of the transient
 waiter; Host binds observation ownership and reply affinity to them and rejects
 a query or handshake that lacks them.
@@ -1747,9 +1747,9 @@ The cutover is one coordinated hard cut to epoch 6:
   `RequestStateNotice`, query-lane message or relay object request requires the
   matching epoch and application `protocol_version=1`; direct live delivery
   additionally requires an active grant for the receiving Device and a current
-  Broker connection reference.
+  WebSocket connection instance.
 - **Legacy artifact rejection.** An older Access, Host, Core, CLI, mobile build
-  or broker ACL that attempts v2 framing, a removed receipt/ack topic, a retired
+  or channel authorization that attempts v2 framing, a removed receipt/ack topic, a retired
   epoch-4 query or preview path, an epoch-3 or epoch-4 advertisement, or the
   retired Host `.../live` topic fails explicitly with
   `protocol_version_incompatible` before business delivery. A mixed artifact
@@ -1760,13 +1760,13 @@ The cutover is one coordinated hard cut to epoch 6:
   keys, sessions, history, approvals or command identity. Existing pairing
   credentials, Noise identities, pins, grants and durable command recovery
   identities remain valid across the cut.
-- **Operator coordination.** Access, Host, broker policy, Core and supported
+- **Operator coordination.** Access, Host, channel authorization, Core and supported
   clients deploy together. Quiesce old admissions; drain or expire old
   in-flight queries; preserve original command identities, ambiguity and
   durable command rows; add the query/reply pair and direct Device live policy
-  to the broker ACL in the same release; then gate readiness on the new
+  to channel authorization in the same release; then gate readiness on the new
   contract. A retired Device Will is not a presence or revocation fallback:
-  ordered Broker lifecycle events, the broker epoch and snapshot reconciliation
+  ordered connection lifecycle events, the connection epoch and snapshot reconciliation
   establish scoped disconnects. Rollback requires its own fenced admission and
   verified recovery; a live mixed-epoch rollback is outside the contract.
 
@@ -1853,7 +1853,7 @@ exit 8.
 
 One Access node serves one Host at a time. Central owns the durable route row,
 node health and bounded managed authority; an Access node owns its local SQLite
-database, temporary ciphertext and local Mosquitto broker. Node control messages
+database, temporary ciphertext and the WebSocket listener. Node control messages
 carry metadata only and never contain request bodies, prompts, results or
 temporary ciphertext.
 

@@ -93,7 +93,7 @@ func TestResolveTransportRejectsInvalidRelations(t *testing.T) {
 		"unknown profile": func(c *Config) { c.Transport.Profile = "enormous" },
 		"zero packet":     func(c *Config) { c.Transport.PacketBytes = ptr[uint32](0) },
 		"packet above broker": func(c *Config) {
-			c.Transport.PacketBytes = ptr[uint32](uint32(whalereinv1.BrokerPacketLimitBytes) + 1)
+			c.Transport.PacketBytes = ptr[uint32](uint32(whalereinv1.FrameLimitBytes) + 1)
 			c.Transport.EnvelopeBytes = ptr[uint64](32 << 20)
 			c.Transport.ReservedBytes = ptr[uint64](64 << 20)
 		},
