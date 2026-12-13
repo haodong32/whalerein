@@ -173,29 +173,46 @@ func TestEnrollmentStatusPresenceFollowsTheHTTPRule(t *testing.T) {
 	}
 }
 
-func TestEnrollmentStatusRejectsMissingInputAndSurfacesFailures(t *testing.T) {
+func TestEnrollmentStatusReportsMissingAndSurfacesFailures(t *testing.T) {
 	handlers := newHandlers(t, &fakeService{}, nil)
 	if _, err := handlers.EnrollmentStatus(context.Background(), commandFor(KindEnrollmentStatus, nil)); err == nil {
 		t.Fatal("missing payload was accepted")
 	}
-	service := &fakeService{enrollmentErr: external.ErrNotFound}
-	handlers = newHandlers(t, service, nil)
-	_, err := handlers.EnrollmentStatus(context.Background(), commandFor(KindEnrollmentStatus,
+	query := commandFor(KindEnrollmentStatus,
 		&whalereinv1.NodeSyncPayload{Body: &whalereinv1.NodeSyncPayload_EnrollmentStatusQuery{
 			EnrollmentStatusQuery: &whalereinv1.EnrollmentStatusQuery{HostId: "host-1"},
-		}}))
-	if !errors.Is(err, external.ErrNotFound) {
-		t.Fatalf("missing enrollment error = %v", err)
+		}})
+	handlers = newHandlers(t, &fakeService{enrollmentErr: external.ErrNotFound}, nil)
+	receipt, err := handlers.EnrollmentStatus(context.Background(), query)
+	if err != nil {
+		t.Fatalf("missing enrollment returned error: %v", err)
 	}
-	service = &fakeService{
+	result := receipt.Payload.GetEnrollmentStatusResult()
+	if result == nil || !result.GetMissing() || result.GetHostId() != "host-1" {
+		t.Fatalf("missing enrollment result = %+v", result)
+	}
+	handlers = newHandlers(t, &fakeService{enrollmentErr: errors.New("store unavailable")}, nil)
+	if _, err := handlers.EnrollmentStatus(context.Background(), query); err == nil {
+		t.Fatal("enrollment store failure was ignored")
+	}
+	handlers = newHandlers(t, &fakeService{
+		enrollment:     &whalereinv1.HostEnrollmentStatus{HostId: "host-1"},
+		revocationsErr: external.ErrNotFound,
+	}, nil)
+	receipt, err = handlers.EnrollmentStatus(context.Background(), query)
+	if err != nil {
+		t.Fatalf("missing revocation enrollment returned error: %v", err)
+	}
+	result = receipt.Payload.GetEnrollmentStatusResult()
+	if result == nil || !result.GetMissing() || result.GetHostId() != "host-1" {
+		t.Fatalf("missing revocation result = %+v", result)
+	}
+	service := &fakeService{
 		enrollment:     &whalereinv1.HostEnrollmentStatus{HostId: "host-1"},
 		revocationsErr: errors.New("revocation read failed"),
 	}
 	handlers = newHandlers(t, service, nil)
-	if _, err := handlers.EnrollmentStatus(context.Background(), commandFor(KindEnrollmentStatus,
-		&whalereinv1.NodeSyncPayload{Body: &whalereinv1.NodeSyncPayload_EnrollmentStatusQuery{
-			EnrollmentStatusQuery: &whalereinv1.EnrollmentStatusQuery{HostId: "host-1"},
-		}})); err == nil {
+	if _, err := handlers.EnrollmentStatus(context.Background(), query); err == nil {
 		t.Fatal("revocation count failure was ignored")
 	}
 }

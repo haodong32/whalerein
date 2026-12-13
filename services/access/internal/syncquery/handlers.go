@@ -75,18 +75,30 @@ func (h *Handlers) Register(client *accesssync.Client) error {
 	return nil
 }
 
-// EnrollmentStatus answers one durable enrollment read. A missing enrollment is
-// an error result, never an empty success.
+// EnrollmentStatus answers one durable enrollment read. Confirmed absence is a
+// successful `missing` result; any other store failure is an error result.
 func (h *Handlers) EnrollmentStatus(ctx context.Context, command accesssync.Command) (accesssync.Receipt, error) {
 	query := command.Payload.GetEnrollmentStatusQuery()
 	if query.GetHostId() == "" {
 		return accesssync.Receipt{}, errors.New("syncquery: enrollment_status_query requires a host id")
 	}
 	status, err := h.service.EnrollmentStatus(ctx, query.GetHostId())
+	if errors.Is(err, external.ErrNotFound) {
+		return accesssync.Receipt{Payload: enrollmentStatusPayload(&whalereinv1.EnrollmentStatusResult{
+			HostId:  query.GetHostId(),
+			Missing: true,
+		})}, nil
+	}
 	if err != nil {
 		return accesssync.Receipt{}, err
 	}
 	revocations, err := h.service.EnrollmentRevocationCount(ctx, query.GetHostId())
+	if errors.Is(err, external.ErrNotFound) {
+		return accesssync.Receipt{Payload: enrollmentStatusPayload(&whalereinv1.EnrollmentStatusResult{
+			HostId:  query.GetHostId(),
+			Missing: true,
+		})}, nil
+	}
 	if err != nil {
 		return accesssync.Receipt{}, err
 	}

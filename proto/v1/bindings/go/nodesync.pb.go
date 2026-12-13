@@ -2277,8 +2277,10 @@ type EnrollmentStatusResult struct {
 	Presence                string `protobuf:"bytes,12,opt,name=presence,proto3" json:"presence,omitempty"`
 	RemovalEnforcedAtUnixMs int64  `protobuf:"varint,13,opt,name=removal_enforced_at_unix_ms,json=removalEnforcedAtUnixMs,proto3" json:"removal_enforced_at_unix_ms,omitempty"`
 	RevocationCount         int32  `protobuf:"varint,14,opt,name=revocation_count,json=revocationCount,proto3" json:"revocation_count,omitempty"`
-	unknownFields           protoimpl.UnknownFields
-	sizeCache               protoimpl.SizeCache
+	// Confirmed absence on the serving node (distinct from query/node failure).
+	Missing       bool `protobuf:"varint,15,opt,name=missing,proto3" json:"missing,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
 }
 
 func (x *EnrollmentStatusResult) Reset() {
@@ -2407,6 +2409,13 @@ func (x *EnrollmentStatusResult) GetRevocationCount() int32 {
 		return x.RevocationCount
 	}
 	return 0
+}
+
+func (x *EnrollmentStatusResult) GetMissing() bool {
+	if x != nil {
+		return x.Missing
+	}
+	return false
 }
 
 // DeviceStatusQuery asks one node for a Device grant state.
@@ -2768,7 +2777,7 @@ const file_nodesync_proto_rawDesc = "" +
 	"\rauthorization\x18\x04 \x01(\v2#.whalerein.v1.ExternalAuthorizationR\rauthorization\"S\n" +
 	"\x15EnrollmentStatusQuery\x12\x17\n" +
 	"\ahost_id\x18\x01 \x01(\tR\x06hostId\x12!\n" +
-	"\fworkspace_id\x18\x02 \x01(\tR\vworkspaceId\"\xfa\x04\n" +
+	"\fworkspace_id\x18\x02 \x01(\tR\vworkspaceId\"\x94\x05\n" +
 	"\x16EnrollmentStatusResult\x12\x17\n" +
 	"\ahost_id\x18\x01 \x01(\tR\x06hostId\x12!\n" +
 	"\fworkspace_id\x18\x02 \x01(\tR\vworkspaceId\x12/\n" +
@@ -2784,7 +2793,8 @@ const file_nodesync_proto_rawDesc = "" +
 	"\x12host_pq_public_key\x18\v \x01(\fR\x0fhostPqPublicKey\x12\x1a\n" +
 	"\bpresence\x18\f \x01(\tR\bpresence\x12<\n" +
 	"\x1bremoval_enforced_at_unix_ms\x18\r \x01(\x03R\x17removalEnforcedAtUnixMs\x12)\n" +
-	"\x10revocation_count\x18\x0e \x01(\x05R\x0frevocationCount\"l\n" +
+	"\x10revocation_count\x18\x0e \x01(\x05R\x0frevocationCount\x12\x18\n" +
+	"\amissing\x18\x0f \x01(\bR\amissing\"l\n" +
 	"\x11DeviceStatusQuery\x12!\n" +
 	"\fworkspace_id\x18\x01 \x01(\tR\vworkspaceId\x12\x17\n" +
 	"\ahost_id\x18\x02 \x01(\tR\x06hostId\x12\x1b\n" +
