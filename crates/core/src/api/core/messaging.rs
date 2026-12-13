@@ -1411,59 +1411,56 @@ impl Core {
         expected_version: i64,
     ) -> CoreResult<CommandHandle> {
         self.ensure_authorized_host(host_id)?;
-        let routing_version = self.ensure_routing_version(host_id).await?;
-        if routing_version > 0 {
-            // Routed approvals are addressed by public instance and session
-            // ids. Re-read the live approval and verify the public v2 digest
-            // against the reviewed facts before any decision is dispatched.
-            // The legacy reviewed-facts digest is never accepted here.
-            let current = match self.get_approval(host_id, approval_id).await {
-                Ok(current) => current,
-                // A route may have been replaced since the card was read.
-                // Treat a missing live target as a refusal, before submitting
-                // a decision that could be mistaken for an uncertain command.
-                Err(error) if error.code() == "not_found" => {
-                    return Err(CoreError::Host {
-                        code: Some(whalerein_proto::ErrorCode::ApprovalUnavailable),
-                        message: "approval is unavailable on this Host".into(),
-                    });
-                }
-                Err(error) => return Err(error),
-            };
-            if current.instance_id.is_empty() {
-                return Err(CoreError::ProtocolIncompatible);
-            }
-            let catalog = self.list_sources(host_id).await?;
-            match catalog.instance(&current.instance_id) {
-                Some(instance) if instance.eligible() => {}
-                _ => {
-                    return Err(CoreError::InstanceUnavailable {
-                        instance_id: current.instance_id.clone(),
-                    })
-                }
-            }
-            if current.version != expected_version {
+        self.ensure_routing_version(host_id).await?;
+        // Approvals are addressed by public instance and session ids. Re-read
+        // the live approval and verify the public v2 digest against the
+        // reviewed facts before any decision is dispatched.
+        let current = match self.get_approval(host_id, approval_id).await {
+            Ok(current) => current,
+            // A route may have been replaced since the card was read.
+            // Treat a missing live target as a refusal, before submitting
+            // a decision that could be mistaken for an uncertain command.
+            Err(error) if error.code() == "not_found" => {
                 return Err(CoreError::Host {
-                    code: Some(whalerein_proto::ErrorCode::ApprovalVersionMismatch),
-                    message: "approval version changed; refresh before deciding".into(),
+                    code: Some(whalerein_proto::ErrorCode::ApprovalUnavailable),
+                    message: "approval is unavailable on this Host".into(),
                 });
             }
-            let public_digest = crate::security::approval_digest(
-                &current.approval_id,
-                &current.session_id,
-                &current.tool_name,
-                &current.call_id,
-                &current.reason,
-                &current.review_action,
-                &current.review_target,
-                &current.review_impact,
-                &current.review_availability,
-                current.version,
-                current.expires_at_unix_ms,
-            );
-            if current.digest != public_digest || expected_digest != public_digest {
-                return Err(CoreError::ApprovalDigestMismatch);
+            Err(error) => return Err(error),
+        };
+        if current.instance_id.is_empty() {
+            return Err(CoreError::ProtocolIncompatible);
+        }
+        let catalog = self.list_sources(host_id).await?;
+        match catalog.instance(&current.instance_id) {
+            Some(instance) if instance.eligible() => {}
+            _ => {
+                return Err(CoreError::InstanceUnavailable {
+                    instance_id: current.instance_id.clone(),
+                })
             }
+        }
+        if current.version != expected_version {
+            return Err(CoreError::Host {
+                code: Some(whalerein_proto::ErrorCode::ApprovalVersionMismatch),
+                message: "approval version changed; refresh before deciding".into(),
+            });
+        }
+        let public_digest = crate::security::approval_digest(
+            &current.approval_id,
+            &current.session_id,
+            &current.tool_name,
+            &current.call_id,
+            &current.reason,
+            &current.review_action,
+            &current.review_target,
+            &current.review_impact,
+            &current.review_availability,
+            current.version,
+            current.expires_at_unix_ms,
+        );
+        if current.digest != public_digest || expected_digest != public_digest {
+            return Err(CoreError::ApprovalDigestMismatch);
         }
         self.control(
             host_id,

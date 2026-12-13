@@ -239,6 +239,23 @@ async fn grouped_advanced_session_controls_preserve_native_guards() {
         .await
         .unwrap();
     let device_id = paired.device_id;
+    let approve_target = whalerein_core::api::test_support::live_approval(
+        "approval-1",
+        "session-1",
+        whalerein_proto::ApprovalState::Pending,
+        3,
+        9,
+    );
+    let reject_target = whalerein_core::api::test_support::live_approval(
+        "approval-2",
+        "session-1",
+        whalerein_proto::ApprovalState::Pending,
+        4,
+        9,
+    );
+    let approve_digest = hex::encode(&approve_target.digest);
+    let reject_digest = hex::encode(&reject_target.digest);
+    access.host.lock().unwrap().approvals = vec![approve_target, reject_target];
 
     let catalog = execute(
         &config,
@@ -301,6 +318,10 @@ async fn grouped_advanced_session_controls_preserve_native_guards() {
     let default_wait = execute(&config, secrets.clone(), &["session", "wait", "session-1"]).await;
     assert_eq!(default_wait.exit, 0);
     assert_eq!(default_wait.to_json()["data"]["reason"], "idle");
+    // Base operations still work against a peer that reports no routed
+    // version, but every routed operation refuses. Restore the routed peer for
+    // the rest of this flow.
+    access.host.lock().unwrap().routing_version = 1;
     // A default 30-second wait leaves time for lost-waiter recovery.
     // The Host receives a bounded slice under that same command deadline.
     let slice = access.host.lock().unwrap().wait_last_timeout_ms;
@@ -480,7 +501,7 @@ async fn grouped_advanced_session_controls_preserve_native_guards() {
             "approve",
             "approval-1",
             "--digest",
-            &"ab".repeat(32),
+            &approve_digest,
             "--version",
             "3",
         ],
@@ -498,7 +519,7 @@ async fn grouped_advanced_session_controls_preserve_native_guards() {
             "reject",
             "approval-2",
             "--digest",
-            &"cd".repeat(32),
+            &reject_digest,
             "--version",
             "4",
         ],

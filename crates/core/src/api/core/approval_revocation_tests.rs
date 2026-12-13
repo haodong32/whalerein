@@ -12,13 +12,18 @@ async fn fake_host_accepts_approval_submissions_then_self_revocation_clears_loca
         .pair(&access.pairing_uri(), |_| PairingDecision::approve())
         .await
         .unwrap();
+    let first = live_approval("approval-1", 3);
+    let second = live_approval("approval-2", 4);
+    let first_digest = first.digest.clone();
+    let second_digest = second.digest.clone();
+    access.host.lock().unwrap().approvals = vec![first, second];
     let approved = core
-        .approve("host-1", "approval-1", &[0xabu8; 32], 3)
+        .approve("host-1", "approval-1", &first_digest, 3)
         .await
         .unwrap();
     assert_eq!(approved.status, OnlineStatus::HostAccepted);
     let rejected = core
-        .reject("host-1", "approval-2", &[0xcdu8; 32], 4)
+        .reject("host-1", "approval-2", &second_digest, 4)
         .await
         .unwrap();
     assert_eq!(rejected.status, OnlineStatus::HostAccepted);
@@ -33,6 +38,17 @@ async fn fake_host_accepts_approval_submissions_then_self_revocation_clears_loca
 }
 
 // --- APPR-03 / APPR-07: Host-scoped approval reads and candidate naming ----
+
+/// Build a live approval whose public v2 digest matches its own facts.
+fn live_approval(id: &str, version: i64) -> whalerein_proto::Approval {
+    crate::api::test_support::live_approval(
+        id,
+        "session-1",
+        whalerein_proto::ApprovalState::Pending,
+        version,
+        1_700_000_000_000,
+    )
+}
 
 fn fixture_approval(id: &str, state: whalerein_proto::ApprovalState) -> whalerein_proto::Approval {
     whalerein_proto::Approval {
@@ -208,6 +224,15 @@ async fn approve_and_reject_name_candidates_and_route_only_the_scoped_host() {
         .unwrap();
     access.host.lock().unwrap().extra_host = true;
     authorize_extra_host(&core);
+    let first = live_approval("approval-1", 3);
+    let second = live_approval("approval-2", 4);
+    let digest_1 = first.digest.clone();
+    let digest_2 = second.digest.clone();
+    {
+        let mut host = access.host.lock().unwrap();
+        host.approvals = vec![first];
+        host.extra_host_approvals = vec![second];
+    }
 
     let approve_error = core.approval_host(None).await.unwrap_err();
     assert!(matches!(approve_error, CoreError::Conflict(_)));
@@ -227,7 +252,7 @@ async fn approve_and_reject_name_candidates_and_route_only_the_scoped_host() {
 
     let before = access.host.lock().unwrap().commands_seen;
     let handle = core
-        .approve("host-1", "approval-1", &[0xab; 32], 3)
+        .approve("host-1", "approval-1", &digest_1, 3)
         .await
         .unwrap();
     assert_eq!(handle.status, OnlineStatus::HostAccepted);
@@ -242,7 +267,7 @@ async fn approve_and_reject_name_candidates_and_route_only_the_scoped_host() {
     );
 
     let handle = core
-        .reject("host-2", "approval-2", &[0xcd; 32], 4)
+        .reject("host-2", "approval-2", &digest_2, 4)
         .await
         .unwrap();
     assert_eq!(handle.status, OnlineStatus::HostAccepted);

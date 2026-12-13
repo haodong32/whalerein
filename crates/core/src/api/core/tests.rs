@@ -291,8 +291,17 @@ async fn completes_pairing_session_control_diagnostics_and_revocation_workflow()
     let session = core.get_session(&key("host-1", "session-1")).await.unwrap();
     assert_eq!(session.title, "test session");
 
+    let live = crate::api::test_support::live_approval(
+        "approval-1",
+        "session-1",
+        whalerein_proto::ApprovalState::Pending,
+        3,
+        9,
+    );
+    let digest = live.digest.clone();
+    access.host.lock().unwrap().approvals = vec![live];
     let approval = core
-        .approve("host-1", "approval-1", &[0xab; 32], 3)
+        .approve("host-1", "approval-1", &digest, 3)
         .await
         .unwrap();
     assert_eq!(approval.status, OnlineStatus::HostAccepted);

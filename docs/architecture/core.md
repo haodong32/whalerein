@@ -137,10 +137,11 @@ sign-in and keeps its existing device identity and Host grants.
 
 A Host may share several source instances through one authority. Core advertises
 `routing_version = 1` in `ChannelHello` and stores the version the Host echoes in
-`ChannelReady`. Zero means the peer predates routed sources: base session
-operations keep working, while every routed operation fails with
-`protocol_version_incompatible` before dispatch. A Host advertising a newer
-version than this Core understands is refused at the handshake.
+`ChannelReady`. A Host that echoes zero predates routed sources: base session
+operations do not need the contract, while every routed operation and every
+approval decision fails with `protocol_version_incompatible` before dispatch.
+There is no compatible mode. A Host advertising a newer version than this Core
+understands is refused at the handshake.
 
 `list_sources` requires the routed contract and the device read right, and
 returns the authority-scoped `SourceCatalog` (visibility generation, routing
@@ -177,7 +178,8 @@ instance against the current catalog, the expected version, and the public
 the displayed facts. A forged, stale or legacy reviewed-facts digest is
 `payload_digest_mismatch` and no decision is sent. The Host keeps the native
 guard separate and checks it at native resolution; Core never treats the public
-digest as that guard. Legacy peers keep the previous approval path.
+digest as that guard. The reviewed-facts v1 digest is gone: a peer that cannot
+serve the live read and the public digest is refused.
 
 ## Session keys
 

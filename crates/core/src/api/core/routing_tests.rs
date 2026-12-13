@@ -115,13 +115,13 @@ fn routed_approval(
 
 // AC-12.protocol-mismatch-rejected
 #[tokio::test]
-async fn a_legacy_host_keeps_base_operations_and_refuses_routed_ones() {
+async fn a_legacy_host_serves_base_operations_and_is_refused_routed_ones() {
     let access = FakeAccess::start().await;
     let dir = tempfile::tempdir().unwrap();
     let client = routed(&access, &dir, 0, Vec::new()).await;
 
-    // Base session operations still work against a peer with no routed
-    // contract, and the hello advertised this client's routed version.
+    // Base session operations do not need the routed contract and still work.
+    // The hello advertised this client's routed version.
     assert_eq!(client.sessions("host-1").await.unwrap().sessions.len(), 1);
     assert_eq!(client.routing_version("host-1"), 0);
     assert_eq!(access.host.lock().unwrap().last_hello_routing_version, 1);
@@ -152,6 +152,13 @@ async fn a_legacy_host_keeps_base_operations_and_refuses_routed_ones() {
         client.sessions_for("host-1", Some("inst-a")).await,
         Err(CoreError::ProtocolIncompatible)
     ));
+    // A decision needs the routed approval read and the public digest, so a
+    // legacy peer is refused before any approval is read or sent.
+    assert!(matches!(
+        client.approve("host-1", "approval-1", &[0xab; 32], 3).await,
+        Err(CoreError::ProtocolIncompatible)
+    ));
+    assert!(access.host.lock().unwrap().approval_queries.is_empty());
     // None of the refused routed operations dispatched a source call.
     assert_eq!(access.host.lock().unwrap().create_calls, 0);
     assert_eq!(access.host.lock().unwrap().list_sources_calls, 0);

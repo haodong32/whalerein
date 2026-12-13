@@ -426,7 +426,7 @@ async fn session_show_names_the_cache_source_without_json() {
         "{}",
         fresh.human
     );
-    assert!(fresh.human.contains("Agent: test-agent"));
+    assert!(fresh.human.contains("Agent: DSH · default"));
     assert!(!fresh.human.contains("Source: local cache"));
 }
 
@@ -1080,7 +1080,7 @@ async fn session_list_reuses_a_cached_catalog_for_human_output() {
     let listed = f.run_text(&["session", "list"]).await;
     assert_eq!(listed.exit, 0, "{listed:?}");
     assert!(listed.human.contains("test session"), "{}", listed.human);
-    assert!(listed.human.contains("test-agent"));
+    assert!(listed.human.contains("DSH · default"));
 }
 
 #[tokio::test]

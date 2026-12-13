@@ -329,6 +329,64 @@ pub struct HistoryReadGate {
 }
 
 /// Canonical runtime snapshot fixture served by the fake Host.
+/// The source agent every fake Host advertises by default.
+pub const DEFAULT_FAKE_SOURCE_AGENT: &str = "test-agent";
+
+/// Build one live approval whose public `wehalerein/v2/approval` digest matches
+/// its own displayed facts. A routed client re-reads the approval and verifies
+/// this digest before dispatching a decision, so every approval fixture that a
+/// test resolves must be built (or resealed) this way.
+pub fn live_approval(
+    approval_id: &str,
+    session_id: &str,
+    state: whalerein_proto::ApprovalState,
+    version: i64,
+    expires_at_unix_ms: i64,
+) -> whalerein_proto::Approval {
+    let mut approval = whalerein_proto::Approval {
+        approval_id: approval_id.into(),
+        session_id: session_id.into(),
+        tool_name: "fixture".into(),
+        call_id: format!("call-{approval_id}"),
+        reason: "review".into(),
+        version,
+        expires_at_unix_ms,
+        state: state as i32,
+        decision: whalerein_proto::ApprovalDecision::Unspecified as i32,
+        instance_id: DEFAULT_FAKE_SOURCE_AGENT.into(),
+        review_action: "Change one file".into(),
+        review_target: "Sources/App.swift".into(),
+        review_impact: "Replaces the selected file content.".into(),
+        review_availability: whalerein_proto::ApprovalReviewAvailability::ApprovalReviewComplete
+            as i32,
+        ..Default::default()
+    };
+    seal_approval(&mut approval);
+    approval
+}
+
+/// Recompute the public digest after a fixture mutates displayed facts. The
+/// availability label mapping is the same one `ApprovalInfo::from` uses.
+pub fn seal_approval(approval: &mut whalerein_proto::Approval) {
+    if approval.instance_id.is_empty() {
+        approval.instance_id = DEFAULT_FAKE_SOURCE_AGENT.into();
+    }
+    approval.digest = crate::security::approval_digest(
+        &approval.approval_id,
+        &approval.session_id,
+        &approval.tool_name,
+        &approval.call_id,
+        &approval.reason,
+        &approval.review_action,
+        &approval.review_target,
+        &approval.review_impact,
+        crate::conversation::review_availability_token(approval.review_availability),
+        approval.version,
+        approval.expires_at_unix_ms,
+    )
+    .to_vec();
+}
+
 pub fn default_runtime_snapshot_json() -> String {
     serde_json::json!({
         "schema_version": 2,
@@ -866,10 +924,10 @@ impl FakeHost {
             reject_channel_handshakes: false,
             handshake_rejection: None,
             channel_capabilities: None,
-            routing_version: 0,
+            routing_version: crate::runtime::ROUTING_VERSION,
             last_hello_routing_version: 0,
             sources: vec![whalerein_proto::SourceInstance {
-                agent_id: "test-agent".into(),
+                agent_id: DEFAULT_FAKE_SOURCE_AGENT.into(),
                 name: "DSH · default".into(),
                 product: "dsh".into(),
                 status: "ready".into(),
