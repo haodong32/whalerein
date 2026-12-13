@@ -99,15 +99,18 @@ def collect(project, runner, execute, only=None):
     for index, (target, list_command, run_command) in enumerate(targets):
         listed_argv = [*list_command, "--list", "--format=terse"]
         listed = runner.run(listed_argv, project.path, quiet=True, timeout=1800)
+        retried_listing = False
         if not listed.ok and listed.returncode != 130:
             listed = runner.run(listed_argv, project.path, quiet=True, timeout=1800)
+            retried_listing = True
         names = [line[:-6] for line in listed.stdout.splitlines() if line.endswith(": test")]
         if not listed.ok or len(names) != len(set(names)):
             complete = False
-        elif listed.ok and not names and target != "doctest":
-            # A compiled test target that lists no cases is a harness failure,
-            # not a project with zero tests: doctest targets may legitimately
-            # be empty, everything else must contribute cases.
+        elif retried_listing and not names:
+            # A failed listing followed by an empty successful retry is not
+            # evidence that the target has no cases. A target that lists no
+            # cases on the first attempt is legitimately empty (for example a
+            # thin binary entry point with no tests).
             complete = False
         cases = {name: {"id": target + "::" + name, "status": "not_run"} for name in names}
         if only:

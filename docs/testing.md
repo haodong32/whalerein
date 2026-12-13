@@ -64,9 +64,13 @@ Operational rules:
 - Prefer known case names or source searches over `--list` (which can compile
   Rust or build an integration image).
 - Bare `./repo test` runs all registered unit projects (including JDK-only
-  `android-state`) and never selects device suites. Shard large integration
-  groups locally with `--parallel 4`; keep small groups (`protocol`, `transport`)
-  serial.
+  `android-state`) and never selects device suites. Unit lanes run sequentially
+  by default; set `WHALEREIN_PARALLEL_UNIT_LANES=1` to restore the per-language
+  thread pool (faster, but threaded spawns intermittently fail to exec a tool
+  that exists). Shard large integration groups locally with `--parallel 4`; keep
+  small groups (`protocol`, `transport`) serial.
+- OS-keychain cases run only with `WHALEREIN_KEYCHAIN_TESTS=1` in an unlocked
+  login session; without it they report why they did not run.
 - See [test selection](../tools/repo/README.md#test-selection) and the
   [link performance benchmark](../tools/repo/README.md#link-performance-benchmark)
   for full CLI options.
