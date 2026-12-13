@@ -9,11 +9,8 @@ use whalerein_core::testing::{DeviceWsClient, WsConnectionEvent, WsSettings};
 
 #[tokio::main]
 async fn main() {
-    // The harness may still provision the endpoint under the transport's old
-    // name; the WebSocket variable takes precedence.
     let url = std::env::var("WHALEREIN_TEST_WS_URL")
-        .or_else(|_| std::env::var("WHALEREIN_TEST_MQTT_URL"))
-        .unwrap();
+        .expect("WHALEREIN_TEST_WS_URL must name the WebSocket endpoint");
     let client = DeviceWsClient::new(
         WsSettings::parse(&url).unwrap(),
         "h-e2e",
