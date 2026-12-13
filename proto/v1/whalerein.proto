@@ -13,16 +13,17 @@ import public "control.proto";
 
 // Entry point for the WhaleRein v1 wire schemas.
 //
-// HTTPS uses the proto3 JSON encoding of these messages. MQTT carries the
-// binary protobuf encoding. There is no second OpenAPI or JSON Schema.
+// HTTPS uses the proto3 JSON encoding of these messages. WebSocket binary
+// frames carry the binary protobuf encoding. There is no second OpenAPI or
+// JSON Schema.
 //
-// The application protocol version stays 1. The MQTT relay uses one
-// coordinated epoch, RELAY_EPOCH_V6 (6): control messages travel inline in one
-// MQTT PUBLISH when the full encoded packet fits, or as a packet-sized
+// The application protocol version stays 1. The relay uses one coordinated
+// epoch, RELAY_EPOCH_V6 (6): control messages travel inline in one WebSocket
+// frame when the full encoded frame fits, or as a frame-sized
 // PayloadReference to complete HTTPS ciphertext. Queries and post-pairing Noise
-// use the MQTT 5 request/reply lane with Broker-stamped connection identity and
-// deadline-derived Message Expiry Interval, while previews travel fire-and-
-// forget from the Host on dedicated QoS 0 device topics. Epoch 6 adds one
+// use the WebSocket request/reply lane with connection-bound identity and a
+// frame deadline, while previews travel fire-and-forget from the Host on
+// dedicated best-effort device channels. Epoch 6 adds one
 // deployment-fixed object backend: a deployment serves references through its
 // own Access HTTP streams or through direct S3 multipart. There is no fragment,
 // reassembly or application receipt protocol and no legacy relay fallback.

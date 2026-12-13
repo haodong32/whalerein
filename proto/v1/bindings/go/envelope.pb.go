@@ -28,10 +28,9 @@ const (
 // fragment-based fallback.
 //
 // Epoch 5 hard-cuts epoch 4: post-pairing Noise establishment, session queries
-// and observation checks use MQTT 5 request/reply on the query lane with
-// Broker-stamped connection identity and Message Expiry Interval. Device
-// previews travel directly from the Host as QoS 0; Access no longer republishes
-// them. The command lane keeps its durable HTTPS admission, heartbeat and
+// and observation checks use the WebSocket request/reply lane with
+// connection-bound identity and a frame deadline. Device previews travel
+// directly from the Host as best effort; Access no longer republishes them. The command lane keeps its durable HTTPS admission, heartbeat and
 // result read. Epoch 6 keeps that transport and replaces the single HTTP-only
 // object directory with one deployment-selected backend (`access-http` or
 // `s3`). Epoch 5 and earlier are retired and never accepted; there is no dual
@@ -218,10 +217,10 @@ func (PayloadPurpose) EnumDescriptor() ([]byte, []int) {
 }
 
 // One validated set of encoded receive limits. All byte counts are encoded
-// bytes, never canonical content bytes. A complete message is one MQTT
-// envelope; it is never a fragment. `packet_bytes` is the largest complete
-// encoded MQTT PUBLISH this receiver accepts, including the fixed header,
-// topic name, MQTT 5 properties, outer envelope and ciphertext framing.
+// bytes, never canonical content bytes. A complete message is one WebSocket
+// binary frame; it is never a fragment. `packet_bytes` is the largest complete
+// frame this receiver accepts, including the envelope header, channel,
+// correlation, outer envelope and ciphertext framing.
 type TransportBudget struct {
 	state       protoimpl.MessageState `protogen:"open.v1"`
 	PacketBytes uint32                 `protobuf:"varint,1,opt,name=packet_bytes,json=packetBytes,proto3" json:"packet_bytes,omitempty"`
