@@ -330,8 +330,14 @@ func (s *Service) AuthenticateDeviceToken(ctx context.Context, token string) (Id
 		if s.sessions == nil {
 			return Identity{}, ErrUnauthorized
 		}
-		if err := s.sessions.AdmitDeviceSession(ctx, permission, s.now()); err != nil {
-			return Identity{}, ErrUnauthorized
+		// The verified claims are cached once per permit; repeated requests with
+		// the same permit are a read, not a write.
+		if current, err := s.sessions.DeviceSessionByCredential(ctx, permission.CredentialHash, s.now()); err != nil ||
+			current.ID != permission.ID || current.DeviceID != permission.DeviceID ||
+			current.Revision != permission.Revision {
+			if err := s.sessions.AdmitDeviceSession(ctx, permission, s.now()); err != nil {
+				return Identity{}, ErrUnauthorized
+			}
 		}
 		return Identity{DeviceID: permission.DeviceID, SessionID: permission.ID}, nil
 	}
