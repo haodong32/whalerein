@@ -7,7 +7,6 @@ import (
 	"errors"
 	"io"
 	"log/slog"
-	"strings"
 	"testing"
 	"time"
 
@@ -977,133 +976,27 @@ func TestSessionObservationAC27TerminalStatusStopsRenewal(t *testing.T) {
 	}
 }
 
-// TestSessionObservationAC28LeaseExpiryPublishesExactCancellation covers the
-// lease-expiry branch: the sweep publishes the expired exact identity.
-func TestSessionObservationAC28LeaseExpiryPublishesExactCancellation(t *testing.T) {
+// TestLeaseExpiryPublishesNoCancellation pins the hard-cut contract: Access
+// expires the local poll lease but the Host's request deadline is the only
+// cancel path, so no presence notice is published.
+func TestLeaseExpiryPublishesNoCancellation(t *testing.T) {
 	f := newFixture(t)
-	row := store.Request{RequestID: "req-expired", HostID: "h1", DeviceID: "d1", CommandID: "cmd-1", Status: whalereinv1.OnlineStatus_received, ExpiresAt: f.now.Add(time.Minute)}
-	f.store.expireRows = []store.Request{row}
-	f.service.SweepClientLeases(context.Background())
-	if len(f.broker.presence) != 1 || !strings.HasPrefix(f.broker.presence[0], "h1|") {
-		t.Fatalf("presence = %v", f.broker.presence)
+	f.presence.online["h1"] = true
+	f.store.expireRows = []store.Request{
+		{
+			RequestID: "req-expired", HostID: "h1", DeviceID: "d1", CommandID: "cmd-expired",
+			Status:      whalereinv1.OnlineStatus_received,
+			ExpiresAt:   f.now.Add(time.Minute),
+			RequestBody: []byte("question-and-answer-secret"),
+			ResultBody:  []byte("answer-secret"),
+		},
 	}
-	if len(f.store.cancelMarked) != 1 || f.store.cancelMarked[0] != "req-expired" {
-		t.Fatalf("publish not recorded: %v", f.store.cancelMarked)
+	f.service.SweepClientLeases(context.Background())
+	if len(f.broker.presence) != 0 {
+		t.Fatalf("expiry published a cancel notice: %v", f.broker.presence)
 	}
 	if len(f.store.attemptMarked) != 0 {
-		t.Fatalf("successful publish recorded as an attempt: %v", f.store.attemptMarked)
-	}
-}
-
-// TestSessionObservationAC30FirstPublishFailsThenRetries covers durable replay:
-// a failed publish retains pending metadata, and a later sweep retries the same
-// exact identity from the pending query.
-func TestSessionObservationAC30FirstPublishFailsThenRetries(t *testing.T) {
-	f := newFixture(t)
-	row := store.Request{RequestID: "req-retry", HostID: "h1", DeviceID: "d1", CommandID: "cmd-r", Status: whalereinv1.OnlineStatus_received, ExpiresAt: f.now.Add(time.Minute)}
-	f.store.expireRows = []store.Request{row}
-	f.broker.err = errors.New("ws unavailable")
-	f.service.SweepClientLeases(context.Background())
-	if len(f.store.attemptMarked) != 1 || f.store.attemptMarked[0] != "req-retry" {
-		t.Fatalf("failed publish did not retain pending metadata: %v", f.store.attemptMarked)
-	}
-	if len(f.store.cancelMarked) != 0 {
-		t.Fatal("failed publish was recorded as published")
-	}
-
-	// Restart/pending replay: the same row is read from the pending query and
-	// published once. A second publish cannot affect another request.
-	f.broker.err = nil
-	f.store.expireRows = nil
-	f.store.pendingRows = []store.Request{row}
-	f.store.attemptMarked = nil
-	f.service.SweepClientLeases(context.Background())
-	if len(f.broker.presence) != 2 || !strings.Contains(f.broker.presence[1], "req-retry") {
-		t.Fatalf("replay did not publish the exact request: %v", f.broker.presence)
-	}
-	if len(f.store.cancelMarked) != 1 || f.store.cancelMarked[0] != "req-retry" {
-		t.Fatalf("replay publish not recorded: %v", f.store.cancelMarked)
-	}
-}
-
-// TestSessionObservationAC35PublishFailureIsNotNativeRelease covers the
-// honest-fallback branch: a failed publish never claims release, and the row
-// remains retryable.
-func TestSessionObservationAC35PublishFailureIsNotNativeRelease(t *testing.T) {
-	f := newFixture(t)
-	f.broker.err = errors.New("ws down")
-	f.store.expireRows = []store.Request{{RequestID: "req-fail", HostID: "h1", DeviceID: "d1", Status: whalereinv1.OnlineStatus_received, ExpiresAt: f.now.Add(time.Minute)}}
-	f.service.SweepClientLeases(context.Background())
-	if len(f.store.cancelMarked) != 0 {
-		t.Fatal("failed publish marked native release")
-	}
-	if len(f.store.attemptMarked) != 1 {
-		t.Fatal("failed publish did not increment its durable attempt")
-	}
-}
-
-// TestSessionObservationAC33ExpiryTargetsOwningHostOnly covers the
-// Host-scoped branch: each cancellation goes only to its row's owning host.
-func TestSessionObservationAC33ExpiryTargetsOwningHostOnly(t *testing.T) {
-	f := newFixture(t)
-	f.presence.online["h2"] = true
-	f.store.expireRows = []store.Request{
-		{RequestID: "req-a", HostID: "h1", DeviceID: "d1", Status: whalereinv1.OnlineStatus_received, ExpiresAt: f.now.Add(time.Minute)},
-		{RequestID: "req-b", HostID: "h2", DeviceID: "d1", Status: whalereinv1.OnlineStatus_received, ExpiresAt: f.now.Add(time.Minute)},
-	}
-	f.service.SweepClientLeases(context.Background())
-	if len(f.broker.presence) != 2 {
-		t.Fatalf("presence = %v", f.broker.presence)
-	}
-	if !strings.HasPrefix(f.broker.presence[0], "h1|") || !strings.Contains(f.broker.presence[0], "req-a") {
-		t.Fatalf("first host scope = %q", f.broker.presence[0])
-	}
-	if !strings.HasPrefix(f.broker.presence[1], "h2|") || !strings.Contains(f.broker.presence[1], "req-b") {
-		t.Fatalf("second host scope = %q", f.broker.presence[1])
-	}
-}
-
-// TestSessionObservationAC34CancellationPayloadIsBoundedAndExact covers the
-// no-content/exact-scope branch: only bounded identity/deadline metadata is
-// published, never request, question or answer content.
-func TestSessionObservationAC34CancellationPayloadIsBoundedAndExact(t *testing.T) {
-	f := newFixture(t)
-	row := store.Request{
-		RequestID: "req-payload", HostID: "h1", DeviceID: "d1", CommandID: "cmd-payload",
-		Status:      whalereinv1.OnlineStatus_received,
-		ExpiresAt:   f.now.Add(time.Minute),
-		RequestBody: []byte("question-and-answer-secret"),
-		ResultBody:  []byte("answer-secret"),
-	}
-	f.store.expireRows = []store.Request{row}
-	f.service.SweepClientLeases(context.Background())
-	if len(f.broker.presence) != 1 {
-		t.Fatalf("presence = %v", f.broker.presence)
-	}
-	payload := f.broker.presence[0]
-	if !strings.HasPrefix(payload, "h1|") {
-		t.Fatalf("topic scope = %q", payload)
-	}
-	body := strings.TrimPrefix(payload, "h1|")
-	if len(body) > 512 {
-		t.Fatalf("cancellation payload is unbounded: %d bytes", len(body))
-	}
-	for _, forbidden := range []string{"secret", "question", "answer", "request_body", "result_body"} {
-		if strings.Contains(body, forbidden) {
-			t.Fatalf("payload leaked %q: %s", forbidden, body)
-		}
-	}
-	var decoded map[string]any
-	if err := json.Unmarshal([]byte(body), &decoded); err != nil {
-		t.Fatalf("payload is not JSON: %v", err)
-	}
-	for _, key := range []string{"event", "request_id", "host_id", "device_id", "command_id", "expires_at_unix_ms", "reason", "observed_at"} {
-		if _, ok := decoded[key]; !ok {
-			t.Fatalf("payload lost %q: %s", key, body)
-		}
-	}
-	if decoded["request_id"] != "req-payload" || decoded["command_id"] != "cmd-payload" {
-		t.Fatalf("payload identity = %s", body)
+		t.Fatalf("expiry attempted a legacy cancellation publish: %v", f.store.attemptMarked)
 	}
 }
 

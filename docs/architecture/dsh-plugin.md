@@ -148,12 +148,11 @@ runtime, platform, credential store and deployment.
 
 ## Presence and claim release
 
-Access applies ordered Broker lifecycle events and a sequence-bounded snapshot
-to derive scoped disconnects, and exposes them on the Host's presence topic.
-Host subscribes only to its exact presence topic. On a connection-scoped close it
-clears only that Device's observations bound to the exact Broker connection
-reference. A device Will is not a presence source and cannot identify the
-connection instance it replaced. Concurrent HTTPS commands and query-lane
+Access derives scoped disconnects from its in-process WebSocket registry and
+exposes online/offline transitions on the Host's exact presence channel. Host
+subscribes only to its own presence channel. On a connection-scoped close it
+clears only that Device's observations bound to the exact connection instance;
+the registry assigns that instance, and a peer cannot forge it. Concurrent HTTPS commands and query-lane
 channels keep their own lifetimes. An admitted answer keeps its exact request
 authority until cancellation, lease expiry or the hard request deadline.
 Applicable grant/device revocation remains stronger and fences both observation
@@ -170,16 +169,12 @@ request row: only the authenticated device's own
 `POST /v1/requests/{id}/heartbeat` renews that request's 10-second lease, bounded
 by its original deadline, using database time. A status `GET`, another request,
 another device and observation or query traffic cannot renew it. A bounded
-sweep atomically expires an elapsed lease exactly once, records retryable
-cancellation metadata on the same row, stops forwarding a closed request, and
-publishes a bounded exact-scope `request_stale` notice on the Host's presence
-topic. Publication alone is not proof of native release; pending notices replay
-after restart or broker failure. Host validates the exact
-host/device/request/command/digest/deadline binding, fences a not-yet-admitted
-request through its command journal, and cancels only that execution. The hard
-request deadline remains the final fallback. Notice handling may share the Host's
-WebSocket connection owner, but a command lifetime is independent of any observation
-and of WebSocket keepalive.
+sweep atomically expires an elapsed lease exactly once, stops forwarding and
+satisfies polling with the retained state; it publishes no cancel notice. The
+Host's hard request deadline (`HostRequest.expires_at_unix_ms`) is the single
+cancel path: the Host aborts the request scope itself, and a lost delivery cannot
+extend the command lifetime. A command lifetime is independent of any
+observation and of WebSocket keepalive.
 
 ## Connection configuration
 

@@ -10,16 +10,18 @@ explicitly not a goal.
    derived from `core::api::ConnectionSnapshot`. There is no second
    directory-derived "online" claim.
 2. **Access fails closed at startup.** External mode requires a Host client
-   probe, a Host enforcer, a Device-session store, and a broker policy
-   publisher. A missing dependency aborts startup; it must never become a
-   runtime `host enforcement is unavailable` response.
-3. **One managed-session policy path.** A managed Device session either
-   produces a broker policy containing the current authorized Host grants, or
-   returns an explicit `Denied`/`Unavailable` result. It never returns an
-   empty policy that is indistinguishable from success.
-4. **Authority delivery is observable.** Publishing authority to a Host has an
-   explicit `pending` / `delivered` / `failed(reason)` state. A managed session
-   is not advertised as usable until delivery succeeds.
+   probe, a Host enforcer, and a Device-session store. A missing dependency
+   aborts startup; it must never become a runtime
+   `host enforcement is unavailable` response.
+3. **One managed-session policy path.** A managed Device session is authorized
+   from the verified App-session permit plus the durable grants on each frame;
+   it either resolves the exact scope or returns an explicit
+   `Denied`/`Unavailable` result. There is no separate broker policy document to
+   publish, and no empty-policy ambiguity.
+4. **Authority is client-delivered and stateless at Access.** Core fetches the
+   signed `ScopedAuthority` from Central and relays it to the Host through
+   Access; Access keeps no `pending` / `delivered` / `failed` state, and the
+   Host refuses commands until it has staged and verified the authority.
 5. **Watch lifecycle has one owner per Device session.** A channel close, a
    process disconnect, or a replacement watch releases the watch permit. A new
    watch for the same Device replaces the superseded watch.
@@ -32,8 +34,8 @@ explicitly not a goal.
 
 - **Core**: connection snapshots and Host views. It never infers connectivity
   from Cloud directory presence.
-- **Access**: durable Device session, broker policy, authority publisher,
-  Host enforcement. Startup validates dependencies.
+- **Access**: durable Device session, per-frame authorization, stateless
+  authority relay, Host enforcement. Startup validates dependencies.
 - **Host**: authenticated Host channel, watch registry, receive generation.
   It does not own Device authorization policy.
 - **CLI**: presentation only. `host list` shows directory, route, device
@@ -47,5 +49,4 @@ explicitly not a goal.
 - Compatibility with the legacy directory-only Host list.
 - Merging Cloud and Standalone policy implementations.
 - A new global watch registry abstraction.
-- Coupling broker policy writes and authority ACKs into one synchronous
-  transaction.
+- Reintroducing an Access-side authority publisher or delivery state machine.

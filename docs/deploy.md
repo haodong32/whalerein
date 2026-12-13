@@ -226,9 +226,9 @@ curl --fail --silent --show-error http://127.0.0.1:8080/healthz
 curl --fail --silent --show-error http://127.0.0.1:8080/readyz
 ```
 
-`/readyz` requires the SQLite write probe, the subscribed WebSocket session and
-broker policy reconciliation; when storage is enabled it also requires a
-writable payload directory with headroom. It does not prove that a historical
+`/readyz` requires the SQLite write probe and the subscribed WebSocket session;
+when storage is enabled it also requires a writable payload directory with
+headroom. It does not prove that a historical
 restore or a matching Host/client relay epoch was handled; use the deployment
 acceptance cases for those semantics. Read-only or full-disk write failures are
 covered by the store fault-injection tests.
@@ -265,3 +265,35 @@ starts fresh or restores only a trusted, current backup as described above.
 Validate static deployment inputs with `./repo check` and run the affected
 Access unit and integration cases; an adjacent-version database matrix is not
 part of this release.
+
+## Node database rebuild for the WebSocket cutover
+
+Access stores its state in one SQLite file built from the single squashed
+migration `services/access/internal/store/migrations_sqlite/001_schema.sql`.
+That migration was rewritten during the WebSocket cutover (broker/line tables
+removed, native SQLite types everywhere), so its checksum changed: an existing
+node database fails `Migrate` with "migration checksum changed".
+
+Operators must stop the node, rebuild the SQLite file (delete it and let Access
+create the new schema), and let every paired Device re-authenticate. The
+Postgres side follows the same policy: `backend/internal/migrations/001_init.sql`
+is the only Cloud migration, and an existing Cloud database must be rebuilt
+rather than migrated in place (see the Cloud release notes).
+
+## Remaining work after this cut
+
+- Command submission, result persistence and heartbeat still use the HTTP
+  request lane; moving them to the WebSocket query channel is required before
+  the `requests` table can be retired.
+- The `requests` table itself stays because relay staging (`relay.Stager`,
+  `relay.Reserve`) and pairing outcome replay read it; deleting it depends on
+  reworking that durability.
+- `#14` attachment relay convergence (local disk versus S3 pre-signed uploads)
+  is not started.
+- `#20` metering slimming is partial: usage now reports over HTTP with Central
+  dedupe, but NIC counters, UTC-minute windows and local quota blocking remain
+  alongside the report.
+- Wave 3 client work is not started: `#25` revoked-commands storage, `#22`
+  app-config simplification, `#19` shared Cloud account client, `#13` pairing
+  state-machine merge, `#17`/`#18` UniFFI and DTO reduction, `#15`/`#27` file
+  splits and Codex adapter slimming.

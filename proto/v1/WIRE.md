@@ -867,6 +867,10 @@ query never admits a new message and never resubmits one.
 
 ## HTTP surface
 
+This table lists the client- and Host-facing routes that are part of the
+stable contract; it is not exhaustive. The authoritative route table is
+`services/access/internal/httpapi/server.go`.
+
 ```http
 POST   /v1/pairing/invitations        admin bearer or host signature
 POST   /v1/pairing/claims              token in body
@@ -876,7 +880,6 @@ GET    /v1/hosts/{host_id}/authority    device bearer token
 GET    /v1/requests/{request_id}       device bearer token (read-only authoritative request state)
 POST   /v1/hosts/{host_id}/authority    device bearer token (Cloud-signed ScopedAuthority relay)
 GET    /v1/hosts/{host_id}/directory    invitation token (pre-pair display metadata)
-GET    /v1/requests/{request_id}        device bearer token
 POST   /v1/requests/{request_id}/heartbeat  device bearer token
 DELETE /v1/devices/{device_id}          device bearer token (self) or admin
 POST   /v1/hosts/{host_id}/devices/{device_id}/revocation  host signature
@@ -1036,19 +1039,16 @@ one upload/fetch           <= transfer_timeout_ms
 `POST /v1/requests/{request_id}/heartbeat` renews the non-terminal request
 claim while a one-shot CLI command waits for a terminal result. It carries no
 command body and cannot change a terminal result. A silent claim lease is
-bounded at 10 seconds; after it expires Access publishes `request_stale`, and
-the Host aborts the request scope.
-
-Internal broker callbacks (bound on the internal listener, fixed shared header):
-
-```http
-POST /internal/broker/connect
-```
+bounded at 10 seconds; expiry stops local forwarding and polling, while the
+Host's hard request deadline (`request.expires_at_unix_ms`) is the only cancel
+path. Access neither publishes a cancel notice nor tracks delivery state.
 
 HTTP errors use `ErrorResponse` JSON with a stable `ErrorCode` value. Success
-bodies are the messages above; the only request-state HTTP read is
-`GET /v1/requests/{request_id}`, which returns `RequestState`. There is no HTTP
-submission or heartbeat route.
+bodies are the messages above. The durable command lane is HTTP and all three
+routes are live: `POST /v1/hosts/{host_id}/requests` (submission),
+`GET /v1/requests/{request_id}` (read-only authoritative state) and
+`POST /v1/requests/{request_id}/heartbeat`. Migrating command submission and
+result persistence to the WebSocket query channel is remaining work.
 
 `ErrorResponse.reason` carries a stable authority reason for a denied
 long-lived observation. A non-empty reason is terminal: a client must not
@@ -1896,8 +1896,8 @@ temporary ciphertext.
   endpoint's local liveness. A stale hint never grants access.
 - **Authority.** `ScopedAuthority` v2 binds issuer, environment, workspace,
   Host, Device, App session, the immutable App-session proof key, policy
-  revision and an absolute expiry of at most 300 seconds from Central
-  confirmation. It is client-delivered: Core fetches it from
+  revision and an absolute expiry that Central clamps to 60 seconds by default
+  (configurable, never above 300 seconds). It is client-delivered: Core fetches it from
   `POST /api/v1/client/hosts/{host_id}/authority`, relays it to Access at
   `POST /v1/hosts/{host_id}/authority`, and the Host verifies the signature,
   scope and expiry before staging it. Access tracks no authority delivery
