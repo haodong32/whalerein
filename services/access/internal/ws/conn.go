@@ -124,7 +124,7 @@ func (c *Conn) handle(frame Frame) bool {
 		}
 		deadline := time.UnixMilli(frame.Deadline)
 		reliable := !isLiveChannel(frame.Channel)
-		c.server.registry.publish(frame.Channel, frame.Body, reliable, deadline)
+		c.server.registry.publish(frame.Channel, frame.Body, frame.Correlation, reliable, deadline)
 		if frame.MessageID != 0 {
 			c.sendAck(frame)
 		}
@@ -221,8 +221,8 @@ func (c *Conn) writeFrame(frame Frame) bool {
 
 // deliver enqueues one routed message. Reliable messages carry a fresh message
 // id and stay pending until the peer acknowledges them.
-func (c *Conn) deliver(channel string, body []byte, reliable bool, deadline time.Time) {
-	frame := Frame{Type: TypeDeliver, Channel: channel, Body: body}
+func (c *Conn) deliver(channel string, body []byte, correlation string, reliable bool, deadline time.Time) {
+	frame := Frame{Type: TypeDeliver, Channel: channel, Body: body, Correlation: correlation}
 	if reliable {
 		frame.MessageID = c.server.nextMessageID()
 		frame.Flags = flagReliable

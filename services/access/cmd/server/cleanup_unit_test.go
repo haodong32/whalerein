@@ -253,7 +253,6 @@ func TestServerStartupFailsClosedAndReleasesOpenedStore(t *testing.T) {
 	}{
 		{"open failure", "open", "open store", 0, 0},
 		{"migration failure", "migration", "migrate store", 1, 1},
-		{"invalid broker configuration", "broker", "configure broker", 1, 1},
 		{"invalid public listener", "public-listen", "listen public", 1, 1},
 		{"invalid internal listener", "internal-listen", "listen internal", 1, 1},
 	} {
@@ -262,12 +261,8 @@ func TestServerStartupFailsClosedAndReleasesOpenedStore(t *testing.T) {
 			cfg := config.Default()
 			cfg.Storage.Backend = config.StorageBackendAccessHTTP
 			cfg.DatabasePath = "fixture"
-			cfg.Broker.URL = "tcp://127.0.0.1:1"
 			cfg.Listen = "127.0.0.1:0"
 			cfg.InternalListen = "127.0.0.1:0"
-			if tc.fail == "broker" {
-				cfg.Broker.URL = "://invalid"
-			}
 			if tc.fail == "public-listen" {
 				cfg.Listen = "not-an-address"
 			}

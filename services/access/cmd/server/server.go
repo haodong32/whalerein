@@ -173,12 +173,9 @@ func runServerWithStore(ctx context.Context, cfg config.Config, logger *slog.Log
 	}
 
 	var service *broker.Service
-	connector, err := broker.NewPahoConnectorWithTransport(cfg.Broker, transport, metrics, func(message broker.Message) {
+	connector := broker.NewWSConnector(func(message broker.Message) {
 		service.HandleMessage(message)
 	}, logger)
-	if err != nil {
-		return fmt.Errorf("configure broker: %w", err)
-	}
 	service, err = broker.New(broker.Dependencies{
 		Config:      cfg.Broker,
 		Transport:   transport,
@@ -642,12 +639,22 @@ func runServerWithStore(ctx context.Context, cfg config.Config, logger *slog.Log
 			MaxFrame:     cfg.WS.MaxFrame,
 			PingInterval: cfg.WS.PingInterval.D(),
 			IdleTimeout:  cfg.WS.IdleTimeout.D(),
-		}, authService, authService, logger)
+		}, wsAuth{service: authService}, wsAuth{service: authService}, logger)
 		if err != nil {
 			_ = internalListener.Close()
 			_ = publicListener.Close()
 			return fmt.Errorf("ws transport: %w", err)
 		}
+		connector.SetServer(wsServer)
+		wsServer.SetPresenceObserver(func(principal ws.Principal, online bool) {
+			now := time.Now().UTC()
+			if principal.HostID != "" {
+				service.Presence().SetHostOnline(principal.HostID, online, now)
+			}
+			if principal.DeviceID != "" {
+				service.Presence().SetDeviceOnline(principal.DeviceID, online, now)
+			}
+		})
 		wsListener, err = net.Listen("tcp", cfg.WS.Listen)
 		if err != nil {
 			_ = internalListener.Close()
@@ -667,6 +674,12 @@ func runServerWithStore(ctx context.Context, cfg config.Config, logger *slog.Log
 				MinVersion:   tls.VersionTLS13,
 			})
 		}
+	}
+
+	if wsServer == nil {
+		_ = internalListener.Close()
+		_ = publicListener.Close()
+		return errors.New("configure transport: ws.listen is required")
 	}
 
 	return runServices(ctx, publicServer, internalServer, publicListener, internalListener,
@@ -724,4 +737,28 @@ func runServerWithStore(ctx context.Context, cfg config.Config, logger *slog.Log
 			background.Go(func() { lineManager.RunPairingPolicy(runCtx) })
 			background.Wait()
 		}, logger, lifecycle)
+}
+
+// wsAuth adapts the auth service to the transport's local identity types, so
+// the transport package never imports the auth domain.
+type wsAuth struct{ service *auth.Service }
+
+func (a wsAuth) AuthenticateDeviceToken(ctx context.Context, token string) (ws.DeviceIdentity, error) {
+	identity, err := a.service.AuthenticateDeviceToken(ctx, token)
+	if err != nil {
+		return ws.DeviceIdentity{}, err
+	}
+	return ws.DeviceIdentity{DeviceID: identity.DeviceID, SessionID: identity.SessionID}, nil
+}
+
+func (a wsAuth) AuthorizeHost(ctx context.Context, identity ws.DeviceIdentity, hostID string) error {
+	return a.service.AuthorizeHost(ctx, auth.Identity{DeviceID: identity.DeviceID, SessionID: identity.SessionID}, hostID)
+}
+
+func (a wsAuth) AuthenticateBroker(ctx context.Context, clientID, username, password string) (ws.HostIdentity, error) {
+	identity, err := a.service.AuthenticateBroker(ctx, clientID, username, password)
+	if err != nil {
+		return ws.HostIdentity{}, err
+	}
+	return ws.HostIdentity{HostID: identity.HostID}, nil
 }

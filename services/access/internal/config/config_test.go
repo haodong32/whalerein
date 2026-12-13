@@ -701,6 +701,7 @@ func TestWSConfigIsValidated(t *testing.T) {
 	}
 
 	disabledTLS := base
+	disabledTLS.WS.Listen = ""
 	disabledTLS.WS.TLSCert = "/tmp/cert.pem"
 	if err := disabledTLS.Validate(); err == nil || !strings.Contains(err.Error(), "require ws.listen") {
 		t.Fatalf("TLS without a listener accepted: %v", err)

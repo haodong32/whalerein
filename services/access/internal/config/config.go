@@ -469,6 +469,7 @@ func Default() Config {
 			ReconnectMax:   Duration(30 * time.Second),
 		},
 		WS: WSConfig{
+			Listen:       "127.0.0.1:0",
 			MaxFrame:     1 << 20,
 			PingInterval: Duration(20 * time.Second),
 			IdleTimeout:  Duration(60 * time.Second),

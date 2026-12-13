@@ -348,7 +348,7 @@ func TestRunServerReportsSyncChannelConfiguration(t *testing.T) {
 	complete.External.NodeToken = "node-token"
 	complete.External.Incarnation = "inc-1"
 	complete.DatabasePath = filepath.Join(t.TempDir(), "access.db")
-	if err := runServerWithStore(context.Background(), complete, logger, defaultStartupStoreOps()); err == nil || !strings.Contains(err.Error(), "configure broker") {
+	if err := runServerWithStore(context.Background(), complete, logger, defaultStartupStoreOps()); err == nil || !strings.Contains(err.Error(), "configure transport") {
 		t.Fatalf("sync startup error = %v", err)
 	}
 	// A missing credential disables the sync channel instead of failing
@@ -356,7 +356,7 @@ func TestRunServerReportsSyncChannelConfiguration(t *testing.T) {
 	invalid := complete
 	invalid.External.NodeToken = ""
 	invalid.DatabasePath = filepath.Join(t.TempDir(), "access.db")
-	if err := runServerWithStore(context.Background(), invalid, logger, defaultStartupStoreOps()); err == nil || !strings.Contains(err.Error(), "configure broker") {
+	if err := runServerWithStore(context.Background(), invalid, logger, defaultStartupStoreOps()); err == nil || !strings.Contains(err.Error(), "configure transport") {
 		t.Fatalf("disabled sync startup error = %v", err)
 	}
 }

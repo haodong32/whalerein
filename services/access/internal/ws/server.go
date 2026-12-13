@@ -167,7 +167,7 @@ func (s *Server) authenticateHost(ctx context.Context, token string) (Principal,
 	}
 	hostID, credential := parts[1], parts[2]
 	identity, err := s.hosts.AuthenticateBroker(ctx, "whalerein-host-"+hostID, "host:"+hostID, credential)
-	if err != nil || identity.Kind != "host" || identity.HostID != hostID {
+	if err != nil || identity.HostID != hostID {
 		return Principal{}, ErrUnauthorized
 	}
 	return Principal{Kind: KindHost, HostID: hostID}, nil

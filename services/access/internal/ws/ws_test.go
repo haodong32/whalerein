@@ -12,7 +12,6 @@ import (
 
 	"github.com/gorilla/websocket"
 
-	"github.com/whalerein/whalerein/services/access/internal/auth"
 )
 
 func TestFrameRoundTripCoversEveryType(t *testing.T) {
@@ -243,13 +242,13 @@ func TestReauthRequiresTheSameSession(t *testing.T) {
 // --- fixtures ---------------------------------------------------------------
 
 type authFixture struct {
-	devices map[string]auth.Identity
+	devices map[string]DeviceIdentity
 	grants  map[string]bool
 }
 
 func newAuthFixture() *authFixture {
 	return &authFixture{
-		devices: map[string]auth.Identity{
+		devices: map[string]DeviceIdentity{
 			"device-token":        {DeviceID: "d", SessionID: "s"},
 			"other-session-token": {DeviceID: "d", SessionID: "other"},
 		},
@@ -257,26 +256,26 @@ func newAuthFixture() *authFixture {
 	}
 }
 
-func (f *authFixture) AuthenticateDeviceToken(_ context.Context, token string) (auth.Identity, error) {
+func (f *authFixture) AuthenticateDeviceToken(_ context.Context, token string) (DeviceIdentity, error) {
 	identity, ok := f.devices[token]
 	if !ok {
-		return auth.Identity{}, auth.ErrUnauthorized
+		return DeviceIdentity{}, ErrUnauthorized
 	}
 	return identity, nil
 }
 
-func (f *authFixture) AuthorizeHost(_ context.Context, identity auth.Identity, hostID string) error {
+func (f *authFixture) AuthorizeHost(_ context.Context, identity DeviceIdentity, hostID string) error {
 	if f.grants[identity.SessionID+"/"+hostID] {
 		return nil
 	}
-	return auth.ErrForbidden
+	return ErrForbidden
 }
 
-func (f *authFixture) AuthenticateBroker(_ context.Context, clientID, username, password string) (auth.BrokerIdentity, error) {
+func (f *authFixture) AuthenticateBroker(_ context.Context, clientID, username, password string) (HostIdentity, error) {
 	if username == "host:h" && password == "host-credential" && clientID == "whalerein-host-h" {
-		return auth.BrokerIdentity{Kind: auth.KindHost, HostID: "h"}, nil
+		return HostIdentity{HostID: "h"}, nil
 	}
-	return auth.BrokerIdentity{}, auth.ErrUnauthorized
+	return HostIdentity{}, ErrUnauthorized
 }
 
 func newTestServer(t *testing.T, fixture *authFixture) *Server {

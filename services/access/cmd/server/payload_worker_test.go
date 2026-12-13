@@ -117,7 +117,7 @@ storage:
 	}
 }
 
-func TestRunServerWithStoreRejectsStorageAndBrokerConfiguration(t *testing.T) {
+func TestRunServerWithStoreRejectsStorageConfiguration(t *testing.T) {
 	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
 	ops := startupStoreOps{
 		open:    func(context.Context, string) (*store.Store, error) { return &store.Store{}, nil },
@@ -130,11 +130,5 @@ func TestRunServerWithStoreRejectsStorageAndBrokerConfiguration(t *testing.T) {
 	invalidStorage.Storage.RootDir = "relative/payloads"
 	if err := runServerWithStore(context.Background(), invalidStorage, logger, ops); err == nil {
 		t.Fatal("relative storage root accepted")
-	}
-	invalidBroker := config.Default()
-	invalidBroker.Storage.Backend = config.StorageBackendAccessHTTP
-	invalidBroker.Broker.URL = "http://127.0.0.1:1"
-	if err := runServerWithStore(context.Background(), invalidBroker, logger, ops); err == nil {
-		t.Fatal("unsupported broker scheme accepted")
 	}
 }

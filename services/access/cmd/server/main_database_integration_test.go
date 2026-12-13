@@ -287,16 +287,6 @@ func TestRunServerRejectsInvalidStartupConfiguration(t *testing.T) {
 	}
 	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
 
-	t.Run("rejects server startup when broker connector is invalid", func(t *testing.T) {
-		_, db := storetest.NewSQLite(t)
-		cfg := newConfig(t, db)
-		cfg.Broker.URL = "bad://host"
-		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-		defer cancel()
-		if err := runServer(ctx, cfg, logger); err == nil || !strings.Contains(err.Error(), "broker") {
-			t.Fatalf("err = %v", err)
-		}
-	})
 	t.Run("rejects server startup when internal listener cannot bind", func(t *testing.T) {
 		_, db := storetest.NewSQLite(t)
 		occupied, err := net.Listen("tcp", "127.0.0.1:0")

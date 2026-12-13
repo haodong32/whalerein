@@ -54,31 +54,6 @@ func TestStorageSeamConversions(t *testing.T) {
 // TestRunServerWiresTheSelectedBackend reaches the broker configuration step
 // for each backend, proving startup opens only the configured object path and
 // that an s3 deployment needs no payload directory.
-func TestRunServerWiresTheSelectedBackend(t *testing.T) {
-	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
-	for _, backend := range []string{config.StorageBackendAccessHTTP, config.StorageBackendS3} {
-		t.Run(backend, func(t *testing.T) {
-			cfg := config.Default()
-			cfg.Storage.Backend = backend
-			cfg.Storage.NodeID = "node-a"
-			cfg.Storage.OwnerID = "node-a"
-			cfg.Storage.Enabled = true
-			cfg.Storage.RootDir = filepath.Join(t.TempDir(), "payloads")
-			cfg.Storage.S3.Bucket = "bucket"
-			cfg.Storage.S3.Region = "region"
-			cfg.Storage.S3.Prefix = "relay"
-			cfg.Storage.S3.PresignTTL = config.Duration(60_000_000_000)
-			cfg.Storage.S3.AccessKeyID = "key"
-			cfg.Storage.S3.SecretAccessKey = "secret"
-			cfg.DatabasePath = filepath.Join(t.TempDir(), "access.db")
-			err := runServerWithStore(context.Background(), cfg, logger, defaultStartupStoreOps())
-			if err == nil || !strings.Contains(err.Error(), "configure broker") {
-				t.Fatalf("startup error = %v", err)
-			}
-		})
-	}
-}
-
 // TestStorageWorkerSelectsOneBackend keeps the cleanup owner tied to the
 // deployment mode without running a second worker.
 func TestStorageWorkerSelectsOneBackend(t *testing.T) {
@@ -149,9 +124,10 @@ func TestRunServerRejectsStorageChangesWithRetainedObjects(t *testing.T) {
 	cfg.Storage.S3.SecretAccessKey = "secret"
 	cfg.DatabasePath = filepath.Join(t.TempDir(), "access.db")
 
-	// First start adopts the s3 binding, then fails at the broker (no URL).
+	// First start adopts the s3 binding, then fails at the transport listener.
+	cfg.WS.Listen = "not-an-address"
 	if err := runServerWithStore(context.Background(), cfg, logger, defaultStartupStoreOps()); err == nil ||
-		!strings.Contains(err.Error(), "configure broker") {
+		!strings.Contains(err.Error(), "listen ws") {
 		t.Fatalf("first startup = %v", err)
 	}
 	db, err := store.Open(context.Background(), cfg.DatabasePath)

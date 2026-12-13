@@ -4,8 +4,6 @@ import (
 	"context"
 	"errors"
 	"strings"
-
-	"github.com/whalerein/whalerein/services/access/internal/auth"
 )
 
 // Principal is the authenticated identity bound to one connection.
@@ -28,16 +26,28 @@ var (
 	ErrForbidden    = errors.New("ws: channel is not authorized")
 )
 
+// DeviceIdentity is the authenticated device/session identity. The transport
+// defines it locally so it never depends on the auth package.
+type DeviceIdentity struct {
+	DeviceID  string
+	SessionID string
+}
+
+// HostIdentity is the authenticated Host identity.
+type HostIdentity struct {
+	HostID string
+}
+
 // DeviceAuthenticator verifies a signed App-session permit and the local Host
 // authorization of that session.
 type DeviceAuthenticator interface {
-	AuthenticateDeviceToken(ctx context.Context, token string) (auth.Identity, error)
-	AuthorizeHost(ctx context.Context, identity auth.Identity, hostID string) error
+	AuthenticateDeviceToken(ctx context.Context, token string) (DeviceIdentity, error)
+	AuthorizeHost(ctx context.Context, identity DeviceIdentity, hostID string) error
 }
 
-// HostAuthenticator verifies the per-enrollment Host broker credential.
+// HostAuthenticator verifies the per-enrollment Host credential.
 type HostAuthenticator interface {
-	AuthenticateBroker(ctx context.Context, clientID, username, password string) (auth.BrokerIdentity, error)
+	AuthenticateBroker(ctx context.Context, clientID, username, password string) (HostIdentity, error)
 }
 
 // Channel kinds.
@@ -131,7 +141,7 @@ func authorizeChannel(ctx context.Context, device DeviceAuthenticator, principal
 		if device == nil {
 			return ErrForbidden
 		}
-		if err := device.AuthorizeHost(ctx, auth.Identity{
+		if err := device.AuthorizeHost(ctx, DeviceIdentity{
 			DeviceID: principal.DeviceID, SessionID: principal.SessionID,
 		}, parsed.host); err != nil {
 			return ErrForbidden
