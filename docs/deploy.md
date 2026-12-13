@@ -297,3 +297,8 @@ rather than migrated in place (see the Cloud release notes).
   app-config simplification, `#19` shared Cloud account client, `#13` pairing
   state-machine merge, `#17`/`#18` UniFFI and DTO reduction, `#15`/`#27` file
   splits and Codex adapter slimming.
+- The request-cancel store surface (`cancel_pending`, `cancel_published_at`,
+  `cancel_attempts`, `PendingCancelRequests`, `MarkCancelPublished`,
+  `MarkCancelAttempt`) is unreferenced after the push-cancel removal but is
+  still written on lease expiry and still covered by store tests; delete it in
+  the same schema rebuild that retires the `requests` table.
