@@ -230,11 +230,12 @@ impl Core {
         // The preview is advisory only. Read it before the prompt (including
         // the resume prompt) and fall back to empty fields on any failure so
         // unavailable, malformed or slow Access metadata never blocks pairing.
-        let access = AccessClient::with_trust(
+        let (_, access_http, provider_http) = self.http_clients()?;
+        let access = AccessClient::with_clients(
             parsed.access_url.clone(),
             None,
-            self.ca_pem().as_deref(),
-            self.platform_roots().as_deref(),
+            access_http,
+            provider_http,
             self.diagnostics.clone(),
         )?;
         #[cfg(test)]

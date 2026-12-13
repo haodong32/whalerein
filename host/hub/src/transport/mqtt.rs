@@ -245,7 +245,7 @@ impl PresenceEvent {
 }
 
 fn summary_due(elapsed: Duration, changed: bool) -> bool {
-    elapsed >= Duration::from_secs(9) || (changed && elapsed >= Duration::from_secs(1))
+    elapsed >= Duration::from_secs(30) || (changed && elapsed >= Duration::from_secs(1))
 }
 
 /// Whether a broker acknowledgement refused one of this Host's QoS 1 publishes
@@ -1206,7 +1206,8 @@ mod tests {
         assert!(!summary_due(Duration::from_millis(900), true));
         assert!(summary_due(Duration::from_millis(1500), true));
         assert!(!summary_due(Duration::from_millis(1500), false));
-        assert!(summary_due(Duration::from_secs(9), false));
+        assert!(!summary_due(Duration::from_secs(29), false));
+        assert!(summary_due(Duration::from_secs(30), false));
     }
 
     #[test]

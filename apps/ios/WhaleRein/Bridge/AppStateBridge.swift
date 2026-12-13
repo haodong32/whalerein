@@ -250,6 +250,13 @@ final class AppStateBridge {
         let becameLive = conversation?.availability != .live && value.availability == .live
         conversation = value
         if becameLive { conversationActionError = nil }
+        if !value.running
+            && value.preview.blocks.isEmpty
+            && value.preview.tools.isEmpty
+            && !value.preview.incomplete
+            && !live.isEmpty {
+            live.reset()
+        }
     }
 
     func apply(_ snapshot: StoreSnapshot) {

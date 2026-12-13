@@ -245,6 +245,7 @@ fn renders_host_presence_and_session_summaries() {
             instance_id: String::new(),
             queued_prompts: 0,
             archived: false,
+            needs_confirmation: false,
         }],
         source: "dsh".into(),
         complete: true,

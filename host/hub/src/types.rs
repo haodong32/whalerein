@@ -314,6 +314,12 @@ pub struct SessionSummary {
     /// True when the adapter can prove that this exact runtime can perform
     /// mutations on the session. Inventory alone never grants mutation.
     pub verified_target: bool,
+    /// True when the session currently has an active turn running.
+    #[serde(default)]
+    pub running: bool,
+    /// Number of queued follow-up prompts waiting on this session.
+    #[serde(default)]
+    pub queued_prompts: u32,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]

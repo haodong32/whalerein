@@ -379,6 +379,9 @@ pub struct SessionSummary {
     /// only: the cache key stays `(host_id, session_id)`.
     #[serde(default)]
     pub instance_id: String,
+    /// True when an active approval or question requires user confirmation.
+    #[serde(default)]
+    pub needs_confirmation: bool,
 }
 
 impl From<whalerein_proto::SessionSummary> for SessionSummary {
@@ -399,6 +402,7 @@ impl From<whalerein_proto::SessionSummary> for SessionSummary {
             queued_prompts: value.queued_prompts,
             archived: value.archived,
             instance_id: value.instance_id,
+            needs_confirmation: value.needs_confirmation,
         }
     }
 }
@@ -421,6 +425,7 @@ impl From<SessionSummary> for whalerein_proto::SessionSummary {
             source_capabilities: value.source_capabilities.map(Into::into),
             archived: value.archived,
             instance_id: value.instance_id,
+            needs_confirmation: value.needs_confirmation,
         }
     }
 }

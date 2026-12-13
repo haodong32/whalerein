@@ -98,7 +98,7 @@ struct ForegroundNotices {
     _guard: NoticeGuard,
     /// The shared connection was already subscribed when this waiter attached.
     receiver_ready: bool,
-    last_seen: Option<(String, i64)>,
+    last_seen: Option<(String, i64, i32)>,
 }
 
 impl ForegroundNotices {
@@ -112,13 +112,22 @@ impl ForegroundNotices {
         {
             return false;
         }
-        let seen = self.last_seen.as_ref().is_some_and(|(id, updated)| {
-            id == &notice.request_id && *updated >= notice.updated_at_unix_ms
-        });
+        let seen = self
+            .last_seen
+            .as_ref()
+            .is_some_and(|(id, updated, status)| {
+                id == &notice.request_id
+                    && (*updated > notice.updated_at_unix_ms
+                        || (*updated == notice.updated_at_unix_ms && *status == notice.status))
+            });
         if seen {
             return false;
         }
-        self.last_seen = Some((notice.request_id.clone(), notice.updated_at_unix_ms));
+        self.last_seen = Some((
+            notice.request_id.clone(),
+            notice.updated_at_unix_ms,
+            notice.status,
+        ));
         true
     }
 }
@@ -325,6 +334,7 @@ impl CommandService {
         });
         self.ensure_forwardable(&request)?;
         let state = self.run_query(&request, safe_to_retry).await?;
+        check_result_bound(&state, self.transport.envelope_bytes)?;
         let status = DomainStatus::from_proto(state.status).unwrap_or(DomainStatus::Unknown);
         let result = decrypt_response_raw(channel, &aad, &state).map_err(|error| {
             if source_sensitive
@@ -1180,14 +1190,17 @@ impl CommandService {
         Ok(resolved)
     }
 
-    /// The result bound this request admitted to Access. A referenced result
-    /// that declares more is refused before it is downloaded.
+    /// The logical ciphertext bound for a referenced result. `transport.result_max_bytes`
+    /// carries the expanded HTTPS JSON body limit, so clamp to `self.transport.envelope_bytes`.
     fn admitted_result_bound(&self, request: &HostRequest) -> u64 {
         request
             .transport
             .as_ref()
+            .filter(|transport| transport.result_max_bytes > 0)
             .map_or(self.transport.envelope_bytes, |transport| {
-                transport.result_max_bytes
+                transport
+                    .result_max_bytes
+                    .min(self.transport.envelope_bytes)
             })
     }
 
@@ -1254,10 +1267,16 @@ impl CommandService {
 
         // Reconcile once on attach, before waiting on notifications. An
         // identity mismatch is a security failure, never another request.
-        let mut state = self.access.read_request_authoritative(request).await?;
-        self.access.validate_request_state(request, &state)?;
-        if state_is_proven(&state, allow_host_accepted) {
-            return Ok(state);
+        // A transient transport error falls through into the wait/recovery loop.
+        match self.access.read_request_authoritative(request).await {
+            Ok(state) => {
+                self.access.validate_request_state(request, &state)?;
+                if state_is_proven(&state, allow_host_accepted) {
+                    return Ok(state);
+                }
+            }
+            Err(error) if error.is_retryable_transport() => {}
+            Err(error) => return Err(error.into()),
         }
         let mut recovery_attempt = 0u32;
         let mut receiver_ready = notices.as_ref().is_some_and(|watch| watch.receiver_ready);
@@ -1332,9 +1351,8 @@ impl CommandService {
             match self.access.read_request_authoritative(request).await {
                 Ok(next) => {
                     self.access.validate_request_state(request, &next)?;
-                    state = next;
-                    if state_is_proven(&state, allow_host_accepted) {
-                        return Ok(state);
+                    if state_is_proven(&next, allow_host_accepted) {
+                        return Ok(next);
                     }
                 }
                 Err(error) if error.is_retryable_transport() => {}

@@ -863,9 +863,13 @@ async fn run_connection(
             .require_config()
             .map(|config| config.access_url)
             .unwrap_or_default();
+        #[cfg(test)]
+        const AUTHORITY_CHECK_INTERVAL: Duration = Duration::from_secs(5);
+        #[cfg(not(test))]
+        const AUTHORITY_CHECK_INTERVAL: Duration = Duration::from_secs(30);
         tokio::spawn(async move {
             loop {
-                tokio::time::sleep(Duration::from_secs(5)).await;
+                tokio::time::sleep(AUTHORITY_CHECK_INTERVAL).await;
                 let active = match core.cloud_transport().await {
                     Ok(Some(active))
                         if active.id == expected

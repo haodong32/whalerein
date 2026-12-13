@@ -11,7 +11,7 @@ use crate::conversation::{
 use crate::app_state::policy::{committed_block_payload, tool_state};
 use crate::app_state::snapshot::{
     BlockPayload, ItemRole, ItemState, LivePreview, PreviewBlock, PreviewKind, TimelineBlock,
-    TimelineItem, ToolView,
+    TimelineItem, ToolRunState, ToolView,
 };
 
 /// Map one committed Core message into the display timeline item.
@@ -87,10 +87,111 @@ pub(crate) fn is_optimistic(item: &TimelineItem) -> bool {
 }
 
 /// Merge committed messages while keeping optimistic submissions at the end.
-fn resort(items: &mut [TimelineItem]) {
+pub(crate) fn resort(items: &mut [TimelineItem]) {
     // Stable sort keeps optimistic submissions in arrival order while
     // committed items follow their authoritative timestamp.
     items.sort_by_key(|item| (is_optimistic(item), item.authored_at_unix_ms));
+}
+
+fn is_terminal_tool_state(state: ToolRunState) -> bool {
+    matches!(
+        state,
+        ToolRunState::Succeeded
+            | ToolRunState::Failed
+            | ToolRunState::Interrupted
+            | ToolRunState::Abandoned
+    )
+}
+
+/// Fold settled tool results into earlier non-terminal `call_id` entries so a
+/// completed tool call never stays rendered as a stale preparing/running row.
+fn coalesce_tool_calls(items: &mut Vec<TimelineItem>) {
+    let mut settled: std::collections::HashMap<String, (ToolRunState, Option<String>)> =
+        std::collections::HashMap::new();
+    for item in items.iter() {
+        for block in &item.blocks {
+            if let BlockPayload::Tool {
+                call_id,
+                state,
+                failure_code,
+                ..
+            } = &block.payload
+            {
+                if !call_id.is_empty() && is_terminal_tool_state(*state) {
+                    settled.insert(call_id.clone(), (*state, failure_code.clone()));
+                }
+            }
+        }
+    }
+    if settled.is_empty() {
+        return;
+    }
+
+    let mut names: std::collections::HashMap<String, String> = std::collections::HashMap::new();
+    for item in items.iter() {
+        for block in &item.blocks {
+            if let BlockPayload::Tool {
+                call_id,
+                name,
+                state,
+                ..
+            } = &block.payload
+            {
+                if !is_terminal_tool_state(*state)
+                    && settled.contains_key(call_id.as_str())
+                    && !name.is_empty()
+                    && name != "Tool"
+                {
+                    names.entry(call_id.clone()).or_insert_with(|| name.clone());
+                }
+            }
+        }
+    }
+
+    // Drop standalone non-terminal Tool rows whose every call_id is already settled.
+    items.retain(|item| {
+        if item.role != ItemRole::Tool || item.blocks.is_empty() {
+            return true;
+        }
+        let all_superseded = item.blocks.iter().all(|block| {
+            matches!(
+                &block.payload,
+                BlockPayload::Tool { call_id, state, .. }
+                    if !is_terminal_tool_state(*state) && settled.contains_key(call_id.as_str())
+            )
+        });
+        !all_superseded
+    });
+
+    // Propagate settled status onto any remaining embedded Tool blocks (e.g.
+    // inside Assistant messages) and restore real tool names on generic results.
+    for item in items.iter_mut() {
+        for block in &mut item.blocks {
+            if let BlockPayload::Tool {
+                call_id,
+                name,
+                state,
+                failure_code,
+                ..
+            } = &mut block.payload
+            {
+                if let Some((terminal_state, terminal_failure)) = settled.get(call_id.as_str()) {
+                    if is_terminal_tool_state(*state) {
+                        if name.is_empty() || name == "Tool" {
+                            if let Some(real_name) = names.get(call_id.as_str()) {
+                                *name = real_name.clone();
+                            }
+                        }
+                    } else {
+                        *state = *terminal_state;
+                        if failure_code.is_none() {
+                            *failure_code = terminal_failure.clone();
+                        }
+                    }
+                }
+            }
+        }
+    }
 }
 
 /// Insert a committed item, deduplicating by message id.
@@ -103,10 +204,12 @@ pub(crate) fn insert_committed(items: &mut Vec<TimelineItem>, item: TimelineItem
             client_id: existing.client_id.clone().filter(|id| item.item_id != *id),
             ..item
         };
+        coalesce_tool_calls(items);
         return false;
     }
     items.push(item);
     resort(items);
+    coalesce_tool_calls(items);
     true
 }
 
@@ -176,6 +279,7 @@ pub(crate) fn replace_history(items: &mut Vec<TimelineItem>, incoming: Vec<Timel
     items.extend(newer);
     items.extend(optimistic);
     resort(items);
+    coalesce_tool_calls(items);
 }
 
 /// Prepend older history messages, skipping identities already present.
@@ -187,6 +291,7 @@ pub(crate) fn prepend_history(items: &mut Vec<TimelineItem>, incoming: Vec<Timel
     older.append(items);
     *items = older;
     resort(items);
+    coalesce_tool_calls(items);
 }
 
 /// Apply one preview frame to the live preview.
@@ -780,6 +885,133 @@ mod tests {
         assert!(matches!(
             item.blocks[1].payload,
             BlockPayload::Attachment { ref name, size: 12, .. } if name == "image.png"
+        ));
+    }
+
+    #[test]
+    fn coalesce_tool_calls_folds_settled_results_and_restores_tool_name() {
+        let mut items = Vec::new();
+        insert_committed(
+            &mut items,
+            TimelineItem {
+                item_id: "tool-call-1".into(),
+                role: ItemRole::Tool,
+                state: ItemState::Committed,
+                blocks: vec![TimelineBlock {
+                    block_id: "b1".into(),
+                    streaming: false,
+                    payload: BlockPayload::Tool {
+                        call_id: "c1".into(),
+                        name: "ask_user_question".into(),
+                        summary: Some("ask_user_question".into()),
+                        state: ToolRunState::Preparing,
+                        progress: None,
+                        failure_code: None,
+                    },
+                }],
+                authored_at_unix_ms: 10,
+                attempt_id: None,
+                client_id: None,
+                operation_id: None,
+            },
+        );
+        insert_committed(
+            &mut items,
+            TimelineItem {
+                item_id: "assistant-1".into(),
+                role: ItemRole::Assistant,
+                state: ItemState::Committed,
+                blocks: vec![TimelineBlock {
+                    block_id: "b2".into(),
+                    streaming: false,
+                    payload: BlockPayload::Tool {
+                        call_id: "c2".into(),
+                        name: "shell".into(),
+                        summary: None,
+                        state: ToolRunState::Running,
+                        progress: None,
+                        failure_code: None,
+                    },
+                }],
+                authored_at_unix_ms: 15,
+                attempt_id: None,
+                client_id: None,
+                operation_id: None,
+            },
+        );
+        insert_committed(
+            &mut items,
+            TimelineItem {
+                item_id: "tool-result-1".into(),
+                role: ItemRole::Tool,
+                state: ItemState::Committed,
+                blocks: vec![TimelineBlock {
+                    block_id: "b3".into(),
+                    streaming: false,
+                    payload: BlockPayload::Tool {
+                        call_id: "c1".into(),
+                        name: "Tool".into(),
+                        summary: Some("Tool completed".into()),
+                        state: ToolRunState::Succeeded,
+                        progress: None,
+                        failure_code: None,
+                    },
+                }],
+                authored_at_unix_ms: 20,
+                attempt_id: None,
+                client_id: None,
+                operation_id: None,
+            },
+        );
+        insert_committed(
+            &mut items,
+            TimelineItem {
+                item_id: "tool-result-2".into(),
+                role: ItemRole::Tool,
+                state: ItemState::Committed,
+                blocks: vec![TimelineBlock {
+                    block_id: "b4".into(),
+                    streaming: false,
+                    payload: BlockPayload::Tool {
+                        call_id: "c2".into(),
+                        name: "Tool".into(),
+                        summary: Some("Tool failed".into()),
+                        state: ToolRunState::Failed,
+                        progress: None,
+                        failure_code: Some("tool_error".into()),
+                    },
+                }],
+                authored_at_unix_ms: 25,
+                attempt_id: None,
+                client_id: None,
+                operation_id: None,
+            },
+        );
+
+        assert!(!items.iter().any(|item| item.item_id == "tool-call-1"));
+        let result_1 = items
+            .iter()
+            .find(|item| item.item_id == "tool-result-1")
+            .unwrap();
+        assert!(matches!(
+            result_1.blocks[0].payload,
+            BlockPayload::Tool {
+                ref name,
+                state: ToolRunState::Succeeded,
+                ..
+            } if name == "ask_user_question"
+        ));
+        let assistant = items
+            .iter()
+            .find(|item| item.item_id == "assistant-1")
+            .unwrap();
+        assert!(matches!(
+            assistant.blocks[0].payload,
+            BlockPayload::Tool {
+                state: ToolRunState::Failed,
+                ref failure_code,
+                ..
+            } if failure_code.as_deref() == Some("tool_error")
         ));
     }
 }

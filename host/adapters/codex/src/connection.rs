@@ -405,8 +405,10 @@ impl CodexConnection {
                 {
                     let mut threads = self.state.threads.lock().await;
                     if let Some(meta) = threads.get_mut(&params.thread_id) {
+                        let active = params.status.is_active();
                         meta.status = params.status.wire_name().to_string();
-                        if !params.status.is_active() {
+                        meta.summary.running = active;
+                        if !active {
                             meta.active_turn = None;
                         }
                         let summary = meta.summary.clone();
@@ -579,8 +581,10 @@ impl CodexConnection {
     async fn cache_active_turn(&self, thread: &str, turn: &str) {
         let mut threads = self.state.threads.lock().await;
         if let Some(meta) = threads.get_mut(thread) {
-            meta.active_turn = (!turn.is_empty()).then(|| turn.to_string());
-            meta.status = if turn.is_empty() { "idle" } else { "active" }.to_string();
+            let active = !turn.is_empty();
+            meta.active_turn = active.then(|| turn.to_string());
+            meta.status = if active { "active" } else { "idle" }.to_string();
+            meta.summary.running = active;
         }
     }
 
@@ -693,6 +697,8 @@ impl CodexConnection {
                 evidence,
             },
             verified_target: verified,
+            running: matches!(thread.status, crate::protocol::ThreadStatus::Active { .. }),
+            queued_prompts: 0,
         }
     }
 
@@ -2036,6 +2042,8 @@ mod tests {
                 evidence: String::new(),
             },
             verified_target: false,
+            running: false,
+            queued_prompts: 0,
         }
     }
 
@@ -2320,6 +2328,72 @@ mod tests {
         });
         assert!(
             matches!(internal, AdapterError::Protocol(detail) if detail.contains("unsupported model"))
+        );
+    }
+
+    #[tokio::test]
+    async fn live_turn_and_thread_status_notifications_update_summary_running() {
+        let connection = test_connection(Box::new(FailingWriter), Box::new(PendingReader));
+        let mut events = connection.state.events.subscribe();
+        {
+            let mut threads = connection.state.threads.lock().await;
+            let mut s = summary("t-1");
+            s.running = false;
+            threads.insert(
+                "t-1".into(),
+                ThreadMeta {
+                    summary: s,
+                    status: "idle".into(),
+                    active_turn: None,
+                    indexed: true,
+                    model: None,
+                    effort: None,
+                },
+            );
+        }
+
+        // Receiving turn/started must flip summary.running to true.
+        connection
+            .on_notification(crate::rpc::Notification {
+                method: notification::TURN_STARTED.into(),
+                params: serde_json::json!({
+                    "threadId": "t-1",
+                    "turn": { "id": "turn-1", "status": "inProgress", "items": [] }
+                }),
+            })
+            .await;
+        let mut upserted_running = None;
+        while let Ok(event) = events.try_recv() {
+            if let SourceEvent::SessionUpserted(summary) = event {
+                upserted_running = Some(summary.running);
+            }
+        }
+        assert_eq!(
+            upserted_running,
+            Some(true),
+            "turn/started must emit SessionUpserted with running=true"
+        );
+
+        // Receiving thread/status/changed to idle must flip summary.running back to false.
+        connection
+            .on_notification(crate::rpc::Notification {
+                method: notification::THREAD_STATUS_CHANGED.into(),
+                params: serde_json::json!({
+                    "threadId": "t-1",
+                    "status": { "type": "idle" }
+                }),
+            })
+            .await;
+        let mut upserted_idle = None;
+        while let Ok(event) = events.try_recv() {
+            if let SourceEvent::SessionUpserted(summary) = event {
+                upserted_idle = Some(summary.running);
+            }
+        }
+        assert_eq!(
+            upserted_idle,
+            Some(false),
+            "thread/status/changed(idle) must emit SessionUpserted with running=false"
         );
     }
 }

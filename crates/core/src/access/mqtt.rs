@@ -10,7 +10,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use prost::Message;
-use rumqttc::v5::mqttbytes::v5::{Packet, PublishProperties, SubscribeReasonCode};
+use rumqttc::v5::mqttbytes::v5::{Filter, Packet, PublishProperties, SubscribeReasonCode};
 use rumqttc::v5::mqttbytes::QoS;
 use rumqttc::v5::{AsyncClient, ConnectionError, Event, MqttOptions, StateError};
 use rumqttc::{TlsConfiguration, Transport};
@@ -317,8 +317,14 @@ impl QueryPublisher {
             message_expiry_interval: Some(expiry),
             ..Default::default()
         };
-        let encoded = transport::encoded_publish_bytes(&self.query_topic, 0, payload.len() as u64)
-            .saturating_add(32);
+        let properties_bytes = (1u64 + 2 + self.reply_topic.len() as u64)
+            .saturating_add(1 + 2 + request.request_id.len() as u64)
+            .saturating_add(1 + 4);
+        let encoded = transport::encoded_publish_bytes(
+            &self.query_topic,
+            properties_bytes,
+            payload.len() as u64,
+        );
         if encoded > u64::from(self.packet_bytes) {
             return Err(AccessError::protocol(
                 "query exceeds the MQTT packet budget",
@@ -467,7 +473,7 @@ impl DeviceMqttClient {
         }
         let mut attempt = 0u32;
         let mut subscribed = false;
-        let mut pending_subscriptions = 0usize;
+        let mut awaiting_suback = false;
         let mut generation = 0u64;
 
         loop {
@@ -498,23 +504,21 @@ impl DeviceMqttClient {
                         .await
                         .map_err(|_| AccessError::transport("MQTT ready publish failed"))?;
                     if !subscribed {
-                        for (topic, qos) in [
-                            (event_topic.clone(), QoS::AtLeastOnce),
-                            (notice_topic.clone(), QoS::AtLeastOnce),
-                            (reply_topic.clone(), QoS::AtLeastOnce),
-                            (live_topic.clone(), QoS::AtMostOnce),
-                        ] {
-                            client
-                                .subscribe(topic, qos)
-                                .await
-                                .map_err(|_| AccessError::transport("MQTT subscribe failed"))?;
-                            pending_subscriptions += 1;
-                        }
+                        client
+                            .subscribe_many([
+                                Filter::new(event_topic.clone(), QoS::AtLeastOnce),
+                                Filter::new(notice_topic.clone(), QoS::AtLeastOnce),
+                                Filter::new(reply_topic.clone(), QoS::AtLeastOnce),
+                                Filter::new(live_topic.clone(), QoS::AtMostOnce),
+                            ])
+                            .await
+                            .map_err(|_| AccessError::transport("MQTT subscribe failed"))?;
+                        awaiting_suback = true;
                         subscribed = true;
                     }
                 }
                 Ok(Event::Incoming(Packet::SubAck(ack))) => {
-                    if ack.return_codes.is_empty()
+                    if ack.return_codes.len() != 4
                         || ack
                             .return_codes
                             .iter()
@@ -525,12 +529,10 @@ impl DeviceMqttClient {
                     // Ready only after control, notice, reply and live
                     // subscriptions are all acknowledged; before that a query
                     // could be published without a reply subscription.
-                    if pending_subscriptions > 0 {
-                        pending_subscriptions -= 1;
-                        if pending_subscriptions == 0 {
-                            self.diagnostics.record(DiagnosticKind::MqttSubscribed);
-                            on_state(MqttConnectionEvent::Subscribed { generation });
-                        }
+                    if awaiting_suback {
+                        awaiting_suback = false;
+                        self.diagnostics.record(DiagnosticKind::MqttSubscribed);
+                        on_state(MqttConnectionEvent::Subscribed { generation });
                     }
                 }
                 Ok(Event::Incoming(Packet::Publish(publish))) => {
@@ -641,7 +643,7 @@ impl DeviceMqttClient {
                 Err(error) => {
                     let (reason, reason_code, bytes, limit) = connection_failure(&error);
                     subscribed = false;
-                    pending_subscriptions = 0;
+                    awaiting_suback = false;
                     on_state(MqttConnectionEvent::Disconnected);
                     if is_credential_rejection(&error) {
                         return Err(AccessError {
@@ -1010,5 +1012,37 @@ kg3kmwrRgJT2uxIVgusk+cBIKzWjxMwkC7uvy8RsrQ==
             .unwrap()
             .with_ca(Some(pem));
         assert!(settings.options("d-1", "token").is_ok());
+    }
+
+    #[tokio::test]
+    async fn query_publish_counts_full_mqtt5_properties_against_packet_budget() {
+        let mut options = MqttOptions::new("whalerein-test", "127.0.0.1", 1883);
+        options.set_max_packet_size(Some(512));
+        let (client, _eventloop) = AsyncClient::new(options, 4);
+        let reply_topic = "whalerein/v1/h/host-long-identifier/d/device-long-identifier/reply";
+        let query_topic = "whalerein/v1/h/host-long-identifier/q";
+        let publisher = QueryPublisher {
+            client,
+            query_topic: query_topic.to_owned(),
+            reply_topic: reply_topic.to_owned(),
+            packet_bytes: 200,
+        };
+        // Craft a HostRequest whose encoded payload + topic + 32 fits in 200 bytes,
+        // but whose actual MQTT 5 properties (response_topic + correlation_data + expiry)
+        // push the packet over 200 bytes.
+        let request = HostRequest {
+            request_id: "req-123456789012345678901234567890".into(),
+            expires_at_unix_ms: crate::util::now_unix_ms() + 60_000,
+            payload_digest: vec![0u8; 70],
+            ..Default::default()
+        };
+        let err = publisher
+            .publish(&request)
+            .await
+            .expect_err("query exceeding MQTT packet budget with properties must be rejected");
+        assert!(
+            err.to_string().contains("packet budget"),
+            "expected packet budget rejection, got: {err}"
+        );
     }
 }

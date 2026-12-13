@@ -108,8 +108,12 @@ func TestRevokedPermissionStopsForwardingAndPreservesExactCancellation(t *testin
 		ExpiresAt: now.Add(time.Minute),
 		Stamp:     &store.GrantStamp{GrantGeneration: 1, RevocationGeneration: 1, DeviceRevocationGeneration: 1, ResultLimitBytes: 16 << 20},
 	}
-	if _, err := s.CreateRequest(ctx, request); err != nil {
+	outcome, err := s.CreateRequest(ctx, request)
+	if err != nil {
 		t.Fatal(err)
+	}
+	if !outcome.Created || outcome.Request.DeviceSessionID != permission.ID {
+		t.Fatalf("CreateRequest returned Created=%v DeviceSessionID=%q, want true/%q", outcome.Created, outcome.Request.DeviceSessionID, permission.ID)
 	}
 	// A recovered node can see the old rows before the current permission
 	// arrives. Neither that state nor renewal under the new authority may

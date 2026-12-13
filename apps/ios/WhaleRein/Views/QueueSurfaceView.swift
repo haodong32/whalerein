@@ -81,6 +81,7 @@ struct PendingQueueStrip: View {
             }
             .presentationDetents([.medium])
             .presentationDragIndicator(.visible)
+            .privacyShieldFromEnvironment()
         }
     }
 

@@ -84,6 +84,7 @@ fn row(id: &str, cwd: &str, updated: i64, archived: bool) -> SessionRow {
         queued_prompts: 0,
         instance_id: "agent".into(),
         can_fork: true,
+        status: crate::app_state::snapshot::SessionStatus::Idle,
     }
 }
 

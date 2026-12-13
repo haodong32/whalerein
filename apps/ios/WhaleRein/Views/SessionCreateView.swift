@@ -261,7 +261,8 @@ struct SessionCreateView: View {
             archived: false,
             queuedPrompts: 0,
             instanceId: agentId,
-            canFork: false
+            canFork: false,
+            status: .idle
         )
         openConversation(row)
         Task { await bridge.loadSessions(hostId: hostId) }

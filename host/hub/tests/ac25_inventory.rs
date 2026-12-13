@@ -258,3 +258,48 @@ async fn ac25_scoped_result_never_falls_back_to_the_whole_host_cache() {
         assert!(row.stale);
     }
 }
+
+#[tokio::test]
+async fn offline_instance_clears_stale_live_execution_status_fields() {
+    let mut active_session = session("native-run", "Running Session", true, true, None);
+    active_session.running = true;
+    active_session.queued_prompts = 2;
+    let fixture = fixture(vec![SyntheticInstanceSpec::new(
+        "reg-run",
+        "Runner",
+        "fp-run",
+        isolated_store(),
+    )
+    .with_send()
+    .with_session(active_session)])
+    .await;
+    let inst = attach_shared(&fixture, "reg-run").await;
+
+    let online = fixture
+        .hub
+        .sessions(&device(PHONE), &inst.public_id)
+        .expect("online sessions");
+    assert_eq!(online.sessions.len(), 1);
+    assert!(online.sessions[0].running);
+    assert_eq!(online.sessions[0].queued_prompts, 2);
+
+    fixture.hub.mark_offline(&inst.public_id).expect("offline");
+
+    let offline = fixture
+        .hub
+        .sessions(&device(PHONE), &inst.public_id)
+        .expect("offline sessions");
+    assert_eq!(offline.sessions.len(), 1);
+    assert!(
+        !offline.sessions[0].running,
+        "offline agent must not report stale running=true"
+    );
+    assert_eq!(
+        offline.sessions[0].queued_prompts, 0,
+        "offline agent must not report stale queued_prompts"
+    );
+    assert!(
+        !offline.sessions[0].needs_confirmation,
+        "offline agent must not report needs_confirmation"
+    );
+}

@@ -255,6 +255,12 @@ struct Session {
     proof_key: String,
 }
 
+pub(crate) struct LocalCloudSession {
+    pub id: String,
+    pub expires: u64,
+    pub regional: Option<RegionalSession>,
+}
+
 #[derive(Clone, Serialize, Deserialize, ZeroizeOnDrop)]
 pub(crate) struct RegionalSession {
     pub id: String,
@@ -262,6 +268,16 @@ pub(crate) struct RegionalSession {
     pub(crate) device_id: String,
     #[zeroize(skip)]
     pub permission: Option<RegionalPermission>,
+}
+
+const MIN_RENEW_LEAD_SECS: u64 = 10;
+const MAX_RENEW_LEAD_SECS: u64 = 60;
+const HARD_RENEW_LEAD_SECS: u64 = 5;
+
+fn compute_renew_after(now: u64, expires_at: u64) -> u64 {
+    let ttl = expires_at.saturating_sub(now);
+    let lead = (ttl / 3).clamp(MIN_RENEW_LEAD_SECS, MAX_RENEW_LEAD_SECS);
+    expires_at.saturating_sub(lead)
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -272,6 +288,34 @@ pub(crate) struct RegionalPermission {
     pub revision: u64,
     pub access_origin: Url,
     pub expires_at: u64,
+    /// Local wall-clock timestamp when background renewal should start.
+    /// Derived proportionally from the server-issued TTL so the client never
+    /// hardcodes a fixed lead time larger than the server's `PermissionTTL`.
+    #[serde(default)]
+    pub renew_after: u64,
+}
+
+impl RegionalPermission {
+    pub(crate) fn effective_renew_after(&self) -> u64 {
+        if self.renew_after > 0 {
+            self.renew_after
+        } else {
+            self.expires_at.saturating_sub(MIN_RENEW_LEAD_SECS)
+        }
+    }
+
+    /// True while the cached permit does not yet need renewal.
+    pub(crate) fn is_fresh(&self, now: u64, session_expires: u64) -> bool {
+        self.expires_at > now
+            && (now < self.effective_renew_after() || self.expires_at == session_expires)
+    }
+
+    /// True while the cached permit can safely serve foreground calls while a
+    /// background renewal refreshes it.
+    pub(crate) fn is_usable(&self, now: u64, session_expires: u64) -> bool {
+        self.expires_at > now.saturating_add(HARD_RENEW_LEAD_SECS)
+            || (self.expires_at > now && self.expires_at == session_expires)
+    }
 }
 
 #[derive(Deserialize)]
@@ -341,11 +385,33 @@ pub struct AccountClient {
 }
 
 impl AccountClient {
+    #[cfg(test)]
     pub(crate) async fn for_instance(
         instance: Arc<Instance>,
         secrets: Arc<dyn SecretStore>,
         create: bool,
         platform_roots: Option<Vec<u8>>,
+    ) -> CoreResult<Self> {
+        let tls = crate::access::tls::client_config(
+            instance.ca_pem.as_deref(),
+            platform_roots.as_deref(),
+            &[],
+        )
+        .map_err(CoreError::from)?;
+        let http = Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .timeout(Duration::from_secs(15))
+            .use_preconfigured_tls((*tls).clone())
+            .build()
+            .map_err(|_| unavailable())?;
+        Self::for_instance_with_http(instance, secrets, create, http)
+    }
+
+    pub(crate) fn for_instance_with_http(
+        instance: Arc<Instance>,
+        secrets: Arc<dyn SecretStore>,
+        create: bool,
+        http: Client,
     ) -> CoreResult<Self> {
         let definition = &instance
             .cloud
@@ -359,20 +425,8 @@ impl AccountClient {
         } else if instance.manifest()?.is_none() || secrets.load(ACCOUNT_SESSION)?.is_none() {
             return Err(CoreError::Unauthorized);
         }
-        // The account endpoints follow the same two trust modes as Access:
-        // platform verification by default, or exactly the configured CA.
-        let tls = crate::access::tls::client_config(
-            instance.ca_pem.as_deref(),
-            platform_roots.as_deref(),
-            &[],
-        )
-        .map_err(CoreError::from)?;
-        let builder = Client::builder()
-            .redirect(reqwest::redirect::Policy::none())
-            .timeout(Duration::from_secs(15))
-            .use_preconfigured_tls((*tls).clone());
         Ok(Self {
-            http: builder.build().map_err(|_| unavailable())?,
+            http,
             api,
             issuer,
             secrets,
@@ -459,6 +513,40 @@ impl AccountClient {
             .filter(|regional| device_id.is_none_or(|device| regional.device_id == device)))
     }
 
+    /// Read the active Cloud session id and its cached regional session in a
+    /// single SecretStore load so hot-path transport checks avoid duplicate
+    /// Keychain/Keystore IPC reads.
+    pub(crate) fn local_session_and_regional(
+        instance: &Instance,
+        secrets: &Arc<dyn SecretStore>,
+        device_id: &str,
+    ) -> CoreResult<Option<LocalCloudSession>> {
+        if instance.manifest()?.is_none() {
+            return Ok(None);
+        }
+        let Some(mut session) = load_state(secrets)?
+            .active
+            .filter(|session| session.expires > unix_now())
+        else {
+            return Ok(None);
+        };
+        let id = std::mem::take(&mut session.id);
+        let expires = session.expires;
+        let regional = if session.proof_key.is_empty() {
+            None
+        } else {
+            session
+                .regional
+                .take()
+                .filter(|regional| regional.device_id == device_id)
+        };
+        Ok(Some(LocalCloudSession {
+            id,
+            expires,
+            regional,
+        }))
+    }
+
     pub(crate) async fn regional_session(
         &self,
         identity: &DeviceIdentity,
@@ -486,10 +574,12 @@ impl AccountClient {
                     "Cloud session belongs to a different Device".into(),
                 ));
             }
-            if regional.permission.as_ref().is_some_and(|permit| {
-                permit.expires_at > unix_now().saturating_add(60)
-                    || (permit.expires_at > unix_now() && permit.expires_at == active.expires)
-            }) {
+            let now = unix_now();
+            if regional
+                .permission
+                .as_ref()
+                .is_some_and(|permit| permit.is_fresh(now, active.expires))
+            {
                 return Ok(regional.clone());
             }
             let regional = regional.clone();
@@ -517,7 +607,7 @@ impl AccountClient {
             .as_mut()
             .filter(|current| current.token == regional.token)
             .ok_or(CoreError::AuthenticationRequired)?;
-        let permission = match renewed {
+        let mut permission = match renewed {
             Ok(permission) => permission,
             Err(error @ (CoreError::Timeout | CoreError::Unavailable(_))) => {
                 if regional
@@ -531,7 +621,8 @@ impl AccountClient {
             }
             Err(error) => return Err(error),
         };
-        if permission.expires_at <= unix_now()
+        let now = unix_now();
+        if permission.expires_at <= now
             || permission.expires_at > expires
             || permission.region.is_empty()
             || permission.access_origin.scheme() != "https"
@@ -543,6 +634,7 @@ impl AccountClient {
         {
             return Err(CoreError::ProtocolIncompatible);
         }
+        permission.renew_after = compute_renew_after(now, permission.expires_at);
         if regional.permission.as_ref().is_none_or(|installed| {
             if installed.revision != 0 || permission.revision != 0 {
                 installed.revision <= permission.revision

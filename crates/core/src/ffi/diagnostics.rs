@@ -121,74 +121,17 @@ struct Queue {
     stop: bool,
 }
 
-/// Bounded, non-blocking bridge between Core's synchronous sink and the
-/// foreign receiver. One background thread drains the queue in order.
-pub(crate) struct DiagnosticDispatcher {
+struct DiagnosticState {
     shared: Mutex<Queue>,
     ready: Condvar,
     sink: Arc<dyn CoreDiagnosticSink>,
-    thread: Mutex<Option<JoinHandle<()>>>,
 }
 
-impl DiagnosticDispatcher {
-    pub(crate) fn start(sink: Arc<dyn CoreDiagnosticSink>) -> Arc<Self> {
-        let dispatcher = Arc::new(Self {
-            shared: Mutex::new(Queue {
-                events: VecDeque::new(),
-                dropped: 0,
-                stop: false,
-            }),
-            ready: Condvar::new(),
-            sink,
-            thread: Mutex::new(None),
-        });
-        let worker = dispatcher.clone();
-        let handle = std::thread::Builder::new()
-            .name("whalerein-diagnostics".into())
-            .spawn(move || worker.run())
-            .ok();
-        if let Ok(mut thread) = dispatcher.thread.lock() {
-            *thread = handle;
-        }
-        dispatcher
-    }
-
+impl DiagnosticState {
     fn lock(&self) -> std::sync::MutexGuard<'_, Queue> {
         self.shared
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
-    }
-
-    fn push(&self, event: DiagnosticEventView) {
-        let mut queue = self.lock();
-        Self::enqueue(&mut queue, event);
-        drop(queue);
-        self.ready.notify_one();
-    }
-
-    fn enqueue(queue: &mut Queue, event: DiagnosticEventView) {
-        if queue.events.len() >= QUEUE_CAPACITY {
-            queue.events.pop_front();
-            queue.dropped = queue.dropped.saturating_add(1);
-        }
-        queue.events.push_back(event);
-    }
-
-    #[cfg(test)]
-    fn fill_without_notifying(&self, count: usize) {
-        let mut queue = self.lock();
-        for index in 0..count {
-            Self::enqueue(
-                &mut queue,
-                DiagnosticEventView {
-                    time_unix_ms: 1,
-                    trace_id: "trace".into(),
-                    level: "info".into(),
-                    event: format!("event-{index}"),
-                    fields: HashMap::new(),
-                },
-            );
-        }
     }
 
     fn run(&self) {
@@ -233,13 +176,75 @@ impl DiagnosticDispatcher {
     }
 }
 
+/// Bounded, non-blocking bridge between Core's synchronous sink and the
+/// foreign receiver. One background thread drains the queue in order.
+pub(crate) struct DiagnosticDispatcher {
+    state: Arc<DiagnosticState>,
+    thread: Mutex<Option<JoinHandle<()>>>,
+}
+
+impl DiagnosticDispatcher {
+    pub(crate) fn start(sink: Arc<dyn CoreDiagnosticSink>) -> Arc<Self> {
+        let state = Arc::new(DiagnosticState {
+            shared: Mutex::new(Queue {
+                events: VecDeque::new(),
+                dropped: 0,
+                stop: false,
+            }),
+            ready: Condvar::new(),
+            sink,
+        });
+        let worker = Arc::clone(&state);
+        let handle = std::thread::Builder::new()
+            .name("whalerein-diagnostics".into())
+            .spawn(move || worker.run())
+            .ok();
+        Arc::new(Self {
+            state,
+            thread: Mutex::new(handle),
+        })
+    }
+
+    fn push(&self, event: DiagnosticEventView) {
+        let mut queue = self.state.lock();
+        Self::enqueue(&mut queue, event);
+        drop(queue);
+        self.state.ready.notify_one();
+    }
+
+    fn enqueue(queue: &mut Queue, event: DiagnosticEventView) {
+        if queue.events.len() >= QUEUE_CAPACITY {
+            queue.events.pop_front();
+            queue.dropped = queue.dropped.saturating_add(1);
+        }
+        queue.events.push_back(event);
+    }
+
+    #[cfg(test)]
+    fn fill_without_notifying(&self, count: usize) {
+        let mut queue = self.state.lock();
+        for index in 0..count {
+            Self::enqueue(
+                &mut queue,
+                DiagnosticEventView {
+                    time_unix_ms: 1,
+                    trace_id: "trace".into(),
+                    level: "info".into(),
+                    event: format!("event-{index}"),
+                    fields: HashMap::new(),
+                },
+            );
+        }
+    }
+}
+
 impl Drop for DiagnosticDispatcher {
     fn drop(&mut self) {
         {
-            let mut queue = self.lock();
+            let mut queue = self.state.lock();
             queue.stop = true;
         }
-        self.ready.notify_all();
+        self.state.ready.notify_all();
         if let Ok(mut thread) = self.thread.lock() {
             if let Some(handle) = thread.take() {
                 let _ = handle.join();
@@ -371,7 +376,7 @@ mod tests {
         // Fill past capacity while the worker is not signalled, so exactly the
         // oldest ten events are dropped before delivery starts.
         dispatcher.fill_without_notifying(QUEUE_CAPACITY + 10);
-        dispatcher.ready.notify_one();
+        dispatcher.state.ready.notify_one();
         let events = wait_for(&recorder, QUEUE_CAPACITY + 1);
         let dropped = events
             .iter()
@@ -424,5 +429,17 @@ mod tests {
         assert!(!trace.is_empty());
         assert!(context.take_core().is_some());
         assert!(context.take_core().is_none());
+    }
+
+    #[test]
+    fn dropping_diagnostic_context_stops_worker_and_releases_foreign_sink() {
+        let recorder = Arc::new(Recorder::default());
+        let weak = Arc::downgrade(&recorder);
+        let context = DiagnosticContext::new(recorder);
+        drop(context);
+        assert!(
+            weak.upgrade().is_none(),
+            "dropping DiagnosticContext must stop the background thread and release the sink"
+        );
     }
 }

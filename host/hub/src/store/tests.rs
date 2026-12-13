@@ -91,6 +91,8 @@ fn session(native: &str) -> SessionSummary {
             evidence: "test".to_string(),
         },
         verified_target: true,
+        running: false,
+        queued_prompts: 0,
     }
 }
 
@@ -766,6 +768,8 @@ fn row_debug_outputs_redact_internal_facts() {
         verified_target: true,
         generation: 1,
         updated_at_unix_ms: 1,
+        running: false,
+        queued_prompts: 0,
     };
     assert!(!format!("{session:?}").contains("native-secret"));
     let approval = ApprovalRow {
@@ -1275,5 +1279,120 @@ fn attachment_round_trip_and_close() {
             .expect("get")
             .expect("row")
             .open
+    );
+}
+
+#[test]
+fn sessions_needing_confirmation_tracks_active_unresolved_approvals_and_questions() {
+    let (_dir, store) = store();
+    instance(&store);
+    let approval_req = ApprovalRequest {
+        native_id: "native-appr".into(),
+        session: NativeSessionId("native-a".into()),
+        turn: None,
+        tool_name: "bash".into(),
+        call_id: "call-1".into(),
+        reason: "confirm".into(),
+        version: 1,
+        expires_at_unix_ms: now_unix_ms() + 60_000,
+        native_guard: "guard".into(),
+    };
+    let approval = store
+        .alias_approval(authority(), "reg-1", "inc-1", "session-a", &approval_req)
+        .expect("approval");
+    let question_req = QuestionRequest {
+        native_id: "native-q".into(),
+        session: NativeSessionId("native-b".into()),
+        turn: None,
+        prompt: "choose".into(),
+        options: vec![QuestionOption {
+            id: "a".into(),
+            label: "A".into(),
+        }],
+        allows_free_text: false,
+        answers: Some(1),
+        version: 1,
+        expires_at_unix_ms: now_unix_ms() + 60_000,
+        native_guard: "guard".into(),
+    };
+    let question = store
+        .alias_question(authority(), "reg-1", "inc-1", "session-b", &question_req)
+        .expect("question");
+    let pending = store
+        .sessions_needing_confirmation(authority())
+        .expect("pending");
+    assert!(pending.contains("session-a"));
+    assert!(pending.contains("session-b"));
+
+    // Completing the approval clears session-a while session-b remains pending.
+    store
+        .complete_approval(authority(), &approval.public_id, "approved")
+        .expect("complete approval");
+    let pending = store
+        .sessions_needing_confirmation(authority())
+        .expect("pending after approval");
+    assert!(!pending.contains("session-a"));
+    assert!(pending.contains("session-b"));
+
+    // Completing the question clears session-b as well.
+    store
+        .complete_question(authority(), &question.public_id, "answered")
+        .expect("complete question");
+    let pending = store
+        .sessions_needing_confirmation(authority())
+        .expect("pending after question");
+    assert!(pending.is_empty());
+
+    // Expired approvals and questions must not mark sessions as needing confirmation.
+    let expired_approval = ApprovalRequest {
+        native_id: "native-appr-expired".into(),
+        session: NativeSessionId("native-c".into()),
+        turn: None,
+        tool_name: "bash".into(),
+        call_id: "call-exp".into(),
+        reason: "expired".into(),
+        version: 1,
+        expires_at_unix_ms: now_unix_ms() - 1_000,
+        native_guard: "guard".into(),
+    };
+    store
+        .alias_approval(
+            authority(),
+            "reg-1",
+            "inc-1",
+            "session-expired-a",
+            &expired_approval,
+        )
+        .expect("expired approval");
+    let expired_question = QuestionRequest {
+        native_id: "native-q-expired".into(),
+        session: NativeSessionId("native-d".into()),
+        turn: None,
+        prompt: "expired".into(),
+        options: vec![QuestionOption {
+            id: "a".into(),
+            label: "A".into(),
+        }],
+        allows_free_text: false,
+        answers: Some(1),
+        version: 1,
+        expires_at_unix_ms: now_unix_ms() - 1_000,
+        native_guard: "guard".into(),
+    };
+    store
+        .alias_question(
+            authority(),
+            "reg-1",
+            "inc-1",
+            "session-expired-q",
+            &expired_question,
+        )
+        .expect("expired question");
+    let pending = store
+        .sessions_needing_confirmation(authority())
+        .expect("pending with expired");
+    assert!(
+        pending.is_empty(),
+        "expired approvals/questions must not report needs_confirmation: {pending:?}"
     );
 }

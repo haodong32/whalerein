@@ -2934,6 +2934,10 @@
                 "instance_id": {
                   "type": "string",
                   "id": 15
+                },
+                "needs_confirmation": {
+                  "type": "bool",
+                  "id": 16
                 }
               }
             },

@@ -172,6 +172,21 @@ pub trait CoreBackend: Send + Sync + 'static {
         Box::pin(async { Ok(()) })
     }
     fn load_sessions(&self, host_id: &str) -> BoxFuture<'_, CoreResult<SessionList>>;
+    /// Local persisted `seen_updated_at_unix_ms` watermarks for one Host.
+    fn session_seen_marks(
+        &self,
+        _host_id: &str,
+    ) -> BoxFuture<'_, CoreResult<std::collections::HashMap<String, i64>>> {
+        Box::pin(async { Ok(std::collections::HashMap::new()) })
+    }
+    /// Persist a monotonic local seen watermark for one session.
+    fn mark_session_seen(
+        &self,
+        _key: &SessionKey,
+        _seen_at_unix_ms: i64,
+    ) -> BoxFuture<'_, CoreResult<()>> {
+        Box::pin(async { Ok(()) })
+    }
     fn load_session_capabilities(
         &self,
         key: &SessionKey,

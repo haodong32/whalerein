@@ -1196,6 +1196,8 @@ pub fn session(
             evidence: "synthetic".to_string(),
         },
         verified_target,
+        running: false,
+        queued_prompts: 0,
     }
 }
 

@@ -239,7 +239,11 @@ func (m *Manager) Reconcile(ctx context.Context) error {
 		m.metrics.AdmissionReconcileErrors.Inc()
 		return fmt.Errorf("line: ping: %w", err)
 	}
-	m.logger.Info("line policy reconciled", "connected_devices", len(snapshot.Clients), "projected", projected, "revision", revision)
+	if projected > 0 {
+		m.logger.Info("line policy reconciled", "connected_devices", len(snapshot.Clients), "projected", projected, "revision", revision)
+	} else {
+		m.logger.Debug("line policy reconciled", "connected_devices", len(snapshot.Clients), "projected", projected, "revision", revision)
+	}
 	return nil
 }
 

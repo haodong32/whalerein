@@ -49,6 +49,7 @@ func (s *Store) CreateRequest(ctx context.Context, req Request) (CreateOutcome, 
 			req.RequestID, req.DeviceSessionID); err != nil {
 			return CreateOutcome{}, err
 		}
+		outcome.Request.DeviceSessionID = req.DeviceSessionID
 	}
 	if err := tx.Commit(ctx); err != nil {
 		return CreateOutcome{}, err

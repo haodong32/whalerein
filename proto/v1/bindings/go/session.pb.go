@@ -4953,9 +4953,11 @@ type SessionSummary struct {
 	SourceCapabilities *SourceCapabilities    `protobuf:"bytes,14,opt,name=source_capabilities,json=sourceCapabilities,proto3" json:"source_capabilities,omitempty"`
 	Archived           bool                   `protobuf:"varint,11,opt,name=archived,proto3" json:"archived,omitempty"`
 	// Opaque public instance id that owns this session.
-	InstanceId    string `protobuf:"bytes,15,opt,name=instance_id,json=instanceId,proto3" json:"instance_id,omitempty"`
-	unknownFields protoimpl.UnknownFields
-	sizeCache     protoimpl.SizeCache
+	InstanceId string `protobuf:"bytes,15,opt,name=instance_id,json=instanceId,proto3" json:"instance_id,omitempty"`
+	// True when an active approval or question requires user confirmation.
+	NeedsConfirmation bool `protobuf:"varint,16,opt,name=needs_confirmation,json=needsConfirmation,proto3" json:"needs_confirmation,omitempty"`
+	unknownFields     protoimpl.UnknownFields
+	sizeCache         protoimpl.SizeCache
 }
 
 func (x *SessionSummary) Reset() {
@@ -5091,6 +5093,13 @@ func (x *SessionSummary) GetInstanceId() string {
 		return x.InstanceId
 	}
 	return ""
+}
+
+func (x *SessionSummary) GetNeedsConfirmation() bool {
+	if x != nil {
+		return x.NeedsConfirmation
+	}
+	return false
 }
 
 type SessionList struct {
@@ -9756,7 +9765,7 @@ const file_session_proto_rawDesc = "" +
 	"\x04Ping\x12-\n" +
 	"\x13client_time_unix_ms\x18\x01 \x01(\x03R\x10clientTimeUnixMs\"1\n" +
 	"\x04Pong\x12)\n" +
-	"\x11host_time_unix_ms\x18\x01 \x01(\x03R\x0ehostTimeUnixMs\"\xac\x04\n" +
+	"\x11host_time_unix_ms\x18\x01 \x01(\x03R\x0ehostTimeUnixMs\"\xdb\x04\n" +
 	"\x0eSessionSummary\x12\x1d\n" +
 	"\n" +
 	"session_id\x18\x01 \x01(\tR\tsessionId\x12\x14\n" +
@@ -9775,7 +9784,8 @@ const file_session_proto_rawDesc = "" +
 	"\x13source_capabilities\x18\x0e \x01(\v2 .whalerein.v1.SourceCapabilitiesR\x12sourceCapabilities\x12\x1a\n" +
 	"\barchived\x18\v \x01(\bR\barchived\x12\x1f\n" +
 	"\vinstance_id\x18\x0f \x01(\tR\n" +
-	"instanceId\"}\n" +
+	"instanceId\x12-\n" +
+	"\x12needs_confirmation\x18\x10 \x01(\bR\x11needsConfirmation\"}\n" +
 	"\vSessionList\x128\n" +
 	"\bsessions\x18\x01 \x03(\v2\x1c.whalerein.v1.SessionSummaryR\bsessions\x12$\n" +
 	"\vnext_cursor\x18\x02 \x01(\tH\x00R\n" +

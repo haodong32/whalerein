@@ -56,6 +56,7 @@ pub(super) fn session(
         queued_prompts: 0,
         archived: false,
         instance_id: "agent-1".to_owned(),
+        needs_confirmation: false,
     }
 }
 

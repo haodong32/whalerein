@@ -406,6 +406,9 @@ pub struct VisibleSession {
     pub updated_at_unix_ms: i64,
     pub stale: bool,
     pub verified_target: bool,
+    pub running: bool,
+    pub queued_prompts: u32,
+    pub needs_confirmation: bool,
 }
 
 /// Scoped session list for one instance.
@@ -1266,19 +1269,29 @@ impl Hub {
         if !row.checked {
             return Err(HubError::NotChecked);
         }
+        let online = row.availability == Availability::Online;
         let visible = self
             .inventory
             .visible_sessions(binding.authority.as_str(), &row)?;
+        let needing_confirmation = if online {
+            self.store
+                .sessions_needing_confirmation(binding.authority.as_str())?
+        } else {
+            std::collections::BTreeSet::new()
+        };
         let mut sessions = Vec::with_capacity(visible.len());
         for session in visible {
             sessions.push(VisibleSession {
-                session_id: PublicSessionId::from_hex(session.public_id)?,
+                session_id: PublicSessionId::from_hex(session.public_id.clone())?,
                 title: session.title,
                 cwd: session.cwd,
                 parent_session_id: session.parent_session_id,
                 updated_at_unix_ms: session.updated_at_unix_ms,
                 stale: session.stale,
                 verified_target: session.verified_target,
+                running: online && session.running,
+                queued_prompts: if online { session.queued_prompts } else { 0 },
+                needs_confirmation: needing_confirmation.contains(&session.public_id),
             });
         }
         Ok(SessionList {
@@ -3034,6 +3047,8 @@ impl Hub {
                     evidence: "created on the selected instance".into(),
                 },
                 verified_target: true,
+                running: false,
+                queued_prompts: 0,
             };
             let generation = resolved.instance.visibility_generation;
             match self.store.upsert_created_session(
@@ -3120,6 +3135,8 @@ impl Hub {
                     evidence: "forked from the selected instance".into(),
                 },
                 verified_target: true,
+                running: false,
+                queued_prompts: 0,
             };
             let generation = resolved.instance.visibility_generation;
             match self.store.upsert_created_session(

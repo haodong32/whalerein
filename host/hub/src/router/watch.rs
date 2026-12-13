@@ -372,8 +372,19 @@ fn map_event(context: &WatchContext, event: SourceEvent) -> Option<RoutedEvent> 
                     &native_id,
                 )
                 .ok()??;
-            if alias.retired || !alias.active {
+            if alias.retired
+                || !alias.active
+                || alias.public_session != context.session.as_str()
+                || alias.native_session != context.native
+            {
                 return None;
+            }
+            if alias.outcome.is_none() {
+                let _ = context.store.complete_approval(
+                    &context.authority,
+                    &alias.public_id,
+                    "resolved",
+                );
             }
             Some(RoutedEvent::ApprovalResolved {
                 approval: PublicApprovalId::from_hex(alias.public_id).ok()?,
@@ -424,8 +435,18 @@ fn map_event(context: &WatchContext, event: SourceEvent) -> Option<RoutedEvent> 
                     &native_id,
                 )
                 .ok()??;
-            if row.retired || !row.active {
+            if row.retired
+                || !row.active
+                || row.public_session != context.session.as_str()
+                || row.native_session != context.native
+            {
                 return None;
+            }
+            if row.outcome.is_none() {
+                let _ =
+                    context
+                        .store
+                        .complete_question(&context.authority, &row.public_id, "resolved");
             }
             Some(RoutedEvent::QuestionResolved {
                 question: PublicQuestionId::from_hex(row.public_id).ok()?,
@@ -463,4 +484,191 @@ fn registration_of(context: &WatchContext) -> Option<String> {
             .ok()??
             .registration,
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::types::{
+        ApprovalRequest, InstanceIdentity, NativeSessionId, QuestionOption, QuestionRequest,
+        ScopeProof, SessionSummary, StoreKind,
+    };
+    use crate::util::now_unix_ms;
+    use crate::Availability;
+
+    #[test]
+    fn resolved_approvals_and_questions_filter_by_session_and_clear_confirmation_state() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let store = Arc::new(Store::open(&dir.path().join("hub.sqlite")).expect("store"));
+        let registry = Arc::new(Registry::new(Arc::clone(&store)));
+        let authority = "authority-a";
+        let reg = "reg-1";
+        let inc = "inc-1";
+        let agent_id = "agent-1";
+
+        store
+            .insert_instance(
+                authority,
+                &InstanceIdentity {
+                    product_key: "synthetic".into(),
+                    registration: reg.into(),
+                    incarnation: inc.into(),
+                    label: "Agent".into(),
+                    store: StoreKind::Isolated,
+                },
+                agent_id,
+                "fp-1",
+                &std::collections::BTreeSet::new(),
+                Availability::Online,
+            )
+            .expect("insert instance");
+        store
+            .set_instance_checked(authority, agent_id, true, 1)
+            .expect("check");
+        let gen = store
+            .instance_by_public(authority, agent_id)
+            .expect("get instance")
+            .expect("instance row")
+            .visibility_generation;
+
+        for (native_id, title) in [("native-a", "A"), ("native-b", "B")] {
+            assert!(store
+                .upsert_created_session(
+                    authority,
+                    reg,
+                    gen,
+                    inc,
+                    &SessionSummary {
+                        native_id: NativeSessionId(native_id.into()),
+                        title: title.into(),
+                        cwd: None,
+                        updated_at_unix_ms: 1,
+                        verified_target: true,
+                        scope: ScopeProof {
+                            store_id: Some("store-1".into()),
+                            proved_membership: true,
+                            evidence: "test".into(),
+                        },
+                        running: false,
+                        queued_prompts: 0,
+                    },
+                    None,
+                )
+                .expect("upsert session"));
+        }
+        let session_a = store
+            .session_by_native(authority, reg, "native-a")
+            .expect("get a")
+            .expect("session a");
+        let session_b = store
+            .session_by_native(authority, reg, "native-b")
+            .expect("get b")
+            .expect("session b");
+
+        let pub_a = PublicSessionId::from_hex(session_a.public_id.clone()).expect("pub a");
+        let pub_b = PublicSessionId::from_hex(session_b.public_id.clone()).expect("pub b");
+
+        let ctx_a = WatchContext {
+            store: Arc::clone(&store),
+            registry: Arc::clone(&registry),
+            authority: authority.into(),
+            grant_id: "grant-1".into(),
+            instance: agent_id.into(),
+            session: pub_a.clone(),
+            native: "native-a".into(),
+            incarnation: inc.into(),
+            generation: gen,
+        };
+        let ctx_b = WatchContext {
+            store: Arc::clone(&store),
+            registry: Arc::clone(&registry),
+            authority: authority.into(),
+            grant_id: "grant-1".into(),
+            instance: agent_id.into(),
+            session: pub_b,
+            native: "native-b".into(),
+            incarnation: inc.into(),
+            generation: gen,
+        };
+
+        let approval_req = ApprovalRequest {
+            native_id: "native-appr-a".into(),
+            session: NativeSessionId("native-a".into()),
+            turn: None,
+            tool_name: "bash".into(),
+            call_id: "c1".into(),
+            reason: "check".into(),
+            version: 1,
+            expires_at_unix_ms: now_unix_ms() + 60_000,
+            native_guard: "g1".into(),
+        };
+        assert!(map_event(&ctx_a, SourceEvent::ApprovalRequested(approval_req)).is_some());
+
+        let question_req = QuestionRequest {
+            native_id: "native-q-a".into(),
+            session: NativeSessionId("native-a".into()),
+            turn: None,
+            prompt: "pick".into(),
+            options: vec![QuestionOption {
+                id: "1".into(),
+                label: "One".into(),
+            }],
+            allows_free_text: false,
+            answers: Some(1),
+            version: 1,
+            expires_at_unix_ms: now_unix_ms() + 60_000,
+            native_guard: "g2".into(),
+        };
+        assert!(map_event(&ctx_a, SourceEvent::QuestionRequested(question_req)).is_some());
+
+        assert!(store
+            .sessions_needing_confirmation(authority)
+            .expect("pending")
+            .contains(pub_a.as_str()));
+
+        // Session B's watch must NOT receive Session A's resolution events.
+        assert!(
+            map_event(
+                &ctx_b,
+                SourceEvent::ApprovalResolved {
+                    native_id: "native-appr-a".into(),
+                }
+            )
+            .is_none(),
+            "session B watch must drop session A's ApprovalResolved"
+        );
+        assert!(
+            map_event(
+                &ctx_b,
+                SourceEvent::QuestionResolved {
+                    native_id: "native-q-a".into(),
+                }
+            )
+            .is_none(),
+            "session B watch must drop session A's QuestionResolved"
+        );
+
+        // Session A's watch forwards both and clears needs_confirmation in SQLite.
+        assert!(map_event(
+            &ctx_a,
+            SourceEvent::ApprovalResolved {
+                native_id: "native-appr-a".into(),
+            }
+        )
+        .is_some());
+        assert!(map_event(
+            &ctx_a,
+            SourceEvent::QuestionResolved {
+                native_id: "native-q-a".into(),
+            }
+        )
+        .is_some());
+        assert!(
+            store
+                .sessions_needing_confirmation(authority)
+                .expect("after resolve")
+                .is_empty(),
+            "natively resolved approvals/questions must clear needs_confirmation"
+        );
+    }
 }

@@ -84,6 +84,7 @@ struct ComposerView: View {
         }
         .sheet(isPresented: $showsOptions) {
             ComposerOptionsView(bridge: bridge, hostId: hostId, sessionId: sessionId)
+                .privacyShieldFromEnvironment()
         }
         .task(id: "\(hostId)/\(sessionId)/\(isOnlineSynced)") {
             guard isOnlineSynced else { return }

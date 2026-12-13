@@ -4,7 +4,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use tauri::{AppHandle, Emitter, Manager};
-use whalerein_hub::cloud::CloudError;
+use whalerein_hub::cloud::{CloudError, EnrollmentRejection};
 use whalerein_hub::runtime::RuntimeSnapshot;
 use whalerein_hub::transport::crypto::HostIdentity;
 use whalerein_hub::{AuthorityId, Hub, HubConfig, ServiceMode};
@@ -421,9 +421,8 @@ impl AppState {
                     Err(CloudError::Unauthorized) => {
                         return self.expire(notify, &selection, &runtime, &client).await;
                     }
-                    Err(_) => {
-                        let error = "Could not connect this Hub to Cloud. Retrying automatically."
-                            .to_string();
+                    Err(error) => {
+                        let error = enrollment_error_message(&error).to_string();
                         self.set_service_error(notify, Some(error.clone()));
                         return Err(error);
                     }
@@ -867,6 +866,27 @@ fn load_host_identity(data_dir: &std::path::Path) -> Result<HostIdentity, String
             Ok(identity)
         }
         Err(_) => Err("Host identity seed could not be read".into()),
+    }
+}
+
+fn enrollment_error_message(error: &CloudError) -> &'static str {
+    match error {
+        CloudError::EnrollmentRejected(EnrollmentRejection::HostQuotaExceeded) => {
+            "Host limit reached for this account. Remove an unused Hub in Cloud Console to connect this one."
+        }
+        CloudError::EnrollmentRejected(EnrollmentRejection::EnrollmentPaused) => {
+            "New Hub enrollment is currently paused for this account."
+        }
+        CloudError::EnrollmentRejected(EnrollmentRejection::HostAlreadyBound) => {
+            "This Hub is already linked to another workspace."
+        }
+        CloudError::EnrollmentRejected(EnrollmentRejection::RemovalPending) => {
+            "This Hub is still being removed from Cloud. Retrying automatically."
+        }
+        CloudError::EnrollmentRejected(EnrollmentRejection::ReauthenticationRequired) => {
+            "This Hub was removed from Cloud. Sign out and sign in again to reconnect."
+        }
+        _ => "Could not connect this Hub to Cloud. Retrying automatically.",
     }
 }
 
@@ -1601,5 +1621,33 @@ mod harness_tests {
         state.shutdown();
         assert!(state.runtime().is_err());
         state.shutdown();
+    }
+
+    #[test]
+    fn enrollment_error_message_explains_structured_rejections() {
+        assert!(enrollment_error_message(&CloudError::EnrollmentRejected(
+            EnrollmentRejection::HostQuotaExceeded
+        ))
+        .contains("Host limit reached"));
+        assert!(enrollment_error_message(&CloudError::EnrollmentRejected(
+            EnrollmentRejection::EnrollmentPaused
+        ))
+        .contains("paused"));
+        assert!(enrollment_error_message(&CloudError::EnrollmentRejected(
+            EnrollmentRejection::HostAlreadyBound
+        ))
+        .contains("another workspace"));
+        assert!(enrollment_error_message(&CloudError::EnrollmentRejected(
+            EnrollmentRejection::RemovalPending
+        ))
+        .contains("being removed"));
+        assert!(enrollment_error_message(&CloudError::EnrollmentRejected(
+            EnrollmentRejection::ReauthenticationRequired
+        ))
+        .contains("Sign out and sign in again"));
+        assert_eq!(
+            enrollment_error_message(&CloudError::Network),
+            "Could not connect this Hub to Cloud. Retrying automatically."
+        );
     }
 }

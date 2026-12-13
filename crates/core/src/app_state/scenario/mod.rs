@@ -112,7 +112,12 @@ impl AppController {
                 complete: true,
             };
             let generation = app.session_list.begin_load(&state.host_id);
-            app.session_list.apply(generation, &state.host_id, &list);
+            app.session_list.apply(
+                generation,
+                &state.host_id,
+                &list,
+                &std::collections::HashMap::new(),
+            );
             let Some(active) = state.active_session.as_deref() else {
                 return;
             };

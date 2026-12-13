@@ -285,6 +285,23 @@ impl CoreBackend for LiveCoreBackend {
         Box::pin(async move { self.core.sessions(&host_id).await })
     }
 
+    fn session_seen_marks(
+        &self,
+        host_id: &str,
+    ) -> BoxFuture<'_, CoreResult<std::collections::HashMap<String, i64>>> {
+        let host_id = host_id.to_owned();
+        Box::pin(async move { self.core.session_seen_marks(&host_id) })
+    }
+
+    fn mark_session_seen(
+        &self,
+        key: &SessionKey,
+        seen_at_unix_ms: i64,
+    ) -> BoxFuture<'_, CoreResult<()>> {
+        let key = key.clone();
+        Box::pin(async move { self.core.mark_session_seen(&key, seen_at_unix_ms) })
+    }
+
     fn load_session_capabilities(
         &self,
         key: &SessionKey,

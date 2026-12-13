@@ -569,14 +569,13 @@ impl Core {
                 }
             }
         }
-        let ca = self.ca_pem();
-        let roots = self.platform_roots();
-        let access = AccessClient::with_trust(
+        let (_, access_http, provider_http) = self.http_clients()?;
+        let access = AccessClient::with_clients(
             Url::parse(&pending.config.access_url)
                 .map_err(|_| CoreError::Config("invalid pending endpoint".into()))?,
             None,
-            ca.as_deref(),
-            roots.as_deref(),
+            access_http,
+            provider_http,
             self.diagnostics.clone(),
         )?;
         let reply = match self.await_standalone_approval(&access, &pending).await {

@@ -110,11 +110,11 @@ async fn subscribe_with_reason(listener: &TcpListener, reason: u8) -> TcpStream 
             }
             Packet::Subscribe(subscription) => {
                 let [high, low] = subscription.pkid.to_be_bytes();
-                stream
-                    .write_all(&[0x90, 4, high, low, 0, reason])
-                    .await
-                    .unwrap();
-                subscriptions += 1;
+                let count = subscription.filters.len();
+                let mut ack = vec![0x90, (3 + count) as u8, high, low, 0];
+                ack.resize(ack.len() + count, reason);
+                stream.write_all(&ack).await.unwrap();
+                subscriptions += count;
                 if reason != 0 {
                     break;
                 }

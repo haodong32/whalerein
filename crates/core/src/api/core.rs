@@ -128,6 +128,17 @@ fn wire_question_phase(phase: QuestionPhase) -> i32 {
     }
 }
 
+/// Shared `reqwest::Client` instances built once per trust configuration so
+/// Account and Access requests reuse TCP/HTTP2 connections and TLS sessions.
+#[derive(Clone)]
+pub(super) struct HttpClientPool {
+    pub(super) ca_pem: Option<Vec<u8>>,
+    pub(super) platform_roots: Option<Vec<u8>>,
+    pub(super) account: reqwest::Client,
+    pub(super) access: reqwest::Client,
+    pub(super) provider: reqwest::Client,
+}
+
 #[derive(Clone)]
 pub struct Core {
     options: CoreOptions,
@@ -154,6 +165,9 @@ pub struct Core {
     /// from a store Rust cannot enumerate. System mode uses them instead of
     /// rediscovering the store through a process-global path.
     platform_roots: Option<Arc<Vec<u8>>>,
+    http_pool: Arc<Mutex<Option<HttpClientPool>>>,
+    regional_renewal_lock: Arc<tokio::sync::Mutex<()>>,
+    regional_renewal_in_flight: Arc<AtomicBool>,
     #[cfg(all(test, unix))]
     fail_waiting_marker: Arc<AtomicBool>,
     /// Test-only compatibility mode for fixtures written against the retired

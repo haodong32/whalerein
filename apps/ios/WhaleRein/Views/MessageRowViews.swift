@@ -57,6 +57,7 @@ struct MessageRowView: View {
                 }
             }
             .presentationDetents([.medium, .large])
+            .privacyShieldFromEnvironment()
         }
         .confirmationDialog(
             item.state == .failed ? L10n.conversationMessageResend.string : L10n.conversationMessageCheck.string,

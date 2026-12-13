@@ -50,14 +50,17 @@ function boundedItems(items, { fromEnd = false } = {}) {
   return fromEnd ? items.slice(items.length - index) : items.slice(0, index)
 }
 
-function sessionSummary(row) {
-  // Clients building the session directory need the title. Including all
-  // projections would let one pending question block the whole inventory.
+function sessionSummary(row, state) {
+  // Clients building the session directory need the title plus lightweight live
+  // status. Including all projections would let one pending question block the
+  // whole inventory.
   return {
     sessionId: row.sessionId,
     updatedAt: row.updatedAt,
     cwd: row.cwd,
     projections: { values: { title: row.projections?.values?.title } },
+    running: Boolean(state?.running),
+    queued_prompts: Array.isArray(state?.queue) ? state.queue.length : 0,
   }
 }
 
@@ -100,7 +103,14 @@ export function createSessions(ctx, { pendingQueueEnabled = true, previewTrace }
       offset = start
     }
     const window = items.slice(offset, offset + limit)
-    const page = boundedItems(params.summary_only === true ? window.map(sessionSummary) : window)
+    let projected = window
+    if (params.summary_only === true) {
+      const states = typeof controller.state === 'function'
+        ? await Promise.all(window.map(row => nativeState(row.sessionId, client.signal).catch(() => null)))
+        : window.map(() => null)
+      projected = window.map((row, index) => sessionSummary(row, states[index]))
+    }
+    const page = boundedItems(projected)
     const next = offset + page.length
     return {
       items: page,

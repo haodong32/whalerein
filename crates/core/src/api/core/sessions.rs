@@ -739,6 +739,21 @@ impl Core {
         self.sync_service()?.load_sessions(host_id)
     }
 
+    /// Return persisted local `seen_updated_at_unix_ms` watermarks for one Host.
+    pub fn session_seen_marks(
+        &self,
+        host_id: &str,
+    ) -> CoreResult<std::collections::HashMap<String, i64>> {
+        Ok(self.cache()?.session_seen_marks(host_id)?)
+    }
+
+    /// Persist a monotonic local seen watermark for one session.
+    pub fn mark_session_seen(&self, key: &SessionKey, seen_at_unix_ms: i64) -> CoreResult<()> {
+        self.cache()?
+            .mark_session_seen(&key.host_id, &key.session_id, seen_at_unix_ms)?;
+        Ok(())
+    }
+
     pub fn cached_messages(
         &self,
         key: &SessionKey,

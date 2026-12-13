@@ -297,6 +297,70 @@ func TestAbruptHostExitReportsKnownOfflineAndRecovers(t *testing.T) {
 	}
 }
 
+func TestDelayedHostReadyDoesNotResurrectDisconnectedHostAndPreservesEpoch(t *testing.T) {
+	p := newPresence()
+	p.epoch = "epoch-1"
+	p.HandleNotification(&Notification{Sequence: 11, Event: "connected", Kind: "host", HostID: "h1", ConnID: 1, Epoch: "epoch-1", AtUnixMilli: 2000})
+	if !p.MarkHostReady("h1", time.UnixMilli(2100)) {
+		t.Fatal("expected live host readiness to succeed")
+	}
+	if got := p.hosts["h1"].epoch; got != "epoch-1" {
+		t.Fatalf("MarkHostReady dropped host epoch: got %q, want %q", got, "epoch-1")
+	}
+	p.HandleNotification(&Notification{Sequence: 12, Event: "disconnected", Kind: "host", HostID: "h1", ConnID: 1, Epoch: "epoch-1", AtUnixMilli: 2500})
+	if p.IsHostOnline(context.Background(), "h1") {
+		t.Fatal("disconnected host must be offline")
+	}
+	// Delayed HostReady from the closed connection (2000ms < 2500ms disconnect) must be rejected.
+	if p.MarkHostReady("h1", time.UnixMilli(2000)) {
+		t.Fatal("delayed HostReady must not resurrect a disconnected host")
+	}
+	if p.IsHostOnline(context.Background(), "h1") {
+		t.Fatal("host remained online after delayed HostReady on disconnected entry")
+	}
+}
+
+func TestExpireClosesStaleManagedSessionConnections(t *testing.T) {
+	p := newPresence()
+	base := time.Unix(6000, 0).UTC()
+	p.now = func() time.Time { return base }
+	p.epoch = "epoch-1"
+
+	var closedRefs []ConnectionRef
+	p.SetConnectionClosedHandler(func(deviceID, source string, observedAt time.Time, ref ConnectionRef) {
+		if deviceID == "d1" && source == PresenceSourceExpired {
+			closedRefs = append(closedRefs, ref)
+		}
+	})
+
+	p.HandleNotification(&Notification{
+		Sequence:    1,
+		Event:       "connected",
+		Kind:        "session",
+		DeviceID:    "d1",
+		SessionID:   "s1",
+		ConnID:      42,
+		Epoch:       "epoch-1",
+		AtUnixMilli: base.UnixMilli(),
+	})
+	ref := ConnectionRef{Epoch: "epoch-1", ID: 42}
+	if !p.DeviceConnectionActive("d1", ref) {
+		t.Fatal("expected session connection to be active before expiry")
+	}
+
+	// Advance past cache_ttl (newPresence uses 50ms TTL) and expire.
+	expired := p.Expire(base.Add(100 * time.Millisecond))
+	if expired != 1 {
+		t.Fatalf("expected 1 expired managed session connection, got %d", expired)
+	}
+	if p.DeviceConnectionActive("d1", ref) {
+		t.Fatal("expired managed session connection must no longer be active")
+	}
+	if len(closedRefs) != 1 || closedRefs[0] != ref {
+		t.Fatalf("expected connectionClosedHandler to fire for %+v, got %+v", ref, closedRefs)
+	}
+}
+
 func TestReadinessProofInsideTheHandshakeWindowConfirmsTheCurrentConnection(t *testing.T) {
 	p := newPresence()
 	p.ApplySnapshot(nil, 10)

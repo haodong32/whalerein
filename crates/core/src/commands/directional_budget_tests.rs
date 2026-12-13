@@ -68,3 +68,36 @@ fn stored_result_body_is_checked_before_decryption() {
     let error = check_result_bound(&state, 2).unwrap_err();
     assert_eq!(error.code(), "payload_too_large");
 }
+
+#[test]
+fn admitted_result_bound_never_exceeds_logical_envelope_bytes() {
+    use crate::access::transport::{TransportProfile, TransportSettings};
+
+    let compact = TransportBudget::resolve(&TransportSettings {
+        profile: TransportProfile::Compact,
+        overrides: None,
+    })
+    .unwrap();
+    let access = Arc::new(
+        AccessClient::new(
+            url::Url::parse("http://127.0.0.1:1").unwrap(),
+            Some("token".into()),
+        )
+        .unwrap(),
+    );
+    let cache = Arc::new(Cache::open_in_memory([2u8; 32]).unwrap());
+    let service = CommandService::new(access, cache).with_transport_budget(compact);
+
+    let request = HostRequest {
+        transport: Some(RequestTransportMetadata {
+            result_max_bytes: crate::access::http::https_body_limit(compact.envelope_bytes) as u64,
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
+    assert_eq!(
+        service.admitted_result_bound(&request),
+        compact.envelope_bytes,
+        "pre-download ciphertext bound must not exceed logical envelope_bytes"
+    );
+}

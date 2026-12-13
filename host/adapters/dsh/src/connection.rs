@@ -588,11 +588,14 @@ impl AgentConnection for DshConnection {
 
     async fn read_state(&self, session: &NativeSessionId) -> Result<RuntimeState, AdapterError> {
         let params = json!({"session_id": session.0});
-        let state = self.session_state(session).await?;
-        let model_read: Option<whalerein_hub::SessionModel> = if self.hello.supports("model.read") {
-            Some(self.call("model.read", params).await?)
+        let (state, model_read) = if self.hello.supports("model.read") {
+            let (state, model) = tokio::join!(
+                self.session_state(session),
+                self.call::<whalerein_hub::SessionModel>("model.read", params),
+            );
+            (state?, model.ok())
         } else {
-            None
+            (self.session_state(session).await?, None)
         };
         let phase = if state.running {
             "running"
@@ -1382,10 +1385,12 @@ impl AgentConnection for DshConnection {
 
 impl DshConnection {
     fn summary(&self, row: WireSessionSummary) -> SessionSummary {
-        let title = row
+        let projection_values = row
             .projections
             .as_ref()
-            .and_then(|projection| projection.values["title"].as_str())
+            .map(|projection| &projection.values);
+        let title = projection_values
+            .and_then(|values| values["title"].as_str())
             .filter(|title| !title.is_empty())
             .unwrap_or(&row.session_id)
             .into();
@@ -1400,6 +1405,8 @@ impl DshConnection {
                 evidence: "session.list".into(),
             },
             verified_target: true,
+            running: row.running,
+            queued_prompts: row.queued_prompts,
         }
     }
 }

@@ -60,7 +60,7 @@ func TestParseMinimalConfigurationAppliesDefaults(t *testing.T) {
 	if cfg.HTTP.MaxBodyBytes != 24<<20 || cfg.Requests.MaxResultBytes != 16<<20 || cfg.Protocol.Version != MinSupportedProtocolVersion || cfg.Log.Level != "info" {
 		t.Fatalf("defaults not applied: %+v", cfg)
 	}
-	if cfg.Line.PolicyTTL.D() != 10*time.Second || cfg.Line.HeartbeatInterval.D() != 5*time.Second {
+	if cfg.Line.PolicyTTL.D() != 30*time.Second || cfg.Line.HeartbeatInterval.D() != 10*time.Second {
 		t.Fatalf("line defaults not applied: %+v", cfg.Line)
 	}
 	if cfg.Admission.MaxEntries != 10000 || cfg.Admission.TTL.D() != 5*time.Minute || cfg.Admission.MaxBackgroundLoads != 64 {

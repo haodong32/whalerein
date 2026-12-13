@@ -94,9 +94,7 @@ struct ComposerOptionsView: View {
                 }
             }
             .task(id: "\(hostId)/\(sessionId)") {
-                if catalog == nil {
-                    await bridge.loadSessionModel(hostId: hostId, sessionId: sessionId)
-                }
+                await bridge.loadSessionModel(hostId: hostId, sessionId: sessionId)
             }
         }
         .presentationDetents([.medium, .large])

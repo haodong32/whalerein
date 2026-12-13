@@ -59,7 +59,7 @@ func VerifyClosing(signingKey []byte, service, environment, hostID, nodeID, inca
 
 // DefaultHeartbeat is the expected Host summary publication interval used to
 // decide whether an observed summary is stale.
-const DefaultHeartbeat = 10 * time.Second
+const DefaultHeartbeat = 30 * time.Second
 
 // Stale computes freshness using the observer's clock.
 func Stale(observedAt, now time.Time, heartbeat time.Duration) bool {

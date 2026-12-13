@@ -147,12 +147,12 @@ impl Core {
         create: bool,
     ) -> CoreResult<crate::account::native::AccountClient> {
         let instance = self.instance.as_ref().ok_or(CoreError::Unsupported)?;
-        crate::account::native::AccountClient::for_instance(
+        let (account_http, _, _) = self.http_clients()?;
+        crate::account::native::AccountClient::for_instance_with_http(
             instance.clone(),
             self.options.secrets.clone(),
             create,
-            self.platform_roots(),
+            account_http,
         )
-        .await
     }
 }

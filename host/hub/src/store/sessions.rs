@@ -30,6 +30,8 @@ pub struct SessionRow {
     pub verified_target: bool,
     pub generation: u64,
     pub updated_at_unix_ms: i64,
+    pub running: bool,
+    pub queued_prompts: u32,
 }
 
 impl fmt::Debug for SessionRow {
@@ -184,7 +186,8 @@ impl Store {
                 tx.execute(
                     "UPDATE sessions SET incarnation = ?4, title = ?5, cwd = ?6, active = 1,
                             stale = 0, scope_store_id = ?7, scope_proved = ?8,
-                            verified_target = ?9, generation = ?10, updated_at = ?11
+                            verified_target = ?9, generation = ?10, updated_at = ?11,
+                            running = ?12, queued_prompts = ?13
                      WHERE authority = ?1 AND registration = ?2 AND native_id = ?3",
                     params![
                         authority,
@@ -198,6 +201,8 @@ impl Store {
                         summary.verified_target as i64,
                         generation as i64,
                         summary.updated_at_unix_ms,
+                        summary.running as i64,
+                        summary.queued_prompts as i64,
                     ],
                 )?;
                 public_id
@@ -208,9 +213,10 @@ impl Store {
                     "INSERT INTO sessions(authority, public_id, registration, incarnation,
                                           native_id, title, cwd, active, stale, scope_store_id,
                                           scope_proved, verified_target, generation,
-                                          updated_at, created_at, agent_id)
+                                          updated_at, created_at, agent_id, running, queued_prompts)
                      VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, 1, 0, ?8, ?9, ?10, ?11, ?12, ?13,
-                         (SELECT agent_id FROM agents WHERE authority_id = ?1 AND registration = ?3))",
+                         (SELECT agent_id FROM agents WHERE authority_id = ?1 AND registration = ?3),
+                         ?14, ?15)",
                     params![
                         authority,
                         public_id,
@@ -225,6 +231,8 @@ impl Store {
                         generation as i64,
                         summary.updated_at_unix_ms,
                         now_unix_ms(),
+                        summary.running as i64,
+                        summary.queued_prompts as i64,
                     ],
                 )?;
                 public_id
@@ -734,11 +742,30 @@ impl Store {
         )?;
         Ok(())
     }
+    /// Public session ids that currently have at least one active, unresolved,
+    /// unexpired approval or question requiring user confirmation.
+    pub fn sessions_needing_confirmation(&self, authority: &str) -> StoreResult<BTreeSet<String>> {
+        let now = now_unix_ms();
+        let conn = self.lock();
+        let mut stmt = conn.prepare(
+            "SELECT public_session FROM approvals
+             WHERE authority = ?1 AND active = 1 AND retired = 0 AND outcome IS NULL AND expires_at > ?2
+             UNION
+             SELECT public_session FROM questions
+             WHERE authority = ?1 AND active = 1 AND retired = 0 AND outcome IS NULL AND expires_at > ?2",
+        )?;
+        let rows = stmt.query_map(params![authority, now], |row| row.get::<_, String>(0))?;
+        let mut out = BTreeSet::new();
+        for row in rows {
+            out.insert(row?);
+        }
+        Ok(out)
+    }
 }
 
 const SESSION_SELECT: &str = "SELECT public_id, registration, incarnation, native_id, title, cwd, \
-    active, stale, scope_store_id, scope_proved, verified_target, generation, updated_at, agent_id, parent_session_id \
-    FROM sessions";
+    active, stale, scope_store_id, scope_proved, verified_target, generation, updated_at, agent_id, \
+    parent_session_id, running, queued_prompts FROM sessions";
 
 const APPROVAL_SELECT: &str = "SELECT public_id, registration, incarnation, public_session, \
     native_session, native_turn, native_id, native_guard, tool_name, call_id, reason, version, \
@@ -765,6 +792,8 @@ fn session_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<SessionRow> {
         updated_at_unix_ms: row.get(12)?,
         agent_id: row.get(13)?,
         parent_session_id: row.get(14)?,
+        running: row.get::<_, i64>(15)? != 0,
+        queued_prompts: row.get::<_, i64>(16)?.max(0) as u32,
     })
 }
 

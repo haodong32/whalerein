@@ -125,7 +125,8 @@ struct SessionForkView: View {
                                     archived: false,
                                     queuedPrompts: child?.queuedPrompts ?? 0,
                                     instanceId: child?.instanceId ?? session.instanceId,
-                                    canFork: child?.canFork ?? false
+                                    canFork: child?.canFork ?? false,
+                                    status: .idle
                                 )
                             openConversation(hostId, summary)
                             if let refresh { Task { await refresh() } }

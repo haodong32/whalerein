@@ -53,12 +53,49 @@ impl std::fmt::Debug for BrokerCredential {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EnrollmentRejection {
+    HostQuotaExceeded,
+    EnrollmentPaused,
+    HostAlreadyBound,
+    RemovalPending,
+    ReauthenticationRequired,
+}
+
+impl EnrollmentRejection {
+    fn from_code(code: &str) -> Option<Self> {
+        match code {
+            "host_quota_exceeded" => Some(Self::HostQuotaExceeded),
+            "enrollment_paused" => Some(Self::EnrollmentPaused),
+            "host_already_bound" => Some(Self::HostAlreadyBound),
+            "removal_pending" => Some(Self::RemovalPending),
+            "reauthentication_required" => Some(Self::ReauthenticationRequired),
+            _ => None,
+        }
+    }
+}
+
+impl std::fmt::Display for EnrollmentRejection {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let message = match self {
+            Self::HostQuotaExceeded => "workspace Host quota is exhausted",
+            Self::EnrollmentPaused => "new Host enrollment is paused",
+            Self::HostAlreadyBound => "Host is already bound to another workspace",
+            Self::RemovalPending => "previous Host removal is still pending",
+            Self::ReauthenticationRequired => "sign in again before enrolling this Host",
+        };
+        f.write_str(message)
+    }
+}
+
 #[derive(Debug, thiserror::Error)]
 pub enum CloudError {
     #[error("{0}")]
     Invalid(String),
     #[error("Cloud session was refused")]
     Unauthorized,
+    #[error("Host enrollment rejected: {0}")]
+    EnrollmentRejected(EnrollmentRejection),
     #[error("{0} returned HTTP {1}")]
     Http(&'static str, u16),
     #[error("Cloud Host request failed")]
@@ -162,7 +199,19 @@ impl CloudEnrollment {
             .send()
             .await
             .map_err(|_| CloudError::Network)?;
-        check_response(response.status(), "Host enrollment authorization", true)?;
+        let status = response.status();
+        if !status.is_success() {
+            let code = response
+                .json::<Value>()
+                .await
+                .ok()
+                .and_then(|body| body["code"].as_str().map(str::to_owned));
+            return Err(code
+                .as_deref()
+                .and_then(EnrollmentRejection::from_code)
+                .map(CloudError::EnrollmentRejected)
+                .unwrap_or_else(|| http_error(status, "Host enrollment authorization", true)));
+        }
         let payload: Value = response.json().await.map_err(|_| {
             CloudError::Protocol("Host enrollment authorization response is invalid".into())
         })?;
@@ -387,11 +436,18 @@ fn check_response(
     action: &'static str,
     bearer: bool,
 ) -> Result<(), CloudError> {
+    if status.is_success() {
+        Ok(())
+    } else {
+        Err(http_error(status, action, bearer))
+    }
+}
+
+fn http_error(status: reqwest::StatusCode, action: &'static str, bearer: bool) -> CloudError {
     match status.as_u16() {
-        200..=299 => Ok(()),
-        401 if bearer => Err(CloudError::Unauthorized),
-        401 | 403 => Err(CloudError::Rejected(format!("{action} was refused"))),
-        status => Err(CloudError::Http(action, status)),
+        401 if bearer => CloudError::Unauthorized,
+        401 | 403 => CloudError::Rejected(format!("{action} was refused")),
+        status => CloudError::Http(action, status),
     }
 }
 
@@ -698,6 +754,58 @@ mod tests {
         let error = client.disable_host(BEARER).await.unwrap_err();
         assert!(matches!(error, CloudError::Http(_, 503)));
         assert!(!error.to_string().contains(BEARER));
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn enrollment_authorization_maps_structured_rejection_codes() {
+        let (client, listener, _, _) = fixture().await;
+        let cases = [
+            (
+                "host_quota_exceeded",
+                Some(EnrollmentRejection::HostQuotaExceeded),
+            ),
+            (
+                "enrollment_paused",
+                Some(EnrollmentRejection::EnrollmentPaused),
+            ),
+            (
+                "host_already_bound",
+                Some(EnrollmentRejection::HostAlreadyBound),
+            ),
+            ("removal_pending", Some(EnrollmentRejection::RemovalPending)),
+            (
+                "reauthentication_required",
+                Some(EnrollmentRejection::ReauthenticationRequired),
+            ),
+            ("unknown_conflict", None),
+        ];
+        let codes: Vec<&'static str> = cases.iter().map(|(code, _)| *code).collect();
+        let server = tokio::spawn(async move {
+            for code in codes {
+                let (_, socket) = receive(&listener).await;
+                respond(
+                    socket,
+                    "409 Conflict",
+                    &json!({"code": code, "error": BEARER}),
+                )
+                .await;
+            }
+        });
+        for (_, expected) in cases {
+            let error = client
+                .enroll_with_bearer(BEARER, "workspace-1")
+                .await
+                .unwrap_err();
+            match expected {
+                Some(rejection) => assert!(
+                    matches!(error, CloudError::EnrollmentRejected(actual) if actual == rejection),
+                    "expected {rejection:?}, got {error:?}"
+                ),
+                None => assert!(matches!(error, CloudError::Http(_, 409))),
+            }
+            assert!(!error.to_string().contains(BEARER));
+        }
         server.await.unwrap();
     }
 

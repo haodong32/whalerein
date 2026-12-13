@@ -72,6 +72,7 @@ struct ApprovalCardView: View {
         .sensoryFeedback(.success, trigger: feedback)
         .sheet(isPresented: $showsSheet) {
             approvalSheet
+                .privacyShieldFromEnvironment()
         }
     }
 
