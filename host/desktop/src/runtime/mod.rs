@@ -648,7 +648,7 @@ mod tests {
 
     fn test_credential(broker: SocketAddr) -> BrokerCredential {
         BrokerCredential {
-            mqtt_url: format!("ws://{broker}"),
+            ws_url: format!("ws://{broker}"),
             username: "host".to_string(),
             password: "secret".to_string(),
             node_id: "node".to_string(),
@@ -990,7 +990,7 @@ mod tests {
         // scheme is unsupported, so transport composition fails before a router
         // exists.
         let credential = BrokerCredential {
-            mqtt_url: "https://broker.invalid".to_string(),
+            ws_url: "https://broker.invalid".to_string(),
             ..test_credential(SocketAddr::from(([127, 0, 0, 1], 1)))
         };
 
@@ -1273,7 +1273,7 @@ mod tests {
         let (broker, server) = stalled_broker().await;
         let runtime = test_cloud_runtime(&state, broker).await;
         let mut credential = test_credential(broker);
-        credential.mqtt_url = "http://not-mqtt".to_string();
+        credential.ws_url = "http://not-mqtt".to_string();
         let error = runtime
             .reconfigure("runtime-test", Some(&credential), None)
             .await

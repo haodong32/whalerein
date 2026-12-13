@@ -69,9 +69,9 @@ pub(super) fn start(
     };
     let (host, port, username, password, access, secure) = match cloud {
         Some(credential) => {
-            let (secure, rest) = if let Some(rest) = credential.mqtt_url.strip_prefix("wss://") {
+            let (secure, rest) = if let Some(rest) = credential.ws_url.strip_prefix("wss://") {
                 (true, rest)
-            } else if let Some(rest) = credential.mqtt_url.strip_prefix("ws://") {
+            } else if let Some(rest) = credential.ws_url.strip_prefix("ws://") {
                 (false, rest)
             } else {
                 return TransportStart::failed("Cloud relay URL must be ws:// or wss://");
@@ -254,7 +254,7 @@ mod tests {
 
     fn credential() -> BrokerCredential {
         BrokerCredential {
-            mqtt_url: "ws://127.0.0.1:1883".to_string(),
+            ws_url: "ws://127.0.0.1:1883".to_string(),
             username: "host".to_string(),
             password: "secret".to_string(),
             node_id: "node".to_string(),
@@ -295,7 +295,7 @@ mod tests {
         );
 
         let mut bad_scheme = credential();
-        bad_scheme.mqtt_url = "http://broker".to_string();
+        bad_scheme.ws_url = "http://broker".to_string();
         let start = fixture.start(Some(&bad_scheme), None, "transport-test");
         assert_eq!(
             start.error.as_deref(),
@@ -303,7 +303,7 @@ mod tests {
         );
 
         let mut bad_port = credential();
-        bad_port.mqtt_url = "ws://broker:not-a-port".to_string();
+        bad_port.ws_url = "ws://broker:not-a-port".to_string();
         let start = fixture.start(Some(&bad_port), None, "transport-test");
         assert_eq!(start.error.as_deref(), Some("Cloud MQTT port is invalid"));
 
@@ -370,7 +370,7 @@ mod tests {
 
         // A secure URL without an explicit port uses 8883 and native roots.
         let mut secure = credential();
-        secure.mqtt_url = "wss://127.0.0.1".to_string();
+        secure.ws_url = "wss://127.0.0.1".to_string();
         let start = fixture.start(Some(&secure), None, "transport-test");
         let config = start.config.expect("secure relay");
         assert_eq!(config.port, 8883);
@@ -385,7 +385,7 @@ mod tests {
         std::env::set_var("WHALEREIN_HUB_WS_CA", &missing);
         let fixture = Fixture::new();
         let mut secure = credential();
-        secure.mqtt_url = "wss://127.0.0.1:8883".to_string();
+        secure.ws_url = "wss://127.0.0.1:8883".to_string();
         let start = fixture.start(Some(&secure), None, "transport-test");
         std::env::remove_var("WHALEREIN_HUB_WS_CA");
         assert_eq!(

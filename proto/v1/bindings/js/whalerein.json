@@ -4436,7 +4436,7 @@
                   "type": "string",
                   "id": 4
                 },
-                "mqtt_url": {
+                "ws_url": {
                   "type": "string",
                   "id": 5
                 },
@@ -4489,7 +4489,7 @@
                   "type": "string",
                   "id": 9
                 },
-                "mqtt_connections_active": {
+                "ws_connections_active": {
                   "type": "uint32",
                   "id": 10
                 },
@@ -4816,7 +4816,7 @@
                   "type": "string",
                   "id": 3
                 },
-                "mqtt_url": {
+                "ws_url": {
                   "type": "string",
                   "id": 4
                 },
@@ -5174,7 +5174,7 @@
                   "type": "string",
                   "id": 1
                 },
-                "mqtt_url": {
+                "ws_url": {
                   "type": "string",
                   "id": 2
                 },

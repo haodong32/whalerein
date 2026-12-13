@@ -294,7 +294,7 @@ type NodeIdentity struct {
 	Incarnation string                 `protobuf:"bytes,2,opt,name=incarnation,proto3" json:"incarnation,omitempty"`
 	RegionId    string                 `protobuf:"bytes,3,opt,name=region_id,json=regionId,proto3" json:"region_id,omitempty"`
 	HttpsUrl    string                 `protobuf:"bytes,4,opt,name=https_url,json=httpsUrl,proto3" json:"https_url,omitempty"`
-	MqttUrl     string                 `protobuf:"bytes,5,opt,name=mqtt_url,json=mqttUrl,proto3" json:"mqtt_url,omitempty"`
+	WsUrl       string                 `protobuf:"bytes,5,opt,name=ws_url,json=wsUrl,proto3" json:"ws_url,omitempty"`
 	// Advertised capacity in whole Host slots. Zero means no new placements.
 	Capacity           uint32 `protobuf:"varint,6,opt,name=capacity,proto3" json:"capacity,omitempty"`
 	RegisteredAtUnixMs int64  `protobuf:"varint,7,opt,name=registered_at_unix_ms,json=registeredAtUnixMs,proto3" json:"registered_at_unix_ms,omitempty"`
@@ -360,9 +360,9 @@ func (x *NodeIdentity) GetHttpsUrl() string {
 	return ""
 }
 
-func (x *NodeIdentity) GetMqttUrl() string {
+func (x *NodeIdentity) GetWsUrl() string {
 	if x != nil {
-		return x.MqttUrl
+		return x.WsUrl
 	}
 	return ""
 }
@@ -396,7 +396,7 @@ type NodeReport struct {
 	AppliedPolicyRevisions []string `protobuf:"bytes,7,rep,name=applied_policy_revisions,json=appliedPolicyRevisions,proto3" json:"applied_policy_revisions,omitempty"`
 	ObservedAtUnixMs       int64    `protobuf:"varint,8,opt,name=observed_at_unix_ms,json=observedAtUnixMs,proto3" json:"observed_at_unix_ms,omitempty"`
 	Version                string   `protobuf:"bytes,9,opt,name=version,proto3" json:"version,omitempty"`
-	MqttConnectionsActive  uint32   `protobuf:"varint,10,opt,name=mqtt_connections_active,json=mqttConnectionsActive,proto3" json:"mqtt_connections_active,omitempty"`
+	WsConnectionsActive    uint32   `protobuf:"varint,10,opt,name=ws_connections_active,json=wsConnectionsActive,proto3" json:"ws_connections_active,omitempty"`
 	CpuPercent             float64  `protobuf:"fixed64,11,opt,name=cpu_percent,json=cpuPercent,proto3" json:"cpu_percent,omitempty"`
 	MemPercent             float64  `protobuf:"fixed64,12,opt,name=mem_percent,json=memPercent,proto3" json:"mem_percent,omitempty"`
 	unknownFields          protoimpl.UnknownFields
@@ -496,9 +496,9 @@ func (x *NodeReport) GetVersion() string {
 	return ""
 }
 
-func (x *NodeReport) GetMqttConnectionsActive() uint32 {
+func (x *NodeReport) GetWsConnectionsActive() uint32 {
 	if x != nil {
-		return x.MqttConnectionsActive
+		return x.WsConnectionsActive
 	}
 	return 0
 }
@@ -1352,7 +1352,7 @@ type RouteDiscovery struct {
 	HostId           string                 `protobuf:"bytes,1,opt,name=host_id,json=hostId,proto3" json:"host_id,omitempty"`
 	Route            *HostRoute             `protobuf:"bytes,2,opt,name=route,proto3" json:"route,omitempty"`
 	HttpsUrl         string                 `protobuf:"bytes,3,opt,name=https_url,json=httpsUrl,proto3" json:"https_url,omitempty"`
-	MqttUrl          string                 `protobuf:"bytes,4,opt,name=mqtt_url,json=mqttUrl,proto3" json:"mqtt_url,omitempty"`
+	WsUrl            string                 `protobuf:"bytes,4,opt,name=ws_url,json=wsUrl,proto3" json:"ws_url,omitempty"`
 	Fresh            bool                   `protobuf:"varint,5,opt,name=fresh,proto3" json:"fresh,omitempty"`
 	ObservedAtUnixMs int64                  `protobuf:"varint,6,opt,name=observed_at_unix_ms,json=observedAtUnixMs,proto3" json:"observed_at_unix_ms,omitempty"`
 	// Reasons are stable machine values, never content.
@@ -1412,9 +1412,9 @@ func (x *RouteDiscovery) GetHttpsUrl() string {
 	return ""
 }
 
-func (x *RouteDiscovery) GetMqttUrl() string {
+func (x *RouteDiscovery) GetWsUrl() string {
 	if x != nil {
-		return x.MqttUrl
+		return x.WsUrl
 	}
 	return ""
 }
@@ -2293,7 +2293,7 @@ func (x *HostEnrollmentRequest) GetHostPqPublicKey() []byte {
 type HostCredential struct {
 	state    protoimpl.MessageState `protogen:"open.v1"`
 	HostId   string                 `protobuf:"bytes,1,opt,name=host_id,json=hostId,proto3" json:"host_id,omitempty"`
-	MqttUrl  string                 `protobuf:"bytes,2,opt,name=mqtt_url,json=mqttUrl,proto3" json:"mqtt_url,omitempty"`
+	WsUrl    string                 `protobuf:"bytes,2,opt,name=ws_url,json=wsUrl,proto3" json:"ws_url,omitempty"`
 	Username string                 `protobuf:"bytes,3,opt,name=username,proto3" json:"username,omitempty"`
 	Password string                 `protobuf:"bytes,4,opt,name=password,proto3" json:"password,omitempty"`
 	// The serving node identity. The Host signs its route attachment with these
@@ -2344,9 +2344,9 @@ func (x *HostCredential) GetHostId() string {
 	return ""
 }
 
-func (x *HostCredential) GetMqttUrl() string {
+func (x *HostCredential) GetWsUrl() string {
 	if x != nil {
-		return x.MqttUrl
+		return x.WsUrl
 	}
 	return ""
 }
@@ -2904,15 +2904,15 @@ var File_control_proto protoreflect.FileDescriptor
 
 const file_control_proto_rawDesc = "" +
 	"\n" +
-	"\rcontrol.proto\x12\fwhalerein.v1\x1a\fcommon.proto\"\xed\x01\n" +
+	"\rcontrol.proto\x12\fwhalerein.v1\x1a\fcommon.proto\"\xe9\x01\n" +
 	"\fNodeIdentity\x12\x17\n" +
 	"\anode_id\x18\x01 \x01(\tR\x06nodeId\x12 \n" +
 	"\vincarnation\x18\x02 \x01(\tR\vincarnation\x12\x1b\n" +
 	"\tregion_id\x18\x03 \x01(\tR\bregionId\x12\x1b\n" +
-	"\thttps_url\x18\x04 \x01(\tR\bhttpsUrl\x12\x19\n" +
-	"\bmqtt_url\x18\x05 \x01(\tR\amqttUrl\x12\x1a\n" +
+	"\thttps_url\x18\x04 \x01(\tR\bhttpsUrl\x12\x15\n" +
+	"\x06ws_url\x18\x05 \x01(\tR\x05wsUrl\x12\x1a\n" +
 	"\bcapacity\x18\x06 \x01(\rR\bcapacity\x121\n" +
-	"\x15registered_at_unix_ms\x18\a \x01(\x03R\x12registeredAtUnixMs\"\xb1\x03\n" +
+	"\x15registered_at_unix_ms\x18\a \x01(\x03R\x12registeredAtUnixMs\"\xad\x03\n" +
 	"\n" +
 	"NodeReport\x12\x17\n" +
 	"\anode_id\x18\x01 \x01(\tR\x06nodeId\x12 \n" +
@@ -2924,9 +2924,9 @@ const file_control_proto_rawDesc = "" +
 	"host_count\x18\x06 \x01(\rR\thostCount\x128\n" +
 	"\x18applied_policy_revisions\x18\a \x03(\tR\x16appliedPolicyRevisions\x12-\n" +
 	"\x13observed_at_unix_ms\x18\b \x01(\x03R\x10observedAtUnixMs\x12\x18\n" +
-	"\aversion\x18\t \x01(\tR\aversion\x126\n" +
-	"\x17mqtt_connections_active\x18\n" +
-	" \x01(\rR\x15mqttConnectionsActive\x12\x1f\n" +
+	"\aversion\x18\t \x01(\tR\aversion\x122\n" +
+	"\x15ws_connections_active\x18\n" +
+	" \x01(\rR\x13wsConnectionsActive\x12\x1f\n" +
 	"\vcpu_percent\x18\v \x01(\x01R\n" +
 	"cpuPercent\x12\x1f\n" +
 	"\vmem_percent\x18\f \x01(\x01R\n" +
@@ -3011,12 +3011,12 @@ const file_control_proto_rawDesc = "" +
 	"\adrained\x18\x03 \x01(\bR\adrained\"r\n" +
 	"\x10NodeInventoryAck\x12/\n" +
 	"\x06routes\x18\x01 \x03(\v2\x17.whalerein.v1.HostRouteR\x06routes\x12-\n" +
-	"\x12inventory_sequence\x18\x02 \x01(\x04R\x11inventorySequence\"\x84\x02\n" +
+	"\x12inventory_sequence\x18\x02 \x01(\x04R\x11inventorySequence\"\x80\x02\n" +
 	"\x0eRouteDiscovery\x12\x17\n" +
 	"\ahost_id\x18\x01 \x01(\tR\x06hostId\x12-\n" +
 	"\x05route\x18\x02 \x01(\v2\x17.whalerein.v1.HostRouteR\x05route\x12\x1b\n" +
-	"\thttps_url\x18\x03 \x01(\tR\bhttpsUrl\x12\x19\n" +
-	"\bmqtt_url\x18\x04 \x01(\tR\amqttUrl\x12\x14\n" +
+	"\thttps_url\x18\x03 \x01(\tR\bhttpsUrl\x12\x15\n" +
+	"\x06ws_url\x18\x04 \x01(\tR\x05wsUrl\x12\x14\n" +
 	"\x05fresh\x18\x05 \x01(\bR\x05fresh\x12-\n" +
 	"\x13observed_at_unix_ms\x18\x06 \x01(\x03R\x10observedAtUnixMs\x12-\n" +
 	"\x12unavailable_reason\x18\a \x01(\tR\x11unavailableReason\"\xc6\x05\n" +
@@ -3105,10 +3105,10 @@ const file_control_proto_rawDesc = "" +
 	"\ahost_id\x18\x03 \x01(\tR\x06hostId\x125\n" +
 	"\x17host_signing_public_key\x18\x04 \x01(\fR\x14hostSigningPublicKey\x12'\n" +
 	"\x0fproof_signature\x18\x06 \x01(\fR\x0eproofSignature\x12+\n" +
-	"\x12host_pq_public_key\x18\a \x01(\fR\x0fhostPqPublicKeyJ\x04\b\x05\x10\x06R\x15host_noise_public_key\"\xe9\x01\n" +
+	"\x12host_pq_public_key\x18\a \x01(\fR\x0fhostPqPublicKeyJ\x04\b\x05\x10\x06R\x15host_noise_public_key\"\xe5\x01\n" +
 	"\x0eHostCredential\x12\x17\n" +
-	"\ahost_id\x18\x01 \x01(\tR\x06hostId\x12\x19\n" +
-	"\bmqtt_url\x18\x02 \x01(\tR\amqttUrl\x12\x1a\n" +
+	"\ahost_id\x18\x01 \x01(\tR\x06hostId\x12\x15\n" +
+	"\x06ws_url\x18\x02 \x01(\tR\x05wsUrl\x12\x1a\n" +
 	"\busername\x18\x03 \x01(\tR\busername\x12\x1a\n" +
 	"\bpassword\x18\x04 \x01(\tR\bpassword\x12\x17\n" +
 	"\anode_id\x18\x05 \x01(\tR\x06nodeId\x12 \n" +

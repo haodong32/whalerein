@@ -26,7 +26,7 @@ pub struct CloudEnrollmentConfig {
 
 #[derive(Clone, Serialize, Deserialize)]
 pub struct BrokerCredential {
-    pub mqtt_url: String,
+    pub ws_url: String,
     pub username: String,
     pub password: String,
     pub node_id: String,
@@ -380,7 +380,7 @@ impl CloudEnrollment {
             ));
         }
         Ok(BrokerCredential {
-            mqtt_url: string_field(credential, "mqttUrl")?.into(),
+            ws_url: string_field(credential, "wsUrl")?.into(),
             username: string_field(credential, "username")?.into(),
             password: password.into(),
             node_id: string_field(credential, "nodeId")?.into(),
@@ -589,7 +589,7 @@ mod tests {
             },
             "credential": {
                 "hostId": HOST,
-                "mqttUrl": "mqtts://access.test:443",
+                "wsUrl": "mqtts://access.test:443",
                 "username": format!("host:{HOST}"),
                 "password": "broker-fixture",
                 "nodeId": "node-1",

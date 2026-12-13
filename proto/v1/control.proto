@@ -29,7 +29,7 @@ message NodeIdentity {
   string incarnation = 2;
   string region_id = 3;
   string https_url = 4;
-  string mqtt_url = 5;
+  string ws_url = 5;
   // Advertised capacity in whole Host slots. Zero means no new placements.
   uint32 capacity = 6;
   int64 registered_at_unix_ms = 7;
@@ -49,7 +49,7 @@ message NodeReport {
   repeated string applied_policy_revisions = 7;
   int64 observed_at_unix_ms = 8;
   string version = 9;
-  uint32 mqtt_connections_active = 10;
+  uint32 ws_connections_active = 10;
   double cpu_percent = 11;
   double mem_percent = 12;
 }
@@ -175,7 +175,7 @@ message RouteDiscovery {
   string host_id = 1;
   HostRoute route = 2;
   string https_url = 3;
-  string mqtt_url = 4;
+  string ws_url = 4;
   bool fresh = 5;
   int64 observed_at_unix_ms = 6;
   // Reasons are stable machine values, never content.
@@ -315,7 +315,7 @@ message HostEnrollmentRequest {
 // Broker credentials are issued once, on the call that commits the enrollment.
 message HostCredential {
   string host_id = 1;
-  string mqtt_url = 2;
+  string ws_url = 2;
   string username = 3;
   string password = 4;
   // The serving node identity. The Host signs its route attachment with these

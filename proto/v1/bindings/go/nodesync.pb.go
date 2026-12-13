@@ -29,7 +29,7 @@ type NodeSyncHello struct {
 	Version  string                 `protobuf:"bytes,1,opt,name=version,proto3" json:"version,omitempty"`
 	RegionId string                 `protobuf:"bytes,2,opt,name=region_id,json=regionId,proto3" json:"region_id,omitempty"`
 	HttpsUrl string                 `protobuf:"bytes,3,opt,name=https_url,json=httpsUrl,proto3" json:"https_url,omitempty"`
-	MqttUrl  string                 `protobuf:"bytes,4,opt,name=mqtt_url,json=mqttUrl,proto3" json:"mqtt_url,omitempty"`
+	WsUrl    string                 `protobuf:"bytes,4,opt,name=ws_url,json=wsUrl,proto3" json:"ws_url,omitempty"`
 	// Advertised capacity in whole Host slots. Zero means no new placements.
 	Capacity uint32 `protobuf:"varint,5,opt,name=capacity,proto3" json:"capacity,omitempty"`
 	// ready | draining. `draining` is the operator-visible drain state.
@@ -93,9 +93,9 @@ func (x *NodeSyncHello) GetHttpsUrl() string {
 	return ""
 }
 
-func (x *NodeSyncHello) GetMqttUrl() string {
+func (x *NodeSyncHello) GetWsUrl() string {
 	if x != nil {
-		return x.MqttUrl
+		return x.WsUrl
 	}
 	return ""
 }
@@ -2596,12 +2596,12 @@ var File_nodesync_proto protoreflect.FileDescriptor
 
 const file_nodesync_proto_rawDesc = "" +
 	"\n" +
-	"\x0enodesync.proto\x12\fwhalerein.v1\x1a\rcontrol.proto\x1a\fcommon.proto\"\x80\x02\n" +
+	"\x0enodesync.proto\x12\fwhalerein.v1\x1a\rcontrol.proto\x1a\fcommon.proto\"\xfc\x01\n" +
 	"\rNodeSyncHello\x12\x18\n" +
 	"\aversion\x18\x01 \x01(\tR\aversion\x12\x1b\n" +
 	"\tregion_id\x18\x02 \x01(\tR\bregionId\x12\x1b\n" +
-	"\thttps_url\x18\x03 \x01(\tR\bhttpsUrl\x12\x19\n" +
-	"\bmqtt_url\x18\x04 \x01(\tR\amqttUrl\x12\x1a\n" +
+	"\thttps_url\x18\x03 \x01(\tR\bhttpsUrl\x12\x15\n" +
+	"\x06ws_url\x18\x04 \x01(\tR\x05wsUrl\x12\x1a\n" +
 	"\bcapacity\x18\x05 \x01(\rR\bcapacity\x12\x14\n" +
 	"\x05state\x18\x06 \x01(\tR\x05state\x12\x1b\n" +
 	"\tnic_scope\x18\a \x01(\tR\bnicScope\x121\n" +

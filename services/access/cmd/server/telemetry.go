@@ -15,7 +15,7 @@ import (
 
 type nodeTelemetry struct {
 	Version                string
-	MQTTConnections        uint32
+	WSConnections          uint32
 	CPUPercent, MemPercent float64
 }
 
@@ -103,7 +103,7 @@ func nodeSnapshot(readiness *diagnostics.Readiness, counts func() (hosts, connec
 		hosts, connections := counts()
 		cpu, memory := load.sample()
 		return healthy, uint32(hosts), nodeTelemetry{
-			Version: version, MQTTConnections: uint32(connections), CPUPercent: cpu, MemPercent: memory,
+			Version: version, WSConnections: uint32(connections), CPUPercent: cpu, MemPercent: memory,
 		}
 	}
 }

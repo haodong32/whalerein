@@ -560,7 +560,7 @@ func (c *Client) nextHello() *whalereinv1.NodeSyncHello {
 	c.helloFacts = facts
 	return &whalereinv1.NodeSyncHello{
 		Version: c.config.Version, RegionId: c.config.RegionID,
-		HttpsUrl: c.config.HTTPSURL, MqttUrl: c.config.WSURL,
+		HttpsUrl: c.config.HTTPSURL, WsUrl: c.config.WSURL,
 		Capacity: c.config.Capacity, State: c.state(), NicScope: c.config.NICScope,
 		RegisteredAtUnixMs: c.registeredAt.UnixMilli(),
 	}

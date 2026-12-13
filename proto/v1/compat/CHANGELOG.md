@@ -145,3 +145,16 @@ Rationale: Bind managed route attachment and enrollment to the hybrid v1 Host ke
 - removed field HostEnrollmentStatus.host_noise_public_key (tag 7)
 - removed field HostRouteAttach.host_noise_public_key (tag 12)
 
+## Breaking change accepted
+
+Rationale: hard cut from MQTT to WebSocket: rename mqtt_url to ws_url and mqtt_connections_active to ws_connections_active with unchanged field numbers
+
+- tag 2 of HostCredential was reused from mqtt_url to ws_url
+- changed json_name of HostCredential.mqtt_url: 'mqttUrl' -> 'wsUrl'
+- tag 5 of NodeIdentity was reused from mqtt_url to ws_url
+- changed json_name of NodeIdentity.mqtt_url: 'mqttUrl' -> 'wsUrl'
+- tag 10 of NodeReport was reused from mqtt_connections_active to ws_connections_active
+- changed json_name of NodeReport.mqtt_connections_active: 'mqttConnectionsActive' -> 'wsConnectionsActive'
+- tag 4 of RouteDiscovery was reused from mqtt_url to ws_url
+- changed json_name of RouteDiscovery.mqtt_url: 'mqttUrl' -> 'wsUrl'
+

@@ -299,7 +299,7 @@ func (s *Service) EnrollHost(ctx context.Context, request *whalereinv1.HostEnrol
 	if committed {
 		response.Credential = &whalereinv1.HostCredential{
 			HostId:             recording.HostID,
-			MqttUrl:            s.wsURL,
+			WsUrl:              s.wsURL,
 			Username:           "host:" + recording.HostID,
 			Password:           credential,
 			NodeId:             s.nodeID,

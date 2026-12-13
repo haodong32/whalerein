@@ -31,7 +31,7 @@ message NodeSyncHello {
   string version = 1;
   string region_id = 2;
   string https_url = 3;
-  string mqtt_url = 4;
+  string ws_url = 4;
   // Advertised capacity in whole Host slots. Zero means no new placements.
   uint32 capacity = 5;
   // ready | draining. `draining` is the operator-visible drain state.

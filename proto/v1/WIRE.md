@@ -2,7 +2,7 @@
 
 `proto/v1/whalerein.proto` is the entry point for the v1 wire schemas. HTTPS uses the proto3 JSON
 encoding of these messages (lowerCamel fields, enum value names as written,
-bytes base64). MQTT uses the binary protobuf encoding. There is no peer
+bytes base64). WebSocket frames use the binary protobuf encoding. There is no peer
 OpenAPI or JSON Schema.
 
 ## Compatibility and version window
@@ -18,7 +18,7 @@ golden artifacts and `tests/integration/drivers/protobuf/proto_compat.py`
 fails a build that removes a field, reuses a tag number, changes a type or
 JSON name, changes oneof membership, or reuses an enum number.
 
-The MQTT relay carries a separate, required `relay_version` whose only
+The relay carries a separate, required `relay_version` whose only
 supported value is **6** (`RELAY_EPOCH_V6`). It is independent of the
 application protocol version. This release requires application protocol 1. `relay_version` appears on
 `HostRequest`, `HostResult`, `EventEnvelope`, `HostReady`,
@@ -33,7 +33,7 @@ of them.
 
 Protocol v1 is a coordinated update of Access, Hub, Core, CLI and mobile.
 It retires the classical Noise contract and requires fresh hybrid v1
-pairing. The `proto/v1` path, public API paths, MQTT topic grammar and relay
+pairing. The `proto/v1` path, public API paths, WebSocket channel grammar and relay
 epoch are independent of the application protocol version.
 
 Use `./repo proto --update-baseline --rationale "…"` for the explicit schema
@@ -134,67 +134,72 @@ pairing confirmation may still advance. For a pre-upgrade row with unknown
 retention history and an empty request body, Access conservatively withholds
 the result body; callers must not infer business failure from that absence.
 
-## Topics
+## Channels
 
 ```text
-whalerein/v1/h/{host_id}/request
-whalerein/v1/h/{host_id}/result
-whalerein/v1/h/{host_id}/event
-whalerein/v1/h/{host_id}/presence
-whalerein/v1/h/{host_id}/svc/self-status/request
-whalerein/v1/h/{host_id}/svc/self-status/reply
-whalerein/v1/h/{host_id}/d/{device_id}/event
-whalerein/v1/h/{host_id}/d/{device_id}/notice
-whalerein/v1/h/{host_id}/d/{device_id}/ready
-whalerein/v1/h/{host_id}/d/{device_id}/query
-whalerein/v1/h/{host_id}/d/{device_id}/reply
-whalerein/v1/h/{host_id}/d/{device_id}/live
+host/{host_id}/request
+host/{host_id}/result
+host/{host_id}/event
+host/{host_id}/live
+presence/{host_id}
+presence/device/{device_id}
+host/{host_id}/svc/self-status/request
+host/{host_id}/svc/self-status/reply
+host/{host_id}/device/{device_id}/event
+host/{host_id}/device/{device_id}/notice
+host/{host_id}/device/{device_id}/ready
+host/{host_id}/device/{device_id}/query
+host/{host_id}/device/{device_id}/reply
+host/{host_id}/device/{device_id}/live
 ```
 
-Every topic carries exactly one complete message per MQTT PUBLISH. There is no
-device acknowledgement topic, receipt topic or fragment topic.
+Every channel carries exactly one complete message per WebSocket binary frame.
+There is no device acknowledgement channel, receipt channel or fragment channel.
+Clients subscribe explicitly after the handshake; wildcards are not accepted and
+the server authorizes every subscription and publish against the verified
+principal and its live grants.
 
-The relay has three logical uses of the same authenticated broker connection.
-The class is selected by topic, QoS and the operation that admitted the message,
+The relay has three logical uses of the same authenticated WebSocket connection.
+The class is selected by channel and the operation that admitted the message,
 never by a second connection or a second publish path:
 
-| Class | Topics | QoS | Semantics |
+| Class | Channels | Delivery | Semantics |
 |---|---|---|---|
-| control | `.../request`, `.../result`, `.../event`, `.../d/{device_id}/event`, `.../d/{device_id}/notice`, `.../d/{device_id}/ready` | 1 | Ordered, acknowledged and durable intent. Every control message is submitted in order and retried from the same complete-message identity. |
-| query | `.../d/{device_id}/query`, `.../d/{device_id}/reply`, and the existing `.../request` / `.../result` topics while a query is admitted | 1 | Deadline-bound MQTT 5 request/reply for post-pairing SIGMA-I and session queries. Access holds one transient waiter; there is no durable request row, outbox or application acknowledgement. |
-| live | `.../d/{device_id}/live` | 0 | Fire-and-forget derived state published by the Host directly to the granted Device. A live preview may drop, coalesce or be repaired; it never enters an outbox or receipt, never uses the HTTPS reference carrier, and the final committed message supersedes it. |
+| control | `.../request`, `.../result`, `.../event`, `.../device/{device_id}/event`, `.../device/{device_id}/notice`, `.../device/{device_id}/ready` | reliable | Ordered, acknowledged and durable intent. Every control message is submitted in order, carries a unique `message_id`, is retried until acknowledged and is deduplicated by the receiver for ten minutes. |
+| query | `.../device/{device_id}/query`, `.../device/{device_id}/reply`, and the existing `.../request` / `.../result` channels while a query is admitted | reliable | Deadline-bound request/reply (`correlation` + `deadline_unix_ms` frame fields) for post-pairing SIGMA-I and session queries. Access holds one transient waiter; there is no durable request row, outbox or application acknowledgement. |
+| live | `.../live` | best effort | Fire-and-forget derived state published by the Host directly to the granted Device. A live preview may drop, coalesce or be repaired; it never enters an outbox or receipt, never uses the HTTPS reference carrier, and the final committed message supersedes it. |
 
 Live is never used for control or query intent. Control and query are never
-carried on a live topic. All classes use the same authenticated broker
-connection and the same sealed body encoding. The former Host `.../live` topic
-is retired in epoch 5 and no longer appears in the topic list.
+carried on a `/live` channel. All classes use the same authenticated WebSocket
+connection and the same sealed body encoding.
 
 | Topic | Publisher | Subscriber | Payload |
 |---|---|---|---|
 | `.../request` | Access | that Host | `HostRequest`, including `REQUEST_KIND_ACCESS_READY` and admitted queries |
 | `.../result` | Host | Access | `HostResult`, including `HostReady` and query results |
 | `.../event` | Host | Access | `EventEnvelope` (control class) |
-| `.../presence` | Access | that Host | JSON `connection_closed` with `device_id` and `connection_ref`, QoS 1 |
-| `.../svc/self-status/request` | Access | that Host | `HostRequest` (`SELF_STATUS` bootstrap), QoS 1 |
-| `.../svc/self-status/reply` | Host | Access | `HostResult` for the bootstrap request, QoS 1 |
+| `.../presence` | Access | that Host | JSON `connection_closed` with `device_id` and `connection_ref`, reliable |
+| `.../svc/self-status/request` | Access | that Host | `HostRequest` (`SELF_STATUS` bootstrap), reliable |
+| `.../svc/self-status/reply` | Host | Access | `HostResult` for the bootstrap request, reliable |
 | `.../d/{device_id}/event` | Access | that Device | `EventEnvelope` (control class) |
 | `.../d/{device_id}/notice` | Access | that Device | `RequestStateNotice` |
 | `.../d/{device_id}/ready` | that Device | Access | `ReceiveAdvertisement` |
-| `.../d/{device_id}/query` | that Device | Access | `HostRequest` (`HANDSHAKE` or `QUERY`) on the query lane, QoS 1 |
-| `.../d/{device_id}/reply` | Access | that Device | `HostResult` for the admitted query, QoS 1 |
-| `.../d/{device_id}/live` | Host | that Device | `EventEnvelope` (live class, QoS 0) |
+| `.../d/{device_id}/query` | that Device | Access | `HostRequest` (`HANDSHAKE` or `QUERY`) on the query lane, reliable |
+| `.../d/{device_id}/reply` | Access | that Device | `HostResult` for the admitted query, reliable |
+| `.../d/{device_id}/live` | Host | that Device | `EventEnvelope` (live class, best effort) |
 
 Access publishes only `request`, the Device control topics and the Device reply
 topic; a Host publishes only its own `result`, `event` and direct Device `live`
 topics; a Device publishes only its own `ready` and `query` topics. The Host
 subscribes only to its own `request`. A Device subscribes only to its own event,
-notice, reply and live topics and publishes only to its own ready and query
-topics. Access publishes a control event to `.../d/{device_id}/event` using only
-the authenticated outer `device_id`. It does not subscribe to or republish
-previews. Cross-host wildcard subscriptions are denied by broker ACL. The Host
-publishes a preview directly to the granted Device's
-`.../d/{device_id}/live`; the Broker policy re-checks the publisher's Host
-identity, the exact Host/Device topic and the current grant before delivery.
+notice, reply and live channels and publishes only to its own ready and query
+channels. Access publishes a control event to `.../device/{device_id}/event`
+using only the authenticated outer `device_id`. It does not subscribe to or
+republish previews. Cross-host subscriptions are denied by the server's
+authorization check. The Host publishes a preview directly to the granted
+Device's `.../device/{device_id}/live`; the server re-checks the publisher's
+Host identity, the exact Host/Device channel and the current grant before
+delivery.
 
 Live publication never waits for an acknowledgement and never uses the ordered
 control queue. A live preview that is lost, duplicated or coalesced leaves
@@ -203,10 +208,10 @@ authority or committed content. The final committed message travels on the
 control path (or is read over authoritative HTTPS) and repairs or replaces the
 preview.
 
-`.../d/{device_id}/ready` is the Device receive-advertisement path. The Device
-publishes its own `ReceiveAdvertisement` after each successful broker connect
-and whenever its effective budget changes. Access registers it against the
-broker-derived connection generation for that authenticated Device connection.
+`.../device/{device_id}/ready` is the Device receive-advertisement path. The
+Device publishes its own `ReceiveAdvertisement` after each successful WebSocket
+connect and whenever its effective budget changes. Access registers it against
+the connection-instance generation for that authenticated Device connection.
 An old generation never refreshes a newer one, and Access never treats a
 Device-supplied value as authority to raise a limit. The Host learns the Device
 receive budget through the authenticated SIGMA-I `ChannelHello.receive`, and
@@ -216,18 +221,16 @@ learns Access's own Host-to-Access budget through the Access
 Client IDs and usernames:
 
 ```text
-access        username access, password = access broker credential
-host          client id whalerein-host-{host_id}, username host:{host_id}
-device        client id whalerein-device-{device_id}, username device:{device_id}
+host          Authorization: Bearer host:{host_id}:{transport_credential}
+device        Authorization: Bearer {signed App-session permit}
 ```
 
-Hosts authenticate with the deployment provisioning token from configuration.
-External Host enrollment issues a broker credential that this build does not
-yet accept; the deployment token remains the only working Host broker
-credential. A host is inserted into `hosts` on its first successful broker
-authentication.
-Devices authenticate with the transport token issued at pairing. ACLs are
-computed from the live grants row; a revoked grant denies both HTTP and MQTT.
+Hosts authenticate with the per-enrollment transport credential issued by the
+enrollment call; the deployment token is used only where no enrollment exists.
+A host is inserted into `hosts` on its first successful WebSocket handshake.
+Devices authenticate with their signed App-session permit, verified locally by
+Access. Channel authorization is computed from the live grants row; a revoked
+grant denies HTTP and every WebSocket publish and subscribe.
 
 ## Pairing
 
@@ -263,13 +266,12 @@ grant replaced by a newer generation is acknowledged without changing it. Global
 `DELETE /v1/devices/{device_id}` stays the administrator and device
 self-revoke path.
 
-`whalerein://pair?v=1&access=<url-encoded public URL>&host=<host_id>&token=<token>&mqtt=<url-encoded MQTT URL>`
+`whalerein://pair?v=1&access=<url-encoded public URL>&host=<host_id>&token=<token>&ws=<url-encoded WebSocket URL>`
 
-The optional `mqtt` parameter is the external MQTT 5 TLS endpoint advertised by
-Access (for example `mqtts://access.example:443` behind the official ALPN
-entry, or `mqtts://host:8883` for a self-hosted instance). If it is absent the
-client derives `mqtts` on the Access URL host with the Access port and ALPN
-`mqtt`; self-hosted deployments should always advertise it explicitly.
+The optional `ws` parameter is the `ws(s)://` WebSocket endpoint advertised by
+Access (normally the public origin plus `/v1/ws`). If it is absent the client
+derives `wss` on the Access URL host with the `/v1/ws` path; self-hosted
+deployments should always advertise it explicitly.
 
 The client generates its device id and X25519 identity key once, then runs
 hybrid SIGMA-I with prologue:
@@ -361,7 +363,7 @@ After pairing, both sides run hybrid SIGMA-I with prologue
 Pairing uses `whalerein/v1/pairing|{host_id}|{token_hash_hex}|{claim_id}`.
 Self-status uses `whalerein/v1/self-status|{host_id}|{device_id}|{grant_id}`.
 
-The channel uses two MQTT 5 query-lane calls of kind `HANDSHAKE`. The first
+The channel uses two WebSocket query-lane calls of kind `HANDSHAKE`. The first
 carries Msg 1 and returns Msg 2. The second carries Msg 3 and returns an empty
 successful result after admission. The Host rejects empty or mismatching
 `ChannelHello.grant_id` at Msg 1 and snapshots the authorized Device identity.
@@ -583,7 +585,7 @@ the lesser of twice the heartbeat interval and 120 seconds.
 ### Result notices
 
 Access commits durable notice intent in the same transaction as the
-authoritative outcome, before any MQTT publication. A publication failure is
+authoritative outcome, before any WebSocket send. A send failure is
 retried from that intent; a lost notice never loses the recorded fact. A
 reference is eligible for delivery only after its complete matching ciphertext
 is readable, and a notice never advertises an unfinished upload.
@@ -605,7 +607,7 @@ A live preview on the live topic has no durable event copy, no reference and no
 replay; losing it leaves derived display state incomplete until the committed
 control message or an authoritative read repairs it. A stale notice never
 reopens expired content, a revoked scope or a closed execution. No new plaintext
-content is added to MQTT; previews remain sealed, notices carry metadata only,
+content is added to the relay; previews remain sealed, notices carry metadata only,
 and complete bodies travel inline when they fit or through the HTTPS directory.
 
 ## Routed source contract
@@ -656,55 +658,48 @@ forwarded as the native guard.
 
 ## Query lane
 
-Post-pairing SIGMA-I establishment and session queries use one MQTT 5
-request/reply lane. It reuses the existing Host `request`/`result` topics and
-adds one Device ingress and one Device reply topic. The command lane is
+Post-pairing SIGMA-I establishment and session queries use one WebSocket
+request/reply lane. It reuses the existing Host `request`/`result` channels and
+adds one Device ingress and one Device reply channel. The command lane is
 unchanged: durable command admission, exact heartbeat and authoritative result
 read stay on HTTPS.
 
-1. **Device to Access.** The Device publishes one binary `HostRequest` with
-   `kind=QUERY` or `kind=HANDSHAKE` and a non-zero `expires_at_unix_ms` on
-   `whalerein/v1/h/{host}/d/{device}/query` at QoS 1. A QUERY carries exactly
-   one of `body` and `body_reference`; a HANDSHAKE carries inline `body` only.
-   MQTT 5 properties:
-   Correlation Data is the UTF-8 `request_id`; Response Topic is exactly
-   `whalerein/v1/h/{host}/d/{device}/reply`; Message Expiry Interval is the
-   positive ceiling of the remaining deadline in whole seconds, or the
-   publication is skipped. The Broker stamps `whalerein-connection` on the
-   external ingress.
-2. **Access admission.** Access rejects a wrong relay epoch, a topic/body scope
-   mismatch, a missing or foreign Response Topic, a missing or mismatched
-   Correlation Data, an elapsed deadline, or a stale connection/grant/enrollment
-   scope. It keeps one transient waiter keyed by
-   `(host, device, connection_ref, request_id)` with the immutable admitted
-   scope and the original deadline. It creates no durable request row and no
-   body object for an ordinary query.
-3. **Access to Host.** Access publishes the same `HostRequest` on the existing
-   `whalerein/v1/h/{host}/request` at QoS 1 with `connection_ref`,
-   `grant_generation` and `enrollment_generation` filled from the admitted
-   scope. Properties mirror step 1 with Response Topic
-   `whalerein/v1/h/{host}/result` and the remaining Message Expiry Interval.
-4. **Host to Access.** The Host publishes `HostResult` with the same
-   host/device/request identity on the existing
-   `whalerein/v1/h/{host}/result` at QoS 1. Correlation Data is the request id,
-   there is no Response Topic, and Message Expiry Interval carries the remaining
-   deadline. A result whose deadline elapsed before publication is dropped.
-   Access validates both properties when present and keeps the original waiter
-   deadline. For compatibility with deployed Hosts, Access accepts a result
-   that omits both properties when it matches the admitted scope and deadline.
+1. **Device to Access.** The Device sends one binary `HostRequest` with
+   `kind=QUERY` or `kind=HANDSHAKE` and a non-zero `expires_at_unix_ms` on the
+   `host/{host}/device/{device}/query` channel. The frame carries
+   `correlation = request_id` and `deadline_unix_ms` equal to
+   `expires_at_unix_ms`; a query without a live deadline is refused before
+   dispatch. A QUERY carries exactly one of `body` and `body_reference`; a
+   HANDSHAKE carries inline `body` only. Access binds the frame to the
+   authenticated connection and the verified App-session permit that admitted
+   it; a client cannot claim another connection identity.
+2. **Access admission.** Access rejects a wrong relay epoch, a channel/body
+   scope mismatch, a missing correlation, an elapsed deadline, or a stale
+   connection/grant/enrollment scope. It keeps one transient waiter keyed by
+   `(host, device, connection, request_id)` with the immutable admitted scope
+   and the original deadline. It creates no durable request row and no body
+   object for an ordinary query.
+3. **Access to Host.** Access sends the same `HostRequest` on the existing
+   `host/{host}/request` channel with `connection_ref`, `grant_generation` and
+   `enrollment_generation` filled from the admitted scope. The frame carries the
+   same correlation and the remaining deadline.
+4. **Host to Access.** The Host sends `HostResult` with the same
+   host/device/request identity on the existing `host/{host}/result` channel,
+   correlated by the request id and bounded by the remaining deadline. A result
+   whose deadline elapsed before sending is dropped. Access validates the
+   correlation and keeps the original waiter deadline.
 5. **Access reply.** If the result carries `result_reference`, Access verifies
    that the object is ready, still bound to the original waiter scope and the
-   current grant, and marks the reference issued before publishing it. Access
-   publishes the `HostResult` on
-   `whalerein/v1/h/{host}/d/{device}/reply` at QoS 1 with Correlation Data equal
-   to the request id, `whalerein-target=<waiter connection_ref>`, and the
-   remaining Message Expiry Interval, then removes the waiter.
+   current grant, and marks the reference issued before sending it. Access
+   sends the `HostResult` on `host/{host}/device/{device}/reply` with the same
+   correlation and the remaining deadline, on the exact admitted Device
+   connection, then removes the waiter.
 6. **Core waiter registry.** Core keeps a per-connection waiter registry keyed
-   by request id and connection generation. It subscribes to `.../reply` before
-   publishing a query. A reply for another request, device, Host or connection
-   generation never completes a waiter. Reconnect fails admittees with a
-   retryable transport error; a safe read is reissued within the remaining
-   caller deadline.
+   by request id and connection generation. It subscribes to the reply channel
+   before sending a query. A reply for another request, device, Host or
+   connection generation never completes a waiter. Reconnect fails admittees
+   with a retryable transport error; a safe read is reissued within the
+   remaining caller deadline.
 7. **Command boundary.** `kind=COMMAND` is not admitted by the query ingress.
    Command submission, `POST /v1/requests/{request_id}/heartbeat` and the
    authoritative command result read keep their HTTPS contract.
@@ -713,23 +708,20 @@ Access restart drops transient waiters. A Device then sees no reply and may
 retry the safe read. An object that was already issued remains fetchable within
 its original deadline and current grant.
 
-### Query-lane MQTT 5 properties
+### Query-lane frame fields
 
-| Property | Set by | Rule |
+| Field | Set by | Rule |
 |---|---|---|
-| `whalerein-connection` | Broker | Reserved User Property stamped on every external ingress PUBLISH as `<broker-epoch>:<connection-id>`. A client-supplied copy is rejected. Access reads the stamp at admission and fills `HostRequest.connection_ref`; a trusted Access publication never forwards a Device stamp. |
-| `whalerein-target` | Access | Reserved User Property naming the admitted Device connection reference. Access sets it on a query reply. The Broker checks it against the receiving connection's current `<broker-epoch>:<connection-id>` at final delivery, including queued bytes. A client-supplied copy is rejected. |
-| Correlation Data | Device / Host / Access | UTF-8 `request_id` on both request and reply. It must match the admitted waiter. |
-| Response Topic | Device / Access | Must equal the fixed topic of the lane: `.../d/{device_id}/reply` on the Device request and `.../result` on the Access-to-Host hop. A missing or different value is rejected. |
-| Message Expiry Interval | Device / Access / Host | Required on every deadline-bound query-lane PUBLISH in both directions. Positive whole seconds, rounded up, capped by any shorter upstream value, and omitted with no publication when the remaining time has elapsed. |
+| connection binding | Access | The WebSocket server binds every frame to the authenticated principal and connection instance. Access reads that binding at admission and fills `HostRequest.connection_ref`; a client-supplied value is rejected. |
+| `correlation` | Device / Host / Access | UTF-8 `request_id` on both request and reply. It must match the admitted waiter. |
+| `channel` | Device / Access | Must equal the fixed channel of the lane: `host/{host}/device/{device}/reply` on the Device request and `host/{host}/result` on the Access-to-Host hop. A different channel is rejected by the subscription authorization. |
+| `deadline_unix_ms` | Device / Access / Host | Required on every deadline-bound query-lane frame in both directions. It is the absolute application deadline, already capped by any shorter upstream value; a frame whose deadline has elapsed is not sent. |
 
-The pinned Broker owns Message Expiry Interval as its own MQTT 5 behavior. It
-stores the property separately and consumes it before plugin callbacks, so the
-plugin cannot read or enforce it at ingress; the Broker discards a queued copy
-whose delivery has not begun by then. Access, Host and Core therefore enforce
-the original application deadline from `HostRequest.expires_at_unix_ms`
-independently, including packets already in flight and the subsecond rounding
-window. A shorter Broker expiry never extends the application deadline.
+The reply is delivered on the same authenticated connection instance that
+submitted the query; Access keeps the waiter keyed by that connection, so a
+reply can never reach a different connection or device. Access, Host and Core
+enforce the original application deadline from `HostRequest.expires_at_unix_ms`
+independently, including frames already in flight.
 
 `HostRequest.transport.enrollment_generation` records the managed enrollment
 generation captured at submission. The epoch-6 top-level `HostRequest` fields
@@ -743,8 +735,8 @@ cannot attach to an older query.
 ## Pairing and revocation replay
 
 A device revocation is one access transaction writing `grants.revoked_at`,
-after which ACLs computed from the grants table deny HTTP, MQTT publish and
-MQTT subscribe. Access then disconnects the device's broker client and
+after which ACLs computed from the grants table deny HTTP and every WebSocket
+publish and subscribe. Access then closes the device's WebSocket connections and
 publishes a `RevocationNotice` to the host. `replayed_at` is written only
 after the host acknowledges. If the host is offline or Access restarts first,
 the pending notice stays `replayed_at IS NULL` and is replayed on the next host
@@ -1265,15 +1257,15 @@ silently replace a complete cache with a truncated view. Repeated batch IDs with
 conflicting canonical content are rejected. Message origin is transient
 correlation metadata, not a second authority.
 
-A public page read owns its HTTPS request budget, has no watch lease or MQTT
+A public page read owns its HTTPS request budget, has no watch lease or WebSocket
 subscription and does not write the synchronized cache. A cached read uses the
 eligible local cache and takes a fixed local cut; replacement or eviction
 invalidates its continuation explicitly. `HistoryBatch.projection_id` and
 `SessionState.projection_id` bind cursor, receipt and live namespaces to the same
 content projection.
 
-Core subscribes MQTT before WatchSession and baseline synchronization. Watch IDs
-are channel-scoped and bound to the authenticated Broker connection reference
+Core subscribes over WebSocket before WatchSession and baseline synchronization. Watch IDs
+are channel-scoped and bound to the authenticated WebSocket connection instance
 and observation generation that admitted the channel. There is no lease
 renewal and no `RefreshWatches`, `WatchLease` or `WatchStates` operation.
 
@@ -1297,9 +1289,9 @@ plus the approvals query. Deterministic refusals (`payload_too_large`,
 `invalid_argument`, or an authoritative denial) end the affected observation
 with their own code; transient failures leave the affected state stale until
 the next check. Unwatch is best effort. Explicit close, ordered disconnect,
-snapshot repair or a Broker epoch change closes only that connection instance's
-observations. Current Core admits one active watch per instance so device MQTT
-client identities cannot compete internally.
+snapshot repair or a connection-instance change closes only that connection instance's
+observations. Current Core admits one active watch per instance so device
+WebSocket connections cannot compete internally.
 
 Approvals and runtime state are current-state projections outside history cursor
 arithmetic. `SessionState` is a bounded transition summary (session, epoch,
@@ -1412,7 +1404,7 @@ existing data and removes only the download's temporary data.
 ### Contract surface snapshot
 
 `proto/v1/compat/surface.json` pins the public contract surface: HTTP routes,
-MQTT topic patterns, protobuf message and enum names, the `ErrorCode`
+WebSocket channel patterns, protobuf message and enum names, the `ErrorCode`
 vocabulary, and the harness type aliases below. A route or type rename must
 update the snapshot, WIRE.md and the Harness contract in one reviewed change;
 `proto/v1/bindings/rust/tests/compat.rs` fails otherwise.
@@ -1467,11 +1459,11 @@ exactly once. Any mismatch or late resolve returns `approval_expired`,
 `approval_version_mismatch`, `approval_already_resolved` or
 `approval_unavailable` and never reaches DSH.
 
-## Logical MQTT transport
+## Logical WebSocket transport
 
 One coordinated relay epoch (`relay_version=6`) replaces the retired epoch-4 relay and transport v2. On the
-control class a complete application message travels in exactly one MQTT
-PUBLISH. Each hop picks the representation for its own outgoing packet:
+control class a complete application message travels in exactly one WebSocket
+binary frame. Each hop picks the representation for its own outgoing frame:
 
 - **inline** — the serialized outer envelope carries the complete opaque body
   (`HostRequest.body`, `HostResult.result_body`, or `EventEnvelope.ciphertext`);
@@ -1493,47 +1485,41 @@ HostResult      result_body              | result_reference
 EventEnvelope    nonce + ciphertext      | nonce + payload_reference
 ```
 
-### Per-hop packet fit
+### Per-hop frame fit
 
-`TransportBudget.packet_bytes` is the largest complete encoded MQTT PUBLISH a
-receiver accepts. The full packet counts, not just ciphertext:
+`TransportBudget.packet_bytes` is the largest complete WebSocket binary frame a
+receiver accepts. The full frame counts, not just ciphertext:
 
 ```text
-remaining_length = 2 + len(topic) + 2 + varint(len(properties))
-                 + len(properties) + len(payload)
-encoded_publish  = 1 + varint(remaining_length) + remaining_length
+frame_bytes = 40 + len(channel) + len(correlation) + len(body)
 ```
 
-The leading `1` is the PUBLISH fixed header with QoS 1; the `2` before the topic
-is its length prefix; the following `2` is the packet identifier required by
-QoS 1; `properties` are the MQTT 5 PUBLISH properties; `payload` is the binary
-protobuf outer envelope. The outer envelope already contains every protocol
-field, the reference or inline body, nonce, and the 16-byte ChaCha20-Poly1305
-tag. A sender computes `encoded_publish` with the actual topic and properties it
-will use; it never estimates from ciphertext length alone.
+`40` is the fixed envelope header (version, type, flags, message id, sequence,
+deadline, error code and the three variable-length prefixes); `channel` and
+`correlation` are the UTF-8 frame fields; `body` is the binary protobuf outer
+envelope. The outer envelope already contains every protocol field, the
+reference or inline body, nonce, and the 16-byte ChaCha20-Poly1305 tag. A sender
+computes `frame_bytes` with the actual channel and correlation it will use; it
+never estimates from ciphertext length alone.
 
-A QoS 0 live packet has no packet identifier: its `encoded_publish` is
-`1 + varint(remaining_length) + remaining_length` with
-`remaining_length = 2 + len(topic) + varint(len(properties)) +
-len(properties) + len(payload)`. The receiver budget and the packet-fit rule
-below apply identically; the QoS 0 packet identifier is not part of the count.
+The receiver budget and the frame-fit rule below apply identically to reliable
+and best-effort channels; a best-effort frame simply has no acknowledgement.
 
 For one hop:
 
 ```text
-limit = min(local send packet limit,
-            broker packet limit (brokerPacketLimitBytes),
+limit = min(local MaxFrame,
             receiver ReceiveAdvertisement.budget.packet_bytes)
 ```
 
 The sender then applies exact semantics:
 
-| Complete encoded packet | Action |
+| Complete encoded frame | Action |
 |---|---|
-| `< limit` (below) | Publish one inline packet. |
-| `== limit` (at) | Publish one inline packet; the boundary is inclusive. |
-| `> limit` with a ready object | Publish one reference packet only. |
-| `> limit` and reference packet also `> limit` | Publish nothing; use a bounded route with a larger limit or fail explicitly before publish. |
+| `< limit` (below) | Send one inline frame. |
+| `== limit` (at) | Send one inline frame; the boundary is inclusive. |
+| `> limit` with a ready object | Send one reference frame only. |
+| `> limit` and the reference frame also `> limit` | Send nothing; use a route with a larger limit or fail explicitly before sending. |
 
 A reference is never published before its complete ciphertext is readable.
 `envelope_bytes` is checked separately on the complete serialized message; a
@@ -1561,44 +1547,44 @@ body, and the Host always dispatches the same complete message once.
 
 ### Ordered control delivery
 
-The control class is QoS 1 with the broker's negotiated receive maximum and
-connection flow control. Each publisher uses ordered submission and bounded
-native in-flight work; Access uses a flow-preserving forwarding queue. There are
-no application fragment, transfer or receipt acknowledgements, and no device ACK
-topic. A failed publication is retried only at the same complete-message
-identity, so duplicate MQTT delivery is handled by the existing `request_id`,
-`command_id`/digest and typed event-sequence rules. A blocked bulk HTTPS
-transfer cannot stall an eligible small MQTT packet.
+The control class is reliable: each frame carries a unique `message_id` and is
+retried until acknowledged, bounded by a per-connection outbound queue and
+ordered submission. Each publisher keeps bounded native in-flight work; Access
+uses a flow-preserving forwarding queue. There are no application fragment,
+transfer or receipt acknowledgements, and no device ACK channel. A failed send
+is retried only at the same complete-message identity, and the receiver
+deduplicates `message_id` for ten minutes, so duplicate delivery is handled by
+the existing `request_id`, `command_id`/digest and typed event-sequence rules. A
+blocked bulk HTTPS transfer cannot stall an eligible small frame.
 
 ### Live delivery class
 
-The live class is QoS 0 on the dedicated live topics. It is not ordered by the
-control queue, never waits for an acknowledgement, never enters a durable
-outbox or receipt and never uses the HTTPS reference carrier. A live publication
-failure is a drop, not a retry. Control messages are never queued behind a live
-preview.
+The live class is best effort on the dedicated `/live` channels. It is not
+ordered by the control queue, never waits for an acknowledgement, never enters a
+durable outbox or receipt and never uses the HTTPS reference carrier. A live
+send failure is a drop, not a retry. Control messages are never queued behind a
+live preview.
 
-**Host live publication.** The Host publishes each packet-sized preview as one
-QoS 0 `EventEnvelope` directly on the granted Device's
-`whalerein/v1/h/{host_id}/d/{device_id}/live` topic. Access neither subscribes
-to nor republishes it. The packet-fit and UTF-8-safe split rules still apply, so
-a preview above the route packet budget is split into ordered pieces before
-publication; a live preview never becomes a reference. There is no ACK wait and
-no per-watch or per-topic live serialization chain: QoS 0 preserves per-client
-order and has nothing to acknowledge. A bounded per-connection live queue (for
-example 256 KiB or 64 packets) protects memory; when it is full the Host drops
-the oldest pending preview or coalesces text and never blocks or displaces a
-control or query message. If the connection or broker is not ready, the preview
-is dropped. Previews are never published on the control `event` topic.
+**Host live publication.** The Host sends each frame-sized preview as one
+best-effort `EventEnvelope` directly on the granted Device's
+`host/{host_id}/device/{device_id}/live` channel. Access neither subscribes to
+nor republishes it. The frame-fit and UTF-8-safe split rules still apply, so a
+preview above the route frame budget is split into ordered pieces before
+sending; a live preview never becomes a reference. There is no ACK wait and no
+per-watch or per-channel live serialization chain. A bounded per-connection live
+queue protects memory; when it is full the Host drops the oldest pending preview
+or coalesces text and never blocks or displaces a control or query message. If
+the connection is not ready, the preview is dropped. Previews are never sent on
+the control `event` channel.
 
-The Broker delivery policy for that topic requires an authenticated Host
-publisher, the exact Host/Device topic and a current grant for the receiving
+The server's authorization check for that channel requires an authenticated Host
+publisher, the exact Host/Device channel and a current grant for the receiving
 Device connection. A preview that would outlive a grant is fenced or dropped
 rather than delivered under a newer grant. Access adds no durable row, outbox
 entry, receipt or notice for a live preview.
 
-**Core live reception.** Core subscribes to its Device live topic at QoS 0 in
-addition to the control event topic and delivers live frames to the same
+**Core live reception.** Core subscribes to its Device live channel in addition
+to the control event channel and delivers live frames to the same
 observation pipeline with the same sequence and duplicate checks. A gap or loss
 marks the preview incomplete; it never fails the observation, never retries and
 never sends an ACK, and it never blocks control delivery. The committed message
@@ -1609,14 +1595,14 @@ the complete state and repairs the derived preview.
 
 `proto/v1/transport_profiles.json` is the single packaged profile vocabulary
 shared by Access, Host and Core. `default` preserves the measured operating
-profile: a 64 KiB complete MQTT packet and a 16 MiB logical envelope.
+profile: a 64 KiB complete WebSocket frame and a 16 MiB logical envelope.
 `compact` and `roomy` are valid alternate profiles.
 
 `TransportBudget` is packet-based:
 
 | Field | Meaning |
 |---|---|
-| `packet_bytes` | Largest complete encoded MQTT PUBLISH accepted, including fixed header, topic, MQTT 5 properties, outer envelope and ciphertext framing. |
+| `packet_bytes` | Largest complete WebSocket binary frame accepted, including the 40-byte envelope header, channel, correlation, outer envelope and ciphertext framing. |
 | `envelope_bytes` | Largest complete encoded message accepted in any representation. |
 | `bulk_concurrency` | Concurrent HTTPS ciphertext transfers admitted per receiver. |
 | `reserved_bytes` | Ciphertext bytes the receiver may hold reserved or in flight. |
@@ -1625,20 +1611,20 @@ profile: a 64 KiB complete MQTT packet and a 16 MiB logical envelope.
 The retired fragment geometry (`fragment_payload_bytes`, `fragment_count`,
 `fragment_idle_timeout_ms`) no longer exists. The profile document may still
 carry a local `packetOverheadBytes` planning reserve, but it is not a wire
-budget: the actual encoded packet is authoritative.
+budget: the actual encoded frame is authoritative.
 
 | Limit | Default | Compact | Roomy | Validation |
 |---|---|---|---|---|
-| Complete MQTT packet | 64 KiB | 32 KiB | 128 KiB | Positive, representable, and `<= brokerPacketLimitBytes` (1 MiB). |
+| Complete WebSocket frame | 64 KiB | 32 KiB | 128 KiB | Positive, representable, and `<= MaxFrameSize` (1 MiB). |
 | Logical envelope | 16 MiB | 8 MiB | 32 MiB | Positive, representable, and `>= packet_bytes`. |
 | Concurrent HTTPS transfers | 4 | 2 | 8 | Positive. |
 | Reserved bytes | 32 MiB | 8 MiB | 64 MiB | `>= envelope_bytes`. |
 | Transfer timeout | 120 s | 120 s | 300 s | Positive and representable in `uint32`. |
 
-The default profile must retain the 64 KiB packet / 16 MiB envelope semantic.
+The default profile must retain the 64 KiB frame / 16 MiB envelope semantic.
 A budget may carry validated operator overrides instead of matching a packaged
 profile exactly. Values are never clamped: a sender takes the minimum of its
-local limit, the broker limit and every advertised receiver limit. Invalid or
+local limit and every advertised receiver limit. Invalid or
 contradictory settings fail before readiness or connection use. Every value is
 validated at admission, never repaired by truncation.
 
@@ -1666,25 +1652,25 @@ newer connection, and a peer cannot raise another peer's limit.
 
 | Leg | Carrier | Registered against |
 |---|---|---|
-| Access -> Host request hop | `HostReady.receive` | Host's authenticated broker connection generation |
+| Access -> Host request hop | `HostReady.receive` | Host's authenticated WebSocket connection generation |
 | Host -> Access result/event hop | `REQUEST_KIND_ACCESS_READY` body | Access's advertised generation for that Host connection |
-| Access -> Device event/notice hop | Device `ReceiveAdvertisement` on `.../d/{device_id}/ready` | Device's authenticated broker connection generation |
+| Access -> Device event/notice hop | Device `ReceiveAdvertisement` on `.../device/{device_id}/ready` | Device's authenticated WebSocket connection generation |
 | Host <-> Device end-to-end | `ChannelHello.receive` / `ChannelReady.receive` | That authenticated SIGMA-I channel generation |
 
 A shared event route uses the minimum eligible receiver budget for its hop. For
 preview splitting, the Host uses the smallest usable payload budget across:
 
 ```text
-min(Host local send packet limit,
+min(Host local send frame limit,
     Access REQUEST_KIND_ACCESS_READY receive budget,
     Device ChannelHello.receive budget)
 ```
 
 It splits only on valid UTF-8 boundaries, assigns contiguous normalized preview
-intervals, and rechecks the fully encoded packet against that minimum before
+intervals, and rechecks the fully encoded frame against that minimum before
 publication. Reconnect binds a fresh advertisement to the new generation.
 Access registers only receive information across these seams; it never lets a
-Device, Host or stored reference raise a local or broker limit.
+Device, Host or stored reference raise a local or transport limit.
 
 `HostRequest.transport` binds four request-scoped values at submission:
 `result_max_bytes` is the device's validated HTTPS result bound, while
@@ -1728,12 +1714,12 @@ committed message.
 | Limit | Value | Validation |
 |---|---|---|
 | Access default HTTP request body | 24 MiB, allowing base64 expansion and envelope overhead | Independent of profile bytes. |
-| Broker packet ceiling | `brokerPacketLimitBytes`, 1 MiB in the packaged profiles | Every profile packet budget must not exceed it; ingress limits remain independently enforced. |
+| WebSocket frame ceiling | `MaxFrameSize`, 1 MiB | Every profile frame budget must not exceed it; ingress limits remain independently enforced. |
 | Relay object upload | Reserved exact length, `<= envelope_bytes` | Missing, shorter, longer or digest-mismatched bodies never publish. |
 | Relay object fetch | Exact stored length | A truncated stream is never a complete object. |
 
 Oversized messages fail explicitly; snapshots must not silently become
-successful partial results. Keep clients, broker ACLs, and HTTP/reverse-proxy
+successful partial results. Keep clients, channel authorization and HTTP/reverse-proxy
 limits aligned. This source description does not imply that interoperability
 has been verified.
 
@@ -1741,20 +1727,19 @@ has been verified.
 
 The cutover is one coordinated hard cut to epoch 6:
 
-- **One required epoch.** `relay_version=6` is the only accepted MQTT relay.
+- **One required epoch.** `relay_version=6` is the only accepted relay.
   Epochs 3 and 4 are retired, their enum numbers and names are reserved, and
   they are rejected with `protocol_version_incompatible`. There is no v2
   acceptance, no unframed fallback, no `WRMQTT2` prefix, no dual epoch and no
   compatibility bridge. `TransportFrame`, fragment fields, transfer receipts
   and every acknowledgement topic are removed from the contract.
-- **One delivery contract.** Epoch 6 keeps the QoS 1 control topics, adds the
-  `query`/`reply` request-reply pair for post-pairing SIGMA-I and session queries,
-  and moves previews to direct QoS 0 Host-to-Device publication. The Host
-  `.../live` relay topic is retired. A preview is never published on the
-  control `event` topic or through Access; a query is never admitted on the
-  retired HTTPS handshake/query route; `RelayTransport` never carries a live
-  frame. There is no old-contract reader, no feature flag and no dual publish
-  path.
+- **One delivery contract.** Epoch 6 keeps the reliable control channels, adds
+  the `query`/`reply` request-reply pair for post-pairing SIGMA-I and session
+  queries, and moves previews to direct best-effort Host-to-Device publication
+  on `/live`. A preview is never published on the control `event` channel or
+  through Access; a query is never admitted on the retired HTTPS handshake/query
+  route; `RelayTransport` never carries a live frame. There is no old-contract
+  reader, no feature flag and no dual publish path.
 - **Readiness gate.** Access marks a Host ready only after a valid
   `HostReady` with `relay_version=6` and a valid advertisement. Access rejects
   a Device or Host advertisement with any other epoch, including epochs 3 and

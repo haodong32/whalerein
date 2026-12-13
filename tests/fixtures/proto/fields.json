@@ -2565,8 +2565,8 @@
           "type": "TYPE_STRING"
         },
         {
-          "json_name": "mqttUrl",
-          "name": "mqtt_url",
+          "json_name": "wsUrl",
+          "name": "ws_url",
           "number": 2,
           "repeated": false,
           "type": "TYPE_STRING"
@@ -4292,8 +4292,8 @@
           "type": "TYPE_STRING"
         },
         {
-          "json_name": "mqttUrl",
-          "name": "mqtt_url",
+          "json_name": "wsUrl",
+          "name": "ws_url",
           "number": 5,
           "repeated": false,
           "type": "TYPE_STRING"
@@ -4432,8 +4432,8 @@
           "type": "TYPE_STRING"
         },
         {
-          "json_name": "mqttConnectionsActive",
-          "name": "mqtt_connections_active",
+          "json_name": "wsConnectionsActive",
+          "name": "ws_connections_active",
           "number": 10,
           "repeated": false,
           "type": "TYPE_UINT32"
@@ -7231,8 +7231,8 @@
           "type": "TYPE_STRING"
         },
         {
-          "json_name": "mqttUrl",
-          "name": "mqtt_url",
+          "json_name": "wsUrl",
+          "name": "ws_url",
           "number": 4,
           "repeated": false,
           "type": "TYPE_STRING"
@@ -7879,6 +7879,13 @@
           "number": 15,
           "repeated": false,
           "type": "TYPE_STRING"
+        },
+        {
+          "json_name": "needsConfirmation",
+          "name": "needs_confirmation",
+          "number": 16,
+          "repeated": false,
+          "type": "TYPE_BOOL"
         }
       ]
     },

@@ -176,7 +176,7 @@ func TestNodeSnapshotReportsSampledMachineAndBrokerLoad(t *testing.T) {
 	readiness := diagnostics.NewReadiness()
 	snapshot := nodeSnapshot(readiness, func() (int, int) { return 4, 6 }, load, "release-a")
 	ready, hosts, telemetry := snapshot(t.Context())
-	if !ready || hosts != 4 || telemetry.Version != "release-a" || telemetry.MQTTConnections != 6 ||
+	if !ready || hosts != 4 || telemetry.Version != "release-a" || telemetry.WSConnections != 6 ||
 		telemetry.CPUPercent != 0 || telemetry.MemPercent != 25 {
 		t.Fatalf("first snapshot: ready=%v hosts=%d telemetry=%+v", ready, hosts, telemetry)
 	}
