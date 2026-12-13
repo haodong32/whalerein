@@ -47,8 +47,8 @@ func (s *Server) SetPresenceObserver(observer func(Principal, bool)) {
 // KickSession, KickDevice and KickHost are exposed so revocation can close the
 // matching connections after the durable fence committed.
 func (s *Server) KickSession(sessionID string) int { return s.registry.KickSession(sessionID) }
-func (s *Server) KickDevice(deviceID string) int  { return s.registry.KickDevice(deviceID) }
-func (s *Server) KickHost(hostID string) int      { return s.registry.KickHost(hostID) }
+func (s *Server) KickDevice(deviceID string) int   { return s.registry.KickDevice(deviceID) }
+func (s *Server) KickHost(hostID string) int       { return s.registry.KickHost(hostID) }
 
 // Counts returns the live host and device connection counts.
 func (s *Server) Counts() (hosts, devices int) { return s.registry.Counts() }

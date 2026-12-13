@@ -11,7 +11,6 @@ import (
 	"time"
 
 	"github.com/gorilla/websocket"
-
 )
 
 func TestFrameRoundTripCoversEveryType(t *testing.T) {
