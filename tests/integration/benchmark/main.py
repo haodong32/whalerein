@@ -247,12 +247,11 @@ def publish_checkpoint(name):
 
 
 class Fixture:
-    """Owns the pinned App Server, Rust Host, Access and one broker."""
+    """Owns the pinned App Server, Rust Host and the Access WebSocket transport."""
 
     def __init__(self, run):
         self.run = run
         self.scenario = None
-        self.broker = None
         self.source = ExitStack()
         self.stage = "network"
         self.access_lifetime = "acc-" + uuid.uuid4().hex[:16]
@@ -274,12 +273,15 @@ class Fixture:
             },
         ))
         self.scenario = RustScenario(directory, start, runtime, request, provider)
-        # The shared Access/broker fabric stays on the reference address. Both
-        # of the CLI's public endpoints use its separate address, including
-        # HTTP recovery when MQTT delivery is disrupted.
+        # Access serves HTTP and the WebSocket transport on distinct loopback
+        # addresses so the shaped links keep their meaning: the Host uses the
+        # host link, the device uses the client link for HTTP and shares the
+        # host link for WebSocket.
         config = self.scenario.config.read_text()
         config = config.replace(
-            'listen: "127.0.0.1:18080"', 'listen: "0.0.0.0:18080"', 1
+            'listen: "127.0.0.1:18080"',
+            f'listen: "{network.REFERENCE_ADDRESS}:18080"',
+            1,
         )
         config = config.replace(
             'public_url: "http://127.0.0.1:18080"',
@@ -287,8 +289,13 @@ class Fixture:
             1,
         )
         config = config.replace(
-            'public_url: "mqtt://127.0.0.1:1883"',
-            f'public_url: "mqtt://{network.CLIENT_ADDRESS}:{network.BROKER_PORT}"',
+            'ws:\n  listen: "127.0.0.1:18082"',
+            f'ws:\n  listen: "{network.HOST_ADDRESS}:{network.WS_PORT}"',
+            1,
+        )
+        config = config.replace(
+            'public_url: "ws://127.0.0.1:18082/v1/ws"',
+            f'public_url: "ws://{network.HOST_ADDRESS}:{network.WS_PORT}/v1/ws"',
             1,
         )
         self.scenario.config.write_text(config)
@@ -317,8 +324,6 @@ class Fixture:
             reading=lambda: int(source_control(self.scenario.runtime, "bench_clock_ns")),
             outlet=None,
         )
-        self.stage = "broker"
-        self.start_broker()
         self.stage = "network_probe"
         self.run.network_probe = network.probe()
         if not model.link_probe_matches(self.run.network_probe, NETWORK):
@@ -344,7 +349,7 @@ class Fixture:
         )
         self.stage = "host"
         self.scenario.start_plugin(
-            broker_url=f"mqtt://{network.HOST_BROKER_ADDRESS}:{network.BROKER_PORT}",
+            ws_url=f"ws://{network.HOST_ADDRESS}:{network.WS_PORT}/v1/ws",
             extra_env=self.run.capture.environment("host", self.host_lifetime),
         )
         self.host_trace_ready = self.run.capture.trace
@@ -357,7 +362,7 @@ class Fixture:
         )
         self.stage = "measurement"
         self.start_sampler()
-        # Give the hosted connection time to finish its first subscriptions
+        # Give the hosted connection time to finish its first channel subscriptions
         # before the first attempt starts; this is setup, never measured.
         ready_at = time.monotonic() + SETTLE_SECONDS
         while time.monotonic() < ready_at:
@@ -405,7 +410,7 @@ class Fixture:
             qdisc_probe=network.counters,
             roles={"host": "host", "client": "client"},
             addresses={
-                "host": network.HOST_BROKER_ADDRESS,
+                "host": network.HOST_ADDRESS,
                 "client": network.CLIENT_ADDRESS,
             },
         ).start()
@@ -440,70 +445,9 @@ class Fixture:
                 self.scenario.close()
         except Exception:  # noqa: BLE001 - cleanup status is a fact, not a crash
             ok = False
-        try:
-            if self.broker is not None:
-                self.broker.close()
-        except Exception:  # noqa: BLE001
-            ok = False
         finally:
             self.source.close()
         return ok
-
-    def start_broker(self):
-        from environment import BROKER_PASSWORD, INTERNAL_TOKEN
-
-        directory = REPORTS / "broker"
-        directory.mkdir(parents=True, exist_ok=True)
-        for parent in [directory, *list(directory.parents)[:3]]:
-            try:
-                parent.chmod(0o755)
-            except OSError:
-                pass
-        password_file = directory / "access-password"
-        token_file = directory / "internal-token"
-        password_file.write_text(BROKER_PASSWORD)
-        token_file.write_text(INTERNAL_TOKEN)
-        config_path = directory / "mosquitto.conf"
-        config_path.write_text(
-            "\n".join(
-                [
-                    f"listener {network.BROKER_PORT} {network.BROKER_ADDRESS}",
-                    "protocol mqtt",
-                    f"listener {network.BROKER_PORT} {network.HOST_BROKER_ADDRESS}",
-                    "protocol mqtt",
-                    f"listener {network.BROKER_PORT} {network.CLIENT_ADDRESS}",
-                    "protocol mqtt",
-                    "set_tcp_nodelay true",
-                    "allow_anonymous false",
-                    "persistence false",
-                    "retain_available false",
-                    "max_packet_size 1048576",
-                    "log_dest stdout",
-                    "log_type error",
-                    "connection_messages false",
-                    "plugin /workspace/.verification/lib/whalerein.so",
-                    "plugin_opt_access_username access",
-                    f"plugin_opt_access_password_file {password_file}",
-                    "plugin_opt_access_auth_url http://127.0.0.1:18081/internal/broker/connect",
-                    f"plugin_opt_access_auth_token_file {token_file}",
-                    "plugin_opt_auth_timeout_ms 500",
-                    "plugin_opt_policy_ttl_ms 15000",
-                    "",
-                ]
-            )
-        )
-        self.broker = Process(
-            ["/usr/local/sbin/mosquitto", "-c", str(config_path)], REPORTS / "fixture"
-        )
-
-        def broker_ready():
-            with socket.create_connection(
-                (network.BROKER_ADDRESS, network.BROKER_PORT), timeout=1
-            ):
-                return True
-
-        wait(broker_ready, timeout=120, process=self.broker)
-
 
 def execute(run, fixture):
     keyring_directory = tempfile.TemporaryDirectory(prefix="whalerein-bench-keyring-")
@@ -1467,7 +1411,6 @@ def artifacts():
     files = {
         "cli": ROOT / "target/debug/whalerein",
         "access": Path("/workspace/.verification/bin/whalerein-access"),
-        "broker_plugin": ROOT / ".verification/lib/whalerein.so",
         "fixture": ROOT / "tests/integration/fixtures/local_fixture.mjs",
     }
     values = {name: fingerprint(path) for name, path in files.items()}

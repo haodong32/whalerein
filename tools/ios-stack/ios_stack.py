@@ -3,10 +3,9 @@
 
 The stack runs the real components over loopback on one macOS host:
 
-- WhaleRein Access built from this worktree (Go, stock server).
+- WhaleRein Access built from this worktree (Go, stock server) serving both
+  the HTTPS API and the in-process WebSocket transport on loopback.
 - A node-local Access SQLite database in the disposable run directory.
-- Mosquitto 2.1.4 with the repository broker plugin in a disposable Docker
-  container (the pinned `whalerein-mosquitto:local` image).
 - The Rust relay Host and pinned DSH with the shipped App Server bundle.
 
 Commands:
@@ -15,7 +14,7 @@ Commands:
     ios_stack.py status        report readiness without secrets
     ios_stack.py invitation    print the current pairing invitation
     ios_stack.py seed-event    drive the fixture (output, stream, approval, ...)
-    ios_stack.py restart       restart Access or the broker for recovery checks
+    ios_stack.py restart       restart Access (the transport lives in-process)
     ios_stack.py down          stop everything and verify cleanup
 
 Only Python's standard library is used. Runtime state lives under
@@ -62,13 +61,9 @@ HOST_BIN = ROOT / "target/debug/examples/relay_host"
 NATIVE_TOOLS = ROOT / "tests/integration/native"
 DSH_BIN = NATIVE_TOOLS / "node_modules/.bin/dsh"
 
-MOSQUITTO_IMAGE = os.environ.get("WHALEREIN_IOS_BROKER_IMAGE", "whalerein-mosquitto:local")
-MOSQUITTO_DOCKERFILE = ROOT / "deploy" / "docker" / "mosquitto.Dockerfile"
-
 WORKTREE_ID = hashlib.sha256(os.fsencode(ROOT)).hexdigest()[:12]
 # Earlier runs may still need their labeled fixture container removed.
 LEGACY_POSTGRES_CONTAINER = f"whalerein-ios-stack-{WORKTREE_ID}-pg"
-MOSQUITTO_CONTAINER = f"whalerein-ios-stack-{WORKTREE_ID}-mqtt"
 LABEL_STACK = "com.whalerein.ios-stack"
 LABEL_RUN = "com.whalerein.ios-stack.run"
 LABEL_WORKTREE = "com.whalerein.ios-stack.worktree"
@@ -195,11 +190,22 @@ def run(
     return completed
 
 
+def docker_available() -> bool:
+    return shutil.which("docker") is not None
+
+
 def docker(*args: str, timeout: float = 60.0, check: bool = True) -> subprocess.CompletedProcess:
+    if not docker_available():
+        if check:
+            raise StackError("missing_command", "docker is required for this operation")
+        return subprocess.CompletedProcess(["docker", *args], 1, "", "docker is not installed")
     return run(["docker", *args], timeout=timeout, check=check)
 
 
 def container_info(name: str):
+    if not docker_available():
+        # Docker is only used to clean up containers left by older runs.
+        return None
     completed = docker(
         "container", "inspect", name, "--format", "{{.Id}}|{{.Image}}|{{json .State}}|{{json .Config.Labels}}",
         check=False,
@@ -317,7 +323,7 @@ class Child:
 
 
 class Supervisor:
-    """Owns one Access process, its local SQLite file, the broker and fixture Host."""
+    """Owns one Access process, its local SQLite file and the fixture Host."""
 
     def __init__(self, directory: Path):
         self.directory = directory
@@ -356,7 +362,6 @@ class Supervisor:
             "admin-token",
             "host-token",
             "host-key",
-            "broker-password",
             "internal-token",
             "control-token",
         ):
@@ -376,16 +381,12 @@ database_path: "{self.directory}/access.db"
 admin_token: "${{WHALEREIN_ADMIN_TOKEN}}"
 host_provisioning_token: "${{WHALEREIN_HOST_PROVISIONING_TOKEN}}"
 broker:
-  url: "mqtt://127.0.0.1:{self.ports['mqtt']}"
-  public_url: "mqtt://127.0.0.1:{self.ports['mqtt']}"
-  client_id: "whalerein-ios-access-{self.run_id[:8]}"
-  username: access
-  password: "${{WHALEREIN_BROKER_PASSWORD}}"
-line:
-  policy_ttl: 10s
-  reconcile_interval: 30s
-  heartbeat_interval: 5s
-  operation_timeout: 5s
+  public_url: "ws://127.0.0.1:{self.ports['ws']}/v1/ws"
+ws:
+  listen: "127.0.0.1:{self.ports['ws']}"
+  max_frame: 1048576
+  ping_interval: 20s
+  idle_timeout: 60s
 admission:
   max_entries: 10000
   ttl: 5m
@@ -407,99 +408,11 @@ log:
         atomic_write(path, text, 0o600)
         return path
 
-    def _mosquitto_config(self) -> Path:
-        path = self.directory / "mosquitto.conf"
-        text = f"""# Generated per-run by tools/ios-stack. Mirrors deploy/mosquitto/mosquitto.conf.
-allow_anonymous false
-persistence false
-retain_available false
-max_packet_size 1048576
-sys_interval 0
-
-listener 1883 0.0.0.0
-protocol mqtt
-set_tcp_nodelay true
-max_connections -1
-
-log_dest stdout
-log_type error
-log_type warning
-log_type notice
-connection_messages false
-
-plugin /usr/lib/mosquitto/whalerein.so
-plugin_opt_access_username access
-plugin_opt_access_password_file /run/whalerein/mqtt-access-password
-plugin_opt_access_auth_url http://host.docker.internal:{self.ports['internal']}/internal/broker/connect
-plugin_opt_access_auth_token_file /run/whalerein/internal-token
-plugin_opt_auth_timeout_ms 500
-plugin_opt_auth_workers 8
-plugin_opt_policy_ttl_ms 15000
-"""
-        atomic_write(path, text, 0o644)
-        return path
-
-    # ---- container lifecycle -------------------------------------------
-
-    def _ensure_no_foreign_container(self, name: str) -> None:
-        info = container_info(name)
-        if info is not None:
-            remove_owned_container(name, self.run_id)
-
-    def start_broker(self) -> None:
-        self._ensure_no_foreign_container(MOSQUITTO_CONTAINER)
-        config = self._mosquitto_config()
-        environment = {
-            **os.environ,
-            "WHALEREIN_BROKER_PASSWORD": self.secrets["broker-password"],
-            "WHALEREIN_INTERNAL_TOKEN": self.secrets["internal-token"],
-        }
-        run(
-            [
-                "docker",
-                "run",
-                "-d",
-                "--name",
-                MOSQUITTO_CONTAINER,
-                "--label",
-                f"{LABEL_STACK}=1",
-                "--label",
-                f"{LABEL_WORKTREE}={WORKTREE_ID}",
-                "--label",
-                f"{LABEL_RUN}={self.run_id}",
-                "--add-host",
-                "host.docker.internal:host-gateway",
-                "-e",
-                "WHALEREIN_BROKER_PASSWORD",
-                "-e",
-                "WHALEREIN_INTERNAL_TOKEN",
-                "-p",
-                f"127.0.0.1:{self.ports['mqtt']}:1883",
-                "-v",
-                f"{config}:/mosquitto/config/mosquitto.conf:ro",
-                MOSQUITTO_IMAGE,
-            ],
-            env=environment,
-            timeout=120,
-        )
-        log_line(self.directory, "mosquitto container started")
-        try:
-            wait_until(
-                "Mosquitto readiness",
-                lambda: port_open(self.ports["mqtt"]),
-                READY_TIMEOUT,
-            )
-        except StackError:
-            logs = docker("logs", "--tail", "40", MOSQUITTO_CONTAINER, check=False).stdout
-            raise StackError("broker_failed", f"Mosquitto did not become ready: {logs.strip()}")
-        log_line(self.directory, "mosquitto ready")
-
     def _access_environment(self) -> dict[str, str]:
         return {
             **os.environ,
             "WHALEREIN_ADMIN_TOKEN": self.secrets["admin-token"],
             "WHALEREIN_HOST_PROVISIONING_TOKEN": self.secrets["host-token"],
-            "WHALEREIN_BROKER_PASSWORD": self.secrets["broker-password"],
             "WHALEREIN_INTERNAL_TOKEN": self.secrets["internal-token"],
         }
 
@@ -570,8 +483,10 @@ plugin_opt_policy_ttl_ms 15000
                 "WHALEREIN_HUB_HOST_KEY_HEX": self.secrets["host-key"],
                 "WHALEREIN_HUB_DISPLAY_NAME": "WhaleRein iOS fixture",
                 "WHALEREIN_HUB_STATE_DIR": str(self.directory / "plugin"),
-                "WHALEREIN_HUB_MQTT": f"127.0.0.1:{self.ports['mqtt']}",
-                "WHALEREIN_HUB_MQTT_PASSWORD": self.secrets["host-token"],
+                # relay_host reads these names; the value is the WebSocket
+                # endpoint and the Host's transport credential.
+                "WHALEREIN_HUB_WS_URL": f"ws://127.0.0.1:{self.ports['ws']}/v1/ws",
+                "WHALEREIN_HUB_WS_PASSWORD": self.secrets["host-token"],
                 "WHALEREIN_HUB_ACCESS": f"http://127.0.0.1:{self.ports['access']}",
                 "WHALEREIN_HUB_INVITATION_DIR": str(self.owner_dir),
                 "WHALEREIN_HUB_FIXTURE_OWNER_DIR": str(self.owner_dir),
@@ -700,8 +615,6 @@ plugin_opt_policy_ttl_ms 15000
                             data = supervisor.seed_event(body.get("kind"))
                         elif path == "/v1/restart":
                             data = supervisor.restart(body.get("target"))
-                        elif path == "/v1/broker":
-                            data = supervisor.broker_action(body.get("action"))
                         else:
                             self._send(404, {"ok": False, "error": {"code": "not_found"}})
                             return
@@ -733,7 +646,7 @@ plugin_opt_policy_ttl_ms 15000
             "state_path": str(state_path),
             "state_dir": str(self.directory),
             "access_url": f"http://127.0.0.1:{self.ports['access']}",
-            "mqtt_url": f"mqtt://127.0.0.1:{self.ports['mqtt']}",
+            "ws_url": f"ws://127.0.0.1:{self.ports['ws']}/v1/ws",
             "invitation_uri": self.invitation["invitation_uri"],
             "invitation_expires_at_unix_ms": self.invitation[
                 "invitation_expires_at_unix_ms"
@@ -760,13 +673,11 @@ plugin_opt_policy_ttl_ms 15000
                 str(state_path),
             ],
             "cli": {"config": str(client_config)},
-            "containers": {
-                "broker": MOSQUITTO_CONTAINER,
-            },
+            "containers": {},
             "ports": dict(self.ports),
             "known_limitations": [
-                "Loopback plaintext HTTP and MQTT only; no TLS listener.",
-                "Docker Desktop (or host-gateway support) is required for the pinned broker image.",
+                "Loopback plaintext HTTP and WebSocket only; no TLS listener.",
+                "The WebSocket transport runs inside Access, so it shares the Access process lifetime.",
                 "The DSH profile uses a deterministic local provider and disposable state.",
                 "Only one ios-stack instance is active at a time.",
                 "A physical device cannot reach this host loopback stack.",
@@ -779,7 +690,7 @@ plugin_opt_policy_ttl_ms 15000
         lines = [
             f"WHALEREIN_IOS_STACK_STATE={shlex.quote(contract['state_path'])}",
             f"WHALEREIN_IOS_STACK_ACCESS_URL={shlex.quote(contract['access_url'])}",
-            f"WHALEREIN_IOS_STACK_MQTT_URL={shlex.quote(contract['mqtt_url'])}",
+            f"WHALEREIN_IOS_STACK_WS_URL={shlex.quote(contract['ws_url'])}",
             f"WHALEREIN_IOS_STACK_INVITATION_URI={shlex.quote(contract['invitation_uri'])}",
             f"WHALEREIN_IOS_STACK_CONTROL_URL={shlex.quote(contract['control_url'])}",
             f"WHALEREIN_IOS_STACK_CONTROL_TOKEN={shlex.quote(contract['control_token'])}",
@@ -818,7 +729,7 @@ plugin_opt_policy_ttl_ms 15000
         self.ports = {
             "access": free_port(),
             "internal": free_port(),
-            "mqtt": free_port(),
+            "ws": free_port(),
         }
         self.control_port = free_port()
         self._access_config()
@@ -826,8 +737,8 @@ plugin_opt_policy_ttl_ms 15000
             path = self.directory / name
             path.mkdir(exist_ok=True)
             os.chmod(path, 0o700)
-        self.start_broker()
         self.start_access()
+        wait_until("WebSocket readiness", lambda: port_open(self.ports["ws"]), READY_TIMEOUT)
         self.start_fixture()
         self.start_plugin()
         self.create_invitation()
@@ -838,14 +749,12 @@ plugin_opt_policy_ttl_ms 15000
         log_line(self.directory, f"stack ready run={self.run_id}")
 
     def health(self) -> bool:
-        broker = container_info(MOSQUITTO_CONTAINER)
         return (
             self.ready
             and bool(self.access and self.access.alive())
             and bool(self.dsh and self.dsh.alive())
             and bool(self.plugin and self.plugin.alive())
-            and broker is not None
-            and broker["state"].get("Status") == "running"
+            and port_open(self.ports["ws"])
         )
 
     def status(self) -> dict:
@@ -864,9 +773,8 @@ plugin_opt_policy_ttl_ms 15000
                     pending_approval = self.last_approval
             except (OSError, RuntimeError, subprocess.SubprocessError):
                 pass
-        broker = container_info(MOSQUITTO_CONTAINER)
-        containers = {"broker": None if broker is None else broker["state"].get("Status")}
-        artifacts = {} if broker is None else {"broker": broker["image"]}
+        containers: dict[str, str] = {}
+        artifacts: dict[str, str] = {}
         if ACCESS_BIN.is_file():
             with ACCESS_BIN.open("rb") as binary:
                 artifacts["access"] = hashlib.file_digest(binary, "sha256").hexdigest()
@@ -876,7 +784,7 @@ plugin_opt_policy_ttl_ms 15000
             "run_id": self.run_id,
             "state_path": str(self.directory / "state.json"),
             "access_url": f"http://127.0.0.1:{self.ports.get('access')}",
-            "mqtt_url": f"mqtt://127.0.0.1:{self.ports.get('mqtt')}",
+            "ws_url": f"ws://127.0.0.1:{self.ports.get('ws')}/v1/ws",
             "control_url": f"http://127.0.0.1:{self.control_port}",
             "host_id": self.host_id,
             "session_id": self.session_id,
@@ -975,47 +883,11 @@ plugin_opt_policy_ttl_ms 15000
             self.start_access()
             log_line(self.directory, "access restarted")
             return {"restarted": "access", "ready": self.ready}
-        if target == "broker":
-            docker("restart", MOSQUITTO_CONTAINER, timeout=120)
-            wait_until("Mosquitto readiness", lambda: port_open(self.ports["mqtt"]), READY_TIMEOUT)
-            wait_until(
-                "Access readiness after broker restart",
-                lambda: self._http_status(f"http://127.0.0.1:{self.ports['access']}/readyz")
-                == 200,
-                ACCESS_READY_TIMEOUT,
-            )
-            time.sleep(0.5)
-            log_line(self.directory, "broker restarted")
-            return {"restarted": "broker", "ready": self.ready}
+        if target == "ws":
+            # The WebSocket transport lives inside Access, so a transport
+            # restart is an Access restart and both recoveries are one path.
+            return self.restart("access")
         raise StackError("invalid_argument", f"unknown restart target {target}")
-
-    def broker_action(self, action: str) -> dict:
-        """Stop or start the broker for deterministic transport-loss tests.
-
-        This is additive to `restart broker`: `stop` leaves the broker down so
-        a test can inspect HTTPS-backed operations and diagnostics while MQTT
-        is unavailable, then `start` restores it.
-        """
-        if action == "stop":
-            # A graceful stop can outlive the control request timeout and leaves
-            # the device MQTT socket half-open; kill the broker so transport
-            # loss is immediate and deterministic.
-            docker("kill", MOSQUITTO_CONTAINER, timeout=120)
-            log_line(self.directory, "broker stopped")
-            return {"action": "stop", "ready": self.health()}
-        if action == "start":
-            docker("start", MOSQUITTO_CONTAINER, timeout=120)
-            wait_until("Mosquitto readiness", lambda: port_open(self.ports["mqtt"]), READY_TIMEOUT)
-            wait_until(
-                "Access readiness after broker start",
-                lambda: self._http_status(f"http://127.0.0.1:{self.ports['access']}/readyz")
-                == 200,
-                ACCESS_READY_TIMEOUT,
-            )
-            time.sleep(0.5)
-            log_line(self.directory, "broker started")
-            return {"action": "start", "ready": self.ready}
-        raise StackError("invalid_argument", f"unknown broker action {action}")
 
     def shutdown(self) -> dict:
         errors: list[str] = []
@@ -1041,7 +913,7 @@ plugin_opt_policy_ttl_ms 15000
             self.source.close()
         except OSError:
             errors.append("DSH fixture cleanup failed")
-        for name in (MOSQUITTO_CONTAINER, LEGACY_POSTGRES_CONTAINER):
+        for name in (LEGACY_POSTGRES_CONTAINER,):
             try:
                 if remove_owned_container(name, self.run_id):
                     removed.append(name)
@@ -1336,7 +1208,7 @@ def cleanup_run(directory: Path, state: dict | None = None) -> dict:
         start = starts.get(str(pid), "")
         if _pid_alive(pid) and not _terminate_pid(pid, start, markers) and _pid_alive(pid):
             errors.append(f"process ownership unverified: {pid}")
-    for name in (MOSQUITTO_CONTAINER, LEGACY_POSTGRES_CONTAINER):
+    for name in (LEGACY_POSTGRES_CONTAINER,):
         try:
             if remove_owned_container(name, run_id):
                 removed.append(name)
@@ -1389,28 +1261,10 @@ def ensure_access_binary() -> None:
 
 
 def ensure_dependencies() -> None:
-    if shutil.which("docker") is None:
-        raise StackError("missing_command", "docker is required for Mosquitto")
     if shutil.which("node") is None or shutil.which("npm") is None:
         raise StackError("missing_command", "Node and npm are required for the pinned DSH fixture")
     run(["npm", "ci", "--prefix", str(NATIVE_TOOLS), "--ignore-scripts", "--no-audit", "--no-fund"], timeout=300)
     run(["cargo", "build", "-p", "whalerein-hub-dsh", "--example", "relay_host"], timeout=900)
-    if docker("info", timeout=30, check=False).returncode != 0:
-        raise StackError("docker_unavailable", "the Docker engine is not reachable")
-    if docker("image", "inspect", MOSQUITTO_IMAGE, check=False).returncode != 0:
-        sys.stderr.write(
-            f"building {MOSQUITTO_IMAGE} from {MOSQUITTO_DOCKERFILE.relative_to(ROOT)}...\n"
-        )
-        docker(
-            "build",
-            "-f",
-            str(MOSQUITTO_DOCKERFILE),
-            "-t",
-            MOSQUITTO_IMAGE,
-            ".",
-            timeout=1800,
-        )
-
 
 def healthy_state(directory: Path) -> dict | None:
     state = read_json(directory / "state.json")
@@ -1529,7 +1383,7 @@ def cmd_status(args: argparse.Namespace) -> int:
     else:
         print(f"ready: {status['ready']}")
         print(f"access: {status['access_url']}")
-        print(f"mqtt: {status['mqtt_url']}")
+        print(f"ws: {status['ws_url']}")
         print(f"host: {status['host_id']}")
         print(f"session: {status['session_id']} running={status['fixture']['running']}")
         print(f"state: {status['state_path']}")
@@ -1600,7 +1454,7 @@ def cmd_down(args: argparse.Namespace) -> int:
             "state_path": str(state_path),
         }
         remaining = []
-        for name in (MOSQUITTO_CONTAINER, LEGACY_POSTGRES_CONTAINER):
+        for name in (LEGACY_POSTGRES_CONTAINER,):
             info = container_info(name)
             if info is not None:
                 remaining.append(name)
@@ -1667,9 +1521,9 @@ def build_parser() -> argparse.ArgumentParser:
     )
     seed.set_defaults(handler=cmd_seed)
 
-    restart = subparsers.add_parser("restart", help="restart Access or the broker")
+    restart = subparsers.add_parser("restart", help="restart Access (transport is in-process)")
     add_state(restart)
-    restart.add_argument("target", choices=["access", "broker"])
+    restart.add_argument("target", choices=["access", "ws"])
     restart.set_defaults(handler=cmd_restart)
 
     down = subparsers.add_parser("down", help="stop the stack and verify cleanup")

@@ -410,7 +410,7 @@ def main() -> int:
         )
         control_checked = True
 
-        for target in ("access", "broker"):
+        for target in ("access", "ws"):
             restarted = stack("restart", target, timeout=180)
             recorder.add(
                 f"restart {target}",

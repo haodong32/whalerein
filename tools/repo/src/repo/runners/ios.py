@@ -153,15 +153,6 @@ def _write_contract(pristine, private, variables):
         plistlib.dump(plist, handle)
 
 
-def _broker_tag(source):
-    paths = sorted([*source.glob("deploy/docker/access*")])
-    digest = hashlib.sha256()
-    for path in paths:
-        if path.is_file():
-            digest.update(os.fsencode(path.relative_to(source)) + b"\0" + _digest(path).encode())
-    return f"whalerein-ios-broker:{digest.hexdigest()}"
-
-
 def _stack_root():
     # The Docker daemon must share the directory with the native macOS stack.
     # Keep the path short enough for the fixture's Unix-domain sockets.
@@ -186,14 +177,8 @@ def _start_stack(ctx, runner, source, revision):
         ),
     )
     ctx.record_resource("ios-stack", ownership)
-    broker = _broker_tag(source)
     contract = _json(
-        ctx.run(
-            runner,
-            [*prefix, "up", "--state", str(state_dir)],
-            source,
-            env={"WHALEREIN_IOS_BROKER_IMAGE": broker},
-        ),
+        ctx.run(runner, [*prefix, "up", "--state", str(state_dir)], source),
         "ios-stack-start-failed",
     )
     status = _json(
@@ -201,11 +186,7 @@ def _start_stack(ctx, runner, source, revision):
         "ios-stack-not-ready",
     )
     ctx.record_identity("ios-stack", contract["run_id"], status["run_id"])
-    broker_image = ctx.run(runner, ["docker", "image", "inspect", "-f", "{{.Id}}", broker], source)
-    if not broker_image.ok:
-        raise VerificationError("ios-broker-image-unavailable")
     runtime_artifacts = status["artifacts"]
-    ctx.record_identity("ios-broker", broker_image.stdout.strip(), runtime_artifacts["broker"])
     ctx.record_identity(
         "ios-access",
         _digest(source / ".data/ios-stack/bin/whalerein-access"),

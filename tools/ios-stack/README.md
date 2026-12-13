@@ -6,13 +6,10 @@ contract that an XCTest can read.
 
 ```
 iOS Simulator / XCTest
-  │  pair invitation, HTTP + MQTT over 127.0.0.1
+  │  pair invitation, HTTPS + WebSocket over 127.0.0.1
   ▼
 WhaleRein Access (Go, built from this worktree) ── node-local SQLite file
-  │  MQTT 5 + private $CONTROL
-  ▼
-Mosquitto 2.1.4 + repo broker plugin (Docker)
-  │
+  │  in-process /v1/ws transport
   ▼
 Rust relay Host → DSH App Server → pinned DSH with a local model fixture
 ```
@@ -23,9 +20,9 @@ Rust relay Host → DSH App Server → pinned DSH with a local model fixture
   CLI. The iOS app continues to use its Keychain-backed SecretStore.
 - Access uses an SQLite file in the run directory. A fresh `up` creates it,
   an idempotent `up` reuses it, and successful `down` removes the run directory.
-- Mosquitto runs the pinned `whalerein-mosquitto:local` image (Mosquitto 2.1.4
-  with the repository plugin and loop-tick patch). The image is built from
-  `deploy/docker/mosquitto.Dockerfile` if it is missing.
+- Access serves the WebSocket transport itself at `/v1/ws`, so the stack runs no
+  external broker and needs no Docker image for one. Docker is only consulted to
+  remove containers left by older runs.
 - The Rust Host runs the repository `relay_host` example and discovers the shipped
   App Server in a private DSH profile. The stack installs the pinned DSH tools,
   then uses the Host's local owner mailbox for fixture invitations and pairing
@@ -33,9 +30,8 @@ Rust relay Host → DSH App Server → pinned DSH with a local model fixture
 - Ports are chosen from free loopback ports at `up`; they are stable for the
   lifetime of the run and appear in the contract.
 
-The stack is macOS-only in practice because it runs native Node/Go processes and
-binds the broker callback to `host.docker.internal`. It does not provide TLS, a
-physical-device path, or a production deployment.
+The stack is macOS-only in practice because it runs native Node/Go processes.
+It does not provide TLS, a physical-device path, or a production deployment.
 
 ## Quick start
 
@@ -59,7 +55,7 @@ The tool uses only the Python standard library, so system `python3` works too.
 
 `validate.py` starts a fresh stack, pairs the repository CLI through the real
 Access, Rust Host and DSH App Server path. It exercises history reads,
-idle/steer/queue sends, approval resolution, interruption, Access/broker recovery
+idle/steer/queue sends, approval resolution, interruption, Access/transport recovery
 and verified teardown. It writes
 redacted evidence under `.local-docs/acceptance/add-ios-client/`:
 
@@ -97,8 +93,8 @@ All runtime state is under `.data/ios-stack/`, which is Git-ignored.
 | `current/state.json` | JSON contract, mode 0600 |
 | `current/contract.env` | Same values as shell variables, mode 0600 |
 | `current/invitation.txt` | Current invitation URI, mode 0600 |
-| `current/secrets/` | Access/admin/broker/callback/control tokens, mode 0600 |
-| `current/access.yaml`, `current/mosquitto.conf` | Generated per-run configuration |
+| `current/secrets/` | Access, Host, callback and control tokens, mode 0600 |
+| `current/access.yaml` | Generated per-run Access configuration, including the `ws` listener |
 | `current/logs` (`supervisor.log`, `access.log`, `dsh.log`, `plugin.log`) | Diagnostics, mode 0600; no secrets or payload contents |
 | `current/client.toml`, `current/client/` | Selected CLI config and private instance data |
 | `current/control.sock` | Supervisor control socket for the host CLI |
@@ -110,7 +106,7 @@ All runtime state is under `.data/ios-stack/`, which is Git-ignored.
 |---|---|
 | `schema` | `whalerein/ios-stack/v1` |
 | `ready` | Stack reached readiness when the contract was written |
-| `access_url`, `mqtt_url` | Loopback endpoints |
+| `access_url`, `ws_url` | Loopback HTTPS and WebSocket endpoints |
 | `invitation_uri` | Current pairing invitation (one-time token) |
 | `invitation_expires_at_unix_ms` | Invitation expiry |
 | `host_id`, `session_id` | Fixture Host and pre-existing session |
@@ -122,7 +118,7 @@ All runtime state is under `.data/ios-stack/`, which is Git-ignored.
 | `teardown_marker` | Run identity; also available as `current/run.marker` |
 | `cleanup_command` | Absolute `down` command |
 | `cli.data_dir`, `cli.secret_backend` | Ready CLI profile |
-| `containers`, `ports` | Exact owned container names and allocated ports |
+| `containers`, `ports` | Owned containers (normally none) and allocated ports |
 | `known_limitations` | Machine-readable limitation list |
 
 `contract.env` exports:
@@ -130,7 +126,7 @@ All runtime state is under `.data/ios-stack/`, which is Git-ignored.
 ```
 WHALEREIN_IOS_STACK_STATE
 WHALEREIN_IOS_STACK_ACCESS_URL
-WHALEREIN_IOS_STACK_MQTT_URL
+WHALEREIN_IOS_STACK_WS_URL
 WHALEREIN_IOS_STACK_INVITATION_URI
 WHALEREIN_IOS_STACK_CONTROL_URL
 WHALEREIN_IOS_STACK_CONTROL_TOKEN
@@ -148,11 +144,11 @@ files are mode 0600; keep the directory user-owned.
 
 | Command | Behavior |
 |---|---|
-| `up [--fresh] [--env] [--timeout S]` | Build Access, ensure images, start broker/Access/fixture, seed history, mint an invitation, write the contract. Prints JSON by default or the shell env contract with `--env`. Bounded waits; a failure prints a code and cleans up containers/processes it started. |
+| `up [--fresh] [--env] [--timeout S]` | Build Access, start Access/fixture, seed history, mint an invitation, write the contract. Prints JSON by default or the shell env contract with `--env`. Bounded waits; a failure prints a code and cleans up containers/processes it started. |
 | `status [--json]` | Supervisor process/container/fixture readiness. Exit 1 when not ready. Never prints the invitation or tokens. |
 | `invitation [--json] [--refresh]` | Print the current invitation, or mint a fresh one that the Host is online for. |
 | `seed-event KIND` | Drive the native DSH fixture: `output` appends a committed message, `stream` emits preview `x`, holds `WHALEREIN_IOS_STACK_PREVIEW_PAUSE_MS` (default 600 ms), then commits `xy`, `preview` emits the preview `x` only, `final` commits `xy`, `approval` creates a pending approval and marks the session running, `running`/`idle` change runtime state. |
-| `restart access\|broker` | Recovery check: restart that component and wait for readiness. |
+| `restart access\|ws` | Recovery check: restart Access and wait for readiness. `ws` is an alias because the transport runs inside Access. |
 | `down` | Send supervisor shutdown, bound-wait, remove only labelled containers, verify no owned processes/containers remain, then remove `current/`. Exit 1 and keep evidence if verification fails. |
 
 All commands accept `--state <state.json|run-dir>` after the subcommand. The
@@ -214,7 +210,7 @@ The contract is a host-side file, so use it in two places:
 
 ```
 WHALEREIN_IOS_STACK_ACCESS_URL=http://127.0.0.1:<access-port>
-WHALEREIN_IOS_STACK_MQTT_URL=mqtt://127.0.0.1:<mqtt-port>
+WHALEREIN_IOS_STACK_WS_URL=ws://127.0.0.1:<ws-port>/v1/ws
 WHALEREIN_IOS_STACK_INVITATION_URI=<fresh invitation>
 WHALEREIN_IOS_STACK_HOST_ID=<host-id>
 WHALEREIN_IOS_STACK_SESSION_ID=<session-id>
@@ -296,16 +292,15 @@ func seedEvent(_ kind: String) async throws {
 }
 ```
 
-`GET /v1/status`, `GET /v1/invitation[?refresh=1]`, `POST /v1/seed-event`,
-`POST /v1/restart` and `POST /v1/broker` use the same bearer token. `down` is
-intentionally not exposed over HTTP. The control API is bound to `127.0.0.1`
-only and is meant for the disposable test stack.
+`GET /v1/status`, `GET /v1/invitation[?refresh=1]`, `POST /v1/seed-event` and
+`POST /v1/restart` use the same bearer token. `down` is intentionally not
+exposed over HTTP. The control API is bound to `127.0.0.1` only and is meant for
+the disposable test stack.
 
-`POST /v1/broker` takes `{"action":"stop"}` or `{"action":"start"}`. Unlike
-`POST /v1/restart {"target":"broker"}`, which stops and restarts in one blocking
-call, `stop` leaves Mosquitto down so a test can observe the MQTT failure while
-HTTPS remains reachable, inspect redacted diagnostics, and then restore the
-broker explicitly.
+`POST /v1/restart` takes `{"target":"access"}` or `{"target":"ws"}`; both
+restart Access, because the WebSocket transport lives in the Access process.
+Transport-loss tests therefore stop or kill Access itself and observe the
+App's reconnect/terminal behaviour rather than an external broker outage.
 
 For a stream timing test, call `seed-event stream` from the test process, then
 observe preview and final events through the App/Core. For approvals, call
@@ -314,8 +309,8 @@ digest/version the Host returns.
 
 ### ATS and entitlements
 
-Access and the control API are plain HTTP on loopback; MQTT is plain TCP on
-loopback. ATS only governs `URLSession` HTTP loads. Add a local exception to the
+Access serves plain HTTP and the plain `ws` transport on loopback. ATS only
+governs `URLSession` HTTP loads. Add a local exception to the
 App/Test host Info.plist:
 
 ```xml
@@ -329,7 +324,7 @@ App/Test host Info.plist:
 Do not add `NSAllowsArbitraryLoads` for this stack. No iOS network entitlement
 is required for outbound connections. Loopback does not need
 `NSLocalNetworkUsageDescription` or Bonjour; those apply to local-network
-discovery, not `127.0.0.1`. If the App uses a custom socket for MQTT, ATS does
+discovery, not `127.0.0.1`. If the App uses a custom socket for the transport, ATS does
 not apply, but the plaintext limitation still does.
 
 ### Isolation and cleanup
@@ -340,7 +335,7 @@ not apply, but the plaintext limitation still does.
 - Tests that share the one fixture session must run serially, or they must
   expect each other's messages in history. The stack does not create a session
   per test.
-- Restart tests use `restart access` / `restart broker`; pairing credentials
+- Restart tests use `restart access` / `restart ws`; pairing credentials
   survive in Access SQLite and the Host state directory.
 - Cleanup is verified: `down` exits nonzero and keeps `current/` if a container
   or owned process remains. It never removes unrelated Docker containers or
@@ -353,10 +348,6 @@ not apply, but the plaintext limitation still does.
 - Secrets are generated per run, stored under `current/secrets/` with mode 0600,
   and passed to child processes through their environment (not argv/logs).
 - `state.json`, `contract.env`, and `invitation.txt` are 0600.
-- The Mosquitto container receives the Access/broker credentials through its
-  entrypoint environment, matching the repository Compose stack. They are
-  visible through `docker inspect` for that disposable container; `down`
-  removes it.
 - Logs contain readiness events and error codes, never invitation tokens,
   device tokens, message text, or control tokens.
 - The loopback control endpoint uses a bearer token and must not be exposed
@@ -364,11 +355,10 @@ not apply, but the plaintext limitation still does.
 
 ## Known limitations
 
-- Plain HTTP and plain MQTT on loopback only. There is no self-signed TLS option
-  in this tool; production TLS behavior remains a separate release concern.
-- Requires a reachable Docker engine with host-gateway/file-sharing support. The
-  broker image is the pinned Mosquitto 2.1.4 + plugin build; a host Homebrew
-  Mosquitto is not used.
+- Plain HTTP and plain WebSocket on loopback only. There is no self-signed TLS
+  option in this tool; production TLS behavior remains a separate release concern.
+- Docker is not required. A reachable Docker engine is only used to clean up
+  labelled containers left by older runs.
 - Access is built from the current worktree, including uncommitted changes. The
   tool does not build the repo CLI; build `whalerein-cli` separately.
 - DSH runs a disposable profile with a deterministic local model and fixture
@@ -386,11 +376,9 @@ not apply, but the plaintext limitation still does.
 - `status --json` reports process/container/fixture health and no secrets.
 - `current/supervisor.log` has bounded readiness and cleanup events;
   `access.log`, `plugin.log`, and `dsh.log` have component diagnostics.
-- `up` failure codes include `docker_unavailable`,
-  `broker_failed`, `access_failed`, `host_failed`, `invitation_failed`, and
-  `timeout`. The stack cleans up what it started before returning.
+- `up` failure codes include `access_failed`, `host_failed`,
+  `invitation_failed`, and `timeout`. The stack cleans up what it started
+  before returning.
 - If a run is interrupted, `down` uses the recorded state and command markers;
   if the state directory is gone, it still removes only containers carrying the
-  `com.whalerein.ios-stack=1` label.
-- Docker mount errors usually mean the Docker engine cannot see the repository
-  path. Keep the repository under a shared path such as `/Users`.
+  `com.whalerein.ios-stack=1` label when Docker is available.

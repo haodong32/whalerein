@@ -10,11 +10,19 @@ import time
 
 from repo.benchmark.model import NETWORK_PROBE_COUNT, shaped_links
 
-BROKER_ADDRESS = "127.0.0.1"
-HOST_BROKER_ADDRESS = "127.0.0.2"
+REFERENCE_ADDRESS = "127.0.0.1"
+HOST_ADDRESS = "127.0.0.2"
 CLIENT_ADDRESS = "127.0.0.3"
-BROKER_PORT = 1883
-LINK_ADDRESS = {"host": HOST_BROKER_ADDRESS, "client": CLIENT_ADDRESS}
+# Access serves the WebSocket transport on the host link. The device shares that
+# listener, so device WebSocket traffic is host-shaped; see the benchmark README.
+WS_PORT = 18082
+HTTP_PORT = 18080
+LINK_ADDRESS = {"host": HOST_ADDRESS, "client": CLIENT_ADDRESS}
+PROBE_PORTS = {
+    "reference": (REFERENCE_ADDRESS, HTTP_PORT),
+    "host": (HOST_ADDRESS, WS_PORT),
+    "client": (CLIENT_ADDRESS, HTTP_PORT),
+}
 NETEM_HANDLE = "20:"
 
 
@@ -132,7 +140,7 @@ def disconnect_watch():
         "state",
         "established",
         "dst",
-        f"{CLIENT_ADDRESS}:{BROKER_PORT}",
+        f"{HOST_ADDRESS}:{WS_PORT}",
     ]
     if not subprocess.check_output(["ss", *selector], timeout=5).strip():
         raise RuntimeError("recovery requires an established Watch connection")
@@ -153,12 +161,11 @@ def counters():
 
 def probe():
     """Measure public-facing TCP round trips separately from the reference."""
-    listeners = {"reference": BROKER_ADDRESS, **LINK_ADDRESS}
-    result = {key + "_ms": [] for key in listeners}
+    result = {key + "_ms": [] for key in PROBE_PORTS}
     for _ in range(NETWORK_PROBE_COUNT):
-        for key, address in listeners.items():
+        for key, (address, port) in PROBE_PORTS.items():
             started = time.monotonic_ns()
-            with socket.create_connection((address, BROKER_PORT), timeout=5):
+            with socket.create_connection((address, port), timeout=5):
                 result[key + "_ms"].append(
                     round((time.monotonic_ns() - started) / 1_000_000, 3)
                 )

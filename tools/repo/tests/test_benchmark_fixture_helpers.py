@@ -505,12 +505,12 @@ def test_coverage_lists_observed_mandatory_boundaries(manifest):
 def test_parse_ss_extracts_rtt_retransmits_and_queue():
     """latency/AC-11.normal: real socket readings carry role and generation."""
     text = (
-        "ESTAB 0 0 127.0.0.2:1883 127.0.0.1:45678\n"
+        "ESTAB 0 0 127.0.0.2:18082 127.0.0.2:45678\n"
         "\t cubic wscale:7,7 rtt:30.5/1.2 retrans:0/2 bytes_acked:123\n"
-        "ESTAB 0 128 127.0.0.3:45679 127.0.0.1:1883\n"
+        "ESTAB 0 128 127.0.0.3:45679 127.0.0.2:18082\n"
         "\t cubic rtt:1.5/0.2 bytes_acked:9\n"
     )
-    sockets = sampler.mqtt_sockets(sampler.parse_ss(text))
+    sockets = sampler.ws_sockets(sampler.parse_ss(text))
     assert len(sockets) == 2
     assert sockets[0]["rtt_us"] == 30500
     assert sockets[0]["retransmits"] == 2
@@ -519,8 +519,18 @@ def test_parse_ss_extracts_rtt_retransmits_and_queue():
         sampler.socket_role(sockets[0], host_address="127.0.0.2", client_address="127.0.0.3")
         == "host"
     )
+    # The device shares the host WebSocket listener, so both transport sockets
+    # classify as host; HTTP client sockets still classify by their address.
     assert (
         sampler.socket_role(sockets[1], host_address="127.0.0.2", client_address="127.0.0.3")
+        == "host"
+    )
+    assert (
+        sampler.socket_role(
+            {"local": "127.0.0.3:45680", "peer": "127.0.0.1:18080"},
+            host_address="127.0.0.2",
+            client_address="127.0.0.3",
+        )
         == "client"
     )
 
