@@ -35,7 +35,10 @@ consumer is disconnected rather than buffering without bound.
 ## Presence, metering and revocation
 
 The connection registry is the single presence source: the first connection of
-a principal marks it online and the last disconnect marks it offline. Metering
+a principal marks it online and the last disconnect marks it offline. Presence
+bodies are one content-free byte (0 offline, 1 online); any other body is
+outside the contract and is ignored without parsing, so a peer can never drive
+Host state by publishing to a presence channel. Metering
 reads per-direction byte counters from the same connections. Revocation pulls a
 monotonic log, commits the local fence, kicks matching connections and only
 then records the receipt; a node whose cursor is not provably fresh refuses new

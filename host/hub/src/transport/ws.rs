@@ -28,9 +28,6 @@ use crate::observe::logging::{self, LogFields};
 
 use super::router::HostRouter;
 
-mod client_leases;
-use client_leases::{ClientLeases, LeaseRegistration};
-
 /// The only accepted envelope version.
 const FRAME_VERSION: u8 = 1;
 /// The subprotocol every client must request.
@@ -72,6 +69,16 @@ const DELIVERY_CAPACITY: usize = 4096;
 /// Hard bound on unacknowledged outbound payload bytes. Exceeding it resets
 /// the connection instead of growing memory without limit.
 const MAX_PENDING_BYTES: usize = 8 * 1024 * 1024;
+
+/// Presence bodies are one content-free byte: 0 offline, 1 online. Anything
+/// else is outside the contract and is ignored, never parsed.
+fn presence_transition(body: &[u8]) -> Option<bool> {
+    match body {
+        [0] => Some(false),
+        [1] => Some(true),
+        _ => None,
+    }
+}
 
 /// Bounded, time-windowed inbound delivery de-duplication.
 #[derive(Default)]
@@ -524,7 +531,6 @@ pub async fn run(
         });
         let connection_generation = super::router::next_receive_generation();
         let mut ready = false;
-        let mut client_leases = ClientLeases::default();
         let mut presence = tokio::time::interval(Duration::from_millis(1500));
         let mut last_presence: Option<tokio::time::Instant> = None;
         let mut last_counts = (0, 0);
@@ -659,9 +665,15 @@ pub async fn run(
                                     }
                                     if frame.channel == channels.presence {
                                         // Presence bodies are content-free online
-                                        // transitions; a JSON stale-request notice is
-                                        // applied to the lease set when present.
-                                        client_leases.expire(&frame.body);
+                                        // transitions. Any other body is outside the
+                                        // contract and is ignored without parsing it.
+                                        if presence_transition(&frame.body).is_none() {
+                                            logging::warn(
+                                                LogFields::new("transport", "presence_body_invalid")
+                                                    .with_error_code("transport_presence_body_invalid"),
+                                                "ignored a presence body outside the contract",
+                                            );
+                                        }
                                         continue;
                                     }
                                     if frame.channel != channels.request && frame.channel != channels.self_status_request {
@@ -690,14 +702,8 @@ pub async fn run(
                                     };
                                     let permits = Arc::clone(&permits);
                                     let deadline = frame.deadline_unix_ms;
-                                    let lease = match client_leases.track(&request) {
-                                        LeaseRegistration::Tracked(active) => Some(active),
-                                        LeaseRegistration::InFlight => continue,
-                                        LeaseRegistration::Untracked => None,
-                                    };
                                     requests.spawn(async move {
-                                        let changed = lease.as_ref().map(|active| active.subscribe());
-                                        let Some(Some(result)) = run_with_permit(permits, router.handle_with_client_lease(request, changed)).await else { return };
+                                        let Some(Some(result)) = run_with_permit(permits, router.handle(request)).await else { return };
                                         let _ = deadline;
                                         // The loop owns message ids and retries, so a
                                         // handler only hands over the channel and body.
@@ -1048,5 +1054,16 @@ mod tests {
         }
         assert!(bytes <= MAX_PENDING_BYTES);
         assert_eq!(pending.len(), 8);
+    }
+
+    #[test]
+    fn presence_accepts_only_the_one_byte_transition() {
+        assert_eq!(presence_transition(&[1]), Some(true));
+        assert_eq!(presence_transition(&[0]), Some(false));
+        // A crafted JSON body (the retired stale-request notice) and any other
+        // shape are outside the contract and are ignored, never parsed.
+        assert_eq!(presence_transition(br#"{"event":"request_stale"}"#), None);
+        assert_eq!(presence_transition(&[1, 0]), None);
+        assert_eq!(presence_transition(&[]), None);
     }
 }
