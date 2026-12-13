@@ -2,7 +2,9 @@ package ws
 
 import (
 	"context"
+	"errors"
 	"strconv"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -22,6 +24,21 @@ const (
 	retryInterval = 500 * time.Millisecond
 	// maxPending bounds unacknowledged reliable messages.
 	maxPending = 1024
+	// writeTimeout bounds one socket write. A peer that stops reading must not
+	// wedge the writer, its kick or its per-IP slot.
+	writeTimeout = 10 * time.Second
+	// closeTimeout bounds the best-effort CLOSE exchange during teardown.
+	closeTimeout = time.Second
+	// maxQueuedBytes bounds the outbound queue by bytes, not only by frames, so
+	// a full queue cannot pin gigabytes of 1 MiB frames.
+	maxQueuedBytes = 8 << 20
+	// maxPendingBytes bounds unacknowledged reliable payloads per connection.
+	maxPendingBytes = 8 << 20
+	// maxDedupeEntries bounds the inbound message-id window.
+	maxDedupeEntries = 65536
+	// authCacheTTL bounds how long one channel decision is reused. Revocation
+	// invalidates the cache directly instead of waiting for it to expire.
+	authCacheTTL = 5 * time.Second
 )
 
 // pendingMessage is one reliable delivery awaiting its ACK.
@@ -58,19 +75,69 @@ type Conn struct {
 
 	lastPong atomic.Int64
 	remote   string
+
+	permitExpiry atomic.Int64
+
+	ctx       context.Context
+	cancel    context.CancelFunc
+	queued    atomic.Int64
+	pendBytes atomic.Int64
+
+	authMu    sync.Mutex
+	authCache map[string]time.Time
+
+	dedupeOrder []uint64
 }
 
-func newConn(server *Server, principal Principal, socket *websocket.Conn, remote string, id uint64, epoch string) *Conn {
+func newConn(server *Server, principal Principal, socket *websocket.Conn, remote string, id uint64, epoch string, expiry time.Time) *Conn {
+	ctx, cancel := context.WithCancel(context.Background())
 	conn := &Conn{
 		server: server, principal: principal, socket: socket, remote: remote, id: id, epoch: epoch,
 		send: make(chan Frame, sendQueue), closed: make(chan struct{}),
 		pending: map[uint64]*pendingMessage{}, dedupe: map[uint64]time.Time{},
+		authCache: map[string]time.Time{}, ctx: ctx, cancel: cancel,
 	}
 	conn.lastPong.Store(time.Now().UnixNano())
+	if !expiry.IsZero() {
+		conn.permitExpiry.Store(expiry.UnixMilli())
+	}
 	return conn
 }
 
-func (c *Conn) context() context.Context { return context.Background() }
+func (c *Conn) context() context.Context { return c.ctx }
+
+// expired reports whether the permit bound to this connection has passed.
+func (c *Conn) expired() bool {
+	expiry := c.permitExpiry.Load()
+	return expiry > 0 && time.Now().UnixMilli() >= expiry
+}
+
+// invalidateAuth drops every cached channel decision. Revocation calls it so a
+// stale allow cannot outlive the durable fence.
+func (c *Conn) invalidateAuth() {
+	c.authMu.Lock()
+	c.authCache = map[string]time.Time{}
+	c.authMu.Unlock()
+}
+
+// authorized runs the durable channel check, reusing a recent decision. The
+// cache is short-lived and revocation invalidates it explicitly.
+func (c *Conn) authorized(channel string) error {
+	c.authMu.Lock()
+	expiry, ok := c.authCache[channel]
+	c.authMu.Unlock()
+	if ok && time.Now().Before(expiry) {
+		return nil
+	}
+	err := c.server.authorize(c.context(), c.principal, channel)
+	if err != nil {
+		return err
+	}
+	c.authMu.Lock()
+	c.authCache[channel] = time.Now().Add(authCacheTTL)
+	c.authMu.Unlock()
+	return nil
+}
 
 // run owns the connection until it closes. The caller has already completed
 // the handshake and registered the principal.
@@ -81,6 +148,7 @@ func (c *Conn) run() {
 	go c.writeLoop()
 	c.readLoop()
 	c.closeWith(websocket.CloseNormalClosure, "closed")
+	c.cancel()
 	c.server.registry.remove(c)
 	c.server.registry.publishPresence(c.principal, false)
 	c.server.releaseIP(c.remote)
@@ -107,9 +175,17 @@ func (c *Conn) readLoop() {
 
 // handle processes one frame and reports whether the connection stays open.
 func (c *Conn) handle(frame Frame) bool {
+	if c.expired() {
+		c.closeWith(ClosePermitExpired, "permit expired")
+		return false
+	}
 	switch frame.Type {
 	case TypeSubscribe:
-		if err := c.server.authorize(c.context(), c.principal, frame.Channel); err != nil {
+		if err := c.authorized(frame.Channel); err != nil {
+			if errors.Is(err, ErrUnavailable) {
+				c.closeWith(websocket.CloseInternalServerErr, "authority is unavailable")
+				return false
+			}
 			c.ack(frame, statusForbidden)
 			return true
 		}
@@ -122,11 +198,22 @@ func (c *Conn) handle(frame Frame) bool {
 		c.server.registry.unsubscribe(c, frame.Channel)
 		c.ack(frame, statusOK)
 	case TypePublish:
-		if err := c.server.authorize(c.context(), c.principal, frame.Channel); err != nil {
-			// A publish to a foreign channel is a protocol violation, not a
-			// silently dropped message.
-			c.closeWith(CloseRevoked, "channel is not authorized")
-			return false
+		// Presence is server-published only. A client that publishes there
+		// could forge liveness for another principal, so the request is refused
+		// without fan-out and without closing the connection.
+		if strings.HasPrefix(frame.Channel, "presence/") {
+			c.ack(frame, statusForbidden)
+			return true
+		}
+		if err := c.authorized(frame.Channel); err != nil {
+			if errors.Is(err, ErrUnavailable) {
+				c.closeWith(websocket.CloseInternalServerErr, "authority is unavailable")
+				return false
+			}
+			// A publish to a foreign channel is a policy violation, not a
+			// revocation: refuse it and keep the connection usable.
+			c.ack(frame, statusForbidden)
+			return true
 		}
 		if frame.MessageID != 0 && c.seenInbound(frame.MessageID) {
 			c.sendAck(frame)
@@ -151,14 +238,20 @@ func (c *Conn) handle(frame Frame) bool {
 			return false
 		}
 		refreshed, err := c.server.authenticator.AuthenticateDeviceToken(c.context(), string(frame.Body))
-		if err != nil {
-			c.closeWith(ClosePermitExpired, "permit refresh failed")
+		if err != nil || refreshed.ExpiresAt.IsZero() || !refreshed.ExpiresAt.After(time.Now()) {
+			c.closeWith(CloseReauthFailed, "permit refresh failed")
 			return false
 		}
 		if refreshed.DeviceID != c.principal.DeviceID || refreshed.SessionID != c.principal.SessionID {
 			c.closeWith(CloseReauthFailed, "permit belongs to another session")
 			return false
 		}
+		if c.server.Blocked(c.principal) {
+			c.closeWith(ClosePolicyViolation, "principal is blocked")
+			return false
+		}
+		c.permitExpiry.Store(refreshed.ExpiresAt.UnixMilli())
+		c.invalidateAuth()
 		c.lastPong.Store(time.Now().UnixNano())
 	case TypeClose:
 		return false
@@ -197,6 +290,7 @@ func (c *Conn) writeLoop() {
 		case <-c.closed:
 			return
 		case frame := <-c.send:
+			c.releaseQueued(frame)
 			if !c.writeFrame(frame) {
 				return
 			}
@@ -221,12 +315,14 @@ func (c *Conn) writeFrame(frame Frame) bool {
 	}
 	c.writeMu.Lock()
 	defer c.writeMu.Unlock()
+	_ = c.socket.SetWriteDeadline(time.Now().Add(writeTimeout))
 	err = c.socket.WriteMessage(websocket.BinaryMessage, raw)
 	if err == nil {
 		c.bytesOut.Add(uint64(len(raw)))
 	}
 	if err != nil {
-		c.closeWith(websocket.CloseAbnormalClosure, "write failed")
+		// Tear down without taking writeMu again: this goroutine holds it.
+		c.fail()
 		return false
 	}
 	return true
@@ -241,11 +337,12 @@ func (c *Conn) deliver(channel string, body []byte, correlation string, reliable
 		frame.Flags = flagReliable
 		frame.Deadline = deadline.UnixMilli()
 		c.pendingMu.Lock()
-		if len(c.pending) >= maxPending {
+		if len(c.pending) >= maxPending || c.pendBytes.Load()+int64(len(body)) > maxPendingBytes {
 			c.pendingMu.Unlock()
 			c.closeWith(CloseSlowConsumer, "too many unacknowledged messages")
 			return
 		}
+		c.pendBytes.Add(int64(len(body)))
 		c.pending[frame.MessageID] = &pendingMessage{frame: frame, nextTry: time.Now(), body: body}
 		c.pendingMu.Unlock()
 	}
@@ -255,19 +352,36 @@ func (c *Conn) deliver(channel string, body []byte, correlation string, reliable
 }
 
 func (c *Conn) enqueue(frame Frame) bool {
+	size := int64(len(frame.Channel) + len(frame.Correlation) + len(frame.Body) + frameHeaderSize)
+	if c.queued.Add(size) > maxQueuedBytes {
+		c.queued.Add(-size)
+		return false
+	}
 	select {
 	case c.send <- frame:
 		return true
 	case <-c.closed:
+		c.queued.Add(-size)
 		return false
 	default:
+		c.queued.Add(-size)
 		return false
 	}
 }
 
+// frameSize accounting is released by the writer once the frame is written.
+func (c *Conn) releaseQueued(frame Frame) {
+	c.queued.Add(-int64(len(frame.Channel) + len(frame.Correlation) + len(frame.Body) + frameHeaderSize))
+}
+
+const frameHeaderSize = 2 + 2 + 8 + 8 + 8 + 4 + 2 + 2 + 4
+
 func (c *Conn) acknowledge(messageID uint64) {
 	c.pendingMu.Lock()
-	delete(c.pending, messageID)
+	if pending, ok := c.pending[messageID]; ok {
+		c.pendBytes.Add(-int64(len(pending.body)))
+		delete(c.pending, messageID)
+	}
 	c.pendingMu.Unlock()
 }
 
@@ -288,7 +402,10 @@ func (c *Conn) retryPending() {
 		resend = append(resend, pending.frame)
 	}
 	for _, id := range expired {
-		delete(c.pending, id)
+		if pending, ok := c.pending[id]; ok {
+			c.pendBytes.Add(-int64(len(pending.body)))
+			delete(c.pending, id)
+		}
 	}
 	c.pendingMu.Unlock()
 	for _, frame := range resend {
@@ -301,26 +418,57 @@ func (c *Conn) seenInbound(messageID uint64) bool {
 	c.dedupeMu.Lock()
 	defer c.dedupeMu.Unlock()
 	now := time.Now()
-	for id, at := range c.dedupe {
-		if now.Sub(at) > dedupeTTL {
-			delete(c.dedupe, id)
-		}
-	}
 	if _, exists := c.dedupe[messageID]; exists {
 		return true
 	}
+	// Evict expired entries from the front of the insertion ring and enforce a
+	// hard capacity, so a client sending unique ids cannot grow the map for ten
+	// minutes or force a full scan per frame.
+	for len(c.dedupeOrder) > 0 {
+		oldest := c.dedupeOrder[0]
+		at, ok := c.dedupe[oldest]
+		if ok && now.Sub(at) <= dedupeTTL && len(c.dedupe) < maxDedupeEntries {
+			break
+		}
+		c.dedupeOrder = c.dedupeOrder[1:]
+		delete(c.dedupe, oldest)
+	}
 	c.dedupe[messageID] = now
+	c.dedupeOrder = append(c.dedupeOrder, messageID)
 	return false
 }
 
-// closeWith closes the connection once with the given code after sending a
+// closeWith closes the connection once with the given code after a best-effort
 // CLOSE frame so the peer can distinguish a revocation from a network drop.
+// The canceled context and the closed channel are published first, so a stuck
+// data write can never keep the registry entry or the per-IP slot alive.
 func (c *Conn) closeWith(code int, reason string) {
 	c.close.Do(func() {
-		_ = c.writeFrame(Frame{Type: TypeClose, ErrorCode: uint32(code), Body: []byte(reason)})
-		_ = c.socket.WriteControl(websocket.CloseMessage,
-			websocket.FormatCloseMessage(code, reason), time.Now().Add(time.Second))
 		close(c.closed)
+		c.cancel()
+		// A data write may still hold writeMu behind a dead peer. The write
+		// deadline bounds it; TryLock avoids waiting for it here.
+		if c.writeMu.TryLock() {
+			_ = c.socket.SetWriteDeadline(time.Now().Add(closeTimeout))
+			raw, err := Encode(Frame{Type: TypeClose, ErrorCode: uint32(code), Body: []byte(reason)})
+			if err == nil {
+				_ = c.socket.WriteMessage(websocket.BinaryMessage, raw)
+			}
+			c.writeMu.Unlock()
+		}
+		_ = c.socket.WriteControl(websocket.CloseMessage,
+			websocket.FormatCloseMessage(code, reason), time.Now().Add(closeTimeout))
+	})
+}
+
+// fail tears down after a write error without re-entering writeMu.
+func (c *Conn) fail() {
+	c.close.Do(func() {
+		close(c.closed)
+		c.cancel()
+		_ = c.socket.WriteControl(websocket.CloseMessage,
+			websocket.FormatCloseMessage(websocket.CloseAbnormalClosure, "write failed"),
+			time.Now().Add(closeTimeout))
 	})
 }
 

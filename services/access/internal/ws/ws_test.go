@@ -241,15 +241,16 @@ func TestReauthRequiresTheSameSession(t *testing.T) {
 // --- fixtures ---------------------------------------------------------------
 
 type authFixture struct {
-	devices map[string]DeviceIdentity
-	grants  map[string]bool
+	devices      map[string]DeviceIdentity
+	grants       map[string]bool
+	authorizeErr error
 }
 
 func newAuthFixture() *authFixture {
 	return &authFixture{
 		devices: map[string]DeviceIdentity{
-			"device-token":        {DeviceID: "d", SessionID: "s"},
-			"other-session-token": {DeviceID: "d", SessionID: "other"},
+			"device-token":        {DeviceID: "d", SessionID: "s", ExpiresAt: time.Now().Add(time.Minute)},
+			"other-session-token": {DeviceID: "d", SessionID: "other", ExpiresAt: time.Now().Add(time.Minute)},
 		},
 		grants: map[string]bool{"s/h": true},
 	}
@@ -264,6 +265,9 @@ func (f *authFixture) AuthenticateDeviceToken(_ context.Context, token string) (
 }
 
 func (f *authFixture) AuthorizeHost(_ context.Context, identity DeviceIdentity, hostID string) error {
+	if f.authorizeErr != nil {
+		return f.authorizeErr
+	}
 	if f.grants[identity.SessionID+"/"+hostID] {
 		return nil
 	}

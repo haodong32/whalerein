@@ -37,10 +37,13 @@ const MaxFrameSize = 1 << 20
 
 // Close codes in the application range.
 const (
-	ClosePermitExpired = 4401
-	CloseReauthFailed  = 4402
-	CloseRevoked       = 4403
-	CloseSlowConsumer  = 4408
+	// ClosePolicyViolation reports a request the principal may not make. It is
+	// not a revocation: the client may stay connected and correct the request.
+	ClosePolicyViolation = 4400
+	ClosePermitExpired   = 4401
+	CloseReauthFailed    = 4402
+	CloseRevoked         = 4403
+	CloseSlowConsumer    = 4408
 )
 
 // Stable frame errors.
