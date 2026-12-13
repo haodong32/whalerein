@@ -792,6 +792,34 @@ impl AccountClient {
         decode_scoped(self.check_active(response, &credential).await?).await
     }
 
+    /// Fetch the Central-signed scoped authority for one managed Host.
+    ///
+    /// Cloud derives the workspace, Device and App session from the presented
+    /// credential and signs the authority for that exact scope; the returned
+    /// bytes are the serialized `ScopedAuthority` the Host verifies.
+    pub(crate) async fn authority_for_host(
+        &self,
+        host_id: &str,
+        device_id: &str,
+    ) -> CoreResult<Vec<u8>> {
+        #[derive(Serialize)]
+        #[serde(rename_all = "camelCase")]
+        struct Request<'a> {
+            device_id: &'a str,
+        }
+        #[derive(Deserialize)]
+        #[serde(rename_all = "camelCase")]
+        struct Reply {
+            authority: String,
+        }
+        let reply: Reply = self
+            .post_scoped(&["hosts", host_id, "authority"], &Request { device_id })
+            .await?;
+        URL_SAFE_NO_PAD
+            .decode(reply.authority)
+            .map_err(|_| CoreError::ProtocolIncompatible)
+    }
+
     pub async fn login(
         &self,
         present: impl FnOnce(AccountLoginPrompt),

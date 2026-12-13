@@ -173,6 +173,68 @@ impl Core {
         }
     }
 
+    /// The instant at which a relayed authority must be refreshed: half of its
+    /// signed lifetime after issuance.
+    pub(super) fn authority_renewal_instant(
+        issued_at_unix_ms: i64,
+        expires_at_unix_ms: i64,
+    ) -> i64 {
+        let lifetime = expires_at_unix_ms.saturating_sub(issued_at_unix_ms);
+        issued_at_unix_ms.saturating_add(lifetime / 2)
+    }
+
+    /// Fetch the Cloud-signed scoped authority for this Host, relay it through
+    /// Access and cache it until its renewal instant.
+    ///
+    /// Only managed Cloud sessions carry one; standalone device tokens keep
+    /// working without an authority because the Host does not gate them.
+    pub(super) async fn deliver_authority(&self, host_id: &str) -> CoreResult<()> {
+        let Some(session_id) = self.cloud_session_id()? else {
+            return Ok(());
+        };
+        let key = format!("{session_id}|{host_id}");
+        let now = crate::util::now_unix_ms();
+        if let Some(renew_after) = self
+            .authority_deliveries
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .get(&key)
+            .copied()
+        {
+            if now < renew_after {
+                return Ok(());
+            }
+        }
+        let config = self.require_config()?;
+        let account = self.account_client(false).await?;
+        let raw = account
+            .authority_for_host(host_id, &config.device_id)
+            .await?;
+        let authority =
+            <whalerein_proto::ScopedAuthority as prost::Message>::decode(raw.as_slice())
+                .map_err(|_| CoreError::ProtocolIncompatible)?;
+        if authority.expires_at_unix_ms <= now
+            || authority.session_id != session_id
+            || authority.host_id != host_id
+            || authority.device_id != config.device_id
+        {
+            return Err(CoreError::AuthenticationRequired);
+        }
+        let access = self.access_client().await?;
+        access.relay_authority(host_id, &raw).await?;
+        self.diagnostics
+            .record_stage("core", "authority", "staged", "none");
+        let renew_after = Self::authority_renewal_instant(
+            authority.issued_at_unix_ms,
+            authority.expires_at_unix_ms,
+        );
+        self.authority_deliveries
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .insert(key, renew_after);
+        Ok(())
+    }
+
     pub(crate) async fn ensure_channel(
         &self,
         host_id: &str,
@@ -233,6 +295,10 @@ impl Core {
             )
             .await;
         }
+        // A managed session needs its Cloud-issued scoped authority staged on
+        // the Host before the session proof and before any command can route.
+        // Fail closed: a missing authority aborts channel establishment.
+        self.deliver_authority(host_id).await?;
         let handshake = async {
             let config = self.require_config()?;
             let identity = self.device_identity()?;

@@ -160,6 +160,9 @@ pub struct Core {
     /// keyed by Host plus its advertised visibility generation; an older
     /// generation can never roll a newer cached view back.
     source_catalogs: Arc<Mutex<std::collections::HashMap<String, SourceCatalog>>>,
+    /// Renewal instants of Cloud-signed authorities already relayed to a Host,
+    /// keyed by App session and Host.
+    authority_deliveries: Arc<Mutex<std::collections::HashMap<String, i64>>>,
     instance: Option<Arc<Instance>>,
     /// Platform anchors supplied as data by a client that must extract them
     /// from a store Rust cannot enumerate. System mode uses them instead of
@@ -180,6 +183,8 @@ pub struct Core {
     directory_timeout: Arc<Mutex<Option<Duration>>>,
 }
 
+#[cfg(test)]
+mod authority_tests;
 #[cfg(test)]
 mod cloud_session_tests;
 #[cfg(test)]

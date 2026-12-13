@@ -657,6 +657,32 @@ impl AccessClient {
         Ok((list.hosts, complete))
     }
 
+    /// Relay a Cloud-issued scoped authority to the Host through Access.
+    ///
+    /// Access only checks that the caller's verified permit matches the
+    /// authority scope and that the grant is live; the Host performs the
+    /// authoritative signature and scope check before staging it.
+    pub async fn relay_authority(
+        &self,
+        host_id: &str,
+        authority: &[u8],
+    ) -> Result<(), AccessError> {
+        let url = self.endpoint(&["v1", "hosts", host_id, "authority"])?;
+        let body = serde_json::json!({
+            "authority": URL_SAFE_NO_PAD.encode(authority),
+        });
+        let response = self
+            .request(reqwest::Method::POST, url, None)
+            .json(&body)
+            .send()
+            .await
+            .map_err(|_| AccessError::transport("Access authority relay failed"))?;
+        if response.status().is_success() {
+            return Ok(());
+        }
+        Err(parse_error_response(response, self.response_limit).await)
+    }
+
     pub async fn submit_request(
         &self,
         host_id: &str,
