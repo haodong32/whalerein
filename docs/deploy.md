@@ -44,7 +44,6 @@ configuration:
 | Service | `max-size` | `max-file` | Upper bound per container |
 |---|---|---|---|
 | `access` | 10 MiB | 3 | 30 MiB |
-| `mosquitto` | 10 MiB | 3 | 30 MiB |
 
 Verify the effective configuration after `up`:
 

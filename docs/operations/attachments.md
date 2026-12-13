@@ -204,11 +204,9 @@ The job installs Go 1.27.4, Node.js 26.13.1, pnpm 12.21.0, Rust 1.100.0,
 `protoc` 36.2 (via `tools/repo/protoc-linux.sh`, required by the Rust proto
 binding build) and `dsh` 0.2.2-rc.1 from the repository-pinned
 `tests/integration/native/package-lock.json` (public npm; no private registry).
-It builds Mosquitto 2.1.4 from source with
-`deploy/mosquitto/patches/loop-tick-schedule.patch` so deferred CONNECT
-admission does not stall past the broker's 500 ms auth budget; a stock
-distribution broker is not equivalent. The harness compiles the broker plugin
-into the run directory.
+The harness builds one Access binary whose in-process WebSocket listener
+performs the handshake, channel authorization and metering; there is no broker
+or plugin to build.
 
 After building `ACCESS_BIN`, `CLI_BIN` and `RELAY_BIN`, the job runs:
 

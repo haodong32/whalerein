@@ -16,7 +16,7 @@ provenance details.
 ## Test layer placement
 
 Default to unit tests. Add an integration test only when a behavior cannot be
-proven without a real cross-process boundary, PostgreSQL, Mosquitto, or the real
+proven without a real cross-process boundary, PostgreSQL, the WebSocket data plane, or the real
 DSH/browser runtime, and place it in the lightest leaf that can falsify the
 risk:
 
@@ -24,8 +24,8 @@ risk:
 |---|---|---|
 | Unit (default) | Validation, exit/error codes, HTTP contracts (`httptest`), quotas/expiry (fake clock), local SQLite cache recovery, state transitions, redaction, codec budgets. | Valid primary evidence for acceptance criteria; do not duplicate in integration. |
 | `protocol-vectors` | Cross-language Protobuf/SIGMA-I wire vectors and schema compatibility. | Offline; no services. |
-| `storage` / `transport` | Real PostgreSQL transactions/migrations; real Mosquitto broker, TLS and broker-plugin enforcement. | Single infrastructure boundary. |
-| `chain` | Multi-process CLI ↔ Access ↔ Broker ↔ Rust Host flows, multi-node operations, restart/disconnect/race recovery. | Use for product journeys whose primary behavior is the CLI, transport or Host. |
+| `storage` / `transport` | Real PostgreSQL transactions/migrations; the real WebSocket data plane, TLS, handshake and in-process channel enforcement. | Single infrastructure boundary. |
+| `chain` | Multi-process CLI ↔ Access ↔ WebSocket ↔ Rust Host flows, multi-node operations, restart/disconnect/race recovery. | Use for product journeys whose primary behavior is the CLI, transport or Host. |
 | `native-dsh` | Real DSH adapter contracts, real DSH streaming/approval/recovery, Playwright browser UI, bundle provenance. | Highest cost; do not duplicate generic protocol, pairing, revocation or state-machine matrices here. |
 
 - Test cross-cutting middleware (auth/revocation, deduplication, redaction) once
@@ -128,7 +128,6 @@ docker compose -f deploy/compose/stack.yaml -f deploy/compose/acceptance.yaml up
 
 WHALEREIN_ACCEPTANCE=1 \
 WHALEREIN_ACCEPTANCE_RESTART_ACCESS='docker compose -f deploy/compose/stack.yaml -f deploy/compose/acceptance.yaml restart access' \
-WHALEREIN_ACCEPTANCE_RESTART_BROKER='docker compose -f deploy/compose/stack.yaml -f deploy/compose/acceptance.yaml restart mosquitto' \
 WHALEREIN_ACCEPTANCE_STOP_ACCESS='docker stop --time 20 whalerein-access' \
 WHALEREIN_ACCEPTANCE_START_ACCESS='docker start whalerein-access' \
   go test -tags acceptance ./tests/acceptance -v
@@ -136,8 +135,9 @@ WHALEREIN_ACCEPTANCE_START_ACCESS='docker start whalerein-access' \
 
 - `TestCLIDoctorDegradedEnvironment` needs no Compose stack (uses
   `WHALEREIN_ACCEPTANCE_CLI` or builds with Cargo).
-- Native Mosquitto 2.1.4 broker probe:
-  `MOSQUITTO_INCLUDE=$(brew --prefix)/include go test -tags mosquitto ./deploy/mosquitto/test -run TestNativeBrokerCapabilities -v`.
+- WebSocket data-plane probe: start Access and assert `GET /v1/ws` is refused
+  with HTTP 401 before the upgrade, then connect with a signed permit and
+  exchange one acknowledged frame.
 
 ## CI test tiers
 

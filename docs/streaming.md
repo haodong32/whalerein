@@ -152,7 +152,7 @@ later read failure, slow-recipient isolation, pending approvals, encrypted
 Host-scoped cache staging, receipt conflicts, conversation reduction, pump
 cancellation and human/JSON output. Generated field contracts and Node/Rust vectors cover typed
 history, state, Watch baselines, capabilities and live updates alongside security
-vectors. Isolated stack cases use CLI/Core, Access, Mosquitto and the Rust Host
+vectors. Isolated stack cases use CLI/Core, Access's WebSocket data plane and the Rust Host
 with a pinned DSH App Server profile. Release acceptance covers the target
 credential store, runtime profile and deployment.
 

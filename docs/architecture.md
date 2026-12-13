@@ -2,8 +2,8 @@
 
 WhaleRein remotely operates local coding-agent sessions (DSH and Codex): session
 queries, live output, messages, tool approvals, interruption, and recovery.
-Clients (CLI, iOS, Android) share Rust Core and connect through Access and
-Mosquitto to a local WhaleRein Hub Host.
+Clients (CLI, iOS, Android) share Rust Core and connect through Access's
+WebSocket data plane to a local WhaleRein Hub Host.
 
 ## Components
 
@@ -12,9 +12,8 @@ flowchart LR
     Clients["CLI / iOS / Android"] --> Core["Rust Core"]
     Core -->|HTTPS commands, recovery and objects| Access["Go Access"]
     Access --> DB[(Node-local SQLite)]
-    Access <-->|MQTT 5| Broker["Mosquitto + plugin"]
-    Broker <-->|MQTT 5| Hub["Hub Host (host/hub)"]
-    Broker <-->|MQTT queries, replies, control and previews| Core
+    Access <-->|WebSocket channels| Hub["Hub Host (host/hub)"]
+    Access <-->|WebSocket queries, replies, control and previews| Core
     Hub -->|0600 UDS / Pipe JSON-RPC| DSH["DSH + @whalerein/dsh-app-server"]
     Hub -->|0600 UDS / stdio JSON-RPC| Codex["Codex App Server"]
 ```
@@ -72,21 +71,21 @@ implementation packages stay under `services/access/internal/`.
 | Transport grants and revocation | Access / Host | Host enforces local fence; Access enforces relay admission. |
 | Directory summary counts | Host (signed `HostReady`) | Access and Central verify signature and track server freshness. |
 | Local client presence | Hub (`OwnerSnapshot`) | Local-only; remote views receive counts only. |
-| MQTT connection | Broker | Access derives presence. |
+| WebSocket connection | Access registry | Access derives presence and meters bytes. |
 | Client connection/channel | Core runtime | Memory only. |
 
 ## Request and event paths
 
 ```text
-Command: Core --HTTPS--> Access/SQLite --MQTT--> Host
-Result:  Host --MQTT--> Access/SQLite --HTTPS result read--> Core
-Query:   Core --MQTT query lane--> Access --MQTT request--> Host
-Reply:   Host --MQTT result--> Access --MQTT reply--> Core
-Event:   Host --MQTT--> Access --MQTT device topic--> Core
-Preview: Host --MQTT QoS 0 device live topic--> Core
+Command: Core --HTTPS--> Access/SQLite --WS host request--> Host
+Result:  Host --WS host result--> Access/SQLite --HTTPS result read--> Core
+Query:   Core --WS device query--> Access --WS host request--> Host
+Reply:   Host --WS host result--> Access --WS device reply--> Core
+Event:   Host --WS host event--> Access --WS device event--> Core
+Preview: Host --WS host live--> Access --WS device live--> Core
 ```
 
-After pairing, hybrid SIGMA-I handshakes and session queries use the MQTT 5 query lane;
+After pairing, hybrid SIGMA-I handshakes and session queries use the WebSocket query lane;
 durable commands still use `POST /v1/hosts/{host_id}/requests` with the exact
 `POST /v1/requests/{request_id}/heartbeat` and an authoritative result read by
 `request_id`. Session operations have no separate HTTP routes, and the retired
@@ -94,7 +93,7 @@ post-pairing HTTPS handshake/query path is not a fallback. The Host opens
 outbound connections only and exposes no inbound listener.
 
 [`whalerein.proto`](../proto/v1/whalerein.proto) is the entry point for the v1 message schemas. Messages use
-proto3 JSON over HTTPS and binary protobuf over MQTT. The
+proto3 JSON over HTTPS and binary protobuf over WebSocket. The
 [wire contract](../proto/v1/WIRE.md) defines topics, framing, errors, and IDs.
 
 | Field | Purpose |
@@ -121,8 +120,8 @@ Core and Hub share `crates/crypto` for hybrid identities,
 SIGMA-I, records, replay windows and attachment STREAM framing. Protocol v1
 uses ephemeral X25519 and ML-KEM-768, with Ed25519 and ML-DSA-65
 authentication. Pairing confirms the fingerprint of the authenticated hybrid
-Host identity. Access and the broker observe routing metadata. Public HTTPS
-and MQTT negotiate TLS 1.3 with `X25519MLKEM768`.
+Host identity. Access observes routing metadata only; E2EE payloads stay
+opaque. Public HTTPS and WebSocket negotiate TLS 1.3 with `X25519MLKEM768`.
 
 Access commits revocation before disconnecting the device and notifying hosts.
 A reconnecting host waits for revocation replay before accepting new channels.
@@ -134,8 +133,8 @@ replaces the cache with a snapshot. Offline operation is read-only.
 
 ## Deployment
 
-The [Compose stack](../deploy/README.md) runs Access with node-local SQLite and Mosquitto 2.1.4
-with loopback plaintext development ports. Hub runs on the agent host. Production TLS must be configured separately; clients use advertised endpoints.
+The [Compose stack](../deploy/README.md) runs one Access container with node-local
+SQLite and its in-process WebSocket data plane on loopback development ports. Hub runs on the agent host. Production TLS must be configured separately; clients use advertised endpoints.
 
 ## Access operating modes
 
