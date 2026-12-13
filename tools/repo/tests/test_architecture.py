@@ -717,7 +717,11 @@ import time
 from repo import cli
 def wait(*args):
     Path({str(marker)!r}).touch()
-    time.sleep(30)
+    # Sleep in short slices so a SIGTERM arriving just before the sleep syscall
+    # enters the kernel is still observed by PyErr_CheckSignals within 50 ms.
+    deadline = time.monotonic() + 30
+    while time.monotonic() < deadline:
+        time.sleep(0.05)
 cli.dispatch = wait
 raise SystemExit(cli.main(['--json','projects']))
 """

@@ -85,7 +85,7 @@ log:
         """
         import sqlite3
 
-        connection = sqlite3.connect(self.env["WHALEREIN_DATABASE_PATH"])
+        connection = sqlite3.connect(self.env["WHALEREIN_DATABASE_PATH"], timeout=30)
         try:
             row = connection.execute(statement).fetchone()
             connection.commit()
