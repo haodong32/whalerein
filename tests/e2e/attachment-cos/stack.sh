@@ -102,36 +102,8 @@ PY
 }
 
 # ---------------------------------------------------------------------------
-# Binaries and broker plugin. The plugin is compiled into the run directory so
-# concurrent runs never share one mutable .so.
+# Binaries.
 # ---------------------------------------------------------------------------
-build_broker_plugin() {
-    local output="$WORK_DIR/bin/whalerein.so"
-    if [ -n "${MOSQUITTO_PLUGIN:-}" ]; then
-        [ -f "$MOSQUITTO_PLUGIN" ] || die "MOSQUITTO_PLUGIN does not exist: $MOSQUITTO_PLUGIN"
-        cp "$MOSQUITTO_PLUGIN" "$output"
-    else
-        local include="${MOSQUITTO_INCLUDE:-/usr/include}"
-        if [ "$(uname -s)" = Darwin ] && command -v brew >/dev/null 2>&1; then
-            include="$(brew --prefix)/include"
-        fi
-        if ! make -C "$REPO_ROOT/deploy/mosquitto/plugin" \
-            "MOSQUITTO_INCLUDE=$include" "OUTPUT=$output" >"$LOG_DIR/build-plugin.log" 2>&1; then
-            if [ -f "$REPO_ROOT/deploy/mosquitto/plugin/whalerein.so" ]; then
-                e2e_note "could not compile the broker plugin; copying the checked-in .so into this run"
-                cp "$REPO_ROOT/deploy/mosquitto/plugin/whalerein.so" "$output"
-            else
-                cat "$LOG_DIR/build-plugin.log" >&2
-                die "could not build the Mosquitto plugin; install broker headers or set MOSQUITTO_PLUGIN"
-            fi
-        fi
-    fi
-    [ -f "$output" ] || die "broker plugin is missing: $output"
-    chmod 700 "$output"
-    BROKER_PLUGIN="$output"
-    e2e_log "BROKER_PLUGIN=$BROKER_PLUGIN sha256=$(sha256_file "$BROKER_PLUGIN")"
-}
-
 build_logged() {
     local name="$1"
     shift
@@ -160,7 +132,6 @@ build_binaries() {
     record_binary access "$ACCESS_BIN"
     record_binary cli "$CLI_BIN"
     record_binary relay "$RELAY_BIN"
-    record_binary broker_plugin "$BROKER_PLUGIN"
     if [ "${E2E_STORAGE_BACKEND:-}" = s3 ]; then
         build_logged cos_cleanup go build -o "$WORK_DIR/bin/cos_cleanup" ./tests/e2e/attachment-cos/cos_cleanup.go
         COS_CLEANUP_BIN="$WORK_DIR/bin/cos_cleanup"
@@ -189,25 +160,35 @@ render_access_config() {
     CFG_MAX_OBJECT="${5:-$CFG_MAX_OBJECT}"
     CFG_UPLOAD_TIMEOUT="${6:-$CFG_UPLOAD_TIMEOUT}"
     CFG_FORCE_PATH_STYLE="${7:-0}"
-    python3 - "$REPO_ROOT/access/config.example.yaml" "$WORK_DIR/access.yaml" "$WORK_DIR" \
-        "$ACCESS_PORT" "$INTERNAL_PORT" "$MQTT_PORT" "$COS_PREFIX" "$COS_ENDPOINT" \
+    python3 - "$REPO_ROOT/services/access/config.example.yaml" "$WORK_DIR/access.yaml" "$WORK_DIR" \
+        "$ACCESS_PORT" "$INTERNAL_PORT" "$WS_PORT" "$COS_PREFIX" "$COS_ENDPOINT" \
         "$CFG_BACKEND" "$CFG_RETENTION" "$CFG_CLEANUP" "$CFG_PRESIGN" "$CFG_MAX_OBJECT" \
-        "$CFG_UPLOAD_TIMEOUT" "$CFG_FORCE_PATH_STYLE" <<'PY'
+        "$CFG_UPLOAD_TIMEOUT" "$CFG_FORCE_PATH_STYLE" <<'PYEOF'
 import pathlib
+import re
 import sys
 
-(source, destination, work, access_port, internal_port, mqtt_port, prefix,
+(source, destination, work, access_port, internal_port, ws_port, prefix,
  endpoint, backend, retention, cleanup, presign, max_object, upload_timeout,
  force_path_style) = sys.argv[1:]
 text = pathlib.Path(source).read_text()
-replacements = {
-    'listen: "127.0.0.1:8080"': f'listen: "127.0.0.1:{access_port}"',
-    'internal_listen: "127.0.0.1:8081"': f'internal_listen: "127.0.0.1:{internal_port}"',
-    'public_url: "https://access.example.com"': f'public_url: "http://127.0.0.1:{access_port}"',
-    'database_path: "${WHALEREIN_DATABASE_PATH:-/var/lib/whalerein/data/access.db}"':
-        f'database_path: "{work}/data/access.db"',
-    'url: "${WHALEREIN_BROKER_URL}"': f'url: "tcp://127.0.0.1:{mqtt_port}"',
-    'public_url: "mqtts://access.example.com:443"': f'public_url: "mqtt://127.0.0.1:{mqtt_port}"',
+
+def drop_section(text, name):
+    return re.sub(r"(?ms)^" + name + r":\n(?:[ \t]+.*\n|\n)*", "", text, count=1)
+
+text = drop_section(text, "broker")
+text = drop_section(text, "line")
+text = text.replace('listen: "127.0.0.1:8080"', f'listen: "127.0.0.1:{access_port}"', 1)
+text = text.replace('internal_listen: "127.0.0.1:8081"', f'internal_listen: "127.0.0.1:{internal_port}"', 1)
+text = text.replace('public_url: "https://access.example.com"', f'public_url: "http://127.0.0.1:{access_port}"', 1)
+text = text.replace(
+    'database_path: "${WHALEREIN_DATABASE_PATH:-/var/lib/whalerein/data/access.db}"',
+    f'database_path: "{work}/data/access.db"', 1)
+text = text.replace('admin_token: "${WHALEREIN_ADMIN_TOKEN}"', 'admin_token: "${WHALEREIN_ADMIN_TOKEN}"', 1)
+text = text.replace('host_provisioning_token: "${WHALEREIN_HOST_PROVISIONING_TOKEN}"',
+                    'host_provisioning_token: "${WHALEREIN_HOST_PROVISIONING_TOKEN}"\n\n'
+                    f'ws:\n  listen: "127.0.0.1:{ws_port}"\n', 1)
+for old, new in {
     'backend: "access-http"': f'backend: "{backend}"',
     'enabled: false': 'enabled: true',
     'root_dir: "/var/lib/whalerein/payloads"': f'root_dir: "{work}/objects"',
@@ -221,15 +202,14 @@ replacements = {
     'max_host_bytes: 268435456': 'max_host_bytes: 2147483648',
     'max_node_bytes: 1073741824': 'max_node_bytes: 4294967296',
     'free_space_reserve_bytes: 1073741824': 'free_space_reserve_bytes: 1048576',
-}
-if force_path_style == "1":
-    replacements['force_path_style: false'] = 'force_path_style: true'
-for old, new in replacements.items():
+}.items():
     if old not in text:
         raise SystemExit(f"config example is missing expected line: {old}")
     text = text.replace(old, new, 1)
+if force_path_style == "1":
+    text = text.replace('force_path_style: false', 'force_path_style: true', 1)
 pathlib.Path(destination).write_text(text)
-PY
+PYEOF
     chmod 600 "$WORK_DIR/access.yaml"
 }
 
@@ -243,30 +223,6 @@ EOF
     chmod 600 "$WORK_DIR/client-$device.toml"
     mkdir -p "$WORK_DIR/client-$device" "$WORK_DIR/secrets-$device"
     chmod 700 "$WORK_DIR/client-$device" "$WORK_DIR/secrets-$device"
-}
-
-write_mosquitto_config() {
-    cat >"$WORK_DIR/mosquitto.conf" <<EOF
-allow_anonymous false
-persistence false
-max_packet_size 1048576
-listener $MQTT_PORT 127.0.0.1
-protocol mqtt
-plugin $BROKER_PLUGIN
-plugin_opt_access_username access
-plugin_opt_access_password_file $RUN_DIR/mqtt-access-password
-plugin_opt_access_auth_url http://127.0.0.1:$INTERNAL_PORT/internal/broker/connect
-plugin_opt_access_auth_token_file $RUN_DIR/internal-token
-plugin_opt_auth_timeout_ms 500
-plugin_opt_auth_workers 8
-plugin_opt_policy_ttl_ms 15000
-log_dest stdout
-log_type error
-log_type warning
-log_type notice
-connection_messages false
-EOF
-    chmod 600 "$WORK_DIR/mosquitto.conf"
 }
 
 # ---------------------------------------------------------------------------
@@ -284,7 +240,6 @@ values = {
     "admin-token": secrets.token_urlsafe(32),
     "host-token": secrets.token_urlsafe(32),
     "internal-token": secrets.token_urlsafe(32),
-    "mqtt-access-password": secrets.token_urlsafe(32),
     "client-ref-key": base64.b64encode(secrets.token_bytes(32)).decode(),
     "host-key.hex": secrets.token_hex(32),
 }
@@ -303,7 +258,6 @@ read_token() {
 # Process startup. Each service runs in its own process group.
 # ---------------------------------------------------------------------------
 ACCESS_PID=""
-MQTT_PID=""
 DSH_PID=""
 HOST_PID=""
 ACCESS_LOG=""
@@ -316,7 +270,6 @@ access_env() {
     local -a envs=(
         "WHALEREIN_ADMIN_TOKEN=$(read_token admin-token)"
         "WHALEREIN_HOST_PROVISIONING_TOKEN=$(read_token host-token)"
-        "WHALEREIN_BROKER_PASSWORD=$(read_token mqtt-access-password)"
         "WHALEREIN_INTERNAL_TOKEN=$(read_token internal-token)"
         "WHALEREIN_CLIENT_REF_KEY=$(read_token client-ref-key)"
         "WHALEREIN_DATABASE_PATH=$WORK_DIR/data/access.db"
@@ -367,8 +320,8 @@ start_access_checked() {
             e2e_note "Access lost the port race; reallocating public/internal ports (attempt $attempt)"
             stop_group "$ACCESS_PID" Access || true
             read -r ACCESS_PORT INTERNAL_PORT < <(allocate_ports 2 | paste -sd ' ' -)
-            if [ "$ACCESS_PORT" = "$MQTT_PORT" ] || [ "$ACCESS_PORT" = "$DSH_PORT" ] ||
-                [ "$INTERNAL_PORT" = "$MQTT_PORT" ] || [ "$INTERNAL_PORT" = "$DSH_PORT" ]; then
+            if [ "$ACCESS_PORT" = "$WS_PORT" ] || [ "$ACCESS_PORT" = "$DSH_PORT" ] ||
+                [ "$INTERNAL_PORT" = "$WS_PORT" ] || [ "$INTERNAL_PORT" = "$DSH_PORT" ]; then
                 continue
             fi
             assert_ports_free "$ACCESS_PORT" "$INTERNAL_PORT"
@@ -380,31 +333,17 @@ start_access_checked() {
     die "Access could not bind a free port after three attempts"
 }
 
-start_mosquitto() {
-    local attempt
-    for attempt in 1 2 3; do
-        write_mosquitto_config
-        start_group "$LOG_DIR/mosquitto.log" mosquitto -c "$WORK_DIR/mosquitto.conf"
-        MQTT_PID=$STARTED_PID
-        if wait_tcp 127.0.0.1 "$MQTT_PORT" 20 "Mosquitto listener"; then
-            e2e_log "MQTT_READY port=$MQTT_PORT pid=$MQTT_PID"
-            return 0
-        fi
-        if grep -qiE 'address already in use|Address already in use' "$LOG_DIR/mosquitto.log" 2>/dev/null; then
-            e2e_note "Mosquitto lost the port race; reallocating MQTT port (attempt $attempt)"
-            stop_group "$MQTT_PID" Mosquitto || true
-            MQTT_PORT=$(pick_port)
-            if [ "$MQTT_PORT" = "$ACCESS_PORT" ] || [ "$MQTT_PORT" = "$INTERNAL_PORT" ] ||
-                [ "$MQTT_PORT" = "$DSH_PORT" ]; then
-                continue
-            fi
-            assert_ports_free "$MQTT_PORT"
-            continue
-        fi
-        tail -20 "$LOG_DIR/mosquitto.log" >&2 || true
-        die "Mosquitto did not listen"
-    done
-    die "Mosquitto could not bind a free port after three attempts"
+wait_ws_listener() {
+    # A 401 before the upgrade is the documented readiness signal: the HTTP
+    # listener answers and the WebSocket route is mounted.
+    wait_until 30 "Access WebSocket route" bash -c '
+        code=$(curl -s -o /dev/null -w "%{http_code}" --max-time 2 \
+            -H "Connection: Upgrade" -H "Upgrade: websocket" \
+            -H "Sec-WebSocket-Version: 13" -H "Sec-WebSocket-Key: d2hlcmVpbg==" \
+            "http://127.0.0.1:$1/v1/ws")
+        [ "$code" = "401" ]
+    ' _ "$WS_PORT"
+    e2e_log "WS_READY port=$WS_PORT"
 }
 
 probe_dsh_profile() {
@@ -449,7 +388,7 @@ boot_dsh_web() {
             rm -f "$LOG_DIR/dsh.log"
             DSH_PORT=$(pick_port)
             if [ "$DSH_PORT" = "$ACCESS_PORT" ] || [ "$DSH_PORT" = "$INTERNAL_PORT" ] ||
-                [ "$DSH_PORT" = "$MQTT_PORT" ]; then
+                [ "$DSH_PORT" = "$WS_PORT" ]; then
                 continue
             fi
             assert_ports_free "$DSH_PORT"
@@ -495,8 +434,8 @@ start_host() {
         "WHALEREIN_HUB_STATE_DIR=$WORK_DIR/hoststate"
         "WHALEREIN_HUB_HOST_ID=$HOST_ID"
         "WHALEREIN_HUB_HOST_KEY_HEX=$(read_token host-key.hex)"
-        "WHALEREIN_HUB_MQTT=127.0.0.1:$MQTT_PORT"
-        "WHALEREIN_HUB_MQTT_PASSWORD=$(read_token host-token)"
+        "WHALEREIN_HUB_WS_URL=ws://127.0.0.1:$WS_PORT/v1/ws"
+        "WHALEREIN_HUB_WS_PASSWORD=$(read_token host-token)"
         "WHALEREIN_HUB_INVITATION_DIR=$RUN_DIR"
         "WHALEREIN_HUB_ACCESS=http://127.0.0.1:$ACCESS_PORT"
         "WHALEREIN_DSH_HOME=$WORK_DIR/dsh-home"
@@ -553,12 +492,10 @@ stop_stack() {
     stop_group "$HOST_PID" Host || status=1
     stop_group "$DSH_PID" DSH || status=1
     stop_group "$ACCESS_PID" Access || status=1
-    stop_group "$MQTT_PID" Mosquitto || status=1
     HOST_PID=""
     DSH_PID=""
     ACCESS_PID=""
-    MQTT_PID=""
-    return "$status"
+        return "$status"
 }
 
 # ---------------------------------------------------------------------------

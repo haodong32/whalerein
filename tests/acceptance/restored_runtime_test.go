@@ -29,12 +29,11 @@ import (
 )
 
 // restoredRuntime is one isolated Access installation started against a
-// restored scratch database and its own broker. The broker is a uniquely
-// named container with its own port; Access is a local process with unique
-// listeners and MQTT client id. Nothing here touches the running stack.
+// restored scratch database. Access is a local process with unique HTTP and
+// WebSocket listeners. Nothing here touches the running stack.
 type restoredRuntime struct {
 	accessURL string
-	mqttAddr  string
+	wsAddr    string
 	hostToken string
 }
 
@@ -67,23 +66,11 @@ database_path: "${WHALEREIN_RESTORE_DATABASE_PATH}"
 admin_token: "${WHALEREIN_RESTORE_ADMIN_TOKEN}"
 host_provisioning_token: "${WHALEREIN_RESTORE_HOST_TOKEN}"
 
-broker:
-  url: "mqtt://127.0.0.1:%d"
-  public_url: "mqtt://127.0.0.1:%d"
-  client_id: "%s"
-  username: "access"
-  password: "${WHALEREIN_RESTORE_BROKER_PASSWORD}"
-  connect_timeout: 10s
-  publish_timeout: 5s
-  keep_alive: 30s
-  reconnect_min: 100ms
-  reconnect_max: 2s
-
-line:
-  reconcile_interval: 2s
-  heartbeat_interval: 1s
-  policy_ttl: 5s
-  operation_timeout: 5s
+ws:
+  listen: "127.0.0.1:%d"
+  max_frame: 1048576
+  ping_interval: 20s
+  idle_timeout: 60s
 
 presence:
   cache_ttl: 10s
@@ -118,36 +105,6 @@ log:
   level: debug
 `
 
-// restoredBrokerConfig is the pinned WhaleRein Mosquitto configuration with
-// only the Access callback target and plugin secrets changed. The broker
-// reaches the local restored Access process through Docker's host gateway.
-const restoredBrokerConfig = `allow_anonymous false
-persistence false
-retain_available false
-max_packet_size 1048576
-sys_interval 0
-
-listener 1883 0.0.0.0
-protocol mqtt
-set_tcp_nodelay true
-max_connections -1
-
-log_dest stdout
-log_type error
-log_type warning
-log_type notice
-connection_messages false
-
-plugin /usr/lib/mosquitto/whalerein.so
-plugin_opt_access_username access
-plugin_opt_access_password_file /run/whalerein/mqtt-access-password
-plugin_opt_access_auth_url http://host.docker.internal:%d/internal/broker/connect
-plugin_opt_access_auth_token_file /run/whalerein/internal-token
-plugin_opt_auth_timeout_ms 500
-plugin_opt_auth_workers 8
-plugin_opt_policy_ttl_ms 15000
-`
-
 // startRestoredRuntime builds the configured Access binary and starts it, plus
 // a uniquely named broker container, against the restored SQLite snapshot.
 // The required restart commands from newStack are still validated: this case
@@ -163,10 +120,7 @@ func startRestoredRuntime(t *testing.T, s *stack, snapshotPath string) *restored
 // stopped-stack snapshot instead of the configured deployment server.
 func startRestoredRuntimeFor(t *testing.T, s *stack, databasePath string) *restoredRuntime {
 	t.Helper()
-	// newStack already required the deployment restart contract. Reading the
-	// broker restart command here keeps that configuration failure explicit.
 	requiredEnv(t, "WHALEREIN_ACCEPTANCE_RESTART_ACCESS")
-	requiredEnv(t, "WHALEREIN_ACCEPTANCE_RESTART_BROKER")
 
 	workDir := filepath.Join(repositoryRoot(), ".data", "acceptance", "restored-"+uniqueID("stack"))
 	if err := os.MkdirAll(workDir, 0o700); err != nil {
@@ -176,55 +130,18 @@ func startRestoredRuntimeFor(t *testing.T, s *stack, databasePath string) *resto
 
 	httpPort := freeLoopbackPort(t)
 	internalPort := freeLoopbackPort(t)
-	mqttPort := freeLoopbackPort(t)
+	wsPort := freeLoopbackPort(t)
 	accessURL := fmt.Sprintf("http://127.0.0.1:%d", httpPort)
-	mqttAddr := fmt.Sprintf("127.0.0.1:%d", mqttPort)
+	wsAddr := fmt.Sprintf("127.0.0.1:%d", wsPort)
 
 	adminToken := randomSecret(t)
 	hostToken := randomSecret(t)
-	brokerPassword := randomSecret(t)
 	internalToken := randomSecret(t)
-	clientID := uniqueID("whalerein-access-restored")
-	brokerContainer := uniqueID("whalerein-restored-broker")
-	brokerImage := strings.TrimSpace(os.Getenv("WHALEREIN_ACCEPTANCE_MOSQUITTO_IMAGE"))
-	if brokerImage == "" {
-		brokerImage = "whalerein-mosquitto:local"
-	}
-
-	if output, err := exec.Command("docker", "image", "inspect", brokerImage).CombinedOutput(); err != nil {
-		t.Fatalf("restored broker image %q is required (set WHALEREIN_ACCEPTANCE_MOSQUITTO_IMAGE): %v (%s)", brokerImage, err, output)
-	}
-
-	brokerConfigPath := filepath.Join(workDir, "mosquitto.conf")
-	if err := os.WriteFile(brokerConfigPath, []byte(fmt.Sprintf(restoredBrokerConfig, internalPort)), 0o644); err != nil {
-		t.Fatalf("write restored broker config: %v", err)
-	}
 	accessConfigPath := filepath.Join(workDir, "access.yaml")
-	config := fmt.Sprintf(restoredAccessConfig, httpPort, internalPort, httpPort, mqttPort, mqttPort, clientID)
+	config := fmt.Sprintf(restoredAccessConfig, httpPort, internalPort, httpPort, wsPort)
 	if err := os.WriteFile(accessConfigPath, []byte(config), 0o600); err != nil {
 		t.Fatalf("write restored Access config: %v", err)
 	}
-
-	brokerRun := exec.Command("docker", "run", "-d",
-		"--name", brokerContainer,
-		"--add-host=host.docker.internal:host-gateway",
-		"-p", fmt.Sprintf("127.0.0.1:%d:1883", mqttPort),
-		"-v", brokerConfigPath+":/mosquitto/config/mosquitto.conf:ro",
-		"-e", "WHALEREIN_BROKER_PASSWORD="+brokerPassword,
-		"-e", "WHALEREIN_INTERNAL_TOKEN="+internalToken,
-		brokerImage)
-	if output, err := brokerRun.CombinedOutput(); err != nil {
-		t.Fatalf("start restored broker: %v (%s)", err, output)
-	}
-	t.Cleanup(func() { _ = exec.Command("docker", "rm", "-f", brokerContainer).Run() })
-	waitFor(t, 30*time.Second, "restored broker listener", func() bool {
-		conn, err := net.DialTimeout("tcp", mqttAddr, time.Second)
-		if err != nil {
-			return false
-		}
-		_ = conn.Close()
-		return true
-	})
 
 	binary := strings.TrimSpace(os.Getenv("WHALEREIN_ACCEPTANCE_ACCESS_BINARY"))
 	if binary == "" {
@@ -262,7 +179,6 @@ func startRestoredRuntimeFor(t *testing.T, s *stack, databasePath string) *resto
 		"WHALEREIN_RESTORE_PAYLOAD_DIR="+payloadDir,
 		"WHALEREIN_RESTORE_ADMIN_TOKEN="+adminToken,
 		"WHALEREIN_RESTORE_HOST_TOKEN="+hostToken,
-		"WHALEREIN_RESTORE_BROKER_PASSWORD="+brokerPassword,
 		"WHALEREIN_RESTORE_INTERNAL_TOKEN="+internalToken,
 	)
 	process.Stdout = logFile
@@ -292,16 +208,21 @@ func startRestoredRuntimeFor(t *testing.T, s *stack, databasePath string) *resto
 				}
 				t.Logf("restored Access log:\n%s", strings.Join(lines, "\n"))
 			}
-			if logs, err := exec.Command("docker", "logs", brokerContainer).CombinedOutput(); err == nil {
-				t.Logf("restored broker log:\n%s", logs)
-			}
 		}
 	})
 
 	waitReady(t, accessURL)
+	waitFor(t, 30*time.Second, "restored WebSocket listener", func() bool {
+		conn, err := net.DialTimeout("tcp", wsAddr, time.Second)
+		if err != nil {
+			return false
+		}
+		_ = conn.Close()
+		return true
+	})
 	return &restoredRuntime{
 		accessURL: accessURL,
-		mqttAddr:  mqttAddr,
+		wsAddr:    wsAddr,
 		hostToken: hostToken,
 	}
 }
@@ -340,9 +261,9 @@ func (r *restoredRuntime) submit(t *testing.T, token, hostID string, request *wh
 }
 
 // nextSentRequest reads the next HostRequest on the restored host topic.
-func nextSentRequest(t *testing.T, host *mqttClient, hostID string, timeout time.Duration) *whalereinv1.HostRequest {
+func nextSentRequest(t *testing.T, host *wsClient, hostID string, timeout time.Duration) *whalereinv1.HostRequest {
 	t.Helper()
-	payload := host.next(t, "whalerein/v1/h/"+hostID+"/request", timeout)
+	payload := host.next(t, hostChannel(hostID, "request"), timeout)
 	if payload == nil {
 		return nil
 	}
@@ -353,14 +274,14 @@ func nextSentRequest(t *testing.T, host *mqttClient, hostID string, timeout time
 	return request
 }
 
-func (r *restoredRuntime) publishHostResult(t *testing.T, host *mqttClient, hostID string, result *whalereinv1.HostResult) {
+func (r *restoredRuntime) publishHostResult(t *testing.T, host *wsClient, hostID string, result *whalereinv1.HostResult) {
 	t.Helper()
 	result.HostId = hostID
 	payload, err := proto.Marshal(result)
 	if err != nil {
 		t.Fatalf("encode HostResult: %v", err)
 	}
-	if err := host.publish(t, "whalerein/v1/h/"+hostID+"/result", payload); err != nil {
+	if err := host.publish(t, hostChannel(hostID, "result"), payload); err != nil {
 		t.Fatalf("publish HostResult: %v", err)
 	}
 }
@@ -368,7 +289,7 @@ func (r *restoredRuntime) publishHostResult(t *testing.T, host *mqttClient, host
 // reconnectReplay drives the documented HostReady → revocation replay → final
 // notice handshake from the restored runtime. It asserts that the restored
 // pending revocation is only recorded after the Host acknowledges it.
-func (r *restoredRuntime) reconnectReplay(t *testing.T, restored *sql.DB, host *mqttClient, hostID, oldDevice string, signingKey ed25519.PrivateKey) {
+func (r *restoredRuntime) reconnectReplay(t *testing.T, restored *sql.DB, host *wsClient, hostID, oldDevice string, signingKey ed25519.PrivateKey) {
 	t.Helper()
 	r.publishHostResult(t, host, hostID, hostReadyResult(t, hostID, signingKey))
 
@@ -515,14 +436,14 @@ func TestHistoricalRestoreRunsRestoredInstallation(t *testing.T) {
 
 	runtime := startRestoredRuntime(t, s, snapshotPath)
 
-	host := &mqttClient{}
-	host.connect(t, runtime.mqttAddr, "whalerein-host-"+oldHost, "host:"+oldHost, runtime.hostToken)
+	host := &wsClient{}
+	host.connect(t, runtime.wsAddr, "whalerein-host-"+oldHost, "host:"+oldHost, runtime.hostToken)
 	t.Cleanup(host.close)
-	if err := host.subscribe(t, "whalerein/v1/h/"+oldHost+"/request"); err != nil {
+	if err := host.subscribe(t, hostChannel(oldHost, "request")); err != nil {
 		t.Fatalf("restored host subscribe: %v", err)
 	}
-	fresh := &mqttClient{}
-	fresh.connect(t, runtime.mqttAddr, "whalerein-device-"+freshDevice, "device:"+freshDevice, freshToken)
+	fresh := &wsClient{}
+	fresh.connect(t, runtime.wsAddr, "whalerein-device-"+freshDevice, "device:"+freshDevice, freshToken)
 	t.Cleanup(fresh.close)
 
 	t.Run("old credential and invitation are refused", func(t *testing.T) {
@@ -530,7 +451,7 @@ func TestHistoricalRestoreRunsRestoredInstallation(t *testing.T) {
 		if status != http.StatusUnauthorized {
 			t.Fatalf("old device token status = %d, want 401 (%s)", status, body)
 		}
-		if err := tryDeviceConnect(runtime.mqttAddr, oldDevice, oldToken); err == nil {
+		if err := tryDeviceHandshake(runtime.wsAddr, oldDevice, oldToken); err == nil {
 			t.Fatal("restored broker accepted the old device credential")
 		}
 
@@ -567,14 +488,14 @@ func TestHistoricalRestoreRunsRestoredInstallation(t *testing.T) {
 
 		runtime.reconnectReplay(t, restored, host, oldHost, oldDevice, signingKey)
 
-		eventTopic := "whalerein/v1/h/" + oldHost + "/d/" + freshDevice + "/event"
+		eventTopic := deviceChannel(oldHost, freshDevice, "event")
 		if err := fresh.subscribe(t, eventTopic); err != nil {
 			t.Fatalf("fresh device subscribe: %v", err)
 		}
 		payload := eventPayload(oldHost, freshDevice)
 		deadline := time.Now().Add(20 * time.Second)
 		for {
-			if err := host.publish(t, "whalerein/v1/h/"+oldHost+"/event", payload); err != nil {
+			if err := host.publish(t, hostChannel(oldHost, "event"), payload); err != nil {
 				t.Fatalf("restored host event publish: %v", err)
 			}
 			if received := fresh.next(t, eventTopic, 2*time.Second); received != nil {

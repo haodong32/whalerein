@@ -8,7 +8,7 @@ import (
 	"database/sql"
 	"encoding/json"
 	"fmt"
-	"net"
+	"net/http"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -16,8 +16,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/eclipse/paho.golang/packets"
-	"github.com/eclipse/paho.golang/paho"
+	"github.com/gorilla/websocket"
 	whalereinv1 "github.com/whalerein/whalerein/proto/v1/bindings/go"
 	"google.golang.org/protobuf/encoding/protojson"
 	_ "modernc.org/sqlite"
@@ -249,34 +248,23 @@ func runCommandBestEffort(command string) {
 	_ = child.Run()
 }
 
-// tryDeviceConnect attempts an MQTT CONNECT without failing the test, so a
-// caller can assert that a revoked credential is rejected.
-func tryDeviceConnect(address, device, token string) error {
-	conn, err := net.DialTimeout("tcp", address, 5*time.Second)
+// tryDeviceHandshake attempts one WebSocket handshake without failing the
+// test, so a caller can assert that a revoked credential is refused before the
+// upgrade.
+func tryDeviceHandshake(endpoint, device, token string) error {
+	url := "ws://" + endpoint + "/v1/ws"
+	header := http.Header{}
+	header.Set("Authorization", "Bearer "+token)
+	dialer := websocket.Dialer{
+		Subprotocols:     []string{wsSubprotocol},
+		HandshakeTimeout: 5 * time.Second,
+	}
+	conn, response, err := dialer.Dial(url, header)
 	if err != nil {
+		if response != nil {
+			return fmt.Errorf("handshake status %d", response.StatusCode)
+		}
 		return err
 	}
-	defer conn.Close()
-	client := paho.NewClient(paho.ClientConfig{
-		ClientID: "whalerein-device-" + device,
-		Conn:     packets.NewThreadSafeConn(conn),
-	})
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-	defer cancel()
-	connack, err := client.Connect(ctx, &paho.Connect{
-		ClientID:     "whalerein-device-" + device,
-		CleanStart:   true,
-		KeepAlive:    15,
-		UsernameFlag: true,
-		Username:     "device:" + device,
-		PasswordFlag: token != "",
-		Password:     []byte(token),
-	})
-	if err != nil {
-		return err
-	}
-	if connack.ReasonCode != 0 {
-		return fmt.Errorf("connack %d", connack.ReasonCode)
-	}
-	return nil
+	return conn.Close()
 }

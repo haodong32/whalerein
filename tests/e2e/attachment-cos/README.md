@@ -78,7 +78,7 @@ retried chunk and final digest.
 The harness uses the production Codex adapter with a local stdio App Server
 fixture for `Codex · Studio Mac`. A paired CLI reads one Host row with a fresh
 Agent count of three and checks the exact Agent names. It creates a session
-against each stable Agent ID through Access and MQTT, then verifies each
+against each stable Agent ID through Access over WebSocket, then verifies each
 Agent-specific session list contains the expected session and provenance.
 The Codex fixture records its creation call so the test checks dispatch at
 the App Server boundary too. The CI log records the three routing results.
@@ -222,11 +222,9 @@ The job installs Go 1.27.4, Node.js 26.13.1, pnpm 12.21.0, Rust 1.100.0,
 `protoc` 36.2 (via `tools/repo/protoc-linux.sh`, required by the Rust proto
 binding build) and the repository-pinned `dsh` 0.2.2-rc.1 from
 [`tests/integration/native/package-lock.json`](../../integration/native/package-lock.json)
-(public npm, no private registry). It builds Mosquitto 2.1.4 from source with
-`deploy/mosquitto/patches/loop-tick-schedule.patch` and its headers, because a
-stock distribution broker stalls deferred CONNECT admission past the harness's
-500 ms auth budget. The harness compiles the broker plugin into the run
-directory. No COS credentials, MinIO, browser or model API key are required.
+(public npm, no private registry). Access serves its own WebSocket transport, so
+the harness needs no broker install, plugin build or broker headers. No COS
+credentials, MinIO, browser or model API key are required.
 
 After building the binaries, the job runs exactly:
 
@@ -261,9 +259,9 @@ credentialed COS acceptance run (secrets injected by the CI secret store):
 WHALEREIN_REQUIRE_COS_TESTS=1 tests/e2e/attachment-cos/run.sh --backend cos --strict
 ```
 
-The local run needs `mosquitto`, `dsh`, `python3`, `curl` and a C compiler for
-the broker plugin. It does not need COS credentials, MinIO, a browser or a model
-API key.
+The local run needs `dsh`, `python3`, `curl` and the usual build toolchain for
+Access, the CLI and the Host relay. It does not need COS credentials, MinIO, a
+browser or a model API key.
 
 ### Linux caveat for the ENOSPC scenario
 
@@ -315,7 +313,7 @@ $WORK_DIR/run/provenance.json     revision, dirty state, binary SHAs, deadline, 
 $WORK_DIR/run/results.json        per-scenario PASS/SKIP/BLOCKED/DRILL/FAIL + reasons
 $WORK_DIR/run/metrics-access-*.prom
 $WORK_DIR/run/metrics-host-*.prom (when enabled)
-$WORK_DIR/logs/host-*.log, access-*.log, dsh.log, mosquitto.log
+$WORK_DIR/logs/host-*.log, access-*.log, dsh.log
 ```
 
 `host.log` and `dsh.log` can contain runtime tokens/pairing material; keep the

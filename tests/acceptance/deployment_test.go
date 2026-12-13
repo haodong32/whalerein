@@ -87,14 +87,14 @@ func TestRevocationFenceSurvivesRestart(t *testing.T) {
 			t.Fatalf("device revocation generation = %d, want a durable fence", generation)
 		}
 	})
-	if err := tryDeviceConnect(s.mqttAddr, device, token); err == nil {
+	if err := tryDeviceHandshake(s.wsAddr, device, token); err == nil {
 		t.Fatal("revoked device credential was still accepted")
 	}
 
 	restart(t, s.restartAccess)
 	waitReady(t, s.accessURL)
 
-	if err := tryDeviceConnect(s.mqttAddr, device, token); err == nil {
+	if err := tryDeviceHandshake(s.wsAddr, device, token); err == nil {
 		t.Fatal("revoked device credential was still accepted after restart")
 	}
 	s.withStoppedDatabase(t, func(db *sql.DB) {

@@ -77,10 +77,10 @@ func TestCoordinatedCutoverPreservesRetainedState(t *testing.T) {
 
 	runtime := startRestoredRuntimeFor(t, s, snapshotPath)
 
-	host := &mqttClient{}
-	host.connect(t, runtime.mqttAddr, "whalerein-host-"+hostID, "host:"+hostID, runtime.hostToken)
+	host := &wsClient{}
+	host.connect(t, runtime.wsAddr, "whalerein-host-"+hostID, "host:"+hostID, runtime.hostToken)
 	t.Cleanup(host.close)
-	if err := host.subscribe(t, "whalerein/v1/h/"+hostID+"/request"); err != nil {
+	if err := host.subscribe(t, hostChannel(hostID, "request")); err != nil {
 		t.Fatalf("cutover host subscribe: %v", err)
 	}
 
@@ -107,7 +107,7 @@ func TestCoordinatedCutoverPreservesRetainedState(t *testing.T) {
 		if !found {
 			t.Fatalf("retained grant did not list host %s", hostID)
 		}
-		if err := tryDeviceConnect(runtime.mqttAddr, device, token); err != nil {
+		if err := tryDeviceHandshake(runtime.wsAddr, device, token); err != nil {
 			t.Fatalf("retained device credential was rejected after cutover: %v", err)
 		}
 	})
