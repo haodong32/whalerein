@@ -38,7 +38,7 @@ func metricsAddress(value string) (string, error) {
 }
 
 // machineLoad samples Linux host counters on successive node reports. A
-// platform without procfs can still report MQTT and Host load.
+// platform without procfs can still report transport and Host load.
 type machineLoad struct {
 	fs       procfs.FS
 	enabled  bool

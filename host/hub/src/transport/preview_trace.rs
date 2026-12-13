@@ -1,4 +1,4 @@
-//! Benchmark-only observation of the Host's outbound MQTT queue.
+//! Benchmark-only observation of the Host's outbound WebSocket queue.
 
 use std::collections::VecDeque;
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -135,7 +135,7 @@ impl Queue {
         }
     }
 
-    // Use the same FIFO as the MQTT receiver. Holding the accounting lock
+    // Use the same FIFO as the WebSocket receiver. Holding the accounting lock
     // across admission prevents a fast consumer from preceding the enqueue.
     pub(super) fn admission<'a>(&'a self, outbound: &mut Outbound) -> Admission<'a> {
         let state = self.state.lock().unwrap_or_else(|error| error.into_inner());

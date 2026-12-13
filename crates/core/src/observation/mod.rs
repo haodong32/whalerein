@@ -825,7 +825,7 @@ async fn run_connection(
     cancellation: &Cancellation,
     questions: Option<&watch::Sender<Option<QuestionSignal>>>,
 ) -> CoreResult<End> {
-    // Ordering: open and prepare the one authorized MQTT connection first, then
+    // Ordering: open and prepare the one authorized WebSocket connection first, then
     // negotiate Noise on its query lane, then attach the observation's control
     // and preview receivers before WatchSession can produce events.
     let regional = core.cloud_transport().await?;
@@ -1101,7 +1101,7 @@ async fn run_connection(
         }
         std::future::pending().await
     };
-    // A denied grant can make the Broker drop MQTT requests without a
+    // A denied grant can make the Broker drop WebSocket requests without a
     // reply. The Access answer must end the observation even in that case.
     let result = tokio::select! {
         biased;
@@ -1316,7 +1316,7 @@ async fn conversation_loop(
             }
             received = live_rx.recv(), if live_open => {
                 let Some(queued_event) = received else {
-                    // The live sender ended with the same MQTT task that owns
+                    // The live sender ended with the same WebSocket task that owns
                     // control; control completion determines the loop's end.
                     live_open = false;
                     continue;
@@ -1380,7 +1380,7 @@ async fn conversation_loop(
                     pump.finish().await;
                     return Ok(End::Reconnect);
                 }
-                // The read-only version check uses the authenticated MQTT
+                // The read-only version check uses the authenticated WebSocket
                 // connection. The managed authority signal races this loop.
                 let failure = error.lock().expect("watch error mutex").take();
                 if let Some(failure) = failure {

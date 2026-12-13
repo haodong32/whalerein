@@ -61,8 +61,8 @@ use std::time::Duration;
 use whalerein_hub::observe::metrics::HubMetrics;
 use whalerein_hub::transport::access::AccessClient;
 use whalerein_hub::transport::crypto::HostIdentity;
-use whalerein_hub::transport::ws::{self, WsConfig};
 use whalerein_hub::transport::router::HostRouter;
+use whalerein_hub::transport::ws::{self, WsConfig};
 use whalerein_hub::{AgentAdapter, AuthorityId, Hub, HubConfig, ServiceMode};
 use whalerein_hub_codex::{CodexAdapter, CodexAdapterConfig, ExternalEndpoint};
 use whalerein_hub_dsh::{DshAdapter, DshConfig};
@@ -126,7 +126,9 @@ fn ws_endpoint(value: &str) -> Result<(String, u16), Box<dyn std::error::Error>>
     let default_port = match scheme {
         "ws" => 80,
         "wss" => 443,
-        other => return Err(format!("WHALEREIN_HUB_WS_URL has unsupported scheme {other:?}").into()),
+        other => {
+            return Err(format!("WHALEREIN_HUB_WS_URL has unsupported scheme {other:?}").into())
+        }
     };
     let (authority, path) = match rest.split_once('/') {
         Some((authority, tail)) => (authority, format!("/{tail}")),

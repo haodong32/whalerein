@@ -49,7 +49,7 @@ const (
 var probeClientID = regexp.MustCompile(`^whalerein-probe-[0-9a-f]{32}$`)
 var probeHostID = regexp.MustCompile(`^[A-Za-z0-9_.:-]{1,128}$`)
 
-// Identity is an HTTP- or MQTT-authenticated device.
+// Identity is an HTTP- or WebSocket-authenticated device.
 type Identity struct {
 	DeviceID  string
 	SessionID string

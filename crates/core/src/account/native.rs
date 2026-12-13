@@ -642,7 +642,7 @@ impl AccountClient {
         }
         permission.renew_after = compute_renew_after(now, permission.expires_at);
         // Access admits the signed permit exactly like the previous regional
-        // token: as the HTTP bearer and the MQTT password.
+        // token: as the HTTP bearer and the WebSocket credential.
         regional.token = permission.permit.clone();
         if regional.permission.as_ref().is_none_or(|installed| {
             if installed.revision != 0 || permission.revision != 0 {

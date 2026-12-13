@@ -23,7 +23,7 @@ import (
 	"github.com/whalerein/whalerein/services/access/internal/store"
 )
 
-// RelayMeter counts Access HTTPS and MQTT body bytes. ObjectMeter counts S3
+// RelayMeter counts Access HTTPS and WebSocket body bytes. ObjectMeter counts S3
 // object download bytes charged by object admission; it is not derived from
 // connection counters.
 const (

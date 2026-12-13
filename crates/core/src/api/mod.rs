@@ -1,6 +1,6 @@
 //! Public Core API.
 //!
-//! CLI and future bindings call only this module. HTTP DTOs, MQTT topics and
+//! CLI and future bindings call only this module. HTTP DTOs, WebSocket topics and
 //! Noise messages stay behind it.
 //!
 //! Apps open an instance with [`Core::open`] and submit sends through

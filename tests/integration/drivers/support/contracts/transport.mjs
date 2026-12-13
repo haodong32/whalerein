@@ -22,7 +22,7 @@ export {
   TRANSPORT_PROFILE_WIRE_NAMES,
 }
 
-/** The one coordinated MQTT relay epoch. There is no fallback or dual epoch. */
+/** The one coordinated WebSocket relay epoch. There is no fallback or dual epoch. */
 export const RELAY_VERSION = 6
 
 export const DEFAULT_ENVELOPE_BYTES = TRANSPORT_PROFILES[DEFAULT_TRANSPORT_PROFILE].envelopeBytes
@@ -41,10 +41,10 @@ export function validateBrokerConnectionRef(value) {
 }
 
 /**
- * Remaining MQTT 5 Message Expiry Interval in whole seconds.
+ * Remaining WebSocket Message Expiry Interval in whole seconds.
  *
  * The value is the positive ceiling of the original application deadline and is
- * capped by any shorter upstream MQTT expiry. `null` means the publication is
+ * capped by any shorter upstream WebSocket expiry. `null` means the publication is
  * not deadline-bound; `0` means it has already elapsed and must not be
  * published. Forwarding and retries never restart the deadline.
  */

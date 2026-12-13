@@ -223,7 +223,7 @@ async fn a_broker_reconnect_drops_channels_and_watches() {
     let watch_id = open_watch(&router, &mut device, "q-br-watch", &session).await;
     assert_eq!(router.active_watch_ids(), vec![watch_id]);
 
-    // The MQTT loop calls this before every replacement broker connection.
+    // The WebSocket loop calls this before every replacement broker connection.
     router.reset_connection();
     assert_eq!(router.channel_count(), 0);
     assert!(

@@ -1,17 +1,17 @@
-// Exact MQTT 5 PUBLISH accounting for the inline/reference relay.
+// Exact WebSocket 5 PUBLISH accounting for the inline/reference relay.
 //
-// A complete message is one MQTT PUBLISH. The size that matters is the whole
+// A complete message is one WebSocket PUBLISH. The size that matters is the whole
 // encoded packet, not the ciphertext payload: fixed header, remaining-length
-// varint, topic length prefix, QoS packet identifier, MQTT 5 properties and
+// varint, topic length prefix, QoS packet identifier, WebSocket 5 properties and
 // payload. Callers must never estimate from ciphertext alone.
 
 import { PluginError } from '../errors.mjs'
 import { FRAME_LIMIT_BYTES } from '../contracts/transport.mjs'
 
-/** Bytes needed to encode an MQTT variable-byte integer. */
+/** Bytes needed to encode an WebSocket variable-byte integer. */
 export function varintBytes(value) {
   if (!Number.isSafeInteger(value) || value < 0) {
-    throw new PluginError('invalid_argument', 'MQTT length is not a non-negative safe integer')
+    throw new PluginError('invalid_argument', 'WebSocket length is not a non-negative safe integer')
   }
   let bytes = 1
   let rest = Math.floor(value / 128)
@@ -23,20 +23,20 @@ export function varintBytes(value) {
 }
 
 /**
- * Exact encoded size of one MQTT 5 PUBLISH.
+ * Exact encoded size of one WebSocket 5 PUBLISH.
  *
  * `propertiesBytes` is the encoded byte length of the PUBLISH properties
  * payload; the property-length varint itself is counted here.
  */
 export function publishPacketBytes(topic, payloadBytes, { qos = 1, propertiesBytes = 0 } = {}) {
   if (typeof topic !== 'string' || topic.length === 0) {
-    throw new PluginError('invalid_argument', 'MQTT topic missing')
+    throw new PluginError('invalid_argument', 'WebSocket topic missing')
   }
   if (!Number.isSafeInteger(payloadBytes) || payloadBytes < 0) {
-    throw new PluginError('invalid_argument', 'MQTT payload length invalid')
+    throw new PluginError('invalid_argument', 'WebSocket payload length invalid')
   }
   if (!Number.isSafeInteger(propertiesBytes) || propertiesBytes < 0) {
-    throw new PluginError('invalid_argument', 'MQTT properties length invalid')
+    throw new PluginError('invalid_argument', 'WebSocket properties length invalid')
   }
   const topicBytes = Buffer.byteLength(topic, 'utf8')
   // topic length prefix + packet identifier (QoS 1) + property length + payload

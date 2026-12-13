@@ -209,7 +209,7 @@ func TestPublishDueNoticesPublishesLatestStateAndRetries(t *testing.T) {
 	// A failed publication keeps the intent pending and schedules a retry.
 	f = newFixture(t)
 	f.store.noticeRows = []store.Request{row}
-	f.broker.noticeErr = errors.New("mqtt down")
+	f.broker.noticeErr = errors.New("ws down")
 	if err := f.service.PublishDueNotices(context.Background()); err != nil {
 		t.Fatal(err)
 	}

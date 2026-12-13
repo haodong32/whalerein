@@ -660,6 +660,7 @@ impl ChannelRegistry {
     }
 }
 
+#[cfg(any(test, feature = "test-support"))]
 fn prune_prepared_for_device(state: &mut State, device: &str) {
     if !state
         .channels

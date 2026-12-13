@@ -38,7 +38,7 @@ const SENSITIVE_KEYS: &[&str] = &[
     "credentials",
     "cookie",
     "set_cookie",
-    "mqtt_password",
+    "ws_password",
 ];
 
 const SENSITIVE_SUFFIXES: &[&str] = &[
@@ -587,10 +587,10 @@ mod tests {
 
     #[test]
     fn urls_and_private_keys_are_redacted() {
-        let url = "broker mqtt://host-user:host-password@broker.example:8883/path";
+        let url = "broker ws://host-user:host-password@broker.example:443/path";
         let output = redact_text(url);
         assert!(!output.contains("host-password"));
-        assert!(output.contains("broker.example:8883"));
+        assert!(output.contains("broker.example:443"));
 
         let label = "PRIVATE KEY";
         let pem = format!(
@@ -659,7 +659,7 @@ mod tests {
             "secretKey=sk-secret ",
             "privateKey=pk-secret ",
             "APIKey=api-secret ",
-            "MQTTPassword=mqtt-secret ",
+            "WebSocketPassword=ws-secret ",
             "tokenCount=3 ",
             "monkey=banana ",
             "sortKey=name"
@@ -673,7 +673,7 @@ mod tests {
             "sk-secret",
             "pk-secret",
             "api-secret",
-            "mqtt-secret",
+            "ws-secret",
         ] {
             assert!(!output.contains(secret), "{secret} leaked: {output}");
         }

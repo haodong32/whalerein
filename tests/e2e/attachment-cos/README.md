@@ -22,7 +22,7 @@ The harness is intentionally conservative about evidence:
 - Missing prerequisites produce `SKIP`; missing code contracts produce
   `BLOCKED`; neither is silently reported as `PASS`.
 - COS credentials are passed only to Access and the cleanup helper, never
-  exported to DSH, the Host, the CLI or Mosquitto.
+  exported to DSH, the Host or the CLI.
 
 The disposable Host harness opts into local approval for its own fixture
 claims. Invitations are written to private files that the CLI reads through
@@ -166,8 +166,6 @@ asserted.
   race is restarted with a freshly checked port (bounded retries).
 - Each service runs in its own process group; cleanup signals the group, waits
   and escalates to SIGKILL, then proves no member is alive.
-- The Mosquitto plugin is compiled/copied into the run directory, so concurrent
-  runs never share one mutable `.so`.
 - The DSH App Server package is installed into a disposable `DSH_HOME` and
   listens in a short, private runtime directory shared with the Host fixture.
 - The fixture uses DSH Web's native upload API to seed attachment contents.
@@ -239,7 +237,6 @@ CLI_BIN="$PWD/target/debug/whalerein" \
 RELAY_BIN="$PWD/target/debug/examples/relay_host" \
 WHALEREIN_E2E_NO_BUILD=1 \
 WHALEREIN_E2E_TOTAL_TIMEOUT=1800 \
-MOSQUITTO_INCLUDE=/usr/local/include \
 tests/e2e/attachment-cos/run.sh --backend files --no-build --strict
 ```
 
@@ -250,8 +247,7 @@ metric snapshots, rendered config and logs as the
 runtime tokens and pairing material; keep it restricted to the repository's
 normal artifact access and short retention.
 
-The same command works locally after a normal build, provided `MOSQUITTO_INCLUDE`
-points at broker headers; omit it on macOS when Homebrew provides them. For a
+The same command works locally after a normal build. For a
 credentialed COS acceptance run (secrets injected by the CI secret store):
 
 ```bash

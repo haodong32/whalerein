@@ -216,7 +216,7 @@ CLI_BIN="$PWD/target/debug/whalerein" \
 RELAY_BIN="$PWD/target/debug/examples/relay_host" \
 WHALEREIN_E2E_NO_BUILD=1 \
 WHALEREIN_E2E_TOTAL_TIMEOUT=1800 \
-MOSQUITTO_INCLUDE=/usr/local/include \
+ACCESS_BUILD_ROOT=/usr/local/include \
 tests/e2e/attachment-cos/run.sh --backend files --no-build --strict
 ```
 

@@ -112,7 +112,7 @@ func TestRunHealthyServerAgainstDatabase(t *testing.T) {
 	}
 
 	internalBase := fmt.Sprintf("http://127.0.0.1:%d", internalPort)
-	// The Mosquitto plugin callback is gone: the internal listener exposes no
+	// The broker plugin callback is gone: the internal listener exposes no
 	// routes, and an unauthenticated request cannot reach a handler either way.
 	response = postInternal(t, internalBase+"/internal/broker/connect", "clientid=whalerein-host-h1", "internal-token-value")
 	_ = response.Body.Close()

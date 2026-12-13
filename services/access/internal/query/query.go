@@ -1,4 +1,4 @@
-// Package query implements the transient MQTT 5 query and handshake lane.
+// Package query implements the transient WebSocket query and handshake lane.
 //
 // A Device publishes a deadline-bound HostRequest on
 // whalerein/v1/h/{host}/d/{device}/query. Access admits it only with the
@@ -66,7 +66,7 @@ type Hosts interface {
 	HostPresence(hostID string) (online, known bool)
 }
 
-// Publisher publishes one complete MQTT 5 message.
+// Publisher publishes one complete WebSocket message.
 type Publisher interface {
 	PublishMessage(ctx context.Context, message broker.Message) error
 }
@@ -661,7 +661,7 @@ func (s *Service) CancelConnection(ref broker.ConnectionRef) {
 	}
 }
 
-// CancelAll drops every waiter. It is called when Access loses its MQTT
+// CancelAll drops every waiter. It is called when Access loses its WebSocket
 // session and when the process restarts; safe reads retry.
 func (s *Service) CancelAll() {
 	s.mu.Lock()

@@ -702,7 +702,7 @@ func TestQuerySweepRemovesExpiredWaiters(t *testing.T) {
 
 func TestQueryPublishFailureDropsTheWaiter(t *testing.T) {
 	h := newHarness(t)
-	h.publisher.err = errors.New("mqtt down")
+	h.publisher.err = errors.New("ws down")
 	if err := h.service.Admit(context.Background(), h.queryMessage(t, nil)); err == nil {
 		t.Fatal("publish failure accepted")
 	}

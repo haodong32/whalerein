@@ -3,7 +3,7 @@
 //! The tray never prompts for broker values: Cloud enrollment or Standalone
 //! setup writes them first. This module turns the selected service and the
 //! installation identity into a configured [`HostRouter`] plus an unstarted
-//! MQTT task. The runtime owns the task, so the tray state has no transport
+//! WebSocket task. The runtime owns the task, so the tray state has no transport
 //! fields and never parses an endpoint.
 
 use std::sync::Arc;
@@ -13,8 +13,8 @@ use whalerein_hub::cloud::BrokerCredential;
 use whalerein_hub::observe::metrics::HubMetrics;
 use whalerein_hub::observe::Diagnostics;
 use whalerein_hub::transport::crypto::HostIdentity;
-use whalerein_hub::transport::ws::{self, WsConfig};
 use whalerein_hub::transport::router::HostRouter;
+use whalerein_hub::transport::ws::{self, WsConfig};
 use whalerein_hub::Hub;
 
 use crate::state;
@@ -74,15 +74,15 @@ pub(super) fn start(
             } else if let Some(rest) = credential.ws_url.strip_prefix("ws://") {
                 (false, rest)
             } else {
-                return TransportStart::failed("Cloud relay URL must be ws:// or wss://");
+                return TransportStart::failed("Cloud WebSocket URL must be ws:// or wss://");
             };
             let authority = rest.trim_end_matches('/');
             let (host, port) = match authority.rsplit_once(':') {
                 Some((host, port)) => match port.parse::<u16>() {
                     Ok(port) => (host.to_string(), port),
-                    Err(_) => return TransportStart::failed("Cloud MQTT port is invalid"),
+                    Err(_) => return TransportStart::failed("Cloud WebSocket port is invalid"),
                 },
-                None => (authority.to_string(), if secure { 8883 } else { 1883 }),
+                None => (authority.to_string(), if secure { 443 } else { 80 }),
             };
             (
                 host,
@@ -177,7 +177,7 @@ pub(super) fn start(
     }
 }
 
-/// Resolve the MQTT Host id: an explicit environment override wins, otherwise
+/// Resolve the WebSocket Host id: an explicit environment override wins, otherwise
 /// the installation id used by Cloud enrollment is the Host id.
 pub(crate) fn resolve_host_id(
     env_host_id: Option<String>,
@@ -285,7 +285,7 @@ mod tests {
     }
 
     #[test]
-    fn invalid_relay_and_mqtt_values_are_reported() {
+    fn invalid_relay_and_ws_values_are_reported() {
         let _guard = super::transport_env_lock();
         let fixture = Fixture::new();
         let start = fixture.start(None, Some("not-an-address"), "transport-test");
@@ -299,13 +299,16 @@ mod tests {
         let start = fixture.start(Some(&bad_scheme), None, "transport-test");
         assert_eq!(
             start.error.as_deref(),
-            Some("Cloud relay URL must be ws:// or wss://")
+            Some("Cloud WebSocket URL must be ws:// or wss://")
         );
 
         let mut bad_port = credential();
         bad_port.ws_url = "ws://broker:not-a-port".to_string();
         let start = fixture.start(Some(&bad_port), None, "transport-test");
-        assert_eq!(start.error.as_deref(), Some("Cloud MQTT port is invalid"));
+        assert_eq!(
+            start.error.as_deref(),
+            Some("Cloud WebSocket port is invalid")
+        );
 
         let mut bad_key = credential();
         bad_key.authority_public_key = "short".to_string();
@@ -368,24 +371,24 @@ mod tests {
         .unwrap();
         assert_eq!(generation, "2\n");
 
-        // A secure URL without an explicit port uses 8883 and native roots.
+        // A secure URL without an explicit port uses 443 and native roots.
         let mut secure = credential();
         secure.ws_url = "wss://127.0.0.1".to_string();
         let start = fixture.start(Some(&secure), None, "transport-test");
         let config = start.config.expect("secure relay");
-        assert_eq!(config.port, 8883);
+        assert_eq!(config.port, 443);
         assert!(config.tls.is_some());
     }
 
     #[test]
     fn a_missing_cloud_ca_is_reported_before_any_connection() {
         let _guard = super::transport_env_lock();
-        let missing = std::env::temp_dir().join("whalerein-missing-mqtt-ca.pem");
+        let missing = std::env::temp_dir().join("whalerein-missing-ws-ca.pem");
         let _ = std::fs::remove_file(&missing);
         std::env::set_var("WHALEREIN_HUB_WS_CA", &missing);
         let fixture = Fixture::new();
         let mut secure = credential();
-        secure.ws_url = "wss://127.0.0.1:8883".to_string();
+        secure.ws_url = "wss://127.0.0.1:443".to_string();
         let start = fixture.start(Some(&secure), None, "transport-test");
         std::env::remove_var("WHALEREIN_HUB_WS_CA");
         assert_eq!(

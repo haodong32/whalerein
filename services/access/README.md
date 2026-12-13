@@ -444,7 +444,7 @@ ws:
 ```
 
 The edge proxies `/v1/ws` with HTTP/1.1 Upgrade to this listener. There is no
-8883 listener, no ALPN `mqtt` branch and no broker TLS configuration.
+443 listener, no ALPN `ws` branch and no broker TLS configuration.
 
 ## Pairing and recovery
 

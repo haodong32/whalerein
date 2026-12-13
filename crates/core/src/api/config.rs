@@ -285,7 +285,7 @@ pub fn ca_pem_from_env() -> Option<Vec<u8>> {
 
 #[cfg(test)]
 pub fn ws_url_from_env() -> Option<String> {
-    std::env::var("WHALEREIN_MQTT_URL")
+    std::env::var("WHALEREIN_WS_URL")
         .ok()
         .filter(|value| !value.is_empty())
 }

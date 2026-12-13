@@ -116,7 +116,7 @@ func (p *publisher) Submit(ctx context.Context, topic string, payload []byte) er
 	return p.SubmitMessage(ctx, Message{Topic: topic, Payload: payload, QoS: 1})
 }
 
-// SubmitMessage enqueues one complete prepared packet, including its MQTT 5
+// SubmitMessage enqueues one complete prepared packet, including its WebSocket
 // properties, and waits for its publication. It never splits or retries a
 // packet.
 func (p *publisher) SubmitMessage(ctx context.Context, message Message) error {
@@ -257,7 +257,7 @@ func (f *sendFlow) fail(item *sendItem, err error) {
 }
 
 // Close rejects new submissions, releases waiting publishers and lets the
-// MQTT connection teardown interrupt in-flight work.
+// WebSocket connection teardown interrupt in-flight work.
 func (p *publisher) Close() {
 	if p == nil {
 		return

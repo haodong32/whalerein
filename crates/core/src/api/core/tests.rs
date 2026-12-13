@@ -1329,7 +1329,7 @@ fn outbound_envelope_takes_the_minimum_of_local_and_peer_overrides() {
 }
 
 #[tokio::test]
-async fn epoch5_query_lane_uses_the_shared_mqtt_connection() {
+async fn epoch5_query_lane_uses_the_shared_ws_connection() {
     let access = FakeAccess::start().await;
     let dir = tempfile::tempdir().unwrap();
     let (core, _) = core(dir.path());
@@ -1376,7 +1376,7 @@ async fn a_paired_host_observation_returns_the_live_snapshot_without_a_probe_err
 }
 
 #[tokio::test]
-async fn warm_mqtt_queries_reuse_cached_channel_without_reentering_handshake() {
+async fn warm_ws_queries_reuse_cached_channel_without_reentering_handshake() {
     use crate::api::{DiagnosticEvent, DiagnosticSink};
     use crate::diagnostics::journal::{DiagnosticKind, Diagnostics};
     use std::sync::atomic::{AtomicUsize, Ordering};
@@ -1407,7 +1407,7 @@ async fn warm_mqtt_queries_reuse_cached_channel_without_reentering_handshake() {
         .unwrap();
     core.use_ws_queries();
 
-    // First query establishes the shared MQTT transport and Noise channel.
+    // First query establishes the shared WebSocket transport and Noise channel.
     assert_eq!(
         core.list_sessions("host-1").await.unwrap().sessions.len(),
         1

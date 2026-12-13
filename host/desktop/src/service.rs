@@ -119,7 +119,7 @@ impl Default for ServiceConfig {
 impl ServiceConfig {
     pub fn relay(&self) -> Option<String> {
         self.standalone_relay.clone().or_else(|| {
-            std::env::var("WHALEREIN_HUB_MQTT")
+            std::env::var("WHALEREIN_HUB_WS_URL")
                 .ok()
                 .filter(|value| !value.trim().is_empty())
         })
@@ -421,7 +421,7 @@ mod tests {
 
     fn credential(environment: CloudEnvironment, workspace: &str) -> BrokerCredential {
         BrokerCredential {
-            ws_url: "wss://broker.example.test:8883".to_string(),
+            ws_url: "wss://broker.example.test:443".to_string(),
             username: "host".to_string(),
             password: "secret".to_string(),
             node_id: "node".to_string(),
@@ -490,7 +490,7 @@ mod tests {
     fn relay_uses_the_persisted_value_before_the_environment() {
         let _guard = crate::test_support::env_lock();
         // Serialized by the test-only environment lock.
-        std::env::set_var("WHALEREIN_HUB_MQTT", " relay.example:1883 ");
+        std::env::set_var("WHALEREIN_HUB_WS_URL", " relay.example:1883 ");
         let config = ServiceConfig {
             standalone_relay: Some("chosen.example:1883".to_string()),
             ..ServiceConfig::default()
@@ -499,9 +499,9 @@ mod tests {
         let empty = ServiceConfig::default();
         assert_eq!(empty.relay().as_deref(), Some(" relay.example:1883 "));
         // Serialized by the test-only environment lock.
-        std::env::set_var("WHALEREIN_HUB_MQTT", "   ");
+        std::env::set_var("WHALEREIN_HUB_WS_URL", "   ");
         assert_eq!(ServiceConfig::default().relay(), None);
-        std::env::remove_var("WHALEREIN_HUB_MQTT");
+        std::env::remove_var("WHALEREIN_HUB_WS_URL");
         assert_eq!(ServiceConfig::default().relay(), None);
     }
 
@@ -836,7 +836,7 @@ mod tests {
         assert_eq!(split_relay("[::1]:1883").unwrap(), ("::1", 1883));
         for invalid in [
             "",
-            "mqtt://host:1883",
+            "ws://host:1883",
             "host:0",
             ":1883",
             "host:66000",

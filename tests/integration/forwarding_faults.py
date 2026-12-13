@@ -1,16 +1,25 @@
 """Deterministic transport faults for Access forwarding recovery cases.
 
 These helpers inject real socket-level faults. They never fake an Access
-status, a Host journal entry or a source effect: the MQTT PUBLISH really
-reaches the broker (and the Host), only its confirmation is lost on the way
-back to Access.
+status, a Host journal entry or a source effect: the WebSocket PUBLISH really
+reaches the Host, only its confirmation (the ACK frame) is lost on the way back
+to Access.
 """
 
+import base64
+import hashlib
+import os
 import socket
+import struct
 import threading
 
 PUBLISH = 3
+ACK = 5
 COMMAND_REQUEST_KIND = 3
+WS_GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
+WS_SUBPROTOCOL = "whalerein.v1"
+
+HEADER_BYTES = 32  # version, type, flags, message id, seq, deadline, error code
 
 
 def _varint(data, index):
@@ -57,42 +66,106 @@ def _field(payload, number):
 
 
 def _host_request_kind(payload):
-    """Return the complete HostRequest.kind from one relay PUBLISH.
-
-    Epoch 4 carries exactly one envelope per packet, so the payload is the
-    protobuf message itself. There is no legacy prefix to unwrap.
-    """
+    """Return the complete HostRequest.kind from one relay frame body."""
     kind = _field(payload, 4)
     return kind if isinstance(kind, int) else None
 
 
-def _packet(buffer):
-    """Split one complete MQTT packet from the front of the buffer."""
+def _frame(buffer):
+    """Split one complete unmasked server-to-client WebSocket frame."""
     if len(buffer) < 2:
         return None
-    length, index = _varint(buffer, 1)
-    if length is None:
+    first, second = buffer[0], buffer[1]
+    if second & 0x80:
+        # A masked server frame is invalid for this proxy; treat it as opaque.
         return None
+    length = second & 0x7F
+    index = 2
+    if length == 126:
+        if len(buffer) < index + 2:
+            return None
+        length = int.from_bytes(buffer[index : index + 2], "big")
+        index += 2
+    elif length == 127:
+        if len(buffer) < index + 8:
+            return None
+        length = int.from_bytes(buffer[index : index + 8], "big")
+        index += 8
     end = index + length
     if end > len(buffer):
         return None
-    return buffer[:end], buffer[end:]
+    return first & 0x0F, buffer[index:end], buffer[end:]
+
+
+def _frame_request(frame_body):
+    """Return (channel, protobuf body) for one binary envelope, or None."""
+    if len(frame_body) < HEADER_BYTES + 4:
+        return None
+    index = HEADER_BYTES
+    channel_length = int.from_bytes(frame_body[index : index + 2], "big")
+    index += 2
+    if index + channel_length + 2 > len(frame_body):
+        return None
+    channel = frame_body[index : index + channel_length].decode("utf-8", "replace")
+    index += channel_length
+    correlation_length = int.from_bytes(frame_body[index : index + 2], "big")
+    index += 2 + correlation_length
+    if index + 4 > len(frame_body):
+        return None
+    body_length = int.from_bytes(frame_body[index : index + 4], "big")
+    index += 4
+    if index + body_length > len(frame_body):
+        return None
+    return channel, frame_body[index : index + body_length]
+
+
+def _read_http_head(sock):
+    buffer = b""
+    while b"\r\n\r\n" not in buffer:
+        chunk = sock.recv(65536)
+        if not chunk:
+            return None, b""
+        buffer += chunk
+        if len(buffer) > 65536:
+            return None, b""
+    head, rest = buffer.split(b"\r\n\r\n", 1)
+    return head.decode("latin-1"), rest
+
+
+def _header_value(head, name):
+    for line in head.split("\r\n")[1:]:
+        key, _, value = line.partition(":")
+        if key.strip().lower() == name.lower():
+            return value.strip()
+    return None
+
+
+def _handshake_response(key):
+    accept = base64.b64encode(
+        hashlib.sha1((key + WS_GUID).encode("ascii")).digest()
+    ).decode("ascii")
+    return (
+        "HTTP/1.1 101 Switching Protocols\r\n"
+        "Upgrade: websocket\r\n"
+        "Connection: Upgrade\r\n"
+        f"Sec-WebSocket-Accept: {accept}\r\n"
+        f"Sec-WebSocket-Protocol: {WS_SUBPROTOCOL}\r\n\r\n"
+    ).encode("ascii")
 
 
 class AmbiguousHostRequestProxy:
-    """MQTT proxy that loses the confirmation of one class of publishes.
+    """WebSocket proxy that loses the confirmation of one command delivery.
 
-    Access connects through this loopback proxy instead of the broker. When
-    Access publishes a COMMAND HostRequest for the selected Host, the packet is
-    written to the real broker and the connection is then closed before the
-    broker acknowledgement can come back. The command may therefore already
-    have executed while the publish returns an error, which is exactly the
-    documented ambiguous-delivery window. There is no application receipt in
-    epoch 6, so this proxy withholds the only remaining confirmation.
+    Access hands Hosts this proxy as their WebSocket endpoint. When Access
+    sends a COMMAND HostRequest toward the Host, the frame is forwarded and the
+    connection is then dropped before the Host's ACK can confirm delivery. The
+    command may therefore already have executed while Access sees an ambiguous
+    send, which is exactly the documented window. There is no application
+    receipt in epoch 6, so this proxy withholds the only remaining confirmation.
     """
 
-    def __init__(self, host_id, upstream=("127.0.0.1", 1883)):
-        self.topic = f"whalerein/v1/h/{host_id}/request".encode()
+    def __init__(self, host_id, upstream=("127.0.0.1", 18082)):
+        self.channel = f"host/{host_id}/request"
         self.upstream = upstream
         self._lock = threading.Lock()
         self._armed = True
@@ -108,7 +181,7 @@ class AmbiguousHostRequestProxy:
 
     @property
     def url(self):
-        return f"mqtt://127.0.0.1:{self._server.getsockname()[1]}"
+        return f"ws://127.0.0.1:{self._server.getsockname()[1]}/v1/ws"
 
     @property
     def faults(self):
@@ -138,37 +211,64 @@ class AmbiguousHostRequestProxy:
             threading.Thread(target=self._handle, args=(client,), daemon=True).start()
 
     def _handle(self, client):
+        head, client_rest = _read_http_head(client)
+        if head is None:
+            client.close()
+            return
+        key = _header_value(head, "Sec-WebSocket-Key")
+        authorization = _header_value(head, "Authorization")
+        if not key or not authorization:
+            client.sendall(b"HTTP/1.1 400 Bad Request\r\n\r\n")
+            client.close()
+            return
         try:
             upstream = socket.create_connection(self.upstream, timeout=10)
         except OSError:
+            client.sendall(b"HTTP/1.1 502 Bad Gateway\r\n\r\n")
             client.close()
             return
+        upstream_key = base64.b64encode(os.urandom(16)).decode("ascii")
+        request = (
+            "GET /v1/ws HTTP/1.1\r\n"
+            f"Host: {self.upstream[0]}:{self.upstream[1]}\r\n"
+            "Upgrade: websocket\r\n"
+            "Connection: Upgrade\r\n"
+            f"Sec-WebSocket-Key: {upstream_key}\r\n"
+            "Sec-WebSocket-Version: 13\r\n"
+            f"Sec-WebSocket-Protocol: {WS_SUBPROTOCOL}\r\n"
+            f"Authorization: {authorization}\r\n\r\n"
+        ).encode("latin-1")
+        try:
+            upstream.sendall(request)
+        except OSError:
+            client.close()
+            upstream.close()
+            return
+        response, upstream_rest = _read_http_head(upstream)
+        if response is None or "101" not in response.split("\r\n", 1)[0]:
+            client.sendall(b"HTTP/1.1 502 Bad Gateway\r\n\r\n")
+            client.close()
+            upstream.close()
+            return
+        try:
+            client.sendall(_handshake_response(key))
+            if client_rest:
+                upstream.sendall(client_rest)
+            if upstream_rest:
+                client.sendall(upstream_rest)
+        except OSError:
+            client.close()
+            upstream.close()
+            return
+
         state = {"faulted": False}
         relay = threading.Lock()
-
-        def pump_upstream():
-            while True:
-                try:
-                    chunk = upstream.recv(65536)
-                except OSError:
-                    return
-                if not chunk:
-                    return
-                # Holding the relay lock while checking the fault gates the
-                # broker acknowledgement of the command publish: once the
-                # fault is armed no later upstream byte reaches Access.
-                with relay:
-                    if state["faulted"]:
-                        return
-                    try:
-                        client.sendall(chunk)
-                    except OSError:
-                        return
-
-        reader = threading.Thread(target=pump_upstream, daemon=True)
+        reader = threading.Thread(
+            target=self._pump_client, args=(client, upstream), daemon=True
+        )
         reader.start()
         try:
-            self._pump_client(client, upstream, state, relay)
+            self._pump_upstream(client, upstream, state, relay)
         finally:
             for sock in (client, upstream):
                 try:
@@ -181,68 +281,75 @@ class AmbiguousHostRequestProxy:
                     pass
             reader.join(timeout=5)
 
-    def _pump_client(self, client, upstream, state, relay):
+    def _pump_client(self, client, upstream):
+        try:
+            while True:
+                chunk = client.recv(65536)
+                if not chunk:
+                    return
+                upstream.sendall(chunk)
+        except OSError:
+            return
+
+    def _pump_upstream(self, client, upstream, state, relay):
         buffer = b""
         while not state["faulted"]:
             try:
-                chunk = client.recv(65536)
+                chunk = upstream.recv(65536)
             except OSError:
                 return
             if not chunk:
                 return
             buffer += chunk
             while True:
-                parsed = _packet(buffer)
+                parsed = _frame(buffer)
                 if parsed is None:
                     break
-                packet, buffer = parsed
-                if self._is_command_publish(packet):
-                    # Mark the fault before the packet reaches the broker so
-                    # the acknowledgement cannot be relayed to Access.
+                opcode, payload, buffer = parsed
+                if opcode == 0x2 and self._is_command_publish(payload):
+                    # Forward the command, then drop the connection before the
+                    # ACK can confirm delivery to Access.
                     with relay:
                         state["faulted"] = True
                     try:
-                        upstream.sendall(packet)
+                        client.sendall(_encode_frame(opcode, payload))
                     except OSError:
                         return
                     with self._lock:
                         self._faults += 1
-                    # Half-close the upstream side so the broker reads the
-                    # complete frame, then drop the client before any ack.
                     try:
                         upstream.shutdown(socket.SHUT_WR)
                     except OSError:
                         pass
                     return
                 try:
-                    upstream.sendall(packet)
+                    client.sendall(_encode_frame(opcode, payload))
                 except OSError:
                     return
 
-    def _is_command_publish(self, packet):
-        if packet[0] >> 4 != PUBLISH:
+    def _is_command_publish(self, payload):
+        request = _frame_request(payload)
+        if request is None:
             return False
-        length, index = _varint(packet, 1)
-        if length is None:
+        channel, body = request
+        if channel != self.channel:
             return False
-        body = packet[index : index + length]
-        if len(body) < 2:
-            return False
-        topic_length = int.from_bytes(body[:2], "big")
-        topic = body[2 : 2 + topic_length]
-        if topic != self.topic:
-            return False
-        # A QoS>0 PUBLISH carries a two-byte packet identifier after the topic;
-        # MQTT 5 then carries a varint property length and its properties.
-        qos = (packet[0] >> 1) & 0x03
-        index = 2 + topic_length + (2 if qos else 0)
-        properties, index = _varint(body, index)
-        if properties is None or index + properties > len(body):
-            return False
-        if _host_request_kind(body[index + properties :]) != COMMAND_REQUEST_KIND:
+        if _host_request_kind(body) != COMMAND_REQUEST_KIND:
             return False
         with self._lock:
             return self._armed
+
+
+def _encode_frame(opcode, payload):
+    header = bytes([0x80 | opcode])
+    length = len(payload)
+    if length < 126:
+        header += bytes([length])
+    elif length < 65536:
+        header += bytes([126]) + struct.pack(">H", length)
+    else:
+        header += bytes([127]) + struct.pack(">Q", length)
+    return header + payload
 
 
 def configure_requests(scenario, *, ws_url=None, **tunables):

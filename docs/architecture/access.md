@@ -548,7 +548,7 @@ not the normal host's topic permissions or protocol execution.
 [`server.go`](../../services/access/internal/httpapi/server.go); encoding is defined by the
 [wire contract](../../proto/v1/WIRE.md).
 
-See the [wire contract](../../proto/v1/WIRE.md#logical-mqtt-transport) for the
+See the [wire contract](../../proto/v1/WIRE.md#channels) for the
 complete-packet relay. Access publishes one complete WebSocket frame per application
 message it relays and requires `relay_version=6` on every request, result,
 event, query request/reply, readiness proof and receive advertisement it

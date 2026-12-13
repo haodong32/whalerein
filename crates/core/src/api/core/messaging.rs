@@ -256,7 +256,7 @@ impl Core {
                 .inspect_err(|error| {
                     self.diagnostics.record_stage(
                         error.source_layer(),
-                        "mqtt_subscription",
+                        "ws_subscription",
                         "unavailable",
                         error.code(),
                     );

@@ -1,6 +1,6 @@
 package broker
 
-// Complete-message relay: one MQTT PUBLISH per application message. A packet
+// Complete-message relay: one WebSocket PUBLISH per application message. A packet
 // that fits every hop is published inline; an oversized durable body is staged
 // as exact ciphertext and published only as a packet-sized reference. There is
 // no fragment, reassembly or application receipt protocol.

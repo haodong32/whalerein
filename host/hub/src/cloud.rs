@@ -589,7 +589,7 @@ mod tests {
             },
             "credential": {
                 "hostId": HOST,
-                "wsUrl": "mqtts://access.test:443",
+                "wsUrl": "wss://access.test/v1/ws",
                 "username": format!("host:{HOST}"),
                 "password": "broker-fixture",
                 "nodeId": "node-1",

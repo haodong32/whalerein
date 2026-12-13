@@ -501,7 +501,7 @@ func (s *Store) PendingCancelRequests(ctx context.Context, limit int) ([]Request
 }
 
 // MarkCancelPublished records a successful exact-cancellation publish. It does
-// not reopen the lease or rewrite the request status: MQTT publication is not
+// not reopen the lease or rewrite the request status: WebSocket publication is not
 // native claim release.
 func (s *Store) MarkCancelPublished(ctx context.Context, requestID string) error {
 	_, err := s.db.Exec(ctx, `
@@ -588,7 +588,7 @@ func (s *Store) RequeueDuePublished(ctx context.Context, now time.Time, maxAttem
 	return cmd.RowsAffected(), nil
 }
 
-// MarkPublished records a successful MQTT publish. A later retry re-publishes
+// MarkPublished records a successful WebSocket publish. A later retry re-publishes
 // the same row until the host writes a result or attempts are exhausted.
 func (s *Store) MarkPublished(ctx context.Context, requestID string, now time.Time, retryAfter time.Duration) error {
 	_, err := s.db.Exec(ctx, `

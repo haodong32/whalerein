@@ -31,8 +31,8 @@ use whalerein_hub::runtime::{
     SourceStatus,
 };
 use whalerein_hub::transport::crypto::HostIdentity;
-use whalerein_hub::transport::ws;
 use whalerein_hub::transport::router::HostRouter;
+use whalerein_hub::transport::ws;
 use whalerein_hub::{AuthorityId, CatalogInstance, Hub, ServiceMode};
 
 use self::supervisor::SourceSupervisor;
@@ -468,7 +468,7 @@ impl Runtime {
 
     /// Graceful variant used by the interactive quit path.
     ///
-    /// The MQTT task publishes the route-closing advertisement and the MQTT
+    /// The WebSocket task publishes the route-closing advertisement and the WebSocket
     /// `DISCONNECT` before it returns. Waiting for that task (bounded) keeps
     /// the Hub open long enough for the event loop to flush those writes, then
     /// closes the Hub and the loopback diagnostics listener.
@@ -666,7 +666,7 @@ mod tests {
         }
     }
 
-    /// A broker that accepts the TCP connection but never answers MQTT, so the
+    /// A broker that accepts the TCP connection but never answers WebSocket, so the
     /// transport stays in one connection attempt for the duration of a test.
     async fn stalled_broker() -> (SocketAddr, tokio::task::JoinHandle<()>) {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
@@ -682,32 +682,9 @@ mod tests {
         (address, task)
     }
 
-    /// Minimal MQTT packet reader for the graceful-close fixture. It only
-    /// needs the fixed header type and the remaining bytes, not a decoder.
-    async fn read_mqtt_packet(stream: &mut TcpStream) -> Option<(u8, Vec<u8>)> {
-        let mut first = [0u8; 1];
-        stream.read_exact(&mut first).await.ok()?;
-        let mut remaining = 0usize;
-        let mut shift = 0usize;
-        loop {
-            let mut byte = [0u8; 1];
-            stream.read_exact(&mut byte).await.ok()?;
-            remaining |= usize::from(byte[0] & 0x7f) << shift;
-            if byte[0] & 0x80 == 0 {
-                break;
-            }
-            shift += 7;
-            if shift > 21 {
-                return None;
-            }
-        }
-        let mut payload = vec![0u8; remaining];
-        stream.read_exact(&mut payload).await.ok()?;
-        Some((first[0] >> 4, payload))
-    }
-
-    /// A broker that only completes CONNECT/CONNACK and reports the first
-    /// PUBLISH after the gate opens. That publish is the graceful route close.
+    /// A relay that completes the WebSocket upgrade and reports each binary
+    /// message the Host publishes. The first publish is readiness; the first
+    /// publish after the gate opens is the graceful route close.
     async fn closing_broker() -> (
         SocketAddr,
         tokio::task::JoinHandle<()>,
@@ -715,54 +692,111 @@ mod tests {
         tokio::sync::oneshot::Receiver<()>,
         tokio::sync::watch::Sender<bool>,
     ) {
+        use futures_util::{SinkExt, StreamExt};
+        use tokio_tungstenite::tungstenite::Message;
+
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
             .await
-            .expect("a loopback broker listener");
+            .expect("a loopback relay listener");
         let address = listener.local_addr().unwrap();
         let (ready_tx, ready_rx) = tokio::sync::oneshot::channel();
         let mut ready_tx = Some(ready_tx);
         let (closing_tx, closing_rx) = tokio::sync::oneshot::channel();
-        let (gate_tx, gate_rx) = tokio::sync::watch::channel(false);
+        let (gate_tx, mut gate_rx) = tokio::sync::watch::channel(false);
         let task = tokio::spawn(async move {
-            let Ok((mut socket, _)) = listener.accept().await else {
+            let Ok((socket, _)) = listener.accept().await else {
                 return;
             };
-            let Some((kind, _)) = read_mqtt_packet(&mut socket).await else {
+            let Ok(mut websocket) = tokio_tungstenite::accept_hdr_async(
+                socket,
+                #[allow(clippy::result_large_err)]
+                |_request: &tokio_tungstenite::tungstenite::handshake::server::Request,
+                 mut response: tokio_tungstenite::tungstenite::handshake::server::Response| {
+                    response.headers_mut().insert(
+                        "Sec-WebSocket-Protocol",
+                        tokio_tungstenite::tungstenite::http::HeaderValue::from_static(
+                            "whalerein.v1",
+                        ),
+                    );
+                    Ok(response)
+                },
+            )
+            .await
+            else {
                 return;
             };
-            if kind != 1 {
-                return;
-            }
-            if socket
-                .write_all(&[0x20, 0x03, 0x00, 0x00, 0x00])
-                .await
-                .is_err()
-            {
-                return;
-            }
             let mut ready = false;
             loop {
-                let Some((kind, _)) = read_mqtt_packet(&mut socket).await else {
+                let Some(Ok(message)) = websocket.next().await else {
                     return;
                 };
-                match kind {
-                    3 => {
+                match message {
+                    Message::Binary(frame) => {
+                        let publish = frame.get(1).copied() == Some(3);
+                        if let Some(ack) = control_ack(&frame) {
+                            let _ = websocket.send(Message::Binary(ack.into())).await;
+                            if !publish {
+                                continue;
+                            }
+                        }
+                        if !publish {
+                            continue;
+                        }
+                        let gated = *gate_rx.borrow_and_update();
                         if !ready {
                             ready = true;
                             if let Some(tx) = ready_tx.take() {
                                 let _ = tx.send(());
                             }
-                        } else if *gate_rx.borrow() {
+                        } else if gated {
                             let _ = closing_tx.send(());
                             return;
                         }
                     }
-                    14 => return,
+                    Message::Ping(payload) => {
+                        let _ = websocket.send(Message::Pong(payload)).await;
+                    }
+                    Message::Close(_) => return,
                     _ => {}
                 }
             }
         });
         (address, task, ready_rx, closing_rx, gate_tx)
+    }
+
+    /// Acknowledge one control frame (SUBSCRIBE, UNSUBSCRIBE or PUBLISH) with
+    /// the frame envelope the transport expects: same message id, channel
+    /// correlation and a zero error code.
+    fn control_ack(frame: &[u8]) -> Option<Vec<u8>> {
+        const HEADER: usize = 32;
+        if frame.len() < HEADER + 4 || frame[0] != 1 {
+            return None;
+        }
+        let kind = frame[1];
+        if !matches!(kind, 1..=3) {
+            return None;
+        }
+        let message_id = u64::from_be_bytes(frame[4..12].try_into().ok()?);
+        let channel_len = u16::from_be_bytes(frame[HEADER..HEADER + 2].try_into().ok()?) as usize;
+        if frame.len() < HEADER + 2 + channel_len + 2 {
+            return None;
+        }
+        let channel = &frame[HEADER + 2..HEADER + 2 + channel_len];
+        let mut ack = Vec::with_capacity(HEADER + 2 + channel.len() + 2 + 4);
+        ack.push(1);
+        ack.push(5);
+        ack.extend_from_slice(&[0, 0]);
+        ack.extend_from_slice(&message_id.to_be_bytes());
+        ack.extend_from_slice(&0u64.to_be_bytes());
+        ack.extend_from_slice(&0u64.to_be_bytes());
+        ack.extend_from_slice(&0u32.to_be_bytes());
+        // The transport acknowledges a control request by repeating its
+        // channel in the correlation field.
+        ack.extend_from_slice(&0u16.to_be_bytes());
+        ack.extend_from_slice(&(channel.len() as u16).to_be_bytes());
+        ack.extend_from_slice(channel);
+        ack.extend_from_slice(&0u32.to_be_bytes());
+        Some(ack)
     }
 
     #[tokio::test]
@@ -847,15 +881,22 @@ mod tests {
         let fixture = tokio::spawn(async move {
             while let Ok((mut stream, _)) = broker.accept().await {
                 tokio::spawn(async move {
-                    let mut connect = [0; 512];
-                    if stream
-                        .read(&mut connect)
-                        .await
-                        .is_ok_and(|received| received > 0)
-                    {
-                        // MQTT 5 CONNACK with Not Authorized, empty properties.
-                        let _ = stream.write_all(&[0x20, 0x03, 0x00, 0x87, 0x00]).await;
+                    let mut request = Vec::new();
+                    let mut buffer = [0u8; 512];
+                    // Read the upgrade request head, then refuse it before the
+                    // handshake completes.
+                    while !request.windows(4).any(|window| window == b"\r\n\r\n") {
+                        let Ok(received) = stream.read(&mut buffer).await else {
+                            return;
+                        };
+                        if received == 0 {
+                            return;
+                        }
+                        request.extend_from_slice(&buffer[..received]);
                     }
+                    let _ = stream
+                        .write_all(b"HTTP/1.1 401 Unauthorized\r\ncontent-length: 0\r\n\r\n")
+                        .await;
                 });
             }
         });
@@ -885,7 +926,7 @@ mod tests {
         let snapshot = runtime.snapshot();
         assert_eq!(snapshot.cloud.state, CloudState::Connecting);
         assert_eq!(snapshot.cloud.last_ready_unix_ms, None);
-        // The MQTT loop calls this only after a CONNACK.
+        // The WebSocket loop calls this only after a CONNACK.
         router.note_cloud_ready();
         let snapshot = runtime.snapshot();
         assert_eq!(snapshot.cloud.state, CloudState::Ready);
@@ -1273,12 +1314,12 @@ mod tests {
         let (broker, server) = stalled_broker().await;
         let runtime = test_cloud_runtime(&state, broker).await;
         let mut credential = test_credential(broker);
-        credential.ws_url = "http://not-mqtt".to_string();
+        credential.ws_url = "http://not-ws".to_string();
         let error = runtime
             .reconfigure("runtime-test", Some(&credential), None)
             .await
             .unwrap_err();
-        assert!(error.contains("Cloud MQTT URL"), "{error}");
+        assert!(error.contains("Cloud WebSocket URL"), "{error}");
         let snapshot = runtime.snapshot();
         assert_eq!(snapshot.cloud.state, CloudState::Stopped);
         assert!(snapshot
@@ -1286,7 +1327,7 @@ mod tests {
             .iter()
             .any(|recent| recent.code == "transport_configuration_failed"));
         let cloud_error = snapshot.cloud.last_error.expect("cloud error");
-        assert!(cloud_error.message.contains("Cloud MQTT URL"));
+        assert!(cloud_error.message.contains("Cloud WebSocket URL"));
         server.abort();
         runtime.shutdown_gracefully().await;
     }

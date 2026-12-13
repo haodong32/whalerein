@@ -25,7 +25,7 @@ import (
 )
 
 // resourceIDPattern is the cross-component identifier contract: the same
-// bound the Host runtime applies to MQTT topic ids. Anything else would reach
+// bound the Host runtime applies to WebSocket topic ids. Anything else would reach
 // SQL as an unbounded value and fail as an internal error.
 var resourceIDPattern = regexp.MustCompile(`^[A-Za-z0-9_.:-]{1,128}$`)
 

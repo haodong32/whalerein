@@ -199,7 +199,7 @@ func (t Timestamp) Time() time.Time { return time.Time(t) }
 
 // BrokerConfig describes the advertised WebSocket endpoint.
 //
-// Username and password are legacy Mosquitto client credentials. Access no
+// Username and password are legacy Access client credentials. Access no
 // longer connects to a broker, so they are accepted but unused; only the
 // advertised endpoint and the in-process publish timeout matter.
 type BrokerConfig struct {
@@ -224,7 +224,7 @@ type WSConfig struct {
 	IdleTimeout  Duration `yaml:"idle_timeout"`
 }
 
-// LineConfig bounds Mosquitto policy reconciliation.
+// LineConfig bounds Access policy reconciliation.
 // AdmissionConfig bounds the local grant cache.
 type AdmissionConfig struct {
 	MaxEntries         int      `yaml:"max_entries"`
@@ -424,17 +424,7 @@ const (
 	RelaySignatureWindow = 3 * time.Minute
 )
 
-// tlsBrokerSchemes are the broker URL schemes that require TLS verification.
-func tlsBrokerScheme(scheme string) bool {
-	switch scheme {
-	case "tls", "mqtts", "ssl":
-		return true
-	default:
-		return false
-	}
-}
-
-// loopbackHost reports whether a broker target is a local test endpoint.
+// loopbackHost reports whether a relay target is a local test endpoint.
 func loopbackHost(host string) bool {
 	if strings.EqualFold(host, "localhost") {
 		return true

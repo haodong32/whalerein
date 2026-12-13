@@ -347,7 +347,7 @@ func (p *Presence) Expire(now time.Time) int {
 // readyHandshakeTolerance bounds the unavoidable ordering gap between the
 // broker's CONNECT observation and the HostReady publication.
 //
-// Mosquitto hands the client its CONNACK before the login plugin's connect
+// Access hands the client its CONNACK before the login plugin's connect
 // notification reaches Access, and the Host subscribes and publishes HostReady
 // as soon as the connection is usable. The proof's timestamp is therefore a
 // few milliseconds *earlier* than the connect timestamp Access recorded, even
@@ -814,7 +814,7 @@ func (p *Presence) ConnectedCounts() (hosts, devices int) {
 	return
 }
 
-// ServingCounts returns online Hosts and authenticated live MQTT connections.
+// ServingCounts returns online Hosts and authenticated live WebSocket connections.
 // Several connections from the same Device count separately.
 func (p *Presence) ServingCounts() (hosts, connections int) {
 	hosts, _, connections = p.connectionCounts()

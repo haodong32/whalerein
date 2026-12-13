@@ -553,7 +553,7 @@ impl Core {
         }
     }
 
-    /// Wait for an already-paired Host to admit the Device over MQTT and
+    /// Wait for an already-paired Host to admit the Device over WebSocket and
     /// establish its authenticated Host channel. Timing out leaves the durable
     /// pairing available for another connection attempt.
     pub async fn await_paired_host_ready(

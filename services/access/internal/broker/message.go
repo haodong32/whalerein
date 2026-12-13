@@ -4,7 +4,7 @@ import (
 	"github.com/whalerein/whalerein/services/access/internal/store"
 )
 
-// Reserved MQTT 5 User Property names. The pinned broker stamps
+// Reserved WebSocket User Property names. The pinned broker stamps
 // PropertyConnection on every external ingress PUBLISH and checks
 // PropertyTarget on directed deliveries. Access only reads the ingress stamp
 // and sets the target on query replies.
@@ -13,13 +13,13 @@ const (
 	PropertyTarget     = "whalerein-target"
 )
 
-// UserProperty is one MQTT 5 User Property pair.
+// UserProperty is one WebSocket User Property pair.
 type UserProperty struct {
 	Key   string
 	Value string
 }
 
-// MessageProperties is the MQTT 5 property subset the relay contract uses.
+// MessageProperties is the WebSocket property subset the relay contract uses.
 // Every field is optional; a zero value omits the property.
 type MessageProperties struct {
 	CorrelationData []byte
@@ -57,7 +57,7 @@ func (p MessageProperties) WithUserProperty(key, value string) MessageProperties
 	return p
 }
 
-// Message is one complete MQTT 5 PUBLISH. The same shape is used for ingress
+// Message is one complete WebSocket PUBLISH. The same shape is used for ingress
 // dispatch and outbound publication so properties never get dropped between
 // the connector and the dispatcher.
 type Message struct {

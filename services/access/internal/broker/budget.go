@@ -55,7 +55,7 @@ var (
 	// ErrQueueFull and ErrQueueBytes are transient ordered-queue refusals.
 	ErrQueueFull  = errors.New("ordered publication queue is full")
 	ErrQueueBytes = fmt.Errorf("%w: waiting bytes exceed the queue bound", ErrQueueFull)
-	// ErrQueueClosed means the MQTT connection that owned the queue is gone.
+	// ErrQueueClosed means the WebSocket connection that owned the queue is gone.
 	ErrQueueClosed = errors.New("ordered publication queue is closed")
 )
 
@@ -419,7 +419,7 @@ func (b *ReceiverBudgets) FenceDevice(deviceID string) {
 	delete(b.current, route.key())
 }
 
-// Reset drops every advertisement; a new Access MQTT connection must receive
+// Reset drops every advertisement; a new Access WebSocket connection must receive
 // fresh readiness proofs.
 func (b *ReceiverBudgets) Reset() {
 	if b == nil {

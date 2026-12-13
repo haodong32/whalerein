@@ -24,7 +24,7 @@ func (s *Server) Publish(channel string, body []byte, correlation string, reliab
 
 // AttachServer registers Access as a routing peer for the given channel
 // patterns. A pattern may use `*` for exactly one path segment, mirroring the
-// MQTT wildcard the broker used to subscribe with. The returned function
+// WebSocket wildcard the broker used to subscribe with. The returned function
 // detaches every registration.
 func (s *Server) AttachServer(patterns []string, handler func(ServerMessage)) func() {
 	if s == nil || handler == nil {

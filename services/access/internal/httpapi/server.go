@@ -1,7 +1,7 @@
 // Package httpapi is the public and internal HTTP surface for WhaleRein Access.
 //
 // It routes requests, checks bearer credentials and encodes protobuf JSON.
-// The Access services own durable state, authorization and MQTT operations.
+// The Access services own durable state, authorization and WebSocket operations.
 package httpapi
 
 import (

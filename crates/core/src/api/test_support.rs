@@ -3285,7 +3285,7 @@ impl FakeAccess {
         self.server.url()
     }
 
-    /// The in-process MQTT broker URL backing this fixture.
+    /// The in-process WebSocket broker URL backing this fixture.
     pub fn ws_url(&self) -> String {
         self.broker.url()
     }

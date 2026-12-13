@@ -127,7 +127,7 @@ func newHarness(t *testing.T) harness {
 			NotAfter:  issuer.to,
 		}},
 	}
-	deps := externalDependencies(trust, data, "mqtts://access.fixture.test:8883")
+	deps := externalDependencies(trust, data, "wss://access.fixture.test:443")
 	deps.NodeID, deps.Incarnation = "node-a", "inc-1"
 	deps.AuthorityPublicKey = issuer.public
 	deps.HostEnforcer = acceptEnforcer{}
@@ -643,7 +643,7 @@ func TestHostProofStatusReadsTheEnrollmentWithoutACredential(t *testing.T) {
 		t.Fatalf("unexpected status %+v", decoded)
 	}
 	if strings.Contains(strings.ToLower(string(payload)), "password") ||
-		strings.Contains(strings.ToLower(string(payload)), "mqtturl") ||
+		strings.Contains(strings.ToLower(string(payload)), "wsurl") ||
 		strings.Contains(strings.ToLower(string(payload)), "username") {
 		t.Fatalf("a status read must not expose a credential: %s", payload)
 	}

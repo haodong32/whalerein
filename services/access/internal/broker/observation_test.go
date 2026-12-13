@@ -305,7 +305,7 @@ func TestBrokerTransportRecordsDropAndFailureOutcomes(t *testing.T) {
 		{name: "queue bytes", err: ErrQueueBytes, want: "dropped"},
 		{name: "queue closed", err: ErrQueueClosed, want: "dropped"},
 		{name: "message budget", err: ErrMessageBudget, want: "dropped"},
-		{name: "publish failed", err: errors.New("mqtt down"), want: "failed"},
+		{name: "publish failed", err: errors.New("ws down"), want: "failed"},
 	}
 	for _, test := range cases {
 		t.Run(test.name, func(t *testing.T) {
@@ -486,7 +486,7 @@ func TestTransportOutcomeVocabularyIsBounded(t *testing.T) {
 		"invalid topic":      transportOutcome(ErrInvalidTopic),
 		"unsupported relay":  transportOutcome(ErrPeerTransportUnsupported),
 		"wrapped queue full": transportOutcome(fmt.Errorf("submit: %w", ErrQueueFull)),
-		"publish error":      transportOutcome(errors.New("mqtt down")),
+		"publish error":      transportOutcome(errors.New("ws down")),
 		"context deadline":   transportOutcome(context.DeadlineExceeded),
 	}
 	for name, want := range cases {

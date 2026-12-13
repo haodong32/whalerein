@@ -47,7 +47,7 @@ func TestRemainingSecondsIsBounded(t *testing.T) {
 		t.Fatalf("rounded expiry = %v", got)
 	}
 	if remainingSeconds(time.Duration(math.MaxInt64)) != nil {
-		t.Fatal("an expiry above the MQTT interval ceiling must be omitted")
+		t.Fatal("an expiry above the WebSocket interval ceiling must be omitted")
 	}
 }
 

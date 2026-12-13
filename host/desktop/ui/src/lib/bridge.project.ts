@@ -30,7 +30,7 @@ import type {
 
 const SECRET_PATTERNS: Array<[RegExp, string]> = [
   [/-----BEGIN [^-]{1,80}-----[\s\S]*?-----END [^-]{1,80}-----/g, '[redacted secret]'],
-  [/\b(?:https?|wss?|mqtts?):\/\/[^\s"'<>]+/gi, '[redacted endpoint]'],
+  [/\b(?:https?|wss?|wss?):\/\/[^\s"'<>]+/gi, '[redacted endpoint]'],
   [/\bBearer\s+[A-Za-z0-9._~+/=-]+/gi, '[redacted credential]'],
   [
     /\b(?:token|secret|password|authorization|credential)\s*[=:]\s*[^\s,;)]+/gi,

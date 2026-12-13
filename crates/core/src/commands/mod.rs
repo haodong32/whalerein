@@ -147,7 +147,7 @@ pub struct CommandService {
     /// foreground connection.
     connections: Option<Arc<HostConnections>>,
     connection: Option<Arc<HostConnection>>,
-    /// Test-only legacy HTTP query lane. The production query path is MQTT;
+    /// Test-only legacy HTTP query lane. The production query path is WebSocket;
     /// this keeps the low-level commands fixtures that exercise the shared
     /// representation/decryption code without a broker meaningful. It is never
     /// reachable from a `Core` (which injects its connection registry).
@@ -377,7 +377,7 @@ impl CommandService {
         }
     }
 
-    /// Publish one query on the shared MQTT lane and wait on its correlated
+    /// Publish one query on the shared WebSocket lane and wait on its correlated
     /// waiter. A connection replacement or broker loss is retryable only for a
     /// safe read, and retries keep the original application deadline.
     async fn query_lane(
@@ -618,7 +618,7 @@ impl CommandService {
             command_parent_session_id,
         })?;
         drop(admission_guard);
-        // Attach the scoped MQTT receiver before the request can be submitted,
+        // Attach the scoped WebSocket receiver before the request can be submitted,
         // so a result published before the wait is installed is still routed
         // to this invocation.
         let mut notices = self.attach_notices(&request);
@@ -646,7 +646,7 @@ impl CommandService {
         let receipt_status =
             DomainStatus::from_proto(receipt.status).unwrap_or(DomainStatus::Unknown);
         // A terminal copy can describe a previously attempted command. In
-        // particular, an MQTT completion ACK may be lost after delivery, so
+        // particular, an WebSocket completion ACK may be lost after delivery, so
         // host_offline is not by itself proof that the command was unsent.
         match receipt_status {
             DomainStatus::Unknown => {
@@ -763,7 +763,7 @@ impl CommandService {
     }
 
     /// Wait for the host to produce a terminal payload for an already accepted
-    /// command. The wait is notification-driven: it attaches the scoped MQTT
+    /// command. The wait is notification-driven: it attaches the scoped WebSocket
     /// receiver, reconciles the original command once, reads the authoritative
     /// result only on a matching notice or reconnect, and reserves exactly one
     /// final read before reporting an unconfirmed outcome. A fresh secure
@@ -1361,7 +1361,7 @@ impl CommandService {
         }
 
         // Spend exactly one final authoritative lookup before reporting an
-        // unconfirmed wait, even while MQTT stayed connected.
+        // unconfirmed wait, even while WebSocket stayed connected.
         match self.access.read_request_authoritative(request).await {
             Ok(next) => {
                 self.access.validate_request_state(request, &next)?;

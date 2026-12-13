@@ -5787,7 +5787,7 @@ async fn runtime_snapshot_reads_installed_diagnostics_metrics_and_channels() {
         "installing a route is not a broker connection"
     );
     assert_eq!(metrics.cloud_state(), CloudState::Connecting);
-    // The MQTT transport calls this only after a CONNACK.
+    // The WebSocket transport calls this only after a CONNACK.
     router.note_cloud_ready();
     assert!(metrics.cloud_last_ready_unix_ms().is_some());
     assert_eq!(metrics.cloud_state(), CloudState::Ready);

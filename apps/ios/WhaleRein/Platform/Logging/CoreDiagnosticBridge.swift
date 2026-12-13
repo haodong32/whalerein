@@ -66,7 +66,7 @@ final class CoreDiagnosticBridge: CoreDiagnosticSink, @unchecked Sendable {
         if event.hasPrefix("http") || event.hasPrefix("access_request") {
             return .cloud
         }
-        if event.hasPrefix("mqtt") || event.hasPrefix("operation") {
+        if event.hasPrefix("ws") || event.hasPrefix("operation") {
             return .conversation
         }
         if event.hasPrefix("configuration") {

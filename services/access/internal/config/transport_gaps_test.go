@@ -132,7 +132,7 @@ func TestValidationRejectsNonAbsoluteBrokerURLs(t *testing.T) {
 func TestLoopbackHostRecognizesNamesAndAddresses(t *testing.T) {
 	for host, want := range map[string]bool{
 		"localhost": true, "LOCALHOST": true, "127.0.0.1": true, "::1": true,
-		"mqtt.example.com": false, "10.0.0.1": false, "": false,
+		"ws.example.com": false, "10.0.0.1": false, "": false,
 	} {
 		if got := loopbackHost(host); got != want {
 			t.Fatalf("loopbackHost(%q) = %v", host, got)

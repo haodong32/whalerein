@@ -2,8 +2,8 @@
 
 use whalerein_proto::{
     default_transport_profile_values, transport_profile_values, validate_transport_profile,
-    validate_transport_profiles, FRAME_LIMIT_BYTES, DEFAULT_TRANSPORT_PROFILE,
-    TRANSPORT_PROFILES, TRANSPORT_PROFILES_SCHEMA,
+    validate_transport_profiles, DEFAULT_TRANSPORT_PROFILE, FRAME_LIMIT_BYTES, TRANSPORT_PROFILES,
+    TRANSPORT_PROFILES_SCHEMA,
 };
 
 #[test]

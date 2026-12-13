@@ -54,7 +54,7 @@ func (s *Service) PublishAndAwait(ctx context.Context, hostID string, request *w
 	}
 }
 
-// PublishMessage publishes one complete MQTT 5 message, preserving the
+// PublishMessage publishes one complete WebSocket message, preserving the
 // correlation, response-topic, expiry and user properties of the query lane.
 func (s *Service) PublishMessage(ctx context.Context, message Message) error {
 	if message.Topic == "" {
@@ -532,7 +532,7 @@ func (s *Service) clientReplyConnection(message Message) (ConnectionRef, bool) {
 // a separate attempt, so one call never double-counts a message.
 //
 // The contract gives access_transport no stream, sequence or watch identity,
-// so this stamp attests MQTT transit for the connection generation only. It
+// so this stamp attests WebSocket transit for the connection generation only. It
 // must not be read as a per-stream interval; the report marks that join
 // ambiguity explicitly.
 func (s *Service) observeClientTransport(ref ConnectionRef, bytes int, err error) {

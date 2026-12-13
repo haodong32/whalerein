@@ -1,6 +1,6 @@
 """Epoch-6 relay object verification on the Rust Host request path.
 
-The Go transport adapter and its packet-budget cases were removed with the MQTT
+The Go transport adapter and its packet-budget cases were removed with the WebSocket
 transport; the surviving relay guarantees are host-side object verification and
 the relay epoch guard, which run against the native identity transport.
 """

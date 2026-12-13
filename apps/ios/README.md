@@ -255,7 +255,7 @@ app-owned temporary directory.
    capability-aware Send/Steer/Queue, Stop and uncertain/pending status,
    jump-to-latest while scrolled up, and a cached/offline banner when the open
    session came from cached sessions.
-5. Diagnostics: HTTPS/MQTT stages per Host, versions, correlation IDs, redacted
+5. Diagnostics: HTTPS/WebSocket stages per Host, versions, correlation IDs, redacted
    preview, explicit Cancel/Share confirmation, system share sheet with the
    exported file only after confirmation. Reachable from Settings.
 6. Settings: app version, language note, production/standalone service selector
@@ -357,7 +357,7 @@ Tools also provides a shortcut to the same diagnostics view.
 - Integration (`WhaleReinIntegrationTests`): 21 XCTest cases named for
   AC-01..AC-11 that exercise real pairing, Host/session listing, cached history
   replay, preview then final, send/steer/queue, approvals, drafts,
-  restart/revocation, diagnostics redaction and MQTT loss with HTTPS available.
+  restart/revocation, diagnostics redaction and WebSocket loss with HTTPS available.
   Each case skips with an explicit reason when the stack environment is absent.
   The recorded run passed 21/21 with 0 skipped; the bundle is
   `.local-docs/acceptance/add-ios-client/xcode/Integration.result`.
@@ -378,7 +378,7 @@ Tools also provides a shortcut to the same diagnostics view.
 - The system share sheet is presented but the UI plan cancels the confirmation
   instead of completing a share; export content is verified by unit and
   integration tests.
-- The local stack uses plaintext loopback HTTP/MQTT and one seeded session
+- The local stack uses plaintext loopback HTTP/WebSocket and one seeded session
   served by the Rust Host and DSH App Server. Deployment TLS and multi-Host
   behavior have separate validation.
   Cross-session watch switching cannot be exercised with one session; the watch

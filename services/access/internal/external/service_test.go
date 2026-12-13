@@ -327,7 +327,7 @@ func TestEnrollHostCommitsOnceAndReturnsTheCredential(t *testing.T) {
 		t.Fatalf("unexpected broker username %q", got)
 	}
 	if got := response.GetCredential().GetWsUrl(); got != "wss://access.fixture.test/v1/ws" {
-		t.Fatalf("unexpected MQTT URL %q", got)
+		t.Fatalf("unexpected WebSocket URL %q", got)
 	}
 	if response.GetStatus().GetEnrollmentRevision() != "1" {
 		t.Fatalf("unexpected revision %q", response.GetStatus().GetEnrollmentRevision())

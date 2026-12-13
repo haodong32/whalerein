@@ -181,7 +181,7 @@ type PairingToken struct {
 	UpdatedAt     time.Time
 }
 
-// ForwardState tracks the MQTT publish lifecycle of a request row.
+// ForwardState tracks the WebSocket publish lifecycle of a request row.
 type ForwardState string
 
 // Forward states stored in requests.forward_state.

@@ -586,7 +586,7 @@ func TestHelloRejectsOfflineHostAndInvalidInvitation(t *testing.T) {
 		t.Fatalf("an offline host consumed the failure budget: %d", f.store.failures[hashKey(hash[:])])
 	}
 	f.presence.online["h1"] = true
-	f.transport.err = errors.New("mqtt down")
+	f.transport.err = errors.New("ws down")
 	if _, err := f.service.Claim(ctx, helloRequest(token, "c2", "d1")); !errors.Is(err, ErrHostUnavailable) {
 		t.Fatalf("transport = %v", err)
 	}
@@ -1068,7 +1068,7 @@ func TestFinishReturnsOfflineAndTransportErrorsWithoutGrant(t *testing.T) {
 	ctx := context.Background()
 	for name, setup := range map[string]func(*fixture){
 		"rejects FINISH while host is offline":              func(f *fixture) { f.presence.online["h1"] = false },
-		"rejects FINISH when host transport is unavailable": func(f *fixture) { f.transport.err = errors.New("mqtt down") },
+		"rejects FINISH when host transport is unavailable": func(f *fixture) { f.transport.err = errors.New("ws down") },
 	} {
 		t.Run(name, func(t *testing.T) {
 			f := newFixture(t)

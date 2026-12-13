@@ -33,7 +33,7 @@ async fn setup() -> (tempfile::TempDir, Core, FakeAccess, TcpListener) {
         crate::access::ws::WS_PATH
     ));
     // The fixture switches the transport after the initial HTTP bootstrap.
-    // Stop the connection opened against the fake Access broker so the
+    // Stop the connection opened against the fake Access relay so the
     // observation attaches to this raw peer.
     core.disconnect_host("host-1");
     (dir, core, access, listener)
@@ -60,7 +60,7 @@ async fn setup_cold() -> (tempfile::TempDir, Core, FakeAccess, TcpListener) {
         crate::access::ws::WS_PATH
     ));
     // The fixture switches the transport after the initial HTTP bootstrap.
-    // Stop the connection opened against the fake Access broker so the
+    // Stop the connection opened against the fake Access relay so the
     // observation attaches to this raw peer.
     core.disconnect_host("host-1");
     (dir, core, access, listener)
@@ -1056,7 +1056,7 @@ async fn a_bounded_tail_on_an_offline_host_reports_host_offline_not_timeout() {
         .watch_session(&key, Some(Duration::from_secs(2)), |_| true)
         .await
         .unwrap_err();
-    // The fixture's raw listener never answers the MQTT connection, so the
+    // The fixture's raw listener never answers the WebSocket connection, so the
     // bounded wait reports its own timeout before Access can report the Host
     // offline hint. It never fabricates output or a success.
     assert_eq!(error.code(), "timeout");

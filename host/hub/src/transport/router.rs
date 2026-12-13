@@ -2,7 +2,7 @@
 //!
 //! The router owns SIGMA-I channel state, opens encrypted query/command frames,
 //! dispatches into the Hub service and seals the response. It is independent of
-//! the MQTT client so the same logic is exercised by in-process tests.
+//! the WebSocket client so the same logic is exercised by in-process tests.
 //!
 //! Attachment environment contract (all optional):
 //!
@@ -110,7 +110,7 @@ pub const APPLICATION_PROTOCOL: u32 = whalerein_proto::PROTOCOL_VERSION;
 /// Routed-source contract this Host implements.
 pub const ROUTING_VERSION: u32 = 1;
 
-/// Relay link state derived from the MQTT lifecycle, never from credential or
+/// Relay link state derived from the WebSocket lifecycle, never from credential or
 /// route presence. A Host with a route but no CONNACK is still connecting.
 const LINK_CONNECTING: u8 = 0;
 const LINK_READY: u8 = 1;
@@ -389,8 +389,8 @@ fn attachment_verify_capacity() -> usize {
         .unwrap_or(ATTACHMENT_VERIFY_CACHE_ENTRIES)
 }
 /// Attachment chunks are ordinary large relay messages. Keep one chunk well
-/// above the MQTT packet budget and below the envelope budget so Access stages
-/// the ciphertext as a relay object instead of inline MQTT traffic.
+/// above the WebSocket packet budget and below the envelope budget so Access stages
+/// the ciphertext as a relay object instead of inline WebSocket traffic.
 const ATTACHMENT_CHUNK_BYTES: u64 = 8 * 1024 * 1024;
 /// Native pulls stay well below the 256 KiB DSH bridge frame cap: a 128 KiB
 /// chunk grows to roughly 171 KiB once base64-encoded inside the JSON frame.
@@ -840,7 +840,7 @@ pub struct HostRouter {
     /// replay may open the gate. Notices that arrived earlier but are still
     /// applying keep it closed.
     revocation_gate: RevocationGate,
-    /// MQTT link lifecycle. Only a CONNACK can move this to ready.
+    /// WebSocket link lifecycle. Only a CONNACK can move this to ready.
     relay_link: AtomicU8,
     /// QoS 1 publishes the broker rejected with PUBACK/PUBREC `0x97` (quota
     /// exceeded). They are counted, never treated as a credential failure.
@@ -1162,7 +1162,7 @@ impl HostRouter {
         self.set_revocations_pending(true);
     }
 
-    /// The MQTT transport observed a CONNACK. Only this transition may mark
+    /// The WebSocket transport observed a CONNACK. Only this transition may mark
     /// Cloud ready and record the ready timestamp.
     pub fn note_cloud_ready(&self) {
         self.relay_link.store(LINK_READY, Ordering::SeqCst);
@@ -1716,7 +1716,7 @@ impl HostRouter {
         self.identity.fingerprint()
     }
 
-    /// Install the pinned Cloud authority verification key before MQTT starts.
+    /// Install the pinned Cloud authority verification key before WebSocket starts.
     pub fn set_authority_public_key(&self, key: [u8; 32]) {
         *self
             .authority_public_key
@@ -3009,7 +3009,7 @@ impl HostRouter {
         // a transient refresh failure still serves the last known page.
         let _ = self.hub.refresh_inventory(&public_id).await;
         let list = self.hub.sessions(device, &public_id).map_err(hub_error)?;
-        // Keep one page comfortably inside the encrypted MQTT packet budget.
+        // Keep one page comfortably inside the encrypted WebSocket packet budget.
         let limit = match request.limit {
             0 => 200usize,
             value => (value as usize).clamp(1, 200),
@@ -3526,7 +3526,7 @@ impl HostRouter {
         self.channel_registry.reset();
     }
 
-    /// Reap expired handshakes and channels (and their watches). The MQTT
+    /// Reap expired handshakes and channels (and their watches). The WebSocket
     /// presence loop calls this so a disconnected Device's watch is released at
     /// channel expiry even when no later handshake arrives to prune it.
     pub(crate) fn prune_expired(&self) {

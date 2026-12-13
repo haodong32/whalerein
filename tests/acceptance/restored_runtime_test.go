@@ -368,7 +368,7 @@ func (r *restoredRuntime) reconnectReplay(t *testing.T, restored *sql.DB, host *
 // TestHistoricalRestoreRunsRestoredInstallation is the E01 acceptance case. It
 // dumps a live installation, restores it into a scratch database, applies the
 // documented invalidation, and then starts a restored Access process and its
-// own broker. It proves with real HTTP and MQTT behavior that old tokens and
+// own broker. It proves with real HTTP and WebSocket behavior that old tokens and
 // invitations are refused, restored revocations are replayed to a newly
 // connected Host before replay is recorded, pre-restore queued rows are not
 // autonomously forwarded, an unresolved command is not repeated, and a fresh

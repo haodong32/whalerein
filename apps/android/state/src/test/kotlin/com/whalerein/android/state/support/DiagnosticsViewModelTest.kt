@@ -138,7 +138,7 @@ class DiagnosticsViewModelTest {
             event(
                 name = DiagnosticEvents.TRANSPORT_FAILED,
                 stage = DiagnosticStages.TRANSPORT,
-                code = "mqtt_closed",
+                code = "ws_closed",
                 traceId = "trace-7",
                 actionId = "action-7",
             ),

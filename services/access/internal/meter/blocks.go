@@ -1,7 +1,7 @@
 package meter
 
 // Block-list enforcement: apply Cloud's durable workspace blocks, push the
-// blocked-principal set to the Mosquitto plugin and kick Device connections in
+// blocked-principal set to connected clients and kick Device connections in
 // a blocked workspace. A relay block never touches a Host.
 
 import (
@@ -58,7 +58,7 @@ type BlockBroker interface {
 }
 
 // BlockHandler persists one workspace_block command and wakes the enforcement
-// worker. It never performs a broker round trip, so a slow Mosquitto control
+// worker. It never performs a broker round trip, so a slow Access control
 // path cannot stall the node sync poll loop.
 type BlockHandler struct {
 	applier BlockApplier

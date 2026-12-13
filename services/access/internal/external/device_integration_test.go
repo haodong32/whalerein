@@ -115,7 +115,7 @@ func TestCloudDevicePairingActivationRecoveryAndRevocation(t *testing.T) {
 	deps := externalDependencies(external.Trust{
 		Issuer: issuerID, ServiceIdentity: serviceURL, Region: regionID,
 		Keys: []external.VerificationKey{{ID: provider.key.id, PublicKey: provider.key.public}},
-	}, database, "mqtts://access.fixture.test:443")
+	}, database, "wss://access.fixture.test:443")
 	deps.DevicePairing, deps.DeviceGrants, deps.DeviceEnforcer = claims, database, enforcement
 	service, err := external.New(deps)
 	if err != nil {

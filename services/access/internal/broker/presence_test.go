@@ -364,7 +364,7 @@ func TestExpireClosesStaleManagedSessionConnections(t *testing.T) {
 func TestReadinessProofInsideTheHandshakeWindowConfirmsTheCurrentConnection(t *testing.T) {
 	p := newPresence()
 	p.ApplySnapshot(nil, 10)
-	// A replacement connection is observed at T. Mosquitto publishes the login
+	// A replacement connection is observed at T. Access publishes the login
 	// plugin's connect notification after the client already holds CONNACK, so
 	// a Host that subscribes and publishes readiness immediately reports a
 	// timestamp a few tens of milliseconds earlier than T. That proof belongs

@@ -8,7 +8,7 @@ import (
 // RecordRelayBytes adds HTTPS relay body bytes that the caller already
 // attributed to workspace. It folds the bytes into the open
 // (workspace, relay, UTC minute) window that the durable report drains, so
-// HTTPS and MQTT usage share one accounting path.
+// HTTPS and WebSocket usage share one accounting path.
 //
 // It never creates a workspace and never invents traffic: an empty workspace,
 // a zero byte count and a nil meter are no-ops. The call is safe for

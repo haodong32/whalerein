@@ -36,7 +36,7 @@ async fn setup(sync_history: bool) -> (tempfile::TempDir, Core, FakeAccess, TcpL
         crate::access::ws::WS_PATH
     ));
     // The fixture switches the transport after the initial HTTP bootstrap.
-    // Stop the connection opened against the fake Access broker so the
+    // Stop the connection opened against the fake Access relay so the
     // observation attaches to this raw peer.
     core.disconnect_host("host-1");
     (dir, core, access, listener)
@@ -1030,7 +1030,7 @@ async fn a_deterministic_watch_failure_keeps_the_host_connection() {
 }
 
 #[tokio::test]
-async fn session_observation_ac_25_mqtt_loss_reports_reconnecting() {
+async fn session_observation_ac_25_ws_loss_reports_reconnecting() {
     use crate::runtime::ConnectionState;
     let (_dir, core, _access, listener) = setup(true).await;
     let key = core.session_key("session-1").await.unwrap();
@@ -1076,7 +1076,7 @@ async fn session_observation_ac_25_mqtt_loss_reports_reconnecting() {
         }
         assert!(
             tokio::time::Instant::now() < deadline,
-            "MQTT loss never changed the connection state"
+            "WebSocket loss never changed the connection state"
         );
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
@@ -1585,7 +1585,7 @@ fn a_scope_denial_ends_a_watch_instead_of_reconnecting() {
         reset_at: Some("2030-01-02T03:04:05Z".into()),
     }));
     // A transport-shaped failure remains reconnectable.
-    assert!(!watch_fatal(&CoreError::Unavailable("mqtt down".into())));
+    assert!(!watch_fatal(&CoreError::Unavailable("ws down".into())));
     assert!(!watch_fatal(&CoreError::Timeout));
 }
 

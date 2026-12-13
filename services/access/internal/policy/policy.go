@@ -1,4 +1,4 @@
-// Package policy projects committed grants into the local policy a Mosquitto
+// Package policy projects committed grants into the local policy a Access
 // connection is admitted with. It is the only place that translates WhaleRein
 // grant state into broker topic permissions, so the broker contract stays
 // explicit and testable without a running broker.
@@ -31,7 +31,7 @@ type Entry struct {
 	Filter   string
 }
 
-// Connection is the complete policy installed for one MQTT connection.
+// Connection is the complete policy installed for one WebSocket connection.
 type Connection struct {
 	SessionID        string
 	SessionRevision  int64

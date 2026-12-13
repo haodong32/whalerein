@@ -47,7 +47,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let access = AccessClient::new(std::env::var("WHALEREIN_ACCESS_URL")?);
     let router = Arc::new(HostRouter::new(Arc::clone(&hub), HOST, identity.clone()));
     router.set_access(access.clone());
-    let broker = std::env::var("WHALEREIN_TEST_MQTT_URL")?;
+    let broker = std::env::var("WHALEREIN_TEST_WebSocket_URL")?;
     let address = broker
         .split_once("://")
         .ok_or("missing broker URL scheme")?
@@ -63,7 +63,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         tls: None,
     };
     let (shutdown, receiver) = tokio::sync::watch::channel(false);
-    let mqtt = tokio::spawn(ws::run(Arc::clone(&router), config, receiver));
+    let ws = tokio::spawn(ws::run(Arc::clone(&router), config, receiver));
 
     // The CLI polls a pending claim. Exercise the product owner decision path
     // with a disposable fixture owner rather than granting access in the test.
@@ -113,7 +113,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
     approvals.abort();
     let _ = shutdown.send(true);
-    mqtt.await??;
+    ws.await??;
     hub.close();
     Ok(())
 }

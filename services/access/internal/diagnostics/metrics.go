@@ -194,7 +194,7 @@ func NewMetrics() *Metrics {
 		}),
 		WSRouteErrors: prometheus.NewCounter(prometheus.CounterOpts{
 			Name: "ws_route_errors_total",
-			Help: "MQTT messages that could not be validated or routed.",
+			Help: "WebSocket frames that could not be validated or routed.",
 		}),
 		EventRouteDropped: prometheus.NewCounter(prometheus.CounterOpts{
 			Name: "event_route_dropped_total",
@@ -307,7 +307,7 @@ func NewMetrics() *Metrics {
 		}, []string{"code"}),
 		TransportPackets: prometheus.NewCounterVec(prometheus.CounterOpts{
 			Name: "transport_packets_total",
-			Help: "Complete MQTT packets published by representation.",
+			Help: "Complete transport frames published by representation.",
 		}, []string{"representation"}),
 		TransportPacketBytes: prometheus.NewCounterVec(prometheus.CounterOpts{
 			Name: "transport_packet_bytes_total",
@@ -620,7 +620,7 @@ func (m *Metrics) ObserveHostRequest(duration time.Duration, failed bool) {
 	}
 }
 
-// RouteError records an MQTT routing failure.
+// RouteError records a WebSocket routing failure.
 func (m *Metrics) RouteError() {
 	if m != nil {
 		m.WSRouteErrors.Inc()
@@ -790,7 +790,7 @@ func (m *Metrics) TransportRejected(code string, bytes, limit int64) {
 	_ = limit
 }
 
-// TransportPacket counts one complete MQTT publication by representation.
+// TransportPacket counts one complete transport frame by representation.
 func (m *Metrics) TransportPacket(representation string, bytes int64) {
 	if m == nil || m.TransportPackets == nil {
 		return

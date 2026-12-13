@@ -499,7 +499,7 @@ host_metric_delta() {
 # COS credential scoping. Credentials stay in this process's inherited
 # environment and are handed only to the processes that need them: Access
 # (which expands ${WHALEREIN_S3_*}) and the cleanup helper. They are never
-# exported globally, so DSH, the Host, the CLI and Mosquitto do not inherit
+# exported globally, so DSH, the Host and the CLI do not inherit
 # cloud credentials.
 # ---------------------------------------------------------------------------
 cos_env() {

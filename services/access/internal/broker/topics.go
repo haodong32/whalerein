@@ -5,7 +5,7 @@ import (
 	"strings"
 )
 
-// MQTT topics and filters from proto/v1/WIRE.md.
+// WebSocket topics and filters from proto/v1/WIRE.md.
 const (
 	topicRoot = "whalerein/v1/h/"
 
@@ -100,7 +100,7 @@ func DeviceQueryTopic(hostID, deviceID string) string {
 }
 
 // DeviceReplyTopic is the Access -> device query reply topic. It is the only
-// authorized MQTT Response Topic for a query-lane request.
+// authorized WebSocket Response Topic for a query-lane request.
 func DeviceReplyTopic(hostID, deviceID string) string {
 	return topicRoot + hostID + "/d/" + deviceID + "/reply"
 }

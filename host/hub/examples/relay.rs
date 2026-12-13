@@ -16,8 +16,8 @@ use whalerein_hub::{
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let state = std::env::var("WHALEREIN_HUB_STATE_DIR").unwrap_or_else(|_| "/tmp/wr-relay".into());
     let host_id = std::env::var("WHALEREIN_HUB_HOST_ID")?;
-    let broker = std::env::var("WHALEREIN_HUB_MQTT")?;
-    let (broker_host, broker_port) = broker.rsplit_once(':').expect("host:port");
+    let relay = std::env::var("WHALEREIN_HUB_WS_URL")?;
+    let (relay_host, relay_port) = relay.rsplit_once(':').expect("host:port");
     let hub = Hub::open(HubConfig::new(std::path::Path::new(&state).join("host")))?;
     if hub.authority().is_none() {
         hub.set_authority(
@@ -147,11 +147,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let _metrics_server = router.start_metrics_server(metrics).await?;
     let (shutdown, receiver) = tokio::sync::watch::channel(false);
     let config = WsConfig {
-        host: broker_host.to_string(),
-        port: broker_port.parse()?,
+        host: relay_host.to_string(),
+        port: relay_port.parse()?,
         client_id: format!("whalerein-host-{host_id}"),
         username: format!("host:{host_id}"),
-        password: std::env::var("WHALEREIN_HUB_MQTT_PASSWORD").unwrap_or_default(),
+        password: std::env::var("WHALEREIN_HUB_WS_PASSWORD").unwrap_or_default(),
         keep_alive: Duration::from_secs(30),
         tls: None,
     };

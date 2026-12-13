@@ -1,6 +1,6 @@
 package httpapi
 
-// HTTPS relay metering. Relay usage is the sum of MQTT and Access HTTPS body
+// HTTPS relay metering. Relay usage is the sum of WebSocket and Access HTTPS body
 // bytes, so every authenticated data exchange adds the request and response
 // bytes it actually transferred to the workspace's relay window. The counter
 // runs after the handler returns, never changes the response and never fails

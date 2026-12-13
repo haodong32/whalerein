@@ -123,7 +123,7 @@ fn runtime_snapshot_redacts_build_fields_and_host_free_form_text() {
         "build": {
             "name": format!("whalerein-hub accessToken={access_token}"),
             "version": "0.1.0",
-            "target": format!("wss://{broker_user}:{broker_secret}@broker.example:8883"),
+            "target": format!("wss://{broker_user}:{broker_secret}@broker.example:443"),
             "profile": format!("debug Proxy-Authorization: Basic {proxy_secret}"),
             "git_commit": format!("clientSecret={commit_secret}")
         },
@@ -172,10 +172,7 @@ fn runtime_snapshot_redacts_build_fields_and_host_free_form_text() {
             "{secret} leaked from the snapshot"
         );
     }
-    assert_eq!(
-        snapshot.build.target,
-        "wss://[REDACTED]@broker.example:8883"
-    );
+    assert_eq!(snapshot.build.target, "wss://[REDACTED]@broker.example:443");
     assert!(snapshot.build.name.contains("[REDACTED]"));
     assert!(snapshot.build.profile.contains("[REDACTED]"));
     assert!(!serde_json::to_string(&snapshot)

@@ -1899,7 +1899,7 @@ mod command_tests {
             .await
             .unwrap();
         // When WHALEREIN_HUB_HOST_ID is absent or whitespace-only, Access
-        // pairing falls back to the runtime installation id (matching MQTT
+        // pairing falls back to the runtime installation id (matching WebSocket
         // transport host-id resolution) instead of failing with a missing-id
         // error.
         let (origin, server) = access_server(

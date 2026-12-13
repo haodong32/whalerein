@@ -96,7 +96,7 @@ func TestManagedHostPageRequiresACurrentSession(t *testing.T) {
 	}
 }
 
-// Managed HTTP and MQTT both require a current credential and the exact
+// Managed HTTP and WebSocket both require a current credential and the exact
 // workspace's Host grants. Broker projection omits Device-wide presence.
 func TestManagedAuthorizationScopesHTTPAndBroker(t *testing.T) {
 	service, fs, _, _ := newService(t)
@@ -124,7 +124,7 @@ func TestManagedAuthorizationScopesHTTPAndBroker(t *testing.T) {
 		t.Fatalf("managed mode accepted old HTTP token: %v", err)
 	}
 	if _, err := service.AuthenticateBroker(ctx, "whalerein-device-device", "device:device", "legacy token"); !errors.Is(err, ErrUnauthorized) {
-		t.Fatalf("managed mode accepted old MQTT token: %v", err)
+		t.Fatalf("managed mode accepted old WebSocket token: %v", err)
 	}
 	identity, err := service.AuthenticateDeviceToken(ctx, "session token")
 	if err != nil || identity.DeviceID != "device" || identity.SessionID != fixture.permit.ID {
@@ -148,7 +148,7 @@ func TestManagedAuthorizationScopesHTTPAndBroker(t *testing.T) {
 		t.Fatalf("incorrect client ID accepted: %v", err)
 	}
 	if _, err := service.AuthenticateBroker(ctx, "whalerein-session-unrelated", "session:unrelated", "session token"); !errors.Is(err, ErrUnauthorized) {
-		t.Fatalf("credential accepted under another MQTT username: %v", err)
+		t.Fatalf("credential accepted under another WebSocket username: %v", err)
 	}
 	connection, err := service.BrokerPolicy(ctx, brokerIdentity)
 	if err != nil || connection.SessionID != identity.SessionID || connection.Will != "" ||

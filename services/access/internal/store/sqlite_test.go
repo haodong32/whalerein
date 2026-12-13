@@ -449,7 +449,7 @@ func TestSQLiteLatePairingCommitAcknowledgementSurvivesCleanup(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	// The transient waiter has finished. Apply the MQTT receipt on the
+	// The transient waiter has finished. Apply the WebSocket receipt on the
 	// durable request path while the authenticated COMMIT is still live.
 	if applied, err := data.ApplyHostResult(ctx, store.HostResultUpdate{
 		RequestID: notice.RequestId, HostID: host, DeviceID: device,

@@ -20,7 +20,7 @@ database_path: "${DB_URL}"
 admin_token: "${ADMIN_TOKEN}"
 host_provisioning_token: "${HOST_TOKEN}"
 broker:
-  public_url: "wss://mqtt.example.com/v1/ws"
+  public_url: "wss://ws.example.com/v1/ws"
   username: "access"
   password: "${BROKER_PASSWORD}"
 internal:
@@ -220,7 +220,7 @@ func TestRedactedConfigurationOmitsCredentials(t *testing.T) {
 			t.Fatalf("redacted summary contains secret %q: %s", secret, text)
 		}
 	}
-	if !strings.Contains(text, "wss://mqtt.example.com/v1/ws") {
+	if !strings.Contains(text, "wss://ws.example.com/v1/ws") {
 		t.Fatalf("summary missing sanitized broker URL: %s", text)
 	}
 }
@@ -451,7 +451,7 @@ external:
   service_identity: "https://access.fixture.test"
   issuer: "fixture://issuer/a"
   region: "fixture-a"
-  ws_url: "mqtts://access.fixture.test:8883"
+  ws_url: "wss://access.fixture.test:443"
   verification_keys:
     - id: k
       public_key: ` + base64.RawURLEncoding.EncodeToString(make([]byte, 32)) + `
@@ -483,7 +483,7 @@ external:
   service_identity: "https://access.fixture.test"
   issuer: "fixture://issuer/a"
   region: "fixture-a"
-  ws_url: "mqtts://access.fixture.test:8883"
+  ws_url: "wss://access.fixture.test:443"
   verification_keys:
     - id: k
       public_key: ` + base64.RawURLEncoding.EncodeToString(make([]byte, 32)) + `
@@ -507,7 +507,7 @@ external:
   service_identity: "https://access.fixture.test"
   issuer: "fixture://issuer/a"
   region: "fixture-a"
-  ws_url: "mqtts://access.fixture.test:8883"
+  ws_url: "wss://access.fixture.test:443"
   verification_keys:
     - id: k
       public_key: ` + base64.RawURLEncoding.EncodeToString(make([]byte, 32)) + `

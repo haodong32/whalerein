@@ -154,7 +154,7 @@ func TopicForChannel(channel string) (string, bool) {
 	return topicRoot + strings.Join(parts, "/"), true
 }
 
-// ChannelPatternForFilter maps one MQTT subscription filter to a channel
+// ChannelPatternForFilter maps one WebSocket subscription filter to a channel
 // pattern where `+` becomes a one-segment `*`.
 func ChannelPatternForFilter(filter string) (string, bool) {
 	pattern, ok := ChannelForTopic(filter)

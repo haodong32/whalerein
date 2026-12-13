@@ -239,7 +239,7 @@ func (s *Service) handleNotification(notification *Notification) {
 	}
 }
 
-// Ready reports whether Access has an established, subscribed MQTT session.
+// Ready reports whether Access has an established, subscribed WebSocket session.
 func (s *Service) Ready() bool {
 	s.sessionMu.RLock()
 	defer s.sessionMu.RUnlock()

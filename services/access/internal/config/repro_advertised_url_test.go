@@ -24,7 +24,7 @@ func TestReproAdvertisedURLsRejectCredentials(t *testing.T) {
 		},
 		{
 			"broker.public_url with userinfo",
-			func(c *Config) { c.Broker.PublicURL = "mqtts://access:secret@mqtt.example.com:8883" },
+			func(c *Config) { c.Broker.PublicURL = "wss://access:secret@ws.example.com:443" },
 			"broker.public_url must not embed credentials",
 		},
 	}
@@ -42,7 +42,7 @@ func TestReproAdvertisedURLsRejectCredentials(t *testing.T) {
 	// Positive control: the same endpoints without userinfo stay valid.
 	cfg := validConfig(t)
 	cfg.PublicURL = "https://access.example.com"
-	cfg.Broker.PublicURL = "wss://mqtt.example.com/v1/ws"
+	cfg.Broker.PublicURL = "wss://ws.example.com/v1/ws"
 	if err := cfg.Validate(); err != nil {
 		t.Fatalf("credential-free advertised URLs rejected: %v", err)
 	}

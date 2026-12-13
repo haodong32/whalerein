@@ -43,7 +43,7 @@ type TransportConfig struct {
 
 // Default ordered-publisher bounds. They are deliberately independent of the
 // packaged transport profile so the wire vocabulary stays limited to encoded
-// receive limits. A MQTT 5 peer that advertises a smaller Receive Maximum
+// receive limits. A peer that advertises a smaller receive window
 // lowers the effective in-flight bound; it never raises the local one.
 const (
 	defaultReceiveMaximum uint16 = 16
@@ -339,7 +339,7 @@ func ValidateTransportEffective(effective TransportEffective) error {
 	add(effective.PacketOverheadBytes >= effective.PacketBytes && effective.PacketBytes > 0,
 		"transport.packet_overhead_bytes must be below transport.packet_bytes")
 	add(effective.EnvelopeBytes < uint64(effective.PacketBytes),
-		"transport.envelope_bytes must cover one complete MQTT packet")
+		"transport.envelope_bytes must cover one complete transport frame")
 	add(effective.ReservedBytes < effective.EnvelopeBytes,
 		"transport.reserved_bytes does not cover one logical envelope")
 	if effective.TransferTimeout <= 0 {
@@ -356,7 +356,7 @@ func ValidateTransportEffective(effective TransportEffective) error {
 	add(effective.MaxInFlight() <= 0, "transport.send_in_flight must be positive")
 	add(effective.QueueDepth() <= 0, "transport.send_queue_depth must be positive")
 	add(effective.SendQueueBytes != 0 && effective.SendQueueBytes < uint64(effective.PacketBytes),
-		"transport.send_queue_bytes must cover one complete MQTT packet")
+		"transport.send_queue_bytes must cover one complete transport frame")
 	return joinProblems(problems)
 }
 

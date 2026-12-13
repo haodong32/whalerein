@@ -140,7 +140,7 @@ func TestHandleRejectsMalformedEventEnvelopes(t *testing.T) {
 	if err := handler.Handle(context.Background(), "h1", data); err == nil {
 		t.Fatal("missing device id")
 	}
-	broker.err = errors.New("mqtt down")
+	broker.err = errors.New("ws down")
 	if err := handler.Handle(context.Background(), "h1", envelope(t, "h1", "d1")); err == nil {
 		t.Fatal("publish error")
 	}

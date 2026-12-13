@@ -345,7 +345,7 @@ func (s *Service) publishAccessReady(hostID string, advertisement *whalereinv1.R
 	}
 }
 
-// startReadinessWork keeps the MQTT receive callback nonblocking and refuses
+// startReadinessWork keeps the WebSocket receive callback nonblocking and refuses
 // work when all slots are occupied. Periodic HostReady heartbeats retry it.
 func (s *Service) startReadinessWork(timeout time.Duration, run func(context.Context)) bool {
 	s.readyWorkMu.Lock()

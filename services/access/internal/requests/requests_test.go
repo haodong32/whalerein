@@ -621,7 +621,7 @@ func TestForwardDueRequestsRetriesAndHandlesPublishFailures(t *testing.T) {
 	if len(f.broker.published) != 1 || len(f.store.published) != 1 || f.store.published[0] != "r1" || testutil.ToFloat64(f.service.metrics.RequestForwardRetries) != 2 {
 		t.Fatal("forwarding did not publish, persist, and count retries")
 	}
-	f.broker.err = errors.New("mqtt down")
+	f.broker.err = errors.New("ws down")
 	if err := f.service.ForwardDue(context.Background()); err != nil {
 		t.Fatal(err)
 	}
@@ -1002,7 +1002,7 @@ func TestSessionObservationAC30FirstPublishFailsThenRetries(t *testing.T) {
 	f := newFixture(t)
 	row := store.Request{RequestID: "req-retry", HostID: "h1", DeviceID: "d1", CommandID: "cmd-r", Status: whalereinv1.OnlineStatus_received, ExpiresAt: f.now.Add(time.Minute)}
 	f.store.expireRows = []store.Request{row}
-	f.broker.err = errors.New("mqtt unavailable")
+	f.broker.err = errors.New("ws unavailable")
 	f.service.SweepClientLeases(context.Background())
 	if len(f.store.attemptMarked) != 1 || f.store.attemptMarked[0] != "req-retry" {
 		t.Fatalf("failed publish did not retain pending metadata: %v", f.store.attemptMarked)
@@ -1031,7 +1031,7 @@ func TestSessionObservationAC30FirstPublishFailsThenRetries(t *testing.T) {
 // remains retryable.
 func TestSessionObservationAC35PublishFailureIsNotNativeRelease(t *testing.T) {
 	f := newFixture(t)
-	f.broker.err = errors.New("mqtt down")
+	f.broker.err = errors.New("ws down")
 	f.store.expireRows = []store.Request{{RequestID: "req-fail", HostID: "h1", DeviceID: "d1", Status: whalereinv1.OnlineStatus_received, ExpiresAt: f.now.Add(time.Minute)}}
 	f.service.SweepClientLeases(context.Background())
 	if len(f.store.cancelMarked) != 0 {
@@ -1239,7 +1239,7 @@ func TestSessionObservationAC35BookkeepingFailuresDoNotClaimRelease(t *testing.T
 	}
 
 	f.store.cancelMarkErr = nil
-	f.broker.err = errors.New("mqtt unavailable")
+	f.broker.err = errors.New("ws unavailable")
 	f.store.attemptErr = errors.New("database unavailable")
 	f.service.SweepClientLeases(context.Background())
 	if len(f.store.cancelMarked) != 0 {

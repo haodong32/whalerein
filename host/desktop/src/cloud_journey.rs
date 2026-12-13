@@ -40,7 +40,7 @@ async fn wait_ready(runtime: &Runtime) {
         }
     })
     .await
-    .expect("the real MQTT transport did not become ready");
+    .expect("the real WebSocket transport did not become ready");
 }
 
 #[tokio::test]

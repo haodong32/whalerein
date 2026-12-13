@@ -1,5 +1,5 @@
 // Package requests accepts HostRequest envelopes, keeps the single Access
-// status copy and forwards encrypted bytes to the host over MQTT.
+// status copy and forwards encrypted bytes to the host over WebSocket.
 //
 // The package does not execute DSH business logic. It never parses an
 // encrypted body and never creates a second in-memory copy of authorization or
@@ -490,9 +490,9 @@ func (s *Service) validate(input SubmitInput) (store.Request, error) {
 		whalereinv1.RequestKind_REQUEST_KIND_QUERY:
 		// Post-pairing Noise establishment and session queries were retired
 		// from the durable HTTP request route since epoch 5. They must arrive on
-		// the MQTT query lane; this route fails before creating a row or
+		// the WebSocket query lane; this route fails before creating a row or
 		// forwarding anything.
-		return store.Request{}, fmt.Errorf("%w: query and handshake use the MQTT query lane", ErrProtocolVersion)
+		return store.Request{}, fmt.Errorf("%w: query and handshake use the WebSocket query lane", ErrProtocolVersion)
 	case whalereinv1.RequestKind_REQUEST_KIND_COMMAND:
 		if hasBody == hasReference {
 			return store.Request{}, fmt.Errorf("%w: exactly one of body and body_reference is required", ErrInvalidRequest)

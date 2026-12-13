@@ -165,7 +165,7 @@ type NoticeEvent struct {
 // no payload, topic, message id or peer address is part of the event.
 //
 // The contract deliberately gives this event no stream, sequence or watch
-// identity. A transport record therefore attests MQTT transit for one
+// identity. A transport record therefore attests WebSocket transit for one
 // connection generation only; it cannot be joined to a specific stream, and a
 // consumer must report that per-stream ambiguity instead of deriving a stream
 // duration from it.

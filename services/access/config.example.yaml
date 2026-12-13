@@ -16,9 +16,9 @@ broker:
   # Access -> broker. Use tls:// for production.
   url: "${WHALEREIN_BROKER_URL}"
   # URL advertised to clients in whalerein://pair URIs.
-  # Official: mqtts://access.example.com:443 (ALPN mqtt).
-  # Self-hosted: mqtts://mqtt.example.com:8883.
-  public_url: "mqtts://access.example.com:443"
+  # Official: wss://access.example.com/v1/ws.
+  # Self-hosted: wss://access.example.com/v1/ws.
+  public_url: "wss://access.example.com/v1/ws"
   client_id: "whalerein-access"
   username: "access"
   password: "${WHALEREIN_BROKER_PASSWORD}"

@@ -686,7 +686,7 @@ func TestAuthenticateBrokerAllowsProvisionedHostsAndGrantedDevices(t *testing.T)
 	if _, err := service.AuthenticateBroker(ctx, "whalerein-device-d1", "device:d1", "device-2"); !errors.Is(err, ErrUnauthorized) {
 		t.Fatalf("device id mismatch = %v", err)
 	}
-	// Revoked device (no live grant) is rejected for MQTT.
+	// Revoked device (no live grant) is rejected for WebSocket.
 	fs.grants[grantKey("h1", "d2")] = false
 	if _, err := service.AuthenticateBroker(ctx, "whalerein-device-d2", "device:d2", "device-2"); !errors.Is(err, ErrUnauthorized) {
 		t.Fatalf("revoked device = %v", err)
@@ -1016,7 +1016,7 @@ func TestReplayPendingRevocationsWaitsForAcknowledgement(t *testing.T) {
 		t.Fatal("expected mark error")
 	}
 	fs.markErr = nil
-	transport.awaitErr = errors.New("mqtt down")
+	transport.awaitErr = errors.New("ws down")
 	fs.pending = nil
 	transport.awaited = nil
 	if err := service.ReplayPendingRevocations(ctx, "h1"); err == nil {

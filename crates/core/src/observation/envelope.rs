@@ -311,7 +311,7 @@ pub(super) async fn handle_envelope(
             });
         }
         Ok(crate::sync::OpenedEvent::Duplicate) => {
-            // MQTT QoS 1 can legitimately redeliver an already-opened frame;
+            // WebSocket QoS 1 can legitimately redeliver an already-opened frame;
             // drop it without tearing down the live observation.
             emit_receipt(
                 core,

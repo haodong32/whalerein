@@ -47,7 +47,7 @@ class DeliveryReplay:
             callback(command)
 
     def _capture_pairing(self, path, status, body):
-        # A second paired client may use MQTT for reads. Take its credential
+        # A second paired client may use WebSocket for reads. Take its credential
         # from the real commit response without opening the Access database.
         if path != "/v1/pairing/claims" or status != 200:
             return

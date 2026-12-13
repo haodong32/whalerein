@@ -29,7 +29,7 @@ func TestRecordRelayBytesAddsToTheOpenMinuteWindow(t *testing.T) {
 		t.Fatalf("windows = %+v", m.windows)
 	}
 
-	// The recorded HTTPS bytes drain through the same durable report as MQTT.
+	// The recorded HTTPS bytes drain through the same durable report as WebSocket.
 	m.report(context.Background(), now)
 	if len(reporter.batches) != 1 {
 		t.Fatalf("batches = %d", len(reporter.batches))

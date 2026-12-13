@@ -13,7 +13,7 @@ struct StackUnavailable: Error {
 
 struct StackEnvironment {
     let accessURL: URL
-    let mqttURL: String
+    let wsURL: String
     let invitation: String
     let hostId: String
     let sessionId: String
@@ -36,7 +36,7 @@ struct StackEnvironment {
         }
         return StackEnvironment(
             accessURL: access,
-            mqttURL: try require("WHALEREIN_IOS_STACK_MQTT_URL"),
+            wsURL: try require("WHALEREIN_IOS_STACK_WS_URL"),
             invitation: try require("WHALEREIN_IOS_STACK_INVITATION_URI"),
             hostId: try require("WHALEREIN_IOS_STACK_HOST_ID"),
             sessionId: try require("WHALEREIN_IOS_STACK_SESSION_ID"),
