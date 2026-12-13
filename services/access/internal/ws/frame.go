@@ -44,6 +44,9 @@ const (
 	CloseReauthFailed    = 4402
 	CloseRevoked         = 4403
 	CloseSlowConsumer    = 4408
+	// CloseIdleTimeout reports a peer that stopped answering keepalives. It is
+	// not a permit expiry: a reconnect with the same or a fresh permit works.
+	CloseIdleTimeout = 4409
 )
 
 // Stable frame errors.

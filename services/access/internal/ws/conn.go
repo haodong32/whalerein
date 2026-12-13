@@ -41,6 +41,11 @@ const (
 	authCacheTTL = 5 * time.Second
 )
 
+// permitReauthGrace lets a peer refresh an expired permit in band before the
+// transport closes it, while non-REAUTH frames are refused immediately. It is a
+// variable so tests can shorten it.
+var permitReauthGrace = 10 * time.Second
+
 // pendingMessage is one reliable delivery awaiting its ACK.
 type pendingMessage struct {
 	frame   Frame
@@ -152,6 +157,7 @@ func (c *Conn) run() {
 	c.server.registry.remove(c)
 	c.server.registry.publishPresence(c.principal, false)
 	c.server.releaseIP(c.remote)
+	c.server.releasePrincipal(c.principal)
 	_ = c.socket.Close()
 }
 
@@ -175,7 +181,9 @@ func (c *Conn) readLoop() {
 
 // handle processes one frame and reports whether the connection stays open.
 func (c *Conn) handle(frame Frame) bool {
-	if c.expired() {
+	// An expired permit refuses every frame except an in-band REAUTH, which may
+	// still present a fresh permit for the same session.
+	if c.expired() && frame.Type != TypeReauth {
 		c.closeWith(ClosePermitExpired, "permit expired")
 		return false
 	}
@@ -285,6 +293,8 @@ func (c *Conn) writeLoop() {
 	defer ping.Stop()
 	retry := time.NewTicker(retryInterval)
 	defer retry.Stop()
+	expiry := time.NewTicker(time.Second)
+	defer expiry.Stop()
 	for {
 		select {
 		case <-c.closed:
@@ -294,9 +304,17 @@ func (c *Conn) writeLoop() {
 			if !c.writeFrame(frame) {
 				return
 			}
+		case <-expiry.C:
+			// A permit that passed its deadline without a successful REAUTH
+			// ends the connection even when the peer sends nothing.
+			deadline := c.permitExpiry.Load()
+			if deadline > 0 && time.Now().UnixMilli() >= deadline+permitReauthGrace.Milliseconds() {
+				c.closeWith(ClosePermitExpired, "permit expired")
+				return
+			}
 		case <-ping.C:
 			if time.Since(time.Unix(0, c.lastPong.Load())) > c.server.config.IdleTimeout {
-				c.closeWith(ClosePermitExpired, "idle timeout")
+				c.closeWith(CloseIdleTimeout, "idle timeout")
 				return
 			}
 			if !c.writeFrame(Frame{Type: TypePing}) {
@@ -458,6 +476,11 @@ func (c *Conn) closeWith(code int, reason string) {
 		}
 		_ = c.socket.WriteControl(websocket.CloseMessage,
 			websocket.FormatCloseMessage(code, reason), time.Now().Add(closeTimeout))
+		// Force the blocking ReadMessage to return so run() always removes the
+		// registry entry and releases the IP and principal slots. A peer that
+		// keeps TCP open without reading or writing must not pin a slot.
+		_ = c.socket.SetReadDeadline(time.Now())
+		_ = c.socket.Close()
 	})
 }
 
@@ -469,6 +492,8 @@ func (c *Conn) fail() {
 		_ = c.socket.WriteControl(websocket.CloseMessage,
 			websocket.FormatCloseMessage(websocket.CloseAbnormalClosure, "write failed"),
 			time.Now().Add(closeTimeout))
+		_ = c.socket.SetReadDeadline(time.Now())
+		_ = c.socket.Close()
 	})
 }
 
