@@ -437,6 +437,9 @@ impl Store {
     }
 
     /// Change the checked flag and advance the visibility generation.
+    ///
+    /// A redundant request is a no-op: the generation only moves when the
+    /// checked set actually changes, so it cannot fence live readers.
     pub fn set_instance_checked(
         &self,
         authority: &str,
@@ -446,11 +449,15 @@ impl Store {
     ) -> StoreResult<u64> {
         let mut conn = self.lock();
         let tx = conn.transaction()?;
-        let current: u64 = tx.query_row(
-            "SELECT visibility_generation FROM agents WHERE authority_id = ?1 AND agent_id = ?2",
+        let (current, was_checked): (u64, i64) = tx.query_row(
+            "SELECT visibility_generation, checked FROM agents
+             WHERE authority_id = ?1 AND agent_id = ?2",
             params![authority, public_id],
-            |row| row.get(0),
+            |row| Ok((row.get(0)?, row.get(1)?)),
         )?;
+        if (was_checked != 0) == checked {
+            return Ok(current);
+        }
         let next = current.saturating_add(1);
         tx.execute(
             "UPDATE agents SET checked = ?3, visibility_generation = ?4

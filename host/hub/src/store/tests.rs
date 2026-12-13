@@ -527,6 +527,27 @@ fn session_alias_is_unique_in_both_directions() {
 }
 
 #[test]
+fn redundant_check_does_not_advance_visibility_generation() {
+    let (_dir, store) = store();
+    instance(&store);
+    let first = store
+        .set_instance_checked(authority(), "public-instance", true, now_unix_ms())
+        .expect("check");
+    let second = store
+        .set_instance_checked(authority(), "public-instance", true, now_unix_ms())
+        .expect("redundant check");
+    assert_eq!(first, second);
+    let third = store
+        .set_instance_checked(authority(), "public-instance", false, now_unix_ms())
+        .expect("uncheck");
+    assert!(third > second);
+    let fourth = store
+        .set_instance_checked(authority(), "public-instance", false, now_unix_ms())
+        .expect("redundant uncheck");
+    assert_eq!(third, fourth);
+}
+
+#[test]
 fn stale_generation_and_unshare_do_not_replace_membership() {
     let (_dir, store) = store();
     instance(&store);

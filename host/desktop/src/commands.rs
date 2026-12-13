@@ -928,7 +928,6 @@ async fn begin_pairing<R: tauri::Runtime>(
     access: Option<(String, Option<String>)>,
 ) -> Result<PairingView, CommandError> {
     let hub = state.hub()?;
-    let status = hub.service_status();
     if !state.is_standalone_mode() {
         return Err("Standalone pairing requires Standalone mode".into());
     }
@@ -968,10 +967,10 @@ async fn begin_pairing<R: tauri::Runtime>(
         invitation.invitation_id,
         invitation.secret()
     );
-    let fingerprint = status
-        .authority
-        .clone()
-        .unwrap_or_else(|| "WhaleRein Hub".to_string());
+    let fingerprint = state
+        .identity()
+        .ok_or_else(|| "the Host identity is unavailable".to_string())?
+        .fingerprint();
     let view = PairingView {
         invitation: value,
         fingerprint,
@@ -1936,6 +1935,25 @@ mod command_tests {
     }
 
     #[tokio::test]
+    async fn standalone_pairing_shows_the_host_identity_fingerprint() {
+        let (app, _runtime) = crate::test_support::standalone_app().await;
+        let state = app.state();
+        let expected = state.identity().expect("identity").fingerprint();
+        let view = super::begin_pairing(app.handle(), state.clone(), None)
+            .await
+            .expect("pairing invitation");
+        assert_eq!(
+            view.fingerprint.to_ascii_lowercase(),
+            expected.to_ascii_lowercase()
+        );
+        assert_eq!(view.fingerprint.len(), 64);
+        assert!(view
+            .fingerprint
+            .bytes()
+            .all(|byte| byte.is_ascii_hexdigit()));
+    }
+
+    #[tokio::test]
     async fn pairing_lifecycle_moves_from_idle_to_waiting_and_cancelled() {
         let (app, _runtime) = crate::test_support::standalone_app().await;
         let state = app.state();
@@ -1945,7 +1963,10 @@ mod command_tests {
             .await
             .expect("pairing invitation");
         assert!(view.invitation.starts_with("whalerein://pair?invitation="));
-        assert_eq!(view.fingerprint, "standalone:test-installation");
+        assert_eq!(
+            view.fingerprint,
+            state.identity().expect("identity").fingerprint()
+        );
         assert!(view.expires_at_unix_ms.unwrap() > whalerein_hub::util::now_unix_ms());
         assert_eq!(super::pairing_status(state.clone()).state, "waiting");
 

@@ -1233,6 +1233,10 @@ mod harness_tests {
 
     #[test]
     fn builtin_adapters_register_codex_and_the_packaged_dsh_bundle() {
+        // `dsh_bundle_dir` reads the process-global WHALEREIN_DSH_BUNDLE set by
+        // `dsh_bundle_resolution_prefers_a_packaged_or_overridden_checkout`;
+        // without the same lock the two tests race and this assertion flaps.
+        let _guard = env_lock();
         let app = MockApp::new();
         let dir = tempfile::tempdir().unwrap();
         let hub = Hub::open(HubConfig::new(dir.path().join("host"))).unwrap();

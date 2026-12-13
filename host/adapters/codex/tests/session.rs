@@ -351,15 +351,25 @@ async fn history_pages_use_the_native_cursor_and_report_completeness() {
         .await
         .unwrap();
     assert!(!first.complete);
-    assert_eq!(first.messages.len(), 4, "two turns of user/assistant text");
+    assert_eq!(first.messages.len(), 2);
+    let head = first.head_cursor.clone().expect("attested head cursor");
     let cursor = first.next_cursor.expect("next history cursor");
     let second = connection
-        .read_history(&session(&thread), Some(cursor), 2)
+        .read_history_at(&session(&thread), Some(cursor), Some(head.clone()), 2)
         .await
         .unwrap();
-    assert!(second.complete);
-    assert!(second.next_cursor.is_none());
+    assert!(!second.complete);
+    assert_eq!(second.head_cursor, Some(head.clone()));
     assert_eq!(second.messages.len(), 2);
+    let cursor = second.next_cursor.expect("second history cursor");
+    let third = connection
+        .read_history_at(&session(&thread), Some(cursor), Some(head.clone()), 2)
+        .await
+        .unwrap();
+    assert!(third.complete);
+    assert_eq!(third.head_cursor, Some(head));
+    assert!(third.next_cursor.is_none());
+    assert_eq!(third.messages.len(), 2);
 }
 
 #[tokio::test]

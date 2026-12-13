@@ -14,15 +14,16 @@ use serde_json::{json, Value};
 use tokio::sync::{broadcast, mpsc, Mutex};
 
 use crate::approval::{
-    approval_guard, newcomer_approval_id, newcomer_question_id, question_guard, rejected,
-    ApprovalRegistry, QuestionRegistry, ResolveAction,
+    approval_guard, newcomer_approval_id, newcomer_question_batch_id, newcomer_question_id,
+    question_guard, rejected, ApprovalRegistry, QuestionBatchEntry, QuestionCancelAction,
+    QuestionRegistry, QuestionResolveAction, ResolveAction,
 };
 use crate::discovery::store_id_for;
 use crate::identity::now_unix_ms;
 use crate::protocol::{
     method, notification, AgentMessageDeltaParams, CommandApprovalParams, ErrorNotificationParams,
     FileChangeApprovalParams, InitializeResult, ItemNotificationParams, JsonId, ModelListResult,
-    NativeItem, NativeQuestion, NativeThread, ServerRequestResolvedParams, ThreadListResult,
+    NativeItem, NativeThread, ServerRequestResolvedParams, ThreadListResult,
     ThreadLoadedListResult, ThreadMutationResult, ThreadNameUpdatedParams, ThreadReadResult,
     ThreadStartedParams, ThreadStatusChangedParams, ToolUserInputParams, TurnNotificationParams,
     TurnStartResult, TurnSteerResult, TurnsListResult, UserInput,
@@ -254,59 +255,85 @@ impl CodexConnection {
     }
 
     async fn on_tool_user_input(&self, id: JsonId, params: ToolUserInputParams) {
-        let questions = params.questions.clone();
-        for question in questions {
-            self.on_question(id.clone(), &params, question).await;
+        if params.questions.is_empty() {
+            let _ = self.rpc.respond(&id, json!({ "answers": {} })).await;
+            return;
         }
-    }
-
-    async fn on_question(
-        &self,
-        id: JsonId,
-        params: &ToolUserInputParams,
-        question: NativeQuestion,
-    ) {
-        let version = self.next_version();
-        let native_id = newcomer_question_id(
-            &params.thread_id,
-            &params.turn_id,
-            &params.item_id,
-            &id,
-            &question.id,
-        );
-        let options: Vec<QuestionOption> = question
-            .options
-            .unwrap_or_default()
-            .into_iter()
-            .map(|option| QuestionOption {
-                id: option.label.clone(),
-                label: option.label,
-            })
-            .collect();
-        let option_ids: Vec<String> = options.iter().map(|option| option.id.clone()).collect();
-        let prompt = if question.header.is_empty() {
-            question.question.clone()
-        } else {
-            format!("{}: {}", question.header, question.question)
-        };
-        let mut request = QuestionRequest {
-            native_id,
-            session: NativeSessionId(params.thread_id.clone()),
-            turn: Some(NativeTurnId(params.turn_id.clone())),
-            prompt,
-            options,
-            allows_free_text: question.is_other,
-            answers: Some(1),
-            version,
-            expires_at_unix_ms: self.expires_at(),
-            native_guard: String::new(),
-        };
-        request.native_guard = question_guard(&request);
+        let expires_at = self.expires_at();
+        let batch_version = self.next_version();
+        let batch_id =
+            newcomer_question_batch_id(&params.thread_id, &params.turn_id, &params.item_id, &id);
+        let session = NativeSessionId(params.thread_id.clone());
+        let mut entries = Vec::with_capacity(params.questions.len());
+        let mut requests = Vec::with_capacity(params.questions.len());
+        for question in params.questions {
+            let version = self.next_version();
+            let native_id = newcomer_question_id(
+                &params.thread_id,
+                &params.turn_id,
+                &params.item_id,
+                &id,
+                &question.id,
+            );
+            let native_options = question.options.unwrap_or_default();
+            let option_descriptions: Vec<(String, Option<String>)> = native_options
+                .iter()
+                .map(|option| {
+                    let description =
+                        (!option.description.is_empty()).then(|| option.description.clone());
+                    (option.label.clone(), description)
+                })
+                .collect();
+            let options: Vec<QuestionOption> = native_options
+                .into_iter()
+                .map(|option| QuestionOption {
+                    id: option.label.clone(),
+                    label: option.label,
+                })
+                .collect();
+            let option_ids: Vec<String> = options.iter().map(|option| option.id.clone()).collect();
+            let prompt = if question.header.is_empty() {
+                question.question.clone()
+            } else {
+                format!("{}: {}", question.header, question.question)
+            };
+            let mut request = QuestionRequest {
+                native_id,
+                session: session.clone(),
+                turn: Some(NativeTurnId(params.turn_id.clone())),
+                prompt,
+                options,
+                allows_free_text: question.is_other,
+                answers: Some(1),
+                version,
+                expires_at_unix_ms: expires_at,
+                native_guard: String::new(),
+            };
+            request.native_guard = question_guard(&request);
+            requests.push(request.clone());
+            entries.push(QuestionBatchEntry {
+                request,
+                option_ids,
+                question_key: question.id,
+                header: question.header,
+                question_text: question.question,
+                option_descriptions,
+            });
+        }
         self.state
             .questions
-            .insert(request.clone(), id, option_ids, question.id.clone())
+            .insert_batch(
+                batch_id,
+                id,
+                session,
+                batch_version.max(0) as u64,
+                expires_at,
+                entries,
+            )
             .await;
-        self.publish(SourceEvent::QuestionRequested(request));
+        for request in requests {
+            self.publish(SourceEvent::QuestionRequested(request));
+        }
     }
 
     fn publish(&self, event: SourceEvent) {
@@ -323,17 +350,14 @@ impl CodexConnection {
         let Some(thread_id) = thread_id.filter(|thread| !thread.is_empty()) else {
             return;
         };
-        let now = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|value| value.as_millis())
-            .unwrap_or_default();
+        let seq = self.next_version();
         self.publish(SourceEvent::HistoryBatch {
             session: NativeSessionId(thread_id.to_string()),
             from: None,
             messages: vec![HistoryMessage {
                 origin_attempt: None,
                 authored_at_unix_ms: 0,
-                message_id: format!("notice-{now}"),
+                message_id: format!("notice-{seq}"),
                 role: "notice".into(),
                 blocks: vec![whalerein_hub::HistoryBlock::Notice(crate::NoticeContent {
                     category,
@@ -342,7 +366,7 @@ impl CodexConnection {
                 })],
                 text: String::new(),
             }],
-            cursor: HistoryCursor(format!("notice:{now}")),
+            cursor: HistoryCursor(format!("notice:{seq}")),
         });
     }
 
@@ -607,11 +631,12 @@ impl CodexConnection {
         }
         drop(seen);
         if let Some(message) = item_to_message(item) {
+            let cursor = shared_history::item_cursor(&message);
             self.publish(SourceEvent::HistoryBatch {
                 session: NativeSessionId(thread.to_string()),
                 from: None,
                 messages: vec![message],
-                cursor: HistoryCursor(format!("item:{id}")),
+                cursor,
             });
         }
     }
@@ -937,50 +962,7 @@ impl crate::AgentConnection for CodexConnection {
         cursor: Option<HistoryCursor>,
         limit: usize,
     ) -> Result<HistoryPage, AdapterError> {
-        if !self.config.read_only {
-            self.ensure_thread(&session.0).await?;
-        }
-        let limit = if limit == 0 {
-            DEFAULT_HISTORY_LIMIT
-        } else {
-            limit
-        }
-        .clamp(1, MAX_HISTORY_LIMIT) as u32;
-        let mut params = json!({
-            "threadId": session.0,
-            "limit": limit,
-            "itemsView": "full",
-            "sortDirection": "asc",
-        });
-        if let Some(cursor) = &cursor {
-            params["cursor"] = json!(cursor.0);
-        }
-        let result = self
-            .rpc
-            .request(method::THREAD_TURNS_LIST, params)
-            .await
-            .map_err(failure_to_error)?;
-        match result {
-            Ok(value) => {
-                let page: TurnsListResult = serde_json::from_value(value)
-                    .map_err(|error| AdapterError::Protocol(error.to_string()))?;
-                Ok(history_page(page))
-            }
-            Err(error) => {
-                if error.message.contains("not materialized") {
-                    return Ok(HistoryPage {
-                        head_cursor: None,
-                        messages: Vec::new(),
-                        next_cursor: None,
-                        complete: true,
-                    });
-                }
-                if error.message.contains("requires experimentalApi") {
-                    return self.read_history_fallback(session, cursor, limit).await;
-                }
-                Err(rpc_reject_to_error(error))
-            }
-        }
+        self.read_history_at(session, cursor, None, limit).await
     }
 
     async fn read_history_at(
@@ -995,7 +977,23 @@ impl crate::AgentConnection for CodexConnection {
             // always take the shared-history snapshot path.
             return shared_history::history(&self.rpc, session, cursor.as_ref(), cut, limit).await;
         }
-        self.read_history(session, cursor, limit).await
+        self.ensure_thread(&session.0).await?;
+        let limit = if limit == 0 {
+            DEFAULT_HISTORY_LIMIT
+        } else {
+            limit
+        }
+        .clamp(1, MAX_HISTORY_LIMIT);
+        let mut window = shared_history::Window::try_new(cursor.as_ref(), cut, limit)?;
+        if window.is_empty_cut() {
+            window.mark_empty_cut();
+        } else {
+            self.scan_read_write(session, |message| window.push(message))
+                .await?;
+        }
+        window
+            .finish()
+            .ok_or_else(|| AdapterError::Protocol("Codex history position no longer exists".into()))
     }
 
     async fn read_state(&self, session: &NativeSessionId) -> Result<RuntimeState, AdapterError> {
@@ -1043,6 +1041,18 @@ impl crate::AgentConnection for CodexConnection {
                 json!({"threadId": session.0, "excludeTurns": true}),
             )
             .await;
+        let baseline = match self.read_history_at(session, None, None, 1).await {
+            Ok(page) => page
+                .head_cursor
+                .unwrap_or_else(shared_history::empty_cursor),
+            Err(AdapterError::Protocol(detail))
+                if crate::protocol::reject_code_for(&detail) == RejectCode::NotFound =>
+            {
+                shared_history::empty_cursor()
+            }
+            Err(error) => return Err(error),
+        };
+        let mut cursor = baseline.clone();
         let (sender, events) = mpsc::channel(256);
         let session = session.clone();
         tokio::spawn(async move {
@@ -1052,9 +1062,21 @@ impl crate::AgentConnection for CodexConnection {
                     _ = sender.closed() => break,
                 };
                 match event {
-                    Ok(event) => {
+                    Ok(mut event) => {
                         if !event_matches(&event, &session) {
                             continue;
+                        }
+                        if let SourceEvent::HistoryBatch {
+                            from,
+                            cursor: ref next,
+                            ..
+                        } = &mut event
+                        {
+                            if *next == cursor {
+                                continue;
+                            }
+                            *from = Some(cursor.clone());
+                            cursor = next.clone();
                         }
                         if sender.send(event).await.is_err() {
                             break;
@@ -1074,7 +1096,7 @@ impl crate::AgentConnection for CodexConnection {
             }
         });
         Ok(WatchStream {
-            baseline: None,
+            baseline: Some(baseline),
             events,
         })
     }
@@ -1157,6 +1179,102 @@ impl crate::AgentConnection for CodexConnection {
         session: Option<&NativeSessionId>,
     ) -> Result<Vec<QuestionRequest>, AdapterError> {
         Ok(self.state.questions.snapshot(session).await)
+    }
+
+    fn supports_question_batches(&self) -> bool {
+        true
+    }
+
+    async fn question_batches(
+        &self,
+        session: &NativeSessionId,
+    ) -> Result<whalerein_hub::question::NativeQuestionInventory, AdapterError> {
+        Ok(self
+            .state
+            .questions
+            .batches_snapshot(session, &self.identity.incarnation, now_unix_ms())
+            .await)
+    }
+
+    async fn answer_question_batch(
+        &self,
+        batch: &whalerein_hub::question::NativeQuestionBatch,
+        answers: &[whalerein_hub::question::BatchAnswerItem],
+        _cancel: Option<tokio::sync::oneshot::Receiver<()>>,
+    ) -> Result<ExecutionOutcome, AdapterError> {
+        if self.config.read_only {
+            return Err(AdapterError::Unsupported);
+        }
+        match self
+            .state
+            .questions
+            .answer_batch(batch, answers, now_unix_ms())
+            .await
+        {
+            Ok(QuestionResolveAction::Write {
+                json_id,
+                result,
+                receipt,
+                batch_id,
+            }) => {
+                let outcome = self
+                    .write_resolution(ResolveAction::Write {
+                        json_id,
+                        result,
+                        receipt,
+                    })
+                    .await;
+                let written = matches!(outcome, ExecutionOutcome::Confirmed(_));
+                self.state.questions.finish_batch(&batch_id, written).await;
+                Ok(outcome)
+            }
+            Ok(QuestionResolveAction::Deferred { receipt }) => {
+                Ok(ExecutionOutcome::Confirmed(Receipt::new(receipt)))
+            }
+            Err(outcome) => Ok(outcome),
+        }
+    }
+
+    async fn cancel_question_batch(
+        &self,
+        batch: &whalerein_hub::question::NativeQuestionBatch,
+    ) -> Result<ExecutionOutcome, AdapterError> {
+        if self.config.read_only {
+            return Err(AdapterError::Unsupported);
+        }
+        match self
+            .state
+            .questions
+            .cancel_batch(batch, now_unix_ms())
+            .await
+        {
+            Ok(QuestionCancelAction::WriteError {
+                json_id,
+                receipt,
+                batch_id,
+                member_ids,
+            }) => {
+                let outcome = match self
+                    .rpc
+                    .respond_error(&json_id, -32000, "question cancelled by user")
+                    .await
+                {
+                    Ok(()) => ExecutionOutcome::Confirmed(Receipt::new(receipt)),
+                    Err(failure) => ExecutionOutcome::Unknown {
+                        detail: format!("native cancellation was not written: {}", failure.detail),
+                    },
+                };
+                let written = matches!(outcome, ExecutionOutcome::Confirmed(_));
+                self.state.questions.finish_batch(&batch_id, written).await;
+                if written {
+                    for native_id in member_ids {
+                        self.publish(SourceEvent::QuestionResolved { native_id });
+                    }
+                }
+                Ok(outcome)
+            }
+            Err(outcome) => Ok(outcome),
+        }
     }
 
     async fn execute(&self, command: NativeCommand) -> Result<ExecutionOutcome, AdapterError> {
@@ -1462,13 +1580,24 @@ impl crate::AgentConnection for CodexConnection {
             .answer(request, &answer, now_unix_ms())
             .await
         {
-            Ok(action) => {
-                let outcome = self.write_resolution(action).await;
-                let written = matches!(outcome, ExecutionOutcome::Confirmed(_));
-                self.state
-                    .questions
-                    .finish(&request.native_id, written)
+            Ok(QuestionResolveAction::Deferred { receipt }) => {
+                Ok(ExecutionOutcome::Confirmed(Receipt::new(receipt)))
+            }
+            Ok(QuestionResolveAction::Write {
+                json_id,
+                result,
+                receipt,
+                batch_id,
+            }) => {
+                let outcome = self
+                    .write_resolution(ResolveAction::Write {
+                        json_id,
+                        result,
+                        receipt,
+                    })
                     .await;
+                let written = matches!(outcome, ExecutionOutcome::Confirmed(_));
+                self.state.questions.finish_batch(&batch_id, written).await;
                 Ok(outcome)
             }
             Err(outcome) => Ok(outcome),
@@ -1477,12 +1606,68 @@ impl crate::AgentConnection for CodexConnection {
 }
 
 impl CodexConnection {
-    async fn read_history_fallback(
+    /// Scan committed messages newest-first for a read-write thread, falling
+    /// back to `thread/read` when `thread/turns/list` requires experimentalApi.
+    async fn scan_read_write(
         &self,
         session: &NativeSessionId,
-        cursor: Option<HistoryCursor>,
-        limit: u32,
-    ) -> Result<HistoryPage, AdapterError> {
+        mut visit: impl FnMut(HistoryMessage) -> bool,
+    ) -> Result<(), AdapterError> {
+        let mut turn_cursor: Option<String> = None;
+        loop {
+            let mut params = json!({
+                "threadId": session.0,
+                "limit": MAX_HISTORY_LIMIT as u32,
+                "itemsView": "full",
+                "sortDirection": "desc",
+            });
+            if let Some(cursor) = &turn_cursor {
+                params["cursor"] = json!(cursor);
+            }
+            let result = self
+                .rpc
+                .request(method::THREAD_TURNS_LIST, params)
+                .await
+                .map_err(failure_to_error)?;
+            match result {
+                Ok(value) => {
+                    let page: TurnsListResult = serde_json::from_value(value)
+                        .map_err(|error| AdapterError::Protocol(error.to_string()))?;
+                    for turn in &page.data {
+                        for item in turn.items.iter().rev() {
+                            if let Some(message) = item_to_message(item) {
+                                if !visit(message) {
+                                    return Ok(());
+                                }
+                            }
+                        }
+                    }
+                    let Some(next) = page.next_cursor else {
+                        return Ok(());
+                    };
+                    if turn_cursor.as_deref() == Some(next.as_str()) {
+                        return Err(AdapterError::Protocol("Codex turn cursor stalled".into()));
+                    }
+                    turn_cursor = Some(next);
+                }
+                Err(error) => {
+                    if error.message.contains("not materialized") {
+                        return Ok(());
+                    }
+                    if error.message.contains("requires experimentalApi") {
+                        return self.scan_thread_read(session, visit).await;
+                    }
+                    return Err(rpc_reject_to_error(error));
+                }
+            }
+        }
+    }
+
+    async fn scan_thread_read(
+        &self,
+        session: &NativeSessionId,
+        mut visit: impl FnMut(HistoryMessage) -> bool,
+    ) -> Result<(), AdapterError> {
         let result = self
             .rpc
             .request(
@@ -1491,53 +1676,23 @@ impl CodexConnection {
             )
             .await
             .map_err(failure_to_error)?;
-        let value = result.map_err(rpc_reject_to_error)?;
+        let value = match result {
+            Ok(value) => value,
+            Err(error) if error.message.contains("not materialized") => return Ok(()),
+            Err(error) => return Err(rpc_reject_to_error(error)),
+        };
         let read: ThreadReadResult = serde_json::from_value(value)
             .map_err(|error| AdapterError::Protocol(error.to_string()))?;
-        let offset = cursor
-            .as_ref()
-            .and_then(|cursor| cursor.0.strip_prefix("read:"))
-            .and_then(|value| value.parse::<usize>().ok())
-            .unwrap_or(0);
-        let mut messages = Vec::new();
-        for turn in &read.thread.turns {
-            for item in &turn.items {
+        for turn in read.thread.turns.iter().rev() {
+            for item in turn.items.iter().rev() {
                 if let Some(message) = item_to_message(item) {
-                    messages.push(message);
+                    if !visit(message) {
+                        return Ok(());
+                    }
                 }
             }
         }
-        let total = messages.len();
-        let end = offset.saturating_add(limit as usize).min(total);
-        let page_messages = messages
-            .get(offset.min(total)..end)
-            .unwrap_or_default()
-            .to_vec();
-        let next = (end < total).then(|| HistoryCursor(format!("read:{end}")));
-        Ok(HistoryPage {
-            head_cursor: None,
-            messages: page_messages,
-            complete: next.is_none(),
-            next_cursor: next,
-        })
-    }
-}
-
-fn history_page(page: TurnsListResult) -> HistoryPage {
-    let mut messages = Vec::new();
-    for turn in &page.data {
-        for item in &turn.items {
-            if let Some(message) = item_to_message(item) {
-                messages.push(message);
-            }
-        }
-    }
-    let next_cursor = page.next_cursor.map(HistoryCursor);
-    HistoryPage {
-        head_cursor: None,
-        messages,
-        complete: next_cursor.is_none(),
-        next_cursor,
+        Ok(())
     }
 }
 
@@ -1829,32 +1984,43 @@ mod tests {
     }
 
     #[test]
-    fn history_pages_report_the_native_cursor_and_message_roles() {
-        let page = TurnsListResult {
-            data: vec![crate::protocol::NativeTurn {
-                id: "t".into(),
-                items: vec![
-                    NativeItem::UserMessage {
-                        id: "u".into(),
-                        content: vec![crate::protocol::UserInput::Text { text: "q".into() }],
-                    },
-                    NativeItem::Reasoning {
-                        id: "r".into(),
-                        summary: vec![],
-                    },
-                ],
-                ..Default::default()
-            }],
-            next_cursor: Some("next".into()),
+    fn history_window_reports_the_attested_cut_and_message_roles() {
+        let mut window = shared_history::Window::try_new(None, None, 10).unwrap();
+        let turn = crate::protocol::NativeTurn {
+            id: "t".into(),
+            items: vec![
+                NativeItem::UserMessage {
+                    id: "u".into(),
+                    content: vec![crate::protocol::UserInput::Text { text: "q".into() }],
+                },
+                NativeItem::Reasoning {
+                    id: "r".into(),
+                    summary: vec![],
+                },
+            ],
+            ..Default::default()
         };
-        let history = history_page(page);
-        assert!(!history.complete);
-        assert_eq!(history.next_cursor, Some(HistoryCursor("next".into())));
+        for item in turn.items.iter().rev() {
+            if let Some(message) = item_to_message(item) {
+                window.push(message);
+            }
+        }
+        let history = window.finish().unwrap();
+        assert!(history.complete);
+        assert_eq!(
+            history.head_cursor,
+            Some(HistoryCursor("codex-item:u".into()))
+        );
+        assert!(history.next_cursor.is_none());
         assert_eq!(history.messages.len(), 1);
         assert_eq!(history.messages[0].role, "user");
 
-        let empty = history_page(TurnsListResult::default());
+        let empty = shared_history::Window::try_new(None, None, 10)
+            .unwrap()
+            .finish()
+            .unwrap();
         assert!(empty.complete);
+        assert_eq!(empty.head_cursor, Some(shared_history::empty_cursor()));
         assert!(empty.next_cursor.is_none());
     }
 

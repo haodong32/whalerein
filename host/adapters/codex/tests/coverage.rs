@@ -952,22 +952,28 @@ async fn history_falls_back_to_thread_read_when_turns_list_is_unavailable() {
         .unwrap();
     assert!(!first.complete);
     assert_eq!(first.messages.len(), 2);
+    let head = first.head_cursor.clone().expect("fallback head cursor");
+    assert!(head.0.starts_with("codex-item:"));
     let cursor = first.next_cursor.clone().expect("fallback cursor");
-    assert_eq!(cursor, HistoryCursor("read:2".into()));
+    assert!(cursor.0.starts_with("codex-before:"));
 
     let second = connection
-        .read_history(&session(&thread), Some(cursor), 2)
+        .read_history_at(&session(&thread), Some(cursor), Some(head.clone()), 2)
         .await
         .unwrap();
+    assert!(!second.complete);
+    assert_eq!(second.head_cursor, Some(head.clone()));
     assert_eq!(second.messages.len(), 2);
     let cursor = second.next_cursor.clone().expect("second fallback cursor");
-    assert_eq!(cursor, HistoryCursor("read:4".into()));
+    assert!(cursor.0.starts_with("codex-before:"));
 
     let third = connection
-        .read_history(&session(&thread), Some(cursor), 2)
+        .read_history_at(&session(&thread), Some(cursor), Some(head.clone()), 2)
         .await
         .unwrap();
     assert!(third.complete);
+    assert_eq!(third.head_cursor, Some(head));
+    assert!(third.next_cursor.is_none());
     assert_eq!(third.messages.len(), 2);
 }
 
@@ -2593,4 +2599,367 @@ async fn item_started_publishes_tool_preparation() {
         }
         other => panic!("unexpected {other:?}"),
     }
+}
+
+#[tokio::test]
+async fn read_write_watch_establishes_attested_cut_and_chains_live_batches() {
+    let directory = tempfile::tempdir().unwrap();
+    let (store, server, _adapter, connection) = external_harness(directory.path()).await;
+    let thread = store.seed_turns("/tmp/project", 3).await;
+
+    let mut watch = connection
+        .watch(
+            &session(&thread),
+            Interests {
+                conversation: true,
+                questions: false,
+                approvals: false,
+            },
+        )
+        .await
+        .unwrap();
+    let baseline = watch
+        .baseline
+        .clone()
+        .expect("read-write watch must establish a baseline cut");
+    assert!(baseline.0.starts_with("codex-item:"));
+
+    // First page attests the exact watch cut.
+    let first = connection
+        .read_history_at(&session(&thread), None, Some(baseline.clone()), 2)
+        .await
+        .unwrap();
+    assert_eq!(first.head_cursor.as_ref(), Some(&baseline));
+    assert_eq!(first.messages.len(), 2);
+    assert!(!first.complete);
+    let older_cursor = first.next_cursor.clone().expect("reverse cursor");
+    assert!(older_cursor.0.starts_with("codex-before:"));
+
+    // New live items chain from the watch baseline with codex-item cursors.
+    server.terminal_turn(&thread, "live follow-up 1").await;
+    server.terminal_turn(&thread, "live follow-up 2").await;
+    let mut live_batches = Vec::new();
+    for _ in 0..8 {
+        match tokio::time::timeout(Duration::from_millis(500), watch.events.recv()).await {
+            Ok(Some(SourceEvent::HistoryBatch {
+                from,
+                messages,
+                cursor,
+                ..
+            })) => {
+                live_batches.push((from, messages, cursor));
+                if live_batches.len() == 2 {
+                    break;
+                }
+            }
+            Ok(Some(_)) => continue,
+            _ => break,
+        }
+    }
+    assert_eq!(
+        live_batches.len(),
+        2,
+        "expected user + assistant live batches"
+    );
+    assert_eq!(live_batches[0].0.as_ref(), Some(&baseline));
+    assert!(live_batches[0].2 .0.starts_with("codex-item:"));
+    assert_eq!(live_batches[1].0.as_ref(), Some(&live_batches[0].2));
+    assert!(live_batches[1].2 .0.starts_with("codex-item:"));
+
+    // Paging older still attests the pinned watch cut despite newer live turns.
+    let older = connection
+        .read_history_at(
+            &session(&thread),
+            Some(older_cursor),
+            Some(baseline.clone()),
+            2,
+        )
+        .await
+        .unwrap();
+    assert_eq!(older.head_cursor.as_ref(), Some(&baseline));
+    assert_eq!(older.messages.len(), 2);
+
+    // Forward repair from the baseline returns only the new committed items.
+    let repair = connection
+        .read_history_at(&session(&thread), Some(baseline.clone()), None, 10)
+        .await
+        .unwrap();
+    assert!(repair.complete);
+    assert_eq!(repair.messages.len(), 2);
+    assert_eq!(repair.head_cursor.as_ref(), Some(&live_batches[1].2));
+
+    // Invalid cursors and nonexistent cuts fail closed instead of silently ignoring them.
+    assert!(connection
+        .read_history_at(
+            &session(&thread),
+            Some(HistoryCursor("history-start".into())),
+            None,
+            10,
+        )
+        .await
+        .is_err());
+    assert!(connection
+        .read_history_at(
+            &session(&thread),
+            None,
+            Some(HistoryCursor("codex-item:absent".into())),
+            10,
+        )
+        .await
+        .is_err());
+
+    // An unmaterialized empty thread attests codex-empty.
+    let empty_thread = store.seed_empty_thread("/tmp/project").await;
+    let empty_watch = connection
+        .watch(
+            &session(&empty_thread),
+            Interests {
+                conversation: true,
+                questions: false,
+                approvals: false,
+            },
+        )
+        .await
+        .unwrap();
+    let empty_cut = empty_watch.baseline.expect("empty thread baseline");
+    assert_eq!(empty_cut, HistoryCursor("codex-empty".into()));
+    let empty_page = connection
+        .read_history_at(&session(&empty_thread), None, Some(empty_cut.clone()), 10)
+        .await
+        .unwrap();
+    assert!(empty_page.complete);
+    assert!(empty_page.messages.is_empty());
+    assert_eq!(empty_page.head_cursor, Some(empty_cut));
+}
+
+#[tokio::test]
+async fn multi_question_request_writes_one_combined_native_response() {
+    let directory = tempfile::tempdir().unwrap();
+    let (store, server, _adapter, connection) = external_harness(directory.path()).await;
+    let thread = store.seed_thread("/tmp/project", "seed").await;
+    let mut call = server
+        .request_raw(
+            "item/tool/requestUserInput",
+            serde_json::json!({
+                "threadId": thread,
+                "turnId": "turn-multi",
+                "itemId": "item-multi",
+                "questions": [
+                    {
+                        "id": "env",
+                        "header": "Target",
+                        "question": "Which environment?",
+                        "options": [
+                            {"label": "staging", "description": "Staging"},
+                            {"label": "prod", "description": "Production"}
+                        ],
+                        "isOther": false
+                    },
+                    {
+                        "id": "confirm",
+                        "header": "Confirm",
+                        "question": "Proceed?",
+                        "options": [
+                            {"label": "yes", "description": "Continue"},
+                            {"label": "no", "description": "Abort"}
+                        ],
+                        "isOther": true
+                    }
+                ]
+            }),
+        )
+        .await;
+
+    let questions = wait_for_questions(&connection, Some(&session(&thread)), 2).await;
+    let env_q = questions
+        .iter()
+        .find(|q| q.native_id.ends_with(":env"))
+        .unwrap()
+        .clone();
+    let confirm_q = questions
+        .iter()
+        .find(|q| q.native_id.ends_with(":confirm"))
+        .unwrap()
+        .clone();
+
+    // Answering the first question must NOT write a partial JSON-RPC response.
+    let first = connection
+        .answer_question(
+            &env_q,
+            QuestionAnswer {
+                selected: vec!["staging".into()],
+                free_text: None,
+            },
+        )
+        .await
+        .unwrap();
+    assert!(matches!(first, ExecutionOutcome::Confirmed(_)));
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert!(
+        call.try_response().is_none(),
+        "partial multi-question answer must not write a premature JSON-RPC response"
+    );
+
+    // Answering the final question writes one combined response with both keys.
+    let second = connection
+        .answer_question(
+            &confirm_q,
+            QuestionAnswer {
+                selected: vec!["yes".into()],
+                free_text: Some("ship it".into()),
+            },
+        )
+        .await
+        .unwrap();
+    assert!(matches!(second, ExecutionOutcome::Confirmed(_)));
+    let response = call.response().await;
+    assert_eq!(
+        response["answers"]["env"]["answers"],
+        serde_json::json!(["staging"])
+    );
+    assert_eq!(
+        response["answers"]["confirm"]["answers"],
+        serde_json::json!(["yes", "ship it"])
+    );
+    assert!(connection
+        .questions(Some(&session(&thread)))
+        .await
+        .unwrap()
+        .is_empty());
+}
+
+#[tokio::test]
+async fn multi_question_batch_api_answers_and_cancels_cleanly() {
+    let directory = tempfile::tempdir().unwrap();
+    let (store, server, _adapter, connection) = external_harness(directory.path()).await;
+    let thread = store.seed_thread("/tmp/project", "seed").await;
+    assert!(connection.supports_question_batches());
+
+    let call = server
+        .request_raw(
+            "item/tool/requestUserInput",
+            serde_json::json!({
+                "threadId": thread,
+                "turnId": "turn-batch",
+                "itemId": "item-batch",
+                "questions": [
+                    {
+                        "id": "q1",
+                        "header": "First",
+                        "question": "One?",
+                        "options": [{"label": "a", "description": "Option A"}],
+                        "isOther": false
+                    },
+                    {
+                        "id": "q2",
+                        "header": "Second",
+                        "question": "Two?",
+                        "options": [{"label": "b", "description": "Option B"}],
+                        "isOther": true
+                    }
+                ]
+            }),
+        )
+        .await;
+    wait_for_questions(&connection, Some(&session(&thread)), 2).await;
+
+    let inventory = connection
+        .question_batches(&session(&thread))
+        .await
+        .unwrap();
+    assert_eq!(inventory.batches.len(), 1);
+    let batch = inventory.batches[0].clone();
+    assert_eq!(batch.questions.len(), 2);
+
+    let outcome = connection
+        .answer_question_batch(
+            &batch,
+            &[
+                whalerein_hub::question::BatchAnswerItem {
+                    id: "q1".into(),
+                    selected: vec!["a".into()],
+                    custom: None,
+                },
+                whalerein_hub::question::BatchAnswerItem {
+                    id: "q2".into(),
+                    selected: vec!["b".into()],
+                    custom: Some("note".into()),
+                },
+            ],
+            None,
+        )
+        .await
+        .unwrap();
+    assert!(matches!(outcome, ExecutionOutcome::Confirmed(_)));
+    let response = call.response().await;
+    assert_eq!(
+        response["answers"]["q1"]["answers"],
+        serde_json::json!(["a"])
+    );
+    assert_eq!(
+        response["answers"]["q2"]["answers"],
+        serde_json::json!(["b", "note"])
+    );
+
+    // Cancellation writes a JSON-RPC error response and resolves all questions in the batch.
+    let mut watch = connection
+        .watch(
+            &session(&thread),
+            Interests {
+                conversation: false,
+                questions: true,
+                approvals: false,
+            },
+        )
+        .await
+        .unwrap();
+    let cancel_call = server
+        .request_raw(
+            "item/tool/requestUserInput",
+            serde_json::json!({
+                "threadId": thread,
+                "turnId": "turn-cancel",
+                "itemId": "item-cancel",
+                "questions": [
+                    {"id": "c1", "header": "", "question": "Cancel 1?", "options": [{"label": "ok", "description": ""}], "isOther": false},
+                    {"id": "c2", "header": "", "question": "Cancel 2?", "options": [{"label": "ok", "description": ""}], "isOther": false}
+                ]
+            }),
+        )
+        .await;
+    wait_for_questions(&connection, Some(&session(&thread)), 2).await;
+    let cancel_batch = connection
+        .question_batches(&session(&thread))
+        .await
+        .unwrap()
+        .batches
+        .pop()
+        .unwrap();
+    let cancel_outcome = connection
+        .cancel_question_batch(&cancel_batch)
+        .await
+        .unwrap();
+    assert!(matches!(cancel_outcome, ExecutionOutcome::Confirmed(_)));
+    let cancel_reply = cancel_call.response().await;
+    assert!(cancel_reply.get("error").is_some());
+    assert!(connection
+        .questions(Some(&session(&thread)))
+        .await
+        .unwrap()
+        .is_empty());
+
+    let mut resolved = Vec::new();
+    for _ in 0..8 {
+        match tokio::time::timeout(Duration::from_millis(500), watch.events.recv()).await {
+            Ok(Some(SourceEvent::QuestionResolved { native_id })) => {
+                resolved.push(native_id);
+                if resolved.len() == 2 {
+                    break;
+                }
+            }
+            Ok(Some(_)) => continue,
+            _ => break,
+        }
+    }
+    assert_eq!(resolved.len(), 2);
 }
