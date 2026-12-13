@@ -175,7 +175,7 @@ func TestNodeSyncOutboxLifecycle(t *testing.T) {
 	ctx := context.Background()
 	now := time.Now().UTC()
 	event := NodeSyncOutboxItem{EventID: "evt-1", Kind: "usage_batch", Payload: []byte(`{}`), CreatedAt: now}
-	request := NodeSyncOutboxItem{EventID: "req-1", Kind: "authority_renewal", Payload: []byte(`{}`),
+	request := NodeSyncOutboxItem{EventID: "req-1", Kind: "route_sync", Payload: []byte(`{}`),
 		Request: true, Deadline: now.Add(10 * time.Minute), CreatedAt: now.Add(time.Second)}
 	for _, item := range []NodeSyncOutboxItem{event, request, event} {
 		if err := db.EnqueueNodeSyncOutboxItem(ctx, item); err != nil {
@@ -232,9 +232,9 @@ func TestNodeSyncRequestsExpireAtTheirDeadline(t *testing.T) {
 	db := openNodeSyncStore(t)
 	ctx := context.Background()
 	now := time.Now().UTC()
-	expired := NodeSyncOutboxItem{EventID: "req-old", Kind: "authority_renewal", Payload: []byte(`{}`),
+	expired := NodeSyncOutboxItem{EventID: "req-old", Kind: "route_sync", Payload: []byte(`{}`),
 		Request: true, Deadline: now.Add(-time.Second), CreatedAt: now.Add(-time.Minute)}
-	live := NodeSyncOutboxItem{EventID: "req-live", Kind: "authority_renewal", Payload: []byte(`{}`),
+	live := NodeSyncOutboxItem{EventID: "req-live", Kind: "route_sync", Payload: []byte(`{}`),
 		Request: true, Deadline: now.Add(time.Minute), CreatedAt: now}
 	event := NodeSyncOutboxItem{EventID: "evt", Kind: "usage_batch", Payload: []byte(`{}`), CreatedAt: now}
 	for _, item := range []NodeSyncOutboxItem{expired, live, event} {
@@ -427,7 +427,7 @@ func TestPruneNodeSyncRemovesOnlyAcknowledgedOldRows(t *testing.T) {
 	old := now.Add(-8 * 24 * time.Hour)
 	for _, item := range []NodeSyncOutboxItem{
 		{EventID: "old-acked", Kind: "usage_batch", Payload: []byte(`{}`), CreatedAt: old},
-		{EventID: "old-expired", Kind: "authority_renewal", Payload: []byte(`{}`), CreatedAt: old, Request: true, Deadline: old.Add(time.Minute)},
+		{EventID: "old-expired", Kind: "route_sync", Payload: []byte(`{}`), CreatedAt: old, Request: true, Deadline: old.Add(time.Minute)},
 		{EventID: "old-usage-pending", Kind: "usage_batch", Payload: []byte(`{}`), CreatedAt: old},
 		{EventID: "old-route-pending", Kind: "route_inventory", Payload: []byte(`{}`), CreatedAt: old},
 		{EventID: "new-pending", Kind: "usage_batch", Payload: []byte(`{}`), CreatedAt: now},
