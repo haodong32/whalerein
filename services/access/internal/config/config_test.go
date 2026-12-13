@@ -666,3 +666,57 @@ external:
 		t.Fatalf("loopback control URL: %v", err)
 	}
 }
+
+// TestWSConfigIsValidated proves the WebSocket transport keeps the same
+// fail-closed shape as the rest of the node configuration.
+func TestWSConfigIsValidated(t *testing.T) {
+	base := validConfig(t)
+	base.WS = Default().WS
+	if err := base.Validate(); err != nil {
+		t.Fatalf("disabled transport rejected: %v", err)
+	}
+
+	loopback := base
+	loopback.WS.Listen = "127.0.0.1:8443"
+	if err := loopback.Validate(); err != nil {
+		t.Fatalf("loopback plaintext transport rejected: %v", err)
+	}
+
+	public := base
+	public.WS.Listen = "0.0.0.0:8443"
+	if err := public.Validate(); err == nil || !strings.Contains(err.Error(), "loopback") {
+		t.Fatalf("public plaintext transport accepted: %v", err)
+	}
+
+	tls := public
+	tls.WS.TLSCert, tls.WS.TLSKey = "/tmp/cert.pem", "/tmp/key.pem"
+	if err := tls.Validate(); err != nil {
+		t.Fatalf("TLS transport rejected: %v", err)
+	}
+
+	halfTLS := tls
+	halfTLS.WS.TLSKey = ""
+	if err := halfTLS.Validate(); err == nil || !strings.Contains(err.Error(), "configured together") {
+		t.Fatalf("half TLS configuration accepted: %v", err)
+	}
+
+	disabledTLS := base
+	disabledTLS.WS.TLSCert = "/tmp/cert.pem"
+	if err := disabledTLS.Validate(); err == nil || !strings.Contains(err.Error(), "require ws.listen") {
+		t.Fatalf("TLS without a listener accepted: %v", err)
+	}
+
+	for name, mutate := range map[string]func(*WSConfig){
+		"frame bound":   func(ws *WSConfig) { ws.MaxFrame = 0 },
+		"frame too big": func(ws *WSConfig) { ws.MaxFrame = (1 << 20) + 1 },
+		"ping interval": func(ws *WSConfig) { ws.PingInterval = 0 },
+		"idle timeout":  func(ws *WSConfig) { ws.IdleTimeout = ws.PingInterval },
+		"missing port":  func(ws *WSConfig) { ws.Listen = "127.0.0.1" },
+	} {
+		cfg := loopback
+		mutate(&cfg.WS)
+		if err := cfg.Validate(); err == nil {
+			t.Fatalf("%s: invalid transport accepted", name)
+		}
+	}
+}

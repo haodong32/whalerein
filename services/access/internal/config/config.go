@@ -62,6 +62,7 @@ type Config struct {
 	AdminToken            string           `yaml:"admin_token"`
 	HostProvisioningToken string           `yaml:"host_provisioning_token"`
 	Broker                BrokerConfig     `yaml:"broker"`
+	WS                    WSConfig         `yaml:"ws"`
 	Line                  LineConfig       `yaml:"line"`
 	Admission             AdmissionConfig  `yaml:"admission"`
 	Internal              InternalConfig   `yaml:"internal"`
@@ -212,6 +213,18 @@ type BrokerConfig struct {
 	KeepAlive          Duration `yaml:"keep_alive"`
 	ReconnectMin       Duration `yaml:"reconnect_min"`
 	ReconnectMax       Duration `yaml:"reconnect_max"`
+}
+
+// WSConfig is the in-process WebSocket transport. It replaces the external
+// broker: Access terminates TLS itself and authenticates every connection
+// with the same signed permit the HTTPS API uses.
+type WSConfig struct {
+	Listen       string   `yaml:"listen"`
+	TLSCert      string   `yaml:"tls_cert"`
+	TLSKey       string   `yaml:"tls_key"`
+	MaxFrame     int      `yaml:"max_frame"`
+	PingInterval Duration `yaml:"ping_interval"`
+	IdleTimeout  Duration `yaml:"idle_timeout"`
 }
 
 // LineConfig bounds Mosquitto policy reconciliation.
@@ -454,6 +467,11 @@ func Default() Config {
 			KeepAlive:      Duration(30 * time.Second),
 			ReconnectMin:   Duration(500 * time.Millisecond),
 			ReconnectMax:   Duration(30 * time.Second),
+		},
+		WS: WSConfig{
+			MaxFrame:     1 << 20,
+			PingInterval: Duration(20 * time.Second),
+			IdleTimeout:  Duration(60 * time.Second),
 		},
 		Line: LineConfig{
 			PolicyTTL: Duration(30 * time.Second),
@@ -738,6 +756,43 @@ func (c Config) validateExternal() []string {
 
 // Validate checks required values and bounded tunables without echoing
 // secret values.
+// validateWS enforces the transport contract: a configured listener always has
+// bounded frame and keepalive settings, TLS is all-or-nothing, and a plaintext
+// listener may only bind loopback.
+func (c Config) validateWS() []string {
+	var problems []string
+	ws := c.WS
+	if ws.Listen == "" {
+		if ws.TLSCert != "" || ws.TLSKey != "" {
+			problems = append(problems, "ws.tls_cert and ws.tls_key require ws.listen")
+		}
+		return problems
+	}
+	host, _, err := net.SplitHostPort(ws.Listen)
+	if err != nil || host == "" {
+		return append(problems, "ws.listen must be a host:port address")
+	}
+	if ws.MaxFrame <= 0 || ws.MaxFrame > 1<<20 {
+		problems = append(problems, "ws.max_frame must be between 1 and 1048576 bytes")
+	}
+	if ws.PingInterval <= 0 {
+		problems = append(problems, "ws.ping_interval must be positive")
+	}
+	if ws.IdleTimeout <= 0 || ws.IdleTimeout <= ws.PingInterval {
+		problems = append(problems, "ws.idle_timeout must be positive and greater than ws.ping_interval")
+	}
+	if (ws.TLSCert == "") != (ws.TLSKey == "") {
+		problems = append(problems, "ws.tls_cert and ws.tls_key must be configured together")
+	}
+	if ws.TLSCert == "" {
+		ip := net.ParseIP(host)
+		if host != "localhost" && (ip == nil || !ip.IsLoopback()) {
+			problems = append(problems, "ws.listen is plaintext and must bind a loopback address")
+		}
+	}
+	return problems
+}
+
 func (c Config) Validate() error {
 	var problems []string
 	switch c.Mode {
@@ -784,6 +839,7 @@ func (c Config) Validate() error {
 	require("database_path", c.DatabasePath)
 	require("admin_token", c.AdminToken)
 	require("host_provisioning_token", c.HostProvisioningToken)
+	problems = append(problems, c.validateWS()...)
 	require("broker.url", c.Broker.URL)
 	if c.Broker.PublicURL != "" {
 		u, err := url.Parse(c.Broker.PublicURL)

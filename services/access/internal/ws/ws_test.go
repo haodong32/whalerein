@@ -1,0 +1,368 @@
+package ws
+
+import (
+	"bytes"
+	"context"
+	"errors"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/gorilla/websocket"
+
+	"github.com/whalerein/whalerein/services/access/internal/auth"
+)
+
+func TestFrameRoundTripCoversEveryType(t *testing.T) {
+	for _, kind := range []uint8{TypeSubscribe, TypeUnsubscribe, TypePublish, TypeDeliver, TypeAck, TypePing, TypePong, TypeReauth, TypeClose} {
+		frame := Frame{
+			Type: kind, Flags: 3, MessageID: 42, Seq: 7, Deadline: 1_700_000_000_000,
+			ErrorCode: 4403, Channel: "host/h/request", Correlation: "corr", Body: []byte{1, 2, 3},
+		}
+		raw, err := Encode(frame)
+		if err != nil {
+			t.Fatalf("type %d: %v", kind, err)
+		}
+		decoded, err := Decode(raw, MaxFrameSize)
+		if err != nil {
+			t.Fatalf("type %d: %v", kind, err)
+		}
+		if decoded.Type != frame.Type || decoded.Flags != frame.Flags || decoded.MessageID != frame.MessageID ||
+			decoded.Seq != frame.Seq || decoded.Deadline != frame.Deadline || decoded.ErrorCode != frame.ErrorCode ||
+			decoded.Channel != frame.Channel || decoded.Correlation != frame.Correlation ||
+			!bytes.Equal(decoded.Body, frame.Body) {
+			t.Fatalf("type %d round trip = %+v", kind, decoded)
+		}
+	}
+}
+
+func TestFrameRejectsMalformedAndOversizedInput(t *testing.T) {
+	valid, err := Encode(Frame{Type: TypePing, Body: []byte("body")})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := Decode(valid[:len(valid)-1], MaxFrameSize); !errors.Is(err, ErrShortFrame) {
+		t.Fatalf("truncated frame = %v", err)
+	}
+	badVersion := append([]byte(nil), valid...)
+	badVersion[0] = 9
+	if _, err := Decode(badVersion, MaxFrameSize); !errors.Is(err, ErrFrameVersion) {
+		t.Fatalf("bad version = %v", err)
+	}
+	badType := append([]byte(nil), valid...)
+	badType[1] = 200
+	if _, err := Decode(badType, MaxFrameSize); !errors.Is(err, ErrFrameType) {
+		t.Fatalf("bad type = %v", err)
+	}
+	if _, err := Decode(valid, len(valid)-1); !errors.Is(err, ErrFrameSize) {
+		t.Fatalf("oversized frame = %v", err)
+	}
+	if _, err := Encode(Frame{Type: TypePublish, Body: make([]byte, MaxFrameSize)}); !errors.Is(err, ErrFrameSize) {
+		t.Fatalf("oversized encode = %v", err)
+	}
+	if _, err := Encode(Frame{Type: 250}); !errors.Is(err, ErrFrameType) {
+		t.Fatalf("unknown encode type = %v", err)
+	}
+}
+
+func TestParseChannelAcceptsExactlyTheDocumentedNames(t *testing.T) {
+	valid := []string{
+		"host/h/request", "host/h/result", "host/h/event", "host/h/live",
+		"host/h/svc/self-status/request", "host/h/svc/self-status/reply",
+		"host/h/device/d/event", "host/h/device/d/notice", "host/h/device/d/live",
+		"host/h/device/d/query", "host/h/device/d/reply", "host/h/device/d/ack", "host/h/device/d/ready",
+		"presence/h", "presence/device/d",
+	}
+	for _, channel := range valid {
+		if _, err := parseChannel(channel); err != nil {
+			t.Fatalf("valid channel %q rejected: %v", channel, err)
+		}
+	}
+	for _, channel := range []string{
+		"", "host", "host/h", "host/h/unknown", "host/h/device", "host/h/device/d/unknown",
+		"host/+/request", "host/h/#", "presence", "presence/", "presence/device",
+		"whalerein/v1/h/h/request", strings.Repeat("a", maxChannelLength+1),
+	} {
+		if _, err := parseChannel(channel); !errors.Is(err, ErrForbidden) {
+			t.Fatalf("invalid channel %q accepted", channel)
+		}
+	}
+}
+
+func TestChannelAuthorizationIsDerivedFromThePrincipal(t *testing.T) {
+	fixture := newAuthFixture()
+	ctx := context.Background()
+	hostPrincipal := Principal{Kind: KindHost, HostID: "h"}
+	for _, channel := range []string{"host/h/request", "host/h/device/d/query", "presence/h"} {
+		if err := authorizeChannel(ctx, fixture, hostPrincipal, channel); err != nil {
+			t.Fatalf("host channel %q: %v", channel, err)
+		}
+	}
+	for _, channel := range []string{"host/other/request", "presence/other", "presence/device/d"} {
+		if err := authorizeChannel(ctx, fixture, hostPrincipal, channel); !errors.Is(err, ErrForbidden) {
+			t.Fatalf("host channel %q accepted", channel)
+		}
+	}
+
+	devicePrincipal := Principal{Kind: KindDevice, DeviceID: "d", SessionID: "s"}
+	if err := authorizeChannel(ctx, fixture, devicePrincipal, "host/h/device/d/query"); err != nil {
+		t.Fatalf("granted device channel: %v", err)
+	}
+	if err := authorizeChannel(ctx, fixture, devicePrincipal, "presence/h"); err != nil {
+		t.Fatalf("granted device presence: %v", err)
+	}
+	if err := authorizeChannel(ctx, fixture, devicePrincipal, "presence/device/d"); err != nil {
+		t.Fatalf("own device presence: %v", err)
+	}
+	for _, channel := range []string{
+		"host/h/request", "host/h/device/other/query", "host/other/device/d/query",
+		"presence/other", "presence/device/other",
+	} {
+		if err := authorizeChannel(ctx, fixture, devicePrincipal, channel); !errors.Is(err, ErrForbidden) {
+			t.Fatalf("device channel %q accepted", channel)
+		}
+	}
+}
+
+func TestHandshakeRejectsMissingOrForeignCredentials(t *testing.T) {
+	server := newTestServer(t, newAuthFixture())
+	httpServer := httptest.NewServer(server.Handler())
+	defer httpServer.Close()
+	url := "ws" + strings.TrimPrefix(httpServer.URL, "http") + "/v1/ws"
+
+	header := http.Header{"Sec-WebSocket-Protocol": []string{Subprotocol}}
+	if _, _, err := websocket.DefaultDialer.Dial(url, header); err == nil {
+		t.Fatal("connection without credentials was accepted")
+	}
+	header.Set("Authorization", "Bearer unknown")
+	if _, _, err := websocket.DefaultDialer.Dial(url, header); err == nil {
+		t.Fatal("unknown permit was accepted")
+	}
+	// A permit presented in the URL query must not authenticate.
+	bad := header.Clone()
+	bad.Del("Authorization")
+	if _, _, err := websocket.DefaultDialer.Dial(url+"?access_token=device-token", bad); err == nil {
+		t.Fatal("query credential was accepted")
+	}
+}
+
+func TestSubscribePublishAndAckAcrossConnections(t *testing.T) {
+	fixture := newAuthFixture()
+	server := newTestServer(t, fixture)
+	httpServer := httptest.NewServer(server.Handler())
+	defer httpServer.Close()
+	url := "ws" + strings.TrimPrefix(httpServer.URL, "http") + "/v1/ws"
+
+	host := dial(t, url, "host:h:host-credential")
+	device := dial(t, url, "device-token")
+	waitConnections(t, server, 2)
+
+	writeFrame(t, device, Frame{Type: TypeSubscribe, MessageID: 1, Channel: "host/h/device/d/query"})
+	ack := readFrame(t, device, TypeAck)
+	if ack.ErrorCode != statusOK {
+		t.Fatalf("subscribe ack = %+v", ack)
+	}
+
+	writeFrame(t, host, Frame{Type: TypePublish, Channel: "host/h/device/d/query",
+		MessageID: 11, Flags: flagReliable, Deadline: time.Now().Add(time.Minute).UnixMilli(),
+		Body: []byte("request")})
+	delivered := readFrame(t, device, TypeDeliver)
+	if delivered.Channel != "host/h/device/d/query" || string(delivered.Body) != "request" || delivered.MessageID == 0 {
+		t.Fatalf("delivery = %+v", delivered)
+	}
+	writeFrame(t, device, Frame{Type: TypeAck, MessageID: delivered.MessageID})
+
+	// A best-effort message skips the pending table.
+	writeFrame(t, device, Frame{Type: TypeSubscribe, MessageID: 2, Channel: "host/h/device/d/live"})
+	if ack := readFrame(t, device, TypeAck); ack.ErrorCode != statusOK {
+		t.Fatalf("live subscribe ack = %+v", ack)
+	}
+	writeFrame(t, host, Frame{Type: TypePublish, Channel: "host/h/device/d/live", Body: []byte("live")})
+	bestEffort := readFrame(t, device, TypeDeliver)
+	if bestEffort.MessageID != 0 || string(bestEffort.Body) != "live" {
+		t.Fatalf("best-effort delivery = %+v", bestEffort)
+	}
+}
+
+func TestSubscriptionToAForeignChannelIsRefused(t *testing.T) {
+	fixture := newAuthFixture()
+	server := newTestServer(t, fixture)
+	httpServer := httptest.NewServer(server.Handler())
+	defer httpServer.Close()
+	url := "ws" + strings.TrimPrefix(httpServer.URL, "http") + "/v1/ws"
+	device := dial(t, url, "device-token")
+	waitConnections(t, server, 1)
+	writeFrame(t, device, Frame{Type: TypeSubscribe, MessageID: 1, Channel: "host/other/device/d/query"})
+	ack := readFrame(t, device, TypeAck)
+	if ack.ErrorCode != statusForbidden {
+		t.Fatalf("foreign subscription ack = %+v", ack)
+	}
+}
+
+func TestRevocationKickClosesWithApplicationCode(t *testing.T) {
+	fixture := newAuthFixture()
+	server := newTestServer(t, fixture)
+	httpServer := httptest.NewServer(server.Handler())
+	defer httpServer.Close()
+	url := "ws" + strings.TrimPrefix(httpServer.URL, "http") + "/v1/ws"
+	device := dial(t, url, "device-token")
+	waitConnections(t, server, 1)
+	if kicked := server.Registry().KickSession("s"); kicked != 1 {
+		t.Fatalf("kicked = %d", kicked)
+	}
+	err := readUntilClosed(t, device)
+	var closeErr *websocket.CloseError
+	if !errors.As(err, &closeErr) || closeErr.Code != CloseRevoked {
+		t.Fatalf("kick close = %v", err)
+	}
+	waitConnections(t, server, 0)
+}
+
+func TestReauthRequiresTheSameSession(t *testing.T) {
+	fixture := newAuthFixture()
+	server := newTestServer(t, fixture)
+	httpServer := httptest.NewServer(server.Handler())
+	defer httpServer.Close()
+	url := "ws" + strings.TrimPrefix(httpServer.URL, "http") + "/v1/ws"
+	device := dial(t, url, "device-token")
+	waitConnections(t, server, 1)
+	writeFrame(t, device, Frame{Type: TypeReauth, Body: []byte("device-token")})
+	time.Sleep(50 * time.Millisecond)
+	writeFrame(t, device, Frame{Type: TypePing})
+	readFrame(t, device, TypePong)
+	writeFrame(t, device, Frame{Type: TypeReauth, Body: []byte("other-session-token")})
+	err := readUntilClosed(t, device)
+	var closeErr *websocket.CloseError
+	if !errors.As(err, &closeErr) || closeErr.Code != CloseReauthFailed {
+		t.Fatalf("reauth close = %v", err)
+	}
+}
+
+// --- fixtures ---------------------------------------------------------------
+
+type authFixture struct {
+	devices map[string]auth.Identity
+	grants  map[string]bool
+}
+
+func newAuthFixture() *authFixture {
+	return &authFixture{
+		devices: map[string]auth.Identity{
+			"device-token":        {DeviceID: "d", SessionID: "s"},
+			"other-session-token": {DeviceID: "d", SessionID: "other"},
+		},
+		grants: map[string]bool{"s/h": true},
+	}
+}
+
+func (f *authFixture) AuthenticateDeviceToken(_ context.Context, token string) (auth.Identity, error) {
+	identity, ok := f.devices[token]
+	if !ok {
+		return auth.Identity{}, auth.ErrUnauthorized
+	}
+	return identity, nil
+}
+
+func (f *authFixture) AuthorizeHost(_ context.Context, identity auth.Identity, hostID string) error {
+	if f.grants[identity.SessionID+"/"+hostID] {
+		return nil
+	}
+	return auth.ErrForbidden
+}
+
+func (f *authFixture) AuthenticateBroker(_ context.Context, clientID, username, password string) (auth.BrokerIdentity, error) {
+	if username == "host:h" && password == "host-credential" && clientID == "whalerein-host-h" {
+		return auth.BrokerIdentity{Kind: auth.KindHost, HostID: "h"}, nil
+	}
+	return auth.BrokerIdentity{}, auth.ErrUnauthorized
+}
+
+func newTestServer(t *testing.T, fixture *authFixture) *Server {
+	t.Helper()
+	server, err := New(Config{MaxFrame: MaxFrameSize, PingInterval: time.Second, IdleTimeout: 5 * time.Second},
+		fixture, fixture, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return server
+}
+
+func dial(t *testing.T, url, token string) *websocket.Conn {
+	t.Helper()
+	header := http.Header{
+		"Sec-WebSocket-Protocol": []string{Subprotocol},
+		"Authorization":          []string{"Bearer " + token},
+	}
+	if strings.HasPrefix(token, "host:") {
+		// Host tokens are opaque to the dialer; rebuild the header-only form.
+		header.Set("Authorization", "Bearer "+token)
+	}
+	socket, response, err := websocket.DefaultDialer.Dial(url, header)
+	if err != nil {
+		status := 0
+		if response != nil {
+			status = response.StatusCode
+		}
+		t.Fatalf("dial: %v (status %d)", err, status)
+	}
+	t.Cleanup(func() { _ = socket.Close() })
+	return socket
+}
+
+func writeFrame(t *testing.T, socket *websocket.Conn, frame Frame) {
+	t.Helper()
+	raw, err := Encode(frame)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := socket.WriteMessage(websocket.BinaryMessage, raw); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// readUntilClosed drains frames until the socket reports the close.
+func readUntilClosed(t *testing.T, socket *websocket.Conn) error {
+	t.Helper()
+	_ = socket.SetReadDeadline(time.Now().Add(3 * time.Second))
+	for {
+		if _, _, err := socket.ReadMessage(); err != nil {
+			return err
+		}
+	}
+}
+
+func readFrame(t *testing.T, socket *websocket.Conn, want uint8) Frame {
+	t.Helper()
+	_ = socket.SetReadDeadline(time.Now().Add(5 * time.Second))
+	seen := []uint8{}
+	for {
+		_, raw, err := socket.ReadMessage()
+		if err != nil {
+			t.Fatalf("read frame type %d: %v (seen %v)", want, err, seen)
+		}
+		frame, err := Decode(raw, MaxFrameSize)
+		if err != nil {
+			t.Fatal(err)
+		}
+		seen = append(seen, frame.Type)
+		if frame.Type == want {
+			return frame
+		}
+	}
+}
+
+func waitConnections(t *testing.T, server *Server, want int) {
+	t.Helper()
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		hosts, devices := server.Registry().Counts()
+		if hosts+devices == want {
+			return
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	hosts, devices := server.Registry().Counts()
+	t.Fatalf("connections = %d hosts + %d devices, want %d", hosts, devices, want)
+}

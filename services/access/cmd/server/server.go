@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"crypto/tls"
 	"errors"
 	"fmt"
 	"log"
@@ -37,6 +38,7 @@ import (
 	accesssync "github.com/whalerein/whalerein/services/access/internal/sync"
 	"github.com/whalerein/whalerein/services/access/internal/syncquery"
 	"github.com/whalerein/whalerein/services/access/internal/syncwrite"
+	"github.com/whalerein/whalerein/services/access/internal/ws"
 	"github.com/whalerein/whalerein/services/access/pkg/identity"
 )
 
@@ -630,6 +632,43 @@ func runServerWithStore(ctx context.Context, cfg config.Config, logger *slog.Log
 		IdleTimeout:       cfg.HTTP.IdleTimeout.D(),
 	}
 
+	// The WebSocket transport is the client/Host data plane. It is built here so
+	// a misconfigured listener or certificate fails startup before serving.
+	var wsServer *ws.Server
+	var wsListener net.Listener
+	if cfg.WS.Listen != "" {
+		wsServer, err = ws.New(ws.Config{
+			Listen:       cfg.WS.Listen,
+			MaxFrame:     cfg.WS.MaxFrame,
+			PingInterval: cfg.WS.PingInterval.D(),
+			IdleTimeout:  cfg.WS.IdleTimeout.D(),
+		}, authService, authService, logger)
+		if err != nil {
+			_ = internalListener.Close()
+			_ = publicListener.Close()
+			return fmt.Errorf("ws transport: %w", err)
+		}
+		wsListener, err = net.Listen("tcp", cfg.WS.Listen)
+		if err != nil {
+			_ = internalListener.Close()
+			_ = publicListener.Close()
+			return fmt.Errorf("listen ws: %w", err)
+		}
+		if cfg.WS.TLSCert != "" {
+			certificate, err := tls.LoadX509KeyPair(cfg.WS.TLSCert, cfg.WS.TLSKey)
+			if err != nil {
+				_ = wsListener.Close()
+				_ = internalListener.Close()
+				_ = publicListener.Close()
+				return fmt.Errorf("ws tls: %w", err)
+			}
+			wsListener = tls.NewListener(wsListener, &tls.Config{
+				Certificates: []tls.Certificate{certificate},
+				MinVersion:   tls.VersionTLS13,
+			})
+		}
+	}
+
 	return runServices(ctx, publicServer, internalServer, publicListener, internalListener,
 		service.Run, requestService.Run, requestService.RunNotices,
 		func(runCtx context.Context) error {
@@ -642,6 +681,13 @@ func runServerWithStore(ctx context.Context, cfg config.Config, logger *slog.Log
 			}
 			if revocationClient != nil {
 				background.Go(func() { revocationClient.Run(runCtx) })
+			}
+			if wsServer != nil {
+				background.Go(func() {
+					if err := wsServer.Serve(runCtx, wsListener); err != nil {
+						logger.Warn("ws transport stopped", "error", err.Error())
+					}
+				})
 			}
 			if usageMeter != nil {
 				background.Go(func() { _ = usageMeter.Run(runCtx) })
