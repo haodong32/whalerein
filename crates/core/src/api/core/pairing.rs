@@ -639,11 +639,28 @@ impl Core {
             None => load_device_token(&self.options.secrets, &config.device_id)?
                 .ok_or(CoreError::NotPaired)?,
         };
+        // A managed connection renews its short-lived permit in-band from the
+        // current stored regional session instead of reconnecting with a stale
+        // credential after a 4401 close.
+        let permit_refresh = regional.is_some().then(|| {
+            let secrets = self.options.secrets.clone();
+            let device_id = config.device_id.clone();
+            Arc::new(move || {
+                crate::account::native::AccountClient::local_regional_session(
+                    &secrets,
+                    Some(&device_id),
+                )
+                .ok()
+                .flatten()
+                .map(|session| session.token.clone())
+            }) as Arc<dyn Fn() -> Option<String> + Send + Sync>
+        });
         Ok(crate::connection::ConnectionInput {
             host_id: host_id.to_owned(),
             device_id: config.device_id.clone(),
             settings: self.ws_settings(&config)?,
             token,
+            permit_refresh,
             cloud_session: regional.map(|mut session| std::mem::take(&mut session.id)),
             runtime: self.runtime.clone(),
             diagnostics: self.diagnostics.clone(),

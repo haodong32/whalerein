@@ -6,6 +6,7 @@ fn input(runtime: Arc<Runtime>) -> ConnectionInput {
         device_id: "device".into(),
         settings: WsSettings::parse("ws://127.0.0.1:1883").unwrap(),
         token: "test".into(),
+        permit_refresh: None,
         cloud_session: None,
         runtime,
         diagnostics: Arc::new(Diagnostics::default()),

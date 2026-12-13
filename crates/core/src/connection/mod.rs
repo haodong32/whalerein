@@ -81,6 +81,9 @@ pub(crate) struct ConnectionInput {
     pub device_id: String,
     pub settings: WsSettings,
     pub token: String,
+    /// Supplies a fresh permit for in-band reauthentication. Present for
+    /// managed Cloud sessions; absent for standalone device tokens.
+    pub permit_refresh: Option<Arc<dyn Fn() -> Option<String> + Send + Sync>>,
     pub cloud_session: Option<String>,
     pub runtime: Arc<Runtime>,
     pub diagnostics: Arc<Diagnostics>,
@@ -746,6 +749,9 @@ impl HostConnection {
         if let Some(session) = input.cloud_session {
             client = client.with_cloud_session(session);
         }
+        if let Some(refresh) = input.permit_refresh {
+            client = client.with_permit_refresh(refresh);
+        }
         let result = client
             .run(
                 || {
@@ -858,6 +864,7 @@ pub(crate) fn test_connection(
             device_id: device_id.to_owned(),
             settings,
             token: token.to_owned(),
+            permit_refresh: None,
             cloud_session: None,
             runtime: Arc::new(Runtime::new()),
             diagnostics: Arc::new(Diagnostics::default()),

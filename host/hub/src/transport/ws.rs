@@ -10,9 +10,9 @@
 //! module owns the Host half of that envelope and never inspects an encrypted
 //! payload.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use futures_util::{SinkExt, StreamExt};
 use prost::Message as _;
@@ -61,6 +61,74 @@ const CLOSE_SLOW_CONSUMER: u16 = 4408;
 /// Fixed header size: version, type, flags, message id, seq, deadline, error
 /// code and the three channel/correlation/body length prefixes.
 const FRAME_OVERHEAD: usize = 1 + 1 + 2 + 8 + 8 + 8 + 4 + 2 + 2 + 4;
+
+/// Reliable deliveries keep their message id deduplicated for this window. A
+/// lost ACK redelivers the same frame; handling it twice would execute a
+/// command twice.
+const DELIVERY_WINDOW: Duration = Duration::from_secs(600);
+/// Bound on remembered delivery ids. The oldest entry is evicted, never the
+/// whole set, so a burst cannot reopen an already handled id.
+const DELIVERY_CAPACITY: usize = 4096;
+/// Hard bound on unacknowledged outbound payload bytes. Exceeding it resets
+/// the connection instead of growing memory without limit.
+const MAX_PENDING_BYTES: usize = 8 * 1024 * 1024;
+
+/// Bounded, time-windowed inbound delivery de-duplication.
+#[derive(Default)]
+struct Deliveries {
+    seen: HashMap<u64, Instant>,
+    order: VecDeque<u64>,
+}
+
+impl Deliveries {
+    /// Record one inbound reliable delivery. A repeated id inside the window
+    /// is reported as a duplicate and must not be handled again.
+    fn first_delivery(&mut self, message_id: u64) -> bool {
+        if message_id == 0 {
+            return true;
+        }
+        let now = Instant::now();
+        while let Some(oldest) = self.order.front().copied() {
+            let expired = self
+                .seen
+                .get(&oldest)
+                .is_none_or(|at| now.duration_since(*at) > DELIVERY_WINDOW);
+            if expired {
+                self.order.pop_front();
+                self.seen.remove(&oldest);
+                continue;
+            }
+            break;
+        }
+        while self.order.len() >= DELIVERY_CAPACITY {
+            if let Some(oldest) = self.order.pop_front() {
+                self.seen.remove(&oldest);
+            }
+        }
+        if self.seen.contains_key(&message_id) {
+            return false;
+        }
+        self.seen.insert(message_id, now);
+        self.order.push_back(message_id);
+        true
+    }
+}
+
+/// Remember one outbound reliable publish until its ACK. Refuses when the
+/// pending byte budget would be exceeded.
+fn remember_pending(
+    pending: &mut HashMap<u64, PendingPublish>,
+    pending_bytes: &mut usize,
+    publish: PendingPublish,
+) -> bool {
+    let bytes = publish.body.len();
+    if pending_bytes.saturating_add(bytes) > MAX_PENDING_BYTES {
+        return false;
+    }
+    *pending_bytes = pending_bytes.saturating_add(bytes);
+    pending.insert(publish.message_id, publish);
+    true
+}
 
 fn receive_packet_bytes() -> u32 {
     whalerein_proto::default_transport_profile_values().packet_bytes
@@ -465,6 +533,8 @@ pub async fn run(
             std::collections::HashSet::new();
         let mut next_message_id: u64 = 1;
         let mut pending: HashMap<u64, PendingPublish> = HashMap::new();
+        let mut pending_bytes: usize = 0;
+        let mut deliveries = Deliveries::default();
         let mut retry = tokio::time::interval(Duration::from_secs(2));
         retry.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         presence.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -496,9 +566,12 @@ pub async fn run(
                     let message_id = if reliable { next_message_id } else { 0 };
                     if reliable {
                         next_message_id = next_message_id.wrapping_add(1).max(1);
-                        pending.insert(message_id, PendingPublish {
+                        if !remember_pending(&mut pending, &mut pending_bytes, PendingPublish {
                             channel: channel.clone(), body: body.clone(), message_id, attempts: 0,
-                        });
+                        }) {
+                            router.note_cloud_lost();
+                            break;
+                        }
                     }
                     let frame = Frame { kind: TYPE_PUBLISH, message_id, body, ..Frame::new(TYPE_PUBLISH, channel) };
                     if send_frame(&writer_tx, frame).await.is_err() {
@@ -509,7 +582,10 @@ pub async fn run(
                 Some((channel, body)) = result_rx.recv(), if ready => {
                     let message_id = next_message_id;
                     next_message_id = next_message_id.wrapping_add(1).max(1);
-                    pending.insert(message_id, PendingPublish { channel: channel.clone(), body: body.clone(), message_id, attempts: 0 });
+                    if !remember_pending(&mut pending, &mut pending_bytes, PendingPublish { channel: channel.clone(), body: body.clone(), message_id, attempts: 0 }) {
+                        router.note_cloud_lost();
+                        break;
+                    }
                     let frame = Frame { kind: TYPE_PUBLISH, message_id, body, ..Frame::new(TYPE_PUBLISH, channel) };
                     if send_frame(&writer_tx, frame).await.is_err() {
                         router.note_cloud_lost();
@@ -546,7 +622,10 @@ pub async fn run(
                         let body = result_body(&router, ready_body);
                         let message_id = next_message_id;
                         next_message_id = next_message_id.wrapping_add(1).max(1);
-                        pending.insert(message_id, PendingPublish { channel: channels.result.clone(), body: body.clone(), message_id, attempts: 0 });
+                        if !remember_pending(&mut pending, &mut pending_bytes, PendingPublish { channel: channels.result.clone(), body: body.clone(), message_id, attempts: 0 }) {
+                            router.note_cloud_lost();
+                            break;
+                        }
                         let frame = Frame { kind: TYPE_PUBLISH, message_id, body, ..Frame::new(TYPE_PUBLISH, channels.result.clone()) };
                         if send_frame(&writer_tx, frame).await.is_err() {
                             router.note_cloud_lost();
@@ -573,6 +652,11 @@ pub async fn run(
                                             ..Frame::new(TYPE_ACK, frame.channel.clone())
                                         }).await;
                                     }
+                                    if frame.message_id != 0
+                                        && !deliveries.first_delivery(frame.message_id)
+                                    {
+                                        continue;
+                                    }
                                     if frame.channel == channels.presence {
                                         // Presence bodies are content-free online
                                         // transitions; a JSON stale-request notice is
@@ -589,7 +673,10 @@ pub async fn run(
                                             let body = result.encode_to_vec();
                                             let message_id = next_message_id;
                                             next_message_id = next_message_id.wrapping_add(1).max(1);
-                                            pending.insert(message_id, PendingPublish { channel: channels.result.clone(), body: body.clone(), message_id, attempts: 0 });
+                                            if !remember_pending(&mut pending, &mut pending_bytes, PendingPublish { channel: channels.result.clone(), body: body.clone(), message_id, attempts: 0 }) {
+                            router.note_cloud_lost();
+                            break;
+                        }
                                             let _ = send_frame(&writer_tx, Frame { kind: TYPE_PUBLISH, message_id, body, ..Frame::new(TYPE_PUBLISH, channels.result.clone()) }).await;
                                         }
                                         continue;
@@ -636,7 +723,10 @@ pub async fn run(
                                         let body = result_body(&router, ready_body);
                                         let message_id = next_message_id;
                                         next_message_id = next_message_id.wrapping_add(1).max(1);
-                                        pending.insert(message_id, PendingPublish { channel: channels.result.clone(), body: body.clone(), message_id, attempts: 0 });
+                                        if !remember_pending(&mut pending, &mut pending_bytes, PendingPublish { channel: channels.result.clone(), body: body.clone(), message_id, attempts: 0 }) {
+                            router.note_cloud_lost();
+                            break;
+                        }
                                         if send_frame(&writer_tx, Frame { kind: TYPE_PUBLISH, message_id, body, ..Frame::new(TYPE_PUBLISH, channels.result.clone()) }).await.is_err() {
                                             log_ready_publish_failure(&router);
                                         }
@@ -649,7 +739,9 @@ pub async fn run(
                                             &format!("the relay rejected a publish: quota exceeded total={total}"),
                                         );
                                     }
-                                    pending.remove(&frame.message_id);
+                                    if let Some(publish) = pending.remove(&frame.message_id) {
+                                        pending_bytes = pending_bytes.saturating_sub(publish.body.len());
+                                    }
                                 }
                                 TYPE_PING => {
                                     let _ = send_frame(&writer_tx, Frame { kind: TYPE_PONG, message_id: frame.message_id, ..Frame::new(TYPE_PONG, "") }).await;
@@ -918,5 +1010,43 @@ mod tests {
             "host/host-1/svc/self-status/request"
         );
         assert_eq!(channels.presence, "presence/host-1");
+    }
+
+    #[test]
+    fn deliveries_deduplicate_and_evict_oldest() {
+        let mut deliveries = Deliveries::default();
+        assert!(deliveries.first_delivery(1));
+        assert!(!deliveries.first_delivery(1), "a redelivered id ran twice");
+        assert!(deliveries.first_delivery(2));
+        for id in 3..=(DELIVERY_CAPACITY as u64 + 8) {
+            assert!(deliveries.first_delivery(id));
+        }
+        assert!(deliveries.seen.len() <= DELIVERY_CAPACITY);
+        // The newest ids are still remembered after eviction.
+        assert!(!deliveries.first_delivery(DELIVERY_CAPACITY as u64 + 8));
+        assert!(deliveries.first_delivery(1), "the oldest id was evicted");
+    }
+
+    #[test]
+    fn pending_publishes_are_bounded_by_bytes() {
+        let mut pending = HashMap::new();
+        let mut bytes = 0usize;
+        let body = vec![0u8; 1024 * 1024];
+        let mut id = 1u64;
+        while remember_pending(
+            &mut pending,
+            &mut bytes,
+            PendingPublish {
+                channel: "host/h/result".into(),
+                body: body.clone(),
+                message_id: id,
+                attempts: 0,
+            },
+        ) {
+            id += 1;
+            assert!(id < 64, "the pending byte budget never refused a publish");
+        }
+        assert!(bytes <= MAX_PENDING_BYTES);
+        assert_eq!(pending.len(), 8);
     }
 }

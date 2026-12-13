@@ -309,7 +309,7 @@ impl WsSettings {
             ca_pem: None,
             platform_roots: None,
             ping_interval: DEFAULT_PING_INTERVAL,
-            reauth_interval: None,
+            reauth_interval: Some(DEFAULT_REAUTH_INTERVAL),
             budget: TransportBudget::default(),
         })
     }
@@ -342,7 +342,7 @@ impl WsSettings {
             ca_pem: None,
             platform_roots: None,
             ping_interval: DEFAULT_PING_INTERVAL,
-            reauth_interval: None,
+            reauth_interval: Some(DEFAULT_REAUTH_INTERVAL),
             budget: TransportBudget::default(),
         })
     }
@@ -487,7 +487,7 @@ pub struct DeviceWsClient {
     settings: WsSettings,
     host_id: String,
     device_id: String,
-    token: String,
+    token: std::sync::Mutex<String>,
     diagnostics: Arc<Diagnostics>,
     /// Per-connection identity. Two processes for the same device must not
     /// replace each other's connection; the device id still scopes channels,
@@ -521,7 +521,7 @@ impl DeviceWsClient {
             host_id: host_id.into(),
             connection_id: format!("device-{}-{}", device_id, crate::util::random_id(6)),
             device_id,
-            token: token.into(),
+            token: std::sync::Mutex::new(token.into()),
             session_id: None,
             permit_refresh: None,
             diagnostics,
@@ -536,13 +536,34 @@ impl DeviceWsClient {
 
     /// Supply a fresh permit for in-band reauthentication. The transport also
     /// presents it before the current permit expires.
-    #[allow(dead_code)]
     pub fn with_permit_refresh(
         mut self,
         refresh: Arc<dyn Fn() -> Option<String> + Send + Sync>,
     ) -> Self {
         self.permit_refresh = Some(refresh);
         self
+    }
+
+    /// The permit this client presents on the next connect or reauth.
+    fn current_token(&self) -> String {
+        self.token.lock().expect("ws permit store").clone()
+    }
+
+    /// Replace the presented permit after a refresh.
+    fn replace_token(&self, token: String) {
+        *self.token.lock().expect("ws permit store") = token;
+    }
+
+    /// Ask the supplied callback for a fresh permit before reconnecting after
+    /// a 4401/4402 close. A missing or empty answer keeps the current permit;
+    /// the caller then fails closed on the next 401 handshake.
+    fn refresh_permit(&self) {
+        let Some(refresh) = &self.permit_refresh else {
+            return;
+        };
+        if let Some(token) = refresh().filter(|token| !token.is_empty()) {
+            self.replace_token(token);
+        }
     }
 
     pub fn event_channel(&self) -> String {
@@ -626,6 +647,9 @@ impl DeviceWsClient {
                     bytes,
                     limit,
                 } => {
+                    if reason == "permit_expired" {
+                        self.refresh_permit();
+                    }
                     on_state(WsConnectionEvent::Disconnected);
                     let delay = if should_stop() {
                         None
@@ -669,7 +693,7 @@ impl DeviceWsClient {
         R: FnMut(QueryReply) -> bool,
         G: FnMut(WsConnectionEvent),
     {
-        let request = match self.authenticated_request(&self.token) {
+        let request = match self.authenticated_request(&self.current_token()) {
             Ok(request) => request,
             Err(error) => return Outcome::Terminal(error),
         };
@@ -1001,15 +1025,22 @@ impl DeviceWsClient {
                 }
                 FrameOutcome::Continue
             }
-            Some(FrameType::Close) => FrameOutcome::Terminal(AccessError {
-                reason: if frame.error_code == 4403 {
-                    "session_revoked".to_owned()
-                } else {
-                    String::new()
-                },
-                code: Some(whalerein_proto::ErrorCode::Unauthorized),
-                ..AccessError::protocol("Access closed the WebSocket session")
-            }),
+            Some(FrameType::Close) => match frame.error_code {
+                4403 => FrameOutcome::Terminal(AccessError {
+                    reason: "session_revoked".to_owned(),
+                    code: Some(whalerein_proto::ErrorCode::Unauthorized),
+                    ..AccessError::protocol("Access revoked the Device session")
+                }),
+                4401 | 4402 => {
+                    FrameOutcome::Disconnected(AccessError::transport("the Device permit expired"))
+                }
+                4408 => FrameOutcome::Disconnected(AccessError::transport(
+                    "Access disconnected a slow consumer",
+                )),
+                _ => FrameOutcome::Disconnected(AccessError::transport(
+                    "Access closed the WebSocket session",
+                )),
+            },
             Some(FrameType::Ping) => {
                 let pong = Frame::new(FrameType::Pong);
                 if self.send_frame(sink, pong).await.is_err() {
@@ -1116,10 +1147,18 @@ impl Deliveries {
         let mut seen = self.seen.lock().expect("ws delivery registry");
         let now = Instant::now();
         seen.retain(|_, at| now.duration_since(*at) <= DEDUPE_WINDOW);
-        if seen.len() >= DEDUPE_CAPACITY {
-            seen.clear();
+        if seen.contains_key(&message_id) {
+            return false;
         }
-        seen.insert(message_id, now).is_none()
+        if seen.len() >= DEDUPE_CAPACITY {
+            // Evict the oldest entry, never the whole window: clearing it
+            // would let an already handled id execute again under load.
+            if let Some(oldest) = seen.iter().min_by_key(|(_, at)| **at).map(|(id, _)| *id) {
+                seen.remove(&oldest);
+            }
+        }
+        seen.insert(message_id, now);
+        true
     }
 }
 
@@ -1171,10 +1210,18 @@ fn close_outcome(frame: Option<CloseFrame>) -> Outcome {
             code: Some(whalerein_proto::ErrorCode::Unauthorized),
             ..AccessError::protocol("Access revoked the Device session")
         }),
-        Some(CloseCode::Library(4401)) => Outcome::Terminal(AccessError {
-            code: Some(whalerein_proto::ErrorCode::Unauthorized),
-            ..AccessError::protocol("the Device permit expired")
-        }),
+        Some(CloseCode::Library(4401)) | Some(CloseCode::Library(4402)) => Outcome::Disconnected {
+            reason: "permit_expired",
+            reason_code: 0,
+            bytes: 0,
+            limit: 0,
+        },
+        Some(CloseCode::Library(4408)) => Outcome::Disconnected {
+            reason: "slow_consumer",
+            reason_code: 0,
+            bytes: 0,
+            limit: 0,
+        },
         Some(_) => Outcome::Disconnected {
             reason: "server_disconnect",
             reason_code: 0,
@@ -1239,4 +1286,95 @@ pub fn device_query_channel(host_id: &str, device_id: &str) -> String {
 
 pub fn device_reply_channel(host_id: &str, device_id: &str) -> String {
     format!("host/{host_id}/device/{device_id}/reply")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn close(code: u16) -> Option<CloseFrame> {
+        Some(CloseFrame {
+            code: CloseCode::Library(code),
+            reason: "".into(),
+        })
+    }
+
+    #[test]
+    fn close_codes_separate_terminal_revocation_from_retries() {
+        assert!(matches!(close_outcome(close(4403)), Outcome::Terminal(_)));
+        for code in [4401u16, 4402, 4408, 1006] {
+            match close_outcome(close(code)) {
+                Outcome::Disconnected { .. } => {}
+                _ => panic!("close {code} was terminal"),
+            }
+        }
+        let permit = close_outcome(close(4401));
+        match permit {
+            Outcome::Disconnected { reason, .. } => assert_eq!(reason, "permit_expired"),
+            _ => panic!("permit expiry must be retryable"),
+        }
+        let slow = close_outcome(close(4408));
+        match slow {
+            Outcome::Disconnected { reason, .. } => assert_eq!(reason, "slow_consumer"),
+            _ => panic!("slow consumer must be retryable"),
+        }
+    }
+
+    #[test]
+    fn deliveries_never_clear_the_whole_window() {
+        let deliveries = Deliveries::default();
+        for id in 1..=(DEDUPE_CAPACITY as u64 + 8) {
+            assert!(deliveries.first_delivery(id));
+        }
+        assert!(!deliveries.first_delivery(DEDUPE_CAPACITY as u64 + 8));
+        assert!(!deliveries.seen.lock().expect("seen").is_empty());
+        assert!(deliveries.seen.lock().expect("seen").len() <= DEDUPE_CAPACITY);
+        // The oldest ids may be evicted, but the newest stay remembered.
+        assert!(deliveries.first_delivery(1));
+    }
+
+    fn test_settings() -> WsSettings {
+        WsSettings::parse("wss://access.test/v1/ws").expect("settings")
+    }
+
+    #[test]
+    fn permit_refresh_replaces_the_presented_token() {
+        let client = DeviceWsClient::with_diagnostics(
+            test_settings(),
+            "host",
+            "device",
+            "stale",
+            Arc::default(),
+        );
+        client.refresh_permit();
+        assert_eq!(
+            client.current_token(),
+            "stale",
+            "no callback kept the token"
+        );
+        let refreshed = DeviceWsClient::with_diagnostics(
+            test_settings(),
+            "host",
+            "device",
+            "stale",
+            Arc::default(),
+        )
+        .with_permit_refresh(Arc::new(|| Some("fresh".to_owned())));
+        refreshed.refresh_permit();
+        assert_eq!(refreshed.current_token(), "fresh");
+        let empty = DeviceWsClient::with_diagnostics(
+            test_settings(),
+            "host",
+            "device",
+            "stale",
+            Arc::default(),
+        )
+        .with_permit_refresh(Arc::new(|| Some(String::new())));
+        empty.refresh_permit();
+        assert_eq!(
+            empty.current_token(),
+            "stale",
+            "an empty permit replaced a live one"
+        );
+    }
 }
