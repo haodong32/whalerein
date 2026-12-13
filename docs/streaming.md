@@ -33,7 +33,7 @@ takes the smallest usable
 outbound budget across its local profile, Access's advertised receive budget and
 the Device `ChannelHello.receive` budget, splits only on valid UTF-8 boundaries,
 assigns contiguous normalized intervals and rechecks the fully encoded QoS 0
-MQTT PUBLISH before publication. A preview that does not fit the live hop is
+WebSocket delivery before publication. A preview that does not fit the live hop is
 dropped; a gap or loss only marks the preview incomplete, and the committed
 control message or an authoritative HTTPS read repairs the final view. Live
 previews never use the reference carrier and never wait for an acknowledgement.
@@ -69,14 +69,14 @@ completion (`session watch --once`). This is a presentation choice; it never
 changes authorization.
 
 One active session observation per Core instance selects Conversation, Questions
-or both over one Watch and one device MQTT client. Question observation is
+or both over one Watch and one device WebSocket connection. Question observation is
 independent of history readiness: a lost or unsupported history facet does not
 hide a readable pending question. The source stamp (observation epoch plus
 monotonic revision) drives a private same-stamp reducer; unchanged inventory and
 token/runtime traffic do not re-read question content. Only a complete collection
 with one stamp replaces the visible view, so mixed, regressed or partial pages
 never become Current. The existing five-second refresh repairs a lost final
-question hint without a client timer. This avoids competing device MQTT clients
+question hint without a client timer. This avoids competing device WebSocket clients
 rather than pre-building multi-session multiplexing. A visible preview
 or committed Message can finish `tail --once`; lifecycle/state/reset metadata alone
 cannot, and a marker-only deadline reports timeout.
@@ -108,7 +108,7 @@ against the installed cut. Current DSH native reads may still materialize a
 source snapshot. Page budgets do not claim to eliminate that native allocation;
 incomplete source ranges fail explicitly.
 
-Core subscribes MQTT before WatchSession and synchronization. A bounded background
+Core subscribes over WebSocket before WatchSession and synchronization. A bounded background
 pump continues handling receipts while HTTP queries execute. Typed updates wait
 until the baseline is installed and reconcile against its cursor. The pump has
 RAII cancellation; deadlines/callback stops cannot leave a detached subscription.
@@ -129,7 +129,7 @@ pending action at execution.
 Per-recipient live and committed lanes are independent. One stalled receiver does
 not block another. Preview admission is bounded to 64 publications / 256 KiB, with
 a one-second queue-age target. History pages target 256 KiB plus a count cap;
-a single indivisible Message can exceed that target. MQTT carries one complete
+a single indivisible Message can exceed that target. The WebSocket frame carries one complete
 message per PUBLISH under the active profile. On the QoS 1 control class a body
 above the packet budget is carried as a reference and read as a complete HTTPS
 ciphertext object; on the QoS 0 live class no reference exists and an

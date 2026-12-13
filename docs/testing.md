@@ -51,7 +51,7 @@ Choose integration targets by changed behavior, not directory count:
 
 - Protobuf schema, serialization or cross-language bindings: `./repo check proto` and `./repo test protocol`.
 - Storage transactions, persistence or migrations: `./repo test storage`.
-- MQTT/TLS connections, transport framing or reconnects: `./repo test transport` (add `chain` if end-to-end recovery is affected).
+- WebSocket/TLS connections, transport framing or reconnects: `./repo test transport` (add `chain` if end-to-end recovery is affected).
 - CLI/Access/Host request flow, approval, deduplication or recovery: `./repo test chain --only TEXT` during iteration, then `./repo test chain`.
 - Real DSH adapter, session or browser interactions: `./repo test native-dsh`.
 - Complete Linux integration (`./repo test integration`): reserve for release validation or cross-group risks that narrower targets cannot prove.
@@ -107,7 +107,7 @@ builds still run there, while only the listed platforms run tests and coverage.
 ## Deployment acceptance
 
 `tests/acceptance` is an opt-in Go suite (`-tags acceptance`) driving the
-Compose stack ([deploy/README.md](../deploy/README.md)) over real MQTT and HTTP.
+Compose stack ([deploy/README.md](../deploy/README.md)) over the real WebSocket data plane and HTTP.
 Run it serially; never open the node SQLite file while Access is running
 (`withStoppedDatabase` stops Access first for host-side reads/seeds).
 
@@ -117,7 +117,7 @@ skipping): `WHALEREIN_ACCEPTANCE=1`, `WHALEREIN_ACCEPTANCE_RESTART_ACCESS`,
 `WHALEREIN_ACCEPTANCE_START_ACCESS`, `WHALEREIN_ACCEPTANCE_DATA_DIR`,
 `WHALEREIN_ACCEPTANCE_UID`, `WHALEREIN_ACCEPTANCE_GID`. Optional overrides
 (`_DATABASE`, `_ACCESS_CONTAINER`, `_ACCESS_IMAGE`, `_MOSQUITTO_IMAGE`,
-`_ACCESS_BINARY`, `_MQTT`, `_ACCESS`, tokens) default to the local Compose
+`_ACCESS_BINARY`, `_WS`, `_ACCESS`, tokens) default to the local Compose
 stack.
 
 ```bash

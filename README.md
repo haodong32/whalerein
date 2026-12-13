@@ -21,17 +21,17 @@ cover [Hub](docs/architecture/hub.md), [DSH App Server](host/plugins/dsh-app-ser
 
 ```text
 Clients (CLI / iOS / Android) -> WhaleRein Core (Rust)
-  │  HTTPS (commands/recovery/objects) + MQTT 5 (SIGMA-I, queries, events, previews)
+  │  HTTPS (commands/recovery/objects) + WebSocket (SIGMA-I, queries, events, previews)
   ▼
 WhaleRein Access (Go) ── SQLite (node-local)
-  │  MQTT 5
+  │  WebSocket
   ▼
-Mosquitto 2.1.4 ── WhaleRein Hub (host/hub) ── DSH (@whalerein/dsh-app-server) / Codex App Server
+WhaleRein Hub (host/hub) ── DSH (@whalerein/dsh-app-server) / Codex App Server
 ```
 
 - `proto/v1/whalerein.proto` is the only wire contract: proto3 JSON over HTTPS,
-  binary protobuf over MQTT.
-- After pairing, hybrid SIGMA-I handshakes and session queries use the MQTT 5 query lane;
+  binary protobuf over WebSocket.
+- After pairing, hybrid SIGMA-I handshakes and session queries use the WebSocket query lane;
   durable commands use `POST /v1/hosts/{host_id}/requests` with result reads by
   `request_id`.
 - Hybrid post-quantum encryption (ephemeral X25519 + ML-KEM-768, Ed25519 + ML-DSA-65
@@ -63,7 +63,7 @@ and tests.
 ## Server stack
 
 [Docker Compose](deploy/README.md) runs Access with a node-local SQLite
-database and a Mosquitto broker. WhaleRein Hub runs separately on the agent
+database and the in-process WebSocket data plane. WhaleRein Hub runs separately on the agent
 host.
 
 ```bash
@@ -83,9 +83,9 @@ server stack.
   pnpm 12.21.0, Python 3.15.2, and uv 0.13.9.
 - Build tools: Git, Git LFS, Bash, a C/C++ compiler, protoc 36.2, and
   protoc-gen-go 1.36.12.
-- Local server stack: Docker with Compose (Mosquitto runs in a container;
+- Local server stack: Docker with Compose (Access runs in a container;
   Access uses node-local SQLite). Integration tests: Docker with
-  buildx/BuildKit (PostgreSQL and Mosquitto run in containers for storage/migration fixtures).
+  buildx/BuildKit (PostgreSQL runs in a container for storage/migration fixtures).
 - Optional: cargo-llvm-cov and llvm-tools-preview for Rust coverage;
   DSH for real-host plugin development.
 
@@ -98,7 +98,7 @@ or `./repo doctor proto` for target-specific prerequisites.
 # 1. Toolchain report (never modifies the system)
 ./repo doctor
 
-# 2. Local stack: Mosquitto on 1883 and Access (node-local SQLite) on 8080.
+# 2. Local stack: Access (node-local SQLite) serving HTTPS and the WebSocket data plane on 8080.
 #    Docker checks image inputs and reuses cached layers.
 # Create deploy/.env from deploy/.env.example and set a private internal token.
 docker compose --env-file deploy/.env -f deploy/compose/stack.yaml up -d --build
@@ -157,9 +157,9 @@ Run `git config core.hooksPath tools/hooks` once to enable the `commit-msg` chec
 - Message bodies, tool parameters, private keys and pairing tokens are never
   logged, never placed in fixtures and never committed. The only printed token
   is the one-time pairing token the user supplies.
-- TLS is mandatory for public HTTPS and MQTT. The development plaintext MQTT
+- TLS is mandatory for public HTTPS and WebSocket. The development plaintext WebSocket
   listener is loopback-only; disable it (`bind = 0`) in production.
-- The Mosquitto plugin is built into the pinned broker image. Access
+- Access terminates the WebSocket data plane in-process; there is no broker image. Access
   uses a bootstrapped API key for REST disconnect; the key file is mode 0600
   and outside Git.
 - Access and the broker plugin share a fixed internal callback token that must differ from

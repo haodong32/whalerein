@@ -22,7 +22,7 @@ validation. See [the deployment and identity design](access-evolution.md).
 | `internal/auth/` | Credentials, grants, ACL decisions, host signatures, revocation. |
 | `internal/pairing/` | Invitations, HELLO/FINISH, grant creation, host authorization. |
 | `internal/requests/` | Validation, dedupe, forwarding leases/retries, result application. |
-| `internal/broker/` | MQTT, readiness, presence, disconnect and opaque event routing. |
+| `internal/broker/` | In-process realtime routing, readiness, presence, disconnect and opaque event routing. |
 | `internal/query/`, `internal/selfstatus/` | Transient query correlation and bounded self-status relay. |
 | `internal/admission/`, `internal/line/`, `internal/policy/` | Grant admission, broker reconciliation and connection policy projection. |
 | `internal/external/`, `internal/route/`, `internal/sync/`, `internal/authority/` | Managed enrollment, regional routing, the durable node sync channel and local App-session permit verification. |
@@ -81,7 +81,7 @@ is full, so unexpired challenges remain protected.
 
 ## Client TLS trust
 
-Core exposes two mutually exclusive trust modes to its HTTPS and MQTT
+Core exposes two mutually exclusive trust modes to its HTTPS and the WebSocket data plane
 transports. The decision is made once from configuration and the same
 `rustls::ClientConfig` shape is used for both connections:
 
@@ -150,7 +150,7 @@ bound to the removed generation. A grant records its enrollment generation and
 the authority view refuses a grant whose generation is not the current ready
 one. Standalone grants use generation zero.
 
-Pairing operation receipts are durable. Transient MQTT correlation, presence
+Pairing operation receipts are durable. Transient transport correlation, presence
 caches and signature replay windows remain in memory. A still-valid host signature
 can be accepted again after restart. On reconnect Access applies a sequenced broker
 connection snapshot, which repairs Hosts and devices whose non-retained connection
@@ -221,7 +221,7 @@ reservation.
 ```text
 HostRequest -> authenticate grant -> validate -> dedupe
             -> offline: persist host_offline, do not publish
-            -> online: persist received/pending -> lease -> MQTT publish
+            -> online: persist received/pending -> lease -> WebSocket publish
 HostResult  -> validate topic host -> conditionally update the same request
 ```
 
@@ -543,13 +543,13 @@ supply only one of them. This convention must ship with the plugin probe client;
 old Access versions reject it. Successful login proves credential acceptance,
 not the normal host's topic permissions or protocol execution.
 
-`/healthz` reports liveness; `/readyz` requires the local SQLite write probe and subscribed MQTT;
+`/healthz` reports liveness; `/readyz` requires the local SQLite write probe and subscribed WebSocket transport;
 `/metrics` exposes bounded labels and requires the Access admin bearer. Public routes are defined in
 [`server.go`](../../services/access/internal/httpapi/server.go); encoding is defined by the
 [wire contract](../../proto/v1/WIRE.md).
 
 See the [wire contract](../../proto/v1/WIRE.md#logical-mqtt-transport) for the
-complete-packet relay. Access publishes one MQTT 5 PUBLISH per application
+complete-packet relay. Access publishes one complete WebSocket frame per application
 message it relays and requires `relay_version=6` on every request, result,
 event, query request/reply, readiness proof and receive advertisement it
 handles; a direct preview enforces the same epoch at its Host publisher. A hop
@@ -560,7 +560,7 @@ receiver advertisement. An oversized durable body is staged as exact ciphertext
 and published only as a packet-sized reference after staging completes; a
 reference that cannot itself fit fails explicitly with no publish.
 
-For the QoS 1 control class Access owns the forwarding order. Each MQTT
+For the QoS 1 control class Access owns the forwarding order. Each transport
 connection has one FIFO queue per control destination topic, a bounded global
 in-flight semaphore and bounded waiting bytes, so a blocked flow cannot stall an
 unrelated small message. There are no application fragments, reassembly
@@ -605,7 +605,7 @@ reply. Per-connection receive advertisements are keyed by the broker-derived
 connection generation, so a sibling reconnect never clears another receiver's
 budget; a grant or App-session revocation fences all of them.
 
-Conversation payloads remain opaque to Access. The typed v1 Harness contract changes Host/Core domain handling, not grant ownership or server session authority. Bulk MQTT admission waits within bounded count/byte/context limits; controls bypass bulk admission.
+Conversation payloads remain opaque to Access. The typed v1 Harness contract changes Host/Core domain handling, not grant ownership or server session authority. Bulk data-plane admission waits within bounded count/byte/context limits; controls bypass bulk admission.
 
 A valid epoch-6 HostReady re-establishes transport capability after an Access
 restart even when the Host stayed connected. Access answers it with one

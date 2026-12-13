@@ -45,7 +45,7 @@ loopback listeners require separate production TLS configuration.
 
 The client-environment file is non-secret. It contains environment names,
 public origins, native registration ids and CA references. Managed route fields
-(`access_url`, `mqtt_url`, broker/region keys) and credential-shaped fields are
+(`access_url`, `ws_url`, broker/region keys) and credential-shaped fields are
 rejected as `unknown_field` rather than stored. Secrets stay in Core
 `SecretStore` and in Host native credential records under their existing names;
 configuration never reads, copies, moves or rekeys them.
@@ -55,7 +55,7 @@ per-user mkcert root for built-in `local`, or an explicit public CA file. The
 configuration path never installs a CA, copies a CA private key, runs a shell
 helper, or changes a process-global TLS store. A missing or wrong CA fails with
 `invalid_tls` and does not change the selected environment. Existing Standalone
-`WHALEREIN_CA_FILE` and `WHALEREIN_WebSocket_URL` transport overrides are separate
+`WHALEREIN_CA_FILE` and `WHALEREIN_WS_URL` transport overrides are separate
 and outside this contract.
 
 Legacy import is read-only until confirmation. Preview reports literal secrets

@@ -215,8 +215,8 @@ with the native clients.
 - post-`FINISH` standalone pairing approval and generation-fenced revocation.
 
 The tray starts the transport when `WHALEREIN_HUB_HOST_ID` and
-`WHALEREIN_HUB_WebSocket=host:port` are set (optional `WHALEREIN_HUB_WebSocket_USER`,
-`WHALEREIN_HUB_WebSocket_PASSWORD`, `WHALEREIN_HUB_WebSocket_CA` for TLS;
+`WHALEREIN_HUB_WS_URL=wss://access.example.com/v1/ws` are set (optional
+`WHALEREIN_HUB_WS_USER`, `WHALEREIN_HUB_WS_PASSWORD`, `WHALEREIN_HUB_WS_CA` for TLS;
 `WHALEREIN_HUB_ACCESS` requests signed Access invitations instead of local
 Standalone ones).
 
