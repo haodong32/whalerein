@@ -91,11 +91,6 @@ pairing:
   max_failures: 3
 requests:
   max_ttl: 1h
-  forward_interval: 10ms
-  lease: 1s
-  retry_interval: 50ms
-  max_attempts: 2
-  batch_size: 5
 revocation:
   ack_timeout: 100ms
 presence:

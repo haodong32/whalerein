@@ -113,7 +113,7 @@ func TestResolveTransportRejectsInvalidRelations(t *testing.T) {
 		"zero in flight":          func(c *Config) { c.Transport.SendInFlight = ptr[uint32](0) },
 		"zero queue depth":        func(c *Config) { c.Transport.SendQueueDepth = ptr[uint32](0) },
 		"queue below packet":      func(c *Config) { c.Transport.SendQueueBytes = ptr[uint64](1024) },
-		"result above envelope":   func(c *Config) { c.Requests.MaxResultBytes = 32 << 20 },
+		"result above envelope":   func(c *Config) { c.Transport.ResultLimitBytes = ptr(int64(32 << 20)) },
 		"body below derived":      func(c *Config) { c.HTTP.MaxBodyBytes = 1 << 20 },
 		"negative body":           func(c *Config) { c.HTTP.MaxBodyBytes = -1 },
 	}
@@ -152,8 +152,8 @@ func TestParseTransportRejectsGarbageAndDerivesBounds(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Parse: %v", err)
 	}
-	if cfg.Requests.MaxResultBytes != 32<<20 || cfg.HTTP.MaxBodyBytes != 45<<20 {
-		t.Fatalf("derived bounds not materialized: result=%d body=%d", cfg.Requests.MaxResultBytes, cfg.HTTP.MaxBodyBytes)
+	if cfg.HTTP.MaxBodyBytes != 45<<20 {
+		t.Fatalf("derived bounds not materialized: body=%d", cfg.HTTP.MaxBodyBytes)
 	}
 
 	garbage := strings.Replace(minimalYAML, "internal:", "transport:\n  packet_bytes: -1\ninternal:", 1)

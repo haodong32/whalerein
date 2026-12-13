@@ -73,36 +73,17 @@ func TestHostAuthorityReturnsTypedQuotaExhausted(t *testing.T) {
 func TestRelayQuotaRefusesDeviceDataPlaneRequests(t *testing.T) {
 	quota := &fakeQuota{blocked: true, until: time.Now().Add(time.Hour)}
 	fixture := quotaFixture(t, quota)
-	for _, request := range []struct {
-		method, path string
-	}{
-		{http.MethodPost, "/v1/hosts/h1/requests"},
-		{http.MethodGet, "/v1/requests/r1"},
-		{http.MethodPost, "/v1/requests/r1/heartbeat"},
-	} {
-		recorder := doQuotaRequest(fixture.server.PublicHandler(), request.method, request.path, "device-token")
-		if recorder.Code != http.StatusTooManyRequests {
-			t.Fatalf("%s %s status = %d, body = %s", request.method, request.path, recorder.Code, recorder.Body.String())
-		}
-		if !strings.Contains(recorder.Body.String(), `"code":"quota_exhausted"`) ||
-			!strings.Contains(recorder.Body.String(), `"meter":"relay"`) {
-			t.Fatalf("%s %s body = %s", request.method, request.path, recorder.Body.String())
-		}
+	recorder := doQuotaRequest(fixture.server.PublicHandler(), http.MethodGet, "/v1/hosts/h1/authority", "device-token")
+	if recorder.Code != http.StatusTooManyRequests {
+		t.Fatalf("authority lease status = %d, body = %s", recorder.Code, recorder.Body.String())
 	}
-	if len(fixture.requests.submitted) != 0 {
-		t.Fatal("a blocked submit reached the request service")
+	if !strings.Contains(recorder.Body.String(), `"code":"quota_exhausted"`) ||
+		!strings.Contains(recorder.Body.String(), `"meter":"relay"`) {
+		t.Fatalf("authority lease body = %s", recorder.Body.String())
 	}
-	// The request routes must resolve the request's own Host. A Device can have
-	// grants in several workspaces; an empty Host falls back to the newest
-	// grant and can consult the wrong workspace's block.
 	calls := quota.calls
-	if len(calls) != 3 {
+	if len(calls) != 1 || calls[0].hostID != "h1" {
 		t.Fatalf("quota calls = %#v", calls)
-	}
-	for _, call := range calls {
-		if call.hostID != "h1" {
-			t.Fatalf("quota consulted host %q, want the request's host h1", call.hostID)
-		}
 	}
 }
 

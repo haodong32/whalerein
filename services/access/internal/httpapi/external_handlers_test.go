@@ -59,7 +59,6 @@ func newExternalFixture(t *testing.T, fake ExternalService) *Server {
 	server, err := New(Dependencies{
 		Auth:          &fakeAuth{adminToken: "admin-token"},
 		Pairing:       &fakePairing{},
-		Requests:      &fakeRequests{},
 		Readiness:     diagnostics.NewReadiness(),
 		Logger:        slog.New(slog.NewTextHandler(io.Discard, nil)),
 		InternalToken: "internal",

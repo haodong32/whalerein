@@ -30,7 +30,6 @@ import (
 	"github.com/whalerein/whalerein/services/access/internal/pairing"
 	"github.com/whalerein/whalerein/services/access/internal/query"
 	"github.com/whalerein/whalerein/services/access/internal/relay"
-	"github.com/whalerein/whalerein/services/access/internal/requests"
 	"github.com/whalerein/whalerein/services/access/internal/revocations"
 	"github.com/whalerein/whalerein/services/access/internal/route"
 	"github.com/whalerein/whalerein/services/access/internal/selfstatus"
@@ -331,41 +330,6 @@ func runServerWithStore(ctx context.Context, cfg config.Config, logger *slog.Log
 		return fmt.Errorf("self-status relay: %w", err)
 	}
 
-	requestDeps := requests.Dependencies{
-		Store:    db,
-		Broker:   service,
-		Presence: service,
-		Grants:   db,
-		Payloads: stager,
-		Config: requests.Config{
-			SessionAuthorityRevision: cfg.External.SessionAuthorityRevision,
-			ProtocolVersion:          cfg.Protocol.Version,
-			MaxTTL:                   cfg.Requests.MaxTTL.D(),
-			ForwardInterval:          cfg.Requests.ForwardInterval.D(),
-			Lease:                    cfg.Requests.Lease.D(),
-			RetryInterval:            cfg.Requests.RetryInterval.D(),
-			MaxAttempts:              cfg.Requests.MaxAttempts,
-			BatchSize:                cfg.Requests.BatchSize,
-			MaxResultBytes:           transport.ResultLimitBytes,
-			MaxDeliveryBytes:         transport.HTTPBodyBytes,
-			EnvelopeBytes:            int64(transport.EnvelopeBytes),
-			PayloadOwnerID:           ownerNodeID(cfg),
-			NoticeInterval:           cfg.Requests.ForwardInterval.D(),
-			NoticeBatch:              cfg.Requests.BatchSize,
-		},
-		Metrics:     metrics,
-		Masker:      masker,
-		Logger:      logger,
-		Observation: sink,
-	}
-	if cfg.Mode == "external" {
-		requestDeps.Sessions = db
-	}
-	requestService, err := requests.New(requestDeps)
-	if err != nil {
-		return err
-	}
-
 	eventService, err := broker.NewEventRouter(broker.EventRouterDependencies{
 		Admission: admissionService, Broker: service, Metrics: metrics, Masker: masker, Logger: logger,
 	})
@@ -503,7 +467,7 @@ func runServerWithStore(ctx context.Context, cfg config.Config, logger *slog.Log
 			}, logger)
 	}
 	if err := service.BindHandlers(broker.Handlers{
-		Result: requestService.HandleHostResult, Event: eventService.Handle,
+		Result: nil, Event: eventService.Handle,
 		Query: queryService, SelfStatus: selfStatusService,
 		VerifyReady: verifyReady, Ready: handleReady,
 		RememberKey: authService.RememberHostAuthorizationKey, Connected: enforcer.Reconcile,
@@ -517,7 +481,6 @@ func runServerWithStore(ctx context.Context, cfg config.Config, logger *slog.Log
 		RequireDeviceSession:     cfg.Mode == "external" && cfg.External.RequireDeviceSession,
 		Auth:                     authService,
 		Pairing:                  pairingService,
-		Requests:                 requestService,
 		Directory:                pairingService,
 		SelfStatus:               selfStatusService,
 		SelfStatusMaxBytes:       selfstatus.MaxRequestBytes,
@@ -667,7 +630,7 @@ func runServerWithStore(ctx context.Context, cfg config.Config, logger *slog.Log
 		usageWorker = func(runCtx context.Context) error { return runUsageCollection(runCtx, wsServer, usageMeter) }
 	}
 	return runServices(ctx, publicServer, internalServer, publicListener, internalListener,
-		service.Run, requestService.Run, requestService.RunNotices, usageWorker,
+		service.Run, idleWorker, idleWorker, usageWorker,
 		func(runCtx context.Context) {
 			var background sync.WaitGroup
 			if syncClient != nil {

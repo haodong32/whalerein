@@ -277,17 +277,10 @@ type PairingConfig struct {
 	MaxFailures   int      `yaml:"max_failures"`
 }
 
-// RequestConfig holds forwarding and retention tunables.
+// RequestConfig holds the realtime query deadline. Queries are transient and
+// never persisted, so no forwarding or retention knobs remain.
 type RequestConfig struct {
-	MaxTTL          Duration `yaml:"max_ttl"`
-	ForwardInterval Duration `yaml:"forward_interval"`
-	Lease           Duration `yaml:"lease"`
-	RetryInterval   Duration `yaml:"retry_interval"`
-	MaxAttempts     int      `yaml:"max_attempts"`
-	BatchSize       int      `yaml:"batch_size"`
-	// MaxResultBytes is the raw ciphertext cap retained for one encrypted
-	// result. The HTTP body budget separately bounds the encoded response.
-	MaxResultBytes int64 `yaml:"max_result_bytes"`
+	MaxTTL Duration `yaml:"max_ttl"`
 }
 
 // RevocationConfig holds revocation acknowledgement wait time.
@@ -480,16 +473,7 @@ func Default() Config {
 			ClaimTTL:      Duration(5 * time.Minute),
 			MaxFailures:   5,
 		},
-		Requests: RequestConfig{
-			MaxTTL:          Duration(24 * time.Hour),
-			ForwardInterval: Duration(500 * time.Millisecond),
-			Lease:           Duration(30 * time.Second),
-			RetryInterval:   Duration(10 * time.Second),
-			MaxAttempts:     5,
-			BatchSize:       50,
-			// Zero means "derive from the selected transport profile envelope".
-			MaxResultBytes: 0,
-		},
+		Requests:   RequestConfig{MaxTTL: Duration(24 * time.Hour)},
 		Revocation: RevocationConfig{AckTimeout: Duration(10 * time.Second)},
 		Presence:   PresenceConfig{CacheTTL: Duration(45 * time.Second)},
 		Cleanup: CleanupConfig{
@@ -582,7 +566,6 @@ func Parse(raw []byte, lookup func(string) (string, bool)) (Config, error) {
 	}
 	// Materialize derived bounds so every consumer sees the same numbers that
 	// the resolved transport profile requires.
-	cfg.Requests.MaxResultBytes = effective.ResultLimitBytes
 	cfg.HTTP.MaxBodyBytes = effective.HTTPBodyBytes
 	if err := cfg.Validate(); err != nil {
 		return Config{}, err
@@ -850,10 +833,7 @@ func (c Config) Validate() error {
 	if transportErr != nil {
 		problems = append(problems, transportErr.Error())
 	} else if effectiveTransport.ResultLimitBytes <= 0 {
-		problems = append(problems, "requests.max_result_bytes must be positive")
-	}
-	if c.Requests.MaxResultBytes < 0 {
-		problems = append(problems, "requests.max_result_bytes must not be negative")
+		problems = append(problems, "transport.result_limit_bytes must be positive")
 	}
 	if c.HTTP.MaxBodyBytes < 0 {
 		problems = append(problems, "http.max_body_bytes must not be negative")
@@ -885,9 +865,8 @@ func (c Config) Validate() error {
 	if c.Pairing.MaxFailures <= 0 {
 		problems = append(problems, "pairing.max_failures must be positive")
 	}
-	if c.Requests.MaxTTL <= 0 || c.Requests.ForwardInterval <= 0 || c.Requests.Lease <= 0 ||
-		c.Requests.RetryInterval <= 0 || c.Requests.BatchSize <= 0 || c.Requests.MaxAttempts <= 0 {
-		problems = append(problems, "requests tunables must be positive")
+	if c.Requests.MaxTTL <= 0 {
+		problems = append(problems, "requests.max_ttl must be positive")
 	}
 	if c.Revocation.AckTimeout <= 0 {
 		problems = append(problems, "revocation.ack_timeout must be positive")

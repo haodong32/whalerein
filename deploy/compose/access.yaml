@@ -68,13 +68,6 @@ transport:
 
 requests:
   max_ttl: 1h
-  forward_interval: 200ms
-  lease: 5s
-  retry_interval: 1s
-  max_attempts: 5
-  batch_size: 50
-  # max_result_bytes derives from the transport profile envelope when omitted.
-  # http.max_body_bytes derives from the encoded result bound when omitted.
 
 revocation:
   ack_timeout: 5s

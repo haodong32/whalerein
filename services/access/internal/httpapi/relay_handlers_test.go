@@ -509,7 +509,7 @@ func TestRelayErrorMappingAndDisabledCapability(t *testing.T) {
 	f := newAPIFixture(t)
 	f.server.deps.Relay = nil
 	server, err := New(Dependencies{
-		Auth: f.auth, Pairing: f.pairing, Requests: f.requests, Readiness: f.ready,
+		Auth: f.auth, Pairing: f.pairing, Readiness: f.ready,
 		InternalToken: "internal-token",
 	})
 	if err != nil {

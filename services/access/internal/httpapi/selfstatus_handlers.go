@@ -9,10 +9,12 @@ import (
 	whalereinv1 "github.com/whalerein/whalerein/proto/v1/bindings/go"
 	"github.com/whalerein/whalerein/services/access/internal/auth"
 	"github.com/whalerein/whalerein/services/access/internal/config"
-	"github.com/whalerein/whalerein/services/access/internal/requests"
 	"github.com/whalerein/whalerein/services/access/internal/selfstatus"
 	"google.golang.org/protobuf/proto"
 )
+
+// relayEpoch is the self-status envelope revision understood by the relay.
+const relayEpoch uint32 = 6
 
 // handleSelfStatus serves the bounded HTTPS bootstrap exchange used after the
 // last ordinary grant closes. It requires no bearer token, session or ticket:
@@ -123,7 +125,7 @@ func validateSelfStatusEnvelope(envelope *whalereinv1.HostRequest, hostID string
 	if envelope.GetProtocolVersion() != config.MinSupportedProtocolVersion {
 		return fmt.Errorf("%w: protocol version", selfstatus.ErrInvalid)
 	}
-	if envelope.GetRelayVersion() != 0 && envelope.GetRelayVersion() != requests.RelayEpoch {
+	if envelope.GetRelayVersion() != 0 && envelope.GetRelayVersion() != relayEpoch {
 		return fmt.Errorf("%w: relay epoch", selfstatus.ErrInvalid)
 	}
 	return nil

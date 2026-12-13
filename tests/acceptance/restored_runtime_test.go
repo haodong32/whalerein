@@ -76,9 +76,7 @@ presence:
   cache_ttl: 10s
 
 requests:
-  forward_interval: 100ms
-  retry_interval: 500ms
-  lease: 2s
+  max_ttl: 1h
 
 storage:
   backend: access-http
