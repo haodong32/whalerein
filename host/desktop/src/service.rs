@@ -490,14 +490,14 @@ mod tests {
     fn relay_uses_the_persisted_value_before_the_environment() {
         let _guard = crate::test_support::env_lock();
         // Serialized by the test-only environment lock.
-        std::env::set_var("WHALEREIN_HUB_WS_URL", " relay.example:1883 ");
+        std::env::set_var("WHALEREIN_HUB_WS_URL", " relay.example:8443 ");
         let config = ServiceConfig {
-            standalone_relay: Some("chosen.example:1883".to_string()),
+            standalone_relay: Some("chosen.example:8443".to_string()),
             ..ServiceConfig::default()
         };
-        assert_eq!(config.relay().as_deref(), Some("chosen.example:1883"));
+        assert_eq!(config.relay().as_deref(), Some("chosen.example:8443"));
         let empty = ServiceConfig::default();
-        assert_eq!(empty.relay().as_deref(), Some(" relay.example:1883 "));
+        assert_eq!(empty.relay().as_deref(), Some(" relay.example:8443 "));
         // Serialized by the test-only environment lock.
         std::env::set_var("WHALEREIN_HUB_WS_URL", "   ");
         assert_eq!(ServiceConfig::default().relay(), None);
@@ -518,16 +518,16 @@ mod tests {
     fn relay_parser_rejects_malformed_ipv6_and_ports() {
         for invalid in [
             "host:port",
-            "[::1:1883",
+            "[::1:8443",
             "host:-1",
             "host: 1",
-            "2001:db8::1:1883",
+            "2001:db8::1:8443",
         ] {
             assert!(split_relay(invalid).is_err(), "{invalid}");
         }
         assert_eq!(
-            split_relay("[2001:db8::1]:1883").unwrap(),
-            ("2001:db8::1", 1883)
+            split_relay("[2001:db8::1]:8443").unwrap(),
+            ("2001:db8::1", 8443)
         );
     }
 
@@ -675,7 +675,7 @@ mod tests {
             configured: ServiceConfig {
                 mode: Mode::Standalone,
                 environment: CloudEnvironment::Staging,
-                standalone_relay: Some("relay.example:1883".to_string()),
+                standalone_relay: Some("relay.example:8443".to_string()),
             },
             account: Some(crate::auth::test_account("owner@example.test")),
             enrolled: true,
@@ -690,7 +690,7 @@ mod tests {
         );
         assert_eq!(
             settings.standalone_relay.as_deref(),
-            Some("relay.example:1883")
+            Some("relay.example:8443")
         );
         assert_eq!(settings.host_name.as_deref(), Some("Studio"));
         assert_eq!(settings.host_id.as_deref(), Some("installation-1"));
@@ -820,7 +820,7 @@ mod tests {
         assert_eq!(ServiceConfig::default().mode, Mode::Cloud);
         let config = ServiceConfig {
             mode: Mode::Standalone,
-            standalone_relay: Some("relay.example:1883".to_string()),
+            standalone_relay: Some("relay.example:8443".to_string()),
             ..ServiceConfig::default()
         };
         save_config(dir.path(), &config).unwrap();
@@ -830,15 +830,15 @@ mod tests {
     #[test]
     fn relay_address_requires_a_host_and_valid_port() {
         assert_eq!(
-            split_relay(" localhost:1883 ").unwrap(),
-            ("localhost", 1883)
+            split_relay(" localhost:8443 ").unwrap(),
+            ("localhost", 8443)
         );
-        assert_eq!(split_relay("[::1]:1883").unwrap(), ("::1", 1883));
+        assert_eq!(split_relay("[::1]:8443").unwrap(), ("::1", 8443));
         for invalid in [
             "",
-            "ws://host:1883",
+            "ws://host:8443",
             "host:0",
-            ":1883",
+            ":8443",
             "host:66000",
             "a b:80",
         ] {

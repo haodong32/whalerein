@@ -943,8 +943,10 @@ mod protocol_tests {
     #[cfg(target_os = "macos")]
     #[test]
     fn native_account_credentials_round_trip_through_the_os_keychain() {
+        let _keychain = crate::test_support::keychain_lock();
         let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
-        let client = AccountClient::new(CloudEnvironment::Production, "host-keychain-test");
+        let installation = format!("host-keychain-test-{}", std::process::id());
+        let client = AccountClient::new(CloudEnvironment::Production, &installation);
         // Start from a clean entry so the test is repeatable.
         client.clear().expect("clear");
         assert!(client.load().expect("load").is_none());
@@ -1060,11 +1062,19 @@ mod protocol_tests {
     #[cfg(target_os = "macos")]
     #[test]
     fn corrupt_keychain_entries_are_keychain_errors() {
-        let entry =
-            keyring::Entry::new("com.whalerein.hub", "account:production:host-corrupt-entry")
-                .unwrap();
+        let _keychain = crate::test_support::keychain_lock();
+        // Building an AccountClient constructs the HTTP stack, which requires
+        // a process-wide rustls provider even though this test never issues a
+        // request.
+        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+        let installation = format!("host-corrupt-entry-{}", std::process::id());
+        let entry = keyring::Entry::new(
+            "com.whalerein.hub",
+            &format!("account:production:{installation}"),
+        )
+        .unwrap();
         entry.set_secret(b"not-json").unwrap();
-        let client = AccountClient::new(CloudEnvironment::Production, "host-corrupt-entry");
+        let client = AccountClient::new(CloudEnvironment::Production, &installation);
         assert_eq!(client.load().err(), Some(Error::Keychain));
         entry.delete_credential().unwrap();
     }

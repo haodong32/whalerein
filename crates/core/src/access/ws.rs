@@ -41,6 +41,8 @@ pub const DEFAULT_PING_INTERVAL: Duration = Duration::from_secs(20);
 pub const DEFAULT_REAUTH_INTERVAL: Duration = Duration::from_secs(120);
 pub const BACKOFF_BASE: Duration = Duration::from_millis(500);
 pub const BACKOFF_CAP: Duration = Duration::from_secs(30);
+/// Upper bound for the TCP + TLS + WebSocket upgrade handshake.
+pub const CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
 
 /// Frame envelope version. The version is literal; a peer with another version
 /// is refused as a protocol mismatch.
@@ -1138,17 +1140,25 @@ impl DeviceWsClient {
         let config = tokio_tungstenite::tungstenite::protocol::WebSocketConfig::default()
             .max_message_size(Some(MAX_FRAME_BYTES))
             .max_frame_size(Some(MAX_FRAME_BYTES));
-        if self.settings.secure() {
-            let connector = Connector::Rustls(self.settings.client_config()?);
-            connect_async_tls_with_config(request, Some(config), false, Some(connector))
-                .await
-                .map(|(socket, _)| socket)
-                .map_err(|error| handshake_error(&error))
-        } else {
-            connect_async(request)
-                .await
-                .map(|(socket, _)| socket)
-                .map_err(|error| handshake_error(&error))
+        // Bound the whole upgrade so a hung TCP connect or TLS handshake turns
+        // into a retryable error instead of an indefinitely pending future.
+        let handshake = async {
+            if self.settings.secure() {
+                let connector = Connector::Rustls(self.settings.client_config()?);
+                connect_async_tls_with_config(request, Some(config), false, Some(connector))
+                    .await
+                    .map(|(socket, _)| socket)
+                    .map_err(|error| handshake_error(&error))
+            } else {
+                connect_async(request)
+                    .await
+                    .map(|(socket, _)| socket)
+                    .map_err(|error| handshake_error(&error))
+            }
+        };
+        match tokio::time::timeout(CONNECT_TIMEOUT, handshake).await {
+            Ok(result) => result,
+            Err(_) => Err(AccessError::timeout()),
         }
     }
 }

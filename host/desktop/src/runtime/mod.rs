@@ -1298,7 +1298,7 @@ mod tests {
         let runtime = test_runtime(&state).await;
         runtime.shutdown();
         let error = runtime
-            .reconfigure("runtime-test", None, Some("relay.example:1883"))
+            .reconfigure("runtime-test", None, Some("relay.example:8443"))
             .await
             .unwrap_err();
         assert_eq!(error, "The Hub is shutting down.");

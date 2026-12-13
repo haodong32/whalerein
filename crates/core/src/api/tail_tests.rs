@@ -731,32 +731,35 @@ async fn gap_recovery_delivers_unseen_committed_messages_and_not_the_baseline() 
 #[tokio::test]
 async fn reconnect_does_not_replay_committed_history() {
     use tokio::sync::oneshot;
-    let (_dir, core, access, listener) = setup().await;
-    let host_state = access.host.clone();
+    let (_dir, core, _access, listener) = setup().await;
     let peer_core = core.clone();
     let (reset_tx, reset_rx) = oneshot::channel();
     let mut reset_tx = Some(reset_tx);
+    let (reattached_tx, reattached_rx) = oneshot::channel();
+    let mut reattached_tx = Some(reattached_tx);
     let peer = tokio::spawn(async move {
         // The Host connection is shared and survives a watch reconnect, so the
-        // peer keeps publishing over the one broker session.
+        // peer keeps publishing over the one connection.
         let mut stream = subscribe(&listener).await;
-        let baseline = host_state.lock().unwrap().query_attempts;
         let _ = reset_rx.await;
         publish_control(&mut stream, reset_event(&peer_core, "session-1", "watch-1")).await;
-        // Let the reset state reach the watch before new live output starts.
-        tokio::time::sleep(Duration::from_millis(300)).await;
-        // Only after the watch re-attached may new live output be delivered.
-        // The shared Host connection stays subscribed, so publishing after the
-        // reattach window is enough; a few retries cover the backoff.
-        let _ = baseline;
-        // Publish across the reconnect backoff window; the shared connection
-        // keeps the broker session, so the first frame after the reattach is
-        // the one the new watch sees.
-        for _ in 0..80 {
+        // Wait for the re-attached watch to publish its state instead of
+        // sleeping for a fixed window: a loaded machine can take longer than
+        // any constant, while a real regression still hits the bounded
+        // deadline below.
+        let reattached = tokio::time::timeout(Duration::from_secs(10), reattached_rx).await;
+        assert!(
+            reattached.is_ok(),
+            "the watch did not re-attach after reset"
+        );
+        // Publish live frames until the watch observes the first preview. The
+        // watch stops on that preview, so a short bounded burst is enough; the
+        // assertion below still fails if no preview ever arrives.
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        while tokio::time::Instant::now() < deadline {
             publish(&mut stream, event(&peer_core, "session-1", "watch-1")).await;
-            tokio::time::sleep(Duration::from_millis(500)).await;
+            tokio::time::sleep(Duration::from_millis(25)).await;
         }
-        let _ = crate::api::test_support::next_frame(&mut stream).await;
     });
     let key = core.session_key("session-1").await.unwrap();
     let mut messages = 0;
@@ -766,6 +769,8 @@ async fn reconnect_does_not_replay_committed_history() {
             match update {
                 ViewUpdate::State(_) => {
                     if let Some(sender) = reset_tx.take() {
+                        let _ = sender.send(());
+                    } else if let Some(sender) = reattached_tx.take() {
                         let _ = sender.send(());
                     }
                 }

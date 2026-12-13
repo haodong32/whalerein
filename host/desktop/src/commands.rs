@@ -2155,13 +2155,13 @@ mod command_tests {
         let relay = super::set_standalone_relay(
             app.handle(),
             state.clone(),
-            "relay.example:1883".to_string(),
+            "relay.example:8443".to_string(),
         )
         .await
         .unwrap();
         assert_eq!(
             relay.standalone_relay.as_deref(),
-            Some("relay.example:1883")
+            Some("relay.example:8443")
         );
         let cloud = super::switch_service_mode(
             app.handle(),
@@ -2719,7 +2719,7 @@ mod command_tests {
             super::set_standalone_relay(
                 app.handle(),
                 state.clone(),
-                "relay.example:1883".to_string(),
+                "relay.example:8443".to_string(),
             )
             .await
             .unwrap_err()

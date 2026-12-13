@@ -166,7 +166,7 @@ database_path: "${MISSING_DATABASE_URL}"
 admin_token: "a"
 host_provisioning_token: "b"
 broker:
-  url: "tcp://127.0.0.1:1883"
+  url: "tcp://127.0.0.1:8443"
   username: "access"
   password: "c"
 internal:

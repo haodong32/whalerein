@@ -647,20 +647,20 @@ esac
             );
         }
 
-        #[tokio::test]
-        async fn restart_reports_a_failed_server_start() {
+        #[test]
+        fn restart_reports_a_failed_server_start() {
             let (dir, binary) = fake_binary("#!/bin/sh\nexit 1\n");
-            {
-                let _guard = crate::test_support::env_lock();
-                std::env::set_var("WHALEREIN_CODEX_BINARY", &binary);
-            }
+            // Hold the environment lock for the whole test: the sibling case
+            // sets the same variable, and releasing it around the restart call
+            // lets the two tests observe each other's binary.
+            let _guard = crate::test_support::env_lock();
+            std::env::set_var("WHALEREIN_CODEX_BINARY", &binary);
             let profile = tempfile::tempdir().unwrap();
-            let error = restart(
+            let error = tauri::async_runtime::block_on(restart(
                 profile.path().to_path_buf(),
                 default_socket(profile.path()),
                 Client::Cli,
-            )
-            .await
+            ))
             .unwrap_err();
             std::env::remove_var("WHALEREIN_CODEX_BINARY");
             drop(dir);
@@ -670,20 +670,17 @@ esac
             );
         }
 
-        #[tokio::test]
-        async fn restart_reports_a_missing_app_server_socket() {
+        #[test]
+        fn restart_reports_a_missing_app_server_socket() {
             let (dir, binary) = fake_binary("#!/bin/sh\nexit 0\n");
-            {
-                let _guard = crate::test_support::env_lock();
-                std::env::set_var("WHALEREIN_CODEX_BINARY", &binary);
-            }
+            let _guard = crate::test_support::env_lock();
+            std::env::set_var("WHALEREIN_CODEX_BINARY", &binary);
             let profile = tempfile::tempdir().unwrap();
-            let error = restart(
+            let error = tauri::async_runtime::block_on(restart(
                 profile.path().to_path_buf(),
                 default_socket(profile.path()),
                 Client::Cli,
-            )
-            .await
+            ))
             .unwrap_err();
             std::env::remove_var("WHALEREIN_CODEX_BINARY");
             drop(dir);

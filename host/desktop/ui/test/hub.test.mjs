@@ -207,10 +207,10 @@ test('AC-07/14/15/20/24 Advanced hot-applies Standalone mode and focuses the uns
   await relay.fill('invalid');
   await button(page, 'Apply').click();
   await expect(page.getByRole('alert')).toContainText('Enter a valid relay address.');
-  await relay.fill('relay.example.test:1883');
+  await relay.fill('relay.example.test:8443');
   await button(page, 'Apply').click();
-  await waitForCall(page, 'set_standalone_relay', { address: 'relay.example.test:1883' });
-  await expect(relay).toHaveValue('relay.example.test:1883');
+  await waitForCall(page, 'set_standalone_relay', { address: 'relay.example.test:8443' });
+  await expect(relay).toHaveValue('relay.example.test:8443');
   await expect(page.getByText('Relay address unset')).toHaveCount(0);
   await button(page, 'Use Cloud').click();
   await waitForCall(page, 'switch_service_mode', { mode: 'cloud', cloudEnvironment: 'production' });
@@ -678,7 +678,7 @@ test('test_native_browser_bad_draft_is_read_only', async (t) => {
     owner: 'devices'
   });
   const relay = page.getByLabel('Relay address');
-  await expect(relay).toHaveValue('relay.example.test:1883');
+  await expect(relay).toHaveValue('relay.example.test:8443');
   await relay.fill('invalid relay draft');
   await button(page, 'Apply').click();
   await expect(page.getByRole('alert')).toContainText('Enter a valid relay address.');
@@ -687,13 +687,13 @@ test('test_native_browser_bad_draft_is_read_only', async (t) => {
   });
   await expect(page.getByText('Work phone', { exact: true })).toBeVisible();
   await button(page, 'Advanced').click();
-  await expect(relay).toHaveValue('relay.example.test:1883');
+  await expect(relay).toHaveValue('relay.example.test:8443');
   assert.equal((await calls(page, 'revoke_device')).length, 0);
 });
 
 test('test_native_settings_advanced_fields_and_network_failure_copy', async (t) => {
   const settings = await windowTest(t, { route: '/advanced', scenario: 'standalone' });
-  await expect(settings.getByLabel('Relay address')).toHaveValue('relay.example.test:1883');
+  await expect(settings.getByLabel('Relay address')).toHaveValue('relay.example.test:8443');
   await expect(settings.getByRole('region', { name: 'Diagnostics' })).toBeVisible();
   const pairing = await windowTest(t, { route: '/pairing', scenario: 'network-error' });
   await expect(pairing.getByText("Standalone pairing couldn't start")).toBeVisible();

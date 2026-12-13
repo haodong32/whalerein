@@ -254,7 +254,7 @@ mod tests {
 
     fn credential() -> BrokerCredential {
         BrokerCredential {
-            ws_url: "ws://127.0.0.1:1883".to_string(),
+            ws_url: "ws://127.0.0.1:8443".to_string(),
             username: "host".to_string(),
             password: "secret".to_string(),
             node_id: "node".to_string(),
@@ -328,7 +328,7 @@ mod tests {
         std::env::set_var("WHALEREIN_HUB_ACCESS", "https://access.example.test");
         std::env::set_var("WHALEREIN_HUB_HOST_ID", "  pinned-host  ");
         let fixture = Fixture::new();
-        let start = fixture.start(None, Some("127.0.0.1:1883"), "transport-test");
+        let start = fixture.start(None, Some("127.0.0.1:8443"), "transport-test");
         std::env::remove_var("WHALEREIN_HUB_WS_USER");
         std::env::remove_var("WHALEREIN_HUB_WS_PASSWORD");
         std::env::remove_var("WHALEREIN_HUB_ACCESS");
@@ -337,7 +337,7 @@ mod tests {
         assert_eq!(config.username, "env-user");
         assert_eq!(config.password, "env-password");
         assert_eq!(config.host, "127.0.0.1");
-        assert_eq!(config.port, 1883);
+        assert_eq!(config.port, 8443);
         assert_eq!(config.client_id, "whalerein-host-pinned-host");
         assert!(config.tls.is_none());
     }
@@ -349,7 +349,7 @@ mod tests {
         let start = fixture.start(Some(&credential()), None, "transport-test");
         let config = start.config.expect("configured cloud relay");
         assert_eq!(config.host, "127.0.0.1");
-        assert_eq!(config.port, 1883);
+        assert_eq!(config.port, 8443);
         assert!(start.router.is_some());
         let generation = std::fs::read_to_string(
             fixture

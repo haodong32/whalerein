@@ -23,6 +23,19 @@ pub(crate) fn env_lock() -> std::sync::MutexGuard<'static, ()> {
     ENV.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
+/// Serialize tests that touch the shared OS keychain entry.
+///
+/// macOS serializes keychain access per process in practice, but concurrent
+/// tests that create, read and delete the same service can still race on the
+/// delete-between-clear-and-load window. Holding this lock for the whole test
+/// keeps the assertions deterministic without changing product behaviour.
+pub(crate) fn keychain_lock() -> std::sync::MutexGuard<'static, ()> {
+    static KEYCHAIN: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    KEYCHAIN
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
 /// Headless Tauri application with the plugins the tray registers.
 pub(crate) struct MockApp {
     pub(crate) app: tauri::App<tauri::test::MockRuntime>,

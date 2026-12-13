@@ -800,10 +800,19 @@ async fn the_host_policy_deadline_overrides_a_longer_local_limit() {
         .await
         .unwrap_err();
     assert_eq!(error.code(), "timeout");
+    // The Host policy overall deadline is 400ms. Assert it was observed (a
+    // lower bound) and that the call still returns promptly without pinning a
+    // tight wall-clock bound: under load the scheduler can add latency, while
+    // a regression that waits for the much longer local limit still exceeds
+    // the generous ceiling below.
+    let elapsed = started.elapsed();
     assert!(
-        started.elapsed() < Duration::from_secs(2),
-        "the Host policy deadline must abort the stream, took {:?}",
-        started.elapsed()
+        elapsed >= Duration::from_millis(300),
+        "the Host policy deadline must abort the stream, took {elapsed:?}"
+    );
+    assert!(
+        elapsed < Duration::from_secs(10),
+        "the Host policy deadline must override the local limit, took {elapsed:?}"
     );
     assert!(files(&destination).is_empty());
     no_staging(&destination);

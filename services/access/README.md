@@ -163,7 +163,7 @@ export WHALEREIN_ADMIN_TOKEN='replace-me'
 export WHALEREIN_HOST_PROVISIONING_TOKEN='replace-me-too'
 export WHALEREIN_BROKER_PASSWORD='replace-me-three'
 export WHALEREIN_INTERNAL_TOKEN='replace-me-four'
-export WHALEREIN_BROKER_URL='tcp://127.0.0.1:1883'
+export WHALEREIN_BROKER_URL='tcp://127.0.0.1:8443'
 # Required object transport; choose exactly one.
 export WHALEREIN_STORAGE_BACKEND='access-http'
 # s3 only; never commit these values.
