@@ -112,15 +112,12 @@ func TestRunHealthyServerAgainstDatabase(t *testing.T) {
 	}
 
 	internalBase := fmt.Sprintf("http://127.0.0.1:%d", internalPort)
-	connectBody := "clientid=whalerein-host-h1&username=host%3Ah1&password=host-token-value"
-	response = postInternal(t, internalBase+"/internal/broker/connect", connectBody, "internal-token-value")
-	policyBody := readBody(t, response)
-	if response.StatusCode != http.StatusOK || !strings.HasPrefix(policyBody, "whalerein/1\nok\nkind host\n") {
-		t.Fatalf("policy callback = %d %s", response.StatusCode, policyBody)
-	}
-	response = postInternal(t, internalBase+"/internal/broker/connect", connectBody, "wrong")
-	if response.StatusCode != http.StatusUnauthorized {
-		t.Fatalf("bad internal token = %d", response.StatusCode)
+	// The Mosquitto plugin callback is gone: the internal listener exposes no
+	// routes, and an unauthenticated request cannot reach a handler either way.
+	response = postInternal(t, internalBase+"/internal/broker/connect", "clientid=whalerein-host-h1", "internal-token-value")
+	_ = response.Body.Close()
+	if response.StatusCode != http.StatusNotFound {
+		t.Fatalf("retired broker callback = %d", response.StatusCode)
 	}
 
 	cancel()

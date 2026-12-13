@@ -52,9 +52,9 @@ type Notification struct {
 	Reason      int
 }
 
-// Transport usernames name one device or one App session. Kicks and block
+// Principal keys name one device or one App session. Kicks and block
 // enforcement address the same identities the WebSocket principal carries.
 const (
-	DeviceUsernamePrefix  = "device:"
-	SessionUsernamePrefix = "session:"
+	DevicePrincipalPrefix  = "device:"
+	SessionPrincipalPrefix = "session:"
 )

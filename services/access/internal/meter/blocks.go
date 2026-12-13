@@ -52,7 +52,7 @@ type BlockStore interface {
 
 // BlockBroker is the broker control surface for quota enforcement.
 type BlockBroker interface {
-	KickUsername(ctx context.Context, username string) error
+	KickPrincipal(ctx context.Context, principal string) error
 	PushBlockSet(ctx context.Context, clear bool, principals []string) error
 	BrokerEpoch() string
 }
@@ -399,7 +399,7 @@ func (e *Enforcer) Reconcile(ctx context.Context) error {
 			if _, done := state.principals[username]; done {
 				continue
 			}
-			if err := e.broker.KickUsername(ctx, username); err != nil {
+			if err := e.broker.KickPrincipal(ctx, username); err != nil {
 				kickErr = errors.Join(kickErr, fmt.Errorf("kick %s: %w", username, err))
 				continue
 			}

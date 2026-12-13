@@ -22,7 +22,6 @@ import (
 	"github.com/whalerein/whalerein/services/access/internal/clientaddr"
 	"github.com/whalerein/whalerein/services/access/internal/diagnostics"
 	"github.com/whalerein/whalerein/services/access/internal/external"
-	"github.com/whalerein/whalerein/services/access/internal/policy"
 	"github.com/whalerein/whalerein/services/access/internal/requests"
 	"github.com/whalerein/whalerein/services/access/internal/selfstatus"
 )
@@ -48,7 +47,6 @@ type AuthService interface {
 	AuthenticateHostRequest(ctx context.Context, proof auth.HostProof) error
 	RevokeHostGrantProof(ctx context.Context, proof auth.HostProof) error
 	AuthenticateBroker(ctx context.Context, clientID, username, password string) (auth.BrokerIdentity, error)
-	BrokerPolicy(ctx context.Context, identity auth.BrokerIdentity) (policy.Connection, error)
 }
 
 // PairingService is the pairing package boundary used by HTTP.
@@ -232,9 +230,7 @@ func (s *Server) limitControl(handler func(http.ResponseWriter, *http.Request, m
 }
 
 func (s *Server) internalRoutes() []routeSpec {
-	return []routeSpec{
-		{method: http.MethodPost, pattern: "/internal/broker/connect", handler: s.handleBrokerConnect},
-	}
+	return []routeSpec{}
 }
 
 func newRouterWithFallbacks(routes []routeSpec, notFound, methodError func(http.ResponseWriter, *http.Request)) *router {

@@ -354,9 +354,7 @@ func TestRouteTableSnapshot(t *testing.T) {
 	if strings.Join(gotPublic, "\n") != strings.Join(wantPublic, "\n") {
 		t.Fatalf("public routes changed:\ngot:\n%s\nwant:\n%s", strings.Join(gotPublic, "\n"), strings.Join(wantPublic, "\n"))
 	}
-	wantInternal := []string{"POST /internal/broker/connect"}
-	gotInternal := routeTable(f.server.internalRoutes())
-	if strings.Join(gotInternal, "\n") != strings.Join(wantInternal, "\n") {
+	if gotInternal := routeTable(f.server.internalRoutes()); len(gotInternal) != 0 {
 		t.Fatalf("internal routes = %v", gotInternal)
 	}
 }
@@ -523,22 +521,6 @@ func TestBoundedResourceIdentifiersRejectUnsafePathAndBodyValues(t *testing.T) {
 }
 
 // --- ACC-20: internal route surface --------------------------------------
-
-func TestInternalRouteSurfaceRequiresTheCallbackToken(t *testing.T) {
-	f := newAPIFixture(t)
-	handler := f.server.InternalHandler()
-	recorder := doRequest(t, handler, http.MethodPost, "/internal/broker/connect", nil, nil)
-	assertError(t, recorder, http.StatusUnauthorized, whalereinv1.ErrorCode_unauthorized)
-	recorder = doRequest(t, handler, http.MethodGet, "/internal/broker/connect", nil,
-		map[string]string{InternalHeader: "internal-token"})
-	assertError(t, recorder, http.StatusMethodNotAllowed, whalereinv1.ErrorCode_invalid_argument)
-	if got := recorder.Header().Get("Allow"); got != "OPTIONS, POST" {
-		t.Fatalf("internal Allow = %q", got)
-	}
-	recorder = doRequest(t, handler, http.MethodPost, "/internal/broker/presence", []byte(`{}`),
-		map[string]string{InternalHeader: "internal-token"})
-	assertError(t, recorder, http.StatusNotFound, whalereinv1.ErrorCode_not_found)
-}
 
 func TestServerRedactionsIgnoreUnknownParameters(t *testing.T) {
 	f := newAPIFixture(t)

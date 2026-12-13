@@ -197,7 +197,11 @@ func (t Timestamp) MarshalYAML() (any, error) {
 // Time returns the instant, or the zero time when the bound is open.
 func (t Timestamp) Time() time.Time { return time.Time(t) }
 
-// BrokerConfig describes the MQTT 5 broker connection.
+// BrokerConfig describes the advertised WebSocket endpoint.
+//
+// Username and password are legacy Mosquitto client credentials. Access no
+// longer connects to a broker, so they are accepted but unused; only the
+// advertised endpoint and the in-process publish timeout matter.
 type BrokerConfig struct {
 	// PublicURL is the advertised WebSocket endpoint, e.g.
 	// wss://access.example.com/v1/ws. An empty value derives it from the
@@ -830,8 +834,6 @@ func (c Config) Validate() error {
 			}
 		}
 	}
-	require("broker.username", c.Broker.Username)
-	require("broker.password", c.Broker.Password)
 	require("internal.callback_token", c.Internal.CallbackToken)
 	if c.Internal.CallbackToken != "" && c.Internal.CallbackToken == c.AdminToken {
 		problems = append(problems, "internal.callback_token must differ from admin_token")
@@ -1084,9 +1086,9 @@ func validateCAFile(path string) error {
 	return nil
 }
 
-// ResolveMQTTPublicURL returns the broker URL advertised in pairing URIs. When
-// broker.public_url is omitted it is derived from public_url and the returned
-// derived flag lets the caller warn about the fallback.
+// ResolveWSPublicURL returns the WebSocket URL advertised in pairing URIs.
+// When broker.public_url is omitted it is derived from public_url and the
+// returned derived flag lets the caller warn about the fallback.
 func (c Config) ResolveWSPublicURL() (string, bool) {
 	if strings.TrimSpace(c.Broker.PublicURL) != "" {
 		return strings.TrimRight(c.Broker.PublicURL, "/"), false

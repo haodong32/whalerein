@@ -9,7 +9,6 @@ import (
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
-	"net/url"
 	"strings"
 	"testing"
 	"time"
@@ -18,9 +17,7 @@ import (
 	"github.com/whalerein/whalerein/services/access/internal/auth"
 	"github.com/whalerein/whalerein/services/access/internal/diagnostics"
 	"github.com/whalerein/whalerein/services/access/internal/pairing"
-	"github.com/whalerein/whalerein/services/access/internal/policy"
 	"github.com/whalerein/whalerein/services/access/internal/requests"
-	"github.com/whalerein/whalerein/services/access/internal/store"
 	"google.golang.org/protobuf/encoding/protojson"
 )
 
@@ -44,8 +41,6 @@ type fakeAuth struct {
 	hostGrants      []string
 	brokerIdentity  auth.BrokerIdentity
 	brokerErr       error
-	brokerPolicy    policy.Connection
-	policyErr       error
 	deviceAuthCalls int
 }
 
@@ -120,10 +115,6 @@ func (f *fakeAuth) RevokeDevice(_ context.Context, deviceID string) error {
 
 func (f *fakeAuth) AuthenticateBroker(context.Context, string, string, string) (auth.BrokerIdentity, error) {
 	return f.brokerIdentity, f.brokerErr
-}
-
-func (f *fakeAuth) BrokerPolicy(context.Context, auth.BrokerIdentity) (policy.Connection, error) {
-	return f.brokerPolicy, f.policyErr
 }
 
 type fakePairing struct {
@@ -214,7 +205,6 @@ func newAPIFixture(t *testing.T) *apiFixture {
 		activeHosts:    map[string]bool{"h1": true},
 		list:           []auth.HostView{{HostID: "h1", Fingerprint: "fp", ProtocolVersion: 1, Online: true}},
 		brokerIdentity: auth.BrokerIdentity{Kind: auth.KindHost, HostID: "h1"},
-		brokerPolicy:   policy.Build(policy.KindHost, "h1", "", nil),
 	}
 	fp := &fakePairing{
 		invitation: &whalereinv1.PairingInvitation{Token: "pair-token", HostId: "h1", ExpiresAtUnixMs: now.Add(time.Minute).UnixMilli(), PairingUri: "whalerein://pair?v=1"},
@@ -583,105 +573,6 @@ func TestBodyLimitRejectsOversizedRequestsAndPreservesTraceID(t *testing.T) {
 	recorder = doRequest(t, f.server.PublicHandler(), http.MethodGet, "/healthz", nil, map[string]string{TraceHeader: "client-trace"})
 	if recorder.Header().Get(TraceHeader) != "client-trace" {
 		t.Fatalf("trace = %q", recorder.Header().Get(TraceHeader))
-	}
-}
-
-func TestInternalBrokerConnectReturnsPolicyTextAndDeniesBadCredentials(t *testing.T) {
-	f := newAPIFixture(t)
-	form := func(values url.Values) []byte { return []byte(values.Encode()) }
-	valid := form(url.Values{"clientid": {"whalerein-host-h1"}, "username": {"host:h1"}, "password": {"host-token"}})
-
-	// The internal token is mandatory.
-	recorder := doRequest(t, f.server.InternalHandler(), http.MethodPost, "/internal/broker/connect", valid, nil)
-	assertError(t, recorder, http.StatusUnauthorized, whalereinv1.ErrorCode_unauthorized)
-	recorder = doRequest(t, f.server.InternalHandler(), http.MethodPost, "/internal/broker/connect", valid, map[string]string{InternalHeader: "wrong"})
-	assertError(t, recorder, http.StatusUnauthorized, whalereinv1.ErrorCode_unauthorized)
-
-	f.auth.brokerPolicy = policy.Build(policy.KindDevice, "", "d1", []store.AdmissionGrant{
-		{HostID: "h1", DeviceID: "d1", Active: true, GrantGeneration: 3},
-	})
-	f.auth.brokerIdentity = auth.BrokerIdentity{Kind: auth.KindDevice, DeviceID: "d1"}
-	device := form(url.Values{
-		"clientid": {"whalerein-device-d1"}, "username": {"device:d1"}, "password": {"device-token"},
-	})
-	recorder = doRequest(t, f.server.InternalHandler(), http.MethodPost, "/internal/broker/connect", device, map[string]string{InternalHeader: "internal-token"})
-	if recorder.Code != http.StatusOK || recorder.Header().Get("Content-Type") != "text/plain; charset=utf-8" {
-		t.Fatalf("connect = %d %q", recorder.Code, recorder.Header().Get("Content-Type"))
-	}
-	want := string(policy.Format(f.auth.brokerPolicy))
-	if recorder.Body.String() != want {
-		t.Fatalf("policy body = %q, want %q", recorder.Body.String(), want)
-	}
-	if !strings.Contains(recorder.Body.String(), "kind device") || strings.Contains(recorder.Body.String(), "will ") {
-		t.Fatalf("policy body = %q", recorder.Body.String())
-	}
-	// A Will is not part of the epoch-5 cohort.
-	withWill := form(url.Values{
-		"clientid": {"whalerein-device-d1"}, "username": {"device:d1"}, "password": {"device-token"},
-		"will": {"whalerein/v1/presence/device/d1"},
-	})
-	recorder = doRequest(t, f.server.InternalHandler(), http.MethodPost, "/internal/broker/connect", withWill, map[string]string{InternalHeader: "internal-token"})
-	if recorder.Code != http.StatusOK || !strings.Contains(recorder.Body.String(), "deny will_not_authorized") {
-		t.Fatalf("will connect = %d %q", recorder.Code, recorder.Body.String())
-	}
-
-	// Bad credentials produce a versioned deny body, not an HTTP error.
-	f.auth.brokerErr = auth.ErrUnauthorized
-	recorder = doRequest(t, f.server.InternalHandler(), http.MethodPost, "/internal/broker/connect", valid, map[string]string{InternalHeader: "internal-token"})
-	if recorder.Code != http.StatusOK || !strings.HasPrefix(recorder.Body.String(), "whalerein/1\ndeny ") {
-		t.Fatalf("deny = %d %q", recorder.Code, recorder.Body.String())
-	}
-	f.auth.brokerErr = nil
-
-	// A Will outside the projected policy is denied even after authentication.
-	foreign := form(url.Values{
-		"clientid": {"whalerein-device-d1"}, "username": {"device:d1"}, "password": {"device-token"},
-		"will": {"whalerein/v1/presence/device/other"},
-	})
-	recorder = doRequest(t, f.server.InternalHandler(), http.MethodPost, "/internal/broker/connect", foreign, map[string]string{InternalHeader: "internal-token"})
-	if !strings.Contains(recorder.Body.String(), "deny will_not_authorized") {
-		t.Fatalf("foreign will = %q", recorder.Body.String())
-	}
-
-	// Policy projection failures also fail closed.
-	f.auth.policyErr = errors.New("db down")
-	recorder = doRequest(t, f.server.InternalHandler(), http.MethodPost, "/internal/broker/connect", device, map[string]string{InternalHeader: "internal-token"})
-	if !strings.Contains(recorder.Body.String(), "deny unavailable") {
-		t.Fatalf("policy failure = %q", recorder.Body.String())
-	}
-	f.auth.policyErr = auth.ErrUnauthorized
-	recorder = doRequest(t, f.server.InternalHandler(), http.MethodPost, "/internal/broker/connect", device, map[string]string{InternalHeader: "internal-token"})
-	if recorder.Body.String() != "whalerein/1\ndeny unauthorized\n" {
-		t.Fatalf("revocation during projection = %q", recorder.Body.String())
-	}
-	f.auth.policyErr = nil
-
-	f.auth.brokerErr = auth.ErrUnavailable
-	recorder = doRequest(t, f.server.InternalHandler(), http.MethodPost, "/internal/broker/connect", device, map[string]string{InternalHeader: "internal-token"})
-	if recorder.Body.String() != "whalerein/1\ndeny unavailable\n" {
-		t.Fatalf("transient authentication failure = %q", recorder.Body.String())
-	}
-	f.auth.brokerErr = nil
-
-	// Malformed form bodies are denied.
-	recorder = doRequest(t, f.server.InternalHandler(), http.MethodPost, "/internal/broker/connect", []byte("clientid=%zz"), map[string]string{InternalHeader: "internal-token"})
-	if !strings.Contains(recorder.Body.String(), "deny ") {
-		t.Fatalf("malformed = %q", recorder.Body.String())
-	}
-}
-
-func TestInternalBrokerConnectEnforcesBodyBound(t *testing.T) {
-	f := newAPIFixture(t)
-	oversized := make([]byte, 64<<10+1)
-	for index := range oversized {
-		oversized[index] = 'a'
-	}
-	recorder := doRequest(t, f.server.InternalHandler(), http.MethodPost, "/internal/broker/connect", oversized, map[string]string{
-		InternalHeader: "internal-token",
-		"Content-Type": "application/x-www-form-urlencoded",
-	})
-	if recorder.Code != http.StatusOK || !strings.Contains(recorder.Body.String(), "deny malformed_request") {
-		t.Fatalf("oversized = %d %q", recorder.Code, recorder.Body.String())
 	}
 }
 

@@ -8,7 +8,6 @@ import (
 	"io"
 	"mime"
 	"net/http"
-	"net/url"
 	"regexp"
 	"strconv"
 	"strings"
@@ -18,7 +17,6 @@ import (
 	"github.com/whalerein/whalerein/services/access/internal/auth"
 	"github.com/whalerein/whalerein/services/access/internal/diagnostics"
 	"github.com/whalerein/whalerein/services/access/internal/pairing"
-	"github.com/whalerein/whalerein/services/access/internal/policy"
 	"github.com/whalerein/whalerein/services/access/internal/requests"
 	"github.com/whalerein/whalerein/services/access/pkg/identity"
 	"github.com/whalerein/whalerein/services/access/pkg/routeproof"
@@ -655,59 +653,4 @@ func (s *Server) redactions(meta *requestMeta) map[string]string {
 		}
 	}
 	return out
-}
-
-// handleBrokerConnect answers one deferred Mosquitto CONNECT validation. The
-// response is the versioned broker policy for this connection: it carries the
-// principal, its complete local ACL set and the monotonic policy revision.
-func (s *Server) handleBrokerConnect(w http.ResponseWriter, r *http.Request, _ map[string]string) {
-	// Read at most the 64 KiB contract bound plus one byte so an oversized
-	// request is detected without buffering the whole body. The response stays
-	// the versioned text protocol, so a plain deny is written instead of an
-	// HTTP 413.
-	body, err := io.ReadAll(io.LimitReader(r.Body, (64<<10)+1))
-	if err != nil || len(body) > 64<<10 {
-		writeBrokerPolicy(w, []byte("whalerein/1\ndeny malformed_request\n"))
-		return
-	}
-	form, err := url.ParseQuery(string(body))
-	if err != nil {
-		writeBrokerPolicy(w, []byte("whalerein/1\ndeny malformed_request\n"))
-		return
-	}
-	clientID := form.Get("clientid")
-	username := form.Get("username")
-	password := form.Get("password")
-	will := form.Get("will")
-	identity, err := s.deps.Auth.AuthenticateBroker(r.Context(), clientID, username, password)
-	if err != nil {
-		writeBrokerConnectFailure(w, err)
-		return
-	}
-	connection, err := s.deps.Auth.BrokerPolicy(r.Context(), identity)
-	if err != nil {
-		s.deps.Logger.Warn("broker policy projection failed", "error", err.Error())
-		writeBrokerConnectFailure(w, err)
-		return
-	}
-	if !connection.WillAllowed(will) {
-		writeBrokerPolicy(w, []byte("whalerein/1\ndeny will_not_authorized\n"))
-		return
-	}
-	writeBrokerPolicy(w, policy.Format(connection))
-}
-
-func writeBrokerConnectFailure(w http.ResponseWriter, err error) {
-	if errors.Is(err, auth.ErrUnauthorized) || errors.Is(err, auth.ErrForbidden) ||
-		errors.Is(err, auth.ErrBadRequest) || errors.Is(err, auth.ErrNotFound) {
-		writeBrokerPolicy(w, []byte("whalerein/1\ndeny unauthorized\n"))
-		return
-	}
-	writeBrokerPolicy(w, []byte("whalerein/1\ndeny unavailable\n"))
-}
-
-func writeBrokerPolicy(w http.ResponseWriter, body []byte) {
-	w.Header().Set("Content-Type", "text/plain; charset=utf-8")
-	w.WriteHeader(http.StatusOK)
-	_, _ = w.Write(body)
 }

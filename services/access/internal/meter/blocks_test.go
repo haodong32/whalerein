@@ -104,8 +104,8 @@ func (f *fakeBlockBroker) PushBlockSet(_ context.Context, clear bool, principals
 	return f.pushErr
 }
 
-func (f *fakeBlockBroker) KickUsername(_ context.Context, username string) error {
-	f.kicks = append(f.kicks, username)
+func (f *fakeBlockBroker) KickPrincipal(_ context.Context, principal string) error {
+	f.kicks = append(f.kicks, principal)
 	return f.kickErr
 }
 

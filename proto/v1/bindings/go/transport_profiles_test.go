@@ -7,10 +7,10 @@ import (
 )
 
 type profileSource struct {
-	Schema                 string `json:"schema"`
-	DefaultProfile         string `json:"defaultProfile"`
+	Schema          string `json:"schema"`
+	DefaultProfile  string `json:"defaultProfile"`
 	FrameLimitBytes uint64 `json:"frameLimitBytes"`
-	Profiles               map[string]struct {
+	Profiles        map[string]struct {
 		WireName            string `json:"wireName"`
 		PacketBytes         uint32 `json:"packetBytes"`
 		PacketOverheadBytes uint32 `json:"packetOverheadBytes"`

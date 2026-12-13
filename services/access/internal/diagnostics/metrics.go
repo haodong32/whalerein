@@ -49,7 +49,7 @@ type Metrics struct {
 	HTTPRouteResponses    *prometheus.CounterVec
 	HostRequestDuration   prometheus.Histogram
 	HostRequestErrors     prometheus.Counter
-	MQTTRouteErrors       prometheus.Counter
+	WSRouteErrors         prometheus.Counter
 	EventRouteDropped     prometheus.Counter
 	LiveDrops             *prometheus.CounterVec
 	ConnectedHosts        prometheus.Gauge
@@ -192,7 +192,7 @@ func NewMetrics() *Metrics {
 			Name: "host_request_errors_total",
 			Help: "HostRequest operations that failed.",
 		}),
-		MQTTRouteErrors: prometheus.NewCounter(prometheus.CounterOpts{
+		WSRouteErrors: prometheus.NewCounter(prometheus.CounterOpts{
 			Name: "ws_route_errors_total",
 			Help: "MQTT messages that could not be validated or routed.",
 		}),
@@ -488,7 +488,7 @@ func NewMetrics() *Metrics {
 		m.HTTPRouteResponses,
 		m.HostRequestDuration,
 		m.HostRequestErrors,
-		m.MQTTRouteErrors,
+		m.WSRouteErrors,
 		m.EventRouteDropped,
 		m.LiveDrops,
 		m.ConnectedHosts,
@@ -623,7 +623,7 @@ func (m *Metrics) ObserveHostRequest(duration time.Duration, failed bool) {
 // RouteError records an MQTT routing failure.
 func (m *Metrics) RouteError() {
 	if m != nil {
-		m.MQTTRouteErrors.Inc()
+		m.WSRouteErrors.Inc()
 	}
 }
 

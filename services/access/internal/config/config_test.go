@@ -165,7 +165,6 @@ func TestValidateRejectsInvalidConfigurationValues(t *testing.T) {
 		{"rejects identical public and internal listeners", func(c *Config) { c.InternalListen = c.Listen }, "internal_listen must differ"},
 		{"rejects unsupported public URL scheme", func(c *Config) { c.PublicURL = "ftp://x" }, "public_url must be"},
 		{"rejects unsupported advertised broker URL scheme", func(c *Config) { c.Broker.PublicURL = "http://x" }, "broker.public_url must use"},
-		{"rejects missing broker password", func(c *Config) { c.Broker.Password = "" }, "broker.password is required"},
 		{"rejects missing internal callback token", func(c *Config) { c.Internal.CallbackToken = "" }, "internal.callback_token is required"},
 		{"rejects callback token matching admin token", func(c *Config) { c.Internal.CallbackToken = c.AdminToken }, "must differ from admin_token"},
 		{"rejects negative HTTP body limit", func(c *Config) { c.HTTP.MaxBodyBytes = -1 }, "max_body_bytes"},

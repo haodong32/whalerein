@@ -5,9 +5,7 @@
 package policy
 
 import (
-	"fmt"
 	"sort"
-	"strings"
 
 	"github.com/whalerein/whalerein/services/access/internal/store"
 )
@@ -181,61 +179,4 @@ func Build(kind, hostID, deviceID string, grants []store.AdmissionGrant) Connect
 		return left.Filter < right.Filter
 	})
 	return connection
-}
-
-// WillAllowed reports whether a CONNECT Will topic is inside the policy.
-func (c Connection) WillAllowed(topic string) bool {
-	// The epoch-6 cohort has no Device Will. A CONNECT without one is allowed;
-	// a CONNECT that asks for one is rejected rather than accepted as a hidden
-	// presence fallback.
-	return topic == ""
-}
-
-// Format renders the versioned broker policy response.
-func Format(c Connection) []byte {
-	var builder strings.Builder
-	builder.WriteString("whalerein/1\nok\n")
-	fmt.Fprintf(&builder, "kind %s\n", c.Kind)
-	if c.HostID != "" {
-		fmt.Fprintf(&builder, "host %s\n", c.HostID)
-	}
-	if c.DeviceID != "" {
-		fmt.Fprintf(&builder, "device %s\n", c.DeviceID)
-	}
-	fmt.Fprintf(&builder, "revision %d\nready 1\n", c.Revision)
-	if c.SessionID != "" {
-		fmt.Fprintf(&builder, "session %s %d %d\n", c.SessionID, c.SessionRevision, c.SessionExpiresAt)
-	}
-	if c.Will != "" {
-		fmt.Fprintf(&builder, "will %s\n", c.Will)
-	}
-	for _, entry := range c.Entries {
-		host := entry.HostID
-		if host == "" {
-			host = "-"
-		}
-		fmt.Fprintf(&builder, "acl %s %d %s %s\n", entry.Access, entry.Revision, host, entry.Filter)
-	}
-	return []byte(builder.String())
-}
-
-// ControlMessages renders the policy management operations that reconcile one
-// connection: one set request, or a removal when the connection has no policy.
-func ControlMessages(c Connection, clientID string, ttlMillis int) []string {
-	fields := []string{
-		fmt.Sprintf("client %s", clientID),
-		fmt.Sprintf("kind %s", c.Kind),
-		fmt.Sprintf("device %s", c.DeviceID),
-		fmt.Sprintf("host %s", c.HostID),
-		fmt.Sprintf("revision %d", c.Revision),
-		fmt.Sprintf("ttl %d", ttlMillis),
-	}
-	for _, entry := range c.Entries {
-		host := entry.HostID
-		if host == "" {
-			host = "-"
-		}
-		fields = append(fields, fmt.Sprintf("acl %s %d %s %s", entry.Access, entry.Revision, host, entry.Filter))
-	}
-	return fields
 }

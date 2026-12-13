@@ -6,7 +6,6 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
-	"net/url"
 	"strings"
 	"sync"
 	"testing"
@@ -348,10 +347,6 @@ func TestRelayUsageExemptsOperationalAndControlPlaneRoutes(t *testing.T) {
 		})
 	}
 
-	form := url.Values{"clientid": {"whalerein-host-h1"}, "username": {"host:h1"}, "password": {"host-token"}}
-	doRequest(t, fixture.server.InternalHandler(), http.MethodPost, "/internal/broker/connect",
-		[]byte(form.Encode()), map[string]string{InternalHeader: "internal-token"})
-
 	deviceCalls, hostCalls, records := meter.snapshot()
 	if len(records) != 0 || len(deviceCalls) != 0 || len(hostCalls) != 0 {
 		t.Fatalf("exempt routes metered: records %+v device %+v host %+v", records, deviceCalls, hostCalls)
@@ -419,7 +414,7 @@ func TestPublishRelayUsageWithoutRequestMetaIsANoOp(t *testing.T) {
 }
 
 func TestRelayUsageExemptRouteClassification(t *testing.T) {
-	for _, route := range []string{"", "/internal/broker/connect", "/healthz", "/v1/hosts/{host_id}/authority", "/v1/devices/{device_id}"} {
+	for _, route := range []string{"", "/healthz", "/v1/hosts/{host_id}/authority", "/v1/devices/{device_id}"} {
 		if !relayUsageExempt(route) {
 			t.Fatalf("route %q should be exempt", route)
 		}

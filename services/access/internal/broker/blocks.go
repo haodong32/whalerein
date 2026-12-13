@@ -103,25 +103,25 @@ func (s *Service) Blocked(kind, id string) bool {
 	return s.blocks.blocked(kind, id, s.now())
 }
 
-// KickUsername disconnects every transport connection with the exact device or
-// session identity. A repeated or late kick is a safe no-op.
-func (s *Service) KickUsername(ctx context.Context, username string) error {
-	if username == "" {
-		return errors.New("broker: kick username is required")
+// KickPrincipal disconnects every transport connection with the exact device
+// or session identity. A repeated or late kick is a safe no-op.
+func (s *Service) KickPrincipal(ctx context.Context, principal string) error {
+	if principal == "" {
+		return errors.New("broker: kick principal is required")
 	}
 	server := s.transportServer()
 	if server == nil {
 		return ErrUnavailable
 	}
 	switch {
-	case strings.HasPrefix(username, DeviceUsernamePrefix) && len(username) > len(DeviceUsernamePrefix):
-		server.KickDevice(strings.TrimPrefix(username, DeviceUsernamePrefix))
+	case strings.HasPrefix(principal, DevicePrincipalPrefix) && len(principal) > len(DevicePrincipalPrefix):
+		server.KickDevice(strings.TrimPrefix(principal, DevicePrincipalPrefix))
 		return nil
-	case strings.HasPrefix(username, SessionUsernamePrefix) && len(username) > len(SessionUsernamePrefix):
-		server.KickSession(strings.TrimPrefix(username, SessionUsernamePrefix))
+	case strings.HasPrefix(principal, SessionPrincipalPrefix) && len(principal) > len(SessionPrincipalPrefix):
+		server.KickSession(strings.TrimPrefix(principal, SessionPrincipalPrefix))
 		return nil
 	}
-	return errors.New("broker: quota kicks target only a named device or session username")
+	return errors.New("broker: quota kicks target only a named device or session principal")
 }
 
 // PushBlockSet applies the blocked-principal set in-process and closes the
