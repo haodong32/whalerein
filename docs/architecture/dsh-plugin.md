@@ -162,24 +162,15 @@ and execution. The App Server releases the native question
 claim field.
 
 
-## HTTP claim lease
+## Command liveness
 
-One-shot CLI commands submit and read results through the Access HTTP API; they
-do not depend on a renewable WebSocket lease. Liveness is exact and durable on the
-request row: only the authenticated device's own
-`POST /v1/requests/{id}/heartbeat` renews that request's 10-second lease, bounded
-by its original deadline, using database time. A status `GET`, another request,
-another device and observation or query traffic cannot renew it. A bounded
-sweep atomically expires an elapsed lease exactly once, records retryable
-cancellation metadata on the same row, stops forwarding a closed request, and
-publishes a bounded exact-scope `request_stale` notice on the Host's presence
-topic. Publication alone is not proof of native release; pending notices replay
-after restart or broker failure. Host validates the exact
-host/device/request/command/digest/deadline binding, fences a not-yet-admitted
-request through its command journal, and cancels only that execution. The hard
-request deadline remains the final fallback. Notice handling may share the Host's
-WebSocket connection owner, but a command lifetime is independent of any observation
-and of WebSocket keepalive.
+One-shot CLI commands submit and read results over the WebSocket query lane; there is
+no HTTP submission route, no client lease and no heartbeat. Liveness is the connection
+itself: a frame is admitted only while its deadline is in the future and its session
+permit, grant and revocation state are current. A dropped connection fails the waiter
+with a retryable transport error, and the caller may re-issue the command within its
+remaining deadline; the Host deduplicates by `command_id` and enforces the request
+deadline locally.
 
 ## Connection configuration
 

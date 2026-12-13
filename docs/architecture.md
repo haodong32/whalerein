@@ -85,10 +85,9 @@ Event:   Host --WS host event--> Access --WS device event--> Core
 Preview: Host --WS host live--> Access --WS device live--> Core
 ```
 
-After pairing, hybrid SIGMA-I handshakes and session queries use the WebSocket query lane;
-durable commands still use `POST /v1/hosts/{host_id}/requests` with the exact
-`POST /v1/requests/{request_id}/heartbeat` and an authoritative result read by
-`request_id`. Session operations have no separate HTTP routes, and the retired
+After pairing, hybrid SIGMA-I handshakes, session queries and durable commands use the
+single WebSocket query lane; results return on the correlated reply channel and nothing
+is persisted in Access. Session operations have no separate HTTP routes, and the retired
 post-pairing HTTPS handshake/query path is not a fallback. The Host opens
 outbound connections only and exposes no inbound listener.
 

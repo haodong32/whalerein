@@ -330,25 +330,14 @@ cannot verify device possession or Host authorship of the status bytes; it only
 enforces the purpose, the tuple correlation, the bounds and the private channel. A
 Host that answers without those checks would make the relay an oracle.
 
-## Exact request liveness and cancellation
+## Request liveness
 
-A non-terminal one-shot request owns one client lease on its existing request
-row. Only an explicit `POST /v1/requests/{id}/heartbeat` from the exact
-authenticated device and session renews it. `GET /v1/requests/{id}`, result
-reads, observation traffic, sibling heartbeats and foreign devices never renew
-it. Renewal uses database time, cannot pass the original `expires_at`, and
-cannot revive a terminal or elapsed lease. A non-renewal is a typed `404`, `410`
-or `409` response, never a silent `204`. A lease that is absent on a historical
-row is unknown, not expired.
-
-A bounded sweep atomically moves one elapsed live lease to an irreversible
-`expired` state, stops forwarding, and records a retryable pending cancellation
-on the same row. The published notice is bounded and scoped to the exact
-Host/device/request/command/digest/deadline; it contains no question or answer
-content. Publish success is not native release, and a notice that cannot be
-published replays after restart or transport recovery. A late read may return the
-recorded outcome but cannot reopen execution. Authorization revocation remains
-independent and stronger than transport or lease liveness.
+Access keeps no request state. A query or command lives only as a bounded in-memory
+waiter bound to the connection generation that submitted it; the frame deadline, the
+session permit and the grant are re-checked on admission, and revocation fences and
+kicks the connection. There is no heartbeat, no lease row and no cancellation notice:
+closing the connection or passing the deadline is the cancellation. The Host enforces
+the request deadline and deduplicates commands by `command_id`.
 
 ## Object transport
 
