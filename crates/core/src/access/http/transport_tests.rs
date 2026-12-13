@@ -53,6 +53,9 @@ async fn sends_expected_wire_paths_headers_and_bodies() {
                     expires_at_unix_ms: 1,
                 },
             ),
+            ("POST", "/v1/requests/00000000000000000000000000000001/heartbeat") => {
+                MockResponse::empty(204)
+            }
             ("GET", "/v1/requests/00000000000000000000000000000001") => MockResponse::json(
                 200,
                 &RequestState {
@@ -95,6 +98,7 @@ async fn sends_expected_wire_paths_headers_and_bodies() {
     let receipt = client.submit_request("h-1", &outgoing).await.unwrap();
     assert_eq!(receipt.status, OnlineStatus::Received as i32);
     let state = client.get_request(REQUEST_ID).await.unwrap();
+    client.heartbeat_request(REQUEST_ID).await.unwrap();
     assert_eq!(state.status, OnlineStatus::Succeeded as i32);
     client.delete_device("d-1").await.unwrap();
     let pairing_client = AccessClient::new(server.url(), None).unwrap();
@@ -108,7 +112,7 @@ async fn sends_expected_wire_paths_headers_and_bodies() {
     assert_eq!(claim.device_token, "token");
 
     let seen = seen.lock().unwrap();
-    assert_eq!(seen.len(), 5);
+    assert_eq!(seen.len(), 6);
     assert_eq!(seen[0].0, "GET");
     assert_eq!(seen[0].1, "/v1/hosts");
     assert_eq!(
@@ -119,8 +123,12 @@ async fn sends_expected_wire_paths_headers_and_bodies() {
     assert_eq!(submitted.request_id, REQUEST_ID);
     assert_eq!(seen[1].2.get(TRACE_HEADER).unwrap(), client.trace_id());
     assert_eq!(seen[2].2.get(TRACE_HEADER).unwrap(), client.trace_id());
-    assert_eq!(seen[4].1, "/v1/pairing/claims");
-    assert!(!seen[4].2.contains_key("authorization"));
+    assert_eq!(
+        seen[3].1,
+        "/v1/requests/00000000000000000000000000000001/heartbeat"
+    );
+    assert_eq!(seen[5].1, "/v1/pairing/claims");
+    assert!(!seen[5].2.contains_key("authorization"));
 
     let events = sink.0.lock().unwrap();
     let request_events: Vec<_> = events

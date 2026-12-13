@@ -540,7 +540,6 @@ func runServerWithStore(ctx context.Context, cfg config.Config, logger *slog.Log
 		ClientAddress:            resolver,
 		ClientReference:          referencer,
 		Relay:                    relayService,
-		RequestLookup:            requestlookup.New(db, stager, cfg.External.SessionAuthorityRevision),
 	}
 	// Assign through the interface only when external mode is configured. A
 	// typed nil *external.Service would make the interface non-nil and turn the

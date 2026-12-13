@@ -466,6 +466,12 @@ accepted on this epoch.
 
 ## Requests and results
 
+> Status: command submission and result persistence are still the durable HTTP
+> lane described here. Moving command submission and its outcome journal to the
+> WebSocket query lane is the remaining #26 work; today the WebSocket lane
+> serves the transient query path and the Core handshake, not command
+> submission.
+
 `POST /v1/hosts/{host_id}/requests` accepts a `HostRequest` from an authorized
 device for the durable command lane. Every request validates the application
 `protocol_version` (1) and `relay_version` (6). A non-matching relay epoch is

@@ -194,7 +194,6 @@ type apiFixture struct {
 	pairing   *fakePairing
 	requests  *fakeRequests
 	directory *fakeDirectory
-	lookup    *fakeLookup
 	ready     *diagnostics.Readiness
 }
 
@@ -219,7 +218,6 @@ func newAPIFixture(t *testing.T) *apiFixture {
 	readiness := diagnostics.NewReadiness()
 	readiness.Add("database", func(context.Context) error { return nil })
 	fd := &fakeDirectory{directory: &whalereinv1.HostDirectory{HostId: "h1", DisplayName: "Studio Mac", OsFamily: "macos"}}
-	fl := &fakeLookup{}
 	server, err := New(Dependencies{
 		Auth: fa, Pairing: fp, Requests: fr, Directory: fd, Readiness: readiness,
 		Metrics: diagnostics.NewMetrics(), Masker: diagnostics.NewMaskerWithKey([]byte("http")),
@@ -429,6 +427,34 @@ func TestSubmitRouteValidatesAndReturnsRequestReceipt(t *testing.T) {
 	f.auth.authorizeErr = errors.New("db down")
 	recorder = doRequest(t, f.server.PublicHandler(), http.MethodPost, "/v1/hosts/h1/requests", submitBody(), map[string]string{"Authorization": "Bearer device-token"})
 	assertError(t, recorder, http.StatusInternalServerError, whalereinv1.ErrorCode_internal)
+}
+
+// TestDurableCommandLaneRoutesSubmitHeartbeatAndRead pins the three routes the
+// Core command path uses end to end. A change that deletes or renames any of
+// them (as #26 briefly did) must fail here, not in a Core mock.
+func TestDurableCommandLaneRoutesSubmitHeartbeatAndRead(t *testing.T) {
+	f := newAPIFixture(t)
+	device := map[string]string{"Authorization": "Bearer device-token"}
+
+	recorder := doRequest(t, f.server.PublicHandler(), http.MethodPost, "/v1/hosts/h1/requests", submitBody(), device)
+	if recorder.Code != http.StatusOK {
+		t.Fatalf("submit status = %d body=%s", recorder.Code, recorder.Body.String())
+	}
+	recorder = doRequest(t, f.server.PublicHandler(), http.MethodPost, "/v1/requests/r1/heartbeat", nil, device)
+	if recorder.Code != http.StatusNoContent {
+		t.Fatalf("heartbeat status = %d body=%s", recorder.Code, recorder.Body.String())
+	}
+	recorder = doRequest(t, f.server.PublicHandler(), http.MethodGet, "/v1/requests/r1", nil, device)
+	if recorder.Code != http.StatusOK {
+		t.Fatalf("read status = %d body=%s", recorder.Code, recorder.Body.String())
+	}
+	var state whalereinv1.RequestState
+	if err := protojson.Unmarshal(recorder.Body.Bytes(), &state); err != nil {
+		t.Fatal(err)
+	}
+	if state.GetRequestId() != "r1" || state.GetCommandId() != "c1" {
+		t.Fatalf("read state = %+v", &state)
+	}
 }
 
 func TestGetRequestRouteReturnsAuthorizedRequest(t *testing.T) {

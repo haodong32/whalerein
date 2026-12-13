@@ -103,10 +103,6 @@ type Dependencies struct {
 	// Relay is the temporary ciphertext directory. A nil value keeps the
 	// routes registered and answers unsupported_capability.
 	Relay RelayService
-	// RequestLookup answers the read-only authoritative request state for a
-	// Device that already owns the request. A nil value keeps the route
-	// registered and answers not_found.
-	RequestLookup RequestLookup
 	// External serves external account mode when it is configured. Standalone
 	// deployments leave it nil and keep the invitation routes only.
 	External ExternalService

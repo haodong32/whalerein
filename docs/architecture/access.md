@@ -21,7 +21,7 @@ validation. See [the deployment and identity design](access-evolution.md).
 | `internal/httpapi/` | Public/internal routes, protobuf JSON, safe errors. |
 | `internal/auth/` | Credentials, grants, ACL decisions, host signatures, revocation. |
 | `internal/pairing/` | Invitations, HELLO/FINISH, grant creation, host authorization. |
-| `internal/requests/` | Validation, dedupe, forwarding leases/retries, result application. |
+| `internal/requests/` | Validation, dedupe, forwarding leases/retries, result application. The durable command lane is still HTTP; migrating it to the WebSocket query lane is the remaining #26 work. |
 | `internal/broker/` | In-process realtime routing, readiness, presence, disconnect and opaque event routing. |
 | `internal/query/`, `internal/selfstatus/` | Transient query correlation and bounded self-status relay. |
 | `internal/admission/`, `internal/policy/` | Grant admission and the in-process connection policy shared by the WebSocket registry. |
@@ -192,9 +192,12 @@ with status `429` and this stable document:
 {"code":"quota_exhausted","reason":"quota_exhausted","meter":"relay","resetAt":"2030-01-02T03:04:05Z"}
 ```
 
-`GET /v1/hosts/{host_id}/authority` and the read-only authoritative request
-lookup (`GET /v1/requests/{request_id}`) use that refusal; there is no HTTP
-request submission or heartbeat route left. Control-plane calls stay available so a user can
+`GET /v1/hosts/{host_id}/authority`, command submission
+(`POST /v1/hosts/{host_id}/requests`), the authoritative read
+(`GET /v1/requests/{request_id}`) and the heartbeat
+(`POST /v1/requests/{request_id}/heartbeat`) use that refusal. Command
+submission and its durable result journal are still the HTTP lane; moving them
+to the WebSocket query lane is the remaining #26 work. Control-plane calls stay available so a user can
 always sign out or remove a Device: Device removal and revocation, host
 enrollment, credential replacement, pairing and Host listing are exempt. A
 quota check error fails open: the block list is cost protection, never an

@@ -121,9 +121,9 @@ func classify(err error) errorInfo {
 			code = whalereinv1.ErrorCode_unavailable
 		}
 		return errorInfo{denial.StatusCode, code, "forbidden", denial.Reason}
-	case errors.Is(err, auth.ErrSignatureExpired), errors.Is(err, requestlookup.ErrExpired):
+	case errors.Is(err, auth.ErrSignatureExpired), errors.Is(err, requests.ErrExpired):
 		return errorInfo{http.StatusGone, whalereinv1.ErrorCode_expired, "request expired", ""}
-	case errors.Is(err, auth.ErrForbidden), errors.Is(err, pairing.ErrHostRejected), errors.Is(err, requestlookup.ErrForbidden):
+	case errors.Is(err, auth.ErrForbidden), errors.Is(err, pairing.ErrHostRejected), errors.Is(err, requests.ErrForbidden):
 		return errorInfo{http.StatusForbidden, whalereinv1.ErrorCode_forbidden, "forbidden", ""}
 	case errors.Is(err, errAuthorizationExpired):
 		return errorInfo{http.StatusGone, whalereinv1.ErrorCode_expired, "authorization expired", ""}
