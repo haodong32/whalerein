@@ -10,7 +10,7 @@ from pathlib import Path
 import pytest
 from access_environment import AccessEnvironment
 from environment import (
-    BROKER_PASSWORD,
+    ACCESS_WS_URL,
     INTERNAL_TOKEN,
     Process,
     device_keyring,
@@ -86,139 +86,10 @@ def tmp_path(tmp_path_factory):
     return tmp_path_factory.mktemp("case")
 
 
-class Broker:
-    """One disposable Mosquitto 2.1.4 broker per container, supervised across cases.
-
-    The broker is transport only: persistence is disabled, its plugin state is
-    in memory, and the Access service account authenticates locally against the
-    plugin password file. External principals are admitted through Access's
-    HTTP callback, so a crash is recoverable; the next case restarts it instead
-    of cascading failures.
-    """
-
-    url = "mqtt://127.0.0.1:1883"
-
-    def __init__(self, directory):
-        self.directory = Path(directory)
-        self.plugindir = self.directory / "broker"
-        self.config = self._config_text()
-        self.process = None
-        self.restarts = 0
-
-    def _config_text(self):
-        self.plugindir.mkdir(parents=True, exist_ok=True)
-        # pytest temporary ancestors are private by default, but Mosquitto
-        # drops to the unprivileged nobody account before loading the plugin.
-        # Make the generated credential files traversable within the disposable
-        # container, as the PostgreSQL fixture already does for its data tree.
-        for directory in [self.plugindir, *list(self.plugindir.parents)[:3]]:
-            try:
-                directory.chmod(0o755)
-            except OSError:
-                pass
-        password_file = self.plugindir / "access-password"
-        token_file = self.plugindir / "internal-token"
-        password_file.write_text(BROKER_PASSWORD)
-        token_file.write_text(INTERNAL_TOKEN)
-        return "\n".join(
-            [
-                "# Generated per-broker config for the integration container.",
-                "listener 1883 127.0.0.1",
-                "protocol mqtt",
-                "set_tcp_nodelay true",
-                "allow_anonymous false",
-                "persistence false",
-                "retain_available false",
-                "max_packet_size 1048576",
-                "log_dest stdout",
-                "log_type error",
-                "connection_messages false",
-                "plugin /workspace/.verification/lib/whalerein.so",
-                "plugin_opt_access_username access",
-                f"plugin_opt_access_password_file {password_file}",
-                "plugin_opt_access_auth_url http://127.0.0.1:18081/internal/broker/connect",
-                f"plugin_opt_access_auth_token_file {token_file}",
-                "plugin_opt_auth_timeout_ms 500",
-                "plugin_opt_policy_ttl_ms 15000",
-                "",
-            ]
-        )
-
-    def start(self):
-        if self.process is not None:
-            return
-        config = self.plugindir / "mosquitto.conf"
-        config.write_text(self.config)
-        from integration_report import progress
-
-        progress({"event": "detail", "description": "Waiting for broker readiness"})
-        self.process = Process(
-            ["/usr/local/sbin/mosquitto", "-c", str(config)], self.directory
-        )
-
-        def ready():
-            with socket.create_connection(("127.0.0.1", 1883), timeout=1):
-                return True
-
-        wait(ready, process=self.process)
-
-    def ensure_started(self):
-        """Restart a broker that exited, then wait for readiness."""
-        if self.process is not None and self.process.child.poll() is not None:
-            self.process.close()
-            self.process = None
-            self.restarts += 1
-            from integration_report import progress
-
-            progress(
-                {
-                    "event": "detail",
-                    "description": f"Restarting broker after exit (restart {self.restarts})",
-                }
-            )
-        self.start()
-
-    def close(self):
-        if self.process is not None:
-            self.process.close()
-            self.process = None
-
-
 @pytest.fixture
-def broker_control(tmp_path):
-    fixture = Broker(tmp_path)
-    try:
-        yield fixture
-    finally:
-        fixture.close()
-
-
-@pytest.fixture(scope="session")
-def shared_broker(tmp_path_factory):
-    """Opt-in container-warm broker shared by scenario cases.
-
-    Clean-start MQTT clients and non-retained publishes make a warm broker
-    reusable in principle, but case isolation must be proven per feature group
-    before this becomes the default. Transport cases still stop it first.
-    """
-    # Shared by default; set WHALEREIN_INTEGRATION_SHARED_BROKER=0 to keep a
-    # broker per case (for example while investigating broker-state isolation).
-    if os.environ.get("WHALEREIN_INTEGRATION_SHARED_BROKER", "1") != "1":
-        yield None
-        return
-    directory = tmp_path_factory.mktemp("shared-broker")
-    fixture = Broker(directory)
-    yield fixture
-    fixture.close()
-
-
-@pytest.fixture
-def broker(broker_control, shared_broker):
-    """Direct broker consumers get a started instance and its MQTT URL."""
-    if shared_broker is not None:
-        shared_broker.close()
-    broker_control.ensure_started()
-    yield broker_control.url
+def transport():
+    """The WebSocket endpoint the case's Access fixture serves."""
+    return ACCESS_WS_URL
 
 
 @pytest.fixture(autouse=True)
@@ -264,7 +135,7 @@ def native_app_server(tmp_path):
 
 
 @pytest.fixture
-def rust_scenario(tmp_path, broker_control, shared_broker, request):
+def rust_scenario(tmp_path, request):
     """Start the current Host and DSH stack for a migrated case."""
     from native_app_server import app_server
     from rust_environment import RustScenario
@@ -307,8 +178,9 @@ def rust_scenario(tmp_path, broker_control, shared_broker, request):
             )
         )
         value = RustScenario(tmp_path, start_source, runtime, source_request, model)
-        if "host_mqtt_relay" in request.fixturenames:
-            value.mqtt_port = request.getfixturevalue("host_mqtt_relay").port
+        if "host_ws_relay" in request.fixturenames:
+            relay = request.getfixturevalue("host_ws_relay")
+            value.set_public_ws_url(f"ws://127.0.0.1:{relay.port}/v1/ws")
         if policy := request.node.get_closest_marker("attachment_policy"):
             value.attachment_policy = dict(policy.kwargs)
         if relay := request.node.get_closest_marker("relay_directory"):
@@ -320,26 +192,17 @@ def rust_scenario(tmp_path, broker_control, shared_broker, request):
         if fork_privacy or request.node.get_closest_marker("privacy_access_info_logging") is not None:
             config = value.config.read_text()
             value.config.write_text(config.replace("log:\n  level: error", "log:\n  level: info", 1))
-        broker = shared_broker if shared_broker is not None else broker_control
-        value.broker = broker
-        value.tls_broker = None
         tls = request.node.get_closest_marker("tls")
         if tls is not None:
-            from tls_environment import TlsBroker, certificate
+            from tls_environment import certificate
 
             kind = tls.args[0] if tls.args else "server"
-            value.configure_tls(certificate(kind)["ca"])
-            if shared_broker is not None:
-                shared_broker.close()
-            value.tls_broker = TlsBroker(tmp_path / "tls-broker", cert=kind)
-            cleanup.callback(value.tls_broker.close)
+            material = certificate(kind)
+            value.configure_tls(material["cert"], material["key"])
+            value.ws_ca = material["ca"]
         cleanup.callback(value.close)
         value.start_source()
         value.start_access_process()
-        if value.tls_broker is not None:
-            value.tls_broker.start()
-        else:
-            broker.ensure_started()
         value.wait_access_ready()
         value.start_plugin()
         yield value

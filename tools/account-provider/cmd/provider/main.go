@@ -29,7 +29,7 @@ type config struct {
 	issuer          string
 	unknownIssuer   string
 	serviceIdentity string
-	mqttURL         string
+	wsURL           string
 	region          string
 }
 
@@ -39,7 +39,7 @@ func main() {
 	flag.StringVar(&cfg.issuer, "issuer", "fixture://issuer/a", "issuer identifier")
 	flag.StringVar(&cfg.unknownIssuer, "unknown-issuer", "fixture://issuer/unknown", "untrusted issuer used by negative cases")
 	flag.StringVar(&cfg.serviceIdentity, "service-identity", "https://access.fixture.test", "public service identity")
-	flag.StringVar(&cfg.mqttURL, "mqtt-url", "mqtts://access.fixture.test:8883", "regional MQTT endpoint")
+	flag.StringVar(&cfg.wsURL, "ws-url", "wss://access.fixture.test/v1/ws", "regional WebSocket endpoint")
 	flag.StringVar(&cfg.region, "region", "fixture-a", "region identifier")
 	flag.Parse()
 
@@ -100,7 +100,7 @@ func (p *provider) metadata(w http.ResponseWriter, _ *http.Request) {
 			"enrollments": p.cfg.serviceIdentity + "/v1/enrollments/hosts",
 			"discovery":   p.cfg.serviceIdentity + "/v1/account/hosts",
 			"operations":  p.cfg.serviceIdentity + "/v1/operations",
-			"mqtt":        p.cfg.mqttURL,
+			"ws":          p.cfg.wsURL,
 		},
 	})
 }

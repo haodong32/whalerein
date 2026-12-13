@@ -4,7 +4,7 @@ import time
 import uuid
 from pathlib import Path
 
-from environment import BROKER_PASSWORD, INTERNAL_TOKEN, ROOT, Process, RelayDirectory, http, owns_listener, wait
+from environment import ACCESS_WS_PORT, ACCESS_WS_URL, INTERNAL_TOKEN, ROOT, Process, RelayDirectory, http, owns_listener, wait
 
 DATABASE_BY_SCHEMA = {}
 
@@ -21,14 +21,13 @@ class AccessEnvironment:
         # Case-unique namespace: no broker session, subscription or topic can
         # collide with another case even when a warm broker is shared.
         self.host = "host-" + uuid.uuid4().hex[:16]
-        self.access_client_id = "access-" + uuid.uuid4().hex[:16]
+        self.ws_url = ACCESS_WS_URL
         # Test-only Host attachment policy overrides, injected before start.
         self.attachment_policy = None
         self.env = {
             "WHALEREIN_DATABASE_PATH": str(Path(directory) / "access.db"),
             "WHALEREIN_ADMIN_TOKEN": self.admin,
             "WHALEREIN_HOST_PROVISIONING_TOKEN": uuid.uuid4().hex,
-            "WHALEREIN_BROKER_PASSWORD": BROKER_PASSWORD,
             "WHALEREIN_INTERNAL_TOKEN": INTERNAL_TOKEN,
         }
         self.config = directory / "access.yaml"
@@ -38,17 +37,13 @@ public_url: "http://127.0.0.1:18080"
 database_path: "${WHALEREIN_DATABASE_PATH}"
 admin_token: "${WHALEREIN_ADMIN_TOKEN}"
 host_provisioning_token: "${WHALEREIN_HOST_PROVISIONING_TOKEN}"
+ws:
+  listen: "127.0.0.1:18082"
+  max_frame: 1048576
+  ping_interval: 20s
+  idle_timeout: 60s
 broker:
-  url: "mqtt://127.0.0.1:1883"
-  public_url: "mqtt://127.0.0.1:1883"
-  client_id: "__ACCESS_CLIENT_ID__"
-  username: access
-  password: "${WHALEREIN_BROKER_PASSWORD}"
-line:
-  policy_ttl: 10s
-  reconcile_interval: 30s
-  heartbeat_interval: 5s
-  operation_timeout: 5s
+  public_url: "ws://127.0.0.1:18082/v1/ws"
 presence:
   cache_ttl: 60s
 admission:
@@ -63,7 +58,7 @@ storage:
   enabled: false
 log:
   level: error
-""".replace("__ACCESS_CLIENT_ID__", self.access_client_id))
+""")
 
     def query(self, statement):
         """Run one read statement against the node-local SQLite file."""
@@ -142,30 +137,39 @@ log:
         self.config.write_text(text)
         self.relay_directory = RelayDirectory()
 
-    def configure_tls(self, ca_file, broker_url="mqtts://127.0.0.1:8883"):
-        """Point Access and future connections at the case TLS listener.
-
-        Idempotent: cases re-run it with a different trust bundle after a
-        certificate rotation, so an existing ca_file/server_name pair is
-        replaced rather than duplicated (duplicate YAML keys fail validation).
-        """
-        ca_file = str(ca_file)
+    def set_public_ws_url(self, url):
+        """Advertise a case-owned WebSocket endpoint to enrolling Hosts."""
         lines = [
             line
             for line in self.config.read_text().splitlines()
-            if not line.strip().startswith(("ca_file:", "server_name:"))
+            if not line.strip().startswith('public_url: "ws://')
+        ]
+        for index, line in enumerate(lines):
+            if line.strip() == "broker:":
+                lines.insert(index + 1, f'  public_url: "{url}"')
+                break
+        self.config.write_text("\n".join(lines) + "\n")
+
+    def configure_tls(self, cert_file, key_file):
+        """Serve the WebSocket listener over TLS for this case.
+
+        Idempotent: a certificate rotation replaces the previous pair instead of
+        duplicating YAML keys.
+        """
+        lines = [
+            line
+            for line in self.config.read_text().splitlines()
+            if not line.strip().startswith(("tls_cert:", "tls_key:"))
         ]
         updated = "\n".join(lines) + "\n"
-        updated = updated.replace('url: "mqtt://127.0.0.1:1883"', f'url: "{broker_url}"', 1)
         updated = updated.replace(
-            'public_url: "mqtt://127.0.0.1:1883"', f'public_url: "{broker_url}"', 1
-        )
-        updated = updated.replace(
-            "broker:\n", f'broker:\n  ca_file: "{ca_file}"\n  server_name: "localhost"\n', 1
+            'ws:\n  listen: "127.0.0.1:18082"',
+            f'ws:\n  listen: "127.0.0.1:18082"\n  tls_cert: "{cert_file}"\n  tls_key: "{key_file}"',
+            1,
         )
         self.config.write_text(updated)
-        self.tls_ca = ca_file
-        self.tls_url = broker_url
+        self.ws_url = f"wss://127.0.0.1:{ACCESS_WS_PORT}/v1/ws"
+        self.ws_ca = cert_file
 
     def start_access_process(self):
         """Start Access without waiting for readiness.

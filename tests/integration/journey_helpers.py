@@ -259,18 +259,3 @@ def continue_process(process):
 def restart_access(scenario):
     scenario.access.close()
     scenario.start_access()
-
-
-def stop_broker(scenario):
-    broker = getattr(scenario, "broker", None)
-    assert broker is not None, "the scenario fixture must expose its broker"
-    broker.close()
-    return broker
-
-
-def start_broker(scenario):
-    broker = getattr(scenario, "broker", None)
-    assert broker is not None, "the scenario fixture must expose its broker"
-    broker.ensure_started()
-    return broker
-

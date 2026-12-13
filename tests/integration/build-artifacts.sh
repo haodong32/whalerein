@@ -20,11 +20,6 @@ for artifact in "$@"; do
         access)
             mkdir -p /products/.verification/bin
             go build -o /products/.verification/bin/whalerein-access ./services/access/cmd/server ;;
-        broker-plugin)
-            mkdir -p /cache/plugin
-            rsync -c deploy/mosquitto/plugin/{Makefile,*.c,*.h} /cache/plugin
-            make -C /cache/plugin MOSQUITTO_INCLUDE=/opt/mosquitto/include
-            publish /cache/plugin/whalerein.so .verification/lib/whalerein.so ;;
         cli)
             cargo_build -p whalerein-cli --features bench,whalerein-core/protocol-testing
             publish /cache/target/debug/whalerein target/debug/whalerein ;;
@@ -33,9 +28,9 @@ for artifact in "$@"; do
             path="tests/integration/drivers/$driver/rust-peer"
             cargo_build --manifest-path "$path/Cargo.toml"
             publish "/cache/target/debug/whalerein-$artifact" "$path/target/debug/whalerein-$artifact" ;;
-        mqtt-driver|delivery-driver|wait-driver)
+        ws-driver|delivery-driver|wait-driver)
             case "$artifact" in
-                mqtt-driver) example=mqtt_transport_driver ;;
+                ws-driver) example=ws_transport_driver ;;
                 delivery-driver) example=delivery_driver ;;
                 wait-driver) example=wait_concurrency_driver ;;
             esac

@@ -4,25 +4,6 @@ FROM golang:1.27.4-trixie@sha256:b54b2639de8c1bfe538ec5ffc45f29b1932235ac5f6d63c
 FROM node:26.13.1-trixie-slim@sha256:e6bedef217677b276c591795e169840edd9096dbf13f29df8ef8d1856b8820bc AS node
 FROM python:3.15.2-slim-trixie@sha256:65a65fc7b30b06cb6df4930fd4650697cb23f4c2698ab81fc87e4b031bc36928 AS python
 
-# Build the pinned broker and install its matching headers for the product plug-in.
-FROM debian:trixie@sha256:9c6e381421d0f48d1b8133e573f33c185ee16cbf505eda9c4a8a4791b25ea8a6 AS mosquitto-build
-USER root
-ARG MOSQUITTO_VERSION=2.1.4
-ARG MOSQUITTO_SHA256=11de1aac1a700a85031e744ad6a93661835d8e716bc21d1e40c94eb507b670ef
-RUN apt-get update && \
-    apt-get install -y --no-install-recommends build-essential ca-certificates curl libcjson-dev libedit-dev libsqlite3-dev libssl-dev patch && \
-    rm -rf /var/lib/apt/lists/*
-WORKDIR /src
-RUN curl -fsSLo mosquitto.tar.gz \
-      "https://github.com/eclipse-mosquitto/mosquitto/archive/refs/tags/v${MOSQUITTO_VERSION}.tar.gz" && \
-    echo "${MOSQUITTO_SHA256}  mosquitto.tar.gz" | sha256sum -c - && \
-    tar xzf mosquitto.tar.gz
-COPY deploy/mosquitto/patches /src/patches
-RUN cd "/src/mosquitto-${MOSQUITTO_VERSION}" && patch -p0 < /src/patches/loop-tick-schedule.patch
-RUN make -C /src/mosquitto-${MOSQUITTO_VERSION} WITH_TLS=yes WITH_WEBSOCKETS=no WITH_DOCS=no WITH_HTTP_API=no && \
-    make -C /src/mosquitto-${MOSQUITTO_VERSION} WITH_TLS=yes WITH_WEBSOCKETS=no WITH_DOCS=no WITH_HTTP_API=no install && \
-    cp -R "/src/mosquitto-${MOSQUITTO_VERSION}/include" /opt/mosquitto-include
-
 FROM rust AS rust-tools
 RUN --mount=type=bind,source=tools/repo/linux-rust-packages.txt,target=/tmp/linux-rust-packages.txt \
     apt-get update && \
@@ -40,7 +21,6 @@ WORKDIR /workspace
 
 FROM vectors-builder AS services-builder
 COPY --from=go /usr/local/go /usr/local/go
-COPY --from=mosquitto-build /opt/mosquitto-include /opt/mosquitto/include
 RUN apt-get update && apt-get install -y --no-install-recommends python3 libcjson-dev && rm -rf /var/lib/apt/lists/*
 
 # Only the locked dependencies are part of the stable platform. The local
@@ -90,9 +70,6 @@ ENV DEBIAN_FRONTEND=noninteractive PATH=/usr/local/go/bin:/usr/local/bin:$PATH \
 RUN apt-get update && apt-get install -y --no-install-recommends \
     openssl libcjson1 libssl3t64 libnuma1 liburing2 libdbus-1-3 libatomic1 \
     dbus-daemon dbus-bin gnome-keyring libsecret-tools iproute2 && rm -rf /var/lib/apt/lists/*
-COPY --from=mosquitto-build /usr/local/sbin/mosquitto /usr/local/sbin/mosquitto
-COPY --from=mosquitto-build /usr/local/lib/libmosquitto.so* /usr/local/lib/
-RUN ldconfig && test -x /usr/local/sbin/mosquitto
 WORKDIR /workspace
 ENTRYPOINT []
 

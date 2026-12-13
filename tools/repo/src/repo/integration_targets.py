@@ -16,7 +16,7 @@ class Leaf:
         return tuple(f"tests/integration/cases/test_{name}.py" for name in self.modules)
 
 
-SCENARIO = ("access", "broker-plugin", "node-dependencies")
+SCENARIO = ("access", "node-dependencies")
 CLI = (*SCENARIO, "cli")
 LEAVES = {
     "protocol-vectors": Leaf(
@@ -25,13 +25,10 @@ LEAVES = {
     ),
     "transport": Leaf(
         (
-            "relay_authorization",
             "relay_transport",
             "transport",
-            "transport_presence",
-            "transport_tls",
         ),
-        (*CLI, "mqtt-driver", "broker-tests", "server-tests", "identity-host", "dsh-host"),
+        (*CLI, "ws-driver", "broker-tests", "server-tests", "identity-host", "dsh-host"),
     ),
     "chain": Leaf(
         (

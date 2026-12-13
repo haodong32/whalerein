@@ -1,13 +1,13 @@
-"""TLS broker and scenario wiring for production-transport integration cases.
+"""TLS fixtures for the Access WebSocket data plane.
 
-The default integration stack is plaintext loopback. These helpers start a
-second, case-scoped Mosquitto listener with the same plugin configuration but a
-real TLS handshake, and reconfigure Access, the plugin and the CLI to trust the
-test CA. Certificates and private keys are generated in container-local scratch space.
+The default integration stack is plaintext loopback. These helpers give the
+Access fixture a real TLS listener and let a case trust the test CA in the
+Device and Host clients. Certificates and private keys are generated in
+container-local scratch space.
 
-Negative handshake cases do not use this module's broker: they start Access with
-one certificate variant and assert `/readyz` fails closed with a transport
-error, so a bad certificate can never be mistaken for a host being offline.
+Negative handshake cases start Access with one certificate variant and assert
+`/readyz` fails closed, so a bad certificate can never be mistaken for a host
+being offline.
 
 Rotation cases use two independent certificate authorities. `ca.pem` signs
 `server.pem` (and the same-CA `server-rotated.pem`); `ca2.pem` signs
@@ -18,12 +18,7 @@ and trusting the new CA must recover without re-pairing.
 import subprocess
 from pathlib import Path
 
-from environment import (
-    BROKER_PASSWORD,
-    INTERNAL_TOKEN,
-    Process,
-    wait,
-)
+from environment import INTERNAL_TOKEN
 
 TLS_DIR = Path("/tmp/whalerein-integration-tls")
 
@@ -156,101 +151,3 @@ def ca_bundle(directory, *names):
     target.write_bytes(b"".join(parts))
     target.chmod(0o644)
     return target
-
-
-class TlsBroker:
-    """One TLS MQTT listener with the WhaleRein plugin.
-
-    The default port is the production MQTT TLS port inside the disposable
-    container. A second instance can own another port so a case can point only
-    the CLI/Core trust path at a different certificate while Access keeps a
-    healthy listener.
-    """
-
-    def __init__(self, directory, cert="server", port=8883):
-        self.directory = Path(directory)
-        self.directory.mkdir(parents=True, exist_ok=True)
-        self.cert = certificate(cert)
-        self.port = port
-        self.process = None
-
-    @property
-    def url(self):
-        return f"mqtts://127.0.0.1:{self.port}"
-
-    def config_text(self):
-        plugin = self.directory / "broker"
-        plugin.mkdir(parents=True, exist_ok=True)
-        for directory in [plugin, *list(plugin.parents)[:3]]:
-            try:
-                directory.chmod(0o755)
-            except OSError:
-                pass
-        material = (
-            ("ca.pem", self.cert["ca"]),
-            ("server.pem", self.cert["cert"]),
-            ("server.key", self.cert["key"]),
-        )
-        for name, path in material:
-            target = plugin / name
-            target.write_bytes(Path(path).read_bytes())
-            target.chmod(0o644)
-        password_file = plugin / "access-password"
-        token_file = plugin / "internal-token"
-        password_file.write_text(BROKER_PASSWORD)
-        token_file.write_text(INTERNAL_TOKEN)
-        return "\n".join(
-            [
-                "# Generated per-case TLS listener for the integration container.",
-                f"listener {self.port} 127.0.0.1",
-                "protocol mqtt",
-                "set_tcp_nodelay true",
-                "allow_anonymous false",
-                "persistence false",
-                "retain_available false",
-                "max_packet_size 1048576",
-                "log_dest stdout",
-                "log_type error",
-                "connection_messages false",
-                "require_certificate false",
-                f"cafile {plugin / 'ca.pem'}",
-                f"certfile {plugin / 'server.pem'}",
-                f"keyfile {plugin / 'server.key'}",
-                "tls_version tlsv1.2",
-                "plugin /workspace/.verification/lib/whalerein.so",
-                "plugin_opt_access_username access",
-                f"plugin_opt_access_password_file {password_file}",
-                "plugin_opt_access_auth_url http://127.0.0.1:18081/internal/broker/connect",
-                f"plugin_opt_access_auth_token_file {token_file}",
-                "plugin_opt_auth_timeout_ms 500",
-                "plugin_opt_policy_ttl_ms 15000",
-                "",
-            ]
-        )
-
-    def start(self):
-        if self.process is not None:
-            return
-        config = self.directory / "broker" / "mosquitto.conf"
-        config.parent.mkdir(parents=True, exist_ok=True)
-        config.write_text(self.config_text())
-        self.process = Process(
-            ["/usr/local/sbin/mosquitto", "-c", str(config)], self.directory
-        )
-
-        def ready():
-            import socket
-
-            # Readiness is "the listener bound". Negative certificate fixtures
-            # (expired/wrong-host/self-signed) must still start so Access can be
-            # tested against them; a certificate that Mosquitto cannot load
-            # exits the process, which the readiness wait detects as a failure.
-            with socket.create_connection(("127.0.0.1", self.port), timeout=1):
-                return True
-
-        wait(ready, process=self.process)
-
-    def close(self):
-        if self.process is not None:
-            self.process.close()
-            self.process = None

@@ -39,7 +39,7 @@ produce the full-suite verification record.
 The storage target compiles tagged Go test binaries and publishes the native
 case inventories and authored descriptions before importing its Python module.
 Tests already present in the unit binaries are excluded from the inventory.
-The transport target builds tagged Go broker tests for MQTT packet boundaries,
+The transport target builds tagged Go broker tests for WebSocket packet boundaries,
 receiver budgets, staged messages, and delivery classes. The Rust Hub fixture
 runs the CLI identity flow against Access and also exercises the Host request
 router against retired epochs and invalid object responses. The identity case
@@ -51,7 +51,7 @@ Hub API as the application owner.
 PostgreSQL is acquired once per run for cases that need it. Each DSH-backed
 chain case owns a node-local Access SQLite database, Rust Host state, an isolated
 CLI keyring and a pinned DSH App Server profile. One warm
-Mosquitto line is shared per container by default; transport cases temporarily
+Access WebSocket transport line is shared per container by default; transport cases temporarily
 stop it and own a case-scoped broker. Cases that connect a Host or Device also
 start the deferred CONNECT policy callback for those principals. Access's service account authenticates
 locally against the plugin password file, so its startup never waits on its own
@@ -71,7 +71,7 @@ A warm broker is shared by default for local/CI speed:
 WHALEREIN_INTEGRATION_SHARED_BROKER=0 ./repo test chain  # per-case broker
 ```
 
-It starts one Mosquitto broker per container and reuses it across cases. MQTT
+It starts one Access WebSocket transport broker per container and reuses it across cases. WebSocket
 clients use clean-start sessions and publications are non-retained, so no case
 inherits subscriptions or retained state; the transport cases stop the warm
 broker and start their case-scoped broker per case. Use the `=0` opt-out while
@@ -133,7 +133,7 @@ fixtures are independent of the native DSH case collection.
 
 The `transport` leaf includes the epoch-6 relay, query-lane and live-class
 cases. `test_relay_transport.py` exercises Access packet sizing, staged
-references, asymmetric hop budgets, and QoS behavior through Mosquitto. Its
+references, asymmetric hop budgets, and QoS behavior through Access WebSocket transport. Its
 Rust Host cases verify retired-epoch rejection and invalid payload references
 at the request router. The CLI identity flow uses the Rust Host across the
 broker and checks reference delivery through Access. Access unit tests cover
@@ -179,7 +179,7 @@ an empty shard is valid when N exceeds the selected case count.
 
 N is a resource tradeoff, not a promise of linear scaling. The acceptance VM is
 4 vCPU/8 GB; two to three containers is the recommended range there. Each shard
-still starts PostgreSQL, Mosquitto, DSH and browser tooling, so CPU, memory and image
+still starts PostgreSQL, Access WebSocket transport, DSH and browser tooling, so CPU, memory and image
 build cache contention can dominate and additional shards may not reduce wall
 time. Case durations are uneven, so the slowest shard bounds merged wall time.
 

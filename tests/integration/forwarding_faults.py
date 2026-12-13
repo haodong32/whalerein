@@ -245,7 +245,7 @@ class AmbiguousHostRequestProxy:
             return self._armed
 
 
-def configure_requests(scenario, *, broker_url=None, **tunables):
+def configure_requests(scenario, *, ws_url=None, **tunables):
     """Append a requests block and optionally point Access at a proxy.
 
     Rewriting the configuration before Access starts is the same supported
@@ -253,10 +253,10 @@ def configure_requests(scenario, *, broker_url=None, **tunables):
     and integers; they shorten the retry loop without changing product code.
     """
     text = scenario.config.read_text()
-    if broker_url is not None:
-        original = '  url: "mqtt://127.0.0.1:1883"'
-        assert text.count(original) == 1, "the scenario must use the default broker URL"
-        text = text.replace(original, f'  url: "{broker_url}"', 1)
+    if ws_url is not None:
+        original = '  public_url: "ws://127.0.0.1:18082/v1/ws"'
+        assert text.count(original) == 1, "the scenario must use the default WebSocket endpoint"
+        text = text.replace(original, f'  public_url: "{ws_url}"', 1)
     assert "\nrequests:\n" not in text, "requests must be configured at most once"
     lines = ["requests:"]
     for key, value in tunables.items():

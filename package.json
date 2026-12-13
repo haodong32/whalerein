@@ -10,7 +10,7 @@
     "lint": "pnpm -r lint"
   },
   "dependencies": {
-    "mqtt": "5.16.1",
+    "ws": "8.22.2",
     "protobufjs": "8.8.1"
   }
 }

@@ -1,100 +1,104 @@
-"""Native integration assertions driven by pytest in the same container."""
+"""Access WebSocket data-plane assertions driven by the container harness.
 
+The transport is terminated in-process by Access, so a case starts the Access
+fixture, seeds one Device credential in its node-local database and drives the
+documented frame contract from a Node peer. No external broker is started.
+"""
+
+import hashlib
 import os
-import re
 import subprocess
+import uuid
 
 import pytest
-from environment import BROKER_PASSWORD, INTERNAL_TOKEN, ROOT
+from environment import ROOT
 
 pytestmark = pytest.mark.transport
 
+PEER = ROOT / "tests/integration/drivers/transport/ws-peer.mjs"
+HOST_ID = "host-fixture"
 
-@pytest.mark.parametrize(
-    "case",
-    [
-        pytest.param(
-            "routes",
-            marks=pytest.mark.description(
-                "When the Go MQTT adapter and a host connect through the Mosquitto line, requests, results, events, presence and transient replies reach their intended handlers."
-            ),
-        ),
-        pytest.param(
-            "identity",
-            marks=pytest.mark.description(
-                "When the CLI exchanges large encrypted snapshots and live events, revocation denies the old token and removes grants and peers; re-pairing after revocation or config loss retains key identity with one active grant and peer."
-            ),
-        ),
-        pytest.param(
-            "node",
-            marks=pytest.mark.description(
-                "When the Access MQTT adapter publishes a two MiB result, one packet-sized reference is delivered after the complete body is staged and the connection stays open."
-            ),
-        ),
-        pytest.param(
-            "boundaries",
-            marks=pytest.mark.description(
-                "Results immediately below, exactly at, and one encoded byte above the negotiated packet boundary are delivered as one inline PUBLISH or as one packet-sized reference, and the longer topic and encoded Host ID move that boundary by their exact combined length."
-            ),
-        ),
-    ],
-)
-def test_native_transport(case, broker):
-    """Passes the selected real-broker transport regression without skipped assertions."""
+
+def _device_credential(scenario):
+    """Seed one standalone Device credential in the case database."""
+    device_id = "device-" + uuid.uuid4().hex[:16]
+    token = uuid.uuid4().hex + uuid.uuid4().hex
+    digest = hashlib.sha256(token.encode()).hexdigest()
+    scenario.sql_script(
+        "INSERT INTO device_credentials(auth_hash,device_id) "
+        f"VALUES (x'{digest}', '{device_id}')"
+    )
+    return device_id, token
+
+
+def _run_peer(scenario, mode, *arguments):
     settings = {
         **os.environ,
-        "WHALEREIN_TEST_MQTT_URL": broker,
-        "WHALEREIN_BROKER_MQTT_URL": broker,
-        "WHALEREIN_TEST_ACCESS_PASSWORD": BROKER_PASSWORD,
-        "WHALEREIN_TEST_HOST_PASSWORD": "host-pass",
-        "WHALEREIN_TEST_INTERNAL_PORT": "18081",
-        "WHALEREIN_TEST_BROKER_PASSWORD": BROKER_PASSWORD,
-        "WHALEREIN_TEST_INTERNAL_TOKEN": INTERNAL_TOKEN,
+        "WHALEREIN_TEST_WS_URL": scenario.ws_url,
+        "WHALEREIN_TEST_HOST_CREDENTIAL": scenario.env.get(
+            "WHALEREIN_HOST_PROVISIONING_TOKEN", ""
+        ),
     }
-    commands = {
-        "routes": [
-            "/workspace/.verification/bin/broker-tests",
-            "-test.run=^TestMQTTIntegrationRoutesRequestsResultsEventsAndPresenceThroughMosquitto$",
-            "-test.v",
-        ],
-        "identity": [
-            "/workspace/.verification/bin/server-tests",
-            "-test.run=^TestIdentityAndEncryptedTransportAgainstIsolatedStack$",
-            "-test.v",
-        ],
-        "node": [
-            "/workspace/.verification/bin/broker-tests",
-            "-test.run=^TestRelayTransportThroughMosquitto$/^large$",
-            "-test.v",
-        ],
-        "boundaries": [
-            "/workspace/.verification/bin/broker-tests",
-            "-test.run=^TestRelayTransportThroughMosquitto$/^boundaries$",
-            "-test.v",
-        ],
-    }
-    directory = ROOT / (
-        "services/access/cmd/server"
-        if case == "identity"
-        else "services/access/internal/broker"
-    )
-    result = subprocess.run(
-        commands[case],
-        cwd=directory,
+    if getattr(scenario, "ws_ca", None):
+        settings["WHALEREIN_TEST_WS_CA"] = str(scenario.ws_ca)
+    return subprocess.run(
+        ["node", str(PEER), mode, *arguments],
+        cwd=ROOT,
         env=settings,
         capture_output=True,
         text=True,
-        timeout=120,
+        timeout=60,
         check=False,
     )
-    exit_code = result.returncode
-    locations = sorted(set(re.findall(r"[A-Za-z_]+_test.go:\d+", result.stdout)))
-    # Native payloads remain private; only explicitly typed count/code diagnostics
-    # can supplement the source locations in a failing assertion.
-    safe = re.search(r"large live delivery failed: exit=(?:<nil>|exit status [0-9]+) bytes=[0-9]+ code=[a-z_]*", result.stdout)
-    hint = "; " + safe.group(0) if safe else ""
-    assert exit_code == 0 and "PASS" in result.stdout and "no tests to run" not in result.stdout, (
-        f"Native {case} integration failed at " + ", ".join(locations) + hint
+
+
+@pytest.mark.description(
+    "A Device subscribes its own device lane and receives one acknowledged reliable delivery whose channel and opaque body are preserved."
+)
+def test_transport_roundtrip_delivers_and_acknowledges(access_scenario):
+    access_scenario.start_access()
+    device_id, token = _device_credential(access_scenario)
+    result = _run_peer(access_scenario, "roundtrip", device_id, token, HOST_ID)
+    assert result.returncode == 0 and "ws-roundtrip-ok" in result.stdout, (
+        "roundtrip failed: " + (result.stderr or result.stdout)[-400:]
     )
-    if "SKIP" in result.stdout:
-        raise AssertionError("Required native integration was skipped")
+
+
+@pytest.mark.description(
+    "A Device cannot subscribe or publish another principal's lane: the subscribe ACK is forbidden and the foreign publish closes the connection with the revoked code."
+)
+def test_transport_refuses_foreign_channels(access_scenario):
+    access_scenario.start_access()
+    device_id, token = _device_credential(access_scenario)
+    result = _run_peer(access_scenario, "deny", device_id, token, HOST_ID)
+    assert result.returncode == 0 and "ws-deny-ok" in result.stdout, (
+        "foreign channel denial failed: " + (result.stderr or result.stdout)[-400:]
+    )
+
+
+@pytest.mark.description(
+    "An unknown Device credential is rejected with HTTP 401 before the WebSocket upgrade."
+)
+def test_transport_rejects_unknown_credentials(access_scenario):
+    access_scenario.start_access()
+    device_id, _ = _device_credential(access_scenario)
+    result = _run_peer(access_scenario, "bad-token", device_id, "not-a-credential")
+    assert result.returncode == 0 and "ws-reject-ok" in result.stdout, (
+        "credential rejection failed: " + (result.stderr or result.stdout)[-400:]
+    )
+
+
+@pytest.mark.description(
+    "The WebSocket listener completes a real TLS handshake with the case CA and the same round trip succeeds over wss."
+)
+def test_transport_tls_roundtrip(access_scenario, tmp_path):
+    from tls_environment import certificate
+
+    material = certificate("server")
+    access_scenario.configure_tls(material["cert"], material["key"])
+    access_scenario.start_access()
+    device_id, token = _device_credential(access_scenario)
+    result = _run_peer(access_scenario, "roundtrip", device_id, token, HOST_ID)
+    assert result.returncode == 0 and "ws-roundtrip-ok" in result.stdout, (
+        "TLS roundtrip failed: " + (result.stderr or result.stdout)[-400:]
+    )

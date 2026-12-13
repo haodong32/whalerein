@@ -29,7 +29,7 @@ SMOKE_CASES = {
 }
 STACK_FIELDS = (
     "access_url",
-    "mqtt_url",
+    "ws_url",
     "control_url",
     "control_token",
     "host_id",

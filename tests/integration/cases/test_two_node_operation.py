@@ -15,11 +15,11 @@ NODE_B_OWNER = "node-b-integration"
 
 
 def second_node(model, owner=None):
-    """Start a second Access node on the same database and broker as the first.
+    """Start a second Access node on the same database as the first.
 
-    Only the listeners and the broker client id change. The database path, the
-    admin and provisioning tokens and the broker credentials stay shared, so
-    the two processes are front ends of one region rather than two regions.
+    Only the listeners change. The database path and the admin and provisioning
+    tokens stay shared, so the two processes are front ends of one region rather
+    than two regions.
 
     When ``owner`` is given the second node gets its own storage root and
     owner/node identity. It is then a genuinely different owner in the same
@@ -33,7 +33,8 @@ def second_node(model, owner=None):
     text = model.config.read_text()
     text = text.replace('127.0.0.1:18080', f'127.0.0.1:{NODE_B}')
     text = text.replace('127.0.0.1:18081', '127.0.0.1:18084')
-    text = text.replace(model.access_client_id, model.access_client_id + '-b')
+    text = text.replace('127.0.0.1:18082', '127.0.0.1:18085')
+    text = text.replace('127.0.0.1:18082/v1/ws', '127.0.0.1:18085/v1/ws')
     if owner is not None:
         root = directory / 'payloads'
         root.mkdir()
