@@ -124,28 +124,6 @@ pub struct CloudSnapshot {
     pub error_scope: String,
 }
 
-impl CloudSnapshot {
-    /// Replace the local account view after a confirmed sign-in or refresh.
-    pub fn set_account(&mut self, account: CloudAccountProfile) {
-        self.account = Some(account);
-        self.logout_pending = false;
-        self.error = None;
-        self.error_scope.clear();
-    }
-
-    /// Apply the locally retained signed-out state.
-    pub fn set_signed_out(&mut self, pending: bool) {
-        self.account = None;
-        self.current_session_id = None;
-        self.logout_pending = pending;
-        self.sessions.clear();
-        self.directory.clear();
-        self.connecting_host_id = None;
-        self.error = None;
-        self.error_scope.clear();
-    }
-}
-
 /// One confirmed Host prompt awaiting the user's pairing decision.
 ///
 /// `display_name` and `os_family` are the advisory pre-pair directory preview.

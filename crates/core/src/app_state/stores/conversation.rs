@@ -790,11 +790,13 @@ impl ConversationStore {
             // Messages queued behind an active turn live in PendingQueueStrip;
             // never insert a transient optimistic bubble into the transcript.
             new_id
-        } else if let Some(index) = self
-            .timeline
-            .iter()
-            .rposition(|item| is_optimistic(item) && text_of(item) == Some(text))
-        {
+        } else if let Some(index) = self.timeline.iter().rposition(|item| {
+            // Only a definitively failed bubble may be retried in place. A
+            // pending or uncertain row still owns its own in-flight send, so
+            // reusing it would alias two distinct submissions onto one bubble
+            // and let the first receipt settle the second.
+            item.state == ItemState::Failed && text_of(item) == Some(text)
+        }) {
             // Retrying the same failed text reuses its optimistic row instead of
             // rendering a duplicate bubble. The row reflects the new attempt,
             // so a previously failed bubble becomes pending again.
@@ -911,7 +913,18 @@ impl ConversationStore {
             .as_ref()
             .is_some_and(|send| send.interrupt_after_send);
         if let Some(message_id) = handle.message_id.as_deref().filter(|id| !id.is_empty()) {
-            if let Some(item) = self
+            // A history page may already contain the committed message while
+            // the optimistic bubble is still pending. Renaming the bubble in
+            // place would then render the same message twice, so adopt the
+            // authoritative row and drop the local duplicate.
+            let already_committed = self
+                .timeline
+                .iter()
+                .any(|item| item.item_id == message_id && !is_optimistic(item));
+            if already_committed {
+                self.timeline
+                    .retain(|item| item.client_id.as_deref() != Some(client_id));
+            } else if let Some(item) = self
                 .timeline
                 .iter_mut()
                 .find(|item| item.client_id.as_deref() == Some(client_id))
@@ -990,23 +1003,29 @@ impl ConversationStore {
         }
     }
 
-    pub(crate) fn apply_recovered_receipt(&mut self, handle: &CommandHandle) {
-        let client_id = self
-            .in_flight_sends
-            .iter()
-            .find(|(_, send)| {
-                !handle.request_id.is_empty()
-                    && send.operation_id.as_deref() == Some(handle.request_id.as_str())
-            })
-            .or_else(|| self.in_flight_sends.iter().next())
-            .map(|(id, _)| id.clone())
-            .or_else(|| {
-                self.timeline
-                    .iter()
-                    .rev()
-                    .find(|item| is_optimistic(item))
-                    .and_then(|item| item.client_id.clone())
-            });
+    pub(crate) fn apply_recovered_receipt(&mut self, operation_id: &str, handle: &CommandHandle) {
+        let target_op = if !operation_id.is_empty() {
+            Some(operation_id)
+        } else if !handle.request_id.is_empty() {
+            Some(handle.request_id.as_str())
+        } else {
+            None
+        };
+        let client_id = target_op.and_then(|op| {
+            self.in_flight_sends
+                .iter()
+                .find(|(_, send)| send.operation_id.as_deref() == Some(op))
+                .map(|(id, _)| id.clone())
+                .or_else(|| {
+                    self.timeline
+                        .iter()
+                        .rev()
+                        .find(|item| {
+                            is_optimistic(item) && item.operation_id.as_deref() == Some(op)
+                        })
+                        .and_then(|item| item.client_id.clone())
+                })
+        });
         if let Some(client_id) = client_id {
             self.apply_send_receipt(&client_id, handle);
         } else {
@@ -1537,6 +1556,17 @@ mod tests {
     }
 
     #[test]
+    fn an_unloaded_conversation_does_not_advertise_older_history() {
+        let mut store = ConversationStore::default();
+        store.open(&session());
+        let snapshot = store.snapshot();
+        // No page (and therefore no continuation) exists yet, so the shell
+        // must not render an actionable "load older" affordance.
+        assert!(!snapshot.history.has_more);
+        assert!(!snapshot.history.can_load_older);
+    }
+
+    #[test]
     fn open_and_close_reset_the_projection() {
         let mut store = opened();
         assert_eq!(store.snapshot().status, LoadStatus::Loading);
@@ -2000,6 +2030,184 @@ mod tests {
     }
 
     #[test]
+    fn a_second_identical_send_while_pending_stays_a_separate_bubble() {
+        let mut store = opened();
+        let first = store.begin_send("same", 4, AppDeliveryChoice::Queue);
+        let second = store.begin_send("same", 5, AppDeliveryChoice::Queue);
+        assert_ne!(first, second);
+        let snapshot = store.snapshot();
+        assert_eq!(snapshot.timeline.len(), 2);
+        assert_eq!(
+            snapshot.timeline[0].client_id.as_deref(),
+            Some(first.as_str())
+        );
+        assert_eq!(
+            snapshot.timeline[1].client_id.as_deref(),
+            Some(second.as_str())
+        );
+        assert!(snapshot
+            .timeline
+            .iter()
+            .all(|item| item.state == ItemState::Pending));
+    }
+
+    #[test]
+    fn a_receipt_does_not_duplicate_a_message_already_loaded_from_history() {
+        let mut store = opened();
+        let client = store.begin_send("hello", 3, AppDeliveryChoice::Queue);
+        store.apply_history_snapshot(&HistorySnapshot {
+            page: crate::history::HistoryPage {
+                source: crate::history::HistorySource::Online,
+                projection: "p".into(),
+                complete: false,
+                messages: vec![message("m1", "hello", MessageRole::User, 4)],
+                activities: Vec::new(),
+                continuation: None,
+            },
+            continuity: HistoryContinuity::Replacement,
+        });
+        // The page and the optimistic bubble describe the same submission.
+        assert_eq!(store.snapshot().timeline.len(), 2);
+
+        store.apply_send_receipt(
+            &client,
+            &CommandHandle {
+                command_id: "cmd-1".into(),
+                request_id: "req-1".into(),
+                status: OnlineStatus::Succeeded,
+                message_id: Some("m1".into()),
+                delivery_id: None,
+                model_selection: None,
+                lifecycle_receipt: None,
+                question_receipt: None,
+            },
+        );
+
+        let timeline = store.snapshot().timeline;
+        assert_eq!(timeline.len(), 1);
+        assert_eq!(timeline[0].item_id, "m1");
+        assert_eq!(timeline[0].state, ItemState::Committed);
+        assert_eq!(timeline[0].authored_at_unix_ms, 4);
+    }
+
+    #[test]
+    fn a_recovered_receipt_for_an_unknown_operation_does_not_settle_a_pending_send() {
+        let mut store = opened();
+        let first = store.begin_send("first", 4, AppDeliveryChoice::Queue);
+        store.set_send_operation_id(&first, "op-first".into());
+        let second = store.begin_send("second", 5, AppDeliveryChoice::Queue);
+        store.set_send_operation_id(&second, "op-second".into());
+
+        store.apply_recovered_receipt(
+            "op-stale",
+            &CommandHandle {
+                command_id: "cmd-stale".into(),
+                request_id: "op-stale".into(),
+                status: OnlineStatus::Succeeded,
+                message_id: Some("m-stale".into()),
+                delivery_id: None,
+                model_selection: None,
+                lifecycle_receipt: None,
+                question_receipt: None,
+            },
+        );
+
+        let timeline = store.snapshot().timeline;
+        assert_eq!(timeline.len(), 2);
+        assert!(timeline.iter().all(|item| item.state == ItemState::Pending));
+        assert!(timeline
+            .iter()
+            .all(|item| item.client_id.as_deref() != Some("m-stale")));
+    }
+
+    #[test]
+    fn a_recovered_receipt_with_a_conflicting_operation_id_does_not_settle_a_sole_send() {
+        let mut store = opened();
+        let first = store.begin_send("first", 4, AppDeliveryChoice::Queue);
+        store.set_send_operation_id(&first, "op-first".into());
+
+        store.apply_recovered_receipt(
+            "op-stale",
+            &CommandHandle {
+                command_id: "cmd-stale".into(),
+                request_id: "req-stale".into(),
+                status: OnlineStatus::Succeeded,
+                message_id: Some("m-stale".into()),
+                delivery_id: None,
+                model_selection: None,
+                lifecycle_receipt: None,
+                question_receipt: None,
+            },
+        );
+
+        let timeline = store.snapshot().timeline;
+        assert_eq!(timeline.len(), 1);
+        assert_eq!(timeline[0].client_id.as_deref(), Some(first.as_str()));
+        assert_eq!(timeline[0].state, ItemState::Pending);
+        assert_ne!(timeline[0].item_id, "m-stale");
+    }
+
+    #[test]
+    fn a_recovered_receipt_matches_its_exact_operation_even_when_request_id_differs() {
+        let mut store = opened();
+        let first = store.begin_send("first", 4, AppDeliveryChoice::Queue);
+        store.set_send_operation_id(&first, "op-first".into());
+        let second = store.begin_send("second", 5, AppDeliveryChoice::Queue);
+        store.set_send_operation_id(&second, "op-second".into());
+
+        store.apply_recovered_receipt(
+            "op-first",
+            &CommandHandle {
+                command_id: "cmd-first".into(),
+                request_id: "host-req-99".into(),
+                status: OnlineStatus::Succeeded,
+                message_id: Some("m-first".into()),
+                delivery_id: None,
+                model_selection: None,
+                lifecycle_receipt: None,
+                question_receipt: None,
+            },
+        );
+
+        let timeline = store.snapshot().timeline;
+        assert_eq!(timeline.len(), 2);
+        assert_eq!(timeline[0].item_id, "m-first");
+        assert_eq!(timeline[0].state, ItemState::Committed);
+        assert_eq!(timeline[1].client_id.as_deref(), Some(second.as_str()));
+        assert_eq!(timeline[1].state, ItemState::Pending);
+    }
+
+    #[test]
+    fn an_identityless_receipt_does_not_choose_between_two_failed_bubbles() {
+        let mut store = opened();
+        let first = store.begin_send("first", 4, AppDeliveryChoice::Queue);
+        let second = store.begin_send("second", 5, AppDeliveryChoice::Queue);
+        store.fail_send(&first, &AppError::from_code("conflict"));
+        store.fail_send(&second, &AppError::from_code("conflict"));
+
+        store.apply_recovered_receipt(
+            "",
+            &CommandHandle {
+                command_id: "cmd-unknown".into(),
+                request_id: String::new(),
+                status: OnlineStatus::Succeeded,
+                message_id: Some("m-unknown".into()),
+                delivery_id: None,
+                model_selection: None,
+                lifecycle_receipt: None,
+                question_receipt: None,
+            },
+        );
+
+        let timeline = store.snapshot().timeline;
+        assert_eq!(timeline.len(), 2);
+        assert!(timeline.iter().all(|item| item.state == ItemState::Failed));
+        assert!(timeline
+            .iter()
+            .all(|item| item.item_id != "m-unknown" && item.client_id.is_some()));
+    }
+
+    #[test]
     fn delivery_validation_tracks_capabilities() {
         let mut store = opened();
         assert!(store.set_delivery(AppDeliveryChoice::Queue));
@@ -2225,16 +2433,19 @@ mod tests {
             Some("op-123")
         );
 
-        store.apply_recovered_receipt(&CommandHandle {
-            command_id: "cmd-recovered".into(),
-            request_id: "req-recovered".into(),
-            status: OnlineStatus::Succeeded,
-            message_id: Some("m-recovered".into()),
-            delivery_id: None,
-            model_selection: None,
-            lifecycle_receipt: None,
-            question_receipt: None,
-        });
+        store.apply_recovered_receipt(
+            "op-123",
+            &CommandHandle {
+                command_id: "cmd-recovered".into(),
+                request_id: "req-recovered".into(),
+                status: OnlineStatus::Succeeded,
+                message_id: Some("m-recovered".into()),
+                delivery_id: None,
+                model_selection: None,
+                lifecycle_receipt: None,
+                question_receipt: None,
+            },
+        );
         let snapshot = store.snapshot();
         assert_eq!(snapshot.command.status, AppCommandStatus::Settled);
         assert_eq!(snapshot.timeline.len(), 1);

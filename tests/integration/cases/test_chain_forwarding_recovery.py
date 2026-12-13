@@ -94,6 +94,9 @@ def test_published_command_survives_offline_retry(rust_scenario, rust_paired_dev
         assert row["attempts"] == 1
         assert row["error_code"] == 0
         wait(lambda: scenario.owner("dropped_command_replies") == 1, timeout=10, process=scenario.plugin)
+        # DSH accepts session.send before its turn loop appends the user/message
+        # event to session.history; wait for that async persistence under load.
+        wait(lambda: len(native_user_messages(scenario, native)) >= before + 1, timeout=15)
         assert len(native_user_messages(scenario, native)) == before + 1
 
         # The Host disconnects before it can confirm the receipt. Access keeps

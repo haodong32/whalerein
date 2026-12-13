@@ -10,7 +10,7 @@ use serde_json::{json, Value};
 use std::{collections::VecDeque, sync::Arc};
 use tokio::sync::mpsc;
 
-const EMPTY: &str = "codex-empty";
+pub(super) const EMPTY: &str = "codex-empty";
 const ITEM: &str = "codex-item:";
 const BEFORE: &str = "codex-before:";
 const POLL_INTERVAL: Duration = Duration::from_secs(5);
@@ -97,11 +97,15 @@ async fn scan(
     }
 }
 
-fn item_cursor(message: &HistoryMessage) -> HistoryCursor {
+pub(super) fn empty_cursor() -> HistoryCursor {
+    HistoryCursor(EMPTY.into())
+}
+
+pub(super) fn item_cursor(message: &HistoryMessage) -> HistoryCursor {
     HistoryCursor(format!("{ITEM}{}", message.message_id))
 }
 
-struct Window<'a> {
+pub(super) struct Window<'a> {
     cut: Option<HistoryCursor>,
     reached_cut: bool,
     anchor: Option<&'a str>,
@@ -113,15 +117,27 @@ struct Window<'a> {
 }
 
 impl<'a> Window<'a> {
-    fn new(cursor: Option<&'a HistoryCursor>, cut: Option<HistoryCursor>, limit: usize) -> Self {
-        let value = cursor.map(|cursor| cursor.0.as_str());
-        let forward = value.is_some_and(|value| value == EMPTY || value.starts_with(ITEM));
-        let anchor = value.and_then(|value| {
-            value
-                .strip_prefix(ITEM)
-                .or_else(|| value.strip_prefix(BEFORE))
-        });
-        Self {
+    pub(super) fn try_new(
+        cursor: Option<&'a HistoryCursor>,
+        cut: Option<HistoryCursor>,
+        limit: usize,
+    ) -> Result<Self, AdapterError> {
+        let (forward, anchor) = match cursor.map(|cursor| cursor.0.as_str()) {
+            None => (false, None),
+            Some(EMPTY) => (true, None),
+            Some(value) => {
+                if let Some(id) = value.strip_prefix(ITEM).filter(|id| !id.is_empty()) {
+                    (true, Some(id))
+                } else if let Some(id) = value.strip_prefix(BEFORE).filter(|id| !id.is_empty()) {
+                    (false, Some(id))
+                } else {
+                    return Err(AdapterError::Protocol(
+                        "Codex history cursor is invalid".into(),
+                    ));
+                }
+            }
+        };
+        Ok(Self {
             reached_cut: cut.is_none(),
             cut,
             anchor,
@@ -130,10 +146,18 @@ impl<'a> Window<'a> {
             messages: VecDeque::new(),
             limit: limit.max(1),
             more: false,
-        }
+        })
     }
 
-    fn push(&mut self, message: HistoryMessage) -> bool {
+    pub(super) fn is_empty_cut(&self) -> bool {
+        self.cut.as_ref().is_some_and(|cut| cut.0 == EMPTY)
+    }
+
+    pub(super) fn mark_empty_cut(&mut self) {
+        self.reached_cut = true;
+    }
+
+    pub(super) fn push(&mut self, message: HistoryMessage) -> bool {
         if !self.reached_cut {
             self.reached_cut = self.cut.as_ref().and_then(|cut| cut.0.strip_prefix(ITEM))
                 == Some(message.message_id.as_str());
@@ -162,7 +186,7 @@ impl<'a> Window<'a> {
         true
     }
 
-    fn finish(self) -> Option<HistoryPage> {
+    pub(super) fn finish(self) -> Option<HistoryPage> {
         if !self.reached_cut || !self.found_anchor {
             return None;
         }
@@ -179,7 +203,7 @@ impl<'a> Window<'a> {
         };
         Some(HistoryPage {
             messages: self.messages.into_iter().rev().collect(),
-            head_cursor: Some(self.cut.unwrap_or_else(|| HistoryCursor(EMPTY.into()))),
+            head_cursor: Some(self.cut.unwrap_or_else(empty_cursor)),
             complete: next_cursor.is_none(),
             next_cursor,
         })
@@ -193,9 +217,9 @@ async fn window(
     cut: Option<HistoryCursor>,
     limit: usize,
 ) -> Result<Option<HistoryPage>, AdapterError> {
-    let mut window = Window::new(cursor, cut, limit);
-    if window.cut.as_ref().is_some_and(|cut| cut.0 == EMPTY) {
-        window.reached_cut = true;
+    let mut window = Window::try_new(cursor, cut, limit)?;
+    if window.is_empty_cut() {
+        window.mark_empty_cut();
     } else {
         scan(rpc, session, |message| window.push(message)).await?;
     }
@@ -382,7 +406,7 @@ mod tests {
     }
 
     fn page(cursor: Option<&HistoryCursor>, cut: HistoryCursor, limit: usize) -> HistoryPage {
-        let mut window = Window::new(cursor, Some(cut), limit);
+        let mut window = Window::try_new(cursor, Some(cut), limit).unwrap();
         for id in ["new", "three", "two", "one"] {
             if !window.push(HistoryMessage {
                 message_id: id.into(),
@@ -420,7 +444,7 @@ mod tests {
     #[test]
     fn shared_history_forward_burst_pages_without_a_gap() {
         let anchor = HistoryCursor(format!("{ITEM}zero"));
-        let mut window = Window::new(Some(&anchor), None, 20);
+        let mut window = Window::try_new(Some(&anchor), None, 20).unwrap();
         for id in (1..=30).rev() {
             let message = HistoryMessage {
                 message_id: format!("m{id}"),
@@ -446,7 +470,7 @@ mod tests {
         assert_eq!(first.messages.last().unwrap().message_id, "m20");
         assert_eq!(first.next_cursor.as_ref().unwrap().0, format!("{ITEM}m20"));
 
-        let mut second = Window::new(first.next_cursor.as_ref(), None, 20);
+        let mut second = Window::try_new(first.next_cursor.as_ref(), None, 20).unwrap();
         for id in (21..=30).rev() {
             second.push(HistoryMessage {
                 message_id: format!("m{id}"),

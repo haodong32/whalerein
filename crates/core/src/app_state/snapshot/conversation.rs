@@ -366,7 +366,10 @@ impl Default for AppCommandView {
 }
 
 /// Older-history traversal state.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+///
+/// Defaults conservatively (`has_more: false`) until the first history
+/// response arrives so shells do not advertise an actionable load prematurely.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[cfg_attr(feature = "ffi", derive(uniffi::Record))]
 pub struct HistoryView {
     pub loading: bool,
@@ -378,19 +381,6 @@ pub struct HistoryView {
     pub can_load_older: bool,
     pub complete: bool,
     pub error: Option<AppError>,
-}
-
-impl Default for HistoryView {
-    fn default() -> Self {
-        Self {
-            loading: false,
-            cached: false,
-            has_more: true,
-            can_load_older: false,
-            complete: false,
-            error: None,
-        }
-    }
 }
 
 /// Live observation state.

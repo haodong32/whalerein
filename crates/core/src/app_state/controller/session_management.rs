@@ -263,13 +263,15 @@ impl AppController {
             state.session_management.contains(&choice)
         };
         if !contained {
-            self.shared
-                .update(|state| state.session_management.begin_selection(&choice, false));
+            self.shared.update(|state| {
+                state.session_management.begin_selection(&choice, false);
+            });
             return Err(AppError::new(ErrorCode::StaleCatalog));
         }
-        let model_generation = self.shared.mutate_mut(|state| {
-            state.session_management.begin_selection(&choice, true);
-            state.session_management.prepare_session_model_read()
+        let (selection_generation, model_generation) = self.shared.mutate_mut(|state| {
+            let selection_generation = state.session_management.begin_selection(&choice, true);
+            let model_generation = state.session_management.prepare_session_model_read();
+            (selection_generation, model_generation)
         });
         match self
             .shared
@@ -278,8 +280,11 @@ impl AppController {
             .await
         {
             Ok(handle) => {
-                self.shared
-                    .update(|state| state.session_management.apply_selection_receipt(&handle));
+                self.shared.update(|state| {
+                    state
+                        .session_management
+                        .apply_selection_receipt(selection_generation, &handle)
+                });
                 if let Ok(model) = self.shared.backend.read_session_model(&session.key()).await {
                     self.shared.update(|state| {
                         state
@@ -291,8 +296,11 @@ impl AppController {
             }
             Err(error) => {
                 let error = AppError::from(error);
-                self.shared
-                    .update(|state| state.session_management.fail_selection(error.clone()));
+                self.shared.update(|state| {
+                    state
+                        .session_management
+                        .fail_selection(selection_generation, error.clone())
+                });
                 Err(error)
             }
         }
@@ -303,9 +311,9 @@ impl AppController {
         host_id: &str,
         request: crate::app_state::snapshot::SessionCreateRequest,
     ) -> AppResult<()> {
-        self.shared.update(|state| {
+        let generation = self.shared.mutate_mut(|state| {
             state.session_management.set_scope(host_id, None);
-            state.session_management.begin_create();
+            state.session_management.begin_create()
         });
         let input = CreateSessionInput {
             cwd: request.cwd,
@@ -321,13 +329,16 @@ impl AppController {
         {
             Ok(handle) => {
                 self.shared
-                    .update(|state| state.session_management.apply_create(&handle));
+                    .update(|state| state.session_management.apply_create(generation, &handle));
                 Ok(())
             }
             Err(error) => {
                 let error = AppError::from(error);
-                self.shared
-                    .update(|state| state.session_management.fail_create(error.clone()));
+                self.shared.update(|state| {
+                    state
+                        .session_management
+                        .fail_create(generation, error.clone())
+                });
                 Err(error)
             }
         }
@@ -335,50 +346,44 @@ impl AppController {
 
     pub(super) async fn fork_session(&self) -> AppResult<()> {
         let session = self.session()?;
-        self.shared
-            .update(|state| state.session_management.begin_fork());
-        match self.shared.backend.fork_session(&session.key()).await {
-            Ok(outcome) => {
-                self.shared
-                    .update(|state| state.session_management.apply_fork(&outcome));
-                self.load_fork_child(&session.host_id).await;
-                Ok(())
-            }
-            Err(error) => {
-                let error = AppError::from(error);
-                self.shared
-                    .update(|state| state.session_management.fail_fork(error.clone()));
-                Err(error)
-            }
-        }
+        self.fork_session_at(&session).await
     }
 
     pub(super) async fn fork_session_at(&self, session: &SessionRef) -> AppResult<()> {
-        self.shared.update(|state| {
+        let generation = self.shared.mutate_mut(|state| {
             state
                 .session_management
                 .set_scope(&session.host_id, Some(&session.session_id));
+            state.session_management.begin_fork()
         });
-        self.shared
-            .update(|state| state.session_management.begin_fork());
         match self.shared.backend.fork_session(&session.key()).await {
             Ok(outcome) => {
-                self.shared
-                    .update(|state| state.session_management.apply_fork(&outcome));
-                self.load_fork_child(&session.host_id).await;
+                let applied = self
+                    .shared
+                    .mutate_mut(|state| state.session_management.apply_fork(generation, &outcome));
+                if applied {
+                    self.load_fork_child(&session.host_id, generation).await;
+                }
                 Ok(())
             }
             Err(error) => {
                 let error = AppError::from(error);
-                self.shared
-                    .update(|state| state.session_management.fail_fork(error.clone()));
+                self.shared.update(|state| {
+                    state
+                        .session_management
+                        .fail_fork(generation, error.clone())
+                });
                 Err(error)
             }
         }
     }
 
     /// Read the confirmed child after a fork. A failure keeps the fork result.
-    pub(super) async fn load_fork_child(&self, host_id: &str) {
+    pub(super) async fn load_fork_child(
+        &self,
+        host_id: &str,
+        token: crate::app_state::stores::op_fence::OpToken,
+    ) {
         let child = {
             let state = self.shared.state.lock().expect("app state");
             state.session_management.snapshot().fork.child_session_id
@@ -391,13 +396,13 @@ impl AppController {
             Ok(summary) => {
                 let detail = AppSessionDetail::from_summary(host_id, summary);
                 self.shared
-                    .update(|state| state.session_management.apply_fork_child(detail));
+                    .update(|state| state.session_management.apply_fork_child(token, detail));
             }
             Err(error) => {
                 self.shared.update(|state| {
                     state
                         .session_management
-                        .fail_fork_child(AppError::from(error))
+                        .fail_fork_child(token, AppError::from(error))
                 });
             }
         }

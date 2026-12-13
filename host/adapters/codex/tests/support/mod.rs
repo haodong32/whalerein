@@ -367,6 +367,10 @@ pub struct ServerCall {
 }
 
 impl ServerCall {
+    pub fn try_response(&mut self) -> Option<Value> {
+        self.receiver.try_recv().ok()
+    }
+
     pub async fn response(self) -> Value {
         tokio::time::timeout(std::time::Duration::from_secs(5), self.receiver)
             .await
@@ -773,9 +777,18 @@ impl FakeHandler {
             if let Some(id) = id.and_then(|id| id.as_i64()) {
                 let pending = self.pending.lock().await.remove(&id);
                 if let Some(pending) = pending {
-                    let _ = pending
-                        .sender
-                        .send(value.get("result").cloned().unwrap_or(Value::Null));
+                    let _ = pending.sender.send(
+                        value
+                            .get("result")
+                            .cloned()
+                            .or_else(|| {
+                                value
+                                    .get("error")
+                                    .cloned()
+                                    .map(|error| json!({ "error": error }))
+                            })
+                            .unwrap_or(Value::Null),
+                    );
                     let resolved = json!({
                         "method": "serverRequest/resolved",
                         "params": {"requestId": id, "threadId": pending.thread},
@@ -951,10 +964,18 @@ impl FakeHandler {
                     .and_then(Value::as_str)
                     .and_then(|cursor| cursor.parse::<usize>().ok())
                     .unwrap_or(0);
-                let total = thread.turns.len();
+                let desc = params
+                    .get("sortDirection")
+                    .and_then(Value::as_str)
+                    .is_some_and(|dir| dir == "desc");
+                let ordered: Vec<&FakeTurn> = if desc {
+                    thread.turns.iter().rev().collect()
+                } else {
+                    thread.turns.iter().collect()
+                };
+                let total = ordered.len();
                 let end = (cursor + limit).min(total);
-                let data: Vec<Value> = thread
-                    .turns
+                let data: Vec<Value> = ordered
                     .get(cursor..end)
                     .unwrap_or_default()
                     .iter()

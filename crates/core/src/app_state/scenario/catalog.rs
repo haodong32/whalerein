@@ -227,6 +227,10 @@ pub fn scenario_summaries() -> Vec<ScenarioSummary> {
             description: "Two workspaces plus an archived session in the switcher",
         },
         ScenarioSummary {
+            id: "sessions.windows-paths",
+            description: "Windows Host workspace paths with a trailing separator",
+        },
+        ScenarioSummary {
             id: "management.model-picker",
             description: "Model catalog with efforts, a default fallback and one failed provider",
         },
@@ -360,6 +364,39 @@ pub fn scenario_by_id(id: &str) -> Option<Scenario> {
                 Vec::new(),
             )
         }
+        "sessions.windows-paths" => (
+            "sessions.windows-paths",
+            "Windows Host workspace paths with a trailing separator",
+            vec![
+                session(
+                    "session-win-a",
+                    "Windows alpha",
+                    r"C:\Users\me\project",
+                    1_700_000_400_000,
+                    false,
+                ),
+                session(
+                    "session-win-b",
+                    "Windows alpha follow-up",
+                    r"C:\Users\me\project\",
+                    1_700_000_300_000,
+                    false,
+                ),
+                session(
+                    "session-win-c",
+                    "Windows beta",
+                    r"C:\Users\me\other",
+                    1_700_000_200_000,
+                    false,
+                ),
+            ],
+            None,
+            false,
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+        ),
         "management.model-picker" => (
             "management.model-picker",
             "Model catalog with efforts, a default fallback and one failed provider",

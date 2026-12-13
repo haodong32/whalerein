@@ -141,62 +141,47 @@ fn recovery_signals(core: &Core) -> Vec<RecoverySignal> {
 impl CoreBackend for LiveCoreBackend {
     fn load_shell(&self) -> BoxFuture<'_, CoreResult<ShellStatus>> {
         Box::pin(async move {
+            let status = self.core.status().await?;
             let paired = self.core.is_paired();
-            let signed_in = self
-                .core
-                .current_cloud_session_id()
-                .ok()
-                .flatten()
-                .is_some();
-            let hosts: Vec<HostInfo> = if paired {
-                self.core.hosts().await.unwrap_or_default()
+            let current_cloud_session_id = self.core.current_cloud_session_id().ok().flatten();
+            let signed_in = current_cloud_session_id.is_some();
+            let hosts: Vec<HostInfo> = if status.can_read_hosts() {
+                self.core.hosts().await?
             } else {
                 Vec::new()
             };
-            let status = self.core.status().await.ok();
             let connections = hosts
                 .iter()
                 .filter_map(|host| self.core.connection_snapshot(&host.host_id))
                 .collect();
-            let default_host = status
-                .as_ref()
-                .and_then(|status| status.default_host.clone());
+            let default_host = status.default_host.clone();
             let last_session = self.core.last_session().ok().flatten();
-            let service = status
-                .as_ref()
-                .map(|status| match status.service {
-                    crate::api::ClientService::WhaleReinCloud => "whalerein_cloud",
-                    crate::api::ClientService::Standalone => "standalone",
-                })
-                .unwrap_or("standalone")
-                .to_owned();
-            let account_state = status
-                .as_ref()
-                .map(|status| match status.account_state {
-                    crate::api::AccountState::NotApplicable => "not_applicable",
-                    crate::api::AccountState::SignedIn => "signed_in",
-                    crate::api::AccountState::SignedOut => "signed_out",
-                })
-                .unwrap_or("signed_out")
-                .to_owned();
-            let device_access = status
-                .as_ref()
-                .map(|status| match status.device_access {
-                    crate::api::DeviceAccess::Unpaired => "unpaired",
-                    crate::api::DeviceAccess::Ready => "ready",
-                    crate::api::DeviceAccess::RevocationPending => "revocation_pending",
-                    crate::api::DeviceAccess::Revoked => "revoked",
-                    crate::api::DeviceAccess::Unavailable => "unavailable",
-                    crate::api::DeviceAccess::SignInRequired => "sign_in_required",
-                })
-                .unwrap_or("unavailable")
-                .to_owned();
+            let service = match status.service {
+                crate::api::ClientService::WhaleReinCloud => "whalerein_cloud",
+                crate::api::ClientService::Standalone => "standalone",
+            }
+            .to_owned();
+            let account_state = match status.account_state {
+                crate::api::AccountState::NotApplicable => "not_applicable",
+                crate::api::AccountState::SignedIn => "signed_in",
+                crate::api::AccountState::SignedOut => "signed_out",
+            }
+            .to_owned();
+            let device_access = match status.device_access {
+                crate::api::DeviceAccess::Unpaired => "unpaired",
+                crate::api::DeviceAccess::Ready => "ready",
+                crate::api::DeviceAccess::RevocationPending => "revocation_pending",
+                crate::api::DeviceAccess::Revoked => "revoked",
+                crate::api::DeviceAccess::Unavailable => "unavailable",
+                crate::api::DeviceAccess::SignInRequired => "sign_in_required",
+            }
+            .to_owned();
             let mut cloud = CloudSnapshot::default();
             if let Ok(Some(account)) = self.core.account_status() {
                 cloud.account = Some(cloud_account(account));
             }
             cloud.logout_pending = self.core.account_logout_pending().unwrap_or(false);
-            cloud.current_session_id = self.core.current_cloud_session_id().ok().flatten();
+            cloud.current_session_id = current_cloud_session_id;
             Ok(ShellStatus {
                 paired,
                 signed_in,
@@ -206,24 +191,12 @@ impl CoreBackend for LiveCoreBackend {
                 last_session,
                 connections,
                 service,
-                config_path: status
-                    .as_ref()
-                    .map(|status| status.config.to_string_lossy().into_owned())
-                    .unwrap_or_default(),
-                data_dir: status
-                    .as_ref()
-                    .map(|status| status.data_dir.to_string_lossy().into_owned())
-                    .unwrap_or_default(),
-                testing_environment: status
-                    .as_ref()
-                    .and_then(|status| status.testing_environment.map(str::to_owned)),
-                instance_id: status
-                    .as_ref()
-                    .and_then(|status| status.instance_id.clone()),
+                config_path: status.config.to_string_lossy().into_owned(),
+                data_dir: status.data_dir.to_string_lossy().into_owned(),
+                testing_environment: status.testing_environment.map(str::to_owned),
+                instance_id: status.instance_id,
                 account_state,
-                remote_signout_pending: status
-                    .as_ref()
-                    .is_some_and(|status| status.remote_signout_pending),
+                remote_signout_pending: status.remote_signout_pending,
                 device_access,
                 cloud,
             })
@@ -1113,6 +1086,61 @@ mod tests {
         let shell = shell_reader.load_shell().await.expect("shell");
         assert_eq!(shell.hosts.len(), 1);
         assert_eq!(shell.hosts[0].host_id, reached.host_id);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn transient_host_directory_failure_preserves_last_shell_projection() {
+        use crate::api::test_support::FakeAccess;
+        use crate::api::PairingDecision;
+        use crate::app_state::{AppAction, AppController, StoreScope, StoreSnapshot};
+
+        let access = FakeAccess::start().await;
+        let invitation = access.pairing_uri();
+        let fingerprint = access.fingerprint();
+        let (_dir, backend, _key) = fixture();
+        let (prompts, mut prompt) = mpsc::unbounded_channel();
+        let (decisions, decision) = mpsc::unbounded_channel();
+        let pairing_backend = backend.clone();
+        let attempt = tokio::spawn(async move {
+            pairing_backend
+                .pair_standalone(&invitation, prompts, decision)
+                .await
+        });
+        let _reached = prompt.recv().await.expect("prompt");
+        decisions
+            .send(PairingDecision::expect(fingerprint))
+            .expect("decision");
+        let outcome = attempt.await.expect("attempt").expect("outcome");
+
+        let controller = AppController::new(Arc::new(backend));
+        controller
+            .dispatch(AppAction::RefreshShell)
+            .await
+            .expect("initial shell refresh");
+        let StoreSnapshot::Shell(before) = controller.snapshot(StoreScope::Shell) else {
+            panic!("expected shell snapshot");
+        };
+        assert_eq!(before.hosts.len(), 1);
+        assert_eq!(before.hosts[0].host_id, outcome.host_id);
+        assert_eq!(
+            before.active_host.as_deref(),
+            Some(outcome.host_id.as_str())
+        );
+
+        // Drop FakeAccess to simulate a transient Host-directory read failure.
+        drop(access);
+        let refresh_error = controller
+            .dispatch(AppAction::RefreshShell)
+            .await
+            .expect_err("transient directory outage must surface an error");
+        let StoreSnapshot::Shell(after) = controller.snapshot(StoreScope::Shell) else {
+            panic!("expected shell snapshot");
+        };
+        assert_eq!(after.error, Some(refresh_error));
+        assert!(!after.loading);
+        assert_eq!(after.hosts.len(), 1);
+        assert_eq!(after.hosts[0].host_id, outcome.host_id);
+        assert_eq!(after.active_host.as_deref(), Some(outcome.host_id.as_str()));
     }
 
     #[tokio::test]

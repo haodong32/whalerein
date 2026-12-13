@@ -74,26 +74,33 @@ extension AppStateBridge {
     }
 
     private func folders(for rows: [SessionRow]) -> [SessionFolderGroup] {
-        var grouped: [String: [SessionRow]] = [:]
-        for row in rows {
-            grouped[row.cwd, default: []].append(row)
+        // Core owns workspace keys, display names, ordering and path
+        // normalization (including Windows separators). Re-grouping by raw
+        // `cwd` here would silently undo that policy in the iOS switcher.
+        let byId = Dictionary(uniqueKeysWithValues: rows.map { ($0.sessionId, $0) })
+        var result: [SessionFolderGroup] = []
+        for group in workspaceGroups {
+            let sessions = group.sessionIds.compactMap { byId[$0] }
+            guard !sessions.isEmpty else { continue }
+            result.append(SessionFolderGroup(
+                id: group.id,
+                name: group.name,
+                path: group.path,
+                sessions: sessions
+            ))
         }
-        return grouped.map { cwd, sessions in
-            let sorted = sessions.sorted { $0.updatedAtUnixMs > $1.updatedAtUnixMs }
-            return SessionFolderGroup(
-                id: cwd.isEmpty ? "workspace.other" : cwd,
-                name: cwd.isEmpty
-                    ? L10n.sessionsWorkspaceOther.string
-                    : URL(fileURLWithPath: cwd).lastPathComponent,
-                path: cwd.isEmpty ? nil : cwd,
-                sessions: sorted
-            )
+        // Defensive fallback for a row the current snapshot does not group yet.
+        let covered = Set(result.flatMap { $0.sessions.map(\.sessionId) })
+        let leftover = rows.filter { !covered.contains($0.sessionId) }
+        if !leftover.isEmpty {
+            result.append(SessionFolderGroup(
+                id: "workspace.other",
+                name: L10n.sessionsWorkspaceOther.string,
+                path: nil,
+                sessions: leftover.sorted { $0.updatedAtUnixMs > $1.updatedAtUnixMs }
+            ))
         }
-        .sorted {
-            let left = $0.sessions.first?.updatedAtUnixMs ?? 0
-            let right = $1.sessions.first?.updatedAtUnixMs ?? 0
-            return left > right
-        }
+        return result
     }
 }
 
@@ -105,16 +112,18 @@ extension AppStateBridge {
     /// Most-recently active folders used by the create sheet and direct-create
     /// affordance. Paths are deduplicated and preserve Core's row order.
     var recentSessionFolders: [SessionFolderGroup] {
-        var seen = Set<String>()
+        let byId = Dictionary(uniqueKeysWithValues: visibleSessions.map { ($0.sessionId, $0) })
         var result: [SessionFolderGroup] = []
-        for row in visibleSessions where !row.cwd.isEmpty && seen.insert(row.cwd).inserted {
+        for group in workspaceGroups where group.path != nil {
+            guard let row = group.sessionIds.compactMap({ byId[$0] }).first else { continue }
             result.append(SessionFolderGroup(
-                id: row.cwd,
-                name: URL(fileURLWithPath: row.cwd).lastPathComponent,
-                path: row.cwd,
+                id: group.id,
+                name: group.name,
+                path: group.path,
                 sessions: [row]
             ))
+            if result.count == 8 { break }
         }
-        return Array(result.prefix(8))
+        return result
     }
 }

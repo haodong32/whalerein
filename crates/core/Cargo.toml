@@ -47,6 +47,7 @@ sha2 = "0.10"
 toml_edit = { version = "0.25", features = ["serde"] }
 thiserror = { workspace = true }
 tokio = { workspace = true, features = ["macros", "net", "rt", "rt-multi-thread", "sync", "time"] }
+tokio-util = { workspace = true }
 url = { version = "2", features = ["serde"] }
 uniffi = { version = "0.29", optional = true }
 
@@ -81,6 +82,7 @@ keyring = { version = "3.6", features = ["sync-secret-service", "crypto-rust"], 
 fs4 = { workspace = true }
 directories = { workspace = true }
 hmac = "0.12"
+proptest = "1"
 whalerein-crypto = { workspace = true, features = ["protocol-testing"] }
 rcgen = "0.14"
 tempfile = { workspace = true }

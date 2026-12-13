@@ -216,7 +216,7 @@ type GrantStamp struct {
 
 // Request is the Access-side state copy for one HostRequest.
 type Request struct {
-	DeviceSessionID        string // Used when admitting a new managed request.
+	DeviceSessionID        string
 	RequestID              string
 	HostID                 string
 	DeviceID               string
@@ -299,7 +299,7 @@ type Revocation struct {
 	RevokedAt       time.Time
 }
 
-var requestColumns = `request_id, host_id, device_id, command_id, payload_digest, kind,
+var requestInsertColumns = `request_id, host_id, device_id, command_id, payload_digest, kind,
 	protocol_version, status, request_body, result_body, error_code, error_message,
 	channel_id, trace_id, expires_at, forward_state, forward_after, forward_attempts,
 	published_once, created_at, updated_at, client_transport_version,
@@ -308,6 +308,8 @@ var requestColumns = `request_id, host_id, device_id, command_id, payload_digest
 	relay_version, body_reference, result_reference,
 	notice_pending, notice_attempts, notice_next_attempt, notice_published_at,
 	notice_status, notice_updated_at`
+
+var requestColumns = requestInsertColumns + `, device_session_id`
 
 // requestScan holds the temporary wire-typed columns while a request row is
 // scanned, so callers can append release-decision columns to the same scan.
@@ -325,6 +327,7 @@ type requestScan struct {
 	relayVersion               int32
 	noticeStatus               string
 	noticeUpdatedAt            *time.Time
+	deviceSessionID            *string
 }
 
 func (s *requestScan) targets() []any {
@@ -369,11 +372,15 @@ func (s *requestScan) targets() []any {
 		&s.req.NoticePublishedAt,
 		&s.noticeStatus,
 		&s.noticeUpdatedAt,
+		&s.deviceSessionID,
 	}
 }
 
 func (s *requestScan) finish() Request {
 	req := s.req
+	if s.deviceSessionID != nil {
+		req.DeviceSessionID = *s.deviceSessionID
+	}
 	req.Kind = whalereinv1.RequestKind(s.kind)
 	req.Status = parseStatus(s.status)
 	req.ErrorCode = whalereinv1.ErrorCode(s.errorCode)

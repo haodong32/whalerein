@@ -92,6 +92,7 @@ pub enum LiveDelta {
     },
     /// One attachment transfer advanced.
     TransferProgress {
+        session: SessionRef,
         attachment_ref: String,
         received: u64,
         total: u64,

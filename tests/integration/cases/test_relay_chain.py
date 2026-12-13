@@ -18,11 +18,18 @@ pytestmark = pytest.mark.chain
 
 
 def compact_device(device):
-    """Make the paired Core advertise its 32 KiB compact receive budget."""
+    """Make the paired Core advertise its compact receive budget."""
     config = device.config_path
     text = config.read_text()
     assert "[transport]" not in text
     config.write_text(text.rstrip("\n") + '\n[transport]\nprofile = "compact"\n')
+
+
+def above_inline_result_bytes():
+    """Return a payload size strictly above the Host's default inline packet budget."""
+    profiles = json.loads((ROOT / "proto/v1/transport_profiles.json").read_text())["profiles"]
+    default = profiles["default"]
+    return int(default["packetBytes"]) + 32 * 1024
 
 
 @contextmanager
@@ -55,10 +62,11 @@ def test_ac01_above_result_uses_the_access_directory(rust_scenario, rust_paired_
     """A result above the Host packet budget is uploaded before its reference, then resolves to exact bytes."""
     scenario, device = rust_scenario, rust_paired_device
     compact_device(device)
-    with native_queue_item(scenario, device, 100 * 1024) as session:
+    payload_bytes = above_inline_result_bytes()
+    with native_queue_item(scenario, device, payload_bytes) as session:
         result = device.call("session", "queue", "list", session)
         item, = result["items"]
-        assert item["blocks"][0]["text"] == "x" * (100 * 1024)
+        assert item["blocks"][0]["text"] == "x" * payload_bytes
         assert scenario.sql(
             f"SELECT count(*) FROM requests WHERE device_id='{device.identity['device_id']}' AND kind IN (1,2,3)"
         ) == "0"

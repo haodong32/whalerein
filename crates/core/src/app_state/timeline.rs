@@ -151,21 +151,23 @@ pub(crate) fn reconcile_optimistic(
 
 /// Replace the committed range with a fresh history page.
 ///
-/// Committed live items newer than the page survive: a page is a bounded
-/// window, not an instruction to forget messages received after its cut.
+/// Committed live items at or after the page's newest timestamp survive when
+/// absent from the page: a page is a bounded window, not an instruction to
+/// forget messages received at or after its cut.
 pub(crate) fn replace_history(items: &mut Vec<TimelineItem>, incoming: Vec<TimelineItem>) {
     let cutoff = incoming
         .iter()
         .map(|item| item.authored_at_unix_ms)
         .max()
         .unwrap_or(i64::MIN);
-    let incoming_ids: Vec<&str> = incoming.iter().map(|item| item.item_id.as_str()).collect();
+    let incoming_ids: std::collections::HashSet<&str> =
+        incoming.iter().map(|item| item.item_id.as_str()).collect();
     let newer: Vec<TimelineItem> = items
         .iter()
         .filter(|item| {
             !is_optimistic(item)
-                && item.authored_at_unix_ms > cutoff
-                && !incoming_ids.contains(&item.item_id.as_str())
+                && item.authored_at_unix_ms >= cutoff
+                && !incoming_ids.contains(item.item_id.as_str())
         })
         .cloned()
         .collect();
@@ -499,6 +501,27 @@ mod tests {
                 .collect::<Vec<_>>(),
             vec!["h1", "h2", "live", "local-1"]
         );
+    }
+
+    #[test]
+    fn history_replacement_keeps_equal_timestamp_live_items_not_in_page() {
+        let mut items = vec![
+            committed("old", "old", 10),
+            committed("h2", "stale-copy", 30),
+            committed("live-same-ms", "arrived at the same millisecond", 30),
+        ];
+        replace_history(
+            &mut items,
+            vec![committed("h1", "h1", 20), committed("h2", "h2-fresh", 30)],
+        );
+        assert_eq!(
+            items
+                .iter()
+                .map(|item| item.item_id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["h1", "h2", "live-same-ms"]
+        );
+        assert_eq!(text_of(&items[1]), Some("h2-fresh"));
     }
 
     #[test]

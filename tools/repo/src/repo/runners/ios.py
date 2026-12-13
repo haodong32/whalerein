@@ -22,12 +22,10 @@ PROJECT_GENERATOR = ("bash", "apps/ios/scripts/generate-project.sh")
 
 PLANS = {"ios-unit": "Unit", "ios-ui": "UI", "ios-ui-smoke": "UI", "ios-integration": "Integration"}
 SMOKE_CASES = {
-    "NavigationAndConversationUITests/testPairingToConversation",
-    "NavigationAndConversationUITests/testSendWhileIdleAndWhileRunning",
-    "ApprovalUITests/testAllowOnceUpdatesOriginalCard",
-    "LifecycleAndRecoveryUITests/testRemoteRevocationBlocksConversationAndPairsAgain",
-    "LifecycleAndRecoveryUITests/testWatchEndedDisablesSendAndReconnects",
-    "AdaptiveLayoutUITests/testLandscapeShowsSidebarAndSwitchesConversation",
+    "ScenarioSmokeUITests/testIdleReadyScenarioLaunchesIntoConversation",
+    "ScenarioSmokeUITests/testModelPickerScenarioLaunchesIntoConversation",
+    "ScenarioSmokeUITests/testMultiWorkspaceScenarioOpensSessionSwitcher",
+    "ScenarioSmokeUITests/testRunningToolsScenarioLaunchesIntoActiveConversation",
 }
 STACK_FIELDS = (
     "access_url",

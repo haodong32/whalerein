@@ -25,11 +25,10 @@ impl AppController {
             return Ok(());
         };
         let cancellation = Cancellation::new();
-        self.shared
-            .downloads
-            .lock()
-            .expect("download lock")
-            .insert(attachment_ref.to_owned(), cancellation.clone());
+        self.shared.downloads.lock().expect("download lock").insert(
+            (session.clone(), attachment_ref.to_owned()),
+            cancellation.clone(),
+        );
         let request = AttachmentRequest {
             key: session.key(),
             reference: attachment_ref.to_owned(),
@@ -38,23 +37,43 @@ impl AppController {
             overwrite,
         };
         let shared = Arc::clone(&self.shared);
+        let scope_token = self.shared.identity_child_token();
+        let session = session.clone();
         let attachment_ref = attachment_ref.to_owned();
         tokio::spawn(async move {
             let (sender, mut receiver) = mpsc::unbounded_channel::<DownloadProgress>();
             let forward_shared = Arc::clone(&shared);
+            let forward_session = session.clone();
             let forward_ref = attachment_ref.clone();
             let forwarder = tokio::spawn(async move {
                 while let Some(progress) = receiver.recv().await {
-                    forward_shared.apply_attachment_progress(&forward_ref, generation, progress);
+                    forward_shared.apply_attachment_progress(
+                        &forward_session,
+                        &forward_ref,
+                        generation,
+                        progress,
+                    );
                 }
+            });
+            let scope_cancellation = cancellation.clone();
+            let scope_watcher = tokio::spawn(async move {
+                scope_token.cancelled().await;
+                scope_cancellation.cancel();
             });
             let finish_cancellation = cancellation.clone();
             let result = shared
                 .backend
                 .download_attachment(request, sender, cancellation)
                 .await;
+            scope_watcher.abort();
             forwarder.await.ok();
-            shared.finish_download(&attachment_ref, generation, &finish_cancellation, result);
+            shared.finish_download(
+                &session,
+                &attachment_ref,
+                generation,
+                &finish_cancellation,
+                result,
+            );
         });
         Ok(())
     }
@@ -62,6 +81,7 @@ impl AppController {
     /// Wait until one transfer is terminal or the caller's budget expires.
     pub(super) async fn attachment_transfer(
         &self,
+        session: &SessionRef,
         attachment_ref: &str,
         timeout_ms: u64,
     ) -> AppResult<()> {
@@ -73,7 +93,7 @@ impl AppController {
             let state = self.shared.state.lock().expect("app state");
             state
                 .attachments
-                .get(attachment_ref)
+                .get(session, attachment_ref)
                 .map(|transfer| transfer.state)
         };
         let Some(mut current) = transfer_state else {
@@ -90,7 +110,7 @@ impl AppController {
         loop {
             current = {
                 let state = self.shared.state.lock().expect("app state");
-                match state.attachments.get(attachment_ref) {
+                match state.attachments.get(session, attachment_ref) {
                     Some(transfer) => transfer.state,
                     None => return Err(AppError::new(ErrorCode::NotFound)),
                 }
@@ -186,19 +206,19 @@ impl AppController {
         }
     }
 
-    pub(super) fn cancel_attachment(&self, attachment_ref: &str) {
+    pub(super) fn cancel_attachment(&self, session: &SessionRef, attachment_ref: &str) {
         if let Some(cancellation) = self
             .shared
             .downloads
             .lock()
             .expect("download lock")
-            .get(attachment_ref)
+            .get(&(session.clone(), attachment_ref.to_owned()))
             .cloned()
         {
             cancellation.cancel();
         }
         self.shared.update(|state| {
-            state.attachments.cancel(attachment_ref);
+            state.attachments.cancel(session, attachment_ref);
         });
         self.shared.attachment_changed.notify_waiters();
     }

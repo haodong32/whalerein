@@ -1,5 +1,5 @@
 use super::model::effective_effort;
-use super::session_list::display_name;
+use super::session_list::{common_parent_path, display_name};
 use super::*;
 use crate::api::{
     ModelCatalog, ModelChoice, ModelEffort, ModelEntry, ModelProvider, SessionCapabilities,
@@ -362,6 +362,73 @@ fn ties_break_on_session_id_and_paths_name_their_last_component() {
     assert_eq!(visible[0].session_id, "a");
     assert_eq!(display_name("/work/alpha/"), "alpha");
     assert_eq!(display_name("/"), "/");
+    assert_eq!(display_name(r"C:\Users\me\project"), "project");
+    assert_eq!(display_name(r"C:\Users\me\project\"), "project");
+    assert_eq!(display_name(r"\\server\share"), "share");
+}
+
+#[test]
+fn a_trailing_separator_does_not_split_one_workspace_into_two_groups() {
+    let rows = vec![
+        row("plain", "/work/alpha", 10, false),
+        row("trailing", "/work/alpha/", 9, false),
+    ];
+    let (_, groups, _) = project_session_list(&rows, "", false);
+    assert_eq!(groups.len(), 1);
+    assert_eq!(groups[0].name, "alpha");
+    assert_eq!(groups[0].session_ids.len(), 2);
+}
+
+#[test]
+fn root_directories_preserve_their_separator_when_grouped() {
+    let rows = vec![
+        row("win-back", r"C:\", 10, false),
+        row("win-slash", "C:/", 9, false),
+        row("posix-root", "/", 8, false),
+    ];
+    let (_, groups, _) = project_session_list(&rows, "", false);
+    assert_eq!(groups.len(), 2);
+    assert_eq!(groups[0].path.as_deref(), Some(r"C:\"));
+    assert_eq!(groups[0].session_ids.len(), 2);
+    assert_eq!(groups[1].path.as_deref(), Some("/"));
+}
+
+#[test]
+fn common_parent_path_handles_posix_windows_drive_and_unc_roots() {
+    assert_eq!(common_parent_path(&[]), "/");
+    assert_eq!(common_parent_path(&["/"]), "/");
+    assert_eq!(common_parent_path(&["/work/alpha"]), "/work/");
+    assert_eq!(common_parent_path(&["/work/alpha", "/work/beta"]), "/work/");
+    assert_eq!(
+        common_parent_path(&["/work/alpha", "/work/alpha"]),
+        "/work/"
+    );
+    assert_eq!(
+        common_parent_path(&[r"C:\Users\me\project"]),
+        r"C:\Users\me\"
+    );
+    assert_eq!(
+        common_parent_path(&[r"C:\Users\me\project", r"C:\Users\me\other"]),
+        r"C:\Users\me\"
+    );
+    assert_eq!(common_parent_path(&[r"C:\project"]), r"C:\");
+    assert_eq!(common_parent_path(&[r"C:\"]), r"C:\");
+    assert_eq!(
+        common_parent_path(&[r"C:\Users\me\a", r"D:\work\b"]),
+        r"C:\Users\me\"
+    );
+    assert_eq!(
+        common_parent_path(&[r"\\server\share\project"]),
+        r"\\server\share\"
+    );
+    assert_eq!(
+        common_parent_path(&[r"\\server\share\org\a", r"\\server\share\org\b"]),
+        r"\\server\share\org\"
+    );
+    assert_eq!(
+        common_parent_path(&[r"\\s1\share\a", r"\\s2\share\b"]),
+        r"\\s1\share\"
+    );
 }
 
 #[test]

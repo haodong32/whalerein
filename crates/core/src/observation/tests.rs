@@ -2664,3 +2664,92 @@ async fn version_check_failures_are_classified_before_a_lease_tick() {
         ));
     }
 }
+
+#[tokio::test]
+async fn an_oversized_live_commit_does_not_wipe_the_persisted_recent_window() {
+    use crate::history::HistoryPageRequest;
+
+    let (_dir, core, access, key) = setup_paged_observation().await;
+    set_source_history(&access, 2);
+    let mut observation = core
+        .observe_session(
+            &key,
+            ObservationInterests::paged_conversation(10, 1024),
+            Cancellation::new(),
+        )
+        .await
+        .unwrap();
+    let initial = next_history_snapshot(&mut observation).await;
+    assert_eq!(snapshot_ids(&initial), ["row-1", "row-2"]);
+
+    // Publish one live commit whose encoded size alone exceeds the 1024-byte
+    // recent-window budget.
+    let oversized_batch = whalerein_proto::HistoryBatch {
+        from_cursor: history_position(2),
+        to_cursor: history_position(3),
+        batch_id: "batch-3".into(),
+        projection_id: "projection-1".into(),
+        changes: vec![whalerein_proto::MessageUpsert {
+            message: Some(crate::api::test_support::history_message(
+                "row-3",
+                &"x".repeat(4096),
+            )),
+            origin: None,
+        }],
+    };
+    access.broker.publish_event(&history_event(
+        &core,
+        "session-1",
+        "watch-1",
+        oversized_batch,
+    ));
+    loop {
+        if let SessionEventPayload::Conversation(ViewUpdate::Message { message, .. }) =
+            next_event(&mut observation).await.payload
+        {
+            assert_eq!(message.message_id, "row-3");
+            break;
+        }
+    }
+
+    // Offline reads must still see the previously cached transcript rather than
+    // an emptied window.
+    let cached = core
+        .history_page(&HistoryPageRequest::new(key.clone()).cache())
+        .await
+        .unwrap();
+    assert_eq!(
+        cached
+            .messages
+            .iter()
+            .map(|message| message.message_id.as_str())
+            .collect::<Vec<_>>(),
+        ["row-1", "row-2"]
+    );
+
+    // A later small commit must start a fresh contiguous suffix without leaving
+    // a hole between row-2 and row-4.
+    publish_committed(&core, &access, 4);
+    loop {
+        if let SessionEventPayload::Conversation(ViewUpdate::Message { message, .. }) =
+            next_event(&mut observation).await.payload
+        {
+            assert_eq!(message.message_id, "row-4");
+            break;
+        }
+    }
+    let cached = core
+        .history_page(&HistoryPageRequest::new(key).cache())
+        .await
+        .unwrap();
+    assert!(!cached.complete);
+    assert_eq!(
+        cached
+            .messages
+            .iter()
+            .map(|message| message.message_id.as_str())
+            .collect::<Vec<_>>(),
+        ["row-4"]
+    );
+    observation.close().await;
+}

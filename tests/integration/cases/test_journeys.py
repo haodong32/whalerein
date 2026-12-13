@@ -57,10 +57,16 @@ def test_journey_network_path_change_rebuilds_the_channel(rust_scenario, rust_pa
         previous, = scenario.owner("active_watch_heads")
         stop_broker(scenario)
         wait_online(device, scenario.host, online=False, timeout=30)
+        # Restart Access before bringing the broker back (matching conftest.py)
+        # so the Host and watcher never reconnect to the outgoing Access
+        # instance only to be torn down mid-handshake.
+        scenario.access.close()
+        scenario.start_access_process()
         start_broker(scenario)
-        restart_access(scenario)
+        scenario.wait_access_ready()
         wait_online(device, scenario.host, timeout=45)
         wait(lambda: any(row[0] != previous[0] for row in scenario.owner("active_watch_heads")), timeout=45)
+        watch.wait_for_baseline(session, host=scenario.host, timeout=45)
 
         assert scenario.request("session.send", session_id=native, request_id="source-after-path-change",
                                 content="native fixture output")["outcome"] == "accepted"

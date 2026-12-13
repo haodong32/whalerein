@@ -394,6 +394,7 @@ fn item_state_label(item: &TimelineItem) -> &'static str {
         ItemState::Pending => "pending",
         ItemState::Failed => "failed",
         ItemState::Interrupted => "interrupted",
+        ItemState::Uncertain => "uncertain",
     }
 }
 
@@ -904,6 +905,28 @@ mod tests {
             send.data.expect("data")["snapshot"]["state"]["delivery"]["selected"],
             "queue"
         );
+    }
+
+    #[test]
+    fn every_timeline_state_has_a_human_label() {
+        let item = |state| TimelineItem {
+            item_id: "item".to_owned(),
+            role: whalerein_core::app_state::ItemRole::Assistant,
+            state,
+            blocks: Vec::new(),
+            authored_at_unix_ms: 0,
+            attempt_id: None,
+            client_id: None,
+            operation_id: None,
+        };
+        assert_eq!(item_state_label(&item(ItemState::Committed)), "committed");
+        assert_eq!(item_state_label(&item(ItemState::Pending)), "pending");
+        assert_eq!(item_state_label(&item(ItemState::Failed)), "failed");
+        assert_eq!(
+            item_state_label(&item(ItemState::Interrupted)),
+            "interrupted"
+        );
+        assert_eq!(item_state_label(&item(ItemState::Uncertain)), "uncertain");
     }
 
     #[test]

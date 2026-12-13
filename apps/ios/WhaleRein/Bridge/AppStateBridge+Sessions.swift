@@ -111,6 +111,17 @@ extension AppStateBridge {
         }
     }
 
+    /// Core-projected folder name for one session (handles Windows paths and
+    /// trailing separators). Views must not re-derive it from `cwd`.
+    func workspaceName(forSessionId id: String) -> String? {
+        sessionList?.groups.first { $0.sessionIds.contains(id) }?.name
+    }
+
+    /// Core-projected default parent directory for creating a new session.
+    var suggestedCreateCwd: String {
+        sessionList?.suggestedCreateCwd ?? "/"
+    }
+
     func sessions(in group: WorkspaceGroupView) -> [SessionRow] {
         let byId = Dictionary(uniqueKeysWithValues: visibleSessions.map { ($0.sessionId, $0) })
         return group.sessionIds.compactMap { byId[$0] }

@@ -42,8 +42,9 @@ struct AttachmentTransferTests {
         try FileManager.default.createDirectory(at: staging, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: staging) }
 
+        let session = SessionRef(hostId: "studio-mac", sessionId: "session-1")
         try? await bridge.dispatch(.beginAttachmentDownload(
-            session: SessionRef(hostId: "studio-mac", sessionId: "session-1"),
+            session: session,
             attachmentRef: "att-1",
             destination: staging.path,
             fileName: "report.txt",
@@ -52,11 +53,12 @@ struct AttachmentTransferTests {
             name: "report.txt"
         ))
         try? await bridge.dispatch(.recordAttachmentExport(
+            session: session,
             attachmentRef: "att-1",
             outcome: .exported
         ))
         bridge.refresh(.attachments)
-        if let transfer = bridge.attachmentTransfer(for: "att-1") {
+        if let transfer = bridge.attachmentTransfer(for: session, ref: "att-1") {
             #expect(transfer.export == .exported)
         }
     }

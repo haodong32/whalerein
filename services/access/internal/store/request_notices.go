@@ -76,10 +76,13 @@ func (s *Store) HeartbeatRequest(ctx context.Context, deviceID, sessionID, reque
 	if req.ClientLeaseUntil != nil && !databaseNow.Before(*req.ClientLeaseUntil) {
 		return HeartbeatOutcome{Request: req, Failure: HeartbeatLeaseElapsed}, nil
 	}
+	// The row's admitting session is authoritative. A durable device
+	// credential (empty session) must not renew a request owned by an app
+	// session, mirroring RenewClientLease's exact session predicate.
+	if req.DeviceSessionID != sessionID {
+		return HeartbeatOutcome{Request: req, Failure: HeartbeatSessionEnded}, nil
+	}
 	if sessionID != "" {
-		if req.DeviceSessionID != sessionID {
-			return HeartbeatOutcome{Request: req, Failure: HeartbeatSessionEnded}, nil
-		}
 		var sessionCurrent bool
 		if err := tx.QueryRow(ctx, `SELECT EXISTS (
 			SELECT 1 FROM device_sessions s

@@ -26,8 +26,8 @@ extension AppStateBridge {
         return sessionAgents.first(where: { $0.agentId == id })?.name
     }
 
-    func attachmentTransfer(for ref: String) -> AttachmentTransfer? {
-        attachments?.transfers.first(where: { $0.attachmentRef == ref })
+    func attachmentTransfer(for session: SessionRef, ref: String) -> AttachmentTransfer? {
+        attachments?.transfers.first(where: { $0.session == session && $0.attachmentRef == ref })
     }
 
     func toggleBlockExpansion(_ blockId: String) {

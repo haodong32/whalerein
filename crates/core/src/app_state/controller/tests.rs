@@ -983,8 +983,10 @@ async fn attachments_download_and_export_outcomes_are_recorded() {
         .expect("transfer");
     assert!(transfer.verified);
     assert_eq!(transfer.local_path.as_deref(), Some("/tmp/image.png"));
+    let session = SessionRef::new("host-local", "session-idle");
     controller
         .dispatch(AppAction::RecordAttachmentExport {
+            session: session.clone(),
             attachment_ref: "attachment-1".to_owned(),
             outcome: AppExportOutcome::Exported,
         })
@@ -1000,6 +1002,7 @@ async fn attachments_download_and_export_outcomes_are_recorded() {
     );
     controller
         .dispatch(AppAction::CancelAttachment {
+            session,
             attachment_ref: "attachment-1".to_owned(),
         })
         .await
@@ -1841,6 +1844,12 @@ struct BarrierBackend {
     send_entered: Arc<tokio::sync::Notify>,
     send_release: Arc<tokio::sync::Notify>,
     download_release: Arc<tokio::sync::Notify>,
+    select_entered: Arc<tokio::sync::Notify>,
+    select_release: Arc<tokio::sync::Notify>,
+    create_entered: Arc<tokio::sync::Notify>,
+    create_release: Arc<tokio::sync::Notify>,
+    fork_entered: Arc<tokio::sync::Notify>,
+    fork_release: Arc<tokio::sync::Notify>,
 }
 
 impl BarrierBackend {
@@ -1851,6 +1860,12 @@ impl BarrierBackend {
             send_entered: Arc::new(tokio::sync::Notify::new()),
             send_release: Arc::new(tokio::sync::Notify::new()),
             download_release: Arc::new(tokio::sync::Notify::new()),
+            select_entered: Arc::new(tokio::sync::Notify::new()),
+            select_release: Arc::new(tokio::sync::Notify::new()),
+            create_entered: Arc::new(tokio::sync::Notify::new()),
+            create_release: Arc::new(tokio::sync::Notify::new()),
+            fork_entered: Arc::new(tokio::sync::Notify::new()),
+            fork_release: Arc::new(tokio::sync::Notify::new()),
         }
     }
 }
@@ -1862,7 +1877,12 @@ impl CoreBackend for BarrierBackend {
         '_,
         crate::api::CoreResult<crate::app_state::backend::ShellStatus>,
     > {
-        Box::pin(async { Err(crate::api::CoreError::Unsupported) })
+        Box::pin(async { Ok(crate::app_state::backend::ShellStatus::default()) })
+    }
+    fn forget_device(
+        &self,
+    ) -> crate::app_state::backend::BoxFuture<'_, crate::api::CoreResult<()>> {
+        Box::pin(async { Ok(()) })
     }
     fn connect_host(
         &self,
@@ -1895,7 +1915,31 @@ impl CoreBackend for BarrierBackend {
         _key: &crate::api::SessionKey,
     ) -> crate::app_state::backend::BoxFuture<'_, crate::api::CoreResult<crate::api::ModelCatalog>>
     {
-        Box::pin(async { Err(crate::api::CoreError::Unsupported) })
+        Box::pin(async {
+            Ok(crate::api::ModelCatalog {
+                default_selection: Some(crate::api::ModelChoice {
+                    provider: "openai".into(),
+                    model: "gpt".into(),
+                    effort: Some("high".into()),
+                }),
+                groups: vec![crate::api::ModelProvider {
+                    id: "openai".into(),
+                    name: "OpenAI".into(),
+                    models: vec![crate::api::ModelEntry {
+                        id: "gpt".into(),
+                        name: "GPT".into(),
+                        efforts: vec![crate::api::ModelEffort {
+                            id: "high".into(),
+                            name: "High".into(),
+                        }],
+                        default_effort: "high".into(),
+                    }],
+                }],
+                failures: vec![],
+                effect_scope: "session".into(),
+                complete: true,
+            })
+        })
     }
     fn read_session_model(
         &self,
@@ -1906,29 +1950,116 @@ impl CoreBackend for BarrierBackend {
     }
     fn select_session_model(
         &self,
-        _key: &crate::api::SessionKey,
-        _provider: &str,
-        _model: &str,
-        _effort: Option<&str>,
+        key: &crate::api::SessionKey,
+        provider: &str,
+        model: &str,
+        effort: Option<&str>,
     ) -> crate::app_state::backend::BoxFuture<'_, crate::api::CoreResult<crate::api::CommandHandle>>
     {
-        Box::pin(async { Err(crate::api::CoreError::Unsupported) })
+        let entered = Arc::clone(&self.select_entered);
+        let release = Arc::clone(&self.select_release);
+        let session_id = key.session_id.clone();
+        let choice = crate::api::ModelChoice {
+            provider: provider.to_owned(),
+            model: model.to_owned(),
+            effort: effort.map(str::to_owned),
+        };
+        Box::pin(async move {
+            entered.notify_one();
+            release.notified().await;
+            Ok(crate::api::CommandHandle {
+                request_id: format!("req-select-{session_id}"),
+                command_id: format!("cmd-select-{session_id}"),
+                status: crate::api::OnlineStatus::Succeeded,
+                message_id: None,
+                delivery_id: None,
+                model_selection: Some(crate::api::ModelSelectionReceipt {
+                    selected: Some(choice),
+                    effect_scope: "session".into(),
+                    default_persistence: "persisted".into(),
+                }),
+                lifecycle_receipt: None,
+                question_receipt: None,
+            })
+        })
     }
     fn create_session(
         &self,
-        _host_id: &str,
+        host_id: &str,
         _input: crate::api::CreateSessionInput,
         _instance_id: Option<&str>,
     ) -> crate::app_state::backend::BoxFuture<'_, crate::api::CoreResult<crate::api::CommandHandle>>
     {
-        Box::pin(async { Err(crate::api::CoreError::Unsupported) })
+        let entered = Arc::clone(&self.create_entered);
+        let release = Arc::clone(&self.create_release);
+        let host_id = host_id.to_owned();
+        Box::pin(async move {
+            entered.notify_one();
+            release.notified().await;
+            Ok(crate::api::CommandHandle {
+                request_id: format!("req-create-{host_id}"),
+                command_id: format!("cmd-create-{host_id}"),
+                status: crate::api::OnlineStatus::Succeeded,
+                message_id: None,
+                delivery_id: None,
+                model_selection: None,
+                lifecycle_receipt: Some(crate::api::LifecycleReceipt {
+                    session_id: format!("created-on-{host_id}"),
+                    parent_session_id: None,
+                    operation: "create".into(),
+                    disposition: "READY".into(),
+                    warning_code: None,
+                    operation_id: None,
+                    phase: None,
+                    reason_code: None,
+                    retryable: false,
+                    reconcile_mode: None,
+                    reconcile_key: None,
+                    warning_detail: None,
+                }),
+                question_receipt: None,
+            })
+        })
     }
     fn fork_session(
         &self,
-        _key: &crate::api::SessionKey,
+        key: &crate::api::SessionKey,
     ) -> crate::app_state::backend::BoxFuture<'_, crate::api::CoreResult<crate::api::ForkOutcome>>
     {
-        Box::pin(async { Err(crate::api::CoreError::Unsupported) })
+        let entered = Arc::clone(&self.fork_entered);
+        let release = Arc::clone(&self.fork_release);
+        let parent = key.session_id.clone();
+        Box::pin(async move {
+            entered.notify_one();
+            release.notified().await;
+            Ok(crate::api::ForkOutcome {
+                handle: crate::api::CommandHandle {
+                    request_id: format!("req-fork-{parent}"),
+                    command_id: format!("cmd-fork-{parent}"),
+                    status: crate::api::OnlineStatus::Succeeded,
+                    message_id: None,
+                    delivery_id: None,
+                    model_selection: None,
+                    lifecycle_receipt: Some(crate::api::LifecycleReceipt {
+                        session_id: format!("child-of-{parent}"),
+                        parent_session_id: Some(parent),
+                        operation: "fork".into(),
+                        disposition: "READY".into(),
+                        warning_code: None,
+                        operation_id: None,
+                        phase: None,
+                        reason_code: None,
+                        retryable: false,
+                        reconcile_mode: None,
+                        reconcile_key: None,
+                        warning_detail: None,
+                    }),
+                    question_receipt: None,
+                },
+                working_directory: Some("/work".into()),
+                working_directory_error: None,
+            })
+        })
     }
     fn load_history(
         &self,
@@ -2072,15 +2203,31 @@ impl CoreBackend for BarrierBackend {
     }
     fn download_attachment(
         &self,
-        _request: crate::app_state::backend::AttachmentRequest,
+        request: crate::app_state::backend::AttachmentRequest,
         _progress: tokio::sync::mpsc::UnboundedSender<crate::api::DownloadProgress>,
-        _cancel: crate::api::Cancellation,
+        cancel: crate::api::Cancellation,
     ) -> crate::app_state::backend::BoxFuture<'_, crate::api::CoreResult<crate::api::DownloadOutcome>>
     {
         let release = Arc::clone(&self.download_release);
         Box::pin(async move {
             release.notified().await;
-            Err(crate::api::CoreError::Cancelled)
+            if cancel.is_cancelled() {
+                return Err(crate::api::CoreError::Cancelled);
+            }
+            Ok(crate::api::DownloadOutcome {
+                path: std::path::PathBuf::from(format!(
+                    "{}/{}",
+                    request.destination,
+                    request.file_name.as_deref().unwrap_or("file.bin")
+                )),
+                name: request
+                    .file_name
+                    .unwrap_or_else(|| request.reference.clone()),
+                bytes: 12,
+                sha256: "deadbeef".into(),
+                media_type: "text/plain".into(),
+                verified: true,
+            })
         })
     }
 }
@@ -2162,7 +2309,7 @@ async fn cancelling_attachment_wakes_transfer_waiter_immediately() {
 
     controller
         .dispatch(AppAction::BeginAttachmentDownload {
-            session,
+            session: session.clone(),
             attachment_ref: "att-1".into(),
             destination: "/tmp/att-1".into(),
             file_name: None,
@@ -2174,9 +2321,11 @@ async fn cancelling_attachment_wakes_transfer_waiter_immediately() {
         .expect("begin");
 
     let waiter_ctrl = controller.clone();
+    let waiter_session = session.clone();
     let waiter = tokio::spawn(async move {
         waiter_ctrl
             .dispatch(AppAction::AttachmentTransfer {
+                session: waiter_session,
                 attachment_ref: "att-1".into(),
                 timeout_ms: 5_000,
             })
@@ -2186,6 +2335,7 @@ async fn cancelling_attachment_wakes_transfer_waiter_immediately() {
 
     controller
         .dispatch(AppAction::CancelAttachment {
+            session,
             attachment_ref: "att-1".into(),
         })
         .await
@@ -2273,5 +2423,211 @@ async fn close_and_reopen_same_session_fences_stale_generation_deltas() {
     assert_eq!(
         before_deltas, after_deltas,
         "stale observation generation must not emit LiveDelta even for the same session"
+    );
+}
+
+#[tokio::test]
+async fn two_sessions_can_download_and_cancel_the_same_attachment_ref_independently() {
+    let backend = Arc::new(BarrierBackend::new());
+    let controller = AppController::new(backend.clone());
+    let s1 = SessionRef::new("host", "session-1");
+    let s2 = SessionRef::new("host", "session-2");
+
+    controller
+        .dispatch(AppAction::BeginAttachmentDownload {
+            session: s1.clone(),
+            attachment_ref: "att-shared".into(),
+            destination: "/tmp/s1".into(),
+            file_name: Some("one.txt".into()),
+            overwrite: true,
+            media_type: "text/plain".into(),
+            name: "one.txt".into(),
+        })
+        .await
+        .expect("begin s1");
+    controller
+        .dispatch(AppAction::BeginAttachmentDownload {
+            session: s2.clone(),
+            attachment_ref: "att-shared".into(),
+            destination: "/tmp/s2".into(),
+            file_name: Some("two.txt".into()),
+            overwrite: true,
+            media_type: "text/plain".into(),
+            name: "two.txt".into(),
+        })
+        .await
+        .expect("begin s2");
+
+    // Yield so both background download tasks reach the release barrier.
+    tokio::task::yield_now().await;
+    assert_eq!(all(&controller).attachments.transfers.len(), 2);
+
+    // Cancelling session 1 must not cancel session 2's download.
+    controller
+        .dispatch(AppAction::CancelAttachment {
+            session: s1.clone(),
+            attachment_ref: "att-shared".into(),
+        })
+        .await
+        .expect("cancel s1");
+
+    backend.download_release.notify_waiters();
+
+    controller
+        .dispatch(AppAction::AttachmentTransfer {
+            session: s2.clone(),
+            attachment_ref: "att-shared".into(),
+            timeout_ms: 5_000,
+        })
+        .await
+        .expect("wait s2");
+
+    let transfers = all(&controller).attachments.transfers;
+    let t1 = transfers
+        .iter()
+        .find(|t| t.session == s1 && t.attachment_ref == "att-shared")
+        .expect("s1 transfer");
+    let t2 = transfers
+        .iter()
+        .find(|t| t.session == s2 && t.attachment_ref == "att-shared")
+        .expect("s2 transfer");
+    assert_eq!(t1.state, TransferState::Cancelled);
+    assert_eq!(t2.state, TransferState::Completed);
+    assert_eq!(t2.local_path.as_deref(), Some("/tmp/s2/two.txt"));
+}
+
+#[tokio::test]
+async fn late_create_fork_and_select_model_results_are_fenced_after_scope_change() {
+    let backend = Arc::new(BarrierBackend::new());
+    let controller = AppController::new(backend.clone());
+    let s1 = SessionRef::new("host-a", "session-1");
+    let s2 = SessionRef::new("host-b", "session-2");
+
+    // 1. Delayed SelectModelAt on host-a/session-1 after switching to host-b/session-2.
+    controller
+        .dispatch(AppAction::LoadSessionModelCatalog {
+            session: s1.clone(),
+        })
+        .await
+        .expect("load catalog");
+    let select_ctrl = controller.clone();
+    let select_session = s1.clone();
+    let select_task = tokio::spawn(async move {
+        select_ctrl
+            .dispatch(AppAction::SelectModelAt {
+                session: select_session,
+                provider: "openai".into(),
+                model: "gpt".into(),
+                effort: Some("high".into()),
+            })
+            .await
+    });
+    backend.select_entered.notified().await;
+    controller
+        .dispatch(AppAction::LoadSessionModelCatalog {
+            session: s2.clone(),
+        })
+        .await
+        .expect("switch to s2");
+    backend.select_release.notify_one();
+    select_task.await.expect("join select").expect("select ok");
+    let mgmt = all(&controller).session_management;
+    assert_eq!(mgmt.session, Some(s2.clone()));
+    assert_eq!(mgmt.selection.status, MutationStatus::Idle);
+    assert!(mgmt.selection.command.is_none());
+
+    // 2. Delayed CreateSession on host-a after switching to host-b/session-2.
+    let create_ctrl = controller.clone();
+    let create_task = tokio::spawn(async move {
+        create_ctrl
+            .dispatch(AppAction::CreateSession {
+                host_id: "host-a".into(),
+                request: crate::app_state::snapshot::SessionCreateRequest::default(),
+            })
+            .await
+    });
+    backend.create_entered.notified().await;
+    controller
+        .dispatch(AppAction::LoadSessionModelCatalog {
+            session: s2.clone(),
+        })
+        .await
+        .expect("switch to s2 after create");
+    backend.create_release.notify_one();
+    create_task.await.expect("join create").expect("create ok");
+    let mgmt = all(&controller).session_management;
+    assert_eq!(mgmt.session, Some(s2.clone()));
+    assert_eq!(mgmt.create.status, MutationStatus::Idle);
+    assert!(mgmt.create.session_id.is_none());
+
+    // 3. Delayed ForkSessionAt on host-a/session-1 after switching to host-b/session-2.
+    let fork_ctrl = controller.clone();
+    let fork_session = s1.clone();
+    let fork_task = tokio::spawn(async move {
+        fork_ctrl
+            .dispatch(AppAction::ForkSessionAt {
+                session: fork_session,
+            })
+            .await
+    });
+    backend.fork_entered.notified().await;
+    controller
+        .dispatch(AppAction::LoadSessionModelCatalog {
+            session: s2.clone(),
+        })
+        .await
+        .expect("switch to s2 after fork");
+    backend.fork_release.notify_one();
+    fork_task.await.expect("join fork").expect("fork ok");
+    let mgmt = all(&controller).session_management;
+    assert_eq!(mgmt.session, Some(s2));
+    assert_eq!(mgmt.fork.status, MutationStatus::Idle);
+    assert!(mgmt.fork.child_session_id.is_none());
+}
+
+#[tokio::test]
+async fn forget_device_cancels_in_flight_attachment_downloads() {
+    let backend = Arc::new(BarrierBackend::new());
+    let controller = AppController::new(backend.clone());
+    let session = SessionRef::new("host", "session-1");
+
+    controller
+        .dispatch(AppAction::BeginAttachmentDownload {
+            session: session.clone(),
+            attachment_ref: "att-1".into(),
+            destination: "/tmp/att-1".into(),
+            file_name: Some("att-1.txt".into()),
+            overwrite: true,
+            media_type: "text/plain".into(),
+            name: "att-1.txt".into(),
+        })
+        .await
+        .expect("begin download");
+
+    tokio::task::yield_now().await;
+    controller
+        .dispatch(AppAction::ForgetDevice)
+        .await
+        .expect("forget device");
+
+    backend.download_release.notify_waiters();
+    controller
+        .dispatch(AppAction::AttachmentTransfer {
+            session: session.clone(),
+            attachment_ref: "att-1".into(),
+            timeout_ms: 500,
+        })
+        .await
+        .expect("wait cancelled transfer");
+
+    let transfer = all(&controller)
+        .attachments
+        .transfers
+        .into_iter()
+        .find(|t| t.session == session && t.attachment_ref == "att-1")
+        .expect("transfer present");
+    assert_eq!(
+        transfer.state,
+        crate::app_state::snapshot::TransferState::Cancelled
     );
 }

@@ -19,40 +19,189 @@ pub(crate) const SCOPE_REVOKE: &str = "revoke";
 pub(crate) const SCOPE_DIRECTORY: &str = "directory";
 pub(crate) const SCOPE_CONNECT: &str = "connect";
 
+/// Per-account Cloud reads that can never exist when signed out.
+struct SignedInCloud {
+    account: CloudAccountProfile,
+    current_session_id: Option<String>,
+    sessions: Vec<CloudAccountSessionInfo>,
+    directory: Vec<CloudDirectoryHostEntry>,
+    connecting_host_id: Option<String>,
+    last_connect: Option<CloudConnectOutcome>,
+    last_revocation_state: Option<String>,
+}
+
+impl SignedInCloud {
+    fn new(account: CloudAccountProfile) -> Self {
+        Self {
+            account,
+            current_session_id: None,
+            sessions: Vec::new(),
+            directory: Vec::new(),
+            connecting_host_id: None,
+            last_connect: None,
+            last_revocation_state: None,
+        }
+    }
+
+    fn same_identity(&self, other: &CloudAccountProfile) -> bool {
+        self.account.account_id == other.account_id && self.account.issuer == other.issuer
+    }
+}
+
+/// Local sign-out or self-revocation retained for review: holds no active
+/// account or in-flight connect, while optionally retaining the directory or
+/// session listing that triggered the review.
+#[derive(Default)]
+struct CloudEnding {
+    logout_pending: bool,
+    current_session_id: Option<String>,
+    sessions: Vec<CloudAccountSessionInfo>,
+    directory: Vec<CloudDirectoryHostEntry>,
+    last_revocation_state: Option<String>,
+}
+
+/// Internal Cloud identity state machine.
+///
+/// Encoding account-scoped reads inside [`CloudIdentity::SignedIn`] makes
+/// cross-account leaks and stale signed-out reads unrepresentable at compile
+/// time; [`CloudStore::snapshot`] projects this enum into the flat UniFFI DTO.
+#[derive(Default)]
+enum CloudIdentity {
+    #[default]
+    SignedOut,
+    Ending(Box<CloudEnding>),
+    SignedIn(Box<SignedInCloud>),
+}
+
 /// Cloud account, attempt and directory projection owned by the shell store.
 #[derive(Default)]
 pub(crate) struct CloudStore {
-    snapshot: CloudSnapshot,
+    platform: String,
+    environment: String,
+    auth_attempt: Option<CloudAuthAttemptInfo>,
+    identity: CloudIdentity,
+    loading: bool,
+    error: Option<AppError>,
+    error_scope: String,
 }
 
 impl CloudStore {
     pub(crate) fn snapshot(&self) -> CloudSnapshot {
-        self.snapshot.clone()
+        let mut out = CloudSnapshot {
+            platform: self.platform.clone(),
+            environment: self.environment.clone(),
+            auth_attempt: self.auth_attempt.clone(),
+            loading: self.loading,
+            error: self.error.clone(),
+            error_scope: self.error_scope.clone(),
+            ..CloudSnapshot::default()
+        };
+        match &self.identity {
+            CloudIdentity::SignedOut => {}
+            CloudIdentity::Ending(ending) => {
+                out.logout_pending = ending.logout_pending;
+                out.current_session_id = ending.current_session_id.clone();
+                out.sessions = ending.sessions.clone();
+                out.directory = ending.directory.clone();
+                out.last_revocation_state = ending.last_revocation_state.clone();
+            }
+            CloudIdentity::SignedIn(active) => {
+                out.account = Some(active.account.clone());
+                out.current_session_id = active.current_session_id.clone();
+                out.sessions = active.sessions.clone();
+                out.directory = active.directory.clone();
+                out.connecting_host_id = active.connecting_host_id.clone();
+                out.last_connect = active.last_connect.clone();
+                out.last_revocation_state = active.last_revocation_state.clone();
+            }
+        }
+        out
     }
 
     /// Replace the whole projection, used only by deterministic seeding.
     pub(crate) fn replace(&mut self, snapshot: CloudSnapshot) {
-        self.snapshot = snapshot;
+        self.platform = snapshot.platform;
+        self.environment = snapshot.environment;
+        self.auth_attempt = snapshot.auth_attempt;
+        self.loading = snapshot.loading;
+        self.error = snapshot.error;
+        self.error_scope = snapshot.error_scope;
+        self.identity = match snapshot.account {
+            Some(account) => CloudIdentity::SignedIn(Box::new(SignedInCloud {
+                account,
+                current_session_id: snapshot.current_session_id,
+                sessions: snapshot.sessions,
+                directory: snapshot.directory,
+                connecting_host_id: snapshot.connecting_host_id,
+                last_connect: snapshot.last_connect,
+                last_revocation_state: snapshot.last_revocation_state,
+            })),
+            None if snapshot.logout_pending
+                || !snapshot.sessions.is_empty()
+                || !snapshot.directory.is_empty()
+                || snapshot.last_revocation_state.is_some() =>
+            {
+                CloudIdentity::Ending(Box::new(CloudEnding {
+                    logout_pending: snapshot.logout_pending,
+                    current_session_id: snapshot.current_session_id,
+                    sessions: snapshot.sessions,
+                    directory: snapshot.directory,
+                    last_revocation_state: snapshot.last_revocation_state,
+                }))
+            }
+            None => CloudIdentity::SignedOut,
+        };
     }
 
     /// Merge the account fields read with the shell, keeping per-screen reads
-    /// (sessions, directory, attempt) intact.
+    /// (sessions, directory, attempt) intact for the same account identity.
     pub(crate) fn apply_shell(&mut self, cloud: CloudSnapshot) {
-        self.snapshot.account = cloud.account;
-        self.snapshot.logout_pending = cloud.logout_pending;
-        self.current_session(cloud.current_session_id);
+        match cloud.account {
+            Some(account) => match &mut self.identity {
+                CloudIdentity::SignedIn(active) if active.same_identity(&account) => {
+                    active.account = account;
+                    active.current_session_id = cloud.current_session_id;
+                }
+                _ => {
+                    let mut active = SignedInCloud::new(account);
+                    active.current_session_id = cloud.current_session_id;
+                    self.identity = CloudIdentity::SignedIn(Box::new(active));
+                }
+            },
+            None if !cloud.logout_pending => {
+                // Plain signed-out refresh drops every per-account read.
+                self.identity = CloudIdentity::SignedOut;
+            }
+            None => {
+                // Pending local sign-out retains the directory/sessions for
+                // review without keeping an active account or connect attempt.
+                let mut ending = match std::mem::take(&mut self.identity) {
+                    CloudIdentity::SignedIn(active) => CloudEnding {
+                        sessions: active.sessions,
+                        directory: active.directory,
+                        last_revocation_state: active.last_revocation_state,
+                        ..CloudEnding::default()
+                    },
+                    CloudIdentity::Ending(ending) => *ending,
+                    CloudIdentity::SignedOut => CloudEnding::default(),
+                };
+                ending.logout_pending = true;
+                ending.current_session_id = cloud.current_session_id;
+                self.identity = CloudIdentity::Ending(Box::new(ending));
+            }
+        }
     }
 
     pub(crate) fn begin(&mut self, _scope: &str) {
-        self.snapshot.loading = true;
-        self.snapshot.error = None;
-        self.snapshot.error_scope.clear();
+        self.loading = true;
+        self.error = None;
+        self.error_scope.clear();
     }
 
     pub(crate) fn fail(&mut self, scope: &str, error: AppError) {
-        self.snapshot.loading = false;
-        self.snapshot.error = Some(error);
-        self.snapshot.error_scope = scope.to_owned();
+        self.loading = false;
+        self.error = Some(error);
+        self.error_scope = scope.to_owned();
     }
 
     pub(crate) fn attempt(
@@ -61,107 +210,176 @@ impl CloudStore {
         environment: &str,
         attempt: CloudAuthAttemptInfo,
     ) {
-        self.snapshot.loading = false;
-        self.snapshot.platform = platform.to_owned();
-        self.snapshot.environment = environment.to_owned();
-        self.snapshot.auth_attempt = Some(attempt);
-        self.snapshot.error = None;
-        self.snapshot.error_scope.clear();
+        self.loading = false;
+        self.platform = platform.to_owned();
+        self.environment = environment.to_owned();
+        self.auth_attempt = Some(attempt);
+        self.error = None;
+        self.error_scope.clear();
     }
 
     pub(crate) fn attempt_cleared(&mut self) {
-        self.snapshot.loading = false;
-        self.snapshot.auth_attempt = None;
+        self.loading = false;
+        self.auth_attempt = None;
     }
 
     pub(crate) fn account(&mut self, account: CloudAccountProfile) {
-        self.snapshot.loading = false;
-        self.snapshot.set_account(account);
+        self.loading = false;
+        self.error = None;
+        self.error_scope.clear();
+        match &mut self.identity {
+            CloudIdentity::SignedIn(active) if active.same_identity(&account) => {
+                active.account = account;
+            }
+            _ => {
+                self.identity = CloudIdentity::SignedIn(Box::new(SignedInCloud::new(account)));
+            }
+        }
     }
 
     /// Apply the Cloud app-session identity read with the shell.
+    #[cfg(test)]
     pub(crate) fn current_session(&mut self, session_id: Option<String>) {
-        self.snapshot.current_session_id = session_id;
+        match &mut self.identity {
+            CloudIdentity::SignedIn(active) => active.current_session_id = session_id,
+            CloudIdentity::Ending(ending) => ending.current_session_id = session_id,
+            CloudIdentity::SignedOut => {}
+        }
     }
 
     pub(crate) fn signed_out(&mut self, pending: bool) {
-        self.snapshot.loading = false;
-        self.snapshot.set_signed_out(pending);
+        self.loading = false;
+        self.error = None;
+        self.error_scope.clear();
+        self.identity = if pending {
+            CloudIdentity::Ending(Box::new(CloudEnding {
+                logout_pending: true,
+                ..CloudEnding::default()
+            }))
+        } else {
+            CloudIdentity::SignedOut
+        };
     }
 
     pub(crate) fn sessions(&mut self, sessions: Vec<CloudAccountSessionInfo>) {
-        self.snapshot.loading = false;
-        self.snapshot.sessions = sessions;
-        self.snapshot.error = None;
-        self.snapshot.error_scope.clear();
+        self.loading = false;
+        self.error = None;
+        self.error_scope.clear();
+        match &mut self.identity {
+            CloudIdentity::SignedIn(active) => active.sessions = sessions,
+            CloudIdentity::Ending(ending) => ending.sessions = sessions,
+            CloudIdentity::SignedOut if !sessions.is_empty() => {
+                self.identity = CloudIdentity::Ending(Box::new(CloudEnding {
+                    sessions,
+                    ..CloudEnding::default()
+                }));
+            }
+            CloudIdentity::SignedOut => {}
+        }
     }
 
     /// Apply one scoped revocation. `session_id` of `None` applies account-wide.
     pub(crate) fn revoked(&mut self, state: &str, session_id: Option<&str>) {
-        self.snapshot.loading = false;
+        self.loading = false;
+        self.error = None;
+        self.error_scope.clear();
         let pending = state == "pending";
-        match session_id {
-            Some(id) => {
-                for session in &mut self.snapshot.sessions {
-                    if session.session_id == id {
+        let end_current = match &mut self.identity {
+            CloudIdentity::SignedIn(active) => match session_id {
+                Some(id) => {
+                    for session in &mut active.sessions {
+                        if session.session_id == id {
+                            session.state = state.to_owned();
+                        }
+                    }
+                    active.current_session_id.as_deref() == Some(id)
+                }
+                None => {
+                    for session in &mut active.sessions {
+                        session.state = state.to_owned();
+                    }
+                    true
+                }
+            },
+            CloudIdentity::Ending(ending) => {
+                for session in &mut ending.sessions {
+                    if session_id.is_none_or(|id| session.session_id == id) {
                         session.state = state.to_owned();
                     }
                 }
-                if self.snapshot.current_session_id.as_deref() == Some(id) {
-                    self.end_session(pending);
+                if session_id.is_none() {
+                    ending.logout_pending = pending;
                 }
+                false
             }
-            None => {
-                for session in &mut self.snapshot.sessions {
-                    session.state = state.to_owned();
-                }
-                self.end_session(pending);
+            CloudIdentity::SignedOut => false,
+        };
+        if end_current {
+            if let CloudIdentity::SignedIn(active) = std::mem::take(&mut self.identity) {
+                // Keep the session listing visible so a settings screen can
+                // render the revocation that just happened.
+                self.identity = CloudIdentity::Ending(Box::new(CloudEnding {
+                    logout_pending: pending,
+                    sessions: active.sessions,
+                    last_revocation_state: active.last_revocation_state,
+                    ..CloudEnding::default()
+                }));
             }
         }
-        self.snapshot.error = None;
-        self.snapshot.error_scope.clear();
-    }
-
-    /// Clear the local account while keeping the session listing visible so a
-    /// settings screen can render the revocation that just happened.
-    fn end_session(&mut self, pending: bool) {
-        self.snapshot.account = None;
-        self.snapshot.current_session_id = None;
-        self.snapshot.logout_pending = pending;
-        self.snapshot.directory.clear();
-        self.snapshot.connecting_host_id = None;
     }
 
     pub(crate) fn directory(&mut self, hosts: Vec<CloudDirectoryHostEntry>) {
-        self.snapshot.loading = false;
-        self.snapshot.directory = hosts;
-        self.snapshot.error = None;
-        self.snapshot.error_scope.clear();
+        self.loading = false;
+        self.error = None;
+        self.error_scope.clear();
+        match &mut self.identity {
+            CloudIdentity::SignedIn(active) => active.directory = hosts,
+            CloudIdentity::Ending(ending) => ending.directory = hosts,
+            CloudIdentity::SignedOut if !hosts.is_empty() => {
+                self.identity = CloudIdentity::Ending(Box::new(CloudEnding {
+                    directory: hosts,
+                    ..CloudEnding::default()
+                }));
+            }
+            CloudIdentity::SignedOut => {}
+        }
     }
 
     pub(crate) fn connect_started(&mut self, host_id: &str) {
-        self.snapshot.connecting_host_id = Some(host_id.to_owned());
-        self.snapshot.error = None;
-        self.snapshot.error_scope.clear();
+        self.error = None;
+        self.error_scope.clear();
+        if let CloudIdentity::SignedIn(active) = &mut self.identity {
+            active.connecting_host_id = Some(host_id.to_owned());
+        }
     }
 
     pub(crate) fn connect_finished(&mut self, outcome: CloudConnectOutcome) {
-        self.snapshot.connecting_host_id = None;
-        self.snapshot.last_connect = Some(outcome);
-        self.snapshot.loading = false;
+        self.loading = false;
+        if let CloudIdentity::SignedIn(active) = &mut self.identity {
+            active.connecting_host_id = None;
+            active.last_connect = Some(outcome);
+        }
     }
 
     pub(crate) fn connect_failed(&mut self, error: AppError) {
-        self.snapshot.connecting_host_id = None;
+        if let CloudIdentity::SignedIn(active) = &mut self.identity {
+            active.connecting_host_id = None;
+        }
         self.fail(SCOPE_CONNECT, error);
     }
 
     pub(crate) fn set_last_revocation(&mut self, state: Option<String>) {
-        self.snapshot.last_revocation_state = state;
-    }
-
-    pub(crate) fn reset(&mut self) {
-        self.snapshot = CloudSnapshot::default();
+        match &mut self.identity {
+            CloudIdentity::SignedIn(active) => active.last_revocation_state = state,
+            CloudIdentity::Ending(ending) => ending.last_revocation_state = state,
+            CloudIdentity::SignedOut if state.is_some() => {
+                self.identity = CloudIdentity::Ending(Box::new(CloudEnding {
+                    last_revocation_state: state,
+                    ..CloudEnding::default()
+                }));
+            }
+            CloudIdentity::SignedOut => {}
+        }
     }
 }
 
@@ -215,6 +433,123 @@ mod tests {
     }
 
     #[test]
+    fn a_signed_out_shell_clears_the_previous_account_reads() {
+        let mut store = CloudStore::default();
+        store.account(account("a"));
+        store.sessions(vec![session("one")]);
+        store.current_session(Some("one".to_owned()));
+        store.directory(vec![CloudDirectoryHostEntry {
+            host_id: "host".to_owned(),
+            display_name: "Host".to_owned(),
+            agent_count: 1,
+            connected_clients: 0,
+            summary_observed_at_unix_ms: 0,
+            summary_stale: false,
+            enrolled: true,
+            online: true,
+            presence: "online".to_owned(),
+            observation: "observed".to_owned(),
+            enrollment_state: "enrolled".to_owned(),
+            pairing_eligible: false,
+            device_access: "granted".to_owned(),
+        }]);
+
+        store.connect_finished(CloudConnectOutcome {
+            operation_id: None,
+            host_id: "host".to_owned(),
+            device_id: "device".to_owned(),
+            fingerprint: "fingerprint".to_owned(),
+        });
+        store.set_last_revocation(Some("revoked".to_owned()));
+
+        store.apply_shell(CloudSnapshot::default());
+
+        let snapshot = store.snapshot();
+        assert!(snapshot.account.is_none());
+        assert!(snapshot.sessions.is_empty());
+        assert!(snapshot.directory.is_empty());
+        assert!(snapshot.current_session_id.is_none());
+        assert!(snapshot.last_connect.is_none());
+        assert!(snapshot.last_revocation_state.is_none());
+    }
+
+    #[test]
+    fn switching_accounts_drops_the_previous_directory_and_sessions() {
+        let mut store = CloudStore::default();
+        store.account(account("a"));
+        store.sessions(vec![session("one")]);
+        store.current_session(Some("one".to_owned()));
+        store.directory(vec![CloudDirectoryHostEntry {
+            host_id: "host".to_owned(),
+            display_name: "Host".to_owned(),
+            agent_count: 1,
+            connected_clients: 0,
+            summary_observed_at_unix_ms: 0,
+            summary_stale: false,
+            enrolled: true,
+            online: true,
+            presence: "online".to_owned(),
+            observation: "observed".to_owned(),
+            enrollment_state: "enrolled".to_owned(),
+            pairing_eligible: false,
+            device_access: "granted".to_owned(),
+        }]);
+
+        store.account(account("b"));
+
+        let snapshot = store.snapshot();
+        assert_eq!(snapshot.account.expect("account").account_id, "b");
+        assert!(snapshot.sessions.is_empty());
+        assert!(snapshot.directory.is_empty());
+        assert!(snapshot.current_session_id.is_none());
+    }
+
+    #[test]
+    fn a_shell_refresh_switching_accounts_clears_previous_account_reads() {
+        let mut store = CloudStore::default();
+        store.account(account("a"));
+        store.sessions(vec![session("one")]);
+        store.current_session(Some("one".to_owned()));
+        store.directory(vec![CloudDirectoryHostEntry {
+            host_id: "host".to_owned(),
+            display_name: "Host".to_owned(),
+            agent_count: 1,
+            connected_clients: 0,
+            summary_observed_at_unix_ms: 0,
+            summary_stale: false,
+            enrolled: true,
+            online: true,
+            presence: "online".to_owned(),
+            observation: "observed".to_owned(),
+            enrollment_state: "enrolled".to_owned(),
+            pairing_eligible: false,
+            device_access: "granted".to_owned(),
+        }]);
+        store.connect_finished(CloudConnectOutcome {
+            operation_id: None,
+            host_id: "host".to_owned(),
+            device_id: "device".to_owned(),
+            fingerprint: "fingerprint".to_owned(),
+        });
+        store.set_last_revocation(Some("revoked".to_owned()));
+
+        let incoming = CloudSnapshot {
+            account: Some(account("b")),
+            current_session_id: Some("two".to_owned()),
+            ..Default::default()
+        };
+        store.apply_shell(incoming);
+
+        let snapshot = store.snapshot();
+        assert_eq!(snapshot.account.expect("account").account_id, "b");
+        assert_eq!(snapshot.current_session_id.as_deref(), Some("two"));
+        assert!(snapshot.sessions.is_empty());
+        assert!(snapshot.directory.is_empty());
+        assert!(snapshot.last_connect.is_none());
+        assert!(snapshot.last_revocation_state.is_none());
+    }
+
+    #[test]
     fn failures_are_scoped_and_cleared_by_the_next_success() {
         let mut store = CloudStore::default();
         store.fail(SCOPE_DIRECTORY, AppError::from_code("unavailable"));
@@ -257,6 +592,7 @@ mod tests {
     #[test]
     fn connect_tracks_the_connecting_host_and_failure() {
         let mut store = CloudStore::default();
+        store.account(account("a"));
         store.connect_started("host-1");
         assert_eq!(
             store.snapshot().connecting_host_id.as_deref(),
@@ -298,7 +634,6 @@ mod tests {
             pairing_eligible: false,
             device_access: "granted".to_owned(),
         }]);
-        store.reset();
-        assert_eq!(store.snapshot(), CloudSnapshot::default());
+        assert_eq!(store.snapshot().directory.len(), 1);
     }
 }

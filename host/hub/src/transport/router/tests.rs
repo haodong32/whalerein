@@ -5600,6 +5600,39 @@ async fn history_response_keeps_source_cut_separate_from_page_token() {
     let batch = last.batch.unwrap();
     assert_eq!(batch.from_cursor, "older");
     assert_eq!(batch.to_cursor, "seq:12");
+
+    // A requested watch cut that is not attested (even when head_cursor is None)
+    // must fail with SnapshotRequired rather than returning a mismatched cut.
+    let unattested = crate::OperationReceipt {
+        operation_id: "op-unattested".into(),
+        state: crate::ReceiptState::Confirmed,
+        instance: None,
+        session: receipt.session.clone(),
+        detail: None,
+        result: Some(serde_json::json!({
+            "messages": [{
+                "message_id": "m1",
+                "role": "user",
+                "text": "hi",
+                "blocks": [{"type": "text", "text": "hi"}]
+            }],
+            "head_cursor": null,
+            "next_cursor": null,
+            "complete": true
+        })),
+    };
+    let mismatch = router
+        .history_response(
+            &unattested,
+            "device",
+            &whalerein_proto::HistoryRead {
+                page: Some(Default::default()),
+                cut_cursor: "history-start".into(),
+                ..Default::default()
+            },
+        )
+        .unwrap_err();
+    assert_eq!(mismatch.0, whalerein_proto::ErrorCode::SnapshotRequired);
 }
 
 #[tokio::test]
@@ -8151,4 +8184,27 @@ async fn history_page_that_cannot_fit_a_message_is_payload_too_large() {
         .history_response(&receipt, "device", &read)
         .expect_err("a page that cannot fit one message must not silently drop it");
     assert_eq!(error.0, whalerein_proto::ErrorCode::PayloadTooLarge);
+}
+
+#[test]
+fn result_object_expires_at_never_outlives_parent_request_deadline() {
+    let now = 1_700_000_000_000_i64;
+    // Standard 30-second query deadline must NOT be extended to now + 120s,
+    // otherwise Access rejects the relay object reservation with 403.
+    let short_deadline = now + 30_000;
+    assert_eq!(
+        super::result_object_expires_at(short_deadline, now),
+        short_deadline
+    );
+    // Longer deadline is preserved verbatim.
+    let long_deadline = now + 300_000;
+    assert_eq!(
+        super::result_object_expires_at(long_deadline, now),
+        long_deadline
+    );
+    // Missing deadline (<= 0) falls back to the default TTL.
+    assert_eq!(
+        super::result_object_expires_at(0, now),
+        now + super::RESULT_OBJECT_FALLBACK_TTL_MS
+    );
 }

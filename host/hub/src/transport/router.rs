@@ -119,9 +119,18 @@ const LINK_STOPPED: u8 = 3;
 
 const MAX_PENDING_HANDSHAKES: usize = 32;
 const WATCH_PROJECTION: &str = "whalerein/hub/v1";
-/// Minimum download window (2 minutes) for S3 relay result objects so Host
-/// execution latency cannot starve the client's subsequent GET request.
-const RESULT_OBJECT_MIN_TTL_MS: i64 = 120_000;
+/// Fallback download window (2 minutes) for S3 relay result objects only when
+/// a request carries no deadline (`expires_at_unix_ms <= 0`). When a deadline
+/// is present, Access forbids any result object from outliving it.
+const RESULT_OBJECT_FALLBACK_TTL_MS: i64 = 120_000;
+
+fn result_object_expires_at(request_expires_at_unix_ms: i64, now_unix_ms: i64) -> i64 {
+    if request_expires_at_unix_ms > 0 {
+        request_expires_at_unix_ms
+    } else {
+        now_unix_ms.saturating_add(RESULT_OBJECT_FALLBACK_TTL_MS)
+    }
+}
 
 /// Sealed results above the packaged transport inline budget are uploaded and
 /// referenced via S3 relay. Derived directly from the shared transport profile
@@ -2209,9 +2218,10 @@ impl HostRouter {
         if sealed_bytes.len() > result_inline_limit() {
             if let Some(access) = self.access() {
                 let session = String::new();
-                let object_expires_at = request
-                    .expires_at_unix_ms
-                    .max(crate::util::now_unix_ms() + RESULT_OBJECT_MIN_TTL_MS);
+                let object_expires_at = result_object_expires_at(
+                    request.expires_at_unix_ms,
+                    crate::util::now_unix_ms(),
+                );
                 match access
                     .upload_result_object(
                         &sealed_bytes,
@@ -2880,7 +2890,7 @@ impl HostRouter {
             .head_cursor
             .as_ref()
             .map_or(end, |head| head.0.as_str());
-        if page.head_cursor.is_some() && !read.cut_cursor.is_empty() && read.cut_cursor != cut {
+        if !read.cut_cursor.is_empty() && read.cut_cursor != cut {
             return Err((
                 ErrorCode::SnapshotRequired,
                 "source history cut changed".into(),

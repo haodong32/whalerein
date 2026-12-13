@@ -13,14 +13,15 @@ import (
 // releaseRow fills every single-snapshot release target plus the seven
 // authority booleans the release statement computes.
 func releaseRow() pgx.Row {
+	requestWidth := len(new(requestScan).targets())
 	return syntheticRow{fill: func(dest ...any) {
-		if len(dest) != 47 {
+		if len(dest) != requestWidth+7 {
 			panic("unexpected release scan width")
 		}
 		// Reuse the shared fixture filler for the request columns; the
 		// authority booleans default to false (every fence denied).
-		requestFixtureRow([]byte{1}).Scan(dest[:40]...)
-		for index := 40; index < 47; index++ {
+		requestFixtureRow([]byte{1}).Scan(dest[:requestWidth]...)
+		for index := requestWidth; index < len(dest); index++ {
 			*dest[index].(*bool) = false
 		}
 	}}
