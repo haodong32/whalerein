@@ -13,7 +13,7 @@ use prost::Message;
 use rumqttc::v5::mqttbytes::v5::{Filter, Packet, PublishProperties, SubscribeReasonCode};
 use rumqttc::v5::mqttbytes::QoS;
 use rumqttc::v5::{AsyncClient, ConnectionError, Event, MqttOptions, StateError};
-use rumqttc::{TlsConfiguration, Transport};
+use rumqttc::{NetworkOptions, TlsConfiguration, Transport};
 #[cfg(test)]
 use rustls::pki_types::CertificateDer;
 use rustls::ClientConfig;
@@ -161,6 +161,9 @@ impl MqttSettings {
             .set_keep_alive(self.keep_alive)
             .set_clean_start(true)
             .set_max_packet_size(Some(self.budget.packet_bytes));
+        let mut network_options = NetworkOptions::new();
+        network_options.set_tcp_nodelay(true);
+        options.set_network_options(network_options);
         if self.tls {
             options.set_transport(Transport::Tls(TlsConfiguration::Rustls(self.tls_config()?)));
         } else {
