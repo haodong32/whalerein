@@ -152,7 +152,7 @@ func createRequest(ctx context.Context, queryRow func(context.Context, string, .
 
 	if req.CommandID != "" {
 		insertSQL := `
-			INSERT INTO requests (` + requestColumns + `,forward_provenance_known)
+			INSERT INTO requests (` + requestInsertColumns + `,forward_provenance_known)
 			VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21,$22,$23,$24,$25,$26,$27,$28,$29,$30,$31,$32,$33,$34,$35,$36,$37,$38,$39,$40,true)
 			ON CONFLICT (host_id, device_id, command_id) WHERE command_id <> '' DO NOTHING
 			RETURNING ` + requestColumns
@@ -178,7 +178,7 @@ func createRequest(ctx context.Context, queryRow func(context.Context, string, .
 	}
 
 	insertSQL := `
-		INSERT INTO requests (` + requestColumns + `,forward_provenance_known)
+		INSERT INTO requests (` + requestInsertColumns + `,forward_provenance_known)
 		VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21,$22,$23,$24,$25,$26,$27,$28,$29,$30,$31,$32,$33,$34,$35,$36,$37,$38,$39,$40,true)
 		RETURNING ` + requestColumns
 	row := queryRow(ctx, insertSQL, args...)
@@ -332,7 +332,7 @@ func (s *Store) ReleaseRequest(ctx context.Context, scope ReleaseScope) (Release
 	)
 	err := s.db.QueryRow(ctx, `
 		SELECT `+requestColumnsR+`,
-		       ($3 = '' OR (r.device_session_id = $3 AND EXISTS (
+		       (COALESCE(r.device_session_id, '') = $3 AND ($3 = '' OR EXISTS (
 		           SELECT 1 FROM device_sessions s
 		           WHERE s.session_id = $3 AND NOT s.revoked
 		             AND s.expires_at > clock_timestamp()

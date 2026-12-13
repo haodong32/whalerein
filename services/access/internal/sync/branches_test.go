@@ -717,3 +717,187 @@ func TestPushLoopDrainsOverflowRequestsWithoutStalling(t *testing.T) {
 		t.Fatalf("pushLoop stalled overflow requests: only %d/%d delivered", seen.Load(), total)
 	}
 }
+
+func TestAppliedExpiryExtractsSessionPermitDeadline(t *testing.T) {
+	if got := appliedExpiry("workspace_block", blockPayload(t, "ws-1")); !got.IsZero() {
+		t.Fatalf("non-permit expiry = %v, want zero", got)
+	}
+	if got := appliedExpiry("session_permit", &whalereinv1.NodeSyncPayload{}); !got.IsZero() {
+		t.Fatalf("nil permit expiry = %v, want zero", got)
+	}
+	zeroPermit := &whalereinv1.NodeSyncPayload{
+		Body: &whalereinv1.NodeSyncPayload_SessionPermit{
+			SessionPermit: &whalereinv1.SessionPermitCommand{
+				Authorization: &whalereinv1.ExternalAuthorization{ExpiresAtUnixMs: 0},
+			},
+		},
+	}
+	if got := appliedExpiry("session_permit", zeroPermit); !got.IsZero() {
+		t.Fatalf("non-positive permit expiry = %v, want zero", got)
+	}
+	const wantMs int64 = 1_760_000_000_123
+	validPermit := &whalereinv1.NodeSyncPayload{
+		Body: &whalereinv1.NodeSyncPayload_SessionPermit{
+			SessionPermit: &whalereinv1.SessionPermitCommand{
+				Authorization: &whalereinv1.ExternalAuthorization{ExpiresAtUnixMs: wantMs},
+			},
+		},
+	}
+	if got := appliedExpiry("session_permit", validPermit); !got.Equal(time.UnixMilli(wantMs).UTC()) {
+		t.Fatalf("permit expiry = %v, want %v", got, time.UnixMilli(wantMs).UTC())
+	}
+}
+
+func TestEnqueueEventHashesInvalidOrLongEventIDs(t *testing.T) {
+	cloud := newFakeCloud(t, func(*whalereinv1.NodeSyncRequest, int) *whalereinv1.NodeSyncResponse { return nil })
+	client := newTestClient(t, newTestStore(t), cloud, nil)
+	payload := &whalereinv1.NodeSyncPayload{
+		Body: &whalereinv1.NodeSyncPayload_UsageBatch{UsageBatch: &whalereinv1.UsageBatch{BatchId: "b1"}},
+	}
+	for _, key := range []string{".", "..", "has space", strings.Repeat("a", maxEventID+1)} {
+		got, err := client.EnqueueEvent(context.Background(), "usage_batch", payload, key)
+		if err != nil {
+			t.Fatalf("EnqueueEvent(%q) failed: %v", key, err)
+		}
+		if got == key || len(got) != 64 || !validEventID(got) {
+			t.Fatalf("EnqueueEvent(%q) = %q, want 64-char valid hex hash", key, got)
+		}
+	}
+}
+
+func TestPruneNodeSyncHandlesRemovedRowsAndStoreErrors(t *testing.T) {
+	cloud := newFakeCloud(t, func(*whalereinv1.NodeSyncRequest, int) *whalereinv1.NodeSyncResponse { return nil })
+	db := newTestStore(t)
+	now := time.Now().UTC()
+	old := now.Add(-store.NodeSyncRetention - time.Hour)
+	if err := db.SaveNodeSyncCommand(context.Background(), store.NodeSyncInboxItem{
+		ItemID: "old-cmd", Kind: "workspace_block", ResourceID: "ws-old", Revision: 1,
+		Payload: []byte("{}"), ReceivedAt: old,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.FinishNodeSyncCommand(context.Background(), "old-cmd", "workspace_block", "ws-old", 1, store.NodeSyncCommandApplied, nil, "", time.Time{}); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.MarkNodeSyncAcksSent(context.Background(), []string{"old-cmd"}); err != nil {
+		t.Fatal(err)
+	}
+	client := newTestClient(t, db, cloud, nil)
+	client.clock = func() time.Time { return now }
+	client.pruneNodeSync(context.Background())
+
+	// Closed store triggers the non-canceled prune error path without panicking.
+	db.Close()
+	client.pruneNodeSync(context.Background())
+}
+
+func TestHandleCommandsAndSnapshotEdgeBranches(t *testing.T) {
+	cloud := newFakeCloud(t, func(*whalereinv1.NodeSyncRequest, int) *whalereinv1.NodeSyncResponse { return nil })
+	db := newTestStore(t)
+	client := newTestClient(t, db, cloud, nil)
+	if err := client.RegisterCommand("workspace_block", HandlerFunc(func(context.Context, Command) (Receipt, error) {
+		return Receipt{}, nil
+	})); err != nil {
+		t.Fatal(err)
+	}
+	// Empty item ID is ignored.
+	client.handleCommands(context.Background(), []*whalereinv1.NodeSyncCommand{{ItemId: ""}})
+	// Nil query result is ignored.
+	client.queueQueryResult(nil)
+	if client.hasQueryResults() {
+		t.Fatal("nil query result was queued")
+	}
+
+	// Empty snapshot kind returns (0, 0).
+	if applied, failed := client.handleSnapshot(context.Background(), &whalereinv1.NodeSyncSnapshot{}); applied != 0 || failed != 0 {
+		t.Fatalf("empty snapshot = (%d, %d), want (0, 0)", applied, failed)
+	}
+	// Empty resource ID is skipped; stale revision is skipped.
+	if _, err := db.AdvanceNodeSyncApplied(context.Background(), "workspace_block", "ws-1", 5, time.Time{}); err != nil {
+		t.Fatal(err)
+	}
+	applied, failed := client.handleSnapshot(context.Background(), &whalereinv1.NodeSyncSnapshot{
+		Kind: "workspace_block",
+		Items: []*whalereinv1.NodeSyncSnapshotItem{
+			{ResourceId: "", Revision: 1, Payload: blockPayload(t, "empty")},
+			{ResourceId: "ws-1", Revision: 5, Payload: blockPayload(t, "ws-1")},
+		},
+	})
+	if applied != 0 || failed != 0 {
+		t.Fatalf("skipped snapshot items = (%d, %d), want (0, 0)", applied, failed)
+	}
+
+	// Closed store surfaces read errors in handleSnapshot and handleCommands.
+	db.Close()
+	applied, failed = client.handleSnapshot(context.Background(), &whalereinv1.NodeSyncSnapshot{
+		Kind: "workspace_block",
+		Items: []*whalereinv1.NodeSyncSnapshotItem{
+			{ResourceId: "ws-2", Revision: 1, Payload: blockPayload(t, "ws-2")},
+		},
+	})
+	if applied != 0 || failed != 1 {
+		t.Fatalf("closed-store snapshot = (%d, %d), want (0, 1)", applied, failed)
+	}
+	client.handleCommands(context.Background(), []*whalereinv1.NodeSyncCommand{{
+		ItemId: "cmd-closed", Kind: "workspace_block", ResourceId: "ws-2", Revision: 1,
+		Payload: blockPayload(t, "ws-2"),
+	}})
+}
+
+func TestPostHandlesInvalidURLAndEmptyOrMalformedResponses(t *testing.T) {
+	var mode atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch mode.Load() {
+		case 0:
+			w.WriteHeader(http.StatusOK)
+		case 1:
+			w.WriteHeader(http.StatusOK)
+			_, _ = io.WriteString(w, "{not-valid-json")
+		default:
+			w.WriteHeader(http.StatusOK)
+			_, _ = io.WriteString(w, "{}")
+		}
+	}))
+	defer server.Close()
+
+	var succeeded atomic.Bool
+	client, err := New(Config{
+		NodeID:      "node-1",
+		Incarnation: "inc-1",
+		BaseURL:     server.URL,
+		Token:       "tok",
+		Hold:        50 * time.Millisecond,
+		OnSuccess:   func(time.Time) { succeeded.Store(true) },
+	}, newTestStore(t), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Empty 200 body returns an empty response.
+	mode.Store(0)
+	resp, err := client.post(context.Background(), &whalereinv1.NodeSyncRequest{}, time.Second)
+	if err != nil || resp == nil {
+		t.Fatalf("empty 200 body: resp=%v err=%v", resp, err)
+	}
+
+	// Malformed JSON body returns decode error.
+	mode.Store(1)
+	if _, err := client.post(context.Background(), &whalereinv1.NodeSyncRequest{}, time.Second); err == nil {
+		t.Fatal("malformed JSON body unexpectedly succeeded")
+	}
+
+	// Valid JSON body invokes OnSuccess.
+	mode.Store(2)
+	if _, err := client.post(context.Background(), &whalereinv1.NodeSyncRequest{}, time.Second); err != nil {
+		t.Fatalf("valid JSON body: %v", err)
+	}
+	if !succeeded.Load() {
+		t.Fatal("OnSuccess callback was not invoked")
+	}
+
+	// Invalid BaseURL fails request construction.
+	client.config.BaseURL = "://invalid-url"
+	if _, err := client.post(context.Background(), &whalereinv1.NodeSyncRequest{}, time.Second); err == nil {
+		t.Fatal("invalid URL unexpectedly succeeded")
+	}
+}

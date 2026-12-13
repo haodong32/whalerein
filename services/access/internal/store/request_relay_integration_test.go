@@ -3,6 +3,7 @@ package store_test
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
 	"testing"
 	"time"
 
@@ -183,6 +184,100 @@ func TestHeartbeatRenewsOnlyExactLiveRequestAndNeverExtendsDeadline(t *testing.T
 	deadline, err := s.HeartbeatRequest(context.Background(), "device", "", "r2", 10*time.Second)
 	if err != nil || deadline.Renewed || deadline.Failure != store.HeartbeatHardDeadline {
 		t.Fatalf("deadline heartbeat = %+v err=%v", deadline, err)
+	}
+}
+
+// TestHeartbeatRequiresTheExactRequestDeviceSession proves a heartbeat renews
+// only the session that admitted the request. A durable device credential
+// (empty session) must not renew a request owned by an app session, and the
+// same app session must still renew normally.
+func TestHeartbeatRequiresTheExactRequestDeviceSession(t *testing.T) {
+	s, _ := storetest.NewSQLite(t)
+	ctx := context.Background()
+	now := time.Now().UTC().Truncate(time.Millisecond)
+	if _, err := s.EnsureHost(ctx, "host"); err != nil {
+		t.Fatal(err)
+	}
+	digest := sha256.Sum256([]byte("session credential"))
+	if err := s.CreatePairedDevice(ctx, "host", "device", "key", digest[:], now); err != nil {
+		t.Fatal(err)
+	}
+	session := store.DeviceSession{
+		ID: "session", WorkspaceID: "workspace", RegionID: "region", DeviceID: "device",
+		KeyFingerprint: "key", AuthorityRevision: "revision", CredentialHash: digest[:],
+		Revision: 1, ExpiresAt: now.Add(time.Minute),
+	}
+	if err := s.InstallDeviceSession(ctx, session); err != nil {
+		t.Fatal(err)
+	}
+	row := relayRequestFixture(t, s, "r1", now)
+	row.DeviceSessionID = session.ID
+	if _, err := s.CreateRequest(ctx, row); err != nil {
+		t.Fatal(err)
+	}
+
+	foreign, err := s.HeartbeatRequest(ctx, "device", "", "r1", 10*time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if foreign.Renewed || foreign.Failure != store.HeartbeatSessionEnded {
+		t.Fatalf("session-less heartbeat renewed a session-bound request: %+v", foreign)
+	}
+
+	exact, err := s.HeartbeatRequest(ctx, "device", session.ID, "r1", 10*time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !exact.Renewed {
+		t.Fatalf("exact session heartbeat = %+v", exact)
+	}
+}
+
+// TestReleaseRequestRequiresTheExactRequestDeviceSession proves the release
+// gate cannot be satisfied by a durable device credential for a request that
+// was admitted under an app session.
+func TestReleaseRequestRequiresTheExactRequestDeviceSession(t *testing.T) {
+	s, _ := storetest.NewSQLite(t)
+	ctx := context.Background()
+	now := time.Now().UTC().Truncate(time.Millisecond)
+	if _, err := s.EnsureHost(ctx, "host"); err != nil {
+		t.Fatal(err)
+	}
+	digest := sha256.Sum256([]byte("session credential"))
+	if err := s.CreatePairedDevice(ctx, "host", "device", "key", digest[:], now); err != nil {
+		t.Fatal(err)
+	}
+	session := store.DeviceSession{
+		ID: "session", WorkspaceID: "workspace", RegionID: "region", DeviceID: "device",
+		KeyFingerprint: "key", AuthorityRevision: "revision", CredentialHash: digest[:],
+		Revision: 1, ExpiresAt: now.Add(time.Minute),
+	}
+	if err := s.InstallDeviceSession(ctx, session); err != nil {
+		t.Fatal(err)
+	}
+	row := relayRequestFixture(t, s, "r1", now)
+	row.DeviceSessionID = session.ID
+	if _, err := s.CreateRequest(ctx, row); err != nil {
+		t.Fatal(err)
+	}
+
+	foreign, err := s.ReleaseRequest(ctx, store.ReleaseScope{
+		DeviceID: "device", SessionID: "", RequestID: "r1",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if foreign.SessionValid {
+		t.Fatal("session-less release validated a session-bound request")
+	}
+	exact, err := s.ReleaseRequest(ctx, store.ReleaseScope{
+		DeviceID: "device", SessionID: session.ID, RequestID: "r1",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !exact.SessionValid {
+		t.Fatal("exact session release did not validate")
 	}
 }
 
