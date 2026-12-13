@@ -452,3 +452,64 @@ func TestUsageCountersAreCumulativeWithoutDoubleCounting(t *testing.T) {
 		}
 	}
 }
+
+// TestPublicMountRoutesTheUpgradePath proves the transport works when mounted
+// on a public mux at exactly /v1/ws, which is the single-port deployment shape:
+// the upgrade reaches the transport, other paths keep their own handler, and a
+// missing subprotocol or credential is refused before the upgrade.
+func TestPublicMountRoutesTheUpgradePath(t *testing.T) {
+	fixture := newAuthFixture()
+	server := newTestServer(t, fixture)
+	public := http.NewServeMux()
+	public.HandleFunc("/healthz", func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	})
+	mux := http.NewServeMux()
+	mux.Handle("/v1/ws", server.Handler())
+	mux.Handle("/", public)
+	httpServer := httptest.NewServer(mux)
+	defer httpServer.Close()
+	url := "ws" + strings.TrimPrefix(httpServer.URL, "http") + "/v1/ws"
+
+	response, err := http.Get(httpServer.URL + "/v1/ws")
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = response.Body.Close()
+	if response.StatusCode != http.StatusBadRequest {
+		t.Fatalf("upgrade without subprotocol = %d, want 400", response.StatusCode)
+	}
+
+	header := http.Header{"Sec-WebSocket-Protocol": []string{Subprotocol}}
+	_, rejected, err := websocket.DefaultDialer.Dial(url, header)
+	if err == nil {
+		t.Fatal("upgrade without a credential was accepted")
+	}
+	if rejected == nil || rejected.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("upgrade without a credential = %v, want 401", rejected)
+	}
+
+	response, err = http.Get(httpServer.URL + "/healthz")
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = response.Body.Close()
+	if response.StatusCode != http.StatusOK {
+		t.Fatalf("fallback route = %d, want 200", response.StatusCode)
+	}
+
+	host := dial(t, url, "host:h:host-credential")
+	device := dial(t, url, "device-token")
+	waitConnections(t, server, 2)
+	writeFrame(t, device, Frame{Type: TypeSubscribe, MessageID: 1, Channel: "host/h/device/d/event"})
+	if ack := readFrame(t, device, TypeAck); ack.ErrorCode != statusOK {
+		t.Fatalf("subscribe ack = %+v", ack)
+	}
+	writeFrame(t, host, Frame{Type: TypePublish, Channel: "host/h/device/d/event",
+		MessageID: 7, Flags: flagReliable, Body: []byte("public-mount")})
+	delivered := readFrame(t, device, TypeDeliver)
+	if string(delivered.Body) != "public-mount" {
+		t.Fatalf("delivery over the public mount = %+v", delivered)
+	}
+	writeFrame(t, device, Frame{Type: TypeAck, MessageID: delivered.MessageID})
+}

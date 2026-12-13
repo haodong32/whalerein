@@ -324,7 +324,7 @@ func TestRunReportsObservationOutletFailure(t *testing.T) {
 	}
 }
 
-func TestRunServerReportsSyncChannelConfiguration(t *testing.T) {
+func TestRunServerReportsTransportConfiguration(t *testing.T) {
 	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
 	missing := config.Config{}
 	missing.External.ControlURL = "https://central.example"
@@ -332,22 +332,18 @@ func TestRunServerReportsSyncChannelConfiguration(t *testing.T) {
 	if err := runServerWithStore(context.Background(), missing, logger, defaultStartupStoreOps()); err == nil || !strings.Contains(err.Error(), "open store") {
 		t.Fatalf("incomplete sync config error = %v", err)
 	}
-	complete := config.Config{}
-	complete.External.ControlURL = "https://central.example"
-	complete.External.NodeID = "node-a"
-	complete.External.NodeToken = "node-token"
-	complete.External.Incarnation = "inc-1"
-	complete.DatabasePath = filepath.Join(t.TempDir(), "access.db")
-	if err := runServerWithStore(context.Background(), complete, logger, defaultStartupStoreOps()); err == nil || !strings.Contains(err.Error(), "configure transport") {
-		t.Fatalf("sync startup error = %v", err)
+	// The transport validates its keepalive bounds before serving, and an empty
+	// dedicated listener is the deployment shape now that the transport mounts
+	// on the public HTTPS handler.
+	unusable := config.Default()
+	unusable.DatabasePath = filepath.Join(t.TempDir(), "access.db")
+	unusable.WS.PingInterval = config.Duration(time.Second)
+	unusable.WS.IdleTimeout = config.Duration(time.Millisecond)
+	if err := runServerWithStore(context.Background(), unusable, logger, defaultStartupStoreOps()); err == nil || !strings.Contains(err.Error(), "ws transport") {
+		t.Fatalf("unusable transport startup error = %v", err)
 	}
-	// A missing credential disables the sync channel instead of failing
-	// startup; there is no separate control client to validate.
-	invalid := complete
-	invalid.External.NodeToken = ""
-	invalid.DatabasePath = filepath.Join(t.TempDir(), "access.db")
-	if err := runServerWithStore(context.Background(), invalid, logger, defaultStartupStoreOps()); err == nil || !strings.Contains(err.Error(), "configure transport") {
-		t.Fatalf("disabled sync startup error = %v", err)
+	if config.Default().WS.Listen != "" {
+		t.Fatal("the default deployment shape must not require a dedicated ws listener")
 	}
 }
 

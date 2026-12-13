@@ -150,6 +150,10 @@ func (s *Server) handle(w http.ResponseWriter, r *http.Request) {
 		s.releaseIP(remote)
 		return
 	}
+	// The handler may run on an http.Server with read/write timeouts. Those
+	// deadlines would otherwise kill a long-lived transport connection, so the
+	// upgraded socket owns its own keepalive and idle timers.
+	_ = socket.UnderlyingConn().SetDeadline(time.Time{})
 	conn := newConn(s, principal, socket, remote, s.connID.Add(1), s.epoch)
 	s.logger.Info("ws connection accepted",
 		"kind", principal.Kind, "session", pseudonym(principal.SessionID),

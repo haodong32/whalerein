@@ -601,38 +601,42 @@ func runServerWithStore(ctx context.Context, cfg config.Config, logger *slog.Log
 		IdleTimeout:       cfg.HTTP.IdleTimeout.D(),
 	}
 
-	// The WebSocket transport is the client/Host data plane. It is built here so
-	// a misconfigured listener or certificate fails startup before serving.
-	var wsServer *ws.Server
+	// The WebSocket transport is the client/Host data plane. It is always
+	// mounted on the public HTTPS handler at /v1/ws, so an ingress upgrade on
+	// the public port reaches the in-process transport and a node needs exactly
+	// one public port. A dedicated listener is optional and exists for tests
+	// and development.
+	wsServer, err := ws.New(ws.Config{
+		Listen:       cfg.WS.Listen,
+		MaxFrame:     cfg.WS.MaxFrame,
+		PingInterval: cfg.WS.PingInterval.D(),
+		IdleTimeout:  cfg.WS.IdleTimeout.D(),
+	}, wsAuth{service: authService}, wsAuth{service: authService}, logger)
+	if err != nil {
+		_ = internalListener.Close()
+		_ = publicListener.Close()
+		return fmt.Errorf("ws transport: %w", err)
+	}
+	connector.SetServer(wsServer)
+	service.SetTransport(wsServer)
+	wsServer.SetBlocker(service.Blocked)
+	enforcer.SetRegistry(wsServer)
+	if epoch := wsServer.Epoch(); epoch != "" {
+		service.Presence().SetBrokerEpoch(epoch)
+	}
+	wsServer.SetPresenceObserver(func(principal ws.Principal, online bool) {
+		now := time.Now().UTC()
+		if principal.HostID != "" {
+			service.Presence().SetHostOnline(principal.HostID, online, now)
+		}
+		if principal.DeviceID != "" {
+			service.Presence().SetDeviceOnline(principal.DeviceID, online, now)
+		}
+	})
+	publicServer.Handler = mountWebSocket(api.PublicHandler(), wsServer.Handler())
+
 	var wsListener net.Listener
 	if cfg.WS.Listen != "" {
-		wsServer, err = ws.New(ws.Config{
-			Listen:       cfg.WS.Listen,
-			MaxFrame:     cfg.WS.MaxFrame,
-			PingInterval: cfg.WS.PingInterval.D(),
-			IdleTimeout:  cfg.WS.IdleTimeout.D(),
-		}, wsAuth{service: authService}, wsAuth{service: authService}, logger)
-		if err != nil {
-			_ = internalListener.Close()
-			_ = publicListener.Close()
-			return fmt.Errorf("ws transport: %w", err)
-		}
-		connector.SetServer(wsServer)
-		service.SetTransport(wsServer)
-		wsServer.SetBlocker(service.Blocked)
-		enforcer.SetRegistry(wsServer)
-		if epoch := wsServer.Epoch(); epoch != "" {
-			service.Presence().SetBrokerEpoch(epoch)
-		}
-		wsServer.SetPresenceObserver(func(principal ws.Principal, online bool) {
-			now := time.Now().UTC()
-			if principal.HostID != "" {
-				service.Presence().SetHostOnline(principal.HostID, online, now)
-			}
-			if principal.DeviceID != "" {
-				service.Presence().SetDeviceOnline(principal.DeviceID, online, now)
-			}
-		})
 		wsListener, err = net.Listen("tcp", cfg.WS.Listen)
 		if err != nil {
 			_ = internalListener.Close()
@@ -654,14 +658,8 @@ func runServerWithStore(ctx context.Context, cfg config.Config, logger *slog.Log
 		}
 	}
 
-	if wsServer == nil {
-		_ = internalListener.Close()
-		_ = publicListener.Close()
-		return errors.New("configure transport: ws.listen is required")
-	}
-
 	usageWorker := func(runCtx context.Context) error { return idleWorker(runCtx) }
-	if usageMeter != nil && wsServer != nil {
+	if usageMeter != nil {
 		usageWorker = func(runCtx context.Context) error { return runUsageCollection(runCtx, wsServer, usageMeter) }
 	}
 	return runServices(ctx, publicServer, internalServer, publicListener, internalListener,
@@ -674,7 +672,7 @@ func runServerWithStore(ctx context.Context, cfg config.Config, logger *slog.Log
 			if revocationClient != nil {
 				background.Go(func() { revocationClient.Run(runCtx) })
 			}
-			if wsServer != nil {
+			if wsListener != nil {
 				background.Go(func() {
 					if err := wsServer.Serve(runCtx, wsListener); err != nil {
 						logger.Warn("ws transport stopped", "error", err.Error())
@@ -712,6 +710,16 @@ func runServerWithStore(ctx context.Context, cfg config.Config, logger *slog.Log
 			})
 			background.Wait()
 		}, logger, lifecycle)
+}
+
+// mountWebSocket routes the one transport path on the public handler and leaves
+// every other route untouched. The ingress upgrades /v1/ws on the same public
+// port, so no second listener is required in a deployment.
+func mountWebSocket(public, transport http.Handler) http.Handler {
+	mux := http.NewServeMux()
+	mux.Handle("/v1/ws", transport)
+	mux.Handle("/", public)
+	return mux
 }
 
 // wsAuth adapts the auth service to the transport's local identity types, so

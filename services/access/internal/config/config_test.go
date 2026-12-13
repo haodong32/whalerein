@@ -552,6 +552,14 @@ func TestWSConfigIsValidated(t *testing.T) {
 		t.Fatalf("disabled transport rejected: %v", err)
 	}
 
+	// The deployment mounts the transport on the public HTTPS handler, so no
+	// dedicated listener is required and the config must accept an empty value.
+	empty := base
+	empty.WS.Listen = ""
+	if err := empty.Validate(); err != nil {
+		t.Fatalf("public-mount transport without a dedicated listener rejected: %v", err)
+	}
+
 	loopback := base
 	loopback.WS.Listen = "127.0.0.1:8443"
 	if err := loopback.Validate(); err != nil {

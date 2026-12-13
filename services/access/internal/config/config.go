@@ -444,7 +444,8 @@ func Default() Config {
 			PublishTimeout: Duration(5 * time.Second),
 		},
 		WS: WSConfig{
-			Listen:       "127.0.0.1:0",
+			// Empty by default: the transport is mounted on the public HTTPS
+			// handler and a deployment needs exactly one public port.
 			MaxFrame:     1 << 20,
 			PingInterval: Duration(20 * time.Second),
 			IdleTimeout:  Duration(60 * time.Second),
@@ -730,16 +731,6 @@ func (c Config) validateExternal() []string {
 func (c Config) validateWS() []string {
 	var problems []string
 	ws := c.WS
-	if ws.Listen == "" {
-		if ws.TLSCert != "" || ws.TLSKey != "" {
-			problems = append(problems, "ws.tls_cert and ws.tls_key require ws.listen")
-		}
-		return problems
-	}
-	host, _, err := net.SplitHostPort(ws.Listen)
-	if err != nil || host == "" {
-		return append(problems, "ws.listen must be a host:port address")
-	}
 	if ws.MaxFrame <= 0 || ws.MaxFrame > 1<<20 {
 		problems = append(problems, "ws.max_frame must be between 1 and 1048576 bytes")
 	}
@@ -751,6 +742,18 @@ func (c Config) validateWS() []string {
 	}
 	if (ws.TLSCert == "") != (ws.TLSKey == "") {
 		problems = append(problems, "ws.tls_cert and ws.tls_key must be configured together")
+	}
+	if ws.Listen == "" {
+		// The transport is mounted on the public HTTPS handler, which is the
+		// deployment shape. An empty listener therefore needs no TLS of its own.
+		if ws.TLSCert != "" || ws.TLSKey != "" {
+			problems = append(problems, "ws.tls_cert and ws.tls_key require ws.listen")
+		}
+		return problems
+	}
+	host, _, err := net.SplitHostPort(ws.Listen)
+	if err != nil || host == "" {
+		return append(problems, "ws.listen must be a host:port address")
 	}
 	if ws.TLSCert == "" {
 		ip := net.ParseIP(host)
