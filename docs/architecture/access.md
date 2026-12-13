@@ -32,7 +32,7 @@ validation. See [the deployment and identity design](access-evolution.md).
 | `internal/relay/`, `internal/s3payload/` | Deployment-fixed object-backend seam: authorization, part manifest, signed S3 upload/download plans, Complete/Abort and bounded cleanup. |
 | `internal/store/` | SQL, transactions, migrations, cleanup. |
 | `internal/clientaddr/` | Ingress client address resolution, windowed pseudonyms, log redaction. |
-| `internal/meter/` | WebSocket byte-sample ingestion, connection-counter deltas, workspace attribution, UTC-minute windows and durable `usage_batch` reporting; host NIC counters for node cost reconciliation; durable workspace block list and Device/session kick. |
+| `internal/meter/` | WebSocket byte-sample ingestion, connection-counter deltas, workspace attribution and a periodic per-workspace report (`POST /api/v1/nodes/usage`) carrying a durable monotonic node sequence; host NIC counters for node cost reconciliation; durable workspace block list and Device/session kick. |
 | `internal/config/`, `internal/diagnostics/` | Validated configuration, redacted logs, metrics. |
 
 ```text

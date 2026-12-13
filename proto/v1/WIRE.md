@@ -1790,11 +1790,18 @@ temporary ciphertext.
 
 ### Node sync channel
 
-`POST /api/v1/nodes/sync` is the single node-initiated channel between one
+`POST /api/v1/nodes/sync` is the main node-initiated channel between one
 Access node and its account service. It carries content-free metadata only:
-desired state from Cloud, applied state, events and usage from the node. The
+desired state from Cloud, applied state and route events from the node. The
 request and response are `NodeSyncRequest` and `NodeSyncResponse` (proto3 JSON)
 with the per-node bearer credential.
+
+Usage is reported separately as `POST /api/v1/nodes/usage` with the same
+per-node bearer credential. The JSON body carries `nodeId`, a monotonic `seq`
+and per-workspace `samples` (`workspaceId`, `meter`, `bytesIn`, `bytesOut`,
+`windowStartUnixMs`, `windowEndUnixMs`). Central books a report once per
+`(nodeId, seq)` and a 2xx response is the only signal that lets the node clear
+its pending deltas; a lost response retries the same sequence.
 
 - **Modes.** A `poll` request parks for `wait_ms` (Cloud caps it with
   `hints.hold_ms`, default 20 s) and is the sole downlink: `commands`,

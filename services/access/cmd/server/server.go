@@ -152,7 +152,17 @@ func runServerWithStore(ctx context.Context, cfg config.Config, logger *slog.Log
 	}
 	var usageMeter *meter.Meter
 	if syncClient != nil && cfg.External.Meter.Enabled {
-		usageMeter, err = meter.New(meter.Config{}, db, syncClient, metrics, logger)
+		usageReporter, reporterErr := meter.NewHTTPReporter(meter.HTTPReporterConfig{
+			BaseURL:  cfg.External.ControlURL,
+			NodeID:   cfg.External.NodeID,
+			Token:    cfg.External.NodeToken,
+			Interval: cfg.External.Meter.ReportInterval.D(),
+			Sequence: db,
+		})
+		if reporterErr != nil {
+			return fmt.Errorf("usage reporter: %w", reporterErr)
+		}
+		usageMeter, err = meter.New(meter.Config{}, db, usageReporter, metrics, logger)
 		if err != nil {
 			return fmt.Errorf("usage meter: %w", err)
 		}
