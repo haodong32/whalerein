@@ -42,7 +42,7 @@ func TestReproAdvertisedURLsRejectCredentials(t *testing.T) {
 	// Positive control: the same endpoints without userinfo stay valid.
 	cfg := validConfig(t)
 	cfg.PublicURL = "https://access.example.com"
-	cfg.Broker.PublicURL = "mqtts://mqtt.example.com:8883"
+	cfg.Broker.PublicURL = "wss://mqtt.example.com/v1/ws"
 	if err := cfg.Validate(); err != nil {
 		t.Fatalf("credential-free advertised URLs rejected: %v", err)
 	}

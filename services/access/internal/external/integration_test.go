@@ -319,9 +319,9 @@ func (nopExternalDeviceGrantEnforcer) EnforceRevocationScope(context.Context, st
 	return store.EnforcementReceipt{}, errors.New("device grant enforcer is not configured")
 }
 
-func externalDependencies(trust external.Trust, data *store.Store, mqttURL string) external.Dependencies {
+func externalDependencies(trust external.Trust, data *store.Store, wsURL string) external.Dependencies {
 	return external.Dependencies{
-		Trust: trust, Store: data, MQTTURL: mqttURL,
+		Trust: trust, Store: data, WSURL: wsURL,
 		HostEnforcer:          acceptEnforcer{},
 		HostClientGrants:      nopExternalHostClients{},
 		HostClientProbe:       nopExternalHostClients{},
@@ -692,7 +692,7 @@ func TestCredentialReplacementDeliversOneNewCredentialAndRejectsReplay(t *testin
 	var replaced struct {
 		Credential struct {
 			HostID   string `json:"hostId"`
-			MQTTURL  string `json:"mqttUrl"`
+			WSURL    string `json:"wsUrl"`
 			Username string `json:"username"`
 			Password string `json:"password"`
 		} `json:"credential"`

@@ -42,7 +42,7 @@ func observedBroker(t *testing.T, sink *observation.Sink) *Service {
 	presence := NewPresence(50*time.Millisecond, metrics, logger)
 	presence.SetBrokerEpoch("epoch1")
 	service, err := New(Dependencies{
-		Config:      config.BrokerConfig{PublishTimeout: config.Duration(time.Second), ReconnectMin: config.Duration(time.Millisecond), ReconnectMax: config.Duration(5 * time.Millisecond)},
+		Config:      config.BrokerConfig{PublishTimeout: config.Duration(time.Second)},
 		Presence:    presence,
 		Connector:   &fakeConnector{sessions: []*fakeSession{newFakeSession()}},
 		Metrics:     metrics,

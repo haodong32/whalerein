@@ -80,3 +80,69 @@ func matchPattern(pattern, channel string) bool {
 	}
 	return true
 }
+
+// Epoch returns this server process's connection epoch.
+func (s *Server) Epoch() string {
+	if s == nil {
+		return ""
+	}
+	return s.epoch
+}
+
+// DrainUsage returns cumulative byte counters for every live connection plus
+// the final counters of connections closed since the previous drain.
+func (s *Server) DrainUsage() []UsageSample {
+	if s == nil {
+		return nil
+	}
+	out := s.registry.liveUsage()
+	return append(out, s.registry.drainClosedUsage()...)
+}
+
+// LiveRefs returns the live connection instances matching one predicate.
+func (s *Server) LiveRefs(match func(Principal) bool) []Ref {
+	if s == nil {
+		return nil
+	}
+	return s.registry.refs(match)
+}
+
+// KickRefs closes every matching connection and returns the instances that
+// were live when the kick started. It runs only after a durable fence.
+func (s *Server) KickRefs(match func(Principal) bool, code int, reason string) []Ref {
+	if s == nil {
+		return nil
+	}
+	return s.registry.kickRefs(code, reason, match)
+}
+
+// KickRef closes one exact connection instance. A reference from an earlier
+// epoch never matches, so a delayed retry cannot close a reused id.
+func (s *Server) KickRef(ref Ref) bool {
+	if s == nil {
+		return false
+	}
+	return s.registry.kickRef(ref)
+}
+
+// SetBlocker installs the quota block gate. It runs during startup.
+func (s *Server) SetBlocker(blocker func(kind, id string) bool) {
+	if s == nil {
+		return
+	}
+	s.blocker = blocker
+}
+
+// Blocked reports whether one principal is currently refused admission.
+func (s *Server) Blocked(principal Principal) bool {
+	if s == nil || s.blocker == nil {
+		return false
+	}
+	switch principal.Kind {
+	case KindDevice:
+		return s.blocker("device", principal.DeviceID) || s.blocker("session", principal.SessionID)
+	case KindHost:
+		return s.blocker("host", principal.HostID)
+	}
+	return false
+}

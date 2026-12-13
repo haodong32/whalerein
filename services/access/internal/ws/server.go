@@ -2,6 +2,7 @@ package ws
 
 import (
 	"context"
+	"crypto/rand"
 	"crypto/sha256"
 	"encoding/hex"
 	"errors"
@@ -51,10 +52,18 @@ type Server struct {
 	logger        *slog.Logger
 	upgrader      websocket.Upgrader
 	messageID     atomic.Uint64
+	connID        atomic.Uint64
+	// epoch names this server process. Connection ids restart at boot, so the
+	// pair is the stable identity for receipts and usage references.
+	epoch string
 
 	ipMu     sync.Mutex
 	ips      map[string]int
 	maxPerIP int
+	// blocker reports whether one device or session principal is currently
+	// blocked for quota reasons. A blocked principal is refused before the
+	// upgrade; live connections are closed by the block push itself.
+	blocker func(kind, id string) bool
 }
 
 // New validates the transport configuration.
@@ -86,10 +95,15 @@ func New(config Config, devices DeviceAuthenticator, hosts HostAuthenticator, lo
 	if logger == nil {
 		logger = slog.Default()
 	}
+	raw := make([]byte, 8)
+	if _, err := rand.Read(raw); err != nil {
+		return nil, fmt.Errorf("%w: server epoch: %v", ErrNotConfigured, err)
+	}
 	server := &Server{
 		config: config, authenticator: devices, hosts: hosts,
 		registry: newRegistry(), logger: logger, ips: map[string]int{},
 		maxPerIP: config.MaxConnectionsPerIP,
+		epoch:    hex.EncodeToString(raw),
 	}
 	server.upgrader = websocket.Upgrader{
 		ReadBufferSize:  4096,
@@ -122,6 +136,10 @@ func (s *Server) handle(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "unauthorized", http.StatusUnauthorized)
 		return
 	}
+	if s.Blocked(principal) {
+		http.Error(w, "blocked", http.StatusForbidden)
+		return
+	}
 	remote := clientIP(r)
 	if !s.acquireIP(remote) {
 		http.Error(w, "too many connections", http.StatusTooManyRequests)
@@ -132,7 +150,7 @@ func (s *Server) handle(w http.ResponseWriter, r *http.Request) {
 		s.releaseIP(remote)
 		return
 	}
-	conn := newConn(s, principal, socket, remote)
+	conn := newConn(s, principal, socket, remote, s.connID.Add(1), s.epoch)
 	s.logger.Info("ws connection accepted",
 		"kind", principal.Kind, "session", pseudonym(principal.SessionID),
 		"device", pseudonym(principal.DeviceID), "host", pseudonym(principal.HostID))

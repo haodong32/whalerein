@@ -12,17 +12,14 @@ import (
 	"google.golang.org/protobuf/proto"
 )
 
-// HandleMessage routes one MQTT message. It is called by the session read
+// HandleMessage routes one transport message. It is called by the session read
 // loop, so it performs only validation, a non-blocking transient handoff and
 // bounded handler calls.
 func (s *Service) HandleMessage(message Message) {
-	if s.control != nil && s.control.HandleMessage(message.Topic, message.Payload) {
-		return
-	}
 	parsed, err := ParseTopic(message.Topic)
 	if err != nil {
 		s.metrics.RouteError()
-		s.logger.Warn("mqtt message on unknown topic")
+		s.logger.Warn("transport message on unknown topic")
 		return
 	}
 	switch parsed.Kind {

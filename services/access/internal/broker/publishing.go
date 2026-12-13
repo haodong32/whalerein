@@ -118,15 +118,11 @@ func (s *Service) PublishRequest(ctx context.Context, hostID string, request *wh
 
 // SupportsPairing prevents activating grants against a host that cannot commit.
 func (s *Service) SupportsPairing(hostID string) bool {
-	session, ok := s.currentSession()
-	if !ok {
-		return false
-	}
-	if mqtt, ok := session.(*pahoSession); ok {
-		capable, _ := mqtt.peers.Load(RequestTopic(hostID))
-		return capable == true
-	}
-	return true
+	_, ok := s.currentSession()
+	_ = hostID
+	// The in-process registry has one live Host connection per principal, so a
+	// host that is online can always commit a pairing.
+	return ok
 }
 
 // PublishDeviceEvent republishes an already validated EventEnvelope to exactly
@@ -351,10 +347,14 @@ func (s *Service) DisconnectDevice(ctx context.Context, deviceID string) error {
 		return errors.New("device id is required")
 	}
 	// Revocation and explicit disconnect fence every sibling receiver's
-	// advertisement before the broker closes their connections.
+	// advertisement before the transport closes their connections.
 	s.receivers.FenceDevice(deviceID)
-	_, err := s.control.Request(ctx, "kick", []string{"username device:" + deviceID})
-	return err
+	server := s.transportServer()
+	if server == nil {
+		return ErrUnavailable
+	}
+	server.KickDevice(deviceID)
+	return nil
 }
 
 // newControlID returns one opaque correlation id for an Access-authored control
@@ -369,19 +369,21 @@ func newControlID() string {
 
 // EndDeviceSession fences admissions and closes exactly this Cloud session.
 func (s *Service) EndDeviceSession(ctx context.Context, id string) error {
-	_, err := s.control.Request(ctx, "end_session", []string{"session " + id})
-	return err
+	server := s.transportServer()
+	if server == nil {
+		return ErrUnavailable
+	}
+	server.KickSession(id)
+	return nil
 }
 
 // RenewDeviceSession advances the deadline on transports already connected to
 // this broker. Reconciliation also repairs missed updates after a reconnect.
 func (s *Service) RenewDeviceSession(ctx context.Context, permission store.DeviceSession) error {
-	_, err := s.control.Request(ctx, "renew_session", []string{
-		"session " + permission.ID,
-		fmt.Sprintf("session_revision %d", permission.Revision),
-		fmt.Sprintf("deadline_ms %d", permission.ExpiresAt.UnixMilli()),
-	})
-	return err
+	// A permit's deadline is verified at admission and on reauthentication, so
+	// a live connection needs no separate renewal message.
+	_ = permission
+	return nil
 }
 
 // observeConnectionNotice emits one broker connection-generation fact. The

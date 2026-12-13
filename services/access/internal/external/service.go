@@ -38,7 +38,7 @@ type HostEnforcer interface {
 // persisted in plaintext and is returned only by a committing call.
 type IssuedCredential struct {
 	HostID             string
-	MQTTURL            string
+	WSURL              string
 	Username           string
 	Password           string
 	NodeID             string
@@ -102,7 +102,7 @@ var (
 type Dependencies struct {
 	Trust       Trust
 	Store       Store
-	MQTTURL     string
+	WSURL       string
 	NodeID      string
 	Incarnation string
 	// AuthorityPublicKey is the public key Hosts use to verify permits. It is
@@ -130,7 +130,7 @@ type Service struct {
 
 	trust              Trust
 	store              Store
-	mqttURL            string
+	wsURL              string
 	nodeID             string
 	incarnation        string
 	authorityPublicKey []byte
@@ -182,7 +182,7 @@ func New(deps Dependencies) (*Service, error) {
 	return &Service{
 		trust:                deps.Trust,
 		store:                deps.Store,
-		mqttURL:              deps.MQTTURL,
+		wsURL:                deps.WSURL,
 		nodeID:               deps.NodeID,
 		incarnation:          deps.Incarnation,
 		authorityPublicKey:   append([]byte(nil), deps.AuthorityPublicKey...),
@@ -299,7 +299,7 @@ func (s *Service) EnrollHost(ctx context.Context, request *whalereinv1.HostEnrol
 	if committed {
 		response.Credential = &whalereinv1.HostCredential{
 			HostId:             recording.HostID,
-			MqttUrl:            s.mqttURL,
+			MqttUrl:            s.wsURL,
 			Username:           "host:" + recording.HostID,
 			Password:           credential,
 			NodeId:             s.nodeID,
@@ -462,7 +462,7 @@ func (s *Service) RecoverCredential(ctx context.Context, hostID string, auth *wh
 	return &CredentialReplacement{
 		Credential: IssuedCredential{
 			HostID:             recording.HostID,
-			MQTTURL:            s.mqttURL,
+			WSURL:              s.wsURL,
 			Username:           "host:" + recording.HostID,
 			Password:           credential,
 			NodeID:             s.nodeID,

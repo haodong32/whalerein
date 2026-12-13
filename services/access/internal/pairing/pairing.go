@@ -88,7 +88,7 @@ type Presence interface {
 // Config holds invitation and claim tunables.
 type Config struct {
 	PublicURL       string
-	MQTTURL         string
+	WSURL           string
 	InvitationTTL   time.Duration
 	ClaimTimeout    time.Duration
 	ClaimTTL        time.Duration
@@ -259,8 +259,8 @@ func (s *Service) CreateInvitation(ctx context.Context, hostID string) (*whalere
 	}
 	uri := fmt.Sprintf("whalerein://pair?v=1&access=%s",
 		url.QueryEscape(strings.TrimRight(advertisedURL(s.cfg.PublicURL), "/")))
-	if s.cfg.MQTTURL != "" {
-		uri += "&mqtt=" + url.QueryEscape(advertisedURL(s.cfg.MQTTURL))
+	if s.cfg.WSURL != "" {
+		uri += "&ws=" + url.QueryEscape(advertisedURL(s.cfg.WSURL))
 	}
 	uri += "&host=" + url.QueryEscape(hostID) + "&token=" + url.QueryEscape(token)
 	// `exp` is the cross-component invitation expiry contract: Unix seconds,

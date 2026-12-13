@@ -22,6 +22,9 @@ type Registry struct {
 	// presenceObserver receives every connectivity transition so the broker's
 	// presence registry stays the one liveness source for auth and limits.
 	presenceObserver func(Principal, bool)
+	// closedUsage keeps the final counters of connections that closed since
+	// the last drain, so a short-lived connection is still accounted.
+	closedUsage []UsageSample
 }
 
 func newRegistry() *Registry {
@@ -88,6 +91,9 @@ func (r *Registry) remove(conn *Conn) {
 		if r.devices[conn.principal.DeviceID] == 0 {
 			delete(r.devices, conn.principal.DeviceID)
 		}
+	}
+	if conn.usageOnce.CompareAndSwap(false, true) {
+		r.closedUsage = append(r.closedUsage, conn.usage())
 	}
 	observer := r.presenceObserver
 	offline := !r.onlineLocked(conn.principal)
@@ -254,4 +260,95 @@ func (r *Registry) KickHost(hostID string) int {
 	return r.Kick(CloseRevoked, "host revoked", func(p Principal) bool {
 		return p.HostID != "" && p.HostID == hostID
 	})
+}
+
+// drainUsage returns the final sample of every connection closed since the
+// previous drain. The buffer is bounded by the number of closes in one tick.
+func (r *Registry) drainClosedUsage() []UsageSample {
+	if r == nil {
+		return nil
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if len(r.closedUsage) == 0 {
+		return nil
+	}
+	out := make([]UsageSample, len(r.closedUsage))
+	copy(out, r.closedUsage)
+	r.closedUsage = r.closedUsage[:0]
+	return out
+}
+
+// liveUsage snapshots every open connection's cumulative counters.
+func (r *Registry) liveUsage() []UsageSample {
+	if r == nil {
+		return nil
+	}
+	r.mu.RLock()
+	conns := make([]*Conn, 0, len(r.conns))
+	for conn := range r.conns {
+		conns = append(conns, conn)
+	}
+	r.mu.RUnlock()
+	out := make([]UsageSample, 0, len(conns))
+	for _, conn := range conns {
+		out = append(out, conn.usage())
+	}
+	return out
+}
+
+// refs returns the live connection instances matching one principal predicate.
+func (r *Registry) refs(match func(Principal) bool) []Ref {
+	if r == nil {
+		return nil
+	}
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	out := make([]Ref, 0)
+	for conn := range r.conns {
+		if match(conn.principal) {
+			out = append(out, conn.ref())
+		}
+	}
+	return out
+}
+
+// kickRefs closes every matching connection and reports the instances that
+// were live when enforcement started.
+func (r *Registry) kickRefs(code int, reason string, match func(Principal) bool) []Ref {
+	r.mu.RLock()
+	targets := make([]*Conn, 0)
+	for conn := range r.conns {
+		if match(conn.principal) {
+			targets = append(targets, conn)
+		}
+	}
+	r.mu.RUnlock()
+	out := make([]Ref, 0, len(targets))
+	for _, conn := range targets {
+		out = append(out, conn.ref())
+		conn.closeWith(code, reason)
+	}
+	return out
+}
+
+// kickRef closes exactly one connection instance named by an epoch and id.
+func (r *Registry) kickRef(ref Ref) bool {
+	if ref.Epoch == "" || ref.ID == 0 {
+		return false
+	}
+	r.mu.RLock()
+	var target *Conn
+	for conn := range r.conns {
+		if conn.epoch == ref.Epoch && conn.id == ref.ID {
+			target = conn
+			break
+		}
+	}
+	r.mu.RUnlock()
+	if target == nil {
+		return false
+	}
+	target.closeWith(CloseRevoked, "session revoked")
+	return true
 }

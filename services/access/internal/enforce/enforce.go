@@ -1,0 +1,149 @@
+// Package enforce applies frozen revocation scopes to the in-process WebSocket
+// transport. Access no longer projects policy onto an external broker: live
+// channel authorization reads the durable grant state, so enforcement only has
+// to fence admission and close the exact connection instances that a device-
+// wide or Host-wide revocation targets.
+//
+// The caller commits the durable fence first. This package then closes
+// connections and reports which instances it actually closed, so a receipt
+// never claims an applied connection that did not exist.
+package enforce
+
+import (
+	"context"
+	"errors"
+	"sort"
+
+	"github.com/whalerein/whalerein/services/access/internal/store"
+	"github.com/whalerein/whalerein/services/access/internal/ws"
+)
+
+// ErrUnavailable reports an enforcer without the live transport.
+var ErrUnavailable = errors.New("enforce: websocket transport is not configured")
+
+// Admission is the in-process grant admission cache.
+type Admission interface {
+	Allow(ctx context.Context, hostID, deviceID string) error
+	Deny(hostID, deviceID string)
+	DenyDevice(deviceID string)
+}
+
+// Registry is the live connection registry the transport owns.
+type Registry interface {
+	LiveRefs(match func(ws.Principal) bool) []ws.Ref
+	KickRefs(match func(ws.Principal) bool, code int, reason string) []ws.Ref
+	KickRef(ref ws.Ref) bool
+}
+
+// Enforcer applies revocation scopes and pairing policy in-process.
+type Enforcer struct {
+	admission Admission
+	registry  Registry
+}
+
+// New builds an enforcer. SetRegistry completes it once the transport exists.
+func New(admission Admission) *Enforcer {
+	return &Enforcer{admission: admission}
+}
+
+// SetRegistry installs the live transport. It must run during startup.
+func (e *Enforcer) SetRegistry(registry Registry) {
+	if e != nil {
+		e.registry = registry
+	}
+}
+
+// ApplyPairing admits a freshly confirmed Host/device grant immediately.
+func (e *Enforcer) ApplyPairing(ctx context.Context, hostID, deviceID string) error {
+	if e == nil || e.admission == nil {
+		return ErrUnavailable
+	}
+	return e.admission.Allow(ctx, hostID, deviceID)
+}
+
+// Reconcile is the broker-session readiness hook. In-process authorization
+// reads durable grants on every publish, so no projection has to be replayed.
+func (e *Enforcer) Reconcile(context.Context) error { return nil }
+
+// RevokeGrant fences one exact grant. The connection is kept: the revoked Host
+// scope is refused by live channel authorization while other Hosts remain.
+func (e *Enforcer) RevokeGrant(ctx context.Context, scope store.RevocationScope) (store.EnforcementReceipt, error) {
+	return e.enforce(scope, false, false)
+}
+
+// RevokeDevice fences every grant of one device. A device-wide revocation
+// closes the device's live connections because no Host scope survives.
+func (e *Enforcer) RevokeDevice(ctx context.Context, scope store.RevocationScope) (store.EnforcementReceipt, error) {
+	return e.enforce(scope, true, false)
+}
+
+// RevokeHost fences a disabled Host enrollment and closes its connection.
+func (e *Enforcer) RevokeHost(ctx context.Context, scope store.RevocationScope) (store.EnforcementReceipt, error) {
+	return e.enforce(scope, false, true)
+}
+
+func (e *Enforcer) enforce(frozen store.RevocationScope, deviceWide, hostWide bool) (store.EnforcementReceipt, error) {
+	scope := frozen.Frozen()
+	receipt := store.EnforcementReceipt{Scope: scope}
+	if e == nil || e.admission == nil || e.registry == nil {
+		return receipt, ErrUnavailable
+	}
+	grants := append([]store.ScopeGrant(nil), scope.Grants...)
+	sort.SliceStable(grants, func(i, j int) bool {
+		if grants[i].HostID != grants[j].HostID {
+			return grants[i].HostID < grants[j].HostID
+		}
+		return grants[i].DeviceID < grants[j].DeviceID
+	})
+	closed := map[ws.Ref]struct{}{}
+	for _, grant := range grants {
+		deviceID := grant.DeviceID
+		if deviceID == "" {
+			deviceID = scope.DeviceID
+		}
+		if grant.HostID == "" || deviceID == "" {
+			continue
+		}
+		if deviceWide {
+			e.admission.DenyDevice(deviceID)
+			for _, ref := range e.registry.KickRefs(func(p ws.Principal) bool {
+				return p.DeviceID == deviceID
+			}, ws.CloseRevoked, "device revoked") {
+				closed[ref] = struct{}{}
+			}
+			continue
+		}
+		e.admission.Deny(grant.HostID, deviceID)
+	}
+	if hostWide && scope.HostID != "" {
+		live := e.registry.LiveRefs(func(p ws.Principal) bool {
+			return p.HostID == scope.HostID && p.Kind == ws.KindHost
+		})
+		target := ws.Ref{Epoch: scope.HostID, ID: 0}
+		if scope.HostConnection != nil && scope.HostConnection.Valid() {
+			target = ws.Ref{Epoch: scope.HostConnection.Ref.Epoch, ID: scope.HostConnection.Ref.ID}
+		}
+		for _, ref := range live {
+			if target.ID != 0 && (ref.Epoch != target.Epoch || ref.ID != target.ID) {
+				continue
+			}
+			if e.registry.KickRef(ws.Ref{Epoch: ref.Epoch, ID: ref.ID}) {
+				closed[ref] = struct{}{}
+			}
+		}
+	}
+	for ref := range closed {
+		receipt.Applied = append(receipt.Applied, store.ScopeConnection{
+			Ref:      store.ConnectionRef{Epoch: ref.Epoch, ID: ref.ID},
+			ClientID: ref.ClientID,
+		})
+	}
+	sort.Slice(receipt.Applied, func(i, j int) bool {
+		if receipt.Applied[i].ClientID != receipt.Applied[j].ClientID {
+			return receipt.Applied[i].ClientID < receipt.Applied[j].ClientID
+		}
+		return receipt.Applied[i].Ref.ID < receipt.Applied[j].Ref.ID
+	})
+	receipt.Absent = len(receipt.Applied) == 0
+	return receipt, nil
+}

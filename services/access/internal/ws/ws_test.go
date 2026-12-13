@@ -364,3 +364,91 @@ func waitConnections(t *testing.T, server *Server, want int) {
 	hosts, devices := server.Registry().Counts()
 	t.Fatalf("connections = %d hosts + %d devices, want %d", hosts, devices, want)
 }
+
+// TestUsageCountersAreCumulativeWithoutDoubleCounting proves the in-process
+// metering contract: each direction is counted once per connection instance,
+// a repeated drain is idempotent, a reconnect is a new reference, and a
+// connection that closes before a tick still reports its final counters.
+func TestUsageCountersAreCumulativeWithoutDoubleCounting(t *testing.T) {
+	fixture := newAuthFixture()
+	server := newTestServer(t, fixture)
+	httpServer := httptest.NewServer(server.Handler())
+	defer httpServer.Close()
+	url := "ws" + strings.TrimPrefix(httpServer.URL, "http") + "/v1/ws"
+
+	device := dial(t, url, "device-token")
+	waitConnections(t, server, 1)
+	writeFrame(t, device, Frame{Type: TypeSubscribe, MessageID: 1, Channel: "host/h/device/d/event"})
+	_ = readFrame(t, device, TypeAck)
+
+	usageByReference := func() map[string]UsageSample {
+		out := map[string]UsageSample{}
+		for _, sample := range server.DrainUsage() {
+			if previous, ok := out[sample.Reference]; ok && previous.OutBytes == sample.OutBytes && previous.InBytes == sample.InBytes {
+				continue
+			}
+			out[sample.Reference] = sample
+		}
+		return out
+	}
+	first := usageByReference()
+	if len(first) != 1 {
+		t.Fatalf("usage = %+v", first)
+	}
+	var reference string
+	var firstSample UsageSample
+	for ref, sample := range first {
+		reference, firstSample = ref, sample
+	}
+	if firstSample.Kind != KindDevice || firstSample.DeviceID != "d" || firstSample.ConnSeq != 1 ||
+		firstSample.Epoch != server.Epoch() || firstSample.InBytes == 0 || firstSample.OutBytes == 0 {
+		t.Fatalf("sample = %+v", firstSample)
+	}
+	// A drain without traffic must not double count, and the closed-usage
+	// buffer must not replay the same connection.
+	again := usageByReference()
+	if len(again) != 1 || again[reference].InBytes != firstSample.InBytes || again[reference].OutBytes != firstSample.OutBytes {
+		t.Fatalf("repeated drain = %+v", again)
+	}
+
+	writeFrame(t, device, Frame{Type: TypePing, MessageID: 2})
+	_ = readFrame(t, device, TypePong)
+	grown := usageByReference()
+	if len(grown) != 1 || grown[reference].InBytes <= firstSample.InBytes || grown[reference].OutBytes <= firstSample.OutBytes {
+		t.Fatalf("grown = %+v", grown)
+	}
+
+	// Close the connection and drain: the final counters arrive exactly once.
+	_ = device.Close()
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		if hosts, devices := server.Counts(); hosts == 0 && devices == 0 {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	final := usageByReference()
+	sample, ok := final[reference]
+	if !ok || sample.InBytes < grown[reference].InBytes || sample.OutBytes < grown[reference].OutBytes {
+		t.Fatalf("final = %+v", final)
+	}
+	if replay := usageByReference(); len(replay) != 0 {
+		t.Fatalf("closed connection replayed: %+v", replay)
+	}
+
+	// A reconnect is a new reference with counters that start over; the
+	// per-reference totals therefore never regress globally.
+	reconnected := dial(t, url, "device-token")
+	waitConnections(t, server, 1)
+	writeFrame(t, reconnected, Frame{Type: TypePing, MessageID: 1})
+	_ = readFrame(t, reconnected, TypePong)
+	next := usageByReference()
+	if len(next) != 1 {
+		t.Fatalf("reconnect usage = %+v", next)
+	}
+	for ref, value := range next {
+		if ref == reference || value.Epoch != server.Epoch() || value.ConnSeq != 1 || value.Reference == "" {
+			t.Fatalf("reconnect reference = %q %+v", ref, value)
+		}
+	}
+}

@@ -244,7 +244,7 @@ func newFixture(t *testing.T) *fixture {
 	service, err := New(Dependencies{
 		Store: fs, Policy: policy, Transport: transport, Presence: presence,
 		Config: Config{
-			PublicURL: "https://access.example.com/", MQTTURL: "mqtts://access.example.com:443",
+			PublicURL: "https://access.example.com/", WSURL: "wss://access.fixture.test/v1/ws",
 			InvitationTTL: 10 * time.Minute, ClaimTimeout: time.Second, ClaimTTL: time.Minute,
 			MaxFailures: 3, ProtocolVersion: 1,
 		},
@@ -368,7 +368,7 @@ func TestCreateInvitationStoresOnlyHashAndReturnsBoundToken(t *testing.T) {
 		t.Fatalf("uri = %s", uri)
 	}
 	query := uri.Query()
-	if query.Get("v") != "1" || query.Get("access") != "https://access.example.com" || query.Get("host") != "h1" || query.Get("token") != invitation.GetToken() || query.Get("mqtt") != "mqtts://access.example.com:443" {
+	if query.Get("v") != "1" || query.Get("access") != "https://access.example.com" || query.Get("host") != "h1" || query.Get("token") != invitation.GetToken() || query.Get("ws") != "wss://access.fixture.test/v1/ws" {
 		t.Fatalf("query = %v", query)
 	}
 	if query.Get("exp") != strconv.FormatInt(f.now.Add(10*time.Minute).Unix(), 10) {

@@ -79,7 +79,7 @@ database_path: "postgres://127.0.0.1:1/db"
 admin_token: "a"
 host_provisioning_token: "b"
 broker:
-  url: "tcp://127.0.0.1:1883"
+  public_url: "ws://127.0.0.1:1883/v1/ws"
   username: "access"
   password: "c"
 internal:

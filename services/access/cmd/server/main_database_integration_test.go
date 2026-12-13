@@ -32,7 +32,7 @@ func TestCheckConfigAndMigrateOnlyExitWithoutServing(t *testing.T) {
 	if code := run(context.Background(), []string{"-config", path, "-check-config"}, &stdout, &stderr); code != 0 {
 		t.Fatalf("check-config code = %d stderr=%s", code, stderr.String())
 	}
-	if !strings.Contains(stdout.String(), "config ok") || !strings.Contains(stdout.String(), "mqtts://access.example.com:443") {
+	if !strings.Contains(stdout.String(), "config ok") || !strings.Contains(stdout.String(), "ws_public_url=ws://127.0.0.1:1/v1/ws") {
 		t.Fatalf("check output = %q", stdout.String())
 	}
 	stdout.Reset()

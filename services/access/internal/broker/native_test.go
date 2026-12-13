@@ -2,7 +2,6 @@ package broker
 
 import (
 	"context"
-	"strings"
 	"testing"
 	"time"
 )
@@ -35,31 +34,5 @@ func TestRunInvokesReadinessHookAfterTheSessionIsEstablished(t *testing.T) {
 		}
 	case <-time.After(time.Second):
 		t.Fatal("run did not stop")
-	}
-	if service.Control() == nil {
-		t.Fatal("control accessor returned nil")
-	}
-}
-
-func TestDisconnectDeviceSendsAControlKickByUsername(t *testing.T) {
-	session := newFakeSession()
-	service := testService(t, &fakeConnector{sessions: []*fakeSession{session}})
-	service.setSession(session, true)
-	session.onPublish = func(topic string, payload []byte) {
-		if topic != ControlRequestTopic {
-			t.Errorf("topic = %q", topic)
-			return
-		}
-		id := controlRequestID(t, payload)
-		if !strings.Contains(string(payload), "op kick\nusername device:d1\n") {
-			t.Errorf("payload = %q", payload)
-		}
-		service.Control().HandleMessage(ControlReplyFilter, []byte("whalerein/1\nid "+id+"\nok\n"))
-	}
-	if err := service.DisconnectDevice(context.Background(), "d1"); err != nil {
-		t.Fatal(err)
-	}
-	if err := service.DisconnectDevice(context.Background(), ""); err == nil {
-		t.Fatal("empty device id accepted")
 	}
 }

@@ -213,7 +213,7 @@ func TestHostEnrollmentProofStatusRequiresAHostProof(t *testing.T) {
 func TestCredentialReplacementReturnsTheCredentialOnlyOnce(t *testing.T) {
 	fake := &fakeExternal{replacement: &external.CredentialReplacement{
 		Credential: external.IssuedCredential{
-			HostID: "host-1", MQTTURL: "mqtts://broker.test:8883",
+			HostID: "host-1", WSURL: "wss://access.fixture.test/v1/ws",
 			Username: "host:host-1", Password: "new-secret",
 			NodeID: "node-1", Incarnation: "incarnation-1", AuthorityPublicKey: []byte{1, 2, 3},
 		},
@@ -246,7 +246,7 @@ func TestCredentialReplacementReturnsTheCredentialOnlyOnce(t *testing.T) {
 	var response struct {
 		Credential struct {
 			HostID             string `json:"hostId"`
-			MQTTURL            string `json:"mqttUrl"`
+			WSURL              string `json:"wsUrl"`
 			Username           string `json:"username"`
 			Password           string `json:"password"`
 			NodeID             string `json:"nodeId"`

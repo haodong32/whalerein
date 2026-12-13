@@ -22,7 +22,7 @@ func externalConfig(keys ...config.ExternalVerificationKey) config.Config {
 		ServiceIdentity:  "https://access.fixture.test",
 		Issuer:           "fixture://issuer/a",
 		Region:           "fixture-a",
-		MQTTURL:          "mqtts://access.fixture.test:8883",
+		WSURL:            "wss://access.fixture.test/v1/ws",
 		ClockSkew:        config.Duration(15 * time.Second),
 		VerificationKeys: keys,
 	}
@@ -91,7 +91,6 @@ func TestExternalModeStartupFailsOnUnusableKeys(t *testing.T) {
 	broken.PublicKey = "not base64!"
 	cfg := externalConfig(broken)
 	cfg.DatabasePath = "fixture"
-	cfg.Broker.URL = "tcp://127.0.0.1:1"
 	cfg.Listen = "127.0.0.1:0"
 	cfg.InternalListen = "127.0.0.1:0"
 

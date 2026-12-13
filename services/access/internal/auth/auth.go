@@ -126,12 +126,6 @@ type Admission interface {
 	Allow(ctx context.Context, hostID, deviceID string) error
 }
 
-// PolicyObserver records a policy revision that the broker already installed
-// for a connection, so reconciliation can skip unchanged projections.
-type PolicyObserver interface {
-	RecordPolicy(deviceID string, revision uint64)
-}
-
 // LineEnforcer applies one frozen revocation scope to the broker policy and
 // closes only the admitted connections that carried it. A revocation response
 // is only complete after this succeeds.
@@ -193,7 +187,6 @@ type Dependencies struct {
 	AuthorityDelivery AuthorityDelivery
 	Admission         Admission
 	Enforcer          LineEnforcer
-	Observer          PolicyObserver
 	Presence          Presence
 	Transport         Transport
 	Config            Config
@@ -212,7 +205,6 @@ type Service struct {
 	authority   AuthorityDelivery
 	admission   Admission
 	enforcer    LineEnforcer
-	observer    PolicyObserver
 	presence    Presence
 	transport   Transport
 	cfg         Config
@@ -265,7 +257,6 @@ func New(deps Dependencies) (*Service, error) {
 		authority:   deps.AuthorityDelivery,
 		admission:   deps.Admission,
 		enforcer:    deps.Enforcer,
-		observer:    deps.Observer,
 		presence:    deps.Presence,
 		transport:   deps.Transport,
 		cfg:         deps.Config,
@@ -595,11 +586,7 @@ func (s *Service) BrokerPolicy(ctx context.Context, identity BrokerIdentity) (po
 	if err != nil {
 		return policy.Connection{}, fmt.Errorf("broker policy: %w", err)
 	}
-	connection := policy.Build(string(identity.Kind), identity.HostID, identity.DeviceID, grants)
-	if s.observer != nil {
-		s.observer.RecordPolicy(identity.DeviceID, connection.Revision)
-	}
-	return connection, nil
+	return policy.Build(string(identity.Kind), identity.HostID, identity.DeviceID, grants), nil
 }
 
 // AuthenticateAccessCredentials is used by tests and by configuration checks.

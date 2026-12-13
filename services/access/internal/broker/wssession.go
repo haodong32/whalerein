@@ -34,6 +34,14 @@ func NewWSConnector(dispatch func(Message), logger *slog.Logger) *WSConnector {
 // SetServer installs the served transport.
 func (c *WSConnector) SetServer(server *ws.Server) { c.server = server }
 
+// Server returns the served transport, or nil before startup completes.
+func (c *WSConnector) Server() *ws.Server {
+	if c == nil {
+		return nil
+	}
+	return c.server
+}
+
 // Connect returns the one in-process session. Reconnection is meaningless for
 // a local registry, so the session lives as long as the caller context.
 func (c *WSConnector) Connect(ctx context.Context) (Session, error) {

@@ -80,7 +80,7 @@ func runWith(ctx context.Context, args []string, stdout, stderr io.Writer, ops s
 		return 2
 	}
 	if opts.checkConfig {
-		mqttURL, derived := cfg.ResolveMQTTPublicURL()
+		wsURL, derived := cfg.ResolveWSPublicURL()
 		source := "configured"
 		if derived {
 			source = "derived"
@@ -90,8 +90,8 @@ func runWith(ctx context.Context, args []string, stdout, stderr io.Writer, ops s
 			fmt.Fprintf(stderr, "access: invalid configuration: %v\n", err)
 			return 2
 		}
-		fmt.Fprintf(stdout, "config ok: mode=%s listen=%s internal_listen=%s protocol=%d mqtt_public_url=%s (%s)\n",
-			cfg.Mode, cfg.Listen, cfg.InternalListen, cfg.Protocol.Version, mqttURL, source)
+		fmt.Fprintf(stdout, "config ok: mode=%s listen=%s internal_listen=%s protocol=%d ws_public_url=%s (%s)\n",
+			cfg.Mode, cfg.Listen, cfg.InternalListen, cfg.Protocol.Version, wsURL, source)
 		fmt.Fprintf(stdout, "storage: backend=%s enabled=%t root=%s node=%s s3_bucket=%s s3_region=%s s3_endpoint=%s s3_prefix=%s s3_presign_ttl=%s max_object_bytes=%d max_host_bytes=%d max_node_bytes=%d max_objects=%d max_active_uploads=%d free_space_reserve_bytes=%d retention=%s cleanup_interval=%s\n",
 			cfg.Storage.Backend, cfg.Storage.Enabled, cfg.Storage.RootDir, cfg.Storage.NodeID,
 			cfg.Storage.S3.Bucket, cfg.Storage.S3.Region, cfg.Storage.S3.Endpoint,

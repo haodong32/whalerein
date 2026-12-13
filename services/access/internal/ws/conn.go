@@ -2,6 +2,7 @@ package ws
 
 import (
 	"context"
+	"strconv"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -35,6 +36,14 @@ type Conn struct {
 	server    *Server
 	principal Principal
 	socket    *websocket.Conn
+	// id is unique within one server epoch; the pair names this connection
+	// instance for revocation receipts and usage accounting.
+	id    uint64
+	epoch string
+	// bytesIn and bytesOut are cumulative wire bytes in each direction.
+	bytesIn   atomic.Uint64
+	bytesOut  atomic.Uint64
+	usageOnce atomic.Bool
 
 	send    chan Frame
 	closed  chan struct{}
@@ -51,9 +60,9 @@ type Conn struct {
 	remote   string
 }
 
-func newConn(server *Server, principal Principal, socket *websocket.Conn, remote string) *Conn {
+func newConn(server *Server, principal Principal, socket *websocket.Conn, remote string, id uint64, epoch string) *Conn {
 	conn := &Conn{
-		server: server, principal: principal, socket: socket, remote: remote,
+		server: server, principal: principal, socket: socket, remote: remote, id: id, epoch: epoch,
 		send: make(chan Frame, sendQueue), closed: make(chan struct{}),
 		pending: map[uint64]*pendingMessage{}, dedupe: map[uint64]time.Time{},
 	}
@@ -84,6 +93,7 @@ func (c *Conn) readLoop() {
 		if err != nil {
 			return
 		}
+		c.bytesIn.Add(uint64(len(raw)))
 		frame, err := Decode(raw, c.server.config.MaxFrame)
 		if err != nil {
 			c.closeWith(websocket.CloseProtocolError, "invalid frame")
@@ -212,6 +222,9 @@ func (c *Conn) writeFrame(frame Frame) bool {
 	c.writeMu.Lock()
 	defer c.writeMu.Unlock()
 	err = c.socket.WriteMessage(websocket.BinaryMessage, raw)
+	if err == nil {
+		c.bytesOut.Add(uint64(len(raw)))
+	}
 	if err != nil {
 		c.closeWith(websocket.CloseAbnormalClosure, "write failed")
 		return false
@@ -325,3 +338,61 @@ const (
 	flagReliable   uint16 = 1
 	flagBestEffort uint16 = 0
 )
+
+// UsageSample is one cumulative byte reading for one connection instance.
+// Reference names the instance; ConnSeq is always 1 because a new connection
+// starts a new reference and its counters start at zero.
+type UsageSample struct {
+	Kind      string
+	HostID    string
+	DeviceID  string
+	Reference string
+	Epoch     string
+	InBytes   uint64
+	OutBytes  uint64
+	ConnSeq   uint64
+}
+
+// Ref names one live connection instance for revocation receipts.
+type Ref struct {
+	Epoch     string
+	ID        uint64
+	ClientID  string
+	Kind      string
+	HostID    string
+	DeviceID  string
+	SessionID string
+}
+
+func (c *Conn) clientID() string {
+	switch c.principal.Kind {
+	case KindHost:
+		return "host:" + c.principal.HostID
+	case KindDevice:
+		if c.principal.SessionID != "" {
+			return "session:" + c.principal.SessionID
+		}
+		return "device:" + c.principal.DeviceID
+	}
+	return ""
+}
+
+func (c *Conn) usage() UsageSample {
+	return UsageSample{
+		Kind:      c.principal.Kind,
+		HostID:    c.principal.HostID,
+		DeviceID:  c.principal.DeviceID,
+		Reference: c.epoch + ":" + strconv.FormatUint(c.id, 10),
+		Epoch:     c.epoch,
+		InBytes:   c.bytesIn.Load(),
+		OutBytes:  c.bytesOut.Load(),
+		ConnSeq:   1,
+	}
+}
+
+func (c *Conn) ref() Ref {
+	return Ref{
+		Epoch: c.epoch, ID: c.id, ClientID: c.clientID(), Kind: c.principal.Kind,
+		HostID: c.principal.HostID, DeviceID: c.principal.DeviceID, SessionID: c.principal.SessionID,
+	}
+}

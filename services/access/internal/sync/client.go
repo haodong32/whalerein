@@ -127,7 +127,7 @@ type Config struct {
 	Incarnation string
 	RegionID    string
 	HTTPSURL    string
-	MQTTURL     string
+	WSURL       string
 	Version     string
 	Capacity    uint32
 	// NICScope advertises host or container on the hello. It defaults to host
@@ -551,7 +551,7 @@ func (c *Client) nextHello() *whalereinv1.NodeSyncHello {
 	c.helloMu.Lock()
 	defer c.helloMu.Unlock()
 	facts := strings.Join([]string{
-		c.config.Version, c.config.RegionID, c.config.HTTPSURL, c.config.MQTTURL,
+		c.config.Version, c.config.RegionID, c.config.HTTPSURL, c.config.WSURL,
 		fmt.Sprint(c.config.Capacity), c.state(), c.config.NICScope,
 	}, "\x00")
 	if facts == c.helloFacts {
@@ -560,7 +560,7 @@ func (c *Client) nextHello() *whalereinv1.NodeSyncHello {
 	c.helloFacts = facts
 	return &whalereinv1.NodeSyncHello{
 		Version: c.config.Version, RegionId: c.config.RegionID,
-		HttpsUrl: c.config.HTTPSURL, MqttUrl: c.config.MQTTURL,
+		HttpsUrl: c.config.HTTPSURL, MqttUrl: c.config.WSURL,
 		Capacity: c.config.Capacity, State: c.state(), NicScope: c.config.NICScope,
 		RegisteredAtUnixMs: c.registeredAt.UnixMilli(),
 	}

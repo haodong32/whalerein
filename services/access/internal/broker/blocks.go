@@ -1,91 +1,154 @@
 package broker
 
-// Quota block operations over the private broker control topic. Access pushes a
-// blocked-principal set so the plugin can refuse CONNECT synchronously, and
-// kicks principals that are already connected.
-
 import (
 	"context"
 	"errors"
+	"fmt"
+	"strconv"
 	"strings"
+	"sync"
+	"time"
 )
 
-// Principal username prefixes the broker assigns to quota-relevant principals.
-// A Host username is never a quota kick target: a relay block cuts Devices and
-// managed sessions only.
-const (
-	DeviceUsernamePrefix  = "device:"
-	SessionUsernamePrefix = "session:"
-)
+// blockSet is the in-process blocked-principal gate. The durable block list is
+// reconciled into it; the durable list stays the source of truth, so a restart
+// simply re-pushes the current rows without a plugin or control channel.
+type blockSet struct {
+	mu      sync.RWMutex
+	entries map[string]blockEntry
+}
 
-// KickUsername disconnects every broker connection with the exact username.
-// The plugin reports an absent connection as absent, not as an error, so a
-// repeated or late kick is safe.
+type blockEntry struct {
+	kind     string
+	id       string
+	until    time.Time
+	revision uint64
+}
+
+func (b *blockSet) blocked(kind, id string, now time.Time) bool {
+	if b == nil || id == "" {
+		return false
+	}
+	b.mu.RLock()
+	entry, ok := b.entries[kind+":"+id]
+	b.mu.RUnlock()
+	return ok && entry.until.After(now)
+}
+
+// apply merges one bounded set/clear batch and returns every principal that is
+// now blocked, so the caller can close its live connections.
+func (b *blockSet) apply(clear bool, principals []string, now time.Time) ([]blockEntry, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if b.entries == nil {
+		b.entries = map[string]blockEntry{}
+	}
+	if clear && len(principals) == 0 {
+		b.entries = map[string]blockEntry{}
+		return nil, nil
+	}
+	blockedNow := make([]blockEntry, 0, len(principals))
+	for _, line := range principals {
+		entry, err := parseBlockLine(line)
+		if err != nil {
+			return nil, err
+		}
+		key := entry.kind + ":" + entry.id
+		if clear {
+			if previous, ok := b.entries[key]; ok && entry.revision <= previous.revision {
+				delete(b.entries, key)
+			}
+			continue
+		}
+		if previous, ok := b.entries[key]; ok && entry.revision < previous.revision {
+			// The durable revision is a monotonic high-water mark: an older
+			// push must never shorten or clear a newer block.
+			continue
+		}
+		if entry.until.After(now) {
+			b.entries[key] = entry
+			blockedNow = append(blockedNow, entry)
+			continue
+		}
+		delete(b.entries, key)
+	}
+	return blockedNow, nil
+}
+
+func parseBlockLine(line string) (blockEntry, error) {
+	fields := strings.Fields(line)
+	if len(fields) != 5 || fields[0] != "principal" {
+		return blockEntry{}, fmt.Errorf("broker: invalid block principal line")
+	}
+	kind, id := fields[1], fields[2]
+	if (kind != "device" && kind != "session") || id == "" || strings.ContainsAny(id, " \t\r\n") {
+		return blockEntry{}, fmt.Errorf("broker: invalid block principal")
+	}
+	until, err := strconv.ParseInt(fields[3], 10, 64)
+	if err != nil || until <= 0 {
+		return blockEntry{}, fmt.Errorf("broker: invalid block deadline")
+	}
+	revision, err := strconv.ParseUint(fields[4], 10, 64)
+	if err != nil {
+		return blockEntry{}, fmt.Errorf("broker: invalid block revision")
+	}
+	return blockEntry{kind: kind, id: id, until: time.UnixMilli(until).UTC(), revision: revision}, nil
+}
+
+// Blocked reports whether one device or session principal is currently blocked.
+func (s *Service) Blocked(kind, id string) bool {
+	if s == nil {
+		return false
+	}
+	return s.blocks.blocked(kind, id, s.now())
+}
+
+// KickUsername disconnects every transport connection with the exact device or
+// session identity. A repeated or late kick is a safe no-op.
 func (s *Service) KickUsername(ctx context.Context, username string) error {
 	if username == "" {
 		return errors.New("broker: kick username is required")
 	}
-	if (!strings.HasPrefix(username, DeviceUsernamePrefix) || len(username) == len(DeviceUsernamePrefix)) &&
-		(!strings.HasPrefix(username, SessionUsernamePrefix) || len(username) == len(SessionUsernamePrefix)) {
-		return errors.New("broker: quota kicks target only a named device or session username")
+	server := s.transportServer()
+	if server == nil {
+		return ErrUnavailable
 	}
-	_, err := s.control.Request(ctx, "kick", []string{"username " + username})
-	return err
+	switch {
+	case strings.HasPrefix(username, DeviceUsernamePrefix) && len(username) > len(DeviceUsernamePrefix):
+		server.KickDevice(strings.TrimPrefix(username, DeviceUsernamePrefix))
+		return nil
+	case strings.HasPrefix(username, SessionUsernamePrefix) && len(username) > len(SessionUsernamePrefix):
+		server.KickSession(strings.TrimPrefix(username, SessionUsernamePrefix))
+		return nil
+	}
+	return errors.New("broker: quota kicks target only a named device or session username")
 }
 
-// maxBlockSetPayload bounds one block operation below the plugin's control
-// request buffer (262144 bytes, AUTH_RESPONSE_MAX). The banner, request id and
-// op line add a small constant, which the reserve below covers.
-const maxBlockSetPayload = 240 << 10
-
-// PushBlockSet applies the blocked-principal set. clear without principals
-// clears the whole set; clear with principals removes only those entries, and
-// the plugin fences an older revision. Each principal is one already formatted
-// `principal <kind> <id> <until-unix-ms> <revision>` line. Large sets are sent
-// in several bounded operations: the plugin rejects an oversized request
-// without replying, which would otherwise leave the whole set unapplied.
+// PushBlockSet applies the blocked-principal set in-process and closes the
+// connections it now blocks. clear without principals clears the whole set;
+// clear with principals removes only those entries.
 func (s *Service) PushBlockSet(ctx context.Context, clear bool, principals []string) error {
-	op := "block set"
-	if clear {
-		op = "block clear"
+	blocked, err := s.blocks.apply(clear, principals, s.now())
+	if err != nil {
+		return err
 	}
-	for _, batch := range chunkPrincipals(principals, maxBlockSetPayload-128) {
-		if _, err := s.control.Request(ctx, op, batch); err != nil {
-			return err
+	server := s.transportServer()
+	if server == nil {
+		return nil
+	}
+	for _, entry := range blocked {
+		switch entry.kind {
+		case "device":
+			server.KickDevice(entry.id)
+		case "session":
+			server.KickSession(entry.id)
 		}
 	}
 	return nil
 }
 
-// chunkPrincipals splits principal lines into payloads at or below limit bytes,
-// counting the newline that follows each line. A single line larger than the
-// limit is still sent alone so the caller receives the plugin's validation
-// error instead of the line being silently dropped.
-func chunkPrincipals(principals []string, limit int) [][]string {
-	if len(principals) == 0 {
-		return [][]string{nil}
-	}
-	batches := make([][]string, 0, len(principals)/16+1)
-	batch := make([]string, 0, 16)
-	size := 0
-	for _, principal := range principals {
-		line := len(principal) + 1
-		if len(batch) > 0 && size+line > limit {
-			batches = append(batches, batch)
-			batch = make([]string, 0, 16)
-			size = 0
-		}
-		batch = append(batch, principal)
-		size += line
-	}
-	if len(batch) > 0 {
-		batches = append(batches, batch)
-	}
-	return batches
-}
-
-// BrokerEpoch returns the broker-process epoch the presence view belongs to.
-// A change means the plugin restarted with an empty blocked-principal set.
+// BrokerEpoch returns the transport epoch the presence view belongs to. A
+// change means the process restarted with an empty in-process block set.
 func (s *Service) BrokerEpoch() string {
 	return s.presence.BrokerEpoch()
 }

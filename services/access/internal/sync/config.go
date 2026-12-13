@@ -39,7 +39,7 @@ func NewFromConfig(cfg config.Config, version string, db *store.Store, logger *s
 		Incarnation:    cfg.External.Incarnation,
 		RegionID:       cfg.External.Region,
 		HTTPSURL:       cfg.PublicURL,
-		MQTTURL:        cfg.External.MQTTURL,
+		WSURL:          cfg.External.WSURL,
 		Version:        version,
 		Capacity:       uint32(cfg.External.NodeCapacity),
 		NICScope:       cfg.External.Meter.NICScope,

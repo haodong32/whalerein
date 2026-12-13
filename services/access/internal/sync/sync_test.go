@@ -112,7 +112,7 @@ func newTestClient(t *testing.T, db *store.Store, cloud *fakeCloud, mutate func(
 	t.Helper()
 	config := Config{
 		BaseURL: cloud.server.URL, Token: testBearer, NodeID: "node-a", Incarnation: "inc-1",
-		RegionID: "region-a", HTTPSURL: "https://access.test", MQTTURL: "mqtts://access.test:8883",
+		RegionID: "region-a", HTTPSURL: "https://access.test", WSURL: "wss://access.fixture.test/v1/ws",
 		Hold: 200 * time.Millisecond, ReportInterval: time.Minute,
 		RequestTimeout: 500 * time.Millisecond, PushTimeout: 500 * time.Millisecond,
 	}

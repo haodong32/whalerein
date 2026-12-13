@@ -115,27 +115,14 @@ func TestTimestampRendersOpenAndClosedBounds(t *testing.T) {
 	}
 }
 
-func TestPublicMQTTURLDerivationDefaultsThePort(t *testing.T) {
-	for _, tc := range []struct{ public, want string }{
-		{"http://access.example.com", "mqtt://access.example.com:1883"},
-		{"https://access.example.com", "mqtts://access.example.com:443"},
-	} {
-		got, derived := (Config{PublicURL: tc.public}).ResolveMQTTPublicURL()
-		if !derived || got != tc.want {
-			t.Fatalf("%s = %q/%v, want %q", tc.public, got, derived, tc.want)
-		}
-	}
-}
-
 func TestValidationRejectsNonAbsoluteBrokerURLs(t *testing.T) {
 	cfg := validConfig(t)
 	cfg.Broker.PublicURL = ":::"
-	cfg.Broker.URL = "tcp://"
 	err := cfg.Validate()
 	if err == nil {
 		t.Fatal("non-absolute broker URLs accepted")
 	}
-	for _, want := range []string{"broker.public_url must be an absolute URL", "broker.url must be an absolute URL"} {
+	for _, want := range []string{"broker.public_url must be an absolute URL"} {
 		if !strings.Contains(err.Error(), want) {
 			t.Fatalf("missing %q in %v", want, err)
 		}

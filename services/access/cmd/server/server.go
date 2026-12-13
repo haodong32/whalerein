@@ -23,9 +23,9 @@ import (
 	whalereinv1 "github.com/whalerein/whalerein/proto/v1/bindings/go"
 	"github.com/whalerein/whalerein/services/access/internal/config"
 	"github.com/whalerein/whalerein/services/access/internal/diagnostics"
+	"github.com/whalerein/whalerein/services/access/internal/enforce"
 	"github.com/whalerein/whalerein/services/access/internal/external"
 	"github.com/whalerein/whalerein/services/access/internal/httpapi"
-	"github.com/whalerein/whalerein/services/access/internal/line"
 	"github.com/whalerein/whalerein/services/access/internal/meter"
 	latencyobs "github.com/whalerein/whalerein/services/access/internal/observation"
 	"github.com/whalerein/whalerein/services/access/internal/pairing"
@@ -166,10 +166,10 @@ func runServerWithStore(ctx context.Context, cfg config.Config, logger *slog.Log
 	}
 	storageEnabled := storage.backend != nil
 
-	mqttPublicURL, derived := cfg.ResolveMQTTPublicURL()
+	wsPublicURL, derived := cfg.ResolveWSPublicURL()
 	if derived {
-		logger.Warn("broker.public_url is not configured; deriving the pairing MQTT URL",
-			"mqtt_public_url", mqttPublicURL)
+		logger.Warn("broker.public_url is not configured; deriving the pairing WebSocket URL",
+			"ws_public_url", wsPublicURL)
 	}
 
 	var service *broker.Service
@@ -189,9 +189,6 @@ func runServerWithStore(ctx context.Context, cfg config.Config, logger *slog.Log
 	})
 	if err != nil {
 		return err
-	}
-	if usageMeter != nil {
-		service.SetControlEventSink(usageMeter.Ingest)
 	}
 	var blockEnforcer *meter.Enforcer
 	if syncClient != nil {
@@ -224,29 +221,13 @@ func runServerWithStore(ctx context.Context, cfg config.Config, logger *slog.Log
 		return err
 	}
 
-	lineManager, err := line.New(line.Dependencies{
-		Store:     db,
-		Control:   service.Control(),
-		Admission: admissionService,
-		Presence:  presence,
-		Config: line.Config{
-			PolicyTTL: cfg.Line.PolicyTTL.D(),
-			Timeout:   cfg.Line.OperationTimeout.D(),
-		},
-		Metrics: metrics,
-		Masker:  masker,
-		Logger:  logger,
-	})
-	if err != nil {
-		return err
-	}
+	enforcer := enforce.New(admissionService)
 
 	var authorityPublications *authority.Tracker
 	authDeps := auth.Dependencies{
 		Store:     db.Control(),
 		Admission: admissionService,
-		Enforcer:  lineManager,
-		Observer:  lineManager,
+		Enforcer:  enforcer,
 		Presence:  service,
 		Transport: service,
 		Metrics:   metrics,
@@ -398,12 +379,12 @@ func runServerWithStore(ctx context.Context, cfg config.Config, logger *slog.Log
 
 	pairingService, err := pairing.New(pairing.Dependencies{
 		Store:     db.Control(),
-		Policy:    lineManager,
+		Policy:    enforcer,
 		Transport: service,
 		Presence:  service,
 		Config: pairing.Config{
 			PublicURL:       cfg.PublicURL,
-			MQTTURL:         mqttPublicURL,
+			WSURL:           wsPublicURL,
 			InvitationTTL:   cfg.Pairing.InvitationTTL.D(),
 			ClaimTimeout:    cfg.Pairing.ClaimTimeout.D(),
 			ClaimTTL:        cfg.Pairing.ClaimTTL.D(),
@@ -426,15 +407,6 @@ func runServerWithStore(ctx context.Context, cfg config.Config, logger *slog.Log
 		readiness.Add("workspace_blocks", blockSetReadiness(blockEnforcer.Ready))
 	}
 
-	if cfg.Mode == "external" {
-		// Cloud mode has managed sessions and one explicit broker policy
-		// publisher. A missing publisher must stop startup, not surface as a
-		// runtime reconcile error.
-		lineManager.SetSessionPolicy(authService.ManagedBrokerPolicy)
-		if err := lineManager.ValidateManagedSessions(); err != nil {
-			return fmt.Errorf("external mode: %w", err)
-		}
-	}
 	var externalService *external.Service
 	var revocationClient *revocations.Client
 	if cfg.Mode == "external" {
@@ -445,7 +417,7 @@ func runServerWithStore(ctx context.Context, cfg config.Config, logger *slog.Log
 		externalService, err = external.New(external.Dependencies{
 			Trust:                 trust,
 			Store:                 db,
-			MQTTURL:               cfg.External.MQTTURL,
+			WSURL:                 cfg.External.WSURL,
 			NodeID:                cfg.External.NodeID,
 			Incarnation:           cfg.External.Incarnation,
 			AuthorityPublicKey:    authorityPublicKey(trust),
@@ -542,7 +514,7 @@ func runServerWithStore(ctx context.Context, cfg config.Config, logger *slog.Log
 		Result: requestService.HandleHostResult, Event: eventService.Handle,
 		Query: queryService, SelfStatus: selfStatusService,
 		VerifyReady: verifyReady, Ready: handleReady,
-		RememberKey: authService.RememberHostAuthorizationKey, Connected: lineManager.Reconcile,
+		RememberKey: authService.RememberHostAuthorizationKey, Connected: enforcer.Reconcile,
 	}); err != nil {
 		return err
 	}
@@ -646,6 +618,12 @@ func runServerWithStore(ctx context.Context, cfg config.Config, logger *slog.Log
 			return fmt.Errorf("ws transport: %w", err)
 		}
 		connector.SetServer(wsServer)
+		service.SetTransport(wsServer)
+		wsServer.SetBlocker(service.Blocked)
+		enforcer.SetRegistry(wsServer)
+		if epoch := wsServer.Epoch(); epoch != "" {
+			service.Presence().SetBrokerEpoch(epoch)
+		}
 		wsServer.SetPresenceObserver(func(principal ws.Principal, online bool) {
 			now := time.Now().UTC()
 			if principal.HostID != "" {
@@ -682,11 +660,12 @@ func runServerWithStore(ctx context.Context, cfg config.Config, logger *slog.Log
 		return errors.New("configure transport: ws.listen is required")
 	}
 
+	usageWorker := func(runCtx context.Context) error { return idleWorker(runCtx) }
+	if usageMeter != nil && wsServer != nil {
+		usageWorker = func(runCtx context.Context) error { return runUsageCollection(runCtx, wsServer, usageMeter) }
+	}
 	return runServices(ctx, publicServer, internalServer, publicListener, internalListener,
-		service.Run, requestService.Run, requestService.RunNotices,
-		func(runCtx context.Context) error {
-			return runLine(runCtx, lineManager, cfg, logger)
-		},
+		service.Run, requestService.Run, requestService.RunNotices, usageWorker,
 		func(runCtx context.Context) {
 			var background sync.WaitGroup
 			if syncClient != nil {
@@ -712,9 +691,6 @@ func runServerWithStore(ctx context.Context, cfg config.Config, logger *slog.Log
 			var publisher authority.Publisher
 			if externalService != nil {
 				publisher = externalService
-				background.Go(func() {
-					runManagedPolicies(runCtx, lineManager, cfg.Line.HeartbeatInterval.D(), logger)
-				})
 			}
 			background.Go(func() {
 				runAuthorityWorker(runCtx, authorityIssuer, db, routeService, publisher, authorityPublications, cfg, logger)
@@ -734,7 +710,6 @@ func runServerWithStore(ctx context.Context, cfg config.Config, logger *slog.Log
 			background.Go(func() {
 				ops.cleanup(runCtx, db, cfg.Cleanup.Interval.D(), cfg.Cleanup.PairingTokenRetention.D(), cfg.Storage.FenceRetention.D(), logger, metrics)
 			})
-			background.Go(func() { lineManager.RunPairingPolicy(runCtx) })
 			background.Wait()
 		}, logger, lifecycle)
 }

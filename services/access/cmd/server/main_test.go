@@ -53,7 +53,7 @@ type configValues struct {
 func writeConfig(t *testing.T, values configValues) string {
 	t.Helper()
 	if values.brokerURL == "" {
-		values.brokerURL = "tcp://127.0.0.1:1"
+		values.brokerURL = "ws://127.0.0.1:1/v1/ws"
 	}
 	if values.logLevel == "" {
 		values.logLevel = "error"
@@ -69,20 +69,10 @@ database_path: "%s"
 admin_token: "admin-token-value"
 host_provisioning_token: "host-token-value"
 broker:
-  url: "%s"
-  client_id: "whalerein-access"
+  public_url: "%s"
   username: "access"
   password: "broker-password-value"
-  connect_timeout: 100ms
   publish_timeout: 100ms
-  keep_alive: 5s
-  reconnect_min: 10ms
-  reconnect_max: 50ms
-line:
-  policy_ttl: 10s
-  reconcile_interval: 1s
-  heartbeat_interval: 5s
-  operation_timeout: 1s
 admission:
   max_entries: 1000
   ttl: 1m

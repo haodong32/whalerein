@@ -20,7 +20,7 @@ database_path: "${DB_URL}"
 admin_token: "${ADMIN_TOKEN}"
 host_provisioning_token: "${HOST_TOKEN}"
 broker:
-  url: "tls://mqtt.example.com:8883"
+  public_url: "wss://mqtt.example.com/v1/ws"
   username: "access"
   password: "${BROKER_PASSWORD}"
 internal:
@@ -60,8 +60,8 @@ func TestParseMinimalConfigurationAppliesDefaults(t *testing.T) {
 	if cfg.HTTP.MaxBodyBytes != 24<<20 || cfg.Requests.MaxResultBytes != 16<<20 || cfg.Protocol.Version != MinSupportedProtocolVersion || cfg.Log.Level != "info" {
 		t.Fatalf("defaults not applied: %+v", cfg)
 	}
-	if cfg.Line.PolicyTTL.D() != 30*time.Second || cfg.Line.HeartbeatInterval.D() != 10*time.Second {
-		t.Fatalf("line defaults not applied: %+v", cfg.Line)
+	if cfg.WS.MaxFrame != 1<<20 || cfg.WS.PingInterval.D() != 20*time.Second || cfg.WS.IdleTimeout.D() != 60*time.Second {
+		t.Fatalf("ws defaults not applied: %+v", cfg.WS)
 	}
 	if cfg.Admission.MaxEntries != 10000 || cfg.Admission.TTL.D() != 5*time.Minute || cfg.Admission.MaxBackgroundLoads != 64 {
 		t.Fatalf("admission defaults not applied: %+v", cfg.Admission)
@@ -164,7 +164,6 @@ func TestValidateRejectsInvalidConfigurationValues(t *testing.T) {
 	}{
 		{"rejects identical public and internal listeners", func(c *Config) { c.InternalListen = c.Listen }, "internal_listen must differ"},
 		{"rejects unsupported public URL scheme", func(c *Config) { c.PublicURL = "ftp://x" }, "public_url must be"},
-		{"rejects unsupported broker URL scheme", func(c *Config) { c.Broker.URL = "http://x" }, "broker.url must use"},
 		{"rejects unsupported advertised broker URL scheme", func(c *Config) { c.Broker.PublicURL = "http://x" }, "broker.public_url must use"},
 		{"rejects missing broker password", func(c *Config) { c.Broker.Password = "" }, "broker.password is required"},
 		{"rejects missing internal callback token", func(c *Config) { c.Internal.CallbackToken = "" }, "internal.callback_token is required"},
@@ -175,16 +174,6 @@ func TestValidateRejectsInvalidConfigurationValues(t *testing.T) {
 		{"rejects whole-space trusted proxy", func(c *Config) { c.HTTP.ClientAddress.TrustedProxies = []string{"0.0.0.0/0"} }, "whole address space"},
 		{"rejects invalid reference window", func(c *Config) { c.HTTP.ClientReference.Window = "weekly" }, "client_reference.window"},
 		{"rejects invalid reference key", func(c *Config) { c.HTTP.ClientReference.Key = "not-base64!" }, "client_reference.key"},
-		{"rejects nonpositive line policy TTL", func(c *Config) { c.Line.PolicyTTL = 0 }, "line durations"},
-		{"rejects line policy TTL below broker minimum", func(c *Config) {
-			c.Line.PolicyTTL = Duration(500 * time.Millisecond)
-			c.Line.HeartbeatInterval = Duration(250 * time.Millisecond)
-		}, "line.policy_ttl must be between 1s and 120s"},
-		{"rejects line policy TTL above broker maximum", func(c *Config) {
-			c.Line.PolicyTTL = Duration(121 * time.Second)
-		}, "line.policy_ttl must be between 1s and 120s"},
-		{"rejects nonpositive line reconcile interval", func(c *Config) { c.Line.ReconcileInterval = 0 }, "line durations"},
-		{"rejects heartbeat not shorter than policy TTL", func(c *Config) { c.Line.HeartbeatInterval = c.Line.PolicyTTL }, "heartbeat_interval must be shorter"},
 		{"rejects nonpositive admission entries", func(c *Config) { c.Admission.MaxEntries = 0 }, "admission tunables"},
 		{"rejects nonpositive admission TTL", func(c *Config) { c.Admission.TTL = 0 }, "admission tunables"},
 		{"rejects nonpositive admission load timeout", func(c *Config) { c.Admission.LoadTimeout = 0 }, "admission tunables"},
@@ -208,7 +197,6 @@ func TestValidateRejectsInvalidConfigurationValues(t *testing.T) {
 			c.Storage.FenceRetention = Duration(24 * time.Hour)
 		}, "fence_retention must exceed"},
 		{"rejects unsupported protocol version", func(c *Config) { c.Protocol.Version = 0 }, "protocol.version"},
-		{"rejects nonpositive broker keepalive", func(c *Config) { c.Broker.KeepAlive = 0 }, "broker durations"},
 		{"rejects unsupported log level", func(c *Config) { c.Log.Level = "trace" }, "log.level"},
 		{"rejects missing database URL", func(c *Config) { c.DatabasePath = "" }, "database_path is required"},
 	}
@@ -226,7 +214,6 @@ func TestValidateRejectsInvalidConfigurationValues(t *testing.T) {
 
 func TestRedactedConfigurationOmitsCredentials(t *testing.T) {
 	cfg := validConfig(t)
-	cfg.Broker.URL = "tls://user:url-password@mqtt.example.com:8883"
 	summary := cfg.Redacted()
 	text := summaryString(summary)
 	for _, secret := range []string{cfg.AdminToken, cfg.HostProvisioningToken, cfg.Broker.Password, cfg.Internal.CallbackToken, cfg.DatabasePath, "url-password"} {
@@ -234,7 +221,7 @@ func TestRedactedConfigurationOmitsCredentials(t *testing.T) {
 			t.Fatalf("redacted summary contains secret %q: %s", secret, text)
 		}
 	}
-	if !strings.Contains(text, "tls://mqtt.example.com:8883") {
+	if !strings.Contains(text, "wss://mqtt.example.com/v1/ws") {
 		t.Fatalf("summary missing sanitized broker URL: %s", text)
 	}
 }
@@ -283,22 +270,22 @@ func toString(value any) string {
 	}
 }
 
-func TestResolveMQTTPublicURLDerivesEndpointFromAccessScheme(t *testing.T) {
+func TestResolveWSPublicURLDerivesEndpointFromAccessScheme(t *testing.T) {
 	cases := []struct {
 		name    string
 		cfg     Config
 		want    string
 		derived bool
 	}{
-		{"preserves explicitly configured MQTT public URL", Config{Broker: BrokerConfig{PublicURL: "mqtts://mqtt.example.com:8883/"}}, "mqtts://mqtt.example.com:8883", false},
-		{"derives MQTT TLS URL from HTTPS default port", Config{PublicURL: "https://access.example.com"}, "mqtts://access.example.com:443", true},
-		{"preserves custom HTTPS port in derived MQTT URL", Config{PublicURL: "https://access.example.com:8443"}, "mqtts://access.example.com:8443", true},
-		{"derives plaintext MQTT URL from HTTP endpoint", Config{PublicURL: "http://127.0.0.1:8080"}, "mqtt://127.0.0.1:8080", true},
-		{"returns no MQTT URL for invalid Access URL", Config{PublicURL: ":::"}, "", false},
+		{"preserves explicitly configured WebSocket URL", Config{Broker: BrokerConfig{PublicURL: "wss://ws.example.com/v1/ws/"}}, "wss://ws.example.com/v1/ws", false},
+		{"derives WebSocket TLS URL from HTTPS origin", Config{PublicURL: "https://access.example.com"}, "wss://access.example.com/v1/ws", true},
+		{"preserves custom HTTPS port in derived WebSocket URL", Config{PublicURL: "https://access.example.com:8443"}, "wss://access.example.com:8443/v1/ws", true},
+		{"derives plaintext WebSocket URL from HTTP endpoint", Config{PublicURL: "http://127.0.0.1:8080"}, "ws://127.0.0.1:8080/v1/ws", true},
+		{"returns no WebSocket URL for invalid Access URL", Config{PublicURL: ":::"}, "", false},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			got, derived := tc.cfg.ResolveMQTTPublicURL()
+			got, derived := tc.cfg.ResolveWSPublicURL()
 			if got != tc.want || derived != tc.derived {
 				t.Fatalf("got %q derived=%v, want %q derived=%v", got, derived, tc.want, tc.derived)
 			}
@@ -336,7 +323,7 @@ func TestExternalAccountModeRequiresExplicitTrust(t *testing.T) {
 	}
 	for _, required := range []string{
 		"external.service_identity", "external.issuer", "external.region",
-		"external.mqtt_url", "external.verification_keys",
+		"external.ws_url", "external.verification_keys",
 	} {
 		if !strings.Contains(err.Error(), required) {
 			t.Fatalf("error should name %s: %v", required, err)
@@ -367,7 +354,7 @@ func TestFullyConfiguredExternalModeIsAccepted(t *testing.T) {
 		ServiceIdentity: "https://access.fixture.test",
 		Issuer:          "fixture://issuer/a",
 		Region:          "fixture-a",
-		MQTTURL:         "mqtts://access.fixture.test:8883",
+		WSURL:           "wss://access.fixture.test/v1/ws",
 		ClockSkew:       Duration(30 * time.Second),
 		VerificationKeys: []ExternalVerificationKey{{
 			ID:        "issuer-1",
@@ -389,7 +376,7 @@ func TestExternalVerificationKeysAreValidated(t *testing.T) {
 			ServiceIdentity: "https://access.fixture.test",
 			Issuer:          "fixture://issuer/a",
 			Region:          "fixture-a",
-			MQTTURL:         "mqtts://access.fixture.test:8883",
+			WSURL:           "wss://access.fixture.test/v1/ws",
 			VerificationKeys: []ExternalVerificationKey{{
 				ID:        "issuer-1",
 				PublicKey: base64.RawURLEncoding.EncodeToString(make([]byte, 32)),
@@ -421,27 +408,6 @@ func TestExternalVerificationKeysAreValidated(t *testing.T) {
 	}
 }
 
-const testCACertificate = `-----BEGIN CERTIFICATE-----
-MIIDBjCCAe6gAwIBAgIUNuVz/ksHazcE3LG2v3/FsdRsJJYwDQYJKoZIhvcNAQEL
-BQAwIzEhMB8GA1UEAwwYd2hhbGVyZWluLWNvbmZpZy10ZXN0LWNhMB4XDTI2MTEx
-NTE1NDgxMVoXDTM2MTExMjE1NDgxMVowIzEhMB8GA1UEAwwYd2hhbGVyZWluLWNv
-bmZpZy10ZXN0LWNhMIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEA2aql
-zvh6i9DJ89xl5D5dd32Y2qBUDIxN28PQJrStA/Q2p6KllWiLv9CFocCczTvMALcm
-pmyH3wgUrj7R1WZYngRbrk2HrdCWbegP3hfZ40XvtYWJJYJsLtChowzAT6Apqr1J
-RCL35QcXf4gfrT6hlXNsOsaye/DcBKDiLJ4pj5GNcTInWh01uG936C7L7ZNof9a4
-rv07J8XiqjJ0vndz50DEntkKqMOb/GEfgh84eyRPRco+BdEe8WkROzuc8Qgdkd0P
-PvBgcM55xNuQ0in6IEkFRTWvsQgAH6MHMJH5cMTw7VAdHEhGv4NG9aEb4liB14B7
-6qBmQUrdTRm0G5SmJQIDAQABozIwMDAdBgNVHQ4EFgQUZw/Q5BmpU3cnfGT4HR1Y
-MlEWvVYwDwYDVR0TAQH/BAUwAwEB/zANBgkqhkiG9w0BAQsFAAOCAQEAezv36N3k
-3Ga7cZhgEnAVSrGOuioulAEwr/RpMMfF4LBGVFnBvPSwqSy9Q56nOwwlmgILcVrt
-PS5u+/bD1cwVVTsa3dj2EUXtXLwXRo6UzFlnIuB1nHD2eB+ZlDOHkQvJVWnumbRJ
-tGizMmlfQY+j7yfl0iLObdKE73o7gRj9+A43WXAun/d1z6iGAPSr7/btcvFe7nH/
-/8S7+I0katVWiJZa4GREsoEpo3nDKzVA45WZncR60QvubMagflQIhJOiQY+0fk5L
-On7w3LbLmnozQ2pRdorNJul5ctwa92FCDOmwC1CLAGx2d84vfFyKADqk0jEtfwKO
-Q6JHSiYHnCFnvQ==
------END CERTIFICATE-----
-`
-
 func TestProtocolVersionOutsideTheSupportedRangeFailsConfiguration(t *testing.T) {
 	for _, version := range []uint32{0, 2, 3} {
 		t.Run("rejects protocol version", func(t *testing.T) {
@@ -460,95 +426,6 @@ func TestProtocolVersionOutsideTheSupportedRangeFailsConfiguration(t *testing.T)
 	}
 }
 
-func TestBrokerTLSConfigurationIsValidatedAtStartup(t *testing.T) {
-	validCA := filepath.Join(t.TempDir(), "ca.pem")
-	if err := os.WriteFile(validCA, []byte(testCACertificate), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	invalidCA := filepath.Join(t.TempDir(), "invalid.pem")
-	if err := os.WriteFile(invalidCA, []byte("not a certificate"), 0o600); err != nil {
-		t.Fatal(err)
-	}
-
-	cases := []struct {
-		name   string
-		mutate func(*Config)
-		want   string
-	}{
-		{"accepts a readable CA bundle", func(c *Config) { c.Broker.CAFile = validCA }, ""},
-		{"rejects a missing CA bundle", func(c *Config) { c.Broker.CAFile = filepath.Join(t.TempDir(), "absent.pem") }, "broker.ca_file: cannot be read"},
-		{"rejects a CA bundle with no certificate", func(c *Config) { c.Broker.CAFile = invalidCA }, "contains no PEM certificate"},
-		{"rejects insecure skip verify for a remote broker", func(c *Config) { c.Broker.InsecureSkipVerify = true }, "only allowed for a loopback broker"},
-		{"rejects insecure skip verify with a CA bundle", func(c *Config) {
-			c.Broker.URL = "tls://127.0.0.1:8883"
-			c.Broker.InsecureSkipVerify = true
-			c.Broker.CAFile = validCA
-		}, "has no effect while broker.insecure_skip_verify is true"},
-		{"accepts insecure skip verify for a loopback broker", func(c *Config) {
-			c.Broker.URL = "tls://127.0.0.1:8883"
-			c.Broker.InsecureSkipVerify = true
-		}, ""},
-		{"rejects TLS settings on a plaintext broker", func(c *Config) {
-			c.Broker.URL = "tcp://127.0.0.1:1883"
-			c.Broker.CAFile = validCA
-		}, "require a TLS broker.url"},
-		{"rejects a server name on a plaintext broker", func(c *Config) {
-			c.Broker.URL = "tcp://127.0.0.1:1883"
-			c.Broker.ServerName = "mqtt.internal"
-		}, "require a TLS broker.url"},
-	}
-	for _, tc := range cases {
-		t.Run(tc.name, func(t *testing.T) {
-			cfg := validConfig(t)
-			tc.mutate(&cfg)
-			err := cfg.Validate()
-			if tc.want == "" {
-				if err != nil {
-					t.Fatalf("unexpected error: %v", err)
-				}
-				return
-			}
-			if err == nil || !strings.Contains(err.Error(), tc.want) {
-				t.Fatalf("err = %v, want substring %q", err, tc.want)
-			}
-		})
-	}
-}
-
-func TestPresenceCacheTTLMustOutliveTheReconcileInterval(t *testing.T) {
-	cases := []struct {
-		name      string
-		reconcile time.Duration
-		cache     time.Duration
-		heartbeat time.Duration
-		want      string
-	}{
-		{"accepts the coherent defaults", 10 * time.Second, 45 * time.Second, 5 * time.Second, ""},
-		{"accepts the integration layout", 30 * time.Second, 60 * time.Second, 5 * time.Second, ""},
-		{"rejects a cache TTL below the reconcile interval", 30 * time.Second, 15 * time.Second, 5 * time.Second, "presence.cache_ttl must be at least line.reconcile_interval"},
-		{"accepts a cache TTL equal to the reconcile interval", 30 * time.Second, 30 * time.Second, 5 * time.Second, ""},
-		{"rejects a heartbeat that outlives the cache TTL", 10 * time.Second, 20 * time.Second, 20 * time.Second, "line.heartbeat_interval must be shorter than presence.cache_ttl"},
-	}
-	for _, tc := range cases {
-		t.Run(tc.name, func(t *testing.T) {
-			cfg := validConfig(t)
-			cfg.Line.ReconcileInterval = Duration(tc.reconcile)
-			cfg.Presence.CacheTTL = Duration(tc.cache)
-			cfg.Line.HeartbeatInterval = Duration(tc.heartbeat)
-			err := cfg.Validate()
-			if tc.want == "" {
-				if err != nil {
-					t.Fatalf("unexpected error: %v", err)
-				}
-				return
-			}
-			if err == nil || !strings.Contains(err.Error(), tc.want) {
-				t.Fatalf("err = %v, want substring %q", err, tc.want)
-			}
-		})
-	}
-}
-
 func TestExternalKeyWindowUsesTimestamps(t *testing.T) {
 	base := validConfig(t)
 	base.Mode = "external"
@@ -556,7 +433,7 @@ func TestExternalKeyWindowUsesTimestamps(t *testing.T) {
 		ServiceIdentity: "https://access.fixture.test",
 		Issuer:          "fixture://issuer/a",
 		Region:          "fixture-a",
-		MQTTURL:         "mqtts://access.fixture.test:8883",
+		WSURL:           "wss://access.fixture.test/v1/ws",
 		VerificationKeys: []ExternalVerificationKey{{
 			ID:        "issuer-1",
 			PublicKey: base64.RawURLEncoding.EncodeToString(make([]byte, 32)),
@@ -575,7 +452,7 @@ external:
   service_identity: "https://access.fixture.test"
   issuer: "fixture://issuer/a"
   region: "fixture-a"
-  mqtt_url: "mqtts://access.fixture.test:8883"
+  ws_url: "mqtts://access.fixture.test:8883"
   verification_keys:
     - id: k
       public_key: ` + base64.RawURLEncoding.EncodeToString(make([]byte, 32)) + `
@@ -607,7 +484,7 @@ external:
   service_identity: "https://access.fixture.test"
   issuer: "fixture://issuer/a"
   region: "fixture-a"
-  mqtt_url: "mqtts://access.fixture.test:8883"
+  ws_url: "mqtts://access.fixture.test:8883"
   verification_keys:
     - id: k
       public_key: ` + base64.RawURLEncoding.EncodeToString(make([]byte, 32)) + `
@@ -631,7 +508,7 @@ external:
   service_identity: "https://access.fixture.test"
   issuer: "fixture://issuer/a"
   region: "fixture-a"
-  mqtt_url: "mqtts://access.fixture.test:8883"
+  ws_url: "mqtts://access.fixture.test:8883"
   verification_keys:
     - id: k
       public_key: ` + base64.RawURLEncoding.EncodeToString(make([]byte, 32)) + `

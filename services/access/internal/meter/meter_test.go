@@ -77,25 +77,16 @@ func (f *fakeReporter) ReportInterval() time.Duration {
 	return f.interval
 }
 
-func usageEvent(epoch string, flush uint64, samples ...Sample) []byte {
-	var builder strings.Builder
-	builder.WriteString("whalerein/1\nevent usage\n")
-	fmt.Fprintf(&builder, "epoch %s\nflush %d\n", epoch, flush)
-	for _, sample := range samples {
-		host := sample.HostID
-		if host == "" {
-			host = "-"
+// usageEvent adapts a fixture sample set to the direct in-process ingestion
+// path; the epoch and reference are filled exactly as the transport reports.
+func usageEvent(epoch string, _ uint64, samples ...Sample) []Sample {
+	for index := range samples {
+		samples[index].Epoch = epoch
+		if samples[index].Reference == "" {
+			samples[index].Reference = fmt.Sprintf("%s:%d", epoch, samples[index].ConnID)
 		}
-		device := sample.DeviceID
-		if device == "" {
-			device = "-"
-		}
-		fmt.Fprintf(&builder, "meter %s %s %s %d %s:%d %d %d %d\n",
-			sample.Kind, host, device, sample.ConnID, epoch, sample.ConnID,
-			sample.InBytes, sample.OutBytes, sample.ConnSeq)
 	}
-	fmt.Fprintf(&builder, "count %d\n", len(samples))
-	return []byte(builder.String())
+	return samples
 }
 
 func hostSample(host string, conn uint64, in, out, seq uint64) Sample {
@@ -161,15 +152,15 @@ func TestHandleAttributesHostAndDeviceAndChargesOnlyDeltas(t *testing.T) {
 	}
 }
 
-func TestInvalidAndNonUsageEventsAreCounted(t *testing.T) {
+func TestEmptyBatchesAreCountedAsIgnored(t *testing.T) {
 	m, metrics := testMeter(t, Config{}, &fakeResolver{}, &fakeReporter{})
-	m.handle(context.Background(), []byte("not an event"))
-	m.handle(context.Background(), []byte("whalerein/1\nevent disconnected\n"))
-	if value := metricValue(t, metrics.MeterIngest.WithLabelValues("malformed")); value != 1 {
-		t.Fatalf("malformed = %v", value)
-	}
+	m.handle(context.Background(), nil)
 	if value := metricValue(t, metrics.MeterIngest.WithLabelValues("ignored")); value != 1 {
 		t.Fatalf("ignored = %v", value)
+	}
+	m.handle(context.Background(), []Sample{hostSample("host-1", 1, 1, 1, 1)})
+	if value := metricValue(t, metrics.MeterIngest.WithLabelValues("accepted")); value != 1 {
+		t.Fatalf("accepted = %v", value)
 	}
 }
 
@@ -316,7 +307,7 @@ func TestWindowsAreUTCAlignedMinutes(t *testing.T) {
 func TestIngestOverflowIsCounted(t *testing.T) {
 	m, metrics := testMeter(t, Config{}, &fakeResolver{}, &fakeReporter{})
 	for index := 0; index < defaultIngestBuffer+1; index++ {
-		m.Ingest([]byte("payload"))
+		m.Observe(usageEvent("0123456789abcdef", 1, hostSample("host-1", 1, 0, 0, 1)))
 	}
 	if value := metricValue(t, metrics.MeterIngest.WithLabelValues("overflow")); value != 1 {
 		t.Fatalf("overflow = %v", value)
@@ -339,8 +330,8 @@ func TestRunConsumesAndReportsThenStops(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	done := make(chan error, 1)
 	go func() { done <- m.Run(ctx) }()
-	m.Ingest(usageEvent("0123456789abcdef", 1, hostSample("host-1", 1, 0, 0, 1)))
-	m.Ingest(usageEvent("0123456789abcdef", 2, hostSample("host-1", 1, 10, 20, 2)))
+	m.Observe(usageEvent("0123456789abcdef", 1, hostSample("host-1", 1, 0, 0, 1)))
+	m.Observe(usageEvent("0123456789abcdef", 2, hostSample("host-1", 1, 10, 20, 2)))
 	select {
 	case <-reported:
 	case <-time.After(3 * time.Second):

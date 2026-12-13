@@ -130,16 +130,14 @@ func TestBrokerDisconnectNotificationPublishesHostScopedJsonOnce(t *testing.T) {
 	service, session := offlineService(t, func(context.Context, string) ([]string, error) {
 		return []string{"h1"}, nil
 	})
-	connected := []byte("whalerein/1\nseq 10\nevent connected\nclient whalerein-device-d1\nkind device\ndevice d1\nconn 7\nat 1000\n")
-	disconnected := []byte("whalerein/1\nseq 11\nevent disconnected\nclient whalerein-device-d1\nkind device\ndevice d1\nconn 7\nat 2000\n")
-	service.HandleMessage(Message{Topic: ControlEventFilter, Payload: connected})
+	service.handleNotification(&Notification{SessionID: "d1", Sequence: 10, Event: "connected", ClientID: "whalerein-device-d1", Kind: "device", DeviceID: "d1", ConnID: 7, AtUnixMilli: 1000})
 	session.mu.Lock()
 	if len(session.published) != 0 {
 		t.Fatalf("connected published = %v", session.published)
 	}
 	session.mu.Unlock()
 
-	service.HandleMessage(Message{Topic: ControlEventFilter, Payload: disconnected})
+	service.handleNotification(&Notification{SessionID: "d1", Sequence: 11, Event: "disconnected", ClientID: "whalerein-device-d1", Kind: "device", DeviceID: "d1", ConnID: 7, AtUnixMilli: 2000})
 	session.mu.Lock()
 	if len(session.published) != 1 || session.published[0] != "whalerein/v1/h/h1/presence" {
 		t.Fatalf("published = %v", session.published)
@@ -153,7 +151,7 @@ func TestBrokerDisconnectNotificationPublishesHostScopedJsonOnce(t *testing.T) {
 		t.Fatalf("event = %+v", event)
 	}
 
-	service.HandleMessage(Message{Topic: ControlEventFilter, Payload: []byte("whalerein/1\nseq 12\nevent disconnected\nclient whalerein-device-d1\nkind device\ndevice d1\nconn 7\nat 3000\n")})
+	service.handleNotification(&Notification{SessionID: "d1", Sequence: 12, Event: "disconnected", ClientID: "whalerein-device-d1", Kind: "device", DeviceID: "d1", ConnID: 7, AtUnixMilli: 3000})
 	session.mu.Lock()
 	defer session.mu.Unlock()
 	if len(session.published) != 1 {

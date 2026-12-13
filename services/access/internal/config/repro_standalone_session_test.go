@@ -36,12 +36,12 @@ external:
 	// Positive control: the identical block is valid in the mode that
 	// implements it, so the setting itself is not malformed.
 	external := strings.Replace(minimalYAML, `broker:
-  url:`, `mode: "external"
+  public_url:`, `mode: "external"
 external:
   service_identity: "https://access.fixture.test"
   issuer: "fixture://issuer/a"
   region: "fixture-a"
-  mqtt_url: "mqtts://access.fixture.test:8883"
+  ws_url: "wss://access.fixture.test/v1/ws"
   require_device_session: true
   session_environment: "env-a"
   session_authority_revision: "rev-1"
@@ -49,7 +49,7 @@ external:
     - id: "issuer-1"
       public_key: "`+base64.RawURLEncoding.EncodeToString(make([]byte, 32))+`"
 broker:
-  url:`, 1)
+  public_url:`, 1)
 	cfg, err = Parse([]byte(external), env(validEnv()))
 	if err != nil {
 		t.Fatalf("external mode rejected the same session settings: %v", err)

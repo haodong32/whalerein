@@ -1,0 +1,153 @@
+package enforce
+
+import (
+	"context"
+	"testing"
+
+	"github.com/whalerein/whalerein/services/access/internal/store"
+	"github.com/whalerein/whalerein/services/access/internal/ws"
+)
+
+type fakeAdmission struct {
+	allowed   []string
+	denied    []string
+	deniedDev []string
+}
+
+func (f *fakeAdmission) Allow(_ context.Context, hostID, deviceID string) error {
+	f.allowed = append(f.allowed, hostID+"/"+deviceID)
+	return nil
+}
+func (f *fakeAdmission) Deny(hostID, deviceID string) {
+	f.denied = append(f.denied, hostID+"/"+deviceID)
+}
+func (f *fakeAdmission) DenyDevice(deviceID string) { f.deniedDev = append(f.deniedDev, deviceID) }
+
+type fakeRegistry struct {
+	refs    []ws.Ref
+	kicked  []ws.Ref
+	kickedM int
+}
+
+func (f *fakeRegistry) LiveRefs(func(ws.Principal) bool) []ws.Ref { return f.refs }
+func (f *fakeRegistry) KickRefs(func(ws.Principal) bool, int, string) []ws.Ref {
+	f.kickedM++
+	return f.refs
+}
+func (f *fakeRegistry) KickRef(ref ws.Ref) bool {
+	for _, live := range f.refs {
+		if live.Epoch == ref.Epoch && live.ID == ref.ID {
+			f.kicked = append(f.kicked, live)
+			return true
+		}
+	}
+	return false
+}
+
+func TestApplyPairingAdmitsTheGrant(t *testing.T) {
+	admission := &fakeAdmission{}
+	enforcer := New(admission)
+	if err := enforcer.ApplyPairing(context.Background(), "h1", "d1"); err != nil {
+		t.Fatal(err)
+	}
+	if len(admission.allowed) != 1 || admission.allowed[0] != "h1/d1" {
+		t.Fatalf("allowed = %v", admission.allowed)
+	}
+}
+
+func TestDeviceRevocationKicksAndReportsEveryAppliedConnection(t *testing.T) {
+	admission := &fakeAdmission{}
+	registry := &fakeRegistry{refs: []ws.Ref{
+		{Epoch: "e", ID: 7, ClientID: "session:s1", Kind: ws.KindDevice, DeviceID: "d1"},
+		{Epoch: "e", ID: 8, ClientID: "session:s2", Kind: ws.KindDevice, DeviceID: "d1"},
+	}}
+	enforcer := New(admission)
+	enforcer.SetRegistry(registry)
+	receipt, err := enforcer.RevokeDevice(context.Background(), store.RevocationScope{
+		DeviceID: "d1", DeviceWide: true,
+		Grants: []store.ScopeGrant{{HostID: "h1", DeviceID: "d1"}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(admission.deniedDev) != 1 || admission.deniedDev[0] != "d1" {
+		t.Fatalf("denied devices = %v", admission.deniedDev)
+	}
+	if registry.kickedM != 1 {
+		t.Fatalf("kick calls = %d", registry.kickedM)
+	}
+	if receipt.Absent || len(receipt.Applied) != 2 {
+		t.Fatalf("receipt = %+v", receipt)
+	}
+	if receipt.Applied[0].ClientID != "session:s1" || receipt.Applied[0].Ref.ID != 7 ||
+		receipt.Applied[1].ClientID != "session:s2" || receipt.Applied[1].Ref.ID != 8 {
+		t.Fatalf("applied = %+v", receipt.Applied)
+	}
+}
+
+func TestExactGrantRevocationFencesWithoutClosingAConnection(t *testing.T) {
+	admission := &fakeAdmission{}
+	registry := &fakeRegistry{refs: []ws.Ref{{Epoch: "e", ID: 7, ClientID: "session:s1", DeviceID: "d1"}}}
+	enforcer := New(admission)
+	enforcer.SetRegistry(registry)
+	receipt, err := enforcer.RevokeGrant(context.Background(), store.RevocationScope{
+		HostID: "h1", DeviceID: "d1",
+		Grants: []store.ScopeGrant{{HostID: "h1", DeviceID: "d1"}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(admission.denied) != 1 || admission.denied[0] != "h1/d1" {
+		t.Fatalf("denied = %v", admission.denied)
+	}
+	if registry.kickedM != 0 || len(registry.kicked) != 0 {
+		t.Fatal("an exact-grant revocation must not close the shared connection")
+	}
+	if !receipt.Absent || len(receipt.Applied) != 0 {
+		t.Fatalf("receipt = %+v", receipt)
+	}
+}
+
+func TestHostRevocationReportsAbsentWhenTheFrozenConnectionIsGone(t *testing.T) {
+	admission := &fakeAdmission{}
+	registry := &fakeRegistry{}
+	enforcer := New(admission)
+	enforcer.SetRegistry(registry)
+	receipt, err := enforcer.RevokeHost(context.Background(), store.RevocationScope{
+		HostID: "h1",
+		HostConnection: &store.ScopeConnection{
+			Ref: store.ConnectionRef{Epoch: "old", ID: 3}, ClientID: "host:h1",
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !receipt.Absent || len(receipt.Applied) != 0 {
+		t.Fatalf("receipt = %+v", receipt)
+	}
+}
+
+func TestHostRevocationClosesTheFrozenConnectionInstance(t *testing.T) {
+	admission := &fakeAdmission{}
+	ref := ws.Ref{Epoch: "e", ID: 3, ClientID: "host:h1", Kind: ws.KindHost, HostID: "h1"}
+	registry := &fakeRegistry{refs: []ws.Ref{ref}}
+	enforcer := New(admission)
+	enforcer.SetRegistry(registry)
+	receipt, err := enforcer.RevokeHost(context.Background(), store.RevocationScope{
+		HostID:         "h1",
+		HostConnection: &store.ScopeConnection{Ref: store.ConnectionRef{Epoch: "e", ID: 3}, ClientID: "host:h1"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if receipt.Absent || len(receipt.Applied) != 1 || receipt.Applied[0].Ref.ID != 3 || receipt.Applied[0].ClientID != "host:h1" {
+		t.Fatalf("receipt = %+v", receipt)
+	}
+}
+
+func TestEnforcementWithoutATransportFailsClosed(t *testing.T) {
+	enforcer := New(&fakeAdmission{})
+	if _, err := enforcer.RevokeDevice(context.Background(), store.RevocationScope{DeviceID: "d1"}); err == nil {
+		t.Fatal("enforcement without a transport was accepted")
+	}
+}

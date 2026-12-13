@@ -15,7 +15,7 @@ func validExternalConfig(t *testing.T) Config {
 		ServiceIdentity: "https://access.fixture.test",
 		Issuer:          "fixture://issuer/a",
 		Region:          "fixture-a",
-		MQTTURL:         "mqtts://access.fixture.test:8883",
+		WSURL:           "wss://access.fixture.test/v1/ws",
 		VerificationKeys: []ExternalVerificationKey{{
 			ID:        "issuer-1",
 			PublicKey: base64.RawURLEncoding.EncodeToString(make([]byte, 32)),
@@ -48,7 +48,7 @@ external:
   service_identity: "https://access.fixture.test"
   issuer: "fixture://issuer/a"
   region: "fixture-a"
-  mqtt_url: "mqtts://access.fixture.test:8883"
+  ws_url: "mqtts://access.fixture.test:8883"
   verification_keys:
     - id: k
       public_key: ` + base64.RawURLEncoding.EncodeToString(make([]byte, 32)) + `

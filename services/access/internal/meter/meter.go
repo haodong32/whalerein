@@ -129,7 +129,7 @@ type Meter struct {
 	now   func() time.Time
 	newID func() (string, error)
 
-	ingest chan []byte
+	ingest chan []Sample
 
 	mu         sync.Mutex
 	refs       map[string]*refState
@@ -190,19 +190,20 @@ func New(cfg Config, resolver WorkspaceResolver, reporter Reporter, metrics *dia
 		logger:     logger,
 		now:        func() time.Time { return time.Now().UTC() },
 		newID:      newBatchID,
-		ingest:     make(chan []byte, defaultIngestBuffer),
+		ingest:     make(chan []Sample, defaultIngestBuffer),
 		refs:       map[string]*refState{},
 		windows:    map[windowKey]*window{},
 	}, nil
 }
 
-// Ingest copies one raw control event and hands it to the run loop. It never
-// blocks the broker read loop; a full queue drops the event with a metric.
-func (m *Meter) Ingest(payload []byte) {
-	if m == nil {
+// Observe hands one batch of cumulative connection samples to the run loop. It
+// never blocks the transport; a full queue drops the batch with a metric and
+// the next batch carries the cumulative counters again.
+func (m *Meter) Observe(samples []Sample) {
+	if m == nil || len(samples) == 0 {
 		return
 	}
-	copied := append([]byte(nil), payload...)
+	copied := append([]Sample(nil), samples...)
 	select {
 	case m.ingest <- copied:
 	default:
@@ -228,8 +229,8 @@ func (m *Meter) Run(ctx context.Context) error {
 		select {
 		case <-ctx.Done():
 			return nil
-		case payload := <-m.ingest:
-			m.handle(ctx, payload)
+		case samples := <-m.ingest:
+			m.handle(ctx, samples)
 		case <-pruneTicker.C:
 			m.pruneObjectDownloadCharges(ctx, m.now())
 		case <-ticker.C:
@@ -285,22 +286,16 @@ func (m *Meter) pruneObjectDownloadCharges(ctx context.Context, now time.Time) {
 	}
 }
 
-func (m *Meter) handle(ctx context.Context, payload []byte) {
-	event, err := ParseEvent(payload)
-	if errors.Is(err, ErrNotUsage) {
+func (m *Meter) handle(ctx context.Context, samples []Sample) {
+	if len(samples) == 0 {
 		m.countIngest("ignored")
-		return
-	}
-	if err != nil {
-		m.countIngest("malformed")
-		m.logger.Debug("usage event rejected", "error", err.Error())
 		return
 	}
 	m.countIngest("accepted")
 	now := m.now().UTC()
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	for _, sample := range event.Samples {
+	for _, sample := range samples {
 		m.applyLocked(ctx, sample, now)
 	}
 }

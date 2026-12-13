@@ -63,7 +63,6 @@ type Config struct {
 	HostProvisioningToken string           `yaml:"host_provisioning_token"`
 	Broker                BrokerConfig     `yaml:"broker"`
 	WS                    WSConfig         `yaml:"ws"`
-	Line                  LineConfig       `yaml:"line"`
 	Admission             AdmissionConfig  `yaml:"admission"`
 	Internal              InternalConfig   `yaml:"internal"`
 	HTTP                  HTTPConfig       `yaml:"http"`
@@ -92,7 +91,7 @@ type ExternalConfig struct {
 	ServiceIdentity  string                    `yaml:"service_identity"`
 	Issuer           string                    `yaml:"issuer"`
 	Region           string                    `yaml:"region"`
-	MQTTURL          string                    `yaml:"mqtt_url"`
+	WSURL            string                    `yaml:"ws_url"`
 	ClockSkew        Duration                  `yaml:"clock_skew"`
 	VerificationKeys []ExternalVerificationKey `yaml:"verification_keys"`
 
@@ -200,19 +199,13 @@ func (t Timestamp) Time() time.Time { return time.Time(t) }
 
 // BrokerConfig describes the MQTT 5 broker connection.
 type BrokerConfig struct {
-	URL                string   `yaml:"url"`
-	PublicURL          string   `yaml:"public_url"`
-	ClientID           string   `yaml:"client_id"`
-	Username           string   `yaml:"username"`
-	Password           string   `yaml:"password"`
-	CAFile             string   `yaml:"ca_file"`
-	ServerName         string   `yaml:"server_name"`
-	InsecureSkipVerify bool     `yaml:"insecure_skip_verify"`
-	ConnectTimeout     Duration `yaml:"connect_timeout"`
-	PublishTimeout     Duration `yaml:"publish_timeout"`
-	KeepAlive          Duration `yaml:"keep_alive"`
-	ReconnectMin       Duration `yaml:"reconnect_min"`
-	ReconnectMax       Duration `yaml:"reconnect_max"`
+	// PublicURL is the advertised WebSocket endpoint, e.g.
+	// wss://access.example.com/v1/ws. An empty value derives it from the
+	// public HTTPS origin.
+	PublicURL      string   `yaml:"public_url"`
+	Username       string   `yaml:"username"`
+	Password       string   `yaml:"password"`
+	PublishTimeout Duration `yaml:"publish_timeout"`
 }
 
 // WSConfig is the in-process WebSocket transport. It replaces the external
@@ -228,13 +221,6 @@ type WSConfig struct {
 }
 
 // LineConfig bounds Mosquitto policy reconciliation.
-type LineConfig struct {
-	PolicyTTL         Duration `yaml:"policy_ttl"`
-	ReconcileInterval Duration `yaml:"reconcile_interval"`
-	HeartbeatInterval Duration `yaml:"heartbeat_interval"`
-	OperationTimeout  Duration `yaml:"operation_timeout"`
-}
-
 // AdmissionConfig bounds the local grant cache.
 type AdmissionConfig struct {
 	MaxEntries         int      `yaml:"max_entries"`
@@ -460,27 +446,14 @@ func Default() Config {
 		Listen:         ":8080",
 		InternalListen: "127.0.0.1:8081",
 		Broker: BrokerConfig{
-			ClientID:       "whalerein-access",
 			Username:       "access",
-			ConnectTimeout: Duration(10 * time.Second),
 			PublishTimeout: Duration(5 * time.Second),
-			KeepAlive:      Duration(30 * time.Second),
-			ReconnectMin:   Duration(500 * time.Millisecond),
-			ReconnectMax:   Duration(30 * time.Second),
 		},
 		WS: WSConfig{
 			Listen:       "127.0.0.1:0",
 			MaxFrame:     1 << 20,
 			PingInterval: Duration(20 * time.Second),
 			IdleTimeout:  Duration(60 * time.Second),
-		},
-		Line: LineConfig{
-			PolicyTTL: Duration(30 * time.Second),
-			// Reconcile must stay well inside the presence TTL: a snapshot is
-			// the only repair for a lost disconnect event.
-			ReconcileInterval: Duration(15 * time.Second),
-			HeartbeatInterval: Duration(10 * time.Second),
-			OperationTimeout:  Duration(5 * time.Second),
 		},
 		Admission: AdmissionConfig{
 			MaxEntries:         10000,
@@ -652,7 +625,7 @@ func (c Config) validateExternal() []string {
 		require("external.session_environment", c.External.SessionEnvironment)
 		require("external.session_authority_revision", c.External.SessionAuthorityRevision)
 	}
-	require("external.mqtt_url", c.External.MQTTURL)
+	require("external.ws_url", c.External.WSURL)
 	controlSet := c.External.ControlURL != "" || c.External.NodeID != "" ||
 		c.External.NodeToken != "" || c.External.Incarnation != ""
 	if controlSet {
@@ -805,7 +778,7 @@ func (c Config) Validate() error {
 			c.External.NodeID != "" || c.External.NodeToken != "" || c.External.Incarnation != "" ||
 			c.External.RequireDeviceSession || c.External.SessionEnvironment != "" ||
 			c.External.SessionAuthorityRevision != "" || c.External.ServiceIdentity != "" ||
-			c.External.Region != "" || c.External.MQTTURL != "" || c.External.ClockSkew != 0 ||
+			c.External.Region != "" || c.External.WSURL != "" || c.External.ClockSkew != 0 ||
 			c.External.Sync != Default().External.Sync || c.External.Meter != Default().External.Meter {
 			problems = append(problems, "external settings are only valid in external mode")
 		}
@@ -841,7 +814,6 @@ func (c Config) Validate() error {
 	require("admin_token", c.AdminToken)
 	require("host_provisioning_token", c.HostProvisioningToken)
 	problems = append(problems, c.validateWS()...)
-	require("broker.url", c.Broker.URL)
 	if c.Broker.PublicURL != "" {
 		u, err := url.Parse(c.Broker.PublicURL)
 		switch {
@@ -852,43 +824,9 @@ func (c Config) Validate() error {
 			problems = append(problems, "broker.public_url must not embed credentials (userinfo)")
 		default:
 			switch u.Scheme {
-			case "mqtt", "mqtts", "tcp", "tls", "ssl":
+			case "ws", "wss":
 			default:
-				problems = append(problems, "broker.public_url must use mqtt, mqtts, tcp, tls or ssl")
-			}
-		}
-	}
-	if c.Broker.URL != "" {
-		u, err := url.Parse(c.Broker.URL)
-		if err != nil || u.Host == "" {
-			// url.Parse returns a nil URL for several malformed inputs, so the
-			// absolute-URL check must run before any field access.
-			problems = append(problems, "broker.url must be an absolute URL")
-		} else {
-			switch u.Scheme {
-			case "tcp", "tls", "mqtt", "mqtts", "ssl":
-			default:
-				problems = append(problems, "broker.url must use tcp, tls, mqtt, mqtts or ssl")
-			}
-			switch {
-			case tlsBrokerScheme(u.Scheme):
-				if c.Broker.InsecureSkipVerify {
-					if !loopbackHost(u.Hostname()) {
-						problems = append(problems, "broker.insecure_skip_verify is only allowed for a loopback broker; configure broker.ca_file for a remote TLS broker")
-					}
-					if c.Broker.CAFile != "" {
-						problems = append(problems, "broker.ca_file has no effect while broker.insecure_skip_verify is true")
-					}
-				}
-				if c.Broker.CAFile != "" {
-					if err := validateCAFile(c.Broker.CAFile); err != nil {
-						problems = append(problems, "broker.ca_file: "+err.Error())
-					}
-				}
-			default:
-				if c.Broker.CAFile != "" || c.Broker.ServerName != "" || c.Broker.InsecureSkipVerify {
-					problems = append(problems, "broker.ca_file, broker.server_name and broker.insecure_skip_verify require a TLS broker.url")
-				}
+				problems = append(problems, "broker.public_url must use ws or wss")
 			}
 		}
 	}
@@ -927,16 +865,6 @@ func (c Config) Validate() error {
 			problems = append(problems, "http.client_reference.key: "+err.Error())
 		}
 	}
-	if c.Line.PolicyTTL.D() <= 0 || c.Line.ReconcileInterval.D() <= 0 ||
-		c.Line.HeartbeatInterval.D() <= 0 || c.Line.OperationTimeout.D() <= 0 {
-		problems = append(problems, "line durations must be positive")
-	}
-	if c.Line.PolicyTTL.D() < time.Second || c.Line.PolicyTTL.D() > 120*time.Second {
-		problems = append(problems, "line.policy_ttl must be between 1s and 120s")
-	}
-	if c.Line.HeartbeatInterval.D() >= c.Line.PolicyTTL.D() {
-		problems = append(problems, "line.heartbeat_interval must be shorter than line.policy_ttl")
-	}
 	if c.Admission.MaxEntries <= 0 || c.Admission.TTL.D() <= 0 ||
 		c.Admission.LoadTimeout.D() <= 0 || c.Admission.MaxBackgroundLoads <= 0 {
 		problems = append(problems, "admission tunables must be positive")
@@ -956,13 +884,6 @@ func (c Config) Validate() error {
 	}
 	if c.Presence.CacheTTL <= 0 {
 		problems = append(problems, "presence.cache_ttl must be positive")
-	} else {
-		if c.Presence.CacheTTL.D() < c.Line.ReconcileInterval.D() {
-			problems = append(problems, "presence.cache_ttl must be at least line.reconcile_interval")
-		}
-		if c.Line.HeartbeatInterval.D() >= c.Presence.CacheTTL.D() {
-			problems = append(problems, "line.heartbeat_interval must be shorter than presence.cache_ttl")
-		}
 	}
 	if c.Cleanup.Interval <= 0 || c.Cleanup.PairingTokenRetention <= 0 {
 		problems = append(problems, "cleanup durations must be positive")
@@ -973,10 +894,8 @@ func (c Config) Validate() error {
 			"protocol.version %d is unsupported; supported versions: %d-%d",
 			c.Protocol.Version, MinSupportedProtocolVersion, MaxSupportedProtocolVersion))
 	}
-	switch c.Broker.ConnectTimeout.D() <= 0 || c.Broker.PublishTimeout.D() <= 0 || c.Broker.KeepAlive.D() <= 0 ||
-		c.Broker.ReconnectMin.D() <= 0 || c.Broker.ReconnectMax.D() <= 0 {
-	case true:
-		problems = append(problems, "broker durations must be positive")
+	if c.Broker.PublishTimeout.D() <= 0 {
+		problems = append(problems, "broker.publish_timeout must be positive")
 	}
 	switch c.Log.Level {
 	case "debug", "info", "warn", "error":
@@ -1168,7 +1087,7 @@ func validateCAFile(path string) error {
 // ResolveMQTTPublicURL returns the broker URL advertised in pairing URIs. When
 // broker.public_url is omitted it is derived from public_url and the returned
 // derived flag lets the caller warn about the fallback.
-func (c Config) ResolveMQTTPublicURL() (string, bool) {
+func (c Config) ResolveWSPublicURL() (string, bool) {
 	if strings.TrimSpace(c.Broker.PublicURL) != "" {
 		return strings.TrimRight(c.Broker.PublicURL, "/"), false
 	}
@@ -1176,20 +1095,12 @@ func (c Config) ResolveMQTTPublicURL() (string, bool) {
 	if err != nil || u.Hostname() == "" {
 		return "", false
 	}
-	host := u.Hostname()
-	port := u.Port()
-	scheme := "mqtts"
+	scheme := "wss"
 	if u.Scheme == "http" {
-		scheme = "mqtt"
+		scheme = "ws"
 	}
-	if port == "" {
-		if u.Scheme == "https" {
-			port = "443"
-		} else {
-			port = "1883"
-		}
-	}
-	return scheme + "://" + net.JoinHostPort(host, port), true
+	endpoint := url.URL{Scheme: scheme, Host: u.Host, Path: "/v1/ws"}
+	return endpoint.String(), true
 }
 
 func sanitizeURL(raw string) string {
@@ -1209,10 +1120,9 @@ func (c Config) Redacted() map[string]any {
 		"internal_listen":                     c.InternalListen,
 		"mode":                                c.Mode,
 		"public_url":                          sanitizeURL(c.PublicURL),
-		"broker_url":                          sanitizeURL(c.Broker.URL),
 		"broker_public_url":                   sanitizeURL(c.Broker.PublicURL),
 		"broker_username":                     c.Broker.Username,
-		"line_policy_ttl":                     c.Line.PolicyTTL.D().String(),
+		"ws_listen":                           c.WS.Listen,
 		"admission_entries":                   c.Admission.MaxEntries,
 		"protocol_version":                    c.Protocol.Version,
 		"log_level":                           c.Log.Level,

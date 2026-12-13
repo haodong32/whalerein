@@ -9,7 +9,6 @@ package broker
 import (
 	"context"
 	"errors"
-	"fmt"
 	"log/slog"
 	"sync"
 	"sync/atomic"
@@ -19,6 +18,7 @@ import (
 	"github.com/whalerein/whalerein/services/access/internal/config"
 	"github.com/whalerein/whalerein/services/access/internal/diagnostics"
 	"github.com/whalerein/whalerein/services/access/internal/observation"
+	"github.com/whalerein/whalerein/services/access/internal/ws"
 )
 
 // ErrUnavailable is returned when the Access MQTT session is down.
@@ -80,8 +80,9 @@ type Service struct {
 	transport   config.TransportEffective
 	presence    *Presence
 	connector   Connector
+	wsTransport *ws.Server
+	blocks      blockSet
 	receivers   *ReceiverBudgets
-	control     *Control
 	deviceHosts DeviceHosts
 	metrics     *diagnostics.Metrics
 	masker      *diagnostics.Masker
@@ -159,12 +160,6 @@ func New(deps Dependencies) (*Service, error) {
 			registrar.SetPayloadStager(deps.Stager)
 		}
 	}
-	control, err := NewControl(service.publishControl)
-	if err != nil {
-		return nil, err
-	}
-	service.control = control
-	control.SetNotification(service.handleNotification)
 	deps.Presence.onEpochChange = func() {
 		service.receivers.reset()
 		service.advertisedMu.Lock()
@@ -243,32 +238,6 @@ func (s *Service) handleNotification(notification *Notification) {
 	}
 }
 
-// Control returns the authenticated management client for the broker policy,
-// snapshot and disconnect operations.
-func (s *Service) Control() *Control { return s.control }
-
-// SetControlEventSink forwards every raw control event message to sink before
-// lifecycle parsing. It is used by the usage meter; the same payload still
-// goes through the presence notification path.
-func (s *Service) SetControlEventSink(sink func([]byte)) {
-	if s.control != nil {
-		s.control.SetRawEventSink(sink)
-	}
-}
-
-func (s *Service) publishControl(ctx context.Context, topic string, payload []byte) error {
-	session, ok := s.currentSession()
-	if !ok || session == nil {
-		return ErrUnavailable
-	}
-	publishCtx, cancel := context.WithTimeout(ctx, s.publishTimeout())
-	defer cancel()
-	if err := session.Publish(publishCtx, Message{Topic: topic, Payload: payload, QoS: 1}); err != nil {
-		return fmt.Errorf("publish control: %w", err)
-	}
-	return nil
-}
-
 // Ready reports whether Access has an established, subscribed MQTT session.
 func (s *Service) Ready() bool {
 	s.sessionMu.RLock()
@@ -284,15 +253,9 @@ func (s *Service) Run(ctx context.Context) error {
 	s.runCtx = ctx
 	s.runCtxMu.Unlock()
 
-	reconnectMin := s.cfg.ReconnectMin.D()
-	if reconnectMin <= 0 {
-		reconnectMin = 500 * time.Millisecond
-	}
+	const reconnectMin = 500 * time.Millisecond
+	const maxBackoff = 30 * time.Second
 	backoff := reconnectMin
-	maxBackoff := s.cfg.ReconnectMax.D()
-	if maxBackoff <= 0 {
-		maxBackoff = 30 * time.Second
-	}
 	for {
 		if ctx.Err() != nil {
 			return nil
@@ -302,7 +265,7 @@ func (s *Service) Run(ctx context.Context) error {
 			if ctx.Err() != nil {
 				return nil
 			}
-			s.logger.Warn("mqtt connect failed", "retry_in_ms", backoff.Milliseconds(), "error", err.Error())
+			s.logger.Warn("transport connect failed", "retry_in_ms", backoff.Milliseconds(), "error", err.Error())
 			if !sleepContext(ctx, backoff) {
 				return nil
 			}
@@ -316,7 +279,6 @@ func (s *Service) Run(ctx context.Context) error {
 		err = session.Subscribe(subscribeCtx, []string{
 			ResultFilter, EventFilter, DeviceQueryFilter, DeviceReadyFilter,
 			SelfStatusReplyFilter,
-			ControlReplyFilter, ControlEventFilter,
 		}, 1)
 		cancel()
 		if err != nil {
@@ -324,7 +286,7 @@ func (s *Service) Run(ctx context.Context) error {
 			if ctx.Err() != nil {
 				return nil
 			}
-			s.logger.Warn("mqtt subscribe failed", "error", err.Error())
+			s.logger.Warn("transport subscribe failed", "error", err.Error())
 			if !sleepContext(ctx, backoff) {
 				return nil
 			}
@@ -332,7 +294,7 @@ func (s *Service) Run(ctx context.Context) error {
 		}
 		s.setSession(session, true)
 		backoff = reconnectMin
-		s.logger.Info("mqtt connected")
+		s.logger.Info("transport connected")
 		s.presence.SetAvailable(false)
 		hook := s.inbound().Connected
 		if hook != nil {
@@ -357,7 +319,7 @@ func (s *Service) Run(ctx context.Context) error {
 			if query != nil {
 				query.CancelAll()
 			}
-			s.logger.Warn("mqtt disconnected")
+			s.logger.Warn("transport disconnected")
 			if !sleepContext(ctx, reconnectMin) {
 				return nil
 			}
@@ -399,4 +361,20 @@ func (s *Service) baseContext() context.Context {
 		return s.runCtx
 	}
 	return context.Background()
+}
+
+// SetTransport installs the served WebSocket transport. It is called during
+// startup, before the transport accepts connections.
+func (s *Service) SetTransport(server *ws.Server) {
+	if s != nil {
+		s.wsTransport = server
+	}
+}
+
+// transportServer returns the served transport or nil.
+func (s *Service) transportServer() *ws.Server {
+	if s == nil {
+		return nil
+	}
+	return s.wsTransport
 }

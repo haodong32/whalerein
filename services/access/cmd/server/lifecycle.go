@@ -10,9 +10,9 @@ import (
 	"sync"
 	"time"
 
-	"github.com/whalerein/whalerein/services/access/internal/config"
 	"github.com/whalerein/whalerein/services/access/internal/diagnostics"
-	"github.com/whalerein/whalerein/services/access/internal/line"
+	"github.com/whalerein/whalerein/services/access/internal/meter"
+	"github.com/whalerein/whalerein/services/access/internal/ws"
 )
 
 type serviceLifecycle struct {
@@ -24,7 +24,7 @@ type serviceLifecycle struct {
 
 // runServices owns server and worker shutdown after resources are initialized.
 func runServices(ctx context.Context, publicServer, internalServer *http.Server, publicListener, internalListener net.Listener,
-	runBroker, runForwarder, runNotices, runLineWorker func(context.Context) error, cleanup func(context.Context), logger *slog.Logger, lifecycle serviceLifecycle) error {
+	runBroker, runForwarder, runNotices, runTransport func(context.Context) error, cleanup func(context.Context), logger *slog.Logger, lifecycle serviceLifecycle) error {
 	runCtx, cancel := context.WithCancel(context.WithoutCancel(ctx))
 	defer cancel()
 
@@ -63,8 +63,8 @@ func runServices(ctx context.Context, publicServer, internalServer *http.Server,
 	}()
 	go func() {
 		defer workers.Done()
-		if err := runLineWorker(runCtx); err != nil {
-			logger.Warn("line loop stopped", "error", err.Error())
+		if err := runTransport(runCtx); err != nil {
+			logger.Warn("transport loop stopped", "error", err.Error())
 		}
 	}()
 	workers.Go(func() { cleanup(runCtx) })
@@ -137,43 +137,42 @@ func runExpirySweep(ctx context.Context, interval time.Duration, sweeps ...func(
 	}
 }
 
-// runLine refreshes policy and reconciles grants in one pass. Preserve the
-// shorter configured interval now that both timers do the same work.
-func runLine(ctx context.Context, manager *line.Manager, cfg config.Config, logger *slog.Logger) error {
-	ticker := time.NewTicker(min(cfg.Line.HeartbeatInterval.D(), cfg.Line.ReconcileInterval.D()))
+// usageInterval is how often the transport's cumulative connection counters
+// are handed to the meter. It is short enough to account a connection that
+// closes between ticks and long enough to keep the run loop idle.
+const usageInterval = 5 * time.Second
+
+// runUsageCollection drains cumulative WebSocket byte counters into the usage
+// meter. Counters are per connection reference, so a repeated drain is
+// idempotent and a reconnect starts a new reference.
+func runUsageCollection(ctx context.Context, server *ws.Server, usage *meter.Meter) error {
+	ticker := time.NewTicker(usageInterval)
 	defer ticker.Stop()
-	failures := 0
 	for {
 		select {
 		case <-ctx.Done():
 			return nil
 		case <-ticker.C:
-			if err := manager.Heartbeat(ctx); err != nil {
-				failures++
-				if failures == 1 || failures%20 == 0 {
-					logger.Warn("line policy heartbeat failed", "failures", failures, "error", err.Error())
-				}
-			} else {
-				failures = 0
+			samples := server.DrainUsage()
+			if len(samples) == 0 {
+				continue
 			}
+			batch := make([]meter.Sample, 0, len(samples))
+			for _, sample := range samples {
+				batch = append(batch, meter.Sample{
+					Kind: sample.Kind, HostID: sample.HostID, DeviceID: sample.DeviceID,
+					Epoch: sample.Epoch, InBytes: sample.InBytes, OutBytes: sample.OutBytes,
+					ConnSeq: sample.ConnSeq, Reference: sample.Reference,
+				})
+			}
+			usage.Observe(batch)
 		}
 	}
 }
 
-// runManagedPolicies keeps grant projection off the global heartbeat loop.
-// Waiting for a Host acknowledgement must not prevent that Host from reconnecting.
-func runManagedPolicies(ctx context.Context, manager *line.Manager, interval time.Duration, logger *slog.Logger) {
-	defer manager.WaitManaged()
-	ticker := time.NewTicker(interval)
-	defer ticker.Stop()
-	for {
-		select {
-		case <-ctx.Done():
-			return
-		case <-ticker.C:
-			if err := manager.ReconcileManaged(ctx); err != nil {
-				logger.Warn("managed session policy reconcile failed", "error", err.Error())
-			}
-		}
-	}
+// idleWorker blocks until the process stops, for a deployment with no usage
+// meter to drive.
+func idleWorker(ctx context.Context) error {
+	<-ctx.Done()
+	return nil
 }
