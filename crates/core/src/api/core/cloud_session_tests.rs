@@ -150,7 +150,7 @@ impl CloudFixture {
                     &json!({
                         "region":"fixture-region",
                         "accessOrigin": self.access_origin,
-                        "expiresAt": now_seconds() + 45,
+                        "expiresAt": now_seconds() + 5,
                         "revision": self.revision,
                     }),
                 )
@@ -512,4 +512,138 @@ async fn cloud_session_connect_recovers_original_pairing_after_logout_and_route_
         Some(CoreError::AuthenticationRequired)
     ));
     replacement.close().await;
+}
+
+#[tokio::test]
+async fn cloud_transport_deduplicates_concurrent_renewals_and_revalidates_soft_expiry_in_background(
+) {
+    let permission_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let calls = permission_calls.clone();
+    let (account, cloud_ca) =
+        MockServer::start_tls(Arc::new(move |request| match request.path.as_str() {
+            "/api/v1/client/login" => {
+                let origin = format!("https://{}", request.headers["host"]);
+                MockResponse::json(
+                    200,
+                    &json!({
+                        "userCode": "FIXTURE",
+                        "verificationUri": format!("{origin}/device"),
+                        "expiresAt": now_seconds() + 60,
+                        "intervalSeconds": 1,
+                    }),
+                )
+            }
+            "/api/v1/client/login/poll" | "/api/v1/client/me" => {
+                let origin = format!("https://{}", request.headers["host"]);
+                MockResponse::json(
+                    200,
+                    &json!({
+                        "state": "active",
+                        "sessionId": "sf-session",
+                        "expiresAt": now_seconds() + 3600,
+                        "account": {"id": "acc", "email": "sf@example.test", "issuer": format!("{origin}/oidc"), "subject": "subject"},
+                        "workspace": {"id": "ws", "name": "Workspace"},
+                    }),
+                )
+            }
+            "/api/v1/client/session/permission/challenge" => MockResponse::json(
+                200,
+                &json!({
+                    "challengeId": "sf-challenge",
+                    "nonce": URL_SAFE_NO_PAD.encode([77; 32]),
+                    "expiresAt": now_seconds() + 60,
+                }),
+            ),
+            "/api/v1/client/session/permission" => {
+                let n = calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
+                std::thread::sleep(Duration::from_millis(50));
+                MockResponse::json(
+                    200,
+                    &json!({
+                        "region": "fixture-region",
+                        "accessOrigin": "https://access.fixture.test",
+                        "expiresAt": now_seconds() + 60,
+                        "revision": n,
+                    }),
+                )
+            }
+            _ => MockResponse::empty(404),
+        }))
+        .await;
+
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("cloud.toml");
+    Core::write_config(
+        &path,
+        &ClientConfig::new(ClientService::WhaleReinCloud, "instance"),
+    )
+    .unwrap();
+    let backend = Arc::new(crate::api::MemorySecretStore::new());
+    let mut instance = Instance::open(&path).unwrap();
+    let definition = &mut instance.cloud.as_mut().unwrap().definition;
+    definition.api_origin = Some(account.url().to_string());
+    definition.issuer = Some(account.url().join("oidc").unwrap().to_string());
+    instance.ca_pem = Some(cloud_ca);
+    let instance = Arc::new(instance);
+    let secrets = Arc::new(InstanceSecrets {
+        backend: backend.clone(),
+        instance: instance.clone(),
+    });
+    let core = Core::from_parts(
+        CoreOptions {
+            data_dir: instance.runtime_dir(),
+            secrets: secrets.clone(),
+        },
+        None,
+        Some(instance),
+        Arc::default(),
+        None,
+    );
+    core.login(|_| {}).await.unwrap();
+
+    // 6 concurrent callers with no cached permit must single-flight into 1 server call.
+    let mut tasks = Vec::new();
+    for _ in 0..6 {
+        let c = core.clone();
+        tasks.push(tokio::spawn(async move { c.cloud_transport().await }));
+    }
+    for task in tasks {
+        let region = task.await.unwrap().unwrap().unwrap();
+        assert_eq!(region.permission.as_ref().unwrap().revision, 1);
+    }
+    assert_eq!(
+        permission_calls.load(std::sync::atomic::Ordering::SeqCst),
+        1
+    );
+
+    // Subsequent call hits the fresh cache without touching the server.
+    let cached = core.cloud_transport().await.unwrap().unwrap();
+    assert_eq!(cached.permission.as_ref().unwrap().revision, 1);
+    assert_eq!(
+        permission_calls.load(std::sync::atomic::Ordering::SeqCst),
+        1
+    );
+
+    // Move into the soft-expiry window (renew_after passed, > 5s still remaining):
+    // foreground returns the cached revision immediately and triggers 1 background renewal.
+    let raw = secrets.load("cloud-app-session").unwrap().unwrap();
+    let mut state: Value = serde_json::from_slice(&raw).unwrap();
+    state["active"]["regional"]["permission"]["renewAfter"] = json!(now_seconds() - 1);
+    secrets
+        .save("cloud-app-session", &serde_json::to_vec(&state).unwrap())
+        .unwrap();
+
+    let fast = core.cloud_transport().await.unwrap().unwrap();
+    assert_eq!(fast.permission.as_ref().unwrap().revision, 1);
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    loop {
+        if permission_calls.load(std::sync::atomic::Ordering::SeqCst) == 2 {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "background renewal did not run"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
 }

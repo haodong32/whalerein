@@ -9,6 +9,22 @@ use crate::app_state::error::AppError;
 // Session list
 // ---------------------------------------------------------------------------
 
+/// User-facing status projected by Core for one session list row.
+///
+/// Priority order (highest first):
+/// `NeedsConfirmation > Running > Queued > Unread > Idle`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+#[cfg_attr(feature = "ffi", derive(uniffi::Enum))]
+pub enum SessionStatus {
+    NeedsConfirmation,
+    Running,
+    Queued,
+    Unread,
+    #[default]
+    Idle,
+}
+
 /// One row of the session switcher.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "ffi", derive(uniffi::Record))]
@@ -27,6 +43,8 @@ pub struct SessionRow {
     pub instance_id: String,
     /// Fork is offered only when the Source advertised it for this session.
     pub can_fork: bool,
+    /// Single Core-owned status badge for the session list.
+    pub status: SessionStatus,
 }
 
 impl SessionRow {

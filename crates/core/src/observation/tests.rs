@@ -76,7 +76,9 @@ async fn subscribe(listener: &TcpListener) -> TcpStream {
             }
             Packet::Subscribe(subscription) => {
                 let [high, low] = subscription.pkid.to_be_bytes();
-                stream.write_all(&[0x90, 4, high, low, 0, 0]).await.unwrap();
+                let mut ack = vec![0x90, (3 + subscription.filters.len()) as u8, high, low, 0];
+                ack.resize(ack.len() + subscription.filters.len(), 0);
+                stream.write_all(&ack).await.unwrap();
                 for filter in subscription.filters {
                     subscriptions.push((filter.path, filter.qos));
                 }

@@ -14,7 +14,7 @@ enum ReplyEvent {
 impl ReplyEvent {
     fn from_wire(event: &WireSessionEvent) -> Option<Self> {
         let projected = match event.kind.as_str() {
-            "user/message" if event.data["source"]["kind"].as_str().unwrap_or("user") == "user" => {
+            "user/message" if event.data["source"]["kind"].as_str() == Some("user") => {
                 Self::User(event.data["source"]["rpcId"].as_str().map(str::to_owned))
             }
             "assistant/message" => Self::Assistant {
@@ -145,5 +145,46 @@ mod tests {
                 Some(MessageReplyEvidence::Uncertain)
             );
         }
+    }
+
+    #[test]
+    fn non_human_user_message_without_source_kind_is_not_treated_as_competing_prompt() {
+        let events = [
+            WireSessionEvent {
+                seq: 1,
+                kind: "user/message".into(),
+                created_at_unix_ms: 10,
+                data: json!({"source": {"kind": "user", "rpcId": "cmd-1"}, "content": "hi"}),
+            },
+            WireSessionEvent {
+                seq: 2,
+                kind: "assistant/message".into(),
+                created_at_unix_ms: 20,
+                data: json!({"message": {"id": "a1", "content": [{"type": "text", "text": "answer"}]}}),
+            },
+            // Injected non-human user/message lacking source.kind must be ignored
+            // (matching events::project_one).
+            WireSessionEvent {
+                seq: 3,
+                kind: "user/message".into(),
+                created_at_unix_ms: 25,
+                data: json!({"source": {}, "content": "system context"}),
+            },
+            WireSessionEvent {
+                seq: 4,
+                kind: "turn/end".into(),
+                created_at_unix_ms: 30,
+                data: json!({}),
+            },
+        ];
+        let projected: Vec<ReplyEvent> = events.iter().filter_map(ReplyEvent::from_wire).collect();
+        let evidence = reply_evidence(projected.iter(), "cmd-1");
+        assert!(
+            matches!(
+                evidence,
+                Some(MessageReplyEvidence::Committed { ref message_id, .. }) if message_id == "a1"
+            ),
+            "expected Committed(a1), got {evidence:?}"
+        );
     }
 }

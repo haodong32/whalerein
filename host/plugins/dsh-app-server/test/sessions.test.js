@@ -107,6 +107,8 @@ test('inventories sessions with a change-checked cursor and a bounded page', asy
   const summary = await call('session.list', { limit: 1, summary_only: true })
   assert.deepEqual(summary.items[0].projections.values, { title: 'fixture title' })
   assert.equal(summary.items[0].sessionId, rows[0].sessionId)
+  assert.equal(summary.items[0].running, true)
+  assert.equal(summary.items[0].queued_prompts, 1)
   assert.ok(summary.next_cursor)
 })
 

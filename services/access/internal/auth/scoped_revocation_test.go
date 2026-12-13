@@ -129,6 +129,34 @@ func TestFullDeviceRevocationFencesEveryFrozenHostScope(t *testing.T) {
 	}
 }
 
+func TestFullDeviceRevocationFreezesLiveConnectionsWhenAnotherGrantIsSuperseded(t *testing.T) {
+	service, fs, admission, presence, _, enforcer := newServiceWithFakes(t)
+	ctx := context.Background()
+	fs.devices["d1"] = store.Device{DeviceID: "d1"}
+	fs.grants[grantKey("h1", "d1")] = true
+	fs.grants[grantKey("h2", "d1")] = true
+	// h1's enrollment was superseded (current=2 > grant=1); h2 is current (current=1 == grant=1).
+	fs.enrollments["h1"] = store.ExternalEnrollment{HostID: "h1", Generation: 2}
+	fs.enrollments["h2"] = store.ExternalEnrollment{HostID: "h2", Generation: 1}
+	fs.grantGens[grantKey("h1", "d1")] = store.AdmissionGrant{HostID: "h1", DeviceID: "d1", Active: true, EnrollmentGeneration: 1, GrantGeneration: 5}
+	fs.grantGens[grantKey("h2", "d1")] = store.AdmissionGrant{HostID: "h2", DeviceID: "d1", Active: true, EnrollmentGeneration: 1, GrantGeneration: 6}
+	connection := store.ScopeConnection{Ref: store.ConnectionRef{Epoch: "epoch-a", ID: 9}, ClientID: "whalerein-device-d1"}
+	presence.connections = map[string][]store.ScopeConnection{"d1": {connection}}
+
+	if err := service.RevokeDevice(ctx, "d1"); err != nil {
+		t.Fatal(err)
+	}
+	if len(enforcer.scope.Grants) != 1 || enforcer.scope.Grants[0].HostID != "h2" {
+		t.Fatalf("expected only live host h2 in scope, got %+v", enforcer.scope.Grants)
+	}
+	if len(enforcer.scope.Grants[0].Connections) != 1 || enforcer.scope.Grants[0].Connections[0] != connection {
+		t.Fatalf("live grant h2 must retain frozen connection even when h1 was superseded: %+v", enforcer.scope.Grants[0].Connections)
+	}
+	if admission.denied[grantKey("h1", "d1")] || !admission.denied[grantKey("h2", "d1")] {
+		t.Fatalf("admission fences = %+v", admission.denied)
+	}
+}
+
 func TestManagedHostDisableAfterReAddDoesNotFenceOrCloseTheNewConnection(t *testing.T) {
 	service, fs, admission, presence, _, enforcer := newServiceWithFakes(t)
 	ctx := context.Background()

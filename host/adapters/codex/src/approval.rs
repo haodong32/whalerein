@@ -574,7 +574,7 @@ impl QuestionRegistry {
                 native_guard: batch.native_guard.clone(),
                 version: batch.version,
                 phase: whalerein_hub::question::NativeQuestionPhase::Open,
-                answerable: true,
+                answerable: !batch.recycled,
                 questions: batch
                     .items
                     .iter()
@@ -765,6 +765,12 @@ impl QuestionRegistry {
         let batch_id = &batch.native_id;
         let expired = match state.batches.get(batch_id) {
             Some(BatchState::Open(entry)) => {
+                if entry.recycled {
+                    return Err(ExecutionOutcome::Rejected {
+                        code: RejectCode::StaleTarget,
+                        detail: "question batch id was recycled".into(),
+                    });
+                }
                 if entry.native_guard != batch.native_guard
                     || entry.session != batch.session
                     || entry.version != batch.version
@@ -1441,6 +1447,78 @@ mod tests {
         ));
         registry.retire_all().await;
         assert!(registry.snapshot(None).await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn recycled_question_batch_is_rejected_and_not_answerable() {
+        let registry = QuestionRegistry::default();
+        let session = NativeSessionId("s1".into());
+        let batch_id = "codex:question-batch:s1:t1:i1:99".to_string();
+        let item = batch_entry("codex:question:s1:t1:i1:99:q1", "q1", "yes");
+        registry
+            .insert_batch(
+                batch_id.clone(),
+                JsonId::Number(99),
+                session.clone(),
+                1,
+                1_000,
+                vec![item.clone()],
+            )
+            .await;
+        // Second insert with the same batch_id while open recycles the native id.
+        registry
+            .insert_batch(
+                batch_id.clone(),
+                JsonId::Number(100),
+                session.clone(),
+                1,
+                1_000,
+                vec![item],
+            )
+            .await;
+        let batch = registry
+            .batches_snapshot(&session, "ep", 10)
+            .await
+            .batches
+            .pop()
+            .expect("recycled batch present in snapshot");
+        assert!(
+            !batch.answerable,
+            "recycled question batch must not be advertised as answerable"
+        );
+        let answer_err = registry
+            .answer_batch(
+                &batch,
+                &[whalerein_hub::question::BatchAnswerItem {
+                    id: "q1".into(),
+                    selected: vec!["yes".into()],
+                    custom: None,
+                }],
+                10,
+            )
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(
+                answer_err,
+                ExecutionOutcome::Rejected {
+                    code: RejectCode::StaleTarget,
+                    ..
+                }
+            ),
+            "answer_batch must reject recycled batch as StaleTarget, got {answer_err:?}"
+        );
+        let cancel_err = registry.cancel_batch(&batch, 10).await.unwrap_err();
+        assert!(
+            matches!(
+                cancel_err,
+                ExecutionOutcome::Rejected {
+                    code: RejectCode::StaleTarget,
+                    ..
+                }
+            ),
+            "cancel_batch must reject recycled batch as StaleTarget, got {cancel_err:?}"
+        );
     }
 
     #[tokio::test]

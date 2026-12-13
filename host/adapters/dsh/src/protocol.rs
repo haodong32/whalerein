@@ -141,6 +141,10 @@ pub struct WireSessionSummary {
     pub cwd: Option<String>,
     #[serde(default)]
     pub projections: Option<WireProjectionHints>,
+    #[serde(default)]
+    pub running: bool,
+    #[serde(default, alias = "queuedPrompts")]
+    pub queued_prompts: u32,
 }
 
 #[derive(Clone, Debug, Deserialize)]

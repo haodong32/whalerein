@@ -277,6 +277,7 @@ impl AccessClient {
     /// Open Access with both trust inputs: an explicit custom CA (which
     /// replaces everything) and the platform anchors an app supplies when the
     /// platform store cannot be enumerated by Rust.
+    #[cfg(test)]
     pub fn with_trust(
         base: Url,
         token: Option<String>,
@@ -284,14 +285,6 @@ impl AccessClient {
         platform_roots: Option<&[u8]>,
         diagnostics: Arc<Diagnostics>,
     ) -> Result<Self, AccessError> {
-        if !matches!(base.scheme(), "https" | "http")
-            || base.host_str().is_none()
-            || !base.username().is_empty()
-            || base.password().is_some()
-            || base.fragment().is_some()
-        {
-            return Err(AccessError::protocol("invalid Access URL"));
-        }
         // One trust decision for both transports: platform verification by
         // default, or exactly the supplied CA bundle.
         let tls = super::tls::client_config(ca_pem, platform_roots, &[])?;
@@ -308,6 +301,26 @@ impl AccessClient {
             .use_preconfigured_tls((*provider_tls).clone())
             .build()
             .map_err(|_| AccessError::transport("provider HTTP client initialization failed"))?;
+        Self::with_clients(base, token, http, provider_http, diagnostics)
+    }
+
+    /// Open Access reusing prebuilt HTTP clients so callers share TCP/TLS
+    /// connection pools across requests.
+    pub(crate) fn with_clients(
+        base: Url,
+        token: Option<String>,
+        http: Client,
+        provider_http: Client,
+        diagnostics: Arc<Diagnostics>,
+    ) -> Result<Self, AccessError> {
+        if !matches!(base.scheme(), "https" | "http")
+            || base.host_str().is_none()
+            || !base.username().is_empty()
+            || base.password().is_some()
+            || base.fragment().is_some()
+        {
+            return Err(AccessError::protocol("invalid Access URL"));
+        }
         let transport = TransportBudget::default();
         Ok(Self {
             http,

@@ -2631,3 +2631,47 @@ async fn forget_device_cancels_in_flight_attachment_downloads() {
         crate::app_state::snapshot::TransferState::Cancelled
     );
 }
+
+#[tokio::test]
+async fn send_message_still_settles_after_pause_of_same_session() {
+    let backend = Arc::new(BarrierBackend::new());
+    let controller = Arc::new(AppController::new(backend.clone()));
+    let session = SessionRef::new("host", "session-1");
+
+    controller
+        .dispatch(AppAction::OpenConversation {
+            session: session.clone(),
+        })
+        .await
+        .expect("open");
+
+    let send_controller = Arc::clone(&controller);
+    let send_task = tokio::spawn(async move {
+        send_controller
+            .dispatch(AppAction::SendMessage {
+                text: "in flight".into(),
+                delivery: AppDeliveryChoice::Send,
+            })
+            .await
+    });
+    backend.send_entered.notified().await;
+
+    // Backgrounding/pausing the same open session bumps the watch generation
+    // while keeping the session open and its optimistic bubble visible.
+    controller
+        .dispatch(AppAction::PauseConversation)
+        .await
+        .expect("pause");
+
+    // Releasing the send RPC must still settle the optimistic bubble to Committed.
+    backend.send_release.notify_one();
+    send_task.await.expect("join send").expect("send ok");
+
+    let conv = all(&controller).conversation;
+    let item = conv
+        .timeline
+        .iter()
+        .find(|item| item.item_id == "msg-session-1")
+        .expect("in-flight send must settle to committed message even after PauseConversation");
+    assert_eq!(item.state, ItemState::Committed);
+}

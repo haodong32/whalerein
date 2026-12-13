@@ -221,6 +221,8 @@ mod tests {
                 evidence: "test".into(),
             },
             verified_target: proved,
+            running: false,
+            queued_prompts: 0,
         }
     }
 

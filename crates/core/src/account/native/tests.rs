@@ -392,6 +392,28 @@ async fn account_regional_permission_proves_device_key_and_keeps_one_token() {
         .unwrap();
 
     let first = client.regional_session(&device).await.unwrap();
+    // Fresh cached permit (45s TTL -> renew_after = now + 30s) must hit cache
+    // without issuing a second challenge/permission round-trip.
+    let cached = client.regional_session(&device).await.unwrap();
+    assert_eq!(first.id, cached.id);
+    assert!(first.token == cached.token);
+    assert_eq!(digests.lock().unwrap().len(), 1);
+
+    // Advance past renew_after and verify renewal reuses the same regional token.
+    let mut state = load_state(&secrets).unwrap();
+    let permit = state
+        .active
+        .as_mut()
+        .unwrap()
+        .regional
+        .as_mut()
+        .unwrap()
+        .permission
+        .as_mut()
+        .unwrap();
+    permit.renew_after = unix_now().saturating_sub(1);
+    client.save(&state).unwrap();
+
     let renewed = client.regional_session(&device).await.unwrap();
     assert_eq!(first.id, renewed.id);
     assert!(first.token == renewed.token);
@@ -408,6 +430,31 @@ async fn account_regional_permission_proves_device_key_and_keeps_one_token() {
             .unwrap()
             .is_none()
     );
+}
+
+#[test]
+fn regional_permission_renew_after_scales_with_server_ttl() {
+    let now = 1_700_000_000;
+    // 60s server TTL -> 20s lead -> fresh for 40s (never permanently stale).
+    let permit_60 = RegionalPermission {
+        region: "r".into(),
+        revision: 1,
+        access_origin: Url::parse("https://access.fixture.test").unwrap(),
+        expires_at: now + 60,
+        renew_after: compute_renew_after(now, now + 60),
+    };
+    assert_eq!(permit_60.renew_after, now + 40);
+    assert!(permit_60.is_fresh(now, now + 3600));
+    assert!(permit_60.is_fresh(now + 39, now + 3600));
+    assert!(!permit_60.is_fresh(now + 40, now + 3600));
+    assert!(permit_60.is_usable(now + 40, now + 3600));
+    assert!(permit_60.is_usable(now + 54, now + 3600));
+    assert!(!permit_60.is_usable(now + 55, now + 3600));
+
+    // 15m (900s) server TTL -> clamped to 60s lead -> fresh for 14m.
+    assert_eq!(compute_renew_after(now, now + 900), now + 840);
+    // Short 20s TTL -> clamped to 10s lead -> fresh for 10s.
+    assert_eq!(compute_renew_after(now, now + 20), now + 10);
 }
 
 #[tokio::test]
@@ -451,7 +498,8 @@ async fn account_regional_permission_uses_cache_during_outage_and_rejects_stale_
             region: "current-region".into(),
             revision: 10,
             access_origin: Url::parse("https://access.fixture.test").unwrap(),
-            expires_at: unix_now() + 30,
+            expires_at: unix_now() + 8,
+            renew_after: unix_now().saturating_sub(1),
         }),
     };
     active.regional = Some(regional.clone());

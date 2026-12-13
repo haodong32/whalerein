@@ -176,7 +176,34 @@ impl ShellStore {
         } else {
             AuthState::SignedOut
         };
-        id.hosts = status.hosts.iter().map(host_row).collect::<Vec<HostRow>>();
+        let previous_names: HashMap<String, String> = id
+            .hosts
+            .iter()
+            .filter(|host| {
+                !host.display_name.trim().is_empty() && host.display_name != host.host_id
+            })
+            .map(|host| (host.host_id.clone(), host.display_name.clone()))
+            .collect();
+        let prev_directory = id.cloud.snapshot().directory;
+        let directory_names: HashMap<&str, &str> = status
+            .cloud
+            .directory
+            .iter()
+            .chain(prev_directory.iter())
+            .filter(|entry| !entry.display_name.trim().is_empty())
+            .map(|entry| (entry.host_id.as_str(), entry.display_name.as_str()))
+            .collect();
+        id.hosts = status
+            .hosts
+            .iter()
+            .map(|host| {
+                let fallback = previous_names
+                    .get(&host.host_id)
+                    .map(String::as_str)
+                    .or_else(|| directory_names.get(host.host_id.as_str()).copied());
+                host_row(host, fallback)
+            })
+            .collect::<Vec<HostRow>>();
         id.connections = status
             .connections
             .into_iter()
@@ -340,10 +367,17 @@ fn retained_operation(operation: &RetainedOperation) -> AppRetainedOperation {
     }
 }
 
-fn host_row(host: &HostInfo) -> HostRow {
+fn host_row(host: &HostInfo, fallback_name: Option<&str>) -> HostRow {
+    let display_name = if !host.display_name.trim().is_empty() {
+        host.display_name.clone()
+    } else if let Some(name) = fallback_name.filter(|name| !name.trim().is_empty()) {
+        name.to_owned()
+    } else {
+        host.host_id.clone()
+    };
     HostRow {
         host_id: host.host_id.clone(),
-        display_name: host.display_name.clone(),
+        display_name,
         online: host.online,
         protocol_version: host.protocol_version,
         agent_count: host.agent_count,
@@ -706,5 +740,44 @@ mod tests {
         let snapshot = store.snapshot();
         assert!(!snapshot.loading);
         assert_eq!(snapshot.error.expect("error").code.as_str(), "host_offline");
+    }
+
+    #[test]
+    fn empty_host_display_name_preserves_known_name_or_falls_back_to_host_id() {
+        let mut store = ShellStore::default();
+        store.apply(ShellStatus {
+            paired: true,
+            hosts: vec![
+                HostInfo {
+                    host_id: "h1".into(),
+                    display_name: "Studio Mac".into(),
+                    online: true,
+                    ..HostInfo::default()
+                },
+                HostInfo {
+                    host_id: "h2".into(),
+                    display_name: String::new(),
+                    online: false,
+                    ..HostInfo::default()
+                },
+            ],
+            ..ShellStatus::default()
+        });
+        let first = store.snapshot();
+        assert_eq!(first.hosts[0].display_name, "Studio Mac");
+        assert_eq!(first.hosts[1].display_name, "h2");
+
+        // Reconnect status with an empty display_name must preserve "Studio Mac".
+        store.apply(ShellStatus {
+            paired: true,
+            hosts: vec![HostInfo {
+                host_id: "h1".into(),
+                display_name: String::new(),
+                online: false,
+                ..HostInfo::default()
+            }],
+            ..ShellStatus::default()
+        });
+        assert_eq!(store.snapshot().hosts[0].display_name, "Studio Mac");
     }
 }

@@ -334,6 +334,8 @@ message SessionSummary {
   bool archived = 11;
   // Opaque public instance id that owns this session.
   string instance_id = 15;
+  // True when an active approval or question requires user confirmation.
+  bool needs_confirmation = 16;
 }
 
 message SessionList {

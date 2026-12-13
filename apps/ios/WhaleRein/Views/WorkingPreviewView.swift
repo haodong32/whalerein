@@ -10,7 +10,7 @@ struct WorkingPreviewView: View {
 
     private var live: LiveReplyState { bridge.live }
     private var isActivelyStreaming: Bool {
-        bridge.isConversationRunning && !live.incomplete
+        bridge.isConversationRunning
     }
     private var runningTool: ToolView? {
         live.tools.last { $0.state == .running || $0.state == .preparing }

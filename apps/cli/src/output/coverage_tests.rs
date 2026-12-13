@@ -696,6 +696,7 @@ fn session_summary(
         queued_prompts: 0,
         archived,
         instance_id: instance.into(),
+        needs_confirmation: false,
     }
 }
 

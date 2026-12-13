@@ -30,7 +30,6 @@ func (s *Service) RevokeDevice(ctx context.Context, deviceID string) error {
 		return fmt.Errorf("revoke device: %w", mapStoreError(err))
 	}
 	scope := store.RevocationScope{DeviceID: deviceID, DeviceWide: true}
-	current := true
 	for _, grant := range grants {
 		if !grant.Active {
 			continue
@@ -42,7 +41,6 @@ func (s *Service) RevokeDevice(ctx context.Context, deviceID string) error {
 		if enrollmentGeneration > grant.EnrollmentGeneration {
 			// This grant belongs to a superseded enrollment. It is not part of
 			// the live device scope and must not be fenced or closed.
-			current = false
 			continue
 		}
 		scope.Grants = append(scope.Grants, store.ScopeGrant{
@@ -103,7 +101,7 @@ func (s *Service) RevokeDevice(ctx context.Context, deviceID string) error {
 		s.admission.Deny(hostID, deviceID)
 	}
 	sort.Slice(scope.Grants, func(i, j int) bool { return scope.Grants[i].HostID < scope.Grants[j].HostID })
-	if current {
+	if len(scope.Grants) > 0 {
 		scope = s.freezeGrantConnections(scope, deviceID)
 	}
 	if _, err := s.enforcer.RevokeDevice(ctx, scope); err != nil {

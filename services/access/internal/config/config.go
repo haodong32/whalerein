@@ -451,11 +451,11 @@ func Default() Config {
 			ReconnectMax:   Duration(30 * time.Second),
 		},
 		Line: LineConfig{
-			PolicyTTL: Duration(10 * time.Second),
+			PolicyTTL: Duration(30 * time.Second),
 			// Reconcile must stay well inside the presence TTL: a snapshot is
 			// the only repair for a lost disconnect event.
-			ReconcileInterval: Duration(10 * time.Second),
-			HeartbeatInterval: Duration(5 * time.Second),
+			ReconcileInterval: Duration(15 * time.Second),
+			HeartbeatInterval: Duration(10 * time.Second),
 			OperationTimeout:  Duration(5 * time.Second),
 		},
 		Admission: AdmissionConfig{

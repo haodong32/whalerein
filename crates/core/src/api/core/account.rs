@@ -38,13 +38,117 @@ impl Core {
         }
     }
 
+    pub(super) fn http_clients(
+        &self,
+    ) -> CoreResult<(reqwest::Client, reqwest::Client, reqwest::Client)> {
+        let ca = self.ca_pem();
+        let roots = self.platform_roots();
+        {
+            let guard = self.http_pool.lock().expect("http pool lock");
+            if let Some(pool) = guard.as_ref() {
+                if pool.ca_pem == ca && pool.platform_roots == roots {
+                    return Ok((
+                        pool.account.clone(),
+                        pool.access.clone(),
+                        pool.provider.clone(),
+                    ));
+                }
+            }
+        }
+        let tls = crate::access::tls::client_config(ca.as_deref(), roots.as_deref(), &[])
+            .map_err(CoreError::from)?;
+        let provider_tls =
+            crate::access::tls::provider_client_config(ca.as_deref(), roots.as_deref())
+                .map_err(CoreError::from)?;
+        let account = reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .timeout(Duration::from_secs(15))
+            .use_preconfigured_tls((*tls).clone())
+            .build()
+            .map_err(|_| CoreError::Unavailable("HTTP client initialization failed".into()))?;
+        let access = reqwest::Client::builder()
+            .timeout(crate::access::http::DEFAULT_TIMEOUT)
+            .user_agent(concat!("whalerein-core/", env!("CARGO_PKG_VERSION")))
+            .use_preconfigured_tls((*tls).clone())
+            .build()
+            .map_err(|_| CoreError::Unavailable("HTTP client initialization failed".into()))?;
+        let provider = reqwest::Client::builder()
+            .timeout(crate::access::http::DEFAULT_TIMEOUT)
+            .user_agent(concat!("whalerein-core/", env!("CARGO_PKG_VERSION")))
+            .use_preconfigured_tls((*provider_tls).clone())
+            .build()
+            .map_err(|_| {
+                CoreError::Unavailable("provider HTTP client initialization failed".into())
+            })?;
+        let pool = HttpClientPool {
+            ca_pem: ca,
+            platform_roots: roots,
+            account: account.clone(),
+            access: access.clone(),
+            provider: provider.clone(),
+        };
+        *self.http_pool.lock().expect("http pool lock") = Some(pool);
+        Ok((account, access, provider))
+    }
+
     pub(crate) async fn cloud_transport(
         &self,
     ) -> CoreResult<Option<crate::account::native::RegionalSession>> {
-        if self.cloud_session_id()?.is_none() {
+        let Some(instance) = self
+            .instance
+            .as_ref()
+            .filter(|instance| instance.cloud.is_some())
+        else {
             return Ok(None);
-        }
+        };
         let identity = self.device_identity()?;
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        let local = crate::account::native::AccountClient::local_session_and_regional(
+            instance,
+            &self.options.secrets,
+            &identity.device_id,
+        )?
+        .ok_or(CoreError::AuthenticationRequired)?;
+        if let Some(region) = local.regional {
+            if region.id == local.id {
+                if let Some(permit) = region.permission.as_ref() {
+                    if permit.is_fresh(now, local.expires) {
+                        self.runtime.bind_cloud_session(&region.id);
+                        return Ok(Some(region));
+                    }
+                    if permit.is_usable(now, local.expires) {
+                        self.spawn_background_regional_renewal(identity);
+                        self.runtime.bind_cloud_session(&region.id);
+                        return Ok(Some(region));
+                    }
+                }
+            }
+        }
+        let _renewal = self.regional_renewal_lock.lock().await;
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        if let Some(local) = crate::account::native::AccountClient::local_session_and_regional(
+            instance,
+            &self.options.secrets,
+            &identity.device_id,
+        )? {
+            if let Some(region) = local.regional {
+                if region.id == local.id
+                    && region
+                        .permission
+                        .as_ref()
+                        .is_some_and(|permit| permit.is_fresh(now, local.expires))
+                {
+                    self.runtime.bind_cloud_session(&region.id);
+                    return Ok(Some(region));
+                }
+            }
+        }
         let region = self
             .account_client(false)
             .await?
@@ -57,18 +161,49 @@ impl Core {
         Ok(Some(region))
     }
 
+    fn spawn_background_regional_renewal(
+        &self,
+        identity: Arc<crate::security::device::DeviceIdentity>,
+    ) {
+        if self
+            .regional_renewal_in_flight
+            .compare_exchange(
+                false,
+                true,
+                std::sync::atomic::Ordering::AcqRel,
+                std::sync::atomic::Ordering::Acquire,
+            )
+            .is_err()
+        {
+            return;
+        }
+        let core = self.clone();
+        tokio::spawn(async move {
+            struct Reset(Arc<AtomicBool>);
+            impl Drop for Reset {
+                fn drop(&mut self) {
+                    self.0.store(false, std::sync::atomic::Ordering::Release);
+                }
+            }
+            let _reset = Reset(core.regional_renewal_in_flight.clone());
+            let _guard = core.regional_renewal_lock.lock().await;
+            if let Ok(client) = core.account_client(false).await {
+                let _ = client.regional_session(&identity).await;
+            }
+        });
+    }
+
     pub(super) fn regional_access(
         &self,
         base: Url,
         mut region: crate::account::native::RegionalSession,
     ) -> CoreResult<AccessClient> {
-        let ca = self.ca_pem();
-        let roots = self.platform_roots();
-        Ok(AccessClient::with_trust(
+        let (_, access_http, provider_http) = self.http_clients()?;
+        Ok(AccessClient::with_clients(
             base,
             Some(std::mem::take(&mut region.token)),
-            ca.as_deref(),
-            roots.as_deref(),
+            access_http,
+            provider_http,
             self.diagnostics.clone(),
         )?
         .with_transport_budget(self.transport_budget())
@@ -124,13 +259,12 @@ impl Core {
         }
         let token = load_device_token(&self.options.secrets, &config.device_id)?
             .ok_or(CoreError::NotPaired)?;
-        let ca = self.ca_pem();
-        let roots = self.platform_roots();
-        AccessClient::with_trust(
+        let (_, access_http, provider_http) = self.http_clients()?;
+        AccessClient::with_clients(
             base,
             Some(token),
-            ca.as_deref(),
-            roots.as_deref(),
+            access_http,
+            provider_http,
             self.diagnostics.clone(),
         )
         .map(|access| access.with_transport_budget(self.transport_budget()))

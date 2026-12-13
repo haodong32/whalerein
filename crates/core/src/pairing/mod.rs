@@ -518,9 +518,17 @@ impl PairingInitiator {
         }
 
         let session = self.session.take().ok_or(PairingError::InvalidState)?;
-        let authenticated = session.receive(&response.noise_message)?;
-        let reply = PairingHelloReply::decode_payload(authenticated.payload())
-            .ok_or(PairingError::Handshake)?;
+        let authenticated = match session.receive(&response.noise_message) {
+            Ok(authenticated) => authenticated,
+            Err(error) => {
+                self.state = PairingState::Failed;
+                return Err(error.into());
+            }
+        };
+        let Some(reply) = PairingHelloReply::decode_payload(authenticated.payload()) else {
+            self.state = PairingState::Failed;
+            return Err(PairingError::Handshake);
+        };
         if reply.protocol_version != PROTOCOL_VERSION {
             self.state = PairingState::Failed;
             return Err(PairingError::ProtocolIncompatible);
@@ -618,6 +626,9 @@ impl PairingInitiator {
             return Err(PairingError::ResponseMismatch);
         }
         if response.device_id != self.device_id {
+            return Err(PairingError::ResponseMismatch);
+        }
+        if response.phase != PairingPhase::Finish as i32 {
             return Err(PairingError::ResponseMismatch);
         }
         // WIRE treats 0/absent as an old peer that must upgrade, not as a
@@ -1227,5 +1238,41 @@ mod tests {
         ];
         expected.sort_unstable();
         assert_eq!(actual, expected);
+    }
+
+    #[test]
+    fn accept_hello_transitions_to_failed_on_handshake_error_and_complete_checks_phase() {
+        let uri = uri();
+        let identity = StaticIdentity::generate();
+        let (mut client, _request) =
+            PairingInitiator::start(&uri, "device-1", &identity, default_capabilities()).unwrap();
+        let bad_hello = PairingClaimResponse {
+            claim_id: client.claim_id().to_owned(),
+            host_id: uri.host_id.clone(),
+            phase: PairingPhase::Hello as i32,
+            noise_message: vec![0xDE, 0xAD, 0xBE, 0xEF],
+            ..Default::default()
+        };
+        assert!(matches!(
+            client.accept_hello(&bad_hello),
+            Err(PairingError::Handshake)
+        ));
+        assert_eq!(
+            client.state(),
+            PairingState::Failed,
+            "accept_hello must transition to Failed on Noise handshake failure"
+        );
+
+        // Separately, complete() must reject a response whose phase is not Finish.
+        let (mut client2, mut host, finish_req) = flow_until_finish(&uri);
+        let mut wrong_phase = host.finish_response(&finish_req);
+        wrong_phase.phase = PairingPhase::Hello as i32;
+        assert!(
+            matches!(
+                client2.complete(&wrong_phase),
+                Err(PairingError::ResponseMismatch)
+            ),
+            "complete() must reject non-Finish phase"
+        );
     }
 }

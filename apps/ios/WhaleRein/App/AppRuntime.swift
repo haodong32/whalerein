@@ -3,6 +3,7 @@
 // All cross-platform business state lives in Core's `app_state` via AppStateBridge.
 
 import Foundation
+import Network
 import Observation
 import os
 import WhaleReinMobile
@@ -63,9 +64,11 @@ final class AppRuntime {
     var launchInterval: OSSignpostIntervalState?
     let fileManager: FileManager
     var didBootstrap = false
-    var isBootstrapping = false
+    var bootstrappingGeneration: UInt64?
     var didFinishLaunchRestore = false
     var scenePhase: AppScenePhase = .active
+    @ObservationIgnored var pathMonitor: NWPathMonitor?
+    @ObservationIgnored var lastNetworkPathSignature: String?
 
     #if DEBUG
     var scenarioTransitionFailed = false
@@ -147,6 +150,10 @@ final class AppRuntime {
             guard let self, self.activationGeneration == generation else { return }
             self.cloudDidSignOut()
         }
+    }
+
+    deinit {
+        pathMonitor?.cancel()
     }
 
     static func bootstrap(
@@ -254,7 +261,7 @@ final class AppRuntime {
                 )
             }
         )
-        return AppRuntime(
+        let runtime = AppRuntime(
             environment: env,
             options: options,
             bridge: bridge,
@@ -262,6 +269,8 @@ final class AppRuntime {
             appLog: log,
             fileManager: fileManager
         )
+        runtime.startNetworkPathMonitor()
+        return runtime
     }
 
     var serviceSelectionContext: ServiceSelectionContext {

@@ -375,6 +375,8 @@ enum L10nKey: String, CaseIterable, Sendable {
     case sessionsAgentOnline = "sessions.agent.online"
     case sessionsAgentOffline = "sessions.agent.offline"
     case sessionsQueued = "sessions.queued"
+    case sessionsNeedsConfirmation = "sessions.needsConfirmation"
+    case sessionsUnread = "sessions.unread"
     case sessionsHideArchived = "sessions.hideArchived"
     case sessionsCreateNoFolders = "sessions.create.noFolders"
     case sessionsCreateCustomPath = "sessions.create.customPath"
@@ -682,6 +684,8 @@ enum L10n {
     static let sessionsAgentOnline = L10nKey.sessionsAgentOnline
     static let sessionsAgentOffline = L10nKey.sessionsAgentOffline
     static let sessionsQueued = L10nKey.sessionsQueued
+    static let sessionsNeedsConfirmation = L10nKey.sessionsNeedsConfirmation
+    static let sessionsUnread = L10nKey.sessionsUnread
     static let sessionsHideArchived = L10nKey.sessionsHideArchived
     static let sessionsDetailsTitle = L10nKey.sessionsDetailsTitle
     static let sessionsForkAction = L10nKey.sessionsForkAction

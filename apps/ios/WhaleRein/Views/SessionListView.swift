@@ -51,6 +51,11 @@ struct SessionListView: View {
         .overlay { emptyOrLoadingOverlay }
         .searchable(text: $searchText, prompt: Text(L10n.sessionsSearch.key))
         .refreshable { await onRefresh() }
+        .onAppear {
+            if bridge.sessionList?.status == .ready {
+                Task { await onRefresh() }
+            }
+        }
         .task(id: bridge.selectedHostId) { await loadMetadata() }
         .task(id: searchText) {
             guard searchText != (bridge.sessionList?.query ?? "") else { return }

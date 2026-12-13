@@ -69,6 +69,6 @@ pub use snapshot::{
     ModelSelectionView, MutationStatus, PairingSnapshot, PreviewBlock, PreviewKind,
     QuestionAnswerInput, QueueItemAction, QueueItemView, QueueView, RecoverySignal,
     SessionCreateRequest, SessionListSnapshot, SessionManagementSnapshot, SessionRef, SessionRow,
-    ShellSnapshot, StoreScope, StoreSnapshot, TimelineBlock, TimelineItem, ToolRunState, ToolView,
-    TransferDirection, TransferState, WatchView, WorkspaceGroupView,
+    SessionStatus, ShellSnapshot, StoreScope, StoreSnapshot, TimelineBlock, TimelineItem,
+    ToolRunState, ToolView, TransferDirection, TransferState, WatchView, WorkspaceGroupView,
 };

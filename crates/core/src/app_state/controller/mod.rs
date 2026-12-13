@@ -221,15 +221,16 @@ impl Shared {
             event.session.host_id.clone(),
             event.session.session_id.clone(),
         );
-        let is_committed_message = matches!(
-            event.payload,
+        let committed_message_at = match &event.payload {
             crate::api::SessionEventPayload::Conversation(
-                crate::conversation::ViewUpdate::Message { .. }
-            )
-        );
-        let ((deltas, should_refresh_queue), snapshots) = self.mutate(|state| {
+                crate::conversation::ViewUpdate::Message { message, .. },
+            ) => Some(message.authored_at_unix_ms),
+            _ => None,
+        };
+        let is_committed_message = committed_message_at.is_some();
+        let ((deltas, should_refresh_queue, seen_to_persist), snapshots) = self.mutate(|state| {
             if !state.conversation.is_current(generation, &session) {
-                return (Vec::new(), false);
+                return (Vec::new(), false, None);
             }
             let was_running = state.conversation.running();
             let had_queued_items = state
@@ -238,7 +239,27 @@ impl Shared {
                 .queue
                 .is_some_and(|queue| !queue.items.is_empty());
             let deltas = state.conversation.apply_event(&event);
-            let now_running = state.conversation.running();
+            let conv = state.conversation.snapshot();
+            let now_running = conv.running;
+            let needs_confirmation = !conv.approvals.is_empty()
+                || conv.questions.batches.iter().any(|batch| batch.answerable);
+            let queued_prompts = conv
+                .queue
+                .as_ref()
+                .map_or(0, |queue| queue.items.len() as u32);
+            state.session_list.sync_live_status(
+                &session.host_id,
+                &session.session_id,
+                needs_confirmation,
+                now_running,
+                queued_prompts,
+            );
+            let seen_to_persist = committed_message_at.filter(|&ts| ts > 0);
+            if let Some(seen_at) = seen_to_persist {
+                state
+                    .session_list
+                    .mark_seen(&session.host_id, &session.session_id, seen_at);
+            }
             let can_read_queue = state
                 .conversation
                 .capabilities()
@@ -246,9 +267,18 @@ impl Shared {
             let refresh_queue = can_read_queue
                 && ((now_running && !was_running)
                     || (had_queued_items && (!now_running || is_committed_message)));
-            (deltas, refresh_queue)
+            (deltas, refresh_queue, seen_to_persist)
         });
         self.publish(snapshots, deltas);
+        if let Some(seen_at) = seen_to_persist {
+            if let Ok(handle) = tokio::runtime::Handle::try_current() {
+                let shared = Arc::clone(self);
+                let key = session.key();
+                handle.spawn(async move {
+                    let _ = shared.backend.mark_session_seen(&key, seen_at).await;
+                });
+            }
+        }
         if should_refresh_queue {
             if let Ok(handle) = tokio::runtime::Handle::try_current() {
                 let shared = Arc::clone(self);

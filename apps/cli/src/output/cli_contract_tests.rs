@@ -522,6 +522,7 @@ fn archived_sessions_hide_by_default_and_render_on_request() {
         instance_id: String::new(),
         queued_prompts: 0,
         archived,
+        needs_confirmation: false,
     };
     let mut list = SessionList {
         sessions: vec![session("live-1", false), session("archived-1", true)],

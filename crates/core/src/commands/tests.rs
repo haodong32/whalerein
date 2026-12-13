@@ -61,6 +61,46 @@ fn state_with(
 }
 
 #[test]
+fn foreground_notices_accepts_distinct_status_transitions_within_same_millisecond() {
+    let request = HostRequest {
+        request_id: "req-1".into(),
+        host_id: "h-1".into(),
+        device_id: "d-1".into(),
+        command_id: "cmd-1".into(),
+        ..Default::default()
+    };
+    let (_tx, signals) = tokio::sync::mpsc::channel(4);
+    let mut notices = ForegroundNotices {
+        signals,
+        _guard: crate::connection::test_notice_guard(),
+        receiver_ready: true,
+        last_seen: None,
+    };
+    let accepted = RequestStateNotice {
+        request_id: "req-1".into(),
+        host_id: "h-1".into(),
+        device_id: "d-1".into(),
+        command_id: "cmd-1".into(),
+        status: OnlineStatus::HostAccepted as i32,
+        updated_at_unix_ms: 1_000,
+        ..Default::default()
+    };
+    let succeeded = RequestStateNotice {
+        status: OnlineStatus::Succeeded as i32,
+        ..accepted.clone()
+    };
+    assert!(notices.accept(&accepted, &request));
+    assert!(
+        !notices.accept(&accepted, &request),
+        "exact duplicate notice must still be suppressed"
+    );
+    assert!(
+        notices.accept(&succeeded, &request),
+        "distinct status transition in the same millisecond must be accepted"
+    );
+}
+
+#[test]
 fn encrypted_send_envelope_fits_its_actual_wire_budget_at_the_boundary() {
     use crate::access::transport::MESSAGE_BYTES;
     use whalerein_proto::{request_payload::Payload, DeliveryMode, SendMessage};

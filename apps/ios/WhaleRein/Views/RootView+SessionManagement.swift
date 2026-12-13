@@ -23,26 +23,13 @@ extension RootView {
             archived: false,
             queuedPrompts: UInt32(app.bridge?.conversation?.queue?.items.count ?? 0),
             instanceId: "",
-            canFork: app.bridge?.conversation?.composer.canFork ?? false
+            canFork: app.bridge?.conversation?.composer.canFork ?? false,
+            status: .idle
         )
     }
 
     func summary(for row: SessionRow) -> SessionSummary {
-        SessionRow(
-            hostId: row.hostId,
-            sessionId: row.sessionId,
-            title: row.title,
-            cwd: row.cwd,
-            createdAtUnixMs: row.createdAtUnixMs,
-            updatedAtUnixMs: row.updatedAtUnixMs,
-            running: row.running,
-            agentAvailable: row.agentAvailable,
-            blank: row.blank,
-            archived: row.archived,
-            queuedPrompts: row.queuedPrompts,
-            instanceId: row.instanceId,
-            canFork: row.canFork
-        )
+        row
     }
 
     var createTargetHostId: String? {

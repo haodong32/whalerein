@@ -21,6 +21,7 @@ fn session_identity_helpers_are_stable() {
             queued_prompts: 0,
             instance_id: String::new(),
             can_fork: false,
+            status: SessionStatus::Idle,
         }
         .scoped_id(),
         "host/session"

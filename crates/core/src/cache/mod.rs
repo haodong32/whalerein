@@ -449,6 +449,7 @@ impl Cache {
                  complete INTEGER NOT NULL,
                  source TEXT NOT NULL,
                  updated_at_unix_ms INTEGER NOT NULL,
+                 seen_updated_at_unix_ms INTEGER NOT NULL DEFAULT 0,
                  PRIMARY KEY(host_id,session_id)
              );
              CREATE TABLE IF NOT EXISTS commands (
@@ -499,6 +500,18 @@ impl Cache {
                     "ALTER TABLE commands ADD COLUMN {column} TEXT NOT NULL DEFAULT '';"
                 ))?;
             }
+        }
+        let session_columns: Vec<String> = conn
+            .prepare("PRAGMA table_info(sessions)")?
+            .query_map([], |row| row.get(1))?
+            .collect::<Result<_, _>>()?;
+        if !session_columns
+            .iter()
+            .any(|name| name == "seen_updated_at_unix_ms")
+        {
+            conn.execute_batch(
+                "ALTER TABLE sessions ADD COLUMN seen_updated_at_unix_ms INTEGER NOT NULL DEFAULT 0;",
+            )?;
         }
         conn.execute(
             "INSERT INTO meta(key, value) VALUES('schema_version', ?1)
@@ -577,8 +590,18 @@ impl Cache {
         let sealed = self.sealed_sessions(host_id, sessions)?;
         let mut conn = self.conn.lock().expect("cache mutex");
         let tx = conn.transaction()?;
-        for (id, body) in sealed {
-            tx.execute("INSERT INTO sessions VALUES(?1,?2,?3,?4,?5,?6) ON CONFLICT(host_id,session_id) DO UPDATE SET summary=excluded.summary,complete=excluded.complete,source=excluded.source,updated_at_unix_ms=excluded.updated_at_unix_ms",params![host_id,id,body,complete as i64,source,crate::util::now_unix_ms()])?;
+        let now = crate::util::now_unix_ms();
+        for (id, body, session_updated_at) in sealed {
+            tx.execute(
+                "INSERT INTO sessions(host_id, session_id, summary, complete, source, updated_at_unix_ms, seen_updated_at_unix_ms)
+                 VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7)
+                 ON CONFLICT(host_id,session_id) DO UPDATE SET
+                   summary=excluded.summary,
+                   complete=excluded.complete,
+                   source=excluded.source,
+                   updated_at_unix_ms=excluded.updated_at_unix_ms",
+                params![host_id, id, body, complete as i64, source, now, session_updated_at],
+            )?;
         }
         tx.commit()?;
         Ok(())
@@ -612,6 +635,7 @@ impl Cache {
         let sealed = self.sealed_sessions(host_id, sessions)?;
         let mut conn = self.conn.lock().expect("cache mutex");
         let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let previous_seen = read_seen_marks(&tx, host_id)?;
         match agent_id {
             None => {
                 tx.execute("DELETE FROM sessions WHERE host_id=?1", params![host_id])?;
@@ -627,28 +651,58 @@ impl Cache {
                 }
             }
         }
-        for (id, body) in sealed {
+        let now = crate::util::now_unix_ms();
+        for (id, body, session_updated_at) in sealed {
+            let seen_at = previous_seen
+                .get(&id)
+                .copied()
+                .filter(|seen| *seen > 0)
+                .unwrap_or(session_updated_at);
             tx.execute(
-                "INSERT OR REPLACE INTO sessions VALUES(?1,?2,?3,?4,?5,?6)",
-                params![
-                    host_id,
-                    id,
-                    body,
-                    complete as i64,
-                    source,
-                    crate::util::now_unix_ms()
-                ],
+                "INSERT OR REPLACE INTO sessions(host_id, session_id, summary, complete, source, updated_at_unix_ms, seen_updated_at_unix_ms)
+                 VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+                params![host_id, id, body, complete as i64, source, now, seen_at],
             )?;
         }
         tx.commit()?;
         Ok(())
     }
 
+    /// Advance the locally seen watermark for one session so earlier activity
+    /// is no longer reported as unread.
+    pub fn mark_session_seen(
+        &self,
+        host_id: &str,
+        session_id: &str,
+        seen_at_unix_ms: i64,
+    ) -> Result<(), CacheError> {
+        if seen_at_unix_ms <= 0 {
+            return Ok(());
+        }
+        let conn = self.conn.lock().expect("cache mutex");
+        conn.execute(
+            "UPDATE sessions
+                SET seen_updated_at_unix_ms = MAX(seen_updated_at_unix_ms, ?3)
+              WHERE host_id = ?1 AND session_id = ?2",
+            params![host_id, session_id, seen_at_unix_ms],
+        )?;
+        Ok(())
+    }
+
+    /// Return persisted `seen_updated_at_unix_ms` watermarks for one Host.
+    pub fn session_seen_marks(
+        &self,
+        host_id: &str,
+    ) -> Result<std::collections::HashMap<String, i64>, CacheError> {
+        let conn = self.conn.lock().expect("cache mutex");
+        read_seen_marks(&conn, host_id)
+    }
+
     fn sealed_sessions(
         &self,
         host_id: &str,
         sessions: &[SessionSummary],
-    ) -> Result<Vec<(String, Vec<u8>)>, CacheError> {
+    ) -> Result<Vec<(String, Vec<u8>, i64)>, CacheError> {
         sessions
             .iter()
             .map(|session| {
@@ -660,6 +714,7 @@ impl Cache {
                 Ok((
                     session.session_id.clone(),
                     self.seal(&session_aad(&key), &bytes)?,
+                    session.updated_at_unix_ms,
                 ))
             })
             .collect()
@@ -1252,6 +1307,24 @@ impl Cache {
     }
 }
 
+fn read_seen_marks(
+    conn: &rusqlite::Connection,
+    host_id: &str,
+) -> Result<std::collections::HashMap<String, i64>, CacheError> {
+    let mut statement = conn.prepare(
+        "SELECT session_id, seen_updated_at_unix_ms FROM sessions WHERE host_id = ?1 AND seen_updated_at_unix_ms > 0",
+    )?;
+    let rows = statement.query_map(params![host_id], |row| {
+        Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?))
+    })?;
+    let mut marks = std::collections::HashMap::new();
+    for row in rows {
+        let (session_id, seen_at) = row?;
+        marks.insert(session_id, seen_at);
+    }
+    Ok(marks)
+}
+
 fn session_aad(key: &SessionKey) -> Vec<u8> {
     serde_json::to_vec(&["session", key.host_id.as_str(), key.session_id.as_str()])
         .expect("string tuple")
@@ -1706,5 +1779,48 @@ mod storage_error_tests {
         );
         assert!(!dir.path().join("cache.sqlite3.quarantine-shm").exists());
         assert!(!dir.path().join("cache.sqlite3.quarantine-journal").exists());
+    }
+
+    #[test]
+    fn seen_marks_baseline_on_first_insert_survive_replace_and_advance_monotonically() {
+        let cache = Cache::open_in_memory([7; 32]).unwrap();
+        let mut s1 = SessionSummary::from(whalerein_proto::SessionSummary {
+            session_id: "s-1".into(),
+            title: "one".into(),
+            updated_at_unix_ms: 1_000,
+            ..Default::default()
+        });
+        let s2 = SessionSummary::from(whalerein_proto::SessionSummary {
+            session_id: "s-2".into(),
+            title: "two".into(),
+            updated_at_unix_ms: 2_000,
+            ..Default::default()
+        });
+
+        // Cold-start replace baselines seen_updated_at_unix_ms to updated_at_unix_ms.
+        cache
+            .replace_sessions("host-1", &[s1.clone(), s2.clone()], "remote", true)
+            .unwrap();
+        let marks = cache.session_seen_marks("host-1").unwrap();
+        assert_eq!(marks.get("s-1"), Some(&1_000));
+        assert_eq!(marks.get("s-2"), Some(&2_000));
+
+        // Later remote refresh with newer updated_at_unix_ms preserves previous seen mark.
+        s1.updated_at_unix_ms = 1_500;
+        cache
+            .replace_sessions("host-1", &[s1.clone(), s2.clone()], "remote", true)
+            .unwrap();
+        let marks = cache.session_seen_marks("host-1").unwrap();
+        assert_eq!(marks.get("s-1"), Some(&1_000));
+        assert_eq!(marks.get("s-2"), Some(&2_000));
+
+        // mark_session_seen advances monotonically and ignores regressions or <= 0.
+        cache.mark_session_seen("host-1", "s-1", 1_500).unwrap();
+        cache.mark_session_seen("host-1", "s-1", 1_200).unwrap();
+        cache.mark_session_seen("host-1", "s-1", 0).unwrap();
+        assert_eq!(
+            cache.session_seen_marks("host-1").unwrap().get("s-1"),
+            Some(&1_500)
+        );
     }
 }

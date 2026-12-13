@@ -52,6 +52,7 @@ fn preserves_session_summary_fields_through_proto_conversion() {
         source_capabilities: None,
         queued_prompts: 2,
         archived: true,
+        needs_confirmation: true,
     };
     let proto: whalerein_proto::SessionSummary = summary.clone().into();
     assert_eq!(SessionSummary::from(proto), summary);

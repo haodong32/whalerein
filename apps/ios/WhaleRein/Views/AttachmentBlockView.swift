@@ -83,6 +83,7 @@ struct AttachmentBlockView: View {
                     mediaType: mediaType,
                     isMarkdown: extensionName == "md" || extensionName == "markdown"
                 )
+                .privacyShieldFromEnvironment()
             }
         }
         .accessibilityElement(children: .contain)

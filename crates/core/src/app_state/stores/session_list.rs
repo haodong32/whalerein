@@ -1,10 +1,12 @@
 //! Session list store: Host-scoped inventory, filtering and workspace grouping.
 
+use std::collections::HashMap;
+
 use crate::api::SessionList;
 
 use crate::app_state::error::AppError;
 use crate::app_state::policy::{project_session_list, suggested_create_cwd};
-use crate::app_state::snapshot::{LoadStatus, SessionListSnapshot, SessionRow};
+use crate::app_state::snapshot::{LoadStatus, SessionListSnapshot, SessionRow, SessionStatus};
 use crate::app_state::stores::op_fence::{OpFence, OpToken};
 
 #[derive(Default)]
@@ -15,6 +17,7 @@ pub(crate) struct SessionListStore {
     status: LoadStatus,
     error: Option<AppError>,
     rows: Vec<SessionRow>,
+    seen_at: HashMap<String, i64>,
     query: String,
     shows_archived: bool,
     showing_cached: bool,
@@ -54,6 +57,7 @@ impl SessionListStore {
         let token = self.load.begin();
         if self.host_id != host_id {
             self.rows.clear();
+            self.seen_at.clear();
             self.error = None;
             self.showing_cached = false;
             self.complete = false;
@@ -65,23 +69,106 @@ impl SessionListStore {
         token
     }
 
-    pub(crate) fn apply(&mut self, token: OpToken, host_id: &str, list: &SessionList) {
+    pub(crate) fn apply(
+        &mut self,
+        token: OpToken,
+        host_id: &str,
+        list: &SessionList,
+        persisted_seen: &HashMap<String, i64>,
+    ) {
         if !self.load.accepts(token) {
             return;
         }
         if self.host_id != host_id {
             self.host_id = host_id.to_owned();
+            self.seen_at.clear();
+        }
+        for (session_id, &seen_at) in persisted_seen {
+            if seen_at > 0 {
+                let entry = self.seen_at.entry(session_id.clone()).or_insert(0);
+                *entry = (*entry).max(seen_at);
+            }
         }
         self.rows = list
             .sessions
             .iter()
-            .map(|summary| SessionRow::from_summary(host_id, summary))
+            .map(|summary| {
+                // First time this store sees a session without a persisted
+                // watermark, baseline it to `updated_at_unix_ms` so cold start
+                // does not flood historical sessions as unread.
+                let seen_at = *self
+                    .seen_at
+                    .entry(summary.session_id.clone())
+                    .or_insert(summary.updated_at_unix_ms);
+                SessionRow::from_summary(host_id, summary, seen_at)
+            })
             .collect();
         self.showing_cached = matches!(list.source.as_str(), "cache" | "mixed");
         self.complete = list.complete;
         self.error = None;
         self.status = LoadStatus::Ready;
         self.bump();
+    }
+
+    /// Advance the seen watermark for one session on the active Host and clear
+    /// `Unread` immediately when the watermark catches up.
+    pub(crate) fn mark_seen(&mut self, host_id: &str, session_id: &str, seen_at_unix_ms: i64) {
+        if self.host_id != host_id || seen_at_unix_ms <= 0 {
+            return;
+        }
+        let entry = self.seen_at.entry(session_id.to_owned()).or_insert(0);
+        if seen_at_unix_ms <= *entry {
+            return;
+        }
+        *entry = seen_at_unix_ms;
+        if let Some(row) = self
+            .rows
+            .iter_mut()
+            .find(|row| row.host_id == host_id && row.session_id == session_id)
+        {
+            if row.status == SessionStatus::Unread && seen_at_unix_ms >= row.updated_at_unix_ms {
+                row.status = SessionStatus::Idle;
+                self.bump();
+            }
+        }
+    }
+
+    /// Synchronize one open session's live status into the cached list row so
+    /// the list never contradicts the active conversation view.
+    pub(crate) fn sync_live_status(
+        &mut self,
+        host_id: &str,
+        session_id: &str,
+        needs_confirmation: bool,
+        running: bool,
+        queued_prompts: u32,
+    ) {
+        if self.host_id != host_id {
+            return;
+        }
+        let seen_at = self.seen_at.get(session_id).copied().unwrap_or(0);
+        if let Some(row) = self
+            .rows
+            .iter_mut()
+            .find(|row| row.host_id == host_id && row.session_id == session_id)
+        {
+            let next_status = crate::app_state::policy::session_status(
+                needs_confirmation,
+                running,
+                queued_prompts,
+                row.updated_at_unix_ms,
+                seen_at,
+            );
+            if row.running != running
+                || row.queued_prompts != queued_prompts
+                || row.status != next_status
+            {
+                row.running = running;
+                row.queued_prompts = queued_prompts;
+                row.status = next_status;
+                self.bump();
+            }
+        }
     }
 
     pub(crate) fn fail(&mut self, token: OpToken, error: AppError) {
@@ -112,6 +199,7 @@ impl SessionListStore {
 mod tests {
     use super::*;
     use crate::api::{SessionList, SessionSummary};
+    use crate::app_state::snapshot::SessionStatus;
 
     fn summary(id: &str, cwd: &str, updated: i64, archived: bool) -> SessionSummary {
         SessionSummary {
@@ -130,6 +218,7 @@ mod tests {
             queued_prompts: 0,
             archived,
             instance_id: "agent".into(),
+            needs_confirmation: false,
         }
     }
 
@@ -156,11 +245,13 @@ mod tests {
                 ],
                 "remote",
             ),
+            &HashMap::new(),
         );
         let snapshot = store.snapshot();
         assert_eq!(snapshot.status, LoadStatus::Ready);
         assert_eq!(snapshot.rows.len(), 2);
         assert_eq!(snapshot.rows[0].session_id, "b");
+        assert_eq!(snapshot.rows[0].status, SessionStatus::Idle);
         assert_eq!(snapshot.groups.len(), 2);
         assert!(!snapshot.showing_cached);
     }
@@ -173,6 +264,7 @@ mod tests {
             gen,
             "host",
             &list(vec![summary("a", "/w", 1, false)], "cache"),
+            &HashMap::new(),
         );
         assert!(store.snapshot().showing_cached);
         let fail_gen = store.begin_load("host");
@@ -191,6 +283,7 @@ mod tests {
             gen_a,
             "host-a",
             &list(vec![summary("a", "/w", 1, false)], "remote"),
+            &HashMap::new(),
         );
         let gen_b = store.begin_load("host-b");
         let snapshot = store.snapshot();
@@ -203,6 +296,7 @@ mod tests {
             gen_a,
             "host-a",
             &list(vec![summary("stale", "/w", 2, false)], "remote"),
+            &HashMap::new(),
         );
         store.fail(gen_a, AppError::from_code("host_offline"));
         assert_eq!(store.snapshot().host_id, "host-b");
@@ -213,6 +307,7 @@ mod tests {
             gen_b,
             "host-b",
             &list(vec![summary("b", "/w", 3, false)], "remote"),
+            &HashMap::new(),
         );
         assert_eq!(store.snapshot().host_id, "host-b");
         assert_eq!(store.snapshot().rows.len(), 1);
@@ -227,6 +322,7 @@ mod tests {
             gen,
             "host",
             &list(vec![summary("a", "/w", 1, true)], "remote"),
+            &HashMap::new(),
         );
         let revision = store.revision();
         store.set_query("a");
@@ -240,5 +336,63 @@ mod tests {
         assert_eq!(snapshot.archived_count, 1);
         assert_eq!(snapshot.query, "a");
         assert!(snapshot.shows_archived);
+    }
+
+    #[test]
+    fn status_priority_and_mark_seen_transition_unread_to_idle() {
+        let mut store = SessionListStore::default();
+        let mut confirm = summary("confirm", "/w", 500, false);
+        confirm.needs_confirmation = true;
+        confirm.running = true;
+        confirm.queued_prompts = 2;
+
+        let mut running = summary("running", "/w", 400, false);
+        running.running = true;
+        running.queued_prompts = 1;
+
+        let mut queued = summary("queued", "/w", 300, false);
+        queued.queued_prompts = 1;
+
+        let unread = summary("unread", "/w", 200, false);
+        let idle = summary("idle", "/w", 100, false);
+
+        let mut persisted_seen = HashMap::new();
+        persisted_seen.insert("unread".into(), 150);
+        persisted_seen.insert("idle".into(), 100);
+
+        let gen = store.begin_load("host");
+        store.apply(
+            gen,
+            "host",
+            &list(vec![confirm, running, queued, unread, idle], "remote"),
+            &persisted_seen,
+        );
+        let statuses: HashMap<String, SessionStatus> = store
+            .snapshot()
+            .rows
+            .into_iter()
+            .map(|row| (row.session_id, row.status))
+            .collect();
+        assert_eq!(statuses["confirm"], SessionStatus::NeedsConfirmation);
+        assert_eq!(statuses["running"], SessionStatus::Running);
+        assert_eq!(statuses["queued"], SessionStatus::Queued);
+        assert_eq!(statuses["unread"], SessionStatus::Unread);
+        assert_eq!(statuses["idle"], SessionStatus::Idle);
+
+        // Opening the unread session advances its seen watermark and clears Unread.
+        let rev_before = store.revision();
+        store.mark_seen("host", "unread", 200);
+        assert_eq!(store.revision(), rev_before + 1);
+        let unread_row = store
+            .snapshot()
+            .rows
+            .into_iter()
+            .find(|row| row.session_id == "unread")
+            .unwrap();
+        assert_eq!(unread_row.status, SessionStatus::Idle);
+
+        // Re-marking with the same or older timestamp is a no-op.
+        store.mark_seen("host", "unread", 200);
+        assert_eq!(store.revision(), rev_before + 1);
     }
 }

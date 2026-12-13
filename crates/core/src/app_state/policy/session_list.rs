@@ -1,14 +1,48 @@
 //! Session list filtering, sorting, and workspace grouping policy.
 
 use crate::api::SessionSummary;
-use crate::app_state::snapshot::{SessionRow, WorkspaceGroupView};
+use crate::app_state::snapshot::{SessionRow, SessionStatus, WorkspaceGroupView};
 
 // ---------------------------------------------------------------------------
 // Session list projection
 // ---------------------------------------------------------------------------
 
+/// Compute the single user-facing status for one session list row.
+///
+/// Priority: `NeedsConfirmation > Running > Queued > Unread > Idle`.
+pub(crate) fn session_status(
+    needs_confirmation: bool,
+    running: bool,
+    queued_prompts: u32,
+    updated_at_unix_ms: i64,
+    seen_at_unix_ms: i64,
+) -> SessionStatus {
+    if needs_confirmation {
+        SessionStatus::NeedsConfirmation
+    } else if running {
+        SessionStatus::Running
+    } else if queued_prompts > 0 {
+        SessionStatus::Queued
+    } else if seen_at_unix_ms > 0 && updated_at_unix_ms > seen_at_unix_ms {
+        SessionStatus::Unread
+    } else {
+        SessionStatus::Idle
+    }
+}
+
 impl SessionRow {
-    pub(crate) fn from_summary(host_id: &str, summary: &SessionSummary) -> Self {
+    pub(crate) fn from_summary(
+        host_id: &str,
+        summary: &SessionSummary,
+        seen_at_unix_ms: i64,
+    ) -> Self {
+        let status = session_status(
+            summary.needs_confirmation,
+            summary.running,
+            summary.queued_prompts,
+            summary.updated_at_unix_ms,
+            seen_at_unix_ms,
+        );
         Self {
             host_id: host_id.to_owned(),
             session_id: summary.session_id.clone(),
@@ -26,6 +60,7 @@ impl SessionRow {
                 .source_capabilities
                 .as_ref()
                 .is_some_and(|capabilities| capabilities.session_fork),
+            status,
         }
     }
 }

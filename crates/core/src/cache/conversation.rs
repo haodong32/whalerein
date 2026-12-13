@@ -651,8 +651,10 @@ impl Cache {
                 }
             }
         }
-        tx.execute("INSERT INTO history_receipts(host_id,session_id,batch_id,digest,applied_at,projection) VALUES(?1,?2,?3,?4,?5,?6) ON CONFLICT(host_id,session_id,batch_id) DO NOTHING",params![key.host_id,key.session_id,batch.batch_id,protected_digest,crate::util::now_unix_ms(),projection])?;
-        tx.execute("DELETE FROM history_receipts WHERE host_id=?1 AND session_id=?2 AND batch_id NOT IN (SELECT batch_id FROM history_receipts WHERE host_id=?1 AND session_id=?2 ORDER BY applied_at DESC,rowid DESC LIMIT 512)",params![key.host_id,key.session_id])?;
+        if !page.snapshot || page.complete {
+            tx.execute("INSERT INTO history_receipts(host_id,session_id,batch_id,digest,applied_at,projection) VALUES(?1,?2,?3,?4,?5,?6) ON CONFLICT(host_id,session_id,batch_id) DO NOTHING",params![key.host_id,key.session_id,batch.batch_id,protected_digest,crate::util::now_unix_ms(),projection])?;
+            tx.execute("DELETE FROM history_receipts WHERE host_id=?1 AND session_id=?2 AND batch_id NOT IN (SELECT batch_id FROM history_receipts WHERE host_id=?1 AND session_id=?2 ORDER BY applied_at DESC,rowid DESC LIMIT 512)",params![key.host_id,key.session_id])?;
+        }
         if let Err(error) = trim_history(&tx, Some(&key), self.history_budget_bytes) {
             tx.rollback()?;
             // Earlier pages of an abandoned replacement must not pin the budget.
@@ -1592,5 +1594,25 @@ mod projection_tests {
         reopened.clear().unwrap();
         drop(reopened);
         std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn retrying_aborted_multi_page_snapshot_does_not_lose_earlier_pages() {
+        let cache = Cache::open_in_memory([8; 32]).unwrap();
+        let page1 = page("p1", "c0", "c1", "c2", false, true, "m1");
+        let page2 = page("p1", "c1", "c2", "c2", true, true, "m2");
+
+        // Stage page 1, then abort/discard the incomplete snapshot.
+        assert!(!cache.apply_history_page(&page1).unwrap());
+        cache.discard_history_stage(&key()).unwrap();
+
+        // Retrying page 1 followed by page 2 must commit both m1 and m2.
+        assert!(!cache.apply_history_page(&page1).unwrap());
+        assert!(cache.apply_history_page(&page2).unwrap());
+        assert_eq!(
+            cache.history_message_ids(&key()).unwrap(),
+            vec!["m1".to_owned(), "m2".to_owned()],
+            "retrying an aborted snapshot must preserve page 1 messages"
+        );
     }
 }

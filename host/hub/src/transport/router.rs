@@ -2548,6 +2548,7 @@ impl HostRouter {
                     payload: Some(response_payload::Payload::SessionInfo(proto_session(
                         &instance.public_id,
                         &instance.capabilities,
+                        list.availability == crate::Availability::Online,
                         session,
                     ))),
                     ..Default::default()
@@ -3071,10 +3072,11 @@ impl HostRouter {
         } else {
             None
         };
+        let agent_available = list.availability == crate::Availability::Online;
         let sessions = page
             .iter()
             .cloned()
-            .map(|session| proto_session(&public_id, &capabilities, session))
+            .map(|session| proto_session(&public_id, &capabilities, agent_available, session))
             .collect();
         Ok(ResponsePayload {
             payload: Some(response_payload::Payload::SessionList(SessionList {
@@ -3783,6 +3785,7 @@ fn session_snapshot_digest(instance_id: &str, sessions: &[crate::VisibleSession]
 fn proto_session(
     instance_id: &str,
     operations: &[String],
+    agent_available: bool,
     session: crate::VisibleSession,
 ) -> whalerein_proto::SessionSummary {
     let origin = if session.parent_session_id.is_some() {
@@ -3798,8 +3801,12 @@ fn proto_session(
         origin: origin.into(),
         created_at_unix_ms: 0,
         updated_at_unix_ms: session.updated_at_unix_ms,
+        running: session.running,
+        agent_available,
+        queued_prompts: session.queued_prompts,
         instance_id: instance_id.to_string(),
         source_capabilities: Some(source_capabilities(operations)),
+        needs_confirmation: session.needs_confirmation,
         ..Default::default()
     }
 }
@@ -4134,6 +4141,99 @@ fn base64_url_no_pad(bytes: &[u8]) -> String {
     base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(bytes)
 }
 
+const LIVE_DELTA_COALESCE_WINDOW: std::time::Duration = std::time::Duration::from_millis(40);
+const LIVE_DELTA_MAX_BYTES: usize = 4096;
+
+#[derive(Debug, PartialEq, Eq)]
+struct CoalescedLiveDelta {
+    attempt: String,
+    block_id: String,
+    kind: crate::LiveBlockKind,
+    first_seq: u64,
+    last_seq: u64,
+    text: String,
+}
+
+#[derive(Default)]
+struct LiveDeltaCoalescer {
+    pending: Option<CoalescedLiveDelta>,
+    last_emit_at: Option<tokio::time::Instant>,
+}
+
+impl LiveDeltaCoalescer {
+    fn deadline(&self) -> Option<tokio::time::Instant> {
+        self.pending.as_ref()?;
+        Some(
+            self.last_emit_at
+                .map(|last| last + LIVE_DELTA_COALESCE_WINDOW)
+                .unwrap_or_else(tokio::time::Instant::now),
+        )
+    }
+
+    fn push(
+        &mut self,
+        now: tokio::time::Instant,
+        attempt: String,
+        block_id: String,
+        kind: crate::LiveBlockKind,
+        seq: u64,
+        text: String,
+    ) -> Vec<CoalescedLiveDelta> {
+        let mut out = Vec::new();
+        let same_key = self
+            .pending
+            .as_ref()
+            .is_some_and(|p| p.attempt == attempt && p.block_id == block_id && p.kind == kind);
+        if !same_key {
+            if let Some(prev) = self.pending.take() {
+                self.last_emit_at = Some(now);
+                out.push(prev);
+            }
+        }
+        if let Some(pending) = self.pending.as_mut() {
+            pending.text.push_str(&text);
+            pending.last_seq = seq;
+            if pending.text.len() >= LIVE_DELTA_MAX_BYTES {
+                if let Some(flushed) = self.pending.take() {
+                    self.last_emit_at = Some(now);
+                    out.push(flushed);
+                }
+            }
+            return out;
+        }
+        let within_window = self
+            .last_emit_at
+            .is_some_and(|last| now.saturating_duration_since(last) < LIVE_DELTA_COALESCE_WINDOW);
+        if !within_window || text.len() >= LIVE_DELTA_MAX_BYTES {
+            self.last_emit_at = Some(now);
+            out.push(CoalescedLiveDelta {
+                attempt,
+                block_id,
+                kind,
+                first_seq: seq,
+                last_seq: seq,
+                text,
+            });
+        } else {
+            self.pending = Some(CoalescedLiveDelta {
+                attempt,
+                block_id,
+                kind,
+                first_seq: seq,
+                last_seq: seq,
+                text,
+            });
+        }
+        out
+    }
+
+    fn flush(&mut self, now: tokio::time::Instant) -> Option<CoalescedLiveDelta> {
+        let flushed = self.pending.take()?;
+        self.last_emit_at = Some(now);
+        Some(flushed)
+    }
+}
+
 async fn run_watch(
     mut events: mpsc::Receiver<crate::RoutedEvent>,
     mut cancel: tokio::sync::oneshot::Receiver<()>,
@@ -4159,6 +4259,7 @@ async fn run_watch(
     } = context;
     let live_epoch = format!("watch:{watch_id}");
     let mut live_seq = 0u64;
+    let mut coalescer = LiveDeltaCoalescer::default();
     let emit = |payload: whalerein_proto::EventPayload, live: bool| {
         let created_at = crate::util::now_unix_ms();
         let aad = crate::transport::crypto::EventAad {
@@ -4209,10 +4310,67 @@ async fn run_watch(
             Err(()) => false,
         }
     };
+    let emit_coalesced = |delta: CoalescedLiveDelta| {
+        let attempt = whalerein_proto::AttemptRef {
+            live_epoch: live_epoch.clone(),
+            attempt_id: delta.attempt,
+        };
+        let (block_id, payload) = live_frame_parts(crate::LiveUpdate::Delta {
+            block_id: delta.block_id,
+            kind: delta.kind,
+            text: delta.text,
+        });
+        let update = whalerein_proto::SessionUpdate {
+            watch_id: watch_id.clone(),
+            session: Some(session.clone()),
+            payload: Some(whalerein_proto::session_update::Payload::Live(
+                whalerein_proto::LiveFrame {
+                    attempt: Some(attempt),
+                    block_id,
+                    first_seq: delta.first_seq,
+                    last_seq: delta.last_seq,
+                    payload: Some(payload),
+                },
+            )),
+        };
+        emit(
+            whalerein_proto::EventPayload {
+                update: Some(update),
+                watch_closed: None,
+            },
+            true,
+        )
+    };
     loop {
         tokio::select! {
             _ = &mut cancel => return,
+            _ = async {
+                match coalescer.deadline() {
+                    Some(deadline) => tokio::time::sleep_until(deadline).await,
+                    None => std::future::pending::<()>().await,
+                }
+            } => {
+                if let Some(delta) = coalescer.flush(tokio::time::Instant::now()) {
+                    if !emit_coalesced(delta) {
+                        return;
+                    }
+                }
+            }
             event = events.recv() => {
+                let is_live_delta = matches!(
+                    event,
+                    Some(crate::RoutedEvent::Live {
+                        update: crate::LiveUpdate::Delta { .. },
+                        ..
+                    })
+                );
+                if !is_live_delta {
+                    if let Some(delta) = coalescer.flush(tokio::time::Instant::now()) {
+                        if !emit_coalesced(delta) {
+                            return;
+                        }
+                    }
+                }
                 match event {
                     Some(crate::RoutedEvent::HistoryBatch { from, messages, cursor, .. }) => {
                         #[cfg(feature = "test-support")]
@@ -4263,6 +4421,26 @@ async fn run_watch(
                         if matches!(&update, crate::LiveUpdate::Delta { .. })
                             && fixture_watch_drops.delta.consume(&session.session_id)
                         {
+                            continue;
+                        }
+                        if let crate::LiveUpdate::Delta {
+                            block_id,
+                            kind,
+                            text,
+                        } = update
+                        {
+                            for delta in coalescer.push(
+                                tokio::time::Instant::now(),
+                                attempt,
+                                block_id,
+                                kind,
+                                live_seq,
+                                text,
+                            ) {
+                                if !emit_coalesced(delta) {
+                                    return;
+                                }
+                            }
                             continue;
                         }
                         let attempt = whalerein_proto::AttemptRef {
@@ -4976,5 +5154,89 @@ mod authority_canonical_tests {
             authority_canonical(&authority),
             "whalerein/v1/scoped-authority-v1\n|auth-1\n|issuer\n|audience\n|local\n|ws-1\n|host-1\n|device-1\n|session-1\n|2\n|3\n|node-1\n|4\n|AQID\n|5\n|10\n|20\n|key-1"
         );
+    }
+
+    #[test]
+    fn live_delta_coalescer_emits_leading_token_immediately_and_coalesces_window() {
+        use crate::transport::router::{
+            LiveDeltaCoalescer, LIVE_DELTA_COALESCE_WINDOW, LIVE_DELTA_MAX_BYTES,
+        };
+        let mut coalescer = LiveDeltaCoalescer::default();
+        let t0 = tokio::time::Instant::now();
+
+        // First token emits immediately (0ms TTFT).
+        let first = coalescer.push(
+            t0,
+            "a1".into(),
+            "b1".into(),
+            crate::LiveBlockKind::Text,
+            1,
+            "Hello".into(),
+        );
+        assert_eq!(first.len(), 1);
+        assert_eq!(first[0].first_seq, 1);
+        assert_eq!(first[0].last_seq, 1);
+        assert_eq!(first[0].text, "Hello");
+        assert!(coalescer.deadline().is_none());
+
+        // Subsequent tokens within the 40ms window coalesce into one pending range.
+        assert!(coalescer
+            .push(
+                t0 + std::time::Duration::from_millis(5),
+                "a1".into(),
+                "b1".into(),
+                crate::LiveBlockKind::Text,
+                2,
+                " ".into(),
+            )
+            .is_empty());
+        assert!(coalescer
+            .push(
+                t0 + std::time::Duration::from_millis(12),
+                "a1".into(),
+                "b1".into(),
+                crate::LiveBlockKind::Text,
+                3,
+                "world".into(),
+            )
+            .is_empty());
+        assert_eq!(coalescer.deadline(), Some(t0 + LIVE_DELTA_COALESCE_WINDOW));
+
+        // Switching block/kind flushes the previous pending batch before accepting the new one.
+        let switched = coalescer.push(
+            t0 + std::time::Duration::from_millis(20),
+            "a1".into(),
+            "b2".into(),
+            crate::LiveBlockKind::Reasoning,
+            4,
+            "think".into(),
+        );
+        assert_eq!(switched.len(), 1);
+        assert_eq!(switched[0].first_seq, 2);
+        assert_eq!(switched[0].last_seq, 3);
+        assert_eq!(switched[0].text, " world");
+
+        // Explicit flush drains the remaining buffered block.
+        let flushed = coalescer
+            .flush(t0 + std::time::Duration::from_millis(60))
+            .unwrap();
+        assert_eq!(flushed.block_id, "b2");
+        assert_eq!(flushed.first_seq, 4);
+        assert_eq!(flushed.last_seq, 4);
+        assert_eq!(flushed.text, "think");
+
+        // Reaching LIVE_DELTA_MAX_BYTES flushes immediately without waiting for the timer.
+        let big = "x".repeat(LIVE_DELTA_MAX_BYTES);
+        let emitted = coalescer.push(
+            t0 + std::time::Duration::from_millis(65),
+            "a1".into(),
+            "b2".into(),
+            crate::LiveBlockKind::Reasoning,
+            5,
+            big.clone(),
+        );
+        assert_eq!(emitted.len(), 1);
+        assert_eq!(emitted[0].text.len(), LIVE_DELTA_MAX_BYTES);
+        assert!(coalescer.deadline().is_none());
     }
 }

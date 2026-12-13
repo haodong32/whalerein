@@ -65,8 +65,46 @@ impl AppController {
             .mutate_mut(|state| state.session_list.begin_load(host_id));
         match self.shared.backend.load_sessions(host_id).await {
             Ok(list) => {
-                self.shared
-                    .update(|state| state.session_list.apply(generation, host_id, &list));
+                let mut seen_marks = self
+                    .shared
+                    .backend
+                    .session_seen_marks(host_id)
+                    .await
+                    .unwrap_or_default();
+                let open_session_id = {
+                    let state = self.shared.state.lock().expect("app state");
+                    state
+                        .conversation
+                        .session()
+                        .filter(|open| open.host_id == host_id)
+                        .map(|open| open.session_id.clone())
+                };
+                if let Some(open_id) = open_session_id {
+                    if let Some(summary) = list
+                        .sessions
+                        .iter()
+                        .find(|summary| summary.session_id == open_id)
+                    {
+                        if summary.updated_at_unix_ms > 0 {
+                            let entry = seen_marks.entry(open_id.clone()).or_insert(0);
+                            *entry = (*entry).max(summary.updated_at_unix_ms);
+                            let key = crate::api::SessionKey {
+                                host_id: host_id.to_owned(),
+                                session_id: open_id,
+                            };
+                            let _ = self
+                                .shared
+                                .backend
+                                .mark_session_seen(&key, summary.updated_at_unix_ms)
+                                .await;
+                        }
+                    }
+                }
+                self.shared.update(|state| {
+                    state
+                        .session_list
+                        .apply(generation, host_id, &list, &seen_marks);
+                });
                 Ok(())
             }
             Err(error) => {
@@ -86,12 +124,13 @@ impl AppController {
             state.conversation.generation()
         });
         let key = session.key();
-        let (title, agent_name) = {
+        let (title, agent_name, seen_at) = {
             let state = self.shared.state.lock().expect("app state");
             let row =
                 state.session_list.snapshot().rows.into_iter().find(|row| {
                     row.host_id == session.host_id && row.session_id == session.session_id
                 });
+            let seen_at = row.as_ref().map_or(0, |row| row.updated_at_unix_ms);
             let title = row
                 .as_ref()
                 .map(|row| row.title.clone())
@@ -108,8 +147,16 @@ impl AppController {
                     })
                 })
                 .map(|agent| agent.name);
-            (title, agent_name)
+            (title, agent_name, seen_at)
         };
+        if seen_at > 0 {
+            self.shared.update(|state| {
+                state
+                    .session_list
+                    .mark_seen(&session.host_id, &session.session_id, seen_at);
+            });
+            let _ = self.shared.backend.mark_session_seen(&key, seen_at).await;
+        }
         self.shared
             .update_conversation(generation, session, |conv| conv.set_agent_name(agent_name));
         // Cached history is local-only and must be visible before the network
@@ -411,17 +458,13 @@ impl AppController {
         match result {
             Ok(message) => {
                 let item = item_from_message(&message, None);
-                let open = {
-                    let state = self.shared.state.lock().expect("app state");
-                    state.conversation.session() == Some(&reference.session)
-                };
                 self.shared.update(|state| {
                     state.shell.apply_message_read(AppMessageRead {
                         reference: reference.clone(),
                         message: Some(item.clone()),
                         error: None,
                     });
-                    if open {
+                    if state.conversation.session() == Some(&reference.session) {
                         state.conversation.apply_recovered_reply(&message);
                     }
                 });
@@ -496,7 +539,7 @@ impl AppController {
         text: &str,
         delivery: AppDeliveryChoice,
     ) -> AppResult<()> {
-        let (session, generation) = self.session_scope()?;
+        let session = self.session()?;
         if text.trim().is_empty() {
             return Err(AppError::new(ErrorCode::InvalidInput));
         }
@@ -527,7 +570,9 @@ impl AppController {
         {
             Ok(handle) => {
                 let (result, snapshots) = self.shared.mutate(|state| {
-                    if !state.conversation.is_current(generation, &session) {
+                    if state.conversation.session() != Some(&session)
+                        || !state.conversation.has_in_flight_send(&client_id)
+                    {
                         return None;
                     }
                     let should_interrupt =
@@ -560,10 +605,13 @@ impl AppController {
             }
             Err(error) => {
                 let error = AppError::from(error);
-                self.shared
-                    .update_conversation(generation, &session, |conv| {
-                        conv.fail_send(&client_id, &error);
-                    });
+                self.shared.update(|state| {
+                    if state.conversation.session() == Some(&session)
+                        && state.conversation.has_in_flight_send(&client_id)
+                    {
+                        state.conversation.fail_send(&client_id, &error);
+                    }
+                });
                 Err(error)
             }
         }

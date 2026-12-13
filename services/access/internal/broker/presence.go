@@ -36,6 +36,7 @@ type liveConnection struct {
 	sessionID string
 	clientID  string
 	seq       uint64
+	seenAt    time.Time
 	closed    bool
 }
 
@@ -163,7 +164,11 @@ func (p *Presence) HostPresence(hostID string) (online, known bool) {
 // presence view must never claim a connection it has not observed within that
 // bound.
 func (p *Presence) stale(entry presenceEntry, now time.Time) bool {
-	return p.cacheTTL > 0 && !entry.seenAt.IsZero() && now.Sub(entry.seenAt) > p.cacheTTL
+	return p.staleAt(entry.seenAt, now)
+}
+
+func (p *Presence) staleAt(seenAt, now time.Time) bool {
+	return p.cacheTTL > 0 && !seenAt.IsZero() && now.Sub(seenAt) > p.cacheTTL
 }
 
 // SetHostOnline updates broker-derived host presence. A direct online update
@@ -316,6 +321,18 @@ func (p *Presence) Expire(now time.Time) int {
 			expired++
 		}
 	}
+	for deviceID, refs := range p.connections {
+		for ref, conn := range refs {
+			if conn.sessionID != "" && !conn.closed && p.staleAt(conn.seenAt, now) {
+				closed = append(closed, closedConnection{deviceID, ref})
+				delete(refs, ref)
+				if p.metrics != nil {
+					p.metrics.PresenceEvent(PresenceSourceExpired, "offline")
+				}
+				expired++
+			}
+		}
+	}
 	handler := p.connectionClosedHandler
 	p.mu.Unlock()
 	p.publishCounts()
@@ -357,14 +374,14 @@ func (p *Presence) MarkHostReady(hostID string, at time.Time) bool {
 	now := p.now()
 	p.mu.Lock()
 	previous, exists := p.hosts[hostID]
-	if exists && at.Before(previous.at.Add(-readyHandshakeTolerance)) {
+	if exists && ((!previous.online && !at.After(previous.at)) || at.Before(previous.at.Add(-readyHandshakeTolerance))) {
 		p.logger.Debug("stale host readiness proof ignored", "conn", previous.connID)
 		p.mu.Unlock()
 		return false
 	}
 	if exists {
 		p.hosts[hostID] = presenceEntry{online: true, at: previous.at, seenAt: now,
-			connID: previous.connID, ready: true, seq: previous.seq}
+			connID: previous.connID, epoch: previous.epoch, ready: true, seq: previous.seq}
 	} else {
 		p.hosts[hostID] = presenceEntry{online: true, at: at, seenAt: now, ready: true}
 	}
@@ -518,7 +535,13 @@ func (p *Presence) noteConnectionLocked(deviceID string, ref ConnectionRef, clie
 	old, tracked := p.connections[deviceID][ref]
 	// Keep a disconnect until a snapshot includes its sequence. Otherwise a
 	// snapshot already in flight could put a closed connection back into use.
-	p.connections[deviceID][ref] = liveConnection{clientID: clientID, sessionID: sessionID, seq: sequence, closed: !online}
+	p.connections[deviceID][ref] = liveConnection{
+		clientID:  clientID,
+		sessionID: sessionID,
+		seq:       sequence,
+		seenAt:    p.now(),
+		closed:    !online,
+	}
 	return !online && tracked && !old.closed
 }
 
@@ -741,7 +764,12 @@ func (p *Presence) ApplySnapshot(clients []SnapshotClient, boundary uint64) {
 		if connections[client.DeviceID] == nil {
 			connections[client.DeviceID] = make(map[ConnectionRef]liveConnection)
 		}
-		connections[client.DeviceID][ref] = liveConnection{clientID: client.ClientID, sessionID: client.SessionID, seq: boundary}
+		connections[client.DeviceID][ref] = liveConnection{
+			clientID:  client.ClientID,
+			sessionID: client.SessionID,
+			seq:       boundary,
+			seenAt:    now,
+		}
 	}
 	var closed []closedConnection
 	for device, refs := range p.connections {
@@ -750,6 +778,7 @@ func (p *Presence) ApplySnapshot(clients []SnapshotClient, boundary uint64) {
 				if connections[device] == nil {
 					connections[device] = make(map[ConnectionRef]liveConnection)
 				}
+				conn.seenAt = now
 				connections[device][ref] = conn
 			} else if _, present := connections[device][ref]; !present && !conn.closed {
 				closed = append(closed, closedConnection{device, ref})

@@ -9,7 +9,7 @@ use super::{presence, Store, StoreError, StoreResult};
 use crate::state_acl::secure_state_file;
 
 /// Latest schema understood by this build.
-pub const SCHEMA_VERSION: i64 = 11;
+pub const SCHEMA_VERSION: i64 = 12;
 
 pub(super) const SCHEMA_V1: &str = r#"
 CREATE TABLE meta (
@@ -386,6 +386,25 @@ impl Store {
                         ORDER BY forks.created_at LIMIT 1
                     ) WHERE (child.authority, child.public_id) IN (SELECT authority, child FROM forks);
                 "#)?;
+            }
+            if found < 12 {
+                let mut stmt = tx.prepare("PRAGMA table_info(sessions)")?;
+                let columns: Vec<String> = stmt
+                    .query_map([], |row| row.get(1))?
+                    .collect::<Result<_, _>>()?;
+                drop(stmt);
+                if !columns.iter().any(|name| name == "running") {
+                    tx.execute(
+                        "ALTER TABLE sessions ADD COLUMN running INTEGER NOT NULL DEFAULT 0",
+                        [],
+                    )?;
+                }
+                if !columns.iter().any(|name| name == "queued_prompts") {
+                    tx.execute(
+                        "ALTER TABLE sessions ADD COLUMN queued_prompts INTEGER NOT NULL DEFAULT 0",
+                        [],
+                    )?;
+                }
             }
             tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
             tx.commit()?;

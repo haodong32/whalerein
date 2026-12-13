@@ -108,6 +108,9 @@ impl AppController {
         }
         let deadline = tokio::time::Instant::now() + Duration::from_millis(timeout_ms);
         loop {
+            let notified = self.shared.attachment_changed.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
             current = {
                 let state = self.shared.state.lock().expect("app state");
                 match state.attachments.get(session, attachment_ref) {
@@ -126,10 +129,7 @@ impl AppController {
             if now >= deadline {
                 return Ok(());
             }
-            if tokio::time::timeout_at(deadline, self.shared.attachment_changed.notified())
-                .await
-                .is_err()
-            {
+            if tokio::time::timeout_at(deadline, notified).await.is_err() {
                 return Ok(());
             }
         }

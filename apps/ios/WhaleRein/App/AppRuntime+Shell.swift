@@ -2,6 +2,7 @@
 // on AppRuntime.
 
 import Foundation
+import Network
 import WhaleReinMobile
 
 @MainActor
@@ -50,11 +51,15 @@ extension AppRuntime {
     }
 
     func bootstrapConversation() async {
-        guard isPaired, conversation == nil, !didBootstrap, !isBootstrapping else { return }
         let generation = activationGeneration
-        isBootstrapping = true
+        guard isPaired, conversation == nil, !didBootstrap, bootstrappingGeneration != generation else { return }
+        bootstrappingGeneration = generation
         rootState = .restoring
-        defer { isBootstrapping = false }
+        defer {
+            if bootstrappingGeneration == generation {
+                bootstrappingGeneration = nil
+            }
+        }
 
         await bridge?.loadHosts()
         guard generation == activationGeneration, isPaired else { return }
@@ -306,7 +311,8 @@ extension AppRuntime {
             archived: false,
             queuedPrompts: 0,
             instanceId: agentId,
-            canFork: false
+            canFork: false,
+            status: .idle
         )
         openConversation(hostId: hostId, session: row)
         Task { await bridge.loadSessions(hostId: hostId) }
@@ -456,6 +462,47 @@ extension AppRuntime {
 
     func handleScenePhase(_ phase: AppScenePhase) async {
         await scenePhaseDidChange(phase).value
+    }
+
+    /// Observe iOS network path transitions (e.g. Wi-Fi <-> Cellular or offline
+    /// recovery) so foreground MQTT connections do not wait for keepalive timeout.
+    func startNetworkPathMonitor() {
+        guard pathMonitor == nil else { return }
+        let monitor = NWPathMonitor()
+        monitor.pathUpdateHandler = { [weak self] path in
+            let satisfied = path.status == .satisfied
+            let signature = path.availableInterfaces
+                .map { "\($0.type)" }
+                .sorted()
+                .joined(separator: ",")
+            Task { @MainActor [weak self] in
+                await self?.handleNetworkPathChange(
+                    isSatisfied: satisfied,
+                    interfaceSignature: signature
+                )
+            }
+        }
+        pathMonitor = monitor
+        monitor.start(queue: DispatchQueue(label: "com.whalerein.ios.network-path"))
+    }
+
+    func handleNetworkPathChange(isSatisfied: Bool, interfaceSignature: String) async {
+        let nextSignature = isSatisfied ? interfaceSignature : "unsatisfied"
+        defer { lastNetworkPathSignature = nextSignature }
+        guard let previous = lastNetworkPathSignature,
+              previous != nextSignature,
+              isSatisfied,
+              scenePhase == .active,
+              let bridge else {
+            return
+        }
+        let hostIds = bridge.hosts.map(\.hostId)
+        if !hostIds.isEmpty {
+            bridge.startHostMonitor(hostIds: hostIds)
+        }
+        if conversation != nil {
+            await bridge.reconnectConversation()
+        }
     }
 
     func handleOpenURL(_ url: URL) async {
