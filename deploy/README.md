@@ -1,8 +1,10 @@
 # WhaleRein deployment assets
 
-Standalone self-hosting uses one open-source Access program, one local SQLite
-database and one local Mosquitto. Each Access node is independently deployable.
-This directory contains the single-node Compose stack only.
+Standalone self-hosting uses one open-source Access program and one local
+SQLite database. Access serves the HTTPS API and the authenticated WebSocket
+data plane itself; no external broker is deployed. Each Access node is
+independently deployable. This directory contains the single-node Compose stack
+only.
 Core, Access and the DSH plugin do not read Compose settings.
 
 This is the current standalone stack, not a verified multi-instance deployment.
@@ -14,12 +16,12 @@ in [deployment operations](../docs/deploy.md).
 
 ```text
 Client (whalerein CLI)
-  │ HTTPS + MQTT 5
+  │ HTTPS + WebSocket (wss://<node>/v1/ws)
   ▼
 WhaleRein Access ── local SQLite
-  │ MQTT 5 (data + private $CONTROL)
+  │ in-process routing, no external broker
   ▼
-Mosquitto 2.1.4 + WhaleRein plugin ── DSH host (whalerein-dsh plugin + DSH)
+DSH host (whalerein-dsh plugin + DSH)
 ```
 
 ## Layout
@@ -27,13 +29,8 @@ Mosquitto 2.1.4 + WhaleRein plugin ── DSH host (whalerein-dsh plugin + DSH)
 ```text
 deploy/
 ├─ .env.example                     # Tracked example Compose environment (no secrets)
-├─ compose/stack.yaml               # Mosquitto + Access
+├─ compose/stack.yaml               # Access only
 ├─ compose/access.yaml              # Access config mounted into the stack
-├─ mosquitto/mosquitto.conf         # Broker and plugin options
-├─ mosquitto/plugin/                # Native broker plugin (C)
-├─ docker/mosquitto.Dockerfile      # Pinned Mosquitto image with the plugin
-├─ docker/mosquitto-entrypoint.sh   # Materializes broker-local secrets
-├─ docker/access.Dockerfile         # Access server image
 └─ docker/access.Dockerfile         # Access server image with SQLite storage
 ```
 
@@ -46,18 +43,12 @@ node-local and are never synchronized to an account service.
 
 ## One-command stack
 
-Access and Mosquitto share one private control path. The broker plugin validates
-every external CONNECT asynchronously against Access `POST /internal/broker/connect`
-and installs the returned policy for that connection. Access manages policy,
-presence snapshots and targeted disconnects over the private
-`$CONTROL/whalerein/v1` topic and receives ordered connection notifications on
-`whalerein/v1/control/events`. The internal Access MQTT identity authenticates
-locally against `WHALEREIN_BROKER_PASSWORD`. Set a private
-`WHALEREIN_INTERNAL_TOKEN` shared by Access and the broker for HTTP policy
-validation. Startup and recovery of the internal MQTT identity never depend
-on Access's own HTTP listener. Policy validity is 15 s and Access refreshes it
-every 5 s; a lost control path therefore fails closed instead of serving stale
-authority.
+Access is the only data-plane process. It authenticates every WebSocket
+connection with a signed device permit or a Host credential, derives channel
+authorization from the durable grants, and meters and enforces connections
+in-process. There is no broker control path, policy projection or presence
+snapshot to reconcile. `WHALEREIN_BROKER_PASSWORD` is Access's own internal
+credential, not a broker login.
 
 ```bash
 cp deploy/.env.example deploy/.env   # edit the placeholders first; .env is untracked
@@ -67,17 +58,16 @@ curl -sS http://127.0.0.1:8080/readyz
 ```
 
 Compose owns server-stack lifecycle. Run `up -d --build` to check current image
-inputs through Docker's build cache. For native Access debugging, start only
-Mosquitto with `docker compose --env-file deploy/.env -f deploy/compose/stack.yaml up -d mosquitto` and
-follow [Access development](../services/access/README.md). Project processes are not
-started by the repository task tool.
+inputs through Docker's build cache. For native Access debugging, run the Access
+binary directly and follow [Access development](../services/access/README.md).
+Project processes are not started by the repository task tool.
 
 The published ports are loopback-only:
 
 ```text
 Access HTTP      http://127.0.0.1:8080
 Access internal  127.0.0.1:8081
-Mosquitto MQTT   127.0.0.1:1883
+Access WebSocket ws://127.0.0.1:8082/v1/ws
 ```
 
 Stop the stack while preserving the SQLite data volume (broker state is disposable):
@@ -106,27 +96,6 @@ docker compose --env-file deploy/.env -f deploy/compose/stack.yaml up -d
 docker compose --env-file deploy/.env -f deploy/compose/stack.yaml stop access
 ```
 
-## Mosquitto
-
-`deploy/mosquitto/mosquitto.conf` configures:
-
-- MQTT 5 plaintext listener on 1883 with anonymous access disabled.
-- The WhaleRein broker plugin built from `deploy/mosquitto/plugin`, pinned to
-  Mosquitto 2.1.4 headers and image.
-- Deferred CONNECT validation against `POST /internal/broker/connect`.
-- Broker-local ACL enforcement for publish, subscribe, delivery and Will.
-
-Device clients connect over MQTT 5 without relying on a device Last Will as a
-presence or revocation fallback. Ordered broker lifecycle notifications plus
-snapshot reconciliation establish scoped disconnects; Hosts subscribe only to
-their exact presence topic and never receive wildcard permissions.
-
-The broker reads `WHALEREIN_BROKER_PASSWORD` and `WHALEREIN_INTERNAL_TOKEN` from
-its container environment; `deploy/docker/mosquitto-entrypoint.sh` materializes
-them as root-owned, read-only files under `/tmp` before the broker starts. The
-same values are mounted into Access. A device credential never appears in broker
-configuration.
-
 ## Access
 
 The image is built from `deploy/docker/access.Dockerfile`. Its config is
@@ -136,11 +105,10 @@ The image is built from `deploy/docker/access.Dockerfile`. Its config is
 |---|---|
 | `WHALEREIN_DATABASE_PATH` | absolute local SQLite path |
 | `WHALEREIN_ADMIN_TOKEN` | Administrator bearer token for invitations |
-| `WHALEREIN_HOST_PROVISIONING_TOKEN` | Pre-shared token a host uses for broker auth |
-| `WHALEREIN_BROKER_PASSWORD` | Access's own broker credential |
-| `WHALEREIN_INTERNAL_TOKEN` | Fixed header shared with the broker plugin |
+| `WHALEREIN_HOST_PROVISIONING_TOKEN` | Pre-shared token a host uses for enrollment auth |
+| `WHALEREIN_BROKER_PASSWORD` | Access's own internal transport credential |
+| `WHALEREIN_INTERNAL_TOKEN` | Fixed header for internal callback authentication |
 | `WHALEREIN_TRANSPORT_PROFILE` | Packaged transport profile (`default`, `compact` or `roomy`); must match the Host and clients |
-| `WHALEREIN_MQTT_MAX_PACKET_SIZE` | Rendered Mosquitto PUBLISH ceiling (default 1 MiB) |
 | `WHALEREIN_STORAGE_BACKEND` | Required object transport for this deployment: `access-http` (default) or `s3`, fixed until drained |
 | `WHALEREIN_S3_BUCKET` / `WHALEREIN_S3_REGION` | S3 bucket and region; required only for `s3` |
 | `WHALEREIN_S3_ENDPOINT` | Optional S3-compatible endpoint; empty selects the provider default |
@@ -160,13 +128,12 @@ curl --fail --silent --show-error http://127.0.0.1:8080/readyz
 ```
 
 `/healthz` reports process liveness. `/readyz` additionally requires the SQLite
-(including a write probe), an established subscribed MQTT session, a reconciled
-broker presence snapshot, a confirmed policy reconciliation, and — in
+(including a write probe), a listening WebSocket transport, and — in
 `access-http` mode when `storage.enabled` is true — a writable payload directory
 with at least `storage.free_space_reserve_bytes` free. The `s3` backend has no
 payload-directory check. `/readyz` does not prove the relay epoch of a
 connected Host or client, provider credentials or reachability, ingress TLS, or
-broker ACL correctness; those need the epoch and policy checks in
+channel authorization correctness; those need the epoch and policy checks in
 [the cutover procedure](#coordinated-relay-cutover-epoch-6) and the provider
 gate below.
 
@@ -181,21 +148,20 @@ hard-cut failure, not a silent downgrade.
 
 | Limit | Default profile | Owner and behavior |
 |---|---|---|
-| Complete encoded MQTT packet | 64 KiB | Access, Host, Core and broker. The whole PUBLISH counts, not only ciphertext. |
+| Complete encoded frame | 64 KiB | Access, Host and Core. The whole frame counts, not only ciphertext. |
 | Logical envelope | 16 MiB | Access, Host, Core and clients. Independent of packet size. |
 | Bulk HTTPS transfers / reserved ciphertext | 4 / 32 MiB | Access admission and HTTP. |
 | Upload or fetch timeout | 120 s | Access transport and relay directory. |
-| Receive Maximum / send in-flight | 16 / 16 | Access MQTT 5 CONNECT and ordered control publisher. A CONNACK value can only lower the in-flight bound. Live QoS 0 has no in-flight acknowledgement. |
-| Per-destination queue / waiting bytes | 1024 / 32 MiB | Access ordered control publisher. Exhaustion is a typed error, never a blocked sibling flow. |
+| Reliable in-flight / send queue | 16 / 1024 frames | Access per-connection ordered delivery. Live channels are best-effort and are not queued. |
+| Per-connection pending / queue bytes | 1024 / 32 MiB | Access ordered delivery. Exhaustion is a typed error or a slow-consumer close, never a blocked sibling flow. |
 | Retained encrypted result | 16 MiB | Access HTTP/storage; derived from the profile envelope. |
 | HTTP result body | 24 MiB | Access HTTP and ingress; base64 expansion plus JSON framing. |
-| Broker PUBLISH ceiling | 1 MiB | Mosquitto `max_packet_size`; equals packaged `brokerPacketLimitBytes`. |
 
-Both delivery classes use the same authenticated broker connection and carry
-exactly one complete message per MQTT PUBLISH. Control is QoS 1: ordered,
+Both delivery classes use the same authenticated WebSocket connection and carry
+exactly one complete message per frame. Reliable channels are ordered,
 acknowledged and durable, with the inline-or-HTTPS-reference representation.
-Live is QoS 0: fire-and-forget, lossy and coalescible, never a reference, never
-durable, and superseded by the final committed message.
+Live channels are fire-and-forget, lossy and coalescible, never a reference,
+never durable, and superseded by the final committed message.
 
 ```text
 whalerein/v1/h/{host_id}/request        control
@@ -229,12 +195,9 @@ clients after a change so both directions renegotiate.
 
 The limits are independent and must stay aligned:
 
-1. **Broker PUBLISH ceiling.** `WHALEREIN_MQTT_MAX_PACKET_SIZE` (default
-   1048576) is rendered by `docker/mosquitto-entrypoint.sh`. The packaged
-   `brokerPacketLimitBytes` is also 1 MiB, and every profile packet budget must
-   not exceed it. Rendering a lower broker value lowers the effective hop;
-   Access takes the minimum of its profile, the packaged ceiling and the
-   broker's CONNACK `maximum_packet_size`.
+1. **Transport frame ceiling.** The packaged frame limit is 1 MiB
+   (`ws.max_frame` defaults to it). Every profile packet budget must not exceed
+   it; a lower `ws.max_frame` lowers the effective hop.
 2. **Packet and envelope budgets.** Access `transport:` and the matching Host
    and client profiles. An inline body that does not fit the complete encoded
    packet is stored and sent as a reference, provided the reference itself fits.
@@ -388,9 +351,9 @@ provide and verify all of the following for the public Access origin:
    A single node can serve its own path directly. The repository has no
    multi-node ingress, DNS or certificate automation.
 
-The same operator decision covers broker TLS (`mqtts://`), certificates, DNS,
-and credential distribution. Only the loopback plaintext MQTT/HTTP ports are
-defined in this repository.
+The same operator decision covers WebSocket TLS (`wss://`), certificates, DNS,
+and credential distribution. Only the loopback plaintext HTTP/WebSocket ports
+are defined in this repository.
 
 ### Flow control and observability
 
@@ -428,9 +391,9 @@ backup as described above.
 
 ## Coordinated relay cutover (epoch 6)
 
-This release replaces the MQTT relay contract in one hard cut. Application
+This release replaces the message transport in one hard cut. Application
 protocol stays v1, but `relay_version=6` is the only accepted relay epoch. Every
-Access, broker ACL/plugin, Host, Core, CLI, mobile binding and client artifact
+Access, Host, Core, CLI, mobile binding and client artifact
 must come from the same release revision. An epoch-5 or earlier peer is rejected
 with `protocol_version_incompatible`; there is no mixed rollout.
 
@@ -439,9 +402,6 @@ with `protocol_version_incompatible`; there is no mixed rollout.
 Build every artifact below from one release revision:
 
 - Access binary or `whalerein-access` image (`deploy/docker/access.Dockerfile`);
-- Mosquitto image and WhaleRein plugin (`deploy/docker/mosquitto.Dockerfile`,
-  `deploy/mosquitto/`), including the epoch-6 control, query and direct-preview
-  topic policy;
 - shared Host runtime and DSH adapter (`host/hub`, `host/adapters/dsh`);
 - Core library and CLI (`core`, `apps/cli`);
 - mobile FFI bindings and any shipped iOS build (`crates/core`,
@@ -529,8 +489,8 @@ client from establishing a policy under an incomplete broker.
 
 All of these must hold before reopening traffic:
 
-- `/readyz` is green (database write probe, MQTT session, presence, policy and
-  storage headroom);
+- `/readyz` is green (database write probe, WebSocket transport and storage
+  headroom);
 - Access accepted the Host's `HostReady` with `relay_version=6` and a valid
   `ReceiveAdvertisement`;
 - each client connected with epoch 6, subscribed its own `event`, `notice`,
@@ -606,7 +566,7 @@ until it has been executed on the target environment.
 Cloud adoption is a separate deployment change. It depends on these inputs,
 which are not defined in this repository:
 
-- public HTTPS and MQTT(S) endpoints, certificates and DNS for each Access node;
+- public HTTPS and WebSocket (WSS) endpoints, certificates and DNS for each Access node;
 - a node storage contract (an `access-http` payload volume class/size or an
   `s3` bucket/provider contract, node identity, free-space or provider quota,
   snapshot/backup and disposal policy);

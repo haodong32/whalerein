@@ -154,9 +154,7 @@ def _write_contract(pristine, private, variables):
 
 
 def _broker_tag(source):
-    paths = sorted(
-        [*source.glob("deploy/mosquitto/**/*"), *source.glob("deploy/docker/mosquitto*")]
-    )
+    paths = sorted([*source.glob("deploy/docker/access*")])
     digest = hashlib.sha256()
     for path in paths:
         if path.is_file():

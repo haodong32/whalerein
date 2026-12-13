@@ -33,9 +33,9 @@ INTEGRATION_HINTS = (
     (("proto/",), "./repo check proto", "schema or generated bindings"),
     (("proto/",), "./repo test protocol", "cross-language wire vectors"),
     (
-        ("deploy/mosquitto/", "services/access/internal/broker/"),
+        ("services/access/internal/ws/", "host/hub/src/transport/", "crates/core/src/access/"),
         "./repo test transport",
-        "MQTT/TLS connection or framing",
+        "WebSocket connection or framing",
     ),
     (
         (
