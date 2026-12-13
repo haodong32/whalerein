@@ -11,7 +11,7 @@ use std::time::Duration;
 use prost::Message as _;
 use rumqttc::v5::mqttbytes::{v5::PublishProperties, QoS};
 use rumqttc::v5::{AsyncClient, Event, Incoming, MqttOptions};
-use rumqttc::Transport;
+use rumqttc::{NetworkOptions, Transport};
 use std::sync::Arc;
 use tokio::sync::{watch, Semaphore};
 use whalerein_proto::{HostReady, HostRequest, HostResult, OnlineStatus, RequestKind};
@@ -308,6 +308,9 @@ pub async fn run(
         if let Some(transport) = config.tls.clone() {
             options.set_transport(transport);
         }
+        let mut network_options = NetworkOptions::new();
+        network_options.set_tcp_nodelay(true);
+        options.set_network_options(network_options);
         let (client, mut eventloop) = AsyncClient::new(options, 64);
         const OUTBOUND_CAPACITY: usize = 512;
         let (outbound_tx, mut outbound_rx) = tokio::sync::mpsc::channel(OUTBOUND_CAPACITY);
