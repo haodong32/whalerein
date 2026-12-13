@@ -39,13 +39,11 @@ pub(crate) enum RegistryError {
     DeviceMismatch,
     MissingGrant,
     ChannelConflict,
-    ConnectionClosed,
 }
 
 struct Channel {
     device: String,
     grant_id: String,
-    connection_ref: String,
     secure: Arc<SecureChannel>,
     opened_at_unix_ms: i64,
     last_used_unix_ms: i64,
@@ -82,7 +80,6 @@ pub(crate) struct ClientPresence {
 struct State {
     channels: HashMap<String, Channel>,
     watches: HashMap<String, Watch>,
-    closed_connections: HashMap<String, i64>,
     /// Watches removed by [`ChannelRegistry::prepare_watch`] for one Device
     /// session, waiting for the replacement watch to be installed. The next
     /// install consumes the count so the surviving watch reports how many
@@ -117,18 +114,10 @@ impl ChannelRegistry {
         channel_id: &str,
         device: &str,
         grant_id: String,
-        connection_ref: String,
         secure: Arc<SecureChannel>,
         now: i64,
     ) -> Result<(), RegistryError> {
         let mut state = self.lock();
-        if state
-            .closed_connections
-            .get(&connection_ref)
-            .is_some_and(|until| now < *until)
-        {
-            return Err(RegistryError::ConnectionClosed);
-        }
         if state
             .channels
             .get(channel_id)
@@ -159,7 +148,6 @@ impl ChannelRegistry {
             Channel {
                 device: device.to_string(),
                 grant_id,
-                connection_ref,
                 secure,
                 opened_at_unix_ms: now,
                 last_used_unix_ms: now,
@@ -555,31 +543,9 @@ impl ChannelRegistry {
         let channels = std::mem::take(&mut state.channels);
         let watches = std::mem::take(&mut state.watches);
         state.prepared_replacements.clear();
-        state.closed_connections.clear();
         drop(state);
         drop(channels);
         cancel_watches(watches.into_values().collect());
-    }
-
-    pub(crate) fn close_connection(&self, device: &str, connection: &str, now: i64) {
-        let mut state = self.lock();
-        state
-            .closed_connections
-            .insert(connection.to_owned(), now.saturating_add(60_000));
-        let closed: Vec<_> = state
-            .channels
-            .iter()
-            .filter(|(_, channel)| channel.device == device && channel.connection_ref == connection)
-            .map(|(id, _)| id.clone())
-            .collect();
-        let mut cancelled = Vec::new();
-        for id in closed {
-            state.channels.remove(&id);
-            cancelled.extend(take_channel_watches(&mut state, &id));
-        }
-        prune_prepared_for_device(&mut state, device);
-        drop(state);
-        cancel_watches(cancelled);
     }
 
     /// Drop every channel and watch for revoked devices.
@@ -618,7 +584,6 @@ impl ChannelRegistry {
     /// Reap expired watches and idle channels in one cleanup pass.
     pub(crate) fn prune(&self, now: i64) {
         let mut state = self.lock();
-        state.closed_connections.retain(|_, until| now < *until);
         let mut cancelled = Vec::new();
         let expired_watches: Vec<String> = state
             .watches
@@ -753,14 +718,7 @@ mod tests {
 
     fn install(registry: &ChannelRegistry, id: &str, device: &str, now: i64) {
         registry
-            .install(
-                id,
-                device,
-                format!("grant-{id}"),
-                format!("connection-{id}"),
-                channel(id),
-                now,
-            )
+            .install(id, device, format!("grant-{id}"), channel(id), now)
             .unwrap();
     }
 
@@ -835,36 +793,6 @@ mod tests {
             registry.channel_state("watched"),
             Some(ChannelState::Watching)
         );
-    }
-
-    #[test]
-    fn broker_disconnect_clears_only_its_channel_and_fences_late_handshake() {
-        let registry = ChannelRegistry::new();
-        install(&registry, "old", "d1", 100);
-        let mut cancelled = watch(&registry, "watch", "old", "d1", "s1", 105);
-        install(&registry, "new", "d1", 110);
-        install(&registry, "other", "d2", 110);
-
-        registry.close_connection("d1", "connection-old", 120);
-        assert!(registry.contains("new"));
-        assert!(registry.contains("other"));
-        assert!(!registry.contains("old"));
-        assert!(cancelled.try_recv().is_ok());
-        assert_eq!(registry.connected_client_count(), 2);
-        assert_eq!(registry.client_presence()["d1"].watches, 0);
-        assert_eq!(
-            registry.install(
-                "late",
-                "d1",
-                "grant".into(),
-                "connection-old".into(),
-                channel("late"),
-                125
-            ),
-            Err(RegistryError::ConnectionClosed),
-        );
-        registry.close_connection("d1", "connection-new", 130);
-        assert_eq!(registry.connected_client_count(), 1);
     }
 
     #[test]

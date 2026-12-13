@@ -277,7 +277,6 @@ impl HostRouter {
             &request.channel_id,
             &request.device_id,
             grant_id,
-            request.connection_ref.clone(),
             channel,
             now,
         ) {

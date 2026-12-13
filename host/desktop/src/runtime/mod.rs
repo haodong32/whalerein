@@ -31,7 +31,7 @@ use whalerein_hub::runtime::{
     SourceStatus,
 };
 use whalerein_hub::transport::crypto::HostIdentity;
-use whalerein_hub::transport::mqtt;
+use whalerein_hub::transport::ws;
 use whalerein_hub::transport::router::HostRouter;
 use whalerein_hub::{AuthorityId, CatalogInstance, Hub, ServiceMode};
 
@@ -218,11 +218,11 @@ impl Runtime {
                 let weak = Arc::downgrade(self);
                 let rejected = Arc::clone(&rejected);
                 Some(tokio::spawn(async move {
-                    let result = mqtt::run(router.clone(), config, receiver).await;
+                    let result = ws::run(router.clone(), config, receiver).await;
                     router.note_transport_stopped();
                     if let Some(runtime) = weak.upgrade() {
                         match result {
-                            Err(mqtt::MqttError::CredentialRejected) => {
+                            Err(ws::WsError::CredentialRejected) => {
                                 rejected.store(true, Ordering::Release);
                             }
                             Err(_) => runtime.record_error(
@@ -648,7 +648,7 @@ mod tests {
 
     fn test_credential(broker: SocketAddr) -> BrokerCredential {
         BrokerCredential {
-            mqtt_url: format!("mqtt://{broker}"),
+            mqtt_url: format!("ws://{broker}"),
             username: "host".to_string(),
             password: "secret".to_string(),
             node_id: "node".to_string(),

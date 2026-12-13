@@ -4,9 +4,9 @@ use std::sync::{Arc, Weak};
 use tokio::sync::watch;
 use whalerein_proto::{HostRequest, RequestKind};
 
-/// Access publishes lease expiry on its broker-authorized Host presence lane.
+/// Access publishes lease expiry on the Host presence channel.
 /// Bind the notice to the complete admitted request, independently of any
-/// MQTT connection that happened to observe a command result.
+/// WebSocket connection that happened to observe a command result.
 #[derive(Clone, Debug, Hash, PartialEq, Eq)]
 struct LeaseScope {
     request: String,

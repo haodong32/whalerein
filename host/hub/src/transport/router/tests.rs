@@ -2118,50 +2118,6 @@ async fn a_confirmed_create_recovers_its_lifecycle_receipt() {
 }
 
 #[tokio::test]
-async fn pairing_reply_fixture_holds_only_successful_commit_results() {
-    let (_hub, router, _device) = fixture().await;
-    let reply = HostResult {
-        request_id: "pair-commit-fixture".into(),
-        status: whalerein_proto::OnlineStatus::Succeeded as i32,
-        ..Default::default()
-    };
-    router.fixture_set_pair_commit_reply_hold(true);
-    let unrelated = HostResult {
-        request_id: "other".into(),
-        ..reply.clone()
-    };
-    router.fixture_hold_pair_commit_reply(&unrelated).await;
-    let failure = HostResult {
-        status: whalerein_proto::OnlineStatus::Rejected as i32,
-        ..reply.clone()
-    };
-    router.fixture_hold_pair_commit_reply(&failure).await;
-    assert_eq!(router.fixture_held_pair_commit_replies(), 0);
-
-    let waiting = router.fixture_hold_pair_commit_reply(&reply);
-    tokio::pin!(waiting);
-    assert!(
-        tokio::time::timeout(Duration::from_millis(10), &mut waiting)
-            .await
-            .is_err()
-    );
-    assert_eq!(router.fixture_held_pair_commit_replies(), 1);
-    router.fixture_set_pair_commit_reply_hold(false);
-    tokio::time::timeout(Duration::from_secs(1), waiting)
-        .await
-        .unwrap();
-    router.fixture_hold_pair_commit_reply(&reply).await;
-    assert_eq!(router.fixture_held_pair_commit_replies(), 1);
-
-    router.fixture_set_pair_commit_reply_drop(true);
-    assert!(!router.fixture_suppress_reply(&unrelated));
-    assert!(router.fixture_suppress_reply(&reply));
-    assert_eq!(router.fixture_dropped_pair_commit_replies(), 1);
-    router.fixture_set_pair_commit_reply_drop(false);
-    assert!(!router.fixture_suppress_reply(&reply));
-}
-
-#[tokio::test]
 async fn a_managed_pairing_claim_creates_the_host_grant() {
     use whalerein_proto::{
         PairingClaim, PairingClaimResult, PairingFinish, PairingHello, PairingHelloReply,
@@ -5964,32 +5920,6 @@ async fn owner_presence_groups_devices_and_disconnect_is_local_and_scoped() {
 }
 
 #[tokio::test]
-async fn broker_disconnect_removes_pending_handshakes_and_only_its_client_channel() {
-    let (_hub, router, mut device) = fixture().await;
-    let connection = "0123456789abcdef:fixture-observer";
-    device.begin(router.host_id());
-    let hello = device.hello(router.host_id(), ROUTING_VERSION);
-    let mut first = request("fixture-hello", RequestKind::Handshake, &device, hello);
-    first.connection_ref = connection.into();
-    let result = router.handle(first).await.unwrap();
-    assert_eq!(
-        result.status,
-        whalerein_proto::OnlineStatus::Succeeded as i32
-    );
-    assert_eq!(router.pending.lock().unwrap().len(), 1);
-    router.close_device_connection(PHONE, "");
-    assert_eq!(router.pending.lock().unwrap().len(), 1);
-    router.close_device_connection(PHONE, connection);
-    assert!(router.pending.lock().unwrap().is_empty());
-
-    device.channel_id = "later-channel".into();
-    establish(&router, &mut device).await;
-    assert_eq!(router.owner_snapshot(Default::default()).clients.len(), 1);
-    router.close_device_connection(PHONE, connection);
-    assert_eq!(router.owner_snapshot(Default::default()).clients.len(), 1);
-}
-
-#[tokio::test]
 async fn runtime_snapshot_without_observability_does_not_invent_readiness() {
     use crate::runtime::CloudState;
 
@@ -7186,31 +7116,7 @@ async fn close_device_connection_and_reset_connection_cancel_active_waits() {
     let session = only_session(&router, &mut device).await;
     let device_id = DeviceId::parse(PHONE).unwrap();
 
-    // 1. close_device_connection must cancel active waits for that (device, connection_ref) immediately.
-    let wait = whalerein_proto::WaitSession {
-        session_id: session.clone(),
-        wait_id: "wait-close-conn".into(),
-        timeout_ms: 10_000,
-    };
-    let request = HostRequest {
-        channel_id: device.channel_id.clone(),
-        device_id: device.id.clone(),
-        connection_ref: "conn-1".into(),
-        expires_at_unix_ms: crate::util::now_unix_ms() + 10_000,
-        ..Default::default()
-    };
-    let close_task = async {
-        tokio::time::sleep(Duration::from_millis(30)).await;
-        router.close_device_connection(&device.id, "conn-1");
-    };
-    let (result, ()) = tokio::time::timeout(Duration::from_millis(500), async {
-        tokio::join!(router.wait_session(&request, &device_id, wait), close_task)
-    })
-    .await
-    .expect("close_device_connection must cancel active wait immediately");
-    assert!(result.is_err());
-
-    // 2. reset_connection (fence_connection) must cancel all active waits immediately.
+    // reset_connection (fence_connection) must cancel all active waits immediately.
     let wait2 = whalerein_proto::WaitSession {
         session_id: session,
         wait_id: "wait-reset-conn".into(),

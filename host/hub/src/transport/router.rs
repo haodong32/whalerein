@@ -1195,20 +1195,7 @@ impl HostRouter {
             + 1
     }
 
-    /// Total QoS 1 publishes rejected for quota since this router started.
-    #[cfg(test)]
-    pub(crate) fn quota_rejected_publishes(&self) -> u64 {
-        self.quota_rejected_publishes.load(Ordering::Relaxed)
-    }
-
-    pub(super) fn requires_cloud_credentials(&self) -> bool {
-        self.cloud_route
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .is_some()
-    }
-
-    /// The MQTT transport loop ended. Readiness reports `stopped` instead of a
+    /// The transport loop ended. Readiness reports `stopped` instead of a
     /// stale `ready` or an invented `connecting`.
     pub fn note_transport_stopped(&self) {
         self.fence_connection();
@@ -3500,29 +3487,6 @@ impl HostRouter {
         result
     }
 
-    pub(crate) fn close_device_connection(&self, device_id: &str, connection_ref: &str) {
-        if device_id.is_empty()
-            || device_id.len() > 128
-            || connection_ref.is_empty()
-            || connection_ref.len() > 256
-        {
-            return;
-        }
-        let mut pending = self
-            .pending
-            .lock()
-            .unwrap_or_else(|error| error.into_inner());
-        pending.retain(|_, request| {
-            request.device != device_id || request.connection_ref != connection_ref
-        });
-        self.waits.cancel_connection(device_id, connection_ref);
-        self.channel_registry.close_connection(
-            device_id,
-            connection_ref,
-            crate::util::now_unix_ms(),
-        );
-    }
-
     /// Drop every authenticated channel and its watches. A channel belongs to the
     /// broker connection that carried its handshake, so a replacement
     /// connection must never revive an old observation.
@@ -4917,9 +4881,6 @@ fn channel_error(error: RegistryError) -> (ErrorCode, String) {
         RegistryError::DeviceMismatch => (ErrorCode::Forbidden, "channel device mismatch".into()),
         RegistryError::MissingGrant => (ErrorCode::Unauthorized, "channel has no grant".into()),
         RegistryError::ChannelConflict => (ErrorCode::Conflict, "channel already installed".into()),
-        RegistryError::ConnectionClosed => {
-            (ErrorCode::Unavailable, "broker connection closed".into())
-        }
     }
 }
 

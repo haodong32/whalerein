@@ -61,7 +61,7 @@ use std::time::Duration;
 use whalerein_hub::observe::metrics::HubMetrics;
 use whalerein_hub::transport::access::AccessClient;
 use whalerein_hub::transport::crypto::HostIdentity;
-use whalerein_hub::transport::mqtt::{self, MqttConfig};
+use whalerein_hub::transport::ws::{self, WsConfig};
 use whalerein_hub::transport::router::HostRouter;
 use whalerein_hub::{AgentAdapter, AuthorityId, Hub, HubConfig, ServiceMode};
 use whalerein_hub_codex::{CodexAdapter, CodexAdapterConfig, ExternalEndpoint};
@@ -153,12 +153,12 @@ async fn create_invitation(
 
 type BrokerTask = (
     tokio::sync::watch::Sender<bool>,
-    tokio::task::JoinHandle<Result<(), mqtt::MqttError>>,
+    tokio::task::JoinHandle<Result<(), ws::MqttError>>,
 );
 
-fn start_broker(router: &Arc<HostRouter>, config: &MqttConfig) -> BrokerTask {
+fn start_broker(router: &Arc<HostRouter>, config: &WsConfig) -> BrokerTask {
     let (shutdown, receiver) = tokio::sync::watch::channel(false);
-    let task = tokio::spawn(mqtt::run(Arc::clone(router), config.clone(), receiver));
+    let task = tokio::spawn(ws::run(Arc::clone(router), config.clone(), receiver));
     (shutdown, task)
 }
 
@@ -251,7 +251,7 @@ enum OwnerCommand {
 async fn fixture_command(
     router: &Arc<HostRouter>,
     access: &AccessClient,
-    config: &MqttConfig,
+    config: &WsConfig,
     relay: &mut Option<BrokerTask>,
     command: OwnerCommand,
     host: (&str, &HostIdentity),
@@ -349,7 +349,7 @@ async fn run_owner_fixture(
     directory: &Path,
     router: &Arc<HostRouter>,
     access: &AccessClient,
-    config: &MqttConfig,
+    config: &WsConfig,
     relay: &mut Option<BrokerTask>,
     host: (&str, &HostIdentity),
     agent: (&Hub, &str),
@@ -509,7 +509,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     println!("FINGERPRINT={}", identity.fingerprint());
     println!("ATTACHED_INSTANCE={}", instance.public_id);
 
-    let config = MqttConfig {
+    let config = WsConfig {
         host: broker_host,
         port: broker_port,
         client_id: format!("whalerein-host-{host_id}"),
@@ -519,7 +519,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         tls: optional("WHALEREIN_HUB_MQTT_CA_FILE")
             .map(std::fs::read)
             .transpose()?
-            .map(mqtt::tls_with_ca),
+            .map(ws::tls_with_ca),
     };
     let mut relay = Some(start_broker(&router, &config));
     // The MQTT loop connects asynchronously. Invitations retry until Access has

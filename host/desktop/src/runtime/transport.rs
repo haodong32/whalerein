@@ -13,7 +13,7 @@ use whalerein_hub::cloud::BrokerCredential;
 use whalerein_hub::observe::metrics::HubMetrics;
 use whalerein_hub::observe::Diagnostics;
 use whalerein_hub::transport::crypto::HostIdentity;
-use whalerein_hub::transport::mqtt::{self, MqttConfig};
+use whalerein_hub::transport::ws::{self, WsConfig};
 use whalerein_hub::transport::router::HostRouter;
 use whalerein_hub::Hub;
 
@@ -24,7 +24,7 @@ pub(super) struct TransportStart {
     pub router: Option<Arc<HostRouter>>,
     pub shutdown: Option<watch::Sender<bool>>,
     pub receiver: Option<watch::Receiver<bool>>,
-    pub config: Option<MqttConfig>,
+    pub config: Option<WsConfig>,
     pub error: Option<String>,
 }
 
@@ -69,12 +69,12 @@ pub(super) fn start(
     };
     let (host, port, username, password, access, secure) = match cloud {
         Some(credential) => {
-            let (secure, rest) = if let Some(rest) = credential.mqtt_url.strip_prefix("mqtts://") {
+            let (secure, rest) = if let Some(rest) = credential.mqtt_url.strip_prefix("wss://") {
                 (true, rest)
-            } else if let Some(rest) = credential.mqtt_url.strip_prefix("mqtt://") {
+            } else if let Some(rest) = credential.mqtt_url.strip_prefix("ws://") {
                 (false, rest)
             } else {
-                return TransportStart::failed("Cloud MQTT URL must be mqtt:// or mqtts://");
+                return TransportStart::failed("Cloud relay URL must be ws:// or wss://");
             };
             let authority = rest.trim_end_matches('/');
             let (host, port) = match authority.rsplit_once(':') {
@@ -104,22 +104,22 @@ pub(super) fn start(
             (
                 host.to_string(),
                 port,
-                std::env::var("WHALEREIN_HUB_MQTT_USER")
+                std::env::var("WHALEREIN_HUB_WS_USER")
                     .unwrap_or_else(|_| format!("host:{host_id}")),
-                std::env::var("WHALEREIN_HUB_MQTT_PASSWORD").unwrap_or_default(),
+                std::env::var("WHALEREIN_HUB_WS_PASSWORD").unwrap_or_default(),
                 std::env::var("WHALEREIN_HUB_ACCESS").ok(),
                 false,
             )
         }
     };
-    let ca_path = std::env::var_os("WHALEREIN_HUB_MQTT_CA");
+    let ca_path = std::env::var_os("WHALEREIN_HUB_WS_CA");
     let tls = match (secure, ca_path) {
         (secure, Some(path)) => match std::fs::read(path) {
-            Ok(ca) if secure => Some(mqtt::tls_with_ca_alpn(ca, Some(vec![b"mqtt".to_vec()]))),
-            Ok(ca) => Some(mqtt::tls_with_ca(ca)),
-            Err(_) => return TransportStart::failed("Could not read the configured MQTT CA"),
+            Ok(ca) if secure => Some(ws::tls_with_ca_alpn(ca, Some(vec![b"http/1.1".to_vec()]))),
+            Ok(ca) => Some(ws::tls_with_ca(ca)),
+            Err(_) => return TransportStart::failed("Could not read the configured relay CA"),
         },
-        (true, None) => match mqtt::tls_with_native_roots_alpn() {
+        (true, None) => match ws::tls_with_native_roots_alpn() {
             Ok(transport) => Some(transport),
             Err(error) => return TransportStart::failed(error),
         },
@@ -158,7 +158,7 @@ pub(super) fn start(
     if let Some(url) = access {
         router.set_access(whalerein_hub::transport::access::AccessClient::new(url));
     }
-    let config = MqttConfig {
+    let config = WsConfig {
         host,
         port,
         client_id: format!("whalerein-host-{host_id}"),
@@ -254,7 +254,7 @@ mod tests {
 
     fn credential() -> BrokerCredential {
         BrokerCredential {
-            mqtt_url: "mqtt://127.0.0.1:1883".to_string(),
+            mqtt_url: "ws://127.0.0.1:1883".to_string(),
             username: "host".to_string(),
             password: "secret".to_string(),
             node_id: "node".to_string(),
@@ -299,11 +299,11 @@ mod tests {
         let start = fixture.start(Some(&bad_scheme), None, "transport-test");
         assert_eq!(
             start.error.as_deref(),
-            Some("Cloud MQTT URL must be mqtt:// or mqtts://")
+            Some("Cloud relay URL must be ws:// or wss://")
         );
 
         let mut bad_port = credential();
-        bad_port.mqtt_url = "mqtt://broker:not-a-port".to_string();
+        bad_port.mqtt_url = "ws://broker:not-a-port".to_string();
         let start = fixture.start(Some(&bad_port), None, "transport-test");
         assert_eq!(start.error.as_deref(), Some("Cloud MQTT port is invalid"));
 
@@ -320,14 +320,14 @@ mod tests {
     fn standalone_transport_reads_environment_credentials() {
         let _env_guard = crate::test_support::env_lock();
         let _guard = super::transport_env_lock();
-        std::env::set_var("WHALEREIN_HUB_MQTT_USER", "env-user");
-        std::env::set_var("WHALEREIN_HUB_MQTT_PASSWORD", "env-password");
+        std::env::set_var("WHALEREIN_HUB_WS_USER", "env-user");
+        std::env::set_var("WHALEREIN_HUB_WS_PASSWORD", "env-password");
         std::env::set_var("WHALEREIN_HUB_ACCESS", "https://access.example.test");
         std::env::set_var("WHALEREIN_HUB_HOST_ID", "  pinned-host  ");
         let fixture = Fixture::new();
         let start = fixture.start(None, Some("127.0.0.1:1883"), "transport-test");
-        std::env::remove_var("WHALEREIN_HUB_MQTT_USER");
-        std::env::remove_var("WHALEREIN_HUB_MQTT_PASSWORD");
+        std::env::remove_var("WHALEREIN_HUB_WS_USER");
+        std::env::remove_var("WHALEREIN_HUB_WS_PASSWORD");
         std::env::remove_var("WHALEREIN_HUB_ACCESS");
         std::env::remove_var("WHALEREIN_HUB_HOST_ID");
         let config = start.config.expect("configured relay");
@@ -370,7 +370,7 @@ mod tests {
 
         // A secure URL without an explicit port uses 8883 and native roots.
         let mut secure = credential();
-        secure.mqtt_url = "mqtts://127.0.0.1".to_string();
+        secure.mqtt_url = "wss://127.0.0.1".to_string();
         let start = fixture.start(Some(&secure), None, "transport-test");
         let config = start.config.expect("secure relay");
         assert_eq!(config.port, 8883);
@@ -382,15 +382,15 @@ mod tests {
         let _guard = super::transport_env_lock();
         let missing = std::env::temp_dir().join("whalerein-missing-mqtt-ca.pem");
         let _ = std::fs::remove_file(&missing);
-        std::env::set_var("WHALEREIN_HUB_MQTT_CA", &missing);
+        std::env::set_var("WHALEREIN_HUB_WS_CA", &missing);
         let fixture = Fixture::new();
         let mut secure = credential();
-        secure.mqtt_url = "mqtts://127.0.0.1:8883".to_string();
+        secure.mqtt_url = "wss://127.0.0.1:8883".to_string();
         let start = fixture.start(Some(&secure), None, "transport-test");
-        std::env::remove_var("WHALEREIN_HUB_MQTT_CA");
+        std::env::remove_var("WHALEREIN_HUB_WS_CA");
         assert_eq!(
             start.error.as_deref(),
-            Some("Could not read the configured MQTT CA")
+            Some("Could not read the configured relay CA")
         );
     }
 

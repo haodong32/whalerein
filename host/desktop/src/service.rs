@@ -421,7 +421,7 @@ mod tests {
 
     fn credential(environment: CloudEnvironment, workspace: &str) -> BrokerCredential {
         BrokerCredential {
-            mqtt_url: "mqtts://broker.example.test:8883".to_string(),
+            mqtt_url: "wss://broker.example.test:8883".to_string(),
             username: "host".to_string(),
             password: "secret".to_string(),
             node_id: "node".to_string(),

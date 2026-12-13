@@ -6,8 +6,8 @@ use std::time::Duration;
 
 use whalerein_hub::transport::access::AccessClient;
 use whalerein_hub::transport::crypto::HostIdentity;
-use whalerein_hub::transport::mqtt::{self, MqttConfig};
 use whalerein_hub::transport::router::HostRouter;
+use whalerein_hub::transport::ws::{self, WsConfig};
 use whalerein_hub::{
     AuthorityId, DeviceId, HistoryCursor, HistoryMessage, Hub, HubConfig, NativeSessionId,
     ServiceMode, SourceEvent, StoreKind, SyntheticAdapter, SyntheticInstanceSpec,
@@ -53,7 +53,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .ok_or("missing broker URL scheme")?
         .1;
     let (broker_host, broker_port) = address.rsplit_once(':').ok_or("missing broker port")?;
-    let config = MqttConfig {
+    let config = WsConfig {
         host: broker_host.into(),
         port: broker_port.parse()?,
         client_id: format!("whalerein-host-{HOST}"),
@@ -63,7 +63,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         tls: None,
     };
     let (shutdown, receiver) = tokio::sync::watch::channel(false);
-    let mqtt = tokio::spawn(mqtt::run(Arc::clone(&router), config, receiver));
+    let mqtt = tokio::spawn(ws::run(Arc::clone(&router), config, receiver));
 
     // The CLI polls a pending claim. Exercise the product owner decision path
     // with a disposable fixture owner rather than granting access in the test.
