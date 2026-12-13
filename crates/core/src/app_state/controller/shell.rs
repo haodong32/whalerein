@@ -86,7 +86,7 @@ impl AppController {
             ForgetMode::LocalOnly => self.shared.backend.forget_local_device().await,
         }
         .map_err(AppError::from)?;
-        self.shared.stop_observation();
+        self.shared.reset_identity_scope();
         self.cancel_wait();
         self.clear_last_session().await;
         self.shared.update(|state| {
@@ -103,7 +103,7 @@ impl AppController {
             .revoke_device()
             .await
             .map_err(AppError::from)?;
-        self.shared.stop_observation();
+        self.shared.reset_identity_scope();
         self.cancel_wait();
         self.clear_last_session().await;
         self.shared.update(|state| {

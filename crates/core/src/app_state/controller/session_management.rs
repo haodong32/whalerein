@@ -379,7 +379,11 @@ impl AppController {
     }
 
     /// Read the confirmed child after a fork. A failure keeps the fork result.
-    pub(super) async fn load_fork_child(&self, host_id: &str, generation: u64) {
+    pub(super) async fn load_fork_child(
+        &self,
+        host_id: &str,
+        token: crate::app_state::stores::op_fence::OpToken,
+    ) {
         let child = {
             let state = self.shared.state.lock().expect("app state");
             state.session_management.snapshot().fork.child_session_id
@@ -391,17 +395,14 @@ impl AppController {
         match self.shared.backend.load_session_details(&child.key()).await {
             Ok(summary) => {
                 let detail = AppSessionDetail::from_summary(host_id, summary);
-                self.shared.update(|state| {
-                    state
-                        .session_management
-                        .apply_fork_child(generation, detail)
-                });
+                self.shared
+                    .update(|state| state.session_management.apply_fork_child(token, detail));
             }
             Err(error) => {
                 self.shared.update(|state| {
                     state
                         .session_management
-                        .fail_fork_child(generation, AppError::from(error))
+                        .fail_fork_child(token, AppError::from(error))
                 });
             }
         }

@@ -1877,7 +1877,12 @@ impl CoreBackend for BarrierBackend {
         '_,
         crate::api::CoreResult<crate::app_state::backend::ShellStatus>,
     > {
-        Box::pin(async { Err(crate::api::CoreError::Unsupported) })
+        Box::pin(async { Ok(crate::app_state::backend::ShellStatus::default()) })
+    }
+    fn forget_device(
+        &self,
+    ) -> crate::app_state::backend::BoxFuture<'_, crate::api::CoreResult<()>> {
+        Box::pin(async { Ok(()) })
     }
     fn connect_host(
         &self,
@@ -2578,4 +2583,51 @@ async fn late_create_fork_and_select_model_results_are_fenced_after_scope_change
     assert_eq!(mgmt.session, Some(s2));
     assert_eq!(mgmt.fork.status, MutationStatus::Idle);
     assert!(mgmt.fork.child_session_id.is_none());
+}
+
+#[tokio::test]
+async fn forget_device_cancels_in_flight_attachment_downloads() {
+    let backend = Arc::new(BarrierBackend::new());
+    let controller = AppController::new(backend.clone());
+    let session = SessionRef::new("host", "session-1");
+
+    controller
+        .dispatch(AppAction::BeginAttachmentDownload {
+            session: session.clone(),
+            attachment_ref: "att-1".into(),
+            destination: "/tmp/att-1".into(),
+            file_name: Some("att-1.txt".into()),
+            overwrite: true,
+            media_type: "text/plain".into(),
+            name: "att-1.txt".into(),
+        })
+        .await
+        .expect("begin download");
+
+    tokio::task::yield_now().await;
+    controller
+        .dispatch(AppAction::ForgetDevice)
+        .await
+        .expect("forget device");
+
+    backend.download_release.notify_waiters();
+    controller
+        .dispatch(AppAction::AttachmentTransfer {
+            session: session.clone(),
+            attachment_ref: "att-1".into(),
+            timeout_ms: 500,
+        })
+        .await
+        .expect("wait cancelled transfer");
+
+    let transfer = all(&controller)
+        .attachments
+        .transfers
+        .into_iter()
+        .find(|t| t.session == session && t.attachment_ref == "att-1")
+        .expect("transfer present");
+    assert_eq!(
+        transfer.state,
+        crate::app_state::snapshot::TransferState::Cancelled
+    );
 }

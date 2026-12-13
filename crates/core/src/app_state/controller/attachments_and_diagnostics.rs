@@ -37,6 +37,7 @@ impl AppController {
             overwrite,
         };
         let shared = Arc::clone(&self.shared);
+        let scope_token = self.shared.identity_child_token();
         let session = session.clone();
         let attachment_ref = attachment_ref.to_owned();
         tokio::spawn(async move {
@@ -54,11 +55,17 @@ impl AppController {
                     );
                 }
             });
+            let scope_cancellation = cancellation.clone();
+            let scope_watcher = tokio::spawn(async move {
+                scope_token.cancelled().await;
+                scope_cancellation.cancel();
+            });
             let finish_cancellation = cancellation.clone();
             let result = shared
                 .backend
                 .download_attachment(request, sender, cancellation)
                 .await;
+            scope_watcher.abort();
             forwarder.await.ok();
             shared.finish_download(
                 &session,

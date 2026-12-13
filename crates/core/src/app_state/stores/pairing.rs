@@ -6,39 +6,56 @@
 
 use crate::app_state::snapshot::{AppPairingOutcome, AppPairingPrompt, PairingSnapshot};
 
+#[derive(Default)]
+enum PairingState {
+    #[default]
+    Idle,
+    Starting,
+    Prompting(AppPairingPrompt),
+    Finished(AppPairingOutcome),
+}
+
 /// Pairing section owned by the shell store.
 #[derive(Default)]
 pub(crate) struct PairingStore {
-    snapshot: PairingSnapshot,
+    state: PairingState,
 }
 
 impl PairingStore {
     pub(crate) fn snapshot(&self) -> PairingSnapshot {
-        self.snapshot.clone()
+        match &self.state {
+            PairingState::Idle => PairingSnapshot::default(),
+            PairingState::Starting => PairingSnapshot {
+                loading: true,
+                prompt: None,
+                outcome: None,
+            },
+            PairingState::Prompting(prompt) => PairingSnapshot {
+                loading: true,
+                prompt: Some(prompt.clone()),
+                outcome: None,
+            },
+            PairingState::Finished(outcome) => PairingSnapshot {
+                loading: false,
+                prompt: None,
+                outcome: Some(outcome.clone()),
+            },
+        }
     }
 
     /// Start a fresh attempt, clearing the previous terminal result.
     pub(crate) fn begin(&mut self) {
-        self.snapshot = PairingSnapshot {
-            loading: true,
-            prompt: None,
-            outcome: None,
-        };
+        self.state = PairingState::Starting;
     }
 
     /// Publish the confirmed prompt and its decision deadline.
     pub(crate) fn prompt(&mut self, prompt: AppPairingPrompt) {
-        self.snapshot.loading = true;
-        self.snapshot.prompt = Some(prompt);
+        self.state = PairingState::Prompting(prompt);
     }
 
     /// Apply the terminal result of the attempt.
     pub(crate) fn finish(&mut self, outcome: AppPairingOutcome) {
-        self.snapshot = PairingSnapshot {
-            loading: false,
-            prompt: None,
-            outcome: Some(outcome),
-        };
+        self.state = PairingState::Finished(outcome);
     }
 }
 

@@ -16,6 +16,7 @@ use crate::app_state::snapshot::{
     ModelSelectionView, MutationStatus, SessionManagementSnapshot, SessionRef,
 };
 use crate::app_state::stores::conversation::command_view;
+use crate::app_state::stores::op_fence::{OpFence, OpToken};
 
 /// The scope a management projection belongs to.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
@@ -46,22 +47,22 @@ pub(crate) struct SessionManagementStore {
     revision: u64,
     scope: Scope,
     catalog: Option<ModelCatalog>,
-    catalog_generation: u64,
+    catalog_fence: OpFence,
     catalog_status: LoadStatus,
     catalog_error: Option<AppError>,
     session_model: Option<SessionModel>,
-    session_model_generation: u64,
+    session_model_fence: OpFence,
     session_model_status: LoadStatus,
     session_model_error: Option<AppError>,
     stale: bool,
     selection: ModelSelectionView,
-    selection_generation: u64,
+    selection_fence: OpFence,
     create: CreateSessionView,
-    create_generation: u64,
+    create_fence: OpFence,
     fork: ForkSessionView,
-    fork_generation: u64,
+    fork_fence: OpFence,
     details: Option<AppSessionDetail>,
-    details_generation: u64,
+    details_fence: OpFence,
     details_status: LoadStatus,
     details_error: Option<AppError>,
     agents: Vec<AppSessionAgent>,
@@ -143,7 +144,7 @@ impl SessionManagementStore {
             self.catalog = cache_key
                 .as_ref()
                 .and_then(|key| self.cached_catalogs.get(key).cloned());
-            self.catalog_generation += 1;
+            self.catalog_fence.invalidate();
             self.catalog_status = if self.catalog.is_some() {
                 LoadStatus::Ready
             } else {
@@ -153,7 +154,7 @@ impl SessionManagementStore {
             self.session_model = cache_key
                 .as_ref()
                 .and_then(|key| self.cached_session_models.get(key).cloned());
-            self.session_model_generation += 1;
+            self.session_model_fence.invalidate();
             self.session_model_status = if self.session_model.is_some() {
                 LoadStatus::Ready
             } else {
@@ -162,13 +163,13 @@ impl SessionManagementStore {
             self.session_model_error = None;
             self.stale = false;
             self.selection = ModelSelectionView::default();
-            self.selection_generation += 1;
+            self.selection_fence.invalidate();
             self.create = CreateSessionView::default();
-            self.create_generation += 1;
+            self.create_fence.invalidate();
             self.fork = ForkSessionView::default();
-            self.fork_generation += 1;
+            self.fork_fence.invalidate();
             self.details = None;
-            self.details_generation += 1;
+            self.details_fence.invalidate();
             self.details_status = LoadStatus::Idle;
             self.details_error = None;
             self.bump();
@@ -185,16 +186,16 @@ impl SessionManagementStore {
         }
     }
 
-    pub(crate) fn begin_catalog(&mut self) -> u64 {
-        self.catalog_generation += 1;
+    pub(crate) fn begin_catalog(&mut self) -> OpToken {
+        let token = self.catalog_fence.begin();
         self.catalog_status = LoadStatus::Loading;
         self.catalog_error = None;
         self.bump();
-        self.catalog_generation
+        token
     }
 
-    pub(crate) fn apply_catalog(&mut self, generation: u64, catalog: ModelCatalog) {
-        if generation != self.catalog_generation {
+    pub(crate) fn apply_catalog(&mut self, token: OpToken, catalog: ModelCatalog) {
+        if !self.catalog_fence.accepts(token) {
             return;
         }
         if !self.scope.host_id.is_empty() && !self.scope.session_id.is_empty() {
@@ -221,12 +222,12 @@ impl SessionManagementStore {
 
     /// Seed the catalog directly for offline scenario fixtures.
     pub(crate) fn seed_catalog(&mut self, catalog: ModelCatalog) {
-        self.catalog_generation += 1;
-        self.apply_catalog(self.catalog_generation, catalog);
+        let token = self.catalog_fence.begin();
+        self.apply_catalog(token, catalog);
     }
 
-    pub(crate) fn fail_catalog(&mut self, generation: u64, error: AppError) {
-        if generation != self.catalog_generation {
+    pub(crate) fn fail_catalog(&mut self, token: OpToken, error: AppError) {
+        if !self.catalog_fence.accepts(token) {
             return;
         }
         self.catalog_status = LoadStatus::Failed;
@@ -234,24 +235,23 @@ impl SessionManagementStore {
         self.bump();
     }
 
-    pub(crate) fn begin_session_model(&mut self) -> u64 {
-        self.session_model_generation += 1;
+    pub(crate) fn begin_session_model(&mut self) -> OpToken {
+        let token = self.session_model_fence.begin();
         self.session_model_status = LoadStatus::Loading;
         self.session_model_error = None;
         self.bump();
-        self.session_model_generation
+        token
     }
 
     /// Bind a passive-model read that is part of another action (such as a
     /// catalog load or model selection) without changing the visible load
     /// status.
-    pub(crate) fn prepare_session_model_read(&mut self) -> u64 {
-        self.session_model_generation += 1;
-        self.session_model_generation
+    pub(crate) fn prepare_session_model_read(&mut self) -> OpToken {
+        self.session_model_fence.begin()
     }
 
-    pub(crate) fn apply_session_model(&mut self, generation: u64, model: SessionModel) {
-        if generation != self.session_model_generation {
+    pub(crate) fn apply_session_model(&mut self, token: OpToken, model: SessionModel) {
+        if !self.session_model_fence.accepts(token) {
             return;
         }
         if !self.scope.host_id.is_empty() && !self.scope.session_id.is_empty() {
@@ -268,12 +268,12 @@ impl SessionManagementStore {
 
     /// Seed the passive session model directly for offline scenario fixtures.
     pub(crate) fn seed_session_model(&mut self, model: SessionModel) {
-        self.session_model_generation += 1;
-        self.apply_session_model(self.session_model_generation, model);
+        let token = self.session_model_fence.begin();
+        self.apply_session_model(token, model);
     }
 
-    pub(crate) fn fail_session_model(&mut self, generation: u64, error: AppError) {
-        if generation != self.session_model_generation {
+    pub(crate) fn fail_session_model(&mut self, token: OpToken, error: AppError) {
+        if !self.session_model_fence.accepts(token) {
             return;
         }
         self.session_model_status = LoadStatus::Failed;
@@ -281,17 +281,17 @@ impl SessionManagementStore {
         self.bump();
     }
 
-    pub(crate) fn begin_details(&mut self, session: &SessionRef) -> u64 {
+    pub(crate) fn begin_details(&mut self, session: &SessionRef) -> OpToken {
         self.set_scope(&session.host_id, Some(&session.session_id));
-        self.details_generation += 1;
+        let token = self.details_fence.begin();
         self.details_status = LoadStatus::Loading;
         self.details_error = None;
         self.bump();
-        self.details_generation
+        token
     }
 
-    pub(crate) fn apply_details(&mut self, generation: u64, detail: AppSessionDetail) {
-        if generation != self.details_generation
+    pub(crate) fn apply_details(&mut self, token: OpToken, detail: AppSessionDetail) {
+        if !self.details_fence.accepts(token)
             || detail.host_id != self.scope.host_id
             || detail.session_id != self.scope.session_id
         {
@@ -303,8 +303,8 @@ impl SessionManagementStore {
         self.bump();
     }
 
-    pub(crate) fn fail_details(&mut self, generation: u64, error: AppError) {
-        if generation != self.details_generation {
+    pub(crate) fn fail_details(&mut self, token: OpToken, error: AppError) {
+        if !self.details_fence.accepts(token) {
             return;
         }
         self.details_status = LoadStatus::Failed;
@@ -399,8 +399,8 @@ impl SessionManagementStore {
             .is_some_and(|catalog| is_choice_contained(catalog, choice))
     }
 
-    pub(crate) fn begin_selection(&mut self, choice: &ModelChoice, contained: bool) -> u64 {
-        self.selection_generation += 1;
+    pub(crate) fn begin_selection(&mut self, choice: &ModelChoice, contained: bool) -> OpToken {
+        let token = self.selection_fence.begin();
         if contained {
             self.stale = false;
             self.selection = ModelSelectionView {
@@ -421,16 +421,16 @@ impl SessionManagementStore {
             };
         }
         self.bump();
-        self.selection_generation
+        token
     }
 
     pub(crate) fn apply_selection(
         &mut self,
-        generation: u64,
+        token: OpToken,
         receipt: &ModelSelectionReceipt,
         handle: &CommandHandle,
     ) {
-        if generation != self.selection_generation {
+        if !self.selection_fence.accepts(token) {
             return;
         }
         self.selection = ModelSelectionView {
@@ -449,17 +449,17 @@ impl SessionManagementStore {
         self.bump();
     }
 
-    pub(crate) fn apply_selection_receipt(&mut self, generation: u64, handle: &CommandHandle) {
-        if generation != self.selection_generation {
+    pub(crate) fn apply_selection_receipt(&mut self, token: OpToken, handle: &CommandHandle) {
+        if !self.selection_fence.accepts(token) {
             return;
         }
         if let Some(receipt) = &handle.model_selection {
-            self.apply_selection(generation, receipt, handle);
+            self.apply_selection(token, receipt, handle);
         }
     }
 
-    pub(crate) fn fail_selection(&mut self, generation: u64, error: AppError) {
-        if generation != self.selection_generation {
+    pub(crate) fn fail_selection(&mut self, token: OpToken, error: AppError) {
+        if !self.selection_fence.accepts(token) {
             return;
         }
         let status = match error.code {
@@ -486,18 +486,18 @@ impl SessionManagementStore {
         }
     }
 
-    pub(crate) fn begin_create(&mut self) -> u64 {
-        self.create_generation += 1;
+    pub(crate) fn begin_create(&mut self) -> OpToken {
+        let token = self.create_fence.begin();
         self.create = CreateSessionView {
             status: MutationStatus::Submitting,
             ..CreateSessionView::default()
         };
         self.bump();
-        self.create_generation
+        token
     }
 
-    pub(crate) fn apply_create(&mut self, generation: u64, handle: &CommandHandle) {
-        if generation != self.create_generation {
+    pub(crate) fn apply_create(&mut self, token: OpToken, handle: &CommandHandle) {
+        if !self.create_fence.accepts(token) {
             return;
         }
         let receipt = handle.lifecycle_receipt.as_ref();
@@ -525,8 +525,8 @@ impl SessionManagementStore {
         self.bump();
     }
 
-    pub(crate) fn fail_create(&mut self, generation: u64, error: AppError) {
-        if generation != self.create_generation {
+    pub(crate) fn fail_create(&mut self, token: OpToken, error: AppError) {
+        if !self.create_fence.accepts(token) {
             return;
         }
         self.create = CreateSessionView {
@@ -538,18 +538,18 @@ impl SessionManagementStore {
         self.bump();
     }
 
-    pub(crate) fn begin_fork(&mut self) -> u64 {
-        self.fork_generation += 1;
+    pub(crate) fn begin_fork(&mut self) -> OpToken {
+        let token = self.fork_fence.begin();
         self.fork = ForkSessionView {
             status: MutationStatus::Submitting,
             ..ForkSessionView::default()
         };
         self.bump();
-        self.fork_generation
+        token
     }
 
-    pub(crate) fn apply_fork(&mut self, generation: u64, outcome: &ForkOutcome) -> bool {
-        if generation != self.fork_generation {
+    pub(crate) fn apply_fork(&mut self, token: OpToken, outcome: &ForkOutcome) -> bool {
+        if !self.fork_fence.accepts(token) {
             return false;
         }
         let receipt = outcome.handle.lifecycle_receipt.as_ref();
@@ -586,8 +586,8 @@ impl SessionManagementStore {
     }
 
     /// Attach the authoritative child detail read to a confirmed fork.
-    pub(crate) fn apply_fork_child(&mut self, generation: u64, detail: AppSessionDetail) {
-        if generation != self.fork_generation {
+    pub(crate) fn apply_fork_child(&mut self, token: OpToken, detail: AppSessionDetail) {
+        if !self.fork_fence.accepts(token) {
             return;
         }
         self.fork.child = Some(detail);
@@ -596,8 +596,8 @@ impl SessionManagementStore {
     }
 
     /// Record a failed child detail read without discarding the confirmed fork.
-    pub(crate) fn fail_fork_child(&mut self, generation: u64, error: AppError) {
-        if generation != self.fork_generation {
+    pub(crate) fn fail_fork_child(&mut self, token: OpToken, error: AppError) {
+        if !self.fork_fence.accepts(token) {
             return;
         }
         self.fork.child = None;
@@ -605,8 +605,8 @@ impl SessionManagementStore {
         self.bump();
     }
 
-    pub(crate) fn fail_fork(&mut self, generation: u64, error: AppError) {
-        if generation != self.fork_generation {
+    pub(crate) fn fail_fork(&mut self, token: OpToken, error: AppError) {
+        if !self.fork_fence.accepts(token) {
             return;
         }
         self.fork = ForkSessionView {

@@ -8,6 +8,9 @@ pub(crate) mod attachments;
 pub(crate) mod cloud;
 pub(crate) mod conversation;
 pub(crate) mod diagnostics;
+#[cfg(test)]
+mod invariants_proptest;
+pub(crate) mod op_fence;
 pub(crate) mod pairing;
 pub(crate) mod session_list;
 pub(crate) mod session_management;

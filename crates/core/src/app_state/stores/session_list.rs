@@ -5,11 +5,12 @@ use crate::api::SessionList;
 use crate::app_state::error::AppError;
 use crate::app_state::policy::{project_session_list, suggested_create_cwd};
 use crate::app_state::snapshot::{LoadStatus, SessionListSnapshot, SessionRow};
+use crate::app_state::stores::op_fence::{OpFence, OpToken};
 
 #[derive(Default)]
 pub(crate) struct SessionListStore {
     revision: u64,
-    load_generation: u64,
+    load: OpFence,
     host_id: String,
     status: LoadStatus,
     error: Option<AppError>,
@@ -49,8 +50,8 @@ impl SessionListStore {
         }
     }
 
-    pub(crate) fn begin_load(&mut self, host_id: &str) -> u64 {
-        self.load_generation = self.load_generation.wrapping_add(1);
+    pub(crate) fn begin_load(&mut self, host_id: &str) -> OpToken {
+        let token = self.load.begin();
         if self.host_id != host_id {
             self.rows.clear();
             self.error = None;
@@ -61,11 +62,11 @@ impl SessionListStore {
         self.status = LoadStatus::Loading;
         self.error = None;
         self.bump();
-        self.load_generation
+        token
     }
 
-    pub(crate) fn apply(&mut self, generation: u64, host_id: &str, list: &SessionList) {
-        if generation != self.load_generation {
+    pub(crate) fn apply(&mut self, token: OpToken, host_id: &str, list: &SessionList) {
+        if !self.load.accepts(token) {
             return;
         }
         if self.host_id != host_id {
@@ -83,8 +84,8 @@ impl SessionListStore {
         self.bump();
     }
 
-    pub(crate) fn fail(&mut self, generation: u64, error: AppError) {
-        if generation != self.load_generation {
+    pub(crate) fn fail(&mut self, token: OpToken, error: AppError) {
+        if !self.load.accepts(token) {
             return;
         }
         self.status = LoadStatus::Failed;

@@ -14,9 +14,19 @@ use crate::app_state::stores::cloud::CloudStore;
 use crate::app_state::stores::conversation::command_view;
 use crate::app_state::stores::pairing::PairingStore;
 
+/// Non-identity environment and config metadata that survives forget/revoke.
 #[derive(Default)]
-pub(crate) struct ShellStore {
-    revision: u64,
+struct ShellEnv {
+    service: String,
+    config_path: String,
+    data_dir: String,
+    testing_environment: Option<String>,
+    instance_id: Option<String>,
+}
+
+/// Identity-scoped shell state. Dropped atomically on `reset_identity`.
+#[derive(Default)]
+struct ShellIdentity {
     auth: AuthState,
     hosts: Vec<HostRow>,
     active_host: Option<String>,
@@ -26,11 +36,6 @@ pub(crate) struct ShellStore {
     loading: bool,
     error: Option<AppError>,
     recovery: Vec<RecoverySignal>,
-    service: String,
-    config_path: String,
-    data_dir: String,
-    testing_environment: Option<String>,
-    instance_id: Option<String>,
     account_state: String,
     remote_signout_pending: bool,
     device_access: String,
@@ -43,6 +48,13 @@ pub(crate) struct ShellStore {
     pairing: PairingStore,
 }
 
+#[derive(Default)]
+pub(crate) struct ShellStore {
+    revision: u64,
+    env: ShellEnv,
+    identity: ShellIdentity,
+}
+
 impl ShellStore {
     pub(crate) fn revision(&self) -> u64 {
         self.revision
@@ -53,15 +65,16 @@ impl ShellStore {
     }
 
     pub(crate) fn snapshot(&self) -> ShellSnapshot {
+        let id = &self.identity;
         ShellSnapshot {
             revision: self.revision,
-            auth: self.auth,
-            hosts: self
+            auth: id.auth,
+            hosts: id
                 .hosts
                 .iter()
                 .map(|host| {
                     let mut row = host.clone();
-                    if let Some(connection) = self.connections.get(&host.host_id) {
+                    if let Some(connection) = id.connections.get(&host.host_id) {
                         row.connection_state = Some(connection.state.as_str().to_owned());
                         row.connection_code = connection.code.clone();
                         row.connection_since_unix_ms = connection.since_unix_ms;
@@ -69,37 +82,41 @@ impl ShellStore {
                     row
                 })
                 .collect(),
-            active_host: self.active_host.clone(),
-            default_host: self.default_host.clone(),
-            last_session: self.last_session.clone(),
-            loading: self.loading,
-            error: self.error.clone(),
-            recovery: self.recovery.clone(),
-            service: self.service.clone(),
-            config_path: self.config_path.clone(),
-            data_dir: self.data_dir.clone(),
-            testing_environment: self.testing_environment.clone(),
-            instance_id: self.instance_id.clone(),
-            account_state: self.account_state.clone(),
-            remote_signout_pending: self.remote_signout_pending,
-            device_access: self.device_access.clone(),
-            last_revocation_state: self.last_revocation_state.clone(),
-            cloud: self.cloud.snapshot(),
-            pairing: self.pairing.snapshot(),
-            retained_operations: self.retained_operations.clone(),
-            pending_operations: self.pending_operations.clone(),
-            cached_message: self.cached_message.clone(),
-            last_read_message: self.last_read_message.clone(),
+            active_host: id.active_host.clone(),
+            default_host: id.default_host.clone(),
+            last_session: id.last_session.clone(),
+            loading: id.loading,
+            error: id.error.clone(),
+            recovery: id.recovery.clone(),
+            service: self.env.service.clone(),
+            config_path: self.env.config_path.clone(),
+            data_dir: self.env.data_dir.clone(),
+            testing_environment: self.env.testing_environment.clone(),
+            instance_id: self.env.instance_id.clone(),
+            account_state: id.account_state.clone(),
+            remote_signout_pending: id.remote_signout_pending,
+            device_access: id.device_access.clone(),
+            last_revocation_state: id.last_revocation_state.clone(),
+            cloud: id.cloud.snapshot(),
+            pairing: id.pairing.snapshot(),
+            retained_operations: id.retained_operations.clone(),
+            pending_operations: id.pending_operations.clone(),
+            cached_message: id.cached_message.clone(),
+            last_read_message: id.last_read_message.clone(),
         }
     }
 
     /// Replace both local journal projections.
     pub(crate) fn apply_retained_operations(&mut self, operations: RetainedOperations) {
-        self.retained_operations = operations.retained.iter().map(retained_operation).collect();
-        self.retained_operations
+        self.identity.retained_operations =
+            operations.retained.iter().map(retained_operation).collect();
+        self.identity
+            .retained_operations
             .sort_by(|left, right| left.operation_id.cmp(&right.operation_id));
-        self.pending_operations = operations.pending.iter().map(retained_operation).collect();
-        self.pending_operations
+        self.identity.pending_operations =
+            operations.pending.iter().map(retained_operation).collect();
+        self.identity
+            .pending_operations
             .sort_by(|left, right| left.operation_id.cmp(&right.operation_id));
         self.bump();
     }
@@ -107,9 +124,9 @@ impl ShellStore {
     /// Replace one projected operation in its journal list.
     pub(crate) fn apply_operation(&mut self, view: AppRetainedOperation) {
         let list = if view.kind == "send" {
-            &mut self.retained_operations
+            &mut self.identity.retained_operations
         } else {
-            &mut self.pending_operations
+            &mut self.identity.pending_operations
         };
         if let Some(existing) = list
             .iter_mut()
@@ -125,90 +142,76 @@ impl ShellStore {
 
     /// Record cold-launch cache evidence without opening a conversation.
     pub(crate) fn apply_cached_message(&mut self, evidence: AppCachedMessageEvidence) {
-        self.cached_message = Some(evidence);
+        self.identity.cached_message = Some(evidence);
         self.bump();
     }
 
     /// Record the latest exact history read.
     pub(crate) fn apply_message_read(&mut self, read: AppMessageRead) {
-        self.last_read_message = Some(read);
+        self.identity.last_read_message = Some(read);
         self.bump();
     }
 
     /// Apply one recovered control or pairing operation in place.
     pub(crate) fn apply_recovered_operation(&mut self, operation: RetainedOperation) {
-        let view = retained_operation(&operation);
-        let list = if view.kind == "send" {
-            &mut self.retained_operations
-        } else {
-            &mut self.pending_operations
-        };
-        if let Some(existing) = list
-            .iter_mut()
-            .find(|existing| existing.operation_id == view.operation_id)
-        {
-            *existing = view;
-        } else {
-            list.push(view);
-            list.sort_by(|left, right| left.operation_id.cmp(&right.operation_id));
-        }
-        self.bump();
+        self.apply_operation(retained_operation(&operation));
     }
 
     pub(crate) fn begin_load(&mut self) {
-        self.loading = true;
-        self.error = None;
+        self.identity.loading = true;
+        self.identity.error = None;
         self.bump();
     }
 
     pub(crate) fn apply(&mut self, status: ShellStatus) {
-        self.loading = false;
-        self.error = None;
+        let id = &mut self.identity;
+        id.loading = false;
+        id.error = None;
         let cloud_signed_out = (status.service == "whalerein_cloud" && !status.signed_in)
             || status.device_access == "sign_in_required";
-        self.auth = if status.paired && !cloud_signed_out {
+        id.auth = if status.paired && !cloud_signed_out {
             AuthState::Paired
         } else if status.signed_in {
             AuthState::SignedIn
         } else {
             AuthState::SignedOut
         };
-        self.hosts = status.hosts.iter().map(host_row).collect::<Vec<HostRow>>();
-        self.connections = status
+        id.hosts = status.hosts.iter().map(host_row).collect::<Vec<HostRow>>();
+        id.connections = status
             .connections
             .into_iter()
             .map(|connection| (connection.host_id.clone(), connection))
             .collect();
-        self.default_host = status.default_host;
-        self.last_session = status.last_session;
-        let still_present = self
+        id.default_host = status.default_host;
+        id.last_session = status.last_session;
+        let still_present = id
             .active_host
             .as_deref()
-            .is_some_and(|active| self.hosts.iter().any(|host| host.host_id == active));
+            .is_some_and(|active| id.hosts.iter().any(|host| host.host_id == active));
         if !still_present {
-            self.active_host = self
+            id.active_host = id
                 .default_host
                 .as_deref()
-                .filter(|host| self.hosts.iter().any(|row| row.host_id == *host))
+                .filter(|host| id.hosts.iter().any(|row| row.host_id == *host))
                 .map(str::to_owned)
                 .or_else(|| {
-                    self.hosts
+                    id.hosts
                         .iter()
                         .find(|host| host.online)
-                        .or_else(|| self.hosts.first())
+                        .or_else(|| id.hosts.first())
                         .map(|host| host.host_id.clone())
                 });
         }
-        self.recovery = status.recovery;
-        self.service = status.service;
-        self.config_path = status.config_path;
-        self.data_dir = status.data_dir;
-        self.testing_environment = status.testing_environment;
-        self.instance_id = status.instance_id;
-        self.account_state = status.account_state;
-        self.remote_signout_pending = status.remote_signout_pending;
-        self.device_access = status.device_access;
-        self.cloud.apply_shell(status.cloud);
+        id.recovery = status.recovery;
+        id.account_state = status.account_state;
+        id.remote_signout_pending = status.remote_signout_pending;
+        id.device_access = status.device_access;
+        id.cloud.apply_shell(status.cloud);
+        self.env.service = status.service;
+        self.env.config_path = status.config_path;
+        self.env.data_dir = status.data_dir;
+        self.env.testing_environment = status.testing_environment;
+        self.env.instance_id = status.instance_id;
         self.bump();
     }
 
@@ -217,47 +220,47 @@ impl ShellStore {
     pub(crate) fn apply_seed(&mut self, status: ShellStatus) {
         let cloud = status.cloud.clone();
         self.apply(status);
-        self.cloud.replace(cloud);
+        self.identity.cloud.replace(cloud);
         self.bump();
     }
 
     pub(crate) fn fail(&mut self, error: AppError) {
-        self.loading = false;
-        self.error = Some(error);
+        self.identity.loading = false;
+        self.identity.error = Some(error);
         self.bump();
     }
 
     pub(crate) fn set_active_host(&mut self, host_id: Option<String>) {
         let next = match host_id {
-            Some(host) if self.hosts.iter().any(|row| row.host_id == host) => Some(host),
+            Some(host) if self.identity.hosts.iter().any(|row| row.host_id == host) => Some(host),
             Some(_) => return,
             None => None,
         };
-        if next != self.active_host {
-            self.active_host = next;
+        if next != self.identity.active_host {
+            self.identity.active_host = next;
             self.bump();
         }
     }
 
     /// Clear the active Host only when the disconnected Host owned it.
     pub(crate) fn disconnect_host(&mut self, host_id: &str) {
-        if self.active_host.as_deref() == Some(host_id) {
-            self.active_host = None;
+        if self.identity.active_host.as_deref() == Some(host_id) {
+            self.identity.active_host = None;
             self.bump();
         }
     }
 
     pub(crate) fn set_default_host(&mut self, host_id: Option<String>) {
-        if host_id != self.default_host {
-            self.default_host = host_id;
+        if host_id != self.identity.default_host {
+            self.identity.default_host = host_id;
             self.bump();
         }
     }
 
     /// Project the conversation Core persisted for cold-launch routing.
     pub(crate) fn set_last_session(&mut self, session: Option<LastSessionRef>) {
-        if session != self.last_session {
-            self.last_session = session;
+        if session != self.identity.last_session {
+            self.identity.last_session = session;
             self.bump();
         }
     }
@@ -265,20 +268,23 @@ impl ShellStore {
     /// Apply one authoritative connection transition.
     pub(crate) fn apply_connection(&mut self, snapshot: ConnectionSnapshot) {
         let known = self
+            .identity
             .hosts
             .iter()
             .any(|host| host.host_id == snapshot.host_id);
         if !known {
             return;
         }
-        self.connections.insert(snapshot.host_id.clone(), snapshot);
+        self.identity
+            .connections
+            .insert(snapshot.host_id.clone(), snapshot);
         self.bump();
     }
 
     pub(crate) fn set_last_revocation(&mut self, state: Option<String>) {
-        if state != self.last_revocation_state {
-            self.last_revocation_state = state.clone();
-            self.cloud.set_last_revocation(state);
+        if state != self.identity.last_revocation_state {
+            self.identity.last_revocation_state = state.clone();
+            self.identity.cloud.set_last_revocation(state);
             self.bump();
         }
     }
@@ -288,43 +294,33 @@ impl ShellStore {
     /// Cloud is a section of the shell snapshot, so every Cloud transition
     /// bumps the shell revision the observers compare.
     pub(crate) fn cloud_mutate(&mut self, change: impl FnOnce(&mut CloudStore)) {
-        change(&mut self.cloud);
+        change(&mut self.identity.cloud);
         self.bump();
     }
 
     /// Start one pairing attempt and clear the previous terminal result.
     pub(crate) fn begin_pairing(&mut self) {
-        self.pairing.begin();
+        self.identity.pairing.begin();
         self.bump();
     }
 
     /// Publish the confirmed Host prompt with its decision deadline.
     pub(crate) fn apply_pairing_prompt(&mut self, prompt: AppPairingPrompt) {
-        self.pairing.prompt(prompt);
+        self.identity.pairing.prompt(prompt);
         self.bump();
     }
 
     /// Apply the terminal result of the pairing attempt.
     pub(crate) fn finish_pairing(&mut self, outcome: AppPairingOutcome) {
-        self.pairing.finish(outcome);
+        self.identity.pairing.finish(outcome);
         self.bump();
     }
 
     /// Reset identity-scoped view after forget/revoke succeeded.
-    ///
-    /// Reconstructs from `Default` while keeping only environment/config
-    /// metadata so newly added identity-scoped fields cannot silently survive
-    /// a forget/revoke transition.
     pub(crate) fn reset_identity(&mut self) {
-        *self = Self {
-            revision: self.revision,
+        self.identity = ShellIdentity {
             auth: AuthState::SignedOut,
-            service: std::mem::take(&mut self.service),
-            config_path: std::mem::take(&mut self.config_path),
-            data_dir: std::mem::take(&mut self.data_dir),
-            testing_environment: self.testing_environment.take(),
-            instance_id: self.instance_id.take(),
-            ..Self::default()
+            ..ShellIdentity::default()
         };
         self.bump();
     }
@@ -635,9 +631,9 @@ mod tests {
             pending: vec![operation("pair", "pairing")],
         });
         store.set_last_revocation(Some("revoked".into()));
-        store.remote_signout_pending = true;
-        store.device_access = "granted".into();
-        store.account_state = "signed_in".into();
+        store.identity.remote_signout_pending = true;
+        store.identity.device_access = "granted".into();
+        store.identity.account_state = "signed_in".into();
 
         store.reset_identity();
 

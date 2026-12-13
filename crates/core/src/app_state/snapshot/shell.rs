@@ -124,43 +124,6 @@ pub struct CloudSnapshot {
     pub error_scope: String,
 }
 
-impl CloudSnapshot {
-    /// Drop all per-account reads (sessions, directory, connect/revocation state).
-    pub(crate) fn clear_account_reads(&mut self) {
-        self.current_session_id = None;
-        self.sessions.clear();
-        self.directory.clear();
-        self.connecting_host_id = None;
-        self.last_connect = None;
-        self.last_revocation_state = None;
-    }
-
-    /// Replace the local account view after a confirmed sign-in or refresh.
-    pub fn set_account(&mut self, account: CloudAccountProfile) {
-        // Per-account reads (directory, sessions, last connect/revocation)
-        // must never cross account identities.
-        let changed = self.account.as_ref().is_some_and(|current| {
-            current.account_id != account.account_id || current.issuer != account.issuer
-        });
-        self.account = Some(account);
-        self.logout_pending = false;
-        self.error = None;
-        self.error_scope.clear();
-        if changed {
-            self.clear_account_reads();
-        }
-    }
-
-    /// Apply the locally retained signed-out state.
-    pub fn set_signed_out(&mut self, pending: bool) {
-        self.account = None;
-        self.logout_pending = pending;
-        self.clear_account_reads();
-        self.error = None;
-        self.error_scope.clear();
-    }
-}
-
 /// One confirmed Host prompt awaiting the user's pairing decision.
 ///
 /// `display_name` and `os_family` are the advisory pre-pair directory preview.

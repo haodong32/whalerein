@@ -16,6 +16,7 @@ use crate::api::{
     SessionEvent, WaitObservation, WaitReason,
 };
 use tokio::sync::mpsc;
+use tokio_util::sync::CancellationToken;
 
 use crate::app_state::action::AppAction;
 use crate::app_state::backend::{AttachmentRequest, CoreBackend, SendFollowResult};
@@ -104,12 +105,41 @@ enum ForgetMode {
     LocalOnly,
 }
 
+/// Hierarchical cancellation scopes owned by the controller.
+///
+/// Cancelling `identity` cascades to every child token derived from it
+/// (for example in-flight attachment downloads) and replaces the root with a
+/// fresh token for the next signed-in identity.
+struct ScopeTokens {
+    identity: CancellationToken,
+}
+
+impl Default for ScopeTokens {
+    fn default() -> Self {
+        Self {
+            identity: CancellationToken::new(),
+        }
+    }
+}
+
+impl ScopeTokens {
+    fn identity_child(&self) -> CancellationToken {
+        self.identity.child_token()
+    }
+
+    fn reset_identity(&mut self) {
+        self.identity.cancel();
+        self.identity = CancellationToken::new();
+    }
+}
+
 /// State shared by every clone of the controller handle.
 struct Shared {
     backend: Arc<dyn CoreBackend>,
     state: Mutex<AppState>,
     hub: ObserverHub,
     clock: Arc<dyn Clock>,
+    scopes: Mutex<ScopeTokens>,
     observation: Mutex<Option<Observation>>,
     host_monitor: Mutex<Option<tokio::task::JoinHandle<()>>>,
     pairing: Mutex<PairingRuntime>,
@@ -118,6 +148,15 @@ struct Shared {
     attachment_changed: tokio::sync::Notify,
     wait_task: Mutex<Option<tokio::task::JoinHandle<()>>>,
     scenario: Option<String>,
+}
+
+impl Drop for Shared {
+    fn drop(&mut self) {
+        self.reset_identity_scope();
+        if let Some(task) = self.wait_task.lock().expect("wait task").take() {
+            task.abort();
+        }
+    }
 }
 
 const SCOPES: [StoreScope; 6] = [
@@ -243,6 +282,37 @@ impl Shared {
         }
     }
 
+    fn identity_child_token(&self) -> CancellationToken {
+        self.scopes.lock().expect("scope tokens").identity_child()
+    }
+
+    /// Cancel every identity-scoped background task (observation, host
+    /// monitor, pairing, and in-flight attachment downloads) and mint a fresh
+    /// identity cancellation scope.
+    fn reset_identity_scope(&self) {
+        self.scopes.lock().expect("scope tokens").reset_identity();
+        self.abort_pairing();
+        self.stop_observation();
+        self.stop_host_monitor_task();
+        let active: Vec<((SessionRef, String), Cancellation)> = self
+            .downloads
+            .lock()
+            .expect("download lock")
+            .drain()
+            .collect();
+        if !active.is_empty() {
+            for (_, cancellation) in &active {
+                cancellation.cancel();
+            }
+            self.update(|state| {
+                for ((session, attachment_ref), _) in &active {
+                    state.attachments.cancel(session, attachment_ref);
+                }
+            });
+            self.attachment_changed.notify_waiters();
+        }
+    }
+
     fn stop_host_monitor_task(&self) {
         if let Some(task) = self.host_monitor.lock().expect("host monitor").take() {
             task.abort();
@@ -357,6 +427,7 @@ impl AppController {
                 state: Mutex::new(AppState::default()),
                 hub: ObserverHub::new(),
                 clock,
+                scopes: Mutex::new(ScopeTokens::default()),
                 observation: Mutex::new(None),
                 host_monitor: Mutex::new(None),
                 pairing: Mutex::new(PairingRuntime::default()),
@@ -379,6 +450,7 @@ impl AppController {
                 state: Mutex::new(AppState::default()),
                 hub: ObserverHub::new(),
                 clock,
+                scopes: Mutex::new(ScopeTokens::default()),
                 observation: Mutex::new(None),
                 host_monitor: Mutex::new(None),
                 pairing: Mutex::new(PairingRuntime::default()),
