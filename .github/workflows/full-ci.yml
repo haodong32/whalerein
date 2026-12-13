@@ -189,10 +189,6 @@ jobs:
           bash tools/repo/protoc-linux.sh "$RUNNER_TEMP/protoc"
           echo "$RUNNER_TEMP/protoc/bin" >> "$GITHUB_PATH"
 
-      - name: Install Mosquitto for Hub tests
-        if: contains(matrix.projects, 'hub')
-        run: sudo apt-get install --yes mosquitto
-
       - name: Install JavaScript workspace
         if: matrix.kind == 'node'
         run: pnpm install --frozen-lockfile
@@ -616,27 +612,6 @@ jobs:
           mkdir -p host/plugins/dsh-app-server/bin/win32-x64
           cp target/release/dsh-app-server-pipe.exe host/plugins/dsh-app-server/bin/win32-x64/
 
-      - name: Install Mosquitto for macOS Hub tests
-        if: runner.os == 'macOS' && contains(matrix.projects, 'hub')
-        env:
-          HOMEBREW_NO_AUTO_UPDATE: 1
-        run: |
-          brew install mosquitto
-          echo "$(brew --prefix)/sbin" >> "$GITHUB_PATH"
-
-      - name: Install Mosquitto for Windows Hub tests
-        if: runner.os == 'Windows' && contains(matrix.projects, 'hub')
-        shell: pwsh
-        run: |
-          $installer = Join-Path $env:RUNNER_TEMP 'mosquitto-2.1.4-install-windows-x64.exe'
-          Invoke-WebRequest -Uri 'https://mosquitto.org/files/binary/win64/mosquitto-2.1.4-install-windows-x64.exe' -OutFile $installer
-          if ((Get-FileHash -Path $installer -Algorithm SHA256).Hash -ne '034017c8f8e3b5b86bdbd971f6c5184370311058e4de7b96a0f10204bbb9e7c8') {
-            throw 'Unexpected Mosquitto installer checksum'
-          }
-          $install = Start-Process -FilePath $installer -ArgumentList '/S' -Wait -PassThru
-          if ($install.ExitCode -ne 0) { exit $install.ExitCode }
-          Join-Path $env:ProgramFiles 'Mosquitto' | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
-
       - name: Check, build and test selected native projects
         env:
           PROJECTS: ${{ toJSON(matrix.projects) }}
@@ -688,7 +663,6 @@ jobs:
       WHALEREIN_ACCEPTANCE_DATA_DIR: ${{ github.workspace }}/.data/acceptance/data
       WHALEREIN_ACCEPTANCE_ACCESS_IMAGE: whalerein-access:local
       WHALEREIN_ACCEPTANCE_RESTART_ACCESS: 'docker compose -f deploy/compose/stack.yaml -f deploy/compose/acceptance.yaml restart access'
-      WHALEREIN_ACCEPTANCE_RESTART_BROKER: 'docker compose -f deploy/compose/stack.yaml -f deploy/compose/acceptance.yaml restart mosquitto'
       WHALEREIN_ACCEPTANCE_STOP_ACCESS: 'docker stop --time 20 whalerein-access'
       WHALEREIN_ACCEPTANCE_START_ACCESS: 'docker start whalerein-access'
       WHALEREIN_ACCEPTANCE_ACCESS_CONTAINER: whalerein-access

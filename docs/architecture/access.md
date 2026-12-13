@@ -4,13 +4,13 @@
 
 Access is a Go monolith for transport authorization, pairing registration,
 durable command status copies, transient query correlation, and encrypted
-relay. One local SQLite database owns durable server state; the pinned
-Mosquitto 2.1.4 line (with the WhaleRein broker plugin) supplies transport and
-connection facts. No other Access node shares either resource.
+relay. One local SQLite database owns durable server state; the in-process
+authenticated WebSocket data plane supplies transport and connection facts.
+No other Access node shares either resource.
 
 Access implements Standalone mode with installation-scoped resources and External
 account mode with managed enrollment and App-session authority. Each process
-owns its own broker and SQLite state. Unknown modes fail configuration
+owns its own data plane and SQLite state. Unknown modes fail configuration
 validation. See [the deployment and identity design](access-evolution.md).
 
 ## Modules
@@ -40,12 +40,12 @@ httpapi -> auth, pairing, requests, payload
 pairing / requests -> store, broker
 payload -> store, quota directory
 store -> local SQLite
-broker -> local Mosquitto plugin
+broker -> in-process WebSocket registry
 ```
 
-Handlers use services for state and MQTT operations. `cmd/server` installs the
-broker callback set once after creating the services. The broker receives a
-narrow admission interface for event routing.
+Handlers use services for state and transport operations. `cmd/server` attaches
+the services to the WebSocket registry once at startup. The registry authorizes
+every channel from the verified principal and live grants.
 
 ## Node sync channel
 
@@ -528,13 +528,11 @@ installs the returned per-connection policy locally; publish, subscribe and
 delivery decisions never call Access. Presence comes from ordered broker
 connection notifications plus a sequence-bounded snapshot carrying the broker
 epoch, with HostReady as the readiness gate. A device Will is not a presence or
-revocation source. Active disconnect uses the private
-`$CONTROL/whalerein/v1` interface. The line heartbeat verifies the broker snapshot and durable
-grants independently of managed session projection. A managed session whose
-authority is pending cannot renew its connection lease and is disconnected
-by its exact broker reference. An affected Host can reconnect on the healthy
-line to receive pending authority; the device then authenticates again.
-See [Mosquitto line](mosquitto.md).
+revocation source. Active disconnect closes the matching WebSocket connections after the durable
+fence commits, using the connection registry instead of a broker control
+channel. A managed session whose authority is pending cannot renew its
+connection lease and is disconnected by its connection reference. See
+[WebSocket transport](transport.md).
 
 Standalone connection-test clients use username `probe:<host_id>` and a random client ID
 `whalerein-probe-<32 lowercase hex digits>`. Access validates the same provisioning

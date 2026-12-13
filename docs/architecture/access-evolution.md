@@ -17,7 +17,7 @@ in independent managed regions. Allow a private account and commerce program to
 authorize automatic pairing and manage regional policy. Automate replacement
 of compute instances without making them owners of durable identity or state.
 
-The initial implementation remains Go and PostgreSQL with Mosquitto. The
+The initial implementation remains Go and PostgreSQL with an in-process WebSocket data plane. The
 [Core client](core.md) remains self-contained Rust. Source
 operations remain behind the Host adapter. Neither Access nor management gains
 access to conversation plaintext or endpoint private keys.
@@ -34,10 +34,10 @@ those capabilities are later design constraints, not current implementation work
 
 Keep the architecture small and explicit:
 
-- Run one Access process with HTTP and MQTT responsibilities separated internally.
+- Run one Access process with HTTP and WebSocket responsibilities separated internally.
   Separate deployable roles and replica coordination only when implementing
   multi-instance hosting.
-- Keep PostgreSQL and Mosquitto as the only server dependencies. Use direct module
+- Keep PostgreSQL as the only external server dependency. Use direct module
   calls and ordinary transactions; add no generic workflow engine, event bus,
   plugin framework or distributed scheduler.
 - Expose only operations needed by actual callers. Do not add a public Go
@@ -121,10 +121,10 @@ Client + Host                      Account / commerce / region directory
       |                                      | authenticated management
 Access (API + relay)                   +-----+-----+
       |                                |           |
-PostgreSQL + Mosquitto                    Region A    Region B
+PostgreSQL + WebSocket data plane          Region A    Region B
                                     API pool    API pool
                                     relay       relay
-                                    PG + Mosquitto   PG + Mosquitto
+                                    PG + WebSocket   PG + WebSocket
 ```
 
 Standalone mode uses a local authority scoped to the installation; manual invitations
@@ -465,7 +465,7 @@ observations, replays revocations and resolves/restarts incomplete exchanges.
 Readiness is role-specific: an API can serve pending/status responses while relay
 availability is reported separately. Liveness alone never admits traffic.
 
-Creating a region additionally provisions PostgreSQL, Mosquitto, TLS endpoints,
+Creating a region additionally provisions PostgreSQL, TLS endpoints,
 backups and directory registration. Compute replacement does not migrate the
 database or change a workspace's home region. Cross-region disaster recovery
 requires fencing the old region, choosing acceptable replication loss, preserving

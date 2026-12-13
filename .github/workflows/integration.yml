@@ -281,41 +281,6 @@ jobs:
           bash tools/repo/protoc-linux.sh "$RUNNER_TEMP/protoc"
           echo "$RUNNER_TEMP/protoc/bin" >> "$GITHUB_PATH"
 
-      # Mirror the integration image: the pinned broker is patched so deferred
-      # plugin work (CONNECT admission) runs on the next tick instead of
-      # stalling until an unrelated network event. Stock distro packages are
-      # not sufficient for the harness's 500 ms broker auth budget.
-      - name: Build the pinned Mosquitto broker and plugin headers
-        env:
-          MOSQUITTO_VERSION: '2.1.4'
-        run: |
-          set -euo pipefail
-          sudo apt-get install --yes --no-install-recommends \
-            build-essential ca-certificates curl libcjson-dev libedit-dev \
-            libsqlite3-dev libssl-dev patch
-          curl -fsSLo "$RUNNER_TEMP/mosquitto.tar.gz" \
-            "https://github.com/eclipse-mosquitto/mosquitto/archive/refs/tags/v${MOSQUITTO_VERSION}.tar.gz"
-          echo "11de1aac1a700a85031e744ad6a93661835d8e716bc21d1e40c94eb507b670ef  $RUNNER_TEMP/mosquitto.tar.gz" | sha256sum -c -
-          tar -xzf "$RUNNER_TEMP/mosquitto.tar.gz" -C "$RUNNER_TEMP"
-          cd "$RUNNER_TEMP/mosquitto-${MOSQUITTO_VERSION}"
-          patch -p0 < "$GITHUB_WORKSPACE/deploy/mosquitto/patches/loop-tick-schedule.patch"
-          make -j"$(nproc)" WITH_TLS=yes WITH_WEBSOCKETS=no WITH_DOCS=no WITH_HTTP_API=no
-          sudo make WITH_TLS=yes WITH_WEBSOCKETS=no WITH_DOCS=no WITH_HTTP_API=no install
-          sudo ldconfig
-          echo "/usr/local/sbin" >> "$GITHUB_PATH"
-
-      # Build the plugin here so a header or C error fails this step instead of
-      # being hidden inside the harness. The harness copies MOSQUITTO_PLUGIN
-      # into its run directory and records its digest.
-      - name: Build the Mosquitto broker plugin
-        run: |
-          set -euo pipefail
-          make -C deploy/mosquitto/plugin "MOSQUITTO_INCLUDE=$MOSQUITTO_INCLUDE" \
-            "OUTPUT=$RUNNER_TEMP/whalerein.so"
-          test -s "$RUNNER_TEMP/whalerein.so"
-          file "$RUNNER_TEMP/whalerein.so"
-          echo "MOSQUITTO_PLUGIN=$RUNNER_TEMP/whalerein.so" >> "$GITHUB_ENV"
-
       # The repository already pins DSH 0.2.2-rc.1 and its test tools in
       # tests/integration/native/package-lock.json; install that lockfile rather
       # than a private registry or an unpinned `npm install -g`.
@@ -328,7 +293,6 @@ jobs:
       - name: Verify pinned DSH
         run: |
           test "$(dsh --version)" = '0.2.2-rc.1'
-          command -v mosquitto
           python3 --version
 
       - name: Cache Rust dependencies and builds
