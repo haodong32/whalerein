@@ -943,6 +943,10 @@ mod protocol_tests {
     #[cfg(target_os = "macos")]
     #[test]
     fn native_account_credentials_round_trip_through_the_os_keychain() {
+        if !crate::test_support::keychain_available() {
+            eprintln!("keychain test skipped: OS keychain unavailable in this session");
+            return;
+        }
         let _keychain = crate::test_support::keychain_lock();
         let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
         let installation = format!("host-keychain-test-{}", std::process::id());
@@ -1062,6 +1066,10 @@ mod protocol_tests {
     #[cfg(target_os = "macos")]
     #[test]
     fn corrupt_keychain_entries_are_keychain_errors() {
+        if !crate::test_support::keychain_available() {
+            eprintln!("keychain test skipped: OS keychain unavailable in this session");
+            return;
+        }
         let _keychain = crate::test_support::keychain_lock();
         // Building an AccountClient constructs the HTTP stack, which requires
         // a process-wide rustls provider even though this test never issues a

@@ -1267,6 +1267,10 @@ mod harness_tests {
     #[cfg(target_os = "macos")]
     #[test]
     fn initialize_reports_an_unreadable_keychain_session() {
+        if !crate::test_support::keychain_available() {
+            eprintln!("keychain test skipped: OS keychain unavailable in this session");
+            return;
+        }
         let _keychain = keychain_lock();
         let _guard = env_lock();
         let app = MockApp::new();
@@ -1302,6 +1306,10 @@ mod harness_tests {
     #[cfg(target_os = "macos")]
     #[test]
     fn initialize_restores_a_keychain_account() {
+        if !crate::test_support::keychain_available() {
+            eprintln!("keychain test skipped: OS keychain unavailable in this session");
+            return;
+        }
         let _keychain = keychain_lock();
         let _guard = env_lock();
         let app = MockApp::new();
@@ -1338,6 +1346,10 @@ mod harness_tests {
     #[cfg(target_os = "macos")]
     #[test]
     fn initialize_discards_an_expired_keychain_session() {
+        if !crate::test_support::keychain_available() {
+            eprintln!("keychain test skipped: OS keychain unavailable in this session");
+            return;
+        }
         let _keychain = keychain_lock();
         let _guard = env_lock();
         let app = MockApp::new();
