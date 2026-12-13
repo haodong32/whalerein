@@ -293,6 +293,92 @@ async fn serve_client(socket: impl AsyncRead + AsyncWrite + Unpin, hello: Value)
                     json!({"state":{"active":true,"running":true,"turnId":"2"}})
                 }
             }
+            "session.history" if params["session_id"] == "retry-split-history" => {
+                let all = [
+                    json!({"type":"user/message","seq":1,"data":{"id":"m1","source":{"kind":"user"},"content":[{"type":"text","text":"prompt"}]}}),
+                    json!({"type":"turn/start","seq":2,"data":{"turn":1}}),
+                    json!({"type":"llm/retry","seq":3,"data":{"retryId":"r1","turn":1,"step":1}}),
+                    json!({"type":"llm/retry","seq":4,"data":{"retryId":"r2","turn":1,"step":1}}),
+                    json!({"type":"step/end","seq":5,"data":{"turn":1,"step":1}}),
+                    json!({"type":"assistant/message","seq":6,"data":{"message":{"id":"m6","content":[{"type":"text","text":"done"}]}}}),
+                ];
+                if let Some(after) = params["after_seq"].as_i64() {
+                    let events: Vec<_> = all
+                        .into_iter()
+                        .filter(|event| event["seq"].as_i64().unwrap() > after)
+                        .collect();
+                    json!({"events":events,"head_seq":6,"has_more":false})
+                } else if params["cursor"] == "retry-split-p1" {
+                    json!({"events":&all[0..4],"head_seq":6,"has_more":false})
+                } else if let Some(before) = params["before_seq"].as_i64() {
+                    if before == 6 {
+                        // Simulate a native page boundary that still splits seq 5 from seq 3..4.
+                        json!({"events":&all[4..5],"head_seq":6,"next_cursor":"retry-split-p1","has_more":true})
+                    } else {
+                        let events: Vec<_> = all
+                            .into_iter()
+                            .filter(|event| event["seq"].as_i64().unwrap() < before)
+                            .collect();
+                        json!({"events":events,"head_seq":6,"has_more":false})
+                    }
+                } else if let Some(through) = params["through_seq"].as_i64() {
+                    let events: Vec<_> = all
+                        .into_iter()
+                        .filter(|event| event["seq"].as_i64().unwrap() <= through)
+                        .collect();
+                    json!({"events":events,"head_seq":through,"has_more":false})
+                } else {
+                    json!({"events":&all[4..6],"head_seq":6,"next_cursor":"retry-split-p1","has_more":true})
+                }
+            }
+            "session.history" if params["session_id"] == "retry-started-split-history" => {
+                match params["cursor"].as_str() {
+                    None => json!({
+                        "events":[
+                            {"type":"step/end","seq":4,"data":{"turn":1,"step":1}},
+                            {"type":"assistant/message","seq":5,"data":{"message":{"id":"m5","content":[{"type":"text","text":"done"}]}}}
+                        ],
+                        "head_seq":5,
+                        "next_cursor":"retry-started-p2",
+                        "has_more":true
+                    }),
+                    Some("retry-started-p2") => json!({
+                        "events":[{"type":"llm/retry-started","seq":3,"data":{"retryId":"r1","turn":1,"step":1}}],
+                        "head_seq":5,
+                        "next_cursor":"retry-started-p1",
+                        "has_more":true
+                    }),
+                    Some("retry-started-p1") => json!({
+                        "events":[
+                            {"type":"turn/start","seq":1,"data":{"turn":1}},
+                            {"type":"llm/retry","seq":2,"data":{"retryId":"r1","turn":1,"step":1}}
+                        ],
+                        "head_seq":5,
+                        "has_more":false
+                    }),
+                    _ => unreachable!("unexpected cursor"),
+                }
+            }
+            "session.history" if params["session_id"] == "retry-settled-split-history" => {
+                match params["cursor"].as_str() {
+                    None => json!({
+                        "events":[{"type":"turn/end","seq":4,"data":{"turn":1}}],
+                        "head_seq":4,
+                        "next_cursor":"retry-settled-p1",
+                        "has_more":true
+                    }),
+                    Some("retry-settled-p1") => json!({
+                        "events":[
+                            {"type":"turn/start","seq":1,"data":{"turn":1}},
+                            {"type":"llm/retry","seq":2,"data":{"retryId":"r1","turn":1,"step":1}},
+                            {"type":"step/end","seq":3,"data":{"turn":1,"step":1}}
+                        ],
+                        "head_seq":4,
+                        "has_more":false
+                    }),
+                    _ => unreachable!("unexpected cursor"),
+                }
+            }
             "session.history" if params["session_id"] == "projected-history" => {
                 let all = [
                     json!({"type":"user/message","seq":1,"data":{"id":"m1","source":{"kind":"user"},"content":[{"type":"text","text":"fixture"}]}}),
@@ -1685,5 +1771,126 @@ async fn question_content_reassembles_only_matching_nonempty_chunks() {
             .await,
         Err(AdapterError::Protocol(_))
     ));
+    server.abort();
+}
+
+#[tokio::test]
+async fn retry_cancellation_survives_page_boundaries_and_matches_live_projection() {
+    use crate::events::Projection;
+    use crate::protocol::WireSessionEvent;
+
+    let home = TestHome::new();
+    let server = home.serve(INCARNATION);
+    let adapter = home.adapter();
+    let source = adapter.discover().await.unwrap().remove(0);
+    let connection = adapter.attach(&source).await.unwrap().connection;
+
+    let raw_events: Vec<WireSessionEvent> = serde_json::from_value(json!([
+        {"type":"user/message","seq":1,"data":{"id":"m1","source":{"kind":"user"},"content":[{"type":"text","text":"prompt"}]}},
+        {"type":"turn/start","seq":2,"data":{"turn":1}},
+        {"type":"llm/retry","seq":3,"data":{"retryId":"r1","turn":1,"step":1}},
+        {"type":"llm/retry","seq":4,"data":{"retryId":"r2","turn":1,"step":1}},
+        {"type":"step/end","seq":5,"data":{"turn":1,"step":1}},
+        {"type":"assistant/message","seq":6,"data":{"message":{"id":"m6","content":[{"type":"text","text":"done"}]}}}
+    ]))
+    .unwrap();
+    let mut live = Projection::default();
+    let live_ids: Vec<String> = raw_events
+        .iter()
+        .flat_map(|event| live.messages(event))
+        .map(|message| message.message_id)
+        .collect();
+    assert_eq!(
+        live_ids,
+        [
+            "m1",
+            "notice-3",
+            "notice-4",
+            "notice-retry-cancelled-5-r1",
+            "notice-retry-cancelled-5-r2",
+            "m6",
+        ]
+    );
+
+    // Reverse paging where a page boundary splits llm/retry (seq 3..4) from step/end (seq 5).
+    let session = NativeSessionId("retry-split-history".into());
+    for limit in [5, 2] {
+        let mut cursor = None;
+        let mut pages = Vec::new();
+        loop {
+            let page = connection
+                .read_history(&session, cursor, limit)
+                .await
+                .unwrap();
+            pages.push(page.messages);
+            if page.complete {
+                assert!(page.next_cursor.is_none());
+                break;
+            }
+            cursor = page.next_cursor;
+            assert!(cursor.is_some());
+        }
+        let paged_ids: Vec<String> = pages
+            .into_iter()
+            .rev()
+            .flatten()
+            .map(|message| message.message_id)
+            .collect();
+        assert_eq!(paged_ids, live_ids, "reverse limit={limit} must match live");
+    }
+
+    // Forward paging where after_seq splits llm/retry (seq 3..4) from step/end (seq 5).
+    let forward = connection
+        .read_history_at(
+            &session,
+            Some(HistoryCursor("seq:4".into())),
+            Some(HistoryCursor("seq:6".into())),
+            5,
+        )
+        .await
+        .unwrap();
+    let forward_ids: Vec<&str> = forward
+        .messages
+        .iter()
+        .map(|message| message.message_id.as_str())
+        .collect();
+    assert_eq!(
+        forward_ids,
+        [
+            "notice-retry-cancelled-5-r1",
+            "notice-retry-cancelled-5-r2",
+            "m6",
+        ]
+    );
+
+    // Started retry split across three pages must NOT be cancelled at step/end.
+    let started_page = connection
+        .read_history(
+            &NativeSessionId("retry-started-split-history".into()),
+            None,
+            5,
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        started_page
+            .messages
+            .iter()
+            .map(|message| message.message_id.as_str())
+            .collect::<Vec<_>>(),
+        ["m5"]
+    );
+
+    // Retry already cancelled by step/end on an older page must NOT be cancelled again at turn/end.
+    let settled_page = connection
+        .read_history(
+            &NativeSessionId("retry-settled-split-history".into()),
+            None,
+            5,
+        )
+        .await
+        .unwrap();
+    assert!(settled_page.messages.is_empty());
+
     server.abort();
 }

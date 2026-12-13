@@ -1,11 +1,14 @@
+use std::collections::HashSet;
+
 use serde_json::{json, Value};
 use whalerein_hub::{AdapterError, HistoryCursor, HistoryMessage, HistoryPage, NativeSessionId};
 
 use super::{history_cursor, DshConnection};
-use crate::events::Projection;
-use crate::protocol::HistoryResult;
+use crate::events::{is_retry_lifecycle_event, Projection};
+use crate::protocol::{HistoryResult, WireSessionEvent};
 
 const PROJECTED_CURSOR_PREFIX: &str = "dsh-projected:";
+const RETRY_SEED_PAGE_LIMIT: usize = 200;
 
 #[derive(Debug, Clone, Copy)]
 struct ProjectedCursor {
@@ -104,7 +107,121 @@ fn retain_newest(
     Some(boundary.encode())
 }
 
+/// Return turns whose `step/end` or `turn/end` in `events` is not preceded by a
+/// turn boundary (`turn/start` or earlier `turn/end`) within the same page.
+fn unresolved_retry_turns(events: &[WireSessionEvent]) -> HashSet<Option<u64>> {
+    let mut closed = HashSet::new();
+    let mut needed = HashSet::new();
+    for event in events {
+        match event.kind.as_str() {
+            "turn/start" => {
+                if let Some(turn) = event.data.get("turn").and_then(Value::as_u64) {
+                    closed.insert(Some(turn));
+                }
+            }
+            "step/end" | "turn/end" => {
+                let turn = event.data.get("turn").and_then(Value::as_u64);
+                if !closed.contains(&turn) {
+                    needed.insert(turn);
+                }
+                if event.kind == "turn/end" {
+                    closed.insert(turn);
+                }
+            }
+            _ => {}
+        }
+    }
+    needed
+}
+
 impl DshConnection {
+    async fn seed_projection(
+        &self,
+        session: &NativeSessionId,
+        page: &HistoryResult,
+        reverse: bool,
+        after_seq: Option<i64>,
+    ) -> Result<Projection, AdapterError> {
+        let mut needed = unresolved_retry_turns(&page.events);
+        if needed.is_empty() {
+            return Ok(Projection::default());
+        }
+        let Some(first_seq) = page.events.first().map(|event| event.seq) else {
+            return Ok(Projection::default());
+        };
+        let mut next_cursor: Option<String>;
+        let mut initial_through: Option<i64> = None;
+        if reverse {
+            if !page.has_more {
+                return Ok(Projection::default());
+            }
+            next_cursor = page.next_cursor.clone();
+        } else {
+            if after_seq.is_none_or(|seq| seq < 0) || first_seq <= 0 {
+                return Ok(Projection::default());
+            }
+            next_cursor = None;
+            initial_through = Some(first_seq - 1);
+        }
+
+        let mut prior_rev = Vec::new();
+        let mut oldest_seen = first_seq;
+        while !needed.is_empty() {
+            let mut params = json!({"session_id": session.0, "limit": RETRY_SEED_PAGE_LIMIT});
+            if let Some(cursor) = next_cursor.take() {
+                params["cursor"] = Value::String(cursor);
+            } else if let Some(through) = initial_through.take() {
+                params["through_seq"] = json!(through);
+            } else {
+                break;
+            }
+            let older: HistoryResult = self.call("session.history", params).await?;
+            for event in older
+                .events
+                .iter()
+                .rev()
+                .filter(|event| event.seq < oldest_seen)
+            {
+                if is_retry_lifecycle_event(event) {
+                    prior_rev.push(event.clone());
+                }
+                match event.kind.as_str() {
+                    "turn/end" => {
+                        needed.remove(&event.data.get("turn").and_then(Value::as_u64));
+                    }
+                    "turn/start" => {
+                        if let Some(turn) = event.data.get("turn").and_then(Value::as_u64) {
+                            needed.remove(&Some(turn));
+                        }
+                    }
+                    _ => {}
+                }
+                if needed.is_empty() {
+                    break;
+                }
+            }
+            if needed.is_empty() || !older.has_more {
+                break;
+            }
+            let page_oldest = older
+                .events
+                .first()
+                .map(|event| event.seq)
+                .filter(|&seq| seq < oldest_seen)
+                .ok_or_else(|| AdapterError::Protocol("DSH history did not advance".into()))?;
+            oldest_seen = page_oldest;
+            next_cursor = Some(older.next_cursor.ok_or_else(|| {
+                AdapterError::Protocol("DSH history did not provide a continuation".into())
+            })?);
+        }
+
+        let mut projection = Projection::default();
+        for event in prior_rev.iter().rev() {
+            projection.observe(event);
+        }
+        Ok(projection)
+    }
+
     pub(super) async fn history_at(
         &self,
         session: &NativeSessionId,
@@ -144,7 +261,8 @@ impl DshConnection {
                 )?;
             }
         }
-        let reverse = params.get("after_seq").is_none();
+        let after_seq = params.get("after_seq").and_then(Value::as_i64);
+        let reverse = after_seq.is_none();
         let result: HistoryResult = self.call("session.history", params).await?;
         if projected.is_some_and(|cursor| result.head_seq != Some(cursor.head)) {
             return Err(AdapterError::Protocol(
@@ -156,7 +274,9 @@ impl DshConnection {
                 "DSH history did not provide a continuation".into(),
             ));
         }
-        let mut projection = Projection::default();
+        let mut projection = self
+            .seed_projection(session, &result, reverse, after_seq)
+            .await?;
         let mut messages: Vec<_> = result
             .events
             .iter()

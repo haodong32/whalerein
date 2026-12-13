@@ -25,62 +25,85 @@ pub struct Projection {
 }
 
 impl Projection {
+    /// Advance retry state from an earlier durable event without emitting
+    /// messages, so paged history projections match a continuous live watcher.
+    pub fn observe(&mut self, event: &WireSessionEvent) {
+        let _ = self.advance_retries(event);
+    }
+
     pub fn messages(&mut self, event: &WireSessionEvent) -> Vec<HistoryMessage> {
-        let started_retry = event.kind == "llm/retry-started";
-        let scheduled_retry = event.kind == "llm/retry";
         let mut out = project_one(event).into_iter().collect::<Vec<_>>();
-        if scheduled_retry {
-            let Some(id) = event.data.get("retryId").and_then(Value::as_str) else {
-                return out;
-            };
-            self.retries.insert(
-                id.to_string(),
-                RetryRecord {
-                    turn: event.data.get("turn").and_then(Value::as_u64),
-                    step: event.data.get("step").and_then(Value::as_u64),
-                    started: false,
-                },
-            );
-        }
-        if started_retry {
-            if let Some(id) = event.data.get("retryId").and_then(Value::as_str) {
-                if let Some(retry) = self.retries.get_mut(id) {
-                    retry.started = true;
-                }
-            }
-        }
-        if event.kind == "step/end" || event.kind == "turn/end" {
-            let turn = event.data.get("turn").and_then(Value::as_u64);
-            let step = event.data.get("step").and_then(Value::as_u64);
-            let mut cancelled: Vec<String> = self
-                .retries
-                .iter()
-                .filter(|(_, retry)| !retry.started && retry.turn == turn)
-                .filter(|(_, retry)| event.kind == "turn/end" || retry.step == step)
-                .map(|(id, _)| id.clone())
-                .collect();
-            // A reverse page can resume within one settlement event.
-            cancelled.sort_unstable();
-            for id in cancelled {
-                self.retries.remove(&id);
-                out.push(HistoryMessage {
-                    origin_attempt: None,
-                    authored_at_unix_ms: event.created_at_unix_ms.max(0),
-                    message_id: format!("notice-retry-cancelled-{}", event.seq),
-                    role: "notice".into(),
-                    blocks: vec![whalerein_hub::HistoryBlock::Notice(
-                        whalerein_hub::NoticeContent {
-                            category: whalerein_hub::NoticeCategory::Retry,
-                            state: whalerein_hub::NoticeState::Cancelled,
-                            summary: Some("Model request retry cancelled".into()),
-                        },
-                    )],
-                    text: String::new(),
-                });
-            }
+        for id in self.advance_retries(event) {
+            out.push(HistoryMessage {
+                origin_attempt: None,
+                authored_at_unix_ms: event.created_at_unix_ms.max(0),
+                // One settlement can cancel more than one scheduled retry;
+                // the retry id keeps each cancellation notice distinct.
+                message_id: format!("notice-retry-cancelled-{}-{}", event.seq, id),
+                role: "notice".into(),
+                blocks: vec![whalerein_hub::HistoryBlock::Notice(
+                    whalerein_hub::NoticeContent {
+                        category: whalerein_hub::NoticeCategory::Retry,
+                        state: whalerein_hub::NoticeState::Cancelled,
+                        summary: Some("Model request retry cancelled".into()),
+                    },
+                )],
+                text: String::new(),
+            });
         }
         out
     }
+
+    fn advance_retries(&mut self, event: &WireSessionEvent) -> Vec<String> {
+        match event.kind.as_str() {
+            "llm/retry" => {
+                if let Some(id) = event.data.get("retryId").and_then(Value::as_str) {
+                    self.retries.insert(
+                        id.to_string(),
+                        RetryRecord {
+                            turn: event.data.get("turn").and_then(Value::as_u64),
+                            step: event.data.get("step").and_then(Value::as_u64),
+                            started: false,
+                        },
+                    );
+                }
+                Vec::new()
+            }
+            "llm/retry-started" => {
+                if let Some(id) = event.data.get("retryId").and_then(Value::as_str) {
+                    if let Some(retry) = self.retries.get_mut(id) {
+                        retry.started = true;
+                    }
+                }
+                Vec::new()
+            }
+            "step/end" | "turn/end" => {
+                let turn = event.data.get("turn").and_then(Value::as_u64);
+                let step = event.data.get("step").and_then(Value::as_u64);
+                let mut cancelled: Vec<String> = self
+                    .retries
+                    .iter()
+                    .filter(|(_, retry)| !retry.started && retry.turn == turn)
+                    .filter(|(_, retry)| event.kind == "turn/end" || retry.step == step)
+                    .map(|(id, _)| id.clone())
+                    .collect();
+                // A reverse page can resume within one settlement event.
+                cancelled.sort_unstable();
+                for id in &cancelled {
+                    self.retries.remove(id);
+                }
+                cancelled
+            }
+            _ => Vec::new(),
+        }
+    }
+}
+
+pub(crate) fn is_retry_lifecycle_event(event: &WireSessionEvent) -> bool {
+    matches!(
+        event.kind.as_str(),
+        "llm/retry" | "llm/retry-started" | "step/end" | "turn/end"
+    )
 }
 /// Project one durable Session event with no cross-event retry state.
 #[cfg(test)]
@@ -1166,6 +1189,47 @@ mod projection_tests {
             whalerein_hub::HistoryBlock::Notice(notice)
                 if notice.state == whalerein_hub::NoticeState::Cancelled
         )));
+    }
+
+    #[test]
+    fn two_cancelled_retries_get_distinct_notice_ids() {
+        let mut projection = Projection::default();
+        let mut first = event(
+            "llm/retry",
+            serde_json::json!({"retryId": "r1", "turn": 2, "step": 3}),
+        );
+        first.seq = 1;
+        projection.messages(&first);
+        let mut second = event(
+            "llm/retry",
+            serde_json::json!({"retryId": "r2", "turn": 2, "step": 3}),
+        );
+        second.seq = 2;
+        projection.messages(&second);
+        let mut ended = event("step/end", serde_json::json!({"turn": 2, "step": 3}));
+        ended.seq = 3;
+
+        let messages = projection.messages(&ended);
+        let cancelled: Vec<&whalerein_hub::HistoryMessage> = messages
+            .iter()
+            .filter(|message| {
+                matches!(
+                    &message.blocks[0],
+                    whalerein_hub::HistoryBlock::Notice(notice)
+                        if notice.state == whalerein_hub::NoticeState::Cancelled
+                )
+            })
+            .collect();
+        assert_eq!(cancelled.len(), 2);
+        let ids: std::collections::BTreeSet<&str> = cancelled
+            .iter()
+            .map(|message| message.message_id.as_str())
+            .collect();
+        assert_eq!(
+            ids.len(),
+            2,
+            "cancelled retries must keep distinct identities"
+        );
     }
 
     #[test]
