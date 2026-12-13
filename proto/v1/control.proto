@@ -207,13 +207,6 @@ message ScopedAuthority {
   bytes signature = 19;
 }
 
-message AuthorityAcknowledgement {
-  string node_id = 1;
-  string incarnation = 2;
-  repeated string authority_ids = 3;
-  string applied_policy_revision = 4;
-  int64 applied_at_unix_ms = 5;
-}
 
 enum RevocationState {
   REVOCATION_STATE_UNSPECIFIED = 0;

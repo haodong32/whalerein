@@ -169,3 +169,9 @@ Rationale: hard cut to the client-delivered scoped authority v2
 - removed field ScopedAuthority.serving_node_id (tag 12)
 - removed field ScopedAuthority.route_generation (tag 13)
 
+## Breaking change accepted
+
+Rationale: remove the retired authority acknowledgement surface
+
+- removed message AuthorityAcknowledgement
+

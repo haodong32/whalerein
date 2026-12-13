@@ -1307,45 +1307,6 @@
     "AttemptStarted": {
       "fields": []
     },
-    "AuthorityAcknowledgement": {
-      "fields": [
-        {
-          "json_name": "nodeId",
-          "name": "node_id",
-          "number": 1,
-          "repeated": false,
-          "type": "TYPE_STRING"
-        },
-        {
-          "json_name": "incarnation",
-          "name": "incarnation",
-          "number": 2,
-          "repeated": false,
-          "type": "TYPE_STRING"
-        },
-        {
-          "json_name": "authorityIds",
-          "name": "authority_ids",
-          "number": 3,
-          "repeated": true,
-          "type": "TYPE_STRING"
-        },
-        {
-          "json_name": "appliedPolicyRevision",
-          "name": "applied_policy_revision",
-          "number": 4,
-          "repeated": false,
-          "type": "TYPE_STRING"
-        },
-        {
-          "json_name": "appliedAtUnixMs",
-          "name": "applied_at_unix_ms",
-          "number": 5,
-          "repeated": false,
-          "type": "TYPE_INT64"
-        }
-      ]
-    },
     "CancelQuestion": {
       "fields": [
         {

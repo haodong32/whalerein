@@ -867,6 +867,7 @@ POST   /v1/pairing/claims              token in body
 GET    /v1/hosts                       device bearer token
 POST   /v1/hosts/{host_id}/requests     device bearer token
 GET    /v1/hosts/{host_id}/authority    device bearer token
+POST   /v1/hosts/{host_id}/authority    device bearer token (Cloud-signed ScopedAuthority relay)
 GET    /v1/hosts/{host_id}/directory    invitation token (pre-pair display metadata)
 GET    /v1/requests/{request_id}        device bearer token
 POST   /v1/requests/{request_id}/heartbeat  device bearer token
@@ -1884,12 +1885,16 @@ temporary ciphertext.
 - **Discovery.** Only an open route is advertised. A directory answer reports
   the node address, route generation and Central freshness separately from the
   endpoint's local liveness. A stale hint never grants access.
-- **Authority.** `ScopedAuthority` binds issuer, environment, workspace, Host,
-  Device, App session, both grant generations, serving node, route generation,
-  the immutable App-session proof key, policy revision and an absolute expiry
-  of at most 60 seconds from Central confirmation. Access and Host verify the
-  signature, scope, node and expiry independently. A renewal never replaces the
-  proof key or extends beyond the committed maximum.
+- **Authority.** `ScopedAuthority` v2 binds issuer, environment, workspace,
+  Host, Device, App session, the immutable App-session proof key, policy
+  revision and an absolute expiry of at most 300 seconds from Central
+  confirmation. It is client-delivered: Core fetches it from
+  `POST /api/v1/client/hosts/{host_id}/authority`, relays it to Access at
+  `POST /v1/hosts/{host_id}/authority`, and the Host verifies the signature,
+  scope and expiry before staging it. Access tracks no authority delivery
+  state. A renewal never replaces the proof key or extends beyond the
+  committed maximum, and an authority older than the staged one for the same
+  session is rejected.
 - **Revocation.** Central records the revocation first and refuses issuance
   under the affected revision. The `RevocationStatus` state is
   `pending_enforcement` until the frozen maximum affected deadline and

@@ -4916,31 +4916,6 @@
                 ]
               ]
             },
-            "AuthorityAcknowledgement": {
-              "fields": {
-                "node_id": {
-                  "type": "string",
-                  "id": 1
-                },
-                "incarnation": {
-                  "type": "string",
-                  "id": 2
-                },
-                "authority_ids": {
-                  "rule": "repeated",
-                  "type": "string",
-                  "id": 3
-                },
-                "applied_policy_revision": {
-                  "type": "string",
-                  "id": 4
-                },
-                "applied_at_unix_ms": {
-                  "type": "int64",
-                  "id": 5
-                }
-              }
-            },
             "RevocationState": {
               "values": {
                 "REVOCATION_STATE_UNSPECIFIED": 0,

@@ -24,15 +24,15 @@ validation. See [the deployment and identity design](access-evolution.md).
 | `internal/requests/` | Validation, dedupe, forwarding leases/retries, result application. |
 | `internal/broker/` | In-process realtime routing, readiness, presence, disconnect and opaque event routing. |
 | `internal/query/`, `internal/selfstatus/` | Transient query correlation and bounded self-status relay. |
-| `internal/admission/`, `internal/line/`, `internal/policy/` | Grant admission, broker reconciliation and connection policy projection. |
-| `internal/external/`, `internal/route/`, `internal/sync/`, `internal/authority/` | Managed enrollment, regional routing, the durable node sync channel and local App-session permit verification. |
+| `internal/admission/`, `internal/policy/` | Grant admission and the in-process connection policy shared by the WebSocket registry. |
+| `internal/external/`, `internal/route/`, `internal/sync/`, `internal/enforce/` | Managed enrollment, regional routing, the durable node sync channel, local App-session permit verification and revocation enforcement. |
 | `internal/revocations/` | The monotonic revocation cursor, local fence ordering and fail-closed freshness gate. |
 | `internal/observation/` | Redacted protocol and latency observations. |
 | `internal/payload/` | Node-local temporary ciphertext admission, staged write, hard expiry, reader leases, reconciliation and cleanup. |
 | `internal/relay/`, `internal/s3payload/` | Deployment-fixed object-backend seam: authorization, part manifest, signed S3 upload/download plans, Complete/Abort and bounded cleanup. |
 | `internal/store/` | SQL, transactions, migrations, cleanup. |
 | `internal/clientaddr/` | Ingress client address resolution, windowed pseudonyms, log redaction. |
-| `internal/meter/` | Broker usage ingestion, connection-counter deltas, workspace attribution, UTC-minute windows and durable `usage_batch` reporting; host NIC counters for node cost reconciliation; durable workspace block list, plugin block push and Device kick. |
+| `internal/meter/` | WebSocket byte-sample ingestion, connection-counter deltas, workspace attribution, UTC-minute windows and durable `usage_batch` reporting; host NIC counters for node cost reconciliation; durable workspace block list and Device/session kick. |
 | `internal/config/`, `internal/diagnostics/` | Validated configuration, redacted logs, metrics. |
 
 ```text
@@ -50,9 +50,9 @@ every channel from the verified principal and live grants.
 ## Node sync channel
 
 In external mode, Access -> Cloud control traffic uses the durable node sync
-channel in `internal/sync`. Route attach/close/inventory are push events and
-authority renewal is a synchronous request; the long-poll carries commands,
-health and hints. The hello registers the incarnation, so there is no separate
+channel in `internal/sync`. Route attach/close/inventory are push events; the
+long-poll carries commands, health and hints. Authority is client-delivered and
+never travels on this channel. The hello registers the incarnation, so there is no separate
 register call. Cloud -> Access admin flows still use the existing HTTP adapter.
 
 The hello advertises `draining` when the deployment sets `drain: true`
@@ -100,7 +100,7 @@ There is no silent fallback from system verification to custom roots.
 | Local SQLite table | Contents |
 |---|---|
 | `hosts` | Host identity, protocol metadata, pinned authorization public key. |
-| `external_enrollments` | Current generation, keys, broker credential hash, operation and disabled state. |
+| `external_enrollments` | Current generation, keys, transport credential hash, operation and disabled state. |
 | `external_removals` | Generation-scoped removal target, frozen revocations and enforcement receipt. |
 | `external_device_revocations` | Generation-scoped client revocation fences; never cleared by a re-add. |
 | `devices` | Pinned device identity; credentials have a single authority in `device_credentials`. |
@@ -152,9 +152,9 @@ one. Standalone grants use generation zero.
 
 Pairing operation receipts are durable. Transient transport correlation, presence
 caches and signature replay windows remain in memory. A still-valid host signature
-can be accepted again after restart. On reconnect Access applies a sequenced broker
-connection snapshot, which repairs Hosts and devices whose non-retained connection
-events were missed during the restart. There is no HTTP/REST presence lookup.
+can be accepted again after restart. On reconnect the WebSocket registry re-derives presence from the live
+connections, which repairs Hosts and devices whose transitions were missed
+during the restart. There is no HTTP/REST presence lookup.
 
 ## Traffic quota blocks
 
@@ -169,16 +169,12 @@ Cloud is silent.
 
 For an active `relay` block the enforcement worker:
 
-- pushes `principal device <id> <until-unix-ms> <revision>` and
-  `principal session <id> <until-unix-ms> <revision>` lines with
-  `op block set`, and targeted `op block clear` lines when a block lifts or
-  expires;
-- kicks the workspace's live Device and managed-session connections by broker
-  username (`device:<id>`, `session:<id>`) with the `kick` control operation.
-  Hosts are never kicked;
-- re-pushes the whole active set after a broker epoch change or an Access
-  restart, and picks up a new Device enrollment or managed session on the next
-  tick (default every two seconds).
+- applies the block to the in-process admission set for the affected Devices
+  and managed sessions, and withdraws it when the block lifts or expires;
+- closes the workspace's live Device and managed-session WebSocket connections
+  with the retryable quota reason; Hosts are never kicked;
+- reloads the active set after an Access restart, and picks up a new Device
+  enrollment or managed session on the next tick (default every two seconds).
 
 A Device request for a relay-blocked workspace is refused at the HTTP surface
 with status `429` and this stable document:
@@ -192,9 +188,9 @@ heartbeats use that refusal. Control-plane calls stay available so a user can
 always sign out or remove a Device: Device removal and revocation, host
 enrollment, credential replacement, pairing and Host listing are exempt. A
 quota check error fails open: the block list is cost protection, never an
-authorization input. The plugin refuses a blocked CONNECT synchronously with
-CONNACK `0x89`; Access does not convert that broker refusal into a credential
-error.
+authorization input. A blocked WebSocket handshake is refused with `429` before
+the upgrade; an established connection is closed with the retryable quota
+reason rather than reported as revoked.
 
 An active `object` block refuses new relay object reservations (`POST
 /v1/relay/objects`) and S3 download plans (`GET /v1/relay/objects/{id}` in `s3`
@@ -222,14 +218,14 @@ reservation.
 HostRequest -> authenticate grant -> validate -> dedupe
             -> offline: persist host_offline, do not publish
             -> online: persist received/pending -> lease -> WebSocket publish
-HostResult  -> validate topic host -> conditionally update the same request
+HostResult  -> validate channel host -> conditionally update the same request
 ```
 
 Leases use `FOR UPDATE SKIP LOCKED`. Publication happens outside the transaction.
-A crash between publish and recording success can repeat delivery; plugin dedupe
-prevents repeated execution. `published_once` prevents an uncertain delivery from
+A crash between send and recording success can repeat delivery; the receiver's
+message-id dedupe prevents repeated execution. `published_once` prevents an uncertain delivery from
 being reported as never forwarded after retry exhaustion.
-An ambiguous publish error can occur after the broker accepted data; exhausting
+An ambiguous send error can occur after Access wrote the frame; exhausting
 retries without a confirmed publication therefore leaves the result `unknown`.
 Under the existing wire contract, a later authenticated `succeeded` or `failed`
 result can settle it; a late `host_accepted` or `rejected` does not. The latter
@@ -252,52 +248,36 @@ results cannot restore expired bodies. Access never generates DSH success.
 
 ## Query admission
 
-The epoch-6 query lane is transient. A Device publishes one `HostRequest` on
-`.../h/<host>/d/<device>/query` at QoS 1 with the fixed response topic, the
-`request_id` as Correlation Data, a deadline-derived Message Expiry Interval and
-the Broker-stamped `whalerein-connection` property. Access admits it only when
-the relay epoch, topic/body scope, response topic, correlation, deadline,
-connection reference and current grant/enrollment all match. It then forwards
-the same request on the existing `.../request` topic with
-`HostRequest.connection_ref`, `grant_generation` and `enrollment_generation`
-filled, and keeps one in-memory waiter keyed by Host, Device and request ID.
-The waiter retains the admitted connection and grant through completion. No durable request
-row is written. Once the caller and grant are verified, a known offline Host
-receives no dispatch. Access returns a correlated `host_offline` status to
-the requesting connection. An unreconciled presence view returns `unavailable`.
-A malformed or unauthorized request has no reply path.
+The query lane is transient. A Device publishes one `HostRequest` on
+`host/{host}/device/{device}/query` on the reliable lane with the fixed
+`host/{host}/device/{device}/reply` response channel, the `request_id` in the
+frame correlation, its deadline in `deadline_unix_ms` and the registry-derived
+connection identity. Access admits it only when the relay epoch, channel and
+body scope, reply channel, correlation, deadline, connection reference and
+current grant/enrollment all match. It then forwards the same request on
+`host/{host}/request` with `HostRequest.connection_ref`,
+`grant_generation` and `enrollment_generation` filled, and keeps one in-memory
+waiter keyed by Host, Device and request ID. The waiter retains the admitted
+connection and grant through completion. No durable request row is written.
+Once the caller and grant are verified, a known offline Host receives no
+dispatch. Access returns a correlated `host_offline` status on the requesting
+connection. An unreconciled presence view returns `unavailable`. A malformed or
+unauthorized request has no reply path.
 
-The Host replies on `.../result`. Access matches and removes the waiter in one
-step. A reply without a Device ID requires a unique Host and request ID match.
-Access checks any referenced result object against the original scope and current
-grant, marks it issued, and publishes the reply on
-`.../d/<device_id>/reply` at QoS 1 with Correlation Data, the remaining Message
-Expiry Interval and `whalerein-target` set to the admitted connection
-reference. `HANDSHAKE` and `QUERY` kinds are the only
-kinds admitted on this ingress; `COMMAND` keeps its durable HTTPS path.
-
-The object directory records the managed login session from the authenticated
-Broker connection at query admission. A standalone connection has an empty
-login-session binding. A durable result inherits this scope from its admitted
-command row. Reserve, finish, issue, fetch and the revocation sweep
-use that same binding. The DSH conversation ID stays in the encrypted query.
-
-Access restart drops every transient waiter. A Device sees no reply and may
-retry a safe read within its caller deadline. An object already issued before
-the restart remains fetchable through its durable reservation while the
-original deadline and current authorization still match. Broker sequence numbers
-and connection IDs are local to a process epoch. An epoch change invalidates
-the old registry before the first new snapshot. A connection closure releases
-only work bound to that reference, including when a sibling remains online.
-Snapshot reconciliation includes managed sessions and preserves closures newer
-than the snapshot boundary.
+The Host replies on `host/{host}/result`. Access matches and removes the waiter
+in one step. A reply without a Device ID requires a unique Host and request ID
+match. Access checks any referenced result object against the original scope and
+current grant, marks it issued, and publishes the reply on
+`host/{host}/device/{device}/reply` with the same correlation and the remaining
+deadline. `HANDSHAKE` and `QUERY` kinds are the only kinds admitted on this
+ingress; `COMMAND` keeps its durable HTTPS path.
 
 ## Self-status bootstrap
 
 A Device that lost the last grant-revocation receipt can submit one bounded
 status exchange at `POST /v1/hosts/{host_id}/self-status` on the existing
 verified HTTPS ingress. The route needs no bearer token, App session, Cloud
-login, renewable ticket or ordinary broker admission. It is not a submission
+login, renewable ticket or ordinary transport admission. It is not a submission
 path: the JSON body is a `HostRequest` whose `kind` must be
 `REQUEST_KIND_SELF_STATUS`, whose inline `body` is one `SelfStatusRequest`, and
 whose routing, identity, reference, transport and generation fields must be
@@ -306,17 +286,16 @@ with its own single-use correlation id, the bounded HTTP trace id, a
 five-second expiry and `relay_version=6`, so a caller cannot supply an identity
 or an ordinary request.
 
-Access publishes that envelope on the private service topic
-`whalerein/v1/h/{host_id}/svc/self-status/request` at QoS 1 with the correlation
-data and the exact
-`whalerein/v1/h/{host_id}/svc/self-status/reply` response topic. The addressed
-Host is the only subscriber; only that Host may publish the reply. Access
-subscribes to `whalerein/v1/h/+/svc/self-status/reply`. Devices get no entry for
-either topic from durable policy or the fixed Access ACL, so a Device cannot
-address the lane even with an active grant. Access never subscribes to the
-request topic and never publishes the reply.
+Access publishes that envelope on the private service channel
+`host/{host_id}/svc/self-status/request` with the correlation and the exact
+`host/{host_id}/svc/self-status/reply` response channel. The addressed Host is
+the only subscriber; only that Host may publish the reply. Access subscribes to
+the service reply lanes. Devices are never authorized for either channel by
+durable policy or the fixed channel matrix, so a Device cannot address the lane
+even with an active grant. Access never subscribes to the request channel and
+never publishes the reply.
 
-A reply is accepted only when the topic Host, `request_id`, `grant_id` and
+A reply is accepted only when the channel Host, `request_id`, `grant_id` and
 challenge all match the one live waiter that created it. A match settles the
 waiter in one step and the reply is returned as the Host-produced `SelfStatus`
 (`grant_id`, `challenge`, `active`, `revoked_at_unix_ms`). Access never
@@ -340,7 +319,7 @@ body=SelfStatusRequest{grant_id, challenge}, expires_at_unix_ms=<now+5s>,
 protocol_version=1, relay_version=6, trace_id=<bounded HTTP trace>}` with no
 `device_id`, command id, channel id, reference or transport metadata; the Host
 resolves the device from its retained grant row. The Host must treat the service
-topic as purpose-only, bind the fresh challenge to the device-possession proof
+channel as purpose-only, bind the fresh challenge to the device-possession proof
 it authenticates, match the proven device key against that row, answer only the
 exact tuple, and expose no session, grant-edit, enrollment, ticket-renewal or
 escalation operation from this dispatcher. A successful reply is one
@@ -348,7 +327,7 @@ escalation operation from this dispatcher. A successful reply is one
 result_body=SelfStatus{grant_id, challenge, active, revoked_at_unix_ms}}`; a
 tuple the Host will not disclose is `status=rejected` with no body. Access
 cannot verify device possession or Host authorship of the status bytes; it only
-enforces the purpose, the tuple correlation, the bounds and the private topic. A
+enforces the purpose, the tuple correlation, the bounds and the private channel. A
 Host that answers without those checks would make the relay an oracle.
 
 ## Exact request liveness and cancellation
@@ -367,7 +346,7 @@ A bounded sweep atomically moves one elapsed live lease to an irreversible
 on the same row. The published notice is bounded and scoped to the exact
 Host/device/request/command/digest/deadline; it contains no question or answer
 content. Publish success is not native release, and a notice that cannot be
-published replays after restart or broker recovery. A late read may return the
+published replays after restart or transport recovery. A late read may return the
 recorded outcome but cannot reopen execution. Authorization revocation remains
 independent and stronger than transport or lease liveness.
 
@@ -389,7 +368,7 @@ Access streams ciphertext in one authorized request. The object directory uses
 one dedicated quota directory per Access node. SQLite records the opaque object
 id, owning node/owner, complete scope (host, optional device/session/channel,
 exactly one request, message or event identity, purpose and part), the request,
-enrollment generation and Broker connection reference for a query-scoped
+enrollment generation and registry connection reference for a query-scoped
 result, grant fence revisions, state, charged and exact bytes, SHA-256 digest,
 hard expiry, reader count and bounded cleanup retry state. Capacity is charged
 from reservation until the file is deleted: partial, ready and expired bytes
@@ -510,70 +489,66 @@ cannot affect a newer connection or grant under the same stable ID. Bytes
 already handed to transport may still arrive; no positive release decision is
 cached.
 
-Presence in the Host directory is Broker-derived. Access applies ordered
-`connected`/`disconnected` lifecycle events by sequence and repairs a missed
-event from a sequence-bounded broker snapshot that also carries the broker
-epoch. A delayed event or a snapshot entry for a superseded connection
-reference is stale. Cached freshness never authorizes grants. A Host is online
-only after `HostReady` confirms its request subscription on the current
-connection; cached observations expire after `presence.cache_ttl` unless a
-broker event or snapshot refreshes them. A device-only network loss changes
-that Device's local connection state, not the Host directory status. There is
-no device-Will presence fallback.
+Presence in the Host directory comes from the WebSocket registry. Access
+applies `connected`/`disconnected` transitions once per principal; a transition
+for a superseded connection instance is stale. Cached freshness never
+authorizes grants. A Host is online only after `HostReady` confirms its request
+subscription on the current connection; cached observations expire after
+`presence.cache_ttl` unless a registry transition refreshes them. A device-only
+network loss changes that Device's local connection state, not the Host
+directory status. There is no last-will presence fallback.
 
-## Broker and listeners
+## WebSocket listeners and flow control
 
-The broker plugin delegates CONNECT validation to the internal listener and
-installs the returned per-connection policy locally; publish, subscribe and
-delivery decisions never call Access. Presence comes from ordered broker
-connection notifications plus a sequence-bounded snapshot carrying the broker
-epoch, with HostReady as the readiness gate. A device Will is not a presence or
-revocation source. Active disconnect closes the matching WebSocket connections after the durable
-fence commits, using the connection registry instead of a broker control
-channel. A managed session whose authority is pending cannot renew its
-connection lease and is disconnected by its connection reference. See
+Every WebSocket connection is authorized in-process: the registry derives the
+allowed channels from the verified principal and live grants, and publish,
+subscribe and delivery decisions never call out to another process. Presence
+comes from connection transitions in the registry, with HostReady as the
+readiness gate. Active disconnect closes the matching WebSocket connections
+after the durable fence commits, using the connection registry. Access tracks
+no authority delivery state: a managed App session presents the Host-verified
+scoped authority itself before its first command. See
 [WebSocket transport](transport.md).
 
 Standalone connection-test clients use username `probe:<host_id>` and a random client ID
 `whalerein-probe-<32 lowercase hex digits>`. Access validates the same provisioning
 token as host authentication, but returns a distinct `probe` principal, calls no
-host-registration storage operation, and denies every publish/subscribe topic.
-Broker presence ignores probe usernames and client IDs, including callbacks that
-supply only one of them. This convention must ship with the plugin probe client;
-old Access versions reject it. Successful login proves credential acceptance,
-not the normal host's topic permissions or protocol execution.
+host-registration storage operation, and denies every publish and subscribe on
+every channel. Presence ignores probe usernames and client IDs, including
+callbacks that supply only one of them. This convention must ship with the
+transport probe client. Successful login proves credential acceptance, not the
+normal host's channel permissions or protocol execution.
 
-`/healthz` reports liveness; `/readyz` requires the local SQLite write probe and subscribed WebSocket transport;
-`/metrics` exposes bounded labels and requires the Access admin bearer. Public routes are defined in
-[`server.go`](../../services/access/internal/httpapi/server.go); encoding is defined by the
-[wire contract](../../proto/v1/WIRE.md).
+`/healthz` reports liveness; `/readyz` requires the local SQLite write probe and
+the subscribed WebSocket transport; `/metrics` exposes bounded labels and
+requires the Access admin bearer. Public routes are defined in
+[`server.go`](../../services/access/internal/httpapi/server.go); encoding is
+defined by the [wire contract](../../proto/v1/WIRE.md).
 
-See the [wire contract](../../proto/v1/WIRE.md#channels) for the
-complete-packet relay. Access publishes one complete WebSocket frame per application
-message it relays and requires `relay_version=6` on every request, result,
-event, query request/reply, readiness proof and receive advertisement it
-handles; a direct preview enforces the same epoch at its Host publisher. A hop
-computes the exact
-encoded packet for its topic and publishes inline when the packet fits the
-minimum of the local profile, the broker CONNACK/configured packet limit and the
+See the [wire contract](../../proto/v1/WIRE.md#channels) for the complete-frame
+relay. Access relays one binary frame per application message and requires
+`relay_version=6` on every request, result, event, query request/reply,
+readiness proof and receive advertisement it handles; a direct preview enforces
+the same epoch at its Host publisher. A hop sends a frame inline when it fits
+the minimum of the local profile, the configured `ws.max_frame` ceiling and the
 receiver advertisement. An oversized durable body is staged as exact ciphertext
-and published only as a packet-sized reference after staging completes; a
-reference that cannot itself fit fails explicitly with no publish.
+and sent only as an exact reference after staging completes; a reference that
+cannot itself fit fails explicitly with no send.
 
-For the QoS 1 control class Access owns the forwarding order. Each transport
-connection has one FIFO queue per control destination topic, a bounded global
-in-flight semaphore and bounded waiting bytes, so a blocked flow cannot stall an
-unrelated small message. There are no application fragments, reassembly
-buffers, transfer receipts or device ACK topics.
+Reliable channels (`/request`, `/result`, `/event`, `/query`, `/reply`, `/ack`,
+`/ready`, `/notice` and `svc/self-status/*`) carry a `message_id` and require an
+ACK. Access retries with bounded backoff until the ACK or the disconnect, and
+the receiver deduplicates repeated ids for ten minutes. Each connection has one
+ordered outbound queue and a byte-bounded pending-ACK budget, so a blocked flow
+cannot stall an unrelated small message and cannot grow without bound. A slow
+consumer is disconnected with `4408` rather than silently truncated. There are
+no application fragments, reassembly buffers or transfer receipts.
 
-The QoS 0 live class bypasses that control queue and Access entirely. The Host
-publishes each preview directly on the granted Device's
-`.../d/{device_id}/live` topic; the Broker policy checks the authenticated Host
-publisher, the exact Host/Device topic and the current grant at delivery.
-Access neither subscribes to nor republishes a preview, adds no durable row,
-outbox entry, receipt or notice, and never waits for an acknowledgement. A
-dropped preview affects derived display state only and never blocks control or
-query traffic.
+`/live` channels are best-effort and carry no `message_id`. The Host publishes
+each preview directly on the granted Device's `.../live` lane; Access neither
+stores nor retries a preview, adds no durable row or outbox entry, and never
+waits for an acknowledgement. A dropped preview affects derived display state
+only and never blocks control or query traffic.
 
 ## Durable request notices
 
@@ -590,20 +565,21 @@ or a closed execution, and no request/command identity, reference or content is
 logged. `/metrics` exposes only the pending count, oldest intent age and retry
 count.
 
-Broker ACLs follow the same topics: a Device publishes only its own
-`.../d/{device_id}/ready` advertisement and its own
-`.../d/{device_id}/query` requests; it subscribes to its own event, notice,
-reply and live topics and never publishes an acknowledgement. A Host publishes
-its own result and event topics and the direct `.../d/{device_id}/live` preview
-for granted Devices. Access publishes the request, device event, device notice
-and device reply topics and subscribes to results, events, device queries and
-device advertisements. Device previews are QoS 0; control and query topics stay
-QoS 1. The plugin policy is topic-based, so Access, Host and Core select the QoS
-by topic. The service-only self-status subtree is never projected to a Device:
-only Access publishes its request and only the addressed Host publishes its
-reply. Per-connection receive advertisements are keyed by the broker-derived
-connection generation, so a sibling reconnect never clears another receiver's
-budget; a grant or App-session revocation fences all of them.
+Channel authorization follows the principal: a Device publishes only its own
+`device/{device_id}/ready` advertisement and its own `device/{device_id}/query`
+requests; it subscribes to its own event, notice, reply and live lanes and never
+publishes an acknowledgement. A Host publishes its own result and event lanes
+and the direct `device/{device_id}/live` preview for granted Devices. Access
+publishes the request, device event, device notice and device reply lanes and
+subscribes to results, events, device queries and device advertisements. Device
+previews travel only on `/live` and are best-effort; control and query lanes are
+reliable and require an ACK. The channel name decides the delivery class, so
+Access, Host and Core select it by channel. The service-only self-status subtree
+is never projected to a Device: only Access publishes its request and only the
+addressed Host publishes its reply. Per-connection receive advertisements are
+keyed by the registry connection instance, so a sibling reconnect never clears
+another receiver's budget; a grant or App-session revocation fences all of
+them.
 
 Conversation payloads remain opaque to Access. The typed v1 Harness contract changes Host/Core domain handling, not grant ownership or server session authority. Bulk data-plane admission waits within bounded count/byte/context limits; controls bypass bulk admission.
 

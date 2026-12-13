@@ -1602,82 +1602,6 @@ func (x *ScopedAuthority) GetSignature() []byte {
 	return nil
 }
 
-type AuthorityAcknowledgement struct {
-	state                 protoimpl.MessageState `protogen:"open.v1"`
-	NodeId                string                 `protobuf:"bytes,1,opt,name=node_id,json=nodeId,proto3" json:"node_id,omitempty"`
-	Incarnation           string                 `protobuf:"bytes,2,opt,name=incarnation,proto3" json:"incarnation,omitempty"`
-	AuthorityIds          []string               `protobuf:"bytes,3,rep,name=authority_ids,json=authorityIds,proto3" json:"authority_ids,omitempty"`
-	AppliedPolicyRevision string                 `protobuf:"bytes,4,opt,name=applied_policy_revision,json=appliedPolicyRevision,proto3" json:"applied_policy_revision,omitempty"`
-	AppliedAtUnixMs       int64                  `protobuf:"varint,5,opt,name=applied_at_unix_ms,json=appliedAtUnixMs,proto3" json:"applied_at_unix_ms,omitempty"`
-	unknownFields         protoimpl.UnknownFields
-	sizeCache             protoimpl.SizeCache
-}
-
-func (x *AuthorityAcknowledgement) Reset() {
-	*x = AuthorityAcknowledgement{}
-	mi := &file_control_proto_msgTypes[13]
-	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
-	ms.StoreMessageInfo(mi)
-}
-
-func (x *AuthorityAcknowledgement) String() string {
-	return protoimpl.X.MessageStringOf(x)
-}
-
-func (*AuthorityAcknowledgement) ProtoMessage() {}
-
-func (x *AuthorityAcknowledgement) ProtoReflect() protoreflect.Message {
-	mi := &file_control_proto_msgTypes[13]
-	if x != nil {
-		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
-		if ms.LoadMessageInfo() == nil {
-			ms.StoreMessageInfo(mi)
-		}
-		return ms
-	}
-	return mi.MessageOf(x)
-}
-
-// Deprecated: Use AuthorityAcknowledgement.ProtoReflect.Descriptor instead.
-func (*AuthorityAcknowledgement) Descriptor() ([]byte, []int) {
-	return file_control_proto_rawDescGZIP(), []int{13}
-}
-
-func (x *AuthorityAcknowledgement) GetNodeId() string {
-	if x != nil {
-		return x.NodeId
-	}
-	return ""
-}
-
-func (x *AuthorityAcknowledgement) GetIncarnation() string {
-	if x != nil {
-		return x.Incarnation
-	}
-	return ""
-}
-
-func (x *AuthorityAcknowledgement) GetAuthorityIds() []string {
-	if x != nil {
-		return x.AuthorityIds
-	}
-	return nil
-}
-
-func (x *AuthorityAcknowledgement) GetAppliedPolicyRevision() string {
-	if x != nil {
-		return x.AppliedPolicyRevision
-	}
-	return ""
-}
-
-func (x *AuthorityAcknowledgement) GetAppliedAtUnixMs() int64 {
-	if x != nil {
-		return x.AppliedAtUnixMs
-	}
-	return 0
-}
-
 // Content-free enforcement report. Acknowledgements record delivery progress
 // only; `effective` is derived from the frozen maximum affected deadline, not
 // from an acknowledgement.
@@ -1695,7 +1619,7 @@ type RevocationStatus struct {
 
 func (x *RevocationStatus) Reset() {
 	*x = RevocationStatus{}
-	mi := &file_control_proto_msgTypes[14]
+	mi := &file_control_proto_msgTypes[13]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1707,7 +1631,7 @@ func (x *RevocationStatus) String() string {
 func (*RevocationStatus) ProtoMessage() {}
 
 func (x *RevocationStatus) ProtoReflect() protoreflect.Message {
-	mi := &file_control_proto_msgTypes[14]
+	mi := &file_control_proto_msgTypes[13]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1720,7 +1644,7 @@ func (x *RevocationStatus) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use RevocationStatus.ProtoReflect.Descriptor instead.
 func (*RevocationStatus) Descriptor() ([]byte, []int) {
-	return file_control_proto_rawDescGZIP(), []int{14}
+	return file_control_proto_rawDescGZIP(), []int{13}
 }
 
 func (x *RevocationStatus) GetScopeType() string {
@@ -1798,7 +1722,7 @@ type ExternalAuthorization struct {
 
 func (x *ExternalAuthorization) Reset() {
 	*x = ExternalAuthorization{}
-	mi := &file_control_proto_msgTypes[15]
+	mi := &file_control_proto_msgTypes[14]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1810,7 +1734,7 @@ func (x *ExternalAuthorization) String() string {
 func (*ExternalAuthorization) ProtoMessage() {}
 
 func (x *ExternalAuthorization) ProtoReflect() protoreflect.Message {
-	mi := &file_control_proto_msgTypes[15]
+	mi := &file_control_proto_msgTypes[14]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1823,7 +1747,7 @@ func (x *ExternalAuthorization) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ExternalAuthorization.ProtoReflect.Descriptor instead.
 func (*ExternalAuthorization) Descriptor() ([]byte, []int) {
-	return file_control_proto_rawDescGZIP(), []int{15}
+	return file_control_proto_rawDescGZIP(), []int{14}
 }
 
 func (x *ExternalAuthorization) GetAuthVersion() string {
@@ -1989,7 +1913,7 @@ type HostEnrollmentRequest struct {
 
 func (x *HostEnrollmentRequest) Reset() {
 	*x = HostEnrollmentRequest{}
-	mi := &file_control_proto_msgTypes[16]
+	mi := &file_control_proto_msgTypes[15]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -2001,7 +1925,7 @@ func (x *HostEnrollmentRequest) String() string {
 func (*HostEnrollmentRequest) ProtoMessage() {}
 
 func (x *HostEnrollmentRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_control_proto_msgTypes[16]
+	mi := &file_control_proto_msgTypes[15]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -2014,7 +1938,7 @@ func (x *HostEnrollmentRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use HostEnrollmentRequest.ProtoReflect.Descriptor instead.
 func (*HostEnrollmentRequest) Descriptor() ([]byte, []int) {
-	return file_control_proto_rawDescGZIP(), []int{16}
+	return file_control_proto_rawDescGZIP(), []int{15}
 }
 
 func (x *HostEnrollmentRequest) GetAuthorization() *ExternalAuthorization {
@@ -2079,7 +2003,7 @@ type HostCredential struct {
 
 func (x *HostCredential) Reset() {
 	*x = HostCredential{}
-	mi := &file_control_proto_msgTypes[17]
+	mi := &file_control_proto_msgTypes[16]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -2091,7 +2015,7 @@ func (x *HostCredential) String() string {
 func (*HostCredential) ProtoMessage() {}
 
 func (x *HostCredential) ProtoReflect() protoreflect.Message {
-	mi := &file_control_proto_msgTypes[17]
+	mi := &file_control_proto_msgTypes[16]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -2104,7 +2028,7 @@ func (x *HostCredential) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use HostCredential.ProtoReflect.Descriptor instead.
 func (*HostCredential) Descriptor() ([]byte, []int) {
-	return file_control_proto_rawDescGZIP(), []int{17}
+	return file_control_proto_rawDescGZIP(), []int{16}
 }
 
 func (x *HostCredential) GetHostId() string {
@@ -2180,7 +2104,7 @@ type HostEnrollmentStatus struct {
 
 func (x *HostEnrollmentStatus) Reset() {
 	*x = HostEnrollmentStatus{}
-	mi := &file_control_proto_msgTypes[18]
+	mi := &file_control_proto_msgTypes[17]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -2192,7 +2116,7 @@ func (x *HostEnrollmentStatus) String() string {
 func (*HostEnrollmentStatus) ProtoMessage() {}
 
 func (x *HostEnrollmentStatus) ProtoReflect() protoreflect.Message {
-	mi := &file_control_proto_msgTypes[18]
+	mi := &file_control_proto_msgTypes[17]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -2205,7 +2129,7 @@ func (x *HostEnrollmentStatus) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use HostEnrollmentStatus.ProtoReflect.Descriptor instead.
 func (*HostEnrollmentStatus) Descriptor() ([]byte, []int) {
-	return file_control_proto_rawDescGZIP(), []int{18}
+	return file_control_proto_rawDescGZIP(), []int{17}
 }
 
 func (x *HostEnrollmentStatus) GetHostId() string {
@@ -2303,7 +2227,7 @@ type HostEnrollmentResponse struct {
 
 func (x *HostEnrollmentResponse) Reset() {
 	*x = HostEnrollmentResponse{}
-	mi := &file_control_proto_msgTypes[19]
+	mi := &file_control_proto_msgTypes[18]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -2315,7 +2239,7 @@ func (x *HostEnrollmentResponse) String() string {
 func (*HostEnrollmentResponse) ProtoMessage() {}
 
 func (x *HostEnrollmentResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_control_proto_msgTypes[19]
+	mi := &file_control_proto_msgTypes[18]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -2328,7 +2252,7 @@ func (x *HostEnrollmentResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use HostEnrollmentResponse.ProtoReflect.Descriptor instead.
 func (*HostEnrollmentResponse) Descriptor() ([]byte, []int) {
-	return file_control_proto_rawDescGZIP(), []int{19}
+	return file_control_proto_rawDescGZIP(), []int{18}
 }
 
 func (x *HostEnrollmentResponse) GetStatus() *HostEnrollmentStatus {
@@ -2372,7 +2296,7 @@ type OperationStatus struct {
 
 func (x *OperationStatus) Reset() {
 	*x = OperationStatus{}
-	mi := &file_control_proto_msgTypes[20]
+	mi := &file_control_proto_msgTypes[19]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -2384,7 +2308,7 @@ func (x *OperationStatus) String() string {
 func (*OperationStatus) ProtoMessage() {}
 
 func (x *OperationStatus) ProtoReflect() protoreflect.Message {
-	mi := &file_control_proto_msgTypes[20]
+	mi := &file_control_proto_msgTypes[19]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -2397,7 +2321,7 @@ func (x *OperationStatus) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use OperationStatus.ProtoReflect.Descriptor instead.
 func (*OperationStatus) Descriptor() ([]byte, []int) {
-	return file_control_proto_rawDescGZIP(), []int{20}
+	return file_control_proto_rawDescGZIP(), []int{19}
 }
 
 func (x *OperationStatus) GetOperationId() string {
@@ -2519,7 +2443,7 @@ type HostClients struct {
 
 func (x *HostClients) Reset() {
 	*x = HostClients{}
-	mi := &file_control_proto_msgTypes[21]
+	mi := &file_control_proto_msgTypes[20]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -2531,7 +2455,7 @@ func (x *HostClients) String() string {
 func (*HostClients) ProtoMessage() {}
 
 func (x *HostClients) ProtoReflect() protoreflect.Message {
-	mi := &file_control_proto_msgTypes[21]
+	mi := &file_control_proto_msgTypes[20]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -2544,7 +2468,7 @@ func (x *HostClients) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use HostClients.ProtoReflect.Descriptor instead.
 func (*HostClients) Descriptor() ([]byte, []int) {
-	return file_control_proto_rawDescGZIP(), []int{21}
+	return file_control_proto_rawDescGZIP(), []int{20}
 }
 
 func (x *HostClients) GetObservingDeviceIds() []string {
@@ -2586,7 +2510,7 @@ type SessionProof struct {
 
 func (x *SessionProof) Reset() {
 	*x = SessionProof{}
-	mi := &file_control_proto_msgTypes[22]
+	mi := &file_control_proto_msgTypes[21]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -2598,7 +2522,7 @@ func (x *SessionProof) String() string {
 func (*SessionProof) ProtoMessage() {}
 
 func (x *SessionProof) ProtoReflect() protoreflect.Message {
-	mi := &file_control_proto_msgTypes[22]
+	mi := &file_control_proto_msgTypes[21]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -2611,7 +2535,7 @@ func (x *SessionProof) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use SessionProof.ProtoReflect.Descriptor instead.
 func (*SessionProof) Descriptor() ([]byte, []int) {
-	return file_control_proto_rawDescGZIP(), []int{22}
+	return file_control_proto_rawDescGZIP(), []int{21}
 }
 
 func (x *SessionProof) GetSessionId() string {
@@ -2807,13 +2731,7 @@ const file_control_proto_rawDesc = "" +
 	"\x12expires_at_unix_ms\x18\x11 \x01(\x03R\x0fexpiresAtUnixMs\x12\x15\n" +
 	"\x06key_id\x18\x12 \x01(\tR\x05keyId\x12\x1c\n" +
 	"\tsignature\x18\x13 \x01(\fR\tsignatureJ\x04\b\n" +
-	"\x10\vJ\x04\b\v\x10\fJ\x04\b\f\x10\rJ\x04\b\r\x10\x0e\"\xdf\x01\n" +
-	"\x18AuthorityAcknowledgement\x12\x17\n" +
-	"\anode_id\x18\x01 \x01(\tR\x06nodeId\x12 \n" +
-	"\vincarnation\x18\x02 \x01(\tR\vincarnation\x12#\n" +
-	"\rauthority_ids\x18\x03 \x03(\tR\fauthorityIds\x126\n" +
-	"\x17applied_policy_revision\x18\x04 \x01(\tR\x15appliedPolicyRevision\x12+\n" +
-	"\x12applied_at_unix_ms\x18\x05 \x01(\x03R\x0fappliedAtUnixMs\"\x86\x02\n" +
+	"\x10\vJ\x04\b\v\x10\fJ\x04\b\f\x10\rJ\x04\b\r\x10\x0e\"\x86\x02\n" +
 	"\x10RevocationStatus\x12\x1d\n" +
 	"\n" +
 	"scope_type\x18\x01 \x01(\tR\tscopeType\x12\x19\n" +
@@ -2956,57 +2874,56 @@ func file_control_proto_rawDescGZIP() []byte {
 }
 
 var file_control_proto_enumTypes = make([]protoimpl.EnumInfo, 5)
-var file_control_proto_msgTypes = make([]protoimpl.MessageInfo, 24)
+var file_control_proto_msgTypes = make([]protoimpl.MessageInfo, 23)
 var file_control_proto_goTypes = []any{
-	(RouteState)(0),                  // 0: whalerein.v1.RouteState
-	(RouteOutcome)(0),                // 1: whalerein.v1.RouteOutcome
-	(RevocationState)(0),             // 2: whalerein.v1.RevocationState
-	(EnrollmentState)(0),             // 3: whalerein.v1.EnrollmentState
-	(OperationState)(0),              // 4: whalerein.v1.OperationState
-	(*NodeIdentity)(nil),             // 5: whalerein.v1.NodeIdentity
-	(*NodeReport)(nil),               // 6: whalerein.v1.NodeReport
-	(*NodeReportAck)(nil),            // 7: whalerein.v1.NodeReportAck
-	(*HostRouteAttach)(nil),          // 8: whalerein.v1.HostRouteAttach
-	(*HostRoute)(nil),                // 9: whalerein.v1.HostRoute
-	(*HostRouteAttachReceipt)(nil),   // 10: whalerein.v1.HostRouteAttachReceipt
-	(*HostRouteClose)(nil),           // 11: whalerein.v1.HostRouteClose
-	(*HostRouteCloseReceipt)(nil),    // 12: whalerein.v1.HostRouteCloseReceipt
-	(*NodeInventory)(nil),            // 13: whalerein.v1.NodeInventory
-	(*NodeDrain)(nil),                // 14: whalerein.v1.NodeDrain
-	(*NodeInventoryAck)(nil),         // 15: whalerein.v1.NodeInventoryAck
-	(*RouteDiscovery)(nil),           // 16: whalerein.v1.RouteDiscovery
-	(*ScopedAuthority)(nil),          // 17: whalerein.v1.ScopedAuthority
-	(*AuthorityAcknowledgement)(nil), // 18: whalerein.v1.AuthorityAcknowledgement
-	(*RevocationStatus)(nil),         // 19: whalerein.v1.RevocationStatus
-	(*ExternalAuthorization)(nil),    // 20: whalerein.v1.ExternalAuthorization
-	(*HostEnrollmentRequest)(nil),    // 21: whalerein.v1.HostEnrollmentRequest
-	(*HostCredential)(nil),           // 22: whalerein.v1.HostCredential
-	(*HostEnrollmentStatus)(nil),     // 23: whalerein.v1.HostEnrollmentStatus
-	(*HostEnrollmentResponse)(nil),   // 24: whalerein.v1.HostEnrollmentResponse
-	(*OperationStatus)(nil),          // 25: whalerein.v1.OperationStatus
-	(*HostClients)(nil),              // 26: whalerein.v1.HostClients
-	(*SessionProof)(nil),             // 27: whalerein.v1.SessionProof
-	nil,                              // 28: whalerein.v1.HostClients.ConnectedEntry
-	(ErrorCode)(0),                   // 29: whalerein.v1.ErrorCode
+	(RouteState)(0),                // 0: whalerein.v1.RouteState
+	(RouteOutcome)(0),              // 1: whalerein.v1.RouteOutcome
+	(RevocationState)(0),           // 2: whalerein.v1.RevocationState
+	(EnrollmentState)(0),           // 3: whalerein.v1.EnrollmentState
+	(OperationState)(0),            // 4: whalerein.v1.OperationState
+	(*NodeIdentity)(nil),           // 5: whalerein.v1.NodeIdentity
+	(*NodeReport)(nil),             // 6: whalerein.v1.NodeReport
+	(*NodeReportAck)(nil),          // 7: whalerein.v1.NodeReportAck
+	(*HostRouteAttach)(nil),        // 8: whalerein.v1.HostRouteAttach
+	(*HostRoute)(nil),              // 9: whalerein.v1.HostRoute
+	(*HostRouteAttachReceipt)(nil), // 10: whalerein.v1.HostRouteAttachReceipt
+	(*HostRouteClose)(nil),         // 11: whalerein.v1.HostRouteClose
+	(*HostRouteCloseReceipt)(nil),  // 12: whalerein.v1.HostRouteCloseReceipt
+	(*NodeInventory)(nil),          // 13: whalerein.v1.NodeInventory
+	(*NodeDrain)(nil),              // 14: whalerein.v1.NodeDrain
+	(*NodeInventoryAck)(nil),       // 15: whalerein.v1.NodeInventoryAck
+	(*RouteDiscovery)(nil),         // 16: whalerein.v1.RouteDiscovery
+	(*ScopedAuthority)(nil),        // 17: whalerein.v1.ScopedAuthority
+	(*RevocationStatus)(nil),       // 18: whalerein.v1.RevocationStatus
+	(*ExternalAuthorization)(nil),  // 19: whalerein.v1.ExternalAuthorization
+	(*HostEnrollmentRequest)(nil),  // 20: whalerein.v1.HostEnrollmentRequest
+	(*HostCredential)(nil),         // 21: whalerein.v1.HostCredential
+	(*HostEnrollmentStatus)(nil),   // 22: whalerein.v1.HostEnrollmentStatus
+	(*HostEnrollmentResponse)(nil), // 23: whalerein.v1.HostEnrollmentResponse
+	(*OperationStatus)(nil),        // 24: whalerein.v1.OperationStatus
+	(*HostClients)(nil),            // 25: whalerein.v1.HostClients
+	(*SessionProof)(nil),           // 26: whalerein.v1.SessionProof
+	nil,                            // 27: whalerein.v1.HostClients.ConnectedEntry
+	(ErrorCode)(0),                 // 28: whalerein.v1.ErrorCode
 }
 var file_control_proto_depIdxs = []int32{
 	0,  // 0: whalerein.v1.HostRoute.state:type_name -> whalerein.v1.RouteState
 	1,  // 1: whalerein.v1.HostRouteAttachReceipt.outcome:type_name -> whalerein.v1.RouteOutcome
 	9,  // 2: whalerein.v1.HostRouteAttachReceipt.route:type_name -> whalerein.v1.HostRoute
-	29, // 3: whalerein.v1.HostRouteAttachReceipt.error_code:type_name -> whalerein.v1.ErrorCode
+	28, // 3: whalerein.v1.HostRouteAttachReceipt.error_code:type_name -> whalerein.v1.ErrorCode
 	1,  // 4: whalerein.v1.HostRouteCloseReceipt.outcome:type_name -> whalerein.v1.RouteOutcome
 	9,  // 5: whalerein.v1.HostRouteCloseReceipt.route:type_name -> whalerein.v1.HostRoute
-	29, // 6: whalerein.v1.HostRouteCloseReceipt.error_code:type_name -> whalerein.v1.ErrorCode
+	28, // 6: whalerein.v1.HostRouteCloseReceipt.error_code:type_name -> whalerein.v1.ErrorCode
 	9,  // 7: whalerein.v1.NodeInventory.routes:type_name -> whalerein.v1.HostRoute
 	9,  // 8: whalerein.v1.NodeInventoryAck.routes:type_name -> whalerein.v1.HostRoute
 	9,  // 9: whalerein.v1.RouteDiscovery.route:type_name -> whalerein.v1.HostRoute
 	2,  // 10: whalerein.v1.RevocationStatus.state:type_name -> whalerein.v1.RevocationState
-	20, // 11: whalerein.v1.HostEnrollmentRequest.authorization:type_name -> whalerein.v1.ExternalAuthorization
+	19, // 11: whalerein.v1.HostEnrollmentRequest.authorization:type_name -> whalerein.v1.ExternalAuthorization
 	3,  // 12: whalerein.v1.HostEnrollmentStatus.state:type_name -> whalerein.v1.EnrollmentState
-	23, // 13: whalerein.v1.HostEnrollmentResponse.status:type_name -> whalerein.v1.HostEnrollmentStatus
-	22, // 14: whalerein.v1.HostEnrollmentResponse.credential:type_name -> whalerein.v1.HostCredential
+	22, // 13: whalerein.v1.HostEnrollmentResponse.status:type_name -> whalerein.v1.HostEnrollmentStatus
+	21, // 14: whalerein.v1.HostEnrollmentResponse.credential:type_name -> whalerein.v1.HostCredential
 	4,  // 15: whalerein.v1.OperationStatus.state:type_name -> whalerein.v1.OperationState
-	28, // 16: whalerein.v1.HostClients.connected:type_name -> whalerein.v1.HostClients.ConnectedEntry
+	27, // 16: whalerein.v1.HostClients.connected:type_name -> whalerein.v1.HostClients.ConnectedEntry
 	17, // [17:17] is the sub-list for method output_type
 	17, // [17:17] is the sub-list for method input_type
 	17, // [17:17] is the sub-list for extension type_name
@@ -3026,7 +2943,7 @@ func file_control_proto_init() {
 			GoPackagePath: reflect.TypeOf(x{}).PkgPath(),
 			RawDescriptor: unsafe.Slice(unsafe.StringData(file_control_proto_rawDesc), len(file_control_proto_rawDesc)),
 			NumEnums:      5,
-			NumMessages:   24,
+			NumMessages:   23,
 			NumExtensions: 0,
 			NumServices:   0,
 		},
