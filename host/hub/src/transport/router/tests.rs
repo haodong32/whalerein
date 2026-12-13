@@ -6350,7 +6350,7 @@ fn signed_authority(
     use ed25519_dalek::Signer as _;
     let now = crate::util::now_unix_ms();
     let mut authority = whalerein_proto::ScopedAuthority {
-        auth_version: "whalerein/v1/scoped-authority-v1".into(),
+        auth_version: "whalerein/v1/scoped-authority-v2".into(),
         authority_id: "authority-1".into(),
         issuer: route.issuer.clone(),
         audience: route.audience.clone(),
@@ -6359,10 +6359,6 @@ fn signed_authority(
         host_id: "host-1".into(),
         device_id: PHONE.into(),
         session_id: session.into(),
-        grant_generation: 2,
-        host_grant_generation: 1,
-        serving_node_id: route.node_id.clone(),
-        route_generation: route.generation,
         session_proof_public_key: vec![3u8; 32],
         policy_revision: "r1".into(),
         issued_at_unix_ms: now,

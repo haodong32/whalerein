@@ -6,7 +6,6 @@ import (
 	"regexp"
 	"time"
 
-	"github.com/whalerein/whalerein/services/access/internal/authority"
 	"github.com/whalerein/whalerein/services/access/internal/policy"
 	"github.com/whalerein/whalerein/services/access/internal/store"
 )
@@ -76,9 +75,6 @@ func (s *Service) ManagedBrokerPolicy(ctx context.Context, sessionID, deviceID s
 		// authority, and must never be advertised as usable.
 		return policy.ManagedUnavailableResult("managed session has no valid authority proof key")
 	}
-	if result, delivered := s.authorityDelivered(permission, scoped); !delivered {
-		return result
-	}
 	connection := policy.Build(policy.KindDevice, "", deviceID, scoped)
 	connection.SessionID = sessionID
 	connection.SessionRevision = permission.Revision
@@ -93,40 +89,4 @@ func (s *Service) ManagedBrokerPolicy(ctx context.Context, sessionID, deviceID s
 	}
 	connection.Entries = entries
 	return policy.ManagedAuthorizedResult(connection)
-}
-
-// authorityDelivered verifies that every current grant has a delivered
-// authority for this exact session and grant generation. A missing, pending,
-// failed, or stale record makes the whole projection unavailable.
-func (s *Service) authorityDelivered(permission store.DeviceSession, grants []store.AdmissionGrant) (policy.ManagedResult, bool) {
-	if len(grants) == 0 {
-		return policy.ManagedResult{}, true
-	}
-	if s.authority == nil {
-		return policy.ManagedUnavailableResult("managed session authority delivery is not configured"), false
-	}
-	for _, grant := range grants {
-		publication, ok := s.authority.Publication(grant.HostID, permission.DeviceID, permission.ID)
-		if !ok || publication.GrantGeneration != grant.GrantGeneration {
-			s.requestAuthorityRenewal()
-			return policy.ManagedUnavailableResult("managed session authority is pending for Host " + grant.HostID), false
-		}
-		switch publication.State {
-		case authority.PublicationDelivered:
-			continue
-		case authority.PublicationFailed:
-			s.requestAuthorityRenewal()
-			return policy.ManagedUnavailableResult(
-				"managed session authority delivery failed for Host " + grant.HostID + ": " + publication.Reason), false
-		default:
-			return policy.ManagedUnavailableResult("managed session authority is pending for Host " + grant.HostID), false
-		}
-	}
-	return policy.ManagedResult{}, true
-}
-
-func (s *Service) requestAuthorityRenewal() {
-	if renewal, ok := s.authority.(interface{ RequestRenewal() }); ok {
-		renewal.RequestRenewal()
-	}
 }

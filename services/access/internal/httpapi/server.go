@@ -206,6 +206,7 @@ func (s *Server) publicRoutes() []routeSpec {
 	return append(routes,
 		routeSpec{method: http.MethodGet, pattern: "/v1/external/hosts/{host_id}/pairings/{operation_id}", handler: s.handleExternalPairingStatus},
 		routeSpec{method: http.MethodPost, pattern: "/v1/sessions/{session_id}/proof", handler: s.limitControl(s.handleSessionProof)},
+		routeSpec{method: http.MethodPost, pattern: "/v1/hosts/{host_id}/authority", handler: s.limitControl(s.handleRelayAuthority)},
 		routeSpec{method: http.MethodPost, pattern: "/v1/enrollments/hosts", handler: s.limitControl(s.handleEnrollHost)},
 		routeSpec{method: http.MethodPost, pattern: "/v1/enrollments/devices/pairing", handler: s.limitControl(s.handleCloudPairing)},
 		routeSpec{method: http.MethodPost, pattern: "/v1/enrollments/hosts/{host_id}/credential", handler: s.limitControl(s.handleCredentialReplacement)},

@@ -1281,8 +1281,6 @@ type NodeSyncPayload struct {
 	//	*NodeSyncPayload_HostRouteClose
 	//	*NodeSyncPayload_RouteInventory
 	//	*NodeSyncPayload_AuthorityAck
-	//	*NodeSyncPayload_AuthorityRenewal
-	//	*NodeSyncPayload_AuthorityRenewalResponse
 	//	*NodeSyncPayload_RouteAttachReceipt
 	//	*NodeSyncPayload_RouteCloseReceipt
 	//	*NodeSyncPayload_RouteInventoryAck
@@ -1370,24 +1368,6 @@ func (x *NodeSyncPayload) GetAuthorityAck() *AuthorityAcknowledgement {
 	if x != nil {
 		if x, ok := x.Body.(*NodeSyncPayload_AuthorityAck); ok {
 			return x.AuthorityAck
-		}
-	}
-	return nil
-}
-
-func (x *NodeSyncPayload) GetAuthorityRenewal() *AuthorityRenewalBatch {
-	if x != nil {
-		if x, ok := x.Body.(*NodeSyncPayload_AuthorityRenewal); ok {
-			return x.AuthorityRenewal
-		}
-	}
-	return nil
-}
-
-func (x *NodeSyncPayload) GetAuthorityRenewalResponse() *AuthorityRenewalBatchResponse {
-	if x != nil {
-		if x, ok := x.Body.(*NodeSyncPayload_AuthorityRenewalResponse); ok {
-			return x.AuthorityRenewalResponse
 		}
 	}
 	return nil
@@ -1539,14 +1519,6 @@ type NodeSyncPayload_AuthorityAck struct {
 	AuthorityAck *AuthorityAcknowledgement `protobuf:"bytes,4,opt,name=authority_ack,json=authorityAck,proto3,oneof"`
 }
 
-type NodeSyncPayload_AuthorityRenewal struct {
-	AuthorityRenewal *AuthorityRenewalBatch `protobuf:"bytes,5,opt,name=authority_renewal,json=authorityRenewal,proto3,oneof"`
-}
-
-type NodeSyncPayload_AuthorityRenewalResponse struct {
-	AuthorityRenewalResponse *AuthorityRenewalBatchResponse `protobuf:"bytes,6,opt,name=authority_renewal_response,json=authorityRenewalResponse,proto3,oneof"`
-}
-
 type NodeSyncPayload_RouteAttachReceipt struct {
 	RouteAttachReceipt *HostRouteAttachReceipt `protobuf:"bytes,7,opt,name=route_attach_receipt,json=routeAttachReceipt,proto3,oneof"`
 }
@@ -1610,10 +1582,6 @@ func (*NodeSyncPayload_HostRouteClose) isNodeSyncPayload_Body() {}
 func (*NodeSyncPayload_RouteInventory) isNodeSyncPayload_Body() {}
 
 func (*NodeSyncPayload_AuthorityAck) isNodeSyncPayload_Body() {}
-
-func (*NodeSyncPayload_AuthorityRenewal) isNodeSyncPayload_Body() {}
-
-func (*NodeSyncPayload_AuthorityRenewalResponse) isNodeSyncPayload_Body() {}
 
 func (*NodeSyncPayload_RouteAttachReceipt) isNodeSyncPayload_Body() {}
 
@@ -1882,98 +1850,6 @@ func (x *WorkspaceBlock) GetRevision() uint64 {
 	return 0
 }
 
-// AuthorityRenewalBatch batches many session renewals into one request; Central
-// remains the only signer.
-type AuthorityRenewalBatch struct {
-	state         protoimpl.MessageState     `protogen:"open.v1"`
-	Items         []*AuthorityRenewalRequest `protobuf:"bytes,1,rep,name=items,proto3" json:"items,omitempty"`
-	unknownFields protoimpl.UnknownFields
-	sizeCache     protoimpl.SizeCache
-}
-
-func (x *AuthorityRenewalBatch) Reset() {
-	*x = AuthorityRenewalBatch{}
-	mi := &file_nodesync_proto_msgTypes[20]
-	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
-	ms.StoreMessageInfo(mi)
-}
-
-func (x *AuthorityRenewalBatch) String() string {
-	return protoimpl.X.MessageStringOf(x)
-}
-
-func (*AuthorityRenewalBatch) ProtoMessage() {}
-
-func (x *AuthorityRenewalBatch) ProtoReflect() protoreflect.Message {
-	mi := &file_nodesync_proto_msgTypes[20]
-	if x != nil {
-		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
-		if ms.LoadMessageInfo() == nil {
-			ms.StoreMessageInfo(mi)
-		}
-		return ms
-	}
-	return mi.MessageOf(x)
-}
-
-// Deprecated: Use AuthorityRenewalBatch.ProtoReflect.Descriptor instead.
-func (*AuthorityRenewalBatch) Descriptor() ([]byte, []int) {
-	return file_nodesync_proto_rawDescGZIP(), []int{20}
-}
-
-func (x *AuthorityRenewalBatch) GetItems() []*AuthorityRenewalRequest {
-	if x != nil {
-		return x.Items
-	}
-	return nil
-}
-
-// AuthorityRenewalBatchResponse answers AuthorityRenewalBatch positionally by
-// request index. A refused item carries error_code/reason and no authority.
-type AuthorityRenewalBatchResponse struct {
-	state         protoimpl.MessageState      `protogen:"open.v1"`
-	Items         []*AuthorityRenewalResponse `protobuf:"bytes,1,rep,name=items,proto3" json:"items,omitempty"`
-	unknownFields protoimpl.UnknownFields
-	sizeCache     protoimpl.SizeCache
-}
-
-func (x *AuthorityRenewalBatchResponse) Reset() {
-	*x = AuthorityRenewalBatchResponse{}
-	mi := &file_nodesync_proto_msgTypes[21]
-	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
-	ms.StoreMessageInfo(mi)
-}
-
-func (x *AuthorityRenewalBatchResponse) String() string {
-	return protoimpl.X.MessageStringOf(x)
-}
-
-func (*AuthorityRenewalBatchResponse) ProtoMessage() {}
-
-func (x *AuthorityRenewalBatchResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_nodesync_proto_msgTypes[21]
-	if x != nil {
-		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
-		if ms.LoadMessageInfo() == nil {
-			ms.StoreMessageInfo(mi)
-		}
-		return ms
-	}
-	return mi.MessageOf(x)
-}
-
-// Deprecated: Use AuthorityRenewalBatchResponse.ProtoReflect.Descriptor instead.
-func (*AuthorityRenewalBatchResponse) Descriptor() ([]byte, []int) {
-	return file_nodesync_proto_rawDescGZIP(), []int{21}
-}
-
-func (x *AuthorityRenewalBatchResponse) GetItems() []*AuthorityRenewalResponse {
-	if x != nil {
-		return x.Items
-	}
-	return nil
-}
-
 // HostRemovalCommand freezes a verified removal target and its operation id.
 type HostRemovalCommand struct {
 	state                 protoimpl.MessageState `protogen:"open.v1"`
@@ -1990,7 +1866,7 @@ type HostRemovalCommand struct {
 
 func (x *HostRemovalCommand) Reset() {
 	*x = HostRemovalCommand{}
-	mi := &file_nodesync_proto_msgTypes[22]
+	mi := &file_nodesync_proto_msgTypes[20]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -2002,7 +1878,7 @@ func (x *HostRemovalCommand) String() string {
 func (*HostRemovalCommand) ProtoMessage() {}
 
 func (x *HostRemovalCommand) ProtoReflect() protoreflect.Message {
-	mi := &file_nodesync_proto_msgTypes[22]
+	mi := &file_nodesync_proto_msgTypes[20]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -2015,7 +1891,7 @@ func (x *HostRemovalCommand) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use HostRemovalCommand.ProtoReflect.Descriptor instead.
 func (*HostRemovalCommand) Descriptor() ([]byte, []int) {
-	return file_nodesync_proto_rawDescGZIP(), []int{22}
+	return file_nodesync_proto_rawDescGZIP(), []int{20}
 }
 
 func (x *HostRemovalCommand) GetOperationId() string {
@@ -2080,7 +1956,7 @@ type DeviceRevocationCommand struct {
 
 func (x *DeviceRevocationCommand) Reset() {
 	*x = DeviceRevocationCommand{}
-	mi := &file_nodesync_proto_msgTypes[23]
+	mi := &file_nodesync_proto_msgTypes[21]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -2092,7 +1968,7 @@ func (x *DeviceRevocationCommand) String() string {
 func (*DeviceRevocationCommand) ProtoMessage() {}
 
 func (x *DeviceRevocationCommand) ProtoReflect() protoreflect.Message {
-	mi := &file_nodesync_proto_msgTypes[23]
+	mi := &file_nodesync_proto_msgTypes[21]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -2105,7 +1981,7 @@ func (x *DeviceRevocationCommand) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use DeviceRevocationCommand.ProtoReflect.Descriptor instead.
 func (*DeviceRevocationCommand) Descriptor() ([]byte, []int) {
-	return file_nodesync_proto_rawDescGZIP(), []int{23}
+	return file_nodesync_proto_rawDescGZIP(), []int{21}
 }
 
 func (x *DeviceRevocationCommand) GetWorkspaceId() string {
@@ -2151,7 +2027,7 @@ type SessionPermitCommand struct {
 
 func (x *SessionPermitCommand) Reset() {
 	*x = SessionPermitCommand{}
-	mi := &file_nodesync_proto_msgTypes[24]
+	mi := &file_nodesync_proto_msgTypes[22]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -2163,7 +2039,7 @@ func (x *SessionPermitCommand) String() string {
 func (*SessionPermitCommand) ProtoMessage() {}
 
 func (x *SessionPermitCommand) ProtoReflect() protoreflect.Message {
-	mi := &file_nodesync_proto_msgTypes[24]
+	mi := &file_nodesync_proto_msgTypes[22]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -2176,7 +2052,7 @@ func (x *SessionPermitCommand) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use SessionPermitCommand.ProtoReflect.Descriptor instead.
 func (*SessionPermitCommand) Descriptor() ([]byte, []int) {
-	return file_nodesync_proto_rawDescGZIP(), []int{24}
+	return file_nodesync_proto_rawDescGZIP(), []int{22}
 }
 
 func (x *SessionPermitCommand) GetAction() string {
@@ -2218,7 +2094,7 @@ type EnrollmentStatusQuery struct {
 
 func (x *EnrollmentStatusQuery) Reset() {
 	*x = EnrollmentStatusQuery{}
-	mi := &file_nodesync_proto_msgTypes[25]
+	mi := &file_nodesync_proto_msgTypes[23]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -2230,7 +2106,7 @@ func (x *EnrollmentStatusQuery) String() string {
 func (*EnrollmentStatusQuery) ProtoMessage() {}
 
 func (x *EnrollmentStatusQuery) ProtoReflect() protoreflect.Message {
-	mi := &file_nodesync_proto_msgTypes[25]
+	mi := &file_nodesync_proto_msgTypes[23]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -2243,7 +2119,7 @@ func (x *EnrollmentStatusQuery) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use EnrollmentStatusQuery.ProtoReflect.Descriptor instead.
 func (*EnrollmentStatusQuery) Descriptor() ([]byte, []int) {
-	return file_nodesync_proto_rawDescGZIP(), []int{25}
+	return file_nodesync_proto_rawDescGZIP(), []int{23}
 }
 
 func (x *EnrollmentStatusQuery) GetHostId() string {
@@ -2285,7 +2161,7 @@ type EnrollmentStatusResult struct {
 
 func (x *EnrollmentStatusResult) Reset() {
 	*x = EnrollmentStatusResult{}
-	mi := &file_nodesync_proto_msgTypes[26]
+	mi := &file_nodesync_proto_msgTypes[24]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -2297,7 +2173,7 @@ func (x *EnrollmentStatusResult) String() string {
 func (*EnrollmentStatusResult) ProtoMessage() {}
 
 func (x *EnrollmentStatusResult) ProtoReflect() protoreflect.Message {
-	mi := &file_nodesync_proto_msgTypes[26]
+	mi := &file_nodesync_proto_msgTypes[24]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -2310,7 +2186,7 @@ func (x *EnrollmentStatusResult) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use EnrollmentStatusResult.ProtoReflect.Descriptor instead.
 func (*EnrollmentStatusResult) Descriptor() ([]byte, []int) {
-	return file_nodesync_proto_rawDescGZIP(), []int{26}
+	return file_nodesync_proto_rawDescGZIP(), []int{24}
 }
 
 func (x *EnrollmentStatusResult) GetHostId() string {
@@ -2430,7 +2306,7 @@ type DeviceStatusQuery struct {
 
 func (x *DeviceStatusQuery) Reset() {
 	*x = DeviceStatusQuery{}
-	mi := &file_nodesync_proto_msgTypes[27]
+	mi := &file_nodesync_proto_msgTypes[25]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -2442,7 +2318,7 @@ func (x *DeviceStatusQuery) String() string {
 func (*DeviceStatusQuery) ProtoMessage() {}
 
 func (x *DeviceStatusQuery) ProtoReflect() protoreflect.Message {
-	mi := &file_nodesync_proto_msgTypes[27]
+	mi := &file_nodesync_proto_msgTypes[25]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -2455,7 +2331,7 @@ func (x *DeviceStatusQuery) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use DeviceStatusQuery.ProtoReflect.Descriptor instead.
 func (*DeviceStatusQuery) Descriptor() ([]byte, []int) {
-	return file_nodesync_proto_rawDescGZIP(), []int{27}
+	return file_nodesync_proto_rawDescGZIP(), []int{25}
 }
 
 func (x *DeviceStatusQuery) GetWorkspaceId() string {
@@ -2489,7 +2365,7 @@ type DeviceStatusResult struct {
 
 func (x *DeviceStatusResult) Reset() {
 	*x = DeviceStatusResult{}
-	mi := &file_nodesync_proto_msgTypes[28]
+	mi := &file_nodesync_proto_msgTypes[26]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -2501,7 +2377,7 @@ func (x *DeviceStatusResult) String() string {
 func (*DeviceStatusResult) ProtoMessage() {}
 
 func (x *DeviceStatusResult) ProtoReflect() protoreflect.Message {
-	mi := &file_nodesync_proto_msgTypes[28]
+	mi := &file_nodesync_proto_msgTypes[26]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -2514,7 +2390,7 @@ func (x *DeviceStatusResult) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use DeviceStatusResult.ProtoReflect.Descriptor instead.
 func (*DeviceStatusResult) Descriptor() ([]byte, []int) {
-	return file_nodesync_proto_rawDescGZIP(), []int{28}
+	return file_nodesync_proto_rawDescGZIP(), []int{26}
 }
 
 func (x *DeviceStatusResult) GetState() string {
@@ -2543,7 +2419,7 @@ type HostClientsQuery struct {
 
 func (x *HostClientsQuery) Reset() {
 	*x = HostClientsQuery{}
-	mi := &file_nodesync_proto_msgTypes[29]
+	mi := &file_nodesync_proto_msgTypes[27]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -2555,7 +2431,7 @@ func (x *HostClientsQuery) String() string {
 func (*HostClientsQuery) ProtoMessage() {}
 
 func (x *HostClientsQuery) ProtoReflect() protoreflect.Message {
-	mi := &file_nodesync_proto_msgTypes[29]
+	mi := &file_nodesync_proto_msgTypes[27]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -2568,7 +2444,7 @@ func (x *HostClientsQuery) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use HostClientsQuery.ProtoReflect.Descriptor instead.
 func (*HostClientsQuery) Descriptor() ([]byte, []int) {
-	return file_nodesync_proto_rawDescGZIP(), []int{29}
+	return file_nodesync_proto_rawDescGZIP(), []int{27}
 }
 
 func (x *HostClientsQuery) GetWorkspaceId() string {
@@ -2707,14 +2583,12 @@ const file_nodesync_proto_rawDesc = "" +
 	"\tresponses\x18\x03 \x03(\v2\".whalerein.v1.NodeSyncResponseItemR\tresponses\x12F\n" +
 	"\revent_results\x18\x04 \x03(\v2!.whalerein.v1.NodeSyncEventResultR\feventResults\x12<\n" +
 	"\tsnapshots\x18\x05 \x03(\v2\x1e.whalerein.v1.NodeSyncSnapshotR\tsnapshots\x121\n" +
-	"\x05hints\x18\x06 \x01(\v2\x1b.whalerein.v1.NodeSyncHintsR\x05hints\"\xf5\f\n" +
+	"\x05hints\x18\x06 \x01(\v2\x1b.whalerein.v1.NodeSyncHintsR\x05hints\"\xc0\v\n" +
 	"\x0fNodeSyncPayload\x12K\n" +
 	"\x11host_route_attach\x18\x01 \x01(\v2\x1d.whalerein.v1.HostRouteAttachH\x00R\x0fhostRouteAttach\x12H\n" +
 	"\x10host_route_close\x18\x02 \x01(\v2\x1c.whalerein.v1.HostRouteCloseH\x00R\x0ehostRouteClose\x12F\n" +
 	"\x0froute_inventory\x18\x03 \x01(\v2\x1b.whalerein.v1.NodeInventoryH\x00R\x0erouteInventory\x12M\n" +
-	"\rauthority_ack\x18\x04 \x01(\v2&.whalerein.v1.AuthorityAcknowledgementH\x00R\fauthorityAck\x12R\n" +
-	"\x11authority_renewal\x18\x05 \x01(\v2#.whalerein.v1.AuthorityRenewalBatchH\x00R\x10authorityRenewal\x12k\n" +
-	"\x1aauthority_renewal_response\x18\x06 \x01(\v2+.whalerein.v1.AuthorityRenewalBatchResponseH\x00R\x18authorityRenewalResponse\x12X\n" +
+	"\rauthority_ack\x18\x04 \x01(\v2&.whalerein.v1.AuthorityAcknowledgementH\x00R\fauthorityAck\x12X\n" +
 	"\x14route_attach_receipt\x18\a \x01(\v2$.whalerein.v1.HostRouteAttachReceiptH\x00R\x12routeAttachReceipt\x12U\n" +
 	"\x13route_close_receipt\x18\b \x01(\v2#.whalerein.v1.HostRouteCloseReceiptH\x00R\x11routeCloseReceipt\x12P\n" +
 	"\x13route_inventory_ack\x18\t \x01(\v2\x1e.whalerein.v1.NodeInventoryAckH\x00R\x11routeInventoryAck\x12>\n" +
@@ -2731,7 +2605,7 @@ const file_nodesync_proto_rawDesc = "" +
 	"\x13device_status_query\x18\x12 \x01(\v2\x1f.whalerein.v1.DeviceStatusQueryH\x00R\x11deviceStatusQuery\x12T\n" +
 	"\x14device_status_result\x18\x13 \x01(\v2 .whalerein.v1.DeviceStatusResultH\x00R\x12deviceStatusResult\x12N\n" +
 	"\x12host_clients_query\x18\x14 \x01(\v2\x1e.whalerein.v1.HostClientsQueryH\x00R\x10hostClientsQueryB\x06\n" +
-	"\x04body\"\xdc\x01\n" +
+	"\x04bodyJ\x04\b\x05\x10\x06J\x04\b\x06\x10\a\"\xdc\x01\n" +
 	"\vUsageSample\x12!\n" +
 	"\fworkspace_id\x18\x01 \x01(\tR\vworkspaceId\x12\x14\n" +
 	"\x05meter\x18\x02 \x01(\tR\x05meter\x12\x19\n" +
@@ -2750,11 +2624,7 @@ const file_nodesync_proto_rawDesc = "" +
 	"\ablocked\x18\x03 \x01(\bR\ablocked\x12\x16\n" +
 	"\x06reason\x18\x04 \x01(\tR\x06reason\x12\"\n" +
 	"\runtil_unix_ms\x18\x05 \x01(\x03R\vuntilUnixMs\x12\x1a\n" +
-	"\brevision\x18\x06 \x01(\x04R\brevision\"T\n" +
-	"\x15AuthorityRenewalBatch\x12;\n" +
-	"\x05items\x18\x01 \x03(\v2%.whalerein.v1.AuthorityRenewalRequestR\x05items\"]\n" +
-	"\x1dAuthorityRenewalBatchResponse\x12<\n" +
-	"\x05items\x18\x01 \x03(\v2&.whalerein.v1.AuthorityRenewalResponseR\x05items\"\x99\x02\n" +
+	"\brevision\x18\x06 \x01(\x04R\brevision\"\x99\x02\n" +
 	"\x12HostRemovalCommand\x12!\n" +
 	"\foperation_id\x18\x01 \x01(\tR\voperationId\x12!\n" +
 	"\fworkspace_id\x18\x02 \x01(\tR\vworkspaceId\x12\x17\n" +
@@ -2819,50 +2689,46 @@ func file_nodesync_proto_rawDescGZIP() []byte {
 	return file_nodesync_proto_rawDescData
 }
 
-var file_nodesync_proto_msgTypes = make([]protoimpl.MessageInfo, 31)
+var file_nodesync_proto_msgTypes = make([]protoimpl.MessageInfo, 29)
 var file_nodesync_proto_goTypes = []any{
-	(*NodeSyncHello)(nil),                 // 0: whalerein.v1.NodeSyncHello
-	(*NodeSyncApplied)(nil),               // 1: whalerein.v1.NodeSyncApplied
-	(*NodeSyncAck)(nil),                   // 2: whalerein.v1.NodeSyncAck
-	(*NodeSyncEvent)(nil),                 // 3: whalerein.v1.NodeSyncEvent
-	(*NodeSyncRequestItem)(nil),           // 4: whalerein.v1.NodeSyncRequestItem
-	(*NodeSyncQueryResult)(nil),           // 5: whalerein.v1.NodeSyncQueryResult
-	(*NodeSyncHealth)(nil),                // 6: whalerein.v1.NodeSyncHealth
-	(*NodeSyncRequest)(nil),               // 7: whalerein.v1.NodeSyncRequest
-	(*NodeSyncCommand)(nil),               // 8: whalerein.v1.NodeSyncCommand
-	(*NodeSyncQuery)(nil),                 // 9: whalerein.v1.NodeSyncQuery
-	(*NodeSyncResponseItem)(nil),          // 10: whalerein.v1.NodeSyncResponseItem
-	(*NodeSyncEventResult)(nil),           // 11: whalerein.v1.NodeSyncEventResult
-	(*NodeSyncSnapshot)(nil),              // 12: whalerein.v1.NodeSyncSnapshot
-	(*NodeSyncSnapshotItem)(nil),          // 13: whalerein.v1.NodeSyncSnapshotItem
-	(*NodeSyncHints)(nil),                 // 14: whalerein.v1.NodeSyncHints
-	(*NodeSyncResponse)(nil),              // 15: whalerein.v1.NodeSyncResponse
-	(*NodeSyncPayload)(nil),               // 16: whalerein.v1.NodeSyncPayload
-	(*UsageSample)(nil),                   // 17: whalerein.v1.UsageSample
-	(*UsageBatch)(nil),                    // 18: whalerein.v1.UsageBatch
-	(*WorkspaceBlock)(nil),                // 19: whalerein.v1.WorkspaceBlock
-	(*AuthorityRenewalBatch)(nil),         // 20: whalerein.v1.AuthorityRenewalBatch
-	(*AuthorityRenewalBatchResponse)(nil), // 21: whalerein.v1.AuthorityRenewalBatchResponse
-	(*HostRemovalCommand)(nil),            // 22: whalerein.v1.HostRemovalCommand
-	(*DeviceRevocationCommand)(nil),       // 23: whalerein.v1.DeviceRevocationCommand
-	(*SessionPermitCommand)(nil),          // 24: whalerein.v1.SessionPermitCommand
-	(*EnrollmentStatusQuery)(nil),         // 25: whalerein.v1.EnrollmentStatusQuery
-	(*EnrollmentStatusResult)(nil),        // 26: whalerein.v1.EnrollmentStatusResult
-	(*DeviceStatusQuery)(nil),             // 27: whalerein.v1.DeviceStatusQuery
-	(*DeviceStatusResult)(nil),            // 28: whalerein.v1.DeviceStatusResult
-	(*HostClientsQuery)(nil),              // 29: whalerein.v1.HostClientsQuery
-	nil,                                   // 30: whalerein.v1.NodeSyncRequest.DigestsEntry
-	(*HostRouteAttach)(nil),               // 31: whalerein.v1.HostRouteAttach
-	(*HostRouteClose)(nil),                // 32: whalerein.v1.HostRouteClose
-	(*NodeInventory)(nil),                 // 33: whalerein.v1.NodeInventory
-	(*AuthorityAcknowledgement)(nil),      // 34: whalerein.v1.AuthorityAcknowledgement
-	(*HostRouteAttachReceipt)(nil),        // 35: whalerein.v1.HostRouteAttachReceipt
-	(*HostRouteCloseReceipt)(nil),         // 36: whalerein.v1.HostRouteCloseReceipt
-	(*NodeInventoryAck)(nil),              // 37: whalerein.v1.NodeInventoryAck
-	(*HostClients)(nil),                   // 38: whalerein.v1.HostClients
-	(*AuthorityRenewalRequest)(nil),       // 39: whalerein.v1.AuthorityRenewalRequest
-	(*AuthorityRenewalResponse)(nil),      // 40: whalerein.v1.AuthorityRenewalResponse
-	(*ExternalAuthorization)(nil),         // 41: whalerein.v1.ExternalAuthorization
+	(*NodeSyncHello)(nil),            // 0: whalerein.v1.NodeSyncHello
+	(*NodeSyncApplied)(nil),          // 1: whalerein.v1.NodeSyncApplied
+	(*NodeSyncAck)(nil),              // 2: whalerein.v1.NodeSyncAck
+	(*NodeSyncEvent)(nil),            // 3: whalerein.v1.NodeSyncEvent
+	(*NodeSyncRequestItem)(nil),      // 4: whalerein.v1.NodeSyncRequestItem
+	(*NodeSyncQueryResult)(nil),      // 5: whalerein.v1.NodeSyncQueryResult
+	(*NodeSyncHealth)(nil),           // 6: whalerein.v1.NodeSyncHealth
+	(*NodeSyncRequest)(nil),          // 7: whalerein.v1.NodeSyncRequest
+	(*NodeSyncCommand)(nil),          // 8: whalerein.v1.NodeSyncCommand
+	(*NodeSyncQuery)(nil),            // 9: whalerein.v1.NodeSyncQuery
+	(*NodeSyncResponseItem)(nil),     // 10: whalerein.v1.NodeSyncResponseItem
+	(*NodeSyncEventResult)(nil),      // 11: whalerein.v1.NodeSyncEventResult
+	(*NodeSyncSnapshot)(nil),         // 12: whalerein.v1.NodeSyncSnapshot
+	(*NodeSyncSnapshotItem)(nil),     // 13: whalerein.v1.NodeSyncSnapshotItem
+	(*NodeSyncHints)(nil),            // 14: whalerein.v1.NodeSyncHints
+	(*NodeSyncResponse)(nil),         // 15: whalerein.v1.NodeSyncResponse
+	(*NodeSyncPayload)(nil),          // 16: whalerein.v1.NodeSyncPayload
+	(*UsageSample)(nil),              // 17: whalerein.v1.UsageSample
+	(*UsageBatch)(nil),               // 18: whalerein.v1.UsageBatch
+	(*WorkspaceBlock)(nil),           // 19: whalerein.v1.WorkspaceBlock
+	(*HostRemovalCommand)(nil),       // 20: whalerein.v1.HostRemovalCommand
+	(*DeviceRevocationCommand)(nil),  // 21: whalerein.v1.DeviceRevocationCommand
+	(*SessionPermitCommand)(nil),     // 22: whalerein.v1.SessionPermitCommand
+	(*EnrollmentStatusQuery)(nil),    // 23: whalerein.v1.EnrollmentStatusQuery
+	(*EnrollmentStatusResult)(nil),   // 24: whalerein.v1.EnrollmentStatusResult
+	(*DeviceStatusQuery)(nil),        // 25: whalerein.v1.DeviceStatusQuery
+	(*DeviceStatusResult)(nil),       // 26: whalerein.v1.DeviceStatusResult
+	(*HostClientsQuery)(nil),         // 27: whalerein.v1.HostClientsQuery
+	nil,                              // 28: whalerein.v1.NodeSyncRequest.DigestsEntry
+	(*HostRouteAttach)(nil),          // 29: whalerein.v1.HostRouteAttach
+	(*HostRouteClose)(nil),           // 30: whalerein.v1.HostRouteClose
+	(*NodeInventory)(nil),            // 31: whalerein.v1.NodeInventory
+	(*AuthorityAcknowledgement)(nil), // 32: whalerein.v1.AuthorityAcknowledgement
+	(*HostRouteAttachReceipt)(nil),   // 33: whalerein.v1.HostRouteAttachReceipt
+	(*HostRouteCloseReceipt)(nil),    // 34: whalerein.v1.HostRouteCloseReceipt
+	(*NodeInventoryAck)(nil),         // 35: whalerein.v1.NodeInventoryAck
+	(*HostClients)(nil),              // 36: whalerein.v1.HostClients
+	(*ExternalAuthorization)(nil),    // 37: whalerein.v1.ExternalAuthorization
 }
 var file_nodesync_proto_depIdxs = []int32{
 	16, // 0: whalerein.v1.NodeSyncAck.receipt:type_name -> whalerein.v1.NodeSyncPayload
@@ -2871,7 +2737,7 @@ var file_nodesync_proto_depIdxs = []int32{
 	16, // 3: whalerein.v1.NodeSyncQueryResult.payload:type_name -> whalerein.v1.NodeSyncPayload
 	0,  // 4: whalerein.v1.NodeSyncRequest.hello:type_name -> whalerein.v1.NodeSyncHello
 	1,  // 5: whalerein.v1.NodeSyncRequest.applied:type_name -> whalerein.v1.NodeSyncApplied
-	30, // 6: whalerein.v1.NodeSyncRequest.digests:type_name -> whalerein.v1.NodeSyncRequest.DigestsEntry
+	28, // 6: whalerein.v1.NodeSyncRequest.digests:type_name -> whalerein.v1.NodeSyncRequest.DigestsEntry
 	2,  // 7: whalerein.v1.NodeSyncRequest.acks:type_name -> whalerein.v1.NodeSyncAck
 	3,  // 8: whalerein.v1.NodeSyncRequest.events:type_name -> whalerein.v1.NodeSyncEvent
 	4,  // 9: whalerein.v1.NodeSyncRequest.requests:type_name -> whalerein.v1.NodeSyncRequestItem
@@ -2889,35 +2755,31 @@ var file_nodesync_proto_depIdxs = []int32{
 	11, // 21: whalerein.v1.NodeSyncResponse.event_results:type_name -> whalerein.v1.NodeSyncEventResult
 	12, // 22: whalerein.v1.NodeSyncResponse.snapshots:type_name -> whalerein.v1.NodeSyncSnapshot
 	14, // 23: whalerein.v1.NodeSyncResponse.hints:type_name -> whalerein.v1.NodeSyncHints
-	31, // 24: whalerein.v1.NodeSyncPayload.host_route_attach:type_name -> whalerein.v1.HostRouteAttach
-	32, // 25: whalerein.v1.NodeSyncPayload.host_route_close:type_name -> whalerein.v1.HostRouteClose
-	33, // 26: whalerein.v1.NodeSyncPayload.route_inventory:type_name -> whalerein.v1.NodeInventory
-	34, // 27: whalerein.v1.NodeSyncPayload.authority_ack:type_name -> whalerein.v1.AuthorityAcknowledgement
-	20, // 28: whalerein.v1.NodeSyncPayload.authority_renewal:type_name -> whalerein.v1.AuthorityRenewalBatch
-	21, // 29: whalerein.v1.NodeSyncPayload.authority_renewal_response:type_name -> whalerein.v1.AuthorityRenewalBatchResponse
-	35, // 30: whalerein.v1.NodeSyncPayload.route_attach_receipt:type_name -> whalerein.v1.HostRouteAttachReceipt
-	36, // 31: whalerein.v1.NodeSyncPayload.route_close_receipt:type_name -> whalerein.v1.HostRouteCloseReceipt
-	37, // 32: whalerein.v1.NodeSyncPayload.route_inventory_ack:type_name -> whalerein.v1.NodeInventoryAck
-	38, // 33: whalerein.v1.NodeSyncPayload.host_clients:type_name -> whalerein.v1.HostClients
-	18, // 34: whalerein.v1.NodeSyncPayload.usage_batch:type_name -> whalerein.v1.UsageBatch
-	19, // 35: whalerein.v1.NodeSyncPayload.workspace_block:type_name -> whalerein.v1.WorkspaceBlock
-	22, // 36: whalerein.v1.NodeSyncPayload.host_removal:type_name -> whalerein.v1.HostRemovalCommand
-	23, // 37: whalerein.v1.NodeSyncPayload.device_revocation:type_name -> whalerein.v1.DeviceRevocationCommand
-	24, // 38: whalerein.v1.NodeSyncPayload.session_permit:type_name -> whalerein.v1.SessionPermitCommand
-	25, // 39: whalerein.v1.NodeSyncPayload.enrollment_status_query:type_name -> whalerein.v1.EnrollmentStatusQuery
-	26, // 40: whalerein.v1.NodeSyncPayload.enrollment_status_result:type_name -> whalerein.v1.EnrollmentStatusResult
-	27, // 41: whalerein.v1.NodeSyncPayload.device_status_query:type_name -> whalerein.v1.DeviceStatusQuery
-	28, // 42: whalerein.v1.NodeSyncPayload.device_status_result:type_name -> whalerein.v1.DeviceStatusResult
-	29, // 43: whalerein.v1.NodeSyncPayload.host_clients_query:type_name -> whalerein.v1.HostClientsQuery
-	17, // 44: whalerein.v1.UsageBatch.samples:type_name -> whalerein.v1.UsageSample
-	39, // 45: whalerein.v1.AuthorityRenewalBatch.items:type_name -> whalerein.v1.AuthorityRenewalRequest
-	40, // 46: whalerein.v1.AuthorityRenewalBatchResponse.items:type_name -> whalerein.v1.AuthorityRenewalResponse
-	41, // 47: whalerein.v1.SessionPermitCommand.authorization:type_name -> whalerein.v1.ExternalAuthorization
-	48, // [48:48] is the sub-list for method output_type
-	48, // [48:48] is the sub-list for method input_type
-	48, // [48:48] is the sub-list for extension type_name
-	48, // [48:48] is the sub-list for extension extendee
-	0,  // [0:48] is the sub-list for field type_name
+	29, // 24: whalerein.v1.NodeSyncPayload.host_route_attach:type_name -> whalerein.v1.HostRouteAttach
+	30, // 25: whalerein.v1.NodeSyncPayload.host_route_close:type_name -> whalerein.v1.HostRouteClose
+	31, // 26: whalerein.v1.NodeSyncPayload.route_inventory:type_name -> whalerein.v1.NodeInventory
+	32, // 27: whalerein.v1.NodeSyncPayload.authority_ack:type_name -> whalerein.v1.AuthorityAcknowledgement
+	33, // 28: whalerein.v1.NodeSyncPayload.route_attach_receipt:type_name -> whalerein.v1.HostRouteAttachReceipt
+	34, // 29: whalerein.v1.NodeSyncPayload.route_close_receipt:type_name -> whalerein.v1.HostRouteCloseReceipt
+	35, // 30: whalerein.v1.NodeSyncPayload.route_inventory_ack:type_name -> whalerein.v1.NodeInventoryAck
+	36, // 31: whalerein.v1.NodeSyncPayload.host_clients:type_name -> whalerein.v1.HostClients
+	18, // 32: whalerein.v1.NodeSyncPayload.usage_batch:type_name -> whalerein.v1.UsageBatch
+	19, // 33: whalerein.v1.NodeSyncPayload.workspace_block:type_name -> whalerein.v1.WorkspaceBlock
+	20, // 34: whalerein.v1.NodeSyncPayload.host_removal:type_name -> whalerein.v1.HostRemovalCommand
+	21, // 35: whalerein.v1.NodeSyncPayload.device_revocation:type_name -> whalerein.v1.DeviceRevocationCommand
+	22, // 36: whalerein.v1.NodeSyncPayload.session_permit:type_name -> whalerein.v1.SessionPermitCommand
+	23, // 37: whalerein.v1.NodeSyncPayload.enrollment_status_query:type_name -> whalerein.v1.EnrollmentStatusQuery
+	24, // 38: whalerein.v1.NodeSyncPayload.enrollment_status_result:type_name -> whalerein.v1.EnrollmentStatusResult
+	25, // 39: whalerein.v1.NodeSyncPayload.device_status_query:type_name -> whalerein.v1.DeviceStatusQuery
+	26, // 40: whalerein.v1.NodeSyncPayload.device_status_result:type_name -> whalerein.v1.DeviceStatusResult
+	27, // 41: whalerein.v1.NodeSyncPayload.host_clients_query:type_name -> whalerein.v1.HostClientsQuery
+	17, // 42: whalerein.v1.UsageBatch.samples:type_name -> whalerein.v1.UsageSample
+	37, // 43: whalerein.v1.SessionPermitCommand.authorization:type_name -> whalerein.v1.ExternalAuthorization
+	44, // [44:44] is the sub-list for method output_type
+	44, // [44:44] is the sub-list for method input_type
+	44, // [44:44] is the sub-list for extension type_name
+	44, // [44:44] is the sub-list for extension extendee
+	0,  // [0:44] is the sub-list for field type_name
 }
 
 func init() { file_nodesync_proto_init() }
@@ -2933,8 +2795,6 @@ func file_nodesync_proto_init() {
 		(*NodeSyncPayload_HostRouteClose)(nil),
 		(*NodeSyncPayload_RouteInventory)(nil),
 		(*NodeSyncPayload_AuthorityAck)(nil),
-		(*NodeSyncPayload_AuthorityRenewal)(nil),
-		(*NodeSyncPayload_AuthorityRenewalResponse)(nil),
 		(*NodeSyncPayload_RouteAttachReceipt)(nil),
 		(*NodeSyncPayload_RouteCloseReceipt)(nil),
 		(*NodeSyncPayload_RouteInventoryAck)(nil),
@@ -2956,7 +2816,7 @@ func file_nodesync_proto_init() {
 			GoPackagePath: reflect.TypeOf(x{}).PkgPath(),
 			RawDescriptor: unsafe.Slice(unsafe.StringData(file_nodesync_proto_rawDesc), len(file_nodesync_proto_rawDesc)),
 			NumEnums:      0,
-			NumMessages:   31,
+			NumMessages:   29,
 			NumExtensions: 0,
 			NumServices:   0,
 		},

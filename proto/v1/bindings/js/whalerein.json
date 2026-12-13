@@ -4872,22 +4872,6 @@
                   "type": "string",
                   "id": 9
                 },
-                "grant_generation": {
-                  "type": "uint64",
-                  "id": 10
-                },
-                "host_grant_generation": {
-                  "type": "uint64",
-                  "id": 11
-                },
-                "serving_node_id": {
-                  "type": "string",
-                  "id": 12
-                },
-                "route_generation": {
-                  "type": "uint64",
-                  "id": 13
-                },
                 "session_proof_public_key": {
                   "type": "bytes",
                   "id": 14
@@ -4912,76 +4896,25 @@
                   "type": "bytes",
                   "id": 19
                 }
-              }
-            },
-            "AuthorityRenewalRequest": {
-              "fields": {
-                "host_id": {
-                  "type": "string",
-                  "id": 1
-                },
-                "device_id": {
-                  "type": "string",
-                  "id": 2
-                },
-                "session_id": {
-                  "type": "string",
-                  "id": 3
-                },
-                "grant_generation": {
-                  "type": "uint64",
-                  "id": 4
-                },
-                "route_generation": {
-                  "type": "uint64",
-                  "id": 5
-                },
-                "node_id": {
-                  "type": "string",
-                  "id": 6
-                },
-                "incarnation": {
-                  "type": "string",
-                  "id": 7
-                },
-                "current_authority_ids": {
-                  "rule": "repeated",
-                  "type": "string",
-                  "id": 8
-                },
-                "environment": {
-                  "type": "string",
-                  "id": 9
-                },
-                "session_proof_public_key": {
-                  "type": "bytes",
-                  "id": 10
-                },
-                "host_grant_generation": {
-                  "type": "uint64",
-                  "id": 11
-                }
-              }
-            },
-            "AuthorityRenewalResponse": {
-              "fields": {
-                "authority": {
-                  "type": "ScopedAuthority",
-                  "id": 1
-                },
-                "maximum_expires_at_unix_ms": {
-                  "type": "int64",
-                  "id": 2
-                },
-                "error_code": {
-                  "type": "ErrorCode",
-                  "id": 3
-                },
-                "reason": {
-                  "type": "string",
-                  "id": 4
-                }
-              }
+              },
+              "reserved": [
+                [
+                  10,
+                  10
+                ],
+                [
+                  11,
+                  11
+                ],
+                [
+                  12,
+                  12
+                ],
+                [
+                  13,
+                  13
+                ]
+              ]
             },
             "AuthorityAcknowledgement": {
               "fields": {

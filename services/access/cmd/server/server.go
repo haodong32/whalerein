@@ -16,7 +16,6 @@ import (
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/whalerein/whalerein/services/access/internal/admission"
 	"github.com/whalerein/whalerein/services/access/internal/auth"
-	"github.com/whalerein/whalerein/services/access/internal/authority"
 	"github.com/whalerein/whalerein/services/access/internal/broker"
 	"github.com/whalerein/whalerein/services/access/internal/clientaddr"
 
@@ -223,7 +222,6 @@ func runServerWithStore(ctx context.Context, cfg config.Config, logger *slog.Log
 
 	enforcer := enforce.New(admissionService)
 
-	var authorityPublications *authority.Tracker
 	authDeps := auth.Dependencies{
 		Store:     db.Control(),
 		Admission: admissionService,
@@ -246,9 +244,7 @@ func runServerWithStore(ctx context.Context, cfg config.Config, logger *slog.Log
 		},
 	}
 	if cfg.Mode == "external" {
-		authorityPublications = authority.NewTracker()
 		authDeps.Sessions = db.Control()
-		authDeps.AuthorityDelivery = authorityPublications
 	}
 	authService, err := auth.New(authDeps)
 	if err != nil {
@@ -477,10 +473,6 @@ func runServerWithStore(ctx context.Context, cfg config.Config, logger *slog.Log
 	if syncClient != nil {
 		routeControl = &route.SyncControl{Client: syncClient}
 	}
-	var authorityIssuer authority.AuthorityIssuer
-	if syncClient != nil {
-		authorityIssuer = &authority.SyncIssuer{Client: syncClient}
-	}
 	routeService = &route.Service{
 		Enrollments: db, Control: routeControl,
 		NodeID: cfg.External.NodeID, Incarnation: cfg.External.Incarnation,
@@ -698,13 +690,6 @@ func runServerWithStore(ctx context.Context, cfg config.Config, logger *slog.Log
 				background.Go(func() { _ = blockEnforcer.Run(runCtx) })
 			}
 			background.Go(func() { routeService.ReconcileLoop(runCtx, 10*time.Second) })
-			var publisher authority.Publisher
-			if externalService != nil {
-				publisher = externalService
-			}
-			background.Go(func() {
-				runAuthorityWorker(runCtx, authorityIssuer, db, routeService, publisher, authorityPublications, cfg, logger)
-			})
 			if storageEnabled {
 				background.Go(func() {
 					relay.RunObjectStorage(runCtx, storageWorker(storage.payloads, relayService), stager, cfg.Storage.CleanupInterval.D(), logger)

@@ -158,3 +158,14 @@ Rationale: hard cut from MQTT to WebSocket: rename mqtt_url to ws_url and mqtt_c
 - tag 4 of RouteDiscovery was reused from mqtt_url to ws_url
 - changed json_name of RouteDiscovery.mqtt_url: 'mqttUrl' -> 'wsUrl'
 
+## Breaking change accepted
+
+Rationale: hard cut to the client-delivered scoped authority v2
+
+- removed message AuthorityRenewalRequest
+- removed message AuthorityRenewalResponse
+- removed field ScopedAuthority.grant_generation (tag 10)
+- removed field ScopedAuthority.host_grant_generation (tag 11)
+- removed field ScopedAuthority.serving_node_id (tag 12)
+- removed field ScopedAuthority.route_generation (tag 13)
+

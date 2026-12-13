@@ -9,8 +9,6 @@ import (
 	"log/slog"
 	"time"
 
-	"github.com/whalerein/whalerein/services/access/internal/authority"
-
 	whalereinv1 "github.com/whalerein/whalerein/proto/v1/bindings/go"
 	"github.com/whalerein/whalerein/services/access/internal/config"
 	"github.com/whalerein/whalerein/services/access/internal/diagnostics"
@@ -51,24 +49,6 @@ func authorityPublicKey(trust external.Trust) []byte {
 		return nil
 	}
 	return trust.Keys[0].PublicKey
-}
-
-func runAuthorityWorker(ctx context.Context, client authority.AuthorityIssuer, db *store.Store,
-	routes *route.Service, publisher authority.Publisher, publications *authority.Tracker,
-	cfg config.Config, logger *slog.Logger) {
-	if client == nil || cfg.External.SessionEnvironment == "" {
-		return
-	}
-	if publications == nil {
-		publications = authority.NewTracker()
-	}
-	worker := &authority.Worker{
-		Scopes: db, Routes: routes, Control: client, Publisher: publisher,
-		Publications: publications,
-		NodeID:       cfg.External.NodeID, Incarnation: cfg.External.Incarnation,
-		Environment: cfg.External.SessionEnvironment, Logger: logger,
-	}
-	worker.Run(ctx)
 }
 
 func pendingRoutes(service *route.Service) float64 {

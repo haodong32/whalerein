@@ -1851,7 +1851,8 @@ impl HostRouter {
             &authority.session_id,
         ) || authority.expires_at_unix_ms <= now
             || authority.issued_at_unix_ms <= 0
-            || authority.issued_at_unix_ms > now
+            || authority.issued_at_unix_ms > now + 5_000
+            || now.saturating_sub(authority.issued_at_unix_ms) > 300_000
         {
             return self.reply(
                 &request,
@@ -1903,10 +1904,24 @@ impl HostRouter {
                 "authority signature rejected",
             );
         }
-        self.session_authorities
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .insert(authority.session_id.clone(), authority);
+        {
+            let mut staged = self
+                .session_authorities
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if staged
+                .get(&authority.session_id)
+                .is_some_and(|current| current.issued_at_unix_ms >= authority.issued_at_unix_ms)
+            {
+                return self.reply(
+                    &request,
+                    OnlineStatus::Rejected,
+                    ErrorCode::Unauthorized,
+                    "authority superseded",
+                );
+            }
+            staged.insert(authority.session_id.clone(), authority);
+        }
         self.reply_empty(&request, OnlineStatus::Succeeded)
     }
 
@@ -4030,12 +4045,10 @@ fn authority_scope_matches(
     device_id: &str,
     session_id: &str,
 ) -> bool {
-    const AUTH_VERSION: &str = "whalerein/v1/scoped-authority-v1";
+    const AUTH_VERSION: &str = "whalerein/v1/scoped-authority-v2";
     !route.workspace_id.is_empty()
         && !route.issuer.is_empty()
         && !route.audience.is_empty()
-        && !route.node_id.is_empty()
-        && route.generation != 0
         && authority.auth_version == AUTH_VERSION
         && authority.host_id == host_id
         && authority.device_id == device_id
@@ -4045,14 +4058,12 @@ fn authority_scope_matches(
         && authority.issuer == route.issuer
         && authority.audience == route.audience
         && authority.environment == route.environment
-        && authority.serving_node_id == route.node_id
-        && authority.route_generation == route.generation
         && authority.session_proof_public_key.len() == 32
 }
 
 fn authority_canonical(authority: &whalerein_proto::ScopedAuthority) -> String {
     format!(
-        "whalerein/v1/scoped-authority-v1\n|{}\n|{}\n|{}\n|{}\n|{}\n|{}\n|{}\n|{}\n|{}\n|{}\n|{}\n|{}\n|{}\n|{}\n|{}\n|{}\n|{}",
+        "whalerein/v1/scoped-authority-v2\n|{}\n|{}\n|{}\n|{}\n|{}\n|{}\n|{}\n|{}\n|{}\n|{}\n|{}\n|{}\n|{}",
         authority.authority_id,
         authority.issuer,
         authority.audience,
@@ -4061,10 +4072,6 @@ fn authority_canonical(authority: &whalerein_proto::ScopedAuthority) -> String {
         authority.host_id,
         authority.device_id,
         authority.session_id,
-        authority.grant_generation,
-        authority.host_grant_generation,
-        authority.serving_node_id,
-        authority.route_generation,
         base64_url_no_pad(&authority.session_proof_public_key),
         authority.policy_revision,
         authority.issued_at_unix_ms,
@@ -5072,21 +5079,17 @@ mod authority_canonical_tests {
             host_id: "host-1".into(),
             device_id: "device-1".into(),
             session_id: "session-1".into(),
-            grant_generation: 2,
-            host_grant_generation: 3,
-            serving_node_id: "node-1".into(),
-            route_generation: 4,
             session_proof_public_key: vec![1, 2, 3],
             policy_revision: "5".into(),
             issued_at_unix_ms: 10,
             expires_at_unix_ms: 20,
             key_id: "key-1".into(),
             signature: Vec::new(),
-            auth_version: "whalerein/v1/scoped-authority-v1".into(),
+            auth_version: "whalerein/v1/scoped-authority-v2".into(),
         };
         assert_eq!(
             authority_canonical(&authority),
-            "whalerein/v1/scoped-authority-v1\n|auth-1\n|issuer\n|audience\n|local\n|ws-1\n|host-1\n|device-1\n|session-1\n|2\n|3\n|node-1\n|4\n|AQID\n|5\n|10\n|20\n|key-1"
+            "whalerein/v1/scoped-authority-v2\n|auth-1\n|issuer\n|audience\n|local\n|ws-1\n|host-1\n|device-1\n|session-1\n|AQID\n|5\n|10\n|20\n|key-1"
         );
     }
 

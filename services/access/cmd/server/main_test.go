@@ -22,7 +22,6 @@ import (
 	"time"
 
 	whalereinv1 "github.com/whalerein/whalerein/proto/v1/bindings/go"
-	"github.com/whalerein/whalerein/services/access/internal/authority"
 	"github.com/whalerein/whalerein/services/access/internal/config"
 	"github.com/whalerein/whalerein/services/access/internal/diagnostics"
 	"github.com/whalerein/whalerein/services/access/internal/external"
@@ -474,16 +473,6 @@ func TestPendingRouteMetricHandlesNilAndQueue(t *testing.T) {
 	if got := pendingRoutes(service); got != 0 {
 		t.Fatalf("empty pending = %v", got)
 	}
-}
-
-func TestRunAuthorityWorkerRequiresCompleteConfiguration(t *testing.T) {
-	ctx, cancel := context.WithCancel(context.Background())
-	cancel()
-	runAuthorityWorker(ctx, nil, nil, nil, nil, nil, config.Config{}, nil)
-	runAuthorityWorker(ctx, &authority.SyncIssuer{}, nil, nil, nil, nil, config.Config{}, nil)
-	cfg := config.Config{}
-	cfg.External.SessionEnvironment = "production"
-	runAuthorityWorker(ctx, &authority.SyncIssuer{}, nil, nil, nil, nil, cfg, nil)
 }
 
 func TestAuthorityPublicKeyAcceptsEmptyAndConfiguredTrust(t *testing.T) {

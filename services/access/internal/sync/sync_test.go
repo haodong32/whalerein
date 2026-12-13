@@ -426,10 +426,8 @@ func TestPushCarriesRequestsWithoutDrainingCommands(t *testing.T) {
 		t.Fatal(err)
 	}
 	startClient(t, client)
-	payload, err := client.Request(context.Background(), "authority_renewal",
-		&whalereinv1.NodeSyncPayload{Body: &whalereinv1.NodeSyncPayload_AuthorityRenewal{
-			AuthorityRenewal: &whalereinv1.AuthorityRenewalBatch{},
-		}}, time.Now().Add(2*time.Second))
+	payload, err := client.Request(context.Background(), "usage_batch",
+		&whalereinv1.NodeSyncPayload{Body: &whalereinv1.NodeSyncPayload_UsageBatch{UsageBatch: &whalereinv1.UsageBatch{}}}, time.Now().Add(2*time.Second))
 	if err != nil {
 		t.Fatalf("Request: %v", err)
 	}
@@ -627,10 +625,8 @@ func TestRequestDeadlineExpiresWithoutResponse(t *testing.T) {
 	db := newTestStore(t)
 	client := newTestClient(t, db, cloud, nil)
 	startClient(t, client)
-	_, err := client.Request(context.Background(), "authority_renewal",
-		&whalereinv1.NodeSyncPayload{Body: &whalereinv1.NodeSyncPayload_AuthorityRenewal{
-			AuthorityRenewal: &whalereinv1.AuthorityRenewalBatch{},
-		}}, time.Now().Add(50*time.Millisecond))
+	_, err := client.Request(context.Background(), "usage_batch",
+		&whalereinv1.NodeSyncPayload{Body: &whalereinv1.NodeSyncPayload_UsageBatch{UsageBatch: &whalereinv1.UsageBatch{}}}, time.Now().Add(50*time.Millisecond))
 	if err == nil {
 		t.Fatal("request without a response did not fail")
 	}

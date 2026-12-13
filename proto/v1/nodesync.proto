@@ -189,13 +189,12 @@ message NodeSyncResponse {
 // NodeSyncPayload is the typed body of an event, command, query, result or
 // receipt. The envelope `kind` selects the case; a mismatched case is refused.
 message NodeSyncPayload {
+  reserved 5, 6;
   oneof body {
     HostRouteAttach host_route_attach = 1;
     HostRouteClose host_route_close = 2;
     NodeInventory route_inventory = 3;
     AuthorityAcknowledgement authority_ack = 4;
-    AuthorityRenewalBatch authority_renewal = 5;
-    AuthorityRenewalBatchResponse authority_renewal_response = 6;
     HostRouteAttachReceipt route_attach_receipt = 7;
     HostRouteCloseReceipt route_close_receipt = 8;
     NodeInventoryAck route_inventory_ack = 9;
@@ -255,18 +254,6 @@ message WorkspaceBlock {
 // ---------------------------------------------------------------------------
 // Existing flows carried by the channel
 // ---------------------------------------------------------------------------
-
-// AuthorityRenewalBatch batches many session renewals into one request; Central
-// remains the only signer.
-message AuthorityRenewalBatch {
-  repeated AuthorityRenewalRequest items = 1;
-}
-
-// AuthorityRenewalBatchResponse answers AuthorityRenewalBatch positionally by
-// request index. A refused item carries error_code/reason and no authority.
-message AuthorityRenewalBatchResponse {
-  repeated AuthorityRenewalResponse items = 1;
-}
 
 // HostRemovalCommand freezes a verified removal target and its operation id.
 message HostRemovalCommand {

@@ -13,7 +13,6 @@ import (
 	"time"
 
 	whalereinv1 "github.com/whalerein/whalerein/proto/v1/bindings/go"
-	"github.com/whalerein/whalerein/services/access/internal/authority"
 	"github.com/whalerein/whalerein/services/access/internal/diagnostics"
 	"github.com/whalerein/whalerein/services/access/internal/store"
 	"google.golang.org/protobuf/proto"
@@ -541,12 +540,8 @@ func TestNewRejectsMissingRequiredDependencies(t *testing.T) {
 		Presence: &fakePresence{}, Transport: &fakeTransport{},
 	}
 	complete.Sessions = &managedAuthFixture{}
-	if _, err := New(complete); err == nil {
-		t.Fatal("managed sessions without publication delivery were accepted")
-	}
-	complete.AuthorityDelivery = authority.NewTracker()
 	if _, err := New(complete); err != nil {
-		t.Fatalf("managed sessions with publication delivery rejected: %v", err)
+		t.Fatalf("managed sessions rejected: %v", err)
 	}
 }
 

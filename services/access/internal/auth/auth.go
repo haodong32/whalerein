@@ -18,7 +18,6 @@ import (
 	"time"
 
 	whalereinv1 "github.com/whalerein/whalerein/proto/v1/bindings/go"
-	"github.com/whalerein/whalerein/services/access/internal/authority"
 	"github.com/whalerein/whalerein/services/access/internal/diagnostics"
 	"github.com/whalerein/whalerein/services/access/internal/policy"
 	"github.com/whalerein/whalerein/services/access/internal/store"
@@ -138,13 +137,6 @@ type LineEnforcer interface {
 	RevokeHost(ctx context.Context, scope store.RevocationScope) (store.EnforcementReceipt, error)
 }
 
-// AuthorityDelivery exposes the observable publication state of a managed
-// session's Host authority. A managed policy is only usable after every
-// current grant has been delivered to its Host.
-type AuthorityDelivery interface {
-	Publication(hostID, deviceID, sessionID string) (authority.Publication, bool)
-}
-
 // Presence is broker-derived host connectivity. It never reads the database.
 type Presence interface {
 	IsHostOnline(ctx context.Context, hostID string) bool
@@ -183,20 +175,19 @@ type Config struct {
 
 // Dependencies wires the auth service.
 type Dependencies struct {
-	Store             Store
-	Sessions          DeviceSessionStore
-	Permits           PermitVerifier
-	Revocations       RevocationFreshness
-	AuthorityDelivery AuthorityDelivery
-	Admission         Admission
-	Enforcer          LineEnforcer
-	Presence          Presence
-	Transport         Transport
-	Config            Config
-	Metrics           *diagnostics.Metrics
-	Masker            *diagnostics.Masker
-	Logger            *slog.Logger
-	Now               func() time.Time
+	Store       Store
+	Sessions    DeviceSessionStore
+	Permits     PermitVerifier
+	Revocations RevocationFreshness
+	Admission   Admission
+	Enforcer    LineEnforcer
+	Presence    Presence
+	Transport   Transport
+	Config      Config
+	Metrics     *diagnostics.Metrics
+	Masker      *diagnostics.Masker
+	Logger      *slog.Logger
+	Now         func() time.Time
 }
 
 // Service implements transport authorization and revocation.
@@ -205,7 +196,6 @@ type Service struct {
 	sessions    DeviceSessionStore
 	permits     PermitVerifier
 	revocations RevocationFreshness
-	authority   AuthorityDelivery
 	admission   Admission
 	enforcer    LineEnforcer
 	presence    Presence
@@ -237,9 +227,6 @@ func New(deps Dependencies) (*Service, error) {
 	if deps.Transport == nil {
 		return nil, errors.New("auth: transport is required")
 	}
-	if deps.Sessions != nil && deps.AuthorityDelivery == nil {
-		return nil, errors.New("auth: managed session authority delivery is required")
-	}
 	if deps.Now == nil {
 		deps.Now = func() time.Time { return time.Now().UTC() }
 	}
@@ -257,7 +244,6 @@ func New(deps Dependencies) (*Service, error) {
 		sessions:    deps.Sessions,
 		permits:     deps.Permits,
 		revocations: deps.Revocations,
-		authority:   deps.AuthorityDelivery,
 		admission:   deps.Admission,
 		enforcer:    deps.Enforcer,
 		presence:    deps.Presence,

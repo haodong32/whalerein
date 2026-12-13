@@ -196,10 +196,7 @@ message ScopedAuthority {
   string host_id = 7;
   string device_id = 8;
   string session_id = 9;
-  uint64 grant_generation = 10;
-  uint64 host_grant_generation = 11;
-  string serving_node_id = 12;
-  uint64 route_generation = 13;
+  reserved 10, 11, 12, 13;
   // App-session proof key bound at session creation. It is immutable for the
   // session and never replaced by a renewal.
   bytes session_proof_public_key = 14;
@@ -208,33 +205,6 @@ message ScopedAuthority {
   int64 expires_at_unix_ms = 17;
   string key_id = 18;
   bytes signature = 19;
-}
-
-// Access -> Central renewal request. Access batches this with its heartbeat.
-message AuthorityRenewalRequest {
-  string host_id = 1;
-  string device_id = 2;
-  string session_id = 3;
-  uint64 grant_generation = 4;
-  uint64 route_generation = 5;
-  string node_id = 6;
-  string incarnation = 7;
-  repeated string current_authority_ids = 8;
-  string environment = 9;
-  // The App-session proof public key Access holds. Central refuses a
-  // replacement; the binding is immutable for the session.
-  bytes session_proof_public_key = 10;
-  uint64 host_grant_generation = 11;
-}
-
-message AuthorityRenewalResponse {
-  ScopedAuthority authority = 1;
-  // The greatest absolute deadline Central has ever committed for this exact
-  // scope. It never decreases across nodes, routes or restarts while the
-  // scope is outstanding.
-  int64 maximum_expires_at_unix_ms = 2;
-  ErrorCode error_code = 3;
-  string reason = 4;
 }
 
 message AuthorityAcknowledgement {

@@ -63,8 +63,6 @@ const (
 	KindHostRouteClose = "host_route_close"
 	// KindRouteInventory reconciles terminal routes observed by this node.
 	KindRouteInventory = "route_inventory"
-	// KindAuthorityRenewal asks Cloud to sign an App-session permit batch.
-	KindAuthorityRenewal = "authority_renewal"
 
 	// EventResultApplied means Cloud committed the event.
 	EventResultApplied = "applied"

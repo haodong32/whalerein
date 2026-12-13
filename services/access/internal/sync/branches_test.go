@@ -143,21 +143,19 @@ func TestRequestValidationAndCancellation(t *testing.T) {
 	db := newTestStore(t)
 	client := newTestClient(t, db, cloud, nil)
 	startClient(t, client)
-	payload := &whalereinv1.NodeSyncPayload{Body: &whalereinv1.NodeSyncPayload_AuthorityRenewal{
-		AuthorityRenewal: &whalereinv1.AuthorityRenewalBatch{},
-	}}
+	payload := &whalereinv1.NodeSyncPayload{Body: &whalereinv1.NodeSyncPayload_UsageBatch{UsageBatch: &whalereinv1.UsageBatch{}}}
 	if _, err := client.Request(context.Background(), "", payload, time.Now().Add(time.Second)); err == nil {
 		t.Fatal("empty request kind was accepted")
 	}
-	if _, err := client.Request(context.Background(), "authority_renewal", nil, time.Now().Add(time.Second)); err == nil {
+	if _, err := client.Request(context.Background(), "usage_batch", nil, time.Now().Add(time.Second)); err == nil {
 		t.Fatal("nil request payload was accepted")
 	}
-	if _, err := client.Request(context.Background(), "authority_renewal", payload, time.Now().Add(-time.Second)); !errors.Is(err, ErrRequestDeadline) {
+	if _, err := client.Request(context.Background(), "usage_batch", payload, time.Now().Add(-time.Second)); !errors.Is(err, ErrRequestDeadline) {
 		t.Fatalf("past deadline error = %v", err)
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
-	if _, err := client.Request(ctx, "authority_renewal", payload, time.Now().Add(time.Second)); !errors.Is(err, context.Canceled) {
+	if _, err := client.Request(ctx, "usage_batch", payload, time.Now().Add(time.Second)); !errors.Is(err, context.Canceled) {
 		t.Fatalf("canceled request error = %v", err)
 	}
 	if _, err := client.EnqueueEvent(context.Background(), "", payload, "k"); err == nil {
@@ -299,7 +297,7 @@ func TestCompleteRequestWithoutWaiterAcksOutbox(t *testing.T) {
 	db := newTestStore(t)
 	client := newTestClient(t, db, cloud, nil)
 	if err := db.EnqueueNodeSyncOutboxItem(context.Background(), store.NodeSyncOutboxItem{
-		EventID: "orphan", Kind: "authority_renewal", Payload: []byte(`{}`), Request: true,
+		EventID: "orphan", Kind: "usage_batch", Payload: []byte(`{}`), Request: true,
 		Deadline: time.Now().Add(time.Minute),
 	}); err != nil {
 		t.Fatal(err)
@@ -476,10 +474,8 @@ func TestPushRetriesAfterServerError(t *testing.T) {
 	cloud.setStatus(http.StatusInternalServerError)
 	startClient(t, client)
 	time.AfterFunc(150*time.Millisecond, func() { cloud.setStatus(0) })
-	payload, err := client.Request(context.Background(), "authority_renewal",
-		&whalereinv1.NodeSyncPayload{Body: &whalereinv1.NodeSyncPayload_AuthorityRenewal{
-			AuthorityRenewal: &whalereinv1.AuthorityRenewalBatch{},
-		}}, time.Now().Add(3*time.Second))
+	payload, err := client.Request(context.Background(), "usage_batch",
+		&whalereinv1.NodeSyncPayload{Body: &whalereinv1.NodeSyncPayload_UsageBatch{UsageBatch: &whalereinv1.UsageBatch{}}}, time.Now().Add(3*time.Second))
 	if err != nil {
 		t.Fatalf("Request after transient push failure: %v", err)
 	}
@@ -627,7 +623,7 @@ func TestEnqueueAndRequestReportDurableStoreFailures(t *testing.T) {
 	if _, err := client.EnqueueEvent(ctx, "usage_batch", blockPayload(t, "ws-1"), "event-1"); err == nil {
 		t.Fatal("enqueue against a closed store succeeded")
 	}
-	if _, err := client.Request(ctx, "authority_renewal", blockPayload(t, "ws-1"), time.Now().Add(time.Second)); err == nil {
+	if _, err := client.Request(ctx, "usage_batch", blockPayload(t, "ws-1"), time.Now().Add(time.Second)); err == nil {
 		t.Fatal("request against a closed store succeeded")
 	}
 }
@@ -686,9 +682,7 @@ func TestPushLoopDrainsOverflowRequestsWithoutStalling(t *testing.T) {
 	})
 	db := newTestStore(t)
 	now := time.Now().UTC()
-	payload, err := commandPayload(&whalereinv1.NodeSyncPayload{Body: &whalereinv1.NodeSyncPayload_AuthorityRenewal{
-		AuthorityRenewal: &whalereinv1.AuthorityRenewalBatch{},
-	}})
+	payload, err := commandPayload(&whalereinv1.NodeSyncPayload{Body: &whalereinv1.NodeSyncPayload_UsageBatch{UsageBatch: &whalereinv1.UsageBatch{}}})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -696,7 +690,7 @@ func TestPushLoopDrainsOverflowRequestsWithoutStalling(t *testing.T) {
 	for i := 0; i < total; i++ {
 		if err := db.EnqueueNodeSyncOutboxItem(context.Background(), store.NodeSyncOutboxItem{
 			EventID:   fmt.Sprintf("overflow-req-%03d", i),
-			Kind:      "authority_renewal",
+			Kind:      "usage_batch",
 			Payload:   payload,
 			CreatedAt: now,
 			Request:   true,
