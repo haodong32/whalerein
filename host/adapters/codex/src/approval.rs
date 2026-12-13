@@ -756,16 +756,26 @@ impl QuestionRegistry {
         })
     }
 
-    pub(crate) async fn answer_batch(
-        &self,
+    fn validate_open_batch<'a>(
+        state: &'a mut QuestionState,
         batch: &whalerein_hub::question::NativeQuestionBatch,
-        answers: &[whalerein_hub::question::BatchAnswerItem],
         now_unix_ms: i64,
-    ) -> Result<QuestionResolveAction, ExecutionOutcome> {
-        let mut state = self.state.lock().await;
+        action: &str,
+    ) -> Result<&'a PendingBatch, ExecutionOutcome> {
         let batch_id = &batch.native_id;
-        let entry = match state.batches.get(batch_id) {
-            Some(BatchState::Open(entry)) => entry,
+        let expired = match state.batches.get(batch_id) {
+            Some(BatchState::Open(entry)) => {
+                if entry.native_guard != batch.native_guard
+                    || entry.session != batch.session
+                    || entry.version != batch.version
+                {
+                    return Err(ExecutionOutcome::Rejected {
+                        code: RejectCode::Conflict,
+                        detail: "native guard does not match the stored question batch".into(),
+                    });
+                }
+                now_unix_ms >= entry.expires_at_unix_ms
+            }
             Some(terminal) => return Err(terminal_batch_outcome(terminal, "question batch")),
             None => {
                 return Err(ExecutionOutcome::Rejected {
@@ -774,23 +784,27 @@ impl QuestionRegistry {
                 });
             }
         };
-        if entry.native_guard != batch.native_guard
-            || entry.session != batch.session
-            || entry.version != batch.version
-        {
-            return Err(ExecutionOutcome::Rejected {
-                code: RejectCode::Conflict,
-                detail: "native guard does not match the stored question batch".into(),
-            });
-        }
-        if now_unix_ms >= entry.expires_at_unix_ms {
-            let batch_id = batch_id.clone();
-            retire_batch(&mut state, &batch_id);
+        if expired {
+            retire_batch(state, batch_id);
             return Err(ExecutionOutcome::Rejected {
                 code: RejectCode::Expired,
-                detail: "question batch expired before answer".into(),
+                detail: format!("question batch expired before {action}"),
             });
         }
+        match state.batches.get(batch_id) {
+            Some(BatchState::Open(entry)) => Ok(entry),
+            _ => unreachable!("batch verified open above"),
+        }
+    }
+
+    pub(crate) async fn answer_batch(
+        &self,
+        batch: &whalerein_hub::question::NativeQuestionBatch,
+        answers: &[whalerein_hub::question::BatchAnswerItem],
+        now_unix_ms: i64,
+    ) -> Result<QuestionResolveAction, ExecutionOutcome> {
+        let mut state = self.state.lock().await;
+        let entry = Self::validate_open_batch(&mut state, batch, now_unix_ms, "answer")?;
         if answers.len() != entry.items.len() {
             return Err(ExecutionOutcome::Rejected {
                 code: RejectCode::InvalidRequest,
@@ -833,7 +847,7 @@ impl QuestionRegistry {
             }
             collected.insert(answer.id.clone(), values);
         }
-        let batch_id = batch_id.clone();
+        let batch_id = batch.native_id.clone();
         let Some(BatchState::Open(pending)) =
             state.batches.insert(batch_id.clone(), BatchState::Settling)
         else {
@@ -854,35 +868,8 @@ impl QuestionRegistry {
         now_unix_ms: i64,
     ) -> Result<QuestionCancelAction, ExecutionOutcome> {
         let mut state = self.state.lock().await;
-        let batch_id = &batch.native_id;
-        let entry = match state.batches.get(batch_id) {
-            Some(BatchState::Open(entry)) => entry,
-            Some(terminal) => return Err(terminal_batch_outcome(terminal, "question batch")),
-            None => {
-                return Err(ExecutionOutcome::Rejected {
-                    code: RejectCode::StaleTarget,
-                    detail: "unknown question batch reference".into(),
-                });
-            }
-        };
-        if entry.native_guard != batch.native_guard
-            || entry.session != batch.session
-            || entry.version != batch.version
-        {
-            return Err(ExecutionOutcome::Rejected {
-                code: RejectCode::Conflict,
-                detail: "native guard does not match the stored question batch".into(),
-            });
-        }
-        if now_unix_ms >= entry.expires_at_unix_ms {
-            let batch_id = batch_id.clone();
-            retire_batch(&mut state, &batch_id);
-            return Err(ExecutionOutcome::Rejected {
-                code: RejectCode::Expired,
-                detail: "question batch expired before cancellation".into(),
-            });
-        }
-        let batch_id = batch_id.clone();
+        Self::validate_open_batch(&mut state, batch, now_unix_ms, "cancellation")?;
+        let batch_id = batch.native_id.clone();
         let Some(BatchState::Open(pending)) =
             state.batches.insert(batch_id.clone(), BatchState::Settling)
         else {

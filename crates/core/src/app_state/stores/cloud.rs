@@ -48,6 +48,18 @@ impl SignedInCloud {
     }
 }
 
+/// Local sign-out or self-revocation retained for review: holds no active
+/// account or in-flight connect, while optionally retaining the directory or
+/// session listing that triggered the review.
+#[derive(Default)]
+struct CloudEnding {
+    logout_pending: bool,
+    current_session_id: Option<String>,
+    sessions: Vec<CloudAccountSessionInfo>,
+    directory: Vec<CloudDirectoryHostEntry>,
+    last_revocation_state: Option<String>,
+}
+
 /// Internal Cloud identity state machine.
 ///
 /// Encoding account-scoped reads inside [`CloudIdentity::SignedIn`] makes
@@ -57,16 +69,7 @@ impl SignedInCloud {
 enum CloudIdentity {
     #[default]
     SignedOut,
-    /// Local sign-out or self-revocation retained for review: holds no active
-    /// account or in-flight connect, while optionally retaining the directory
-    /// or session listing that triggered the review.
-    Ending {
-        logout_pending: bool,
-        current_session_id: Option<String>,
-        sessions: Vec<CloudAccountSessionInfo>,
-        directory: Vec<CloudDirectoryHostEntry>,
-        last_revocation_state: Option<String>,
-    },
+    Ending(Box<CloudEnding>),
     SignedIn(Box<SignedInCloud>),
 }
 
@@ -95,18 +98,12 @@ impl CloudStore {
         };
         match &self.identity {
             CloudIdentity::SignedOut => {}
-            CloudIdentity::Ending {
-                logout_pending,
-                current_session_id,
-                sessions,
-                directory,
-                last_revocation_state,
-            } => {
-                out.logout_pending = *logout_pending;
-                out.current_session_id = current_session_id.clone();
-                out.sessions = sessions.clone();
-                out.directory = directory.clone();
-                out.last_revocation_state = last_revocation_state.clone();
+            CloudIdentity::Ending(ending) => {
+                out.logout_pending = ending.logout_pending;
+                out.current_session_id = ending.current_session_id.clone();
+                out.sessions = ending.sessions.clone();
+                out.directory = ending.directory.clone();
+                out.last_revocation_state = ending.last_revocation_state.clone();
             }
             CloudIdentity::SignedIn(active) => {
                 out.account = Some(active.account.clone());
@@ -144,13 +141,13 @@ impl CloudStore {
                 || !snapshot.directory.is_empty()
                 || snapshot.last_revocation_state.is_some() =>
             {
-                CloudIdentity::Ending {
+                CloudIdentity::Ending(Box::new(CloudEnding {
                     logout_pending: snapshot.logout_pending,
                     current_session_id: snapshot.current_session_id,
                     sessions: snapshot.sessions,
                     directory: snapshot.directory,
                     last_revocation_state: snapshot.last_revocation_state,
-                }
+                }))
             }
             None => CloudIdentity::SignedOut,
         };
@@ -178,28 +175,19 @@ impl CloudStore {
             None => {
                 // Pending local sign-out retains the directory/sessions for
                 // review without keeping an active account or connect attempt.
-                let (sessions, directory, last_revocation_state) =
-                    match std::mem::take(&mut self.identity) {
-                        CloudIdentity::SignedIn(active) => (
-                            active.sessions,
-                            active.directory,
-                            active.last_revocation_state,
-                        ),
-                        CloudIdentity::Ending {
-                            sessions,
-                            directory,
-                            last_revocation_state,
-                            ..
-                        } => (sessions, directory, last_revocation_state),
-                        CloudIdentity::SignedOut => (Vec::new(), Vec::new(), None),
-                    };
-                self.identity = CloudIdentity::Ending {
-                    logout_pending: true,
-                    current_session_id: cloud.current_session_id,
-                    sessions,
-                    directory,
-                    last_revocation_state,
+                let mut ending = match std::mem::take(&mut self.identity) {
+                    CloudIdentity::SignedIn(active) => CloudEnding {
+                        sessions: active.sessions,
+                        directory: active.directory,
+                        last_revocation_state: active.last_revocation_state,
+                        ..CloudEnding::default()
+                    },
+                    CloudIdentity::Ending(ending) => *ending,
+                    CloudIdentity::SignedOut => CloudEnding::default(),
                 };
+                ending.logout_pending = true;
+                ending.current_session_id = cloud.current_session_id;
+                self.identity = CloudIdentity::Ending(Box::new(ending));
             }
         }
     }
@@ -254,9 +242,7 @@ impl CloudStore {
     pub(crate) fn current_session(&mut self, session_id: Option<String>) {
         match &mut self.identity {
             CloudIdentity::SignedIn(active) => active.current_session_id = session_id,
-            CloudIdentity::Ending {
-                current_session_id, ..
-            } => *current_session_id = session_id,
+            CloudIdentity::Ending(ending) => ending.current_session_id = session_id,
             CloudIdentity::SignedOut => {}
         }
     }
@@ -266,13 +252,10 @@ impl CloudStore {
         self.error = None;
         self.error_scope.clear();
         self.identity = if pending {
-            CloudIdentity::Ending {
+            CloudIdentity::Ending(Box::new(CloudEnding {
                 logout_pending: true,
-                current_session_id: None,
-                sessions: Vec::new(),
-                directory: Vec::new(),
-                last_revocation_state: None,
-            }
+                ..CloudEnding::default()
+            }))
         } else {
             CloudIdentity::SignedOut
         };
@@ -284,20 +267,14 @@ impl CloudStore {
         self.error_scope.clear();
         match &mut self.identity {
             CloudIdentity::SignedIn(active) => active.sessions = sessions,
-            CloudIdentity::Ending {
-                sessions: retained, ..
-            } => *retained = sessions,
-            CloudIdentity::SignedOut => {
-                if !sessions.is_empty() {
-                    self.identity = CloudIdentity::Ending {
-                        logout_pending: false,
-                        current_session_id: None,
-                        sessions,
-                        directory: Vec::new(),
-                        last_revocation_state: None,
-                    };
-                }
+            CloudIdentity::Ending(ending) => ending.sessions = sessions,
+            CloudIdentity::SignedOut if !sessions.is_empty() => {
+                self.identity = CloudIdentity::Ending(Box::new(CloudEnding {
+                    sessions,
+                    ..CloudEnding::default()
+                }));
             }
+            CloudIdentity::SignedOut => {}
         }
     }
 
@@ -324,18 +301,14 @@ impl CloudStore {
                     true
                 }
             },
-            CloudIdentity::Ending {
-                logout_pending,
-                sessions,
-                ..
-            } => {
-                for session in sessions {
+            CloudIdentity::Ending(ending) => {
+                for session in &mut ending.sessions {
                     if session_id.is_none_or(|id| session.session_id == id) {
                         session.state = state.to_owned();
                     }
                 }
                 if session_id.is_none() {
-                    *logout_pending = pending;
+                    ending.logout_pending = pending;
                 }
                 false
             }
@@ -345,13 +318,12 @@ impl CloudStore {
             if let CloudIdentity::SignedIn(active) = std::mem::take(&mut self.identity) {
                 // Keep the session listing visible so a settings screen can
                 // render the revocation that just happened.
-                self.identity = CloudIdentity::Ending {
+                self.identity = CloudIdentity::Ending(Box::new(CloudEnding {
                     logout_pending: pending,
-                    current_session_id: None,
                     sessions: active.sessions,
-                    directory: Vec::new(),
                     last_revocation_state: active.last_revocation_state,
-                };
+                    ..CloudEnding::default()
+                }));
             }
         }
     }
@@ -362,18 +334,14 @@ impl CloudStore {
         self.error_scope.clear();
         match &mut self.identity {
             CloudIdentity::SignedIn(active) => active.directory = hosts,
-            CloudIdentity::Ending { directory, .. } => *directory = hosts,
-            CloudIdentity::SignedOut => {
-                if !hosts.is_empty() {
-                    self.identity = CloudIdentity::Ending {
-                        logout_pending: false,
-                        current_session_id: None,
-                        sessions: Vec::new(),
-                        directory: hosts,
-                        last_revocation_state: None,
-                    };
-                }
+            CloudIdentity::Ending(ending) => ending.directory = hosts,
+            CloudIdentity::SignedOut if !hosts.is_empty() => {
+                self.identity = CloudIdentity::Ending(Box::new(CloudEnding {
+                    directory: hosts,
+                    ..CloudEnding::default()
+                }));
             }
+            CloudIdentity::SignedOut => {}
         }
     }
 
@@ -403,21 +371,14 @@ impl CloudStore {
     pub(crate) fn set_last_revocation(&mut self, state: Option<String>) {
         match &mut self.identity {
             CloudIdentity::SignedIn(active) => active.last_revocation_state = state,
-            CloudIdentity::Ending {
-                last_revocation_state,
-                ..
-            } => *last_revocation_state = state,
-            CloudIdentity::SignedOut => {
-                if state.is_some() {
-                    self.identity = CloudIdentity::Ending {
-                        logout_pending: false,
-                        current_session_id: None,
-                        sessions: Vec::new(),
-                        directory: Vec::new(),
-                        last_revocation_state: state,
-                    };
-                }
+            CloudIdentity::Ending(ending) => ending.last_revocation_state = state,
+            CloudIdentity::SignedOut if state.is_some() => {
+                self.identity = CloudIdentity::Ending(Box::new(CloudEnding {
+                    last_revocation_state: state,
+                    ..CloudEnding::default()
+                }));
             }
+            CloudIdentity::SignedOut => {}
         }
     }
 }
