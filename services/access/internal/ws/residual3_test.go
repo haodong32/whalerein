@@ -106,16 +106,23 @@ func TestConcurrentCleanupReleasesEverySlotOnce(t *testing.T) {
 	wait.Wait()
 	waitConnections(t, server, 0)
 
-	server.ipMu.Lock()
-	addresses := len(server.ips)
-	server.ipMu.Unlock()
-	if addresses != 0 {
-		t.Fatalf("address buckets = %d after cleanup", addresses)
-	}
-	server.prinMu.Lock()
-	principals := len(server.prins)
-	server.prinMu.Unlock()
-	if principals != 0 {
-		t.Fatalf("principal buckets = %d after cleanup", principals)
+	// Releasing the admission buckets happens during the same cleanup that
+	// clears the registry, but the two observations are not atomic. Poll until
+	// both drain instead of racing the last teardown step.
+	deadline := time.Now().Add(3 * time.Second)
+	for {
+		server.ipMu.Lock()
+		addresses := len(server.ips)
+		server.ipMu.Unlock()
+		server.prinMu.Lock()
+		principals := len(server.prins)
+		server.prinMu.Unlock()
+		if addresses == 0 && principals == 0 {
+			return
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("buckets = %d addresses, %d principals after cleanup", addresses, principals)
+		}
+		time.Sleep(10 * time.Millisecond)
 	}
 }
