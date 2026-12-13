@@ -192,19 +192,13 @@ def _wire_channels() -> list[str]:
 
 
 @pytest.mark.description(
-    "When the contract surface snapshot is compared with WIRE.md and the generated descriptor, routes, channels and type names cannot drift."
+    "When the contract surface snapshot is compared with WIRE.md and the generated descriptor, heartbeat, routes, channels and type names cannot drift."
 )
 def test_contract_surface_snapshot():
     surface = json.loads(SURFACE.read_text(encoding="utf-8"))
     assert surface["schema"] == "whalerein/proto-surface/v1"
     assert surface["httpRoutes"] == _wire_routes()
-    assert "GET /v1/requests/{request_id}" in surface["httpRoutes"]
-    assert not any("heartbeat" in route for route in surface["httpRoutes"])
-    assert not any(
-        route.startswith("POST /v1/hosts/") and route.endswith("/requests")
-        for route in surface["httpRoutes"]
-    )
-    assert not any(route.startswith("POST /v1/requests/") for route in surface["httpRoutes"])
+    assert "POST /v1/requests/{request_id}/heartbeat" in surface["httpRoutes"]
     assert surface["channels"] == _wire_channels()
     assert surface["zeroValuePolicy"] == "omitted"
     assert surface["int64JsonEncoding"] == "decimal-string"

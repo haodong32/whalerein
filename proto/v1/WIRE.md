@@ -464,50 +464,152 @@ failed MAC or a failed AAD rejects the message without side effects. The
 retired classical transcript-derived suite and its random nonces are not
 accepted on this epoch.
 
-## Queries and results
+## Requests and results
 
-Queries and commands use the WebSocket query lane only. A Device publishes a
-deadline-bound `HostRequest` with `kind=QUERY or COMMAND` and the transient lane
-authenticates it, stamps the connection reference and forwards it to the
-connected Host; there is no HTTP submission route and no durable request row.
-Every frame validates the application `protocol_version` (1) and
-`relay_version` (6); a non-matching relay epoch is rejected with
-`protocol_version_incompatible` before admission. Access:
+`POST /v1/hosts/{host_id}/requests` accepts a `HostRequest` from an authorized
+device for the durable command lane. Every request validates the application
+`protocol_version` (1) and `relay_version` (6). A non-matching relay epoch is
+rejected with `protocol_version_incompatible` before admission; Access never
+accepts a v2 frame in place of a `HostRequest`. The retired post-pairing HTTPS
+handshake and session-query path is not an alternative ingress: `HANDSHAKE` and
+`QUERY` on this route fail before forwarding. Access:
 
-1. authenticates the device session permit and an active grant;
+1. authenticates the device transport token and an active grant;
 2. checks `expires_at`, `protocol_version` and `relay_version`;
-3. validates exactly one body representation. `QUERY` and `COMMAND` carry
-   exactly one of `body` and `body_reference`; both or neither is
-   `invalid_argument`. When `body_reference` is set, `payload_digest` must
-   equal its `sha256`;
-4. for a command, deduplicates by `(host_id, device_id, command_id)` for the
-   lifetime of the transient lane;
-5. if the host has no WebSocket connection, answers `host_offline`;
-6. otherwise forwards the complete message to the Host and holds a bounded
-   in-memory waiter for the correlated result.
+3. validates exactly one body representation. `HANDSHAKE`, `PAIRING_CLAIM` and
+   internal Access notices must carry inline `body` and no `body_reference`.
+   `QUERY` and `COMMAND` carry exactly one of `body` and `body_reference`; both
+   or neither is `invalid_argument`. When `body_reference` is set,
+   `payload_digest` must equal its `sha256`;
+4. for a command, looks up `(host_id, device_id, command_id)`:
+   same digest returns the existing row, different digest returns
+   `payload_digest_mismatch` without forwarding;
+5. if the host has no WebSocket connection, writes `host_offline` with
+   `forward_state=none` and returns;
+6. otherwise inserts `received`, `forward_state=pending`, publishes after the
+   transaction commits, and records `published_once`.
 
 The representation is per hop, not per message. Access may receive an inline
 `body` and publish the same complete ciphertext as a `body_reference` on the
-Host hop, or receive a `body_reference` and reuse it. The same rule applies in
-reverse; the Host always validates and dispatches the same complete message.
+Host hop, or receive a `body_reference` and reuse it. It may also stage an
+inline body under the original `request_id`, `command_id`, digest and expiry
+before publishing the reference. The same rule applies in reverse. The Host
+always validates and dispatches the same complete message; it never sees a
+fragment and cannot tell which hop changed representation except from the
+carrier fields.
 
-The query result returns on the correlated `.../d/{device_id}/reply` channel
-with the original connection target. The lane itself writes no durable row, so
-a QUERY that loses its reply is re-issued. A COMMAND keeps its durable outcome
-row (the transport journal), and a Device reads it read-only through
-`GET /v1/requests/{request_id}`: the same JSON `RequestState`, authorized by the
-device permit, the owning session and the active grant. That lookup is the only
-remaining request HTTP route; submission, forwarding, heartbeat and notices are
-gone. A `HostResult` for a command
-may carry an inline body or a `result_reference`; `payload_too_large` means the
-complete message cannot be represented even by reference.
+`GET /v1/requests/{request_id}` returns the status copy for a durable command.
+There is no HTTP route for sessions, messages, interrupts or approvals, and an
+admitted query has no durable row to read. When the complete result body
+was stored rather than inlined, `RequestState.result_reference` locates it.
+
+`HostResult` from the host conditionally updates the same command row. It
+carries the same required `relay_version=6`. Allowed transitions:
+
+```text
+received      -> host_offline, rejected, host_accepted, succeeded, failed, unknown
+host_accepted -> succeeded, failed, unknown
+unknown       -> succeeded, failed
+```
+
+`host_offline`, `rejected`, `succeeded` and `failed` are final. The current
+Host publishes the confirmed result directly. Readers continue to recognize
+`host_accepted` as an optional intermediate state in previous results and
+persisted rows. `received` records Access admission, `host_accepted` records
+Host acceptance, and `unknown` records an unconfirmed outcome.
+
+`HostResult` carries exactly one of `result_body` and `result_reference` when a
+body exists. `HostReady`, pairing results and internal control results are
+small bootstrap bodies and stay inline. The Host and Access publish a complete
+result inline when it fits the receiver's advertised inline bound and the hop
+packet, and otherwise stage the exact ciphertext under `PAYLOAD_PURPOSE_RESULT`
+and publish a `result_reference` with the same request and command identity. A
+query result is therefore admitted whole and never fails or shrinks for a
+transport-size reason; `payload_too_large` means the complete message cannot be
+represented even by reference (it exceeds the logical envelope budget). A
+packet-sized terminal status may carry neither representation when the complete
+body could not be admitted; the recorded outcome, error code and command
+identity are unchanged, and the client reports confirmed completion with scoped
+recovery.
 
 The device transport is Host-scoped, not session-scoped. The device
-subscribes to one channel per Host (`host/{h}/device/{d}/event`); every watch
-reads that one subscription and filters by session. A Host connection is
-therefore opened by the client, may outlive any watch, and reports
-`connecting`, `connected`, `reconnecting` or a terminal `offline` with a code.
-A session ending never implies the Host is offline.
+subscribes to one topic per Host (`whalerein/v1/h/<host>/d/<device>/event`);
+every watch reads that one subscription and filters by session. A Host
+connection is therefore opened by the client, may outlive any watch, and
+reports `connecting`, `connected`, `reconnecting` or a terminal `offline` with
+a code. A session ending never implies the Host is offline.
+
+Durable command results are read only by `request_id`. A query result instead
+returns on the correlated `.../d/{device_id}/reply` topic. The result body stays
+encrypted for the channel that produced it; after a reconnect the client reuses
+the same `command_id` (host dedupe) or queries `GetCommandResult` to obtain the
+terminal payload over the new channel.
+
+### Access receive advertisement
+
+`HostReady` (Host to Access) carries the Host receive budget for the
+Access-to-Host `request` hop. After Access registers a valid epoch-6
+`HostReady`, it publishes one `HostRequest{kind=REQUEST_KIND_ACCESS_READY}` on
+`.../request` whose inline `body` is Access's own `ReceiveAdvertisement`. The
+Host records it as the Access receive budget for the Host-to-Access
+`result`/`event` hop. Access republishes this control notice when its effective
+budget or connection generation changes. The Host does not answer it and does
+not treat it as a business request. This is how the Host obtains the middle-hop
+budget; `ChannelHello.receive` supplies the Device budget used for preview
+splitting. A Device cannot submit `REQUEST_KIND_ACCESS_READY`.
+
+### Host route attachment
+
+A managed Host announces its serving node in the `HostCredential` it receives
+at enrollment (`node_id`, `incarnation`). It keeps a durable monotonic
+`route_generation`, increments it before each runtime start, and adds a proof to
+`HostReady`: `route_generation`, `route_challenge`, `route_signed_at_unix_ms`,
+`route_signature`, `route_service`, `route_environment`,
+`identity_ed25519_public_key`, `identity_pq_public_key` and `route_pq_signature`.
+
+Both signatures cover the UTF-8 canonical string
+`whalerein/v1/host-route|attach|service|environment|host_id|node_id|incarnation|challenge|generation|base64url(identity_pq_public_key)|signed_at_unix_ms|base64url(authority_id)|base64url(display_name)|agent_count|connected_clients|summary_at_unix_ms`.
+
+Base64url values omit padding. A closing proof appends `|closing` to the canonical input. The wire authority ID is an opaque scope
+digest. Standalone proofs use an empty managed route tuple and generation
+zero. Agents are counted per enabled logical Agent and clients per distinct
+connected device. The Host coalesces changed counts and refreshes them on the
+readiness heartbeat. Access verifies the keys and the signature, rejects
+timestamps that move backward or repeat in the same generation, records its
+receipt time, and forwards the exact managed proof and receipt time in
+`HostRouteAttach`. Central verifies the current enrollment binding and records
+its own observation time. Directory `HostInfo` exposes `display_name`,
+`agent_count`, `connected_clients`, `summary_observed_at_unix_ms`, and
+`summary_stale`. Freshness uses the reporting server's observation clock and
+the lesser of twice the heartbeat interval and 120 seconds.
+
+### Result notices
+
+Access commits durable notice intent in the same transaction as the
+authoritative outcome, before any WebSocket send. A send failure is
+retried from that intent; a lost notice never loses the recorded fact. A
+reference is eligible for delivery only after its complete matching ciphertext
+is readable, and a notice never advertises an unfinished upload.
+
+After an outcome and its durable notice intent commit, Access publishes a
+`RequestStateNotice` on `.../d/{device_id}/notice`. The notice is always a
+single packet-sized metadata message. It carries `request_id`, `command_id`,
+status, update time and, only after the complete matching ciphertext is
+readable, `result_reference`. It carries no plaintext content, preview text or
+business payload. Duplicate notices are harmless. A receiver that missed one
+reconciles through `GET /v1/requests/{request_id}` and the original command
+identity, and performs one final authoritative lookup before an authorized,
+unconfirmed wait expires.
+
+The same rules apply to control observation: Access forwards a validated
+`EventEnvelope` or its reference only after the durable event copy exists, and
+a reconnecting receiver reconciles from its original watch and history cursor.
+A live preview on the live topic has no durable event copy, no reference and no
+replay; losing it leaves derived display state incomplete until the committed
+control message or an authoritative read repairs it. A stale notice never
+reopens expired content, a revoked scope or a closed execution. No new plaintext
+content is added to the relay; previews remain sealed, notices carry metadata only,
+and complete bodies travel inline when they fit or through the HTTPS directory.
 
 ## Routed source contract
 
@@ -559,8 +661,9 @@ forwarded as the native guard.
 
 Post-pairing SIGMA-I establishment and session queries use one WebSocket
 request/reply lane. It reuses the existing Host `request`/`result` channels and
-adds one Device ingress and one Device reply channel. Commands use the same
-lane: there is no HTTPS submission, heartbeat or durable result read.
+adds one Device ingress and one Device reply channel. The command lane is
+unchanged: durable command admission, exact heartbeat and authoritative result
+read stay on HTTPS.
 
 1. **Device to Access.** The Device sends one binary `HostRequest` with
    `kind=QUERY` or `kind=HANDSHAKE` and a non-zero `expires_at_unix_ms` on the
@@ -598,10 +701,9 @@ lane: there is no HTTPS submission, heartbeat or durable result read.
    connection generation never completes a waiter. Reconnect fails admittees
    with a retryable transport error; a safe read is reissued within the
    remaining caller deadline.
-7. **Command boundary.** `kind=COMMAND` uses the same transient lane and its
-   result returns on the correlated reply channel; nothing is persisted, so a
-   Device that loses the reply re-issues the command (Host dedupe) or reads the
-   outcome through the Host.
+7. **Command boundary.** `kind=COMMAND` is not admitted by the query ingress.
+   Command submission, `POST /v1/requests/{request_id}/heartbeat` and the
+   authoritative command result read keep their HTTPS contract.
 
 Access restart drops transient waiters. A Device then sees no reply and may
 retry the safe read. An object that was already issued remains fetchable within
@@ -763,10 +865,13 @@ query never admits a new message and never resubmits one.
 POST   /v1/pairing/invitations        admin bearer or host signature
 POST   /v1/pairing/claims              token in body
 GET    /v1/hosts                       device bearer token
+POST   /v1/hosts/{host_id}/requests     device bearer token
 GET    /v1/hosts/{host_id}/authority    device bearer token
 GET    /v1/requests/{request_id}       device bearer token (read-only authoritative request state)
 POST   /v1/hosts/{host_id}/authority    device bearer token (Cloud-signed ScopedAuthority relay)
 GET    /v1/hosts/{host_id}/directory    invitation token (pre-pair display metadata)
+GET    /v1/requests/{request_id}        device bearer token
+POST   /v1/requests/{request_id}/heartbeat  device bearer token
 DELETE /v1/devices/{device_id}          device bearer token (self) or admin
 POST   /v1/hosts/{host_id}/devices/{device_id}/revocation  host signature
 POST   /v1/enrollments/hosts           portable authorization + Host proof
@@ -922,10 +1027,17 @@ active uploads             <= bulk_concurrency
 one upload/fetch           <= transfer_timeout_ms
 ```
 
-A one-shot CLI command waits for its result on the correlated WebSocket reply
-channel. There is no heartbeat, no lease renewal and no internal broker
-callback: the transport carries the request, the result and the connection
-liveness itself.
+`POST /v1/requests/{request_id}/heartbeat` renews the non-terminal request
+claim while a one-shot CLI command waits for a terminal result. It carries no
+command body and cannot change a terminal result. A silent claim lease is
+bounded at 10 seconds; after it expires Access publishes `request_stale`, and
+the Host aborts the request scope.
+
+Internal broker callbacks (bound on the internal listener, fixed shared header):
+
+```http
+POST /internal/broker/connect
+```
 
 HTTP errors use `ErrorResponse` JSON with a stable `ErrorCode` value. Success
 bodies are the messages above; the only request-state HTTP read is
