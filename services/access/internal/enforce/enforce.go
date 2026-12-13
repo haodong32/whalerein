@@ -122,6 +122,12 @@ func (e *Enforcer) enforce(frozen store.RevocationScope, deviceWide, hostWide bo
 		}, grant.HostID)
 	}
 	if hostWide && scope.HostID != "" {
+		// A Host removal withdraws the Host scope from every Device too: a
+		// subscription must never outlive the durable fence just because its
+		// holder is not the Host connection being closed.
+		e.registry.DropHostScope(func(p ws.Principal) bool {
+			return p.Kind == ws.KindDevice
+		}, scope.HostID)
 		live := e.registry.LiveRefs(func(p ws.Principal) bool {
 			return p.HostID == scope.HostID && p.Kind == ws.KindHost
 		})

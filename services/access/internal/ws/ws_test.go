@@ -16,7 +16,7 @@ import (
 func TestFrameRoundTripCoversEveryType(t *testing.T) {
 	for _, kind := range []uint8{TypeSubscribe, TypeUnsubscribe, TypePublish, TypeDeliver, TypeAck, TypePing, TypePong, TypeReauth, TypeClose} {
 		frame := Frame{
-			Type: kind, Flags: 3, MessageID: 42, Seq: 7, Deadline: 1_700_000_000_000,
+			Type: kind, Flags: flagReliable, MessageID: 42, Deadline: 1_700_000_000_000,
 			ErrorCode: 4403, Channel: "host/h/request", Correlation: "corr", Body: []byte{1, 2, 3},
 		}
 		raw, err := Encode(frame)

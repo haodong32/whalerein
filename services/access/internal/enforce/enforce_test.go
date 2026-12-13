@@ -24,14 +24,20 @@ func (f *fakeAdmission) Deny(hostID, deviceID string) {
 func (f *fakeAdmission) DenyDevice(deviceID string) { f.deniedDev = append(f.deniedDev, deviceID) }
 
 type fakeRegistry struct {
-	refs    []ws.Ref
-	kicked  []ws.Ref
-	kickedM int
+	refs          []ws.Ref
+	kicked        []ws.Ref
+	kickedM       int
+	droppedScopes []string
+	dropMatch     func(ws.Principal) bool
 }
 
 func (f *fakeRegistry) LiveRefs(func(ws.Principal) bool) []ws.Ref { return f.refs }
 
-func (f *fakeRegistry) DropHostScope(func(ws.Principal) bool, string) int { return 0 }
+func (f *fakeRegistry) DropHostScope(match func(ws.Principal) bool, hostID string) int {
+	f.droppedScopes = append(f.droppedScopes, hostID)
+	f.dropMatch = match
+	return 0
+}
 func (f *fakeRegistry) KickRefs(func(ws.Principal) bool, int, string) []ws.Ref {
 	f.kickedM++
 	return f.refs
@@ -151,5 +157,26 @@ func TestEnforcementWithoutATransportFailsClosed(t *testing.T) {
 	enforcer := New(&fakeAdmission{})
 	if _, err := enforcer.RevokeDevice(context.Background(), store.RevocationScope{DeviceID: "d1"}); err == nil {
 		t.Fatal("enforcement without a transport was accepted")
+	}
+}
+
+// TestHostRevocationWithdrawsDeviceSubscriptions proves a Host removal drops
+// the Host scope for Devices too, so a Device subscription never outlives the
+// durable fence that removed the Host.
+func TestHostRevocationWithdrawsDeviceSubscriptions(t *testing.T) {
+	admission := &fakeAdmission{}
+	registry := &fakeRegistry{}
+	enforcer := New(admission)
+	enforcer.registry = registry
+	if _, err := enforcer.RevokeHost(context.Background(), store.RevocationScope{HostID: "h1"}); err != nil {
+		t.Fatal(err)
+	}
+	if len(registry.droppedScopes) != 1 || registry.droppedScopes[0] != "h1" {
+		t.Fatalf("dropped scopes = %v", registry.droppedScopes)
+	}
+	if registry.dropMatch == nil ||
+		!registry.dropMatch(ws.Principal{Kind: ws.KindDevice, DeviceID: "d"}) ||
+		registry.dropMatch(ws.Principal{Kind: ws.KindHost, HostID: "h1"}) {
+		t.Fatal("host removal did not target every Device of the removed scope")
 	}
 }

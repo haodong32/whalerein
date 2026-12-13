@@ -129,6 +129,9 @@ func New(config Config, devices DeviceAuthenticator, hosts HostAuthenticator, lo
 		Subprotocols:    []string{Subprotocol},
 		// Authentication is a bearer header, never a cookie, so a browser
 		// origin cannot add ambient credentials on its own.
+		// Authentication is a bearer header, so a browser origin never grants
+		// authority and a permissive origin check is safe. Do not reuse this
+		// transport with cookie authentication without an origin allow-list.
 		CheckOrigin: func(*http.Request) bool { return true },
 	}
 	return server, nil
@@ -252,9 +255,15 @@ func (s *Server) Serve(ctx context.Context, listener net.Listener) error {
 	return nil
 }
 
+// unknownClientBucket is the shared admission bucket for a connection whose
+// address cannot be resolved. It fails closed: with a trusted proxy that sends
+// no usable header every such peer shares one bucket instead of escaping the
+// per-address bound.
+const unknownClientBucket = "unknown"
+
 func (s *Server) acquireIP(remote string) bool {
 	if remote == "" {
-		return true
+		remote = unknownClientBucket
 	}
 	s.ipMu.Lock()
 	defer s.ipMu.Unlock()
@@ -295,7 +304,7 @@ func (s *Server) releasePrincipal(principal Principal) {
 
 func (s *Server) releaseIP(remote string) {
 	if remote == "" {
-		return
+		remote = unknownClientBucket
 	}
 	s.ipMu.Lock()
 	defer s.ipMu.Unlock()

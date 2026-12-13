@@ -55,6 +55,8 @@ var (
 	ErrFrameVersion = errors.New("ws: unsupported frame version")
 	ErrFrameType    = errors.New("ws: unknown frame type")
 	ErrFrameSize    = errors.New("ws: frame exceeds the configured bound")
+	ErrFrameFlags   = errors.New("ws: unknown frame flags")
+	ErrFrameSeq     = errors.New("ws: reserved sequence field must be zero")
 )
 
 // frameOverhead is the fixed part: version, type, flags, three 64-bit fields,
@@ -78,6 +80,9 @@ type Frame struct {
 func Encode(frame Frame) ([]byte, error) {
 	if !knownType(frame.Type) {
 		return nil, ErrFrameType
+	}
+	if err := validFrameFields(frame); err != nil {
+		return nil, err
 	}
 	if len(frame.Channel) > 0xffff || len(frame.Correlation) > 0xffff || len(frame.Body) > MaxFrameSize {
 		return nil, ErrFrameSize
@@ -109,6 +114,18 @@ func Encode(frame Frame) ([]byte, error) {
 	return raw, nil
 }
 
+// validFrameFields enforces the reserved parts of the envelope. Only
+// flagReliable is defined; Seq is reserved and must stay zero on every frame.
+func validFrameFields(frame Frame) error {
+	if frame.Flags&^flagReliable != 0 {
+		return ErrFrameFlags
+	}
+	if frame.Seq != 0 {
+		return ErrFrameSeq
+	}
+	return nil
+}
+
 // Decode parses one frame and enforces the configured size bound.
 func Decode(raw []byte, max int) (Frame, error) {
 	if max <= 0 {
@@ -130,6 +147,9 @@ func Decode(raw []byte, max int) (Frame, error) {
 	}
 	if !knownType(frame.Type) {
 		return Frame{}, ErrFrameType
+	}
+	if err := validFrameFields(frame); err != nil {
+		return Frame{}, err
 	}
 	offset := 32
 	channel, offset, err := readString(raw, offset)
