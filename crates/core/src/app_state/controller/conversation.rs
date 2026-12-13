@@ -452,7 +452,9 @@ impl AppController {
                 return None;
             }
             if let Some(receipt) = result.receipt.as_ref() {
-                state.conversation.apply_recovered_receipt(receipt);
+                state
+                    .conversation
+                    .apply_recovered_receipt(&result.operation_id, receipt);
             }
             if let Some(message) = result.message.as_ref() {
                 state.conversation.apply_recovered_reply(message);

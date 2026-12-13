@@ -23,7 +23,10 @@ struct AttachmentBlockView: View {
     @State private var showsTextSheet = false
     @State private var localError = false
 
-    private var transfer: AttachmentTransfer? { bridge?.attachmentTransfer(for: attachmentRef) }
+    private var sessionRef: SessionRef { SessionRef(hostId: hostId, sessionId: sessionId) }
+    private var transfer: AttachmentTransfer? {
+        bridge?.attachmentTransfer(for: sessionRef, ref: attachmentRef)
+    }
     private var isDownloading: Bool {
         transfer?.state == .queued || transfer?.state == .running
     }
@@ -153,7 +156,9 @@ struct AttachmentBlockView: View {
 
     private func activate() {
         if isDownloading {
-            bridge?.dispatchIgnoringFailure(.cancelAttachment(attachmentRef: attachmentRef))
+            bridge?.dispatchIgnoringFailure(
+                .cancelAttachment(session: sessionRef, attachmentRef: attachmentRef)
+            )
             return
         }
         guard let url = verifiedURL else {

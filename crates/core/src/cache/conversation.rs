@@ -387,6 +387,17 @@ impl Cache {
         key: &SessionKey,
         page: &HistoryPage,
     ) -> Result<(), CacheError> {
+        // An incomplete empty window carries no readable transcript and cannot
+        // establish cache readiness; never overwrite a usable persisted window
+        // with one.
+        if !page.complete
+            && page
+                .batch
+                .as_ref()
+                .is_none_or(|batch| batch.changes.is_empty())
+        {
+            return Ok(());
+        }
         let payload = self.seal(&recent_aad(key), &page.encode_to_vec())?;
         let mut conn = self.conn.lock().expect("cache mutex");
         let tx = conn.transaction()?;
@@ -1165,6 +1176,33 @@ mod retention_tests {
         cache.trim_history_cache(None).unwrap();
         assert!(cache.recent_history(&key).unwrap().is_none());
         assert!(cache.history_cursor(&key).unwrap().is_none());
+    }
+
+    #[test]
+    fn incomplete_empty_recent_history_does_not_overwrite_existing_window() {
+        let cache = Cache::open_in_memory([1; 32]).unwrap();
+        let key = SessionKey {
+            host_id: "a".into(),
+            session_id: "s".into(),
+        };
+        let mut recent = page("a", "bound", "c1", "suffix", false);
+        recent.snapshot = false;
+        recent.cut_cursor = "c1".into();
+        cache.store_recent_history(&key, &recent).unwrap();
+
+        let mut incomplete_empty = recent.clone();
+        incomplete_empty.complete = false;
+        incomplete_empty.cut_cursor = "c2".into();
+        incomplete_empty.batch.as_mut().unwrap().to_cursor = "c2".into();
+        incomplete_empty.batch.as_mut().unwrap().changes.clear();
+        cache.store_recent_history(&key, &incomplete_empty).unwrap();
+        assert_eq!(cache.recent_history(&key).unwrap(), Some(recent));
+
+        // A genuinely empty session (complete = true) may still be persisted.
+        let mut complete_empty = incomplete_empty;
+        complete_empty.complete = true;
+        cache.store_recent_history(&key, &complete_empty).unwrap();
+        assert_eq!(cache.recent_history(&key).unwrap(), Some(complete_empty));
     }
 
     #[test]

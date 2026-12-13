@@ -161,7 +161,7 @@ struct ConversationView: View {
         let row = bridge.sessionRows.first {
             $0.hostId == hostId && $0.sessionId == sessionId
         }
-        let folder = row.map { $0.cwd.isEmpty ? "~" : URL(fileURLWithPath: $0.cwd).lastPathComponent } ?? "~"
+        let folder = bridge.workspaceName(forSessionId: sessionId) ?? "~"
         if let agent = bridge.agentName(forRow: row), !agent.isEmpty {
             return "\(folder) · \(agent)"
         }

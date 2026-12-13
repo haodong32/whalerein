@@ -38,18 +38,39 @@ fn newer_first(left: &SessionRow, right: &SessionRow) -> std::cmp::Ordering {
         .then_with(|| left.session_id.cmp(&right.session_id))
 }
 
+fn is_windows_drive_prefix(value: &str) -> bool {
+    let bytes = value.as_bytes();
+    bytes.len() == 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':'
+}
+
 fn workspace_key(cwd: &str) -> String {
     let trimmed = cwd.trim();
     if trimmed.is_empty() {
-        WorkspaceGroupView::OTHER_GROUP_ID.to_owned()
-    } else {
-        trimmed.to_owned()
+        return WorkspaceGroupView::OTHER_GROUP_ID.to_owned();
     }
+    // A trailing separator names the same directory; without normalizing it
+    // the switcher renders duplicate groups for one workspace. Preserve root
+    // directories (`/` and Windows drive roots like `C:\`) so a root is never
+    // collapsed into an empty string or drive-relative `C:`.
+    let stripped = trimmed.trim_end_matches(['/', '\\']);
+    if stripped.is_empty() {
+        if trimmed.starts_with('/') {
+            return "/".to_owned();
+        }
+        return trimmed.to_owned();
+    }
+    if trimmed.len() > 2 && is_windows_drive_prefix(stripped) {
+        return format!("{stripped}\\");
+    }
+    stripped.to_owned()
 }
 
 pub(super) fn display_name(path: &str) -> String {
-    let trimmed = path.trim_matches('/');
-    match trimmed.rsplit('/').next() {
+    // A Project path can come from a Windows Host even when this client runs
+    // on Unix, so both separators name the last component.
+    let separator = |character: char| character == '/' || character == '\\';
+    let trimmed = path.trim_matches(separator);
+    match trimmed.rsplit(separator).next() {
         Some(component) if !component.is_empty() => component.to_owned(),
         _ => path.to_owned(),
     }
@@ -131,4 +152,165 @@ pub(crate) fn project_session_list(
             .then_with(|| left.name.cmp(&right.name))
     });
     (visible, groups, archived_count)
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum ParsedPath<'a> {
+    Unc {
+        server: &'a str,
+        share: &'a str,
+        parts: Vec<&'a str>,
+    },
+    Drive {
+        drive: &'a str,
+        parts: Vec<&'a str>,
+    },
+    Posix {
+        parts: Vec<&'a str>,
+    },
+}
+
+fn parse_path(raw: &str) -> ParsedPath<'_> {
+    let trimmed = raw.trim();
+    if let Some(rest) = trimmed
+        .strip_prefix(r"\\")
+        .or_else(|| trimmed.strip_prefix("//"))
+    {
+        let mut segments = rest
+            .split(['/', '\\'])
+            .filter(|segment| !segment.is_empty());
+        if let (Some(server), Some(share)) = (segments.next(), segments.next()) {
+            return ParsedPath::Unc {
+                server,
+                share,
+                parts: segments.collect(),
+            };
+        }
+    }
+    let bytes = trimmed.as_bytes();
+    if bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
+        let drive = &trimmed[..2];
+        let rest = &trimmed[2..];
+        let parts = rest
+            .split(['/', '\\'])
+            .filter(|segment| !segment.is_empty())
+            .collect();
+        return ParsedPath::Drive { drive, parts };
+    }
+    let parts = trimmed
+        .split('/')
+        .filter(|segment| !segment.is_empty())
+        .collect();
+    ParsedPath::Posix { parts }
+}
+
+fn format_parent(kind: &ParsedPath<'_>, parts: &[&str]) -> String {
+    match kind {
+        ParsedPath::Unc { server, share, .. } => {
+            if parts.is_empty() {
+                format!(r"\\{server}\{share}\")
+            } else {
+                format!(r"\\{server}\{share}\{}\", parts.join(r"\"))
+            }
+        }
+        ParsedPath::Drive { drive, .. } => {
+            if parts.is_empty() {
+                format!(r"{drive}\")
+            } else {
+                format!(r"{drive}\{}\", parts.join(r"\"))
+            }
+        }
+        ParsedPath::Posix { .. } => {
+            if parts.is_empty() {
+                "/".to_owned()
+            } else {
+                format!("/{}/", parts.join("/"))
+            }
+        }
+    }
+}
+
+fn parent_of_single(parsed: &ParsedPath<'_>) -> String {
+    let parts = match parsed {
+        ParsedPath::Unc { parts, .. }
+        | ParsedPath::Drive { parts, .. }
+        | ParsedPath::Posix { parts } => parts,
+    };
+    let parent_len = parts.len().saturating_sub(1);
+    format_parent(parsed, &parts[..parent_len])
+}
+
+/// Derive a suggested parent directory from recent workspace paths.
+///
+/// When multiple paths share a root (POSIX, same Windows drive, or same UNC
+/// share), returns their longest common parent directory. When all paths are
+/// identical (or only one exists), steps up to its parent directory. When
+/// paths span different roots (e.g. `C:\` and `D:\`), falls back to the parent
+/// of the most recent path so the suggestion is always a valid Host directory.
+pub(super) fn common_parent_path(paths: &[&str]) -> String {
+    let Some(first_raw) = paths.first().copied() else {
+        return "/".to_owned();
+    };
+    let first = parse_path(first_raw);
+    let mut common: Vec<&str> = match &first {
+        ParsedPath::Unc { parts, .. }
+        | ParsedPath::Drive { parts, .. }
+        | ParsedPath::Posix { parts } => parts.clone(),
+    };
+    let mut diverged = false;
+
+    for raw in &paths[1..] {
+        let other = parse_path(raw);
+        let (other_parts, case_insensitive) = match (&first, &other) {
+            (
+                ParsedPath::Unc {
+                    server: ls,
+                    share: lsh,
+                    ..
+                },
+                ParsedPath::Unc {
+                    server: rs,
+                    share: rsh,
+                    parts,
+                },
+            ) if ls.eq_ignore_ascii_case(rs) && lsh.eq_ignore_ascii_case(rsh) => (parts, true),
+            (ParsedPath::Drive { drive: ld, .. }, ParsedPath::Drive { drive: rd, parts })
+                if ld.eq_ignore_ascii_case(rd) =>
+            {
+                (parts, true)
+            }
+            (ParsedPath::Posix { .. }, ParsedPath::Posix { parts }) => (parts, false),
+            _ => return parent_of_single(&first),
+        };
+        let shared = common
+            .iter()
+            .zip(other_parts.iter())
+            .take_while(|(left, right)| {
+                if case_insensitive {
+                    left.eq_ignore_ascii_case(right)
+                } else {
+                    left == right
+                }
+            })
+            .count();
+        if shared < common.len() || shared < other_parts.len() {
+            diverged = true;
+        }
+        common.truncate(shared);
+    }
+
+    if !diverged {
+        common.pop();
+    }
+    format_parent(&first, &common)
+}
+
+/// Suggest a create-session base directory from the most recent workspace groups.
+pub(crate) fn suggested_create_cwd(groups: &[WorkspaceGroupView]) -> String {
+    let recent: Vec<&str> = groups
+        .iter()
+        .filter_map(|group| group.path.as_deref())
+        .take(8)
+        .collect();
+    common_parent_path(&recent)
 }

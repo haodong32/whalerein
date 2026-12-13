@@ -222,13 +222,18 @@ pub enum AppAction {
     /// A timeout leaves the transfer in its current state; callers keep
     /// rendering progress from the attachment snapshot.
     AttachmentTransfer {
+        session: SessionRef,
         attachment_ref: String,
         timeout_ms: u64,
     },
     /// Cancel one in-flight attachment download.
-    CancelAttachment { attachment_ref: String },
+    CancelAttachment {
+        session: SessionRef,
+        attachment_ref: String,
+    },
     /// Record the platform share-sheet outcome.
     RecordAttachmentExport {
+        session: SessionRef,
         attachment_ref: String,
         outcome: AppExportOutcome,
     },

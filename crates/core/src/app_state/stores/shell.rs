@@ -311,18 +311,21 @@ impl ShellStore {
     }
 
     /// Reset identity-scoped view after forget/revoke succeeded.
+    ///
+    /// Reconstructs from `Default` while keeping only environment/config
+    /// metadata so newly added identity-scoped fields cannot silently survive
+    /// a forget/revoke transition.
     pub(crate) fn reset_identity(&mut self) {
-        self.auth = AuthState::SignedOut;
-        self.hosts.clear();
-        self.connections.clear();
-        self.active_host = None;
-        self.default_host = None;
-        self.last_session = None;
-        self.recovery.clear();
-        self.cached_message = None;
-        self.last_read_message = None;
-        self.cloud.reset();
-        self.pairing.reset();
+        *self = Self {
+            revision: self.revision,
+            auth: AuthState::SignedOut,
+            service: std::mem::take(&mut self.service),
+            config_path: std::mem::take(&mut self.config_path),
+            data_dir: std::mem::take(&mut self.data_dir),
+            testing_environment: self.testing_environment.take(),
+            instance_id: self.instance_id.take(),
+            ..Self::default()
+        };
         self.bump();
     }
 }
@@ -622,6 +625,29 @@ mod tests {
         assert!(snapshot.hosts.is_empty());
         assert!(snapshot.default_host.is_none());
         assert!(snapshot.active_host.is_none());
+    }
+
+    #[test]
+    fn identity_reset_clears_operation_journals_and_access_state() {
+        let mut store = ShellStore::default();
+        store.apply_retained_operations(RetainedOperations {
+            retained: vec![operation("send-a", "send")],
+            pending: vec![operation("pair", "pairing")],
+        });
+        store.set_last_revocation(Some("revoked".into()));
+        store.remote_signout_pending = true;
+        store.device_access = "granted".into();
+        store.account_state = "signed_in".into();
+
+        store.reset_identity();
+
+        let snapshot = store.snapshot();
+        assert!(snapshot.retained_operations.is_empty());
+        assert!(snapshot.pending_operations.is_empty());
+        assert!(snapshot.last_revocation_state.is_none());
+        assert!(!snapshot.remote_signout_pending);
+        assert!(snapshot.device_access.is_empty());
+        assert!(snapshot.account_state.is_empty());
     }
 
     #[test]

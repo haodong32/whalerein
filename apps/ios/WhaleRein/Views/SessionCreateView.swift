@@ -274,19 +274,7 @@ struct SessionCreateView: View {
     }
 
     private func commonParent() -> String {
-        let paths = recentFolders.compactMap(\.path)
-        guard let first = paths.first else { return "/" }
-        var components = URL(fileURLWithPath: first).pathComponents
-        for path in paths.dropFirst() {
-            let other = URL(fileURLWithPath: path).pathComponents
-            var length = 0
-            while length < components.count, length < other.count, components[length] == other[length] {
-                length += 1
-            }
-            components = Array(components.prefix(length))
-        }
-        if components.count > 1 { components.removeLast() }
-        let base = NSString.path(withComponents: components)
-        return base.hasSuffix("/") ? base : base + "/"
+        guard bridge?.sessionHostId == hostId else { return "/" }
+        return bridge?.suggestedCreateCwd ?? "/"
     }
 }

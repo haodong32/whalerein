@@ -3,7 +3,7 @@
 use crate::api::SessionList;
 
 use crate::app_state::error::AppError;
-use crate::app_state::policy::project_session_list;
+use crate::app_state::policy::{project_session_list, suggested_create_cwd};
 use crate::app_state::snapshot::{LoadStatus, SessionListSnapshot, SessionRow};
 
 #[derive(Default)]
@@ -32,6 +32,7 @@ impl SessionListStore {
     pub(crate) fn snapshot(&self) -> SessionListSnapshot {
         let (rows, groups, archived_count) =
             project_session_list(&self.rows, &self.query, self.shows_archived);
+        let suggested_create_cwd = suggested_create_cwd(&groups);
         SessionListSnapshot {
             revision: self.revision,
             host_id: self.host_id.clone(),
@@ -44,6 +45,7 @@ impl SessionListStore {
             query: self.query.clone(),
             shows_archived: self.shows_archived,
             archived_count,
+            suggested_create_cwd,
         }
     }
 

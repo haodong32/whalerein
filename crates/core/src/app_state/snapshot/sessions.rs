@@ -66,4 +66,8 @@ pub struct SessionListSnapshot {
     pub query: String,
     pub shows_archived: bool,
     pub archived_count: u32,
+    /// Suggested parent directory for creating a new session on this Host.
+    /// Derived by Core from recent workspaces across POSIX, Windows drive,
+    /// and UNC paths so platform shells do not re-implement path parsing.
+    pub suggested_create_cwd: String,
 }

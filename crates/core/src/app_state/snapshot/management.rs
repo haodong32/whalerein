@@ -532,7 +532,7 @@ pub struct AttachmentResult {
 #[cfg_attr(feature = "ffi", derive(uniffi::Record))]
 pub struct AttachmentTransfer {
     pub attachment_ref: String,
-    pub session: Option<SessionRef>,
+    pub session: SessionRef,
     pub direction: TransferDirection,
     pub name: String,
     pub media_type: String,

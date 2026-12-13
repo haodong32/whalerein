@@ -40,11 +40,6 @@ impl PairingStore {
             outcome: Some(outcome),
         };
     }
-
-    /// Clear attempt state after the local identity was forgotten.
-    pub(crate) fn reset(&mut self) {
-        self.snapshot = PairingSnapshot::default();
-    }
 }
 
 #[cfg(test)]
@@ -94,8 +89,5 @@ mod tests {
             snapshot.outcome.expect("outcome").host_id.as_deref(),
             Some("host-1")
         );
-
-        store.reset();
-        assert_eq!(store.snapshot(), PairingSnapshot::default());
     }
 }

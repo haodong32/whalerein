@@ -653,6 +653,20 @@ pub enum DeviceAccess {
     SignInRequired,
 }
 
+impl ClientStatus {
+    /// Whether this client identity is authorized to query the Host directory.
+    ///
+    /// Returns `true` for `Ready` and transient `Unavailable` (so callers still
+    /// attempt the read and surface transient errors instead of wiping paired
+    /// Hosts), and `false` for genuine unpaired, signed-out, or revoked states.
+    pub fn can_read_hosts(&self) -> bool {
+        matches!(
+            self.device_access,
+            DeviceAccess::Ready | DeviceAccess::Unavailable
+        )
+    }
+}
+
 impl Core {
     pub async fn status(&self) -> CoreResult<ClientStatus> {
         let client = self.client_config();

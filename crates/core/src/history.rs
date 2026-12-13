@@ -541,9 +541,10 @@ impl Core {
     }
 
     /// Single transport-aligned inline byte budget for every online history
-    /// read (first page, older continuation pages, forward repair, and sync).
-    /// The packet includes the HostResult envelope, HistoryPage, and batch
-    /// framing, so only the remainder is available to committed messages.
+    /// read (first page, older continuation pages, exact message reads, forward
+    /// repair, and sync). The packet includes the HostResult envelope,
+    /// HistoryPage, and batch framing, so only the remainder is available to
+    /// committed messages.
     pub(crate) fn inline_history_byte_budget(&self, host_id: &str) -> u32 {
         #[cfg(test)]
         if Self::broad_first_page() {
@@ -929,7 +930,7 @@ impl Core {
     ) -> CoreResult<ConversationMessage> {
         self.authorized_session(&reference.session)?;
         let max_messages = 1;
-        let max_bytes = DEFAULT_MAX_BYTES;
+        let max_bytes = self.inline_history_byte_budget(&reference.session.host_id);
         let read = HistoryRead {
             session_id: reference.session.session_id.clone(),
             snapshot: false,

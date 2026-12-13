@@ -353,13 +353,14 @@ impl PagedHistory {
             self.seen.pop_front();
         }
         if let Some(recent) = self.recent.as_mut() {
-            fold_recent(
+            if fold_recent(
                 recent,
                 &batch,
                 self.request.max_messages,
                 self.request.max_bytes,
-            );
-            self.persist(core);
+            ) {
+                self.persist(core);
+            }
         }
         publish_changes(conversation, &batch.changes, sink).await
     }
@@ -436,23 +437,27 @@ async fn publish_changes(
     Ok(())
 }
 
-fn fold_recent(recent: &mut WirePage, incoming: &HistoryBatch, count: u32, budget: u32) {
+fn fold_recent(recent: &mut WirePage, incoming: &HistoryBatch, count: u32, budget: u32) -> bool {
     let batch = recent.batch.as_mut().expect("validated recent range");
+    let contiguous = recent.cut_cursor == incoming.from_cursor;
+    let mut candidate = if contiguous {
+        batch.changes.clone()
+    } else {
+        Vec::new()
+    };
     for change in &incoming.changes {
         let id = message_id(change);
-        if let Some(index) = batch
-            .changes
+        if let Some(index) = candidate
             .iter()
             .position(|existing| message_id(existing) == id)
         {
-            batch.changes[index] = change.clone();
+            candidate[index] = change.clone();
         } else {
-            batch.changes.push(change.clone());
+            candidate.push(change.clone());
         }
     }
     let mut bytes = 0;
-    let keep = batch
-        .changes
+    let keep = candidate
         .iter()
         .rev()
         .take(count as usize)
@@ -461,19 +466,24 @@ fn fold_recent(recent: &mut WirePage, incoming: &HistoryBatch, count: u32, budge
             bytes <= budget as usize
         })
         .count();
-    if keep < batch.changes.len() {
-        batch.changes.drain(..batch.changes.len() - keep);
+    // Never replace a persisted recent window with an empty incomplete suffix
+    // when the newest commit alone exceeds the window budget, and never
+    // advance the cursor over an unretained gap without a readable suffix.
+    if (!candidate.is_empty() && keep == 0) || (!contiguous && keep == 0) {
+        return false;
+    }
+    if keep < candidate.len() || !contiguous {
+        candidate.drain(..candidate.len() - keep);
         recent.complete = false;
         // The retained suffix is now shorter than its original reverse page.
         // Its updated lower bound is internal and never used with a Source.
-        batch.from_cursor = batch.changes.first().map_or_else(
-            || incoming.to_cursor.clone(),
-            |change| format!("retained:{}", message_id(change)),
-        );
+        batch.from_cursor = format!("retained:{}", message_id(&candidate[0]));
     }
+    batch.changes = candidate;
     batch.to_cursor = incoming.to_cursor.clone();
     recent.cut_cursor = incoming.to_cursor.clone();
     recent.continuation.clear();
+    true
 }
 
 fn message_id(change: &MessageUpsert) -> &str {
@@ -582,5 +592,96 @@ impl Core {
             }
         }
         Ok(None)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::api::test_support::history_message;
+
+    fn upsert(id: &str, text: &str) -> MessageUpsert {
+        MessageUpsert {
+            message: Some(history_message(id, text)),
+            origin: None,
+        }
+    }
+
+    fn recent_page(cut: &str, complete: bool, changes: Vec<MessageUpsert>) -> WirePage {
+        WirePage {
+            projection_id: "projection-1".into(),
+            cut_cursor: cut.into(),
+            complete,
+            batch: Some(HistoryBatch {
+                from_cursor: "c0".into(),
+                to_cursor: cut.into(),
+                batch_id: "b0".into(),
+                projection_id: "projection-1".into(),
+                changes,
+            }),
+            ..Default::default()
+        }
+    }
+
+    fn incoming_batch(from: &str, to: &str, changes: Vec<MessageUpsert>) -> HistoryBatch {
+        HistoryBatch {
+            from_cursor: from.into(),
+            to_cursor: to.into(),
+            batch_id: format!("batch-{to}"),
+            projection_id: "projection-1".into(),
+            changes,
+        }
+    }
+
+    fn ids(page: &WirePage) -> Vec<&str> {
+        page.batch
+            .as_ref()
+            .unwrap()
+            .changes
+            .iter()
+            .map(message_id)
+            .collect()
+    }
+
+    #[test]
+    fn fold_recent_preserves_window_on_oversized_commit_and_recovers_without_gap() {
+        let mut recent = recent_page("c2", true, vec![upsert("m1", "a"), upsert("m2", "b")]);
+
+        // Oversized commit alone exceeds the 256-byte budget: preserve [m1, m2] at c2.
+        let oversized = incoming_batch("c2", "c3", vec![upsert("m3", &"x".repeat(512))]);
+        assert!(!fold_recent(&mut recent, &oversized, 10, 256));
+        assert_eq!(ids(&recent), ["m1", "m2"]);
+        assert_eq!(recent.cut_cursor, "c2");
+        assert!(recent.complete);
+
+        // Non-contiguous empty batch must not advance cut_cursor past the skipped commit.
+        let empty_after_gap = incoming_batch("c3", "c4", Vec::new());
+        assert!(!fold_recent(&mut recent, &empty_after_gap, 10, 256));
+        assert_eq!(ids(&recent), ["m1", "m2"]);
+        assert_eq!(recent.cut_cursor, "c2");
+
+        // Subsequent small commit replaces with a fresh contiguous suffix [m4] and marks incomplete.
+        let small = incoming_batch("c4", "c5", vec![upsert("m4", "ok")]);
+        assert!(fold_recent(&mut recent, &small, 10, 256));
+        assert_eq!(ids(&recent), ["m4"]);
+        assert_eq!(recent.cut_cursor, "c5");
+        assert_eq!(recent.batch.as_ref().unwrap().from_cursor, "retained:m4");
+        assert!(!recent.complete);
+    }
+
+    #[test]
+    fn fold_recent_handles_oversized_first_commit_on_empty_session() {
+        let mut recent = recent_page("c0", true, Vec::new());
+        let oversized = incoming_batch("c0", "c1", vec![upsert("m1", &"x".repeat(512))]);
+        assert!(!fold_recent(&mut recent, &oversized, 10, 256));
+        assert!(ids(&recent).is_empty());
+        assert_eq!(recent.cut_cursor, "c0");
+        assert!(recent.complete);
+
+        let small = incoming_batch("c1", "c2", vec![upsert("m2", "ok")]);
+        assert!(fold_recent(&mut recent, &small, 10, 256));
+        assert_eq!(ids(&recent), ["m2"]);
+        assert_eq!(recent.cut_cursor, "c2");
+        assert!(!recent.complete);
     }
 }

@@ -36,11 +36,34 @@ impl CloudStore {
     }
 
     /// Merge the account fields read with the shell, keeping per-screen reads
-    /// (sessions, directory, attempt) intact.
+    /// (sessions, directory, attempt) intact for the same account identity.
     pub(crate) fn apply_shell(&mut self, cloud: CloudSnapshot) {
-        self.snapshot.account = cloud.account;
-        self.snapshot.logout_pending = cloud.logout_pending;
-        self.current_session(cloud.current_session_id);
+        match cloud.account {
+            Some(account) => {
+                let changed = self.snapshot.account.as_ref().is_some_and(|current| {
+                    current.account_id != account.account_id || current.issuer != account.issuer
+                });
+                self.snapshot.account = Some(account);
+                self.snapshot.logout_pending = cloud.logout_pending;
+                if changed {
+                    self.snapshot.clear_account_reads();
+                }
+                self.current_session(cloud.current_session_id);
+            }
+            None => {
+                self.snapshot.account = None;
+                self.snapshot.logout_pending = cloud.logout_pending;
+                if !self.snapshot.logout_pending {
+                    // Per-screen reads belong to the account that supplied them. A
+                    // plain signed-out refresh keeps no directory, session list or
+                    // in-flight connect from the previous identity. A pending local
+                    // sign-out intentionally retains the directory for its review.
+                    self.snapshot.clear_account_reads();
+                } else {
+                    self.current_session(cloud.current_session_id);
+                }
+            }
+        }
     }
 
     pub(crate) fn begin(&mut self, _scope: &str) {
@@ -159,10 +182,6 @@ impl CloudStore {
     pub(crate) fn set_last_revocation(&mut self, state: Option<String>) {
         self.snapshot.last_revocation_state = state;
     }
-
-    pub(crate) fn reset(&mut self) {
-        self.snapshot = CloudSnapshot::default();
-    }
 }
 
 #[cfg(test)]
@@ -212,6 +231,123 @@ mod tests {
         assert_eq!(snapshot.account.expect("account").account_id, "a");
         assert!(!snapshot.logout_pending);
         assert!(snapshot.error.is_none());
+    }
+
+    #[test]
+    fn a_signed_out_shell_clears_the_previous_account_reads() {
+        let mut store = CloudStore::default();
+        store.account(account("a"));
+        store.sessions(vec![session("one")]);
+        store.current_session(Some("one".to_owned()));
+        store.directory(vec![CloudDirectoryHostEntry {
+            host_id: "host".to_owned(),
+            display_name: "Host".to_owned(),
+            agent_count: 1,
+            connected_clients: 0,
+            summary_observed_at_unix_ms: 0,
+            summary_stale: false,
+            enrolled: true,
+            online: true,
+            presence: "online".to_owned(),
+            observation: "observed".to_owned(),
+            enrollment_state: "enrolled".to_owned(),
+            pairing_eligible: false,
+            device_access: "granted".to_owned(),
+        }]);
+
+        store.connect_finished(CloudConnectOutcome {
+            operation_id: None,
+            host_id: "host".to_owned(),
+            device_id: "device".to_owned(),
+            fingerprint: "fingerprint".to_owned(),
+        });
+        store.set_last_revocation(Some("revoked".to_owned()));
+
+        store.apply_shell(CloudSnapshot::default());
+
+        let snapshot = store.snapshot();
+        assert!(snapshot.account.is_none());
+        assert!(snapshot.sessions.is_empty());
+        assert!(snapshot.directory.is_empty());
+        assert!(snapshot.current_session_id.is_none());
+        assert!(snapshot.last_connect.is_none());
+        assert!(snapshot.last_revocation_state.is_none());
+    }
+
+    #[test]
+    fn switching_accounts_drops_the_previous_directory_and_sessions() {
+        let mut store = CloudStore::default();
+        store.account(account("a"));
+        store.sessions(vec![session("one")]);
+        store.current_session(Some("one".to_owned()));
+        store.directory(vec![CloudDirectoryHostEntry {
+            host_id: "host".to_owned(),
+            display_name: "Host".to_owned(),
+            agent_count: 1,
+            connected_clients: 0,
+            summary_observed_at_unix_ms: 0,
+            summary_stale: false,
+            enrolled: true,
+            online: true,
+            presence: "online".to_owned(),
+            observation: "observed".to_owned(),
+            enrollment_state: "enrolled".to_owned(),
+            pairing_eligible: false,
+            device_access: "granted".to_owned(),
+        }]);
+
+        store.account(account("b"));
+
+        let snapshot = store.snapshot();
+        assert_eq!(snapshot.account.expect("account").account_id, "b");
+        assert!(snapshot.sessions.is_empty());
+        assert!(snapshot.directory.is_empty());
+        assert!(snapshot.current_session_id.is_none());
+    }
+
+    #[test]
+    fn a_shell_refresh_switching_accounts_clears_previous_account_reads() {
+        let mut store = CloudStore::default();
+        store.account(account("a"));
+        store.sessions(vec![session("one")]);
+        store.current_session(Some("one".to_owned()));
+        store.directory(vec![CloudDirectoryHostEntry {
+            host_id: "host".to_owned(),
+            display_name: "Host".to_owned(),
+            agent_count: 1,
+            connected_clients: 0,
+            summary_observed_at_unix_ms: 0,
+            summary_stale: false,
+            enrolled: true,
+            online: true,
+            presence: "online".to_owned(),
+            observation: "observed".to_owned(),
+            enrollment_state: "enrolled".to_owned(),
+            pairing_eligible: false,
+            device_access: "granted".to_owned(),
+        }]);
+        store.connect_finished(CloudConnectOutcome {
+            operation_id: None,
+            host_id: "host".to_owned(),
+            device_id: "device".to_owned(),
+            fingerprint: "fingerprint".to_owned(),
+        });
+        store.set_last_revocation(Some("revoked".to_owned()));
+
+        let incoming = CloudSnapshot {
+            account: Some(account("b")),
+            current_session_id: Some("two".to_owned()),
+            ..Default::default()
+        };
+        store.apply_shell(incoming);
+
+        let snapshot = store.snapshot();
+        assert_eq!(snapshot.account.expect("account").account_id, "b");
+        assert_eq!(snapshot.current_session_id.as_deref(), Some("two"));
+        assert!(snapshot.sessions.is_empty());
+        assert!(snapshot.directory.is_empty());
+        assert!(snapshot.last_connect.is_none());
+        assert!(snapshot.last_revocation_state.is_none());
     }
 
     #[test]
@@ -298,7 +434,6 @@ mod tests {
             pairing_eligible: false,
             device_access: "granted".to_owned(),
         }]);
-        store.reset();
-        assert_eq!(store.snapshot(), CloudSnapshot::default());
+        assert_eq!(store.snapshot().directory.len(), 1);
     }
 }

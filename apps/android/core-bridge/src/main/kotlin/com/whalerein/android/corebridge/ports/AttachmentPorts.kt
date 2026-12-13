@@ -116,13 +116,14 @@ internal class AttachmentAdapter(private val owner: AndroidCore) : AttachmentPor
             "attachments/${scope.instanceId.value}/${scope.session.host.hostId.value}",
         ).apply { mkdirs() }
         val destination = File(directory, UUID.randomUUID().toString())
+        val session = AppSessionRef(
+            scope.session.host.hostId.value,
+            scope.session.sessionId.value,
+        )
         val bridge = owner.appController()
         bridge.dispatch(
             AppAction.BeginAttachmentDownload(
-                session = AppSessionRef(
-                    scope.session.host.hostId.value,
-                    scope.session.sessionId.value,
-                ),
+                session = session,
                 attachmentRef = scope.attachmentId,
                 destination = destination.absolutePath,
                 fileName = descriptor.displayName,
@@ -135,9 +136,9 @@ internal class AttachmentAdapter(private val owner: AndroidCore) : AttachmentPor
             request.deadlineAtEpochMillis,
             System.currentTimeMillis() + 120_000,
         )
-        var transfer = waitTransfer(scope.attachmentId, deadline)
+        var transfer = waitTransfer(session, scope.attachmentId, deadline)
         if (!transfer.isTerminal()) {
-            bridge.dispatch(AppAction.CancelAttachment(scope.attachmentId))
+            bridge.dispatch(AppAction.CancelAttachment(session, scope.attachmentId))
             destination.delete()
             throw com.whalerein.android.corebridge.BridgeFailure.Unavailable(
                 "attachment_transfer_timeout",
@@ -172,24 +173,28 @@ internal class AttachmentAdapter(private val owner: AndroidCore) : AttachmentPor
      * the loop also observes the caller's deadline and never polls a closed
      * conversation.
      */
-    private suspend fun waitTransfer(attachmentRef: String, deadline: Long): AttachmentTransfer {
-        var transfer = findTransfer(attachmentRef)
+    private suspend fun waitTransfer(
+        session: AppSessionRef,
+        attachmentRef: String,
+        deadline: Long,
+    ): AttachmentTransfer {
+        var transfer = findTransfer(session, attachmentRef)
             ?: throw com.whalerein.android.corebridge.BridgeFailure.NotFound("attachment not found")
         while (!transfer.isTerminal() && System.currentTimeMillis() < deadline) {
             val remaining = (deadline - System.currentTimeMillis()).coerceAtLeast(1)
             val waitMs = remaining.coerceAtMost(5_000)
             owner.appController().dispatch(
-                AppAction.AttachmentTransfer(attachmentRef, waitMs.toULong()),
+                AppAction.AttachmentTransfer(session, attachmentRef, waitMs.toULong()),
             )
-            transfer = findTransfer(attachmentRef) ?: transfer
+            transfer = findTransfer(session, attachmentRef) ?: transfer
         }
         return transfer
     }
 
-    private fun findTransfer(attachmentRef: String): AttachmentTransfer? =
+    private fun findTransfer(session: AppSessionRef, attachmentRef: String): AttachmentTransfer? =
         owner.appController().attachmentsSnapshot()
             ?.transfers
-            ?.firstOrNull { it.attachmentRef == attachmentRef }
+            ?.firstOrNull { it.session == session && it.attachmentRef == attachmentRef }
 
     private fun AttachmentTransfer.isTerminal(): Boolean =
         state == TransferState.COMPLETED ||

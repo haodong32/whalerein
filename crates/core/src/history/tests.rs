@@ -983,3 +983,64 @@ async fn normalized_pages_reject_scope_source_and_continuation_mismatches() {
         "snapshot_required"
     );
 }
+
+#[tokio::test]
+async fn exact_message_read_honors_the_hosts_inline_byte_budget_consistently_with_paged_reads() {
+    use crate::access::transport::TransportBudget;
+
+    let (_directory, core, access) = paired().await;
+    access.host.lock().unwrap().history_messages = vec![history_message("m1", "body")];
+    let session = key(&core);
+
+    let mut page_request = HistoryPageRequest::new(session.clone());
+    page_request.max_bytes = MAX_PAGE_BYTES;
+    let page = core.history_page(&page_request).await.unwrap();
+    let reference = MessageReference::from_committed(
+        &session,
+        &whalerein_proto::CommittedMessageRef {
+            session: Some((&session).into()),
+            message_id: "m1".into(),
+            source_locator: "locator".into(),
+            projection_id: page.projection.clone(),
+        },
+    )
+    .unwrap();
+    let message = core.history_message(&reference).await.unwrap();
+    assert_eq!(message.message_id, "m1");
+
+    let expected_default = core.inline_history_byte_budget(&session.host_id);
+    assert!(
+        expected_default > DEFAULT_MAX_BYTES,
+        "default transport inline budget should exceed 256 KiB: {expected_default}"
+    );
+    let reads = access.host.lock().unwrap().history_request_bytes.clone();
+    assert_eq!(
+        reads,
+        vec![expected_default, expected_default],
+        "exact read must request the same inline byte budget as a paged read"
+    );
+
+    // When the Host advertises a smaller receive packet budget, both paged and
+    // exact reads must honor that smaller inline budget instead of 256 KiB.
+    let smaller = TransportBudget {
+        packet_bytes: 48 * 1024,
+        ..Default::default()
+    };
+    core.runtime
+        .set_channel_receive(&session.host_id, smaller, 3);
+    access.host.lock().unwrap().history_request_bytes.clear();
+    let _ = core.history_page(&page_request).await.unwrap();
+    let _ = core.history_message(&reference).await.unwrap();
+
+    let expected_small = core.inline_history_byte_budget(&session.host_id);
+    assert!(
+        expected_small < 48 * 1024,
+        "host-advertised smaller budget must bound inline reads: {expected_small}"
+    );
+    let reads = access.host.lock().unwrap().history_request_bytes.clone();
+    assert_eq!(
+        reads,
+        vec![expected_small, expected_small],
+        "exact read must honor the host's smaller inline byte budget"
+    );
+}
