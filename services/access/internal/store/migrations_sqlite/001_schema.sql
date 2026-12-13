@@ -1,4 +1,9 @@
 -- SQLite schema for one Access node.
+-- Single squashed migration: every historical fragment was folded in order.
+-- Timestamps are Unix milliseconds; Access opens no PostgreSQL connection.
+
+-- ---- 001_schema.sql ----
+-- SQLite schema for one Access node.
 -- Generated from the reviewed PostgreSQL migrations; timestamps are Unix milliseconds.
 -- This is the single runtime schema: Access opens no PostgreSQL connection.
 PRAGMA foreign_keys = ON;
@@ -368,3 +373,252 @@ BEGIN
           )
     );
 END;
+
+-- ---- 002_pending_routes.sql ----
+CREATE TABLE IF NOT EXISTS pending_routes (
+    host_id TEXT PRIMARY KEY,
+    kind TEXT NOT NULL,
+    generation INTEGER NOT NULL,
+    payload BLOB NOT NULL,
+    updated_at INTEGER NOT NULL DEFAULT (unixepoch()*1000)
+);
+
+-- ---- 003_session_proof_key.sql ----
+ALTER TABLE device_sessions ADD COLUMN proof_public_key BLOB;
+
+-- ---- 004_pairing_grant.sql ----
+-- The Host-owned grant committed for this pairing outcome. Empty for an outcome
+-- committed against an old Host that predates grant IDs, and for legacy rows.
+ALTER TABLE pairing_outcomes ADD COLUMN grant_id text;
+
+-- ---- 005_host_directory.sql ----
+-- Host-owned display directory. The Host reports these values in HostReady;
+-- they are metadata only and never confer authority. Existing rows default to
+-- empty strings until the Host next reports readiness.
+ALTER TABLE hosts ADD COLUMN display_name TEXT NOT NULL DEFAULT '';
+ALTER TABLE hosts ADD COLUMN os_family TEXT NOT NULL DEFAULT '';
+
+-- ---- 006_object_transport_backend.sql ----
+-- Deployment-fixed object transport (epoch 6). Additive columns keep existing
+-- local objects valid; historical rows are access-http objects.
+ALTER TABLE temporary_ciphertext_objects ADD COLUMN backend TEXT NOT NULL DEFAULT 'access-http';
+ALTER TABLE temporary_ciphertext_objects ADD COLUMN upload_id TEXT NOT NULL DEFAULT '';
+ALTER TABLE temporary_ciphertext_objects ADD COLUMN upload_key TEXT NOT NULL DEFAULT '';
+ALTER TABLE temporary_ciphertext_objects ADD COLUMN destination TEXT NOT NULL DEFAULT '';
+ALTER TABLE temporary_ciphertext_objects ADD COLUMN part_manifest BLOB;
+
+-- ---- 007_attachment_fence.sql ----
+-- Host-scoped attachment fence (N6). A Host fences one conversation scope when
+-- it deletes or revokes a session; every attachment object reserved with that
+-- scope records the generation it saw, so an older object can no longer be
+-- fetched, verified or deleted. Additive columns keep historical rows readable.
+ALTER TABLE temporary_ciphertext_objects ADD COLUMN attachment_scope TEXT NOT NULL DEFAULT '';
+ALTER TABLE temporary_ciphertext_objects ADD COLUMN attachment_fence_generation INTEGER NOT NULL DEFAULT 0;
+
+CREATE TABLE IF NOT EXISTS attachment_fences (
+    host_id TEXT NOT NULL,
+    scope TEXT NOT NULL,
+    generation INTEGER NOT NULL DEFAULT 0,
+    updated_at INTEGER NOT NULL,
+    PRIMARY KEY (host_id, scope)
+);
+
+-- ---- 008_attachment_fence_bounds.sql ----
+-- Bound attachment fence maintenance. Retention cleanup scans by updated_at,
+-- and the per-Host cap keeps one Host's rows ordered by updated_at. The fence
+-- table itself is unchanged; these indexes only keep both bounded statements
+-- from scanning the whole table.
+CREATE INDEX IF NOT EXISTS attachment_fences_updated_at_idx
+    ON attachment_fences (updated_at);
+CREATE INDEX IF NOT EXISTS attachment_fences_host_updated_idx
+    ON attachment_fences (host_id, updated_at);
+
+-- ---- 009_host_summary.sql ----
+ALTER TABLE hosts ADD COLUMN summary_authority_id TEXT NOT NULL DEFAULT '';
+ALTER TABLE hosts ADD COLUMN summary_display_name TEXT NOT NULL DEFAULT '';
+ALTER TABLE hosts ADD COLUMN summary_generation INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE hosts ADD COLUMN summary_at_unix_ms INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE hosts ADD COLUMN summary_received_at_unix_ms INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE hosts ADD COLUMN agent_count INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE hosts ADD COLUMN connected_clients INTEGER NOT NULL DEFAULT 0;
+
+-- ---- 010_pending_pairing_approval.sql ----
+CREATE TABLE pending_pairing_approvals (
+    claim_id TEXT PRIMARY KEY REFERENCES pairing_operations(claim_id) ON DELETE CASCADE,
+    finish_hash BLOB NOT NULL,
+    status INTEGER NOT NULL
+);
+CREATE INDEX owner_pairing_outcomes_grant_idx
+    ON pairing_outcomes (host_id, device_id, grant_generation, grant_id)
+    WHERE grant_id IS NOT NULL;
+
+DROP VIEW grant_authority;
+CREATE VIEW grant_authority AS
+SELECT host_id,
+    device_id,
+    created_at,
+    updated_at,
+    revoked_at,
+    replayed_at,
+    grant_generation,
+    revocation_generation,
+    enrollment_generation,
+    ((revoked_at IS NULL) AND ((enrollment_generation = 0) OR (EXISTS ( SELECT 1
+           FROM external_enrollments e
+          WHERE ((e.host_id = g.host_id) AND (e.generation = g.enrollment_generation) AND (e.state = 'enrollment_ready') AND (e.disabled_at IS NULL))))) AND (NOT (EXISTS ( SELECT 1
+           FROM (external_device_revocations r
+             JOIN external_enrollments e ON ((e.host_id = r.host_id)))
+          WHERE ((r.host_id = g.host_id) AND (r.device_id = g.device_id) AND (r.generation = e.generation))))) AND (NOT (EXISTS ( SELECT 1
+           FROM pairing_outcomes p
+          WHERE ((p.host_id = g.host_id) AND (p.device_id = g.device_id) AND (p.grant_generation = g.grant_generation) AND (length(p.token_hash) = 33 OR p.grant_id IS NOT NULL) AND (NOT (p.host_confirmed AND p.host_confirmation_verified AND p.commit_binding_verified))))))) AS active
+   FROM grants g;
+
+-- ---- 011_owner_pairing_lookup.sql ----
+CREATE INDEX owner_pairing_outcomes_auth_idx
+    ON pairing_outcomes (device_id, auth_hash)
+    WHERE grant_id IS NOT NULL;
+
+-- ---- 012_hybrid_host_identity.sql ----
+ALTER TABLE hosts ADD COLUMN hybrid_authorization_public_key BLOB
+    CHECK (hybrid_authorization_public_key IS NULL OR length(hybrid_authorization_public_key) = 1984);
+
+-- ---- 013_node_sync.sql ----
+-- Durable node sync channel state. Commands live in the inbox until their
+-- durable apply is acknowledged; events and requests live in the outbox until
+-- Cloud returns an event result or response. The applied map feeds digests and
+-- snapshot repair.
+CREATE TABLE IF NOT EXISTS node_sync_inbox (
+    item_id TEXT PRIMARY KEY,
+    kind TEXT NOT NULL,
+    resource_id TEXT NOT NULL,
+    revision INTEGER NOT NULL,
+    payload BLOB NOT NULL,
+    state TEXT NOT NULL,
+    ack_pending INTEGER NOT NULL DEFAULT 1,
+    receipt BLOB,
+    error TEXT NOT NULL DEFAULT '',
+    received_at INTEGER NOT NULL,
+    applied_at INTEGER NOT NULL DEFAULT 0
+);
+
+CREATE INDEX IF NOT EXISTS node_sync_inbox_ack
+    ON node_sync_inbox (ack_pending, received_at);
+
+CREATE TABLE IF NOT EXISTS node_sync_outbox (
+    event_id TEXT PRIMARY KEY,
+    kind TEXT NOT NULL,
+    payload BLOB NOT NULL,
+    state TEXT NOT NULL,
+    request INTEGER NOT NULL DEFAULT 0,
+    deadline_at INTEGER NOT NULL DEFAULT 0,
+    created_at INTEGER NOT NULL,
+    last_attempt_at INTEGER NOT NULL DEFAULT 0,
+    attempts INTEGER NOT NULL DEFAULT 0,
+    last_error TEXT NOT NULL DEFAULT ''
+);
+
+CREATE INDEX IF NOT EXISTS node_sync_outbox_pending
+    ON node_sync_outbox (state, created_at);
+
+CREATE TABLE IF NOT EXISTS node_sync_applied (
+    kind TEXT NOT NULL,
+    resource_id TEXT NOT NULL,
+    revision INTEGER NOT NULL,
+    updated_at INTEGER NOT NULL,
+    PRIMARY KEY (kind, resource_id)
+);
+
+CREATE TABLE IF NOT EXISTS node_sync_cursor (
+    kind TEXT PRIMARY KEY,
+    digest TEXT NOT NULL,
+    updated_at INTEGER NOT NULL
+);
+
+-- ---- 013_pairing_commit_inline.sql ----
+-- Older SQLite schemas used PostgreSQL's empty-bytea spelling as a text
+-- default. Recover still-live COMMITs that the forwarder rejected while
+-- trying to decode that sentinel as a ciphertext reference.
+UPDATE requests
+SET status = 'received',
+    error_code = 0,
+    forward_state = 'pending',
+    forward_after = unixepoch() * 1000,
+    notice_pending = false,
+    notice_next_attempt = NULL
+WHERE kind = 5
+  AND typeof(body_reference) = 'text' AND body_reference = char(92, 120)
+  AND status = 'rejected' AND error_code = 18 AND error_message = ''
+  AND expires_at > unixepoch() * 1000 AND length(request_body) > 0
+  AND EXISTS (
+      SELECT 1 FROM pairing_outcomes o
+      JOIN grants g ON g.host_id = o.host_id AND g.device_id = o.device_id
+                   AND g.grant_generation = o.grant_generation
+      WHERE o.commit_request_id = requests.request_id
+        AND o.host_id = requests.host_id AND o.device_id = requests.device_id
+        AND o.commit_binding_verified AND NOT o.host_confirmed AND g.revoked_at IS NULL
+  );
+
+UPDATE requests
+SET payload_digest = CASE WHEN typeof(payload_digest) = 'text' AND payload_digest = char(92, 120) THEN X'' ELSE payload_digest END,
+    result_body = CASE WHEN typeof(result_body) = 'text' AND result_body = char(92, 120) THEN X'' ELSE result_body END,
+    body_reference = CASE WHEN typeof(body_reference) = 'text' AND body_reference = char(92, 120) THEN X'' ELSE body_reference END,
+    result_reference = CASE WHEN typeof(result_reference) = 'text' AND result_reference = char(92, 120) THEN X'' ELSE result_reference END
+WHERE kind = 5
+  AND (typeof(payload_digest) = 'text' OR typeof(result_body) = 'text'
+       OR typeof(body_reference) = 'text' OR typeof(result_reference) = 'text');
+
+-- ---- 014_node_sync_applied_expiry.sql ----
+-- Applied entries for ephemeral resources (session permits) expire with the
+-- resource; persistent resources keep expires_at = 0 and are never pruned.
+ALTER TABLE node_sync_applied ADD COLUMN expires_at INTEGER NOT NULL DEFAULT 0;
+
+-- ---- 014_workspace_blocks.sql ----
+-- Durable quota block list received from the account service. One row per
+-- (workspace, meter); a lift keeps the row with blocked=0 so its revision can
+-- fence a delayed clear. Expired rows are dropped by the enforcement worker.
+CREATE TABLE IF NOT EXISTS workspace_blocks (
+    workspace_id TEXT NOT NULL,
+    meter TEXT NOT NULL,
+    blocked INTEGER NOT NULL DEFAULT 0,
+    reason TEXT NOT NULL DEFAULT '',
+    until_ms INTEGER NOT NULL DEFAULT 0,
+    revision INTEGER NOT NULL,
+    updated_at INTEGER NOT NULL,
+    PRIMARY KEY (workspace_id, meter)
+);
+
+CREATE INDEX IF NOT EXISTS workspace_blocks_active
+    ON workspace_blocks (meter, blocked, until_ms);
+
+-- ---- 015_object_download_charges.sql ----
+-- Object download charge idempotency. Cloud charges object bytes per
+-- (object, recipient device) at most once per presign TTL; a repeated plan
+-- inside the TTL must not add the same bytes twice. Rows are node-local and
+-- small, and an expired row may be replaced by a later plan.
+CREATE TABLE IF NOT EXISTS object_download_charges (
+    object_id TEXT NOT NULL,
+    device_id TEXT NOT NULL,
+    expires_at INTEGER NOT NULL,
+    PRIMARY KEY (object_id, device_id)
+);
+
+CREATE INDEX IF NOT EXISTS object_download_charges_expiry
+    ON object_download_charges (expires_at);
+
+-- ---- 016_revocation_cursor.sql ----
+-- The revocation cursor is Access's only Central-facing control state. A node
+-- persists the highest sequence it applied and when it last proved freshness.
+-- A node that cannot refresh it within the agreed window refuses new managed
+-- connections instead of admitting a possibly revoked session.
+CREATE TABLE IF NOT EXISTS revocation_cursor (
+    id                INTEGER PRIMARY KEY CHECK (id = 1),
+    seq               INTEGER NOT NULL DEFAULT 0 CHECK (seq >= 0),
+    synced_at_unix_ms INTEGER NOT NULL DEFAULT 0 CHECK (synced_at_unix_ms >= 0)
+);
+
+INSERT OR IGNORE INTO revocation_cursor (id, seq, synced_at_unix_ms) VALUES (1, 0, 0);
+
+CREATE INDEX IF NOT EXISTS device_sessions_revoked
+    ON device_sessions (revoked)
+    WHERE revoked = 1;
+
