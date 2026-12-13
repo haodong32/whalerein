@@ -628,7 +628,9 @@ impl PairingInitiator {
         if response.device_id != self.device_id {
             return Err(PairingError::ResponseMismatch);
         }
-        if response.phase != PairingPhase::Finish as i32 {
+        if response.phase != PairingPhase::Finish as i32
+            && response.phase != PairingPhase::Status as i32
+        {
             return Err(PairingError::ResponseMismatch);
         }
         // WIRE treats 0/absent as an old peer that must upgrade, not as a
@@ -1263,16 +1265,22 @@ mod tests {
             "accept_hello must transition to Failed on Noise handshake failure"
         );
 
-        // Separately, complete() must reject a response whose phase is not Finish.
+        // Separately, complete() must reject phases other than Finish/Status
+        // while accepting Status responses from standalone approval polling.
         let (mut client2, mut host, finish_req) = flow_until_finish(&uri);
-        let mut wrong_phase = host.finish_response(&finish_req);
-        wrong_phase.phase = PairingPhase::Hello as i32;
+        let mut response = host.finish_response(&finish_req);
+        response.phase = PairingPhase::Hello as i32;
         assert!(
             matches!(
-                client2.complete(&wrong_phase),
+                client2.complete(&response),
                 Err(PairingError::ResponseMismatch)
             ),
-            "complete() must reject non-Finish phase"
+            "complete() must reject non-Finish/Status phase"
+        );
+        response.phase = PairingPhase::Status as i32;
+        assert!(
+            client2.complete(&response).is_ok(),
+            "complete() must accept Status phase from standalone approval polling"
         );
     }
 }
