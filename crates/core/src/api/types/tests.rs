@@ -107,8 +107,8 @@ fn export_manifest_lists_fields_and_redactions() {
 
 #[test]
 fn runtime_snapshot_redacts_build_fields_and_host_free_form_text() {
-    let mqtt_user = "broker-user-9c1";
-    let mqtt_secret = "broker-secret-7f3";
+    let broker_user = "broker-user-9c1";
+    let broker_secret = "broker-secret-7f3";
     let access_token = "access-token-4d2";
     let proxy_secret = "dXNlcjpwYXNz";
     let commit_secret = "commit-secret-8a4";
@@ -123,7 +123,7 @@ fn runtime_snapshot_redacts_build_fields_and_host_free_form_text() {
         "build": {
             "name": format!("whalerein-hub accessToken={access_token}"),
             "version": "0.1.0",
-            "target": format!("mqtt://{mqtt_user}:{mqtt_secret}@broker.example:8883"),
+            "target": format!("wss://{broker_user}:{broker_secret}@broker.example:8883"),
             "profile": format!("debug Proxy-Authorization: Basic {proxy_secret}"),
             "git_commit": format!("clientSecret={commit_secret}")
         },
@@ -158,8 +158,8 @@ fn runtime_snapshot_redacts_build_fields_and_host_free_form_text() {
 
     let snapshot = RuntimeSnapshot::from_wire_json(&document.to_string()).unwrap();
     for secret in [
-        mqtt_user,
-        mqtt_secret,
+        broker_user,
+        broker_secret,
         access_token,
         commit_secret,
         source_secret,
@@ -174,7 +174,7 @@ fn runtime_snapshot_redacts_build_fields_and_host_free_form_text() {
     }
     assert_eq!(
         snapshot.build.target,
-        "mqtt://[REDACTED]@broker.example:8883"
+        "wss://[REDACTED]@broker.example:8883"
     );
     assert!(snapshot.build.name.contains("[REDACTED]"));
     assert!(snapshot.build.profile.contains("[REDACTED]"));

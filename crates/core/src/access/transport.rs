@@ -1,7 +1,7 @@
 //! Complete-message relay transport.
 //!
 //! One coordinated relay epoch (`relay_version = 6`) carries a complete
-//! application message as exactly one MQTT PUBLISH. Each hop selects the
+//! application message as exactly one WebSocket PUBLISH frame. Each hop selects the
 //! representation for its own outgoing packet:
 //!
 //! - **inline** — the outer envelope carries the complete opaque body;
@@ -26,7 +26,7 @@ use whalerein_proto::{
     ReceiveAdvertisement, RequestKind, TransportBudget as WireTransportBudget,
 };
 
-/// The only accepted MQTT relay epoch.
+/// The only accepted relay epoch.
 pub const RELAY_EPOCH_V6: u32 = 6;
 
 /// Default logical envelope retained for callers that only need the baseline.
@@ -260,7 +260,7 @@ impl TransportBudget {
 
     /// Largest complete request envelope this device sends inline. The local
     /// packet limit is reduced by the planning reserve for the actual topic,
-    /// MQTT 5 properties, packet identifier and fixed header that Access uses
+    /// The frame envelope and body bytes that Access uses
     /// when it forwards the request to the Host. The exact encoded packet
     /// remains authoritative on the sending hop; Core never over-estimates it.
     pub fn inline_request_bytes(&self) -> u64 {
@@ -362,7 +362,7 @@ pub fn require_relay_epoch(version: u32) -> Result<(), AccessError> {
         Ok(())
     } else {
         Err(protocol_incompatible(
-            "unsupported MQTT relay epoch; upgrade the peer to relay epoch 6",
+            "unsupported relay epoch; upgrade the peer to relay epoch 6",
         ))
     }
 }
@@ -607,7 +607,7 @@ pub async fn resolve_event_envelope(
     Ok(resolved)
 }
 
-/// Encoded length of one MQTT 5 PUBLISH packet, counting the fixed header,
+/// Encoded length of one PUBLISH frame, counting the envelope header,
 /// topic name, packet identifier, properties and payload.
 pub fn encoded_publish_bytes(topic: &str, properties_bytes: u64, payload_bytes: u64) -> u64 {
     let remaining = 2u64
@@ -619,7 +619,7 @@ pub fn encoded_publish_bytes(topic: &str, properties_bytes: u64, payload_bytes: 
     1 + varint_len(remaining) + remaining
 }
 
-/// Number of bytes a protobuf/MQTT variable-length integer occupies.
+/// Number of bytes a protobuf variable-length integer occupies.
 pub fn varint_len(value: u64) -> u64 {
     let mut value = value;
     let mut bytes = 1;

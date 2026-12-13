@@ -1,6 +1,6 @@
 //! Private session observation owner.
 //!
-//! One observation owns the profile OS watch lease, the single device MQTT
+//! One observation owns the profile OS watch lease, the single device WebSocket
 //! subscription and the conversation baseline. Conversation and Questions are
 //! reconciled independently, so a failed or unsupported history facet never
 //! blocks question readiness. The public handle only delivers typed
@@ -107,7 +107,7 @@ fn watch_fatal(error: &CoreError) -> bool {
 
 /// One active observation per client instance, including across processes.
 ///
-/// Two CLI processes share one MQTT client id, so the later connection would
+/// Two CLI processes share one device connection id, so the later connection would
 /// silently replace the earlier subscription. An instance-scoped OS lock makes
 /// the conflict deterministic: the second observation fails with `conflict`
 /// while unrelated commands such as `send` keep working. The lock is released

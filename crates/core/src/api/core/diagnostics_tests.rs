@@ -692,7 +692,7 @@ async fn exported_doctor_bundle_redacts_build_and_free_form_secrets() {
     let mut snapshot: serde_json::Value =
         serde_json::from_str(&crate::api::test_support::default_runtime_snapshot_json()).unwrap();
     snapshot["build"]["target"] = serde_json::json!(format!(
-        "mqtt://{mqtt_user}:{mqtt_secret}@broker.example:8883"
+        "wss://{mqtt_user}:{mqtt_secret}@broker.example:8883"
     ));
     snapshot["build"]["profile"] =
         serde_json::json!(format!("debug Proxy-Authorization: Basic {proxy_secret}"));
@@ -734,7 +734,7 @@ async fn exported_doctor_bundle_redacts_build_and_free_form_secrets() {
     let document: serde_json::Value = serde_json::from_str(&written).unwrap();
     assert_eq!(
         document["report"]["runtime"]["build"]["target"],
-        "mqtt://[REDACTED]@broker.example:8883"
+        "wss://[REDACTED]@broker.example:8883"
     );
     assert!(
         !document["report"]["runtime"]["recent_errors"][0]["message"]

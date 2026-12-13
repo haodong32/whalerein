@@ -26,7 +26,7 @@ use tokio::task::JoinHandle;
 use whalerein_proto::{EventEnvelope, HostRequest, HostResult, RequestStateNotice};
 
 use crate::access::{
-    DeliveryClass, DeviceMqttClient, MqttConnectionEvent, MqttSettings, PublisherSlot, QueryReply,
+    DeliveryClass, DeviceWsClient, PublisherSlot, QueryReply, WsConnectionEvent, WsSettings,
 };
 use crate::api::{Cancellation, CoreError, CoreResult};
 use crate::diagnostics::journal::Diagnostics;
@@ -79,7 +79,7 @@ fn epoch_ms() -> u64 {
 pub(crate) struct ConnectionInput {
     pub host_id: String,
     pub device_id: String,
-    pub settings: MqttSettings,
+    pub settings: WsSettings,
     pub token: String,
     pub cloud_session: Option<String>,
     pub runtime: Arc<Runtime>,
@@ -389,10 +389,6 @@ pub(crate) struct HostConnection {
     notices: Arc<NoticeWaiters>,
     publisher: Arc<PublisherSlot>,
     bench: Arc<BenchContext>,
-    /// The target connection stamp observed for the current generation. Core
-    /// does not know its own broker connection id; it validates that every
-    /// reply for a generation is addressed to the same target.
-    target: Mutex<Option<(u64, String)>>,
 }
 
 impl HostConnection {
@@ -415,7 +411,6 @@ impl HostConnection {
             notices: Arc::new(NoticeWaiters::default()),
             publisher: Arc::new(PublisherSlot::default()),
             bench: input.diagnostics.bench().clone(),
-            target: Mutex::new(None),
         });
         connection.set_state(ConnectionState::Connecting);
         let owner = Arc::downgrade(&connection);
@@ -478,14 +473,13 @@ impl HostConnection {
         }
         let exchange = async {
             self.wait_ready(cancellation).await?;
-            let publisher = self
-                .publisher
-                .get()
-                .ok_or_else(|| CoreError::Unavailable("MQTT query lane is not ready".into()))?;
+            let publisher = self.publisher.get().ok_or_else(|| {
+                CoreError::Unavailable("WebSocket query lane is not ready".into())
+            })?;
             let generation = self.generation();
             if generation == 0 {
                 return Err(CoreError::Unavailable(
-                    "MQTT query lane is not ready".into(),
+                    "WebSocket query lane is not ready".into(),
                 ));
             }
             let (_registration, receiver) =
@@ -533,23 +527,9 @@ impl HostConnection {
         if crate::access::transport::require_relay_epoch(result.relay_version).is_err() {
             return true;
         }
-        // The reply must be addressed to this connection's session. Core does
-        // not know its own broker reference, so it accepts the first stamp for
-        // a generation and rejects a different one for the same generation.
-        let Some(target) = reply.target.as_deref().filter(|value| !value.is_empty()) else {
-            return true;
-        };
-        {
-            let mut observed = self.target.lock().expect("query target");
-            if observed.as_ref().is_some_and(|(generation, expected)| {
-                *generation == reply.connection_generation && expected != target
-            }) {
-                return true;
-            }
-            if self.queries.dispatch(&reply) {
-                *observed = Some((reply.connection_generation, target.to_owned()));
-            }
-        }
+        // A WebSocket reply is scoped by its channel and generation; there is
+        // no Access target stamp to compare.
+        self.queries.dispatch(&reply);
         true
     }
 
@@ -648,12 +628,8 @@ impl HostConnection {
 
     fn interrupt_subscribers(&self, failure: impl Fn() -> CoreError) {
         self.queries.fail_all(&failure);
-        for subscriber in self
-            .subscribers
-            .lock()
-            .expect("connection subscribers")
-            .iter()
-        {
+        let subscribers = self.subscribers.lock().expect("connection subscribers");
+        for subscriber in subscribers.iter() {
             *subscriber.error.lock().expect("subscriber error") = Some(failure());
             subscriber.interrupted.store(true, Ordering::SeqCst);
         }
@@ -674,12 +650,8 @@ impl HostConnection {
         } else {
             0
         };
-        for subscriber in self
-            .subscribers
-            .lock()
-            .expect("connection subscribers")
-            .iter()
-        {
+        let subscribers = self.subscribers.lock().expect("connection subscribers");
+        for subscriber in subscribers.iter() {
             let (sender, counter, depth, budget, overflow) = match class {
                 DeliveryClass::Control => (
                     &subscriber.control,
@@ -764,7 +736,7 @@ impl HostConnection {
     }
 
     async fn run(owner: Weak<Self>, input: ConnectionInput, publisher: Arc<PublisherSlot>) {
-        let mut client = DeviceMqttClient::with_diagnostics(
+        let mut client = DeviceWsClient::with_diagnostics(
             input.settings,
             &input.host_id,
             &input.device_id,
@@ -804,16 +776,15 @@ impl HostConnection {
                     Self::while_active(&owner, |owner| match event {
                         // A broker session is ready only once every subscription
                         // is acknowledged. Fail waiters from earlier generations.
-                        MqttConnectionEvent::Connected { generation } => {
+                        WsConnectionEvent::Connected { generation } => {
                             owner.generation.store(generation, Ordering::SeqCst);
                             owner.queries.fail_before(generation);
-                            *owner.target.lock().expect("query target") = None;
                         }
-                        MqttConnectionEvent::Subscribed { .. } => {
+                        WsConnectionEvent::Subscribed { .. } => {
                             owner.notices.reconnected();
                             owner.set_state(ConnectionState::Connected);
                         }
-                        MqttConnectionEvent::Disconnected => {
+                        WsConnectionEvent::Disconnected => {
                             owner.interrupt_subscribers(|| {
                                 CoreError::Unavailable("device connection was interrupted".into())
                             });
@@ -875,7 +846,7 @@ fn terminal_error(code: Option<&str>) -> CoreError {
 /// the returned handle; dropping it stops the transport.
 #[cfg(test)]
 pub(crate) fn test_connection(
-    settings: MqttSettings,
+    settings: WsSettings,
     host_id: &str,
     device_id: &str,
     token: &str,

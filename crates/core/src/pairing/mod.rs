@@ -22,8 +22,8 @@ pub const PAIRING_URI_VERSION: &str = "1";
 #[derive(Clone)]
 pub struct PairingUri {
     pub access_url: url::Url,
-    /// Optional `mqtt=` override from the invitation.
-    pub mqtt_url: Option<String>,
+    /// Optional `ws=` override from the invitation.
+    pub ws_url: Option<String>,
     pub host_id: String,
     pub token: String,
     pub token_hash_hex: String,
@@ -33,7 +33,7 @@ impl std::fmt::Debug for PairingUri {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("PairingUri")
             .field("access_url", &self.access_url.as_str())
-            .field("mqtt_url", &self.mqtt_url)
+            .field("ws_url", &self.ws_url)
             .field("host_id", &self.host_id)
             .field("token", &"<redacted>")
             .finish()
@@ -142,14 +142,14 @@ pub fn parse_pairing_uri(value: &str) -> Result<PairingUri, PairingError> {
     let mut access: Option<String> = None;
     let mut host: Option<String> = None;
     let mut token: Option<String> = None;
-    let mut mqtt: Option<String> = None;
+    let mut ws: Option<String> = None;
     for (key, value) in url.query_pairs() {
         let slot = match key.as_ref() {
             "v" => &mut version,
             "access" => &mut access,
             "host" => &mut host,
             "token" => &mut token,
-            "mqtt" => &mut mqtt,
+            "ws" => &mut ws,
             _ => continue,
         };
         if slot.is_some() {
@@ -181,9 +181,17 @@ pub fn parse_pairing_uri(value: &str) -> Result<PairingUri, PairingError> {
         return Err(PairingError::InvalidUri);
     }
     access_url.set_fragment(None);
-    let mqtt_url = match mqtt {
+    let ws_url = match ws {
         Some(value) => {
-            crate::access::MqttSettings::parse(&value).map_err(|_| PairingError::InvalidUri)?;
+            let settings =
+                crate::access::WsSettings::parse(&value).map_err(|_| PairingError::InvalidUri)?;
+            // An invitation names a WebSocket endpoint, never an HTTP URL.
+            if value.starts_with("http://") || value.starts_with("https://") {
+                return Err(PairingError::InvalidUri);
+            }
+            if !matches!(settings.endpoint.scheme(), "ws" | "wss") {
+                return Err(PairingError::InvalidUri);
+            }
             Some(value)
         }
         None => None,
@@ -192,7 +200,7 @@ pub fn parse_pairing_uri(value: &str) -> Result<PairingUri, PairingError> {
 
     Ok(PairingUri {
         access_url,
-        mqtt_url,
+        ws_url,
         host_id,
         token,
         token_hash_hex,
@@ -790,15 +798,15 @@ mod tests {
     }
 
     #[test]
-    fn parses_optional_mqtt_override() {
+    fn parses_optional_ws_override() {
         let encoded = urlencoding(ACCESS);
         let parsed = parse_pairing_uri(&format!(
-            "whalerein://pair?v=1&access={encoded}&host=host-1&token=t&mqtt=mqtts%3A%2F%2Fbroker.test%3A8884"
+            "whalerein://pair?v=1&access={encoded}&host=host-1&token=t&ws=wss%3A%2F%2Faccess.test%2Fv1%2Fws"
         ))
         .unwrap();
-        assert_eq!(parsed.mqtt_url.as_deref(), Some("mqtts://broker.test:8884"));
+        assert_eq!(parsed.ws_url.as_deref(), Some("wss://access.test/v1/ws"));
         let parsed = parse_pairing_uri(&format!(
-            "whalerein://pair?v=1&access={encoded}&host=host-1&token=t&mqtt=http%3A%2F%2Fbroker.test"
+            "whalerein://pair?v=1&access={encoded}&host=host-1&token=t&ws=http%3A%2F%2Faccess.test"
         ));
         assert!(parsed.is_err());
     }

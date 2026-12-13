@@ -183,12 +183,12 @@ impl Core {
         }
     }
 
-    pub(super) fn mqtt_override(&self) -> Option<String> {
+    pub(super) fn ws_override(&self) -> Option<String> {
         #[cfg(test)]
         {
             self.instance
                 .is_none()
-                .then(crate::api::config::mqtt_url_from_env)
+                .then(crate::api::config::ws_url_from_env)
                 .flatten()
         }
         #[cfg(not(test))]
@@ -516,14 +516,14 @@ impl Core {
         }
     }
 
-    pub(crate) fn mqtt_settings(&self, config: &PersistedConfig) -> CoreResult<MqttSettings> {
-        let override_url = self.mqtt_override().or_else(|| config.mqtt_url.clone());
+    pub(crate) fn ws_settings(&self, config: &PersistedConfig) -> CoreResult<WsSettings> {
+        let override_url = self.ws_override().or_else(|| config.ws_url.clone());
         let settings = match override_url {
-            Some(url) => MqttSettings::parse(&url)?,
+            Some(url) => WsSettings::parse(&url)?,
             None => {
                 let access = Url::parse(&config.access_url)
                     .map_err(|_| CoreError::Config("invalid Access URL".into()))?;
-                MqttSettings::from_access_url(&access)?
+                WsSettings::from_access_url(&access)?
             }
         };
         Ok(settings

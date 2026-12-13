@@ -1336,7 +1336,7 @@ async fn epoch5_query_lane_uses_the_shared_mqtt_connection() {
     core.pair(&access.pairing_uri(), |_| PairingDecision::approve())
         .await
         .unwrap();
-    core.use_mqtt_queries();
+    core.use_ws_queries();
     let sessions = core.list_sessions("host-1").await.unwrap();
     assert_eq!(sessions.sessions.len(), 1);
     assert_eq!(
@@ -1405,7 +1405,7 @@ async fn warm_mqtt_queries_reuse_cached_channel_without_reentering_handshake() {
     core.pair(&access.pairing_uri(), |_| PairingDecision::approve())
         .await
         .unwrap();
-    core.use_mqtt_queries();
+    core.use_ws_queries();
 
     // First query establishes the shared MQTT transport and Noise channel.
     assert_eq!(

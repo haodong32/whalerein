@@ -664,7 +664,7 @@ impl Core {
             let route = operation.route.as_ref().expect("validated pairing route");
             let uri = PairingUri {
                 access_url: route.access.clone(),
-                mqtt_url: None,
+                ws_url: None,
                 host_id: operation.host.clone(),
                 token: String::new(),
                 token_hash_hex: route.prologue_hash.clone(),
@@ -1398,7 +1398,7 @@ mod tests {
         );
         let uri = PairingUri {
             access_url: route.access,
-            mqtt_url: None,
+            ws_url: None,
             host_id: operation.host.clone(),
             token: String::new(),
             token_hash_hex: route.prologue_hash,

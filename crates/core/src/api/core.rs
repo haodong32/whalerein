@@ -25,7 +25,7 @@ use super::types::{
     RevocationRetention, RuntimeSnapshot, SessionList, SessionModel, SessionSummary, SourceCatalog,
     SourceInstance,
 };
-use crate::access::{AccessClient, HostDirectoryPreview, MqttSettings};
+use crate::access::{AccessClient, HostDirectoryPreview, WsSettings};
 use crate::api::{Cancellation, ConnectionSnapshot};
 use crate::cache::Cache;
 use crate::commands::CommandService;
@@ -172,7 +172,7 @@ pub struct Core {
     fail_waiting_marker: Arc<AtomicBool>,
     /// Test-only compatibility mode for fixtures written against the retired
     /// HTTP query lane. Production always injects the shared connection owner;
-    /// focused epoch-6 tests call `use_mqtt_queries` to exercise the real lane.
+    /// focused epoch-6 tests call `use_ws_queries` to exercise the real lane.
     #[cfg(test)]
     legacy_http_queries: Arc<AtomicBool>,
     /// Test-only shortening of the advisory directory read bound.

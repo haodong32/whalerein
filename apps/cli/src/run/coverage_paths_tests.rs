@@ -1109,7 +1109,7 @@ async fn connect_to_an_offline_host_keeps_the_pairing_and_reports_the_state() {
     let value = outcome.to_json();
     if outcome.exit == 0 {
         assert_eq!(value["data"]["paired"], true, "{value}");
-        assert_eq!(value["data"]["mqtt_ready"], false, "{value}");
+        assert_eq!(value["data"]["ws_ready"], false, "{value}");
         assert!(value["error"]["message"]
             .as_str()
             .unwrap()
@@ -1284,7 +1284,7 @@ async fn finish_host_connect_keeps_a_pairing_that_is_not_yet_reachable() {
     .unwrap();
     let value = outcome.to_json();
     assert_eq!(value["data"]["paired"], true, "{value}");
-    assert_eq!(value["data"]["mqtt_ready"], false, "{value}");
+    assert_eq!(value["data"]["ws_ready"], false, "{value}");
     assert!(value["error"]["message"]
         .as_str()
         .unwrap()

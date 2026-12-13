@@ -51,9 +51,10 @@ tokio-util = { workspace = true }
 url = { version = "2", features = ["serde"] }
 uniffi = { version = "0.29", optional = true }
 
-# MQTT 5 is built directly on the rustls version used by rumqttc.
-# Use the same explicitly selected hybrid TLS provider for HTTPS and MQTT.
-rumqttc = { version = "0.25", default-features = false, features = ["use-rustls-no-provider"] }
+# The WebSocket transport shares the same explicitly selected hybrid TLS
+# provider as HTTPS.
+futures-util = { version = "0.3", features = ["sink"] }
+tokio-tungstenite = { version = "0.28", default-features = false, features = ["connect", "handshake", "rustls-tls-webpki-roots"] }
 rustls = { workspace = true, features = ["tls12"] }
 rustls-pemfile = "2"
 

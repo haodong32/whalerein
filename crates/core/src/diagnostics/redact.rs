@@ -572,7 +572,7 @@ mod tests {
         assert!(output.contains("safe_field=visible"));
         assert!(output.matches(REDACTED).count() >= 4);
 
-        let url = "broker mqtt://host-user:host-password@broker.example:8883/path";
+        let url = "broker wss://host-user:host-password@broker.example:8883/path";
         let output = redact_text(url);
         assert!(!output.contains("host-password"));
         assert!(output.contains("broker.example:8883"));

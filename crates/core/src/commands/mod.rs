@@ -413,7 +413,7 @@ impl CommandService {
         }
     }
 
-    /// Convert one MQTT reply into the same stored-status shape the rest of the
+    /// Convert one WebSocket reply into the same stored-status shape the rest of the
     /// query path decrypts, resolving a result reference through its existing
     /// HTTPS object binding and bound.
     async fn resolve_query_reply(

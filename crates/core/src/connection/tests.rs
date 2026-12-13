@@ -4,7 +4,7 @@ fn input(runtime: Arc<Runtime>) -> ConnectionInput {
     ConnectionInput {
         host_id: "host".into(),
         device_id: "device".into(),
-        settings: MqttSettings::parse("mqtt://127.0.0.1:1883").unwrap(),
+        settings: WsSettings::parse("ws://127.0.0.1:1883").unwrap(),
         token: "test".into(),
         cloud_session: None,
         runtime,
@@ -103,7 +103,6 @@ async fn query_replies_are_fenced_by_generation_identity_target_and_deadline() {
             ..Default::default()
         },
         connection_generation: 2,
-        target: Some("target-2".into()),
     };
     for change in [
         (|reply: &mut QueryReply| reply.connection_generation = 1) as fn(&mut QueryReply),
@@ -111,7 +110,6 @@ async fn query_replies_are_fenced_by_generation_identity_target_and_deadline() {
         |reply| reply.result.device_id = "wrong-device".into(),
         |reply| reply.result.channel_id = "wrong-channel".into(),
         |reply| reply.result.relay_version = RELAY_EPOCH_V6 - 1,
-        |reply| reply.target = None,
     ] {
         let mut wrong = reply.clone();
         change(&mut wrong);
@@ -124,9 +122,6 @@ async fn query_replies_are_fenced_by_generation_identity_target_and_deadline() {
     request.expires_at_unix_ms = crate::util::now_unix_ms() - 1;
     let (_expired_registration, mut expired) =
         connection.queries.register("host", "device", 2, &request);
-    let mut wrong_target = reply.clone();
-    wrong_target.target = Some("stale-target".into());
-    assert!(connection.dispatch_reply(wrong_target));
     assert!(matches!(expired.try_recv(), Err(TryRecvError::Empty)));
     assert!(connection.dispatch_reply(reply));
     assert!(matches!(

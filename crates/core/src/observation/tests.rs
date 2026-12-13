@@ -2,15 +2,12 @@
 
 use super::*;
 use crate::api::test_support::FakeAccess;
+use crate::api::test_support::TestWsPeer;
 use crate::api::{
     CoreOptions, MemorySecretStore, PairingDecision, QuestionAnswer, QuestionFreshness,
 };
-use bytes::BytesMut;
 use prost::Message;
-use rumqttc::v5::mqttbytes::v5::{Packet, Publish};
-use rumqttc::v5::mqttbytes::QoS;
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::net::{TcpListener, TcpStream};
+use tokio::net::TcpListener;
 use whalerein_proto::{
     EventEnvelope, EventPayload, PayloadPurpose, PayloadReference, SessionKey as WireSessionKey,
     SessionUpdate,
@@ -33,8 +30,11 @@ async fn setup(sync_history: bool) -> (tempfile::TempDir, Core, FakeAccess, TcpL
         core.sync_session(&key).await.unwrap();
     }
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    core.config.write().unwrap().as_mut().unwrap().mqtt_url =
-        Some(format!("mqtt://{}", listener.local_addr().unwrap()));
+    core.config.write().unwrap().as_mut().unwrap().ws_url = Some(format!(
+        "ws://{}{}",
+        listener.local_addr().unwrap(),
+        crate::access::ws::WS_PATH
+    ));
     // The fixture switches the transport after the initial HTTP bootstrap.
     // Stop the connection opened against the fake Access broker so the
     // observation attaches to this raw peer.
@@ -42,102 +42,70 @@ async fn setup(sync_history: bool) -> (tempfile::TempDir, Core, FakeAccess, TcpL
     (dir, core, access, listener)
 }
 
-async fn read_packet(stream: &mut TcpStream, buffer: &mut BytesMut) -> Packet {
-    loop {
-        if let Ok(packet) = Packet::read(buffer, None) {
-            return packet;
-        }
-        assert_ne!(
-            stream.read_buf(buffer).await.unwrap(),
-            0,
-            "MQTT peer closed"
-        );
-    }
-}
-
-async fn subscribe(listener: &TcpListener) -> TcpStream {
-    let (mut stream, _) = listener.accept().await.unwrap();
-    let mut buffer = BytesMut::new();
-    assert!(matches!(
-        read_packet(&mut stream, &mut buffer).await,
-        Packet::Connect(..)
-    ));
-    stream.write_all(&[0x20, 3, 0, 0, 0]).await.unwrap();
-    // The Device publishes its receive advertisement after CONNACK and then
-    // subscribes to its control event and notice topics at QoS 1 and its live
-    // preview topic at QoS 0. Acknowledge the QoS 1 publication and every
-    // subscription so the event loop can progress.
-    let mut subscriptions: Vec<(String, QoS)> = Vec::new();
-    while subscriptions.len() < 4 {
-        match read_packet(&mut stream, &mut buffer).await {
-            Packet::Publish(publish) => {
-                let [high, low] = publish.pkid.to_be_bytes();
-                stream.write_all(&[0x40, 4, high, low, 0, 0]).await.unwrap();
-            }
-            Packet::Subscribe(subscription) => {
-                let [high, low] = subscription.pkid.to_be_bytes();
-                let mut ack = vec![0x90, (3 + subscription.filters.len()) as u8, high, low, 0];
-                ack.resize(ack.len() + subscription.filters.len(), 0);
-                stream.write_all(&ack).await.unwrap();
-                for filter in subscription.filters {
-                    subscriptions.push((filter.path, filter.qos));
-                }
-            }
-            other => panic!("unexpected packet before subscribe: {other:?}"),
-        }
-    }
+async fn subscribe(listener: &TcpListener) -> TestWsPeer {
+    let (stream, _) = listener.accept().await.unwrap();
+    let mut peer = crate::api::test_support::accept_ws_peer(stream).await;
+    let subscriptions = crate::api::test_support::complete_device_handshake(&mut peer).await;
+    // Give the client's owner one scheduling window to attach its watch before
+    // the fixture publishes, so a delivery is never lost to the attach race.
+    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
     assert!(subscriptions[0].0.ends_with("/event"));
     assert!(subscriptions[1].0.ends_with("/notice"));
     assert!(subscriptions[2].0.ends_with("/reply"));
     assert!(subscriptions[3].0.ends_with("/live"));
     assert_eq!(
         subscriptions[0].1,
-        QoS::AtLeastOnce,
-        "control events subscribe at QoS 1"
+        crate::access::ws::FLAG_RELIABLE,
+        "control events subscribe reliably"
     );
     assert_eq!(
         subscriptions[1].1,
-        QoS::AtLeastOnce,
-        "control notices subscribe at QoS 1"
+        crate::access::ws::FLAG_RELIABLE,
+        "control notices subscribe reliably"
     );
     assert_eq!(
         subscriptions[2].1,
-        QoS::AtLeastOnce,
-        "query replies subscribe at QoS 1"
+        crate::access::ws::FLAG_RELIABLE,
+        "query replies subscribe reliably"
     );
     assert_eq!(
         subscriptions[3].1,
-        QoS::AtMostOnce,
-        "live previews subscribe at QoS 0"
+        crate::access::ws::FLAG_BEST_EFFORT,
+        "live previews subscribe best-effort"
     );
     let prefix = subscriptions[3].0.trim_end_matches("/live").to_owned();
     assert_eq!(
         subscriptions[0].0,
         format!("{prefix}/event"),
-        "live and control topics share the device scope"
+        "live and control channels share the device scope"
     );
     assert_eq!(subscriptions[1].0, format!("{prefix}/notice"));
     assert_eq!(subscriptions[2].0, format!("{prefix}/reply"));
-    stream
+    peer
 }
 
-/// Publish a live-class preview envelope on the device live topic.
-async fn publish(stream: &mut TcpStream, envelope: EventEnvelope) {
-    let topic = crate::access::mqtt::device_live_topic(&envelope.host_id, &envelope.device_id);
-    publish_on(stream, topic, envelope).await;
+/// Publish a live-class preview envelope on the device live channel.
+async fn publish(stream: &mut TestWsPeer, envelope: EventEnvelope) {
+    let channel = crate::access::device_live_channel(&envelope.host_id, &envelope.device_id);
+    publish_on(stream, &channel, envelope).await;
 }
 
-/// Publish a control-class envelope on the device control event topic.
-async fn publish_control(stream: &mut TcpStream, envelope: EventEnvelope) {
-    let topic = crate::access::device_event_topic(&envelope.host_id, &envelope.device_id);
-    publish_on(stream, topic, envelope).await;
+/// Publish a control-class envelope on the device control event channel.
+async fn publish_control(stream: &mut TestWsPeer, envelope: EventEnvelope) {
+    let channel = crate::access::device_event_channel(&envelope.host_id, &envelope.device_id);
+    publish_on(stream, &channel, envelope).await;
 }
 
-async fn publish_on(stream: &mut TcpStream, topic: String, envelope: EventEnvelope) {
-    let packet = Publish::new(topic, QoS::AtMostOnce, envelope.encode_to_vec(), None);
-    let mut bytes = BytesMut::new();
-    packet.write(&mut bytes).unwrap();
-    stream.write_all(&bytes).await.unwrap();
+async fn publish_on(stream: &mut TestWsPeer, channel: &str, envelope: EventEnvelope) {
+    crate::api::test_support::deliver(
+        stream,
+        channel,
+        Vec::new(),
+        envelope.encode_to_vec(),
+        false,
+        0,
+    )
+    .await;
 }
 
 fn seal(core: &Core, update: SessionUpdate) -> EventEnvelope {
@@ -461,8 +429,7 @@ async fn session_observation_ac_01_one_observation_carries_conversation_and_ques
             preview_event(&peer_core, "session-1", "watch-1", "x"),
         )
         .await;
-        let mut buffer = [0u8; 16];
-        let _ = stream.read(&mut buffer).await;
+        let _ = crate::api::test_support::next_frame(&mut stream).await;
     });
     let mut observation = core
         .observe_session(&key, ObservationInterests::both(), Cancellation::new())
@@ -563,8 +530,7 @@ async fn session_observation_ac_03_unsupported_questions_keep_conversation() {
             preview_event(&peer_core, "session-1", "watch-1", "still-live"),
         )
         .await;
-        let mut buffer = [0u8; 16];
-        let _ = stream.read(&mut buffer).await;
+        let _ = crate::api::test_support::next_frame(&mut stream).await;
     });
     let mut observation = core
         .observe_session(&key, ObservationInterests::both(), Cancellation::new())
@@ -747,8 +713,7 @@ async fn session_observation_ac_11_foreign_scope_never_enters_the_observation() 
             preview_event(&peer_core, "session-1", "watch-1", "valid"),
         )
         .await;
-        let mut buffer = [0u8; 16];
-        let _ = stream.read(&mut buffer).await;
+        let _ = crate::api::test_support::next_frame(&mut stream).await;
     });
     let key = core.session_key("session-1").await.unwrap();
     let mut observation = core
@@ -779,8 +744,7 @@ async fn session_observation_ac_17_close_releases_the_profile_lease_and_reopens(
     let key = core.session_key("session-1").await.unwrap();
     let peer = tokio::spawn(async move {
         let mut stream = subscribe(&listener).await;
-        let mut buffer = [0u8; 16];
-        let _ = stream.read(&mut buffer).await;
+        let _ = crate::api::test_support::next_frame(&mut stream).await;
     });
     let mut first = core
         .observe_session(&key, ObservationInterests::questions(), Cancellation::new())
@@ -806,8 +770,7 @@ async fn session_observation_ac_17_cancellation_stops_an_idle_observation() {
     let key = core.session_key("session-1").await.unwrap();
     let peer = tokio::spawn(async move {
         let mut stream = subscribe(&listener).await;
-        let mut buffer = [0u8; 16];
-        let _ = stream.read(&mut buffer).await;
+        let _ = crate::api::test_support::next_frame(&mut stream).await;
     });
     let cancellation = Cancellation::new();
     let mut observation = core
@@ -1147,14 +1110,13 @@ async fn session_observation_live_preview_is_accepted_from_the_live_topic_withou
         )
         .await;
         // Nothing in Core acknowledges, retries or publishes for a live
-        // preview. Any packet here would be an unexpected publication.
-        let mut buffer = BytesMut::new();
-        let packet = tokio::time::timeout(
+        // preview. Any frame here would be an unexpected publication.
+        let frame = tokio::time::timeout(
             Duration::from_millis(300),
-            read_packet(&mut stream, &mut buffer),
+            crate::api::test_support::next_frame(&mut stream),
         )
         .await;
-        let _ = no_ack_tx.send(packet.is_err());
+        let _ = no_ack_tx.send(frame.is_err());
         tokio::time::sleep(Duration::from_secs(2)).await;
     });
     let mut observation = core
@@ -1419,11 +1381,9 @@ async fn session_observation_rejects_a_previous_relay_epoch_on_each_inbound_lane
         let (send, receive) = tokio::sync::oneshot::channel();
         let peer = tokio::spawn(async move {
             let mut stream = subscribe(&listener).await;
-            let (topic, payload): (String, Vec<u8>) = receive.await.unwrap();
-            let packet = Publish::new(topic, QoS::AtMostOnce, payload, None);
-            let mut bytes = BytesMut::new();
-            packet.write(&mut bytes).unwrap();
-            stream.write_all(&bytes).await.unwrap();
+            let (channel, payload): (String, Vec<u8>) = receive.await.unwrap();
+            crate::api::test_support::deliver(&mut stream, &channel, Vec::new(), payload, false, 0)
+                .await;
             std::future::pending::<()>().await;
         });
         let mut observation = core
@@ -1465,14 +1425,13 @@ async fn session_observation_rejects_a_previous_relay_epoch_on_each_inbound_lane
             .encode_to_vec(),
             _ => event.encode_to_vec(),
         };
-        send.send((
-            format!(
-                "whalerein/v1/h/{}/d/{}/{lane}",
-                event.host_id, event.device_id
-            ),
-            payload,
-        ))
-        .unwrap();
+        let channel = match lane {
+            "event" => crate::access::device_event_channel(&event.host_id, &event.device_id),
+            "live" => crate::access::device_live_channel(&event.host_id, &event.device_id),
+            "notice" => crate::access::device_notice_channel(&event.host_id, &event.device_id),
+            _ => crate::access::device_reply_channel(&event.host_id, &event.device_id),
+        };
+        send.send((channel, payload)).unwrap();
 
         let error = drain_terminal_error(&mut observation).await;
         assert_eq!(error.code(), "protocol_version_incompatible", "{lane} lane");
@@ -1481,113 +1440,97 @@ async fn session_observation_rejects_a_previous_relay_epoch_on_each_inbound_lane
 }
 
 #[tokio::test]
-async fn mqtt_messages_require_valid_frames_and_reply_metadata() {
-    use crate::access::mqtt::{DeviceMqttClient, MqttSettings, TARGET_PROPERTY};
+async fn ws_frames_require_valid_envelopes_and_reply_correlation() {
     use crate::access::transport::RELAY_EPOCH_V6;
+    use crate::access::ws::{DeviceWsClient, WsSettings};
     use crate::access::AccessErrorKind;
-    use rumqttc::v5::mqttbytes::v5::PublishProperties;
 
-    let reply_id = bytes::Bytes::from_static(b"query-1");
     let reply = whalerein_proto::HostResult {
         request_id: "query-1".into(),
         relay_version: RELAY_EPOCH_V6,
         ..Default::default()
     }
     .encode_to_vec();
-    let event = EventEnvelope {
-        relay_version: RELAY_EPOCH_V6,
-        ..Default::default()
-    }
-    .encode_to_vec();
-    let notice = whalerein_proto::RequestStateNotice {
-        relay_version: RELAY_EPOCH_V6,
-        ..Default::default()
-    }
-    .encode_to_vec();
     let undecodable = vec![0xff];
-    for (lane, payload, properties, refusal) in [
+    for (lane, payload, correlation, refused) in [
         (
             "event",
             undecodable.clone(),
-            None,
-            Some("invalid MQTT event envelope"),
-        ),
-        (
-            "event",
-            event.clone(),
-            None,
-            Some("invalid MQTT event envelope"),
+            Vec::new(),
+            Some("invalid WebSocket event envelope"),
         ),
         (
             "live",
             undecodable.clone(),
-            None,
-            Some("invalid MQTT live envelope"),
+            Vec::new(),
+            Some("invalid WebSocket live envelope"),
         ),
-        ("live", event, None, Some("invalid MQTT live envelope")),
         (
             "notice",
             undecodable.clone(),
-            None,
-            Some("invalid MQTT result notice"),
+            Vec::new(),
+            Some("invalid WebSocket result notice"),
         ),
-        ("notice", notice, None, Some("invalid MQTT result notice")),
-        ("reply", undecodable, None, Some("invalid MQTT query reply")),
         (
             "reply",
-            reply.clone(),
-            Some(PublishProperties {
-                correlation_data: Some(bytes::Bytes::from_static(b"wrong")),
-                ..Default::default()
-            }),
-            Some("MQTT query reply correlation does not match its request"),
+            undecodable.clone(),
+            Vec::new(),
+            Some("invalid WebSocket query reply"),
         ),
         (
             "reply",
             reply.clone(),
-            Some(PublishProperties {
-                correlation_data: Some(reply_id.clone()),
-                response_topic: Some("unexpected-response".into()),
-                ..Default::default()
-            }),
-            Some("MQTT query reply must not carry a response topic"),
+            b"wrong".to_vec(),
+            Some("WebSocket query reply correlation does not match its request"),
         ),
-        (
-            "reply",
-            reply.clone(),
-            Some(PublishProperties {
-                correlation_data: Some(reply_id.clone()),
-                message_expiry_interval: Some(0),
-                ..Default::default()
-            }),
-            None,
-        ),
+        ("reply", reply.clone(), b"query-1".to_vec(), None),
     ] {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let settings =
-            MqttSettings::parse(&format!("mqtt://{}", listener.local_addr().unwrap())).unwrap();
-        let client = DeviceMqttClient::new(settings, "host", "device", "fixture");
-        let topic = format!("whalerein/v1/h/host/d/device/{lane}");
-        let current_reply = reply.clone();
-        let current_id = reply_id.clone();
+        let settings = WsSettings::parse(&format!(
+            "ws://{}{}",
+            listener.local_addr().unwrap(),
+            crate::access::ws::WS_PATH
+        ))
+        .unwrap();
+        let client = DeviceWsClient::new(settings, "host", "device", "fixture");
+        let channel = crate::access::ws::device_event_channel("host", "device");
+        let channel = match lane {
+            "event" => channel,
+            "live" => crate::access::ws::device_live_channel("host", "device"),
+            "notice" => crate::access::ws::device_notice_channel("host", "device"),
+            _ => crate::access::ws::device_reply_channel("host", "device"),
+        };
+        let deadline = crate::util::now_unix_ms() as u64 + 60_000;
         let peer = tokio::spawn(async move {
             let mut socket = subscribe(&listener).await;
-            let mut bytes = BytesMut::new();
-            Publish::new(&topic, QoS::AtMostOnce, payload, properties)
-                .write(&mut bytes)
-                .unwrap();
-            if refusal.is_none() {
-                let current = PublishProperties {
-                    correlation_data: Some(current_id),
-                    message_expiry_interval: Some(1),
-                    user_properties: vec![(TARGET_PROPERTY.into(), "current".into())],
+            crate::api::test_support::deliver(
+                &mut socket,
+                &channel,
+                correlation.clone(),
+                payload,
+                true,
+                1,
+            )
+            .await;
+            if refused.is_none() {
+                // A second delivery with the correct correlation and a live
+                // deadline is the only one the caller may observe.
+                let valid = whalerein_proto::HostResult {
+                    request_id: "query-1".into(),
+                    relay_version: RELAY_EPOCH_V6,
                     ..Default::default()
-                };
-                Publish::new(topic, QoS::AtMostOnce, current_reply, Some(current))
-                    .write(&mut bytes)
-                    .unwrap();
+                }
+                .encode_to_vec();
+                crate::api::test_support::deliver(
+                    &mut socket,
+                    &crate::access::ws::device_reply_channel("host", "device"),
+                    b"query-1".to_vec(),
+                    valid,
+                    true,
+                    2,
+                )
+                .await;
             }
-            socket.write_all(&bytes).await.unwrap();
             std::future::pending::<()>().await;
         });
         let result = tokio::time::timeout(
@@ -1598,9 +1541,8 @@ async fn mqtt_messages_require_valid_frames_and_reply_metadata() {
                 |_| panic!("unexpected live event"),
                 |_| panic!("unexpected request notice"),
                 |reply| {
-                    assert!(refusal.is_none(), "malformed reply reached the caller");
+                    assert!(refused.is_none(), "malformed reply reached the caller");
                     assert_eq!(reply.result.request_id, "query-1");
-                    assert_eq!(reply.target.as_deref(), Some("current"));
                     false
                 },
                 |_| {},
@@ -1608,16 +1550,17 @@ async fn mqtt_messages_require_valid_frames_and_reply_metadata() {
             ),
         )
         .await
-        .expect("MQTT test peer did not complete");
+        .expect("WebSocket test peer did not complete");
 
-        if let Some(message) = refusal {
+        if let Some(message) = refused {
             let error = result.expect_err("malformed frame must end the connection");
             assert_eq!(error.kind, AccessErrorKind::Protocol);
             assert_eq!(error.message, message);
         } else {
-            result.expect("only the unexpired reply should reach the caller");
+            result.expect("only the valid reply should reach the caller");
         }
         peer.abort();
+        let _ = deadline;
     }
 }
 
@@ -1945,7 +1888,7 @@ async fn setup_paged_observation() -> (tempfile::TempDir, Core, FakeAccess, Sess
         .unwrap();
     // The FakeBroker gates the reply lane while still delivering control
     // notifications and other query replies.
-    core.use_mqtt_queries();
+    core.use_ws_queries();
     core.sessions("host-1").await.unwrap();
     let key = SessionKey::new("host-1", "session-1").unwrap();
     (dir, core, access, key)

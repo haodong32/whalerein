@@ -55,10 +55,11 @@ async fn returns_runtime_state_and_populates_host_session_and_event_cache() {
         64
     );
     let config = core.current_config().unwrap();
-    let settings = core.mqtt_settings(&config).unwrap();
+    let settings = core.ws_settings(&config).unwrap();
     let broker = url::Url::parse(&access.broker.url()).unwrap();
-    assert_eq!(Some(settings.port), broker.port());
-    assert!(!settings.tls);
+    assert_eq!(settings.endpoint.port(), broker.port());
+    assert_eq!(settings.endpoint.path(), crate::access::ws::WS_PATH);
+    assert!(!settings.endpoint.scheme().eq("wss"));
     let session = core.get_session(&key("host-1", "session-1")).await.unwrap();
     assert_eq!(session.title, "test session");
 }

@@ -454,7 +454,7 @@ async fn shared_connection_notices_attach_by_exact_device_and_request() {
     use crate::api::test_support::FakeAccess;
 
     let access = FakeAccess::start().await;
-    let settings = crate::access::MqttSettings::parse(&access.mqtt_url()).unwrap();
+    let settings = crate::access::WsSettings::parse(&access.ws_url()).unwrap();
     let connection = crate::connection::test_connection(settings, "h-1", "d-1", "token");
     connection
         .wait_ready(&crate::api::Cancellation::new())

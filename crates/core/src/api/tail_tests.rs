@@ -1,13 +1,10 @@
-//! Regression tests using real MQTT framing and the fake Access/Noise host.
+//! Regression tests using real WebSocket framing and the fake Access/Noise host.
 use super::*;
 use crate::api::test_support::FakeAccess;
+use crate::api::test_support::TestWsPeer;
 use crate::api::{MemorySecretStore, PairingDecision};
-use bytes::BytesMut;
 use prost::Message;
-use rumqttc::v5::mqttbytes::v5::{Packet, Publish};
-use rumqttc::v5::mqttbytes::QoS;
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::net::{TcpListener, TcpStream};
+use tokio::net::TcpListener;
 use whalerein_proto::{EventEnvelope, EventPayload};
 
 fn key(host: &str, session: &str) -> crate::api::SessionKey {
@@ -30,8 +27,11 @@ async fn setup() -> (tempfile::TempDir, Core, FakeAccess, TcpListener) {
         .await
         .unwrap();
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    core.config.write().unwrap().as_mut().unwrap().mqtt_url =
-        Some(format!("mqtt://{}", listener.local_addr().unwrap()));
+    core.config.write().unwrap().as_mut().unwrap().ws_url = Some(format!(
+        "ws://{}{}",
+        listener.local_addr().unwrap(),
+        crate::access::ws::WS_PATH
+    ));
     // The fixture switches the transport after the initial HTTP bootstrap.
     // Stop the connection opened against the fake Access broker so the
     // observation attaches to this raw peer.
@@ -54,8 +54,11 @@ async fn setup_cold() -> (tempfile::TempDir, Core, FakeAccess, TcpListener) {
         .unwrap();
     core.sessions("host-1").await.unwrap();
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    core.config.write().unwrap().as_mut().unwrap().mqtt_url =
-        Some(format!("mqtt://{}", listener.local_addr().unwrap()));
+    core.config.write().unwrap().as_mut().unwrap().ws_url = Some(format!(
+        "ws://{}{}",
+        listener.local_addr().unwrap(),
+        crate::access::ws::WS_PATH
+    ));
     // The fixture switches the transport after the initial HTTP bootstrap.
     // Stop the connection opened against the fake Access broker so the
     // observation attaches to this raw peer.
@@ -65,83 +68,52 @@ async fn setup_cold() -> (tempfile::TempDir, Core, FakeAccess, TcpListener) {
 
 fn hold_subscription(listener: TcpListener) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
-        let mut stream = subscribe(&listener).await;
-        let mut b = [0; 16];
-        let _ = stream.read(&mut b).await;
+        let mut peer = subscribe(&listener).await;
+        let _ = crate::api::test_support::next_frame(&mut peer).await;
     })
 }
 
-async fn read_packet(stream: &mut TcpStream, buffer: &mut BytesMut) -> Packet {
-    loop {
-        if let Ok(packet) = Packet::read(buffer, None) {
-            return packet;
-        }
-        assert_ne!(
-            stream.read_buf(buffer).await.unwrap(),
-            0,
-            "MQTT peer closed"
-        );
-    }
-}
-
-async fn subscribe(listener: &TcpListener) -> TcpStream {
+async fn subscribe(listener: &TcpListener) -> TestWsPeer {
+    #[cfg(test)]
+    eprintln!("PEER waiting accept");
     subscribe_with_reason(listener, 0).await
 }
 
-async fn subscribe_with_reason(listener: &TcpListener, reason: u8) -> TcpStream {
-    let (mut stream, _) = listener.accept().await.unwrap();
-    let mut buffer = BytesMut::new();
-    assert!(matches!(
-        read_packet(&mut stream, &mut buffer).await,
-        Packet::Connect(..)
-    ));
-    stream.write_all(&[0x20, 3, 0, 0, 0]).await.unwrap();
-    // The Device publishes its receive advertisement after CONNACK and then
-    // subscribes to its control event and notice topics at QoS 1 and its live
-    // preview topic at QoS 0. Acknowledge the QoS 1 publication and each
-    // subscription so the event loop can progress. A rejected subscription
-    // stops the client before the remaining filters are sent.
-    let mut subscriptions = 0;
-    while subscriptions < 4 {
-        match read_packet(&mut stream, &mut buffer).await {
-            Packet::Publish(publish) => {
-                let [high, low] = publish.pkid.to_be_bytes();
-                stream.write_all(&[0x40, 4, high, low, 0, 0]).await.unwrap();
-            }
-            Packet::Subscribe(subscription) => {
-                let [high, low] = subscription.pkid.to_be_bytes();
-                let count = subscription.filters.len();
-                let mut ack = vec![0x90, (3 + count) as u8, high, low, 0];
-                ack.resize(ack.len() + count, reason);
-                stream.write_all(&ack).await.unwrap();
-                subscriptions += count;
-                if reason != 0 {
-                    break;
-                }
-            }
-            other => panic!("unexpected packet before subscribe: {other:?}"),
-        }
+async fn subscribe_with_reason(listener: &TcpListener, reason: u16) -> TestWsPeer {
+    let (stream, _) = listener.accept().await.unwrap();
+    let mut peer = crate::api::test_support::accept_ws_peer(stream).await;
+    if reason == 0 {
+        crate::api::test_support::complete_device_handshake(&mut peer).await;
+    } else {
+        // A rejected subscription is represented by a terminal close; the
+        // client must stop the connection without forgetting its identity.
+        crate::api::test_support::close_peer(&mut peer, 4401).await;
     }
-    stream
+    peer
 }
 
-/// Publish a live-class preview envelope on the device live topic.
-async fn publish(stream: &mut TcpStream, envelope: EventEnvelope) {
-    let topic = crate::access::mqtt::device_live_topic(&envelope.host_id, &envelope.device_id);
-    publish_on(stream, topic, envelope).await;
+/// Publish a live-class preview envelope on the device live channel.
+async fn publish(stream: &mut TestWsPeer, envelope: EventEnvelope) {
+    let channel = crate::access::device_live_channel(&envelope.host_id, &envelope.device_id);
+    publish_on(stream, &channel, envelope).await;
 }
 
-/// Publish a control-class envelope on the device control event topic.
-async fn publish_control(stream: &mut TcpStream, envelope: EventEnvelope) {
-    let topic = crate::access::device_event_topic(&envelope.host_id, &envelope.device_id);
-    publish_on(stream, topic, envelope).await;
+/// Publish a control-class envelope on the device control event channel.
+async fn publish_control(stream: &mut TestWsPeer, envelope: EventEnvelope) {
+    let channel = crate::access::device_event_channel(&envelope.host_id, &envelope.device_id);
+    publish_on(stream, &channel, envelope).await;
 }
 
-async fn publish_on(stream: &mut TcpStream, topic: String, envelope: EventEnvelope) {
-    let packet = Publish::new(topic, QoS::AtMostOnce, envelope.encode_to_vec(), None);
-    let mut bytes = BytesMut::new();
-    packet.write(&mut bytes).unwrap();
-    stream.write_all(&bytes).await.unwrap();
+async fn publish_on(stream: &mut TestWsPeer, channel: &str, envelope: EventEnvelope) {
+    crate::api::test_support::deliver(
+        stream,
+        channel,
+        Vec::new(),
+        envelope.encode_to_vec(),
+        false,
+        0,
+    )
+    .await;
 }
 
 use crate::conversation::ViewUpdate;
@@ -205,8 +177,7 @@ async fn watch_delivers_typed_preview_without_changing_the_committed_cursor() {
         publish(&mut stream, event(&peer_core, "other", "watch-1")).await;
         publish(&mut stream, event(&peer_core, "session-1", "old-watch")).await;
         publish(&mut stream, event(&peer_core, "session-1", "watch-1")).await;
-        let mut b = [0; 16];
-        let _ = stream.read(&mut b).await;
+        let _ = crate::api::test_support::next_frame(&mut stream).await;
     });
     let key = core.session_key("session-1").await.unwrap();
     let mut seen = 0;
@@ -247,8 +218,7 @@ async fn invalid_live_ciphertext_is_reported_without_revoking_pairing() {
             *byte ^= 1;
         }
         publish(&mut stream, frame).await;
-        let mut b = [0; 16];
-        let _ = stream.read(&mut b).await;
+        let _ = crate::api::test_support::next_frame(&mut stream).await;
     });
     let key = core.session_key("session-1").await.unwrap();
     let error = core
@@ -264,8 +234,7 @@ async fn rejected_subscription_fails_without_forgetting_identity() {
     let (_dir, core, _access, listener) = setup().await;
     let peer = tokio::spawn(async move {
         let mut stream = subscribe_with_reason(&listener, 0x87).await;
-        let mut b = [0; 16];
-        let _ = stream.read(&mut b).await;
+        let _ = crate::api::test_support::next_frame(&mut stream).await;
     });
     let key = core.session_key("session-1").await.unwrap();
     assert!(core
@@ -280,12 +249,11 @@ async fn a_finished_watch_keeps_the_host_connection_and_a_fresh_watch_reattaches
     let (_dir, core, _access, listener) = setup().await;
     let peer = tokio::spawn(async move {
         let mut stream = subscribe(&listener).await;
-        let mut b = [0; 256];
-        loop {
-            if stream.read(&mut b).await.unwrap() == 0 {
-                break;
-            }
-        }
+        // Hold the peer open until the client closes it after the watch ends.
+        while crate::api::test_support::next_frame_or_closed(&mut stream)
+            .await
+            .is_some()
+        {}
     });
     let key = core.session_key("session-1").await.unwrap();
     assert!(matches!(
@@ -515,8 +483,7 @@ async fn cold_cache_watch_reports_new_live_output_but_not_the_snapshot() {
         let mut stream = subscribe(&listener).await;
         let _ = state_rx.await;
         publish(&mut stream, event(&peer_core, "session-1", "watch-1")).await;
-        let mut b = [0; 16];
-        let _ = stream.read(&mut b).await;
+        let _ = crate::api::test_support::next_frame(&mut stream).await;
     });
     let key = core.session_key("session-1").await.unwrap();
     let mut messages = 0;
@@ -721,8 +688,7 @@ async fn gap_recovery_delivers_unseen_committed_messages_and_not_the_baseline() 
             ),
         )
         .await;
-        let mut b = [0; 16];
-        let _ = stream.read(&mut b).await;
+        let _ = crate::api::test_support::next_frame(&mut stream).await;
     });
     let key = core.session_key("session-1").await.unwrap();
     let mut delivered = Vec::new();
@@ -777,8 +743,8 @@ async fn reconnect_does_not_replay_committed_history() {
         let baseline = host_state.lock().unwrap().query_attempts;
         let _ = reset_rx.await;
         publish_control(&mut stream, reset_event(&peer_core, "session-1", "watch-1")).await;
-        let mut b = [0; 16];
-        let _ = stream.read(&mut b).await;
+        // Let the reset state reach the watch before new live output starts.
+        tokio::time::sleep(Duration::from_millis(300)).await;
         // Only after the watch re-attached may new live output be delivered.
         // The shared Host connection stays subscribed, so publishing after the
         // reattach window is enough; a few retries cover the backoff.
@@ -788,9 +754,9 @@ async fn reconnect_does_not_replay_committed_history() {
         // the one the new watch sees.
         for _ in 0..80 {
             publish(&mut stream, event(&peer_core, "session-1", "watch-1")).await;
-            tokio::time::sleep(Duration::from_millis(100)).await;
+            tokio::time::sleep(Duration::from_millis(500)).await;
         }
-        let _ = stream.read(&mut b).await;
+        let _ = crate::api::test_support::next_frame(&mut stream).await;
     });
     let key = core.session_key("session-1").await.unwrap();
     let mut messages = 0;
@@ -1104,8 +1070,7 @@ async fn a_tail_deadline_after_visible_output_is_success_not_timeout() {
     let peer = tokio::spawn(async move {
         let mut stream = subscribe(&listener).await;
         publish(&mut stream, event(&peer_core, "session-1", "watch-1")).await;
-        let mut b = [0; 16];
-        let _ = stream.read(&mut b).await;
+        let _ = crate::api::test_support::next_frame(&mut stream).await;
     });
     let key = core.session_key("session-1").await.unwrap();
     let mut previews = 0;
@@ -1170,8 +1135,7 @@ async fn a_live_burst_during_attach_does_not_drop_preview_frames() {
             )
             .await;
         }
-        let mut b = [0; 16];
-        let _ = stream.read(&mut b).await;
+        let _ = crate::api::test_support::next_frame(&mut stream).await;
     });
     let key = core.session_key("session-1").await.unwrap();
     let mut previews = 0;
@@ -1230,8 +1194,7 @@ async fn gap_recovery_with_a_lost_local_cursor_delivers_the_missed_messages() {
             ),
         )
         .await;
-        let mut b = [0; 16];
-        let _ = stream.read(&mut b).await;
+        let _ = crate::api::test_support::next_frame(&mut stream).await;
     });
     let key = core.session_key("session-1").await.unwrap();
     let mut delivered = Vec::new();
@@ -1287,8 +1250,7 @@ async fn reconnect_delivers_one_committed_id_once_across_attach_and_buffered_bat
             host.history_cut = "bookmark:turn-2".into();
         }
         publish_control(&mut first, reset_event(&peer_core, "session-1", "watch-1")).await;
-        let mut b = [0; 16];
-        let _ = first.read(&mut b).await;
+        let _ = crate::api::test_support::next_frame(&mut first).await;
         // The reconnected connection also buffers the live history batch for
         // the same committed message. The attach sync and the live batch must
         // resolve to one delivery for that message id.
@@ -1306,7 +1268,7 @@ async fn reconnect_delivers_one_committed_id_once_across_attach_and_buffered_bat
             ),
         )
         .await;
-        let _ = second.read(&mut b).await;
+        let _ = crate::api::test_support::next_frame(&mut second).await;
     });
     let key = core.session_key("session-1").await.unwrap();
     let mut delivered = Vec::new();
@@ -1345,10 +1307,9 @@ async fn a_user_and_assistant_pair_are_two_distinct_ids_each_delivered_once() {
             host.history_cut = "bookmark:turn-2".into();
         }
         publish_control(&mut first, reset_event(&peer_core, "session-1", "watch-1")).await;
-        let mut b = [0; 16];
-        let _ = first.read(&mut b).await;
+        let _ = crate::api::test_support::next_frame(&mut first).await;
         let mut second = subscribe(&listener).await;
-        let _ = second.read(&mut b).await;
+        let _ = crate::api::test_support::next_frame(&mut second).await;
     });
     let key = core.session_key("session-1").await.unwrap();
     let mut delivered = Vec::new();
@@ -1413,8 +1374,7 @@ async fn a_transient_channel_path_failure_reconnects_the_watch_and_keeps_output(
             live_frame_event(&peer_core, "session-1", "watch-1", 2, "x"),
         )
         .await;
-        let mut b = [0; 16];
-        let _ = stream.read(&mut b).await;
+        let _ = crate::api::test_support::next_frame(&mut stream).await;
     });
     let key = core.session_key("session-1").await.unwrap();
     let mut previews = 0;

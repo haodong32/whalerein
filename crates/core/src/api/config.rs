@@ -35,7 +35,7 @@ pub struct PersistedConfig {
     #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
     pub host_grant_ids: std::collections::BTreeMap<String, String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub mqtt_url: Option<String>,
+    pub ws_url: Option<String>,
     pub host_id: String,
     pub device_id: String,
     pub protocol_version: u32,
@@ -44,7 +44,7 @@ pub struct PersistedConfig {
 impl PersistedConfig {
     pub fn new(
         access_url: String,
-        mqtt_url: Option<String>,
+        ws_url: Option<String>,
         host_id: String,
         device_id: String,
     ) -> Self {
@@ -55,7 +55,7 @@ impl PersistedConfig {
             host_fingerprints: std::collections::BTreeMap::new(),
             host_grant_id: None,
             host_grant_ids: std::collections::BTreeMap::new(),
-            mqtt_url,
+            ws_url,
             host_id,
             device_id,
             protocol_version: whalerein_proto::PROTOCOL_VERSION,
@@ -142,9 +142,17 @@ impl PersistedConfig {
         {
             return Err(CoreError::Config("invalid Access URL".into()));
         }
-        if let Some(mqtt) = &self.mqtt_url {
-            crate::access::MqttSettings::parse(mqtt)
-                .map_err(|_| CoreError::Config("invalid MQTT URL".into()))?;
+        if let Some(ws) = &self.ws_url {
+            let settings = crate::access::WsSettings::parse(ws)
+                .map_err(|_| CoreError::Config("invalid WebSocket URL".into()))?;
+            // A persisted endpoint is a WebSocket endpoint, never an HTTP
+            // URL; a local `ws` endpoint stays valid for development.
+            if ws.starts_with("http://") || ws.starts_with("https://") {
+                return Err(CoreError::Config("invalid WebSocket URL".into()));
+            }
+            if !matches!(settings.endpoint.scheme(), "ws" | "wss") {
+                return Err(CoreError::Config("invalid WebSocket URL".into()));
+            }
         }
         if self.protocol_version != whalerein_proto::PROTOCOL_VERSION {
             return Err(CoreError::ProtocolIncompatible);
@@ -276,7 +284,7 @@ pub fn ca_pem_from_env() -> Option<Vec<u8>> {
 }
 
 #[cfg(test)]
-pub fn mqtt_url_from_env() -> Option<String> {
+pub fn ws_url_from_env() -> Option<String> {
     std::env::var("WHALEREIN_MQTT_URL")
         .ok()
         .filter(|value| !value.is_empty())
@@ -331,9 +339,9 @@ mod tests {
         value.schema = "other".into();
         assert!(value.validate().is_err());
         value.schema = CONFIG_SCHEMA.into();
-        value.mqtt_url = Some("http://x".into());
+        value.ws_url = Some("http://x".into());
         assert!(value.validate().is_err());
-        value.mqtt_url = Some("mqtts://x".into());
+        value.ws_url = Some("wss://x".into());
         value.protocol_version = 99;
         assert!(matches!(
             value.validate(),

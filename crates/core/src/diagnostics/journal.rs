@@ -113,10 +113,10 @@ pub enum DiagnosticKind {
         polls: u32,
         elapsed_ms: u64,
     },
-    #[serde(rename = "mqtt_subscribed")]
-    MqttSubscribed,
-    #[serde(rename = "mqtt_disconnected")]
-    MqttDisconnected {
+    #[serde(rename = "ws_subscribed")]
+    WsSubscribed,
+    #[serde(rename = "ws_disconnected")]
+    WsDisconnected {
         reason: &'static str,
         reason_code: i32,
         bytes: u64,
@@ -154,7 +154,7 @@ impl DiagnosticKind {
             Self::HttpTransportFailed { .. }
             | Self::AccessRequestPollFailed { .. }
             | Self::AccessRequestUnconfirmed { .. }
-            | Self::MqttDisconnected { .. }
+            | Self::WsDisconnected { .. }
             | Self::DiagnosticSaveFailed => DiagnosticLevel::Warn,
             Self::HttpCompleted { .. }
             | Self::AccessRequestSubmitting { .. }
@@ -169,7 +169,7 @@ impl DiagnosticKind {
             | Self::AccessRequestAccepted { .. }
             | Self::AccessRequestPollRecovered { .. }
             | Self::AccessRequestObserved { .. }
-            | Self::MqttSubscribed
+            | Self::WsSubscribed
             | Self::SecureChannelEstablished => DiagnosticLevel::Info,
         }
     }

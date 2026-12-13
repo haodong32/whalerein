@@ -36,7 +36,7 @@ impl Core {
         let origin = access.base_url().as_str();
         if latest == *expected {
             latest.access_url = origin.into();
-            latest.mqtt_url = None;
+            latest.ws_url = None;
             self.config_store().save(&latest)?;
         } else if latest.device_id != expected.device_id || latest.access_url != origin {
             return Err(CoreError::Conflict(
@@ -370,7 +370,7 @@ impl Core {
         let finish = session.write_finish()?;
         let mut persisted = PersistedConfig::new(
             parsed.access_url.to_string(),
-            self.mqtt_override().or(parsed.mqtt_url.clone()),
+            self.ws_override().or(parsed.ws_url.clone()),
             parsed.host_id.clone(),
             device_id.clone(),
         );
@@ -596,9 +596,9 @@ impl Core {
     }
 
     /// Open the connection without waiting for it, for a background monitor.
-    /// Test-only: exercise the production MQTT query lane.
+    /// Test-only: exercise the production WebSocket query lane.
     #[cfg(test)]
-    pub(crate) fn use_mqtt_queries(&self) {
+    pub(crate) fn use_ws_queries(&self) {
         self.legacy_http_queries
             .store(false, std::sync::atomic::Ordering::Relaxed);
     }
@@ -642,7 +642,7 @@ impl Core {
         Ok(crate::connection::ConnectionInput {
             host_id: host_id.to_owned(),
             device_id: config.device_id.clone(),
-            settings: self.mqtt_settings(&config)?,
+            settings: self.ws_settings(&config)?,
             token,
             cloud_session: regional.map(|mut session| std::mem::take(&mut session.id)),
             runtime: self.runtime.clone(),

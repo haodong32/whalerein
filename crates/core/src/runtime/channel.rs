@@ -52,7 +52,7 @@ pub async fn ensure_channel(
 /// Establish the channel over the shared Host connection owner.
 ///
 /// The caller must already have waited for the authorized subscription, so the
-/// Noise messages travel on the same MQTT query/reply lane as session work.
+/// Noise messages travel on the same WebSocket query/reply lane as session work.
 /// The resulting channel is bound to the broker connection generation that
 /// carried the negotiation; a replacement during negotiation never installs
 /// the old channel.
@@ -594,7 +594,7 @@ async fn send_handshake(
 
 /// Test-only handshake over the HTTP request/poll fixture. Production
 /// post-pairing Noise establishment always uses `send_handshake` on the shared
-/// MQTT query lane.
+/// WebSocket query lane.
 #[cfg(test)]
 async fn send_handshake_http(access: &AccessClient, request: HostRequest) -> CoreResult<Vec<u8>> {
     let receipt = access.submit_request(&request.host_id, &request).await?;

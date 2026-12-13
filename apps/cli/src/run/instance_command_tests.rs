@@ -60,7 +60,7 @@ async fn host_connect_waits_for_broker_and_timeout_keeps_the_pairing() {
     .unwrap();
     assert_eq!(timeout.to_json()["error"]["code"], "timeout");
     assert_eq!(timeout.to_json()["data"]["paired"], true);
-    assert_eq!(timeout.to_json()["data"]["mqtt_ready"], false);
+    assert_eq!(timeout.to_json()["data"]["ws_ready"], false);
     assert!(timeout
         .render()
         .contains("Retry `whalerein host connect host-1`"));
@@ -70,7 +70,7 @@ async fn host_connect_waits_for_broker_and_timeout_keeps_the_pairing() {
     access.broker.set_admitting(true);
     let retried = execute(&config, secrets, &["host", "connect", &host]).await;
     assert_eq!(retried.exit, 0, "{retried:?}");
-    assert_eq!(retried.to_json()["data"]["mqtt_ready"], true);
+    assert_eq!(retried.to_json()["data"]["ws_ready"], true);
     assert!(retried.render().contains("Run `whalerein agent list`"));
 }
 

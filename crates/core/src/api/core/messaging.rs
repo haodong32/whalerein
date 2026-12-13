@@ -242,7 +242,7 @@ impl Core {
             // inside the authenticated Noise hello; the Host checks it against
             // its own active snapshot. A legacy profile sends nothing.
             let grant_id = config.host_grant_id_for(host_id).map(str::to_owned);
-            // Ordering: the authorized MQTT subscription and receive-budget
+            // Ordering: the authorized WebSocket subscription and receive-budget
             // readiness come first; pinned Noise then travels on the same
             // connection's query/reply lane.
             let (connection, ()) = self

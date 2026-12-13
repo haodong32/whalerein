@@ -2617,12 +2617,12 @@ fn error_response(status: u16, code: ErrorCode, message: &str) -> MockResponse {
     )
 }
 
-/// An in-process MQTT 5 broker for the fake Access/Host pair.
+/// An in-process WebSocket broker for the fake Access/Host pair.
 ///
 /// The HTTP fixture cannot serve the epoch-6 query lane. This broker accepts
 /// the device connection, acknowledges its subscriptions, routes each `query`
 /// PUBLISH to the same `FakeHost` used by the HTTP fixture, and publishes the
-/// correlated `HostResult` on the device reply topic with MQTT 5 Correlation
+/// correlated `HostResult` on the device reply topic with WebSocket Correlation
 /// Data, Response Topic and Message Expiry semantics. Tests can also publish
 /// control events, previews and notices into the subscribed device session.
 pub struct FakeBroker {
@@ -2646,13 +2646,16 @@ struct BrokerState {
 struct BrokerConn {
     filters: Vec<String>,
     outgoing: tokio::sync::mpsc::UnboundedSender<Vec<u8>>,
-    target: String,
 }
 
 impl FakeBroker {
     pub async fn start(host: Arc<Mutex<FakeHost>>) -> Self {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let url = format!("mqtt://{}", listener.local_addr().unwrap());
+        let url = format!(
+            "ws://{}{}",
+            listener.local_addr().unwrap(),
+            crate::access::ws::WS_PATH
+        );
         let shared = Arc::new(BrokerShared {
             host,
             admitting: tokio::sync::watch::channel(true).0,
@@ -2686,7 +2689,7 @@ impl FakeBroker {
         self.shared.admitting.send_replace(admitting);
     }
 
-    /// Wait until one device session has acknowledged its reply subscription.
+    /// Wait until one device session has subscribed to its reply channel.
     pub async fn wait_ready(&self) {
         loop {
             let ready = self
@@ -2704,165 +2707,137 @@ impl FakeBroker {
         }
     }
 
-    fn publish_to_subscribers(&self, topic: &str, qos: u8, payload: Vec<u8>) {
+    fn publish_to_subscribers(&self, channel: &str, reliable: bool, payload: Vec<u8>) {
         let mut senders = Vec::new();
-        let mut pkids = Vec::new();
+        let mut ids = Vec::new();
         {
             let mut state = self.shared.state.lock().unwrap();
             let matching: Vec<_> = state
                 .connections
                 .values()
-                .filter(|conn| conn.filters.iter().any(|filter| filter == topic))
+                .filter(|conn| conn.filters.iter().any(|filter| filter == channel))
                 .map(|conn| conn.outgoing.clone())
                 .collect();
             for outgoing in matching {
                 state.next_pkid = state.next_pkid.wrapping_add(1).max(1);
                 senders.push(outgoing);
-                pkids.push(state.next_pkid);
+                ids.push(state.next_pkid);
             }
         }
-        for (tx, pkid) in senders.into_iter().zip(pkids) {
-            let _ = tx.send(broker_publish(topic, qos, payload.clone(), pkid, None));
+        for (tx, id) in senders.into_iter().zip(ids) {
+            let frame = ws_frame(
+                crate::access::ws::FrameType::Deliver,
+                if reliable {
+                    crate::access::ws::FLAG_RELIABLE
+                } else {
+                    crate::access::ws::FLAG_BEST_EFFORT
+                },
+                channel,
+                Vec::new(),
+                payload.clone(),
+                if reliable { u64::from(id) } else { 0 },
+            );
+            let _ = tx.send(frame);
         }
     }
 
-    /// Publish one control-class event envelope to the device event topic.
+    /// Publish one control-class event envelope to the device event channel.
     pub fn publish_event(&self, envelope: &whalerein_proto::EventEnvelope) {
-        let topic = crate::access::device_event_topic(&envelope.host_id, &envelope.device_id);
-        self.publish_to_subscribers(&topic, 1, envelope.encode_to_vec());
+        let channel = crate::access::device_event_channel(&envelope.host_id, &envelope.device_id);
+        self.publish_to_subscribers(&channel, true, envelope.encode_to_vec());
     }
 
-    /// Publish one live-class preview envelope to the device live topic.
+    /// Publish one live-class preview envelope to the device live channel.
     pub fn publish_live(&self, envelope: &whalerein_proto::EventEnvelope) {
-        let topic = crate::access::device_live_topic(&envelope.host_id, &envelope.device_id);
-        self.publish_to_subscribers(&topic, 0, envelope.encode_to_vec());
+        let channel = crate::access::device_live_channel(&envelope.host_id, &envelope.device_id);
+        self.publish_to_subscribers(&channel, false, envelope.encode_to_vec());
     }
 
-    /// Publish one packet-sized result notice to the device notice topic.
+    /// Publish one packet-sized result notice to the device notice channel.
     pub fn publish_notice(&self, notice: &whalerein_proto::RequestStateNotice) {
-        let topic = crate::access::device_notice_topic(&notice.host_id, &notice.device_id);
-        self.publish_to_subscribers(&topic, 1, notice.encode_to_vec());
+        let channel = crate::access::device_notice_channel(&notice.host_id, &notice.device_id);
+        self.publish_to_subscribers(&channel, true, notice.encode_to_vec());
     }
 }
 
-fn broker_publish(
-    topic: &str,
-    qos: u8,
-    payload: Vec<u8>,
-    pkid: u16,
-    properties: Option<rumqttc::v5::mqttbytes::v5::PublishProperties>,
+/// Encode one test frame with the production codec.
+fn ws_frame(
+    kind: crate::access::ws::FrameType,
+    flags: u16,
+    channel: &str,
+    correlation: Vec<u8>,
+    body: Vec<u8>,
+    message_id: u64,
 ) -> Vec<u8> {
-    use rumqttc::v5::mqttbytes::v5::{Packet, Publish};
-    use rumqttc::v5::mqttbytes::QoS;
-    let qos = match qos {
-        1 => QoS::AtLeastOnce,
-        _ => QoS::AtMostOnce,
-    };
-    let mut publish = Publish::new(topic, qos, payload, properties);
-    if qos == QoS::AtLeastOnce {
-        publish.pkid = pkid;
+    crate::access::ws::Frame {
+        kind: Some(kind),
+        flags,
+        message_id,
+        channel: channel.to_owned(),
+        correlation,
+        body,
+        ..Default::default()
     }
-    let mut bytes = bytes::BytesMut::new();
-    Packet::Publish(publish).write(&mut bytes, None).unwrap();
-    bytes.to_vec()
+    .encode()
+    .expect("fixture frame")
 }
 
 async fn serve_broker_connection(shared: Arc<BrokerShared>, stream: tokio::net::TcpStream) {
-    use rumqttc::v5::mqttbytes::v5::Packet;
-    use tokio::io::AsyncWriteExt;
-
-    let (mut reader, mut writer) = stream.into_split();
+    use futures_util::SinkExt;
+    use futures_util::StreamExt;
+    use tokio_tungstenite::tungstenite::Message as WsMessage;
+    let socket = accept_ws_socket(stream).await;
+    let (mut sink, mut incoming) = socket.split();
     let (outgoing, mut outgoing_rx) = tokio::sync::mpsc::unbounded_channel::<Vec<u8>>();
-    tokio::spawn(async move {
+    let writer = tokio::spawn(async move {
         while let Some(bytes) = outgoing_rx.recv().await {
-            if writer.write_all(&bytes).await.is_err() {
+            if sink.send(WsMessage::Binary(bytes.into())).await.is_err() {
                 return;
             }
         }
     });
 
-    let mut conn_id: Option<u64> = None;
-    let mut buffer = bytes::BytesMut::new();
-    loop {
-        let packet = loop {
-            if let Ok(packet) = Packet::read(&mut buffer, None) {
-                break packet;
+    let mut admitting = shared.admitting.subscribe();
+    if admitting.wait_for(|ready| *ready).await.is_err() {
+        writer.abort();
+        return;
+    }
+    let id = {
+        let mut state = shared.state.lock().unwrap();
+        let id = state.next_conn;
+        state.next_conn = state.next_conn.saturating_add(1);
+        state.connections.insert(
+            id,
+            BrokerConn {
+                filters: Vec::new(),
+                outgoing: outgoing.clone(),
+            },
+        );
+        id
+    };
+    while let Some(message) = incoming.next().await {
+        let Ok(WsMessage::Binary(bytes)) = message else {
+            if matches!(message, Ok(WsMessage::Close(_)) | Err(_)) {
+                break;
             }
-            if reader.read_buf(&mut buffer).await.unwrap_or(0) == 0 {
-                return;
-            }
+            continue;
         };
-        match packet {
-            Packet::Connect(..) => {
-                let mut admitting = shared.admitting.subscribe();
-                if admitting.wait_for(|ready| *ready).await.is_err() {
-                    return;
+        let Ok(frame) = crate::access::ws::Frame::decode(&bytes) else {
+            break;
+        };
+        match frame.kind {
+            Some(crate::access::ws::FrameType::Subscribe) => {
+                let mut state = shared.state.lock().unwrap();
+                if let Some(conn) = state.connections.get_mut(&id) {
+                    conn.filters.push(frame.channel.clone());
                 }
-                let id = {
-                    let mut state = shared.state.lock().unwrap();
-                    let id = state.next_conn;
-                    state.next_conn = state.next_conn.saturating_add(1);
-                    state.connections.insert(
-                        id,
-                        BrokerConn {
-                            filters: Vec::new(),
-                            outgoing: outgoing.clone(),
-                            target: format!("0123456789abcdef:{id}"),
-                        },
-                    );
-                    id
-                };
-                conn_id = Some(id);
-                let _ = outgoing.send(vec![0x20, 3, 0, 0, 0]);
-            }
-            Packet::Subscribe(subscription) => {
-                let mut codes = Vec::new();
-                if let Some(id) = conn_id {
-                    let mut state = shared.state.lock().unwrap();
-                    if let Some(conn) = state.connections.get_mut(&id) {
-                        for filter in &subscription.filters {
-                            conn.filters.push(filter.path.clone());
-                            // Every granted subscription is QoS 1-capable in
-                            // the fake; the client still receives QoS 0 live
-                            // payloads because the broker publishes them at 0.
-                            codes.push(0u8);
-                        }
-                    }
-                }
-                let [high, low] = subscription.pkid.to_be_bytes();
-                // MQTT 5 SUBACK adds a zero-length property block between the
-                // packet identity and the reason codes.
-                let mut ack = vec![0x90, (3 + codes.len()) as u8, high, low, 0];
-                ack.extend(codes);
-                let _ = outgoing.send(ack);
                 shared.ready.notify_waiters();
             }
-            Packet::Publish(publish) => {
-                if publish.qos == rumqttc::v5::mqttbytes::QoS::AtLeastOnce {
-                    let [high, low] = publish.pkid.to_be_bytes();
-                    // MQTT 5 PUBACK: packet identity, success reason code and a
-                    // zero-length property block.
-                    let _ = outgoing.send(vec![0x40, 4, high, low, 0, 0]);
-                }
-                let topic = String::from_utf8_lossy(&publish.topic).into_owned();
-                if topic.ends_with("/ready") {
+            Some(crate::access::ws::FrameType::Publish) => {
+                if !frame.channel.ends_with("/query") {
                     continue;
                 }
-                if !topic.ends_with("/query") {
-                    continue;
-                }
-                let Ok(request) = HostRequest::decode(publish.payload.clone()) else {
-                    continue;
-                };
-                let Some(target) = conn_id.and_then(|id| {
-                    shared
-                        .state
-                        .lock()
-                        .unwrap()
-                        .connections
-                        .get(&id)
-                        .map(|conn| conn.target.clone())
-                }) else {
+                let Ok(request) = HostRequest::decode(frame.body.as_slice()) else {
                     continue;
                 };
                 let (result, delay_ms, history_gate) = {
@@ -2873,44 +2848,27 @@ async fn serve_broker_connection(shared: Arc<BrokerShared>, stream: tokio::net::
                 if delay_ms > 0 {
                     tokio::time::sleep(std::time::Duration::from_millis(delay_ms)).await;
                 }
-                let properties = publish.properties.clone();
-                let reply_topic = properties
-                    .as_ref()
-                    .and_then(|properties| properties.response_topic.clone())
-                    .unwrap_or_else(|| {
-                        crate::access::device_reply_topic(&request.host_id, &request.device_id)
-                    });
-                let expiry = properties
-                    .as_ref()
-                    .and_then(|properties| properties.message_expiry_interval);
-                let reply_properties = rumqttc::v5::mqttbytes::v5::PublishProperties {
-                    response_topic: None,
-                    correlation_data: Some(bytes::Bytes::from(
-                        request.request_id.clone().into_bytes(),
-                    )),
-                    message_expiry_interval: expiry,
-                    user_properties: vec![(
-                        crate::access::TARGET_PROPERTY.to_owned(),
-                        target.clone(),
-                    )],
-                    ..Default::default()
-                };
+                let reply_channel =
+                    crate::access::device_reply_channel(&request.host_id, &request.device_id);
+                let deadline = frame.deadline_unix_ms;
                 let reply_state = shared.clone();
                 let reply_sender = outgoing.clone();
                 let send_reply = move || {
-                    let pkid = {
+                    let message_id = {
                         let mut state = reply_state.state.lock().unwrap();
                         state.next_pkid = state.next_pkid.wrapping_add(1).max(1);
                         state.next_pkid
                     };
-                    let bytes = broker_publish(
-                        &reply_topic,
-                        1,
+                    let bytes = ws_frame(
+                        crate::access::ws::FrameType::Deliver,
+                        crate::access::ws::FLAG_RELIABLE,
+                        &reply_channel,
+                        request.request_id.as_bytes().to_vec(),
                         result.encode_to_vec(),
-                        pkid,
-                        Some(reply_properties),
+                        u64::from(message_id),
                     );
                     let _ = reply_sender.send(bytes);
+                    let _ = deadline;
                 };
                 if let Some(gate) = history_gate {
                     tokio::spawn(async move {
@@ -2922,16 +2880,212 @@ async fn serve_broker_connection(shared: Arc<BrokerShared>, stream: tokio::net::
                     send_reply();
                 }
             }
-            Packet::PingReq(_) => {
-                let _ = outgoing.send(vec![0xD0, 0]);
+            Some(crate::access::ws::FrameType::Ping) => {
+                let pong = crate::access::ws::Frame {
+                    kind: Some(crate::access::ws::FrameType::Pong),
+                    ..Default::default()
+                }
+                .encode()
+                .expect("fixture pong");
+                let _ = outgoing.send(pong);
             }
-            Packet::Disconnect(_) => break,
+            Some(crate::access::ws::FrameType::Close) => break,
             _ => {}
         }
     }
-    if let Some(id) = conn_id {
-        shared.state.lock().unwrap().connections.remove(&id);
+    shared.state.lock().unwrap().connections.remove(&id);
+    writer.abort();
+}
+
+/// A server-side WebSocket peer that answers the device query lane.
+///
+/// The peer decodes every inbound frame. A query publication is answered with
+/// a rejected result so a caller observes a definite, bounded outcome instead
+/// of waiting for a reply the fixture never sends. Every other frame is
+/// forwarded to the test.
+pub struct TestWsPeer {
+    out: tokio::sync::mpsc::UnboundedSender<tokio_tungstenite::tungstenite::Message>,
+    frames: tokio::sync::mpsc::UnboundedReceiver<crate::access::ws::Frame>,
+    _reader: tokio::task::JoinHandle<()>,
+}
+
+impl Drop for TestWsPeer {
+    fn drop(&mut self) {
+        // Closing the peer closes the socket: the outbound sender is dropped
+        // with the struct, and the reader must stop holding the read half.
+        self._reader.abort();
     }
+}
+
+/// Accept the WebSocket handshake and start the query responder.
+pub async fn accept_ws_peer(stream: tokio::net::TcpStream) -> TestWsPeer {
+    use futures_util::{SinkExt, StreamExt};
+    use tokio_tungstenite::tungstenite::Message as WsMessage;
+
+    let socket = accept_ws_socket(stream).await;
+    let (mut sink, mut stream) = socket.split();
+    let (out, mut out_rx) = tokio::sync::mpsc::unbounded_channel::<WsMessage>();
+    let (frames_tx, frames) = tokio::sync::mpsc::unbounded_channel();
+    let outbound = out.clone();
+    tokio::spawn(async move {
+        while let Some(message) = out_rx.recv().await {
+            if sink.send(message).await.is_err() {
+                return;
+            }
+        }
+    });
+    let reader = tokio::spawn(async move {
+        while let Some(message) = stream.next().await {
+            match message {
+                Ok(WsMessage::Binary(bytes)) => {
+                    let Ok(frame) = crate::access::ws::Frame::decode(&bytes) else {
+                        break;
+                    };
+                    if matches!(frame.kind, Some(crate::access::ws::FrameType::Publish))
+                        && frame.channel.ends_with("/query")
+                    {
+                        let reply_channel =
+                            frame.channel.trim_end_matches("/query").to_owned() + "/reply";
+                        let result = whalerein_proto::HostResult {
+                            request_id: String::from_utf8_lossy(&frame.correlation).into_owned(),
+                            status: whalerein_proto::OnlineStatus::Rejected as i32,
+                            error_code: whalerein_proto::ErrorCode::Unavailable as i32,
+                            relay_version: crate::access::transport::RELAY_EPOCH_V6,
+                            ..Default::default()
+                        };
+                        let reply = crate::access::ws::Frame {
+                            kind: Some(crate::access::ws::FrameType::Deliver),
+                            flags: crate::access::ws::FLAG_RELIABLE,
+                            message_id: 1,
+                            channel: reply_channel,
+                            correlation: frame.correlation.clone(),
+                            body: result.encode_to_vec(),
+                            ..Default::default()
+                        };
+                        let Ok(bytes) = reply.encode() else { break };
+                        if outbound.send(WsMessage::Binary(bytes.into())).is_err() {
+                            break;
+                        }
+                    } else if frames_tx.send(frame).is_err() {
+                        break;
+                    }
+                }
+                Ok(WsMessage::Ping(payload)) => {
+                    if outbound.send(WsMessage::Pong(payload)).is_err() {
+                        break;
+                    }
+                }
+                Ok(WsMessage::Close(_)) | Err(_) => break,
+                Ok(_) => {}
+            }
+        }
+    });
+    TestWsPeer {
+        out,
+        frames,
+        _reader: reader,
+    }
+}
+
+async fn accept_ws_socket(
+    stream: tokio::net::TcpStream,
+) -> tokio_tungstenite::WebSocketStream<tokio::net::TcpStream> {
+    use tokio_tungstenite::tungstenite::handshake::server::{ErrorResponse, Request, Response};
+    #[allow(clippy::result_large_err)]
+    let callback = |_request: &Request, mut response: Response| {
+        response.headers_mut().insert(
+            "sec-websocket-protocol",
+            tokio_tungstenite::tungstenite::http::HeaderValue::from_static(
+                crate::access::ws::WS_SUBPROTOCOL,
+            ),
+        );
+        Ok::<Response, ErrorResponse>(response)
+    };
+    tokio_tungstenite::accept_hdr_async(stream, callback)
+        .await
+        .expect("websocket handshake")
+}
+
+/// Read one forwarded frame.
+pub async fn next_frame(peer: &mut TestWsPeer) -> crate::access::ws::Frame {
+    peer.frames.recv().await.expect("websocket peer closed")
+}
+
+/// Read one forwarded frame, or `None` once the client closed.
+pub async fn next_frame_or_closed(peer: &mut TestWsPeer) -> Option<crate::access::ws::Frame> {
+    peer.frames.recv().await
+}
+
+/// Complete the device handshake: receive the ready advertisement and the
+/// four subscriptions, then answer the subscription-confirming ping.
+pub async fn complete_device_handshake(peer: &mut TestWsPeer) -> Vec<(String, u16)> {
+    use tokio_tungstenite::tungstenite::Message as WsMessage;
+    let mut subscriptions = Vec::new();
+    loop {
+        let frame = next_frame(peer).await;
+        match frame.kind {
+            Some(crate::access::ws::FrameType::Publish) if frame.channel.ends_with("/ready") => {}
+            Some(crate::access::ws::FrameType::Subscribe) => {
+                subscriptions.push((frame.channel, frame.flags));
+            }
+            Some(crate::access::ws::FrameType::Ping) => {
+                let pong = crate::access::ws::Frame {
+                    kind: Some(crate::access::ws::FrameType::Pong),
+                    ..Default::default()
+                }
+                .encode()
+                .expect("pong frame");
+                peer.out
+                    .send(WsMessage::Binary(pong.into()))
+                    .expect("pong send");
+                if subscriptions.len() == 4 {
+                    return subscriptions;
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+/// Send one delivery for a channel.
+pub async fn deliver(
+    peer: &mut TestWsPeer,
+    channel: &str,
+    correlation: Vec<u8>,
+    body: Vec<u8>,
+    reliable: bool,
+    message_id: u64,
+) {
+    use tokio_tungstenite::tungstenite::Message as WsMessage;
+    let frame = crate::access::ws::Frame {
+        kind: Some(crate::access::ws::FrameType::Deliver),
+        flags: if reliable {
+            crate::access::ws::FLAG_RELIABLE
+        } else {
+            crate::access::ws::FLAG_BEST_EFFORT
+        },
+        message_id,
+        channel: channel.to_owned(),
+        correlation,
+        body,
+        ..Default::default()
+    };
+    peer.out
+        .send(WsMessage::Binary(frame.encode().expect("frame").into()))
+        .expect("deliver");
+}
+
+/// Close the peer with a library close code.
+pub async fn close_peer(peer: &mut TestWsPeer, code: u16) {
+    use tokio_tungstenite::tungstenite::protocol::frame::coding::CloseCode;
+    use tokio_tungstenite::tungstenite::protocol::CloseFrame;
+    use tokio_tungstenite::tungstenite::Message as WsMessage;
+    peer.out
+        .send(WsMessage::Close(Some(CloseFrame {
+            code: CloseCode::Library(code),
+            reason: "fixture".into(),
+        })))
+        .expect("close");
 }
 
 /// Answer one query-lane request through the same dispatch surface the HTTP
@@ -3132,14 +3286,14 @@ impl FakeAccess {
     }
 
     /// The in-process MQTT broker URL backing this fixture.
-    pub fn mqtt_url(&self) -> String {
+    pub fn ws_url(&self) -> String {
         self.broker.url()
     }
 
     pub fn pairing_uri(&self) -> String {
         let host = self.host.lock().unwrap();
         format!(
-            "whalerein://pair?v=1&access={}&host={}&token={}&mqtt={}",
+            "whalerein://pair?v=1&access={}&host={}&token={}&ws={}",
             url::form_urlencoded::byte_serialize(self.url().as_str().as_bytes())
                 .collect::<String>(),
             host.host_id,

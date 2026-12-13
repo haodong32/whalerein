@@ -48,5 +48,5 @@ pub mod history;
 /// Low-level protocol drivers for repository tests; not a client interface.
 #[cfg(feature = "protocol-testing")]
 pub mod testing {
-    pub use crate::access::{DeviceMqttClient, MqttConnectionEvent, MqttSettings};
+    pub use crate::access::{DeviceWsClient, WsConnectionEvent, WsSettings};
 }

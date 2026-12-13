@@ -231,7 +231,7 @@ async fn account_device_flow_keeps_separate_credentials_and_retries_signout() {
                     "workspace": {"id": "ws"},
                     "hosts": [{"hostId":"host-a","displayName":"Computer","enrolled":true,"online":false,
                         "route":{"nodeId":"node-b","routeGeneration":9,"state":"open",
-                                 "directory":"fresh","httpsUrl":"https://b","mqttUrl":"mqtts://b"}}],
+                                 "directory":"fresh","httpsUrl":"https://b","wsUrl":"wss://b"}}],
                 }))
             }
             ("POST", "/api/v1/client/sessions/fixture-session/revoke") => {
