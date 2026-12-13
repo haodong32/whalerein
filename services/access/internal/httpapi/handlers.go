@@ -17,6 +17,7 @@ import (
 	"github.com/whalerein/whalerein/services/access/internal/auth"
 	"github.com/whalerein/whalerein/services/access/internal/diagnostics"
 	"github.com/whalerein/whalerein/services/access/internal/pairing"
+	"github.com/whalerein/whalerein/services/access/internal/requests"
 	"github.com/whalerein/whalerein/services/access/pkg/identity"
 	"github.com/whalerein/whalerein/services/access/pkg/routeproof"
 	"google.golang.org/protobuf/encoding/protojson"
@@ -255,6 +256,139 @@ func hostListBounds(r *http.Request) (int, int, error) {
 		offset = parsed
 	}
 	return limit, offset, nil
+}
+
+func (s *Server) handleSubmit(w http.ResponseWriter, r *http.Request, params map[string]string) {
+	identity, err := s.requireDevice(r)
+	if err != nil {
+		s.writeError(w, r, err)
+		return
+	}
+	hostID := params["host_id"]
+	if !validResourceID(hostID) {
+		s.writeError(w, r, auth.ErrBadRequest)
+		return
+	}
+	if err := s.deps.Auth.AuthorizeHost(r.Context(), identity, hostID); err != nil {
+		s.writeError(w, r, err)
+		return
+	}
+	if s.denyRelayQuota(w, r, identity.DeviceID, hostID) {
+		return
+	}
+	var request whalereinv1.HostRequest
+	if err := decodeBoundedProto(w, r, s.deps.MaxBodyBytes, &request); err != nil {
+		s.writeError(w, r, err)
+		return
+	}
+	// Client-generated identities become durable keys and later path
+	// parameters, so they obey the same bounded contract as route ids.
+	if !validResourceID(request.GetRequestId()) ||
+		(request.GetCommandId() != "" && !validResourceID(request.GetCommandId())) ||
+		!validWireIdentifier(request.GetChannelId(), maxChannelIdentifierBytes) ||
+		!validWireIdentifier(request.GetTraceId(), maxTraceIdentifierBytes) {
+		s.writeError(w, r, auth.ErrBadRequest)
+		return
+	}
+	if request.GetHostId() != "" && request.GetHostId() != hostID {
+		s.writeError(w, r, fmt.Errorf("%w: host_id differs from path", requests.ErrInvalidRequest))
+		return
+	}
+	if request.GetDeviceId() != "" && request.GetDeviceId() != identity.DeviceID {
+		s.writeError(w, r, requests.ErrForbidden)
+		return
+	}
+	request.HostId = hostID
+	request.DeviceId = identity.DeviceID
+	if request.GetTraceId() == "" {
+		// The HTTP correlation id is bounded more loosely than the wire
+		// trace_id; never copy a value that would violate the wire bound.
+		if meta := requestMetaFrom(r.Context()); meta != nil && len(meta.traceID) <= maxTraceIdentifierBytes {
+			request.TraceId = meta.traceID
+		}
+	}
+	receipt, err := s.deps.Requests.SubmitReceipt(r.Context(), requests.SubmitInput{
+		DeviceID:  identity.DeviceID,
+		SessionID: identity.SessionID,
+		HostID:    hostID,
+		Request:   &request,
+	})
+	if err != nil {
+		s.writeError(w, r, err)
+		return
+	}
+	s.writeProto(w, http.StatusOK, receipt)
+}
+
+func (s *Server) handleGetRequest(w http.ResponseWriter, r *http.Request, params map[string]string) {
+	identity, err := s.requireDevice(r)
+	if err != nil {
+		s.writeError(w, r, err)
+		return
+	}
+	requestID := params["request_id"]
+	if !validResourceID(requestID) {
+		s.writeError(w, r, auth.ErrBadRequest)
+		return
+	}
+	// Resolve the request's own Host before consulting the quota. A Device can
+	// hold grants in several workspaces, and an empty Host would resolve the
+	// newest grant instead of the workspace this request belongs to.
+	hostID, err := s.deps.Requests.HostForRequest(r.Context(), identity.DeviceID, requestID)
+	if err != nil {
+		s.writeError(w, r, err)
+		return
+	}
+	params["host_id"] = hostID
+	if s.denyRelayQuota(w, r, identity.DeviceID, hostID) {
+		return
+	}
+	// One durable decision authorizes ownership, the active grant revisions and
+	// the result bound. No second authorization call can race a revocation
+	// between the decision and the response write.
+	state, err := s.deps.Requests.ReleaseState(r.Context(), identity.DeviceID, identity.SessionID, requestID,
+		requests.ResultValueLimit(s.deps.MaxBodyBytes))
+	if err != nil {
+		s.writeError(w, r, err)
+		return
+	}
+	s.writeProto(w, http.StatusOK, state)
+}
+
+func (s *Server) handleHeartbeat(w http.ResponseWriter, r *http.Request, params map[string]string) {
+	identity, err := s.requireDevice(r)
+	if err != nil {
+		s.writeError(w, r, err)
+		return
+	}
+	requestID := params["request_id"]
+	if !validResourceID(requestID) {
+		s.writeError(w, r, auth.ErrBadRequest)
+		return
+	}
+	hostID, err := s.deps.Requests.HostForRequest(r.Context(), identity.DeviceID, requestID)
+	if err != nil {
+		s.writeError(w, r, err)
+		return
+	}
+	params["host_id"] = hostID
+	if s.denyRelayQuota(w, r, identity.DeviceID, hostID) {
+		return
+	}
+	if identity.SessionID != "" {
+		if err := s.deps.Auth.AuthorizeHost(r.Context(), identity, hostID); err != nil {
+			s.writeError(w, r, err)
+			return
+		}
+	}
+	// The store takes the row lock and renews only the exact live,
+	// non-terminal, unexpired request. A non-renewal is a typed 404/410/409,
+	// never a silent 204.
+	if err := s.deps.Requests.RenewLease(r.Context(), identity.DeviceID, identity.SessionID, requestID); err != nil {
+		s.writeError(w, r, err)
+		return
+	}
+	w.WriteHeader(http.StatusNoContent)
 }
 
 func (s *Server) handleDeleteDevice(w http.ResponseWriter, r *http.Request, params map[string]string) {

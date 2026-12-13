@@ -30,6 +30,7 @@ import (
 	"github.com/whalerein/whalerein/services/access/internal/httpapi"
 	"github.com/whalerein/whalerein/services/access/internal/pairing"
 	"github.com/whalerein/whalerein/services/access/internal/policy"
+	"github.com/whalerein/whalerein/services/access/internal/requests"
 	"github.com/whalerein/whalerein/services/access/internal/store"
 	"github.com/whalerein/whalerein/services/access/internal/store/storetest"
 	"github.com/whalerein/whalerein/services/access/pkg/identity"
@@ -138,6 +139,7 @@ func newHarness(t *testing.T) harness {
 	api, err := httpapi.New(httpapi.Dependencies{
 		Auth:          &acceptAdmin{},
 		Pairing:       stubPairing{},
+		Requests:      stubRequests{},
 		Readiness:     diagnostics.NewReadiness(),
 		Logger:        slog.New(slog.NewTextHandler(os.Stderr, &slog.HandlerOptions{Level: slog.LevelDebug})),
 		InternalToken: "internal",
@@ -584,6 +586,24 @@ func (stubPairing) CreateInvitation(context.Context, string) (*whalereinv1.Pairi
 }
 func (stubPairing) Claim(context.Context, *whalereinv1.PairingClaimRequest) (*whalereinv1.PairingClaimResponse, error) {
 	return nil, errors.New("unused")
+}
+
+type stubRequests struct{}
+
+func (stubRequests) SubmitReceipt(context.Context, requests.SubmitInput) (*whalereinv1.RequestReceipt, error) {
+	return nil, errors.New("unused")
+}
+
+func (stubRequests) HostForRequest(context.Context, string, string) (string, error) {
+	return "", errors.New("unused")
+}
+
+func (stubRequests) ReleaseState(context.Context, string, string, string, int64) (*whalereinv1.RequestState, error) {
+	return nil, errors.New("unused")
+}
+
+func (stubRequests) RenewLease(context.Context, string, string, string) error {
+	return errors.New("unused")
 }
 
 // TestHostProofStatusReadsTheEnrollmentWithoutACredential proves that the

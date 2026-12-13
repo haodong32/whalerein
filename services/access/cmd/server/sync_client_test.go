@@ -74,6 +74,7 @@ func TestRunServerWithStoreStartsTheSyncChannel(t *testing.T) {
 	cfg.PublicURL = "https://access.example.com"
 	cfg.Listen = "127.0.0.1:0"
 	cfg.InternalListen = "127.0.0.1:0"
+	cfg.Requests.ForwardInterval = config.Duration(time.Hour)
 	cfg.Cleanup.Interval = config.Duration(time.Hour)
 	cfg.Presence.CacheTTL = config.Duration(time.Second)
 

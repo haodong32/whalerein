@@ -11,6 +11,7 @@ import (
 	"github.com/whalerein/whalerein/services/access/internal/auth"
 	"github.com/whalerein/whalerein/services/access/internal/external"
 	"github.com/whalerein/whalerein/services/access/internal/pairing"
+	"github.com/whalerein/whalerein/services/access/internal/requests"
 	"google.golang.org/protobuf/encoding/protojson"
 )
 
@@ -128,6 +129,16 @@ func TestClassifyMapsTheRemainingExternalRefusals(t *testing.T) {
 			err:    pairing.ErrClaimBusy,
 			status: http.StatusConflict,
 			code:   whalereinv1.ErrorCode_conflict,
+		},
+		"result too large": {
+			err:    requests.ErrResultTooLarge,
+			status: http.StatusRequestEntityTooLarge,
+			code:   whalereinv1.ErrorCode_payload_too_large,
+		},
+		"request too large": {
+			err:    requests.ErrRequestTooLarge,
+			status: http.StatusRequestEntityTooLarge,
+			code:   whalereinv1.ErrorCode_payload_too_large,
 		},
 	} {
 		t.Run(name, func(t *testing.T) {

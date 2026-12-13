@@ -102,6 +102,15 @@ pairing:
 
 requests:
   max_ttl: 24h
+  forward_interval: 500ms
+  lease: 30s
+  retry_interval: 10s
+  max_attempts: 5
+  batch_size: 50
+  # Raw ciphertext retained per encrypted result. When omitted it derives from
+  # the transport profile envelope; the encoded HTTPS response is separately
+  # bounded by http.max_body_bytes.
+  # max_result_bytes: 16777216
 
 revocation:
   ack_timeout: 10s

@@ -17,7 +17,7 @@ import (
 	"github.com/whalerein/whalerein/services/access/internal/auth"
 	"github.com/whalerein/whalerein/services/access/internal/diagnostics"
 	"github.com/whalerein/whalerein/services/access/internal/pairing"
-	"github.com/whalerein/whalerein/services/access/internal/requestlookup"
+	"github.com/whalerein/whalerein/services/access/internal/requests"
 	"google.golang.org/protobuf/encoding/protojson"
 )
 
@@ -134,10 +134,65 @@ func (f *fakePairing) Claim(context.Context, *whalereinv1.PairingClaimRequest) (
 	return f.claim, f.claimErr
 }
 
+type fakeRequests struct {
+	state          *whalereinv1.RequestState
+	submitErr      error
+	getErr         error
+	releaseErr     error
+	touchErr       error
+	heartbeatErr   error
+	submitted      []requests.SubmitInput
+	gotDevice      string
+	gotRequest     string
+	releaseDevice  string
+	releaseSession string
+	releaseLimit   int64
+	touchDevice    string
+	touchRequest   string
+}
+
+func (f *fakeRequests) SubmitReceipt(_ context.Context, input requests.SubmitInput) (*whalereinv1.RequestReceipt, error) {
+	f.submitted = append(f.submitted, input)
+	return &whalereinv1.RequestReceipt{
+		RequestId:       f.state.GetRequestId(),
+		Status:          f.state.GetStatus(),
+		CommandId:       f.state.GetCommandId(),
+		ExpiresAtUnixMs: f.state.GetExpiresAtUnixMs(),
+	}, f.submitErr
+}
+
+func (f *fakeRequests) ReleaseState(_ context.Context, deviceID, sessionID, requestID string, deliveryLimitBytes int64) (*whalereinv1.RequestState, error) {
+	f.gotDevice = deviceID
+	f.gotRequest = requestID
+	f.releaseDevice = deviceID
+	f.releaseSession = sessionID
+	f.releaseLimit = deliveryLimitBytes
+	if f.releaseErr != nil {
+		return nil, f.releaseErr
+	}
+	return f.state, f.getErr
+}
+
+func (f *fakeRequests) HostForRequest(_ context.Context, deviceID, requestID string) (string, error) {
+	f.gotDevice = deviceID
+	f.gotRequest = requestID
+	return f.state.GetHostId(), f.getErr
+}
+
+func (f *fakeRequests) RenewLease(_ context.Context, deviceID, sessionID, requestID string) error {
+	f.touchDevice = deviceID
+	f.touchRequest = requestID
+	if f.heartbeatErr != nil {
+		return f.heartbeatErr
+	}
+	return f.touchErr
+}
+
 type apiFixture struct {
 	server    *Server
 	auth      *fakeAuth
 	pairing   *fakePairing
+	requests  *fakeRequests
 	directory *fakeDirectory
 	lookup    *fakeLookup
 	ready     *diagnostics.Readiness
@@ -156,12 +211,17 @@ func newAPIFixture(t *testing.T) *apiFixture {
 		invitation: &whalereinv1.PairingInvitation{Token: "pair-token", HostId: "h1", ExpiresAtUnixMs: now.Add(time.Minute).UnixMilli(), PairingUri: "whalerein://pair?v=1"},
 		claim:      &whalereinv1.PairingClaimResponse{ClaimId: "c1", HostId: "h1", DeviceId: "d1", DeviceToken: "device-token"},
 	}
+	fr := &fakeRequests{state: &whalereinv1.RequestState{
+		RequestId: "r1", HostId: "h1", DeviceId: "d1", CommandId: "c1", PayloadDigest: []byte("digest"),
+		Status: whalereinv1.OnlineStatus_received, ResultBody: []byte("result"), ChannelId: "channel-1",
+		ExpiresAtUnixMs: now.Add(time.Hour).UnixMilli(), UpdatedAtUnixMs: now.UnixMilli(),
+	}}
 	readiness := diagnostics.NewReadiness()
 	readiness.Add("database", func(context.Context) error { return nil })
 	fd := &fakeDirectory{directory: &whalereinv1.HostDirectory{HostId: "h1", DisplayName: "Studio Mac", OsFamily: "macos"}}
 	fl := &fakeLookup{}
 	server, err := New(Dependencies{
-		Auth: fa, Pairing: fp, Directory: fd, RequestLookup: fl, Readiness: readiness,
+		Auth: fa, Pairing: fp, Requests: fr, Directory: fd, Readiness: readiness,
 		Metrics: diagnostics.NewMetrics(), Masker: diagnostics.NewMaskerWithKey([]byte("http")),
 		Logger:        slog.New(slog.NewTextHandler(io.Discard, nil)),
 		InternalToken: "internal-token", MaxBodyBytes: 1 << 20,
@@ -169,7 +229,7 @@ func newAPIFixture(t *testing.T) *apiFixture {
 	if err != nil {
 		t.Fatal(err)
 	}
-	return &apiFixture{server: server, auth: fa, pairing: fp, directory: fd, lookup: fl, ready: readiness}
+	return &apiFixture{server: server, auth: fa, pairing: fp, requests: fr, directory: fd, ready: readiness}
 }
 
 func doRequest(t *testing.T, handler http.Handler, method, path string, body []byte, headers map[string]string) *httptest.ResponseRecorder {
@@ -310,6 +370,134 @@ func submitBody() []byte {
 	return []byte(`{"requestId":"r1","kind":"REQUEST_KIND_COMMAND","commandId":"c1","payloadDigest":"ZGlnZXN0","expiresAtUnixMs":4102444800000,"protocolVersion":1,"body":"Ym9keQ=="}`)
 }
 
+func TestSubmitRouteValidatesAndReturnsRequestReceipt(t *testing.T) {
+	f := newAPIFixture(t)
+	recorder := doRequest(t, f.server.PublicHandler(), http.MethodPost, "/v1/hosts/h1/requests", submitBody(), map[string]string{
+		"Authorization": "Bearer device-token", TraceHeader: "trace-1",
+	})
+	if recorder.Code != http.StatusOK {
+		t.Fatalf("status = %d body=%s", recorder.Code, recorder.Body.String())
+	}
+	var receipt whalereinv1.RequestReceipt
+	if err := protojson.Unmarshal(recorder.Body.Bytes(), &receipt); err != nil {
+		t.Fatal(err)
+	}
+	if receipt.GetRequestId() != "r1" || receipt.GetStatus() != whalereinv1.OnlineStatus_received || receipt.GetCommandId() != "c1" {
+		t.Fatalf("receipt = %+v", &receipt)
+	}
+	if len(f.requests.submitted) != 1 {
+		t.Fatalf("submitted = %d", len(f.requests.submitted))
+	}
+	submitted := f.requests.submitted[0]
+	if submitted.HostID != "h1" || submitted.DeviceID != "d1" || submitted.Request.GetHostId() != "h1" ||
+		submitted.Request.GetDeviceId() != "d1" || submitted.Request.GetTraceId() != "trace-1" {
+		t.Fatalf("submitted = %+v", submitted)
+	}
+
+	// Host spoofing is rejected.
+	recorder = doRequest(t, f.server.PublicHandler(), http.MethodPost, "/v1/hosts/h1/requests", []byte(`{"requestId":"r1","hostId":"h2"}`), map[string]string{"Authorization": "Bearer device-token"})
+	assertError(t, recorder, http.StatusBadRequest, whalereinv1.ErrorCode_invalid_argument)
+	recorder = doRequest(t, f.server.PublicHandler(), http.MethodPost, "/v1/hosts/h1/requests", []byte(`{"requestId":"r1","deviceId":"d2"}`), map[string]string{"Authorization": "Bearer device-token"})
+	assertError(t, recorder, http.StatusForbidden, whalereinv1.ErrorCode_forbidden)
+
+	f.auth.activeHosts["h1"] = false
+	recorder = doRequest(t, f.server.PublicHandler(), http.MethodPost, "/v1/hosts/h1/requests", submitBody(), map[string]string{"Authorization": "Bearer device-token"})
+	assertError(t, recorder, http.StatusForbidden, whalereinv1.ErrorCode_forbidden)
+
+	f = newAPIFixture(t)
+	f.requests.submitErr = requests.ErrDigestMismatch
+	recorder = doRequest(t, f.server.PublicHandler(), http.MethodPost, "/v1/hosts/h1/requests", submitBody(), map[string]string{"Authorization": "Bearer device-token"})
+	assertError(t, recorder, http.StatusConflict, whalereinv1.ErrorCode_payload_digest_mismatch)
+
+	f = newAPIFixture(t)
+	f.requests.state.Status = whalereinv1.OnlineStatus_host_offline
+	recorder = doRequest(t, f.server.PublicHandler(), http.MethodPost, "/v1/hosts/h1/requests", submitBody(), map[string]string{"Authorization": "Bearer device-token"})
+	if recorder.Code != http.StatusOK {
+		t.Fatalf("offline status = %d body=%s", recorder.Code, recorder.Body.String())
+	}
+	var offline whalereinv1.RequestReceipt
+	if err := protojson.Unmarshal(recorder.Body.Bytes(), &offline); err != nil {
+		t.Fatal(err)
+	}
+	if offline.GetStatus() != whalereinv1.OnlineStatus_host_offline {
+		t.Fatalf("offline receipt = %+v", &offline)
+	}
+
+	f = newAPIFixture(t)
+	recorder = doRequest(t, f.server.PublicHandler(), http.MethodPost, "/v1/hosts/h1/requests", []byte("bad"), map[string]string{"Authorization": "Bearer device-token"})
+	assertError(t, recorder, http.StatusBadRequest, whalereinv1.ErrorCode_invalid_argument)
+	f.auth.authorizeErr = errors.New("db down")
+	recorder = doRequest(t, f.server.PublicHandler(), http.MethodPost, "/v1/hosts/h1/requests", submitBody(), map[string]string{"Authorization": "Bearer device-token"})
+	assertError(t, recorder, http.StatusInternalServerError, whalereinv1.ErrorCode_internal)
+}
+
+func TestGetRequestRouteReturnsAuthorizedRequest(t *testing.T) {
+	f := newAPIFixture(t)
+	recorder := doRequest(t, f.server.PublicHandler(), http.MethodGet, "/v1/requests/r1", nil, map[string]string{"Authorization": "Bearer device-token"})
+	if recorder.Code != http.StatusOK {
+		t.Fatalf("status = %d body=%s", recorder.Code, recorder.Body.String())
+	}
+	var state whalereinv1.RequestState
+	if err := protojson.Unmarshal(recorder.Body.Bytes(), &state); err != nil {
+		t.Fatal(err)
+	}
+	if state.GetRequestId() != "r1" || string(state.GetResultBody()) != "result" || state.GetChannelId() != "channel-1" {
+		t.Fatalf("state = %+v", &state)
+	}
+	if f.requests.gotDevice != "d1" || f.requests.gotRequest != "r1" {
+		t.Fatalf("get args = %q %q", f.requests.gotDevice, f.requests.gotRequest)
+	}
+	if f.requests.touchRequest != "" {
+		t.Fatalf("get renewed %q instead of leaving liveness to heartbeat", f.requests.touchRequest)
+	}
+	if f.requests.releaseDevice != "d1" || f.requests.releaseLimit != requests.ResultValueLimit(1<<20) {
+		t.Fatalf("release args = device %q limit %d", f.requests.releaseDevice, f.requests.releaseLimit)
+	}
+	// Read-only recovery: a failed heartbeat bookkeeping path cannot affect a
+	// status read, and a read never reopens an expired lease.
+	f.requests.touchErr = errors.New("lease update failed")
+	recorder = doRequest(t, f.server.PublicHandler(), http.MethodGet, "/v1/requests/r1", nil, map[string]string{"Authorization": "Bearer device-token"})
+	if recorder.Code != http.StatusOK {
+		t.Fatalf("read-only recovery status = %d body=%s", recorder.Code, recorder.Body.String())
+	}
+	if f.requests.touchRequest != "" {
+		t.Fatal("failed read path renewed the lease")
+	}
+	f.requests.touchErr = nil
+	f.requests.getErr = requests.ErrNotFound
+	recorder = doRequest(t, f.server.PublicHandler(), http.MethodGet, "/v1/requests/r1", nil, map[string]string{"Authorization": "Bearer device-token"})
+	assertError(t, recorder, http.StatusNotFound, whalereinv1.ErrorCode_not_found)
+	f.requests.getErr = requests.ErrExpired
+	recorder = doRequest(t, f.server.PublicHandler(), http.MethodGet, "/v1/requests/r1", nil, map[string]string{"Authorization": "Bearer device-token"})
+	assertError(t, recorder, http.StatusGone, whalereinv1.ErrorCode_expired)
+}
+
+func TestGetRequestDeniesFencedCiphertextAndKeepsMetadata(t *testing.T) {
+	f := newAPIFixture(t)
+	f.requests.releaseErr = requests.ErrReleaseFenced
+	recorder := doRequest(t, f.server.PublicHandler(), http.MethodGet, "/v1/requests/r1", nil, map[string]string{"Authorization": "Bearer device-token"})
+	assertError(t, recorder, http.StatusForbidden, whalereinv1.ErrorCode_forbidden)
+	if f.requests.touchRequest != "" {
+		t.Fatal("a fenced read renewed the client lease")
+	}
+
+	// COMMAND recovery is metadata-only: the body is withheld without turning
+	// the recorded outcome into an error.
+	f = newAPIFixture(t)
+	f.requests.state.ResultBody = nil
+	recorder = doRequest(t, f.server.PublicHandler(), http.MethodGet, "/v1/requests/r1", nil, map[string]string{"Authorization": "Bearer device-token"})
+	if recorder.Code != http.StatusOK {
+		t.Fatalf("command metadata status = %d body=%s", recorder.Code, recorder.Body.String())
+	}
+	var state whalereinv1.RequestState
+	if err := protojson.Unmarshal(recorder.Body.Bytes(), &state); err != nil {
+		t.Fatal(err)
+	}
+	if state.GetRequestId() != "r1" || state.GetCommandId() != "c1" || len(state.GetResultBody()) != 0 {
+		t.Fatalf("command metadata = %+v", &state)
+	}
+}
+
 func TestDeleteDeviceRouteRevokesAuthorizedDevice(t *testing.T) {
 	f := newAPIFixture(t)
 	recorder := doRequest(t, f.server.PublicHandler(), http.MethodDelete, "/v1/devices/d1", nil, map[string]string{"Authorization": "Bearer admin-token"})
@@ -375,7 +563,7 @@ func TestRouterReturnsNotFoundAndMethodErrors(t *testing.T) {
 	assertError(t, recorder, http.StatusMethodNotAllowed, whalereinv1.ErrorCode_invalid_argument)
 	recorder = doRequest(t, f.server.PublicHandler(), http.MethodGet, "/v1/hosts/", nil, map[string]string{"Authorization": "Bearer device-token"})
 	assertError(t, recorder, http.StatusNotFound, whalereinv1.ErrorCode_not_found)
-	recorder = doRequest(t, f.server.PublicHandler(), http.MethodGet, "/v1/pairing/invitations", nil, nil)
+	recorder = doRequest(t, f.server.PublicHandler(), http.MethodGet, "/v1/hosts/h1/requests", nil, map[string]string{"Authorization": "Bearer device-token"})
 	assertError(t, recorder, http.StatusMethodNotAllowed, whalereinv1.ErrorCode_invalid_argument)
 }
 
@@ -416,18 +604,28 @@ func TestClassifyErrorsMapsProtocolAndServiceFailures(t *testing.T) {
 		{"pairing_ErrHostRejected_maps_Forbidden", pairing.ErrHostRejected, http.StatusForbidden, whalereinv1.ErrorCode_forbidden},
 		{"auth_ErrBadRequest_maps_BadRequest", auth.ErrBadRequest, http.StatusBadRequest, whalereinv1.ErrorCode_invalid_argument},
 		{"pairing_ErrInvalidClaim_maps_BadRequest", pairing.ErrInvalidClaim, http.StatusBadRequest, whalereinv1.ErrorCode_invalid_argument},
+		{"requests_ErrInvalidRequest_maps_BadRequest", requests.ErrInvalidRequest, http.StatusBadRequest, whalereinv1.ErrorCode_invalid_argument},
 		{"auth_ErrNotFound_maps_NotFound", auth.ErrNotFound, http.StatusNotFound, whalereinv1.ErrorCode_not_found},
 		{"pairing_ErrHostNotFound_maps_NotFound", pairing.ErrHostNotFound, http.StatusNotFound, whalereinv1.ErrorCode_not_found},
+		{"requests_ErrNotFound_maps_NotFound", requests.ErrNotFound, http.StatusNotFound, whalereinv1.ErrorCode_not_found},
 		{"pairing_ErrTokenUsed_maps_Conflict", pairing.ErrTokenUsed, http.StatusConflict, whalereinv1.ErrorCode_conflict},
 		{"pairing_ErrTokenExpired_maps_Gone", pairing.ErrTokenExpired, http.StatusGone, whalereinv1.ErrorCode_expired},
 		{"pairing_ErrFailureBudget_maps_TooManyRequests", pairing.ErrFailureBudget, http.StatusTooManyRequests, whalereinv1.ErrorCode_rate_limited},
 		{"pairing_ErrHostOffline_maps_ServiceUnavailable", pairing.ErrHostOffline, http.StatusServiceUnavailable, whalereinv1.ErrorCode_unavailable},
 		{"pairing_ErrHostUnavailable_maps_ServiceUnavailable", pairing.ErrHostUnavailable, http.StatusServiceUnavailable, whalereinv1.ErrorCode_unavailable},
 		{"auth_ErrUnavailable_maps_ServiceUnavailable", auth.ErrUnavailable, http.StatusServiceUnavailable, whalereinv1.ErrorCode_unavailable},
+		{"requests_ErrUnavailable_maps_ServiceUnavailable", requests.ErrUnavailable, http.StatusServiceUnavailable, whalereinv1.ErrorCode_unavailable},
 		{"pairing_ErrClaimRequired_maps_Conflict", pairing.ErrClaimRequired, http.StatusConflict, whalereinv1.ErrorCode_conflict},
 		{"pairing_ErrProtocolVersion_maps_BadRequest", pairing.ErrProtocolVersion, http.StatusBadRequest, whalereinv1.ErrorCode_protocol_version_incompatible},
+		{"requests_ErrProtocolVersion_maps_BadRequest", requests.ErrProtocolVersion, http.StatusBadRequest, whalereinv1.ErrorCode_protocol_version_incompatible},
+		{"requests_ErrDigestMismatch_maps_Conflict", requests.ErrDigestMismatch, http.StatusConflict, whalereinv1.ErrorCode_payload_digest_mismatch},
+		{"requests_ErrConflict_maps_Conflict", requests.ErrConflict, http.StatusConflict, whalereinv1.ErrorCode_conflict},
 		{"auth_ErrConflict_maps_Conflict", auth.ErrConflict, http.StatusConflict, whalereinv1.ErrorCode_conflict},
 		{"pairing_ErrConflict_maps_Conflict", pairing.ErrConflict, http.StatusConflict, whalereinv1.ErrorCode_conflict},
+		{"requests_ErrExpired_maps_Gone", requests.ErrExpired, http.StatusGone, whalereinv1.ErrorCode_expired},
+		{"requests_ErrForbidden_maps_Forbidden", requests.ErrForbidden, http.StatusForbidden, whalereinv1.ErrorCode_forbidden},
+		{"requests_ErrResultMismatch_maps_Forbidden", requests.ErrResultMismatch, http.StatusForbidden, whalereinv1.ErrorCode_forbidden},
+		{"requests_ErrInvalidResult_maps_Forbidden", requests.ErrInvalidResult, http.StatusForbidden, whalereinv1.ErrorCode_forbidden},
 		{"context_Canceled_maps_ServiceUnavailable", context.Canceled, http.StatusServiceUnavailable, whalereinv1.ErrorCode_unavailable},
 		{"context_DeadlineExceeded_maps_ServiceUnavailable", context.DeadlineExceeded, http.StatusServiceUnavailable, whalereinv1.ErrorCode_unavailable},
 		{"pairing_ErrInternal_maps_InternalServerError", pairing.ErrInternal, http.StatusInternalServerError, whalereinv1.ErrorCode_internal},
@@ -535,11 +733,11 @@ func TestNewRejectsInvalidDependenciesAndAppliesDefaults(t *testing.T) {
 	}
 	readiness := diagnostics.NewReadiness()
 	authFake := &fakeAuth{adminToken: "a", deviceToken: "d", deviceID: "d1", activeHosts: map[string]bool{}}
-	if _, err := New(Dependencies{Auth: authFake, Pairing: &fakePairing{}}); err == nil {
+	if _, err := New(Dependencies{Auth: authFake, Pairing: &fakePairing{}, Requests: &fakeRequests{}}); err == nil {
 		t.Fatal("expected missing readiness error")
 	}
 	server, err := New(Dependencies{
-		Auth: authFake, Pairing: &fakePairing{},
+		Auth: authFake, Pairing: &fakePairing{}, Requests: &fakeRequests{},
 		Readiness: readiness, InternalToken: "x",
 	})
 	if err != nil {
@@ -635,7 +833,7 @@ func TestTraceIDRejectsOverlongHeader(t *testing.T) {
 
 func TestRoutesRejectInvalidAuthAndOversizedBodies(t *testing.T) {
 	f := newAPIFixture(t)
-	recorder := doRequest(t, f.server.PublicHandler(), http.MethodGet, "/v1/hosts/h1/authority", nil, nil)
+	recorder := doRequest(t, f.server.PublicHandler(), http.MethodGet, "/v1/requests/r1", nil, nil)
 	assertError(t, recorder, http.StatusUnauthorized, whalereinv1.ErrorCode_unauthorized)
 	recorder = doRequest(t, f.server.PublicHandler(), http.MethodDelete, "/v1/devices/d1", nil, map[string]string{"Authorization": "Bearer wrong"})
 	assertError(t, recorder, http.StatusUnauthorized, whalereinv1.ErrorCode_unauthorized)
@@ -680,6 +878,61 @@ func TestHostSignatureAuthorizesInvitationAndSingleGrantRevocation(t *testing.T)
 	}
 	bad := doRequest(t, f.server.PublicHandler(), http.MethodPost, "/v1/hosts/h1/devices/bad+id/revocation", revokeBody, nil)
 	assertError(t, bad, http.StatusBadRequest, whalereinv1.ErrorCode_invalid_argument)
+}
+
+func TestHeartbeatRouteTouchesTheAuthorizedRequest(t *testing.T) {
+	f := newAPIFixture(t)
+	recorder := doRequest(t, f.server.PublicHandler(), http.MethodPost, "/v1/requests/r1/heartbeat", nil, map[string]string{"Authorization": "Bearer device-token"})
+	if recorder.Code != http.StatusNoContent {
+		t.Fatalf("status = %d body=%s", recorder.Code, recorder.Body.String())
+	}
+	if f.requests.gotDevice != "d1" || f.requests.gotRequest != "r1" {
+		t.Fatalf("heartbeat read device=%q request=%q", f.requests.gotDevice, f.requests.gotRequest)
+	}
+	if f.requests.touchDevice != "d1" || f.requests.touchRequest != "r1" {
+		t.Fatalf("heartbeat renewed %q %q instead of the exact request", f.requests.touchDevice, f.requests.touchRequest)
+	}
+	recorder = doRequest(t, f.server.PublicHandler(), http.MethodPost, "/v1/requests/r1/heartbeat", nil, nil)
+	assertError(t, recorder, http.StatusUnauthorized, whalereinv1.ErrorCode_unauthorized)
+	f.requests.touchErr = errors.New("lease update failed")
+	recorder = doRequest(t, f.server.PublicHandler(), http.MethodPost, "/v1/requests/r1/heartbeat", nil, map[string]string{"Authorization": "Bearer device-token"})
+	assertError(t, recorder, http.StatusInternalServerError, whalereinv1.ErrorCode_internal)
+	f.requests.touchErr = nil
+	f.requests.getErr = errors.New("db down")
+	recorder = doRequest(t, f.server.PublicHandler(), http.MethodPost, "/v1/requests/r1/heartbeat", nil, map[string]string{"Authorization": "Bearer device-token"})
+	assertError(t, recorder, http.StatusInternalServerError, whalereinv1.ErrorCode_internal)
+}
+
+// TestSessionObservationAC26HeartbeatRenewsOnlyTheAddressedRequest proves the
+// HTTP heartbeat forwards the path identity, never a device-wide renewal.
+func TestSessionObservationAC26HeartbeatRenewsOnlyTheAddressedRequest(t *testing.T) {
+	f := newAPIFixture(t)
+	recorder := doRequest(t, f.server.PublicHandler(), http.MethodPost, "/v1/requests/r1/heartbeat", nil, map[string]string{"Authorization": "Bearer device-token"})
+	if recorder.Code != http.StatusNoContent {
+		t.Fatalf("heartbeat status = %d", recorder.Code)
+	}
+	if f.requests.touchDevice != "d1" || f.requests.touchRequest != "r1" {
+		t.Fatalf("heartbeat renewed %q %q", f.requests.touchDevice, f.requests.touchRequest)
+	}
+}
+
+// TestSessionObservationAC27ReadRecoversOutcomeWithoutRenewal proves renewal
+// failure is bounded I/O: the recorded outcome is still returned and no lease
+// is reopened by the read path.
+func TestSessionObservationAC27ReadRecoversOutcomeWithoutRenewal(t *testing.T) {
+	f := newAPIFixture(t)
+	f.requests.touchErr = errors.New("lease update failed")
+	recorder := doRequest(t, f.server.PublicHandler(), http.MethodGet, "/v1/requests/r1", nil, map[string]string{"Authorization": "Bearer device-token"})
+	if recorder.Code != http.StatusOK {
+		t.Fatalf("read status = %d body=%s", recorder.Code, recorder.Body.String())
+	}
+	var state whalereinv1.RequestState
+	if err := protojson.Unmarshal(recorder.Body.Bytes(), &state); err != nil {
+		t.Fatal(err)
+	}
+	if state.GetRequestId() != "r1" || string(state.GetResultBody()) != "result" {
+		t.Fatalf("recorded outcome lost: %+v", &state)
+	}
 }
 
 func TestDedicatedMetricsRemovesTheLegacyApplicationRoute(t *testing.T) {

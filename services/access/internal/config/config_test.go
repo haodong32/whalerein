@@ -54,10 +54,10 @@ func TestParseMinimalConfigurationAppliesDefaults(t *testing.T) {
 	if cfg.Listen != "127.0.0.1:18080" || cfg.InternalListen != "127.0.0.1:18081" {
 		t.Fatalf("listeners = %s / %s", cfg.Listen, cfg.InternalListen)
 	}
-	if cfg.Pairing.InvitationTTL.D() != 10*time.Minute || cfg.Requests.MaxTTL.D() != 24*time.Hour {
+	if cfg.Pairing.InvitationTTL.D() != 10*time.Minute || cfg.Requests.Lease.D() != 30*time.Second {
 		t.Fatalf("defaults not applied: %+v", cfg)
 	}
-	if cfg.HTTP.MaxBodyBytes != 24<<20 || cfg.Protocol.Version != MinSupportedProtocolVersion || cfg.Log.Level != "info" {
+	if cfg.HTTP.MaxBodyBytes != 24<<20 || cfg.Requests.MaxResultBytes != 16<<20 || cfg.Protocol.Version != MinSupportedProtocolVersion || cfg.Log.Level != "info" {
 		t.Fatalf("defaults not applied: %+v", cfg)
 	}
 	if cfg.WS.MaxFrame != 1<<20 || cfg.WS.PingInterval.D() != 20*time.Second || cfg.WS.IdleTimeout.D() != 60*time.Second {
@@ -117,7 +117,7 @@ func TestParseRejectsUnknownConfigurationField(t *testing.T) {
 }
 
 func TestParseRejectsInvalidDuration(t *testing.T) {
-	_, err := Parse([]byte(minimalYAML+"\nrequests:\n  max_ttl: nonsense\n"), env(validEnv()))
+	_, err := Parse([]byte(minimalYAML+"\nrequests:\n  lease: nonsense\n"), env(validEnv()))
 	if err == nil || !strings.Contains(err.Error(), "invalid duration") {
 		t.Fatalf("err = %v", err)
 	}
@@ -178,7 +178,8 @@ func TestValidateRejectsInvalidConfigurationValues(t *testing.T) {
 		{"rejects nonpositive admission load timeout", func(c *Config) { c.Admission.LoadTimeout = 0 }, "admission tunables"},
 		{"rejects nonpositive background loads", func(c *Config) { c.Admission.MaxBackgroundLoads = 0 }, "admission tunables"},
 		{"rejects nonpositive pairing failure limit", func(c *Config) { c.Pairing.MaxFailures = 0 }, "max_failures"},
-		{"rejects nonpositive query deadline", func(c *Config) { c.Requests.MaxTTL = 0 }, "requests.max_ttl"},
+		{"rejects nonpositive request batch size", func(c *Config) { c.Requests.BatchSize = 0 }, "requests tunables"},
+		{"rejects negative retained result bound", func(c *Config) { c.Requests.MaxResultBytes = -1 }, "max_result_bytes"},
 		{"rejects nonpositive revocation acknowledgement timeout", func(c *Config) { c.Revocation.AckTimeout = 0 }, "ack_timeout"},
 		{"rejects nonpositive presence cache TTL", func(c *Config) { c.Presence.CacheTTL = 0 }, "presence.cache_ttl"},
 		{"rejects nonpositive cleanup interval", func(c *Config) { c.Cleanup.Interval = 0 }, "cleanup durations"},

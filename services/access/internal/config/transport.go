@@ -305,7 +305,7 @@ func (c Config) ResolveTransport() (TransportEffective, error) {
 	if err := ValidateTransportEffective(effective); err != nil {
 		return TransportEffective{}, err
 	}
-	resultLimit, err := resolveResultLimit(effective.EnvelopeBytes, c.Transport.ResultLimitBytes, 0)
+	resultLimit, err := resolveResultLimit(effective.EnvelopeBytes, c.Transport.ResultLimitBytes, c.Requests.MaxResultBytes)
 	if err != nil {
 		return TransportEffective{}, err
 	}
@@ -377,11 +377,11 @@ func resolveResultLimit(envelope uint64, override *int64, configured int64) (int
 		}
 	}
 	if configured < 0 {
-		return 0, errors.New("transport.result_limit_bytes must not be negative")
+		return 0, errors.New("requests.max_result_bytes must not be negative")
 	}
 	if configured > 0 {
 		if uint64(configured) > envelope {
-			return 0, fmt.Errorf("transport.result_limit_bytes %d exceeds the logical envelope %d",
+			return 0, fmt.Errorf("requests.max_result_bytes %d exceeds the logical envelope %d; the result could never be forwarded",
 				configured, envelope)
 		}
 		return configured, nil

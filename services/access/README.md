@@ -326,6 +326,9 @@ GET    /metrics     Legacy Prometheus exposition (admin bearer; dedicated listen
 POST   /v1/pairing/invitations
 POST   /v1/pairing/claims
 GET    /v1/hosts
+POST   /v1/hosts/{host_id}/requests
+GET    /v1/requests/{request_id}
+POST   /v1/requests/{request_id}/heartbeat
 DELETE /v1/devices/{device_id}
 POST   /v1/hosts/{host_id}/devices/{device_id}/revocation
 POST   /v1/enrollments/hosts
@@ -481,13 +484,33 @@ operator-authorized re-enrollment, not automatic restoration of revoked access.
 
 ## Request forwarding
 
-Queries and commands arrive only as WebSocket frames on the transient lane
-(`host/{host}/device/{device}/query`); Access stamps the connection reference,
-checks the session permit, grant, deadline and relay epoch, forwards the complete
-message to the Host and holds a bounded in-memory waiter for the correlated
-reply. Nothing is written to SQLite, so there is no HTTP submission route, no
-result read by `request_id` and no heartbeat. A lost connection drops the waiter;
-the caller re-issues within the remaining deadline.
+`POST /v1/hosts/{host_id}/requests`:
+
+1. authenticates the device bearer token and live grant (HTTP layer);
+2. validates `expires_at`, protocol version, kind and command fields;
+3. deduplicates `(host_id, device_id, command_id)`: same digest returns the
+   existing row, a different digest returns `payload_digest_mismatch` without
+   forwarding;
+4. if broker presence says the host is offline, writes `host_offline` with
+   `forward_state=none` and publishes nothing;
+5. otherwise inserts `received`/`pending`, commits, then leases due rows with
+   `SELECT ... FOR UPDATE SKIP LOCKED` and publishes binary protobuf outside
+   the lease transaction;
+6. records `published_once`; retries use the lease and attempt budget. Rows
+   that were never published become `host_offline` after exhaustion; rows that
+   were published stay `received` until expiry.
+
+`HostResult` updates only its `request_id` row, is validated against the
+result topic host, and follows exactly:
+
+```text
+received      -> host_offline, rejected, host_accepted, succeeded, failed, unknown
+host_accepted -> succeeded, failed, unknown
+unknown       -> succeeded, failed
+```
+
+`host_offline`, `rejected`, `succeeded` and `failed` are final. `result_body`
+is stored verbatim while the row has not expired. A late result may still advance the status copy, but expiry cleanup never repopulates the bodies.
 
 ## Diagnostics
 
