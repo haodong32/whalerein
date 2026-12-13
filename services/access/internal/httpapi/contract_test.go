@@ -279,6 +279,7 @@ func TestRouteTableSnapshot(t *testing.T) {
 		"GET /v1/hosts/{host_id}/enrollment",
 		"GET /v1/operations/{operation_id}",
 		"GET /v1/relay/objects/{object_id}",
+		"GET /v1/requests/{request_id}",
 		"POST /v1/enrollments/devices/pairing",
 
 		"POST /v1/enrollments/hosts",

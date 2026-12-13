@@ -82,6 +82,7 @@
     "POST /v1/pairing/claims",
     "GET /v1/hosts",
     "GET /v1/hosts/{host_id}/authority",
+    "GET /v1/requests/{request_id}",
     "POST /v1/hosts/{host_id}/authority",
     "GET /v1/hosts/{host_id}/directory",
     "DELETE /v1/devices/{device_id}",

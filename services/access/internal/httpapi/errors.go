@@ -10,6 +10,7 @@ import (
 	"github.com/whalerein/whalerein/services/access/internal/external"
 	"github.com/whalerein/whalerein/services/access/internal/pairing"
 	"github.com/whalerein/whalerein/services/access/internal/relay"
+	"github.com/whalerein/whalerein/services/access/internal/requestlookup"
 	"github.com/whalerein/whalerein/services/access/internal/selfstatus"
 )
 
@@ -120,7 +121,9 @@ func classify(err error) errorInfo {
 			code = whalereinv1.ErrorCode_unavailable
 		}
 		return errorInfo{denial.StatusCode, code, "forbidden", denial.Reason}
-	case errors.Is(err, auth.ErrForbidden), errors.Is(err, pairing.ErrHostRejected):
+	case errors.Is(err, auth.ErrSignatureExpired), errors.Is(err, requestlookup.ErrExpired):
+		return errorInfo{http.StatusGone, whalereinv1.ErrorCode_expired, "request expired", ""}
+	case errors.Is(err, auth.ErrForbidden), errors.Is(err, pairing.ErrHostRejected), errors.Is(err, requestlookup.ErrForbidden):
 		return errorInfo{http.StatusForbidden, whalereinv1.ErrorCode_forbidden, "forbidden", ""}
 	case errors.Is(err, errAuthorizationExpired):
 		return errorInfo{http.StatusGone, whalereinv1.ErrorCode_expired, "authorization expired", ""}
@@ -140,7 +143,7 @@ func classify(err error) errorInfo {
 		return errorInfo{http.StatusConflict, whalereinv1.ErrorCode_conflict, "operation conflict", ""}
 	case errors.Is(err, auth.ErrBadRequest), errors.Is(err, pairing.ErrInvalidClaim):
 		return errorInfo{http.StatusBadRequest, whalereinv1.ErrorCode_invalid_argument, "invalid argument", ""}
-	case errors.Is(err, auth.ErrNotFound), errors.Is(err, pairing.ErrHostNotFound):
+	case errors.Is(err, auth.ErrNotFound), errors.Is(err, pairing.ErrHostNotFound), errors.Is(err, requestlookup.ErrNotFound):
 		return errorInfo{http.StatusNotFound, whalereinv1.ErrorCode_not_found, "not found", ""}
 	case errors.Is(err, pairing.ErrPairingCommittedUnconfirmed):
 		return errorInfo{http.StatusConflict, whalereinv1.ErrorCode_pairing_committed_unconfirmed, "committed pairing Host confirmation unknown", ""}

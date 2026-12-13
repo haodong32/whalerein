@@ -93,6 +93,10 @@ type Dependencies struct {
 	// Relay is the temporary ciphertext directory. A nil value keeps the
 	// routes registered and answers unsupported_capability.
 	Relay RelayService
+	// RequestLookup answers the read-only authoritative request state for a
+	// Device that already owns the request. A nil value keeps the route
+	// registered and answers not_found.
+	RequestLookup RequestLookup
 	// External serves external account mode when it is configured. Standalone
 	// deployments leave it nil and keep the invitation routes only.
 	External ExternalService
@@ -172,6 +176,7 @@ func (s *Server) publicRoutes() []routeSpec {
 		{method: http.MethodGet, pattern: "/v1/hosts", handler: s.handleHosts},
 		{method: http.MethodGet, pattern: "/v1/hosts/{host_id}/directory", handler: s.handleHostDirectory},
 		{method: http.MethodPost, pattern: "/v1/hosts/{host_id}/self-status", handler: s.handleSelfStatus},
+		{method: http.MethodGet, pattern: "/v1/requests/{request_id}", handler: s.handleRequestState},
 		{method: http.MethodDelete, pattern: "/v1/devices/{device_id}", handler: s.handleDeleteDevice},
 		{method: http.MethodPost, pattern: "/v1/hosts/{host_id}/devices/{device_id}/revocation", handler: s.limitControl(s.handleHostRevocation)},
 		{method: http.MethodPost, pattern: "/v1/relay/objects", handler: s.handleRelayReserve},

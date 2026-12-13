@@ -30,6 +30,7 @@ import (
 	"github.com/whalerein/whalerein/services/access/internal/pairing"
 	"github.com/whalerein/whalerein/services/access/internal/query"
 	"github.com/whalerein/whalerein/services/access/internal/relay"
+	"github.com/whalerein/whalerein/services/access/internal/requestlookup"
 	"github.com/whalerein/whalerein/services/access/internal/revocations"
 	"github.com/whalerein/whalerein/services/access/internal/route"
 	"github.com/whalerein/whalerein/services/access/internal/selfstatus"
@@ -503,6 +504,7 @@ func runServerWithStore(ctx context.Context, cfg config.Config, logger *slog.Log
 		ClientAddress:            resolver,
 		ClientReference:          referencer,
 		Relay:                    relayService,
+		RequestLookup:            requestlookup.New(db, stager, cfg.External.SessionAuthorityRevision),
 	}
 	// Assign through the interface only when external mode is configured. A
 	// typed nil *external.Service would make the interface non-nil and turn the

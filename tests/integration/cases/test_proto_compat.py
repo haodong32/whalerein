@@ -198,7 +198,13 @@ def test_contract_surface_snapshot():
     surface = json.loads(SURFACE.read_text(encoding="utf-8"))
     assert surface["schema"] == "whalerein/proto-surface/v1"
     assert surface["httpRoutes"] == _wire_routes()
-    assert not any("/v1/requests/" in route for route in surface["httpRoutes"])
+    assert "GET /v1/requests/{request_id}" in surface["httpRoutes"]
+    assert not any("heartbeat" in route for route in surface["httpRoutes"])
+    assert not any(
+        route.startswith("POST /v1/hosts/") and route.endswith("/requests")
+        for route in surface["httpRoutes"]
+    )
+    assert not any(route.startswith("POST /v1/requests/") for route in surface["httpRoutes"])
     assert surface["channels"] == _wire_channels()
     assert surface["zeroValuePolicy"] == "omitted"
     assert surface["int64JsonEncoding"] == "decimal-string"

@@ -158,6 +158,15 @@ during the restart. There is no HTTP/REST presence lookup.
 
 ## Traffic quota blocks
 
+Quota is enforced from two sources, and both are live today. Access keeps its
+own per-workspace UTC-minute meter windows and durable block list, so a local
+threshold or an operator block takes effect immediately; independently, Access
+periodically reports per-workspace byte deltas to Central
+(`POST /api/v1/nodes/usage`), and Central books them against the monthly quota
+and sends `workspace_block` commands when the booked total crosses a threshold.
+The report path reconciles cost and can block later; it does not replace the
+local immediate enforcement described below.
+
 Cloud decides workspace quota and sends `workspace_block` commands over the
 node sync channel. Access persists one row per `(workspace, meter)` with its
 `blocked` flag, reason, absolute `until` and revision. Revisions are fenced per
@@ -183,8 +192,9 @@ with status `429` and this stable document:
 {"code":"quota_exhausted","reason":"quota_exhausted","meter":"relay","resetAt":"2030-01-02T03:04:05Z"}
 ```
 
-`GET /v1/hosts/{host_id}/authority`, request submission, request reads and
-heartbeats use that refusal. Control-plane calls stay available so a user can
+`GET /v1/hosts/{host_id}/authority` and the read-only authoritative request
+lookup (`GET /v1/requests/{request_id}`) use that refusal; there is no HTTP
+request submission or heartbeat route left. Control-plane calls stay available so a user can
 always sign out or remove a Device: Device removal and revocation, host
 enrollment, credential replacement, pairing and Host listing are exempt. A
 quota check error fails open: the block list is cost protection, never an

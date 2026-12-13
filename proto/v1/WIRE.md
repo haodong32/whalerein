@@ -464,7 +464,6 @@ failed MAC or a failed AAD rejects the message without side effects. The
 retired classical transcript-derived suite and its random nonces are not
 accepted on this epoch.
 
-## Requests and results
 ## Queries and results
 
 Queries and commands use the WebSocket query lane only. A Device publishes a
@@ -493,9 +492,13 @@ Host hop, or receive a `body_reference` and reuse it. The same rule applies in
 reverse; the Host always validates and dispatches the same complete message.
 
 The query result returns on the correlated `.../d/{device_id}/reply` channel
-with the original connection target. Nothing is persisted, so a Device that
-loses the reply re-issues the query or reads the command outcome through the
-Host; there is no HTTP status copy to reconcile. A `HostResult` for a command
+with the original connection target. The lane itself writes no durable row, so
+a QUERY that loses its reply is re-issued. A COMMAND keeps its durable outcome
+row (the transport journal), and a Device reads it read-only through
+`GET /v1/requests/{request_id}`: the same JSON `RequestState`, authorized by the
+device permit, the owning session and the active grant. That lookup is the only
+remaining request HTTP route; submission, forwarding, heartbeat and notices are
+gone. A `HostResult` for a command
 may carry an inline body or a `result_reference`; `payload_too_large` means the
 complete message cannot be represented even by reference.
 
@@ -761,6 +764,7 @@ POST   /v1/pairing/invitations        admin bearer or host signature
 POST   /v1/pairing/claims              token in body
 GET    /v1/hosts                       device bearer token
 GET    /v1/hosts/{host_id}/authority    device bearer token
+GET    /v1/requests/{request_id}       device bearer token (read-only authoritative request state)
 POST   /v1/hosts/{host_id}/authority    device bearer token (Cloud-signed ScopedAuthority relay)
 GET    /v1/hosts/{host_id}/directory    invitation token (pre-pair display metadata)
 DELETE /v1/devices/{device_id}          device bearer token (self) or admin
@@ -924,7 +928,9 @@ callback: the transport carries the request, the result and the connection
 liveness itself.
 
 HTTP errors use `ErrorResponse` JSON with a stable `ErrorCode` value. Success
-bodies are the messages above; `POST /requests` returns `RequestReceipt`.
+bodies are the messages above; the only request-state HTTP read is
+`GET /v1/requests/{request_id}`, which returns `RequestState`. There is no HTTP
+submission or heartbeat route.
 
 `ErrorResponse.reason` carries a stable authority reason for a denied
 long-lived observation. A non-empty reason is terminal: a client must not

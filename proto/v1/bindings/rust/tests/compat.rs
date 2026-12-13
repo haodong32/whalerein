@@ -361,11 +361,6 @@ fn contract_surface_snapshot_matches_schema_wire_and_harness_contract() {
     let wire = read("proto/v1/WIRE.md");
     assert_eq!(wire_routes(&wire), string_list(&surface["httpRoutes"]));
     assert_eq!(wire_channels(&wire), string_list(&surface["channels"]));
-    assert!(
-        !wire.contains("/v1/requests/"),
-        "WIRE.md must not document the retired HTTP request lane"
-    );
-
     let harness = read("docs/architecture/harness-contract.md");
     let aliases = surface["harnessTypes"].as_object().expect("harnessTypes");
     for (alias, canonical) in aliases {

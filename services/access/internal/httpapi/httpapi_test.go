@@ -17,6 +17,7 @@ import (
 	"github.com/whalerein/whalerein/services/access/internal/auth"
 	"github.com/whalerein/whalerein/services/access/internal/diagnostics"
 	"github.com/whalerein/whalerein/services/access/internal/pairing"
+	"github.com/whalerein/whalerein/services/access/internal/requestlookup"
 	"google.golang.org/protobuf/encoding/protojson"
 )
 
@@ -138,6 +139,7 @@ type apiFixture struct {
 	auth      *fakeAuth
 	pairing   *fakePairing
 	directory *fakeDirectory
+	lookup    *fakeLookup
 	ready     *diagnostics.Readiness
 }
 
@@ -157,8 +159,9 @@ func newAPIFixture(t *testing.T) *apiFixture {
 	readiness := diagnostics.NewReadiness()
 	readiness.Add("database", func(context.Context) error { return nil })
 	fd := &fakeDirectory{directory: &whalereinv1.HostDirectory{HostId: "h1", DisplayName: "Studio Mac", OsFamily: "macos"}}
+	fl := &fakeLookup{}
 	server, err := New(Dependencies{
-		Auth: fa, Pairing: fp, Directory: fd, Readiness: readiness,
+		Auth: fa, Pairing: fp, Directory: fd, RequestLookup: fl, Readiness: readiness,
 		Metrics: diagnostics.NewMetrics(), Masker: diagnostics.NewMaskerWithKey([]byte("http")),
 		Logger:        slog.New(slog.NewTextHandler(io.Discard, nil)),
 		InternalToken: "internal-token", MaxBodyBytes: 1 << 20,
@@ -166,7 +169,7 @@ func newAPIFixture(t *testing.T) *apiFixture {
 	if err != nil {
 		t.Fatal(err)
 	}
-	return &apiFixture{server: server, auth: fa, pairing: fp, directory: fd, ready: readiness}
+	return &apiFixture{server: server, auth: fa, pairing: fp, directory: fd, lookup: fl, ready: readiness}
 }
 
 func doRequest(t *testing.T, handler http.Handler, method, path string, body []byte, headers map[string]string) *httptest.ResponseRecorder {
@@ -696,15 +699,67 @@ func TestDedicatedMetricsRemovesTheLegacyApplicationRoute(t *testing.T) {
 	}
 }
 
+// fakeLookup answers the read-only authoritative request lookup.
+type fakeLookup struct {
+	state *whalereinv1.RequestState
+	err   error
+}
+
+func (f *fakeLookup) ReleaseState(context.Context, string, string, string, int64) (*whalereinv1.RequestState, error) {
+	if f.err != nil {
+		return nil, f.err
+	}
+	if f.state == nil {
+		return nil, requestlookup.ErrNotFound
+	}
+	return f.state, nil
+}
+
 func TestRetiredHTTPRequestLaneIsGone(t *testing.T) {
 	f := newAPIFixture(t)
 	device := map[string]string{"Authorization": "Bearer device-token"}
 	for _, tc := range []struct{ method, path string }{
 		{http.MethodPost, "/v1/hosts/h1/requests"},
-		{http.MethodGet, "/v1/requests/r1"},
 		{http.MethodPost, "/v1/requests/r1/heartbeat"},
 	} {
 		recorder := doRequest(t, f.server.PublicHandler(), tc.method, tc.path, nil, device)
 		assertError(t, recorder, http.StatusNotFound, whalereinv1.ErrorCode_not_found)
+	}
+}
+
+func TestAuthoritativeRequestLookup(t *testing.T) {
+	f := newAPIFixture(t)
+	f.lookup.state = &whalereinv1.RequestState{
+		RequestId: "r1", HostId: "h1", DeviceId: "d1", CommandId: "c1",
+		Status: whalereinv1.OnlineStatus_succeeded, ResultBody: []byte("ciphertext"),
+		ExpiresAtUnixMs: 10, UpdatedAtUnixMs: 20, ChannelId: "ch1",
+	}
+	recorder := doRequest(t, f.server.PublicHandler(), http.MethodGet, "/v1/requests/r1", nil,
+		map[string]string{"Authorization": "Bearer device-token"})
+	if recorder.Code != http.StatusOK {
+		t.Fatalf("lookup status = %d, want 200: %s", recorder.Code, recorder.Body.String())
+	}
+	state := &whalereinv1.RequestState{}
+	if err := protojson.Unmarshal(recorder.Body.Bytes(), state); err != nil {
+		t.Fatalf("decode state: %v", err)
+	}
+	if state.GetRequestId() != "r1" || state.GetStatus() != whalereinv1.OnlineStatus_succeeded ||
+		string(state.GetResultBody()) != "ciphertext" || state.GetHostId() != "h1" {
+		t.Fatalf("unexpected state: %v", state)
+	}
+
+	f.lookup.state = nil
+	recorder = doRequest(t, f.server.PublicHandler(), http.MethodGet, "/v1/requests/missing", nil,
+		map[string]string{"Authorization": "Bearer device-token"})
+	assertError(t, recorder, http.StatusNotFound, whalereinv1.ErrorCode_not_found)
+
+	f.lookup.err = requestlookup.ErrForbidden
+	recorder = doRequest(t, f.server.PublicHandler(), http.MethodGet, "/v1/requests/r1", nil,
+		map[string]string{"Authorization": "Bearer device-token"})
+	assertError(t, recorder, http.StatusForbidden, whalereinv1.ErrorCode_forbidden)
+
+	recorder = doRequest(t, f.server.PublicHandler(), http.MethodGet, "/v1/requests/r1", nil, nil)
+	if recorder.Code != http.StatusUnauthorized {
+		t.Fatalf("anonymous lookup status = %d, want 401", recorder.Code)
 	}
 }
