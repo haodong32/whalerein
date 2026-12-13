@@ -49,19 +49,19 @@ def collect(project, runner, execute, only=None):
         "exit_code": None,
         "note": "Compiled test targets and enabled library doctests; current configuration only.",
     }
-    build = runner.run(
-        [
-            "cargo",
-            "test",
-            "--manifest-path",
-            str(project.manifest),
-            "--no-run",
-            "--message-format=json",
-        ],
-        project.path,
-        quiet=True,
-        timeout=1800,
-    )
+    build_argv = [
+        "cargo",
+        "test",
+        "--manifest-path",
+        str(project.manifest),
+        "--no-run",
+        "--message-format=json",
+    ]
+    build = runner.run(build_argv, project.path, quiet=True, timeout=1800)
+    if build.returncode == 127:
+        # A loaded machine can refuse to spawn a present tool; the same command
+        # succeeds moments later. Retry once before treating it as a failure.
+        build = runner.run(build_argv, project.path, quiet=True, timeout=1800)
     scope["exit_code"] = build.returncode
     if not build.ok:
         scope["errors"] = [sanitize(build.tail()) or "Rust test compilation failed"]
@@ -90,9 +90,10 @@ def collect(project, runner, execute, only=None):
         command = ["cargo", "test", "--manifest-path", str(project.manifest), "--doc", "--"]
         targets.append(("doctest", command, command))
     for index, (target, list_command, run_command) in enumerate(targets):
-        listed = runner.run(
-            [*list_command, "--list", "--format=terse"], project.path, quiet=True, timeout=1800
-        )
+        listed_argv = [*list_command, "--list", "--format=terse"]
+        listed = runner.run(listed_argv, project.path, quiet=True, timeout=1800)
+        if not listed.ok and listed.returncode != 130:
+            listed = runner.run(listed_argv, project.path, quiet=True, timeout=1800)
         names = [line[:-6] for line in listed.stdout.splitlines() if line.endswith(": test")]
         if not listed.ok or len(names) != len(set(names)):
             complete = False
