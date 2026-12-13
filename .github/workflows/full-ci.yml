@@ -704,7 +704,7 @@ jobs:
       - name: Run deployment acceptance
         run: >-
           go test -tags acceptance ./tests/acceptance
-          -run 'TestAccessRestartKeepsInFlightRequestDurable|TestRevocationFenceSurvivesRestart|TestGracefulShutdownAndLogRotation|TestRequestMetadataRetentionPolicy|TestMosquittoLineAcceptance|TestBackupRestoreCannotResurrectGrantOrDuplicateCommand|TestHistoricalRestoreRunsRestoredInstallation|TestCoordinatedCutoverPreservesRetainedState'
+          -run 'TestAccessRestartKeepsInFlightRequestDurable|TestRevocationFenceSurvivesRestart|TestGracefulShutdownAndLogRotation|TestRequestMetadataRetentionPolicy|TestBackupRestoreCannotResurrectGrantOrDuplicateCommand|TestHistoricalRestoreRunsRestoredInstallation|TestCoordinatedCutoverPreservesRetainedState'
           -count=1 -v -timeout 30m
 
       - name: Capture stack state and logs

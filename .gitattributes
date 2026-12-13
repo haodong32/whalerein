@@ -42,4 +42,3 @@
 contracts/client-environment/** text eol=lf
 
 # Unified diff context lines include a leading space, even when blank.
-deploy/mosquitto/patches/*.patch whitespace=-blank-at-eol,-space-before-tab

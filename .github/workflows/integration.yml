@@ -247,8 +247,6 @@ jobs:
     env:
       CARGO_INCREMENTAL: '0'
       CARGO_PROFILE_DEV_DEBUG: line-tables-only
-      # Built below from the pinned Mosquitto source; the broker headers live here.
-      MOSQUITTO_INCLUDE: /usr/local/include
       WHALEREIN_E2E_TOTAL_TIMEOUT: '1800'
     steps:
       - name: Check out the requested revision
