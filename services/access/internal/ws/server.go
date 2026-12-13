@@ -69,6 +69,8 @@ type Server struct {
 	ips        map[string]int
 	maxPerIP   int
 	maxPerPrin int
+	prinMu     sync.Mutex
+	prins      map[string]int
 	// blocker reports whether one device or session principal is currently
 	// blocked for quota reasons. A blocked principal is refused before the
 	// upgrade; live connections are closed by the block push itself.
@@ -116,7 +118,7 @@ func New(config Config, devices DeviceAuthenticator, hosts HostAuthenticator, lo
 	}
 	server := &Server{
 		config: config, authenticator: devices, hosts: hosts,
-		registry: newRegistry(), logger: logger, ips: map[string]int{},
+		registry: newRegistry(), logger: logger, ips: map[string]int{}, prins: map[string]int{},
 		maxPerIP:   config.MaxConnectionsPerIP,
 		maxPerPrin: config.MaxConnectionsPerPrincipal,
 		epoch:      hex.EncodeToString(raw),
@@ -160,18 +162,23 @@ func (s *Server) handle(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "blocked", http.StatusForbidden)
 		return
 	}
-	remote := s.config.ClientIP(r)
-	if s.registry.PrincipalConnections(principal) >= s.maxPerPrin {
+	// Reserve the principal slot before the upgrade so concurrent handshakes
+	// cannot exceed the cap; a shared ingress address therefore never turns the
+	// per-IP bound into a node-wide bound.
+	if !s.acquirePrincipal(principal) {
 		http.Error(w, "too many connections for this principal", http.StatusTooManyRequests)
 		return
 	}
+	remote := s.config.ClientIP(r)
 	if !s.acquireIP(remote) {
+		s.releasePrincipal(principal)
 		http.Error(w, "too many connections", http.StatusTooManyRequests)
 		return
 	}
 	socket, err := s.upgrader.Upgrade(w, r, nil)
 	if err != nil {
 		s.releaseIP(remote)
+		s.releasePrincipal(principal)
 		return
 	}
 	// The handler may run on an http.Server with read/write timeouts. Those
@@ -256,6 +263,34 @@ func (s *Server) acquireIP(remote string) bool {
 	}
 	s.ips[remote]++
 	return true
+}
+
+// principalKey identifies one admission bucket. A device is bucketed by its
+// session (multiple devices of one session are distinct) and a Host by id.
+func principalKey(principal Principal) string {
+	return string(principal.Kind) + "\x00" + principal.HostID + "\x00" + principal.DeviceID + "\x00" + principal.SessionID
+}
+
+func (s *Server) acquirePrincipal(principal Principal) bool {
+	key := principalKey(principal)
+	s.prinMu.Lock()
+	defer s.prinMu.Unlock()
+	if s.prins[key] >= s.maxPerPrin {
+		return false
+	}
+	s.prins[key]++
+	return true
+}
+
+func (s *Server) releasePrincipal(principal Principal) {
+	key := principalKey(principal)
+	s.prinMu.Lock()
+	defer s.prinMu.Unlock()
+	if s.prins[key] > 1 {
+		s.prins[key]--
+		return
+	}
+	delete(s.prins, key)
 }
 
 func (s *Server) releaseIP(remote string) {

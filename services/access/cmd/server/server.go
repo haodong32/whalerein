@@ -607,10 +607,22 @@ func runServerWithStore(ctx context.Context, cfg config.Config, logger *slog.Log
 	// one public port. A dedicated listener is optional and exists for tests
 	// and development.
 	wsServer, err := ws.New(ws.Config{
-		Listen:       cfg.WS.Listen,
-		MaxFrame:     cfg.WS.MaxFrame,
-		PingInterval: cfg.WS.PingInterval.D(),
-		IdleTimeout:  cfg.WS.IdleTimeout.D(),
+		Listen:                     cfg.WS.Listen,
+		MaxFrame:                   cfg.WS.MaxFrame,
+		PingInterval:               cfg.WS.PingInterval.D(),
+		IdleTimeout:                cfg.WS.IdleTimeout.D(),
+		MaxConnectionsPerIP:        cfg.WS.MaxConnectionsPerIP,
+		MaxConnectionsPerPrincipal: cfg.WS.MaxConnectionsPerPrincipal,
+		// Behind the ingress every peer looks like the proxy. Resolve the real
+		// address with the same trusted-proxy rules the HTTP API uses, so the
+		// per-IP bound never collapses into a node-wide bound.
+		ClientIP: func(r *http.Request) string {
+			identity := resolver.Resolve(r.RemoteAddr, r.Header)
+			if identity.Address.IsValid() {
+				return identity.Address.String()
+			}
+			return ""
+		},
 	}, wsAuth{service: authService}, wsAuth{service: authService}, logger)
 	if err != nil {
 		_ = internalListener.Close()

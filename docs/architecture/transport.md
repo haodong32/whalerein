@@ -17,13 +17,22 @@ every subscribe and publish is authorized against live grants and enrollment
 state, so a client can never name a foreign channel.
 
 A connection may outlive one five-minute permit only by sending a `REAUTH`
-frame with a fresh permit before expiry; otherwise Access closes it with 4401.
-Revocation closes with 4403 only after the durable local fence commits.
-Idle connections close with 4401, failed reauth with 4402 and slow consumers
-with 4408. A request the principal is not allowed to make is refused with an ACK
-`forbidden` without closing the socket (or closed with 4400 when the connection
-cannot continue); a transient authority-store failure closes with 1011 and is
-retryable. 4403 is reserved for a durable revocation.
+frame with a fresh permit for the same session. Access enforces the deadline on
+a timer and refuses every non-`REAUTH` frame once the permit expires; a
+`REAUTH` that arrives inside the short reauthentication grace can still extend
+the deadline. Otherwise Access closes with 4401 and a failed or foreign reauth
+with 4402. Revocation closes with 4403 only after the durable local fence
+commits. An unanswered keepalive closes with 4409 (retryable idle timeout) and
+a slow consumer with 4408. A request the principal is not allowed to make is
+refused with an ACK `forbidden` without closing the socket (or closed with 4400
+when the connection cannot continue); a transient authority-store failure closes
+with 1011 and is retryable. 4403 is reserved for a durable revocation.
+
+Admission is bounded twice: `ws.max_connections_per_ip` counts the
+trusted-proxy-resolved client address (never the raw peer behind an ingress)
+and `ws.max_connections_per_principal` counts sockets per Host or device
+session. Slots are reserved before the upgrade and released by the connection's
+single cleanup path, including for a peer that stops reading.
 
 ## Frames and channels
 
@@ -33,7 +42,9 @@ payload message. Channels mirror the former topics: `host/{h}/request`,
 `/result`, `/event`, `/live`, `host/{h}/device/{d}/...`, `presence/{h}` and
 `presence/device/{d}`.
 
-Deliveries on channels ending in `/live` are best effort. Every other delivery
+`presence/{h}` is server-published only: a client publish is refused and a
+presence body is exactly one byte (0 offline, 1 online). Deliveries on channels
+ending in `/live` are best effort. Every other delivery
 carries a `message_id`, must be acknowledged, is retried with backoff until
 acknowledged, and is deduplicated by the receiver for ten minutes. A slow
 consumer is disconnected rather than buffering without bound.

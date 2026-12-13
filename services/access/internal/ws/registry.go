@@ -237,6 +237,13 @@ func (r *Registry) DropHostScope(match func(Principal) bool, hostID string) int 
 	prefix := "host/" + hostID + "/"
 	r.mu.Lock()
 	defer r.mu.Unlock()
+	// A connection that only warmed the publish-authorization cache is not a
+	// subscriber, but its cached allow must still die with the durable fence.
+	for conn := range r.conns {
+		if match(conn.principal) {
+			conn.invalidateAuth()
+		}
+	}
 	dropped := 0
 	for channel, subscribers := range r.channels {
 		if len(channel) <= len(prefix) || channel[:len(prefix)] != prefix {

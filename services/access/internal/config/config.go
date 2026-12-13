@@ -222,6 +222,13 @@ type WSConfig struct {
 	MaxFrame     int      `yaml:"max_frame"`
 	PingInterval Duration `yaml:"ping_interval"`
 	IdleTimeout  Duration `yaml:"idle_timeout"`
+	// MaxConnectionsPerIP bounds one resolved client address; the address comes
+	// from the trusted-proxy resolver, never from a raw RemoteAddr behind an
+	// ingress.
+	MaxConnectionsPerIP int `yaml:"max_connections_per_ip"`
+	// MaxConnectionsPerPrincipal bounds concurrent sockets for one Host or
+	// device session regardless of the source address.
+	MaxConnectionsPerPrincipal int `yaml:"max_connections_per_principal"`
 }
 
 // LineConfig bounds Access policy reconciliation.
@@ -446,9 +453,11 @@ func Default() Config {
 		WS: WSConfig{
 			// Empty by default: the transport is mounted on the public HTTPS
 			// handler and a deployment needs exactly one public port.
-			MaxFrame:     1 << 20,
-			PingInterval: Duration(20 * time.Second),
-			IdleTimeout:  Duration(60 * time.Second),
+			MaxFrame:                   1 << 20,
+			PingInterval:               Duration(20 * time.Second),
+			IdleTimeout:                Duration(60 * time.Second),
+			MaxConnectionsPerIP:        32,
+			MaxConnectionsPerPrincipal: 8,
 		},
 		Admission: AdmissionConfig{
 			MaxEntries:         10000,
@@ -739,6 +748,12 @@ func (c Config) validateWS() []string {
 	}
 	if ws.IdleTimeout <= 0 || ws.IdleTimeout <= ws.PingInterval {
 		problems = append(problems, "ws.idle_timeout must be positive and greater than ws.ping_interval")
+	}
+	if ws.MaxConnectionsPerIP <= 0 || ws.MaxConnectionsPerIP > 4096 {
+		problems = append(problems, "ws.max_connections_per_ip must be between 1 and 4096")
+	}
+	if ws.MaxConnectionsPerPrincipal <= 0 || ws.MaxConnectionsPerPrincipal > 256 {
+		problems = append(problems, "ws.max_connections_per_principal must be between 1 and 256")
 	}
 	if (ws.TLSCert == "") != (ws.TLSKey == "") {
 		problems = append(problems, "ws.tls_cert and ws.tls_key must be configured together")
