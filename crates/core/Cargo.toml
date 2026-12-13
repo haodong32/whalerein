@@ -91,7 +91,7 @@ tokio = { workspace = true, features = ["io-util", "rt-multi-thread", "test-util
 tokio-rustls = { version = "0.26", default-features = false, features = ["aws_lc_rs", "tls12"] }
 
 [[example]]
-name = "mqtt_transport_driver"
+name = "ws_transport_driver"
 required-features = ["protocol-testing"]
 
 [[example]]

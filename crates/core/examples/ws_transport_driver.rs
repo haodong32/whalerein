@@ -1,17 +1,21 @@
 //! Device receiver driven by the container-owned Go/JS integration case.
 //!
-//! The relay carries one complete message per PUBLISH: either the inline
+//! The relay carries one complete message per DELIVER body: either the inline
 //! ciphertext or an opaque reference that the caller resolves over HTTPS. This
 //! driver only asserts that the received event is exactly one valid
 //! representation of the coordinated relay epoch.
 use std::time::Duration;
-use whalerein_core::testing::{DeviceMqttClient, MqttConnectionEvent, MqttSettings};
+use whalerein_core::testing::{DeviceWsClient, WsConnectionEvent, WsSettings};
 
 #[tokio::main]
 async fn main() {
-    let url = std::env::var("WHALEREIN_TEST_MQTT_URL").unwrap();
-    let client = DeviceMqttClient::new(
-        MqttSettings::parse(&url).unwrap(),
+    // The harness may still provision the endpoint under the transport's old
+    // name; the WebSocket variable takes precedence.
+    let url = std::env::var("WHALEREIN_TEST_WS_URL")
+        .or_else(|_| std::env::var("WHALEREIN_TEST_MQTT_URL"))
+        .unwrap();
+    let client = DeviceWsClient::new(
+        WsSettings::parse(&url).unwrap(),
         "h-e2e",
         "transport-device",
         "device-pass",
@@ -35,7 +39,7 @@ async fn main() {
             |_| true,
             |_| true,
             |state| {
-                if matches!(state, MqttConnectionEvent::Subscribed { .. }) {
+                if matches!(state, WsConnectionEvent::Subscribed { .. }) {
                     println!("transport-device-ready");
                 }
             },
