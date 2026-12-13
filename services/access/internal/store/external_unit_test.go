@@ -318,7 +318,7 @@ func TestEnrollHostRefusesADisabledHostAndAnExpiredAuthorization(t *testing.T) {
 			switch {
 			case strings.Contains(sql, "FOR UPDATE"):
 				return operationRow(operation)
-			case strings.Contains(sql, "clock_timestamp()"):
+			case strings.Contains(sql, "(unixepoch()*1000)"):
 				return externalRow{values: []any{true}}
 			default:
 				return externalRow{err: pgx.ErrNoRows}

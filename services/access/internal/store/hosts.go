@@ -31,7 +31,7 @@ func (s *Store) EnsureHost(ctx context.Context, hostID string) (Host, error) {
 		return Host{}, errors.New("host_id is required")
 	}
 	if _, err := s.db.Exec(ctx, `
-		INSERT INTO hosts (host_id) VALUES ($1)
+		INSERT INTO hosts (host_id) VALUES (?1)
 		ON CONFLICT (host_id) DO NOTHING`, hostID); err != nil {
 		return Host{}, fmt.Errorf("ensure host: %w", err)
 	}
@@ -42,7 +42,7 @@ func (s *Store) EnsureHost(ctx context.Context, hostID string) (Host, error) {
 func (s *Store) GetHost(ctx context.Context, hostID string) (Host, error) {
 	row := s.db.QueryRow(ctx, `
 		SELECT host_id, fingerprint, protocol_version, created_at, updated_at
-		FROM hosts WHERE host_id = $1`, hostID)
+		FROM hosts WHERE host_id = ?1`, hostID)
 	return scanHost(row)
 }
 
@@ -50,8 +50,8 @@ func (s *Store) GetHost(ctx context.Context, hostID string) (Host, error) {
 // during a completed pairing flow.
 func (s *Store) UpdateHostMetadata(ctx context.Context, hostID, fingerprint string, protocolVersion uint32, at time.Time) error {
 	cmd, err := s.db.Exec(ctx, `
-		UPDATE hosts SET fingerprint = $2, protocol_version = $3, updated_at = $4
-		WHERE host_id = $1`, hostID, fingerprint, int32(protocolVersion), at)
+		UPDATE hosts SET fingerprint = ?2, protocol_version = ?3, updated_at = ?4
+		WHERE host_id = ?1`, hostID, fingerprint, int32(protocolVersion), at)
 	if err != nil {
 		return fmt.Errorf("update host metadata: %w", err)
 	}
@@ -71,8 +71,8 @@ func (s *Store) SetHostDirectory(ctx context.Context, hostID, displayName, osFam
 		return fmt.Errorf("set host directory: %w", ErrInvalidHostDirectory)
 	}
 	cmd, err := s.db.Exec(ctx, `
-		UPDATE hosts SET display_name = $2, os_family = $3, updated_at = now()
-		WHERE host_id = $1`, hostID, displayName, osFamily)
+		UPDATE hosts SET display_name = ?2, os_family = ?3, updated_at = (unixepoch()*1000)
+		WHERE host_id = ?1`, hostID, displayName, osFamily)
 	if err != nil {
 		return fmt.Errorf("set host directory: %w", err)
 	}
@@ -86,10 +86,10 @@ func (s *Store) SetHostDirectory(ctx context.Context, hostID, displayName, osFam
 // An equal timestamp is a retry and retains the original receipt time.
 func (s *Store) SetHostSummary(ctx context.Context, hostID string, generation uint64, summary routeproof.Summary, receivedAt time.Time) (bool, error) {
 	cmd, err := s.db.Exec(ctx, `
-		UPDATE hosts SET summary_authority_id=$2, summary_display_name=$3, summary_generation=$4,
-			summary_at_unix_ms=$5, summary_received_at_unix_ms=$6, agent_count=$7, connected_clients=$8
-		WHERE host_id=$1 AND (summary_generation < $4 OR
-			(summary_generation = $4 AND summary_at_unix_ms < $5))`,
+		UPDATE hosts SET summary_authority_id=?2, summary_display_name=?3, summary_generation=?4,
+			summary_at_unix_ms=?5, summary_received_at_unix_ms=?6, agent_count=?7, connected_clients=?8
+		WHERE host_id=?1 AND (summary_generation < ?4 OR
+			(summary_generation = ?4 AND summary_at_unix_ms < ?5))`,
 		hostID, summary.AuthorityID, summary.DisplayName, int64(generation),
 		summary.AtUnixMs, receivedAt.UnixMilli(), int64(summary.AgentCount), int64(summary.ConnectedClients))
 	if err != nil {
@@ -111,10 +111,10 @@ func (s *Store) HostDirectory(ctx context.Context, hostID string, tokenHash []by
 		SELECT h.host_id, h.display_name, h.os_family
 		FROM hosts h
 		JOIN pairing_tokens t ON t.host_id = h.host_id
-		WHERE t.token_hash = $1
-		  AND t.host_id = $2
+		WHERE t.token_hash = ?1
+		  AND t.host_id = ?2
 		  AND t.used_at IS NULL
-		  AND t.expires_at > $3`,
+		  AND t.expires_at > ?3`,
 		tokenHash, hostID, now).Scan(&directory.HostID, &directory.DisplayName, &directory.OSFamily)
 	if err != nil {
 		return HostDirectory{}, wrapRequestScan(err)
@@ -144,8 +144,8 @@ func (s *Store) SetHostAuthorizationKey(ctx context.Context, hostID string, publ
 		return fmt.Errorf("set host authorization key: %w", ErrNotFound)
 	}
 	cmd, err := s.db.Exec(ctx, `
-		UPDATE hosts SET hybrid_authorization_public_key = $2
-		WHERE host_id = $1 AND hybrid_authorization_public_key IS NULL`, hostID, publicKey)
+		UPDATE hosts SET hybrid_authorization_public_key = ?2
+		WHERE host_id = ?1 AND hybrid_authorization_public_key IS NULL`, hostID, publicKey)
 	if err != nil {
 		return fmt.Errorf("set host authorization key: %w", err)
 	}
@@ -154,7 +154,7 @@ func (s *Store) SetHostAuthorizationKey(ctx context.Context, hostID string, publ
 	}
 	var existing []byte
 	err = s.db.QueryRow(ctx, `
-		SELECT hybrid_authorization_public_key FROM hosts WHERE host_id = $1`, hostID).Scan(&existing)
+		SELECT hybrid_authorization_public_key FROM hosts WHERE host_id = ?1`, hostID).Scan(&existing)
 	if err != nil {
 		if errors.Is(wrapRequestScan(err), ErrNotFound) {
 			return ErrNotFound
@@ -175,7 +175,7 @@ func (s *Store) HostAuthorizationKey(ctx context.Context, hostID string) ([]byte
 	// Host signature key. Standalone hosts have no external enrollment row.
 	err := s.db.QueryRow(ctx, `
 		SELECT h.hybrid_authorization_public_key FROM hosts h
-		WHERE h.host_id = $1
+		WHERE h.host_id = ?1
 		  AND (
 			NOT EXISTS (SELECT 1 FROM external_enrollments e WHERE e.host_id = h.host_id)
 			OR EXISTS (
@@ -213,7 +213,7 @@ func (s *Store) ListAuthorizedHosts(ctx context.Context, deviceID string) ([]Hos
 		SELECT h.host_id, h.fingerprint, h.protocol_version, h.created_at, h.updated_at
 		FROM hosts h
 		JOIN grant_authority g ON g.host_id = h.host_id
-		WHERE g.device_id = $1 AND g.active
+		WHERE g.device_id = ?1 AND g.active
 		ORDER BY h.host_id`, deviceID)
 	if err != nil {
 		return nil, fmt.Errorf("list authorized hosts: %w", err)
@@ -242,15 +242,15 @@ func (s *Store) ListAuthorizedHostsPage(ctx context.Context, deviceID string, li
 	return s.listHostsPage(ctx, limit, offset, hostPageFields+`
 		FROM hosts h
 		JOIN grant_authority g ON g.host_id = h.host_id
-		WHERE g.device_id = $1 AND g.active
+		WHERE g.device_id = ?1 AND g.active
 		ORDER BY h.host_id
-		LIMIT $2 OFFSET $3`, deviceID, limit, offset)
+		LIMIT ?2 OFFSET ?3`, deviceID, limit, offset)
 }
 
 // ListDeviceSessionHostsPage applies the managed session scope before paging.
 func (s *Store) ListDeviceSessionHostsPage(ctx context.Context, permission DeviceSession, limit, offset int) ([]Host, error) {
 	return s.listHostsPage(ctx, limit, offset, hostPageFields+deviceSessionHostScope+`
-		ORDER BY g.host_id LIMIT $4 OFFSET $5`,
+		ORDER BY g.host_id LIMIT ?4 OFFSET ?5`,
 		permission.DeviceID, permission.KeyFingerprint, permission.WorkspaceID, limit, offset)
 }
 
@@ -303,7 +303,7 @@ func (s *Store) ActiveDeviceByAuthHash(ctx context.Context, authHash []byte) (De
 	row := s.db.QueryRow(ctx, `
 		SELECT d.device_id, d.public_key_fingerprint, c.auth_hash, d.created_at, d.updated_at
         FROM device_credentials c JOIN devices d ON d.device_id=c.device_id
-        WHERE c.auth_hash=$1
+        WHERE c.auth_hash=?1
 		  AND EXISTS (SELECT 1 FROM grant_authority g WHERE g.device_id = d.device_id AND g.active)
 		  AND NOT EXISTS (
 			SELECT 1 FROM pairing_outcomes p
@@ -319,7 +319,7 @@ func (s *Store) DeviceByID(ctx context.Context, deviceID string) (Device, error)
 	row := s.db.QueryRow(ctx, `
 		SELECT d.device_id, d.public_key_fingerprint,
             (SELECT c.auth_hash FROM device_credentials c WHERE c.device_id=d.device_id ORDER BY c.created_at DESC,c.auth_hash LIMIT 1),
-            d.created_at,d.updated_at FROM devices d WHERE d.device_id=$1`, deviceID)
+            d.created_at,d.updated_at FROM devices d WHERE d.device_id=?1`, deviceID)
 	return scanDevice(row)
 }
 
@@ -339,7 +339,7 @@ func (s *Store) HasActiveGrant(ctx context.Context, hostID, deviceID string) (bo
 	err := s.db.QueryRow(ctx, `
 		SELECT EXISTS (
 			SELECT 1 FROM grant_authority
-			WHERE host_id = $1 AND device_id = $2 AND active
+			WHERE host_id = ?1 AND device_id = ?2 AND active
 		)`, hostID, deviceID).Scan(&exists)
 	if err != nil {
 		return false, fmt.Errorf("check grant: %w", err)
@@ -379,16 +379,16 @@ func revokeGrant(ctx context.Context, begin func(context.Context) (pgx.Tx, error
 		return err
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
-	if _, err := tx.Exec(ctx, `SELECT pg_advisory_xact_lock(hashtextextended('whalerein-device:' || $1, 0))`, deviceID); err != nil {
+	if _, err := tx.Exec(ctx, `SELECT ?1 /* pg_advisory_xact_lock */`, deviceID); err != nil {
 		return err
 	}
 	var lockedID string
-	if err := tx.QueryRow(ctx, "SELECT device_id FROM devices WHERE device_id=$1 FOR UPDATE", deviceID).Scan(&lockedID); err != nil {
+	if err := tx.QueryRow(ctx, "SELECT device_id FROM devices WHERE device_id=?1 /* FOR UPDATE */", deviceID).Scan(&lockedID); err != nil {
 		return wrapRequestScan(err)
 	}
 	cmd, err := tx.Exec(ctx, `
-		UPDATE grants SET revoked_at = COALESCE(revoked_at, $3), updated_at = $3, revocation_generation = revocation_generation + 1
-		WHERE host_id = $1 AND device_id = $2`, hostID, deviceID, at)
+		UPDATE grants SET revoked_at = COALESCE(revoked_at, ?3), updated_at = ?3, revocation_generation = revocation_generation + 1
+		WHERE host_id = ?1 AND device_id = ?2`, hostID, deviceID, at)
 	if err != nil {
 		return fmt.Errorf("revoke grant: %w", err)
 	}
@@ -396,7 +396,7 @@ func revokeGrant(ctx context.Context, begin func(context.Context) (pgx.Tx, error
 		// Already revoked is an acceptable compensation result.
 		var exists bool
 		if err := tx.QueryRow(ctx, `
-			SELECT EXISTS (SELECT 1 FROM grants WHERE host_id = $1 AND device_id = $2)`,
+			SELECT EXISTS (SELECT 1 FROM grants WHERE host_id = ?1 AND device_id = ?2)`,
 			hostID, deviceID).Scan(&exists); err != nil {
 			return fmt.Errorf("check grant for revoke: %w", err)
 		}
@@ -404,7 +404,7 @@ func revokeGrant(ctx context.Context, begin func(context.Context) (pgx.Tx, error
 			return ErrNotFound
 		}
 	}
-	if _, err := tx.Exec(ctx, `DELETE FROM device_credentials WHERE device_id=$1 AND NOT EXISTS(SELECT 1 FROM grants WHERE device_id=$1 AND revoked_at IS NULL)`, deviceID); err != nil {
+	if _, err := tx.Exec(ctx, `DELETE FROM device_credentials WHERE device_id=?1 AND NOT EXISTS(SELECT 1 FROM grants WHERE device_id=?1 AND revoked_at IS NULL)`, deviceID); err != nil {
 		return err
 	}
 	return tx.Commit(ctx)
@@ -432,11 +432,11 @@ func (s *Store) revokeGrantGeneration(ctx context.Context, hostID, deviceID, gra
 		return false, err
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
-	if _, err := tx.Exec(ctx, `SELECT pg_advisory_xact_lock(hashtextextended('whalerein-device:' || $1, 0))`, deviceID); err != nil {
+	if _, err := tx.Exec(ctx, `SELECT ?1 /* pg_advisory_xact_lock */`, deviceID); err != nil {
 		return false, err
 	}
 	var lockedID string
-	if err := tx.QueryRow(ctx, "SELECT device_id FROM devices WHERE device_id=$1 FOR UPDATE", deviceID).Scan(&lockedID); err != nil {
+	if err := tx.QueryRow(ctx, "SELECT device_id FROM devices WHERE device_id=?1 /* FOR UPDATE */", deviceID).Scan(&lockedID); err != nil {
 		if grantID != "" && errors.Is(err, pgx.ErrNoRows) {
 			return false, tx.Commit(ctx)
 		}
@@ -447,7 +447,7 @@ func (s *Store) revokeGrantGeneration(ctx context.Context, hostID, deviceID, gra
 		if err := tx.QueryRow(ctx, `SELECT EXISTS(
 			SELECT 1 FROM grants g JOIN pairing_outcomes p
 				ON p.host_id=g.host_id AND p.device_id=g.device_id AND p.grant_generation=g.grant_generation
-			WHERE g.host_id=$1 AND g.device_id=$2 AND g.grant_generation=$3 AND p.grant_id=$4)`,
+			WHERE g.host_id=?1 AND g.device_id=?2 AND g.grant_generation=?3 AND p.grant_id=?4)`,
 			hostID, deviceID, int64(grantGeneration), grantID).Scan(&exact); err != nil {
 			return false, fmt.Errorf("check exact grant: %w", err)
 		}
@@ -462,9 +462,9 @@ func (s *Store) revokeGrantGeneration(ctx context.Context, hostID, deviceID, gra
 	}
 	cmd, err := tx.Exec(ctx, `
 		UPDATE grants
-		SET revoked_at = COALESCE(revoked_at, $4), updated_at = $4,
+		SET revoked_at = COALESCE(revoked_at, ?4), updated_at = ?4,
 		    revocation_generation = CASE WHEN revoked_at IS NULL THEN revocation_generation + 1 ELSE revocation_generation END
-		WHERE host_id = $1 AND device_id = $2 AND grant_generation = $3`,
+		WHERE host_id = ?1 AND device_id = ?2 AND grant_generation = ?3`,
 		hostID, deviceID, int64(grantGeneration), at)
 	if err != nil {
 		return false, fmt.Errorf("revoke grant generation: %w", err)
@@ -472,7 +472,7 @@ func (s *Store) revokeGrantGeneration(ctx context.Context, hostID, deviceID, gra
 	if cmd.RowsAffected() == 0 {
 		return false, tx.Commit(ctx)
 	}
-	if _, err := tx.Exec(ctx, `DELETE FROM device_credentials WHERE device_id=$1 AND NOT EXISTS(SELECT 1 FROM grants WHERE device_id=$1 AND revoked_at IS NULL)`, deviceID); err != nil {
+	if _, err := tx.Exec(ctx, `DELETE FROM device_credentials WHERE device_id=?1 AND NOT EXISTS(SELECT 1 FROM grants WHERE device_id=?1 AND revoked_at IS NULL)`, deviceID); err != nil {
 		return false, err
 	}
 	return true, tx.Commit(ctx)
@@ -493,23 +493,23 @@ func revokeDeviceGrants(ctx context.Context, begin func(context.Context) (pgx.Tx
 	defer func() { _ = tx.Rollback(ctx) }()
 
 	// All pairing and global-revocation paths acquire the same device fence first.
-	if _, err := tx.Exec(ctx, `SELECT pg_advisory_xact_lock(hashtextextended('whalerein-device:' || $1, 0))`, deviceID); err != nil {
+	if _, err := tx.Exec(ctx, `SELECT ?1 /* pg_advisory_xact_lock */`, deviceID); err != nil {
 		return nil, false, err
 	}
 	var lockedID string
-	if err := tx.QueryRow(ctx, `SELECT device_id FROM devices WHERE device_id=$1 FOR UPDATE`, deviceID).Scan(&lockedID); err != nil {
+	if err := tx.QueryRow(ctx, `SELECT device_id FROM devices WHERE device_id=?1`, deviceID).Scan(&lockedID); err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
 			return nil, false, nil
 		}
 		return nil, false, fmt.Errorf("check device: %w", err)
 	}
 
-	if _, err := tx.Exec(ctx, `UPDATE devices SET revocation_generation=revocation_generation+1 WHERE device_id=$1`, deviceID); err != nil {
+	if _, err := tx.Exec(ctx, `UPDATE devices SET revocation_generation=revocation_generation+1 WHERE device_id=?1`, deviceID); err != nil {
 		return nil, true, err
 	}
 	rows, err := tx.Query(ctx, `
 		SELECT DISTINCT host_id FROM grants
-		WHERE device_id = $1 AND revoked_at IS NULL ORDER BY host_id`, deviceID)
+		WHERE device_id = ?1 AND revoked_at IS NULL ORDER BY host_id`, deviceID)
 	if err != nil {
 		return nil, true, fmt.Errorf("list device grants: %w", err)
 	}
@@ -526,11 +526,11 @@ func revokeDeviceGrants(ctx context.Context, begin func(context.Context) (pgx.Tx
 	if err := rows.Err(); err != nil {
 		return nil, true, fmt.Errorf("list device grants: %w", err)
 	}
-	if _, err := tx.Exec(ctx, `UPDATE grants SET revoked_at = $2, updated_at = $2
-		WHERE device_id = $1 AND revoked_at IS NULL`, deviceID, at); err != nil {
+	if _, err := tx.Exec(ctx, `UPDATE grants SET revoked_at = ?2, updated_at = ?2
+		WHERE device_id = ?1 AND revoked_at IS NULL`, deviceID, at); err != nil {
 		return nil, true, fmt.Errorf("revoke device grants: %w", err)
 	}
-	if _, err := tx.Exec(ctx, "DELETE FROM device_credentials WHERE device_id=$1", deviceID); err != nil {
+	if _, err := tx.Exec(ctx, "DELETE FROM device_credentials WHERE device_id=?1", deviceID); err != nil {
 		return nil, true, err
 	}
 	if err := tx.Commit(ctx); err != nil {
@@ -543,7 +543,7 @@ func revokeDeviceGrants(ctx context.Context, begin func(context.Context) (pgx.Tx
 func (s *Store) PendingRevocations(ctx context.Context, hostID string) ([]Revocation, error) {
 	rows, err := s.db.Query(ctx, `
 		SELECT device_id, revoked_at, grant_generation FROM grants
-		WHERE host_id = $1 AND revoked_at IS NOT NULL AND replayed_at IS NULL
+		WHERE host_id = ?1 AND revoked_at IS NOT NULL AND replayed_at IS NULL
 		ORDER BY revoked_at, device_id`, hostID)
 	if err != nil {
 		return nil, fmt.Errorf("list pending revocations: %w", err)
@@ -572,9 +572,9 @@ func (s *Store) MarkRevocationsReplayed(ctx context.Context, hostID string, devi
 		return nil
 	}
 	for _, deviceID := range deviceIDs {
-		_, err := s.db.Exec(ctx, `UPDATE grants SET replayed_at=$4,updated_at=$4
-            WHERE host_id=$1 AND device_id=$2 AND revoked_at IS NOT NULL
-              AND replayed_at IS NULL AND revoked_at <= $3 AND grant_generation=$5`,
+		_, err := s.db.Exec(ctx, `UPDATE grants SET replayed_at=?4,updated_at=?4
+            WHERE host_id=?1 AND device_id=?2 AND revoked_at IS NOT NULL
+              AND replayed_at IS NULL AND revoked_at <= ?3 AND grant_generation=?5`,
 			hostID, deviceID, revokedBefore, at, generations[deviceID])
 		if err != nil {
 			return fmt.Errorf("mark revocations replayed: %w", err)
@@ -587,7 +587,7 @@ func (s *Store) MarkRevocationsReplayed(ctx context.Context, hostID string, devi
 func (s *Store) CountActiveGrants(ctx context.Context, deviceID string) (int, error) {
 	var count int
 	err := s.db.QueryRow(ctx, `
-		SELECT count(*) FROM grants WHERE device_id = $1 AND revoked_at IS NULL`, deviceID).Scan(&count)
+		SELECT count(*) FROM grants WHERE device_id = ?1 AND revoked_at IS NULL`, deviceID).Scan(&count)
 	if err != nil {
 		return 0, fmt.Errorf("count active grants: %w", err)
 	}
@@ -598,7 +598,7 @@ func (s *Store) CountActiveGrants(ctx context.Context, deviceID string) (int, er
 func writePairedDevice(ctx context.Context, tx pgx.Tx, hostID, deviceID, publicKeyFingerprint string, authHash []byte, enrollmentGeneration int64, at time.Time) error {
 	if command, err := tx.Exec(ctx, `
 		INSERT INTO devices (device_id, public_key_fingerprint, created_at, updated_at)
-        VALUES ($1, $2, $3, $3)
+        VALUES (?1, ?2, ?3, ?3)
 		ON CONFLICT (device_id) DO UPDATE
 		SET public_key_fingerprint = EXCLUDED.public_key_fingerprint,
 		    updated_at = EXCLUDED.updated_at
@@ -617,11 +617,11 @@ func writePairedDevice(ctx context.Context, tx pgx.Tx, hostID, deviceID, publicK
 
 	// A repair of the only Host rotates credentials. Other live Hosts retain
 	// their device credentials until an explicit global revocation.
-	if _, err := tx.Exec(ctx, `DELETE FROM device_credentials WHERE device_id=$1 AND NOT EXISTS(
-        SELECT 1 FROM grants WHERE device_id=$1 AND host_id<>$2 AND revoked_at IS NULL)`, deviceID, hostID); err != nil {
+	if _, err := tx.Exec(ctx, `DELETE FROM device_credentials WHERE device_id=?1 AND NOT EXISTS(
+        SELECT 1 FROM grants WHERE device_id=?1 AND host_id<>?2 AND revoked_at IS NULL)`, deviceID, hostID); err != nil {
 		return err
 	}
-	if command, err := tx.Exec(ctx, `INSERT INTO device_credentials(auth_hash,device_id,created_at) VALUES($1,$2,$3)
+	if command, err := tx.Exec(ctx, `INSERT INTO device_credentials(auth_hash,device_id,created_at) VALUES(?1,?2,?3)
         ON CONFLICT(auth_hash) DO UPDATE SET device_id=EXCLUDED.device_id WHERE device_credentials.device_id=EXCLUDED.device_id`, authHash, deviceID, at); err != nil {
 		return fmt.Errorf("store device credential: %w", err)
 	} else if command.RowsAffected() != 1 {
@@ -630,7 +630,7 @@ func writePairedDevice(ctx context.Context, tx pgx.Tx, hostID, deviceID, publicK
 
 	if _, err := tx.Exec(ctx, `
 		INSERT INTO grants (host_id, device_id, created_at, updated_at, revoked_at, replayed_at, grant_generation, enrollment_generation)
-		VALUES ($1, $2, $3, $3, NULL, NULL, 1, $4)
+		VALUES (?1, ?2, ?3, ?3, NULL, NULL, 1, ?4)
 		ON CONFLICT (host_id, device_id) DO UPDATE
 		SET updated_at = EXCLUDED.updated_at, revoked_at = NULL, replayed_at = NULL,
 		    grant_generation = grants.grant_generation + 1,
@@ -644,23 +644,23 @@ func writePairedDevice(ctx context.Context, tx pgx.Tx, hostID, deviceID, publicK
 
 func verifyPairingFences(ctx context.Context, tx pgx.Tx, operation *PairingOperation, hostID, deviceID string) (bool, error) {
 	var err error
-	if _, err = tx.Exec(ctx, `SELECT pg_advisory_xact_lock(hashtextextended('whalerein-device:' || $1, 0))`, deviceID); err != nil {
+	if _, err = tx.Exec(ctx, `SELECT ?1 /* pg_advisory_xact_lock */`, deviceID); err != nil {
 		return false, err
 	}
 	var generation, captured, hostGeneration, hostCaptured int64
 	var finished []byte
-	err = tx.QueryRow(ctx, `SELECT COALESCE((SELECT revocation_generation FROM devices WHERE device_id=$1),0)`, deviceID).Scan(&generation)
+	err = tx.QueryRow(ctx, `SELECT COALESCE((SELECT revocation_generation FROM devices WHERE device_id=?1),0)`, deviceID).Scan(&generation)
 	if err != nil {
 		return false, err
 	}
-	err = tx.QueryRow(ctx, `SELECT device_generation,host_generation,finish_hash FROM pairing_operations WHERE claim_id=$1 AND device_id=$2 AND host_id=$3`, operation.ClaimID, deviceID, hostID).Scan(&captured, &hostCaptured, &finished)
+	err = tx.QueryRow(ctx, `SELECT device_generation,host_generation,finish_hash FROM pairing_operations WHERE claim_id=?1 AND device_id=?2 AND host_id=?3`, operation.ClaimID, deviceID, hostID).Scan(&captured, &hostCaptured, &finished)
 	if err != nil {
 		return false, err
 	}
 	if len(finished) != 0 {
 		return false, nil
 	}
-	err = tx.QueryRow(ctx, `SELECT COALESCE((SELECT revocation_generation FROM grants WHERE host_id=$1 AND device_id=$2),0)`, hostID, deviceID).Scan(&hostGeneration)
+	err = tx.QueryRow(ctx, `SELECT COALESCE((SELECT revocation_generation FROM grants WHERE host_id=?1 AND device_id=?2),0)`, hostID, deviceID).Scan(&hostGeneration)
 	if err != nil {
 		return false, err
 	}
@@ -720,7 +720,7 @@ func commitPairing(ctx context.Context, begin func(context.Context) (pgx.Tx, err
 		}
 	}
 
-	command, err := tx.Exec(ctx, `UPDATE pairing_tokens SET used_at=$2,updated_at=$2 WHERE token_hash=$1 AND host_id=$3 AND used_at IS NULL AND expires_at>$2`, tokenHash, at, hostID)
+	command, err := tx.Exec(ctx, `UPDATE pairing_tokens SET used_at=?2,updated_at=?2 WHERE token_hash=?1 AND host_id=?3 AND used_at IS NULL AND expires_at>?2`, tokenHash, at, hostID)
 	if err != nil {
 		return false, err
 	}
@@ -740,7 +740,7 @@ func commitPairing(ctx context.Context, begin func(context.Context) (pgx.Tx, err
 			return false, ErrConflict
 		}
 		var generation uint64
-		if err := tx.QueryRow(ctx, "SELECT grant_generation FROM grants WHERE host_id=$1 AND device_id=$2", hostID, deviceID).Scan(&generation); err != nil {
+		if err := tx.QueryRow(ctx, "SELECT grant_generation FROM grants WHERE host_id=?1 AND device_id=?2", hostID, deviceID).Scan(&generation); err != nil {
 			return false, err
 		}
 		var claim whalereinv1.PairingClaim
@@ -757,16 +757,16 @@ func commitPairing(ctx context.Context, begin func(context.Context) (pgx.Tx, err
 		_, err = tx.Exec(ctx, `INSERT INTO requests (
 			request_id,host_id,device_id,kind,protocol_version,status,request_body,expires_at,
 			trace_id,forward_after,created_at,updated_at,payload_digest,result_body,body_reference,result_reference
-		) VALUES ($1,$2,$3,$4,$5,'received',$6,$7,$8,$9,$9,$9,$10,$10,$10,$10)`,
+		) VALUES (?1,?2,?3,?4,?5,'received',?6,?7,?8,?9,?9,?9,?10,?10,?10,?10)`,
 			notice.RequestId, hostID, deviceID, notice.Kind, notice.ProtocolVersion,
 			committedBody, time.UnixMilli(notice.ExpiresAtUnixMs), notice.TraceId, at, []byte{})
 		if err != nil {
 			return false, err
 		}
 		if operation.CloudSessionID != "" {
-			if _, err = tx.Exec(ctx, `UPDATE requests SET device_session_id=$2,
-				device_session_authority=(SELECT authority_revision FROM device_sessions WHERE session_id=$2)
-				WHERE request_id=$1`,
+			if _, err = tx.Exec(ctx, `UPDATE requests SET device_session_id=?2,
+				device_session_authority=(SELECT authority_revision FROM device_sessions WHERE session_id=?2)
+				WHERE request_id=?1`,
 				notice.RequestId, operation.CloudSessionID); err != nil {
 				return false, err
 			}
@@ -775,11 +775,11 @@ func commitPairing(ctx context.Context, begin func(context.Context) (pgx.Tx, err
 	if operation != nil {
 		op := operation
 		var generation uint64
-		if err := tx.QueryRow(ctx, "SELECT grant_generation FROM grants WHERE host_id=$1 AND device_id=$2", hostID, deviceID).Scan(&generation); err != nil {
+		if err := tx.QueryRow(ctx, "SELECT grant_generation FROM grants WHERE host_id=?1 AND device_id=?2", hostID, deviceID).Scan(&generation); err != nil {
 			return false, err
 		}
-		cmd, err := tx.Exec(ctx, `UPDATE pairing_operations SET finish_hash=$2,finish_response=$3,commit_request_id=$4,grant_generation=$5,auth_hash=$6
-            WHERE claim_id=$1 AND token_hash=$7 AND host_id=$8 AND device_id=$9 AND finish_hash IS NULL AND expires_at>$10`,
+		cmd, err := tx.Exec(ctx, `UPDATE pairing_operations SET finish_hash=?2,finish_response=?3,commit_request_id=?4,grant_generation=?5,auth_hash=?6
+            WHERE claim_id=?1 AND token_hash=?7 AND host_id=?8 AND device_id=?9 AND finish_hash IS NULL AND expires_at>?10`,
 			op.ClaimID, op.FinishHash, op.FinishResponse, notice.RequestId, generation, authHash, tokenHash, hostID, deviceID, at)
 		if err != nil {
 			return false, err
@@ -788,14 +788,14 @@ func commitPairing(ctx context.Context, begin func(context.Context) (pgx.Tx, err
 			return false, ErrConflict
 		}
 		_, err = tx.Exec(ctx, `INSERT INTO pairing_outcomes(claim_id,token_hash,host_id,device_id,finish_hash,grant_generation,auth_hash,commit_request_id,device_public_key,protocol_version,commit_binding_verified)
-		  VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,true)`, op.ClaimID, tokenHash, hostID, deviceID, op.FinishHash, generation, authHash, notice.RequestId, identity.PublicKey(response.DevicePublicKey, response.DevicePqPublicKey), response.ProtocolVersion)
+		  VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,true)`, op.ClaimID, tokenHash, hostID, deviceID, op.FinishHash, generation, authHash, notice.RequestId, identity.PublicKey(response.DevicePublicKey, response.DevicePqPublicKey), response.ProtocolVersion)
 		if err != nil {
 			return false, err
 		}
 		// Bind the Host-approved ID before activation so an intervening
 		// revocation can fence this exact generation.
 		if response.GrantId != "" {
-			if _, err := tx.Exec(ctx, "UPDATE pairing_outcomes SET grant_id=$2 WHERE claim_id=$1", op.ClaimID, response.GrantId); err != nil {
+			if _, err := tx.Exec(ctx, "UPDATE pairing_outcomes SET grant_id=?2 WHERE claim_id=?1", op.ClaimID, response.GrantId); err != nil {
 				return false, err
 			}
 		}
@@ -804,9 +804,9 @@ func commitPairing(ctx context.Context, begin func(context.Context) (pgx.Tx, err
 	// transaction after the caller sampled its clock. Check real database time
 	// immediately before commit so the original deadlines cannot be extended.
 	var databaseNow, tokenExpiry, operationExpiry time.Time
-	if err := tx.QueryRow(ctx, `SELECT clock_timestamp(),t.expires_at,p.expires_at
+	if err := tx.QueryRow(ctx, `SELECT (unixepoch()*1000),t.expires_at,p.expires_at
 		FROM pairing_tokens t JOIN pairing_operations p ON p.token_hash=t.token_hash
-		WHERE t.token_hash=$1 AND t.host_id=$2 AND p.claim_id=$3 AND p.host_id=$2 AND p.device_id=$4`, tokenHash, hostID, operation.ClaimID, deviceID).Scan(&databaseNow, &tokenExpiry, &operationExpiry); err != nil {
+		WHERE t.token_hash=?1 AND t.host_id=?2 AND p.claim_id=?3 AND p.host_id=?2 AND p.device_id=?4`, tokenHash, hostID, operation.ClaimID, deviceID).Scan(&databaseNow, &tokenExpiry, &operationExpiry); err != nil {
 		return false, err
 	}
 	if databaseNow.Before(at) {
@@ -853,7 +853,7 @@ func (s *Store) AdmissionGrantFor(ctx context.Context, hostID, deviceID string) 
 		SELECT g.host_id, g.device_id, g.active, g.grant_generation,
 		       g.revocation_generation, d.revocation_generation, g.enrollment_generation
 		FROM grant_authority g JOIN devices d ON d.device_id = g.device_id
-		WHERE g.host_id = $1 AND g.device_id = $2`, hostID, deviceID)
+		WHERE g.host_id = ?1 AND g.device_id = ?2`, hostID, deviceID)
 	grant, err := scanAdmissionGrant(row)
 	if err != nil {
 		return AdmissionGrant{}, err
@@ -904,7 +904,7 @@ func (s *Store) ListHostGrants(ctx context.Context, hostID string) ([]AdmissionG
 		SELECT g.host_id, g.device_id, g.active, g.grant_generation,
 		       g.revocation_generation, d.revocation_generation, g.enrollment_generation
 		FROM grant_authority g JOIN devices d ON d.device_id = g.device_id
-		WHERE g.host_id = $1
+		WHERE g.host_id = ?1
 		ORDER BY g.device_id`, hostID)
 	if err != nil {
 		return nil, fmt.Errorf("list host grants: %w", err)
@@ -931,7 +931,7 @@ func (s *Store) ListDeviceGrants(ctx context.Context, deviceID string) ([]Admiss
 		SELECT g.host_id, g.device_id, g.active, g.grant_generation,
 		       g.revocation_generation, d.revocation_generation, g.enrollment_generation
 		FROM grant_authority g JOIN devices d ON d.device_id = g.device_id
-		WHERE g.device_id = $1
+		WHERE g.device_id = ?1
 		ORDER BY g.host_id`, deviceID)
 	if err != nil {
 		return nil, fmt.Errorf("list device grants: %w", err)

@@ -31,13 +31,13 @@ func (s *Store) ConsumeHostSignature(ctx context.Context, signatureHash []byte, 
 	}
 	// Opportunistic retention keeps the table bounded without a separate
 	// worker. Host authorization is rare, so the extra DELETE is cheap.
-	if _, err := s.db.Exec(ctx, `DELETE FROM host_signature_replays WHERE created_at < $1`,
+	if _, err := s.db.Exec(ctx, `DELETE FROM host_signature_replays WHERE created_at < ?1`,
 		at.Add(-HostSignatureReplayRetention)); err != nil {
 		return false, fmt.Errorf("prune host signatures: %w", err)
 	}
 	command, err := s.db.Exec(ctx, `
 		INSERT INTO host_signature_replays (signature_hash, host_id, purpose, device_id, signed_at_unix_ms, created_at)
-		VALUES ($1, $2, $3, $4, $5, $6)
+		VALUES (?1, ?2, ?3, ?4, ?5, ?6)
 		ON CONFLICT (signature_hash) DO NOTHING`,
 		signatureHash, hostID, purpose, deviceID, signedAtUnixMs, at)
 	if err != nil {
@@ -57,7 +57,7 @@ func (s *Store) ReleaseHostSignature(ctx context.Context, signatureHash []byte) 
 	if len(signatureHash) != 32 {
 		return errors.New("release host signature: signature hash must be 32 bytes")
 	}
-	if _, err := s.poolExec(ctx, `DELETE FROM host_signature_replays WHERE signature_hash = $1`, signatureHash); err != nil {
+	if _, err := s.poolExec(ctx, `DELETE FROM host_signature_replays WHERE signature_hash = ?1`, signatureHash); err != nil {
 		return fmt.Errorf("release host signature: %w", err)
 	}
 	return nil

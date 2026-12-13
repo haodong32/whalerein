@@ -21,10 +21,10 @@ func (s *Store) WorkspaceForDevice(ctx context.Context, hostID, deviceID string)
 	}
 	query := `SELECT e.workspace_id
 		FROM grant_authority g JOIN external_enrollments e ON e.host_id = g.host_id
-		WHERE g.device_id = $1 AND g.active`
+		WHERE g.device_id = ?1 AND g.active`
 	args := []any{deviceID}
 	if hostID != "" {
-		query += ` AND g.host_id = $2`
+		query += ` AND g.host_id = ?2`
 		args = append(args, hostID)
 	}
 	query += ` ORDER BY g.updated_at DESC, g.host_id LIMIT 1`

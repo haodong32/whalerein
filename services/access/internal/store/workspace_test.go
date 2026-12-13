@@ -31,7 +31,7 @@ func seedWorkspaceGrant(t *testing.T, db *Store, hostID, deviceID, workspace str
 	if _, err := db.db.Exec(ctx, `INSERT INTO external_enrollments
 		(host_id, workspace_id, enrollment_revision, host_signing_public_key, host_noise_public_key,
 		 broker_credential_hash, operation_id, state)
-		VALUES ($1, $2, '1', X'', X'', X'', $1, 'enrollment_ready')`, hostID, workspace); err != nil {
+		VALUES (?1, ?2, '1', X'', X'', X'', ?1, 'enrollment_ready')`, hostID, workspace); err != nil {
 		t.Fatal(err)
 	}
 	revokedAt := any(nil)
@@ -40,7 +40,7 @@ func seedWorkspaceGrant(t *testing.T, db *Store, hostID, deviceID, workspace str
 	}
 	if _, err := db.db.Exec(ctx, `INSERT INTO grants
 		(host_id, device_id, grant_generation, enrollment_generation, revoked_at)
-		VALUES ($1, $2, 1, 1, $3)`, hostID, deviceID, revokedAt); err != nil {
+		VALUES (?1, ?2, 1, 1, ?3)`, hostID, deviceID, revokedAt); err != nil {
 		t.Fatal(err)
 	}
 }

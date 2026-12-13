@@ -33,17 +33,17 @@ func TestListDeviceSessionHostsPageAppliesWorkspaceScopeBeforePaging(t *testing.
 		}
 		if _, err := data.db.Exec(ctx, `INSERT INTO external_enrollments
 			(host_id, workspace_id, enrollment_revision, host_signing_public_key, host_noise_public_key, broker_credential_hash, operation_id, state)
-			VALUES ($1, $2, 'revision', X'', X'', X'', $1, 'enrollment_ready')`, host.id, host.workspace); err != nil {
+			VALUES (?1, ?2, 'revision', X'', X'', X'', ?1, 'enrollment_ready')`, host.id, host.workspace); err != nil {
 			t.Fatal(err)
 		}
 		if _, err := data.db.Exec(ctx, `INSERT INTO grants(host_id, device_id, grant_generation, enrollment_generation)
-			VALUES ($1, 'device', 1, 1)`, host.id); err != nil {
+			VALUES (?1, 'device', 1, 1)`, host.id); err != nil {
 			t.Fatal(err)
 		}
 		if _, err := data.db.Exec(ctx, `INSERT INTO pairing_outcomes
 			(claim_id, token_hash, host_id, device_id, finish_hash, grant_generation, auth_hash, commit_request_id,
 				host_confirmed, commit_binding_verified, host_confirmation_verified)
-			VALUES ($1, zeroblob(33), $1, 'device', X'', 1, X'', $1, 1, 1, 1)`, host.id); err != nil {
+			VALUES (?1, zeroblob(33), ?1, 'device', X'', 1, X'', ?1, 1, 1, 1)`, host.id); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -90,7 +90,7 @@ func TestListAuthorizedHostsPagePreservesOrderAndForwardsTheWindow(t *testing.T)
 	}}
 	var gotLimit, gotOffset int
 	db := &fakeDB{t: t, queryFn: func(_ context.Context, sql string, args ...any) (pgx.Rows, error) {
-		if !strings.Contains(sql, "LIMIT $2 OFFSET $3") {
+		if !strings.Contains(sql, "LIMIT ?2 OFFSET ?3") {
 			t.Fatalf("page query lost its window: %q", sql)
 		}
 		if len(args) != 3 || args[0] != "device" {

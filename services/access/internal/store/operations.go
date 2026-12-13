@@ -41,23 +41,23 @@ type PairingOperation struct {
 // DeviceGeneration captures a revocation fence before any asynchronous HELLO work.
 func (s *Store) DeviceGeneration(ctx context.Context, deviceID string) (int64, error) {
 	var generation int64
-	err := s.db.QueryRow(ctx, `SELECT COALESCE((SELECT revocation_generation FROM devices WHERE device_id=$1),0)`, deviceID).Scan(&generation)
+	err := s.db.QueryRow(ctx, `SELECT COALESCE((SELECT revocation_generation FROM devices WHERE device_id=?1),0)`, deviceID).Scan(&generation)
 	return generation, err
 }
 
 // HostGeneration captures the independent Host-grant revocation fence.
 func (s *Store) HostGeneration(ctx context.Context, hostID, deviceID string) (int64, error) {
 	var generation int64
-	err := s.db.QueryRow(ctx, `SELECT COALESCE((SELECT revocation_generation FROM grants WHERE host_id=$1 AND device_id=$2),0)`, hostID, deviceID).Scan(&generation)
+	err := s.db.QueryRow(ctx, `SELECT COALESCE((SELECT revocation_generation FROM grants WHERE host_id=?1 AND device_id=?2),0)`, hostID, deviceID).Scan(&generation)
 	return generation, err
 }
 
 // PairingGenerations takes both fencing values in one database snapshot before token-lock waits.
 func (s *Store) PairingGenerations(ctx context.Context, tokenHash []byte, deviceID string) (int64, int64, error) {
 	var deviceGeneration, hostGeneration int64
-	err := s.db.QueryRow(ctx, `SELECT COALESCE((SELECT revocation_generation FROM devices WHERE device_id=$2),0),
-       COALESCE((SELECT revocation_generation FROM grants WHERE host_id=t.host_id AND device_id=$2),0)
-       FROM pairing_tokens t WHERE t.token_hash=$1`, tokenHash, deviceID).Scan(&deviceGeneration, &hostGeneration)
+	err := s.db.QueryRow(ctx, `SELECT COALESCE((SELECT revocation_generation FROM devices WHERE device_id=?2),0),
+       COALESCE((SELECT revocation_generation FROM grants WHERE host_id=t.host_id AND device_id=?2),0)
+       FROM pairing_tokens t WHERE t.token_hash=?1`, tokenHash, deviceID).Scan(&deviceGeneration, &hostGeneration)
 	return deviceGeneration, hostGeneration, wrapRequestScan(err)
 }
 
@@ -72,11 +72,11 @@ func savePairingOperation(ctx context.Context, begin func(context.Context) (pgx.
 		return err
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
-	if _, err = tx.Exec(ctx, `SELECT pg_advisory_xact_lock(hashtextextended('whalerein-device:' || $1, 0))`, op.DeviceID); err != nil {
+	if _, err = tx.Exec(ctx, `SELECT ?1 /* pg_advisory_xact_lock */`, op.DeviceID); err != nil {
 		return err
 	}
 	var generation int64
-	err = tx.QueryRow(ctx, `SELECT COALESCE((SELECT revocation_generation FROM devices WHERE device_id=$1),0)`, op.DeviceID).Scan(&generation)
+	err = tx.QueryRow(ctx, `SELECT COALESCE((SELECT revocation_generation FROM devices WHERE device_id=?1),0)`, op.DeviceID).Scan(&generation)
 	if err != nil {
 		return err
 	}
@@ -84,7 +84,7 @@ func savePairingOperation(ctx context.Context, begin func(context.Context) (pgx.
 		return ErrPairingFenced
 	}
 	var hostGeneration int64
-	err = tx.QueryRow(ctx, `SELECT COALESCE((SELECT revocation_generation FROM grants WHERE host_id=$1 AND device_id=$2),0)`, op.HostID, op.DeviceID).Scan(&hostGeneration)
+	err = tx.QueryRow(ctx, `SELECT COALESCE((SELECT revocation_generation FROM grants WHERE host_id=?1 AND device_id=?2),0)`, op.HostID, op.DeviceID).Scan(&hostGeneration)
 	if err != nil {
 		return err
 	}
@@ -92,7 +92,7 @@ func savePairingOperation(ctx context.Context, begin func(context.Context) (pgx.
 		return ErrPairingFenced
 	}
 	var completed bool
-	if err = tx.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM pairing_outcomes WHERE claim_id=$1)`, op.ClaimID).Scan(&completed); err != nil {
+	if err = tx.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM pairing_outcomes WHERE claim_id=?1)`, op.ClaimID).Scan(&completed); err != nil {
 		return err
 	}
 	if completed {
@@ -100,7 +100,7 @@ func savePairingOperation(ctx context.Context, begin func(context.Context) (pgx.
 	}
 	_, err = tx.Exec(ctx, `INSERT INTO pairing_operations
         (claim_id,token_hash,host_id,device_id,hello_hash,hello_response,expires_at,device_generation,host_generation)
-        VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9)`, op.ClaimID, op.TokenHash, op.HostID, op.DeviceID, op.HelloHash, op.HelloResponse, op.ExpiresAt, op.DeviceGeneration, op.HostGeneration)
+        VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9)`, op.ClaimID, op.TokenHash, op.HostID, op.DeviceID, op.HelloHash, op.HelloResponse, op.ExpiresAt, op.DeviceGeneration, op.HostGeneration)
 	if isUniqueViolation(err) {
 		return ErrConflict
 	}
@@ -110,7 +110,7 @@ func savePairingOperation(ctx context.Context, begin func(context.Context) (pgx.
 	// Device-fence contention must not extend the original invitation or
 	// pending HELLO lifetime. The transaction rolls back if either expired.
 	var databaseNow, tokenExpiry time.Time
-	if err = tx.QueryRow(ctx, `SELECT clock_timestamp(),expires_at FROM pairing_tokens WHERE token_hash=$1 AND host_id=$2`, op.TokenHash, op.HostID).Scan(&databaseNow, &tokenExpiry); err != nil {
+	if err = tx.QueryRow(ctx, `SELECT (unixepoch()*1000),expires_at FROM pairing_tokens WHERE token_hash=?1 AND host_id=?2`, op.TokenHash, op.HostID).Scan(&databaseNow, &tokenExpiry); err != nil {
 		return err
 	}
 	if applicationNow := time.Now().UTC(); databaseNow.Before(applicationNow) {
@@ -131,7 +131,7 @@ func savePairingOperation(ctx context.Context, begin func(context.Context) (pgx.
 		}
 		if _, err := tx.Exec(ctx, `INSERT INTO pairing_device_sessions
 			(claim_id,session_id,workspace_id,host_id,device_id,expires_at,authority_revision)
-			VALUES ($1,$2,$3,$4,$5,$6,(SELECT authority_revision FROM device_sessions WHERE session_id=$2))`, op.ClaimID, op.CloudSessionID, op.CloudWorkspaceID,
+			VALUES (?1,?2,?3,?4,?5,?6,(SELECT authority_revision FROM device_sessions WHERE session_id=?2))`, op.ClaimID, op.CloudSessionID, op.CloudWorkspaceID,
 			op.HostID, op.DeviceID, op.ExpiresAt); err != nil {
 			if isUniqueViolation(err) {
 				return ErrPairingFenced
@@ -155,19 +155,19 @@ func pairingFenced(ctx context.Context, begin func(context.Context) (pgx.Tx, err
 		return false, err
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
-	if _, err = tx.Exec(ctx, `SELECT pg_advisory_xact_lock(hashtextextended('whalerein-device:' || $1, 0))`, deviceID); err != nil {
+	if _, err = tx.Exec(ctx, `SELECT ?1 /* pg_advisory_xact_lock */`, deviceID); err != nil {
 		return false, err
 	}
 	var capturedDevice, capturedHost, currentDevice, currentHost int64
 	var finished []byte
-	err = tx.QueryRow(ctx, `SELECT device_generation,host_generation,finish_hash FROM pairing_operations WHERE claim_id=$1 AND host_id=$2 AND device_id=$3`, claimID, hostID, deviceID).Scan(&capturedDevice, &capturedHost, &finished)
+	err = tx.QueryRow(ctx, `SELECT device_generation,host_generation,finish_hash FROM pairing_operations WHERE claim_id=?1 AND host_id=?2 AND device_id=?3`, claimID, hostID, deviceID).Scan(&capturedDevice, &capturedHost, &finished)
 	if err != nil {
 		return false, err
 	}
 	if len(finished) != 0 {
 		return false, nil
 	}
-	err = tx.QueryRow(ctx, `SELECT COALESCE((SELECT revocation_generation FROM devices WHERE device_id=$1),0),COALESCE((SELECT revocation_generation FROM grants WHERE host_id=$2 AND device_id=$1),0)`, deviceID, hostID).Scan(&currentDevice, &currentHost)
+	err = tx.QueryRow(ctx, `SELECT COALESCE((SELECT revocation_generation FROM devices WHERE device_id=?1),0),COALESCE((SELECT revocation_generation FROM grants WHERE host_id=?2 AND device_id=?1),0)`, deviceID, hostID).Scan(&currentDevice, &currentHost)
 	if err != nil {
 		return false, err
 	}
@@ -182,7 +182,7 @@ func (s *Store) PairingOperation(ctx context.Context, claimID string) (PairingOp
         EXISTS(SELECT 1 FROM grants g JOIN device_credentials c ON c.device_id=g.device_id
             WHERE g.host_id=p.host_id AND g.device_id=p.device_id AND g.revoked_at IS NULL
             AND g.grant_generation=p.grant_generation AND c.auth_hash=p.auth_hash)
-        FROM pairing_operations p WHERE claim_id=$1`, claimID).Scan(&op.ClaimID, &op.TokenHash, &op.HostID, &op.DeviceID,
+        FROM pairing_operations p WHERE claim_id=?1`, claimID).Scan(&op.ClaimID, &op.TokenHash, &op.HostID, &op.DeviceID,
 		&op.HelloHash, &op.HelloResponse, &op.ExpiresAt, &op.FinishHash, &op.FinishResponse, &op.CommitRequestID,
 		&op.GrantGeneration, &op.AuthHash, &op.Active)
 	return op, wrapRequestScan(err)
@@ -217,8 +217,8 @@ func verifyPersistedCommitTx(ctx context.Context, tx pgx.Tx, claimID, hostID, de
 	err := tx.QueryRow(ctx, `SELECT r.request_body,o.grant_generation,d.public_key_fingerprint,r.protocol_version,r.created_at,r.expires_at
       FROM requests r JOIN pairing_outcomes o ON o.commit_request_id=r.request_id
       JOIN devices d ON d.device_id=o.device_id
-      WHERE o.claim_id=$1 AND o.host_id=$2 AND o.device_id=$3 AND r.request_id=$4
-		AND r.host_id=$2 AND r.device_id=$3 AND r.kind=$5`, claimID, hostID, deviceID, requestID, int32(whalereinv1.RequestKind_REQUEST_KIND_PAIRING_AUTHORIZE)).Scan(&body, &generation, &fingerprint, &requestProtocol, &requestCreated, &requestExpires)
+      WHERE o.claim_id=?1 AND o.host_id=?2 AND o.device_id=?3 AND r.request_id=?4
+		AND r.host_id=?2 AND r.device_id=?3 AND r.kind=?5`, claimID, hostID, deviceID, requestID, int32(whalereinv1.RequestKind_REQUEST_KIND_PAIRING_AUTHORIZE)).Scan(&body, &generation, &fingerprint, &requestProtocol, &requestCreated, &requestExpires)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return false, nil
 	}
@@ -239,7 +239,7 @@ func verifyPersistedCommitTx(ctx context.Context, tx pgx.Tx, claimID, hostID, de
 func storedPairingAckTx(ctx context.Context, tx pgx.Tx, hostID, deviceID, requestID string) (time.Time, string, bool, error) {
 	var body []byte
 	var received time.Time
-	err := tx.QueryRow(ctx, `SELECT result_body,updated_at FROM requests WHERE request_id=$1 AND host_id=$2 AND device_id=$3 AND kind=$4 AND status='succeeded' AND updated_at<expires_at AND bodies_cleared IS DISTINCT FROM true`, requestID, hostID, deviceID, int32(whalereinv1.RequestKind_REQUEST_KIND_PAIRING_AUTHORIZE)).Scan(&body, &received)
+	err := tx.QueryRow(ctx, `SELECT result_body,updated_at FROM requests WHERE request_id=?1 AND host_id=?2 AND device_id=?3 AND kind=?4 AND status='succeeded' AND updated_at<expires_at AND bodies_cleared IS DISTINCT FROM true`, requestID, hostID, deviceID, int32(whalereinv1.RequestKind_REQUEST_KIND_PAIRING_AUTHORIZE)).Scan(&body, &received)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return time.Time{}, "", false, nil
 	}
@@ -266,7 +266,7 @@ func pairingOutcome(ctx context.Context, begin func(context.Context) (pgx.Tx, er
 		return out, err
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
-	if _, err = tx.Exec(ctx, `SELECT pg_advisory_xact_lock(hashtextextended('whalerein-device:' || $1, 0))`, deviceID); err != nil {
+	if _, err = tx.Exec(ctx, `SELECT ?1 /* pg_advisory_xact_lock */`, deviceID); err != nil {
 		return out, err
 	}
 	var requestID string
@@ -277,7 +277,7 @@ func pairingOutcome(ctx context.Context, begin func(context.Context) (pgx.Tx, er
       WHERE g.host_id=o.host_id AND g.device_id=o.device_id AND g.revoked_at IS NULL
       AND g.grant_generation=o.grant_generation AND c.auth_hash=o.auth_hash),
       COALESCE(o.grant_id,'')
-      FROM pairing_outcomes o WHERE o.claim_id=$1 AND o.device_id=$2`, claimID, deviceID).Scan(&out.ClaimID, &out.TokenHash, &out.HostID, &out.DeviceID, &out.FinishHash, &out.DevicePublicKey, &out.ProtocolVersion, &out.HostConfirmed, &requestID, &bindingVerified, &confirmationVerified, &out.Active, &out.GrantID)
+      FROM pairing_outcomes o WHERE o.claim_id=?1 AND o.device_id=?2`, claimID, deviceID).Scan(&out.ClaimID, &out.TokenHash, &out.HostID, &out.DeviceID, &out.FinishHash, &out.DevicePublicKey, &out.ProtocolVersion, &out.HostConfirmed, &requestID, &bindingVerified, &confirmationVerified, &out.Active, &out.GrantID)
 	}
 	if err = load(); err != nil {
 		return out, wrapRequestScan(err)
@@ -291,7 +291,7 @@ func pairingOutcome(ctx context.Context, begin func(context.Context) (pgx.Tx, er
 			return out, err
 		}
 		if bindingVerified {
-			result, updateErr := tx.Exec(ctx, `UPDATE pairing_outcomes SET commit_binding_verified=true WHERE claim_id=$1 AND host_id=$2 AND device_id=$3 AND commit_request_id=$4`, claimID, out.HostID, deviceID, requestID)
+			result, updateErr := tx.Exec(ctx, `UPDATE pairing_outcomes SET commit_binding_verified=true WHERE claim_id=?1 AND host_id=?2 AND device_id=?3 AND commit_request_id=?4`, claimID, out.HostID, deviceID, requestID)
 			if updateErr != nil {
 				return out, updateErr
 			}
@@ -304,7 +304,7 @@ func pairingOutcome(ctx context.Context, begin func(context.Context) (pgx.Tx, er
 	// confirm such a body; an absent body leaves the durable proof intact.
 	if bindingVerified {
 		var retained bool
-		if err = tx.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM requests WHERE request_id=$1 AND octet_length(request_body)>0)`, requestID).Scan(&retained); err != nil {
+		if err = tx.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM requests WHERE request_id=?1 AND octet_length(request_body)>0)`, requestID).Scan(&retained); err != nil {
 			return out, err
 		}
 		if retained {
@@ -329,7 +329,7 @@ func pairingOutcome(ctx context.Context, begin func(context.Context) (pgx.Tx, er
 				return out, ackErr
 			}
 			if validAck {
-				result, updateErr := tx.Exec(ctx, `UPDATE pairing_outcomes SET host_confirmation_verified=true WHERE claim_id=$1 AND host_id=$2 AND device_id=$3 AND commit_request_id=$4`, claimID, out.HostID, deviceID, requestID)
+				result, updateErr := tx.Exec(ctx, `UPDATE pairing_outcomes SET host_confirmation_verified=true WHERE claim_id=?1 AND host_id=?2 AND device_id=?3 AND commit_request_id=?4`, claimID, out.HostID, deviceID, requestID)
 				if updateErr != nil {
 					return out, updateErr
 				}
@@ -389,8 +389,8 @@ func reconcilePairingOutcomes(ctx context.Context, query func(context.Context, s
 		   LEFT JOIN pairing_tokens t ON t.token_hash=p.token_hash
            JOIN requests r ON r.request_id=o.commit_request_id
 		   WHERE (NOT o.commit_binding_verified OR (NOT o.host_confirmation_verified AND (o.host_confirmed OR o.device_public_key IS NULL OR (r.status='succeeded' AND octet_length(r.result_body)>0))))
-		     AND (($2 AND (p.expires_at<=$1 OR t.expires_at<=$1)) OR (NOT $2 AND r.expires_at<=$1)) AND o.claim_id>$3
-           ORDER BY o.claim_id LIMIT $4`, cutoff, operationCleanup, after, batchSize)
+		     AND ((?2 AND (p.expires_at<=?1 OR t.expires_at<=?1)) OR (NOT ?2 AND r.expires_at<=?1)) AND o.claim_id>?3
+           ORDER BY o.claim_id LIMIT ?4`, cutoff, operationCleanup, after, batchSize)
 		if err != nil {
 			return err
 		}
@@ -417,7 +417,7 @@ func reconcilePairingOutcomes(ctx context.Context, query func(context.Context, s
 				if beginErr != nil {
 					return beginErr
 				}
-				if _, err = tx.Exec(ctx, `SELECT pg_advisory_xact_lock(hashtextextended('whalerein-device:' || $1, 0))`, item.device); err == nil {
+				if _, err = tx.Exec(ctx, `SELECT ?1 /* pg_advisory_xact_lock */`, item.device); err == nil {
 					_, err = confirmPairingHostTx(ctx, tx, item.claim, item.host, item.device, item.request, "", item.created, false)
 				}
 				if err == nil {
@@ -447,7 +447,7 @@ func confirmPairingHostTx(ctx context.Context, tx pgx.Tx, claimID, hostID, devic
 		return false, ErrConflict
 	}
 	var requestExists bool
-	if err := tx.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM requests WHERE request_id=$1 AND host_id=$2 AND device_id=$3 AND kind=$4 AND expires_at>$5)`, requestID, hostID, deviceID, int32(whalereinv1.RequestKind_REQUEST_KIND_PAIRING_AUTHORIZE), at).Scan(&requestExists); err != nil {
+	if err := tx.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM requests WHERE request_id=?1 AND host_id=?2 AND device_id=?3 AND kind=?4 AND expires_at>?5)`, requestID, hostID, deviceID, int32(whalereinv1.RequestKind_REQUEST_KIND_PAIRING_AUTHORIZE), at).Scan(&requestExists); err != nil {
 		return false, err
 	}
 	if !requestExists {
@@ -460,7 +460,7 @@ func confirmPairingHostTx(ctx context.Context, tx pgx.Tx, claimID, hostID, devic
       EXISTS(SELECT 1 FROM grants g JOIN device_credentials c ON c.device_id=g.device_id
         WHERE g.host_id=o.host_id AND g.device_id=o.device_id AND g.revoked_at IS NULL
 		  AND g.grant_generation=o.grant_generation AND c.auth_hash=o.auth_hash),o.commit_binding_verified
-		  FROM pairing_outcomes o WHERE o.claim_id=$1 AND o.host_id=$2 AND o.device_id=$3 AND o.commit_request_id=$4`, claimID, hostID, deviceID, requestID).Scan(&publicKey, &protocol, &active, &bindingVerified)
+		  FROM pairing_outcomes o WHERE o.claim_id=?1 AND o.host_id=?2 AND o.device_id=?3 AND o.commit_request_id=?4`, claimID, hostID, deviceID, requestID).Scan(&publicKey, &protocol, &active, &bindingVerified)
 	if err != nil {
 		return false, wrapRequestScan(err)
 	}
@@ -471,7 +471,7 @@ func confirmPairingHostTx(ctx context.Context, tx pgx.Tx, claimID, hostID, devic
 		return false, ErrConflict
 	}
 	var deviceFingerprint string
-	if err = tx.QueryRow(ctx, `SELECT public_key_fingerprint FROM devices WHERE device_id=$1`, deviceID).Scan(&deviceFingerprint); err != nil {
+	if err = tx.QueryRow(ctx, `SELECT public_key_fingerprint FROM devices WHERE device_id=?1`, deviceID).Scan(&deviceFingerprint); err != nil {
 		return false, wrapRequestScan(err)
 	}
 	if deviceFingerprint != identity.Fingerprint(publicKey) {
@@ -488,14 +488,14 @@ func confirmPairingHostTx(ctx context.Context, tx pgx.Tx, claimID, hostID, devic
 		// A previously verified COMMIT may have been deliberately cleared by
 		// retention. A contradictory nonempty body must never use this path.
 		var cleaned bool
-		if err := tx.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM requests WHERE request_id=$1 AND host_id=$2 AND device_id=$3 AND kind=$4 AND protocol_version=$5 AND expires_at>created_at AND bodies_cleared IS TRUE AND octet_length(request_body)=0)`, requestID, hostID, deviceID, int32(whalereinv1.RequestKind_REQUEST_KIND_PAIRING_AUTHORIZE), protocol).Scan(&cleaned); err != nil {
+		if err := tx.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM requests WHERE request_id=?1 AND host_id=?2 AND device_id=?3 AND kind=?4 AND protocol_version=?5 AND expires_at>created_at AND bodies_cleared IS TRUE AND octet_length(request_body)=0)`, requestID, hostID, deviceID, int32(whalereinv1.RequestKind_REQUEST_KIND_PAIRING_AUTHORIZE), protocol).Scan(&cleaned); err != nil {
 			return false, err
 		}
 		if !cleaned {
 			return false, ErrConflict
 		}
 	}
-	result, err := tx.Exec(ctx, `UPDATE pairing_outcomes SET device_public_key=$5,protocol_version=$6,commit_binding_verified=true,host_confirmed=CASE WHEN $7 THEN true ELSE host_confirmed END,host_confirmation_verified=CASE WHEN $7 THEN true ELSE host_confirmation_verified END,grant_id=CASE WHEN $8<>'' THEN $8 ELSE grant_id END WHERE claim_id=$1 AND host_id=$2 AND device_id=$3 AND commit_request_id=$4 AND ($8='' OR grant_id IS NULL OR grant_id=$8)`, claimID, hostID, deviceID, requestID, publicKey, protocol, markConfirmed, grantID)
+	result, err := tx.Exec(ctx, `UPDATE pairing_outcomes SET device_public_key=?5,protocol_version=?6,commit_binding_verified=true,host_confirmed=CASE WHEN ?7 THEN true ELSE host_confirmed END,host_confirmation_verified=CASE WHEN ?7 THEN true ELSE host_confirmation_verified END,grant_id=CASE WHEN ?8<>'' THEN ?8 ELSE grant_id END WHERE claim_id=?1 AND host_id=?2 AND device_id=?3 AND commit_request_id=?4 AND (?8='' OR grant_id IS NULL OR grant_id=?8)`, claimID, hostID, deviceID, requestID, publicKey, protocol, markConfirmed, grantID)
 	if err != nil {
 		return false, err
 	}
@@ -515,7 +515,7 @@ func confirmPairingHost(ctx context.Context, begin func(context.Context) (pgx.Tx
 		return false, err
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
-	if _, err = tx.Exec(ctx, `SELECT pg_advisory_xact_lock(hashtextextended('whalerein-device:' || $1, 0))`, deviceID); err != nil {
+	if _, err = tx.Exec(ctx, `SELECT ?1 /* pg_advisory_xact_lock */`, deviceID); err != nil {
 		return false, err
 	}
 	if err := applyDeviceSessionAuthority(ctx, tx); err != nil {

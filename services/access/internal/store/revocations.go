@@ -44,7 +44,7 @@ func (s *Store) FenceRevocations(ctx context.Context, entries []RevocationEntry)
 			revision = 1
 		}
 		if _, err := tx.Exec(ctx, `
-			INSERT INTO device_sessions (session_id,revision,revoked) VALUES ($1,$2,1)
+			INSERT INTO device_sessions (session_id,revision,revoked) VALUES (?1,?2,1)
 			ON CONFLICT (session_id) DO UPDATE SET
 				revision=MAX(device_sessions.revision,excluded.revision), revoked=1`,
 			entry.TargetID, revision); err != nil {
@@ -58,7 +58,7 @@ func (s *Store) FenceRevocations(ctx context.Context, entries []RevocationEntry)
 // forward, so a racing replica or a retried page can never rewind it.
 func (s *Store) AdvanceRevocationCursor(ctx context.Context, seq int64, at time.Time) error {
 	_, err := s.db.Exec(ctx, `
-		UPDATE revocation_cursor SET seq=MAX(seq,$1), synced_at_unix_ms=$2 WHERE id=1`,
+		UPDATE revocation_cursor SET seq=MAX(seq,?1), synced_at_unix_ms=?2 WHERE id=1`,
 		seq, at.UTC().UnixMilli())
 	return err
 }

@@ -141,7 +141,7 @@ func TestWorkspaceDeviceAndSessionSelection(t *testing.T) {
 		{"h1", "d3", now.UnixMilli()},
 	} {
 		if _, err := db.db.Exec(ctx, `INSERT INTO grants (host_id, device_id, revoked_at)
-			VALUES ($1,$2,$3)`, grant.host, grant.device, grant.revoked); err != nil {
+			VALUES (?1,?2,?3)`, grant.host, grant.device, grant.revoked); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -169,7 +169,7 @@ func TestWorkspaceDeviceAndSessionSelection(t *testing.T) {
 		}
 		if _, err := db.db.Exec(ctx, `INSERT INTO device_sessions
 			(session_id, workspace_id, device_id, revision, expires_at, revoked)
-			VALUES ($1,$2,'d1',1,$3,$4)`, session.id, workspace, session.expires, session.revoked); err != nil {
+			VALUES (?1,?2,'d1',1,?3,?4)`, session.id, workspace, session.expires, session.revoked); err != nil {
 			t.Fatal(err)
 		}
 	}

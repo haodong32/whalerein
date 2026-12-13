@@ -239,19 +239,19 @@ func (s *Store) ReservePayload(ctx context.Context, reservation PayloadReservati
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
 	for _, key := range orderedPayloadLocks(reservation.NodeID, reservation.HostID) {
-		if _, err := tx.Exec(ctx, `SELECT pg_advisory_xact_lock($1)`, key); err != nil {
+		if _, err := tx.Exec(ctx, `SELECT ?1 /* pg_advisory_xact_lock */`, key); err != nil {
 			return PayloadAdmission{}, err
 		}
 	}
 	var nodeBytes, nodeObjects, hostBytes, activeUploads int64
 	if err := tx.QueryRow(ctx, `
 		SELECT
-			COALESCE(SUM(reserved_bytes), 0)::bigint,
-			COUNT(*)::bigint,
-			COALESCE(SUM(reserved_bytes) FILTER (WHERE host_id = $2), 0)::bigint,
-			COUNT(*) FILTER (WHERE state = 'reserved')::bigint
+			COALESCE(SUM(reserved_bytes), 0),
+			COUNT(*),
+			COALESCE(SUM(reserved_bytes) FILTER (WHERE host_id = ?2), 0),
+			COUNT(*) FILTER (WHERE state = 'reserved')
 		FROM temporary_ciphertext_objects
-		WHERE node_id = $1 AND state IN ('reserved', 'ready', 'expired')`,
+		WHERE node_id = ?1 AND state IN ('reserved', 'ready', 'expired')`,
 		reservation.NodeID, reservation.HostID).Scan(&nodeBytes, &nodeObjects, &hostBytes, &activeUploads); err != nil {
 		return PayloadAdmission{}, err
 	}
@@ -271,9 +271,9 @@ func (s *Store) ReservePayload(ctx context.Context, reservation PayloadReservati
 			device_revocation_generation, enrollment_generation, connection_ref,
 			backend, upload_id, upload_key, destination, part_manifest,
 			attachment_scope, attachment_fence_generation)
-		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12,
-			'reserved', $13, $14, $15, $16, $17, $17, $18, $19, $20, $21, $22,
-			$23, $24, $25, $26, $27, $28, $29)`,
+		VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12,
+			'reserved', ?13, ?14, ?15, ?16, ?17, ?17, ?18, ?19, ?20, ?21, ?22,
+			?23, ?24, ?25, ?26, ?27, ?28, ?29)`,
 		reservation.ObjectID, reservation.NodeID, reservation.OwnerID, reservation.HostID,
 		reservation.DeviceID, reservation.AppSession, reservation.ChannelID,
 		reservation.RequestID, reservation.MessageID, reservation.EventID,
@@ -291,7 +291,7 @@ func (s *Store) ReservePayload(ctx context.Context, reservation PayloadReservati
 		return PayloadAdmission{}, err
 	}
 	object, err := scanPayload(tx.QueryRow(ctx, `SELECT `+payloadColumns+
-		` FROM temporary_ciphertext_objects WHERE object_id = $1`, reservation.ObjectID))
+		` FROM temporary_ciphertext_objects WHERE object_id = ?1 /* FOR UPDATE */`, reservation.ObjectID))
 	if err != nil {
 		return PayloadAdmission{}, err
 	}
@@ -365,7 +365,7 @@ func reserveRefusal(r PayloadReservation, limits PayloadLimits, nodeBytes, nodeO
 // GetPayload reads one metadata row by primary key.
 func (s *Store) GetPayload(ctx context.Context, objectID string) (PayloadObject, error) {
 	object, err := scanPayload(s.poolQueryRow(ctx,
-		`SELECT `+payloadColumns+` FROM temporary_ciphertext_objects WHERE object_id = $1`, objectID))
+		`SELECT `+payloadColumns+` FROM temporary_ciphertext_objects WHERE object_id = ?1 /* FOR UPDATE */`, objectID))
 	if err != nil {
 		return PayloadObject{}, err
 	}
@@ -381,8 +381,8 @@ func (s *Store) ConfirmPayloadReady(ctx context.Context, objectID string, length
 	}
 	object, err := scanPayload(s.poolQueryRow(ctx, `
 		UPDATE temporary_ciphertext_objects
-		SET state = 'ready', ready_at = $2, length_bytes = $3, digest = $4, updated_at = $2
-		WHERE object_id = $1 AND state = 'reserved' AND expires_at > $2
+		SET state = 'ready', ready_at = ?2, length_bytes = ?3, digest = ?4, updated_at = ?2
+		WHERE object_id = ?1 AND state = 'reserved' AND expires_at > ?2
 		RETURNING `+payloadColumns, objectID, now, length, digest))
 	if errors.Is(err, ErrNotFound) {
 		return PayloadObject{}, ErrNotFound
@@ -400,7 +400,7 @@ func (s *Store) OpenPayloadRead(ctx context.Context, scope PayloadReadScope, lea
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
 	object, err := scanPayload(tx.QueryRow(ctx, `SELECT `+payloadColumns+
-		` FROM temporary_ciphertext_objects WHERE object_id = $1 FOR UPDATE`, scope.ObjectID))
+		` FROM temporary_ciphertext_objects WHERE object_id = ?1 /* FOR UPDATE */`, scope.ObjectID))
 	if err != nil {
 		return PayloadObject{}, err
 	}
@@ -414,11 +414,11 @@ func (s *Store) OpenPayloadRead(ctx context.Context, scope PayloadReadScope, lea
 		return PayloadObject{}, ErrNotFound
 	}
 	if _, err := tx.Exec(ctx, `INSERT INTO temporary_ciphertext_leases (lease_id, object_id, created_at)
-		VALUES ($1, $2, $3)`, leaseID, object.ObjectID, now); err != nil {
+		VALUES (?1, ?2, ?3)`, leaseID, object.ObjectID, now); err != nil {
 		return PayloadObject{}, err
 	}
 	if _, err := tx.Exec(ctx, `UPDATE temporary_ciphertext_objects
-		SET reader_count = reader_count + 1, updated_at = $2 WHERE object_id = $1`, object.ObjectID, now); err != nil {
+		SET reader_count = reader_count + 1, updated_at = ?2 WHERE object_id = ?1`, object.ObjectID, now); err != nil {
 		return PayloadObject{}, err
 	}
 	if err := tx.Commit(ctx); err != nil {
@@ -456,14 +456,14 @@ func (s *Store) ReleasePayloadRead(ctx context.Context, objectID, leaseID string
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
 	removed, err := tx.Exec(ctx, `DELETE FROM temporary_ciphertext_leases
-		WHERE lease_id = $1 AND object_id = $2`, leaseID, objectID)
+		WHERE lease_id = ?1 AND object_id = ?2`, leaseID, objectID)
 	if err != nil {
 		return err
 	}
 	if removed.RowsAffected() > 0 {
 		if _, err := tx.Exec(ctx, `UPDATE temporary_ciphertext_objects
 			SET reader_count = max(reader_count - 1, 0)
-			WHERE object_id = $1`, objectID); err != nil {
+			WHERE object_id = ?1`, objectID); err != nil {
 			return err
 		}
 	}
@@ -479,7 +479,7 @@ func (s *Store) CancelPayload(ctx context.Context, scope PayloadReadScope, now t
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
 	object, err := scanPayload(tx.QueryRow(ctx, `SELECT `+payloadColumns+
-		` FROM temporary_ciphertext_objects WHERE object_id = $1 FOR UPDATE`, scope.ObjectID))
+		` FROM temporary_ciphertext_objects WHERE object_id = ?1 /* FOR UPDATE */`, scope.ObjectID))
 	if err != nil {
 		return PayloadObject{}, err
 	}
@@ -489,8 +489,8 @@ func (s *Store) CancelPayload(ctx context.Context, scope PayloadReadScope, now t
 	if object.State == PayloadReserved || object.State == PayloadReady {
 		object, err = scanPayload(tx.QueryRow(ctx, `
 			UPDATE temporary_ciphertext_objects
-			SET state = 'expired', next_attempt_at = $2, updated_at = $2
-			WHERE object_id = $1
+			SET state = 'expired', next_attempt_at = ?2, updated_at = ?2
+			WHERE object_id = ?1
 			RETURNING `+payloadColumns, scope.ObjectID, now))
 		if err != nil {
 			return PayloadObject{}, err
@@ -512,14 +512,13 @@ func (s *Store) ExpirePayloads(ctx context.Context, ownerID string, now time.Tim
 	}
 	rows, err := s.poolQuery(ctx, `
 		UPDATE temporary_ciphertext_objects
-		SET state = 'expired', next_attempt_at = $1, updated_at = $1
+		SET state = 'expired', next_attempt_at = ?1, updated_at = ?1
 		WHERE object_id IN (
 			SELECT object_id FROM temporary_ciphertext_objects
-			WHERE state IN ('reserved', 'ready') AND expires_at <= $1
-				AND owner_id = $3
+			WHERE state IN ('reserved', 'ready') AND expires_at <= ?1
+				AND owner_id = ?3
 			ORDER BY expires_at
-			LIMIT $2
-			FOR UPDATE SKIP LOCKED
+			LIMIT ?2
 		)
 		RETURNING `+payloadColumns, now, limit, ownerID)
 	if err != nil {
@@ -541,15 +540,14 @@ func (s *Store) ClaimPayloadCleanup(ctx context.Context, ownerID string, now tim
 	}
 	rows, err := s.poolQuery(ctx, `
 		UPDATE temporary_ciphertext_objects
-		SET next_attempt_at = $3, updated_at = $1
+		SET next_attempt_at = ?3, updated_at = ?1
 		WHERE object_id IN (
 			SELECT object_id FROM temporary_ciphertext_objects
 			WHERE state = 'expired' AND reader_count = 0
-				AND (next_attempt_at IS NULL OR next_attempt_at <= $1)
-				AND owner_id = $4
+				AND (next_attempt_at IS NULL OR next_attempt_at <= ?1)
+				AND owner_id = ?4
 			ORDER BY next_attempt_at NULLS FIRST, object_id
-			LIMIT $2
-			FOR UPDATE SKIP LOCKED
+			LIMIT ?2
 		)
 		RETURNING `+payloadColumns, now, limit, now.Add(lease), ownerID)
 	if err != nil {
@@ -566,8 +564,8 @@ func (s *Store) MarkPayloadCleanupFailure(ctx context.Context, objectID string, 
 	}
 	_, err := s.poolExec(ctx, `
 		UPDATE temporary_ciphertext_objects
-		SET cleanup_attempts = cleanup_attempts + 1, next_attempt_at = $2, updated_at = $3
-		WHERE object_id = $1 AND state = 'expired'`, objectID, now.Add(retry), now)
+		SET cleanup_attempts = cleanup_attempts + 1, next_attempt_at = ?2, updated_at = ?3
+		WHERE object_id = ?1 AND state = 'expired'`, objectID, now.Add(retry), now)
 	return err
 }
 
@@ -577,8 +575,8 @@ func (s *Store) MarkPayloadCleanupFailure(ctx context.Context, objectID string, 
 func (s *Store) MarkPayloadDeleted(ctx context.Context, objectID string, now time.Time) (bool, error) {
 	tag, err := s.poolExec(ctx, `
 		UPDATE temporary_ciphertext_objects
-		SET state = 'deleted', next_attempt_at = NULL, updated_at = $2
-		WHERE object_id = $1 AND state = 'expired'`, objectID, now)
+		SET state = 'deleted', next_attempt_at = NULL, updated_at = ?2
+		WHERE object_id = ?1 AND state = 'expired'`, objectID, now)
 	if err != nil {
 		return false, err
 	}
@@ -594,9 +592,9 @@ func (s *Store) DeletePayloadTombstones(ctx context.Context, ownerID string, bef
 		DELETE FROM temporary_ciphertext_objects
 		WHERE object_id IN (
 			SELECT object_id FROM temporary_ciphertext_objects
-			WHERE state = 'deleted' AND updated_at <= $1 AND owner_id = $3
+			WHERE state = 'deleted' AND updated_at <= ?1 AND owner_id = ?3
 			ORDER BY updated_at
-			LIMIT $2
+			LIMIT ?2
 		)`, before, limit, ownerID)
 	if err != nil {
 		return 0, err
@@ -613,9 +611,9 @@ func (s *Store) StaleReservedPayloads(ctx context.Context, ownerID string, befor
 	}
 	rows, err := s.poolQuery(ctx, `SELECT `+payloadColumns+`
 		FROM temporary_ciphertext_objects
-		WHERE state = 'reserved' AND updated_at <= $1 AND owner_id = $3
+		WHERE state = 'reserved' AND updated_at <= ?1 AND owner_id = ?3
 		ORDER BY updated_at
-		LIMIT $2`, before, limit, ownerID)
+		LIMIT ?2`, before, limit, ownerID)
 	if err != nil {
 		return nil, err
 	}
@@ -631,9 +629,9 @@ func (s *Store) ReadyPayloadPage(ctx context.Context, ownerID, afterID string, l
 	}
 	rows, err := s.poolQuery(ctx, `SELECT `+payloadColumns+`
 		FROM temporary_ciphertext_objects
-		WHERE state = 'ready' AND object_id > $1 AND owner_id = $3
+		WHERE state = 'ready' AND object_id > ?1 AND owner_id = ?3
 		ORDER BY object_id
-		LIMIT $2`, afterID, limit, ownerID)
+		LIMIT ?2`, afterID, limit, ownerID)
 	if err != nil {
 		return nil, err
 	}
@@ -647,18 +645,18 @@ func (s *Store) PayloadStats(ctx context.Context, ownerID string, now time.Time)
 	var stats PayloadStats
 	err := s.poolQueryRow(ctx, `
 		SELECT
-			COUNT(*) FILTER (WHERE state = 'reserved')::int,
-			COUNT(*) FILTER (WHERE state = 'ready')::int,
-			COUNT(*) FILTER (WHERE state = 'expired')::int,
-			COUNT(*) FILTER (WHERE state = 'deleted')::int,
-			COALESCE(SUM(reserved_bytes) FILTER (WHERE state IN ('reserved', 'ready', 'expired')), 0)::bigint,
-			COALESCE(SUM(reserved_bytes) FILTER (WHERE state = 'reserved'), 0)::bigint,
-			COALESCE(SUM(reserved_bytes) FILTER (WHERE state = 'ready'), 0)::bigint,
-			COALESCE(SUM(reserved_bytes) FILTER (WHERE state = 'expired'), 0)::bigint,
-			COALESCE(SUM(reader_count), 0)::bigint,
-			COALESCE(EXTRACT(EPOCH FROM ($1::timestamptz - MIN(expires_at) FILTER (WHERE state = 'expired'))), 0)::bigint
+			COUNT(*) FILTER (WHERE state = 'reserved'),
+			COUNT(*) FILTER (WHERE state = 'ready'),
+			COUNT(*) FILTER (WHERE state = 'expired'),
+			COUNT(*) FILTER (WHERE state = 'deleted'),
+			COALESCE(SUM(reserved_bytes) FILTER (WHERE state IN ('reserved', 'ready', 'expired')), 0),
+			COALESCE(SUM(reserved_bytes) FILTER (WHERE state = 'reserved'), 0),
+			COALESCE(SUM(reserved_bytes) FILTER (WHERE state = 'ready'), 0),
+			COALESCE(SUM(reserved_bytes) FILTER (WHERE state = 'expired'), 0),
+			COALESCE(SUM(reader_count), 0),
+			COALESCE((?1 - MIN(expires_at) FILTER (WHERE state = 'expired'))/1000, 0)
 		FROM temporary_ciphertext_objects
-		WHERE owner_id = $2`,
+		WHERE owner_id = ?2`,
 		now, ownerID).Scan(&stats.ReservedObjects, &stats.ReadyObjects, &stats.ExpiredObjects,
 		&stats.DeletedObjects, &stats.ChargedBytes, &stats.ReservedBytes,
 		&stats.ReadyBytes, &stats.ExpiredBytes, &stats.ReaderLeases,
@@ -737,13 +735,13 @@ func (s *Store) MarkPayloadIssued(ctx context.Context, scope PayloadIssueScope, 
 	}
 	tag, err := s.poolExec(ctx, `
 		UPDATE temporary_ciphertext_objects
-		SET issued_at = COALESCE(issued_at, $2), updated_at = $2
-		WHERE object_id = $1 AND state = 'ready' AND expires_at > $2
-		  AND host_id = $3 AND device_id = $4 AND app_session_id = $5
-		  AND channel_id = $6 AND request_id = $7 AND connection_ref = $8
-		  AND purpose = $9 AND grant_generation = $10
-		  AND revocation_generation = $11 AND device_revocation_generation = $12
-		  AND enrollment_generation = $13`,
+		SET issued_at = COALESCE(issued_at, ?2), updated_at = ?2
+		WHERE object_id = ?1 AND state = 'ready' AND expires_at > ?2
+		  AND host_id = ?3 AND device_id = ?4 AND app_session_id = ?5
+		  AND channel_id = ?6 AND request_id = ?7 AND connection_ref = ?8
+		  AND purpose = ?9 AND grant_generation = ?10
+		  AND revocation_generation = ?11 AND device_revocation_generation = ?12
+		  AND enrollment_generation = ?13`,
 		scope.ObjectID, now, scope.HostID, scope.DeviceID, scope.AppSession,
 		scope.ChannelID, scope.RequestID, scope.ConnectionRef, scope.Purpose,
 		int64(scope.GrantGeneration), int64(scope.RevocationGeneration),
@@ -778,9 +776,9 @@ func (s *Store) StalePayloadScopes(ctx context.Context, limit int) ([]PayloadObj
 		       OR (o.app_session_id <> '' AND NOT EXISTS (
 		           SELECT 1 FROM device_sessions s
 		           WHERE s.session_id = o.app_session_id AND NOT s.revoked
-		             AND s.expires_at > clock_timestamp())))
+		             AND s.expires_at > (unixepoch()*1000))))
 		ORDER BY o.expires_at, o.object_id
-		LIMIT $1`, limit)
+		LIMIT ?1`, limit)
 	if err != nil {
 		return nil, err
 	}

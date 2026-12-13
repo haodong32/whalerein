@@ -21,7 +21,7 @@ func IsCloudPairingHash(hash []byte) bool {
 }
 
 func lockCloudHost(ctx context.Context, tx pgx.Tx, hostID string) error {
-	_, err := tx.Exec(ctx, `SELECT pg_advisory_xact_lock(hashtextextended('whalerein-host:' || $1, 0))`, hostID)
+	_, err := tx.Exec(ctx, `SELECT ?1 /* pg_advisory_xact_lock */`, hostID)
 	return err
 }
 
@@ -35,8 +35,8 @@ func verifyCloudPairing(ctx context.Context, tx pgx.Tx, op *PairingOperation, ho
 		}
 		var bound bool
 		err := tx.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM pairing_device_sessions
-			WHERE claim_id=$1 AND session_id=$2 AND host_id=$3 AND device_id=$4
-			AND authority_revision=(SELECT authority_revision FROM device_sessions WHERE session_id=$2))`,
+			WHERE claim_id=?1 AND session_id=?2 AND host_id=?3 AND device_id=?4
+			AND authority_revision=(SELECT authority_revision FROM device_sessions WHERE session_id=?2))`,
 			op.ClaimID, op.CloudSessionID, hostID, deviceID).Scan(&bound)
 		if err != nil {
 			return err
@@ -48,24 +48,24 @@ func verifyCloudPairing(ctx context.Context, tx pgx.Tx, op *PairingOperation, ho
 	var eligible bool
 	eligibility := `
 		SELECT EXISTS(SELECT 1 FROM external_enrollments
-			WHERE host_id=$1 AND workspace_id=$3 AND enrollment_revision=$4 AND state='enrollment_ready' AND disabled_at IS NULL)
+			WHERE host_id=?1 AND workspace_id=?3 AND enrollment_revision=?4 AND state='enrollment_ready' AND disabled_at IS NULL)
 		AND NOT EXISTS(SELECT 1 FROM external_device_revocations r
-			WHERE r.host_id=$1 AND r.device_id=$2
-			  AND r.generation=(SELECT generation FROM external_enrollments WHERE host_id=$1))`
+			WHERE r.host_id=?1 AND r.device_id=?2
+			  AND r.generation=(SELECT generation FROM external_enrollments WHERE host_id=?1))`
 	if op.CloudSessionID == "" {
-		eligibility += ` AND NOT EXISTS(SELECT 1 FROM grants WHERE host_id=$1 AND device_id=$2)`
+		eligibility += ` AND NOT EXISTS(SELECT 1 FROM grants WHERE host_id=?1 AND device_id=?2)`
 	} else {
 		// A terminal, unconfirmed grant incarnation can be replaced. Its
 		// generation and exact Host acknowledgments still fence delayed work.
-		eligibility += ` AND NOT EXISTS(SELECT 1 FROM grants g WHERE g.host_id=$1 AND g.device_id=$2
+		eligibility += ` AND NOT EXISTS(SELECT 1 FROM grants g WHERE g.host_id=?1 AND g.device_id=?2
 			AND (g.revoked_at IS NOT NULL OR NOT EXISTS (
 				SELECT 1 FROM pairing_outcomes o
 				JOIN pairing_device_sessions p ON p.claim_id=o.claim_id
 				JOIN device_sessions prior ON prior.session_id=p.session_id
 				WHERE o.host_id=g.host_id AND o.device_id=g.device_id AND o.grant_generation=g.grant_generation
 				  AND NOT (o.host_confirmed AND o.host_confirmation_verified AND o.commit_binding_verified)
-				  AND (prior.revoked OR p.expires_at<=clock_timestamp() OR prior.authority_revision<>p.authority_revision
-				       OR p.authority_revision<>(SELECT authority_revision FROM device_sessions WHERE session_id=$5))
+				  AND (prior.revoked OR p.expires_at<=(unixepoch()*1000) OR prior.authority_revision<>p.authority_revision
+				       OR p.authority_revision<>(SELECT authority_revision FROM device_sessions WHERE session_id=?5))
 			)))`
 	}
 	args := []any{hostID, deviceID, op.CloudWorkspaceID, op.CloudEnrollmentRevision}
@@ -101,10 +101,10 @@ func (s *Store) CloudDeviceGrantStatus(ctx context.Context, workspaceID, hostID,
 			ELSE 'pending'
 		END
 		FROM external_enrollments e
-		LEFT JOIN grants g ON g.host_id=e.host_id AND g.device_id=$3
-		LEFT JOIN external_device_revocations r ON r.host_id=e.host_id AND r.device_id=$3
+		LEFT JOIN grants g ON g.host_id=e.host_id AND g.device_id=?3
+		LEFT JOIN external_device_revocations r ON r.host_id=e.host_id AND r.device_id=?3
 			AND r.generation=e.generation
-		WHERE e.workspace_id=$1 AND e.host_id=$2`, workspaceID, hostID, deviceID).Scan(&status)
+		WHERE e.workspace_id=?1 AND e.host_id=?2`, workspaceID, hostID, deviceID).Scan(&status)
 	if err != nil {
 		return "", wrapRequestScan(err)
 	}
@@ -125,7 +125,7 @@ func (s *Store) HostClientIDs(ctx context.Context, workspaceID, hostID, revision
 			WHERE p.host_id=g.host_id AND p.device_id=g.device_id AND p.grant_generation=g.grant_generation
 			  AND p.host_confirmed AND p.host_confirmation_verified AND p.commit_binding_verified
 			  AND octet_length(p.token_hash)=33)
-		WHERE e.workspace_id=$1 AND e.host_id=$2 AND e.enrollment_revision=$3
+		WHERE e.workspace_id=?1 AND e.host_id=?2 AND e.enrollment_revision=?3
 		ORDER BY g.device_id`, workspaceID, hostID, revision)
 	if err != nil {
 		return nil, err
@@ -207,7 +207,7 @@ func (s *Store) BeginCloudDeviceRevocation(ctx context.Context, workspaceID, hos
 	var enrollmentGeneration int64
 	err = tx.QueryRow(ctx, `
 		SELECT generation FROM external_enrollments
-		WHERE workspace_id=$1 AND host_id=$2`, workspaceID, hostID).Scan(&enrollmentGeneration)
+		WHERE workspace_id=?1 AND host_id=?2`, workspaceID, hostID).Scan(&enrollmentGeneration)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return CloudDeviceRevocation{}, ErrNotFound
 	}
@@ -217,14 +217,14 @@ func (s *Store) BeginCloudDeviceRevocation(ctx context.Context, workspaceID, hos
 	if _, err = tx.Exec(ctx, `INSERT INTO external_device_revocations
 			(host_id,device_id,generation,revoked_at,
 			 grant_generation,revocation_generation,device_revocation_generation)
-		SELECT $1,$2,$3,$4,
+		SELECT ?1,?2,?3,?4,
 		       COALESCE(g.grant_generation,0),
 		       COALESCE(g.revocation_generation,0),
 		       COALESCE(d.revocation_generation,0)
 		FROM external_enrollments e
-		LEFT JOIN grants g ON g.host_id=$1 AND g.device_id=$2
-		LEFT JOIN devices d ON d.device_id=$2
-		WHERE e.host_id=$1
+		LEFT JOIN grants g ON g.host_id=?1 AND g.device_id=?2
+		LEFT JOIN devices d ON d.device_id=?2
+		WHERE e.host_id=?1
 		ON CONFLICT(host_id,device_id,generation) DO NOTHING`,
 		hostID, deviceID, enrollmentGeneration, now); err != nil {
 		return CloudDeviceRevocation{}, fmt.Errorf("record Device revocation: %w", err)
@@ -243,8 +243,8 @@ func (s *Store) BeginCloudDeviceRevocation(ctx context.Context, workspaceID, hos
 // current enrollment generation. Deprecated: callers that know the frozen
 // generation use CompleteCloudDeviceRevocationAt.
 func (s *Store) CompleteCloudDeviceRevocation(ctx context.Context, hostID, deviceID string, now time.Time) error {
-	_, err := s.db.Exec(ctx, `UPDATE external_device_revocations SET enforced_at=COALESCE(enforced_at,$3)
-		WHERE host_id=$1 AND device_id=$2`, hostID, deviceID, now)
+	_, err := s.db.Exec(ctx, `UPDATE external_device_revocations SET enforced_at=COALESCE(enforced_at,?3)
+		WHERE host_id=?1 AND device_id=?2`, hostID, deviceID, now)
 	return err
 }
 
@@ -258,10 +258,10 @@ func (s *Store) CompleteCloudDeviceRevocationAt(ctx context.Context, hostID, dev
 		id = int64(applied.ID)
 	}
 	tag, err := s.db.Exec(ctx, `UPDATE external_device_revocations
-		SET enforced_at=COALESCE(enforced_at,$4),
-		    enforced_connection_epoch=COALESCE(enforced_connection_epoch,$5),
-		    enforced_connection_id=COALESCE(enforced_connection_id,$6)
-		WHERE host_id=$1 AND device_id=$2 AND generation=$3`,
+		SET enforced_at=COALESCE(enforced_at,?4),
+		    enforced_connection_epoch=COALESCE(enforced_connection_epoch,?5),
+		    enforced_connection_id=COALESCE(enforced_connection_id,?6)
+		WHERE host_id=?1 AND device_id=?2 AND generation=?3`,
 		hostID, deviceID, enrollmentGeneration, now, epoch, id)
 	if err != nil {
 		return err
@@ -284,7 +284,7 @@ func loadCloudDeviceRevocation(ctx context.Context, q querier, hostID, deviceID 
 		       r.enforced_connection_epoch, r.enforced_connection_id,
 		       EXISTS(SELECT 1 FROM grants g WHERE g.host_id=r.host_id AND g.device_id=r.device_id)
 		FROM external_device_revocations r
-		WHERE r.host_id=$1 AND r.device_id=$2 AND r.generation=$3`,
+		WHERE r.host_id=?1 AND r.device_id=?2 AND r.generation=?3`,
 		hostID, deviceID, enrollmentGeneration).Scan(
 		&revocation.HostID, &revocation.DeviceID, &revocation.EnrollmentGeneration,
 		&revocation.GrantGeneration, &revocation.RevocationGeneration,

@@ -31,12 +31,12 @@ func TestSessionObservationAC29RenewIsAnExactConditionalUpdate(t *testing.T) {
 			db := &fakeDB{t: t, execFn: func(_ context.Context, sql string, args ...any) (pgconn.CommandTag, error) {
 				calls++
 				for _, fragment := range []string{
-					"request_id = $1 AND device_id = $2",
+					"request_id = ?1 AND device_id = ?2",
 					"client_lease_state = 'live'",
 					"status IN ('received','host_accepted')",
-					"expires_at > clock_timestamp()",
-					"client_lease_until IS NULL OR client_lease_until > clock_timestamp()",
-					"LEAST(expires_at",
+					"expires_at > (unixepoch()*1000)",
+					"client_lease_until IS NULL OR client_lease_until > (unixepoch()*1000)",
+					"min(expires_at",
 				} {
 					if !strings.Contains(sql, fragment) {
 						t.Fatalf("renewal SQL lost %q: %s", fragment, sql)
@@ -61,7 +61,7 @@ func TestSessionObservationAC29RenewIsAnExactConditionalUpdate(t *testing.T) {
 func TestRenewClientLeaseChecksServingDeviceSessionAuthority(t *testing.T) {
 	ctx := WithDeviceSessionAuthority(WithRequestDeviceSession(context.Background(), "sess-1"), "auth-v2")
 	db := &fakeDB{t: t, execFn: func(_ context.Context, sql string, args ...any) (pgconn.CommandTag, error) {
-		if !strings.Contains(sql, "($5='' OR s.authority_revision=$5)") {
+		if !strings.Contains(sql, "(?5='' OR s.authority_revision=?5)") {
 			t.Fatalf("renewal SQL must check serving device session authority: %s", sql)
 		}
 		if len(args) != 5 || args[3] != "sess-1" || args[4] != "auth-v2" {
@@ -105,7 +105,7 @@ func TestSessionObservationAC30ExpiryAndReplayAreBoundedQueries(t *testing.T) {
 	rows := &fakeRowSet{rows: []pgx.Row{requestFixtureRow([]byte{1}), requestFixtureRow([]byte{2})}}
 	db := &fakeDB{t: t, queryFn: func(_ context.Context, sql string, args ...any) (pgx.Rows, error) {
 		if !strings.Contains(sql, "FOR UPDATE SKIP LOCKED") ||
-			!strings.Contains(sql, "client_lease_until <= clock_timestamp()") ||
+			!strings.Contains(sql, "client_lease_until <= (unixepoch()*1000)") ||
 			!strings.Contains(sql, "cancel_pending = true") {
 			t.Fatalf("expiry SQL = %s", sql)
 		}
@@ -149,7 +149,7 @@ func TestSessionObservationAC35CancelBookkeepingIsMonotonic(t *testing.T) {
 		run  func(*Store) error
 		sql  string
 	}{
-		{"published", func(s *Store) error { return s.MarkCancelPublished(context.Background(), "r1") }, "cancel_published_at = clock_timestamp()"},
+		{"published", func(s *Store) error { return s.MarkCancelPublished(context.Background(), "r1") }, "cancel_published_at = (unixepoch()*1000)"},
 		{"attempt", func(s *Store) error { return s.MarkCancelAttempt(context.Background(), "r1") }, "cancel_attempts = cancel_attempts + 1"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -174,7 +174,7 @@ func TestSessionObservationAC35CancelBookkeepingIsMonotonic(t *testing.T) {
 func TestSessionObservationAC30PendingCancellationQueryReturnsBoundedRows(t *testing.T) {
 	rows := &fakeRowSet{rows: []pgx.Row{requestFixtureRow([]byte{1})}}
 	db := &fakeDB{t: t, queryFn: func(_ context.Context, sql string, args ...any) (pgx.Rows, error) {
-		if !strings.Contains(sql, "cancel_pending AND client_lease_state = 'expired'") || !strings.Contains(sql, "LIMIT $1") {
+		if !strings.Contains(sql, "cancel_pending AND client_lease_state = 'expired'") || !strings.Contains(sql, "LIMIT ?1") {
 			t.Fatalf("pending SQL = %s", sql)
 		}
 		if len(args) != 1 || args[0] != 4 {

@@ -32,7 +32,7 @@ func (tx *applyResultTx) QueryRow(_ context.Context, sql string, _ ...any) pgx.R
 			*dest[2].(*bool) = false
 			*dest[3].(*int64) = 8
 		}}
-	case strings.Contains(sql, "clock_timestamp"):
+	case strings.Contains(sql, "unixepoch()*1000"):
 		return syntheticRow{fill: func(dest ...any) {
 			*dest[0].(*time.Time) = tx.now
 		}}
@@ -67,8 +67,8 @@ func TestApplyHostResultEmbedsTheMatrixPredicate(t *testing.T) {
 	if !strings.Contains(tx.updateSQL, hostResultStatusPredicate) {
 		t.Fatalf("UPDATE does not embed the generated predicate:\n%s", tx.updateSQL)
 	}
-	if strings.Contains(tx.updateSQL, "status = 'host_accepted' AND $4 IN ('host_offline'") ||
-		strings.Contains(tx.updateSQL, "status = 'host_accepted' AND $4 IN ('rejected'") {
+	if strings.Contains(tx.updateSQL, "status = 'host_accepted' AND ?4 IN ('host_offline'") ||
+		strings.Contains(tx.updateSQL, "status = 'host_accepted' AND ?4 IN ('rejected'") {
 		t.Fatalf("UPDATE contains a forbidden backward transition:\n%s", tx.updateSQL)
 	}
 

@@ -181,7 +181,7 @@ func (s *Store) EnrollHost(
 			(host_id, workspace_id, enrollment_revision, generation, host_signing_public_key,
 			 host_noise_public_key, broker_credential_hash, operation_id, state,
 			 current_credential_operation_id, credential_generation)
-		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, 'enrollment_pending', $8, 1)
+		VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, 'enrollment_pending', ?8, 1)
 		ON CONFLICT (host_id) DO NOTHING
 		RETURNING `+enrollmentColumns,
 		enrollment.HostID, admitted.WorkspaceID, admitted.EnrollmentRevision,
@@ -220,17 +220,17 @@ func (s *Store) EnrollHost(
 		}
 		err = scanEnrollment(tx.QueryRow(ctx, `
 			UPDATE external_enrollments
-			SET enrollment_revision = $2,
-			    generation = $3,
-			    host_signing_public_key = $4,
-			    host_noise_public_key = $5,
-			    broker_credential_hash = $6,
-			    operation_id = $7,
+			SET enrollment_revision = ?2,
+			    generation = ?3,
+			    host_signing_public_key = ?4,
+			    host_noise_public_key = ?5,
+			    broker_credential_hash = ?6,
+			    operation_id = ?7,
 			    state = 'enrollment_pending',
 			    disabled_at = NULL,
-			    current_credential_operation_id = $7,
+			    current_credential_operation_id = ?7,
 			    credential_generation = credential_generation + 1
-			WHERE host_id = $1
+			WHERE host_id = ?1
 			RETURNING `+enrollmentColumns,
 			enrollment.HostID, admitted.EnrollmentRevision, revisionGeneration(admitted.EnrollmentRevision),
 			enrollment.HostSigningPublicKey, enrollment.HostPqPublicKey,
@@ -245,10 +245,10 @@ func (s *Store) EnrollHost(
 	if _, err := tx.Exec(ctx, `
 		UPDATE external_operations
 		SET state = 'operation_committed', outcome = 'committed', reason = '',
-		    committed_at = clock_timestamp(), updated_at = clock_timestamp(),
-		    credential_issued = true, credential_generation = $2,
-		    credential_operation_id = $1
-		WHERE operation_id = $1`, admitted.OperationID, recorded.CredentialGeneration); err != nil {
+		    committed_at = (unixepoch()*1000), updated_at = (unixepoch()*1000),
+		    credential_issued = true, credential_generation = ?2,
+		    credential_operation_id = ?1
+		WHERE operation_id = ?1`, admitted.OperationID, recorded.CredentialGeneration); err != nil {
 		return ExternalEnrollment{}, "", false, fmt.Errorf("record enrollment outcome: %w", err)
 	}
 	if err := tx.Commit(ctx); err != nil {
@@ -290,8 +290,8 @@ func (s *Store) AdmitOperation(ctx context.Context, operation ExternalOperation)
 			 payload_digest, state, enrollment_revision, expected_workspace_id,
 			 expected_enrollment_revision, authorization_expires_at, outcome,
 			 admitted_at, updated_at)
-		VALUES ($1, $2, $3, $4, $5, $6, $7, 'operation_admitted', $8, $9, $10, $11,
-		        'admitted', clock_timestamp(), clock_timestamp())
+		VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 'operation_admitted', ?8, ?9, ?10, ?11,
+		        'admitted', (unixepoch()*1000), (unixepoch()*1000))
 		ON CONFLICT (authorization_id) DO NOTHING
 		RETURNING operation_id`,
 		operation.OperationID, operation.AuthorizationID, operation.Purpose,
@@ -402,7 +402,7 @@ func scanEnrollment(row rowScanner, enrollment *ExternalEnrollment) error {
 func loadEnrollment(ctx context.Context, q querier, hostID string) (ExternalEnrollment, error) {
 	var enrollment ExternalEnrollment
 	err := scanEnrollment(q.QueryRow(ctx, `SELECT `+enrollmentColumns+`
-		FROM external_enrollments WHERE host_id = $1`, hostID), &enrollment)
+		FROM external_enrollments WHERE host_id = ?1`, hostID), &enrollment)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return ExternalEnrollment{}, ErrNotFound
 	}
@@ -419,7 +419,7 @@ func (s *Store) HostBrokerCredential(ctx context.Context, hostID string) (Enroll
 	var credential EnrollmentCredential
 	err := s.db.QueryRow(ctx, `
 		SELECT host_id, broker_credential_hash, state, disabled_at
-		FROM external_enrollments WHERE host_id = $1`, hostID).Scan(
+		FROM external_enrollments WHERE host_id = ?1`, hostID).Scan(
 		&credential.HostID, &credential.BrokerCredentialHash,
 		&credential.State, &credential.DisabledAt)
 	if errors.Is(err, pgx.ErrNoRows) {
@@ -446,7 +446,7 @@ func (s *Store) MarkEnrollmentReady(ctx context.Context, hostID string, at time.
 
 	var enrollment ExternalEnrollment
 	err = scanEnrollment(tx.QueryRow(ctx, `UPDATE external_enrollments SET state = 'enrollment_ready'
-		WHERE host_id = $1 AND state = 'enrollment_pending' AND disabled_at IS NULL
+		WHERE host_id = ?1 AND state = 'enrollment_pending' AND disabled_at IS NULL
 		RETURNING `+enrollmentColumns, hostID), &enrollment)
 	if errors.Is(err, pgx.ErrNoRows) {
 		// A HostReady for an unknown host is a standalone Host or already
@@ -464,8 +464,8 @@ func (s *Store) MarkEnrollmentReady(ctx context.Context, hostID string, at time.
 		return ExternalEnrollment{}, false, fmt.Errorf("advance enrollment ready: %w", err)
 	}
 	if _, err := tx.Exec(ctx, `
-		UPDATE external_operations SET outcome = 'enrollment_ready', updated_at = $2
-		WHERE operation_id = $1`, enrollment.OperationID, at); err != nil {
+		UPDATE external_operations SET outcome = 'enrollment_ready', updated_at = ?2
+		WHERE operation_id = ?1`, enrollment.OperationID, at); err != nil {
 		return ExternalEnrollment{}, false, fmt.Errorf("record enrollment readiness: %w", err)
 	}
 	if err := tx.Commit(ctx); err != nil {
@@ -534,9 +534,9 @@ func (s *Store) ReplaceHostCredential(ctx context.Context, operation ExternalOpe
 	var enrollment ExternalEnrollment
 	err = scanEnrollment(tx.QueryRow(ctx, `
 		UPDATE external_enrollments
-		SET broker_credential_hash = $2, current_credential_operation_id = $3,
+		SET broker_credential_hash = ?2, current_credential_operation_id = ?3,
 		    credential_generation = credential_generation + 1
-		WHERE host_id = $1 AND workspace_id = $4 AND enrollment_revision = $5
+		WHERE host_id = ?1 AND workspace_id = ?4 AND enrollment_revision = ?5
 		  AND disabled_at IS NULL AND state <> 'enrollment_disabled'
 		RETURNING `+enrollmentColumns,
 		operation.HostID, hashCredential(credential), admitted.OperationID,
@@ -559,10 +559,10 @@ func (s *Store) ReplaceHostCredential(ctx context.Context, operation ExternalOpe
 	if _, err := tx.Exec(ctx, `
 		UPDATE external_operations
 		SET state = 'operation_committed', outcome = 'committed', reason = '',
-		    committed_at = clock_timestamp(), updated_at = clock_timestamp(),
-		    credential_issued = true, credential_generation = $2,
-		    credential_operation_id = $1
-		WHERE operation_id = $1`, admitted.OperationID, enrollment.CredentialGeneration); err != nil {
+		    committed_at = (unixepoch()*1000), updated_at = (unixepoch()*1000),
+		    credential_issued = true, credential_generation = ?2,
+		    credential_operation_id = ?1
+		WHERE operation_id = ?1`, admitted.OperationID, enrollment.CredentialGeneration); err != nil {
 		return ExternalEnrollment{}, "", fmt.Errorf("record credential replacement outcome: %w", err)
 	}
 	if err := tx.Commit(ctx); err != nil {
@@ -597,7 +597,7 @@ func scanOperation(row rowScanner, operation *ExternalOperation) error {
 func loadOperationByID(ctx context.Context, q querier, operationID string) (ExternalOperation, error) {
 	var operation ExternalOperation
 	err := scanOperation(q.QueryRow(ctx, `SELECT `+operationColumns+`
-		FROM external_operations WHERE operation_id = $1`, operationID), &operation)
+		FROM external_operations WHERE operation_id = ?1 /* FOR UPDATE */`, operationID), &operation)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return ExternalOperation{}, ErrNotFound
 	}
@@ -610,7 +610,7 @@ func loadOperationByID(ctx context.Context, q querier, operationID string) (Exte
 func loadOperationByAuthorization(ctx context.Context, q querier, authorizationID string) (ExternalOperation, error) {
 	var operation ExternalOperation
 	err := scanOperation(q.QueryRow(ctx, `SELECT `+operationColumns+`
-		FROM external_operations WHERE authorization_id = $1`, authorizationID), &operation)
+		FROM external_operations WHERE authorization_id = ?1`, authorizationID), &operation)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return ExternalOperation{}, ErrNotFound
 	}
@@ -623,7 +623,7 @@ func loadOperationByAuthorization(ctx context.Context, q querier, authorizationI
 func loadOperationForUpdate(ctx context.Context, tx pgx.Tx, operationID string) (ExternalOperation, error) {
 	var operation ExternalOperation
 	err := scanOperation(tx.QueryRow(ctx, `SELECT `+operationColumns+`
-		FROM external_operations WHERE operation_id = $1 FOR UPDATE`, operationID), &operation)
+		FROM external_operations WHERE operation_id = ?1 /* FOR UPDATE */`, operationID), &operation)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return ExternalOperation{}, ErrNotFound
 	}
@@ -634,7 +634,7 @@ func loadOperationForUpdate(ctx context.Context, tx pgx.Tx, operationID string) 
 }
 
 func lockHostScope(ctx context.Context, tx pgx.Tx, hostID string) error {
-	if _, err := tx.Exec(ctx, `SELECT pg_advisory_xact_lock(hashtextextended('whalerein-host:' || $1, 0))`, hostID); err != nil {
+	if _, err := tx.Exec(ctx, `SELECT ?1 /* pg_advisory_xact_lock */`, hostID); err != nil {
 		return fmt.Errorf("lock host scope: %w", err)
 	}
 	return nil
@@ -650,8 +650,8 @@ func operationAdmissionExpired(ctx context.Context, tx pgx.Tx, operation Externa
 	}
 	var expired bool
 	if err := tx.QueryRow(ctx, `
-		SELECT clock_timestamp() >= $1
-		   AND COALESCE($2::timestamptz, clock_timestamp()) >= $1`,
+		SELECT (unixepoch()*1000) >= ?1
+		   AND COALESCE(?2, (unixepoch()*1000)) >= ?1`,
 		operation.AuthorizationExpiresAt, operation.AdmittedAt).Scan(&expired); err != nil {
 		return false, fmt.Errorf("check operation admission deadline: %w", err)
 	}
@@ -672,8 +672,8 @@ func markOperationOutcome(ctx context.Context, tx pgx.Tx, operationID, outcome, 
 	}
 	if _, err := tx.Exec(ctx, `
 		UPDATE external_operations
-		SET state = $2, outcome = $3, reason = $4, updated_at = clock_timestamp()
-		WHERE operation_id = $1`, operationID, state, outcome, reason); err != nil {
+		SET state = ?2, outcome = ?3, reason = ?4, updated_at = (unixepoch()*1000)
+		WHERE operation_id = ?1`, operationID, state, outcome, reason); err != nil {
 		return fmt.Errorf("record operation outcome: %w", err)
 	}
 	return nil

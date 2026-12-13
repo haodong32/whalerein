@@ -58,7 +58,7 @@ func TestDeviceSessionStoreReportsFencedAndCurrentPermission(t *testing.T) {
 	}
 	db.queryRowFn = func(_ context.Context, sql string, args ...any) pgx.Row {
 		switch {
-		case strings.Contains(sql, "p.claim_id=$1"):
+		case strings.Contains(sql, "p.claim_id=?1"):
 			return syntheticRow{fill: func(v ...any) { *v[0].(*string) = "terminal" }}
 		case strings.Contains(sql, "r.request_id"):
 			return syntheticRow{fill: func(v ...any) { *v[0].(*bool) = true }}

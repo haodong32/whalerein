@@ -96,7 +96,7 @@ func (s *Store) SaveNodeSyncCommand(ctx context.Context, item NodeSyncInboxItem)
 	_, err := s.db.Exec(ctx, `
 		INSERT INTO node_sync_inbox
 		    (item_id, kind, resource_id, revision, payload, state, ack_pending, received_at)
-		VALUES ($1,$2,$3,$4,$5,$6,1,$7)
+		VALUES (?1,?2,?3,?4,?5,?6,1,?7)
 		ON CONFLICT (item_id) DO UPDATE SET ack_pending=1`,
 		item.ItemID, item.Kind, item.ResourceID, int64(item.Revision), item.Payload,
 		NodeSyncCommandPending, receivedAt)
@@ -113,7 +113,7 @@ func (s *Store) NodeSyncAppliedRevision(ctx context.Context, kind, resourceID st
 	}
 	var revision int64
 	err := s.db.QueryRow(ctx,
-		`SELECT revision FROM node_sync_applied WHERE kind=$1 AND resource_id=$2`,
+		`SELECT revision FROM node_sync_applied WHERE kind=?1 AND resource_id=?2`,
 		kind, resourceID).Scan(&revision)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return 0, false, nil
@@ -145,15 +145,15 @@ func (s *Store) FinishNodeSyncCommand(ctx context.Context, itemID, kind, resourc
 	now := time.Now().UTC()
 	tag, err := tx.Exec(ctx, `
 		UPDATE node_sync_inbox
-		SET state=$2, ack_pending=1, receipt=$3, error=$4, applied_at=$5
-		WHERE item_id=$1 AND state=$6`,
+		SET state=?2, ack_pending=1, receipt=?3, error=?4, applied_at=?5
+		WHERE item_id=?1 AND state=?6`,
 		itemID, state, receipt, applyError, now, NodeSyncCommandPending)
 	if err != nil {
 		return fmt.Errorf("finish node sync command: %w", err)
 	}
 	if tag.RowsAffected() != 1 {
 		var existing string
-		err := tx.QueryRow(ctx, `SELECT state FROM node_sync_inbox WHERE item_id=$1`, itemID).Scan(&existing)
+		err := tx.QueryRow(ctx, `SELECT state FROM node_sync_inbox WHERE item_id=?1`, itemID).Scan(&existing)
 		if errors.Is(err, pgx.ErrNoRows) {
 			return fmt.Errorf("finish node sync command: item %q is not in the inbox", itemID)
 		}
@@ -170,7 +170,7 @@ func (s *Store) FinishNodeSyncCommand(ctx context.Context, itemID, kind, resourc
 	if state == NodeSyncCommandApplied {
 		if _, err := tx.Exec(ctx, `
 			INSERT INTO node_sync_applied (kind, resource_id, revision, updated_at, expires_at)
-			VALUES ($1,$2,$3,$4,$5)
+			VALUES (?1,?2,?3,?4,?5)
 			ON CONFLICT (kind, resource_id) DO UPDATE SET
 			    revision=excluded.revision, updated_at=excluded.updated_at,
 			    expires_at=excluded.expires_at
@@ -197,7 +197,7 @@ func (s *Store) AdvanceNodeSyncApplied(ctx context.Context, kind, resourceID str
 	}
 	tag, err := s.db.Exec(ctx, `
 		INSERT INTO node_sync_applied (kind, resource_id, revision, updated_at, expires_at)
-		VALUES ($1,$2,$3,$4,$5)
+		VALUES (?1,?2,?3,?4,?5)
 		ON CONFLICT (kind, resource_id) DO UPDATE SET
 		    revision=excluded.revision, updated_at=excluded.updated_at,
 		    expires_at=excluded.expires_at
@@ -227,7 +227,7 @@ func (s *Store) NodeSyncPendingAcks(ctx context.Context, limit int) ([]NodeSyncI
 		FROM node_sync_inbox
 		WHERE ack_pending=1 AND state <> 'pending'
 		ORDER BY received_at, item_id
-		LIMIT $1`, limit)
+		LIMIT ?1`, limit)
 	if err != nil {
 		return nil, fmt.Errorf("list node sync acks: %w", err)
 	}
@@ -259,7 +259,7 @@ func (s *Store) MarkNodeSyncAcksSent(ctx context.Context, itemIDs []string) erro
 		return nil
 	}
 	if _, err := s.db.Exec(ctx,
-		`UPDATE node_sync_inbox SET ack_pending=0 WHERE item_id = ANY($1)`, itemIDs); err != nil {
+		`UPDATE node_sync_inbox SET ack_pending=0 WHERE item_id IN (SELECT value FROM json_each(?1))`, jsonList(itemIDs)); err != nil {
 		return fmt.Errorf("mark node sync acks sent: %w", err)
 	}
 	return nil
@@ -310,7 +310,7 @@ func (s *Store) NodeSyncDigest(ctx context.Context, kind string) (string, error)
 	now := time.Now().UTC()
 	rows, err := s.db.Query(ctx,
 		`SELECT resource_id, revision FROM node_sync_applied
-		 WHERE kind=$1 AND (expires_at <= 0 OR expires_at > $2)
+		 WHERE kind=?1 AND (expires_at <= 0 OR expires_at > ?2)
 		 ORDER BY resource_id`, kind, now.UnixMilli())
 	if err != nil {
 		return "", fmt.Errorf("compute node sync digest: %w", err)
@@ -333,7 +333,7 @@ func (s *Store) NodeSyncDigest(ctx context.Context, kind string) (string, error)
 	}
 	digest := hex.EncodeToString(hash.Sum(nil))
 	if _, err := s.db.Exec(ctx, `
-		INSERT INTO node_sync_cursor (kind, digest, updated_at) VALUES ($1,$2,$3)
+		INSERT INTO node_sync_cursor (kind, digest, updated_at) VALUES (?1,?2,?3)
 		ON CONFLICT (kind) DO UPDATE SET digest=excluded.digest, updated_at=excluded.updated_at`,
 		kind, digest, time.Now().UTC()); err != nil {
 		return "", fmt.Errorf("store node sync digest: %w", err)
@@ -401,7 +401,7 @@ func (s *Store) EnqueueNodeSyncOutboxItem(ctx context.Context, item NodeSyncOutb
 	_, err := s.db.Exec(ctx, `
 		INSERT INTO node_sync_outbox
 		    (event_id, kind, payload, state, request, deadline_at, created_at, attempts, last_error)
-		VALUES ($1,$2,$3,$4,$5,$6,$7,0,'')
+		VALUES (?1,?2,?3,?4,?5,?6,?7,0,'')
 		ON CONFLICT (event_id) DO NOTHING`,
 		item.EventID, item.Kind, item.Payload, NodeSyncOutboxPending,
 		item.Request, deadline, createdAt)
@@ -435,12 +435,12 @@ func (s *Store) ClaimNodeSyncOutbox(ctx context.Context, now time.Time, retry ti
 	query := `
 		SELECT event_id, kind, payload, state, request, deadline_at, created_at, last_attempt_at, attempts, last_error
 		FROM node_sync_outbox
-		WHERE state IN ($1,$2) AND last_attempt_at <= $3 AND (request=0 OR deadline_at > $4)`
+		WHERE state IN (?1,?2) AND last_attempt_at <= ?3 AND (request=0 OR deadline_at > ?4)`
 	args := []any{NodeSyncOutboxPending, NodeSyncOutboxDelivered, due, now}
 	if !includeRequests {
 		query += ` AND request=0`
 	}
-	query += ` ORDER BY created_at, event_id LIMIT $5`
+	query += ` ORDER BY created_at, event_id LIMIT ?5`
 	args = append(args, limit)
 	rows, err := tx.Query(ctx, query, args...)
 	if err != nil {
@@ -470,9 +470,9 @@ func (s *Store) ClaimNodeSyncOutbox(ctx context.Context, now time.Time, retry ti
 		return items, nil
 	}
 	if _, err := tx.Exec(ctx, `
-		UPDATE node_sync_outbox SET state=$2, last_attempt_at=$3
-		WHERE event_id = ANY($1) AND state IN ($4,$5)`,
-		ids, NodeSyncOutboxSending, now, NodeSyncOutboxPending, NodeSyncOutboxDelivered); err != nil {
+		UPDATE node_sync_outbox SET state=?2, last_attempt_at=?3
+		WHERE event_id IN (SELECT value FROM json_each(?1)) AND state IN (?4,?5)`,
+		jsonList(ids), NodeSyncOutboxSending, now, NodeSyncOutboxPending, NodeSyncOutboxDelivered); err != nil {
 		return nil, fmt.Errorf("claim node sync outbox: %w", err)
 	}
 	if err := tx.Commit(ctx); err != nil {
@@ -496,9 +496,9 @@ func (s *Store) ReleaseNodeSyncOutbox(ctx context.Context, eventIDs []string, no
 	}
 	if _, err := s.db.Exec(ctx, `
 		UPDATE node_sync_outbox
-		SET state=$2, attempts=attempts+1, last_attempt_at=$3, last_error=$4
-		WHERE event_id = ANY($1) AND state=$5`,
-		eventIDs, NodeSyncOutboxPending, now, message, NodeSyncOutboxSending); err != nil {
+		SET state=?2, attempts=attempts+1, last_attempt_at=?3, last_error=?4
+		WHERE event_id IN (SELECT value FROM json_each(?1)) AND state=?5`,
+		jsonList(eventIDs), NodeSyncOutboxPending, now, message, NodeSyncOutboxSending); err != nil {
 		return fmt.Errorf("release node sync outbox: %w", err)
 	}
 	return nil
@@ -516,9 +516,9 @@ func (s *Store) MarkNodeSyncOutboxDelivered(ctx context.Context, eventIDs []stri
 	}
 	if _, err := s.db.Exec(ctx, `
 		UPDATE node_sync_outbox
-		SET state=$2, attempts=attempts+1, last_attempt_at=$3
-		WHERE event_id = ANY($1) AND state=$4`,
-		eventIDs, NodeSyncOutboxDelivered, now, NodeSyncOutboxSending); err != nil {
+		SET state=?2, attempts=attempts+1, last_attempt_at=?3
+		WHERE event_id IN (SELECT value FROM json_each(?1)) AND state=?4`,
+		jsonList(eventIDs), NodeSyncOutboxDelivered, now, NodeSyncOutboxSending); err != nil {
 		return fmt.Errorf("mark node sync outbox delivered: %w", err)
 	}
 	return nil
@@ -534,8 +534,8 @@ func (s *Store) AckNodeSyncOutbox(ctx context.Context, eventIDs []string) error 
 		return nil
 	}
 	if _, err := s.db.Exec(ctx, `
-		UPDATE node_sync_outbox SET state=$2 WHERE event_id = ANY($1)`,
-		eventIDs, NodeSyncOutboxAcked); err != nil {
+		UPDATE node_sync_outbox SET state=?2 WHERE event_id IN (SELECT value FROM json_each(?1))`,
+		jsonList(eventIDs), NodeSyncOutboxAcked); err != nil {
 		return fmt.Errorf("ack node sync outbox: %w", err)
 	}
 	return nil
@@ -548,8 +548,8 @@ func (s *Store) ExpireNodeSyncRequests(ctx context.Context, now time.Time) error
 		return ErrUnavailable
 	}
 	if _, err := s.db.Exec(ctx, `
-		UPDATE node_sync_outbox SET state=$1
-		WHERE request=1 AND deadline_at > 0 AND deadline_at <= $2 AND state IN ($3,$4,$5)`,
+		UPDATE node_sync_outbox SET state=?1
+		WHERE request=1 AND deadline_at > 0 AND deadline_at <= ?2 AND state IN (?3,?4,?5)`,
 		NodeSyncOutboxExpired, now, NodeSyncOutboxPending, NodeSyncOutboxDelivered, NodeSyncOutboxSending); err != nil {
 		return fmt.Errorf("expire node sync requests: %w", err)
 	}
@@ -563,7 +563,7 @@ func (s *Store) RecoverNodeSyncOutbox(ctx context.Context) error {
 		return ErrUnavailable
 	}
 	if _, err := s.db.Exec(ctx,
-		`UPDATE node_sync_outbox SET state=$1 WHERE state=$2`,
+		`UPDATE node_sync_outbox SET state=?1 WHERE state=?2`,
 		NodeSyncOutboxPending, NodeSyncOutboxSending); err != nil {
 		return fmt.Errorf("recover node sync outbox: %w", err)
 	}
@@ -578,7 +578,7 @@ func (s *Store) NodeSyncOutboxItemState(ctx context.Context, eventID string) (st
 	}
 	var state string
 	if err := s.db.QueryRow(ctx,
-		`SELECT state FROM node_sync_outbox WHERE event_id=$1`, eventID).Scan(&state); err != nil {
+		`SELECT state FROM node_sync_outbox WHERE event_id=?1`, eventID).Scan(&state); err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
 			return "", ErrNotFound
 		}
@@ -606,7 +606,7 @@ func (s *Store) PruneNodeSync(ctx context.Context, now time.Time, retention time
 	var removed int64
 	result, err := s.db.Exec(ctx, `
 		DELETE FROM node_sync_outbox
-		WHERE state IN ($1,$2) AND COALESCE(NULLIF(last_attempt_at,0), created_at) < $3`,
+		WHERE state IN (?1,?2) AND COALESCE(NULLIF(last_attempt_at,0), created_at) < ?3`,
 		NodeSyncOutboxAcked, NodeSyncOutboxExpired, cutoff)
 	if err != nil {
 		return 0, fmt.Errorf("prune node sync outbox: %w", err)
@@ -617,20 +617,20 @@ func (s *Store) PruneNodeSync(ctx context.Context, now time.Time, retention time
 	// outbox. Drop them as a terminal local loss instead.
 	result, err = s.db.Exec(ctx, `
 		DELETE FROM node_sync_outbox
-		WHERE state IN ($1,$2) AND kind='usage_batch' AND created_at < $3`,
+		WHERE state IN (?1,?2) AND kind='usage_batch' AND created_at < ?3`,
 		NodeSyncOutboxPending, NodeSyncOutboxDelivered, cutoff)
 	if err != nil {
 		return 0, fmt.Errorf("prune expired usage events: %w", err)
 	}
 	removed += result.RowsAffected()
 	result, err = s.db.Exec(ctx, `
-		DELETE FROM node_sync_inbox WHERE ack_pending=0 AND received_at < $1`, cutoff)
+		DELETE FROM node_sync_inbox WHERE ack_pending=0 AND received_at < ?1`, cutoff)
 	if err != nil {
 		return 0, fmt.Errorf("prune node sync inbox: %w", err)
 	}
 	removed += result.RowsAffected()
 	result, err = s.db.Exec(ctx, `
-		DELETE FROM node_sync_applied WHERE expires_at > 0 AND expires_at < $1`,
+		DELETE FROM node_sync_applied WHERE expires_at > 0 AND expires_at < ?1`,
 		now.UnixMilli())
 	if err != nil {
 		return 0, fmt.Errorf("prune expired applied entries: %w", err)

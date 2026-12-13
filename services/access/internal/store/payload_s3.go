@@ -24,8 +24,8 @@ func (s *Store) SetPayloadUploadID(ctx context.Context, objectID, uploadID strin
 	}
 	object, err := scanPayload(s.poolQueryRow(ctx, `
 		UPDATE temporary_ciphertext_objects
-		SET upload_id = $2, updated_at = $3
-		WHERE object_id = $1 AND backend = 's3' AND state = 'reserved' AND upload_id = ''
+		SET upload_id = ?2, updated_at = ?3
+		WHERE object_id = ?1 AND backend = 's3' AND state = 'reserved' AND upload_id = ''
 		RETURNING `+payloadColumns, objectID, uploadID, now))
 	if err != nil {
 		return PayloadObject{}, err
@@ -42,12 +42,12 @@ func (s *Store) S3ExpirePayloads(ctx context.Context, now time.Time, limit int) 
 	}
 	rows, err := s.poolQuery(ctx, `
 		UPDATE temporary_ciphertext_objects
-		SET state = 'expired', next_attempt_at = $1, updated_at = $1
+		SET state = 'expired', next_attempt_at = ?1, updated_at = ?1
 		WHERE object_id IN (
 			SELECT object_id FROM temporary_ciphertext_objects
-			WHERE backend = 's3' AND state IN ('reserved', 'ready') AND expires_at <= $1
+			WHERE backend = 's3' AND state IN ('reserved', 'ready') AND expires_at <= ?1
 			ORDER BY expires_at
-			LIMIT $2
+			LIMIT ?2
 		)
 		RETURNING `+payloadColumns, now, limit)
 	if err != nil {
@@ -68,13 +68,13 @@ func (s *Store) S3ClaimPayloadCleanup(ctx context.Context, now time.Time, limit 
 	}
 	rows, err := s.poolQuery(ctx, `
 		UPDATE temporary_ciphertext_objects
-		SET next_attempt_at = $3, updated_at = $1
+		SET next_attempt_at = ?3, updated_at = ?1
 		WHERE object_id IN (
 			SELECT object_id FROM temporary_ciphertext_objects
 			WHERE backend = 's3' AND state = 'expired' AND reader_count = 0
-				AND (next_attempt_at IS NULL OR next_attempt_at <= $1)
+				AND (next_attempt_at IS NULL OR next_attempt_at <= ?1)
 			ORDER BY next_attempt_at, object_id
-			LIMIT $2
+			LIMIT ?2
 		)
 		RETURNING `+payloadColumns, now, limit, now.Add(lease))
 	if err != nil {
@@ -92,9 +92,9 @@ func (s *Store) S3StaleReservedPayloads(ctx context.Context, before time.Time, l
 	}
 	rows, err := s.poolQuery(ctx, `SELECT `+payloadColumns+`
 		FROM temporary_ciphertext_objects
-		WHERE backend = 's3' AND state = 'reserved' AND updated_at <= $1
+		WHERE backend = 's3' AND state = 'reserved' AND updated_at <= ?1
 		ORDER BY updated_at
-		LIMIT $2`, before, limit)
+		LIMIT ?2`, before, limit)
 	if err != nil {
 		return nil, err
 	}
@@ -112,7 +112,7 @@ func (s *Store) S3PendingUploads(ctx context.Context, limit int) ([]PayloadObjec
 		FROM temporary_ciphertext_objects
 		WHERE backend = 's3' AND upload_id <> '' AND state IN ('reserved', 'expired')
 		ORDER BY updated_at, object_id
-		LIMIT $1`, limit)
+		LIMIT ?1`, limit)
 	if err != nil {
 		return nil, err
 	}
@@ -128,9 +128,9 @@ func (s *Store) S3DeletePayloadTombstones(ctx context.Context, before time.Time,
 		DELETE FROM temporary_ciphertext_objects
 		WHERE object_id IN (
 			SELECT object_id FROM temporary_ciphertext_objects
-			WHERE backend = 's3' AND state = 'deleted' AND updated_at <= $1
+			WHERE backend = 's3' AND state = 'deleted' AND updated_at <= ?1
 			ORDER BY updated_at
-			LIMIT $2
+			LIMIT ?2
 		)`, before, limit)
 	if err != nil {
 		return 0, err
@@ -163,19 +163,19 @@ func (s *Store) S3PayloadStats(ctx context.Context, now time.Time) (PayloadS3Sta
 	var stats PayloadS3Stats
 	err := s.poolQueryRow(ctx, `
 		SELECT
-			COUNT(*) FILTER (WHERE state = 'reserved')::int,
-			COUNT(*) FILTER (WHERE state = 'ready')::int,
-			COUNT(*) FILTER (WHERE state = 'expired')::int,
-			COUNT(*) FILTER (WHERE state = 'deleted')::int,
-			COALESCE(SUM(reserved_bytes) FILTER (WHERE state IN ('reserved', 'ready', 'expired')), 0)::bigint,
-			COALESCE(SUM(reserved_bytes) FILTER (WHERE state = 'reserved'), 0)::bigint,
-			COALESCE(SUM(reserved_bytes) FILTER (WHERE state = 'ready'), 0)::bigint,
-			COALESCE(SUM(reserved_bytes) FILTER (WHERE state = 'expired'), 0)::bigint,
-			COALESCE(SUM(reader_count), 0)::bigint,
-			COUNT(*) FILTER (WHERE state = 'reserved' AND upload_id <> '')::int,
-			COUNT(*) FILTER (WHERE state = 'expired')::int,
-			COUNT(*) FILTER (WHERE state IN ('reserved', 'expired') AND upload_id <> '')::int,
-			COALESCE(EXTRACT(EPOCH FROM ($1::timestamptz - MIN(expires_at) FILTER (WHERE state = 'expired'))), 0)::bigint
+			COUNT(*) FILTER (WHERE state = 'reserved'),
+			COUNT(*) FILTER (WHERE state = 'ready'),
+			COUNT(*) FILTER (WHERE state = 'expired'),
+			COUNT(*) FILTER (WHERE state = 'deleted'),
+			COALESCE(SUM(reserved_bytes) FILTER (WHERE state IN ('reserved', 'ready', 'expired')), 0),
+			COALESCE(SUM(reserved_bytes) FILTER (WHERE state = 'reserved'), 0),
+			COALESCE(SUM(reserved_bytes) FILTER (WHERE state = 'ready'), 0),
+			COALESCE(SUM(reserved_bytes) FILTER (WHERE state = 'expired'), 0),
+			COALESCE(SUM(reader_count), 0),
+			COUNT(*) FILTER (WHERE state = 'reserved' AND upload_id <> ''),
+			COUNT(*) FILTER (WHERE state = 'expired'),
+			COUNT(*) FILTER (WHERE state IN ('reserved', 'expired') AND upload_id <> ''),
+			COALESCE((?1 - MIN(expires_at) FILTER (WHERE state = 'expired'))/1000, 0)
 		FROM temporary_ciphertext_objects
 		WHERE backend = 's3'`, now).Scan(
 		&stats.ReservedObjects, &stats.ReadyObjects, &stats.ExpiredObjects,

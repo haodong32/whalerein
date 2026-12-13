@@ -30,7 +30,7 @@ func (s *Store) AdmitDeviceSession(ctx context.Context, permission DeviceSession
 	tag, err := s.db.Exec(ctx, `
 		INSERT INTO device_sessions (session_id,workspace_id,region_id,device_id,key_fingerprint,
 			authority_revision, credential_hash,revision,expires_at,proof_public_key,revoked)
-		VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,0)
+		VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,0)
 		ON CONFLICT (session_id) DO UPDATE SET revision=excluded.revision,expires_at=excluded.expires_at,
 			authority_revision=excluded.authority_revision, credential_hash=excluded.credential_hash
 		WHERE NOT device_sessions.revoked
@@ -53,8 +53,8 @@ func (s *Store) AdmitDeviceSession(ctx context.Context, permission DeviceSession
 // RevokeDeviceSession creates a durable, terminal fence, even for an unknown session.
 func (s *Store) RevokeDeviceSession(ctx context.Context, id string, revision int64) error {
 	_, err := s.db.Exec(ctx, `
-		INSERT INTO device_sessions (session_id,revision,revoked) VALUES ($1,$2,true)
-		ON CONFLICT (session_id) DO UPDATE SET revision=GREATEST(device_sessions.revision,excluded.revision),revoked=true`, id, revision)
+		INSERT INTO device_sessions (session_id,revision,revoked) VALUES (?1,?2,true)
+		ON CONFLICT (session_id) DO UPDATE SET revision=max(device_sessions.revision,excluded.revision),revoked=true`, id, revision)
 	return err
 }
 
@@ -63,14 +63,14 @@ func (s *Store) RevokeDeviceSession(ctx context.Context, id string, revision int
 func (s *Store) DeviceSessionByCredential(ctx context.Context, digest []byte, now time.Time) (DeviceSession, error) {
 	return scanDeviceSession(s.db.QueryRow(ctx, `
 		SELECT session_id,workspace_id,region_id,device_id,key_fingerprint,authority_revision,revision,expires_at,proof_public_key
-		FROM device_sessions WHERE credential_hash=$1 AND NOT revoked AND expires_at>$2`, digest, now))
+		FROM device_sessions WHERE credential_hash=?1 AND NOT revoked AND expires_at>?2`, digest, now))
 }
 
 // ActiveDeviceSession checks the installed permission for live use.
 func (s *Store) ActiveDeviceSession(ctx context.Context, id string, now time.Time) (DeviceSession, error) {
 	return scanDeviceSession(s.db.QueryRow(ctx, `
 		SELECT session_id,workspace_id,region_id,device_id,key_fingerprint,authority_revision,revision,expires_at,proof_public_key
-		FROM device_sessions WHERE session_id=$1 AND NOT revoked AND expires_at>$2`, id, now))
+		FROM device_sessions WHERE session_id=?1 AND NOT revoked AND expires_at>?2`, id, now))
 }
 
 func scanDeviceSession(row interface{ Scan(...any) error }) (DeviceSession, error) {
@@ -86,8 +86,8 @@ const deviceSessionHostScope = ` FROM grant_authority g
 		JOIN hosts h ON h.host_id=g.host_id
 		JOIN external_enrollments e ON e.host_id=g.host_id
 		JOIN devices d ON d.device_id=g.device_id
-		WHERE g.device_id=$1 AND d.public_key_fingerprint=$2 AND g.active
-		AND e.workspace_id=$3 AND e.state='enrollment_ready' AND e.disabled_at IS NULL
+		WHERE g.device_id=?1 AND d.public_key_fingerprint=?2 AND g.active
+		AND e.workspace_id=?3 AND e.state='enrollment_ready' AND e.disabled_at IS NULL
 		AND EXISTS (SELECT 1 FROM pairing_outcomes p
 			WHERE p.host_id=g.host_id AND p.device_id=g.device_id AND p.grant_generation=g.grant_generation
 			AND p.host_confirmed AND p.host_confirmation_verified AND p.commit_binding_verified
@@ -123,8 +123,8 @@ func (s *Store) DeviceSessionPairingStatus(ctx context.Context, permission Devic
 				OR r.host_id IS NOT NULL OR g.revoked_at IS NOT NULL THEN 'terminal'
 			WHEN o.host_confirmed AND o.host_confirmation_verified AND o.commit_binding_verified
 				AND o.grant_generation=g.grant_generation AND g.revoked_at IS NULL THEN 'ready'
-			WHEN p.expires_at <= clock_timestamp() OR prior.revoked
-				OR p.authority_revision<>$6 OR prior.authority_revision<>p.authority_revision THEN 'terminal'
+			WHEN p.expires_at <= (unixepoch()*1000) OR prior.revoked
+				OR p.authority_revision<>?6 OR prior.authority_revision<>p.authority_revision THEN 'terminal'
 			ELSE 'pending' END
 		FROM pairing_device_sessions p
 		JOIN device_sessions prior ON prior.session_id=p.session_id
@@ -133,8 +133,8 @@ func (s *Store) DeviceSessionPairingStatus(ctx context.Context, permission Devic
 		LEFT JOIN grants g ON g.host_id=p.host_id AND g.device_id=p.device_id
 		LEFT JOIN external_device_revocations r ON r.host_id=p.host_id AND r.device_id=p.device_id
 			AND r.generation=e.generation
-		WHERE p.claim_id=$1 AND p.host_id=$2 AND p.device_id=$3 AND p.workspace_id=$4
-		AND prior.key_fingerprint=$5`, claimID, hostID, permission.DeviceID, permission.WorkspaceID,
+		WHERE p.claim_id=?1 AND p.host_id=?2 AND p.device_id=?3 AND p.workspace_id=?4
+		AND prior.key_fingerprint=?5`, claimID, hostID, permission.DeviceID, permission.WorkspaceID,
 		permission.KeyFingerprint, permission.AuthorityRevision).Scan(&state)
 	return state, wrapRequestScan(err)
 }
@@ -143,10 +143,9 @@ func (s *Store) DeviceSessionPairingStatus(ctx context.Context, permission Devic
 // revocation. The timestamp is evaluated after PostgreSQL obtains the lock.
 func lockActiveDeviceSession(ctx context.Context, tx pgx.Tx, id, deviceID, workspaceID, authority string) error {
 	var active bool
-	err := tx.QueryRow(ctx, `SELECT NOT revoked AND expires_at>clock_timestamp()
-		FROM device_sessions WHERE session_id=$1 AND device_id=$2 AND ($3='' OR workspace_id=$3)
-		AND ($4='' OR authority_revision=$4)
-		FOR SHARE`, id, deviceID, workspaceID, authority).Scan(&active)
+	err := tx.QueryRow(ctx, `SELECT NOT revoked AND expires_at>(unixepoch()*1000)
+		FROM device_sessions WHERE session_id=?1 AND device_id=?2 AND (?3='' OR workspace_id=?3)
+		AND (?4='' OR authority_revision=?4) /* FOR SHARE */`, id, deviceID, workspaceID, authority).Scan(&active)
 	if errors.Is(err, pgx.ErrNoRows) || (err == nil && !active) {
 		return ErrDeviceSessionEnded
 	}
@@ -163,7 +162,7 @@ func (s *Store) PublishDuringDeviceSession(ctx context.Context, requestID string
 	var hostID, deviceID string
 	var kind int
 	err := s.poolQueryRow(ctx, `SELECT device_session_id,device_session_authority,host_id,device_id,kind
-		FROM requests WHERE request_id=$1`, requestID).Scan(&sessionID, &authority, &hostID, &deviceID, &kind)
+		FROM requests WHERE request_id=?1`, requestID).Scan(&sessionID, &authority, &hostID, &deviceID, &kind)
 	if err != nil {
 		return wrapRequestScan(err)
 	}
@@ -187,7 +186,7 @@ func (s *Store) PublishDuringDeviceSession(ctx context.Context, requestID string
 		err := tx.QueryRow(ctx, `SELECT EXISTS (
 			SELECT 1 FROM grant_authority g JOIN external_enrollments e ON e.host_id=g.host_id
 			JOIN device_sessions s ON s.workspace_id=e.workspace_id
-			WHERE s.session_id=$1 AND g.device_id=$2 AND g.host_id=$3 AND g.active
+			WHERE s.session_id=?1 AND g.device_id=?2 AND g.host_id=?3 AND g.active
 			AND e.state='enrollment_ready' AND e.disabled_at IS NULL)`, *sessionID, deviceID, hostID).Scan(&granted)
 		if err != nil {
 			return err
@@ -205,9 +204,9 @@ func (s *Store) SessionCancellationReason(ctx context.Context, requestID string)
 	var ended bool
 	err := s.poolQueryRow(ctx, `SELECT EXISTS(
 		SELECT 1 FROM requests r JOIN device_sessions s ON s.session_id=r.device_session_id
-		WHERE r.request_id=$1 AND (s.revoked OR s.expires_at<=clock_timestamp()
+		WHERE r.request_id=?1 AND (s.revoked OR s.expires_at<=(unixepoch()*1000)
 			OR s.authority_revision IS DISTINCT FROM r.device_session_authority
-			OR ($2<>'' AND s.authority_revision<>$2)))`, requestID, servingDeviceSessionAuthority(ctx)).Scan(&ended)
+			OR (?2<>'' AND s.authority_revision<>?2)))`, requestID, servingDeviceSessionAuthority(ctx)).Scan(&ended)
 	return ended, err
 }
 
@@ -242,7 +241,7 @@ func applyDeviceSessionAuthority(ctx context.Context, tx pgx.Tx) error {
 	if authority == "" {
 		return nil
 	}
-	_, err := tx.Exec(ctx, `SELECT set_config('whalerein.session_authority',$1,true)`, authority)
+	_, err := tx.Exec(ctx, `INSERT OR REPLACE INTO app_settings(key,value) VALUES ('whalerein.session_authority',?1)`, authority)
 	return err
 }
 
@@ -268,7 +267,7 @@ func (s *Store) DeviceSessionHasProof(ctx context.Context, id string) (bool, err
 	}
 	var expected bool
 	err := s.db.QueryRow(ctx, `SELECT NOT revoked AND length(proof_public_key)=32
-		FROM device_sessions WHERE session_id=$1`, id).Scan(&expected)
+		FROM device_sessions WHERE session_id=?1`, id).Scan(&expected)
 	if err != nil {
 		return false, wrapRequestScan(err)
 	}

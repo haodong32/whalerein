@@ -436,7 +436,7 @@ func (tx *hostResultTx) QueryRow(ctx context.Context, sql string, args ...any) p
 		}
 		return confirmTestRow{values: []any{time.Now().Add(time.Hour), false, false, int64(1)}}
 	}
-	if strings.Contains(sql, "SELECT clock_timestamp()") {
+	if strings.Contains(sql, "SELECT (unixepoch()*1000)") {
 		tx.steps = append(tx.steps, "database-clock")
 		if tx.hostMode == "clock-error" {
 			return confirmTestRow{err: errStoreUnit}

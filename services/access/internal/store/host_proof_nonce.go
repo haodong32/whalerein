@@ -31,13 +31,13 @@ func (s *Store) ConsumeHostProofNonce(ctx context.Context, nonceHash []byte, pur
 		at = time.Now().UTC()
 	}
 	// Opportunistic retention keeps the table bounded without a worker.
-	if _, err := s.db.Exec(ctx, `DELETE FROM host_proof_nonces WHERE created_at < $1`,
+	if _, err := s.db.Exec(ctx, `DELETE FROM host_proof_nonces WHERE created_at < ?1`,
 		at.Add(-HostProofNonceRetention)); err != nil {
 		return false, fmt.Errorf("prune host proof nonces: %w", err)
 	}
 	command, err := s.db.Exec(ctx, `
 		INSERT INTO host_proof_nonces (purpose, nonce_hash, created_at)
-		VALUES ($1, $2, $3)
+		VALUES (?1, ?2, ?3)
 		ON CONFLICT (purpose, nonce_hash) DO NOTHING`,
 		purpose, nonceHash, at)
 	if err != nil {

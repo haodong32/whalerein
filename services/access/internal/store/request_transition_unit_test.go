@@ -72,15 +72,15 @@ func TestStatusTransitionMatrixRejectsBackwardAndTerminalOverwrites(t *testing.T
 // editing the matrix (or the generator) cannot silently widen the durable
 // transition guard.
 func TestHostResultPredicateIsGeneratedFromTheStatusMatrix(t *testing.T) {
-	want := "(status = 'received' AND $4 IN ('host_offline','rejected','host_accepted','succeeded','failed','unknown'))" +
-		" OR (status = 'host_accepted' AND $4 IN ('succeeded','failed','unknown'))" +
-		" OR (status = 'unknown' AND $4 IN ('succeeded','failed'))"
+	want := "(status = 'received' AND ?4 IN ('host_offline','rejected','host_accepted','succeeded','failed','unknown'))" +
+		" OR (status = 'host_accepted' AND ?4 IN ('succeeded','failed','unknown'))" +
+		" OR (status = 'unknown' AND ?4 IN ('succeeded','failed'))"
 	if hostResultStatusPredicate != want {
 		t.Fatalf("predicate = %q, want %q", hostResultStatusPredicate, want)
 	}
 	for _, forbidden := range []string{
-		"status = 'host_accepted' AND $4 IN ('host_offline'",
-		"status = 'host_accepted' AND $4 IN ('rejected'",
+		"status = 'host_accepted' AND ?4 IN ('host_offline'",
+		"status = 'host_accepted' AND ?4 IN ('rejected'",
 		"'succeeded','host_offline'",
 		"'succeeded','rejected'",
 	} {

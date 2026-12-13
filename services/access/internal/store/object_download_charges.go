@@ -32,10 +32,10 @@ func (s *Store) ChargeObjectDownload(ctx context.Context, objectID, deviceID str
 	}
 	tag, err := s.db.Exec(ctx, `
 		INSERT INTO object_download_charges (object_id, device_id, expires_at)
-		VALUES ($1, $2, $3)
+		VALUES (?1, ?2, ?3)
 		ON CONFLICT (object_id, device_id) DO UPDATE
 		SET expires_at = excluded.expires_at
-		WHERE object_download_charges.expires_at <= $4`,
+		WHERE object_download_charges.expires_at <= ?4`,
 		objectID, deviceID, expiresAt.UTC().UnixMilli(), now.UTC().UnixMilli())
 	if err != nil {
 		return false, fmt.Errorf("charge object download: %w", err)
@@ -61,9 +61,9 @@ func (s *Store) PruneObjectDownloadCharges(ctx context.Context, now time.Time) (
 		DELETE FROM object_download_charges
 		WHERE rowid IN (
 			SELECT rowid FROM object_download_charges
-			WHERE expires_at <= $1
+			WHERE expires_at <= ?1
 			ORDER BY expires_at
-			LIMIT $2)`,
+			LIMIT ?2)`,
 		now.UTC().UnixMilli(), ObjectDownloadChargePruneBatch)
 	if err != nil {
 		return 0, fmt.Errorf("prune object download charges: %w", err)
@@ -89,7 +89,7 @@ func (s *Store) CountActiveWorkspaceObjects(ctx context.Context, workspaceID str
 		FROM temporary_ciphertext_objects o
 		JOIN grant_authority g ON g.host_id = o.host_id AND g.device_id = o.device_id
 		JOIN external_enrollments e ON e.host_id = g.host_id
-		WHERE e.workspace_id = $1 AND o.state = 'reserved' AND o.expires_at > $2`,
+		WHERE e.workspace_id = ?1 AND o.state = 'reserved' AND o.expires_at > ?2`,
 		workspaceID, now.UTC()).Scan(&count); err != nil {
 		return 0, fmt.Errorf("count workspace objects: %w", err)
 	}

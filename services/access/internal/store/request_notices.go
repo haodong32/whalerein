@@ -35,7 +35,7 @@ type HeartbeatOutcome struct {
 // HeartbeatRequest renews only the exact live, non-terminal, unexpired request
 // for the authenticated device and session. It takes the row lock, classifies
 // the current durable state and updates the lease in the same transaction.
-// The lease is LEAST(expires_at, ...), so a heartbeat never extends the hard
+// The lease is min(expires_at, ...), so a heartbeat never extends the hard
 // deadline. A terminal row, elapsed lease, ended session or elapsed hard
 // deadline is reported explicitly and is never revived.
 func (s *Store) HeartbeatRequest(ctx context.Context, deviceID, sessionID, requestID string, lease time.Duration) (HeartbeatOutcome, error) {
@@ -47,7 +47,7 @@ func (s *Store) HeartbeatRequest(ctx context.Context, deviceID, sessionID, reque
 		return HeartbeatOutcome{}, err
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
-	row := tx.QueryRow(ctx, `SELECT `+requestColumns+` FROM requests WHERE request_id = $1 FOR UPDATE`, requestID)
+	row := tx.QueryRow(ctx, `SELECT `+requestColumns+` FROM requests WHERE request_id = ?1`, requestID)
 	req, err := scanRequest(row)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return HeartbeatOutcome{Failure: HeartbeatNotFound}, nil
@@ -59,7 +59,7 @@ func (s *Store) HeartbeatRequest(ctx context.Context, deviceID, sessionID, reque
 		return HeartbeatOutcome{Failure: HeartbeatDeviceForeign}, nil
 	}
 	var databaseNow time.Time
-	if err := tx.QueryRow(ctx, `SELECT clock_timestamp()`).Scan(&databaseNow); err != nil {
+	if err := tx.QueryRow(ctx, `SELECT (unixepoch()*1000)`).Scan(&databaseNow); err != nil {
 		return HeartbeatOutcome{}, err
 	}
 	if !databaseNow.Before(req.ExpiresAt) {
@@ -86,11 +86,11 @@ func (s *Store) HeartbeatRequest(ctx context.Context, deviceID, sessionID, reque
 		var sessionCurrent bool
 		if err := tx.QueryRow(ctx, `SELECT EXISTS (
 			SELECT 1 FROM device_sessions s
-			WHERE s.session_id = $1 AND NOT s.revoked AND s.expires_at > clock_timestamp()
+			WHERE s.session_id = ?1 AND NOT s.revoked AND s.expires_at > (unixepoch()*1000)
 			  AND (requests.device_session_authority IS NULL
 			       OR s.authority_revision = requests.device_session_authority)
-			  AND ($3 = '' OR s.authority_revision = $3))
-			FROM requests WHERE requests.request_id = $2`, sessionID, requestID, servingDeviceSessionAuthority(ctx)).Scan(&sessionCurrent); err != nil {
+			  AND (?3 = '' OR s.authority_revision = ?3))
+			FROM requests WHERE requests.request_id = ?2`, sessionID, requestID, servingDeviceSessionAuthority(ctx)).Scan(&sessionCurrent); err != nil {
 			return HeartbeatOutcome{}, err
 		}
 		if !sessionCurrent {
@@ -99,13 +99,13 @@ func (s *Store) HeartbeatRequest(ctx context.Context, deviceID, sessionID, reque
 	}
 	updated, err := scanRequest(tx.QueryRow(ctx, `
 		UPDATE requests
-		SET client_lease_until = LEAST(expires_at,
-		        GREATEST(COALESCE(client_lease_until, clock_timestamp()), clock_timestamp() + $3)),
-		    updated_at = GREATEST(updated_at, clock_timestamp())
-		WHERE request_id = $1 AND device_id = $2
+		SET client_lease_until = min(expires_at,
+		        max(COALESCE(client_lease_until, (unixepoch()*1000)), (unixepoch()*1000) + ?3)),
+		    updated_at = max(updated_at, (unixepoch()*1000))
+		WHERE request_id = ?1 AND device_id = ?2
 		  AND client_lease_state = 'live'
 		  AND status IN (`+nonTerminalStatuses+`)
-		  AND expires_at > clock_timestamp()
+		  AND expires_at > (unixepoch()*1000)
 		RETURNING `+requestColumns,
 		requestID, deviceID, lease))
 	if errors.Is(err, pgx.ErrNoRows) {
@@ -122,7 +122,7 @@ func (s *Store) HeartbeatRequest(ctx context.Context, deviceID, sessionID, reque
 	return HeartbeatOutcome{Request: updated, Renewed: true}, nil
 }
 
-// ClaimNoticeIntents leases due notice intents with FOR UPDATE SKIP LOCKED.
+// ClaimNoticeIntents leases due notice intents with.
 // The transaction commits before publication; a crashed publisher is retried
 // after the lease elapses, and duplicate notices are harmless.
 func (s *Store) ClaimNoticeIntents(ctx context.Context, now time.Time, limit int, lease time.Duration) ([]Request, error) {
@@ -133,18 +133,17 @@ func (s *Store) ClaimNoticeIntents(ctx context.Context, now time.Time, limit int
 		WITH due AS (
 			SELECT request_id FROM requests
 			WHERE notice_pending
-			  AND (notice_next_attempt IS NULL OR notice_next_attempt <= $1)
+			  AND (notice_next_attempt IS NULL OR notice_next_attempt <= ?1)
 			ORDER BY COALESCE(notice_next_attempt, notice_updated_at), request_id
-			LIMIT $2
-			FOR UPDATE SKIP LOCKED
+			LIMIT ?2
 		)
-		UPDATE requests r
-		SET notice_next_attempt = $3,
-		    notice_attempts = r.notice_attempts + 1,
-		    updated_at = GREATEST(r.updated_at, $1)
-		FROM due
+		UPDATE requests AS r
+		SET notice_next_attempt = ?3,
+		    notice_attempts = notice_attempts + 1,
+		    updated_at = max(updated_at, ?1)
+		FROM due /* FOR UPDATE SKIP LOCKED */
 		WHERE r.request_id = due.request_id
-		RETURNING `+requestColumnsR, now, limit, now.Add(lease))
+		RETURNING `+requestColumns, now, limit, now.Add(lease))
 	if err != nil {
 		return nil, fmt.Errorf("claim notice intents: %w", err)
 	}
@@ -171,11 +170,11 @@ func (s *Store) MarkNoticePublished(ctx context.Context, requestID string, statu
 		UPDATE requests
 		SET notice_pending = false,
 		    notice_next_attempt = NULL,
-		    notice_published_at = $4,
-		    updated_at = GREATEST(updated_at, $4)
-		WHERE request_id = $1 AND notice_pending
-		  AND notice_status = $2
-		  AND notice_updated_at IS NOT DISTINCT FROM $3`,
+		    notice_published_at = ?4,
+		    updated_at = max(updated_at, ?4)
+		WHERE request_id = ?1 AND notice_pending
+		  AND notice_status = ?2
+		  AND notice_updated_at IS NOT DISTINCT FROM ?3`,
 		requestID, StatusName(status), updatedAt, now)
 	if err != nil {
 		return false, fmt.Errorf("mark notice published: %w", err)
@@ -187,9 +186,9 @@ func (s *Store) MarkNoticePublished(ctx context.Context, requestID string, statu
 func (s *Store) MarkNoticeFailure(ctx context.Context, requestID string, now, nextAttempt time.Time) error {
 	_, err := s.poolExec(ctx, `
 		UPDATE requests
-		SET notice_next_attempt = $2,
-		    updated_at = GREATEST(updated_at, $3)
-		WHERE request_id = $1 AND notice_pending`, requestID, nextAttempt, now)
+		SET notice_next_attempt = ?2,
+		    updated_at = max(updated_at, ?3)
+		WHERE request_id = ?1 AND notice_pending`, requestID, nextAttempt, now)
 	if err != nil {
 		return fmt.Errorf("mark notice failure: %w", err)
 	}
@@ -213,10 +212,10 @@ func (s *Store) NoticeStats(ctx context.Context) (NoticeBacklog, error) {
 	var oldestSeconds float64
 	var published int64
 	err := s.poolQueryRow(ctx, `
-		SELECT COALESCE(count(*) FILTER (WHERE notice_pending), 0)::int,
-		       COALESCE(sum(notice_attempts) FILTER (WHERE notice_pending), 0)::bigint,
-		       COALESCE(EXTRACT(EPOCH FROM (clock_timestamp() - min(notice_updated_at) FILTER (WHERE notice_pending))), 0)::float8,
-		       COALESCE(count(*) FILTER (WHERE notice_published_at IS NOT NULL), 0)::bigint
+		SELECT COALESCE(count(*) FILTER (WHERE notice_pending), 0),
+		       COALESCE(sum(notice_attempts) FILTER (WHERE notice_pending), 0),
+		       COALESCE(((unixepoch()*1000) - min(notice_updated_at) FILTER (WHERE notice_pending))/1000.0, 0),
+		       COALESCE(count(*) FILTER (WHERE notice_published_at IS NOT NULL), 0)
 		FROM requests`).Scan(&pending, &attempts, &oldestSeconds, &published)
 	if err != nil {
 		return NoticeBacklog{}, fmt.Errorf("notice stats: %w", err)

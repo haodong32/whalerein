@@ -43,9 +43,9 @@ func (s *Store) CreateRequest(ctx context.Context, req Request) (CreateOutcome, 
 		return CreateOutcome{}, err
 	}
 	if outcome.Created {
-		if _, err := tx.Exec(ctx, `UPDATE requests SET device_session_id=$2,
-				device_session_authority=(SELECT authority_revision FROM device_sessions WHERE session_id=$2)
-				WHERE request_id=$1`,
+		if _, err := tx.Exec(ctx, `UPDATE requests SET device_session_id=?2,
+				device_session_authority=(SELECT authority_revision FROM device_sessions WHERE session_id=?2)
+				WHERE request_id=?1`,
 			req.RequestID, req.DeviceSessionID); err != nil {
 			return CreateOutcome{}, err
 		}
@@ -154,7 +154,7 @@ func createRequest(ctx context.Context, queryRow func(context.Context, string, .
 	if req.CommandID != "" {
 		insertSQL := `
 			INSERT INTO requests (` + requestInsertColumns + `,forward_provenance_known)
-			VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21,$22,$23,$24,$25,$26,$27,$28,$29,$30,$31,$32,$33,$34,$35,$36,$37,$38,$39,$40,true)
+			VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20,?21,?22,?23,?24,?25,?26,?27,?28,?29,?30,?31,?32,?33,?34,?35,?36,?37,?38,?39,?40,true)
 			ON CONFLICT (host_id, device_id, command_id) WHERE command_id <> '' DO NOTHING
 			RETURNING ` + requestColumns
 		row := queryRow(ctx, insertSQL, args...)
@@ -180,7 +180,7 @@ func createRequest(ctx context.Context, queryRow func(context.Context, string, .
 
 	insertSQL := `
 		INSERT INTO requests (` + requestInsertColumns + `,forward_provenance_known)
-		VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21,$22,$23,$24,$25,$26,$27,$28,$29,$30,$31,$32,$33,$34,$35,$36,$37,$38,$39,$40,true)
+		VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20,?21,?22,?23,?24,?25,?26,?27,?28,?29,?30,?31,?32,?33,?34,?35,?36,?37,?38,?39,?40,true)
 		RETURNING ` + requestColumns
 	row := queryRow(ctx, insertSQL, args...)
 	inserted, err := scanRequest(row)
@@ -256,7 +256,7 @@ func noticeStatusName(status whalereinv1.OnlineStatus) string {
 func requestByCommand(ctx context.Context, queryRow func(context.Context, string, ...any) pgx.Row, hostID, deviceID, commandID string) (Request, error) {
 	row := queryRow(ctx, `
 		SELECT `+requestColumns+` FROM requests
-		WHERE host_id = $1 AND device_id = $2 AND command_id = $3`, hostID, deviceID, commandID)
+		WHERE host_id = ?1 AND device_id = ?2 AND command_id = ?3`, hostID, deviceID, commandID)
 	req, err := scanRequest(row)
 	if err != nil {
 		return Request{}, wrapRequestScan(err)
@@ -266,7 +266,7 @@ func requestByCommand(ctx context.Context, queryRow func(context.Context, string
 
 // GetRequest reads one request state copy by primary key.
 func (s *Store) GetRequest(ctx context.Context, requestID string) (Request, error) {
-	row := s.db.QueryRow(ctx, `SELECT `+requestColumns+` FROM requests WHERE request_id = $1`, requestID)
+	row := s.db.QueryRow(ctx, `SELECT `+requestColumns+` FROM requests WHERE request_id = ?1`, requestID)
 	req, err := scanRequest(row)
 	if err != nil {
 		return Request{}, wrapRequestScan(err)
@@ -333,12 +333,12 @@ func (s *Store) ReleaseRequest(ctx context.Context, scope ReleaseScope) (Release
 	)
 	err := s.db.QueryRow(ctx, `
 		SELECT `+requestColumnsR+`,
-		       (COALESCE(r.device_session_id, '') = $3 AND ($3 = '' OR EXISTS (
+		       (COALESCE(r.device_session_id, '') = ?3 AND (?3 = '' OR EXISTS (
 		           SELECT 1 FROM device_sessions s
-		           WHERE s.session_id = $3 AND NOT s.revoked
-		             AND s.expires_at > clock_timestamp()
+		           WHERE s.session_id = ?3 AND NOT s.revoked
+		             AND s.expires_at > (unixepoch()*1000)
 		             AND (r.device_session_authority IS NULL OR s.authority_revision = r.device_session_authority)
-		             AND ($5 = '' OR s.authority_revision = $5)))),
+		             AND (?5 = '' OR s.authority_revision = ?5)))),
 		       (r.grant_generation IS NOT NULL AND r.revocation_generation IS NOT NULL
 		           AND r.device_revocation_generation IS NOT NULL AND r.result_limit_bytes IS NOT NULL),
 		       COALESCE(g.active, false),
@@ -348,11 +348,11 @@ func (s *Store) ReleaseRequest(ctx context.Context, scope ReleaseScope) (Release
 		       COALESCE(r.bodies_cleared, false),
 		       COALESCE(r.result_limit_bytes IS NOT NULL
 		           AND octet_length(r.result_body) <= r.result_limit_bytes, false),
-		       (octet_length(r.result_body) <= $4)
+		       (octet_length(r.result_body) <= ?4)
 		FROM requests r
 		LEFT JOIN grant_authority g ON g.host_id = r.host_id AND g.device_id = r.device_id
 		LEFT JOIN devices d ON d.device_id = r.device_id
-		WHERE r.request_id = $1 AND r.device_id = $2`,
+		WHERE r.request_id = ?1 AND r.device_id = ?2`,
 		scope.RequestID, scope.DeviceID, scope.SessionID, scope.DeliveryLimitBytes, servingDeviceSessionAuthority(ctx)).
 		Scan(targets...)
 	if errors.Is(err, pgx.ErrNoRows) {
@@ -391,18 +391,18 @@ func (s *Store) RenewClientLease(ctx context.Context, deviceID, requestID string
 	id, _ := ctx.Value(requestSessionKey{}).(string)
 	cmd, err := s.db.Exec(ctx, `
 		UPDATE requests
-		SET client_lease_until = LEAST(expires_at,
-		        GREATEST(COALESCE(client_lease_until, clock_timestamp()), clock_timestamp() + $3)),
-		    updated_at = GREATEST(updated_at, clock_timestamp())
-		WHERE request_id = $1 AND device_id = $2
+		SET client_lease_until = min(expires_at,
+		        max(COALESCE(client_lease_until, (unixepoch()*1000)), (unixepoch()*1000) + ?3)),
+		    updated_at = max(updated_at, (unixepoch()*1000))
+		WHERE request_id = ?1 AND device_id = ?2
 		  AND client_lease_state = 'live'
 		  AND status IN (`+nonTerminalStatuses+`)
-		  AND expires_at > clock_timestamp()
-		  AND (client_lease_until IS NULL OR client_lease_until > clock_timestamp())
-		  AND ((device_session_id IS NULL AND $4='') OR (device_session_id=$4 AND EXISTS (
-			SELECT 1 FROM device_sessions s WHERE s.session_id=$4 AND NOT s.revoked AND s.expires_at>clock_timestamp()
+		  AND expires_at > (unixepoch()*1000)
+		  AND (client_lease_until IS NULL OR client_lease_until > (unixepoch()*1000))
+		  AND ((device_session_id IS NULL AND ?4='') OR (device_session_id=?4 AND EXISTS (
+			SELECT 1 FROM device_sessions s WHERE s.session_id=?4 AND NOT s.revoked AND s.expires_at>(unixepoch()*1000)
 			AND s.authority_revision=device_session_authority
-			AND ($5='' OR s.authority_revision=$5))))`,
+			AND (?5='' OR s.authority_revision=?5))))`,
 		requestID, deviceID, lease, id, servingDeviceSessionAuthority(ctx))
 	if err != nil {
 		return false, fmt.Errorf("renew client lease: %w", err)
@@ -425,33 +425,32 @@ func (s *Store) ExpireClientLeases(ctx context.Context, limit int) ([]Request, e
 		WITH due AS (
 			SELECT request_id FROM requests
 			WHERE client_lease_state = 'live'
-			  AND ((client_lease_until IS NOT NULL AND client_lease_until <= clock_timestamp())
+			  AND ((client_lease_until IS NOT NULL AND client_lease_until <= (unixepoch()*1000))
 			    OR EXISTS (SELECT 1 FROM device_sessions s WHERE s.session_id=requests.device_session_id
-					AND (s.revoked OR s.expires_at<=clock_timestamp()
+					AND (s.revoked OR s.expires_at<=(unixepoch()*1000)
 						OR s.authority_revision IS DISTINCT FROM requests.device_session_authority
-						OR ($2<>'' AND s.authority_revision<>$2))))
+						OR (?2<>'' AND s.authority_revision<>?2))))
 			  AND status IN (`+nonTerminalStatuses+`)
 			ORDER BY client_lease_until, request_id
-			LIMIT $1
-			FOR UPDATE SKIP LOCKED
+			LIMIT ?1
 		)
-		UPDATE requests r
+		UPDATE requests AS r
 		SET client_lease_state = 'expired',
 		    cancel_pending = true,
 		    cancel_published_at = NULL,
 		    cancel_attempts = 0,
 		    forward_state = 'none',
-		    updated_at = GREATEST(r.updated_at, clock_timestamp())
-		FROM due
+		    updated_at = max(r.updated_at, (unixepoch()*1000))
+		FROM due /* FOR UPDATE SKIP LOCKED */
 		WHERE r.request_id = due.request_id
 		  AND r.client_lease_state = 'live'
-		  AND ((r.client_lease_until IS NOT NULL AND r.client_lease_until <= clock_timestamp())
+		  AND ((r.client_lease_until IS NOT NULL AND r.client_lease_until <= (unixepoch()*1000))
 		    OR EXISTS (SELECT 1 FROM device_sessions s WHERE s.session_id=r.device_session_id
-				AND (s.revoked OR s.expires_at<=clock_timestamp()
+				AND (s.revoked OR s.expires_at<=(unixepoch()*1000)
 					OR s.authority_revision IS DISTINCT FROM r.device_session_authority
-					OR ($2<>'' AND s.authority_revision<>$2))))
+					OR (?2<>'' AND s.authority_revision<>?2))))
 		  AND r.status IN (`+nonTerminalStatuses+`)
-		RETURNING `+requestColumnsR, limit, servingDeviceSessionAuthority(ctx))
+		RETURNING `+requestColumns, limit, servingDeviceSessionAuthority(ctx))
 	if err != nil {
 		return nil, fmt.Errorf("expire client leases: %w", err)
 	}
@@ -481,7 +480,7 @@ func (s *Store) PendingCancelRequests(ctx context.Context, limit int) ([]Request
 		SELECT `+requestColumns+` FROM requests
 		WHERE cancel_pending AND client_lease_state = 'expired'
 		ORDER BY client_lease_until, request_id
-		LIMIT $1`, limit)
+		LIMIT ?1`, limit)
 	if err != nil {
 		return nil, fmt.Errorf("pending cancel requests: %w", err)
 	}
@@ -507,9 +506,9 @@ func (s *Store) MarkCancelPublished(ctx context.Context, requestID string) error
 	_, err := s.db.Exec(ctx, `
 		UPDATE requests
 		SET cancel_pending = false,
-		    cancel_published_at = clock_timestamp(),
-		    updated_at = GREATEST(updated_at, clock_timestamp())
-		WHERE request_id = $1 AND cancel_pending AND client_lease_state = 'expired'`, requestID)
+		    cancel_published_at = (unixepoch()*1000),
+		    updated_at = max(updated_at, (unixepoch()*1000))
+		WHERE request_id = ?1 AND cancel_pending AND client_lease_state = 'expired'`, requestID)
 	if err != nil {
 		return fmt.Errorf("mark cancellation published: %w", err)
 	}
@@ -522,15 +521,15 @@ func (s *Store) MarkCancelAttempt(ctx context.Context, requestID string) error {
 	_, err := s.db.Exec(ctx, `
 		UPDATE requests
 		SET cancel_attempts = cancel_attempts + 1,
-		    updated_at = GREATEST(updated_at, clock_timestamp())
-		WHERE request_id = $1 AND cancel_pending AND client_lease_state = 'expired'`, requestID)
+		    updated_at = max(updated_at, (unixepoch()*1000))
+		WHERE request_id = ?1 AND cancel_pending AND client_lease_state = 'expired'`, requestID)
 	if err != nil {
 		return fmt.Errorf("mark cancellation attempt: %w", err)
 	}
 	return nil
 }
 
-// ClaimDueRequests leases due pending rows with FOR UPDATE SKIP LOCKED. The
+// ClaimDueRequests leases due pending rows with. The
 // transaction commits before the caller publishes; the lease is pushed out so
 // a crashed publisher is retried after expiry.
 func (s *Store) ClaimDueRequests(ctx context.Context, now time.Time, limit int, lease time.Duration) ([]Request, error) {
@@ -540,16 +539,15 @@ func (s *Store) ClaimDueRequests(ctx context.Context, now time.Time, limit int, 
 	query := `
 		WITH due AS (
 			SELECT request_id FROM requests
-			WHERE status = 'received' AND forward_state = 'pending' AND forward_after <= $1 AND expires_at > $1
+			WHERE status = 'received' AND forward_state = 'pending' AND forward_after <= ?1 AND expires_at > ?1
 			ORDER BY forward_after
-			LIMIT $2
-			FOR UPDATE SKIP LOCKED
+			LIMIT ?2
 		)
-		UPDATE requests r
-		SET forward_after = $3, forward_attempts = r.forward_attempts + 1, updated_at = $1
-		FROM due
+		UPDATE requests AS r
+		SET forward_after = ?3, forward_attempts = r.forward_attempts + 1, updated_at = ?1
+		FROM due /* FOR UPDATE SKIP LOCKED */
 		WHERE r.request_id = due.request_id
-		RETURNING ` + requestColumnsR
+		RETURNING ` + requestColumns
 	rows, err := s.db.Query(ctx, query, now, limit, now.Add(lease))
 	if err != nil {
 		return nil, fmt.Errorf("claim due requests: %w", err)
@@ -576,12 +574,12 @@ func (s *Store) ClaimDueRequests(ctx context.Context, now time.Time, limit int, 
 func (s *Store) RequeueDuePublished(ctx context.Context, now time.Time, maxAttempts int) (int64, error) {
 	cmd, err := s.db.Exec(ctx, `
 		UPDATE requests
-		SET forward_state = 'pending', forward_after = $1, updated_at = $1
+		SET forward_state = 'pending', forward_after = ?1, updated_at = ?1
 		WHERE status = 'received'
 		  AND forward_state = 'published'
 		  AND published_once
-		  AND forward_after <= $2
-		  AND (forward_attempts < $3 OR kind = 5) AND expires_at > $1`, now, now, maxAttempts)
+		  AND forward_after <= ?2
+		  AND (forward_attempts < ?3 OR kind = 5) AND expires_at > ?1`, now, now, maxAttempts)
 	if err != nil {
 		return 0, fmt.Errorf("requeue published requests: %w", err)
 	}
@@ -594,8 +592,8 @@ func (s *Store) MarkPublished(ctx context.Context, requestID string, now time.Ti
 	_, err := s.db.Exec(ctx, `
 		UPDATE requests
 		SET forward_state = 'published', published_once = true,
-		    forward_after = $2, updated_at = $3
-		WHERE request_id = $1 AND status = 'received'`,
+		    forward_after = ?2, updated_at = ?3
+		WHERE request_id = ?1 AND status = 'received'`,
 		requestID, now.Add(retryAfter), now)
 	if err != nil {
 		return fmt.Errorf("mark request published: %w", err)
@@ -611,40 +609,40 @@ func (s *Store) MarkPublishFailure(ctx context.Context, requestID string, now ti
 		UPDATE requests
 		SET status = CASE
                 WHEN kind = 5 THEN status
-		        WHEN forward_attempts >= $2 AND NOT published_once THEN 'unknown'
+		        WHEN forward_attempts >= ?2 AND NOT published_once THEN 'unknown'
 		        ELSE status END,
 		    error_code = CASE
-		        WHEN kind <> 5 AND forward_attempts >= $2 AND NOT published_once THEN $5
+		        WHEN kind <> 5 AND forward_attempts >= ?2 AND NOT published_once THEN ?5
 		        ELSE error_code END,
 		    forward_state = CASE
                 WHEN kind = 5 THEN 'pending'
-		        WHEN forward_attempts >= $2 AND published_once THEN 'published'
-		        WHEN forward_attempts >= $2 THEN 'none'
+		        WHEN forward_attempts >= ?2 AND published_once THEN 'published'
+		        WHEN forward_attempts >= ?2 THEN 'none'
 		        ELSE 'pending' END,
 		    forward_after = CASE
-                WHEN kind = 5 THEN $3
-		        WHEN forward_attempts >= $2 THEN forward_after
-		        ELSE $3 END,
+                WHEN kind = 5 THEN ?3
+		        WHEN forward_attempts >= ?2 THEN forward_after
+		        ELSE ?3 END,
 		    -- Exhausting the publication budget without any recorded publish
 		    -- is an authoritative unknown outcome. It records the same durable
 		    -- notice intent as a Host result so the client is not left waiting.
 		    notice_pending = CASE
-		        WHEN kind <> 5 AND forward_attempts >= $2 AND NOT published_once THEN true
+		        WHEN kind <> 5 AND forward_attempts >= ?2 AND NOT published_once THEN true
 		        ELSE notice_pending END,
 		    notice_attempts = CASE
-		        WHEN kind <> 5 AND forward_attempts >= $2 AND NOT published_once THEN 0
+		        WHEN kind <> 5 AND forward_attempts >= ?2 AND NOT published_once THEN 0
 		        ELSE notice_attempts END,
 		    notice_next_attempt = CASE
-		        WHEN kind <> 5 AND forward_attempts >= $2 AND NOT published_once THEN NULL
+		        WHEN kind <> 5 AND forward_attempts >= ?2 AND NOT published_once THEN NULL
 		        ELSE notice_next_attempt END,
 		    notice_status = CASE
-		        WHEN kind <> 5 AND forward_attempts >= $2 AND NOT published_once THEN 'unknown'
+		        WHEN kind <> 5 AND forward_attempts >= ?2 AND NOT published_once THEN 'unknown'
 		        ELSE notice_status END,
 		    notice_updated_at = CASE
-		        WHEN kind <> 5 AND forward_attempts >= $2 AND NOT published_once THEN GREATEST(COALESCE(notice_updated_at, $4), $4)
+		        WHEN kind <> 5 AND forward_attempts >= ?2 AND NOT published_once THEN max(COALESCE(notice_updated_at, ?4), ?4)
 		        ELSE notice_updated_at END,
-		    updated_at = $4
-		WHERE request_id = $1 AND status = 'received'`,
+		    updated_at = ?4
+		WHERE request_id = ?1 AND status = 'received'`,
 		requestID, maxAttempts, now.Add(retryAfter), now, int32(whalereinv1.ErrorCode_unavailable))
 	if err != nil {
 		return fmt.Errorf("mark request publish failure: %w", err)
@@ -698,7 +696,7 @@ func buildStatusPredicate(transitions map[whalereinv1.OnlineStatus][]whalereinv1
 		for index, target := range targets {
 			quoted[index] = "'" + StatusName(target) + "'"
 		}
-		parts = append(parts, fmt.Sprintf("(status = '%s' AND $4 IN (%s))", StatusName(from), strings.Join(quoted, ",")))
+		parts = append(parts, fmt.Sprintf("(status = '%s' AND ?4 IN (%s))", StatusName(from), strings.Join(quoted, ",")))
 	}
 	return strings.Join(parts, " OR ")
 }
@@ -739,7 +737,7 @@ func applyHostResult(ctx context.Context, begin func(context.Context) (pgx.Tx, e
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
 	if candidate {
-		if _, err = tx.Exec(ctx, `SELECT pg_advisory_xact_lock(hashtextextended('whalerein-device:' || $1, 0))`, update.DeviceID); err != nil {
+		if _, err = tx.Exec(ctx, `SELECT ?1 /* pg_advisory_xact_lock */`, update.DeviceID); err != nil {
 			return false, err
 		}
 	}
@@ -749,7 +747,7 @@ func applyHostResult(ctx context.Context, begin func(context.Context) (pgx.Tx, e
 	var expiresAt time.Time
 	var bodiesCleared, legacyRetentionUnknown bool
 	var requestBodyLength int64
-	err = tx.QueryRow(ctx, `SELECT expires_at,COALESCE(bodies_cleared,false),bodies_cleared IS NULL,octet_length(request_body) FROM requests WHERE request_id=$1 AND host_id=$2 AND device_id=$3 FOR UPDATE`, update.RequestID, update.HostID, update.DeviceID).Scan(&expiresAt, &bodiesCleared, &legacyRetentionUnknown, &requestBodyLength)
+	err = tx.QueryRow(ctx, `SELECT expires_at,COALESCE(bodies_cleared,false),bodies_cleared IS NULL,octet_length(request_body) FROM requests WHERE request_id=?1 AND host_id=?2 AND device_id=?3`, update.RequestID, update.HostID, update.DeviceID).Scan(&expiresAt, &bodiesCleared, &legacyRetentionUnknown, &requestBodyLength)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return false, nil
 	}
@@ -757,7 +755,7 @@ func applyHostResult(ctx context.Context, begin func(context.Context) (pgx.Tx, e
 		return false, fmt.Errorf("lock request for host result: %w", err)
 	}
 	var databaseNow time.Time
-	if err = tx.QueryRow(ctx, `SELECT clock_timestamp()`).Scan(&databaseNow); err != nil {
+	if err = tx.QueryRow(ctx, `SELECT (unixepoch()*1000)`).Scan(&databaseNow); err != nil {
 		return false, err
 	}
 	applicationNow := time.Now().UTC()
@@ -767,12 +765,12 @@ func applyHostResult(ctx context.Context, begin func(context.Context) (pgx.Tx, e
 	retainBody := !bodiesCleared && retentionKnown && update.At.Before(expiresAt) && applicationNow.Before(expiresAt) && databaseNow.Before(expiresAt)
 	cmd, err := tx.Exec(ctx, `
 		UPDATE requests
-		SET status = CASE WHEN $13 AND (NOT forward_provenance_known OR published_once OR forward_attempts <> 1) THEN 'unknown' ELSE $4 END,
-		    result_body = CASE WHEN $10 THEN $5 ELSE result_body END,
-		    result_reference = CASE WHEN $15::bytea IS NULL THEN result_reference ELSE $15 END,
-		    error_code = CASE WHEN $13 AND (NOT forward_provenance_known OR published_once OR forward_attempts <> 1) THEN $14::integer ELSE $6::integer END,
-		    error_message = $7,
-		    channel_id = CASE WHEN $8 <> '' THEN $8 ELSE channel_id END,
+		SET status = CASE WHEN ?13 AND (NOT forward_provenance_known OR published_once OR forward_attempts <> 1) THEN 'unknown' ELSE ?4 END,
+		    result_body = CASE WHEN ?10 THEN ?5 ELSE result_body END,
+		    result_reference = CASE WHEN ?15 IS NULL THEN result_reference ELSE ?15 END,
+		    error_code = CASE WHEN ?13 AND (NOT forward_provenance_known OR published_once OR forward_attempts <> 1) THEN ?14 ELSE ?6 END,
+		    error_message = ?7,
+		    channel_id = CASE WHEN ?8 <> '' THEN ?8 ELSE channel_id END,
 		    forward_state = 'none',
 		    -- The same transaction records durable notice intent. A newer
 		    -- transition overwrites a pending intermediate one; the terminal
@@ -781,10 +779,10 @@ func applyHostResult(ctx context.Context, begin func(context.Context) (pgx.Tx, e
 		    notice_pending = true,
 		    notice_attempts = 0,
 		    notice_next_attempt = NULL,
-		    notice_status = CASE WHEN $13 AND (NOT forward_provenance_known OR published_once OR forward_attempts <> 1) THEN 'unknown' ELSE $4 END,
-		    notice_updated_at = GREATEST(COALESCE(notice_updated_at, $9), $9),
-		    updated_at = GREATEST(updated_at,$9,$11,$12)
-		WHERE request_id = $1 AND host_id = $2 AND device_id = $3
+		    notice_status = CASE WHEN ?13 AND (NOT forward_provenance_known OR published_once OR forward_attempts <> 1) THEN 'unknown' ELSE ?4 END,
+		    notice_updated_at = max(COALESCE(notice_updated_at, ?9), ?9),
+		    updated_at = max(updated_at,?9,?11,?12)
+		WHERE request_id = ?1 AND host_id = ?2 AND device_id = ?3
 		  AND (`+hostResultStatusPredicate+`)`,
 		update.RequestID,
 		update.HostID,
@@ -809,7 +807,7 @@ func applyHostResult(ctx context.Context, begin func(context.Context) (pgx.Tx, e
 	if applied && candidate {
 		var claimID string
 		err = tx.QueryRow(ctx, `SELECT o.claim_id FROM pairing_outcomes o JOIN requests r ON r.request_id=o.commit_request_id
-          WHERE o.commit_request_id=$1 AND o.host_id=$2 AND o.device_id=$3 AND r.kind=$4 AND r.expires_at>$5`, update.RequestID, update.HostID, update.DeviceID, int32(whalereinv1.RequestKind_REQUEST_KIND_PAIRING_AUTHORIZE), update.At).Scan(&claimID)
+          WHERE o.commit_request_id=?1 AND o.host_id=?2 AND o.device_id=?3 AND r.kind=?4 AND r.expires_at>?5`, update.RequestID, update.HostID, update.DeviceID, int32(whalereinv1.RequestKind_REQUEST_KIND_PAIRING_AUTHORIZE), update.At).Scan(&claimID)
 		if err == nil {
 			if err := applyDeviceSessionAuthority(ctx, tx); err != nil {
 				return false, err
@@ -837,17 +835,17 @@ func (s *Store) ClearExpiredBodies(ctx context.Context, now time.Time) (int64, e
 	// the caller repeats until a pass returns fewer than CleanupBatchSize rows.
 	cmd, err := s.db.Exec(ctx, `
 		UPDATE requests
-		SET request_body = ''::bytea, result_body = ''::bytea,
-		    body_reference = ''::bytea, result_reference = ''::bytea,
-		    bodies_cleared=true, updated_at = GREATEST(updated_at,$1)
+		SET request_body = '', result_body = '',
+		    body_reference = '', result_reference = '',
+		    bodies_cleared=true, updated_at = max(updated_at,?1)
 		WHERE request_id IN (
 			SELECT request_id FROM requests
-			WHERE expires_at <= $1
-			  AND (request_body <> ''::bytea OR result_body <> ''::bytea
-			       OR body_reference <> ''::bytea OR result_reference <> ''::bytea
+			WHERE expires_at <= ?1
+			  AND (request_body <> '' OR result_body <> ''
+			       OR body_reference <> '' OR result_reference <> ''
 			       OR bodies_cleared IS DISTINCT FROM true)
 			ORDER BY expires_at, request_id
-			LIMIT $2)`, now, CleanupBatchSize)
+			LIMIT ?2)`, now, CleanupBatchSize)
 	if err != nil {
 		return 0, fmt.Errorf("clear expired request bodies: %w", err)
 	}
@@ -867,7 +865,7 @@ func (s *Store) CountRequests(ctx context.Context) (int, error) {
 // Command and activation identities remain available for dedupe and recovery.
 func (s *Store) DeleteExpiredQueries(ctx context.Context, before time.Time) (int64, error) {
 	result, err := s.db.Exec(ctx, `DELETE FROM requests WHERE request_id IN (
-        SELECT request_id FROM requests WHERE expires_at <= $1 AND command_id=''
+        SELECT request_id FROM requests WHERE expires_at <= ?1 AND command_id=''
         AND kind IN (1,2) AND NOT cancel_pending ORDER BY expires_at,request_id LIMIT 2000)`, before)
 	if err != nil {
 		return 0, fmt.Errorf("delete expired query records: %w", err)

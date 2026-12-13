@@ -28,7 +28,7 @@ func TestNodeSyncMigrationCreatesDurableTables(t *testing.T) {
 	for _, table := range []string{"node_sync_inbox", "node_sync_outbox", "node_sync_applied", "node_sync_cursor"} {
 		var name string
 		err := db.db.QueryRow(context.Background(),
-			`SELECT name FROM sqlite_master WHERE type='table' AND name=$1`, table).Scan(&name)
+			`SELECT name FROM sqlite_master WHERE type='table' AND name=?1`, table).Scan(&name)
 		if err != nil || name != table {
 			t.Fatalf("table %s: err=%v name=%q", table, err, name)
 		}
