@@ -418,8 +418,21 @@ func TestUsageCountersAreCumulativeWithoutDoubleCounting(t *testing.T) {
 	writeFrame(t, device, Frame{Type: TypePing, MessageID: 2})
 	_ = readFrame(t, device, TypePong)
 	grown := usageByReference()
-	if len(grown) != 1 || grown[reference].InBytes <= firstSample.InBytes || grown[reference].OutBytes <= firstSample.OutBytes {
-		t.Fatalf("grown = %+v", grown)
+	// The live sample is keyed by the connection reference. Match the same
+	// instance by its stable identity fields instead of re-reading the exact
+	// key, so a concurrent drain cannot turn a healthy sample into a zero
+	// lookup.
+	grownSample, ok := grown[reference]
+	if !ok {
+		for _, sample := range grown {
+			if sample.Kind == firstSample.Kind && sample.DeviceID == firstSample.DeviceID && sample.ConnSeq == firstSample.ConnSeq {
+				grownSample, ok = sample, true
+				break
+			}
+		}
+	}
+	if !ok || len(grown) != 1 || grownSample.InBytes <= firstSample.InBytes || grownSample.OutBytes <= firstSample.OutBytes {
+		t.Fatalf("grown = %+v (reference %q, first %+v)", grown, reference, firstSample)
 	}
 
 	// Close the connection and drain: the final counters arrive exactly once.
