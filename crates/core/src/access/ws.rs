@@ -481,6 +481,25 @@ impl QueryPublisher {
     }
 }
 
+/// Consecutive 4401/4402 disconnects tolerated before the client fails closed.
+const MAX_PERMIT_REJECTIONS: u32 = 3;
+
+/// Decide what to do after a permit rejection. Returns the new consecutive
+/// rejection count when a reconnect may proceed with a fresh permit, or `None`
+/// when the client must fail closed: no fresh permit is available, or Access
+/// has rejected every refreshed permit too many times in a row.
+fn next_permit_rejection(rejections: u32, refreshed: bool) -> Option<u32> {
+    if !refreshed {
+        return None;
+    }
+    let next = rejections.saturating_add(1);
+    if next >= MAX_PERMIT_REJECTIONS {
+        None
+    } else {
+        Some(next)
+    }
+}
+
 /// Live device event connection. `run` reconnects with backoff until the stop
 /// predicate returns true or the event handler asks to stop.
 pub struct DeviceWsClient {
@@ -555,15 +574,21 @@ impl DeviceWsClient {
     }
 
     /// Ask the supplied callback for a fresh permit before reconnecting after
-    /// a 4401/4402 close. A missing or empty answer keeps the current permit;
-    /// the caller then fails closed on the next 401 handshake.
-    fn refresh_permit(&self) {
+    /// a 4401/4402 close. The presented permit is only replaced when the
+    /// callback returns a different, non-empty value, so a stalled renewal
+    /// cannot silently loop with the same credential.
+    fn refresh_permit(&self) -> bool {
         let Some(refresh) = &self.permit_refresh else {
-            return;
+            return false;
         };
-        if let Some(token) = refresh().filter(|token| !token.is_empty()) {
-            self.replace_token(token);
+        let Some(token) = refresh().filter(|token| !token.is_empty()) else {
+            return false;
+        };
+        if token == self.current_token() {
+            return false;
         }
+        self.replace_token(token);
+        true
     }
 
     pub fn event_channel(&self) -> String {
@@ -620,6 +645,10 @@ impl DeviceWsClient {
     {
         let mut attempt = 0u32;
         let mut generation = 0u64;
+        // A permit that Access keeps rejecting must not refresh forever. After
+        // this many consecutive 4401/4402 disconnects the client fails closed
+        // with an authentication error instead of reconnecting with backoff.
+        let mut permit_rejections = 0u32;
         loop {
             if should_stop() {
                 return Ok(());
@@ -648,7 +677,18 @@ impl DeviceWsClient {
                     limit,
                 } => {
                     if reason == "permit_expired" {
-                        self.refresh_permit();
+                        let refreshed = self.refresh_permit();
+                        let Some(next) = next_permit_rejection(permit_rejections, refreshed) else {
+                            return Err(AccessError {
+                                code: Some(whalerein_proto::ErrorCode::Unauthorized),
+                                ..AccessError::protocol(
+                                    "Access repeatedly rejected the Device permit",
+                                )
+                            });
+                        };
+                        permit_rejections = next;
+                    } else {
+                        permit_rejections = 0;
                     }
                     on_state(WsConnectionEvent::Disconnected);
                     let delay = if should_stop() {
@@ -855,7 +895,11 @@ impl DeviceWsClient {
                 }
                 _ = reauth_due => {
                     let Some(refresh) = &self.permit_refresh else { continue };
-                    let Some(token) = refresh() else { continue };
+                    let Some(token) = refresh().filter(|token| !token.is_empty()) else { continue };
+                    if token == self.current_token() {
+                        continue;
+                    }
+                    self.replace_token(token.clone());
                     let frame = Frame {
                         kind: Some(FrameType::Reauth),
                         body: token.into_bytes(),
@@ -1320,6 +1364,41 @@ mod tests {
         }
     }
 
+    #[tokio::test]
+    async fn queries_fail_fast_after_the_connection_closes() {
+        let (outbound, receiver) = mpsc::channel(4);
+        let publisher = QueryPublisher {
+            outbound,
+            query_channel: "host/host/device/device/query".to_owned(),
+            frame_bytes: 1 << 20,
+        };
+        drop(receiver);
+        let request = HostRequest {
+            request_id: "request".to_owned(),
+            expires_at_unix_ms: crate::util::now_unix_ms() + 60_000,
+            ..HostRequest::default()
+        };
+        // A closed connection drops its receiver, so queued frames are gone and
+        // a late publish fails immediately instead of being retained.
+        assert!(publisher.publish(&request).await.is_err());
+    }
+
+    #[test]
+    fn permit_rejections_fail_closed_after_the_cap() {
+        assert_eq!(next_permit_rejection(0, true), Some(1));
+        assert_eq!(next_permit_rejection(1, true), Some(2));
+        assert_eq!(
+            next_permit_rejection(2, true),
+            None,
+            "three consecutive rejections must end the loop"
+        );
+        assert_eq!(
+            next_permit_rejection(0, false),
+            None,
+            "no fresh permit must fail closed immediately"
+        );
+    }
+
     #[test]
     fn deliveries_never_clear_the_whole_window() {
         let deliveries = Deliveries::default();
@@ -1346,7 +1425,7 @@ mod tests {
             "stale",
             Arc::default(),
         );
-        client.refresh_permit();
+        assert!(!client.refresh_permit(), "no callback changed the token");
         assert_eq!(
             client.current_token(),
             "stale",
@@ -1360,8 +1439,15 @@ mod tests {
             Arc::default(),
         )
         .with_permit_refresh(Arc::new(|| Some("fresh".to_owned())));
-        refreshed.refresh_permit();
+        assert!(
+            refreshed.refresh_permit(),
+            "a fresh permit was not replaced"
+        );
         assert_eq!(refreshed.current_token(), "fresh");
+        assert!(
+            !refreshed.refresh_permit(),
+            "an unchanged permit must not be re-sent"
+        );
         let empty = DeviceWsClient::with_diagnostics(
             test_settings(),
             "host",
@@ -1370,7 +1456,7 @@ mod tests {
             Arc::default(),
         )
         .with_permit_refresh(Arc::new(|| Some(String::new())));
-        empty.refresh_permit();
+        assert!(!empty.refresh_permit());
         assert_eq!(
             empty.current_token(),
             "stale",

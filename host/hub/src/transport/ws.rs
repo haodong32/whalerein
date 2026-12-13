@@ -648,9 +648,10 @@ pub async fn run(
                             };
                             match frame.kind {
                                 TYPE_DELIVER => {
-                                    // Every reliable delivery is acknowledged before
-                                    // it is handled, so a redelivery cannot be
-                                    // processed twice.
+                                    // Reliable deliveries are acknowledged, then
+                                    // de-duplicated by message id, and only then
+                                    // handled. A retry after a lost ACK is therefore
+                                    // acknowledged again without running the work twice.
                                     if frame.message_id != 0 {
                                         let _ = send_frame(&writer_tx, Frame {
                                             kind: TYPE_ACK, message_id: frame.message_id,
@@ -664,9 +665,11 @@ pub async fn run(
                                         continue;
                                     }
                                     if frame.channel == channels.presence {
-                                        // Presence bodies are content-free online
-                                        // transitions. Any other body is outside the
-                                        // contract and is ignored without parsing it.
+                                        // Presence is derived from connection state,
+                                        // never from the body. The only accepted body
+                                        // is the one-byte online/offline transition;
+                                        // its value is informational and any other
+                                        // body is ignored without being parsed.
                                         if presence_transition(&frame.body).is_none() {
                                             logging::warn(
                                                 LogFields::new("transport", "presence_body_invalid")
