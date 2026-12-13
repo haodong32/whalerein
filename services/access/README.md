@@ -187,7 +187,7 @@ Configuration summary:
 | `external.node_capacity` | Whole-Host placement capacity advertised in the heartbeat |
 | `admin_token` | admin bearer for `DELETE /v1/devices/{id}`. The Host signs local owner invitation and grant revocation requests with Ed25519 |
 | `host_provisioning_token` | shared deployment provisioning token |
-| `ws.listen` | WebSocket listener address (`/v1/ws`); loopback only unless TLS is configured |
+| `ws.listen` | Optional dedicated WebSocket listener; empty serves `/v1/ws` on the public HTTPS handler. Plaintext is loopback-only, TLS requires a cert/key |
 | `ws.tls_cert` / `ws.tls_key` | In-process TLS identity for the public WebSocket listener |
 | `broker.username` / `broker.password` | Access broker credential |
 | `ws.max_frame` / `ws.ping_interval` / `ws.idle_timeout` | Frame bound, keepalive cadence and idle deadline enforced by the data plane |

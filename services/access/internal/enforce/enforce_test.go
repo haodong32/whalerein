@@ -30,6 +30,8 @@ type fakeRegistry struct {
 }
 
 func (f *fakeRegistry) LiveRefs(func(ws.Principal) bool) []ws.Ref { return f.refs }
+
+func (f *fakeRegistry) DropHostScope(func(ws.Principal) bool, string) int { return 0 }
 func (f *fakeRegistry) KickRefs(func(ws.Principal) bool, int, string) []ws.Ref {
 	f.kickedM++
 	return f.refs

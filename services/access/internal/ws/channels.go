@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"strings"
+	"time"
 )
 
 // Principal is the authenticated identity bound to one connection.
@@ -12,6 +13,9 @@ type Principal struct {
 	HostID    string
 	DeviceID  string
 	SessionID string
+	// ExpiresAt is the permit deadline this connection is bound to. It is
+	// refreshed only by REAUTH with a newer permit.
+	ExpiresAt time.Time
 }
 
 // Principal kinds.
@@ -24,6 +28,10 @@ const (
 var (
 	ErrUnauthorized = errors.New("ws: unauthorized")
 	ErrForbidden    = errors.New("ws: channel is not authorized")
+	// ErrUnavailable reports an authority store that could not answer. It is
+	// transient: the connection stays open and retries instead of being
+	// reported as revoked.
+	ErrUnavailable = errors.New("ws: authority is unavailable")
 )
 
 // DeviceIdentity is the authenticated device/session identity. The transport
@@ -31,6 +39,9 @@ var (
 type DeviceIdentity struct {
 	DeviceID  string
 	SessionID string
+	// ExpiresAt is the permit deadline the transport must enforce. A zero
+	// value means the principal has no expiring permit (Host credentials).
+	ExpiresAt time.Time
 }
 
 // HostIdentity is the authenticated Host identity.
@@ -144,6 +155,9 @@ func authorizeChannel(ctx context.Context, device DeviceAuthenticator, principal
 		if err := device.AuthorizeHost(ctx, DeviceIdentity{
 			DeviceID: principal.DeviceID, SessionID: principal.SessionID,
 		}, parsed.host); err != nil {
+			if errors.Is(err, ErrUnavailable) {
+				return ErrUnavailable
+			}
 			return ErrForbidden
 		}
 		return nil

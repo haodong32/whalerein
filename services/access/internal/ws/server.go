@@ -31,13 +31,21 @@ type Config struct {
 	IdleTimeout  time.Duration
 	// MaxConnectionsPerIP bounds one source address.
 	MaxConnectionsPerIP int
+	// MaxConnectionsPerPrincipal bounds concurrent sockets for one device
+	// session or Host. It is independent of the source address, so a shared
+	// ingress address cannot turn the IP cap into a global cap.
+	MaxConnectionsPerPrincipal int
+	// ClientIP resolves the peer address. A deployment behind a trusted
+	// ingress supplies a proxy-aware resolver; the default uses RemoteAddr.
+	ClientIP func(*http.Request) string
 }
 
 // Defaults for the transport.
 const (
-	DefaultPingInterval        = 20 * time.Second
-	DefaultIdleTimeout         = 60 * time.Second
-	DefaultMaxConnectionsPerIP = 32
+	DefaultPingInterval               = 20 * time.Second
+	DefaultIdleTimeout                = 60 * time.Second
+	DefaultMaxConnectionsPerIP        = 32
+	DefaultMaxConnectionsPerPrincipal = 8
 )
 
 // ErrNotConfigured reports a transport without the required dependencies.
@@ -57,9 +65,10 @@ type Server struct {
 	// pair is the stable identity for receipts and usage references.
 	epoch string
 
-	ipMu     sync.Mutex
-	ips      map[string]int
-	maxPerIP int
+	ipMu       sync.Mutex
+	ips        map[string]int
+	maxPerIP   int
+	maxPerPrin int
 	// blocker reports whether one device or session principal is currently
 	// blocked for quota reasons. A blocked principal is refused before the
 	// upgrade; live connections are closed by the block push itself.
@@ -92,6 +101,12 @@ func New(config Config, devices DeviceAuthenticator, hosts HostAuthenticator, lo
 	if config.MaxConnectionsPerIP <= 0 {
 		config.MaxConnectionsPerIP = DefaultMaxConnectionsPerIP
 	}
+	if config.MaxConnectionsPerPrincipal <= 0 {
+		config.MaxConnectionsPerPrincipal = DefaultMaxConnectionsPerPrincipal
+	}
+	if config.ClientIP == nil {
+		config.ClientIP = clientIP
+	}
 	if logger == nil {
 		logger = slog.Default()
 	}
@@ -102,8 +117,9 @@ func New(config Config, devices DeviceAuthenticator, hosts HostAuthenticator, lo
 	server := &Server{
 		config: config, authenticator: devices, hosts: hosts,
 		registry: newRegistry(), logger: logger, ips: map[string]int{},
-		maxPerIP: config.MaxConnectionsPerIP,
-		epoch:    hex.EncodeToString(raw),
+		maxPerIP:   config.MaxConnectionsPerIP,
+		maxPerPrin: config.MaxConnectionsPerPrincipal,
+		epoch:      hex.EncodeToString(raw),
 	}
 	server.upgrader = websocket.Upgrader{
 		ReadBufferSize:  4096,
@@ -131,16 +147,24 @@ func (s *Server) handle(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "subprotocol "+Subprotocol+" is required", http.StatusBadRequest)
 		return
 	}
-	principal, err := s.authenticate(r)
+	principal, permitExpiry, err := s.authenticate(r)
 	if err != nil {
-		http.Error(w, "unauthorized", http.StatusUnauthorized)
+		status := http.StatusUnauthorized
+		if errors.Is(err, ErrUnavailable) {
+			status = http.StatusServiceUnavailable
+		}
+		http.Error(w, http.StatusText(status), status)
 		return
 	}
 	if s.Blocked(principal) {
 		http.Error(w, "blocked", http.StatusForbidden)
 		return
 	}
-	remote := clientIP(r)
+	remote := s.config.ClientIP(r)
+	if s.registry.PrincipalConnections(principal) >= s.maxPerPrin {
+		http.Error(w, "too many connections for this principal", http.StatusTooManyRequests)
+		return
+	}
 	if !s.acquireIP(remote) {
 		http.Error(w, "too many connections", http.StatusTooManyRequests)
 		return
@@ -154,7 +178,7 @@ func (s *Server) handle(w http.ResponseWriter, r *http.Request) {
 	// deadlines would otherwise kill a long-lived transport connection, so the
 	// upgraded socket owns its own keepalive and idle timers.
 	_ = socket.UnderlyingConn().SetDeadline(time.Time{})
-	conn := newConn(s, principal, socket, remote, s.connID.Add(1), s.epoch)
+	conn := newConn(s, principal, socket, remote, s.connID.Add(1), s.epoch, permitExpiry)
 	s.logger.Info("ws connection accepted",
 		"kind", principal.Kind, "session", pseudonym(principal.SessionID),
 		"device", pseudonym(principal.DeviceID), "host", pseudonym(principal.HostID))
@@ -163,23 +187,25 @@ func (s *Server) handle(w http.ResponseWriter, r *http.Request) {
 
 // authenticate binds one handshake to a principal. Device permits and Host
 // credentials are accepted only in the Authorization header.
-func (s *Server) authenticate(r *http.Request) (Principal, error) {
+func (s *Server) authenticate(r *http.Request) (Principal, time.Time, error) {
 	header := r.Header.Get("Authorization")
 	if len(header) <= 7 || !strings.EqualFold(header[:7], "bearer ") {
-		return Principal{}, ErrUnauthorized
+		return Principal{}, time.Time{}, ErrUnauthorized
 	}
 	token := strings.TrimSpace(header[7:])
 	if token == "" {
-		return Principal{}, ErrUnauthorized
+		return Principal{}, time.Time{}, ErrUnauthorized
 	}
 	if strings.HasPrefix(token, "host:") {
-		return s.authenticateHost(r.Context(), token)
+		principal, err := s.authenticateHost(r.Context(), token)
+		return principal, time.Time{}, err
 	}
 	identity, err := s.authenticator.AuthenticateDeviceToken(r.Context(), token)
 	if err != nil {
-		return Principal{}, ErrUnauthorized
+		return Principal{}, time.Time{}, err
 	}
-	return Principal{Kind: KindDevice, DeviceID: identity.DeviceID, SessionID: identity.SessionID}, nil
+	return Principal{Kind: KindDevice, DeviceID: identity.DeviceID, SessionID: identity.SessionID,
+		ExpiresAt: identity.ExpiresAt}, identity.ExpiresAt, nil
 }
 
 func (s *Server) authenticateHost(ctx context.Context, token string) (Principal, error) {

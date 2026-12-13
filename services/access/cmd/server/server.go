@@ -729,13 +729,21 @@ type wsAuth struct{ service *auth.Service }
 func (a wsAuth) AuthenticateDeviceToken(ctx context.Context, token string) (ws.DeviceIdentity, error) {
 	identity, err := a.service.AuthenticateDeviceToken(ctx, token)
 	if err != nil {
+		if errors.Is(err, auth.ErrUnavailable) {
+			return ws.DeviceIdentity{}, ws.ErrUnavailable
+		}
 		return ws.DeviceIdentity{}, err
 	}
-	return ws.DeviceIdentity{DeviceID: identity.DeviceID, SessionID: identity.SessionID}, nil
+	return ws.DeviceIdentity{DeviceID: identity.DeviceID, SessionID: identity.SessionID,
+		ExpiresAt: identity.ExpiresAt}, nil
 }
 
 func (a wsAuth) AuthorizeHost(ctx context.Context, identity ws.DeviceIdentity, hostID string) error {
-	return a.service.AuthorizeHost(ctx, auth.Identity{DeviceID: identity.DeviceID, SessionID: identity.SessionID}, hostID)
+	err := a.service.AuthorizeHost(ctx, auth.Identity{DeviceID: identity.DeviceID, SessionID: identity.SessionID}, hostID)
+	if errors.Is(err, auth.ErrUnavailable) {
+		return ws.ErrUnavailable
+	}
+	return err
 }
 
 func (a wsAuth) AuthenticateBroker(ctx context.Context, clientID, username, password string) (ws.HostIdentity, error) {

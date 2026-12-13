@@ -53,6 +53,9 @@ var probeHostID = regexp.MustCompile(`^[A-Za-z0-9_.:-]{1,128}$`)
 type Identity struct {
 	DeviceID  string
 	SessionID string
+	// ExpiresAt is the permit deadline the caller must enforce. A zero value
+	// means the credential does not expire (standalone device token).
+	ExpiresAt time.Time
 }
 
 // BrokerIdentity is an authenticated broker principal.
@@ -330,7 +333,7 @@ func (s *Service) AuthenticateDeviceToken(ctx context.Context, token string) (Id
 				return Identity{}, ErrUnauthorized
 			}
 		}
-		return Identity{DeviceID: permission.DeviceID, SessionID: permission.ID}, nil
+		return Identity{DeviceID: permission.DeviceID, SessionID: permission.ID, ExpiresAt: permission.ExpiresAt}, nil
 	}
 	if s.cfg.RequireDeviceSession {
 		return Identity{}, ErrUnauthorized

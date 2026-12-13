@@ -99,6 +99,16 @@ func (s *Server) DrainUsage() []UsageSample {
 	return append(out, s.registry.drainClosedUsage()...)
 }
 
+// DropHostScope removes the subscriptions of matching principals to one Host's
+// channels after a durable grant revocation. The socket stays open for other
+// Hosts; only the revoked scope stops receiving.
+func (s *Server) DropHostScope(match func(Principal) bool, hostID string) int {
+	if s == nil {
+		return 0
+	}
+	return s.registry.DropHostScope(match, hostID)
+}
+
 // LiveRefs returns the live connection instances matching one predicate.
 func (s *Server) LiveRefs(match func(Principal) bool) []Ref {
 	if s == nil {

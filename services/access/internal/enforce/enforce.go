@@ -33,6 +33,9 @@ type Registry interface {
 	LiveRefs(match func(ws.Principal) bool) []ws.Ref
 	KickRefs(match func(ws.Principal) bool, code int, reason string) []ws.Ref
 	KickRef(ref ws.Ref) bool
+	// DropHostScope stops deliveries for one revoked Host grant without closing
+	// the device's other Host scopes.
+	DropHostScope(match func(ws.Principal) bool, hostID string) int
 }
 
 // Enforcer applies revocation scopes and pairing policy in-process.
@@ -114,6 +117,9 @@ func (e *Enforcer) enforce(frozen store.RevocationScope, deviceWide, hostWide bo
 			continue
 		}
 		e.admission.Deny(grant.HostID, deviceID)
+		e.registry.DropHostScope(func(p ws.Principal) bool {
+			return p.Kind == ws.KindDevice && p.DeviceID == deviceID
+		}, grant.HostID)
 	}
 	if hostWide && scope.HostID != "" {
 		live := e.registry.LiveRefs(func(p ws.Principal) bool {

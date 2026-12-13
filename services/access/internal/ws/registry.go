@@ -217,6 +217,46 @@ func (r *Registry) Counts() (hosts, devices int) {
 	return hosts, devices
 }
 
+// PrincipalConnections reports the live connection count for one principal.
+func (r *Registry) PrincipalConnections(principal Principal) int {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	switch principal.Kind {
+	case KindHost:
+		return r.hosts[principal.HostID]
+	case KindDevice:
+		return r.devices[principal.DeviceID]
+	}
+	return 0
+}
+
+// DropHostScope removes every subscription to one Host's channels for the
+// matching principals. A revoked grant must stop deliveries immediately even
+// though the socket stays open for other Hosts.
+func (r *Registry) DropHostScope(match func(Principal) bool, hostID string) int {
+	prefix := "host/" + hostID + "/"
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	dropped := 0
+	for channel, subscribers := range r.channels {
+		if len(channel) <= len(prefix) || channel[:len(prefix)] != prefix {
+			continue
+		}
+		for conn := range subscribers {
+			if !match(conn.principal) {
+				continue
+			}
+			delete(subscribers, conn)
+			conn.invalidateAuth()
+			dropped++
+		}
+		if len(subscribers) == 0 {
+			delete(r.channels, channel)
+		}
+	}
+	return dropped
+}
+
 // HostOnline reports whether at least one connection of that Host is live.
 func (r *Registry) HostOnline(hostID string) bool {
 	r.mu.RLock()

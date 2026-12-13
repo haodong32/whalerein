@@ -5,7 +5,10 @@ broker plugin and no control-topic channel between Access and its clients.
 
 ## Listener and handshake
 
-One listener serves `wss://{node}/v1/ws` with the `whalerein.v1` subprotocol.
+One listener serves `wss://{node}/v1/ws` with the `whalerein.v1` subprotocol. The
+handler is mounted on Access's public HTTPS handler, so a node needs exactly one
+public port; a dedicated `ws.listen` is optional and exists for tests and local
+development.
 Access verifies the signed App-session permit or the per-enrollment Host
 credential from the `Authorization` header before the upgrade; credentials
 never travel in the URL or a log. A failed handshake is an HTTP 401 and the
@@ -17,7 +20,10 @@ A connection may outlive one five-minute permit only by sending a `REAUTH`
 frame with a fresh permit before expiry; otherwise Access closes it with 4401.
 Revocation closes with 4403 only after the durable local fence commits.
 Idle connections close with 4401, failed reauth with 4402 and slow consumers
-with 4408.
+with 4408. A request the principal is not allowed to make is refused with an ACK
+`forbidden` without closing the socket (or closed with 4400 when the connection
+cannot continue); a transient authority-store failure closes with 1011 and is
+retryable. 4403 is reserved for a durable revocation.
 
 ## Frames and channels
 
@@ -36,7 +42,9 @@ consumer is disconnected rather than buffering without bound.
 
 The connection registry is the single presence source: the first connection of
 a principal marks it online and the last disconnect marks it offline. Presence
-bodies are one content-free byte (0 offline, 1 online); any other body is
+is server-published only: a client publish to a `presence/...` channel is
+refused with a `forbidden` ACK and never fans out. Presence bodies are one
+content-free byte (0 offline, 1 online); any other body is
 outside the contract and is ignored without parsing, so a peer can never drive
 Host state by publishing to a presence channel. Metering
 reads per-direction byte counters from the same connections. Revocation pulls a
