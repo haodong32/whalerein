@@ -116,6 +116,7 @@
     "whalerein.v1.AuthorityAcknowledgement",
     "whalerein.v1.AuthorityRenewalRequest",
     "whalerein.v1.AuthorityRenewalResponse",
+    "whalerein.v1.CancelQuestion",
     "whalerein.v1.CancelQuestionAnswer",
     "whalerein.v1.CancelSessionWait",
     "whalerein.v1.CapabilitySet",
