@@ -25,7 +25,8 @@ validation. See [the deployment and identity design](access-evolution.md).
 | `internal/broker/` | MQTT, readiness, presence, disconnect and opaque event routing. |
 | `internal/query/`, `internal/selfstatus/` | Transient query correlation and bounded self-status relay. |
 | `internal/admission/`, `internal/line/`, `internal/policy/` | Grant admission, broker reconciliation and connection policy projection. |
-| `internal/external/`, `internal/route/`, `internal/sync/`, `internal/authority/` | Managed enrollment, regional routing, the durable node sync channel and App-session permits. |
+| `internal/external/`, `internal/route/`, `internal/sync/`, `internal/authority/` | Managed enrollment, regional routing, the durable node sync channel and local App-session permit verification. |
+| `internal/revocations/` | The monotonic revocation cursor, local fence ordering and fail-closed freshness gate. |
 | `internal/observation/` | Redacted protocol and latency observations. |
 | `internal/payload/` | Node-local temporary ciphertext admission, staged write, hard expiry, reader leases, reconciliation and cleanup. |
 | `internal/relay/`, `internal/s3payload/` | Deployment-fixed object-backend seam: authorization, part manifest, signed S3 upload/download plans, Complete/Abort and bounded cleanup. |

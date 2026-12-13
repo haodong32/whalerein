@@ -145,6 +145,9 @@ type ExternalSyncConfig struct {
 	ReportInterval Duration `yaml:"report_interval"`
 	RequestTimeout Duration `yaml:"request_timeout"`
 	PushTimeout    Duration `yaml:"push_timeout"`
+	// FreshWindow bounds how long a proven revocation cursor stays usable. A
+	// node that cannot refresh it refuses new managed sessions.
+	FreshWindow Duration `yaml:"fresh_window"`
 }
 
 // ExternalVerificationKey is one pinned issuer key with its validity window.
@@ -392,6 +395,8 @@ const (
 	DefaultSyncReportInterval = 60 * time.Second
 	DefaultSyncRequestTimeout = 10 * time.Second
 	DefaultSyncPushTimeout    = 5 * time.Second
+	DefaultSyncFreshWindow    = 60 * time.Second
+	MaxSyncFreshWindow        = 5 * time.Minute
 )
 
 // Usage meter defaults and bounds. ReportInterval is the initial cadence; a
@@ -528,6 +533,7 @@ func Default() Config {
 				ReportInterval: Duration(DefaultSyncReportInterval),
 				RequestTimeout: Duration(DefaultSyncRequestTimeout),
 				PushTimeout:    Duration(DefaultSyncPushTimeout),
+				FreshWindow:    Duration(DefaultSyncFreshWindow),
 			},
 			Meter: ExternalMeterConfig{
 				Enabled:            true,
@@ -675,7 +681,7 @@ func (c Config) validateExternal() []string {
 		}
 	}
 	sync := c.External.Sync
-	if sync.Hold == 0 && sync.ReportInterval == 0 && sync.RequestTimeout == 0 && sync.PushTimeout == 0 {
+	if sync.Hold == 0 && sync.ReportInterval == 0 && sync.RequestTimeout == 0 && sync.PushTimeout == 0 && sync.FreshWindow == 0 {
 		// A Config built directly from Go rather than Parse may omit the whole
 		// section. Treat it as the documented defaults instead of refusing an
 		// otherwise complete configuration.
@@ -694,6 +700,11 @@ func (c Config) validateExternal() []string {
 	}
 	if sync.PushTimeout <= 0 {
 		problems = append(problems, "external.sync.push_timeout must be positive")
+	}
+	if sync.FreshWindow <= 0 {
+		problems = append(problems, "external.sync.fresh_window must be positive")
+	} else if sync.FreshWindow.D() > MaxSyncFreshWindow {
+		problems = append(problems, "external.sync.fresh_window must not exceed 5m")
 	}
 	meter := c.External.Meter
 	if meter == (ExternalMeterConfig{}) {

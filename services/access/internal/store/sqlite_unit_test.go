@@ -655,12 +655,12 @@ func TestEarliestSessionExpiryIsAnAggregate(t *testing.T) {
 	}
 	now := time.Now().UTC().Truncate(time.Millisecond)
 	for index, expiry := range []time.Time{now.Add(time.Hour), now.Add(2 * time.Hour)} {
-		if err := data.InstallDeviceSession(ctx, DeviceSession{
+		if err := data.AdmitDeviceSession(ctx, DeviceSession{
 			ID: "session-" + string(rune('a'+index)), WorkspaceID: "workspace", RegionID: "region",
 			DeviceID: "device", KeyFingerprint: "fingerprint", AuthorityRevision: "revision",
 			CredentialHash: bytes.Repeat([]byte{byte(index + 1)}, 32), Revision: int64(index + 1),
 			ExpiresAt: expiry,
-		}); err != nil {
+		}, now); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -752,12 +752,12 @@ func TestDeviceSessionPersistsTheSessionProofKey(t *testing.T) {
 	}
 	key := bytes.Repeat([]byte{7}, 32)
 	expires := time.Now().UTC().Add(time.Hour)
-	if err := data.InstallDeviceSession(ctx, DeviceSession{
+	if err := data.AdmitDeviceSession(ctx, DeviceSession{
 		ID: "session", WorkspaceID: "workspace", RegionID: "region", DeviceID: "device",
 		KeyFingerprint: "fingerprint", AuthorityRevision: "revision",
 		CredentialHash: bytes.Repeat([]byte{1}, 32), ProofPublicKey: key,
 		Revision: 1, ExpiresAt: expires,
-	}); err != nil {
+	}, time.Now().UTC()); err != nil {
 		t.Fatal(err)
 	}
 	loaded, err := data.ActiveDeviceSession(ctx, "session", time.Now().UTC())
@@ -783,12 +783,12 @@ func TestAuthorityScopesListLiveGrantedSessionsOnly(t *testing.T) {
 		t.Fatal(err)
 	}
 	key := bytes.Repeat([]byte{9}, 32)
-	if err := data.InstallDeviceSession(ctx, DeviceSession{
+	if err := data.AdmitDeviceSession(ctx, DeviceSession{
 		ID: "session", WorkspaceID: "workspace", RegionID: "region", DeviceID: "device",
 		KeyFingerprint: "fingerprint", AuthorityRevision: "revision",
 		CredentialHash: bytes.Repeat([]byte{2}, 32), ProofPublicKey: key,
 		Revision: 1, ExpiresAt: time.Now().UTC().Add(time.Hour),
-	}); err != nil {
+	}, time.Now().UTC()); err != nil {
 		t.Fatal(err)
 	}
 	scopes, err := data.AuthorityScopes(ctx, time.Now().UTC())
@@ -824,12 +824,12 @@ func TestDeviceSessionHasProofTracksTheBoundKey(t *testing.T) {
 	if err := data.Migrate(ctx); err != nil {
 		t.Fatal(err)
 	}
-	if err := data.InstallDeviceSession(ctx, DeviceSession{
+	if err := data.AdmitDeviceSession(ctx, DeviceSession{
 		ID: "session", WorkspaceID: "workspace", RegionID: "region", DeviceID: "device",
 		KeyFingerprint: "fingerprint", AuthorityRevision: "revision",
 		CredentialHash: bytes.Repeat([]byte{1}, 32), ProofPublicKey: bytes.Repeat([]byte{2}, 32),
 		Revision: 1, ExpiresAt: time.Now().UTC().Add(time.Hour),
-	}); err != nil {
+	}, time.Now().UTC()); err != nil {
 		t.Fatal(err)
 	}
 	expected, err := data.DeviceSessionHasProof(ctx, "session")

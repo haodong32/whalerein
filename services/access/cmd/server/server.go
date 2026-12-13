@@ -31,6 +31,7 @@ import (
 	"github.com/whalerein/whalerein/services/access/internal/query"
 	"github.com/whalerein/whalerein/services/access/internal/relay"
 	"github.com/whalerein/whalerein/services/access/internal/requests"
+	"github.com/whalerein/whalerein/services/access/internal/revocations"
 	"github.com/whalerein/whalerein/services/access/internal/route"
 	"github.com/whalerein/whalerein/services/access/internal/selfstatus"
 	accesssync "github.com/whalerein/whalerein/services/access/internal/sync"
@@ -436,6 +437,7 @@ func runServerWithStore(ctx context.Context, cfg config.Config, logger *slog.Log
 		}
 	}
 	var externalService *external.Service
+	var revocationClient *revocations.Client
 	if cfg.Mode == "external" {
 		trust, err := externalTrust(cfg)
 		if err != nil {
@@ -463,6 +465,19 @@ func runServerWithStore(ctx context.Context, cfg config.Config, logger *slog.Log
 			return fmt.Errorf("external service: %w", err)
 		}
 		logger.Info("external account mode enabled", "issuer", trust.Issuer, "region", trust.Region)
+		// App-session admission is local, but it is only safe while this node
+		// can prove its revocation cursor is current. A deployment without the
+		// channel fails startup instead of silently admitting stale sessions.
+		revocationClient, err = revocations.New(ctx, revocations.Config{
+			BaseURL:     cfg.External.ControlURL,
+			Token:       cfg.External.NodeToken,
+			NodeID:      cfg.External.NodeID,
+			FreshWindow: cfg.External.Sync.FreshWindow.D(),
+		}, db, externalService, logger)
+		if err != nil {
+			return fmt.Errorf("revocation channel: %w", err)
+		}
+		authService.ConfigureSessionPermits(externalService, revocationClient)
 	}
 	if syncClient != nil && externalService != nil {
 		queries, err := syncquery.New(syncquery.Dependencies{
@@ -475,10 +490,7 @@ func runServerWithStore(ctx context.Context, cfg config.Config, logger *slog.Log
 		if err := queries.Register(syncClient); err != nil {
 			return fmt.Errorf("register node sync query handlers: %w", err)
 		}
-		writes, err := syncwrite.New(syncwrite.Dependencies{
-			Service:        externalService,
-			DeviceSessions: externalService,
-		})
+		writes, err := syncwrite.New(syncwrite.Dependencies{Service: externalService})
 		if err != nil {
 			return fmt.Errorf("node sync write handlers: %w", err)
 		}
@@ -627,6 +639,9 @@ func runServerWithStore(ctx context.Context, cfg config.Config, logger *slog.Log
 			var background sync.WaitGroup
 			if syncClient != nil {
 				background.Go(func() { _ = syncClient.Run(runCtx) })
+			}
+			if revocationClient != nil {
+				background.Go(func() { revocationClient.Run(runCtx) })
 			}
 			if usageMeter != nil {
 				background.Go(func() { _ = usageMeter.Run(runCtx) })

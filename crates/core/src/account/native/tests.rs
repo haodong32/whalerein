@@ -373,6 +373,7 @@ async fn account_regional_permission_proves_device_key_and_keeps_one_token() {
                         "region":"fixture-region",
                         "accessOrigin":"https://access.fixture.test",
                         "expiresAt":unix_now() + 45,
+                        "permit":"fixture-permit",
                     }),
                 )
             }
@@ -399,7 +400,8 @@ async fn account_regional_permission_proves_device_key_and_keeps_one_token() {
     assert!(first.token == cached.token);
     assert_eq!(digests.lock().unwrap().len(), 1);
 
-    // Advance past renew_after and verify renewal reuses the same regional token.
+    // Advance past renew_after and verify renewal presents the signed permit
+    // as the Access credential.
     let mut state = load_state(&secrets).unwrap();
     let permit = state
         .active
@@ -416,13 +418,13 @@ async fn account_regional_permission_proves_device_key_and_keeps_one_token() {
 
     let renewed = client.regional_session(&device).await.unwrap();
     assert_eq!(first.id, renewed.id);
-    assert!(first.token == renewed.token);
+    assert_eq!(renewed.token, "fixture-permit");
     {
         let seen = digests.lock().unwrap();
         assert_eq!(seen.len(), 2);
-        assert!(seen
-            .iter()
-            .all(|digest| *digest == token_digest(&first.token)));
+        // The first challenge binds the pre-permit regional token; the renewal
+        // binds the permit the client is currently presenting to Access.
+        assert_eq!(seen[1], token_digest(&first.token));
     }
     assert!(!client.logout().await.unwrap());
     assert!(
@@ -441,6 +443,7 @@ fn regional_permission_renew_after_scales_with_server_ttl() {
         revision: 1,
         access_origin: Url::parse("https://access.fixture.test").unwrap(),
         expires_at: now + 60,
+        permit: "fixture-permit".into(),
         renew_after: compute_renew_after(now, now + 60),
     };
     assert_eq!(permit_60.renew_after, now + 40);
@@ -478,6 +481,7 @@ async fn account_regional_permission_uses_cache_during_outage_and_rejects_stale_
                 "accessOrigin": if kind == 2 { "http://access.fixture.test" } else { "https://standby.fixture.test" },
                 "expiresAt":unix_now()+45,
                 "revision":9,
+                "permit":"fixture-permit-2",
             })),
             _ => MockResponse::empty(404),
         }
@@ -499,6 +503,7 @@ async fn account_regional_permission_uses_cache_during_outage_and_rejects_stale_
             revision: 10,
             access_origin: Url::parse("https://access.fixture.test").unwrap(),
             expires_at: unix_now() + 8,
+            permit: "fixture-permit".into(),
             renew_after: unix_now().saturating_sub(1),
         }),
     };

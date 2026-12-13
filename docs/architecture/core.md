@@ -104,10 +104,10 @@ Core checks this binding against the instance manifest whenever it uses the
 account. Opaque credentials stay in SecretStore, with local mutations serialized
 through an OS-released instance lock.
 
-Core uses the live Cloud session to obtain renewable regional permission. It
-proves possession of the existing Device key for issuance and uses a distinct
-regional credential for each App session. HTTP and MQTT use that credential
-alongside the existing Host grant and pin. A regional outage may interrupt an
+Core uses the live Cloud session to obtain a renewable signed regional permit.
+It proves possession of the existing Device key for issuance, and the returned
+permit is the bearer credential Access verifies locally. HTTP and MQTT present
+that permit alongside the existing Host grant and pin. A regional outage may interrupt an
 eligible connection while the Cloud login stays valid. Cached permission works
 through its current deadline. Route changes require the selected authority to
 confirm a matching Host grant and fingerprint.

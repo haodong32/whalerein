@@ -288,6 +288,10 @@ pub(crate) struct RegionalPermission {
     pub revision: u64,
     pub access_origin: Url,
     pub expires_at: u64,
+    /// The signed permit Cloud issued for this session. It is the bearer
+    /// credential Access verifies locally; there is no separate regional token
+    /// and no server-side install step.
+    pub permit: String,
     /// Local wall-clock timestamp when background renewal should start.
     /// Derived proportionally from the server-issued TTL so the client never
     /// hardcodes a fixed lead time larger than the server's `PermissionTTL`.
@@ -624,6 +628,8 @@ impl AccountClient {
         let now = unix_now();
         if permission.expires_at <= now
             || permission.expires_at > expires
+            || permission.permit.is_empty()
+            || permission.permit.len() > 8192
             || permission.region.is_empty()
             || permission.access_origin.scheme() != "https"
             || !permission.access_origin.username().is_empty()
@@ -635,6 +641,9 @@ impl AccountClient {
             return Err(CoreError::ProtocolIncompatible);
         }
         permission.renew_after = compute_renew_after(now, permission.expires_at);
+        // Access admits the signed permit exactly like the previous regional
+        // token: as the HTTP bearer and the MQTT password.
+        regional.token = permission.permit.clone();
         if regional.permission.as_ref().is_none_or(|installed| {
             if installed.revision != 0 || permission.revision != 0 {
                 installed.revision <= permission.revision

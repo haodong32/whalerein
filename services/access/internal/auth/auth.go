@@ -103,6 +103,18 @@ type Store interface {
 	Enrollment(ctx context.Context, hostID string) (store.ExternalEnrollment, error)
 }
 
+// PermitVerifier validates the signed App-session permit a client presents.
+// Access never asks Cloud to admit a connection.
+type PermitVerifier interface {
+	VerifySessionPermit(token string, now time.Time) (store.DeviceSession, error)
+}
+
+// RevocationFreshness proves this node's revocation cursor is current. A node
+// that cannot prove freshness refuses new managed sessions.
+type RevocationFreshness interface {
+	Fresh(now time.Time) bool
+}
+
 // Admission is the bounded local grant authority used by realtime checks.
 // PostgreSQL remains authoritative and reconciliation repairs local state.
 type Admission interface {
@@ -176,6 +188,8 @@ type Config struct {
 type Dependencies struct {
 	Store             Store
 	Sessions          DeviceSessionStore
+	Permits           PermitVerifier
+	Revocations       RevocationFreshness
 	AuthorityDelivery AuthorityDelivery
 	Admission         Admission
 	Enforcer          LineEnforcer
@@ -191,19 +205,21 @@ type Dependencies struct {
 
 // Service implements transport authorization and revocation.
 type Service struct {
-	store     Store
-	sessions  DeviceSessionStore
-	authority AuthorityDelivery
-	admission Admission
-	enforcer  LineEnforcer
-	observer  PolicyObserver
-	presence  Presence
-	transport Transport
-	cfg       Config
-	metrics   *diagnostics.Metrics
-	masker    *diagnostics.Masker
-	logger    *slog.Logger
-	now       func() time.Time
+	store       Store
+	sessions    DeviceSessionStore
+	permits     PermitVerifier
+	revocations RevocationFreshness
+	authority   AuthorityDelivery
+	admission   Admission
+	enforcer    LineEnforcer
+	observer    PolicyObserver
+	presence    Presence
+	transport   Transport
+	cfg         Config
+	metrics     *diagnostics.Metrics
+	masker      *diagnostics.Masker
+	logger      *slog.Logger
+	now         func() time.Time
 
 	seenMu sync.Mutex
 	seen   map[string]int64
@@ -242,21 +258,30 @@ func New(deps Dependencies) (*Service, error) {
 		deps.Masker = diagnostics.NewMasker()
 	}
 	return &Service{
-		store:     deps.Store,
-		sessions:  deps.Sessions,
-		authority: deps.AuthorityDelivery,
-		admission: deps.Admission,
-		enforcer:  deps.Enforcer,
-		observer:  deps.Observer,
-		presence:  deps.Presence,
-		transport: deps.Transport,
-		cfg:       deps.Config,
-		metrics:   deps.Metrics,
-		masker:    deps.Masker,
-		logger:    deps.Logger,
-		now:       deps.Now,
-		seen:      map[string]int64{},
+		store:       deps.Store,
+		sessions:    deps.Sessions,
+		permits:     deps.Permits,
+		revocations: deps.Revocations,
+		authority:   deps.AuthorityDelivery,
+		admission:   deps.Admission,
+		enforcer:    deps.Enforcer,
+		observer:    deps.Observer,
+		presence:    deps.Presence,
+		transport:   deps.Transport,
+		cfg:         deps.Config,
+		metrics:     deps.Metrics,
+		masker:      deps.Masker,
+		logger:      deps.Logger,
+		now:         deps.Now,
+		seen:        map[string]int64{},
 	}, nil
+}
+
+// ConfigureSessionPermits installs the local permit verifier and the revocation
+// freshness gate. It runs during startup, before any listener accepts work.
+func (s *Service) ConfigureSessionPermits(verifier PermitVerifier, freshness RevocationFreshness) {
+	s.permits = verifier
+	s.revocations = freshness
 }
 
 // HashToken returns SHA-256(token), the only representation Access stores for
@@ -285,21 +310,30 @@ func (s *Service) AuthenticateAdmin(token string) error {
 
 // AuthenticateDeviceToken authenticates a device transport token and requires
 // at least one live grant.
+//
+// In external account mode the token is the signed App-session permit. Access
+// verifies it with the pinned Cloud key, checks its local revocation fence
+// freshness and caches the verified claims for the request-scoped authority
+// checks. Nothing is synchronized from Cloud to make this succeed.
 func (s *Service) AuthenticateDeviceToken(ctx context.Context, token string) (Identity, error) {
 	if strings.TrimSpace(token) == "" {
 		return Identity{}, ErrUnauthorized
 	}
-	if s.sessions != nil {
-		permission, err := s.sessions.DeviceSessionByCredential(ctx, HashToken(token), s.now())
-		if err == nil {
-			if permission.AuthorityRevision != s.cfg.SessionAuthorityRevision {
-				return Identity{}, ErrUnauthorized
-			}
-			return Identity{DeviceID: permission.DeviceID, SessionID: permission.ID}, nil
+	if s.permits != nil {
+		if s.revocations != nil && !s.revocations.Fresh(s.now()) {
+			return Identity{}, ErrUnavailable
 		}
-		if !errors.Is(err, store.ErrNotFound) {
-			return Identity{}, mapStoreError(err)
+		permission, err := s.permits.VerifySessionPermit(token, s.now())
+		if err != nil {
+			return Identity{}, ErrUnauthorized
 		}
+		if s.sessions == nil {
+			return Identity{}, ErrUnauthorized
+		}
+		if err := s.sessions.AdmitDeviceSession(ctx, permission, s.now()); err != nil {
+			return Identity{}, ErrUnauthorized
+		}
+		return Identity{DeviceID: permission.DeviceID, SessionID: permission.ID}, nil
 	}
 	if s.cfg.RequireDeviceSession {
 		return Identity{}, ErrUnauthorized

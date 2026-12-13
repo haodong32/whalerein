@@ -81,7 +81,7 @@ func TestCloudPairingRefusesASupersededAppSessionAndReusesAConfirmedGrant(t *tes
 		KeyFingerprint: fixtureKeyPin(3), AuthorityRevision: authority,
 		CredentialHash: digestA[:], Revision: 1, ExpiresAt: now.Add(time.Minute),
 	}
-	if err := s.InstallDeviceSession(ctx, sessionA); err != nil {
+	if err := s.AdmitDeviceSession(ctx, sessionA, now); err != nil {
 		t.Fatal(err)
 	}
 	hash := append([]byte{store.CloudPairingHashTag}, bytes.Repeat([]byte{5}, 32)...)
@@ -104,7 +104,7 @@ func TestCloudPairingRefusesASupersededAppSessionAndReusesAConfirmedGrant(t *tes
 	// A renewal delivered after the revocation cannot reinstall the permit.
 	renewedA := sessionA
 	renewedA.Revision, renewedA.ExpiresAt = 2, now.Add(2*time.Minute)
-	if err := s.InstallDeviceSession(ctx, renewedA); !errors.Is(err, store.ErrPairingFenced) {
+	if err := s.AdmitDeviceSession(ctx, renewedA, now); !errors.Is(err, store.ErrPairingFenced) {
 		t.Fatalf("revocation between challenge and permit install was lost: %v", err)
 	}
 
@@ -115,7 +115,7 @@ func TestCloudPairingRefusesASupersededAppSessionAndReusesAConfirmedGrant(t *tes
 		KeyFingerprint: fixtureKeyPin(3), AuthorityRevision: authority,
 		CredentialHash: digestB[:], Revision: 1, ExpiresAt: now.Add(time.Minute),
 	}
-	if err := s.InstallDeviceSession(ctx, sessionB); err != nil {
+	if err := s.AdmitDeviceSession(ctx, sessionB, now); err != nil {
 		t.Fatal(err)
 	}
 	hosts, err := s.DeviceSessionHosts(ctx, sessionB)

@@ -713,9 +713,11 @@ from the Mosquitto plugin. The cutover denies legacy Device credentials on HTTP
 and MQTT and disables invitation pairing on that deployment. Standalone
 instances continue to use local invitations and local Device credentials.
 
-The external account service installs a signed `ExternalAuthorization` with a
-node-sync `session_permit` command (`install`). The authorization uses the
-existing canonical signing input and this field mapping.
+The external account service returns a signed `ExternalAuthorization` to the
+client, which presents it directly to Access as its bearer credential. Access
+verifies the signature with the pinned account-service key and admits the
+session locally; nothing is pushed to a node to make a login work. The
+authorization uses the existing canonical signing input and this field mapping.
 
 | Field | Managed Device session value |
 | --- | --- |
@@ -724,16 +726,19 @@ existing canonical signing input and this field mapping.
 | `precondition` | Configured account environment |
 | `enrollment_revision` | Configured serving authority revision |
 | `expected_revision` | Increasing decimal permission revision |
-| `nonce` | Raw SHA-256 of the UTF-8 regional credential |
+| `nonce` | Raw SHA-256 of the Device proof challenge credential |
 | `device_public_keys` | One 32-byte Device Noise public key |
 | `device_id`, `workspace_id`, `region_id` | Device, workspace and region bound to the permit |
 | `issued_at_unix_ms`, `expires_at_unix_ms` | Permission window, capped at five minutes by Access |
 
 The account service proves possession of the Device key before issuing the
 signed permit. Access checks the fingerprint against the durable grant when
-authorizing Host traffic. HTTP uses the regional bearer. MQTT uses username
-`session:<session_id>` and client ID `whalerein-session-<session_id>`, with the
-usual optional lower-case alphanumeric process suffix. Managed pairing uses the
+authorizing Host traffic. HTTP uses the signed permit as its bearer. MQTT uses
+username `session:<session_id>` and client ID
+`whalerein-session-<session_id>`, with the usual optional lower-case
+alphanumeric process suffix; the MQTT password is the same signed permit. The
+permit lifetime is capped at five minutes, so a revoked session stops working
+even if no revocation message arrives. Managed pairing uses the
 same regional bearer and binds the signed pairing authorization's
 `precondition` to the session ID. Existing grants require a verified Host
 activation before they can carry traffic.
@@ -744,14 +749,13 @@ pairing outcome under its current Device and workspace. The response contains
 a `state` of `pending`, `ready`, or `terminal`. An unknown operation returns
 `404`. It leaves the outcome unresolved if the original region is unavailable.
 
-A node-sync `session_permit` command with action `revoke` and the session's
-`revision` makes Access persist a terminal fence, block pending admission and
-forwarding, close matching live MQTT connections, and queue exact cancellation
-as needed. Acknowledgment covers the broker connected to this Access process.
-Other independently connected brokers reconcile against the same regional
-database and stop live access when their local policy window closes. Deployments
-with multiple independent brokers need regional acknowledgment coordination
-before treating a single broker reply as region-wide confirmation.
+Revocation is the only account-service-to-Access control channel. Access pulls
+`GET /api/v1/nodes/revocations?since=<cursor>` with its node credential,
+persists a monotonic cursor, commits the local terminal fence and only then
+closes the matching live MQTT connections. The fence is written before the
+close, so a racing admission is already refused. A node that cannot prove its
+cursor is fresh within `external.sync.fresh_window` (default 60s) refuses new
+managed sessions instead of admitting a possibly revoked one.
 
 Advancing the configured serving authority gates old credentials on HTTP and
 MQTT and prevents prior-authority queued work from forwarding. The operator

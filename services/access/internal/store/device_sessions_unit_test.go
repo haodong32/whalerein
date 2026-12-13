@@ -1,6 +1,7 @@
 package store
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"strings"
@@ -20,7 +21,7 @@ func TestDeviceSessionStoreReportsFencedAndCurrentPermission(t *testing.T) {
 	p := DeviceSession{
 		ID: "native", WorkspaceID: "workspace", RegionID: "region", DeviceID: "device",
 		KeyFingerprint: "fingerprint", AuthorityRevision: "authority", Revision: 2,
-		ExpiresAt: now.Add(time.Minute), CredentialHash: []byte("fixture digest"),
+		ExpiresAt: now.Add(time.Minute), CredentialHash: bytes.Repeat([]byte{3}, 32),
 	}
 	var updateCount int64
 	var execErr error
@@ -41,15 +42,15 @@ func TestDeviceSessionStoreReportsFencedAndCurrentPermission(t *testing.T) {
 	}}
 	s := newStore(db)
 	ctx := context.Background()
-	if err := s.InstallDeviceSession(ctx, p); !errors.Is(err, ErrPairingFenced) {
+	if err := s.AdmitDeviceSession(ctx, p, time.Now()); !errors.Is(err, ErrPairingFenced) {
 		t.Fatalf("refused permit did not preserve terminal fence: %v", err)
 	}
 	updateCount = 1
-	if err := s.InstallDeviceSession(ctx, p); err != nil {
+	if err := s.AdmitDeviceSession(ctx, p, time.Now()); err != nil {
 		t.Fatal(err)
 	}
 	execErr = storeErr
-	if err := s.InstallDeviceSession(ctx, p); !errors.Is(err, storeErr) {
+	if err := s.AdmitDeviceSession(ctx, p, time.Now()); !errors.Is(err, storeErr) {
 		t.Fatalf("install persistence error=%v", err)
 	}
 	if err := s.RevokeDeviceSession(ctx, p.ID, p.Revision); !errors.Is(err, storeErr) {

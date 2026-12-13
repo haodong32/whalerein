@@ -468,11 +468,11 @@ func TestEarliestSessionExpiryMetricUsesTheStoreAggregate(t *testing.T) {
 		t.Fatalf("empty expiry = %v", got)
 	}
 	expires := time.Now().UTC().Add(time.Hour).Truncate(time.Second)
-	if err := data.InstallDeviceSession(ctx, store.DeviceSession{
+	if err := data.AdmitDeviceSession(ctx, store.DeviceSession{
 		ID: "session", WorkspaceID: "workspace", RegionID: "region", DeviceID: "device",
 		KeyFingerprint: "fingerprint", AuthorityRevision: "revision",
 		CredentialHash: bytes.Repeat([]byte{1}, 32), Revision: 1, ExpiresAt: expires,
-	}); err != nil {
+	}, time.Now().UTC()); err != nil {
 		t.Fatal(err)
 	}
 	if got := earliestSessionExpiryUnix(data); got != float64(expires.Unix()) {

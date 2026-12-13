@@ -378,7 +378,10 @@ impl AccessClient {
         };
         let current =
             crate::account::native::AccountClient::local_regional_session(secrets, device_id)?;
-        Ok(current.filter(|current| current.id == *id && self.has_token(&current.token)))
+        // The regional bearer is a short-lived permit that rotates on renewal,
+        // so identity is the session, not the exact credential a client was
+        // built with. A rebuilt client always presents the current permit.
+        Ok(current.filter(|current| current.id == *id))
     }
 
     pub(crate) fn cloud_session_current(

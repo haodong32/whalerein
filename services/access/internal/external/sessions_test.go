@@ -2,14 +2,17 @@ package external
 
 import (
 	"context"
+	"crypto/ed25519"
 	"crypto/sha256"
+	"encoding/base64"
 	"errors"
-	"github.com/whalerein/whalerein/services/access/pkg/identity"
 	"testing"
 	"time"
 
 	whalereinv1 "github.com/whalerein/whalerein/proto/v1/bindings/go"
 	"github.com/whalerein/whalerein/services/access/internal/store"
+	"github.com/whalerein/whalerein/services/access/pkg/identity"
+	"google.golang.org/protobuf/proto"
 )
 
 type sessionFixture struct {
@@ -21,11 +24,6 @@ type sessionFixture struct {
 
 func (*sessionFixture) DeviceSessionHosts(context.Context, store.DeviceSession) (map[string]bool, error) {
 	return nil, nil
-}
-
-func (f *sessionFixture) InstallDeviceSession(_ context.Context, permission store.DeviceSession) error {
-	f.current = permission
-	return f.refusal
 }
 
 func (f *sessionFixture) RevokeDeviceSession(_ context.Context, id string, rev int64) error {
@@ -48,14 +46,8 @@ func (f *sessionFixture) DeviceSessionPairingStatus(_ context.Context, permissio
 }
 
 type sessionEnforcerFixture struct {
-	renewed store.DeviceSession
 	ended   string
 	refusal error
-}
-
-func (f *sessionEnforcerFixture) RenewDeviceSession(_ context.Context, permission store.DeviceSession) error {
-	f.renewed = permission
-	return f.refusal
 }
 
 func (f *sessionEnforcerFixture) EndDeviceSession(_ context.Context, id string) error {
@@ -63,18 +55,14 @@ func (f *sessionEnforcerFixture) EndDeviceSession(_ context.Context, id string) 
 	return f.refusal
 }
 
-// The issuer's Device permit binds the environment, authority, regional
-// digest and session before either durable install or broker refresh.
-func TestDeviceSessionPermitVerifiesEveryScopeBeforeInstall(t *testing.T) {
+// The permit is verified entirely locally: signature, audience, environment,
+// authority revision, region, Device key, proof key, lifetime and clock skew.
+func TestSessionPermitVerifiesEveryScopeLocally(t *testing.T) {
 	const sessionID, env, authority = "session-a", "local", "rev-1"
 	signer := newIssuer(t, "region-key", issued.Add(-time.Hour), issued.Add(time.Hour))
 	trust := trustFor(signer)
 	trust.SessionEnvironment, trust.SessionAuthorityRevision = env, authority
-	data := &sessionFixture{}
-	broker := &sessionEnforcerFixture{}
 	service := &Service{trust: trust, now: func() time.Time { return issued }}
-	configureDeviceSessions(service, data, broker, true)
-	ctx := context.Background()
 	digest := sha256.Sum256([]byte("fixture credentials"))
 	authorization := func() *whalereinv1.ExternalAuthorization {
 		a := baseAuth(trust.Issuer)
@@ -82,8 +70,17 @@ func TestDeviceSessionPermitVerifiesEveryScopeBeforeInstall(t *testing.T) {
 		a.HostId, a.Precondition = "", env
 		a.EnrollmentRevision, a.ExpectedRevision = authority, "2"
 		a.DeviceId, a.DevicePublicKeys = "device-a", [][]byte{make([]byte, identity.PublicKeySize)}
+		a.SessionProofPublicKey = make([]byte, ed25519.PublicKeySize)
 		a.Nonce = digest[:]
 		return a
+	}
+	token := func(a *whalereinv1.ExternalAuthorization) string {
+		signer.authorize(t, a)
+		raw, err := proto.Marshal(a)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return base64.RawURLEncoding.EncodeToString(raw)
 	}
 
 	for _, mutation := range []struct {
@@ -92,54 +89,61 @@ func TestDeviceSessionPermitVerifiesEveryScopeBeforeInstall(t *testing.T) {
 	}{
 		{"authority", func(a *whalereinv1.ExternalAuthorization) { a.EnrollmentRevision = "stale" }},
 		{"environment", func(a *whalereinv1.ExternalAuthorization) { a.Precondition = "other" }},
-		{"session", func(a *whalereinv1.ExternalAuthorization) { a.OperationId = "other" }},
+		{"session", func(a *whalereinv1.ExternalAuthorization) { a.OperationId = "other id" }},
 		{"digest", func(a *whalereinv1.ExternalAuthorization) { a.Nonce = []byte("short") }},
-		{"duration", func(a *whalereinv1.ExternalAuthorization) { a.ExpiresAtUnixMs++ }},
-		{"issue-time", func(a *whalereinv1.ExternalAuthorization) { a.IssuedAtUnixMs++ }},
+		{"duration", func(a *whalereinv1.ExternalAuthorization) {
+			a.ExpiresAtUnixMs = a.IssuedAtUnixMs + int64(MaxDeviceSessionLifetime) + 1000
+		}},
+		{"issue-time", func(a *whalereinv1.ExternalAuthorization) { a.IssuedAtUnixMs += 1000 }},
 		{"revision", func(a *whalereinv1.ExternalAuthorization) { a.ExpectedRevision = "0" }},
 		{"Device key", func(a *whalereinv1.ExternalAuthorization) { a.DevicePublicKeys = nil }},
+		{"proof key", func(a *whalereinv1.ExternalAuthorization) { a.SessionProofPublicKey = nil }},
 		{"Host scope", func(a *whalereinv1.ExternalAuthorization) { a.HostId = "host" }},
 	} {
 		t.Run(mutation.name, func(t *testing.T) {
 			a := authorization()
 			mutation.change(a)
-			if err := service.InstallDeviceSession(ctx, sessionID, signer.authorize(t, a)); !errors.Is(err, ErrAuthorizationMismatch) {
+			if _, err := service.VerifySessionPermit(token(a), issued); !errors.Is(err, ErrAuthorizationMismatch) {
 				t.Fatalf("successful or misclassified validation: %v", err)
-			}
-			if data.current.ID != "" || broker.renewed.ID != "" {
-				t.Fatal("invalid permit reached a side effect")
 			}
 		})
 	}
-	a := signer.authorize(t, authorization())
-	unconfigured := &Service{}
-	if err := unconfigured.InstallDeviceSession(ctx, sessionID, a); !errors.Is(err, ErrEnforcementUnavailable) {
-		t.Fatalf("unconfigured permission issuer: %v", err)
+
+	if _, err := service.VerifySessionPermit("not base64!", issued); !errors.Is(err, ErrAuthorizationMismatch) {
+		t.Fatal("malformed token was accepted")
 	}
-	if err := unconfigured.RevokeDeviceSession(ctx, sessionID, 2); !errors.Is(err, ErrEnforcementUnavailable) {
-		t.Fatalf("unconfigured revocation issuer: %v", err)
-	}
-	data.refusal = errors.New("regional storage unavailable")
-	if err := service.InstallDeviceSession(ctx, sessionID, a); !errors.Is(err, data.refusal) || broker.renewed.ID != "" {
-		t.Fatalf("failed persistence reached broker policy: %v", err)
-	}
-	data.refusal = nil
-	if err := service.InstallDeviceSession(ctx, sessionID, a); err != nil {
+	tampered := authorization()
+	valid := token(tampered)
+	raw, err := base64.RawURLEncoding.DecodeString(valid)
+	if err != nil {
 		t.Fatal(err)
 	}
-	if data.current.ID != sessionID || data.current.Revision != 2 || broker.renewed.ID != sessionID ||
-		broker.renewed.Revision != 2 || !broker.renewed.ExpiresAt.Equal(expires) {
-		t.Fatal("validation did not persist and project the same session and revision")
+	claim := &whalereinv1.ExternalAuthorization{}
+	if err := proto.Unmarshal(raw, claim); err != nil {
+		t.Fatal(err)
 	}
-	broker.refusal = errors.New("broker unavailable")
-	if err := service.InstallDeviceSession(ctx, sessionID, a); !errors.Is(err, ErrEnforcementUnavailable) {
-		t.Fatalf("projection failure: %v", err)
+	claim.ExpectedRevision = "9"
+	raw, err = proto.Marshal(claim)
+	if err != nil {
+		t.Fatal(err)
 	}
-	if state, err := service.DeviceSessionPairingStatus(ctx, "fixture credentials", "host-a", "op-a"); err != nil || state != "terminal" {
-		t.Fatalf("valid permit status=%q err=%v", state, err)
+	if _, err := service.VerifySessionPermit(base64.RawURLEncoding.EncodeToString(raw), issued); !errors.Is(err, ErrAuthorizationSignature) {
+		t.Fatalf("tampered token error = %v", err)
 	}
-	if _, err := service.DeviceSessionPairingStatus(ctx, "wrong fixture credential", "host-a", "op-a"); !errors.Is(err, ErrAuthorizationMismatch) {
-		t.Fatalf("wrong credential status: %v", err)
+
+	permission, err := service.VerifySessionPermit(valid, issued)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if permission.ID != sessionID || permission.Revision != 2 || permission.DeviceID != "device-a" ||
+		permission.WorkspaceID == "" || !permission.ExpiresAt.Equal(expires) ||
+		string(permission.CredentialHash) != string(HashBytes([]byte(valid))) ||
+		len(permission.ProofPublicKey) != ed25519.PublicKeySize ||
+		permission.KeyFingerprint != identity.Fingerprint(make([]byte, identity.PublicKeySize)) {
+		t.Fatalf("verified permission = %+v", permission)
+	}
+	if _, err := service.VerifySessionPermit(valid, expires.Add(time.Second)); !errors.Is(err, ErrAuthorizationExpired) {
+		t.Fatalf("expired token error = %v", err)
 	}
 }
 

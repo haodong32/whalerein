@@ -2,7 +2,9 @@ package external
 
 import (
 	"context"
+	"crypto/ed25519"
 	"crypto/sha256"
+	"encoding/base64"
 	"errors"
 	"fmt"
 	"regexp"
@@ -12,6 +14,7 @@ import (
 	whalereinv1 "github.com/whalerein/whalerein/proto/v1/bindings/go"
 	"github.com/whalerein/whalerein/services/access/internal/store"
 	"github.com/whalerein/whalerein/services/access/pkg/identity"
+	"google.golang.org/protobuf/proto"
 )
 
 const PurposeDeviceSession = "device_session"
@@ -19,11 +22,13 @@ const PurposeDeviceSession = "device_session"
 // MaxDeviceSessionLifetime bounds regional use when Cloud is unreachable.
 const MaxDeviceSessionLifetime = 5 * time.Minute
 
+// MaxSessionPermitBytes bounds one presented permit before decoding.
+const MaxSessionPermitBytes = 8 << 10
+
 var sessionField = regexp.MustCompile(`^[A-Za-z0-9_.:-]{1,128}$`)
 var sessionIDField = regexp.MustCompile(`^[A-Za-z0-9_.:-]{1,96}$`)
 
 type DeviceSessionStore interface {
-	InstallDeviceSession(context.Context, store.DeviceSession) error
 	RevokeDeviceSession(context.Context, string, int64) error
 	DeviceSessionByCredential(context.Context, []byte, time.Time) (store.DeviceSession, error)
 	DeviceSessionPairingStatus(context.Context, store.DeviceSession, string, string) (string, error)
@@ -31,57 +36,58 @@ type DeviceSessionStore interface {
 }
 
 type DeviceSessionEnforcer interface {
-	RenewDeviceSession(context.Context, store.DeviceSession) error
 	EndDeviceSession(context.Context, string) error
 }
 
-func (s *Service) InstallDeviceSession(ctx context.Context, id string, a *whalereinv1.ExternalAuthorization) error {
-	if s.deviceSessions == nil {
-		return ErrEnforcementUnavailable
+// VerifySessionPermit validates the signed permit a client presents to Access.
+// The signature, audience, environment, region, device binding, lifetime and
+// clock skew are all checked locally with the pinned Cloud key; nothing is
+// fetched from Cloud and no state is written here.
+func (s *Service) VerifySessionPermit(token string, now time.Time) (store.DeviceSession, error) {
+	raw, err := base64.RawURLEncoding.DecodeString(token)
+	if err != nil || len(raw) == 0 || len(raw) > MaxSessionPermitBytes {
+		return store.DeviceSession{}, ErrAuthorizationMismatch
 	}
-	now := s.now()
+	a := &whalereinv1.ExternalAuthorization{}
+	if err := proto.Unmarshal(raw, a); err != nil {
+		return store.DeviceSession{}, ErrAuthorizationMismatch
+	}
 	if err := s.trust.Verify(a, PurposeDeviceSession, now); err != nil {
-		return err
+		return store.DeviceSession{}, err
 	}
+	id := a.GetOperationId()
 	if !sessionIDField.MatchString(id) {
-		return ErrAuthorizationMismatch
+		return store.DeviceSession{}, ErrAuthorizationMismatch
 	}
 	for _, field := range []string{a.AuthorizationId, a.WorkspaceId, a.RegionId,
 		a.DeviceId, a.EnrollmentRevision, a.Precondition} {
 		if !sessionField.MatchString(field) {
-			return ErrAuthorizationMismatch
+			return store.DeviceSession{}, ErrAuthorizationMismatch
 		}
 	}
 	revision, err := strconv.ParseInt(a.ExpectedRevision, 10, 64)
 	issuedAt := time.UnixMilli(a.IssuedAtUnixMs)
 	expiresAt := time.UnixMilli(a.ExpiresAtUnixMs)
-	if err != nil || revision <= 0 || a.OperationId != id || a.AuthVersion != AuthVersion ||
+	if err != nil || revision <= 0 || a.AuthVersion != AuthVersion ||
 		a.Precondition != s.trust.SessionEnvironment || a.EnrollmentRevision != s.trust.SessionAuthorityRevision ||
 		a.IssuedAtUnixMs <= 0 || issuedAt.After(now.Add(s.trust.ClockSkew)) ||
 		!expiresAt.After(issuedAt) || expiresAt.Sub(issuedAt) > MaxDeviceSessionLifetime ||
+		!expiresAt.After(now) ||
 		len(a.DevicePublicKeys) != 1 || len(a.DevicePublicKeys[0]) != identity.PublicKeySize ||
-		(len(a.SessionProofPublicKey) != 0 && len(a.SessionProofPublicKey) != 32) ||
+		len(a.SessionProofPublicKey) != ed25519.PublicKeySize ||
 		len(a.Nonce) != sha256.Size || a.HostId != "" || len(a.HostPublicKeys) != 0 {
-		return ErrAuthorizationMismatch
+		return store.DeviceSession{}, ErrAuthorizationMismatch
 	}
-
-	fingerprint := identity.Fingerprint(a.DevicePublicKeys[0])
-	permission := store.DeviceSession{
+	return store.DeviceSession{
 		ID: id, WorkspaceID: a.WorkspaceId, RegionID: a.RegionId, DeviceID: a.DeviceId,
-		KeyFingerprint: fingerprint, AuthorityRevision: a.EnrollmentRevision,
-		CredentialHash: a.Nonce, ProofPublicKey: a.SessionProofPublicKey,
-		Revision: revision, ExpiresAt: expiresAt,
-	}
-	if err := s.deviceSessions.InstallDeviceSession(ctx, permission); err != nil {
-		return mapStoreError(err)
-	}
-	if s.sessionEnforcer == nil {
-		return ErrEnforcementUnavailable
-	}
-	if err := s.sessionEnforcer.RenewDeviceSession(ctx, permission); err != nil {
-		return fmt.Errorf("%w: %v", ErrEnforcementUnavailable, err)
-	}
-	return nil
+		KeyFingerprint:    identity.Fingerprint(a.DevicePublicKeys[0]),
+		AuthorityRevision: a.EnrollmentRevision,
+		// The presented permit token is the bearer credential. Its digest is
+		// the only form Access stores, exactly as for pairing and Host reads.
+		CredentialHash: HashBytes([]byte(token)),
+		ProofPublicKey: a.SessionProofPublicKey,
+		Revision:       revision, ExpiresAt: expiresAt,
+	}, nil
 }
 
 func (s *Service) RevokeDeviceSession(ctx context.Context, id string, revision int64) error {
@@ -105,6 +111,15 @@ func (s *Service) RevokeDeviceSession(ctx context.Context, id string, revision i
 		return fmt.Errorf("%w: %v", ErrEnforcementUnavailable, err)
 	}
 	return nil
+}
+
+// EndRevokedSession applies the local fence and closes the live connections of
+// one session revoked by the Central log.
+func (s *Service) EndRevokedSession(ctx context.Context, sessionID string, revision int64) error {
+	if revision <= 0 {
+		revision = 1
+	}
+	return s.RevokeDeviceSession(ctx, sessionID, revision)
 }
 
 type deviceSessionCredentialKey struct{}

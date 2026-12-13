@@ -14,6 +14,7 @@ import (
 var managedSessionID = regexp.MustCompile(`^[A-Za-z0-9_.:-]{1,96}$`)
 
 type DeviceSessionStore interface {
+	AdmitDeviceSession(context.Context, store.DeviceSession, time.Time) error
 	DeviceSessionByCredential(context.Context, []byte, time.Time) (store.DeviceSession, error)
 	ActiveDeviceSession(context.Context, string, time.Time) (store.DeviceSession, error)
 	DeviceSessionHosts(context.Context, store.DeviceSession) (map[string]bool, error)

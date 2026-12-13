@@ -18,21 +18,26 @@ type DeviceSession struct {
 	ExpiresAt                                                              time.Time
 }
 
-// InstallDeviceSession changes only the revision and deadline on renewal.
-// An irreversible session fence wins even if the initial permit is in flight.
-func (s *Store) InstallDeviceSession(ctx context.Context, permission DeviceSession) error {
+// AdmitDeviceSession caches the verified claims of one signed permit. The
+// permit is the single source of authority; this row is only the local
+// admission record that request and pairing transactions can read. A newer
+// permit for the same session replaces the credential digest, while a revoked
+// session or a different identity can never be revived by a replayed permit.
+func (s *Store) AdmitDeviceSession(ctx context.Context, permission DeviceSession, now time.Time) error {
+	if !permission.ExpiresAt.After(now) || permission.Revision <= 0 || len(permission.CredentialHash) != 32 {
+		return ErrNotFound
+	}
 	tag, err := s.db.Exec(ctx, `
 		INSERT INTO device_sessions (session_id,workspace_id,region_id,device_id,key_fingerprint,
-			authority_revision, credential_hash,revision,expires_at,proof_public_key)
-		VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10)
+			authority_revision, credential_hash,revision,expires_at,proof_public_key,revoked)
+		VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,0)
 		ON CONFLICT (session_id) DO UPDATE SET revision=excluded.revision,expires_at=excluded.expires_at,
-			authority_revision=excluded.authority_revision
+			authority_revision=excluded.authority_revision, credential_hash=excluded.credential_hash
 		WHERE NOT device_sessions.revoked
 			AND device_sessions.workspace_id=excluded.workspace_id
 			AND device_sessions.region_id=excluded.region_id
 			AND device_sessions.device_id=excluded.device_id
 			AND device_sessions.key_fingerprint=excluded.key_fingerprint
-			AND device_sessions.credential_hash=excluded.credential_hash
 			AND (device_sessions.revision < excluded.revision OR
 		         (device_sessions.revision=excluded.revision AND device_sessions.expires_at=excluded.expires_at
 				 AND device_sessions.authority_revision=excluded.authority_revision))`,

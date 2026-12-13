@@ -207,7 +207,7 @@ func TestHeartbeatRequiresTheExactRequestDeviceSession(t *testing.T) {
 		KeyFingerprint: "key", AuthorityRevision: "revision", CredentialHash: digest[:],
 		Revision: 1, ExpiresAt: now.Add(time.Minute),
 	}
-	if err := s.InstallDeviceSession(ctx, session); err != nil {
+	if err := s.AdmitDeviceSession(ctx, session, now); err != nil {
 		t.Fatal(err)
 	}
 	row := relayRequestFixture(t, s, "r1", now)
@@ -252,7 +252,7 @@ func TestReleaseRequestRequiresTheExactRequestDeviceSession(t *testing.T) {
 		KeyFingerprint: "key", AuthorityRevision: "revision", CredentialHash: digest[:],
 		Revision: 1, ExpiresAt: now.Add(time.Minute),
 	}
-	if err := s.InstallDeviceSession(ctx, session); err != nil {
+	if err := s.AdmitDeviceSession(ctx, session, now); err != nil {
 		t.Fatal(err)
 	}
 	row := relayRequestFixture(t, s, "r1", now)
