@@ -740,26 +740,6 @@ impl HostRouter {
         result
     }
 
-    /// Per-device query channels this Host must subscribe to: every Device with
-    /// a staged transport peer under the current channel authority.
-    pub(crate) fn device_query_channels(&self) -> Vec<String> {
-        let authority = self
-            .channel_authority
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .clone();
-        let Some(authority) = authority else {
-            return Vec::new();
-        };
-        match self.hub.store().transport_peer_devices(authority.as_str()) {
-            Ok(devices) => devices
-                .into_iter()
-                .map(|device| crate::transport::ws::device_query_channel(self.host_id(), &device))
-                .collect(),
-            Err(_) => Vec::new(),
-        }
-    }
-
     pub(crate) fn outbox(&self) -> Option<Outbox> {
         self.outbox
             .lock()

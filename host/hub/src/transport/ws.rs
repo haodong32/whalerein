@@ -577,12 +577,15 @@ pub async fn run(
         // staged transport peer gets one, and new pairings add theirs below.
         let mut attempted_subs: std::collections::HashSet<String> =
             std::collections::HashSet::new();
-        let mut initial_subs = vec![
+        // The Host consumes queries on the request lane: Access admits a Device
+        // query, stamps the connection scope and forwards it there. Subscribing
+        // the Host to the Device query lane as well would deliver the raw,
+        // unstamped frame next to the forwarded one.
+        let initial_subs = vec![
             channels.request.clone(),
             channels.self_status_request.clone(),
             channels.presence.clone(),
         ];
-        initial_subs.extend(router.device_query_channels());
         for channel in initial_subs {
             if !attempted_subs.insert(channel.clone()) {
                 continue;
@@ -596,8 +599,6 @@ pub async fn run(
             )
             .await;
         }
-        let mut grants = tokio::time::interval(Duration::from_secs(2));
-        grants.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         loop {
             tokio::select! {
                 _ = requests.join_next(), if !requests.is_empty() => {}
@@ -666,21 +667,6 @@ pub async fn run(
                         if send_frame(&writer_tx, frame).await.is_err() {
                             break;
                         }
-                    }
-                }
-                _ = grants.tick(), if ready => {
-                    for channel in router.device_query_channels() {
-                        if !attempted_subs.insert(channel.clone()) {
-                            continue;
-                        }
-                        let _ = send_frame(
-                            &writer_tx,
-                            Frame {
-                                kind: TYPE_SUBSCRIBE,
-                                ..Frame::new(TYPE_SUBSCRIBE, channel)
-                            },
-                        )
-                        .await;
                     }
                 }
                 _ = shutdown.changed() => {
@@ -758,13 +744,8 @@ pub async fn run(
                                         }
                                         continue;
                                     }
-                                    let device_query = frame.channel.starts_with(&format!(
-                                        "host/{}/device/",
-                                        router.host_id()
-                                    )) && frame.channel.ends_with("/query");
                                     if frame.channel != channels.request
                                         && frame.channel != channels.self_status_request
-                                        && !device_query
                                     {
                                         continue;
                                     }

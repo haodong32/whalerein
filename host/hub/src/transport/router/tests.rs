@@ -230,6 +230,57 @@ impl Device {
     }
 }
 
+// Access redelivers a request until its reply is acknowledged, so the Host can
+// observe the same HELLO twice. The duplicate must restart the pending
+// handshake instead of being decoded as a malformed FINISH.
+#[tokio::test]
+async fn a_retransmitted_hello_restarts_the_pending_handshake() {
+    let (_hub, router, mut device) = fixture().await;
+    device.begin(router.host_id());
+    let hello = device.hello(router.host_id(), ROUTING_VERSION);
+    let first = router
+        .handle(request(
+            "r1",
+            RequestKind::Handshake,
+            &device,
+            hello.clone(),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(
+        first.status,
+        whalerein_proto::OnlineStatus::Succeeded as i32,
+        "{first:?}"
+    );
+    let replay = router
+        .handle(request("r2", RequestKind::Handshake, &device, hello))
+        .await
+        .unwrap();
+    assert_eq!(
+        replay.status,
+        whalerein_proto::OnlineStatus::Succeeded as i32,
+        "{replay:?}"
+    );
+    // The restarted handshake completes against the replay reply.
+    device.finish(&replay.result_body);
+    let finish = {
+        let mut message = vec![0u8; 12288];
+        let len = device.handshake.write_message(&[], &mut message).unwrap();
+        message.truncate(len);
+        message
+    };
+    device.complete();
+    let done = router
+        .handle(request("r3", RequestKind::Handshake, &device, finish))
+        .await
+        .unwrap();
+    assert_eq!(
+        done.status,
+        whalerein_proto::OnlineStatus::Succeeded as i32,
+        "{done:?}"
+    );
+}
+
 fn request(id: &str, kind: RequestKind, device: &Device, body: Vec<u8>) -> HostRequest {
     HostRequest {
         request_id: id.into(),
