@@ -1,0 +1,1318 @@
+use super::*;
+
+impl Hub {
+    /// Open the Hub with default isolation limits.
+    pub fn open(config: HubConfig) -> HubResult<Arc<Self>> {
+        Self::open_with_limits(config, IsolationConfig::default())
+    }
+
+    /// Open the Hub with explicit isolation limits.
+    pub fn open_with_limits(config: HubConfig, limits: IsolationConfig) -> HubResult<Arc<Self>> {
+        if config.protocol_version != CURRENT_PROTOCOL_VERSION {
+            return Err(HubError::ProtocolMismatch {
+                offered: config.protocol_version,
+                expected: CURRENT_PROTOCOL_VERSION,
+            });
+        }
+        std::fs::create_dir_all(&config.state_dir)?;
+        let state_lock = StateLock::acquire(&config.state_dir)?;
+        let store = Arc::new(Store::open(&config.state_dir.join("hub-state.sqlite"))?);
+        let authority = Arc::new(AuthorityManager::new(&config.state_dir));
+        let grants = Arc::new(Grants::new(store.clone()));
+        let registry = Arc::new(Registry::new(store.clone()));
+        let inventory = Arc::new(Inventory::new(store.clone()));
+        let isolation = Isolation::new(limits);
+
+        if let Some((stored_authority, stored_mode)) = store.persisted_authority()? {
+            let authority_id = crate::types::AuthorityId::parse(stored_authority)
+                .map_err(|_| HubError::InvalidRequest("stored authority is invalid".into()))?;
+            let mode = match stored_mode.as_str() {
+                "standalone" => ServiceMode::Standalone,
+                _ => ServiceMode::Cloud,
+            };
+            authority.activate(authority_id.clone(), mode)?;
+            registry.mark_all_offline(&authority_id)?;
+        }
+
+        Ok(Arc::new(Self {
+            config,
+            store,
+            authority,
+            grants,
+            registry,
+            inventory,
+            isolation,
+            adapters: RwLock::new(BTreeMap::new()),
+            state_lock: Mutex::new(state_lock),
+            authority_changes: tokio::sync::broadcast::channel(1).0,
+            closed: AtomicBool::new(false),
+            agent_changes: tokio::sync::broadcast::channel(32).0,
+            open_answers: question::OpenAnswers::default(),
+            grant_revocations: tokio::sync::watch::channel(()).0,
+        }))
+    }
+
+    /// Configuration used by this Hub.
+    pub fn config(&self) -> &HubConfig {
+        &self.config
+    }
+
+    /// Durable operational store shared with the Host transport layer.
+    pub(crate) fn store(&self) -> Arc<Store> {
+        self.store.clone()
+    }
+
+    /// The active authority, if configured.
+    pub fn authority(&self) -> Option<AuthorityBinding> {
+        self.authority.current()
+    }
+
+    /// Select the service authority or switch to a different one.
+    ///
+    /// Switching clears live handles and per-instance budgets. Durable state
+    /// stays namespaced, so switching back restores only that authority's own
+    /// checked set and consent.
+    pub fn set_authority(
+        &self,
+        authority: crate::types::AuthorityId,
+        mode: ServiceMode,
+    ) -> HubResult<AuthorityBinding> {
+        self.ensure_open()?;
+        let previous = self.authority.current();
+        let binding = self.authority.activate(authority, mode)?;
+        self.store
+            .persist_authority(binding.authority.as_str(), binding.mode)?;
+        if previous.as_ref() != Some(&binding) {
+            self.registry.clear_live();
+            self.isolation.reset();
+            // Mark the *replaced* authority offline: its live handles are gone
+            // and no watch may still publish its instances as available. Fail
+            // every watch even when that durable update fails: an error must
+            // not leave a forwarder publishing the old authority.
+            let offline = previous
+                .as_ref()
+                .map(|previous| self.registry.mark_all_offline(&previous.authority))
+                .transpose();
+            self.open_answers.cancel_where(|_| true);
+            let _ = self.authority_changes.send(());
+            offline?;
+        }
+        Ok(binding)
+    }
+
+    /// Register one product adapter. Registration is build-time; there is no
+    /// dynamic plugin loading.
+    pub fn register_adapter(&self, adapter: Arc<dyn AgentAdapter>) -> HubResult<()> {
+        self.ensure_open()?;
+        let key = adapter.product_key().to_string();
+        if key.is_empty() {
+            return Err(HubError::InvalidRequest(
+                "adapter product key is empty".into(),
+            ));
+        }
+        let mut adapters = self
+            .adapters
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if adapters.contains_key(&key) {
+            return Err(HubError::InvalidRequest(
+                "an adapter is already registered for this product".into(),
+            ));
+        }
+        adapters.insert(key, adapter);
+        Ok(())
+    }
+
+    /// Discover installed and running sources. Discovery is read-only and does
+    /// not attach, approve or grant anything.
+    pub async fn discover(&self) -> HubResult<Vec<DiscoveredSource>> {
+        self.ensure_open()?;
+        self.authority.require()?;
+        let adapters = {
+            let guard = self
+                .adapters
+                .read()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            guard.values().cloned().collect::<Vec<_>>()
+        };
+        let mut found: Vec<DiscoveredSource> = Vec::new();
+        let mut failure: Option<String> = None;
+        for adapter in adapters {
+            let keep_unavailable = adapter.keep_unavailable_candidates();
+            match adapter.discover().await {
+                Ok(candidates) => {
+                    for candidate in candidates {
+                        if !keep_unavailable
+                            && matches!(
+                                candidate.install,
+                                crate::adapter::InstallState::NotInstalled
+                                    | crate::adapter::InstallState::Unsupported
+                            )
+                        {
+                            continue;
+                        }
+                        let source = DiscoveredSource {
+                            product_key: adapter.product_key().to_string(),
+                            can_start: adapter.can_start(&candidate),
+                            candidate,
+                        };
+                        if let Some(existing) = found.iter_mut().find(|existing| {
+                            existing.product_key == source.product_key
+                                && existing.candidate.endpoint.fingerprint
+                                    == source.candidate.endpoint.fingerprint
+                        }) {
+                            if !existing.candidate.live && source.candidate.live {
+                                *existing = source;
+                            }
+                        } else {
+                            found.push(source);
+                        }
+                    }
+                }
+                Err(error) => failure = Some(error.to_string()),
+            }
+        }
+        if found.is_empty() {
+            if let Some(error) = failure {
+                return Err(HubError::Adapter(error));
+            }
+        }
+        found.sort_by(|left, right| {
+            left.product_key
+                .cmp(&right.product_key)
+                .then_with(|| left.candidate.label.cmp(&right.candidate.label))
+        });
+        Ok(found)
+    }
+
+    /// Attach one discovered source and register its verified incarnation.
+    pub async fn attach(&self, source: &DiscoveredSource) -> HubResult<RegisteredInstance> {
+        self.ensure_open()?;
+        let binding = self.authority.require()?;
+        if source.candidate.agent_key.is_empty() {
+            return Err(HubError::IdentityUnstable);
+        }
+        let adapter = {
+            let guard = self
+                .adapters
+                .read()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            guard.get(&source.product_key).cloned()
+        };
+        let adapter = adapter
+            .ok_or_else(|| HubError::Adapter("no adapter is registered for this product".into()))?;
+        let attached = adapter.attach(&source.candidate).await.map_err(|error| {
+            HubError::Adapter(format!(
+                "source could not be attached ({})",
+                error_kind(&error)
+            ))
+        })?;
+        self.ensure_open()?;
+        if self.authority.require()?.authority != binding.authority {
+            return Err(HubError::StaleTarget);
+        }
+        let previous = self
+            .agent_for_source(source)
+            .and_then(|agent| self.attach_state(&agent));
+        let registered = self
+            .registry
+            .register(
+                &binding.authority,
+                &source.product_key,
+                adapter.display_name(),
+                &source.candidate,
+                attached,
+            )
+            .await?;
+        if registered.availability == Availability::Conflict
+            && previous != Some(Availability::Conflict)
+        {
+            let _ = self.agent_changes.send(registered.public_id.clone());
+        }
+        Ok(registered)
+    }
+
+    /// Look up the owner-local Agent for one discovered profile.
+    pub fn agent_for_source(&self, source: &DiscoveredSource) -> Option<String> {
+        let binding = self.authority.current()?;
+        let candidate = &source.candidate;
+        if candidate.agent_key.is_empty() {
+            return None;
+        }
+        self.store
+            .agent_by_key(
+                binding.authority.as_str(),
+                &source.product_key,
+                &candidate.agent_key,
+            )
+            .ok()
+            .flatten()
+            .or_else(|| {
+                self.store
+                    .agent_by_key(
+                        binding.authority.as_str(),
+                        &source.product_key,
+                        &format!("legacy:{}", candidate.registration_key),
+                    )
+                    .ok()
+                    .flatten()
+            })
+            .map(|row| row.public_id)
+    }
+
+    pub async fn resolve_agent_conflict(&self, agent_id: &str) -> HubResult<()> {
+        self.ensure_open()?;
+        let binding = self.authority.require()?;
+        self.registry
+            .resolve_conflict(&binding.authority, agent_id)
+            .await
+    }
+
+    pub fn has_source_incarnation(&self, agent_id: &str, source: &DiscoveredSource) -> bool {
+        self.authority.current().is_some_and(|binding| {
+            self.registry
+                .has_incarnation(&binding.authority, agent_id, &source.candidate)
+        })
+    }
+
+    pub fn shared_agent_count(&self) -> HubResult<u64> {
+        let binding = self.authority.require()?;
+        Ok(self.store.shared_agent_count(binding.authority.as_str())?)
+    }
+
+    pub fn session_agent_id(&self, session: &PublicSessionId) -> Option<String> {
+        let binding = self.authority.current()?;
+        self.store
+            .session_by_public(binding.authority.as_str(), session.as_str())
+            .ok()
+            .flatten()
+            .filter(|row| row.active && !row.agent_id.is_empty())
+            .map(|row| row.agent_id)
+    }
+
+    pub(crate) fn agent_operations(
+        &self,
+        device: &DeviceId,
+        agent_id: &str,
+    ) -> HubResult<crate::CapabilitySet> {
+        self.ensure_open()?;
+        if agent_id.is_empty() {
+            return Err(HubError::InvalidRequest("agent_id is required".into()));
+        }
+        let binding = self.authority.require()?;
+        let grant = self.grants.authenticate(&binding, device)?;
+        if !grant.rights.allows(crate::types::Right::Read) {
+            return Err(HubError::RightDenied);
+        }
+        let row = self.registry.instance_row(&binding.authority, agent_id)?;
+        if !row.checked {
+            return Err(HubError::NotChecked);
+        }
+        if row.availability == Availability::Conflict {
+            return Err(HubError::AgentConflict);
+        }
+        let attached = self
+            .registry
+            .live(&binding.authority, agent_id)?
+            .ok_or(HubError::Offline)?;
+        Ok(attached.capabilities.clone())
+    }
+
+    /// Convenience attach for callers that already hold a candidate.
+    pub async fn attach_candidate(
+        &self,
+        product_key: &str,
+        candidate: &AgentCandidate,
+    ) -> HubResult<RegisteredInstance> {
+        self.attach(&DiscoveredSource {
+            product_key: product_key.to_string(),
+            can_start: false,
+            candidate: candidate.clone(),
+        })
+        .await
+    }
+
+    /// Enable or disable owner sharing for one instance.
+    pub fn set_checked(&self, instance: &str, checked: bool) -> HubResult<VisibilityGeneration> {
+        self.ensure_open()?;
+        let binding = self.authority.require()?;
+        self.registry
+            .set_checked(&binding.authority, instance, checked)
+    }
+
+    /// Grant or withdraw wider-store consent for this authority.
+    pub fn set_store_consent(&self, store_id: &str, granted: bool) -> HubResult<()> {
+        self.ensure_open()?;
+        let binding = self.authority.require()?;
+        self.registry
+            .set_store_consent(&binding.authority, store_id, granted)
+    }
+
+    pub(crate) fn project_agent(
+        &self,
+        authority: &crate::types::AuthorityId,
+        row: crate::store::InstanceRow,
+    ) -> HubResult<CatalogInstance> {
+        let mut capabilities = row
+            .capabilities
+            .iter()
+            .map(|kind| kind.wire_code().to_string())
+            .collect::<Vec<_>>();
+        let live = self.registry.live(authority, &row.public_id)?;
+        if let Some(attached) = live.as_ref() {
+            capabilities.extend(attached.features.names().into_iter().map(str::to_string));
+        }
+        let connected = live.is_some();
+        let sessions = self
+            .inventory
+            .visible_sessions(authority.as_str(), &row)?
+            .len() as u64;
+        Ok(CatalogInstance {
+            public_id: row.public_id,
+            product_key: row.product_key,
+            label: row.label,
+            availability: row.availability,
+            profile: row.profile,
+            conflict: row.availability == Availability::Conflict,
+            sessions,
+            clients: 0,
+            last_seen_unix_ms: row.last_seen_unix_ms,
+            current_instance_id: connected.then_some(row.incarnation),
+            store: row.store,
+            capabilities,
+            visibility_generation: row.visibility_generation,
+            connected,
+            checked: row.checked,
+        })
+    }
+
+    /// Catalog of checked Agents for an authorized device.
+    pub fn catalog(&self, device: &DeviceId) -> HubResult<Catalog> {
+        self.ensure_open()?;
+        let binding = self.authority.require()?;
+        let grant = self.grants.authenticate(&binding, device)?;
+        if !grant.rights.allows(crate::types::Right::Read) {
+            return Err(HubError::RightDenied);
+        }
+        let instances = self
+            .registry
+            .checked(&binding.authority)?
+            .into_iter()
+            .map(|row| self.project_agent(&binding.authority, row))
+            .collect::<HubResult<Vec<_>>>()?;
+        let mut eligible = instances
+            .iter()
+            .filter(|agent| agent.connected)
+            .map(|agent| agent.public_id.clone())
+            .collect::<Vec<_>>();
+        let selection = match eligible.len() {
+            0 => CatalogSelection::Unavailable,
+            1 => CatalogSelection::Single(eligible.remove(0)),
+            _ => CatalogSelection::Multiple,
+        };
+        Ok(Catalog {
+            instances,
+            selection,
+        })
+    }
+
+    /// Local owner projection of every registered instance.
+    ///
+    /// The Tauri tray is the local owner process, not a paired device. It needs
+    /// to render discovery and the shared checked set, including unchecked
+    /// instances, without holding a grant. **This projection is local-only**:
+    /// it must never be wired to a device request path. Device access always
+    /// goes through [`Hub::catalog`], which requires an active grant with read
+    /// rights.
+    pub fn owner_catalog(&self) -> HubResult<Vec<CatalogInstance>> {
+        self.ensure_open()?;
+        let binding = self.authority.require()?;
+        let mut rows = self.registry.rows(&binding.authority)?;
+        rows.sort_by(|left, right| {
+            left.label
+                .cmp(&right.label)
+                .then_with(|| left.public_id.cmp(&right.public_id))
+        });
+        rows.into_iter()
+            .map(|row| self.project_agent(&binding.authority, row))
+            .collect()
+    }
+
+    pub fn owner_agent_incarnation(
+        &self,
+        agent_id: &str,
+    ) -> HubResult<Option<OwnerAgentIncarnation>> {
+        self.ensure_open()?;
+        let binding = self.authority.require()?;
+        let row = self.registry.instance_row(&binding.authority, agent_id)?;
+        Ok(row
+            .current_endpoint
+            .zip(row.started_at_unix_ms)
+            .map(|(descriptor, started_at)| {
+                let endpoint = self
+                    .adapters
+                    .read()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .get(&row.product_key)
+                    .and_then(|adapter| adapter.endpoint_label())
+                    .unwrap_or_else(|| {
+                        if descriptor.starts_with("unix:") {
+                            "Unix socket"
+                        } else if descriptor.starts_with("tcp:") {
+                            "TCP endpoint"
+                        } else {
+                            "Local connector"
+                        }
+                    });
+                OwnerAgentIncarnation {
+                    current_instance_id: row.incarnation,
+                    endpoint: endpoint.into(),
+                    started_at_unix_ms: started_at,
+                }
+            }))
+    }
+
+    pub fn forget_agent(&self, agent_id: &str) -> HubResult<()> {
+        self.ensure_open()?;
+        let binding = self.authority.require()?;
+        self.registry.forget(&binding.authority, agent_id)
+    }
+
+    /// Local owner view of one checked instance's visible sessions.
+    ///
+    /// Local-only, exactly like [`Hub::owner_catalog`].
+    pub fn owner_sessions(&self, instance: &str) -> HubResult<SessionList> {
+        self.ensure_open()?;
+        let binding = self.authority.require()?;
+        self.session_list_for(&binding, instance)
+    }
+
+    /// Resolve a native session within one checked owner's source instance.
+    ///
+    /// Local fixture producers use this after seeding a session through DSH.
+    /// The public alias remains tied to the selected runtime incarnation.
+    pub fn owner_session_for_native(
+        &self,
+        instance: &str,
+        native_id: &str,
+    ) -> HubResult<PublicSessionId> {
+        self.ensure_open()?;
+        let binding = self.authority.require()?;
+        let row = self.registry.instance_row(&binding.authority, instance)?;
+        let session = self
+            .store()
+            .session_by_native(binding.authority.as_str(), &row.registration, native_id)?
+            .filter(|session| {
+                row.checked && session.active && session.incarnation == row.incarnation
+            })
+            .ok_or(HubError::SessionNotFound)?;
+        Ok(PublicSessionId::from_hex(session.public_id)?)
+    }
+
+    /// Display-safe service status for the tray. No secrets or paths.
+    pub fn service_status(&self) -> ServiceStatus {
+        let binding = self.authority.current();
+        ServiceStatus {
+            mode: binding.as_ref().map(|binding| binding.mode),
+            authority: binding
+                .as_ref()
+                .map(|binding| binding.authority.as_str().to_string()),
+            enrolled: binding.is_some(),
+            protocol_version: self.config.protocol_version,
+        }
+    }
+
+    /// Current availability of one instance for the local tray.
+    pub fn attach_state(&self, instance: &str) -> Option<Availability> {
+        let binding = self.authority.current()?;
+        self.registry
+            .instance_row(&binding.authority, instance)
+            .ok()
+            .map(|row| row.availability)
+    }
+
+    /// Scoped session list for one checked instance.
+    pub fn sessions(&self, device: &DeviceId, instance: &str) -> HubResult<SessionList> {
+        self.ensure_open()?;
+        let binding = self.authority.require()?;
+        let grant = self.grants.authenticate(&binding, device)?;
+        if !grant.rights.allows(crate::types::Right::Read) {
+            return Err(HubError::RightDenied);
+        }
+        self.session_list_for(&binding, instance)
+    }
+
+    /// Shared authorization path for attachment opens.
+    ///
+    /// Both the durable cache lookup and the native materialization path must
+    /// prove the same facts: a live attach grant, an active non-stale session,
+    /// a checked instance, inventory visibility (including shared-store
+    /// consent) and a live adapter registration. Keeping this in one place
+    /// prevents a cache hit from bypassing a check that the full path enforces.
+    /// Read-only grants must never reach native attachment bytes.
+    pub(crate) async fn attachment_target(
+        &self,
+        device: &DeviceId,
+        session_id: &str,
+    ) -> HubResult<(
+        crate::authority::AuthorityBinding,
+        crate::grants::Grant,
+        crate::store::InstanceRow,
+        crate::store::SessionRow,
+        std::sync::Arc<crate::adapter::AttachedInstance>,
+    )> {
+        self.ensure_open()?;
+        let binding = self.authority.require()?;
+        let grant = self.grants.authenticate(&binding, device)?;
+        // Attachment open, pull and close are all `Right::Attach` operations.
+        // A read grant only exposes session metadata and history; it must not
+        // open a native attachment handle or materialize its bytes.
+        if !grant.rights.allows(crate::types::Right::Attach) {
+            return Err(HubError::RightDenied);
+        }
+        let session = self
+            .store
+            .session_by_public(binding.authority.as_str(), session_id)?
+            .ok_or(HubError::SessionNotFound)?;
+        if !session.active || session.stale {
+            return Err(HubError::StaleTarget);
+        }
+        let instance = self.instance_for_session(&binding.authority, &session)?;
+        if !instance.checked {
+            return Err(HubError::NotChecked);
+        }
+        if !self
+            .inventory
+            .is_visible(binding.authority.as_str(), &instance, &session)?
+        {
+            return Err(HubError::ScopeDenied);
+        }
+        let attached = self
+            .registry
+            .live(&binding.authority, &instance.public_id)?
+            .ok_or(HubError::InstanceUnavailable)?;
+        Ok((binding, grant, instance, session, attached))
+    }
+
+    /// Public instance that owns one visible session.
+    pub fn session_instance(&self, device: &str, session_id: &str) -> HubResult<String> {
+        let device = DeviceId::parse(device)?;
+        let binding = self.authority.require()?;
+        let grant = self.grants.authenticate(&binding, &device)?;
+        if !grant.rights.allows(crate::types::Right::Read) {
+            return Err(HubError::RightDenied);
+        }
+        let session = self
+            .store
+            .session_by_public(binding.authority.as_str(), session_id)?
+            .ok_or(HubError::SessionNotFound)?;
+        let instance = self.instance_for_session(&binding.authority, &session)?;
+        Ok(instance.public_id)
+    }
+
+    pub async fn attachment_open(
+        &self,
+        device: &DeviceId,
+        session_id: &str,
+        reference: &crate::NativeAttachmentRef,
+    ) -> HubResult<AttachmentOpen> {
+        let (binding, grant, instance, session, attached) =
+            self.attachment_target(device, session_id).await?;
+        if !attached
+            .connection
+            .supports(&crate::types::OperationKind::AttachmentOpen)
+        {
+            return Err(HubError::Unsupported);
+        }
+        let opened = attached
+            .connection
+            .open_attachment(&NativeSessionId(session.native_id.clone()), reference)
+            .await
+            .map_err(|error| match error {
+                crate::adapter::AdapterError::Unsupported => HubError::Unsupported,
+                error => HubError::AttachmentRejected(error.to_string()),
+            })?;
+        let handle = random_hex(16);
+        self.store.insert_attachment(
+            binding.authority.as_str(),
+            &handle,
+            &grant.grant_id,
+            &instance.registration,
+            &instance.incarnation,
+            &session.public_id,
+            &opened.native_handle,
+            instance.visibility_generation,
+        )?;
+        Ok(AttachmentOpen {
+            handle,
+            media_type: opened.media_type,
+            name: opened.name,
+            size: opened.size,
+        })
+    }
+
+    pub async fn attachment_pull(
+        &self,
+        device: &DeviceId,
+        handle: &str,
+        offset: u64,
+        max_bytes: u32,
+    ) -> HubResult<AttachmentChunk> {
+        self.ensure_open()?;
+        let binding = self.authority.require()?;
+        let grant = self.grants.authenticate(&binding, device)?;
+        if !grant.rights.allows(crate::types::Right::Attach) {
+            return Err(HubError::RightDenied);
+        }
+        let row = self
+            .store
+            .attachment(binding.authority.as_str(), handle)?
+            .ok_or(HubError::AttachmentNotFound)?;
+        if row.grant_id != grant.grant_id || !row.open {
+            return Err(HubError::ScopeDenied);
+        }
+        let (_, _, instance, _, attached) =
+            self.attachment_target(device, &row.public_session).await?;
+        if instance.incarnation != row.incarnation
+            || instance.visibility_generation != row.generation
+        {
+            return Err(HubError::StaleTarget);
+        }
+        let chunk = attached
+            .connection
+            .pull_attachment(&row.native_handle, offset, max_bytes)
+            .await
+            .map_err(|error| match error {
+                crate::adapter::AdapterError::Unsupported => HubError::Unsupported,
+                error => HubError::AttachmentRejected(error.to_string()),
+            })?;
+        Ok(AttachmentChunk {
+            data: chunk.data,
+            offset: chunk.offset,
+            total_size: chunk.total_size,
+            final_chunk: chunk.final_chunk,
+            sha256: chunk.sha256,
+        })
+    }
+
+    /// Close one leaked native attachment handle without a device grant.
+    ///
+    /// This is the maintenance seam for rows that a crash or cancelled task
+    /// left open past the attachment TTL. It still requires the same adapter
+    /// incarnation that opened the handle before calling the native close, and
+    /// always clears the local `open` flag.
+    pub(crate) async fn reap_attachment(
+        &self,
+        authority: &crate::types::AuthorityId,
+        handle: &str,
+    ) -> HubResult<()> {
+        self.ensure_open()?;
+        let Some(row) = self.store.attachment(authority.as_str(), handle)? else {
+            return Ok(());
+        };
+        if !row.open {
+            return Ok(());
+        }
+        if let Ok(Some(instance)) = self
+            .store
+            .instance_by_registration(authority.as_str(), &row.registration)
+        {
+            if instance.incarnation == row.incarnation {
+                if let Ok(Some(attached)) = self.registry.live(authority, &instance.public_id) {
+                    let _ = attached
+                        .connection
+                        .close_attachment(&row.native_handle, true)
+                        .await;
+                }
+            }
+        }
+        self.store.close_attachment(authority.as_str(), handle)?;
+        Ok(())
+    }
+
+    pub async fn attachment_close(
+        &self,
+        device: &DeviceId,
+        handle: &str,
+        cancel: bool,
+    ) -> HubResult<()> {
+        self.ensure_open()?;
+        let binding = self.authority.require()?;
+        let grant = self.grants.authenticate(&binding, device)?;
+        if !grant.rights.allows(crate::types::Right::Attach) {
+            return Err(HubError::RightDenied);
+        }
+        let row = self
+            .store
+            .attachment(binding.authority.as_str(), handle)?
+            .ok_or(HubError::AttachmentNotFound)?;
+        if row.grant_id != grant.grant_id {
+            return Err(HubError::ScopeDenied);
+        }
+        if row.open {
+            if let Ok(Some(instance)) = self
+                .store
+                .instance_by_registration(binding.authority.as_str(), &row.registration)
+            {
+                if instance.incarnation == row.incarnation {
+                    if let Ok(Some(attached)) =
+                        self.registry.live(&binding.authority, &instance.public_id)
+                    {
+                        let _ = attached
+                            .connection
+                            .close_attachment(&row.native_handle, cancel)
+                            .await;
+                    }
+                }
+            }
+            self.store
+                .close_attachment(binding.authority.as_str(), handle)?;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn instance_for_session(
+        &self,
+        authority: &crate::types::AuthorityId,
+        session: &crate::store::SessionRow,
+    ) -> HubResult<crate::store::InstanceRow> {
+        self.store
+            .instances(authority.as_str())?
+            .into_iter()
+            .find(|row| row.registration == session.registration)
+            .ok_or(HubError::InstanceUnavailable)
+    }
+
+    pub(crate) fn session_list_for(
+        &self,
+        binding: &AuthorityBinding,
+        instance: &str,
+    ) -> HubResult<SessionList> {
+        let row = self.registry.instance_row(&binding.authority, instance)?;
+        if !row.checked {
+            return Err(HubError::NotChecked);
+        }
+        let online = row.availability == Availability::Online;
+        let visible = self
+            .inventory
+            .visible_sessions(binding.authority.as_str(), &row)?;
+        let needing_confirmation = if online {
+            self.store
+                .sessions_needing_confirmation(binding.authority.as_str())?
+        } else {
+            std::collections::BTreeSet::new()
+        };
+        let mut sessions = Vec::with_capacity(visible.len());
+        for session in visible {
+            sessions.push(VisibleSession {
+                session_id: PublicSessionId::from_hex(session.public_id.clone())?,
+                title: session.title,
+                cwd: session.cwd,
+                parent_session_id: session.parent_session_id,
+                updated_at_unix_ms: session.updated_at_unix_ms,
+                stale: session.stale,
+                verified_target: session.verified_target,
+                running: online && session.running,
+                queued_prompts: if online { session.queued_prompts } else { 0 },
+                needs_confirmation: needing_confirmation.contains(&session.public_id),
+            });
+        }
+        Ok(SessionList {
+            instance: row.public_id,
+            availability: row.availability,
+            visibility_generation: row.visibility_generation,
+            sessions,
+        })
+    }
+
+    /// Fetch and reconcile the inventory of one checked instance.
+    ///
+    /// A complete final page replaces membership, including empty. A partial
+    /// page or timeout keeps the previous membership marked stale. A page
+    /// captured before an uncheck or recheck is ignored.
+    pub async fn refresh_inventory(&self, instance: &str) -> HubResult<InventoryRefresh> {
+        self.ensure_open()?;
+        let binding = self.authority.require()?;
+        let row = self.registry.instance_row(&binding.authority, instance)?;
+        if !row.checked {
+            return Err(HubError::NotChecked);
+        }
+        let attached = self
+            .registry
+            .live(&binding.authority, instance)?
+            .ok_or(HubError::Offline)?;
+        if !attached.connection.supports(&OperationKind::ListSessions) {
+            return Err(HubError::Unsupported);
+        }
+        let _refresh = self.isolation.try_begin_refresh(instance)?;
+        let generation = row.visibility_generation;
+        let mut summaries = Vec::new();
+        let mut complete = false;
+        let mut pages = 0usize;
+        let mut cursor: Option<String> = None;
+        loop {
+            if pages >= self.isolation.config().max_inventory_pages {
+                break;
+            }
+            let call = attached.connection.list_sessions(cursor.clone());
+            match tokio::time::timeout(self.isolation.inventory_deadline(), call).await {
+                Err(_) => break,
+                Ok(Err(AdapterError::Unsupported)) => return Err(HubError::Unsupported),
+                Ok(Err(_)) => break,
+                Ok(Ok(page)) => {
+                    pages += 1;
+                    summaries.extend(page.sessions);
+                    let finished = page.completeness == crate::types::Completeness::Complete;
+                    cursor = page.next_cursor;
+                    if finished || cursor.is_none() {
+                        complete = finished;
+                        break;
+                    }
+                }
+            }
+        }
+        let page = SessionPage {
+            sessions: summaries,
+            next_cursor: cursor,
+            completeness: if complete {
+                crate::types::Completeness::Complete
+            } else {
+                crate::types::Completeness::Partial
+            },
+        };
+        let apply =
+            self.inventory
+                .apply_page(binding.authority.as_str(), &row, generation, &page)?;
+        let observed = if apply.replaced {
+            Availability::Online
+        } else {
+            Availability::Stale
+        };
+        self.store
+            .set_inventory_state(binding.authority.as_str(), &row, observed)?;
+        Ok(InventoryRefresh {
+            instance: instance.to_string(),
+            replaced_membership: apply.replaced,
+            complete: complete && apply.replaced,
+            pages,
+            reason: apply.reason.to_string(),
+        })
+    }
+
+    /// Mark one instance unreachable. Membership stays visible but stale.
+    pub fn mark_offline(&self, instance: &str) -> HubResult<()> {
+        self.ensure_open()?;
+        let binding = self.authority.require()?;
+        self.registry.mark_offline(&binding.authority, instance)
+    }
+
+    /// Admit or resume an eligible Cloud device without pairing.
+    pub fn admit_cloud_device(
+        &self,
+        device: &DeviceId,
+        key: PublicKeyRef,
+        rights: Rights,
+    ) -> HubResult<Grant> {
+        self.ensure_open()?;
+        let binding = self.authority.require()?;
+        self.grants.admit_cloud(&binding, device, key, rights)
+    }
+
+    /// Admit a Cloud device proved by an Access-authorized pairing claim.
+    pub fn admit_cloud_paired(
+        &self,
+        device: &DeviceId,
+        public_key: &[u8; whalerein_crypto::HYBRID_PUBLIC_KEY_LEN],
+    ) -> HubResult<Grant> {
+        self.ensure_open()?;
+        let binding = self.authority.require()?;
+        let grant = self.grants.admit_cloud(
+            &binding,
+            device,
+            PublicKeyRef::from_public_key(public_key),
+            Rights::FULL,
+        )?;
+        self.store.upsert_transport_peer(
+            binding.authority.as_str(),
+            device.as_str(),
+            public_key,
+            &grant.grant_id,
+            now_unix_ms(),
+        )?;
+        Ok(grant)
+    }
+
+    /// Admit a device proved by a pairing claim. Access has already consumed
+    /// the invitation; this Host owns the resulting grant.
+    pub fn admit_paired_device(
+        &self,
+        device: &DeviceId,
+        public_key: &[u8; whalerein_crypto::HYBRID_PUBLIC_KEY_LEN],
+    ) -> HubResult<Grant> {
+        self.ensure_open()?;
+        let binding = self.authority.require()?;
+        let grant = self.grants.admit_paired(
+            &binding,
+            device,
+            PublicKeyRef::from_public_key(public_key),
+            Rights::FULL,
+        )?;
+        self.store.upsert_transport_peer(
+            binding.authority.as_str(),
+            device.as_str(),
+            public_key,
+            &grant.grant_id,
+            now_unix_ms(),
+        )?;
+        Ok(grant)
+    }
+
+    /// Read native pending approvals and assign stable public aliases even
+    /// when no device is watching the session.
+    pub async fn approvals(
+        &self,
+        device: &DeviceId,
+        session: Option<&PublicSessionId>,
+    ) -> HubResult<Vec<RoutedApproval>> {
+        self.ensure_open()?;
+        let binding = self.authority.require()?;
+        let grant = self.grants.authenticate(&binding, device)?;
+        if !grant.rights.allows(crate::types::Right::Approve)
+            && !grant.rights.allows(crate::types::Right::Read)
+        {
+            return Err(HubError::RightDenied);
+        }
+        let authority = binding.authority.as_str();
+        let scoped = session
+            .map(|id| {
+                self.store
+                    .session_by_public(authority, id.as_str())?
+                    .ok_or(HubError::SessionNotFound)
+            })
+            .transpose()?;
+        let instances = if let Some(scoped) = &scoped {
+            let instance = self.instance_for_session(&binding.authority, scoped)?;
+            if scoped.stale
+                || scoped.incarnation != instance.incarnation
+                || !self.inventory.is_visible(authority, &instance, scoped)?
+            {
+                return Err(HubError::ScopeDenied);
+            }
+            vec![instance]
+        } else {
+            self.store.instances(authority)?
+        };
+        let native = scoped
+            .as_ref()
+            .map(|row| NativeSessionId(row.native_id.clone()));
+        let deadline = tokio::time::Instant::now() + self.isolation.deadline(0);
+        let mut approvals = BTreeMap::new();
+        for instance in instances {
+            if !instance.checked || !instance.capabilities.contains(&OperationKind::Approve) {
+                continue;
+            }
+            let connection = match self.registry.fence(
+                &binding.authority,
+                &instance.public_id,
+                &instance.incarnation,
+                instance.visibility_generation,
+            ) {
+                Ok(attached) => attached.connection.clone(),
+                Err(HubError::Offline | HubError::AgentConflict) if scoped.is_none() => continue,
+                Err(error) => return Err(error),
+            };
+            let _permit = self.isolation.try_begin_operation(&instance.public_id)?;
+            let pending = tokio::time::timeout_at(deadline, connection.approvals(native.as_ref()))
+                .await
+                .map_err(|_| HubError::Offline)?
+                .map_err(|error| {
+                    HubError::Adapter(format!("approval list failed ({})", error_kind(&error)))
+                })?;
+            if self.authority.require()? != binding
+                || self.grants.authenticate(&binding, device)?.grant_id != grant.grant_id
+                || !self.registry.is_publishable(
+                    authority,
+                    &instance.public_id,
+                    &instance.incarnation,
+                    instance.visibility_generation,
+                )
+            {
+                return Err(HubError::StaleTarget);
+            }
+            for request in pending {
+                if native.as_ref().is_some_and(|id| id != &request.session)
+                    || request.expires_at_unix_ms <= now_unix_ms()
+                {
+                    continue;
+                }
+                let Some(row) = self.store.session_by_native(
+                    authority,
+                    &instance.registration,
+                    &request.session.0,
+                )?
+                else {
+                    continue;
+                };
+                if row.stale
+                    || row.incarnation != instance.incarnation
+                    || !self.inventory.is_visible(authority, &instance, &row)?
+                {
+                    continue;
+                }
+                let alias = self.store.alias_approval(
+                    authority,
+                    &instance.registration,
+                    &instance.incarnation,
+                    &row.public_id,
+                    &request,
+                )?;
+                if alias.decision.is_none() {
+                    let approval = routed_approval(alias, instance.public_id.clone())?;
+                    approvals.insert(approval.approval_id.clone(), approval);
+                }
+            }
+        }
+        let mut rows: Vec<_> = approvals.into_values().collect();
+        rows.sort_by_key(|approval| approval.expires_at_unix_ms);
+        Ok(rows)
+    }
+
+    /// One pending approval by public id.
+    pub fn approval(
+        &self,
+        device: &DeviceId,
+        approval_id: &PublicApprovalId,
+    ) -> HubResult<RoutedApproval> {
+        self.ensure_open()?;
+        let binding = self.authority.require()?;
+        let grant = self.grants.authenticate(&binding, device)?;
+        if !grant.rights.allows(crate::types::Right::Approve)
+            && !grant.rights.allows(crate::types::Right::Read)
+        {
+            return Err(HubError::RightDenied);
+        }
+        let row = self
+            .store
+            .approval_by_public(binding.authority.as_str(), approval_id.as_str())?
+            .filter(|row| row.active && !row.retired)
+            .ok_or(HubError::ApprovalNotFound)?;
+        let instance = self
+            .store
+            .instances(binding.authority.as_str())?
+            .into_iter()
+            .find(|instance| instance.registration == row.registration)
+            .map(|instance| instance.public_id)
+            .unwrap_or_default();
+        routed_approval(row, instance)
+    }
+
+    /// Durable journal row for one command issued by this device grant.
+    pub fn command_result(
+        &self,
+        device: &DeviceId,
+        command_id: &str,
+    ) -> HubResult<Option<crate::store::JournalRow>> {
+        self.ensure_open()?;
+        let binding = self.authority.require()?;
+        let grant = self.grants.authenticate(&binding, device)?;
+        if !grant.rights.allows(crate::types::Right::Read) {
+            return Err(HubError::RightDenied);
+        }
+        Ok(self
+            .store
+            .journal_entry(binding.authority.as_str(), &grant.grant_id, command_id)?)
+    }
+
+    /// Pending question facts for one device, optionally scoped to a session.
+    pub fn questions(
+        &self,
+        device: &DeviceId,
+        session: Option<&PublicSessionId>,
+    ) -> HubResult<Vec<RoutedQuestion>> {
+        self.ensure_open()?;
+        let binding = self.authority.require()?;
+        let grant = self.grants.authenticate(&binding, device)?;
+        if !grant.rights.allows(crate::types::Right::Approve)
+            && !grant.rights.allows(crate::types::Right::Read)
+        {
+            return Err(HubError::RightDenied);
+        }
+        let instances = self.store.instances(binding.authority.as_str())?;
+        let rows = self.store.questions_for_session(
+            binding.authority.as_str(),
+            session.map(PublicSessionId::as_str),
+        )?;
+        rows.into_iter()
+            .map(|row| {
+                let instance = instances
+                    .iter()
+                    .find(|instance| instance.registration == row.registration)
+                    .map(|instance| instance.public_id.clone())
+                    .unwrap_or_default();
+                routed_question(row, instance)
+            })
+            .collect()
+    }
+
+    /// One pending question by public id.
+    pub fn question(
+        &self,
+        device: &DeviceId,
+        question_id: &PublicQuestionId,
+    ) -> HubResult<RoutedQuestion> {
+        self.ensure_open()?;
+        let binding = self.authority.require()?;
+        let grant = self.grants.authenticate(&binding, device)?;
+        if !grant.rights.allows(crate::types::Right::Approve)
+            && !grant.rights.allows(crate::types::Right::Read)
+        {
+            return Err(HubError::RightDenied);
+        }
+        let row = self
+            .store
+            .question_by_public(binding.authority.as_str(), question_id.as_str())?
+            .filter(|row| row.active && !row.retired)
+            .ok_or(HubError::QuestionNotFound)?;
+        let instance = self
+            .store
+            .instances(binding.authority.as_str())?
+            .into_iter()
+            .find(|instance| instance.registration == row.registration)
+            .map(|instance| instance.public_id)
+            .unwrap_or_default();
+        routed_question(row, instance)
+    }
+
+    /// Create a Standalone invitation for one explicit pairing.
+    pub fn create_pairing_invitation(
+        &self,
+        rights: Rights,
+        ttl: Duration,
+    ) -> HubResult<PairingInvitation> {
+        self.ensure_open()?;
+        let binding = self.authority.require()?;
+        self.grants.create_invitation(&binding, rights, ttl)
+    }
+
+    /// Cancel an unredeemed Standalone invitation so it can no longer be redeemed.
+    pub fn cancel_pairing_invitation(&self, invitation_id: &str) -> HubResult<bool> {
+        self.ensure_open()?;
+        let binding = self.authority.require()?;
+        self.grants.cancel_invitation(&binding, invitation_id)
+    }
+
+    /// Redeem a Standalone invitation.
+    pub fn redeem_pairing_invitation(
+        &self,
+        invitation_id: &str,
+        secret: &str,
+        device: &DeviceId,
+        key: PublicKeyRef,
+    ) -> HubResult<Grant> {
+        self.ensure_open()?;
+        let binding = self.authority.require()?;
+        self.grants
+            .redeem_invitation(&binding, invitation_id, secret, device, key)
+    }
+
+    /// Resume a stored grant after proving the device key.
+    pub fn resume_grant(&self, device: &DeviceId, key: PublicKeyRef) -> HubResult<Grant> {
+        self.ensure_open()?;
+        let binding = self.authority.require()?;
+        self.grants.resume(&binding, device, key)
+    }
+
+    /// Register the exact hybrid public key for an active device grant. The
+    /// key must hash to the grant's stored reference; a mismatch fails closed.
+    pub fn register_transport_peer(
+        &self,
+        device: &DeviceId,
+        public_key: &[u8; whalerein_crypto::HYBRID_PUBLIC_KEY_LEN],
+        grant_id: &str,
+    ) -> HubResult<()> {
+        self.ensure_open()?;
+        let binding = self.authority.require()?;
+        let grant = self
+            .grants
+            .find(&binding, device)?
+            .ok_or(HubError::Unauthorized)?;
+        if grant.grant_id != grant_id {
+            return Err(HubError::Unauthorized);
+        }
+        if PublicKeyRef::from_public_key(public_key) != grant.public_key {
+            return Err(HubError::RecoveryRequired);
+        }
+        self.store.upsert_transport_peer(
+            binding.authority.as_str(),
+            device.as_str(),
+            public_key,
+            grant_id,
+            now_unix_ms(),
+        )?;
+        Ok(())
+    }
+
+    /// Resolve the hybrid key and grant bound to one device, if both are live.
+    pub fn transport_peer(
+        &self,
+        device: &DeviceId,
+    ) -> HubResult<Option<([u8; whalerein_crypto::HYBRID_PUBLIC_KEY_LEN], String)>> {
+        self.ensure_open()?;
+        let binding = self.authority.require()?;
+        let Some((bytes, grant_id)) = self
+            .store
+            .transport_peer(binding.authority.as_str(), device.as_str())?
+        else {
+            return Ok(None);
+        };
+        let Some(grant) = self.grants.find(&binding, device)? else {
+            return Ok(None);
+        };
+        if grant.revoked || grant.grant_id != grant_id {
+            return Ok(None);
+        }
+        let key: [u8; whalerein_crypto::HYBRID_PUBLIC_KEY_LEN] =
+            bytes.try_into().map_err(|_| {
+                HubError::InvalidRequest("stored transport key has the wrong length".into())
+            })?;
+        Ok(Some((key, grant_id)))
+    }
+
+    /// Revoke one device grant.
+    pub fn revoke_grant(&self, grant_id: &str, reason: &str) -> HubResult<bool> {
+        self.ensure_open()?;
+        let binding = self.authority.require()?;
+        let revoked = self.grants.revoke(&binding, grant_id, reason)?;
+        if revoked {
+            self.notify_grant_revocation();
+            self.open_answers.cancel_where(|key| key.grant == grant_id);
+            if let Some(grant) = self
+                .store
+                .grant_by_id(binding.authority.as_str(), grant_id)?
+            {
+                self.store
+                    .delete_transport_peer(binding.authority.as_str(), &grant.device_id)?;
+            }
+        }
+        Ok(revoked)
+    }
+
+    /// Recover the original outcome of one operation, scoped to its device.
+    pub fn recover(
+        &self,
+        device: &DeviceId,
+        operation_id: &str,
+    ) -> HubResult<Option<OperationReceipt>> {
+        self.ensure_open()?;
+        let binding = self.authority.require()?;
+        if operation_id.is_empty() {
+            return Err(HubError::InvalidRequest("operation id is empty".into()));
+        }
+        let row = self.store.recover_journal(
+            binding.authority.as_str(),
+            device.as_str(),
+            operation_id,
+        )?;
+        Ok(row.as_ref().map(receipt_from_journal))
+    }
+}
