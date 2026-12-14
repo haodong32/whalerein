@@ -57,8 +57,21 @@ storage:
   backend: "access-http"
   enabled: false
 log:
-  level: error
+  level: debug
 """)
+
+    def close(self):
+        try:
+            self.access.output.flush()
+            self.access.output.seek(0)
+            reports = Path("/reports")
+            if reports.is_dir():
+                (reports / f"access-{self.schema}.log").write_text(
+                    self.access.output.read(), encoding="utf-8"
+                )
+        except (AttributeError, OSError, ValueError):
+            pass
+        super().close()
 
     def query(self, statement, parameters=()):
         """Run one read statement against the node-local SQLite file."""

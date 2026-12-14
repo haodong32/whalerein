@@ -482,6 +482,9 @@ func (c *Conn) seenInbound(messageID uint64) bool {
 // data write can never keep the registry entry or the per-IP slot alive.
 func (c *Conn) closeWith(code int, reason string) {
 	c.close.Do(func() {
+		c.server.logger.Debug("ws connection closing",
+			"kind", c.principal.Kind, "device", pseudonym(c.principal.DeviceID),
+			"host", pseudonym(c.principal.HostID), "code", code, "reason", reason)
 		close(c.closed)
 		c.cancel()
 		// A data write may still hold writeMu behind a dead peer. The write

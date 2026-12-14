@@ -369,8 +369,19 @@ class Device:
             tail = error.stderr or error.stdout or b""
             if isinstance(tail, str):
                 tail = tail.encode()
+            text = tail[-4000:].decode("utf-8", "replace")
+            try:
+                reports = __import__("pathlib").Path("/reports")
+                if reports.is_dir():
+                    import uuid as _uuid
+                    (reports / ("cli-failure-" + _uuid.uuid4().hex + ".txt")).write_text(
+                        "argv: " + " ".join(self.args(*commands)) + "\n\n" + text,
+                        encoding="utf-8",
+                    )
+            except OSError:
+                pass
             raise TimeoutError(
-                "CLI operation timed out: " + tail[-800:].decode("utf-8", "replace")
+                "CLI operation timed out: " + text[-800:]
             ) from None
         values = [
             json.loads(line) for line in result.stdout.splitlines() if line.strip()
