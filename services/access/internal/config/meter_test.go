@@ -30,6 +30,9 @@ external:
   service_identity: "https://access.fixture.test"
   issuer: "fixture://issuer/a"
   region: "fixture-a"
+  require_device_session: true
+  session_environment: local
+  session_authority_revision: revision-1
   ws_url: "wss://access.fixture.test:443"
   verification_keys:
     - id: k

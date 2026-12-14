@@ -622,6 +622,12 @@ func (c Config) validateExternal() []string {
 			problems = append(problems, name+" is required")
 		}
 	}
+	if !c.External.RequireDeviceSession {
+		// External mode always verifies the signed App-session permit; without
+		// the device-session precondition there is nothing to compare against,
+		// so every permit would be rejected. Fail at validation instead.
+		problems = append(problems, "external.require_device_session must be true in external mode")
+	}
 	require("external.service_identity", c.External.ServiceIdentity)
 	require("external.issuer", c.External.Issuer)
 	require("external.region", c.External.Region)

@@ -12,10 +12,13 @@ func validExternalConfig(t *testing.T) Config {
 	cfg := validConfig(t)
 	cfg.Mode = "external"
 	cfg.External = ExternalConfig{
-		ServiceIdentity: "https://access.fixture.test",
-		Issuer:          "fixture://issuer/a",
-		Region:          "fixture-a",
-		WSURL:           "wss://access.fixture.test/v1/ws",
+		ServiceIdentity:          "https://access.fixture.test",
+		Issuer:                   "fixture://issuer/a",
+		Region:                   "fixture-a",
+		WSURL:                    "wss://access.fixture.test/v1/ws",
+		RequireDeviceSession:     true,
+		SessionEnvironment:       "local",
+		SessionAuthorityRevision: "revision-1",
 		VerificationKeys: []ExternalVerificationKey{{
 			ID:        "issuer-1",
 			PublicKey: base64.RawURLEncoding.EncodeToString(make([]byte, 32)),
@@ -48,6 +51,9 @@ external:
   service_identity: "https://access.fixture.test"
   issuer: "fixture://issuer/a"
   region: "fixture-a"
+  require_device_session: true
+  session_environment: local
+  session_authority_revision: revision-1
   ws_url: "wss://access.fixture.test:443"
   verification_keys:
     - id: k

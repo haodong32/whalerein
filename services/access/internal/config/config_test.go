@@ -350,11 +350,14 @@ func TestFullyConfiguredExternalModeIsAccepted(t *testing.T) {
 	c := validConfig(t)
 	c.Mode = "external"
 	c.External = ExternalConfig{
-		ServiceIdentity: "https://access.fixture.test",
-		Issuer:          "fixture://issuer/a",
-		Region:          "fixture-a",
-		WSURL:           "wss://access.fixture.test/v1/ws",
-		ClockSkew:       Duration(30 * time.Second),
+		ServiceIdentity:          "https://access.fixture.test",
+		Issuer:                   "fixture://issuer/a",
+		Region:                   "fixture-a",
+		WSURL:                    "wss://access.fixture.test/v1/ws",
+		RequireDeviceSession:     true,
+		SessionEnvironment:       "local",
+		SessionAuthorityRevision: "revision-1",
+		ClockSkew:                Duration(30 * time.Second),
 		VerificationKeys: []ExternalVerificationKey{{
 			ID:        "issuer-1",
 			PublicKey: base64.RawURLEncoding.EncodeToString(make([]byte, 32)),
@@ -425,14 +428,26 @@ func TestProtocolVersionOutsideTheSupportedRangeFailsConfiguration(t *testing.T)
 	}
 }
 
+func TestExternalModeRequiresDeviceSessions(t *testing.T) {
+	c := validExternalConfig(t)
+	c.External.RequireDeviceSession = false
+	err := c.Validate()
+	if err == nil || !strings.Contains(err.Error(), "external.require_device_session must be true") {
+		t.Fatalf("external mode accepted disabled device sessions: %v", err)
+	}
+}
+
 func TestExternalKeyWindowUsesTimestamps(t *testing.T) {
 	base := validConfig(t)
 	base.Mode = "external"
 	base.External = ExternalConfig{
-		ServiceIdentity: "https://access.fixture.test",
-		Issuer:          "fixture://issuer/a",
-		Region:          "fixture-a",
-		WSURL:           "wss://access.fixture.test/v1/ws",
+		ServiceIdentity:          "https://access.fixture.test",
+		Issuer:                   "fixture://issuer/a",
+		Region:                   "fixture-a",
+		WSURL:                    "wss://access.fixture.test/v1/ws",
+		RequireDeviceSession:     true,
+		SessionEnvironment:       "local",
+		SessionAuthorityRevision: "revision-1",
 		VerificationKeys: []ExternalVerificationKey{{
 			ID:        "issuer-1",
 			PublicKey: base64.RawURLEncoding.EncodeToString(make([]byte, 32)),
@@ -451,6 +466,9 @@ external:
   service_identity: "https://access.fixture.test"
   issuer: "fixture://issuer/a"
   region: "fixture-a"
+  require_device_session: true
+  session_environment: local
+  session_authority_revision: revision-1
   ws_url: "wss://access.fixture.test:443"
   verification_keys:
     - id: k
@@ -483,6 +501,9 @@ external:
   service_identity: "https://access.fixture.test"
   issuer: "fixture://issuer/a"
   region: "fixture-a"
+  require_device_session: true
+  session_environment: local
+  session_authority_revision: revision-1
   ws_url: "wss://access.fixture.test:443"
   verification_keys:
     - id: k
@@ -507,6 +528,9 @@ external:
   service_identity: "https://access.fixture.test"
   issuer: "fixture://issuer/a"
   region: "fixture-a"
+  require_device_session: true
+  session_environment: local
+  session_authority_revision: revision-1
   ws_url: "wss://access.fixture.test:443"
   verification_keys:
     - id: k

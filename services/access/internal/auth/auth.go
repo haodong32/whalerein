@@ -311,12 +311,22 @@ func (s *Service) AuthenticateDeviceToken(ctx context.Context, token string) (Id
 			return Identity{}, ErrUnauthorized
 		}
 		// The verified claims are cached once per permit; repeated requests with
-		// the same permit are a read, not a write.
-		if current, err := s.sessions.DeviceSessionByCredential(ctx, permission.CredentialHash, s.now()); err != nil ||
-			current.ID != permission.ID || current.DeviceID != permission.DeviceID ||
+		// the same permit are a read, not a write. A store failure is an
+		// infrastructure error (retryable), not proof that the credential is bad.
+		current, err := s.sessions.DeviceSessionByCredential(ctx, permission.CredentialHash, s.now())
+		if err != nil && !errors.Is(err, store.ErrNotFound) {
+			if errors.Is(err, store.ErrPairingFenced) || errors.Is(err, store.ErrDeviceSessionEnded) {
+				return Identity{}, ErrUnauthorized
+			}
+			return Identity{}, ErrUnavailable
+		}
+		if err != nil || current.ID != permission.ID || current.DeviceID != permission.DeviceID ||
 			current.Revision != permission.Revision {
 			if err := s.sessions.AdmitDeviceSession(ctx, permission, s.now()); err != nil {
-				return Identity{}, ErrUnauthorized
+				if errors.Is(err, store.ErrPairingFenced) || errors.Is(err, store.ErrDeviceSessionEnded) || errors.Is(err, store.ErrNotFound) {
+					return Identity{}, ErrUnauthorized
+				}
+				return Identity{}, ErrUnavailable
 			}
 		}
 		return Identity{DeviceID: permission.DeviceID, SessionID: permission.ID, ExpiresAt: permission.ExpiresAt}, nil

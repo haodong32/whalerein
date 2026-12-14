@@ -631,11 +631,11 @@ channel. Access authorizes every subscription against the live grant.
 
 ## Managed Device sessions
 
-In External account mode, configure `external.session_environment` and
-`external.session_authority_revision` to match the selected account service.
-Enable `external.require_device_session` after the account service and clients
-support session credentials. Readiness requires the WebSocket data plane and a
-fresh revocation cursor. The cutover denies legacy Device credentials on HTTP
+In External account mode, configure `external.session_environment`,
+`external.session_authority_revision` and `external.require_device_session: true`.
+The flag is mandatory: Access always verifies the signed App-session permit in
+external mode, so disabling it would reject every device credential. Readiness
+requires the WebSocket data plane and a fresh revocation cursor. The cutover denies legacy Device credentials on HTTP
 and the data plane and disables invitation pairing on that deployment. Standalone
 instances continue to use local invitations and local Device credentials.
 

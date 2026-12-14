@@ -171,9 +171,14 @@ func TestManagedAuthorizationScopesHTTPAndBroker(t *testing.T) {
 	}
 	service.revocations = freshnessFixture{fresh: true}
 	fixture.err = errors.New("database unavailable")
-	if _, err := service.AuthenticateDeviceToken(ctx, "session token"); !errors.Is(err, ErrUnauthorized) {
+	if _, err := service.AuthenticateDeviceToken(ctx, "session token"); !errors.Is(err, ErrUnavailable) {
 		t.Fatalf("store failure classification: %v", err)
 	}
+	fixture.err = store.ErrPairingFenced
+	if _, err := service.AuthenticateDeviceToken(ctx, "session token"); !errors.Is(err, ErrUnauthorized) {
+		t.Fatalf("fenced session classification: %v", err)
+	}
+	fixture.err = errors.New("database unavailable")
 	if _, _, err := service.ListHosts(ctx, identity, 10, 0); !errors.Is(err, fixture.err) {
 		t.Fatalf("list store failure classification: %v", err)
 	}

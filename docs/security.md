@@ -120,6 +120,11 @@ observation and execution regardless of a fresh heartbeat. Cancellation notices
 carry bounded host/device/request/command/digest/deadline metadata and no question
 or answer content.
 
+The quota block set is populated by the enforcer's first reconcile at startup;
+a connection admitted before that reconcile only misses a quota block until it
+is refreshed, and the admission write precedes the blocked re-check on REAUTH
+(so a blocked session can leave exactly one admission record before the close).
+
 The node revocation channel carries session revocations only (`session_revoked`).
 Device, host, grant and workspace revocations are enforced by Access-local
 management APIs, and a Cloud-side device revocation does not by itself close an
