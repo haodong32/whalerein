@@ -38,7 +38,7 @@ impl Mode {
     }
 }
 
-pub use whalerein_cloud_account::{CatalogEntry, CloudEnvironment};
+pub use whalerein_cloud_account::CloudEnvironment;
 
 /// Persisted, non-secret service selection.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
