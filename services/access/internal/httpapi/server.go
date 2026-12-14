@@ -123,7 +123,7 @@ type Server struct {
 // New constructs the HTTP server.
 func New(deps Dependencies) (*Server, error) {
 	if deps.Auth == nil || deps.Pairing == nil {
-		return nil, errors.New("httpapi: auth, pairing and requests are required")
+		return nil, errors.New("httpapi: auth and pairing are required")
 	}
 	if deps.Readiness == nil {
 		return nil, errors.New("httpapi: readiness is required")
