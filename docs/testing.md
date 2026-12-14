@@ -186,23 +186,19 @@ WHALEREIN_ACCEPTANCE_START_ACCESS='docker start whalerein-access' \
   issues a second command after the 60s scoped-authority lifetime and asserts
   the fresh relay happens before the Host request. The Core test harness has no
   combined Cloud-account + Access-relay + Host-channel fixture yet.
-- The container WebSocket transport group runs (`./repo test transport`, 7
-  cases: real round trip, foreign-channel denial, unknown-credential 401 and a
-  wss round trip) and guards the in-process readiness regression.
-- The `chain` group exposed four real WebSocket-cutover gaps, now fixed: Core
-  encoded best effort as frame flag `2` while Access accepts only zero or the
-  reliable bit (every Core/CLI connection was rejected with 1002 and
-  reconnected forever); the Host never subscribed to the per-device query lanes
-  and published every event on the host-level lane although its outbound
-  carries `device_id`; the Access WebSocket adapter dropped the query
-  response-topic and the authenticated connection stamp the query service
-  validates; and presence never recorded the WebSocket device connection the
-  query lane binds to. `chain` now passes `test_pair`,
-  `test_self_status_answers_from_the_live_host` and
-  `test_invitation_directory_discloses_display_metadata_before_pairing` (3/17).
-  The remaining cases still fail around managed-session authority, approvals,
-  send (fixture `unauthorized`), multi-node routing and restart/reconnect and
-  need their own follow-ups.
+- The container WebSocket suites run: `./repo test transport` passes 7/7 and
+  `./repo test chain` passes 17/17 (CLI/Access/WebSocket/Host journeys,
+  approvals, revocation, offline retry, ambiguous publish recovery, wait
+  deadline, multi-node and attachments). The investigation fixed the real
+  cutover gaps these suites exposed: Core's best-effort flag, the Host device
+  lanes and event routing, Access query response-topic/connection stamping,
+  ACK-aware request publish, per-connection presence binding, Host handshake
+  idempotency, Host dispatch detaching from a lost connection, relay durable
+  result binding and second-rounding tolerance, degraded `host list`, and the
+  wait timeout observation across a reconnect. One ordering-dependent flake was
+  observed once in a full `chain` run (the ambiguous-publish case failed at 9s,
+  passes standalone and in the next full run); treat a single failure as
+  requiring a re-run before attributing it to a product regression.
 - E2E, acceptance and benchmark suites are not run on developer machines without
   Docker; they are compile/hygiene checked locally and must run in the container
   CI tier.
