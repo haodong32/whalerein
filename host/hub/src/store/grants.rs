@@ -172,6 +172,21 @@ impl Store {
         Ok(())
     }
 
+    /// Every Device with a staged transport peer under one authority. The
+    /// transport subscribes to each Device's presence lane from this list.
+    pub fn transport_peer_devices(&self, authority: &str) -> StoreResult<Vec<String>> {
+        let guard = self.lock();
+        let mut statement = guard.prepare(
+            "SELECT device_id FROM transport_peers WHERE authority = ?1 ORDER BY device_id",
+        )?;
+        let rows = statement.query_map(params![authority], |row| row.get::<_, String>(0))?;
+        let mut devices = Vec::new();
+        for device in rows {
+            devices.push(device?);
+        }
+        Ok(devices)
+    }
+
     pub fn transport_peer(
         &self,
         authority: &str,

@@ -444,6 +444,13 @@ pub fn device_query_channel(host_id: &str, device_id: &str) -> String {
     format!("host/{host_id}/device/{device_id}/query")
 }
 
+/// Presence lane one Device publishes its online/offline transition on. The
+/// Host follows these for its staged peers so a disconnect releases that
+/// Device's channels without waiting for a lease.
+pub fn device_presence_channel(device_id: &str) -> String {
+    format!("presence/device/{device_id}")
+}
+
 impl Channels {
     pub fn new(host_id: &str) -> Self {
         Self {
@@ -580,11 +587,12 @@ pub async fn run(
         // query, stamps the connection scope and forwards it there. Subscribing
         // the Host to the Device query lane as well would deliver the raw,
         // unstamped frame next to the forwarded one.
-        let initial_subs = vec![
+        let mut initial_subs = vec![
             channels.request.clone(),
             channels.self_status_request.clone(),
             channels.presence.clone(),
         ];
+        initial_subs.extend(router.device_presence_channels());
         for channel in initial_subs {
             if !attempted_subs.insert(channel.clone()) {
                 continue;
@@ -674,6 +682,19 @@ pub async fn run(
                     }
                 }
                 _ = presence.tick(), if ready => {
+                    for channel in router.device_presence_channels() {
+                        if !attempted_subs.insert(channel.clone()) {
+                            continue;
+                        }
+                        let _ = send_frame(
+                            &writer_tx,
+                            Frame {
+                                kind: TYPE_SUBSCRIBE,
+                                ..Frame::new(TYPE_SUBSCRIBE, channel)
+                            },
+                        )
+                        .await;
+                    }
                     router.prune_expired();
                     let now = tokio::time::Instant::now();
                     let counts = router.presence_counts();
@@ -725,6 +746,16 @@ pub async fn run(
                                     if frame.message_id != 0
                                         && !deliveries.first_delivery(frame.message_id)
                                     {
+                                        continue;
+                                    }
+                                    if let Some(device) = frame.channel.strip_prefix("presence/device/") {
+                                        // Access publishes the 1-byte transition for every
+                                        // Device connection. Offline releases exactly this
+                                        // Device's channels; the ready loop republishes the
+                                        // decremented connected_clients.
+                                        if presence_transition(&frame.body) == Some(false) {
+                                            router.release_device(device);
+                                        }
                                         continue;
                                     }
                                     if frame.channel == channels.presence {

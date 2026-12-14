@@ -562,6 +562,37 @@ impl HostRouter {
         *active = current;
     }
 
+    /// Presence lanes for every Device with a staged transport peer under the
+    /// current authority. The transport subscribes to these so a Device
+    /// disconnect releases exactly that Device's channels.
+    pub(crate) fn device_presence_channels(&self) -> Vec<String> {
+        let authority = self
+            .channel_authority
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone();
+        let Some(authority) = authority else {
+            return Vec::new();
+        };
+        match self.hub.store().transport_peer_devices(authority.as_str()) {
+            Ok(devices) => devices
+                .into_iter()
+                .map(|device| crate::transport::ws::device_presence_channel(&device))
+                .collect(),
+            Err(_) => Vec::new(),
+        }
+    }
+
+    /// Release every installed channel and watch for one Device. Called when
+    /// Access reports the Device offline; the ready loop republishes
+    /// `connected_clients` from the changed registry.
+    pub(crate) fn release_device(&self, device: &str) {
+        if device.is_empty() {
+            return;
+        }
+        self.channel_registry.revoke_devices(&[device.to_string()]);
+    }
+
     pub(crate) fn presence_counts(&self) -> (u32, u32) {
         self.sync_channel_authority();
         let agents = self.hub.shared_agent_count().unwrap_or_default();
