@@ -199,12 +199,14 @@ WHALEREIN_ACCEPTANCE_START_ACCESS='docker start whalerein-access' \
   observed once in a full `chain` run (the ambiguous-publish case failed at 9s,
   passes standalone and in the next full run); treat a single failure as
   requiring a re-run before attributing it to a product regression.
-- The `protocol` group cannot run locally in this environment: the runner fails
-  during environment preparation with `linux-platform-build-failed` (the
-  verification platform image is built from scratch after the disk cleanup and
-  that build does not complete here). Run protocol vectors in CI or rebuild the
-  platform image first; do not treat them as locally verified. `storage` is not
-  a standalone test target in this repository.
+- The `protocol` group still fails locally with `linux-platform-build-failed`
+  even though the vectors image now builds manually and successfully with
+  `docker buildx build --target vectors`; the runner fails in ~3s, which points
+  at its buildx builder selection (the `default` builder references a missing
+  `/var/run/docker.sock`, while the manual build uses the `colima` builder). Run
+  protocol vectors in CI or point the runner at the working builder before
+  treating them as locally verified. `storage` is not a standalone test target
+  in this repository.
 - E2E, acceptance and benchmark suites are not run on developer machines without
   Docker; they are compile/hygiene checked locally and must run in the container
   CI tier.
