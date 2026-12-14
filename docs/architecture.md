@@ -74,6 +74,8 @@ implementation packages stay under `services/access/internal/`.
 | WebSocket connection | Access registry | Access derives presence and meters bytes. |
 | Usage collection (per-node counters, report batches) | Access (`meter`) | Durable outbox in SQLite; Cloud dedupes by `(node, incarnation, seq)`. |
 | Billing ledger, node cost and NIC reconciliation | Cloud (`limits`, `node_usage_daily`, `node_nic_daily`) | Access keeps no day/month rollups. |
+| Device-facing command record (delivery queue, answer cache, notices, revocation fence) | Access `requests` (SQLite) | None: the Host journal holds execution truth, not the device-facing answer. |
+| Command execution truth (admitted → finished, journal) | Host journal | Access stores only the returned outcome for device polls. |
 | Workspace blocks and quota decisions | Cloud (`limits`); Access `blocks` only enforces | Access mirrors the durable block rows and kicks blocked Devices. |
 | Usage and limit audit | Cloud (`limits_audit`, usage rows) | Access logs only; no local audit replica. |
 | Client connection/channel | Core runtime | Memory only. |
@@ -95,6 +97,20 @@ the effective quota, records `usage_monthly`, `node_usage_daily`,
 only in Cloud is what removes the duplication without dropping billing, audit
 or blocking: Access remains an offline-capable collector whose batches are
 deduplicated by node, incarnation and sequence.
+
+### Why Access keeps the `requests` table
+
+`requests` is not a duplicate of the Host journal. It holds the facts only the
+device-facing gateway can own: the outbound queue and retry state for an offline
+Device, the durable answer cache a poll/receipt/heartbeat reads when the Host or
+Access just restarted, the notice delivery state, the idempotent create key, and
+the grant/revocation generations plus client lease that make admission
+fail-closed. The Host journal owns execution truth (admitted, running, finished)
+and records no device-facing queue. Deleting `requests` would have to move those
+four guarantees somewhere else and would change offline/recovery/revocation
+semantics, so it stays as the single Access-side authority; the schema is not
+split further because a split adds migration and dual-read risk with no
+user-visible gain.
 
 ## Request and event paths
 
