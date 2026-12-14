@@ -17,7 +17,6 @@ import (
 
 	"github.com/whalerein/whalerein/services/access/internal/meter"
 	"github.com/whalerein/whalerein/services/access/internal/store"
-	accesssync "github.com/whalerein/whalerein/services/access/internal/sync"
 )
 
 const (
@@ -58,15 +57,25 @@ type BlockBroker interface {
 	BrokerEpoch() string
 }
 
-// BlockHandler persists one workspace_block command and wakes the enforcement
-// worker. It never performs a broker round trip, so a slow Access control
-// path cannot stall the node sync poll loop.
+// BlockUpdate is one workspace quota block entry delivered by Central's
+// heartbeat response.
+type BlockUpdate struct {
+	WorkspaceID string `json:"workspaceId"`
+	Meter       string `json:"meter"`
+	Blocked     bool   `json:"blocked"`
+	Reason      string `json:"reason"`
+	UntilUnixMs int64  `json:"untilUnixMs"`
+	Revision    uint64 `json:"revision"`
+}
+
+// BlockHandler persists workspace block updates and wakes the enforcement
+// worker.
 type BlockHandler struct {
 	applier BlockApplier
 	notify  func()
 }
 
-// NewBlockHandler builds the sync handler. notify is optional.
+// NewBlockHandler builds the block handler. notify is optional.
 func NewBlockHandler(applier BlockApplier, notify func()) (*BlockHandler, error) {
 	if applier == nil {
 		return nil, errors.New("meter: block applier is required")
@@ -77,56 +86,54 @@ func NewBlockHandler(applier BlockApplier, notify func()) (*BlockHandler, error)
 	return &BlockHandler{applier: applier, notify: notify}, nil
 }
 
-// Apply implements sync.Handler.
-func (h *BlockHandler) Apply(ctx context.Context, command accesssync.Command) (accesssync.Receipt, error) {
-	payload := command.Payload.GetWorkspaceBlock()
-	if payload == nil {
-		return accesssync.Receipt{}, errors.New("workspace block payload is required")
+// Apply persists one workspace block update and wakes the enforcement worker.
+func (h *BlockHandler) Apply(ctx context.Context, update BlockUpdate) error {
+	if !validBlockIdentifier(update.WorkspaceID) {
+		return errors.New("workspace block: invalid workspace id")
 	}
-	workspace := payload.GetWorkspaceId()
-	if !validBlockIdentifier(workspace) {
-		return accesssync.Receipt{}, errors.New("workspace block: invalid workspace id")
-	}
-	switch payload.GetMeter() {
+	switch update.Meter {
 	case meter.RelayMeter, WorkspaceMeterObject:
 	default:
-		return accesssync.Receipt{}, errors.New("workspace block: meter must be relay or object")
+		return errors.New("workspace block: meter must be relay or object")
 	}
-	revision := command.Revision
-	if revision == 0 {
-		revision = payload.GetRevision()
+	if update.Revision == 0 {
+		return errors.New("workspace block: revision is required")
 	}
-	if revision == 0 {
-		return accesssync.Receipt{}, errors.New("workspace block: revision is required")
-	}
-	reason := payload.GetReason()
+	reason := update.Reason
 	if len(reason) > maxBlockReasonBytes {
-		// A byte slice can split a multi-byte rune. The reason is persisted and
-		// later encoded as JSON/protobuf, whose encoders reject invalid UTF-8.
 		reason = strings.ToValidUTF8(reason[:maxBlockReasonBytes], "")
 	}
 	until := time.Time{}
-	if payload.GetUntilUnixMs() > 0 {
-		until = time.UnixMilli(payload.GetUntilUnixMs()).UTC()
+	if update.UntilUnixMs > 0 {
+		until = time.UnixMilli(update.UntilUnixMs).UTC()
 	}
-	if payload.GetBlocked() && until.IsZero() {
-		return accesssync.Receipt{}, errors.New("workspace block: a blocked entry requires an until")
+	if update.Blocked && until.IsZero() {
+		return errors.New("workspace block: a blocked entry requires an until")
 	}
 	if _, err := h.applier.ApplyWorkspaceBlock(ctx, store.WorkspaceBlock{
-		WorkspaceID: workspace,
-		Meter:       payload.GetMeter(),
-		Blocked:     payload.GetBlocked(),
+		WorkspaceID: update.WorkspaceID,
+		Meter:       update.Meter,
+		Blocked:     update.Blocked,
 		Reason:      reason,
 		Until:       until,
-		Revision:    revision,
+		Revision:    update.Revision,
 		UpdatedAt:   time.Now().UTC(),
 	}); err != nil {
-		return accesssync.Receipt{}, err
+		return err
 	}
-	// The durable row is the authoritative state; the acknowledgement is the
-	// receipt. Waking the worker is best-effort and never blocks the poll loop.
 	h.notify()
-	return accesssync.Receipt{}, nil
+	return nil
+}
+
+// ApplyBatch applies a batch of workspace block updates from a heartbeat
+// response.
+func (h *BlockHandler) ApplyBatch(ctx context.Context, updates []BlockUpdate) error {
+	for _, update := range updates {
+		if err := h.Apply(ctx, update); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 // EnforcerConfig bounds the enforcement worker. Zero values select the

@@ -361,48 +361,6 @@ CREATE TABLE IF NOT EXISTS pending_routes (
     updated_at INTEGER NOT NULL DEFAULT (unixepoch()*1000)
 );
 
-CREATE TABLE IF NOT EXISTS node_sync_inbox (
-    item_id TEXT PRIMARY KEY,
-    kind TEXT NOT NULL,
-    resource_id TEXT NOT NULL,
-    revision INTEGER NOT NULL,
-    payload BLOB NOT NULL,
-    state TEXT NOT NULL,
-    ack_pending INTEGER NOT NULL DEFAULT 1,
-    receipt BLOB,
-    error TEXT NOT NULL DEFAULT '',
-    received_at INTEGER NOT NULL,
-    applied_at INTEGER NOT NULL DEFAULT 0
-);
-
-CREATE TABLE IF NOT EXISTS node_sync_outbox (
-    event_id TEXT PRIMARY KEY,
-    kind TEXT NOT NULL,
-    payload BLOB NOT NULL,
-    state TEXT NOT NULL,
-    request INTEGER NOT NULL DEFAULT 0,
-    deadline_at INTEGER NOT NULL DEFAULT 0,
-    created_at INTEGER NOT NULL,
-    last_attempt_at INTEGER NOT NULL DEFAULT 0,
-    attempts INTEGER NOT NULL DEFAULT 0,
-    last_error TEXT NOT NULL DEFAULT ''
-);
-
-CREATE TABLE IF NOT EXISTS node_sync_applied (
-    kind TEXT NOT NULL,
-    resource_id TEXT NOT NULL,
-    revision INTEGER NOT NULL,
-    updated_at INTEGER NOT NULL,
-    expires_at INTEGER NOT NULL DEFAULT 0,
-    PRIMARY KEY (kind, resource_id)
-);
-
-CREATE TABLE IF NOT EXISTS node_sync_cursor (
-    kind TEXT PRIMARY KEY,
-    digest TEXT NOT NULL,
-    updated_at INTEGER NOT NULL
-);
-
 CREATE TABLE IF NOT EXISTS workspace_blocks (
     workspace_id TEXT NOT NULL,
     meter TEXT NOT NULL,
@@ -446,8 +404,6 @@ CREATE INDEX IF NOT EXISTS grants_device_idx ON grants (device_id);
 CREATE INDEX IF NOT EXISTS grants_pending_revocation_idx ON grants (host_id) WHERE ((revoked_at IS NOT NULL) AND (replayed_at IS NULL));
 CREATE INDEX IF NOT EXISTS host_proof_nonces_created_at ON host_proof_nonces (created_at);
 CREATE INDEX IF NOT EXISTS host_signature_replays_created_at ON host_signature_replays (created_at);
-CREATE INDEX IF NOT EXISTS node_sync_inbox_ack ON node_sync_inbox (ack_pending, received_at);
-CREATE INDEX IF NOT EXISTS node_sync_outbox_pending ON node_sync_outbox (state, created_at);
 CREATE INDEX IF NOT EXISTS object_download_charges_expiry ON object_download_charges (expires_at);
 CREATE INDEX IF NOT EXISTS owner_pairing_outcomes_auth_idx ON pairing_outcomes (device_id, auth_hash) WHERE grant_id IS NOT NULL;
 CREATE INDEX IF NOT EXISTS owner_pairing_outcomes_grant_idx ON pairing_outcomes (host_id, device_id, grant_generation, grant_id) WHERE grant_id IS NOT NULL;

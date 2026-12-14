@@ -21,6 +21,7 @@ import (
 	whalereinv1 "github.com/whalerein/whalerein/proto/v1/bindings/go"
 	"github.com/whalerein/whalerein/services/access/internal/blocks"
 	"github.com/whalerein/whalerein/services/access/internal/config"
+	"github.com/whalerein/whalerein/services/access/internal/control"
 	"github.com/whalerein/whalerein/services/access/internal/diagnostics"
 	"github.com/whalerein/whalerein/services/access/internal/enforce"
 	"github.com/whalerein/whalerein/services/access/internal/external"
@@ -37,9 +38,6 @@ import (
 	"github.com/whalerein/whalerein/services/access/internal/route"
 	"github.com/whalerein/whalerein/services/access/internal/selfstatus"
 	"github.com/whalerein/whalerein/services/access/internal/store"
-	accesssync "github.com/whalerein/whalerein/services/access/internal/sync"
-	"github.com/whalerein/whalerein/services/access/internal/syncquery"
-	"github.com/whalerein/whalerein/services/access/internal/syncwrite"
 	"github.com/whalerein/whalerein/services/access/internal/ws"
 	"github.com/whalerein/whalerein/services/access/pkg/identity"
 )
@@ -165,22 +163,52 @@ func runServerWithStore(ctx context.Context, cfg config.Config, logger *slog.Log
 	snapshot := nodeSnapshot(readiness, wsServer.ServingCounts, load, releaseVersion)
 
 	nicReader := hostnic.New(cfg.External.Meter.NICInterface)
-	healthProvider := func(ctx context.Context) accesssync.Health {
+	healthProvider := func(ctx context.Context) control.Health {
 		ready, hosts, _ := snapshot(ctx)
 		counters := nicReader.Read()
-		return accesssync.Health{
-			Ready: ready, Capacity: uint32(cfg.External.NodeCapacity), HostCount: hosts,
+		return control.Health{
+			Ready: ready, HostCount: hosts,
 			BootID: counters.BootID, NICInterface: cfg.External.Meter.NICInterface,
 			NICScope:   cfg.External.Meter.NICScope,
 			NICTxBytes: counters.TxBytes, NICRxBytes: counters.RxBytes,
 		}
 	}
-	syncClient, err := accesssync.NewFromConfig(cfg, releaseVersion, db, logger, func(at time.Time) { metrics.ControlLastSuccess.Set(float64(at.Unix())) }, healthProvider)
-	if err != nil {
-		return fmt.Errorf("node sync client: %w", err)
+	var blockEnforcer *blocks.Enforcer
+	var blockHandler *blocks.BlockHandler
+	var controlClient *control.Client
+	if cfg.Mode == "external" && cfg.External.ControlURL != "" && cfg.External.NodeToken != "" && cfg.External.NodeID != "" {
+		blockEnforcer, err = blocks.NewEnforcer(blocks.EnforcerConfig{}, db, wsServer, logger)
+		if err != nil {
+			return fmt.Errorf("workspace block enforcement: %w", err)
+		}
+		blockHandler, err = blocks.NewBlockHandler(db, blockEnforcer.Notify)
+		if err != nil {
+			return fmt.Errorf("workspace block handler: %w", err)
+		}
+		controlClient, err = control.New(control.Config{
+			BaseURL:     cfg.External.ControlURL,
+			Token:       cfg.External.NodeToken,
+			NodeID:      cfg.External.NodeID,
+			Incarnation: cfg.External.Incarnation,
+			RegionID:    cfg.External.Region,
+			HTTPSURL:    cfg.PublicURL,
+			WSURL:       cfg.External.WSURL,
+			Version:     releaseVersion,
+			Capacity:    uint32(cfg.External.NodeCapacity),
+			Interval:    cfg.External.Sync.ReportInterval.D(),
+			Health:      healthProvider,
+			Store:       db,
+			Presence:    wsServer,
+			Blocks:      blockHandler,
+			OnSuccess:   func(at time.Time) { metrics.ControlLastSuccess.Set(float64(at.Unix())) },
+			Logger:      logger,
+		})
+		if err != nil {
+			return fmt.Errorf("control client: %w", err)
+		}
 	}
 	var usageMeter *meter.Meter
-	if syncClient != nil && cfg.External.Meter.Enabled {
+	if controlClient != nil && cfg.External.Meter.Enabled {
 		usageReporter, reporterErr := meter.NewHTTPReporter(meter.HTTPReporterConfig{
 			BaseURL:  cfg.External.ControlURL,
 			NodeID:   cfg.External.NodeID,
@@ -207,21 +235,6 @@ func runServerWithStore(ctx context.Context, cfg config.Config, logger *slog.Log
 	if derived {
 		logger.Warn("broker.public_url is not configured; deriving the pairing WebSocket URL",
 			"ws_public_url", wsPublicURL)
-	}
-
-	var blockEnforcer *blocks.Enforcer
-	if syncClient != nil {
-		blockEnforcer, err = blocks.NewEnforcer(blocks.EnforcerConfig{}, db, wsServer, logger)
-		if err != nil {
-			return fmt.Errorf("workspace block enforcement: %w", err)
-		}
-		blockHandler, handlerErr := blocks.NewBlockHandler(db, blockEnforcer.Notify)
-		if handlerErr != nil {
-			return fmt.Errorf("workspace block handler: %w", handlerErr)
-		}
-		if err := syncClient.RegisterCommand(blocks.WorkspaceBlockKind, blockHandler); err != nil {
-			return fmt.Errorf("register workspace block handler: %w", err)
-		}
 	}
 
 	admissionService, err := admission.New(admission.Dependencies{
@@ -464,24 +477,8 @@ func runServerWithStore(ctx context.Context, cfg config.Config, logger *slog.Log
 			return fmt.Errorf("revocation channel: %w", err)
 		}
 		authService.ConfigureSessionPermits(externalService, revocationClient)
-	}
-	if syncClient != nil && externalService != nil {
-		queries, err := syncquery.New(syncquery.Dependencies{
-			Service:  externalService,
-			Presence: wsServer,
-		})
-		if err != nil {
-			return fmt.Errorf("node sync query handlers: %w", err)
-		}
-		if err := queries.Register(syncClient); err != nil {
-			return fmt.Errorf("register node sync query handlers: %w", err)
-		}
-		writes, err := syncwrite.New(syncwrite.Dependencies{Service: externalService})
-		if err != nil {
-			return fmt.Errorf("node sync write handlers: %w", err)
-		}
-		if err := writes.Register(syncClient); err != nil {
-			return fmt.Errorf("register node sync write handlers: %w", err)
+		if revocationClient != nil && externalService != nil {
+			revocationClient.SetCommandApplier(externalService, controlClient.Trigger)
 		}
 	}
 
@@ -489,8 +486,8 @@ func runServerWithStore(ctx context.Context, cfg config.Config, logger *slog.Log
 	// enrollment. A probe principal cannot publish a Result, so it never
 	// reaches this handler, and the auth replay keeps its existing behavior.
 	var routeControl route.ControlClient
-	if syncClient != nil {
-		routeControl = &route.SyncControl{Client: syncClient}
+	if controlClient != nil {
+		routeControl = controlClient
 	}
 	routeService = &route.Service{
 		Enrollments: db, Control: routeControl,
@@ -670,8 +667,8 @@ func runServerWithStore(ctx context.Context, cfg config.Config, logger *slog.Log
 		relayWorker, requestService.Run, requestService.RunNotices, usageWorker,
 		func(runCtx context.Context) {
 			var background sync.WaitGroup
-			if syncClient != nil {
-				background.Go(func() { _ = syncClient.Run(runCtx) })
+			if controlClient != nil {
+				background.Go(func() { controlClient.Run(runCtx) })
 			}
 			if revocationClient != nil {
 				background.Go(func() { revocationClient.Run(runCtx) })

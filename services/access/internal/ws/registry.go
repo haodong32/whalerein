@@ -351,6 +351,20 @@ func (r *Registry) ServingCounts() (hosts, devices int) {
 	return len(r.hosts), len(r.devices)
 }
 
+// ConnectedDeviceIDs returns the set of device IDs with at least one live
+// connection.
+func (r *Registry) ConnectedDeviceIDs() map[string]bool {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	out := make(map[string]bool, len(r.devices))
+	for id, count := range r.devices {
+		if count > 0 {
+			out[id] = true
+		}
+	}
+	return out
+}
+
 // HostConnection returns one live connection ref for a Host.
 func (r *Registry) HostConnection(hostID string) (Ref, bool) {
 	r.mu.RLock()

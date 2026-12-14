@@ -8,6 +8,21 @@ import (
 	"time"
 )
 
+func openTestStore(t *testing.T) *Store {
+	t.Helper()
+	ctx := context.Background()
+	db, err := Open(ctx, filepath.Join(t.TempDir(), "blocks.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := db.MigrateSQLite(ctx); err != nil {
+		db.Close()
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { db.Close() })
+	return db
+}
+
 func TestWorkspaceBlockApplyLifecycleIsDurableAndMonotonic(t *testing.T) {
 	ctx := context.Background()
 	path := filepath.Join(t.TempDir(), "blocks.db")
@@ -108,7 +123,7 @@ func TestWorkspaceBlockApplyLifecycleIsDurableAndMonotonic(t *testing.T) {
 }
 
 func TestWorkspaceBlockApplyRejectsMalformedRows(t *testing.T) {
-	db := openNodeSyncStore(t)
+	db := openTestStore(t)
 	ctx := context.Background()
 	for _, block := range []WorkspaceBlock{
 		{Meter: "relay", Revision: 1},
@@ -123,7 +138,7 @@ func TestWorkspaceBlockApplyRejectsMalformedRows(t *testing.T) {
 }
 
 func TestWorkspaceDeviceAndSessionSelection(t *testing.T) {
-	db := openNodeSyncStore(t)
+	db := openTestStore(t)
 	ctx := context.Background()
 	now := time.Now().UTC().Truncate(time.Millisecond)
 	if _, err := db.db.Exec(ctx, `INSERT INTO external_enrollments
@@ -203,7 +218,7 @@ func TestWorkspaceBlockReadsFailClosedWithoutStorage(t *testing.T) {
 }
 
 func TestWorkspaceBlockRevisionsFencePerWorkspaceAndMeter(t *testing.T) {
-	db := openNodeSyncStore(t)
+	db := openTestStore(t)
 	ctx := context.Background()
 	now := time.Now().UTC().Truncate(time.Millisecond)
 	until := now.Add(time.Hour)
@@ -247,7 +262,7 @@ func TestWorkspaceBlockRevisionsFencePerWorkspaceAndMeter(t *testing.T) {
 }
 
 func TestWorkspaceBlockMethodsReportClosedStorage(t *testing.T) {
-	db := openNodeSyncStore(t)
+	db := openTestStore(t)
 	db.Close()
 	ctx := context.Background()
 	now := time.Now().UTC()

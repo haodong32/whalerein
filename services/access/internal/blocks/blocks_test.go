@@ -10,10 +10,8 @@ import (
 	"time"
 	"unicode/utf8"
 
-	whalereinv1 "github.com/whalerein/whalerein/proto/v1/bindings/go"
 	"github.com/whalerein/whalerein/services/access/internal/meter"
 	"github.com/whalerein/whalerein/services/access/internal/store"
-	accesssync "github.com/whalerein/whalerein/services/access/internal/sync"
 )
 
 type fakeBlockStore struct {
@@ -112,15 +110,14 @@ func (f *fakeBlockBroker) KickPrincipal(_ context.Context, principal string) err
 
 func (f *fakeBlockBroker) BrokerEpoch() string { return f.epoch }
 
-func blockCommand(workspace, meter string, blocked bool, until time.Time, revision uint64) accesssync.Command {
-	return accesssync.Command{
-		Kind: WorkspaceBlockKind, ResourceID: workspace + "/" + meter, Revision: revision,
-		Payload: &whalereinv1.NodeSyncPayload{Body: &whalereinv1.NodeSyncPayload_WorkspaceBlock{
-			WorkspaceBlock: &whalereinv1.WorkspaceBlock{
-				WorkspaceId: workspace, Meter: meter, Blocked: blocked,
-				Reason: "quota_exhausted", UntilUnixMs: until.UnixMilli(), Revision: revision,
-			},
-		}},
+func blockCommand(workspace, meter string, blocked bool, until time.Time, revision uint64) BlockUpdate {
+	return BlockUpdate{
+		WorkspaceID: workspace,
+		Meter:       meter,
+		Blocked:     blocked,
+		Reason:      "quota_exhausted",
+		UntilUnixMs: until.UnixMilli(),
+		Revision:    revision,
 	}
 }
 
@@ -142,12 +139,8 @@ func TestBlockHandlerPersistsAndWakesWithoutBrokerWork(t *testing.T) {
 		t.Fatal(err)
 	}
 	until := time.UnixMilli(1_900_000_000_000).UTC()
-	receipt, err := handler.Apply(context.Background(), blockCommand("ws-1", "relay", true, until, 9))
-	if err != nil {
+	if err := handler.Apply(context.Background(), blockCommand("ws-1", "relay", true, until, 9)); err != nil {
 		t.Fatal(err)
-	}
-	if receipt.Payload != nil {
-		t.Fatalf("unexpected receipt payload: %v", receipt.Payload)
 	}
 	if notified != 1 {
 		t.Fatalf("notified = %d", notified)
@@ -165,10 +158,9 @@ func TestBlockHandlerPersistsAndWakesWithoutBrokerWork(t *testing.T) {
 func TestBlockHandlerUsesCommandRevisionAndTruncatesReason(t *testing.T) {
 	blocks := &fakeBlockStore{}
 	handler, _ := NewBlockHandler(blocks, nil)
-	command := blockCommand("ws-1", "object", true, time.UnixMilli(1).UTC(), 2)
-	command.Payload.GetWorkspaceBlock().Reason = strings.Repeat("r", maxBlockReasonBytes+20)
-	command.Revision = 7
-	if _, err := handler.Apply(context.Background(), command); err != nil {
+	command := blockCommand("ws-1", "object", true, time.UnixMilli(1).UTC(), 7)
+	command.Reason = strings.Repeat("r", maxBlockReasonBytes+20)
+	if err := handler.Apply(context.Background(), command); err != nil {
 		t.Fatal(err)
 	}
 	got := blocks.applied[0]
@@ -181,8 +173,8 @@ func TestBlockHandlerTruncatesReasonOnAUTF8Boundary(t *testing.T) {
 	blocks := &fakeBlockStore{}
 	handler, _ := NewBlockHandler(blocks, nil)
 	command := blockCommand("ws-1", "relay", true, time.UnixMilli(1).UTC(), 2)
-	command.Payload.GetWorkspaceBlock().Reason = strings.Repeat("a", maxBlockReasonBytes-1) + "é"
-	if _, err := handler.Apply(context.Background(), command); err != nil {
+	command.Reason = strings.Repeat("a", maxBlockReasonBytes-1) + "é"
+	if err := handler.Apply(context.Background(), command); err != nil {
 		t.Fatal(err)
 	}
 	got := blocks.applied[0]
@@ -197,26 +189,20 @@ func TestBlockHandlerTruncatesReasonOnAUTF8Boundary(t *testing.T) {
 func TestBlockHandlerRejectsMalformedCommands(t *testing.T) {
 	handler, _ := NewBlockHandler(&fakeBlockStore{}, nil)
 	until := time.UnixMilli(1_900_000_000_000).UTC()
-	bad := []accesssync.Command{
-		{Kind: WorkspaceBlockKind, Revision: 1},
+	bad := []BlockUpdate{
+		{Revision: 1},
 		blockCommand("", "relay", true, until, 1),
 		blockCommand("ws-1", "cpu", true, until, 1),
 		blockCommand("ws-1", "relay", true, until, 0),
 		blockCommand("ws-1", "relay", true, time.Time{}, 1),
 	}
 	for _, command := range bad {
-		if payload := command.Payload.GetWorkspaceBlock(); payload != nil {
-			payload.Revision = 0
-		}
-		if _, err := handler.Apply(context.Background(), command); err == nil {
+		if err := handler.Apply(context.Background(), command); err == nil {
 			t.Fatalf("accepted malformed command %#v", command)
 		}
 	}
 	if _, err := NewBlockHandler(nil, nil); err == nil {
 		t.Fatal("nil applier accepted")
-	}
-	if _, err := handler.Apply(context.Background(), accesssync.Command{Payload: &whalereinv1.NodeSyncPayload{}}); err == nil {
-		t.Fatal("missing payload accepted")
 	}
 }
 

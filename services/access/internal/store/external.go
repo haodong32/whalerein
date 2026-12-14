@@ -357,6 +357,41 @@ func (s *Store) Enrollment(ctx context.Context, hostID string) (ExternalEnrollme
 	return enrollment, nil
 }
 
+// ListEnrollments returns every external Host enrollment with its current
+// removal lifecycle attached.
+func (s *Store) ListEnrollments(ctx context.Context) ([]ExternalEnrollment, error) {
+	rows, err := s.poolQuery(ctx, `SELECT host_id FROM external_enrollments ORDER BY host_id`)
+	if err != nil {
+		return nil, fmt.Errorf("list enrollments: %w", err)
+	}
+	var hostIDs []string
+	for rows.Next() {
+		var hostID string
+		if err := rows.Scan(&hostID); err != nil {
+			rows.Close()
+			return nil, fmt.Errorf("scan enrollment host id: %w", err)
+		}
+		hostIDs = append(hostIDs, hostID)
+	}
+	if err := rows.Err(); err != nil {
+		rows.Close()
+		return nil, fmt.Errorf("list enrollments: %w", err)
+	}
+	rows.Close()
+	enrollments := make([]ExternalEnrollment, 0, len(hostIDs))
+	for _, hostID := range hostIDs {
+		enrollment, err := s.Enrollment(ctx, hostID)
+		if errors.Is(err, ErrNotFound) {
+			continue
+		}
+		if err != nil {
+			return nil, err
+		}
+		enrollments = append(enrollments, enrollment)
+	}
+	return enrollments, nil
+}
+
 func higherRevision(candidate, current string) bool {
 	candidateValue, candidateErr := strconv.ParseUint(candidate, 10, 64)
 	currentValue, currentErr := strconv.ParseUint(current, 10, 64)

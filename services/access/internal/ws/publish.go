@@ -269,6 +269,13 @@ func (s *Server) ServingCounts() (hosts, devices int) {
 	return s.registry.ServingCounts()
 }
 
+func (s *Server) ConnectedDeviceIDs() map[string]bool {
+	if s == nil {
+		return nil
+	}
+	return s.registry.ConnectedDeviceIDs()
+}
+
 func (s *Server) DeviceConnections(deviceID string) []store.ScopeConnection {
 	if s == nil {
 		return nil

@@ -36,7 +36,7 @@ func TestRunServerWithStoreReportsAnInvalidSyncBaseURL(t *testing.T) {
 		},
 	}
 	err := runServerWithStore(context.Background(), cfg, slog.New(slog.NewTextHandler(io.Discard, nil)), ops)
-	if err == nil || !strings.Contains(err.Error(), "node sync client") {
+	if err == nil || !strings.Contains(err.Error(), "control client") {
 		t.Fatalf("startup error = %v", err)
 	}
 }
@@ -48,7 +48,7 @@ func TestRunServerWithStoreReportsAnInvalidSyncBaseURL(t *testing.T) {
 func TestRunServerWithStoreStartsTheSyncChannel(t *testing.T) {
 	polls := make(chan struct{}, 8)
 	cloud := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Path == "/api/v1/nodes/sync" {
+		if r.URL.Path == "/api/v1/nodes/heartbeat" {
 			select {
 			case polls <- struct{}{}:
 			default:

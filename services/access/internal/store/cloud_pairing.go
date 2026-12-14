@@ -82,6 +82,75 @@ func verifyCloudPairing(ctx context.Context, tx pgx.Tx, op *PairingOperation, ho
 	return nil
 }
 
+// CloudDeviceGrantSnapshot summarizes one scoped Cloud device grant or
+// revocation fence for heartbeat state reporting.
+type CloudDeviceGrantSnapshot struct {
+	WorkspaceID        string
+	HostID             string
+	DeviceID           string
+	EnrollmentRevision string
+	State              string
+	Confirmed          bool
+}
+
+// ListCloudDeviceGrantSnapshots returns every scoped Cloud device grant or
+// explicit revocation fence currently stored on this node.
+func (s *Store) ListCloudDeviceGrantSnapshots(ctx context.Context) ([]CloudDeviceGrantSnapshot, error) {
+	rows, err := s.poolQuery(ctx, `
+		WITH pairs AS (
+			SELECT e.workspace_id, e.host_id, e.enrollment_revision, e.generation, e.state AS enrollment_state, e.disabled_at, g.device_id
+			FROM external_enrollments e
+			JOIN grants g ON g.host_id = e.host_id
+			UNION
+			SELECT e.workspace_id, e.host_id, e.enrollment_revision, e.generation, e.state AS enrollment_state, e.disabled_at, r.device_id
+			FROM external_enrollments e
+			JOIN external_device_revocations r ON r.host_id = e.host_id AND r.generation = e.generation
+		)
+		SELECT p.workspace_id, p.host_id, p.device_id, p.enrollment_revision,
+			CASE
+				WHEN r.enforced_at IS NOT NULL THEN 'revoked'
+				WHEN r.revoked_at IS NOT NULL THEN 'pending'
+				WHEN g.revoked_at IS NOT NULL THEN 'revoked'
+				WHEN g.device_id IS NULL THEN 'revoked'
+				WHEN EXISTS (SELECT 1 FROM pairing_outcomes o
+					WHERE o.host_id=p.host_id AND o.device_id=g.device_id
+					AND o.grant_generation=g.grant_generation AND o.host_confirmed
+					AND o.host_confirmation_verified AND o.commit_binding_verified AND octet_length(o.token_hash)=33)
+					THEN 'ready'
+				ELSE 'pending'
+			END AS grant_state,
+			CASE
+				WHEN p.enrollment_state='enrollment_ready' AND p.disabled_at IS NULL
+					AND g.device_id IS NOT NULL AND g.revoked_at IS NULL AND r.revoked_at IS NULL
+					AND EXISTS (SELECT 1 FROM pairing_outcomes o
+						WHERE o.host_id=p.host_id AND o.device_id=g.device_id
+						AND o.grant_generation=g.grant_generation AND o.host_confirmed
+						AND o.host_confirmation_verified AND o.commit_binding_verified AND octet_length(o.token_hash)=33)
+					THEN 1
+				ELSE 0
+			END AS confirmed
+		FROM pairs p
+		LEFT JOIN grants g ON g.host_id=p.host_id AND g.device_id=p.device_id
+		LEFT JOIN external_device_revocations r ON r.host_id=p.host_id AND r.device_id=p.device_id
+			AND r.generation=p.generation
+		ORDER BY p.workspace_id, p.host_id, p.device_id`)
+	if err != nil {
+		return nil, fmt.Errorf("list cloud device grant snapshots: %w", err)
+	}
+	defer rows.Close()
+	out := make([]CloudDeviceGrantSnapshot, 0)
+	for rows.Next() {
+		var item CloudDeviceGrantSnapshot
+		var confirmed int
+		if err := rows.Scan(&item.WorkspaceID, &item.HostID, &item.DeviceID, &item.EnrollmentRevision, &item.State, &confirmed); err != nil {
+			return nil, fmt.Errorf("scan cloud device grant snapshot: %w", err)
+		}
+		item.Confirmed = confirmed != 0
+		out = append(out, item)
+	}
+	return out, rows.Err()
+}
+
 // CloudDeviceGrantStatus observes one scoped grant or an explicit revocation
 // fence. Pending distinguishes committed grants from confirmed Host activation
 // and durable revocation intents from acknowledged Access enforcement.

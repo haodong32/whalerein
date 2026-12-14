@@ -27,8 +27,12 @@ import (
 // lower sequence that commits after a higher one cannot be skipped.
 const revocationOverlap int64 = 100
 
-// sessionRevokedKind is the only revocation kind this node applies.
-const sessionRevokedKind = "session_revoked"
+// Revocation kinds applied by this node.
+const (
+	sessionRevokedKind = "session_revoked"
+	hostRemovedKind    = "host_removed"
+	deviceRevokedKind  = "device_revoked"
+)
 
 const (
 	// DefaultInterval is the pull cadence. It is shorter than the freshness
@@ -61,6 +65,13 @@ type Applier interface {
 	EndRevokedSession(ctx context.Context, sessionID string, revision int64) error
 }
 
+// CommandApplier optionally enforces durable Host removals and Device grant
+// revocations carried on the same monotonic revocation log.
+type CommandApplier interface {
+	RemoveHostFromLog(ctx context.Context, hostID, operationID string, targetJSON json.RawMessage) error
+	RevokeDeviceFromLog(ctx context.Context, workspaceID, hostID, deviceID string) error
+}
+
 // Config wires the client.
 type Config struct {
 	BaseURL     string
@@ -75,13 +86,25 @@ type Config struct {
 
 // Client polls the revocation log and tracks cursor freshness.
 type Client struct {
-	cfg     Config
-	fence   Fence
-	applier Applier
-	logger  *slog.Logger
-	http    *http.Client
+	cfg            Config
+	fence          Fence
+	applier        Applier
+	commandApplier CommandApplier
+	onApplied      func()
+	logger         *slog.Logger
+	http           *http.Client
 
 	syncedAt atomic.Int64
+}
+
+// SetCommandApplier installs the optional Host-removal and Device-revocation
+// applier and an optional callback triggered when any entry is enforced.
+func (c *Client) SetCommandApplier(applier CommandApplier, onApplied func()) {
+	if c == nil {
+		return
+	}
+	c.commandApplier = applier
+	c.onApplied = onApplied
 }
 
 // New validates the client and seeds freshness from the durable cursor.
@@ -162,26 +185,60 @@ func (c *Client) Sync(ctx context.Context) error {
 	if readFrom < 0 {
 		readFrom = 0
 	}
-	entries, next, err := c.fetch(ctx, readFrom)
+	rawEntries, next, err := c.fetch(ctx, readFrom)
 	if err != nil {
 		return err
 	}
-	known := entries[:0]
-	for _, entry := range entries {
-		if entry.Kind != sessionRevokedKind {
-			// Forward compatibility: an unknown kind must not wedge the cursor
-			// and expire freshness fleet-wide. Log it and move on.
+	var sessionEntries []store.RevocationEntry
+	appliedAny := false
+	for _, entry := range rawEntries {
+		switch entry.Kind {
+		case sessionRevokedKind:
+			sessionEntries = append(sessionEntries, store.RevocationEntry{
+				Seq: entry.Seq, Kind: entry.Kind, TargetID: entry.TargetID, MinRevision: entry.MinRevision,
+			})
+		case hostRemovedKind:
+			if c.commandApplier == nil {
+				continue
+			}
+			var payload struct {
+				OperationID string          `json:"operationId"`
+				Target      json.RawMessage `json:"target"`
+			}
+			if err := json.Unmarshal(entry.Payload, &payload); err != nil {
+				c.logger.Warn("revocations: invalid host_removed payload", "target", entry.TargetID, "error", err.Error())
+				continue
+			}
+			if err := c.commandApplier.RemoveHostFromLog(ctx, entry.TargetID, payload.OperationID, payload.Target); err != nil {
+				return fmt.Errorf("revocations: remove host: %w", err)
+			}
+			appliedAny = true
+		case deviceRevokedKind:
+			if c.commandApplier == nil {
+				continue
+			}
+			var payload struct {
+				WorkspaceID string `json:"workspaceId"`
+				HostID      string `json:"hostId"`
+				DeviceID    string `json:"deviceId"`
+			}
+			if err := json.Unmarshal(entry.Payload, &payload); err != nil {
+				c.logger.Warn("revocations: invalid device_revoked payload", "target", entry.TargetID, "error", err.Error())
+				continue
+			}
+			if err := c.commandApplier.RevokeDeviceFromLog(ctx, payload.WorkspaceID, payload.HostID, payload.DeviceID); err != nil {
+				return fmt.Errorf("revocations: revoke device: %w", err)
+			}
+			appliedAny = true
+		default:
 			c.logger.Warn("revocations: unknown kind skipped", "kind", entry.Kind, "target", entry.TargetID)
-			continue
 		}
-		known = append(known, entry)
 	}
-	entries = known
-	if len(entries) > 0 {
-		if err := c.fence.FenceRevocations(ctx, entries); err != nil {
+	if len(sessionEntries) > 0 {
+		if err := c.fence.FenceRevocations(ctx, sessionEntries); err != nil {
 			return fmt.Errorf("revocations: commit fence: %w", err)
 		}
-		for _, entry := range entries {
+		for _, entry := range sessionEntries {
 			if c.applier == nil {
 				continue
 			}
@@ -189,16 +246,28 @@ func (c *Client) Sync(ctx context.Context) error {
 				return fmt.Errorf("revocations: close session: %w", err)
 			}
 		}
+		appliedAny = true
 	}
 	now := c.cfg.Now()
 	if err := c.fence.AdvanceRevocationCursor(ctx, next, now); err != nil {
 		return fmt.Errorf("revocations: advance cursor: %w", err)
 	}
 	c.syncedAt.Store(now.UnixMilli())
+	if appliedAny && c.onApplied != nil {
+		c.onApplied()
+	}
 	return nil
 }
 
-func (c *Client) fetch(ctx context.Context, since int64) ([]store.RevocationEntry, int64, error) {
+type logEntry struct {
+	Seq         int64           `json:"seq"`
+	Kind        string          `json:"kind"`
+	TargetID    string          `json:"targetId"`
+	MinRevision int64           `json:"minRevision"`
+	Payload     json.RawMessage `json:"payload"`
+}
+
+func (c *Client) fetch(ctx context.Context, since int64) ([]logEntry, int64, error) {
 	endpoint, err := url.Parse(strings.TrimRight(c.cfg.BaseURL, "/") + "/api/v1/nodes/revocations")
 	if err != nil {
 		return nil, since, err
@@ -223,13 +292,8 @@ func (c *Client) fetch(ctx context.Context, since int64) ([]store.RevocationEntr
 		return nil, since, fmt.Errorf("revocations: endpoint returned %d", response.StatusCode)
 	}
 	var page struct {
-		Entries []struct {
-			Seq         int64  `json:"seq"`
-			Kind        string `json:"kind"`
-			TargetID    string `json:"targetId"`
-			MinRevision int64  `json:"minRevision"`
-		} `json:"entries"`
-		Next int64 `json:"next"`
+		Entries []logEntry `json:"entries"`
+		Next    int64      `json:"next"`
 	}
 	raw, err := io.ReadAll(io.LimitReader(response.Body, maxBody))
 	if err != nil {
@@ -238,15 +302,9 @@ func (c *Client) fetch(ctx context.Context, since int64) ([]store.RevocationEntr
 	if err := json.Unmarshal(raw, &page); err != nil {
 		return nil, since, fmt.Errorf("revocations: decode page: %w", err)
 	}
-	entries := make([]store.RevocationEntry, 0, len(page.Entries))
-	for _, entry := range page.Entries {
-		entries = append(entries, store.RevocationEntry{
-			Seq: entry.Seq, Kind: entry.Kind, TargetID: entry.TargetID, MinRevision: entry.MinRevision,
-		})
-	}
 	next := page.Next
 	if next < since {
 		return nil, since, errors.New("revocations: cursor moved backwards")
 	}
-	return entries, next, nil
+	return page.Entries, next, nil
 }
