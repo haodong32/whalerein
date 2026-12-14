@@ -389,15 +389,29 @@ impl Core {
             .pending_commands()?
             .into_iter()
             .find(|pending| pending.request_id == id);
-        eprintln!(
-            "DEBUG-RECOVER id={} pending={:?}",
-            id,
-            pending
-                .as_ref()
-                .map(|p| (&p.request_id, &p.command_id, &p.host_id))
-        );
         let receipt = match pending {
-            Some(_) => self.recover_pending_command(id).await?,
+            Some(pending) => {
+                // Recovery must not depend on the optional Access copy: after
+                // an Access restart the WebSocket request lane does not exist
+                // yet, while the durable Host journal remains authoritative
+                // for a command that may have executed. Validate the pending
+                // identity here and query the Host journal directly.
+                if pending.host_id.is_empty()
+                    || pending.device_id != record.device_id
+                    || (!managed && pending.access_url != record.access_url)
+                {
+                    return Err(CoreError::Conflict(
+                        "command recovery identity is unavailable for this profile".into(),
+                    ));
+                }
+                if pending.host_fingerprint != self.confirmed_host_fingerprint(&pending.host_id)? {
+                    return Err(CoreError::Conflict(
+                        "command belongs to a different confirmed Host identity".into(),
+                    ));
+                }
+                self.recover_command(host, &pending.request_id, &pending.command_id)
+                    .await?
+            }
             None => self.recover_command(host, id, id).await?,
         };
         let path = self.send_record_path(id)?;
@@ -1314,5 +1328,32 @@ mod tests {
         assert!(matches!(timed_out, SendReply::Uncertain));
         assert_eq!(core.send_operation(&id).unwrap().target, target);
         assert_eq!(access.host.lock().unwrap().commands_seen, 1);
+    }
+    // Recovering a detached operation must use the durable Host journal, not
+    // an optional Access copy: after an Access restart there is no request
+    // lane, which is exactly the CLI `operation recover` case.
+    #[tokio::test]
+    async fn operation_recovery_reads_the_host_journal() {
+        let (_directory, path, core, access, secrets) = paired_instance().await;
+        let target = core.operation_session_key(None, "session-1").await.unwrap();
+        let id = Core::new_command_id();
+        access.host.lock().unwrap().drop_command_receipts = true;
+        assert!(core
+            .submit_message_operation(&id, &target, "fixture-input", DeliveryMode::EnqueueAfterRun)
+            .await
+            .is_err());
+        assert_eq!(core.send_operations().unwrap().len(), 1);
+        drop(core);
+
+        access.host.lock().unwrap().drop_command_receipts = false;
+        let reopened = Core::open(&path, secrets).unwrap();
+        let recovered = reopened.recover_send_operation(&id).await.unwrap();
+        assert_eq!(recovered.operation_id, id);
+        assert_eq!(recovered.target, target);
+        assert_eq!(
+            recovered.receipt.as_ref().expect("receipt").status,
+            crate::api::OnlineStatus::Succeeded
+        );
+        assert!(reopened.pending_commands().unwrap().is_empty());
     }
 }
