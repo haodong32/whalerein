@@ -79,12 +79,6 @@ func (s *Store) PairingEvidence(ctx context.Context, requestID string) (PairingE
 	return scanPairingEvidence(row)
 }
 
-// PairingEvidenceByOperation loads the evidence committed for one operation.
-func (s *Store) PairingEvidenceByOperation(ctx context.Context, operationID string) (PairingEvidence, error) {
-	row := s.db.QueryRow(ctx, `SELECT `+pairingEvidenceColumns+` FROM pairing_evidence WHERE operation_id=?1`, operationID)
-	return scanPairingEvidence(row)
-}
-
 // ClaimDuePairingEvidence leases due pending evidence rows for forwarding.
 func (s *Store) ClaimDuePairingEvidence(ctx context.Context, now time.Time, limit int, lease time.Duration) ([]PairingEvidence, error) {
 	if limit <= 0 {
@@ -155,7 +149,8 @@ func (s *Store) ApplyPairingEvidenceResult(ctx context.Context, upd PairingEvide
 // evidence outbox that requests use for command delivery.
 func (s *Store) PublishDuringPairingEvidence(ctx context.Context, requestID string, publish func() error) error {
 	var sessionID, authority *string
-	err := s.poolQueryRow(ctx, `SELECT device_session_id,device_session_authority FROM pairing_evidence WHERE request_id=?1`, requestID).Scan(&sessionID, &authority)
+	var deviceID string
+	err := s.poolQueryRow(ctx, `SELECT device_session_id,device_session_authority,device_id FROM pairing_evidence WHERE request_id=?1`, requestID).Scan(&sessionID, &authority, &deviceID)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return ErrNotFound
 	}
@@ -168,6 +163,14 @@ func (s *Store) PublishDuringPairingEvidence(ctx context.Context, requestID stri
 	current := servingDeviceSessionAuthority(ctx)
 	if authority == nil || (current != "" && *authority != current) {
 		return ErrDeviceSessionEnded
+	}
+	tx, err := s.poolBegin(ctx)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+	if err := lockActiveDeviceSession(ctx, tx, *sessionID, deviceID, "", *authority); err != nil {
+		return err
 	}
 	return publish()
 }

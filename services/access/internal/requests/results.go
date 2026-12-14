@@ -346,12 +346,30 @@ func (s *Service) handlePairingEvidenceResult(ctx context.Context, topicHost str
 		result.GetStatus() == whalereinv1.OnlineStatus_received {
 		return fmt.Errorf("%w: status %s", ErrInvalidResult, whalereinv1.OnlineStatus_name[int32(result.GetStatus())])
 	}
+	// Only a terminal outcome may leave the evidence outbox's claimable state.
+	// Non-terminal statuses (host_accepted/host_offline/unknown) are transport
+	// observations and must not stop the retry loop.
+	switch result.GetStatus() {
+	case whalereinv1.OnlineStatus_succeeded, whalereinv1.OnlineStatus_rejected, whalereinv1.OnlineStatus_failed:
+	default:
+		return fmt.Errorf("%w: non-terminal pairing status %s", ErrInvalidResult, whalereinv1.OnlineStatus_name[int32(result.GetStatus())])
+	}
+	if result.GetRelayVersion() != RelayEpoch {
+		return fmt.Errorf("%w: unsupported relay epoch", ErrProtocolVersion)
+	}
+	if result.GetResultReference() != nil {
+		return fmt.Errorf("%w: pairing result cannot carry a reference", ErrInvalidResult)
+	}
+	body := append([]byte(nil), result.GetResultBody()...)
+	if limit := s.resultLimitBase(); int64(len(body)) > limit {
+		return fmt.Errorf("%w: pairing result exceeds %d bytes", ErrInvalidResult, limit)
+	}
 	applied, err := s.store.ApplyPairingEvidenceResult(ctx, store.PairingEvidenceResult{
 		RequestID:    evidence.RequestID,
 		Status:       result.GetStatus(),
 		ErrorCode:    result.GetErrorCode(),
 		ErrorMessage: result.GetErrorMessage(),
-		Result:       append([]byte(nil), result.GetResultBody()...),
+		Result:       body,
 		At:           s.now(),
 	})
 	if err != nil {

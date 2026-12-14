@@ -90,9 +90,12 @@ type fakeStore struct {
 	noticeStats     store.NoticeBacklog
 	noticeStatsErr  error
 
-	pairingRows    []store.PairingEvidence
-	pairingRetries []string
-	pairingApplied []store.PairingEvidenceResult
+	pairingRows       []store.PairingEvidence
+	pairingByID       map[string]store.PairingEvidence
+	pairingRetries    []string
+	pairingApplied    []store.PairingEvidenceResult
+	pairingAppliedIDs map[string]bool
+	pairingIgnored    int
 }
 
 type noticePublishCall struct {
@@ -1401,15 +1404,101 @@ func (f *fakeStore) RetryPairingEvidence(_ context.Context, requestID string, _,
 	return nil
 }
 
-func (f *fakeStore) PairingEvidence(context.Context, string) (store.PairingEvidence, error) {
+func (f *fakeStore) PairingEvidence(_ context.Context, requestID string) (store.PairingEvidence, error) {
+	if row, ok := f.pairingByID[requestID]; ok {
+		return row, nil
+	}
 	return store.PairingEvidence{}, store.ErrNotFound
 }
 
 func (f *fakeStore) ApplyPairingEvidenceResult(_ context.Context, update store.PairingEvidenceResult) (bool, error) {
 	f.pairingApplied = append(f.pairingApplied, update)
+	if f.pairingAppliedIDs == nil {
+		f.pairingAppliedIDs = map[string]bool{}
+	}
+	if f.pairingAppliedIDs[update.RequestID] {
+		f.pairingIgnored++
+		return false, nil
+	}
+	f.pairingAppliedIDs[update.RequestID] = true
 	return true, nil
 }
 
 func (f *fakeStore) PublishDuringPairingEvidence(_ context.Context, _ string, publish func() error) error {
 	return publish()
+}
+
+func pairingAckFixture(t *testing.T, requestID string) *fixture {
+	t.Helper()
+	f := newFixture(t)
+	f.service.cfg.MaxResultBytes = 1024
+	f.service.cfg.MaxDeliveryBytes = 1 << 20
+	f.store.pairingByID = map[string]store.PairingEvidence{
+		requestID: {RequestID: requestID, HostID: "h1", DeviceID: "d1", ExpiresAt: f.now.Add(time.Minute)},
+	}
+	return f
+}
+
+func pairingAck(requestID string, status whalereinv1.OnlineStatus) *whalereinv1.HostResult {
+	return &whalereinv1.HostResult{
+		RequestId: requestID, HostId: "h1", DeviceId: "d1", ProtocolVersion: 1,
+		RelayVersion: RelayEpoch, Status: status,
+	}
+}
+
+// Only a terminal outcome may leave the pairing evidence outbox claimable;
+// transport observations must not stop the retry loop.
+func TestPairingEvidenceAckRejectsNonTerminalStatuses(t *testing.T) {
+	for _, status := range []whalereinv1.OnlineStatus{
+		whalereinv1.OnlineStatus_host_accepted,
+		whalereinv1.OnlineStatus_host_offline,
+		whalereinv1.OnlineStatus_unknown,
+	} {
+		f := pairingAckFixture(t, "pair-nonterminal-"+status.String())
+		requestID := "pair-nonterminal-" + status.String()
+		if err := f.service.HandleHostResult(context.Background(), "h1", pairingAck(requestID, status)); !errors.Is(err, ErrInvalidResult) {
+			t.Fatalf("%s: error = %v, want ErrInvalidResult", status, err)
+		}
+		if len(f.store.pairingApplied) != 0 {
+			t.Fatalf("%s: non-terminal ack mutated the evidence row", status)
+		}
+	}
+}
+
+func TestPairingEvidenceAckAppliesTerminalStatusOnce(t *testing.T) {
+	const requestID = "pair-terminal"
+	f := pairingAckFixture(t, requestID)
+	ack := pairingAck(requestID, whalereinv1.OnlineStatus_succeeded)
+	ack.ResultBody = []byte("grant")
+	if err := f.service.HandleHostResult(context.Background(), "h1", ack); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.service.HandleHostResult(context.Background(), "h1", ack); err != nil {
+		t.Fatal(err)
+	}
+	if len(f.store.pairingApplied) != 2 || f.store.pairingIgnored != 1 {
+		t.Fatalf("applied=%d ignored=%d", len(f.store.pairingApplied), f.store.pairingIgnored)
+	}
+}
+
+func TestPairingEvidenceAckRejectsInvalidShape(t *testing.T) {
+	const requestID = "pair-shape"
+	oversized := pairingAck(requestID, whalereinv1.OnlineStatus_succeeded)
+	oversized.ResultBody = make([]byte, 2048)
+	referenced := pairingAck(requestID, whalereinv1.OnlineStatus_succeeded)
+	referenced.ResultReference = &whalereinv1.PayloadReference{}
+	foreignRelay := pairingAck(requestID, whalereinv1.OnlineStatus_succeeded)
+	foreignRelay.RelayVersion = RelayEpoch + 1
+	for name, ack := range map[string]*whalereinv1.HostResult{
+		"oversized": oversized, "referenced": referenced, "foreign relay": foreignRelay,
+	} {
+		f := pairingAckFixture(t, requestID)
+		err := f.service.HandleHostResult(context.Background(), "h1", ack)
+		if !errors.Is(err, ErrInvalidResult) && !errors.Is(err, ErrProtocolVersion) {
+			t.Fatalf("%s: error = %v", name, err)
+		}
+		if len(f.store.pairingApplied) != 0 {
+			t.Fatalf("%s: invalid ack mutated the evidence row", name)
+		}
+	}
 }

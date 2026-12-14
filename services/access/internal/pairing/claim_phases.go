@@ -392,16 +392,7 @@ func (s *Service) completeClaim(ctx context.Context, done *completedClaim) (*wha
 		}
 		var err error
 		if done.managed {
-			// Pairing commits are durably recorded in pairing_evidence, not in
-			// the requests table. Apply the managed-session fence against the
-			// evidence row so a managed claim still publishes exactly once.
-			evidence, ok := s.store.(interface {
-				PublishDuringPairingEvidence(context.Context, string, func() error) error
-			})
-			if !ok {
-				return nil, ErrInternal
-			}
-			err = evidence.PublishDuringPairingEvidence(ctx, done.commit.RequestId, publish)
+			err = publishManagedPairing(ctx, s.store, done.commit.RequestId, publish)
 		} else {
 			err = publish()
 		}
@@ -511,4 +502,18 @@ func claimDigest(request *whalereinv1.PairingClaimRequest) []byte {
 	encoded, _ := proto.MarshalOptions{Deterministic: true}.Marshal(request)
 	hash := sha256.Sum256(encoded)
 	return hash[:]
+}
+
+// publishManagedPairing routes a managed pairing claim through the evidence
+// fence. Pairing commits are durably recorded in pairing_evidence, not in the
+// requests table, so a store that only implements the command fence must fail
+// closed instead of silently publishing without a session check.
+func publishManagedPairing(ctx context.Context, store any, requestID string, publish func() error) error {
+	evidence, ok := store.(interface {
+		PublishDuringPairingEvidence(context.Context, string, func() error) error
+	})
+	if !ok {
+		return ErrInternal
+	}
+	return evidence.PublishDuringPairingEvidence(ctx, requestID, publish)
 }
