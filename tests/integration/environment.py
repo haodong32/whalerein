@@ -42,7 +42,16 @@ def wait(predicate, timeout=60, process=None):
         # 20 ms matches the product's delta coalescing window: readiness and
         # command completion are observed promptly without busy-waiting.
         time.sleep(0.02)
-    raise TimeoutError("Expected fixture condition was not observed")
+    tail = ""
+    if process is not None:
+        try:
+            process.output.flush()
+            process.output.seek(0)
+            lines = process.output.read().splitlines()[-8:]
+            tail = "\n" + "\n".join(lines)
+        except (OSError, ValueError):
+            tail = ""
+    raise TimeoutError("Expected fixture condition was not observed" + tail)
 
 
 def owns_listener(process, port, *, wildcard=False):
@@ -356,8 +365,13 @@ class Device:
                 check=False,
                 **streams,
             )
-        except subprocess.TimeoutExpired:
-            raise TimeoutError("CLI operation timed out") from None
+        except subprocess.TimeoutExpired as error:
+            tail = error.stderr or error.stdout or b""
+            if isinstance(tail, str):
+                tail = tail.encode()
+            raise TimeoutError(
+                "CLI operation timed out: " + tail[-800:].decode("utf-8", "replace")
+            ) from None
         values = [
             json.loads(line) for line in result.stdout.splitlines() if line.strip()
         ]

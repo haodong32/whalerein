@@ -110,7 +110,19 @@ class RustScenario(AccessEnvironment):
 
     def pair(self, namespace="client", *, invitation=None):
         device = Device(self.directory, namespace, ca_certificate=getattr(self, "ws_ca", None))
-        return self.pair_device(device, invitation or self.create_invitation()["pairingUri"])
+        try:
+            return self.pair_device(device, invitation or self.create_invitation()["pairingUri"])
+        except Exception as error:
+            # Surface the Access log for this case: a paired-device timeout is
+            # otherwise indistinguishable from a fixture race.
+            tail = ""
+            try:
+                self.access.output.flush()
+                self.access.output.seek(0)
+                tail = "\n".join(self.access.output.read().splitlines()[-12:])
+            except (OSError, ValueError):
+                pass
+            raise AssertionError(f"{error}\nACCESS LOG TAIL:\n{tail}") from error
 
     def pair_device(self, device, invitation):
         if self.owner("snapshot")["pairing_requests"]:
