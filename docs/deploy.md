@@ -343,3 +343,28 @@ rather than migrated in place (see the Cloud release notes).
   `cancel_published_at`, `cancel_attempts` and their store methods) has been
   removed from the schema and store; lease expiry now only marks the local
   claim expired, and the Host request deadline is the single cancel path.
+
+## WebSocket cutover delivery record
+
+- Data plane: Access serves `/v1/ws` on the public listener (signed
+  App-session permit in `Authorization`, `whalerein.v1` subprotocol); Core and
+  Host use matching clients; Mosquitto, its C plugin, `deploy/mosquitto`,
+  `broker/control`, `internal/line` and the paho/rumqttc clients are removed.
+- Durable commands: the WS request lane (`command`/`read`/`heartbeat`, replies
+  on `receipt`/`state`/`heartbeat-ack`) is the only command lane; the HTTP
+  submit/read/heartbeat routes are deleted and production fails closed without
+  a live lane.
+- Authority: Cloud signs scope-only v2 authorities; Core relays them through
+  Access; the Host verifies the canonical signature, scope, expiry and replay
+  monotonicity before a session proof or command is accepted.
+- Storage: Access runs on native SQLite with one checksummed `001_schema.sql`;
+  pairing evidence lives in `pairing_evidence` (same-transaction commit plus a
+  dedicated outbox), and the `requests` table is the durable command/relay
+  record only.
+- Verification: `./repo check` exit 0 and the full `./repo test` suite reports
+  6976 passed / 0 failed / 11 skipped with no incomplete scope; the Cloud
+  worktree passes `go vet ./...`, `go test -count=1 ./...`, `check:static`,
+  `check:docs`, `check:compose` and the ops/repo unit suites at
+  `upstream/pin = c2887ed2`.
+- Operators must rebuild both databases (squashed Cloud migration, squashed
+  node schema/checksum change) and sign in again afterwards.
