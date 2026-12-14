@@ -168,8 +168,24 @@ func (r *Registry) publishAcknowledged(ctx context.Context, channel string, body
 		subscribers = append(subscribers, conn)
 	}
 	r.mu.RUnlock()
+	// A durable request published while its Host reconnects must not be
+	// dropped: QoS1 means delivered, so wait for the subscription to reappear
+	// within the caller's deadline instead of failing on a transient gap.
 	if len(subscribers) == 0 {
-		return false
+		wait := time.NewTicker(10 * time.Millisecond)
+		defer wait.Stop()
+		for len(subscribers) == 0 {
+			select {
+			case <-ctx.Done():
+				return false
+			case <-wait.C:
+			}
+			r.mu.RLock()
+			for conn := range r.channels[channel] {
+				subscribers = append(subscribers, conn)
+			}
+			r.mu.RUnlock()
+		}
 	}
 	acks := make([]<-chan struct{}, 0, len(subscribers))
 	for _, conn := range subscribers {

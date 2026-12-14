@@ -60,6 +60,11 @@ func (s *Service) PublishMessage(ctx context.Context, message Message) error {
 	if message.Topic == "" {
 		return ErrInvalidTopic
 	}
+	// Request-lane publications are durable: a transient Host reconnect gap
+	// must wait for the acknowledged delivery instead of dropping the request.
+	if requiresDeliveryAck(message.Topic) {
+		message.Properties.RequireAck = true
+	}
 	client, directed := s.clientReplyConnection(message)
 	session, ok := s.currentSession()
 	if !ok || session == nil {
@@ -83,6 +88,15 @@ func (s *Service) PublishMessage(ctx context.Context, message Message) error {
 // Publish sends a binary protobuf HostRequest to one host's request topic.
 func (s *Service) Publish(ctx context.Context, hostID string, request *whalereinv1.HostRequest) error {
 	return s.PublishRequest(ctx, hostID, request)
+}
+
+// requiresDeliveryAck reports whether one publish is a durable request that
+// must reach its Host subscriber before Access calls it published. QoS1 in the
+// retired broker meant "delivered", and a reconnect gap must not drop a
+// request.
+func requiresDeliveryAck(topic string) bool {
+	parsed, err := ParseTopic(topic)
+	return err == nil && parsed.Kind == KindRequest
 }
 
 // PublishRequest implements the requests package broker boundary.
