@@ -285,6 +285,88 @@ func (c *wsClient) next(t *testing.T, prefix string, timeout time.Duration) []by
 	}
 }
 
+// nextCorrelated returns the first delivered frame on a channel prefix whose
+// correlation matches, acknowledging reliable deliveries like next.
+func (c *wsClient) nextCorrelated(t *testing.T, prefix, correlation string, timeout time.Duration) (wireFrame, bool) {
+	t.Helper()
+	deadline := time.After(timeout)
+	for {
+		select {
+		case frame := <-c.msgs:
+			if strings.HasPrefix(frame.Channel, prefix) && frame.Correlation == correlation {
+				return frame, true
+			}
+		case <-deadline:
+			return wireFrame{}, false
+		}
+	}
+}
+
+// ensureRequestLanes subscribes the device connection to the server-originated
+// reply lanes of the durable command lane.
+func (c *wsClient) ensureRequestLanes(t *testing.T, hostID, deviceID string) {
+	t.Helper()
+	for _, lane := range []string{"receipt", "state", "heartbeat-ack"} {
+		if err := c.subscribe(t, deviceChannel(hostID, deviceID, lane)); err != nil {
+			t.Fatalf("subscribe %s lane: %v", lane, err)
+		}
+	}
+}
+
+// submitCommandWS publishes a durable command over the WebSocket request lane
+// and returns its receipt. A nil receipt means no reply arrived in time.
+func (c *wsClient) submitCommandWS(t *testing.T, hostID, deviceID string, request *whalereinv1.HostRequest) (*whalereinv1.RequestReceipt, uint32) {
+	t.Helper()
+	c.ensureRequestLanes(t, hostID, deviceID)
+	body, err := proto.Marshal(request)
+	if err != nil {
+		t.Fatalf("encode command: %v", err)
+	}
+	if err := c.publish(t, deviceChannel(hostID, deviceID, "command"), body); err != nil {
+		t.Fatalf("publish command: %v", err)
+	}
+	frame, ok := c.nextCorrelated(t, deviceChannel(hostID, deviceID, "receipt"), request.GetRequestId(), 10*time.Second)
+	if !ok {
+		return nil, 0
+	}
+	receipt := &whalereinv1.RequestReceipt{}
+	if err := proto.Unmarshal(frame.Body, receipt); err != nil {
+		t.Fatalf("decode command receipt: %v", err)
+	}
+	return receipt, frame.ErrorCode
+}
+
+// publishWithCorrelation sends a PUBLISH carrying a correlation and waits for
+// the control acknowledgement by message id.
+func (c *wsClient) publishWithCorrelation(t *testing.T, channel, correlation string, body []byte) error {
+	t.Helper()
+	return c.request(t, wireFrame{Type: framePublish, Channel: channel, Correlation: correlation, Body: body})
+}
+
+// readRequestWS reads one durable request over the WebSocket request lane.
+func (c *wsClient) readRequestWS(t *testing.T, hostID, deviceID, requestID string) (*whalereinv1.RequestState, uint32) {
+	t.Helper()
+	return c.readRequestWSWithin(t, hostID, deviceID, requestID, 10*time.Second)
+}
+
+// readRequestWSWithin is readRequestWS with an explicit reply deadline.
+func (c *wsClient) readRequestWSWithin(t *testing.T, hostID, deviceID, requestID string, timeout time.Duration) (*whalereinv1.RequestState, uint32) {
+	t.Helper()
+	c.ensureRequestLanes(t, hostID, deviceID)
+	if err := c.publishWithCorrelation(t, deviceChannel(hostID, deviceID, "read"), requestID, nil); err != nil {
+		t.Fatalf("publish read: %v", err)
+	}
+	reply, ok := c.nextCorrelated(t, deviceChannel(hostID, deviceID, "state"), requestID, timeout)
+	if !ok {
+		return nil, 0
+	}
+	state := &whalereinv1.RequestState{}
+	if err := proto.Unmarshal(reply.Body, state); err != nil {
+		t.Fatalf("decode request state: %v", err)
+	}
+	return state, reply.ErrorCode
+}
+
 func hostChannel(hostID, suffix string) string {
 	return "host/" + hostID + "/" + suffix
 }

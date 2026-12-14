@@ -18,7 +18,6 @@ import (
 
 	"github.com/gorilla/websocket"
 	whalereinv1 "github.com/whalerein/whalerein/proto/v1/bindings/go"
-	"google.golang.org/protobuf/encoding/protojson"
 	_ "modernc.org/sqlite"
 )
 
@@ -164,17 +163,38 @@ func snapshotDatabase(t *testing.T, source *sql.DB, destination string) {
 	}
 }
 
+// deviceForToken finds the device identity paired with a device permit.
+func (s *stack) deviceForToken(token string) (string, bool) {
+	for index, candidate := range s.tokens {
+		if candidate == token && index < len(s.devices) {
+			return s.devices[index], true
+		}
+	}
+	return "", false
+}
+
+// deviceWS opens a device WebSocket for a permit and registers cleanup.
+func (s *stack) deviceWS(t *testing.T, token string) (*wsClient, string) {
+	t.Helper()
+	device, ok := s.deviceForToken(token)
+	if !ok {
+		t.Fatalf("no device is paired with the supplied permit")
+	}
+	client := &wsClient{}
+	client.connect(t, s.wsAddr, "whalerein-device-"+device, "device:"+device, token)
+	t.Cleanup(client.close)
+	return client, device
+}
+
+// requestState reads one durable request over the WebSocket request lane.
 func requestState(t *testing.T, s *stack, token, requestID string) (*whalereinv1.RequestState, int) {
 	t.Helper()
-	status, body := s.request(t, "GET", "/v1/requests/"+requestID, token)
-	if status != 200 {
-		return nil, status
+	client, device := s.deviceWS(t, token)
+	state, code := client.readRequestWS(t, s.hostID, device, requestID)
+	if state == nil {
+		t.Fatalf("request %s read timed out (code %d)", requestID, code)
 	}
-	state := &whalereinv1.RequestState{}
-	if err := protojson.Unmarshal(body, state); err != nil {
-		t.Fatalf("decode request state: %v (%s)", err, body)
-	}
-	return state, status
+	return state, http.StatusOK
 }
 
 func waitFor(t *testing.T, timeout time.Duration, description string, condition func() bool) {

@@ -133,22 +133,20 @@ func TestGracefulShutdownAndLogRotation(t *testing.T) {
 	// Keep a client polling the in-flight request while SIGTERM arrives.
 	polling := make(chan struct{})
 	stopPolling := make(chan struct{})
+	device := s.devices[0]
 	go func() {
 		defer close(polling)
-		client := &http.Client{Timeout: 2 * time.Second}
+		poller := &wsClient{}
+		poller.connect(t, s.wsAddr, "whalerein-device-"+device, "device:"+device, s.tokens[0])
+		defer poller.close()
 		for {
 			select {
 			case <-stopPolling:
 				return
 			default:
 			}
-			request, err := http.NewRequest(http.MethodGet, s.accessURL+"/v1/requests/"+requestID, nil)
-			if err == nil {
-				request.Header.Set("Authorization", "Bearer "+s.tokens[0])
-				if response, err := client.Do(request); err == nil {
-					response.Body.Close()
-				}
-			}
+			state, _ := poller.readRequestWSWithin(t, s.hostID, device, requestID, 2*time.Second)
+			_ = state
 			time.Sleep(50 * time.Millisecond)
 		}
 	}()

@@ -251,13 +251,25 @@ func (r *restoredRuntime) request(t *testing.T, method, path, token string, body
 	return response.StatusCode, payload
 }
 
+// submit sends a durable command over the WebSocket request lane. The device
+// lane is derived from the request itself, matching how Core addresses it.
 func (r *restoredRuntime) submit(t *testing.T, token, hostID string, request *whalereinv1.HostRequest) (int, []byte) {
 	t.Helper()
-	body, err := protojson.Marshal(request)
-	if err != nil {
-		t.Fatalf("encode request: %v", err)
+	client := &wsClient{}
+	client.connect(t, r.wsAddr, "whalerein-device-"+request.GetDeviceId(), "device:"+request.GetDeviceId(), token)
+	t.Cleanup(client.close)
+	receipt, code := client.submitCommandWS(t, hostID, request.GetDeviceId(), request)
+	if receipt == nil {
+		t.Fatalf("command submission timed out (code %d)", code)
 	}
-	return r.request(t, http.MethodPost, "/v1/hosts/"+hostID+"/requests", token, body)
+	body, err := protojson.Marshal(receipt)
+	if err != nil {
+		t.Fatalf("encode command receipt: %v", err)
+	}
+	if code != 0 {
+		return int(code), body
+	}
+	return http.StatusOK, body
 }
 
 // nextSentRequest reads the next HostRequest on the restored host topic.
@@ -584,7 +596,7 @@ func TestHistoricalRestoreRunsRestoredInstallation(t *testing.T) {
 			RelayVersion:      relayEpochV6,
 		})
 		waitFor(t, 10*time.Second, "fresh command success", func() bool {
-			state, status := requestStateFor(runtime, t, freshToken, freshRequest)
+			state, status := requestStateFor(runtime, t, freshToken, oldHost, freshDevice, freshRequest)
 			return status == http.StatusOK && state.GetStatus() == whalereinv1.OnlineStatus_succeeded
 		})
 
@@ -608,15 +620,14 @@ func TestHistoricalRestoreRunsRestoredInstallation(t *testing.T) {
 }
 
 // requestStateFor reads one request through the restored public API.
-func requestStateFor(runtime *restoredRuntime, t *testing.T, token, requestID string) (*whalereinv1.RequestState, int) {
+func requestStateFor(runtime *restoredRuntime, t *testing.T, token, hostID, deviceID, requestID string) (*whalereinv1.RequestState, int) {
 	t.Helper()
-	status, body := runtime.request(t, http.MethodGet, "/v1/requests/"+requestID, token, nil)
-	if status != http.StatusOK {
-		return nil, status
+	client := &wsClient{}
+	client.connect(t, runtime.wsAddr, "whalerein-device-"+deviceID, "device:"+deviceID, token)
+	t.Cleanup(client.close)
+	state, code := client.readRequestWS(t, hostID, deviceID, requestID)
+	if state == nil {
+		t.Fatalf("request %s read timed out (code %d)", requestID, code)
 	}
-	state := &whalereinv1.RequestState{}
-	if err := protojson.Unmarshal(body, state); err != nil {
-		t.Fatalf("decode restored request state: %v", err)
-	}
-	return state, status
+	return state, http.StatusOK
 }

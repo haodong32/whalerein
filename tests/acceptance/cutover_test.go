@@ -214,7 +214,7 @@ func TestCoordinatedCutoverPreservesRetainedState(t *testing.T) {
 	})
 
 	t.Run("terminal and uncertain command outcomes keep their identities", func(t *testing.T) {
-		state, status := requestStateFor(runtime, t, token, completedRequest)
+		state, status := requestStateFor(runtime, t, token, hostID, device, completedRequest)
 		if status != http.StatusOK {
 			t.Fatalf("retained terminal command read = %d", status)
 		}
@@ -228,7 +228,7 @@ func TestCoordinatedCutoverPreservesRetainedState(t *testing.T) {
 			t.Fatalf("retained terminal command id = %q, want %q", state.GetCommandId(), completedCommand)
 		}
 
-		uncertain, status := requestStateFor(runtime, t, token, uncertainRequest)
+		uncertain, status := requestStateFor(runtime, t, token, hostID, device, uncertainRequest)
 		if status != http.StatusOK {
 			t.Fatalf("retained uncertain command read = %d", status)
 		}
