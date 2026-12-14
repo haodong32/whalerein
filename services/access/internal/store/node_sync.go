@@ -175,7 +175,7 @@ func (s *Store) FinishNodeSyncCommand(ctx context.Context, itemID, kind, resourc
 			    revision=excluded.revision, updated_at=excluded.updated_at,
 			    expires_at=excluded.expires_at
 			WHERE excluded.revision > node_sync_applied.revision`,
-			kind, resourceID, int64(revision), now, expiresAt.UnixMilli()); err != nil {
+			kind, resourceID, int64(revision), now, nodeSyncExpiryMs(expiresAt)); err != nil {
 			return fmt.Errorf("finish node sync command: %w", err)
 		}
 	}
@@ -202,11 +202,21 @@ func (s *Store) AdvanceNodeSyncApplied(ctx context.Context, kind, resourceID str
 		    revision=excluded.revision, updated_at=excluded.updated_at,
 		    expires_at=excluded.expires_at
 		WHERE excluded.revision > node_sync_applied.revision`,
-		kind, resourceID, int64(revision), time.Now().UTC(), expiresAt.UnixMilli())
+		kind, resourceID, int64(revision), time.Now().UTC(), nodeSyncExpiryMs(expiresAt))
 	if err != nil {
 		return false, fmt.Errorf("advance node sync applied: %w", err)
 	}
 	return tag.RowsAffected() == 1, nil
+}
+
+func nodeSyncExpiryMs(expiresAt time.Time) int64 {
+	if expiresAt.IsZero() {
+		return 0
+	}
+	if ms := expiresAt.UnixMilli(); ms > 0 {
+		return ms
+	}
+	return 0
 }
 
 // NodeSyncPendingAcks lists durable acknowledgements not yet sent. A command
