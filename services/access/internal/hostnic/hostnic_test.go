@@ -1,4 +1,4 @@
-package meter
+package hostnic
 
 import (
 	"os"
@@ -45,7 +45,7 @@ func TestParseNetDevRejectsUnknownOrMalformedEntries(t *testing.T) {
 	}
 }
 
-func TestNICReaderReadsInjectedProcFixtures(t *testing.T) {
+func TestReaderReadsInjectedProcFixtures(t *testing.T) {
 	dir := t.TempDir()
 	netDev := filepath.Join(dir, "dev")
 	bootID := filepath.Join(dir, "boot_id")
@@ -55,31 +55,31 @@ func TestNICReaderReadsInjectedProcFixtures(t *testing.T) {
 	if err := os.WriteFile(bootID, []byte("boot-1234\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	reader := &NICReader{interfaceName: "eth0", netDevPath: netDev, bootIDPath: bootID}
+	reader := &Reader{interfaceName: "eth0", netDevPath: netDev, bootIDPath: bootID}
 	counters := reader.Read()
 	if counters.BootID != "boot-1234" || counters.TxBytes != 987654 || counters.RxBytes != 123456 {
 		t.Fatalf("counters = %+v", counters)
 	}
 }
 
-func TestNICReaderReturnsZeroValuesOnMissingFiles(t *testing.T) {
-	reader := &NICReader{
+func TestReaderReturnsZeroValuesOnMissingFiles(t *testing.T) {
+	reader := &Reader{
 		interfaceName: "eth0",
 		netDevPath:    filepath.Join(t.TempDir(), "missing-dev"),
 		bootIDPath:    filepath.Join(t.TempDir(), "missing-boot"),
 	}
 	counters := reader.Read()
-	if counters != (NICCounters{}) {
+	if counters != (Counters{}) {
 		t.Fatalf("counters = %+v", counters)
 	}
-	var nilReader *NICReader
-	if nilReader.Read() != (NICCounters{}) {
+	var nilReader *Reader
+	if nilReader.Read() != (Counters{}) {
 		t.Fatal("nil reader returned counters")
 	}
 }
 
-func TestNewNICReaderUsesDefaultProcPaths(t *testing.T) {
-	reader := NewNICReader("eth0")
+func TestNewReaderUsesDefaultProcPaths(t *testing.T) {
+	reader := New("eth0")
 	if reader.netDevPath != DefaultNetDevPath || reader.bootIDPath != DefaultBootIDPath || reader.interfaceName != "eth0" {
 		t.Fatalf("reader = %+v", reader)
 	}

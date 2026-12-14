@@ -24,6 +24,7 @@ import (
 	"github.com/whalerein/whalerein/services/access/internal/diagnostics"
 	"github.com/whalerein/whalerein/services/access/internal/enforce"
 	"github.com/whalerein/whalerein/services/access/internal/external"
+	"github.com/whalerein/whalerein/services/access/internal/hostnic"
 	"github.com/whalerein/whalerein/services/access/internal/httpapi"
 	"github.com/whalerein/whalerein/services/access/internal/meter"
 	latencyobs "github.com/whalerein/whalerein/services/access/internal/observation"
@@ -137,7 +138,7 @@ func runServerWithStore(ctx context.Context, cfg config.Config, logger *slog.Log
 	load := newMachineLoad()
 	snapshot := nodeSnapshot(readiness, presence.ServingCounts, load, releaseVersion)
 
-	nicReader := meter.NewNICReader(cfg.External.Meter.NICInterface)
+	nicReader := hostnic.New(cfg.External.Meter.NICInterface)
 	healthProvider := func(ctx context.Context) accesssync.Health {
 		ready, hosts, _ := snapshot(ctx)
 		counters := nicReader.Read()

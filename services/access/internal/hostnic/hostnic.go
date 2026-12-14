@@ -1,4 +1,4 @@
-package meter
+package hostnic
 
 import (
 	"os"
@@ -14,26 +14,26 @@ const (
 	DefaultBootIDPath = "/proc/sys/kernel/random/boot_id"
 )
 
-// NICCounters is one cumulative host NIC reading for the process boot.
-type NICCounters struct {
+// Counters is one cumulative host NIC reading for the process boot.
+type Counters struct {
 	BootID  string
 	TxBytes uint64
 	RxBytes uint64
 }
 
-// NICReader reads the cumulative tx/rx byte counters for one interface. All
+// Reader reads the cumulative tx/rx byte counters for one interface. All
 // failures (missing /proc, unknown interface, unreadable boot id) yield zero
 // or empty values so non-Linux hosts and restricted containers keep reporting
 // health instead of failing startup or the sync loop.
-type NICReader struct {
+type Reader struct {
 	interfaceName string
 	netDevPath    string
 	bootIDPath    string
 }
 
-// NewNICReader builds a reader for the configured interface.
-func NewNICReader(interfaceName string) *NICReader {
-	return &NICReader{
+// NewReader builds a reader for the configured interface.
+func New(interfaceName string) *Reader {
+	return &Reader{
 		interfaceName: interfaceName,
 		netDevPath:    DefaultNetDevPath,
 		bootIDPath:    DefaultBootIDPath,
@@ -42,11 +42,11 @@ func NewNICReader(interfaceName string) *NICReader {
 
 // Read returns the current boot id and cumulative counters. It never returns
 // an error.
-func (r *NICReader) Read() NICCounters {
+func (r *Reader) Read() Counters {
 	if r == nil {
-		return NICCounters{}
+		return Counters{}
 	}
-	counters := NICCounters{BootID: readBootID(r.bootIDPath)}
+	counters := Counters{BootID: readBootID(r.bootIDPath)}
 	raw, err := os.ReadFile(r.netDevPath)
 	if err != nil {
 		return counters
