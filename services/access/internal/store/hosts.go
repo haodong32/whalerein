@@ -752,24 +752,18 @@ func commitPairing(ctx context.Context, begin func(context.Context) (pgx.Tx, err
 		if err != nil {
 			return false, err
 		}
-		// A pairing COMMIT is always inline. Bind empty bytes explicitly
-		// because older SQLite schemas used a text literal as a BLOB default.
-		_, err = tx.Exec(ctx, `INSERT INTO requests (
-			request_id,host_id,device_id,kind,protocol_version,status,request_body,expires_at,
-			trace_id,forward_after,created_at,updated_at,payload_digest,result_body,body_reference,result_reference
-		) VALUES (?1,?2,?3,?4,?5,'received',?6,?7,?8,?9,?9,?9,?10,?10,?10,?10)`,
-			notice.RequestId, hostID, deviceID, notice.Kind, notice.ProtocolVersion,
-			committedBody, time.UnixMilli(notice.ExpiresAtUnixMs), notice.TraceId, at, []byte{})
-		if err != nil {
+		// The COMMIT evidence lives in pairing_evidence, which is also the
+		// durable outbox for the Host notice. It is written in the same
+		// transaction that activates the grant, so operation and evidence can
+		// never diverge.
+		if err := insertPairingEvidenceTx(ctx, tx, PairingEvidence{
+			OperationID: operation.ClaimID, RequestID: notice.RequestId,
+			TokenHash: tokenHash, HostID: hostID, DeviceID: deviceID, Fingerprint: fingerprint,
+			AuthHash: authHash, Protocol: notice.ProtocolVersion, Notice: committedBody,
+			SessionID: operation.CloudSessionID, TraceID: notice.TraceId,
+			CreatedAt: at, UpdatedAt: at, ExpiresAt: time.UnixMilli(notice.ExpiresAtUnixMs),
+		}); err != nil {
 			return false, err
-		}
-		if operation.CloudSessionID != "" {
-			if _, err = tx.Exec(ctx, `UPDATE requests SET device_session_id=?2,
-				device_session_authority=(SELECT authority_revision FROM device_sessions WHERE session_id=?2)
-				WHERE request_id=?1`,
-				notice.RequestId, operation.CloudSessionID); err != nil {
-				return false, err
-			}
 		}
 	}
 	if operation != nil {

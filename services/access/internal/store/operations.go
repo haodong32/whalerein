@@ -214,11 +214,11 @@ func verifyPersistedCommitTx(ctx context.Context, tx pgx.Tx, claimID, hostID, de
 	var fingerprint string
 	var requestProtocol uint32
 	var requestCreated, requestExpires time.Time
-	err := tx.QueryRow(ctx, `SELECT r.request_body,o.grant_generation,d.public_key_fingerprint,r.protocol_version,r.created_at,r.expires_at
-      FROM requests r JOIN pairing_outcomes o ON o.commit_request_id=r.request_id
+	err := tx.QueryRow(ctx, `SELECT e.notice,o.grant_generation,d.public_key_fingerprint,e.protocol_version,e.created_at,e.expires_at
+      FROM pairing_evidence e JOIN pairing_outcomes o ON o.commit_request_id=e.request_id
       JOIN devices d ON d.device_id=o.device_id
-      WHERE o.claim_id=?1 AND o.host_id=?2 AND o.device_id=?3 AND r.request_id=?4
-		AND r.host_id=?2 AND r.device_id=?3 AND r.kind=?5`, claimID, hostID, deviceID, requestID, int32(whalereinv1.RequestKind_REQUEST_KIND_PAIRING_AUTHORIZE)).Scan(&body, &generation, &fingerprint, &requestProtocol, &requestCreated, &requestExpires)
+      WHERE o.claim_id=?1 AND o.host_id=?2 AND o.device_id=?3 AND e.request_id=?4
+		AND e.host_id=?2 AND e.device_id=?3`, claimID, hostID, deviceID, requestID).Scan(&body, &generation, &fingerprint, &requestProtocol, &requestCreated, &requestExpires)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return false, nil
 	}
@@ -239,7 +239,7 @@ func verifyPersistedCommitTx(ctx context.Context, tx pgx.Tx, claimID, hostID, de
 func storedPairingAckTx(ctx context.Context, tx pgx.Tx, hostID, deviceID, requestID string) (time.Time, string, bool, error) {
 	var body []byte
 	var received time.Time
-	err := tx.QueryRow(ctx, `SELECT result_body,updated_at FROM requests WHERE request_id=?1 AND host_id=?2 AND device_id=?3 AND kind=?4 AND status='succeeded' AND updated_at<expires_at AND bodies_cleared IS DISTINCT FROM true`, requestID, hostID, deviceID, int32(whalereinv1.RequestKind_REQUEST_KIND_PAIRING_AUTHORIZE)).Scan(&body, &received)
+	err := tx.QueryRow(ctx, `SELECT result,updated_at FROM pairing_evidence WHERE request_id=?1 AND host_id=?2 AND device_id=?3 AND status='succeeded' AND updated_at<expires_at AND result IS NOT NULL`, requestID, hostID, deviceID).Scan(&body, &received)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return time.Time{}, "", false, nil
 	}
@@ -304,7 +304,7 @@ func pairingOutcome(ctx context.Context, begin func(context.Context) (pgx.Tx, er
 	// confirm such a body; an absent body leaves the durable proof intact.
 	if bindingVerified {
 		var retained bool
-		if err = tx.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM requests WHERE request_id=?1 AND octet_length(request_body)>0)`, requestID).Scan(&retained); err != nil {
+		if err = tx.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM pairing_evidence WHERE request_id=?1 AND length(notice)>0)`, requestID).Scan(&retained); err != nil {
 			return out, err
 		}
 		if retained {
@@ -447,7 +447,7 @@ func confirmPairingHostTx(ctx context.Context, tx pgx.Tx, claimID, hostID, devic
 		return false, ErrConflict
 	}
 	var requestExists bool
-	if err := tx.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM requests WHERE request_id=?1 AND host_id=?2 AND device_id=?3 AND kind=?4 AND expires_at>?5)`, requestID, hostID, deviceID, int32(whalereinv1.RequestKind_REQUEST_KIND_PAIRING_AUTHORIZE), at).Scan(&requestExists); err != nil {
+	if err := tx.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM pairing_evidence WHERE request_id=?1 AND host_id=?2 AND device_id=?3 AND expires_at>?4)`, requestID, hostID, deviceID, at).Scan(&requestExists); err != nil {
 		return false, err
 	}
 	if !requestExists {
@@ -488,7 +488,7 @@ func confirmPairingHostTx(ctx context.Context, tx pgx.Tx, claimID, hostID, devic
 		// A previously verified COMMIT may have been deliberately cleared by
 		// retention. A contradictory nonempty body must never use this path.
 		var cleaned bool
-		if err := tx.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM requests WHERE request_id=?1 AND host_id=?2 AND device_id=?3 AND kind=?4 AND protocol_version=?5 AND expires_at>created_at AND bodies_cleared IS TRUE AND octet_length(request_body)=0)`, requestID, hostID, deviceID, int32(whalereinv1.RequestKind_REQUEST_KIND_PAIRING_AUTHORIZE), protocol).Scan(&cleaned); err != nil {
+		if err := tx.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM pairing_evidence WHERE request_id=?1 AND host_id=?2 AND device_id=?3 AND protocol_version=?4 AND expires_at>created_at AND length(notice)>0)`, requestID, hostID, deviceID, protocol).Scan(&cleaned); err != nil {
 			return false, err
 		}
 		if !cleaned {

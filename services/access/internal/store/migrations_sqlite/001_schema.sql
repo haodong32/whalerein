@@ -146,6 +146,37 @@ CREATE TABLE IF NOT EXISTS pairing_outcomes (
     PRIMARY KEY (claim_id)
 );
 
+CREATE TABLE IF NOT EXISTS pairing_evidence (
+    operation_id text NOT NULL,
+    request_id text NOT NULL,
+    token_hash BLOB NOT NULL,
+    host_id text NOT NULL,
+    device_id text NOT NULL,
+    fingerprint text NOT NULL,
+    auth_hash BLOB NOT NULL,
+    protocol_version INTEGER NOT NULL,
+    notice BLOB NOT NULL,
+    result BLOB,
+    status text NOT NULL DEFAULT 'received',
+    error_code INTEGER NOT NULL DEFAULT 0,
+    error_message text NOT NULL DEFAULT '',
+    attempts INTEGER NOT NULL DEFAULT 0,
+    next_forward_at INTEGER NOT NULL,
+    device_session_id text,
+    device_session_authority text,
+    trace_id text NOT NULL,
+    created_at INTEGER NOT NULL,
+    updated_at INTEGER NOT NULL,
+    expires_at INTEGER NOT NULL,
+    PRIMARY KEY (operation_id)
+);
+
+CREATE UNIQUE INDEX IF NOT EXISTS pairing_evidence_request
+    ON pairing_evidence (request_id);
+
+CREATE INDEX IF NOT EXISTS pairing_evidence_due
+    ON pairing_evidence (status, next_forward_at);
+
 CREATE TABLE IF NOT EXISTS host_proof_nonces (
     purpose text NOT NULL,
     nonce_hash BLOB NOT NULL,

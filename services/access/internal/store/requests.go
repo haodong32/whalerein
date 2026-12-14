@@ -11,7 +11,6 @@ import (
 
 	"github.com/jackc/pgx/v5"
 	whalereinv1 "github.com/whalerein/whalerein/proto/v1/bindings/go"
-	"google.golang.org/protobuf/proto"
 )
 
 var requestColumnsR = prefixColumns(requestColumns, "r.")
@@ -663,18 +662,11 @@ func applyHostResult(ctx context.Context, begin func(context.Context) (pgx.Tx, e
 	if update.ResultBody == nil {
 		update.ResultBody = []byte{}
 	}
-	var acknowledgement whalereinv1.PairingClaimResult
-	candidate := update.Status == whalereinv1.OnlineStatus_succeeded && proto.Unmarshal(update.ResultBody, &acknowledgement) == nil && acknowledgement.Authorized && acknowledgement.DeviceId == update.DeviceID
 	tx, err := begin(ctx)
 	if err != nil {
 		return false, err
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
-	if candidate {
-		if _, err = tx.Exec(ctx, `SELECT ?1 /* pg_advisory_xact_lock */`, update.DeviceID); err != nil {
-			return false, err
-		}
-	}
 	// Acquire the request row after the device fence. Sampling time in an
 	// UPDATE expression is insufficient: PostgreSQL may evaluate it before
 	// waiting for the row lock.
@@ -738,21 +730,6 @@ func applyHostResult(ctx context.Context, begin func(context.Context) (pgx.Tx, e
 		return false, fmt.Errorf("apply host result: %w", err)
 	}
 	applied := cmd.RowsAffected() == 1
-	if applied && candidate {
-		var claimID string
-		err = tx.QueryRow(ctx, `SELECT o.claim_id FROM pairing_outcomes o JOIN requests r ON r.request_id=o.commit_request_id
-          WHERE o.commit_request_id=?1 AND o.host_id=?2 AND o.device_id=?3 AND r.kind=?4 AND r.expires_at>?5`, update.RequestID, update.HostID, update.DeviceID, int32(whalereinv1.RequestKind_REQUEST_KIND_PAIRING_AUTHORIZE), update.At).Scan(&claimID)
-		if err == nil {
-			if err := applyDeviceSessionAuthority(ctx, tx); err != nil {
-				return false, err
-			}
-			if _, err = confirmPairingHostTx(ctx, tx, claimID, update.HostID, update.DeviceID, update.RequestID, acknowledgement.GetGrantId(), update.At, true); err != nil {
-				return false, err
-			}
-		} else if !errors.Is(err, pgx.ErrNoRows) {
-			return false, err
-		}
-	}
 	if err = tx.Commit(ctx); err != nil {
 		return false, err
 	}

@@ -408,11 +408,9 @@ func TestSQLiteLatePairingCommitAcknowledgementSurvivesCleanup(t *testing.T) {
 	if accepted, err := data.CommitPairing(ctx, operation.TokenHash, host, device, fingerprint, bytes.Repeat([]byte{4}, 32), now, notice, &operation); err != nil || !accepted {
 		t.Fatalf("admit commit: %v %v", accepted, err)
 	}
-	pending, err := data.GetRequest(ctx, notice.RequestId)
-	if err != nil || !bytes.Equal(pending.RequestBody, notice.Body) ||
-		len(pending.BodyReference) != 0 || len(pending.ResultReference) != 0 ||
-		len(pending.ResultBody) != 0 || len(pending.PayloadDigest) != 0 {
-		t.Fatalf("pairing COMMIT must be stored inline: %v", err)
+	pending, err := data.PairingEvidence(ctx, notice.RequestId)
+	if err != nil || !bytes.Equal(pending.Notice, notice.Body) || len(pending.Result) != 0 {
+		t.Fatalf("pairing COMMIT must be stored as evidence: %v", err)
 	}
 	body, err := proto.Marshal(&whalereinv1.PairingClaimResult{Authorized: true, DeviceId: device, GrantId: grant})
 	if err != nil {
@@ -420,9 +418,9 @@ func TestSQLiteLatePairingCommitAcknowledgementSurvivesCleanup(t *testing.T) {
 	}
 	// The transient waiter has finished. Apply the WebSocket receipt on the
 	// durable request path while the authenticated COMMIT is still live.
-	if applied, err := data.ApplyHostResult(ctx, store.HostResultUpdate{
-		RequestID: notice.RequestId, HostID: host, DeviceID: device,
-		Status: whalereinv1.OnlineStatus_succeeded, ResultBody: body, At: now.Add(time.Second),
+	if applied, err := data.ApplyPairingEvidenceResult(ctx, store.PairingEvidenceResult{
+		RequestID: notice.RequestId, Status: whalereinv1.OnlineStatus_succeeded,
+		Result: body, At: now.Add(time.Second),
 	}); err != nil || !applied {
 		t.Fatalf("apply late acknowledgement: %v %v", applied, err)
 	}
@@ -435,5 +433,40 @@ func TestSQLiteLatePairingCommitAcknowledgementSurvivesCleanup(t *testing.T) {
 	outcome, err := data.PairingOutcome(ctx, claim, device)
 	if err != nil || !outcome.Active || !outcome.HostConfirmed || outcome.GrantID != grant {
 		t.Fatalf("late confirmation was not retained: %v", err)
+	}
+}
+
+// A pairing COMMIT is durable evidence in its own table and never a generic
+// request row: command rows and pairing evidence must stay separable so the
+// command lane can evolve without carrying pairing state.
+func TestSQLitePairingCommitWritesEvidenceNotARequestRow(t *testing.T) {
+	ctx := context.Background()
+	path := filepath.Join(t.TempDir(), "access.db")
+	data, err := store.Open(ctx, path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer data.Close()
+	if err := data.Migrate(ctx); err != nil {
+		t.Fatal(err)
+	}
+	now := time.Now().UTC().Truncate(time.Millisecond)
+	const host, device, claim = "host", "device", "claim"
+	if _, err := data.EnsureHost(ctx, host); err != nil {
+		t.Fatal(err)
+	}
+	fingerprint, operation, notice := sqliteCommittedPairingFixture(t, data, ctx, host, device, claim, now)
+	if accepted, err := data.CommitPairing(ctx, operation.TokenHash, host, device, fingerprint, bytes.Repeat([]byte{4}, 32), now, notice, &operation); err != nil || !accepted {
+		t.Fatalf("admit commit: %v %v", accepted, err)
+	}
+	if _, err := data.GetRequest(ctx, notice.RequestId); !errors.Is(err, store.ErrNotFound) {
+		t.Fatalf("pairing evidence must not create a requests row: %v", err)
+	}
+	evidence, err := data.PairingEvidence(ctx, notice.RequestId)
+	if err != nil || !bytes.Equal(evidence.Notice, notice.Body) || evidence.HostID != host || evidence.DeviceID != device {
+		t.Fatalf("pairing evidence = %+v, %v", evidence, err)
+	}
+	if evidence.Status != whalereinv1.OnlineStatus_received {
+		t.Fatalf("evidence status = %v", evidence.Status)
 	}
 }

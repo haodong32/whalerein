@@ -1394,12 +1394,15 @@ func (f *fakeStore) PairingOperation(_ context.Context, id string) (store.Pairin
 	}
 	return op, nil
 }
-func (f *fakeStore) GetRequest(_ context.Context, id string) (store.Request, error) {
+func (f *fakeStore) PairingEvidence(_ context.Context, id string) (store.PairingEvidence, error) {
 	r, ok := f.notices[id]
 	if !ok {
-		return r, store.ErrNotFound
+		return store.PairingEvidence{}, store.ErrNotFound
 	}
-	return r, nil
+	return store.PairingEvidence{
+		RequestID: r.RequestID, HostID: r.HostID, DeviceID: r.DeviceID, Protocol: r.ProtocolVersion,
+		Notice: r.RequestBody, Result: r.ResultBody, Status: r.Status, ExpiresAt: r.ExpiresAt,
+	}, nil
 }
 
 func TestDurablePairingRecoversAfterServiceRestartWithoutPersistingCredential(t *testing.T) {

@@ -65,6 +65,11 @@ type Store interface {
 	MarkNoticePublished(ctx context.Context, requestID string, status whalereinv1.OnlineStatus, updatedAt time.Time, now time.Time) (bool, error)
 	MarkNoticeFailure(ctx context.Context, requestID string, now, nextAttempt time.Time) error
 	NoticeStats(ctx context.Context) (store.NoticeBacklog, error)
+	ClaimDuePairingEvidence(ctx context.Context, now time.Time, limit int, lease time.Duration) ([]store.PairingEvidence, error)
+	RetryPairingEvidence(ctx context.Context, requestID string, now, next time.Time) error
+	PairingEvidence(ctx context.Context, requestID string) (store.PairingEvidence, error)
+	ApplyPairingEvidenceResult(ctx context.Context, update store.PairingEvidenceResult) (bool, error)
+	PublishDuringPairingEvidence(ctx context.Context, requestID string, publish func() error) error
 }
 
 // Broker publishes one HostRequest after the transaction commits, the exact

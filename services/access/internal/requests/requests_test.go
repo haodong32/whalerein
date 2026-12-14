@@ -89,6 +89,10 @@ type fakeStore struct {
 	noticeMarkErr   error
 	noticeStats     store.NoticeBacklog
 	noticeStatsErr  error
+
+	pairingRows    []store.PairingEvidence
+	pairingRetries []string
+	pairingApplied []store.PairingEvidenceResult
 }
 
 type noticePublishCall struct {
@@ -485,23 +489,38 @@ func TestForwardLoopSkipsUnavailablePresenceAndClosesKnownOfflineHost(t *testing
 	}
 }
 
-func TestForwardLoopRetainsPairingCommitWhileHostIsOffline(t *testing.T) {
+func TestPairingEvidenceRetriesWhileHostIsOffline(t *testing.T) {
 	f := newFixture(t)
 	f.presence.online["h1"] = false
-	f.store.claimRows = []store.Request{{
+	f.store.pairingRows = []store.PairingEvidence{{
 		RequestID: "pair-1", HostID: "h1", DeviceID: "d1",
-		Kind:   whalereinv1.RequestKind_REQUEST_KIND_PAIRING_AUTHORIZE,
-		Status: whalereinv1.OnlineStatus_received, ForwardState: store.ForwardPending,
 		ExpiresAt: f.now.Add(time.Minute),
 	}}
-	if err := f.service.ForwardDue(context.Background()); err != nil {
+	if err := f.service.ForwardDuePairingEvidence(context.Background()); err != nil {
 		t.Fatal(err)
 	}
 	if len(f.broker.published) != 0 {
-		t.Fatal("pairing commit was published to an offline host")
+		t.Fatal("pairing evidence was published to an offline host")
 	}
-	if len(f.store.applyCalls) != 0 {
-		t.Fatal("pairing commit was finalized while the host was offline")
+	if len(f.store.pairingRetries) != 1 || f.store.pairingRetries[0] != "pair-1" {
+		t.Fatalf("evidence retry = %v", f.store.pairingRetries)
+	}
+	if len(f.store.pairingApplied) != 0 {
+		t.Fatal("pairing evidence was finalized while the host was offline")
+	}
+}
+
+func TestPairingEvidencePublishesToOnlineHost(t *testing.T) {
+	f := newFixture(t)
+	f.store.pairingRows = []store.PairingEvidence{{
+		RequestID: "pair-2", HostID: "h1", DeviceID: "d1", Protocol: 1,
+		Notice: []byte("notice"), ExpiresAt: f.now.Add(time.Minute), TraceID: "trace",
+	}}
+	if err := f.service.ForwardDuePairingEvidence(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if len(f.broker.published) != 1 || f.broker.published[0].GetRequestId() != "pair-2" {
+		t.Fatalf("published = %v", f.broker.published)
 	}
 }
 
@@ -1371,4 +1390,26 @@ func TestSubmitClampsDeclaredResultBoundToAccessBudgets(t *testing.T) {
 	if err != nil || row.Stamp == nil || row.Stamp.ResultLimitBytes != f.service.cfg.MaxResultBytes {
 		t.Fatalf("unset declaration did not use the Access cap: %+v, %v", row.Stamp, err)
 	}
+}
+
+func (f *fakeStore) ClaimDuePairingEvidence(context.Context, time.Time, int, time.Duration) ([]store.PairingEvidence, error) {
+	return f.pairingRows, nil
+}
+
+func (f *fakeStore) RetryPairingEvidence(_ context.Context, requestID string, _, _ time.Time) error {
+	f.pairingRetries = append(f.pairingRetries, requestID)
+	return nil
+}
+
+func (f *fakeStore) PairingEvidence(context.Context, string) (store.PairingEvidence, error) {
+	return store.PairingEvidence{}, store.ErrNotFound
+}
+
+func (f *fakeStore) ApplyPairingEvidenceResult(_ context.Context, update store.PairingEvidenceResult) (bool, error) {
+	f.pairingApplied = append(f.pairingApplied, update)
+	return true, nil
+}
+
+func (f *fakeStore) PublishDuringPairingEvidence(_ context.Context, _ string, publish func() error) error {
+	return publish()
 }

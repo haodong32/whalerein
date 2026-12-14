@@ -63,9 +63,18 @@ func (tx *confirmTestTx) QueryRow(_ context.Context, sql string, args ...any) pg
 	step := "fingerprint"
 	var values []any
 	switch {
-	case strings.Contains(sql, "SELECT EXISTS(SELECT 1 FROM requests"):
+	case strings.Contains(sql, "SELECT EXISTS(SELECT 1 FROM pairing_evidence") && strings.Contains(sql, "length(notice)>0"):
+		step = "cleaned"
+		if len(args) != 1 {
+			tx.t.Fatal("wrong retained scope")
+		}
+		if len(args) != 4 || args[0] != "request" || args[1] != "host" || args[2] != "device" {
+			tx.t.Fatal("cleaned scope changed")
+		}
+		values = []any{true}
+	case strings.Contains(sql, "SELECT EXISTS(SELECT 1 FROM pairing_evidence"):
 		step = "request"
-		if len(args) != 5 || args[0] != "request" || args[1] != "host" || args[2] != "device" || args[4] != tx.at {
+		if len(args) != 4 || args[0] != "request" || args[1] != "host" || args[2] != "device" || args[3] != tx.at {
 			tx.t.Fatal("request scope or deadline changed")
 		}
 		values = []any{tx.mode != "request-missing"}
@@ -96,7 +105,7 @@ func (tx *confirmTestTx) QueryRow(_ context.Context, sql string, args ...any) pg
 		}
 		encoded, _ := proto.Marshal(response)
 		values = []any{encoded}
-	case strings.Contains(sql, "SELECT r.request_body,o.grant_generation"):
+	case strings.Contains(sql, "SELECT e.notice,o.grant_generation"):
 		step = "binding"
 		body, _ := proto.Marshal(&whalereinv1.PairingClaim{ClaimId: "claim", DeviceId: "device", Phase: whalereinv1.PairingPhase_PAIRING_PHASE_COMMIT, DevicePublicKey: tx.key[:32], DevicePqPublicKey: tx.key[32:], GrantGeneration: 1, ExpiresAtUnixMs: tx.at.Add(time.Minute).UnixMilli()})
 		values = []any{body, uint64(1), identity.Fingerprint(tx.key), uint32(1), tx.at, tx.at.Add(time.Minute)}
@@ -198,7 +207,7 @@ func (r outcomeObservationRow) Scan(d ...any) error {
 	case "ack":
 		*d[0].(*[]byte) = tx.ack
 		*d[1].(*time.Time) = tx.at
-	case "request":
+	case "request", "cleaned":
 		*d[0].(*bool) = true
 	case "outcome":
 		*d[0].(*[]byte) = tx.key
@@ -316,16 +325,18 @@ func (tx *outcomeObservationTx) QueryRow(_ context.Context, sql string, args ...
 		if len(args) != 2 || args[0] != "claim" || args[1] != "device" {
 			tx.t.Fatal("wrong outcome identity")
 		}
-	case strings.Contains(sql, "SELECT result_body"):
+	case strings.Contains(sql, "SELECT result,updated_at FROM pairing_evidence"):
 		step = "ack"
-		if len(args) != 4 || args[0] != "request" || args[1] != "host" || args[2] != "device" {
+		if len(args) != 3 || args[0] != "request" || args[1] != "host" || args[2] != "device" {
 			tx.t.Fatal("wrong acknowledgement scope")
 		}
-	case strings.Contains(sql, "SELECT EXISTS(SELECT 1 FROM requests"):
+	case strings.Contains(sql, "SELECT EXISTS(SELECT 1 FROM pairing_evidence") && strings.Contains(sql, "length(notice)>0"):
+		step = "cleaned"
+	case strings.Contains(sql, "SELECT EXISTS(SELECT 1 FROM pairing_evidence"):
 		step = "request"
 	case strings.Contains(sql, "SELECT o.device_public_key"):
 		step = "outcome"
-	case strings.Contains(sql, "SELECT r.request_body,o.grant_generation"):
+	case strings.Contains(sql, "SELECT e.notice,o.grant_generation"):
 		step = "binding"
 	}
 	tx.steps = append(tx.steps, step)
@@ -467,7 +478,7 @@ func TestHostResultConfirmsOnlyAValidScopedAcknowledgementInSameTransaction(t *t
 		want                      bool
 		wantErr                   error
 	}{
-		{"ordinary result", false, false, false, 1, true, nil}, {"valid acknowledgement", true, true, true, 1, true, nil}, {"no-outcome", true, true, true, 1, true, nil}, {"wrong device acknowledgement", true, true, false, 1, true, nil}, {"not authorized acknowledgement", true, false, true, 1, true, nil}, {"unmatched request", true, true, true, 0, false, nil}, {"lock-error", true, true, true, 1, false, errStoreUnit}, {"request-lock-error", true, true, true, 1, false, errStoreUnit}, {"request-lock-missing", true, true, true, 1, false, nil}, {"clock-error", true, true, true, 1, false, errStoreUnit}, {"update-error", true, true, true, 1, false, errStoreUnit}, {"lookup-error", true, true, true, 1, false, errStoreUnit}, {"commit-error", false, false, false, 1, false, errStoreUnit},
+		{"ordinary result", false, false, false, 1, true, nil}, {"valid acknowledgement", true, true, true, 1, true, nil}, {"no-outcome", true, true, true, 1, true, nil}, {"wrong device acknowledgement", true, true, false, 1, true, nil}, {"not authorized acknowledgement", true, false, true, 1, true, nil}, {"unmatched request", true, true, true, 0, false, nil}, {"request-lock-error", true, true, true, 1, false, errStoreUnit}, {"request-lock-missing", true, true, true, 1, false, nil}, {"clock-error", true, true, true, 1, false, errStoreUnit}, {"update-error", true, true, true, 1, false, errStoreUnit}, {"commit-error", false, false, false, 1, false, errStoreUnit},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			body := []byte{0xff}
@@ -487,11 +498,12 @@ func TestHostResultConfirmsOnlyAValidScopedAcknowledgementInSameTransaction(t *t
 			if tx.steps[len(tx.steps)-1] != "rollback" {
 				t.Fatal("transaction not released")
 			}
-			if !tc.ack || !tc.authorized || !tc.matching {
-				for _, step := range tx.steps {
-					if step == "lock" || step == "find-outcome" {
-						t.Fatal("ordinary result triggered pairing confirmation")
-					}
+			// Pairing acknowledgements never traverse the command-result path;
+			// the evidence outbox owns them, so this path must not acquire the
+			// pairing device fence or look up an outcome.
+			for _, step := range tx.steps {
+				if step == "lock" || step == "find-outcome" {
+					t.Fatal("command result triggered pairing confirmation")
 				}
 			}
 		})

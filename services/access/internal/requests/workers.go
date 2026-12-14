@@ -69,11 +69,6 @@ func (s *Service) ForwardDue(ctx context.Context) error {
 			}
 		}
 		if !s.presence.IsHostOnline(ctx, row.HostID) {
-			if row.Kind == whalereinv1.RequestKind_REQUEST_KIND_PAIRING_AUTHORIZE {
-				// Pairing COMMIT is a durable outbox item. Keep it leased for
-				// the next retry instead of publishing while the host is gone.
-				continue
-			}
 			if _, applyErr := s.store.ApplyHostResult(ctx, store.HostResultUpdate{
 				RequestID: row.RequestID,
 				HostID:    row.HostID,
@@ -112,14 +107,6 @@ func (s *Service) ForwardDue(ctx context.Context) error {
 		}
 		if err != nil {
 			if errors.Is(err, broker.ErrPeerTransportUnsupported) || errors.Is(err, broker.ErrMessageBudget) {
-				// Pairing COMMIT is a durable outbox item and must keep retrying
-				// until its deadline, including across transient peer capability.
-				if row.Kind == whalereinv1.RequestKind_REQUEST_KIND_PAIRING_AUTHORIZE {
-					if markErr := s.store.MarkPublishFailure(ctx, row.RequestID, now, s.cfg.RetryInterval, s.cfg.MaxAttempts); markErr != nil {
-						return markErr
-					}
-					continue
-				}
 				code := whalereinv1.ErrorCode_protocol_version_incompatible
 				if errors.Is(err, broker.ErrMessageBudget) {
 					code = whalereinv1.ErrorCode_payload_too_large
@@ -410,6 +397,58 @@ func (s *Service) Run(ctx context.Context) error {
 			if err := s.ForwardDue(ctx); err != nil && ctx.Err() == nil {
 				s.logger.Warn("forward loop failed", "error", err.Error())
 			}
+			if err := s.ForwardDuePairingEvidence(ctx); err != nil && ctx.Err() == nil {
+				s.logger.Warn("pairing evidence forward failed", "error", err.Error())
+			}
 		}
 	}
+}
+
+// ForwardDuePairingEvidence delivers the durable pairing COMMIT outbox. It is
+// separate from the command forwarder because pairing evidence retries until
+// its deadline and never becomes terminal through attempt exhaustion.
+func (s *Service) ForwardDuePairingEvidence(ctx context.Context) error {
+	ctx = store.WithDeviceSessionAuthority(ctx, s.cfg.SessionAuthorityRevision)
+	now := s.now()
+	if !s.presence.Available() {
+		return nil
+	}
+	rows, err := s.store.ClaimDuePairingEvidence(ctx, now, s.cfg.BatchSize, s.cfg.Lease)
+	if err != nil {
+		return err
+	}
+	for _, ev := range rows {
+		if ctx.Err() != nil {
+			return nil
+		}
+		if !s.presence.IsHostOnline(ctx, ev.HostID) {
+			if err := s.store.RetryPairingEvidence(ctx, ev.RequestID, now, now.Add(s.cfg.RetryInterval)); err != nil {
+				return err
+			}
+			continue
+		}
+		request := &whalereinv1.HostRequest{
+			RequestId:       ev.RequestID,
+			HostId:          ev.HostID,
+			DeviceId:        ev.DeviceID,
+			Kind:            whalereinv1.RequestKind_REQUEST_KIND_PAIRING_AUTHORIZE,
+			ProtocolVersion: ev.Protocol,
+			Body:            ev.Notice,
+			ExpiresAtUnixMs: ev.ExpiresAt.UnixMilli(),
+			TraceId:         ev.TraceID,
+			RelayVersion:    RelayEpoch,
+			DeviceSessionId: ev.SessionID,
+		}
+		publish := func() error { return s.broker.PublishRequest(ctx, ev.HostID, request) }
+		if err := s.store.PublishDuringPairingEvidence(ctx, ev.RequestID, publish); err != nil {
+			if errors.Is(err, store.ErrDeviceSessionEnded) || errors.Is(err, store.ErrNotFound) {
+				continue
+			}
+			if err := s.store.RetryPairingEvidence(ctx, ev.RequestID, now, now.Add(s.cfg.RetryInterval)); err != nil {
+				return err
+			}
+			s.logger.Warn("pairing evidence publish failed", "request", s.masker.Request(ev.RequestID), "trace_id", ev.TraceID)
+		}
+	}
+	return nil
 }

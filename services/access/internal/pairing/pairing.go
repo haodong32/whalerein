@@ -64,7 +64,7 @@ type Store interface {
 	PairingFenced(ctx context.Context, claimID, hostID, deviceID string) (bool, error)
 	PairingOutcome(ctx context.Context, claimID, deviceID string) (store.PairingOutcome, error)
 	ConfirmPairingHost(ctx context.Context, claimID, hostID, deviceID, requestID, grantID string, at time.Time) (bool, error)
-	GetRequest(ctx context.Context, requestID string) (store.Request, error)
+	PairingEvidence(ctx context.Context, requestID string) (store.PairingEvidence, error)
 	GetHost(ctx context.Context, hostID string) (store.Host, error)
 	HostDirectory(ctx context.Context, hostID string, tokenHash []byte, now time.Time) (store.HostDirectory, error)
 	CreatePairingToken(ctx context.Context, tokenHash []byte, hostID string, expiresAt time.Time, at time.Time) error
@@ -464,18 +464,18 @@ func (s *Service) claim(ctx context.Context, request *whalereinv1.PairingClaimRe
 			if proto.Unmarshal(op.FinishResponse, &response) != nil {
 				return nil, ErrInternal
 			}
-			notice, err := s.store.GetRequest(ctx, op.CommitRequestID)
+			evidence, err := s.store.PairingEvidence(ctx, op.CommitRequestID)
 			if err != nil {
 				if errors.Is(err, store.ErrNotFound) {
 					return nil, ErrPairingCommittedUnconfirmed
 				}
 				return nil, ErrInternal
 			}
-			if len(notice.RequestBody) == 0 || !now.Before(notice.ExpiresAt) {
+			if len(evidence.Notice) == 0 || !now.Before(evidence.ExpiresAt) {
 				return nil, ErrPairingCommittedUnconfirmed
 			}
 			var storedCommit whalereinv1.PairingClaimResult
-			ready := notice.Status == whalereinv1.OnlineStatus_succeeded && proto.Unmarshal(notice.ResultBody, &storedCommit) == nil && storedCommit.Authorized && storedCommit.DeviceId == request.DeviceId
+			ready := evidence.Status == whalereinv1.OnlineStatus_succeeded && proto.Unmarshal(evidence.Result, &storedCommit) == nil && storedCommit.Authorized && storedCommit.DeviceId == request.DeviceId
 			if ready {
 				grantID := storedCommit.GetGrantId()
 				if !validHostGrantID(grantID) {
@@ -487,8 +487,8 @@ func (s *Service) claim(ctx context.Context, request *whalereinv1.PairingClaimRe
 				response.GrantId = grantID
 			}
 			done := &completedClaim{ready: ready, cloud: scope != nil, managed: scope != nil && scope.SessionID != "", response: &response, commit: &whalereinv1.HostRequest{
-				RequestId: notice.RequestID, HostId: notice.HostID, DeviceId: notice.DeviceID, Kind: notice.Kind,
-				ProtocolVersion: notice.ProtocolVersion, Body: notice.RequestBody, ExpiresAtUnixMs: notice.ExpiresAt.UnixMilli()}}
+				RequestId: evidence.RequestID, HostId: evidence.HostID, DeviceId: evidence.DeviceID, Kind: whalereinv1.RequestKind_REQUEST_KIND_PAIRING_AUTHORIZE,
+				ProtocolVersion: evidence.Protocol, Body: evidence.Notice, ExpiresAtUnixMs: evidence.ExpiresAt.UnixMilli()}}
 			response.DeviceToken = request.DeviceToken
 			completed, err := s.completeClaim(ctx, done)
 			if response.Status == statusApproved && errors.Is(err, ErrHostUnavailable) {

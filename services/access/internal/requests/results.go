@@ -165,7 +165,9 @@ func (s *Service) HandleHostResult(ctx context.Context, topicHost string, result
 	row, err := s.store.GetRequest(ctx, result.GetRequestId())
 	if err != nil {
 		if errors.Is(err, store.ErrNotFound) {
-			return ErrNotFound
+			// Pairing COMMIT evidence is stored separately from command rows;
+			// its Host acknowledgement lands in the evidence outbox.
+			return s.handlePairingEvidenceResult(ctx, topicHost, result)
 		}
 		return fmt.Errorf("get request for result: %w", err)
 	}
@@ -321,4 +323,42 @@ func commandTerminalOutcome(status whalereinv1.OnlineStatus) observation.Outcome
 // pair. A same-id command from another device never joins this operation.
 func commandScope(hostID, deviceID string) string {
 	return observation.Scope(hostID, deviceID)
+}
+
+// handlePairingEvidenceResult applies the Host acknowledgement for a pairing
+// COMMIT that is no longer a requests row. A late or duplicate acknowledgement
+// is not a state transition and is acknowledged without changing the row.
+func (s *Service) handlePairingEvidenceResult(ctx context.Context, topicHost string, result *whalereinv1.HostResult) error {
+	evidence, err := s.store.PairingEvidence(ctx, result.GetRequestId())
+	if err != nil {
+		if errors.Is(err, store.ErrNotFound) {
+			return ErrNotFound
+		}
+		return fmt.Errorf("get pairing evidence: %w", err)
+	}
+	if evidence.HostID != topicHost {
+		return fmt.Errorf("%w: evidence belongs to another host", ErrResultMismatch)
+	}
+	if result.GetDeviceId() != "" && result.GetDeviceId() != evidence.DeviceID {
+		return fmt.Errorf("%w: device id differs", ErrResultMismatch)
+	}
+	if !store.ValidStatus(result.GetStatus()) || result.GetStatus() == whalereinv1.OnlineStatus_online_status_unspecified ||
+		result.GetStatus() == whalereinv1.OnlineStatus_received {
+		return fmt.Errorf("%w: status %s", ErrInvalidResult, whalereinv1.OnlineStatus_name[int32(result.GetStatus())])
+	}
+	applied, err := s.store.ApplyPairingEvidenceResult(ctx, store.PairingEvidenceResult{
+		RequestID:    evidence.RequestID,
+		Status:       result.GetStatus(),
+		ErrorCode:    result.GetErrorCode(),
+		ErrorMessage: result.GetErrorMessage(),
+		Result:       append([]byte(nil), result.GetResultBody()...),
+		At:           s.now(),
+	})
+	if err != nil {
+		return fmt.Errorf("apply pairing evidence result: %w", err)
+	}
+	if !applied {
+		s.logger.Info("pairing evidence result is late or duplicate", "request", s.masker.Request(evidence.RequestID), "trace_id", evidence.TraceID)
+	}
+	return nil
 }

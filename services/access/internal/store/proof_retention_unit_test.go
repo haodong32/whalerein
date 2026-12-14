@@ -35,12 +35,12 @@ type proofEvidenceTx struct {
 
 func (tx *proofEvidenceTx) QueryRow(_ context.Context, sql string, args ...any) pgx.Row {
 	switch {
-	case strings.Contains(sql, "bodies_cleared IS TRUE"):
+	case strings.Contains(sql, "length(notice)>0"):
 		tx.steps = append(tx.steps, "cleaned")
 		return syntheticRow{err: tx.cleanedErr, fill: func(dest ...any) { *dest[0].(*bool) = tx.cleaned }}
-	case strings.Contains(sql, "SELECT EXISTS(SELECT 1 FROM requests"):
+	case strings.Contains(sql, "SELECT EXISTS(SELECT 1 FROM pairing_evidence"):
 		tx.steps = append(tx.steps, "request")
-		if len(args) != 5 {
+		if len(args) != 4 {
 			tx.t.Fatal("request existence must be scoped by identity and deadline")
 		}
 		return syntheticRow{fill: func(dest ...any) { *dest[0].(*bool) = tx.requestExists }}
@@ -55,7 +55,7 @@ func (tx *proofEvidenceTx) QueryRow(_ context.Context, sql string, args ...any) 
 	case strings.Contains(sql, "SELECT public_key_fingerprint"):
 		tx.steps = append(tx.steps, "fingerprint")
 		return syntheticRow{fill: func(dest ...any) { *dest[0].(*string) = tx.fingerprint }}
-	case strings.Contains(sql, "SELECT r.request_body,o.grant_generation"):
+	case strings.Contains(sql, "SELECT e.notice,o.grant_generation"):
 		tx.steps = append(tx.steps, "binding")
 		if tx.bindingErr != nil {
 			return syntheticRow{err: tx.bindingErr}

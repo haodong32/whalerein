@@ -476,10 +476,10 @@ func (tx *commitPairingTx) Exec(_ context.Context, sql string, args ...any) (pgc
 		step = "credential-write"
 	case strings.Contains(sql, "INSERT INTO grants"):
 		step = "grant-write"
-	case strings.Contains(sql, "INSERT INTO requests"):
+	case strings.Contains(sql, "INSERT INTO pairing_evidence"):
 		step = "notice-write"
-		if len(args) > 5 {
-			tx.insertedNotice = append([]byte(nil), args[5].([]byte)...)
+		if len(args) > 8 {
+			tx.insertedNotice = append([]byte(nil), args[8].([]byte)...)
 		}
 	case strings.Contains(sql, "UPDATE pairing_operations"):
 		step = "operation-write"
