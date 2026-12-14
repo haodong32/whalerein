@@ -313,12 +313,16 @@ rather than migrated in place (see the Cloud release notes).
   `workspace_block`, so billing, audit and blocking are unchanged. Deleting
   those Cloud-side rollups would change billing and enforcement semantics, so
   that remainder stays a product decision, not dead-code removal.
-- Wave 3 client work is partly done: `#25` revoked-command identities now live
-  in one anchored table with a one-time import; `#19` now has a shared
-  `crates/cloud-account` catalogue/transport/read-only calls and the desktop
-  command surface is split by responsibility, while the desktop secret-store
-  adoption and renew-policy sharing remain; `#15` split the oversized hub
-  router modules without behaviour change.
+- Wave 3 client work is done: `#25` revoked-command identities live in one
+  anchored table with a one-time import; `#19` centralised the Cloud account
+  surface in `crates/cloud-account` — environment catalogue, HTTP calls,
+  `SecretStore` (memory/file/keyring including the Windows DPAPI branch) and the
+  permit renewal policy (`renewal.rs`). Core re-exports the store and delegates
+  renewal to the shared policy; the desktop persists its account through the same
+  store with the unchanged keychain service/key, so no session migration is
+  needed. Keychain integration tests (gated on `WHALEREIN_KEYCHAIN_TESTS=1`)
+  pass on a real login keychain. `#15` split the oversized hub router modules
+  without behaviour change.
 - `#27` Codex adapter slimming: done. The approval/question lifecycle state
   machine now lives once in `host/hub/src/approval.rs` as a protocol-free
   generic `Registry<K, V>` (pending map plus settling/resolved/retired/uncertain

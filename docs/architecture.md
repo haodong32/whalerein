@@ -42,6 +42,13 @@ adapter boundary (`host/hub/src/adapter.rs`). Access is a Go monolith backed by
 node-local SQLite and uses the same database for forwarding work. Deployment configuration
 stays in `deploy/`.
 
+`crates/cloud-account` is the one shared client crate for Cloud account
+concerns: environment catalogue, HTTP calls, session validation, the
+`SecretStore` boundary (memory, file and OS keyring) and the permit renewal
+policy. Core re-exports its secret store and delegates renewal to it, and the
+desktop uses the same store instead of a private keychain implementation, so
+credential handling and renewal timing cannot drift between clients.
+
 ## Repository boundaries
 
 Dependencies flow from verification and deployment to applications, then to
