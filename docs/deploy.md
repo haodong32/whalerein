@@ -303,14 +303,23 @@ rather than migrated in place (see the Cloud release notes).
   command surface is split by responsibility, while the desktop secret-store
   adoption and renew-policy sharing remain; `#15` split the oversized hub
   router modules without behaviour change.
-- `#27` Codex adapter slimming was assessed and deferred: the adapter owns the
-  approval/question state machines, native reference and guard binding and
-  settlement semantics, so moving that state into `host/hub` is a design change,
-  not a bounded extraction. A mechanical first step would move its inline test
-  module into `approval/tests.rs`.
-- `#13` pairing state-machine merge and `#17`/`#18` UniFFI/DTO reduction remain
-  pending a dedicated design pass (cross-client state ownership and iOS
-  contracts).
+- `#27` Codex adapter slimming: the inline approval tests were moved to
+  `approval/tests.rs` (production file now 948 lines). Further slimming is
+  deferred: the adapter owns the approval/question state machines, native
+  reference and guard binding and settlement semantics, so moving that state
+  into `host/hub` is a design change, not a bounded extraction.
+- `#13` pairing state-machine merge: the client state machine was already
+  unified; the bounded duplicate (FINISH validation + grant commit) now lives
+  in one shared `validate_finish_reply` used by both modes. Fully merging the
+  client machine with Access's server-side pairing, or the two persistence
+  models, is rejected (different security/recovery semantics).
+- `#17`/`#18` UniFFI/DTO reduction: the "16,759 lines" are generated bindings,
+  not the 1,826-line hand-written FFI surface; the Swift bridge already holds
+  snapshots and applies deltas, while `Presentation/` is view logic. The
+  wholesale "delete Swift presentation models, consume snapshots directly"
+  rewrite is rejected (high churn, low gain, generated layer stays). Only an
+  audit-driven dead-symbol cleanup remains, and it requires iOS/Android symbol
+  audits plus a full Xcode build that this environment does not verify.
 - `#22` app-config simplification was reviewed and is deliberately **not
   implemented**. The module is not a redundant three-file protocol: it keeps
   one authoritative app document plus derived per-instance TOML files whose
