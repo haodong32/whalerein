@@ -1006,7 +1006,10 @@ func (c Config) validateHTTPStorage() []string {
 		"storage.retention must exceed storage.read_timeout by at least the clock-skew margin")
 	add(c.Storage.Retention.D() <= RelaySignatureWindow+RelayClockSkewMargin,
 		"storage.retention must exceed the Host signature window by at least the clock-skew margin")
-	if len(problems) == 0 {
+	// A disabled access-http backend never touches the payload directory, so it
+	// must not require a writable one at startup. Enable it only with a
+	// dedicated writable quota volume.
+	if len(problems) == 0 && c.Storage.Enabled {
 		if err := ensureStorageRoot(c.Storage.RootDir); err != nil {
 			problems = append(problems, "storage.root_dir: "+err.Error())
 		}

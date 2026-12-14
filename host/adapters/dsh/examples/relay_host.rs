@@ -11,7 +11,7 @@
 //! WHALEREIN_HUB_STATE_DIR=/tmp/wr-host \
 //! WHALEREIN_HUB_HOST_ID=hub-local \
 //! WHALEREIN_HUB_HOST_KEY_HEX="$(cat host-key.hex)" \
-//! WHALEREIN_HUB_WS_URL=ws://127.0.0.1:8082/v1/ws \
+//! WHALEREIN_HUB_WS_URL=ws://127.0.0.1:8080/v1/ws \
 //! WHALEREIN_HUB_WS_PASSWORD="$(cat host-broker-token)" \
 //! WHALEREIN_HUB_ACCESS=http://127.0.0.1:8080 \
 //! WHALEREIN_HUB_INVITATION_DIR=/tmp/wr-invitations \
@@ -26,7 +26,7 @@
 //! | --- | --- |
 //! | `WHALEREIN_HUB_STATE_DIR` | Durable Hub state root (created if absent). |
 //! | `WHALEREIN_HUB_HOST_ID` | Host identity used by transport channels and pairing. |
-//! | `WHALEREIN_HUB_WS_URL` | WebSocket endpoint, e.g. `ws://127.0.0.1:8082/v1/ws`. |
+//! | `WHALEREIN_HUB_WS_URL` | WebSocket endpoint, e.g. `ws://127.0.0.1:8080/v1/ws`. |
 //! | `WHALEREIN_HUB_WS_CA` | PEM bundle for a TLS transport fixture. Optional. |
 //! | `WHALEREIN_HUB_WS_PASSWORD` | Transport credential; empty is allowed by a loopback fixture. |
 //! | `WHALEREIN_DSH_HOME` | Isolated DSH home containing the installed App Server package. |

@@ -13,30 +13,28 @@ admin_token: "${WHALEREIN_ADMIN_TOKEN}"
 host_provisioning_token: "${WHALEREIN_HOST_PROVISIONING_TOKEN}"
 
 broker:
-  # Access -> broker. Use tls:// for production.
-  url: "${WHALEREIN_BROKER_URL}"
   # URL advertised to clients in whalerein://pair URIs.
   # Official: wss://access.example.com/v1/ws.
   # Self-hosted: wss://access.example.com/v1/ws.
   public_url: "wss://access.example.com/v1/ws"
-  client_id: "whalerein-access"
-  username: "access"
-  password: "${WHALEREIN_BROKER_PASSWORD}"
-  ca_file: ""
-  server_name: ""
-  insecure_skip_verify: false
-  connect_timeout: 10s
+  # Legacy Access client credentials: accepted for compatibility with older
+  # deployments but unused now that Access serves the data plane in-process.
+  username: ""
+  password: ""
   publish_timeout: 5s
-  keep_alive: 30s
-  reconnect_min: 500ms
-  reconnect_max: 30s
 
-line:
-  # Broker policy validity sent with each update. Must exceed heartbeat_interval.
-  policy_ttl: 10s
-  reconcile_interval: 10s
-  heartbeat_interval: 5s
-  operation_timeout: 5s
+ws:
+  # Optional dedicated WebSocket listener. Leave empty to serve /v1/ws on the
+  # public HTTPS handler (the production shape). Plaintext is loopback-only;
+  # TLS requires both a certificate and a key.
+  # listen: "127.0.0.1:8082"
+  # tls_cert: "/etc/whalerein/access/tls.crt"
+  # tls_key: "/etc/whalerein/access/tls.key"
+  max_frame: 1048576
+  ping_interval: 20s
+  idle_timeout: 60s
+  max_connections_per_ip: 32
+  max_connections_per_principal: 8
 
 admission:
   # Bounded local grant cache shared by event admission and device ACL checks.
@@ -53,8 +51,6 @@ http:
   read_timeout: 30s
   write_timeout: 30s
   idle_timeout: 60s
-  max_connections_per_ip: 32
-  max_connections_per_principal: 8
   # Encoded HTTPS result-body bound. When omitted it derives from the selected
   # transport profile as base64 expansion plus JSON framing (default 24 MiB,
   # compact 13 MiB, roomy 45 MiB). A smaller explicit value fails startup.
@@ -68,7 +64,7 @@ http:
   # 256-bit key with `openssl rand -base64 32` and keep it out of files and
   # logs. Without a key, access records carry only the address status.
   # client_reference:
-  #   key: "${WHALEREIN_CLIENT_REF_KEY}"
+  #   key: "${WHALEREIN_CLIENT_REF_KEY:-}"
   #   window: monthly   # or daily
 
 transport:

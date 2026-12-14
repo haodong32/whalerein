@@ -25,7 +25,6 @@ services:
       WHALEREIN_DATABASE_PATH: "/var/lib/whalerein/data/access.db"
       WHALEREIN_ADMIN_TOKEN: "${WHALEREIN_ADMIN_TOKEN:-dev-admin-token}"
       WHALEREIN_HOST_PROVISIONING_TOKEN: "${WHALEREIN_HOST_PROVISIONING_TOKEN:-dev-host-token}"
-      WHALEREIN_BROKER_PASSWORD: "${WHALEREIN_BROKER_PASSWORD:-dev-broker-password}"
       WHALEREIN_INTERNAL_TOKEN: "${WHALEREIN_INTERNAL_TOKEN:?set WHALEREIN_INTERNAL_TOKEN}"
       # Must match the Host/client transport profile. Access fails startup on
       # an unknown or invalid profile, and derives HTTP result bounds from it.
@@ -45,7 +44,6 @@ services:
     ports:
       - "127.0.0.1:8080:8080"
       - "127.0.0.1:8081:8081"
-      - "127.0.0.1:8082:8082"
     volumes:
       - ../compose/access.yaml:/etc/whalerein/access.yaml:ro
       # One node-local durable volume. SQLite holds grants, pairing state,

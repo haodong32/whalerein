@@ -9,16 +9,13 @@ admin_token: "${WHALEREIN_ADMIN_TOKEN}"
 host_provisioning_token: "${WHALEREIN_HOST_PROVISIONING_TOKEN}"
 
 broker:
-  public_url: "ws://127.0.0.1:8082/v1/ws"
-  username: "access"
-  password: "${WHALEREIN_BROKER_PASSWORD}"
+  public_url: "ws://127.0.0.1:8080/v1/ws"
   publish_timeout: 5s
 
 # The client/Host data plane. Compose terminates no TLS in front of Access, so
-# the development listener is loopback-published plaintext; a production
-# deployment configures ws.tls_cert and ws.tls_key instead.
-ws:
-  listen: "0.0.0.0:8082"
+# /v1/ws is served on the public plaintext listener above; a production
+# deployment terminates TLS in front of Access (or sets ws.tls_cert/ws.tls_key
+# with a dedicated ws.listen) instead.
 
 admission:
   max_entries: 10000

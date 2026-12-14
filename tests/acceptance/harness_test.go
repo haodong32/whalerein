@@ -419,7 +419,7 @@ func newStack(t *testing.T) *stack {
 	hostID := "accept-host-" + unique
 	s := &stack{
 		root:            t,
-		wsAddr:          get("WHALEREIN_ACCEPTANCE_WS", "127.0.0.1:8082"),
+		wsAddr:          get("WHALEREIN_ACCEPTANCE_WS", "127.0.0.1:8080"),
 		accessURL:       get("WHALEREIN_ACCEPTANCE_ACCESS", "http://127.0.0.1:8080"),
 		databasePath:    databasePath(t),
 		hostToken:       get("WHALEREIN_HOST_PROVISIONING_TOKEN", "dev-host-token"),

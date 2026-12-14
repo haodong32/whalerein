@@ -161,9 +161,7 @@ escapes a literal dollar sign. Missing required variables fail startup.
 export WHALEREIN_DATABASE_PATH='/var/lib/whalerein/data/access.db'
 export WHALEREIN_ADMIN_TOKEN='replace-me'
 export WHALEREIN_HOST_PROVISIONING_TOKEN='replace-me-too'
-export WHALEREIN_BROKER_PASSWORD='replace-me-three'
 export WHALEREIN_INTERNAL_TOKEN='replace-me-four'
-export WHALEREIN_BROKER_URL='tcp://127.0.0.1:8443'
 # Required object transport; choose exactly one.
 export WHALEREIN_STORAGE_BACKEND='access-http'
 # s3 only; never commit these values.
@@ -189,11 +187,8 @@ Configuration summary:
 | `host_provisioning_token` | shared deployment provisioning token |
 | `ws.listen` | Optional dedicated WebSocket listener; empty serves `/v1/ws` on the public HTTPS handler. Plaintext is loopback-only, TLS requires a cert/key |
 | `ws.tls_cert` / `ws.tls_key` | In-process TLS identity for the public WebSocket listener |
-| `broker.username` / `broker.password` | Access broker credential |
+| `broker.username` / `broker.password` | Legacy Access client credentials; accepted but unused |
 | `ws.max_frame` / `ws.ping_interval` / `ws.idle_timeout` | Frame bound, keepalive cadence and idle deadline enforced by the data plane |
-| `line.policy_ttl` | Broker policy validity sent with each update |
-| `line.reconcile_interval` / `heartbeat_interval` | Policy reconcile and validity refresh cadence |
-| `line.operation_timeout` | Bounded broker control operation |
 | `admission.max_entries` / `ttl` / `load_timeout` | Local grant cache bounds |
 | `admission.max_background_loads` | Bounded asynchronous cold loads |
 | `internal.callback_token` | value of `X-Whalerein-Internal-Token` |

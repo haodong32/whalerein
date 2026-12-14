@@ -46,9 +46,8 @@ node-local and are never synchronized to an account service.
 Access is the only data-plane process. It authenticates every WebSocket
 connection with a signed device permit or a Host credential, derives channel
 authorization from the durable grants, and meters and enforces connections
-in-process. There is no broker control path, policy projection or presence
-snapshot to reconcile. `WHALEREIN_BROKER_PASSWORD` is Access's own internal
-credential, not a broker login.
+in-process. There is no broker process, control path, policy projection or
+presence snapshot to reconcile, and no broker credential to configure.
 
 ```bash
 cp deploy/.env.example deploy/.env   # edit the placeholders first; .env is untracked
@@ -67,7 +66,7 @@ The published ports are loopback-only:
 ```text
 Access HTTP      http://127.0.0.1:8080
 Access internal  127.0.0.1:8081
-Access WebSocket ws://127.0.0.1:8082/v1/ws
+Access WebSocket ws://127.0.0.1:8080/v1/ws
 ```
 
 Stop the stack while preserving the SQLite data volume (broker state is disposable):
@@ -106,7 +105,6 @@ The image is built from `deploy/docker/access.Dockerfile`. Its config is
 | `WHALEREIN_DATABASE_PATH` | absolute local SQLite path |
 | `WHALEREIN_ADMIN_TOKEN` | Administrator bearer token for invitations |
 | `WHALEREIN_HOST_PROVISIONING_TOKEN` | Pre-shared token a host uses for enrollment auth |
-| `WHALEREIN_BROKER_PASSWORD` | Access's own internal transport credential |
 | `WHALEREIN_INTERNAL_TOKEN` | Fixed header for internal callback authentication |
 | `WHALEREIN_TRANSPORT_PROFILE` | Packaged transport profile (`default`, `compact` or `roomy`); must match the Host and clients |
 | `WHALEREIN_STORAGE_BACKEND` | Required object transport for this deployment: `access-http` (default) or `s3`, fixed until drained |
