@@ -27,6 +27,7 @@ bindgen = ["ffi", "uniffi/cli"]
 
 [dependencies]
 whalerein-crypto.workspace = true
+whalerein-cloud-account.workspace = true
 zeroize = { version = "=1.9.1", features = ["derive"] }
 whalerein-proto = { workspace = true }
 base64 = { workspace = true }

@@ -6487,6 +6487,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "whalerein-cloud-account"
+version = "0.1.0"
+dependencies = [
+ "reqwest 0.12.28",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.21",
+ "url",
+ "zeroize",
+]
+
+[[package]]
 name = "whalerein-core"
 version = "0.1.0"
 dependencies = [
@@ -6526,6 +6538,7 @@ dependencies = [
  "uniffi",
  "url",
  "webpki-roots 1.0.11",
+ "whalerein-cloud-account",
  "whalerein-crypto",
  "whalerein-proto",
  "windows-sys 0.61.2",
@@ -6622,6 +6635,7 @@ dependencies = [
  "tempfile",
  "tokio",
  "tokio-tungstenite",
+ "whalerein-cloud-account",
  "whalerein-hub",
  "whalerein-hub-codex",
  "whalerein-hub-dsh",

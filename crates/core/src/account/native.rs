@@ -4,7 +4,7 @@ use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
-use reqwest::{Client, Method, Response, StatusCode};
+use reqwest::{Client, Response, StatusCode};
 use ring::rand::SystemRandom;
 use ring::signature::{Ed25519KeyPair, KeyPair};
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
@@ -12,6 +12,8 @@ use sha2::{Digest, Sha256};
 use tokio::time::{sleep, timeout_at, Instant};
 use url::Url;
 use zeroize::{ZeroizeOnDrop, Zeroizing};
+
+use whalerein_cloud_account::{AccountApi, AccountError};
 
 use crate::api::instance::{AccountScope, Instance};
 use crate::api::{CoreError, CoreResult, SecretStore};
@@ -117,26 +119,9 @@ impl CloudAuthPlatform {
     }
 }
 
-#[derive(Clone, Serialize, Deserialize)]
-pub struct SignedInAccount {
-    pub account: AccountIdentity,
-    pub workspace: AccountWorkspace,
-}
-
-#[derive(Clone, Serialize, Deserialize)]
-pub struct AccountIdentity {
-    pub id: String,
-    pub email: String,
-    #[serde(default)]
-    pub issuer: String,
-    #[serde(default)]
-    pub subject: String,
-}
-
-#[derive(Clone, Serialize, Deserialize)]
-pub struct AccountWorkspace {
-    pub id: String,
-}
+pub use whalerein_cloud_account::{
+    AccountIdentity, AccountSessionInfo, AccountSessionState, AccountWorkspace, SignedInAccount,
+};
 
 #[derive(Serialize, Deserialize)]
 #[serde(rename_all(deserialize = "camelCase"))]
@@ -170,33 +155,6 @@ pub struct AccountHost {
 
 fn default_stale_summary() -> bool {
     true
-}
-
-#[derive(Debug, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct AccountSessionInfo {
-    pub session_id: String,
-    pub instance_id: String,
-    pub expires_at: u64,
-    pub state: AccountSessionState,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum AccountSessionState {
-    Active,
-    Pending,
-    Revoked,
-}
-
-impl AccountSessionState {
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::Active => "active",
-            Self::Pending => "pending",
-            Self::Revoked => "revoked",
-        }
-    }
 }
 
 pub struct AccountLoginPrompt {
@@ -436,6 +394,39 @@ impl AccountClient {
             secrets,
             instance,
         })
+    }
+
+    fn account_api(&self) -> CoreResult<AccountApi> {
+        AccountApi::new(self.http.clone(), self.api.clone())
+            .map_err(|_| CoreError::Config("account API origin is invalid".into()))
+    }
+
+    fn account_error(&self, error: AccountError) -> CoreError {
+        match error {
+            AccountError::Unauthorized => CoreError::AuthenticationRequired,
+            AccountError::Protocol => CoreError::ProtocolIncompatible,
+            AccountError::Timeout => CoreError::Timeout,
+            AccountError::Unavailable => unavailable(),
+            AccountError::InvalidInput(message) => CoreError::InvalidInput(message),
+        }
+    }
+
+    /// Drop a credential Central no longer accepts and remember the pending
+    /// remote sign-out so it can be retried.
+    async fn discard_active(&self, credential: &str) -> CoreResult<()> {
+        let _lock = self.lock("account.lock").await?;
+        let mut state = load_state(&self.secrets)?;
+        if let Some(mut session) = state
+            .active
+            .take_if(|active| active.credential == credential)
+        {
+            state.logouts.push(Logout {
+                id: std::mem::take(&mut session.id),
+                revocation: std::mem::take(&mut session.revocation),
+            });
+            self.save(&state)?;
+        }
+        Ok(())
     }
 
     /// The official Cloud environment this client was opened for.
@@ -979,9 +970,21 @@ impl AccountClient {
         if session.proof_key.is_empty() {
             return Err(CoreError::AuthenticationRequired);
         }
-        let active: ActiveSession = self
-            .get("api/v1/client/me", Some(&session.credential))
-            .await?;
+        let credential = session.credential.clone();
+        let active: whalerein_cloud_account::AccountSession =
+            match self.account_api()?.me(&credential).await {
+                Ok(active) => active,
+                Err(AccountError::Unauthorized) => {
+                    self.discard_active(&credential).await?;
+                    return Err(CoreError::AuthenticationRequired);
+                }
+                Err(error) => return Err(self.account_error(error)),
+            };
+        let active = ActiveSession {
+            session_id: active.session_id,
+            expires_at: active.expires_at,
+            account: active.account,
+        };
         self.validate_active(&active)?;
         if session.id != active.session_id {
             return Err(CoreError::ProtocolIncompatible);
@@ -1001,15 +1004,15 @@ impl AccountClient {
     }
 
     pub(crate) async fn sessions(&self) -> CoreResult<Vec<AccountSessionInfo>> {
-        #[derive(Deserialize)]
-        struct Listing {
-            sessions: Vec<AccountSessionInfo>,
-        }
         let credential = self.access().await?;
-        let listing: Listing = self
-            .get("api/v1/client/sessions", Some(&credential))
-            .await?;
-        Ok(listing.sessions)
+        match self.account_api()?.sessions(&credential).await {
+            Ok(sessions) => Ok(sessions),
+            Err(AccountError::Unauthorized) => {
+                self.discard_active(&credential).await?;
+                Err(CoreError::AuthenticationRequired)
+            }
+            Err(error) => Err(self.account_error(error)),
+        }
     }
 
     pub(crate) async fn revoke_session(&self, session_id: &str) -> CoreResult<AccountSessionState> {
@@ -1028,15 +1031,19 @@ impl AccountClient {
                 AccountSessionState::Pending
             });
         }
-        let response = self
-            .http
-            .post(self.endpoint(&format!("sessions/{session_id}/revoke"))?)
-            .bearer_auth(self.access().await?)
-            .send()
+        let credential = self.access().await?;
+        match self
+            .account_api()?
+            .revoke_session(&credential, session_id)
             .await
-            .map_err(request_error)?;
-        let result: RevocationStatus = decode_scoped(response).await?;
-        Ok(result.state)
+        {
+            Ok(state) => Ok(state),
+            Err(AccountError::Unauthorized) => {
+                self.discard_active(&credential).await?;
+                Err(CoreError::AuthenticationRequired)
+            }
+            Err(error) => Err(self.account_error(error)),
+        }
     }
 
     /// Revoke one client installation and every Host grant it owns.
@@ -1220,10 +1227,8 @@ impl AccountClient {
     }
 
     fn validate_active(&self, active: &ActiveSession) -> CoreResult<()> {
-        if active.expires_at <= unix_now() || !valid_session_id(&active.session_id) {
-            return Err(CoreError::ProtocolIncompatible);
-        }
-        Ok(())
+        whalerein_cloud_account::validate_session(&active.session_id, active.expires_at, unix_now())
+            .map_err(|_| CoreError::ProtocolIncompatible)
     }
 
     async fn access(&self) -> CoreResult<String> {
@@ -1283,32 +1288,10 @@ impl AccountClient {
             .join(&format!("api/v1/client/{relative}"))
             .map_err(|_| CoreError::ProtocolIncompatible)
     }
-
-    async fn get<T: DeserializeOwned>(&self, path: &str, token: Option<&str>) -> CoreResult<T> {
-        let url = self
-            .api
-            .join(path)
-            .map_err(|_| CoreError::ProtocolIncompatible)?;
-        let request = self.http.request(Method::GET, url);
-        let request = match token {
-            Some(token) => request.bearer_auth(token),
-            None => request,
-        };
-        let response = request.send().await.map_err(request_error)?;
-        let response = match token {
-            Some(credential) => self.check_active(response, credential).await?,
-            None => response,
-        };
-        decode_success(response).await
-    }
 }
 
 fn valid_session_id(value: &str) -> bool {
-    !value.is_empty()
-        && value.len() <= 128
-        && value
-            .bytes()
-            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_'))
+    whalerein_cloud_account::valid_session_id(value)
 }
 
 fn new_token() -> String {
@@ -1401,7 +1384,12 @@ fn load_state(secrets: &Arc<dyn SecretStore>) -> CoreResult<AccountState> {
         .map(Option::unwrap_or_default)
 }
 
-impl SignedInAccount {
+/// Core-owned view of the account scope a session is bound to.
+pub(crate) trait AccountScopeExt {
+    fn scope(&self) -> AccountScope;
+}
+
+impl AccountScopeExt for SignedInAccount {
     fn scope(&self) -> AccountScope {
         AccountScope {
             issuer: self.account.issuer.clone(),

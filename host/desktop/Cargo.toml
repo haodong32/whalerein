@@ -24,6 +24,7 @@ default = []
 cloud-e2e = []
 
 [dependencies]
+whalerein-cloud-account.workspace = true
 zeroize = "=1.9.1"
 async-trait = "0.1"
 rustls.workspace = true

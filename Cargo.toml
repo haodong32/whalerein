@@ -2,6 +2,7 @@
 resolver = "2"
 members = [
   "proto/v1/bindings/rust",
+  "crates/cloud-account",
   "crates/core",
   "crates/crypto",
   "apps/cli",
@@ -23,6 +24,7 @@ rust-version = "1.85"
 whalerein-proto = { path = "proto/v1/bindings/rust" }
 whalerein-core = { path = "crates/core" }
 whalerein-crypto = { path = "crates/crypto" }
+whalerein-cloud-account = { path = "crates/cloud-account" }
 base64 = "0.22"
 bytes = "1"
 chacha20poly1305 = { version = "0.10", features = ["stream"] }

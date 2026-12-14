@@ -1,0 +1,15 @@
+[package]
+name = "whalerein-cloud-account"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version = "1.85"
+description = "Shared Cloud account catalogue, wire types and read-only account calls"
+
+[dependencies]
+reqwest = { workspace = true }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+thiserror = { workspace = true }
+url = "2"
+zeroize = { version = "=1.9.1", features = ["derive"] }

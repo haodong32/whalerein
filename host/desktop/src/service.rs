@@ -38,63 +38,7 @@ impl Mode {
     }
 }
 
-/// Official Cloud environment. Production is the default when unspecified.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "lowercase")]
-pub enum CloudEnvironment {
-    Local,
-    Staging,
-    #[default]
-    Production,
-}
-
-impl CloudEnvironment {
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::Local => "local",
-            Self::Staging => "staging",
-            Self::Production => "production",
-        }
-    }
-
-    pub fn parse(value: &str) -> Result<Self, String> {
-        match value {
-            "local" => Ok(Self::Local),
-            "staging" => Ok(Self::Staging),
-            "production" => Ok(Self::Production),
-            other => Err(format!("unknown Cloud environment: {other}")),
-        }
-    }
-
-    /// Compiled-in origin and service identity for this environment.
-    pub fn catalog(self) -> CatalogEntry {
-        match self {
-            Self::Local => CatalogEntry {
-                api_origin: "https://app.whalerein.test",
-                issuer: "https://auth.whalerein.test/oidc",
-                service: "official-local",
-            },
-            Self::Staging => CatalogEntry {
-                api_origin: "https://app.staging.whalerein.com",
-                issuer: "https://auth.staging.whalerein.com/oidc",
-                service: "official-staging",
-            },
-            Self::Production => CatalogEntry {
-                api_origin: "https://app.whalerein.com",
-                issuer: "https://login.whalerein.com/oidc",
-                service: "official-production",
-            },
-        }
-    }
-}
-
-/// One baked catalog row.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct CatalogEntry {
-    pub api_origin: &'static str,
-    pub issuer: &'static str,
-    pub service: &'static str,
-}
+pub use whalerein_cloud_account::{CatalogEntry, CloudEnvironment};
 
 /// Persisted, non-secret service selection.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
