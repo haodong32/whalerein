@@ -22,6 +22,10 @@ type Registry struct {
 	// presenceObserver receives every connectivity transition so the broker's
 	// presence registry stays the one liveness source for auth and limits.
 	presenceObserver func(Principal, Ref, bool)
+	// connectionObserver receives every admitted connection and every close, so
+	// per-connection state (the query lane's connection binding) is recorded
+	// even when the principal already had another live connection.
+	connectionObserver func(Principal, Ref, bool)
 	// closedUsage keeps the final counters of connections that closed since
 	// the last drain, so a short-lived connection is still accounted.
 	closedUsage []UsageSample
@@ -48,8 +52,12 @@ func (r *Registry) add(conn *Conn) {
 		r.devices[conn.principal.DeviceID]++
 	}
 	observer := r.presenceObserver
+	connectionObserver := r.connectionObserver
 	becameOnline := !wasOnline
 	r.mu.Unlock()
+	if connectionObserver != nil {
+		connectionObserver(conn.principal, conn.ref(), true)
+	}
 	if observer != nil && becameOnline {
 		observer(conn.principal, conn.ref(), true)
 	}
@@ -96,7 +104,11 @@ func (r *Registry) remove(conn *Conn) {
 		r.closedUsage = append(r.closedUsage, conn.usage())
 	}
 	observer := r.presenceObserver
+	connectionObserver := r.connectionObserver
 	offline := !r.onlineLocked(conn.principal)
+	if connectionObserver != nil {
+		connectionObserver(conn.principal, conn.ref(), false)
+	}
 	if observer != nil && offline {
 		observer(conn.principal, conn.ref(), false)
 	}

@@ -659,12 +659,20 @@ func runServerWithStore(ctx context.Context, cfg config.Config, logger *slog.Log
 		}
 		if principal.DeviceID != "" {
 			service.Presence().SetDeviceOnline(principal.DeviceID, online, now)
-			ref := store.ConnectionRef{Epoch: connection.Epoch, ID: connection.ID}
-			if online {
-				service.Presence().NoteDeviceConnection(principal.DeviceID, ref, principal.SessionID)
-			} else {
-				service.Presence().DropDeviceConnection(principal.DeviceID, ref)
-			}
+		}
+	})
+	// The query lane binds each transient waiter to the exact connection. Every
+	// admitted connection must be recorded, not only the first one that makes
+	// the principal online: a watcher and a command share one Device identity.
+	wsServer.SetConnectionObserver(func(principal ws.Principal, connection ws.Ref, connected bool) {
+		if principal.DeviceID == "" {
+			return
+		}
+		ref := store.ConnectionRef{Epoch: connection.Epoch, ID: connection.ID}
+		if connected {
+			service.Presence().NoteDeviceConnection(principal.DeviceID, ref, principal.SessionID)
+		} else {
+			service.Presence().DropDeviceConnection(principal.DeviceID, ref)
 		}
 	})
 	publicServer.Handler = mountWebSocket(api.PublicHandler(), wsServer.Handler())

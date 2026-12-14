@@ -48,7 +48,9 @@ type wireFrame struct {
 }
 
 func encodeFrame(frame wireFrame) []byte {
-	raw := make([]byte, 32+len(frame.Channel)+len(frame.Correlation)+len(frame.Body))
+	// The fixed header is 32 bytes; the three big-endian length prefixes add
+	// another 8 bytes before their fields.
+	raw := make([]byte, 32+2+len(frame.Channel)+2+len(frame.Correlation)+4+len(frame.Body))
 	raw[0] = frameVersion
 	raw[1] = frame.Type
 	binary.BigEndian.PutUint16(raw[2:], frame.Flags)
@@ -72,7 +74,7 @@ func encodeFrame(frame wireFrame) []byte {
 }
 
 func decodeFrame(raw []byte) (wireFrame, error) {
-	if len(raw) < 32 || raw[0] != frameVersion {
+	if len(raw) < 40 || raw[0] != frameVersion {
 		return wireFrame{}, errors.New("invalid frame header")
 	}
 	frame := wireFrame{

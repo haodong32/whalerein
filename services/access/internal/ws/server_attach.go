@@ -28,6 +28,14 @@ type ServerMessage struct {
 	ErrorCode uint32
 }
 
+// SetConnectionObserver installs a per-connection sink: it fires for every
+// admitted connection and every close, not only for online transitions.
+func (s *Server) SetConnectionObserver(observer func(Principal, Ref, bool)) {
+	s.registry.mu.Lock()
+	s.registry.connectionObserver = observer
+	s.registry.mu.Unlock()
+}
+
 // Publish routes one message from Access into the transport. It is the only
 // outbound entry point; there is no broker client and no topic tree.
 func (s *Server) Publish(channel string, body []byte, correlation string, reliable bool, deadline time.Time) {
