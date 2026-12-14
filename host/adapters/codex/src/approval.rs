@@ -4,11 +4,20 @@
 //! re-checks the exact request, session, turn, version and expiry before writing
 //! the native response. Duplicate native JSON-RPC ids in different sessions
 //! produce different native references, so one request can never settle another.
+//!
+//! The pending lifecycle itself (one settle per key, recycling tombstones,
+//! uncertain/retired keys) lives in [`whalerein_hub::approval::Registry`]; this
+//! module keeps only the Codex protocol values, guard validation and the native
+//! JSON-RPC writes.
 
 use std::collections::{HashMap, HashSet};
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use tokio::sync::Mutex;
 
 use serde_json::{json, Value};
-use tokio::sync::Mutex;
+
+use whalerein_hub::approval::{Registry, SettleError, Step};
 
 use crate::identity::sha256_hex;
 use crate::protocol::JsonId;
@@ -89,23 +98,15 @@ pub(crate) fn question_guard(request: &QuestionRequest) -> String {
     ])
 }
 
+#[derive(Clone)]
 struct PendingApproval {
     request: ApprovalRequest,
     json_id: JsonId,
 }
 
 #[derive(Default)]
-struct ApprovalState {
-    pending: HashMap<String, PendingApproval>,
-    settling: HashSet<String>,
-    resolved: HashSet<String>,
-    retired: HashSet<String>,
-    uncertain: HashSet<String>,
-}
-
-#[derive(Default)]
 pub(crate) struct ApprovalRegistry {
-    state: Mutex<ApprovalState>,
+    pending: Registry<String, PendingApproval>,
 }
 
 #[derive(Debug)]
@@ -120,31 +121,21 @@ pub(crate) enum ResolveAction {
 
 impl ApprovalRegistry {
     pub(crate) async fn insert(&self, request: ApprovalRequest, json_id: JsonId) {
-        let mut state = self.state.lock().await;
-        let id = request.native_id.clone();
-        // A recycled request ID must never allow an old review to approve
-        // the replacement request.
-        if state.pending.remove(&id).is_some() {
-            state.retired.insert(id.clone());
-        }
-        state.settling.remove(&id);
-        state.resolved.remove(&id);
-        state.uncertain.remove(&id);
-        state
-            .pending
-            .insert(id, PendingApproval { request, json_id });
+        self.pending
+            .insert(
+                request.native_id.clone(),
+                PendingApproval { request, json_id },
+            )
+            .await;
     }
 
     pub(crate) async fn snapshot(&self, session: Option<&NativeSessionId>) -> Vec<ApprovalRequest> {
-        let state = self.state.lock().await;
-        let mut requests: Vec<ApprovalRequest> = state
+        let mut requests: Vec<ApprovalRequest> = self
             .pending
-            .values()
-            .filter(|entry| match session {
-                Some(session) => &entry.request.session == session,
-                None => true,
-            })
-            .map(|entry| entry.request.clone())
+            .snapshot(|entry| session.is_none_or(|session| &entry.request.session == session))
+            .await
+            .into_iter()
+            .map(|entry| entry.request)
             .collect();
         requests.sort_by(|left, right| left.native_id.cmp(&right.native_id));
         requests
@@ -158,24 +149,17 @@ impl ApprovalRegistry {
         json_id: &JsonId,
         thread: Option<&str>,
     ) -> Vec<String> {
-        let mut state = self.state.lock().await;
-        let mut matches: Vec<String> = state
+        let mut matches: Vec<String> = self
             .pending
-            .iter()
-            .filter(|(_, entry)| {
+            .settle_matching(|entry| {
                 &entry.json_id == json_id
-                    && thread
-                        .map(|thread| entry.request.session.0 == thread)
-                        .unwrap_or(true)
+                    && thread.is_none_or(|thread| entry.request.session.0 == thread)
             })
-            .map(|(id, _)| id.clone())
+            .await
+            .into_iter()
+            .map(|(id, _)| id)
             .collect();
         matches.sort();
-        for id in &matches {
-            state.pending.remove(id);
-            state.settling.remove(id);
-            state.resolved.insert(id.clone());
-        }
         matches
     }
 
@@ -185,97 +169,82 @@ impl ApprovalRegistry {
         decision: Decision,
         now_unix_ms: i64,
     ) -> Result<ResolveAction, ExecutionOutcome> {
-        let mut state = self.state.lock().await;
         let id = &request.native_id;
-
-        if state.retired.contains(id) {
-            return Err(ExecutionOutcome::Rejected {
-                code: RejectCode::StaleTarget,
-                detail: "native approval was retired by a recycled request id".into(),
-            });
-        }
-        if state.settling.contains(id) {
-            return Err(ExecutionOutcome::Rejected {
-                code: RejectCode::Conflict,
-                detail: "another resolution is in flight for this approval".into(),
-            });
-        }
-        if state.uncertain.contains(id) {
-            return Err(ExecutionOutcome::Unknown {
-                detail: "the earlier response was lost; the outcome is not proved".into(),
-            });
-        }
-        if state.resolved.contains(id) {
-            return Err(ExecutionOutcome::Rejected {
-                code: RejectCode::Conflict,
-                detail: "the approval was already resolved".into(),
-            });
-        }
-        let Some(entry) = state.pending.get(id) else {
-            return Err(ExecutionOutcome::Rejected {
-                code: RejectCode::StaleTarget,
-                detail: "unknown approval reference".into(),
-            });
+        let settled = self
+            .pending
+            .settle::<ExecutionOutcome, _>(id, |entry| {
+                if entry.request.native_guard != request.native_guard
+                    || entry.request.native_guard != approval_guard(&entry.request)
+                    || entry.request.session != request.session
+                    || entry.request.turn != request.turn
+                    || entry.request.call_id != request.call_id
+                {
+                    return Step::Reject(rejected(
+                        RejectCode::InvalidRequest,
+                        "native guard does not match the stored request",
+                    ));
+                }
+                if entry.request.version != request.version {
+                    return Step::Reject(rejected(
+                        RejectCode::StaleTarget,
+                        "stale approval version",
+                    ));
+                }
+                if now_unix_ms >= entry.request.expires_at_unix_ms {
+                    return Step::Retire(rejected(
+                        RejectCode::Expired,
+                        "approval expired before resolution",
+                    ));
+                }
+                Step::Settle
+            })
+            .await;
+        let entry = match settled {
+            Ok(Some(entry)) => entry,
+            Ok(None) => unreachable!("approval settlement always settles or refuses"),
+            Err(SettleError::Rejected(outcome)) => return Err(outcome),
+            Err(error) => return Err(approval_settle_outcome(error)),
         };
-        if entry.request.native_guard != request.native_guard
-            || entry.request.native_guard != approval_guard(&entry.request)
-            || entry.request.session != request.session
-            || entry.request.turn != request.turn
-            || entry.request.call_id != request.call_id
-        {
-            return Err(ExecutionOutcome::Rejected {
-                code: RejectCode::InvalidRequest,
-                detail: "native guard does not match the stored request".into(),
-            });
-        }
-        if entry.request.version != request.version {
-            return Err(ExecutionOutcome::Rejected {
-                code: RejectCode::StaleTarget,
-                detail: "stale approval version".into(),
-            });
-        }
-        if now_unix_ms >= entry.request.expires_at_unix_ms {
-            state.pending.remove(id);
-            state.retired.insert(id.clone());
-            return Err(ExecutionOutcome::Rejected {
-                code: RejectCode::Expired,
-                detail: "approval expired before resolution".into(),
-            });
-        }
-        let json_id = entry.json_id.clone();
         let decision_wire = match decision {
             Decision::Approve => "accept",
             Decision::Reject => "decline",
         };
-        state.pending.remove(id);
-        state.settling.insert(id.clone());
         Ok(ResolveAction::Write {
-            json_id,
+            json_id: entry.json_id,
             result: json!({ "decision": decision_wire }),
             receipt: format!("approval:{id}"),
         })
     }
 
     pub(crate) async fn finish(&self, native_id: &str, written: bool) {
-        let mut state = self.state.lock().await;
-        state.settling.remove(native_id);
-        if written {
-            state.resolved.insert(native_id.to_string());
-        } else {
-            state.uncertain.insert(native_id.to_string());
-        }
+        self.pending.finish(&native_id.to_string(), written).await;
     }
 
     /// Drop everything when the transport dies: nothing may be replayed onto a
     /// replacement connection.
     pub(crate) async fn retire_all(&self) {
-        let mut state = self.state.lock().await;
-        let ids: Vec<String> = state.pending.keys().cloned().collect();
-        for id in ids {
-            state.pending.remove(&id);
-            state.retired.insert(id);
+        self.pending.retire_all().await;
+    }
+}
+
+fn approval_settle_outcome(error: SettleError<ExecutionOutcome>) -> ExecutionOutcome {
+    match error {
+        SettleError::Rejected(outcome) => outcome,
+        SettleError::Retired => rejected(
+            RejectCode::StaleTarget,
+            "native approval was retired by a recycled request id",
+        ),
+        SettleError::Settling => rejected(
+            RejectCode::Conflict,
+            "another resolution is in flight for this approval",
+        ),
+        SettleError::Uncertain => ExecutionOutcome::Unknown {
+            detail: "the earlier response was lost; the outcome is not proved".into(),
+        },
+        SettleError::Resolved => {
+            rejected(RejectCode::Conflict, "the approval was already resolved")
         }
-        state.settling.clear();
+        SettleError::Missing => rejected(RejectCode::StaleTarget, "unknown approval reference"),
     }
 }
 
@@ -316,6 +285,7 @@ pub(crate) enum QuestionCancelAction {
     },
 }
 
+#[derive(Clone)]
 struct PendingBatchItem {
     request: QuestionRequest,
     question_key: String,
@@ -325,6 +295,7 @@ struct PendingBatchItem {
     option_ids: Vec<String>,
 }
 
+#[derive(Clone)]
 struct PendingBatch {
     batch_id: String,
     session: NativeSessionId,
@@ -348,91 +319,26 @@ impl PendingBatch {
     }
 }
 
-enum BatchState {
-    Open(Box<PendingBatch>),
-    Settling,
-    Resolved,
-    Retired,
-    Uncertain,
-}
-
-#[derive(Default)]
-struct QuestionState {
-    /// Single source of truth for every question batch (open or terminal).
-    batches: HashMap<String, BatchState>,
-    /// Index from individual question `native_id` to its owning `batch_id`.
-    question_to_batch: HashMap<String, String>,
-    revision: u64,
-}
-
-fn question_batch_guard(
-    batch_id: &str,
-    session: &NativeSessionId,
-    version: u64,
-    expires_at_unix_ms: i64,
-    items: &[PendingBatchItem],
-) -> String {
-    let version = version.to_string();
-    let expires = expires_at_unix_ms.to_string();
-    let mut parts: Vec<&str> = Vec::with_capacity(5 + items.len() * 2);
-    parts.push(QUESTION_BATCH_GUARD_DOMAIN);
-    parts.push(batch_id);
-    parts.push(session.0.as_str());
-    parts.push(&version);
-    parts.push(&expires);
-    for item in items {
-        parts.push(item.request.native_id.as_str());
-        parts.push(item.question_key.as_str());
-    }
-    sha256_hex(&parts)
-}
-
-fn build_answers_payload(answers: &HashMap<String, Vec<String>>) -> Value {
-    let mut map = serde_json::Map::with_capacity(answers.len());
-    let mut keys: Vec<&String> = answers.keys().collect();
-    keys.sort();
-    for key in keys {
-        map.insert(key.clone(), json!({ "answers": answers[key] }));
-    }
-    json!({ "answers": Value::Object(map) })
-}
-
-fn retire_batch(state: &mut QuestionState, batch_id: &str) {
-    if matches!(state.batches.get(batch_id), Some(BatchState::Open(_))) {
-        state
-            .batches
-            .insert(batch_id.to_string(), BatchState::Retired);
-        state.revision += 1;
-    }
-}
-
-fn terminal_batch_outcome(state: &BatchState, noun: &str) -> ExecutionOutcome {
-    match state {
-        BatchState::Retired => ExecutionOutcome::Rejected {
-            code: RejectCode::StaleTarget,
-            detail: format!("native {noun} was retired"),
-        },
-        BatchState::Settling => ExecutionOutcome::Rejected {
-            code: RejectCode::Conflict,
-            detail: format!("another operation is in flight for this {noun}"),
-        },
-        BatchState::Uncertain => ExecutionOutcome::Unknown {
-            detail: format!("the earlier {noun} acknowledgement was lost"),
-        },
-        BatchState::Resolved => ExecutionOutcome::Rejected {
-            code: RejectCode::Conflict,
-            detail: format!("the {noun} was already resolved"),
-        },
-        BatchState::Open(_) => unreachable!("open batch is not terminal"),
-    }
-}
-
 #[derive(Default)]
 pub(crate) struct QuestionRegistry {
-    state: Mutex<QuestionState>,
+    /// Single source of truth for every question batch (open or terminal).
+    batches: Registry<String, PendingBatch>,
+    /// Address book from one question `native_id` to its owning batch, so a
+    /// terminal batch still answers with its own conflict instead of looking
+    /// like an unknown reference.
+    question_to_batch: Mutex<HashMap<String, String>>,
+    revision: AtomicU64,
 }
 
 impl QuestionRegistry {
+    fn bump_revision(&self) {
+        self.revision.fetch_add(1, Ordering::Relaxed);
+    }
+
+    fn revision(&self) -> u64 {
+        self.revision.load(Ordering::Relaxed)
+    }
+
     pub(crate) async fn insert_batch(
         &self,
         batch_id: String,
@@ -442,17 +348,22 @@ impl QuestionRegistry {
         expires_at_unix_ms: i64,
         entries: Vec<QuestionBatchEntry>,
     ) {
-        let mut state = self.state.lock().await;
-        let recycled = matches!(state.batches.get(&batch_id), Some(BatchState::Open(_)));
         let mut items = Vec::with_capacity(entries.len());
         for entry in entries {
             let id = entry.request.native_id.clone();
-            if let Some(previous_batch) = state.question_to_batch.get(&id).cloned() {
-                if previous_batch != batch_id {
-                    retire_batch(&mut state, &previous_batch);
+            if let Some(previous) = self
+                .batches
+                .key_where(|batch| batch.items.iter().any(|item| item.request.native_id == id))
+                .await
+            {
+                if previous != batch_id && self.batches.retire(&previous).await {
+                    self.bump_revision();
                 }
             }
-            state.question_to_batch.insert(id, batch_id.clone());
+            self.question_to_batch
+                .lock()
+                .await
+                .insert(id, batch_id.clone());
             items.push(PendingBatchItem {
                 request: entry.request,
                 question_key: entry.question_key,
@@ -464,22 +375,27 @@ impl QuestionRegistry {
         }
         let native_guard =
             question_batch_guard(&batch_id, &session, version, expires_at_unix_ms, &items);
-        state.batches.insert(
-            batch_id.clone(),
-            BatchState::Open(Box::new(PendingBatch {
-                batch_id,
-                session,
-                json_id,
-                version,
-                expires_at_unix_ms,
-                native_guard,
-                items,
-                answers: HashMap::new(),
-                answered_ids: HashSet::new(),
-                recycled,
-            })),
-        );
-        state.revision += 1;
+        // A batch inserted over an open batch with the same id is a recycled
+        // tombstone: it stays visible in the inventory but is never answerable.
+        let recycled = self.batches.keys().await.iter().any(|key| key == &batch_id);
+        self.batches
+            .insert(
+                batch_id.clone(),
+                PendingBatch {
+                    batch_id,
+                    session,
+                    json_id,
+                    version,
+                    expires_at_unix_ms,
+                    native_guard,
+                    items,
+                    answers: HashMap::new(),
+                    answered_ids: HashSet::new(),
+                    recycled,
+                },
+            )
+            .await;
+        self.bump_revision();
     }
 
     #[cfg(test)]
@@ -519,21 +435,19 @@ impl QuestionRegistry {
     }
 
     pub(crate) async fn snapshot(&self, session: Option<&NativeSessionId>) -> Vec<QuestionRequest> {
-        let state = self.state.lock().await;
-        let mut requests: Vec<QuestionRequest> = state
+        let mut requests: Vec<QuestionRequest> = self
             .batches
-            .values()
-            .filter_map(|entry| match entry {
-                BatchState::Open(batch) => Some(batch),
-                _ => None,
-            })
-            .filter(|batch| session.is_none_or(|target| &batch.session == target))
+            .snapshot(|batch| session.is_none_or(|target| &batch.session == target))
+            .await
+            .into_iter()
             .flat_map(|batch| {
+                let answered = batch.answered_ids;
                 batch
                     .items
-                    .iter()
-                    .filter(|item| !batch.answered_ids.contains(&item.request.native_id))
-                    .map(|item| item.request.clone())
+                    .into_iter()
+                    .filter(|item| !answered.contains(&item.request.native_id))
+                    .map(|item| item.request)
+                    .collect::<Vec<_>>()
             })
             .collect();
         requests.sort_by(|left, right| left.native_id.cmp(&right.native_id));
@@ -546,27 +460,18 @@ impl QuestionRegistry {
         source_epoch: &str,
         now_unix_ms: i64,
     ) -> whalerein_hub::question::NativeQuestionInventory {
-        let mut state = self.state.lock().await;
-        let expired: Vec<String> = state
+        let expired = self
             .batches
-            .iter()
-            .filter_map(|(id, entry)| match entry {
-                BatchState::Open(batch) if now_unix_ms >= batch.expires_at_unix_ms => {
-                    Some(id.clone())
-                }
-                _ => None,
-            })
-            .collect();
-        for batch_id in expired {
-            retire_batch(&mut state, &batch_id);
+            .retire_matching(|batch| now_unix_ms >= batch.expires_at_unix_ms)
+            .await;
+        if !expired.is_empty() {
+            self.bump_revision();
         }
-        let mut batches: Vec<whalerein_hub::question::NativeQuestionBatch> = state
+        let mut batches: Vec<whalerein_hub::question::NativeQuestionBatch> = self
             .batches
-            .values()
-            .filter_map(|entry| match entry {
-                BatchState::Open(batch) if &batch.session == session => Some(batch),
-                _ => None,
-            })
+            .snapshot(|batch| &batch.session == session)
+            .await
+            .into_iter()
             .map(|batch| whalerein_hub::question::NativeQuestionBatch {
                 native_id: batch.batch_id.clone(),
                 session: batch.session.clone(),
@@ -604,7 +509,7 @@ impl QuestionRegistry {
         whalerein_hub::question::NativeQuestionInventory {
             stamp: whalerein_hub::question::QuestionInventoryStamp {
                 observation_epoch: source_epoch.to_string(),
-                revision: state.revision,
+                revision: self.revision(),
             },
             batches,
         }
@@ -617,32 +522,20 @@ impl QuestionRegistry {
         json_id: &JsonId,
         thread: Option<&str>,
     ) -> Vec<String> {
-        let mut state = self.state.lock().await;
-        let matching_batches: Vec<String> = state
+        let matched = self
             .batches
-            .iter()
-            .filter_map(|(id, entry)| match entry {
-                BatchState::Open(batch)
-                    if &batch.json_id == json_id
-                        && thread.is_none_or(|thread| batch.session.0 == thread) =>
-                {
-                    Some(id.clone())
-                }
-                _ => None,
+            .settle_matching(|batch| {
+                &batch.json_id == json_id && thread.is_none_or(|thread| batch.session.0 == thread)
             })
+            .await;
+        let mut matches: Vec<String> = matched
+            .into_iter()
+            .flat_map(|(_, batch)| batch.member_ids())
             .collect();
-        let mut matches = Vec::new();
-        for batch_id in matching_batches {
-            if let Some(BatchState::Open(batch)) =
-                state.batches.insert(batch_id, BatchState::Resolved)
-            {
-                matches.extend(batch.member_ids());
-            }
-        }
         matches.sort();
         matches.dedup();
         if !matches.is_empty() {
-            state.revision += 1;
+            self.bump_revision();
         }
         matches
     }
@@ -653,153 +546,87 @@ impl QuestionRegistry {
         answer: &QuestionAnswer,
         now_unix_ms: i64,
     ) -> Result<QuestionResolveAction, ExecutionOutcome> {
-        let mut state = self.state.lock().await;
         let id = &request.native_id;
-        let Some(batch_id) = state.question_to_batch.get(id).cloned() else {
-            return Err(ExecutionOutcome::Rejected {
-                code: RejectCode::StaleTarget,
-                detail: "unknown question reference".into(),
-            });
+        let Some(batch_id) = self.question_to_batch.lock().await.get(id).cloned() else {
+            return Err(rejected(
+                RejectCode::StaleTarget,
+                "unknown question reference",
+            ));
         };
-        let batch = match state.batches.get(&batch_id) {
-            Some(BatchState::Open(batch)) if batch.recycled => {
-                return Err(ExecutionOutcome::Rejected {
-                    code: RejectCode::StaleTarget,
-                    detail: "native question was retired by a recycled request id".into(),
-                });
-            }
-            Some(BatchState::Open(batch)) => batch,
-            Some(terminal) => return Err(terminal_batch_outcome(terminal, "question")),
-            None => {
-                return Err(ExecutionOutcome::Rejected {
-                    code: RejectCode::StaleTarget,
-                    detail: "unknown question reference".into(),
-                });
-            }
-        };
-        if batch.answered_ids.contains(id) {
-            return Err(ExecutionOutcome::Rejected {
-                code: RejectCode::Conflict,
-                detail: "the question was already answered".into(),
-            });
-        }
-        let Some(item) = batch
-            .items
-            .iter()
-            .find(|item| item.request.native_id == *id)
-        else {
-            return Err(ExecutionOutcome::Rejected {
-                code: RejectCode::StaleTarget,
-                detail: "unknown question reference".into(),
-            });
-        };
-        if item.request.native_guard != request.native_guard
-            || item.request.native_guard != question_guard(&item.request)
-            || item.request.session != request.session
-            || item.request.turn != request.turn
-        {
-            return Err(ExecutionOutcome::Rejected {
-                code: RejectCode::InvalidRequest,
-                detail: "native guard does not match the stored question".into(),
-            });
-        }
-        if item.request.version != request.version {
-            return Err(ExecutionOutcome::Rejected {
-                code: RejectCode::StaleTarget,
-                detail: "stale question version".into(),
-            });
-        }
-        if now_unix_ms >= item.request.expires_at_unix_ms {
-            retire_batch(&mut state, &batch_id);
-            return Err(ExecutionOutcome::Rejected {
-                code: RejectCode::Expired,
-                detail: "question expired before answer".into(),
-            });
-        }
-        if let Err(detail) =
-            validate_answer(answer, &item.option_ids, item.request.allows_free_text)
-        {
-            return Err(ExecutionOutcome::Rejected {
-                code: RejectCode::InvalidRequest,
-                detail,
-            });
-        }
-        let mut values = answer.selected.clone();
-        if let Some(text) = &answer.free_text {
-            values.push(text.clone());
-        }
-        let question_key = item.question_key.clone();
-        let ready_to_write = match state.batches.get_mut(&batch_id) {
-            Some(BatchState::Open(batch)) => {
-                batch.answers.insert(question_key, values);
-                batch.answered_ids.insert(id.clone());
-                batch.answered_ids.len() >= batch.items.len()
-            }
-            _ => unreachable!("batch verified open above"),
-        };
-        state.revision += 1;
-        if !ready_to_write {
-            return Ok(QuestionResolveAction::Deferred {
-                receipt: format!("question:{id}"),
-            });
-        }
-        let Some(BatchState::Open(batch)) =
-            state.batches.insert(batch_id.clone(), BatchState::Settling)
-        else {
-            unreachable!("batch verified open above");
-        };
-        Ok(QuestionResolveAction::Write {
-            json_id: batch.json_id,
-            result: build_answers_payload(&batch.answers),
-            receipt: format!("question:{id}"),
-            batch_id,
-        })
-    }
-
-    fn validate_open_batch<'a>(
-        state: &'a mut QuestionState,
-        batch: &whalerein_hub::question::NativeQuestionBatch,
-        now_unix_ms: i64,
-        action: &str,
-    ) -> Result<&'a PendingBatch, ExecutionOutcome> {
-        let batch_id = &batch.native_id;
-        let expired = match state.batches.get(batch_id) {
-            Some(BatchState::Open(entry)) => {
-                if entry.recycled {
-                    return Err(ExecutionOutcome::Rejected {
-                        code: RejectCode::StaleTarget,
-                        detail: "question batch id was recycled".into(),
-                    });
+        let settled = self
+            .batches
+            .settle::<ExecutionOutcome, _>(&batch_id, |batch| {
+                let Some(item) = batch
+                    .items
+                    .iter()
+                    .find(|item| item.request.native_id == *id)
+                else {
+                    return Step::Reject(rejected(
+                        RejectCode::StaleTarget,
+                        "unknown question reference",
+                    ));
+                };
+                if batch.answered_ids.contains(id) {
+                    return Step::Reject(rejected(
+                        RejectCode::Conflict,
+                        "the question was already answered",
+                    ));
                 }
-                if entry.native_guard != batch.native_guard
-                    || entry.session != batch.session
-                    || entry.version != batch.version
+                if item.request.native_guard != request.native_guard
+                    || item.request.native_guard != question_guard(&item.request)
+                    || item.request.session != request.session
+                    || item.request.turn != request.turn
                 {
-                    return Err(ExecutionOutcome::Rejected {
-                        code: RejectCode::Conflict,
-                        detail: "native guard does not match the stored question batch".into(),
-                    });
+                    return Step::Reject(rejected(
+                        RejectCode::InvalidRequest,
+                        "native guard does not match the stored question",
+                    ));
                 }
-                now_unix_ms >= entry.expires_at_unix_ms
+                if item.request.version != request.version {
+                    return Step::Reject(rejected(
+                        RejectCode::StaleTarget,
+                        "stale question version",
+                    ));
+                }
+                if now_unix_ms >= item.request.expires_at_unix_ms {
+                    return Step::Retire(rejected(
+                        RejectCode::Expired,
+                        "question expired before answer",
+                    ));
+                }
+                if let Err(detail) =
+                    validate_answer(answer, &item.option_ids, item.request.allows_free_text)
+                {
+                    return Step::Reject(rejected(RejectCode::InvalidRequest, detail));
+                }
+                let mut values = answer.selected.clone();
+                if let Some(text) = &answer.free_text {
+                    values.push(text.clone());
+                }
+                batch.answers.insert(item.question_key.clone(), values);
+                batch.answered_ids.insert(id.clone());
+                if batch.answered_ids.len() >= batch.items.len() {
+                    Step::Settle
+                } else {
+                    Step::Keep
+                }
+            })
+            .await;
+        match settled {
+            Ok(Some(batch)) => Ok(QuestionResolveAction::Write {
+                json_id: batch.json_id,
+                result: build_answers_payload(&batch.answers),
+                receipt: format!("question:{id}"),
+                batch_id,
+            }),
+            Ok(None) => {
+                self.bump_revision();
+                Ok(QuestionResolveAction::Deferred {
+                    receipt: format!("question:{id}"),
+                })
             }
-            Some(terminal) => return Err(terminal_batch_outcome(terminal, "question batch")),
-            None => {
-                return Err(ExecutionOutcome::Rejected {
-                    code: RejectCode::StaleTarget,
-                    detail: "unknown question batch reference".into(),
-                });
-            }
-        };
-        if expired {
-            retire_batch(state, batch_id);
-            return Err(ExecutionOutcome::Rejected {
-                code: RejectCode::Expired,
-                detail: format!("question batch expired before {action}"),
-            });
-        }
-        match state.batches.get(batch_id) {
-            Some(BatchState::Open(entry)) => Ok(entry),
-            _ => unreachable!("batch verified open above"),
+            Err(SettleError::Rejected(outcome)) => Err(outcome),
+            Err(error) => Err(question_settle_outcome(error, "question")),
         }
     }
 
@@ -809,63 +636,87 @@ impl QuestionRegistry {
         answers: &[whalerein_hub::question::BatchAnswerItem],
         now_unix_ms: i64,
     ) -> Result<QuestionResolveAction, ExecutionOutcome> {
-        let mut state = self.state.lock().await;
-        let entry = Self::validate_open_batch(&mut state, batch, now_unix_ms, "answer")?;
-        if answers.len() != entry.items.len() {
-            return Err(ExecutionOutcome::Rejected {
-                code: RejectCode::InvalidRequest,
-                detail: "every question in the batch must be answered".into(),
-            });
-        }
-        let mut collected = HashMap::with_capacity(entry.items.len());
-        for answer in answers {
-            let Some(item) = entry
-                .items
-                .iter()
-                .find(|item| item.question_key == answer.id)
-            else {
-                return Err(ExecutionOutcome::Rejected {
-                    code: RejectCode::InvalidRequest,
-                    detail: format!("unknown question id {}", answer.id),
-                });
-            };
-            if collected.contains_key(&answer.id) {
-                return Err(ExecutionOutcome::Rejected {
-                    code: RejectCode::InvalidRequest,
-                    detail: format!("duplicate answer for question {}", answer.id),
-                });
-            }
-            let single = QuestionAnswer {
-                selected: answer.selected.clone(),
-                free_text: answer.custom.clone(),
-            };
-            if let Err(detail) =
-                validate_answer(&single, &item.option_ids, item.request.allows_free_text)
-            {
-                return Err(ExecutionOutcome::Rejected {
-                    code: RejectCode::InvalidRequest,
-                    detail,
-                });
-            }
-            let mut values = answer.selected.clone();
-            if let Some(text) = &answer.custom {
-                values.push(text.clone());
-            }
-            collected.insert(answer.id.clone(), values);
-        }
         let batch_id = batch.native_id.clone();
-        let Some(BatchState::Open(pending)) =
-            state.batches.insert(batch_id.clone(), BatchState::Settling)
-        else {
-            unreachable!("batch verified open above");
-        };
-        state.revision += 1;
-        Ok(QuestionResolveAction::Write {
-            json_id: pending.json_id,
-            result: build_answers_payload(&collected),
-            receipt: format!("question:{batch_id}"),
-            batch_id,
-        })
+        let mut collected: Option<HashMap<String, Vec<String>>> = None;
+        let settled = self
+            .batches
+            .settle::<ExecutionOutcome, _>(&batch_id, |entry| {
+                if entry.native_guard != batch.native_guard
+                    || entry.session != batch.session
+                    || entry.version != batch.version
+                {
+                    return Step::Reject(rejected(
+                        RejectCode::Conflict,
+                        "native guard does not match the stored question batch",
+                    ));
+                }
+                if now_unix_ms >= entry.expires_at_unix_ms {
+                    return Step::Retire(rejected(
+                        RejectCode::Expired,
+                        "question batch expired before answer",
+                    ));
+                }
+                if answers.len() != entry.items.len() {
+                    return Step::Reject(rejected(
+                        RejectCode::InvalidRequest,
+                        "every question in the batch must be answered",
+                    ));
+                }
+                let mut answers_by_key = HashMap::with_capacity(entry.items.len());
+                for answer in answers {
+                    let Some(item) = entry
+                        .items
+                        .iter()
+                        .find(|item| item.question_key == answer.id)
+                    else {
+                        return Step::Reject(rejected(
+                            RejectCode::InvalidRequest,
+                            format!("unknown question id {}", answer.id),
+                        ));
+                    };
+                    if answers_by_key.contains_key(&answer.id) {
+                        return Step::Reject(rejected(
+                            RejectCode::InvalidRequest,
+                            format!("duplicate answer for question {}", answer.id),
+                        ));
+                    }
+                    let single = QuestionAnswer {
+                        selected: answer.selected.clone(),
+                        free_text: answer.custom.clone(),
+                    };
+                    if let Err(detail) =
+                        validate_answer(&single, &item.option_ids, item.request.allows_free_text)
+                    {
+                        return Step::Reject(rejected(RejectCode::InvalidRequest, detail));
+                    }
+                    let mut values = answer.selected.clone();
+                    if let Some(text) = &answer.custom {
+                        values.push(text.clone());
+                    }
+                    answers_by_key.insert(answer.id.clone(), values);
+                }
+                collected = Some(answers_by_key);
+                Step::Settle
+            })
+            .await;
+        match settled {
+            Ok(Some(entry)) => {
+                self.bump_revision();
+                Ok(QuestionResolveAction::Write {
+                    json_id: entry.json_id,
+                    result: build_answers_payload(
+                        collected
+                            .as_ref()
+                            .expect("batch answers were collected before settling"),
+                    ),
+                    receipt: format!("question:{batch_id}"),
+                    batch_id,
+                })
+            }
+            Ok(None) => unreachable!("batch settlement always settles or refuses"),
+            Err(SettleError::Rejected(outcome)) => Err(outcome),
+            Err(error) => Err(question_settle_outcome(error, "question batch")),
+        }
     }
 
     pub(crate) async fn cancel_batch(
@@ -873,34 +724,47 @@ impl QuestionRegistry {
         batch: &whalerein_hub::question::NativeQuestionBatch,
         now_unix_ms: i64,
     ) -> Result<QuestionCancelAction, ExecutionOutcome> {
-        let mut state = self.state.lock().await;
-        Self::validate_open_batch(&mut state, batch, now_unix_ms, "cancellation")?;
         let batch_id = batch.native_id.clone();
-        let Some(BatchState::Open(pending)) =
-            state.batches.insert(batch_id.clone(), BatchState::Settling)
-        else {
-            unreachable!("batch verified open above");
-        };
-        state.revision += 1;
-        let member_ids = pending.member_ids();
-        Ok(QuestionCancelAction::WriteError {
-            json_id: pending.json_id,
-            receipt: format!("question-cancel:{batch_id}"),
-            batch_id,
-            member_ids,
-        })
+        let settled = self
+            .batches
+            .settle::<ExecutionOutcome, _>(&batch_id, |entry| {
+                if entry.native_guard != batch.native_guard
+                    || entry.session != batch.session
+                    || entry.version != batch.version
+                {
+                    return Step::Reject(rejected(
+                        RejectCode::Conflict,
+                        "native guard does not match the stored question batch",
+                    ));
+                }
+                if now_unix_ms >= entry.expires_at_unix_ms {
+                    return Step::Retire(rejected(
+                        RejectCode::Expired,
+                        "question batch expired before cancellation",
+                    ));
+                }
+                Step::Settle
+            })
+            .await;
+        match settled {
+            Ok(Some(entry)) => {
+                self.bump_revision();
+                let member_ids = entry.member_ids();
+                Ok(QuestionCancelAction::WriteError {
+                    json_id: entry.json_id,
+                    receipt: format!("question-cancel:{batch_id}"),
+                    batch_id,
+                    member_ids,
+                })
+            }
+            Ok(None) => unreachable!("batch cancellation always settles or refuses"),
+            Err(SettleError::Rejected(outcome)) => Err(outcome),
+            Err(error) => Err(question_settle_outcome(error, "question batch")),
+        }
     }
 
     pub(crate) async fn finish_batch(&self, batch_id: &str, written: bool) {
-        let mut state = self.state.lock().await;
-        state.batches.insert(
-            batch_id.to_string(),
-            if written {
-                BatchState::Resolved
-            } else {
-                BatchState::Uncertain
-            },
-        );
+        self.batches.finish(&batch_id.to_string(), written).await;
     }
 
     #[cfg(test)]
@@ -909,14 +773,65 @@ impl QuestionRegistry {
     }
 
     pub(crate) async fn retire_all(&self) {
-        let mut state = self.state.lock().await;
-        for entry in state.batches.values_mut() {
-            if matches!(entry, BatchState::Open(_) | BatchState::Settling) {
-                *entry = BatchState::Retired;
-            }
-        }
-        state.revision += 1;
+        self.batches.retire_all().await;
+        self.bump_revision();
     }
+}
+
+fn question_settle_outcome(error: SettleError<ExecutionOutcome>, noun: &str) -> ExecutionOutcome {
+    match error {
+        SettleError::Rejected(outcome) => outcome,
+        SettleError::Retired => rejected(
+            RejectCode::StaleTarget,
+            format!("native {noun} was retired"),
+        ),
+        SettleError::Settling => rejected(
+            RejectCode::Conflict,
+            format!("another operation is in flight for this {noun}"),
+        ),
+        SettleError::Uncertain => ExecutionOutcome::Unknown {
+            detail: format!("the earlier {noun} acknowledgement was lost"),
+        },
+        SettleError::Resolved => rejected(
+            RejectCode::Conflict,
+            format!("the {noun} was already resolved"),
+        ),
+        SettleError::Missing => {
+            rejected(RejectCode::StaleTarget, format!("unknown {noun} reference"))
+        }
+    }
+}
+
+fn question_batch_guard(
+    batch_id: &str,
+    session: &NativeSessionId,
+    version: u64,
+    expires_at_unix_ms: i64,
+    items: &[PendingBatchItem],
+) -> String {
+    let version = version.to_string();
+    let expires = expires_at_unix_ms.to_string();
+    let mut parts: Vec<&str> = Vec::with_capacity(5 + items.len() * 2);
+    parts.push(QUESTION_BATCH_GUARD_DOMAIN);
+    parts.push(batch_id);
+    parts.push(session.0.as_str());
+    parts.push(&version);
+    parts.push(&expires);
+    for item in items {
+        parts.push(item.request.native_id.as_str());
+        parts.push(item.question_key.as_str());
+    }
+    sha256_hex(&parts)
+}
+
+fn build_answers_payload(answers: &HashMap<String, Vec<String>>) -> Value {
+    let mut map = serde_json::Map::with_capacity(answers.len());
+    let mut keys: Vec<&String> = answers.keys().collect();
+    keys.sort();
+    for key in keys {
+        map.insert(key.clone(), json!({ "answers": answers[key] }));
+    }
+    json!({ "answers": Value::Object(map) })
 }
 
 pub(crate) fn validate_answer(

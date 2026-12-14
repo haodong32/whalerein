@@ -10,6 +10,7 @@
 //! never see authority state, public identifiers or receipts.
 
 pub mod adapter;
+pub mod approval;
 pub mod authority;
 pub mod cloud;
 pub mod error;
