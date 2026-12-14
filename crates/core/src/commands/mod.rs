@@ -63,7 +63,8 @@ struct Admission {
 /// The task renewal is independent of result polling, so a slow heartbeat can
 /// never stall terminal-result or deadline progress. Dropping the guard stops
 /// renewal; there is no detached heartbeat after completion or cancellation.
-/// A 404/expired/terminal response stops renewal instead of looping.
+/// A terminal response (404, revoked, rejected) stops renewal; a retryable
+/// transport or RPC-wait timeout keeps renewing within the request lifetime.
 struct CommandHeartbeat {
     task: JoinHandle<()>,
 }
@@ -1479,6 +1480,9 @@ impl CommandService {
                         tokio::time::sleep(Duration::from_millis(100 * (attempt as u64 + 1))).await;
                     }
                 }
+                // 409 came from the retired HTTP lane; the WS request lane reports
+                // idempotent resubmission through the receipt instead. Kept for
+                // the cfg(test) HTTP path only.
                 Err(error) if error.status == Some(409) => {
                     definitely_unsent = false;
                     // The previous attempt may have reached Access before the

@@ -406,6 +406,8 @@ fn invalid_ca_is_rejected() {
 fn error_kinds_are_retryable_only_for_transport() {
     assert!(AccessError::transport("x").is_retryable_transport());
     assert!(!AccessError::timeout().is_retryable_transport());
+    assert!(AccessError::wait_timeout("rpc").is_retryable_transport());
+    assert!(!AccessError::wait_timeout("rpc").definitely_not_sent());
     assert!(!AccessError::protocol("invalid wire data").is_retryable_transport());
     assert!(!AccessError {
         kind: AccessErrorKind::Http,

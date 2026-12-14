@@ -48,6 +48,9 @@ pub const BACKOFF_CAP: Duration = Duration::from_secs(30);
 pub const CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
 /// Upper bound for one durable request-lane submission or authoritative read.
 const REQUEST_RPC_TIMEOUT: Duration = Duration::from_secs(10);
+/// Upper bound for one socket write or queue handoff. A peer that stops
+/// reading must fail the connection instead of freezing reads, pings and RPCs.
+const WRITE_TIMEOUT: Duration = Duration::from_secs(5);
 /// Client-lease heartbeats are short and idempotent.
 const HEARTBEAT_RPC_TIMEOUT: Duration = Duration::from_secs(2);
 
@@ -538,10 +541,15 @@ impl QueryPublisher {
                 "query exceeds the WebSocket frame budget",
             ));
         }
-        self.outbound
-            .send(frame)
-            .await
-            .map_err(|_| AccessError::transport("WebSocket query publish failed"))?;
+        match tokio::time::timeout(WRITE_TIMEOUT, self.outbound.send(frame)).await {
+            Ok(Ok(())) => {}
+            Ok(Err(_)) => return Err(AccessError::transport("WebSocket query publish failed")),
+            Err(_) => {
+                return Err(AccessError::wait_timeout(
+                    "WebSocket query publish timed out",
+                ))
+            }
+        }
         Ok(expiry)
     }
 }
@@ -600,13 +608,26 @@ impl RequestWaiters {
         generation: u64,
         request_id: &str,
         lane: RequestLane,
-    ) -> (
-        RequestWaiterGuard<'_>,
-        oneshot::Receiver<Result<RequestLaneReply, AccessError>>,
-    ) {
+    ) -> Result<
+        (
+            RequestWaiterGuard<'_>,
+            oneshot::Receiver<Result<RequestLaneReply, AccessError>>,
+        ),
+        AccessError,
+    > {
         let id = self.next_id.fetch_add(1, Ordering::SeqCst);
         let (sender, receiver) = oneshot::channel();
-        self.entries.lock().expect("request waiters").insert(
+        let mut entries = self.entries.lock().expect("request waiters");
+        if entries.values().any(|waiter| {
+            waiter.generation == generation
+                && waiter.lane == lane
+                && waiter.request_id == request_id
+        }) {
+            return Err(AccessError::protocol(
+                "duplicate request-lane waiter for the same generation and request",
+            ));
+        }
+        entries.insert(
             id,
             RequestWaiter {
                 generation,
@@ -615,7 +636,8 @@ impl RequestWaiters {
                 sender,
             },
         );
-        (RequestWaiterGuard { waiters: self, id }, receiver)
+        drop(entries);
+        Ok((RequestWaiterGuard { waiters: self, id }, receiver))
     }
 
     /// Complete the exact waiter for this generation, request id and lane.
@@ -874,7 +896,9 @@ impl DeviceWsClient {
         timeout: Duration,
     ) -> Result<RequestLaneReply, AccessError> {
         let handle = self.request_handle()?;
-        let (guard, receiver) = self.requests.register(handle.generation, request_id, lane);
+        let (guard, receiver) = self
+            .requests
+            .register(handle.generation, request_id, lane)?;
         let frame = Frame {
             kind: Some(FrameType::Publish),
             flags: FLAG_RELIABLE,
@@ -890,10 +914,18 @@ impl DeviceWsClient {
                 "request lane frame exceeds the WebSocket frame budget",
             ));
         }
-        if handle.outbound.send(frame).await.is_err() {
-            return Err(AccessError::transport(
-                "WebSocket request lane publish failed",
-            ));
+        match tokio::time::timeout(WRITE_TIMEOUT, handle.outbound.send(frame)).await {
+            Ok(Ok(())) => {}
+            Ok(Err(_)) => {
+                return Err(AccessError::transport(
+                    "WebSocket request lane publish failed",
+                ))
+            }
+            Err(_) => {
+                return Err(AccessError::wait_timeout(
+                    "WebSocket request lane publish timed out",
+                ))
+            }
         }
         let outcome = tokio::time::timeout(timeout, receiver).await;
         drop(guard);
@@ -903,7 +935,9 @@ impl DeviceWsClient {
             Ok(Err(_)) => Err(AccessError::transport(
                 "the WebSocket request lane reply was dropped",
             )),
-            Err(_) => Err(AccessError::timeout()),
+            Err(_) => Err(AccessError::wait_timeout(
+                "the WebSocket request lane reply timed out",
+            )),
         }
     }
 
@@ -1268,7 +1302,7 @@ impl DeviceWsClient {
                             }
                         }
                         WsMessage::Ping(payload) => {
-                            if sink.send(WsMessage::Pong(payload)).await.is_err() {
+                            if write_message(&mut sink, WsMessage::Pong(payload)).await.is_err() {
                                 return disconnected_from(&AccessError::transport("WebSocket pong failed"));
                             }
                         }
@@ -1564,9 +1598,7 @@ impl DeviceWsClient {
 
     async fn send_frame(&self, sink: &mut Sink, frame: Frame) -> Result<(), AccessError> {
         let encoded = frame.encode()?;
-        sink.send(WsMessage::Binary(encoded.into()))
-            .await
-            .map_err(|_| AccessError::transport("WebSocket write failed"))
+        write_message(sink, WsMessage::Binary(encoded.into())).await
     }
 
     fn authenticated_request(
@@ -1620,8 +1652,19 @@ impl DeviceWsClient {
         };
         match tokio::time::timeout(CONNECT_TIMEOUT, handshake).await {
             Ok(result) => result,
-            Err(_) => Err(AccessError::timeout()),
+            Err(_) => Err(AccessError::wait_timeout("WebSocket connect timed out")),
         }
+    }
+}
+
+/// Bounded socket write. A peer that stops reading must not freeze the read
+/// loop, pings, reauth or RPC waiters indefinitely; callers treat the error as
+/// a disconnect and reconnect.
+async fn write_message(sink: &mut Sink, message: WsMessage) -> Result<(), AccessError> {
+    match tokio::time::timeout(WRITE_TIMEOUT, sink.send(message)).await {
+        Ok(Ok(())) => Ok(()),
+        Ok(Err(_)) => Err(AccessError::transport("WebSocket write failed")),
+        Err(_) => Err(AccessError::wait_timeout("WebSocket write timed out")),
     }
 }
 
@@ -1755,7 +1798,7 @@ fn close_outcome(frame: Option<CloseFrame>) -> Outcome {
 
 fn disconnected_from(error: &AccessError) -> Outcome {
     let (reason, reason_code) = match error.kind {
-        super::AccessErrorKind::Timeout => ("timeout", -1),
+        super::AccessErrorKind::Timeout | super::AccessErrorKind::WaitTimeout => ("timeout", -1),
         super::AccessErrorKind::Transport => ("io_error", -1),
         _ => ("transport_closed", -1),
     };
@@ -1945,7 +1988,9 @@ mod tests {
     #[tokio::test]
     async fn request_waiter_matches_only_its_generation_lane_and_request() {
         let waiters = RequestWaiters::default();
-        let (guard, mut receiver) = waiters.register(7, "req-1", RequestLane::Receipt);
+        let (guard, mut receiver) = waiters
+            .register(7, "req-1", RequestLane::Receipt)
+            .expect("register");
         // Wrong generation, wrong lane and wrong request must not complete it.
         waiters.dispatch(
             6,
@@ -2113,13 +2158,34 @@ mod tests {
             )
             .await
             .expect_err("no reply must time out");
-        assert_eq!(error.kind, super::super::AccessErrorKind::Timeout);
+        assert_eq!(error.kind, super::super::AccessErrorKind::WaitTimeout);
+        assert!(
+            error.is_retryable_transport(),
+            "an RPC reply timeout is retryable inside the command budget"
+        );
+    }
+
+    #[test]
+    fn duplicate_waiters_for_the_same_lane_are_rejected() {
+        let waiters = RequestWaiters::default();
+        let first = waiters.register(3, "req-1", RequestLane::Receipt);
+        assert!(first.is_ok());
+        let duplicate = waiters.register(3, "req-1", RequestLane::Receipt);
+        match duplicate {
+            Err(error) => assert_eq!(error.kind, super::super::AccessErrorKind::Protocol),
+            Ok(_) => panic!("a duplicate (generation, request, lane) must be rejected"),
+        }
+        // A different lane or generation is a distinct call and stays legal.
+        assert!(waiters.register(3, "req-1", RequestLane::State).is_ok());
+        assert!(waiters.register(4, "req-1", RequestLane::Receipt).is_ok());
     }
 
     #[tokio::test]
     async fn pending_calls_fail_retryable_after_a_disconnect() {
         let waiters = RequestWaiters::default();
-        let (guard, mut receiver) = waiters.register(3, "req-1", RequestLane::Receipt);
+        let (guard, mut receiver) = waiters
+            .register(3, "req-1", RequestLane::Receipt)
+            .expect("register");
         waiters.fail_all(&|| AccessError::transport("the WebSocket request lane disconnected"));
         match receiver.try_recv() {
             Ok(Err(error)) => {

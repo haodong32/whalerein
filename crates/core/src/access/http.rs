@@ -76,6 +76,10 @@ pub enum AccessErrorKind {
     Http,
     Protocol,
     Timeout,
+    /// A bounded wait for an RPC reply, queue slot or socket write elapsed.
+    /// The transport is still usable, so callers may retry within the command
+    /// budget; a genuine protocol/terminal timeout keeps `Timeout`.
+    WaitTimeout,
 }
 
 /// Stable authority reason for a workspace whose traffic quota is used up.
@@ -142,6 +146,20 @@ impl AccessError {
         }
     }
 
+    /// A retryable wait timeout: the reply, queue slot or socket write did not
+    /// complete in time, but nothing proves the operation was rejected.
+    pub fn wait_timeout(message: impl Into<String>) -> Self {
+        Self {
+            kind: AccessErrorKind::WaitTimeout,
+            status: None,
+            code: None,
+            message: message.into(),
+            reason: String::new(),
+            meter: None,
+            reset_at: None,
+        }
+    }
+
     pub fn timeout() -> Self {
         Self {
             kind: AccessErrorKind::Timeout,
@@ -157,7 +175,7 @@ impl AccessError {
     pub fn is_retryable_transport(&self) -> bool {
         matches!(
             self.kind,
-            AccessErrorKind::Transport | AccessErrorKind::NotSent
+            AccessErrorKind::Transport | AccessErrorKind::NotSent | AccessErrorKind::WaitTimeout
         ) && self.status.is_none()
     }
 
