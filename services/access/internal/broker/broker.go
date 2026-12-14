@@ -307,7 +307,10 @@ func (s *Service) Run(ctx context.Context) error {
 		s.setSession(session, true)
 		backoff = reconnectMin
 		s.logger.Info("transport connected")
-		s.presence.SetAvailable(false)
+		// The in-process transport reports connection lifecycle directly, so a
+		// subscribed session is the presence authority: there is no separate
+		// broker snapshot to reconcile and an empty node is a valid state.
+		s.presence.SetAvailable(true)
 		hook := s.inbound().Connected
 		if hook != nil {
 			hookCtx, hookCancel := context.WithTimeout(ctx, 15*time.Second)
