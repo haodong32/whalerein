@@ -278,13 +278,6 @@ mod anchored {
     use std::os::fd::{AsRawFd, FromRawFd};
     use std::os::unix::fs::OpenOptionsExt;
     extern "C" {
-        fn linkat(
-            oldfd: i32,
-            old: *const std::os::raw::c_char,
-            newfd: i32,
-            new: *const std::os::raw::c_char,
-            flags: i32,
-        ) -> i32;
         fn unlinkat(fd: i32, path: *const std::os::raw::c_char, flags: i32) -> i32;
     }
     const NOFOLLOW: i32 = libc::O_NOFOLLOW | libc::O_NONBLOCK;
@@ -380,35 +373,6 @@ mod anchored {
         }
         Ok(unsafe { std::fs::File::from_raw_fd(fd) })
     }
-    pub fn install(directory: &std::fs::File, temp: &str, target: &str) -> CoreResult<()> {
-        let temp = CString::new(temp).map_err(|_| failure())?;
-        let target = CString::new(target).map_err(|_| failure())?;
-        if unsafe {
-            linkat(
-                directory.as_raw_fd(),
-                temp.as_ptr(),
-                directory.as_raw_fd(),
-                target.as_ptr(),
-                0,
-            )
-        } != 0
-        {
-            return Err(failure());
-        }
-        if unsafe { unlinkat(directory.as_raw_fd(), temp.as_ptr(), 0) } != 0 {
-            return Err(failure());
-        }
-        Ok(())
-    }
-    #[cfg(any(
-        target_os = "macos",
-        target_os = "ios",
-        target_os = "freebsd",
-        target_os = "linux",
-        target_os = "android",
-        target_os = "openbsd",
-        target_os = "netbsd"
-    ))]
     pub fn names(directory: &std::fs::File) -> CoreResult<Vec<String>> {
         // Open a separate description so parallel scans never share the
         // pinned directory handle's read offset.
@@ -590,11 +554,6 @@ mod anchored {
         }
         Ok(file)
     }
-    pub fn install(directory: &std::fs::File, temp: &str, target: &str) -> CoreResult<()> {
-        let parent = path(directory)?;
-        std::fs::hard_link(parent.join(temp), parent.join(target)).map_err(|_| failure())?;
-        std::fs::remove_file(parent.join(temp)).map_err(|_| failure())
-    }
     pub fn names(directory: &std::fs::File) -> CoreResult<Vec<String>> {
         std::fs::read_dir(path(directory)?)
             .map_err(|_| failure())?
@@ -613,33 +572,150 @@ mod anchored {
 }
 
 #[cfg(any(unix, windows))]
-fn read_identity(directory: &std::fs::File, id: &str) -> CoreResult<Identity> {
-    let file = anchored::open(directory, &format!("{id}.json"), false).map_err(|_| failure())?;
+/// Identities are kept in one compact JSON object inside the anchored
+/// directory, keyed by request id. The table is replaced atomically and
+/// fsynced, so a crash leaves the old or the new table, never a torn one.
+const IDENTITY_TABLE: &str = "identities.json";
+const MAX_IDENTITIES: usize = 4096;
+const MAX_IDENTITY_TABLE_BYTES: u64 = 1 << 20;
+const MAX_LEGACY_IDENTITY_BYTES: u64 = 2048;
+
+/// The table is read-modify-written as a whole. The application runs one Core
+/// instance per profile (enforced by the single-instance guard), so a process
+/// wide lock is the correct concurrency scope; the filesystem replace keeps
+/// readers from observing a partial table.
+static IDENTITY_TABLE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+fn identity_table_lock() -> std::sync::MutexGuard<'static, ()> {
+    IDENTITY_TABLE_LOCK
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+impl Identity {
+    fn valid(&self, id: &str) -> bool {
+        self.request_id == id
+            && valid_id(&self.salt)
+            && self.binding.len() == 64
+            && self.device_binding.len() == 64
+            && self
+                .device_binding
+                .bytes()
+                .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
+            && self
+                .binding
+                .bytes()
+                .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
+    }
+}
+
+fn read_table_file(directory: &std::fs::File) -> CoreResult<std::collections::BTreeMap<String, Identity>> {
+    let file = match anchored::open(directory, IDENTITY_TABLE, false) {
+        Ok(file) => file,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            return Ok(std::collections::BTreeMap::new())
+        }
+        Err(_) => return Err(failure()),
+    };
     let metadata = file.metadata().map_err(|_| failure())?;
-    if !metadata.is_file() || metadata.len() > 2048 {
+    if !metadata.is_file() || metadata.len() > MAX_IDENTITY_TABLE_BYTES {
         return Err(failure());
     }
     let mut bytes = Vec::new();
-    file.take(2049)
+    file.take(MAX_IDENTITY_TABLE_BYTES + 1)
         .read_to_end(&mut bytes)
         .map_err(|_| failure())?;
-    if bytes.len() > 2048 {
+    if bytes.len() as u64 > MAX_IDENTITY_TABLE_BYTES {
+        return Err(failure());
+    }
+    let table: std::collections::BTreeMap<String, Identity> =
+        serde_json::from_slice(&bytes).map_err(|_| failure())?;
+    if table.len() > MAX_IDENTITIES
+        || table.iter().any(|(id, identity)| !identity.valid(id))
+    {
+        return Err(failure());
+    }
+    Ok(table)
+}
+
+fn write_table_file(
+    directory: &std::fs::File,
+    table: &std::collections::BTreeMap<String, Identity>,
+) -> CoreResult<()> {
+    if table.is_empty() {
+        return anchored::remove_if_exists(directory, IDENTITY_TABLE);
+    }
+    let encoded = serde_json::to_vec(table).map_err(|_| failure())?;
+    let temporary = format!(".{}.tmp", crate::util::random_id(16));
+    let mut file = anchored::open(directory, &temporary, true).map_err(|_| failure())?;
+    let result = (|| {
+        file.write_all(&encoded).map_err(|_| failure())?;
+        file.sync_all().map_err(|_| failure())?;
+        drop(file);
+        anchored::replace(directory, &temporary, IDENTITY_TABLE)?;
+        #[cfg(unix)]
+        directory.sync_all().map_err(|_| failure())?;
+        Ok(())
+    })();
+    if result.is_err() {
+        anchored::remove(directory, &temporary);
+    }
+    result
+}
+
+/// One-time import of the retired per-request JSON files. The table is written
+/// atomically first, then the legacy files are removed; a crash in between is
+/// harmless because an existing table disables the import and the stale files
+/// are ignored.
+fn import_legacy_locked(directory: &std::fs::File) -> CoreResult<()> {
+    if anchored::open(directory, IDENTITY_TABLE, false).is_ok() {
+        return Ok(());
+    }
+    let mut legacy = Vec::new();
+    for name in anchored::names(directory)? {
+        let Some(id) = name.strip_suffix(".json") else {
+            continue;
+        };
+        if !valid_id(id) {
+            return Err(failure());
+        }
+        legacy.push(id.to_owned());
+        if legacy.len() > MAX_IDENTITIES {
+            return Err(failure());
+        }
+    }
+    if legacy.is_empty() {
+        return Ok(());
+    }
+    let mut table = std::collections::BTreeMap::new();
+    for id in &legacy {
+        let identity = read_legacy_identity(directory, id)?;
+        table.insert(id.clone(), identity);
+    }
+    write_table_file(directory, &table)?;
+    for id in &legacy {
+        anchored::remove_if_exists(directory, &format!("{id}.json"))?;
+    }
+    #[cfg(unix)]
+    directory.sync_all().map_err(|_| failure())?;
+    Ok(())
+}
+
+fn read_legacy_identity(directory: &std::fs::File, id: &str) -> CoreResult<Identity> {
+    let file = anchored::open(directory, &format!("{id}.json"), false).map_err(|_| failure())?;
+    let metadata = file.metadata().map_err(|_| failure())?;
+    if !metadata.is_file() || metadata.len() > MAX_LEGACY_IDENTITY_BYTES {
+        return Err(failure());
+    }
+    let mut bytes = Vec::new();
+    file.take(MAX_LEGACY_IDENTITY_BYTES + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|_| failure())?;
+    if bytes.len() as u64 > MAX_LEGACY_IDENTITY_BYTES {
         return Err(failure());
     }
     let item: Identity = serde_json::from_slice(&bytes).map_err(|_| failure())?;
-    if item.request_id != id
-        || !valid_id(&item.salt)
-        || item.binding.len() != 64
-        || item.device_binding.len() != 64
-        || !item
-            .device_binding
-            .bytes()
-            .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
-        || !item
-            .binding
-            .bytes()
-            .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
-    {
+    if !item.valid(id) {
         return Err(failure());
     }
     Ok(item)
@@ -688,48 +764,36 @@ pub(super) fn preserve_in(profile: &std::fs::File, pending: &[PendingCommand]) -
             .map_err(|_| failure())?;
     }
 
+    let _guard = identity_table_lock();
+    import_legacy_locked(&directory)?;
+    let mut table = read_table_file(&directory)?;
     for item in pending {
         if !valid_id(&item.request_id) {
             return Err(failure());
         }
-        let target = format!("{}.json", item.request_id);
-        match anchored::open(&directory, &target, false) {
-            Ok(_) => {
-                let existing = read_identity(&directory, &item.request_id)?;
-                if existing.binding != binding(&existing.salt, item)
-                    || existing.device_binding != device_binding(&existing.salt, &item.device_id)
-                {
-                    return Err(failure());
-                }
-                continue;
+        if let Some(existing) = table.get(&item.request_id) {
+            if existing.binding != binding(&existing.salt, item)
+                || existing.device_binding != device_binding(&existing.salt, &item.device_id)
+            {
+                return Err(failure());
             }
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-            Err(_) => return Err(failure()),
+            continue;
+        }
+        if table.len() >= MAX_IDENTITIES {
+            return Err(failure());
         }
         let salt = crate::util::random_id(16);
-        let record = Identity {
-            request_id: item.request_id.clone(),
-            binding: binding(&salt, item),
-            device_binding: device_binding(&salt, &item.device_id),
-            salt,
-        };
-        let temporary = format!(".{}.tmp", crate::util::random_id(16));
-        let mut file = anchored::open(&directory, &temporary, true).map_err(|_| failure())?;
-        let result = (|| {
-            file.write_all(&serde_json::to_vec(&record).map_err(|_| failure())?)
-                .map_err(|_| failure())?;
-            file.sync_all().map_err(|_| failure())?;
-            drop(file);
-            anchored::install(&directory, &temporary, &target)
-        })();
-        if result.is_err() {
-            anchored::remove(&directory, &temporary);
-        }
-        result?;
+        table.insert(
+            item.request_id.clone(),
+            Identity {
+                request_id: item.request_id.clone(),
+                binding: binding(&salt, item),
+                device_binding: device_binding(&salt, &item.device_id),
+                salt,
+            },
+        );
     }
-    #[cfg(unix)]
-    directory.sync_all().map_err(|_| failure())?;
-    Ok(())
+    write_table_file(&directory, &table)
 }
 
 #[cfg(any(unix, windows))]
@@ -740,22 +804,15 @@ pub(super) fn list(path: &Path, device_id: &str) -> CoreResult<Vec<String>> {
         Err(_) => return Err(failure()),
         Ok(_) => {}
     }
-    #[cfg(any(unix, windows))]
     let directory = anchored::directory(path)?;
-
-    let entries = anchored::names(&directory)?;
-    let mut result = Vec::new();
-    for name in entries {
-        if let Some(id) = name.strip_suffix(".json") {
-            if !valid_id(id) {
-                return Err(failure());
-            }
-            let identity = read_identity(&directory, id)?;
-            if identity.device_binding == device_binding(&identity.salt, device_id) {
-                result.push(id.to_owned());
-            }
-        }
-    }
+    let _guard = identity_table_lock();
+    import_legacy_locked(&directory)?;
+    let table = read_table_file(&directory)?;
+    let mut result: Vec<String> = table
+        .values()
+        .filter(|identity| identity.device_binding == device_binding(&identity.salt, device_id))
+        .map(|identity| identity.request_id.clone())
+        .collect();
     result.sort();
     Ok(result)
 }
@@ -885,12 +942,61 @@ mod tests {
         std::fs::write(
             dir.path()
                 .join("unconfirmed-commands")
-                .join(format!("{}.json", item.request_id)),
-            b"{}",
+                .join("identities.json"),
+            b"not-a-table",
         )
         .unwrap();
         assert!(list(dir.path(), "device").is_err());
         assert!(preserve(dir.path(), &[item]).is_err());
+    }
+
+    #[test]
+    fn legacy_identity_files_are_imported_once_and_removed() {
+        let dir = tempfile::tempdir().unwrap();
+        let identities = dir.path().join("unconfirmed-commands");
+        std::fs::create_dir(&identities).unwrap();
+        let id = "b".repeat(32);
+        let salt = "c".repeat(32);
+        let record = serde_json::json!({
+            "request_id": id,
+            "salt": salt,
+            "binding": "d".repeat(64),
+            "device_binding": device_binding(&salt, "device"),
+        });
+        std::fs::write(
+            identities.join(format!("{id}.json")),
+            serde_json::to_vec(&record).unwrap(),
+        )
+        .unwrap();
+
+        assert_eq!(list(dir.path(), "device").unwrap(), vec![id.clone()]);
+        assert!(!identities.join(format!("{id}.json")).exists());
+        assert!(identities.join("identities.json").exists());
+        // The import is one-time: a second read neither re-imports nor fails.
+        assert_eq!(list(dir.path(), "device").unwrap(), vec![id]);
+        assert!(list(dir.path(), "another-device").unwrap().is_empty());
+    }
+
+    #[test]
+    fn concurrent_preserves_keep_every_identity_and_leave_no_temp_files() {
+        let dir = tempfile::tempdir().unwrap();
+        std::thread::scope(|scope| {
+            for index in 0..8u8 {
+                let path = dir.path();
+                scope.spawn(move || {
+                    let mut item = pending();
+                    item.request_id = format!("{index:02x}").repeat(16);
+                    preserve(path, &[item]).unwrap();
+                });
+            }
+        });
+        let ids = list(dir.path(), "device").unwrap();
+        assert_eq!(ids.len(), 8);
+        let names = std::fs::read_dir(dir.path().join("unconfirmed-commands"))
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+            .collect::<Vec<_>>();
+        assert_eq!(names, vec!["identities.json".to_owned()]);
     }
 
     #[cfg(unix)]
@@ -974,7 +1080,9 @@ mod tests {
         symlink(outside.path(), dir(root.path())).unwrap();
         let mut file = anchored::open(&directory, "temporary", true).unwrap();
         file.write_all(b"fixture").unwrap();
-        anchored::install(&directory, "temporary", "identity").unwrap();
+        file.sync_all().unwrap();
+        drop(file);
+        anchored::replace(&directory, "temporary", "identity").unwrap();
         assert!(root.path().join("moved/identity").exists());
         assert!(!outside.path().join("identity").exists());
         assert!(anchored::names(&directory)

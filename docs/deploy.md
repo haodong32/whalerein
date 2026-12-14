@@ -293,10 +293,11 @@ rather than migrated in place (see the Cloud release notes).
 - `#20` metering slimming is partial: usage now reports over HTTP with Central
   dedupe, but NIC counters, UTC-minute windows and local quota blocking remain
   alongside the report.
-- Wave 3 client work is not started: `#25` revoked-commands storage, `#22`
-  app-config simplification, `#19` shared Cloud account client, `#13` pairing
-  state-machine merge, `#17`/`#18` UniFFI and DTO reduction, `#15`/`#27` file
-  splits and Codex adapter slimming.
+- Wave 3 client work is partly done: `#25` revoked-command identities now live
+  in one anchored table with a one-time import; `#22` app-config
+  simplification, `#19` shared Cloud account client, `#13` pairing
+  state-machine merge, `#17`/`#18` UniFFI and DTO reduction, and `#15`/`#27`
+  file splits and Codex adapter slimming remain.
 - The request-cancel store surface (`cancel_pending`, `cancel_published_at`,
   `cancel_attempts`, `PendingCancelRequests`, `MarkCancelPublished`,
   `MarkCancelAttempt`) is unreferenced after the push-cancel removal but is
