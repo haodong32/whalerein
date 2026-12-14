@@ -162,7 +162,7 @@ pub struct Core {
     source_catalogs: Arc<Mutex<std::collections::HashMap<String, SourceCatalog>>>,
     /// Renewal instants of Cloud-signed authorities already relayed to a Host,
     /// keyed by App session and Host.
-    authority_deliveries: Arc<Mutex<std::collections::HashMap<String, i64>>>,
+    authority_deliveries: Arc<Mutex<std::collections::HashMap<String, (u64, i64)>>>,
     instance: Option<Arc<Instance>>,
     /// Platform anchors supplied as data by a client that must extract them
     /// from a store Rust cannot enumerate. System mode uses them instead of

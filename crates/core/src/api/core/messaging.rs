@@ -2,6 +2,13 @@
 
 use super::*;
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum AuthorityDelivery {
+    Fresh,
+    Stale,
+    GenerationChanged,
+}
+
 impl Core {
     pub(super) fn outbound_envelope_bytes(&self, host_id: &str) -> u64 {
         let local = self.transport_budget().envelope_bytes;
@@ -173,6 +180,28 @@ impl Core {
         }
     }
 
+    /// Decide whether a cached authority delivery is still usable.
+    ///
+    /// A Host restart clears its in-memory staging area and advances the
+    /// connection generation, so a delivery cached against the previous
+    /// generation must be relayed again. A cache entry recorded before any
+    /// connection existed (generation zero) stays valid for the first one.
+    pub(super) fn authority_delivery_state(
+        cached_generation: u64,
+        renew_after: i64,
+        generation: u64,
+        now: i64,
+    ) -> AuthorityDelivery {
+        if cached_generation != 0 && cached_generation != generation {
+            return AuthorityDelivery::GenerationChanged;
+        }
+        if now < renew_after {
+            AuthorityDelivery::Fresh
+        } else {
+            AuthorityDelivery::Stale
+        }
+    }
+
     /// The instant at which a relayed authority must be refreshed: half of its
     /// signed lifetime after issuance.
     pub(super) fn authority_renewal_instant(
@@ -194,15 +223,30 @@ impl Core {
         };
         let key = format!("{session_id}|{host_id}");
         let now = crate::util::now_unix_ms();
-        if let Some(renew_after) = self
-            .authority_deliveries
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .get(&key)
-            .copied()
+        let generation = self
+            .connections
+            .running(host_id)
+            .map_or(0, |connection| connection.generation());
         {
-            if now < renew_after {
-                return Ok(());
+            let mut deliveries = self
+                .authority_deliveries
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if let Some((cached_generation, renew_after)) = deliveries.get(&key).copied() {
+                match Self::authority_delivery_state(
+                    cached_generation,
+                    renew_after,
+                    generation,
+                    now,
+                ) {
+                    AuthorityDelivery::Fresh => return Ok(()),
+                    AuthorityDelivery::GenerationChanged => {
+                        // The Host restarts with a fresh in-memory staging area;
+                        // the cached relay is no longer staged, so re-deliver.
+                        deliveries.remove(&key);
+                    }
+                    AuthorityDelivery::Stale => {}
+                }
             }
         }
         let config = self.require_config()?;
@@ -228,10 +272,14 @@ impl Core {
             authority.issued_at_unix_ms,
             authority.expires_at_unix_ms,
         );
-        self.authority_deliveries
+        let mut deliveries = self
+            .authority_deliveries
             .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .insert(key, renew_after);
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        // A new session never reuses another session's cached delivery.
+        let prefix = format!("{session_id}|");
+        deliveries.retain(|key, _| key.starts_with(&prefix));
+        deliveries.insert(key, (generation, renew_after));
         Ok(())
     }
 
@@ -258,6 +306,18 @@ impl Core {
         force_new: bool,
         stale_channel_id: Option<&str>,
     ) -> CoreResult<crate::security::SecureChannel> {
+        // A live channel outlives the scoped authority (24h vs 60s), so every
+        // command path refreshes the authority before reusing the channel. The
+        // per-(session,host) cache makes a fresh call a cheap mutex read.
+        #[cfg(test)]
+        let legacy_http = self
+            .legacy_http_queries
+            .load(std::sync::atomic::Ordering::Relaxed);
+        #[cfg(not(test))]
+        let legacy_http = false;
+        if !legacy_http {
+            self.deliver_authority(host_id).await?;
+        }
         if !force_new
             && stale_channel_id.is_none()
             && !self.runtime.is_revoked()
