@@ -28,6 +28,11 @@ var ErrUnavailable = errors.New("broker unavailable")
 // ErrTimeout is returned when a transient host result does not arrive.
 var ErrTimeout = errors.New("broker result timeout")
 
+// ErrPublishNotAcknowledged reports a reliable publish whose target subscriber
+// never acknowledged the delivery. The relay treats "published" as
+// "acknowledged by the peer", so callers must retry or record a failure.
+var ErrPublishNotAcknowledged = errors.New("broker: reliable publish was not acknowledged")
+
 // ResultHandler consumes a permanent HostResult (a request status copy).
 type ResultHandler func(ctx context.Context, hostID string, result *whalereinv1.HostResult) error
 

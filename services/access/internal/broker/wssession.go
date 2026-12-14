@@ -62,6 +62,10 @@ type wsSession struct {
 	once      bool
 }
 
+// reliableAckTimeout bounds how long one reliable publish waits for the peer
+// acknowledgement that makes "published" true.
+const reliableAckTimeout = 5 * time.Second
+
 func (s *wsSession) Publish(ctx context.Context, message Message) error {
 	channel, ok := ChannelForTopic(message.Topic)
 	if !ok {
@@ -70,6 +74,15 @@ func (s *wsSession) Publish(ctx context.Context, message Message) error {
 	deadline := time.Time{}
 	if message.Properties.MessageExpiry != nil {
 		deadline = s.connector.now().Add(time.Duration(*message.Properties.MessageExpiry) * time.Second)
+	}
+	if message.Properties.RequireAck {
+		waitCtx, cancel := context.WithTimeout(ctx, reliableAckTimeout)
+		defer cancel()
+		if !s.connector.server.PublishAcknowledged(waitCtx, channel, message.Payload,
+			string(message.Properties.CorrelationData), deadline, message.ErrorCode) {
+			return ErrPublishNotAcknowledged
+		}
+		return nil
 	}
 	s.connector.server.PublishWithCode(channel, message.Payload, string(message.Properties.CorrelationData),
 		message.QoS > 0, deadline, message.ErrorCode)

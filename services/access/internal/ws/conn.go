@@ -73,8 +73,9 @@ type Conn struct {
 	close   sync.Once
 	writeMu sync.Mutex
 
-	pendingMu sync.Mutex
-	pending   map[uint64]*pendingMessage
+	pendingMu  sync.Mutex
+	ackWaiters map[uint64]chan struct{}
+	pending    map[uint64]*pendingMessage
 
 	dedupeMu sync.Mutex
 	dedupe   map[uint64]time.Time
@@ -100,7 +101,8 @@ func newConn(server *Server, principal Principal, socket *websocket.Conn, remote
 	conn := &Conn{
 		server: server, principal: principal, socket: socket, remote: remote, id: id, epoch: epoch,
 		send: make(chan Frame, sendQueue), closed: make(chan struct{}),
-		pending: map[uint64]*pendingMessage{}, dedupe: map[uint64]time.Time{},
+		pending: map[uint64]*pendingMessage{}, ackWaiters: map[uint64]chan struct{}{},
+		dedupe:    map[uint64]time.Time{},
 		authCache: map[string]time.Time{}, ctx: ctx, cancel: cancel,
 	}
 	conn.lastPong.Store(time.Now().UnixNano())
@@ -388,7 +390,15 @@ func (c *Conn) writeFrame(frame Frame) bool {
 // deliver enqueues one routed message. Reliable messages carry a fresh message
 // id and stay pending until the peer acknowledges them.
 func (c *Conn) deliver(channel string, body []byte, correlation string, reliable bool, deadline time.Time, errorCode uint32) {
+	_, _ = c.deliverWithAck(channel, body, correlation, reliable, deadline, errorCode, false)
+}
+
+// deliverWithAck delivers one reliable message and returns a channel closed when
+// the peer acknowledges it. A caller that needs delivery proof waits on the
+// channel instead of assuming the transport wrote the frame.
+func (c *Conn) deliverWithAck(channel string, body []byte, correlation string, reliable bool, deadline time.Time, errorCode uint32, wantAck bool) (<-chan struct{}, bool) {
 	frame := Frame{Type: TypeDeliver, Channel: channel, Body: body, Correlation: correlation, ErrorCode: errorCode}
+	var ack chan struct{}
 	if reliable {
 		frame.MessageID = c.server.nextMessageID()
 		frame.Flags = flagReliable
@@ -397,15 +407,21 @@ func (c *Conn) deliver(channel string, body []byte, correlation string, reliable
 		if len(c.pending) >= maxPending || c.pendBytes.Load()+int64(len(body)) > maxPendingBytes {
 			c.pendingMu.Unlock()
 			c.closeWith(CloseSlowConsumer, "too many unacknowledged messages")
-			return
+			return nil, false
 		}
 		c.pendBytes.Add(int64(len(body)))
 		c.pending[frame.MessageID] = &pendingMessage{frame: frame, nextTry: time.Now(), body: body}
+		if wantAck {
+			ack = make(chan struct{})
+			c.ackWaiters[frame.MessageID] = ack
+		}
 		c.pendingMu.Unlock()
 	}
 	if !c.enqueue(frame) && reliable {
 		c.closeWith(CloseSlowConsumer, "outbound queue is full")
+		return nil, false
 	}
+	return ack, reliable
 }
 
 func (c *Conn) enqueue(frame Frame) bool {
@@ -438,6 +454,10 @@ func (c *Conn) acknowledge(messageID uint64) {
 	if pending, ok := c.pending[messageID]; ok {
 		c.pendBytes.Add(-int64(len(pending.body)))
 		delete(c.pending, messageID)
+	}
+	if waiter, ok := c.ackWaiters[messageID]; ok {
+		close(waiter)
+		delete(c.ackWaiters, messageID)
 	}
 	c.pendingMu.Unlock()
 }

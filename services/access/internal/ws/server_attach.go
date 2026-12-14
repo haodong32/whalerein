@@ -1,6 +1,7 @@
 package ws
 
 import (
+	"context"
 	"strings"
 	"time"
 )
@@ -49,6 +50,16 @@ func (s *Server) PublishWithCode(channel string, body []byte, correlation string
 		return
 	}
 	s.registry.publishWithCode(channel, body, correlation, reliable, deadline, errorCode)
+}
+
+// PublishAcknowledged publishes one reliable message and reports whether the
+// target subscriber acknowledged it before ctx ended. Callers use it where the
+// relay contract treats "published" as "acknowledged by the peer".
+func (s *Server) PublishAcknowledged(ctx context.Context, channel string, body []byte, correlation string, deadline time.Time, errorCode uint32) bool {
+	if s == nil {
+		return false
+	}
+	return s.registry.publishAcknowledged(ctx, channel, body, correlation, deadline, errorCode)
 }
 
 // AttachServer registers Access as a routing peer for the given channel

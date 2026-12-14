@@ -110,6 +110,7 @@ func (s *Service) PublishRequest(ctx context.Context, hostID string, request *wh
 	defer cancel()
 	if err := session.Publish(publishCtx, Message{
 		Topic: RequestTopic(hostID), Payload: payload, QoS: 1,
+		Properties: MessageProperties{RequireAck: true},
 	}); err != nil {
 		return fmt.Errorf("publish host request: %w", err)
 	}

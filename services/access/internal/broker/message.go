@@ -26,6 +26,10 @@ type MessageProperties struct {
 	ResponseTopic   string
 	MessageExpiry   *uint32
 	UserProperties  []UserProperty
+	// RequireAck asks the transport to wait for the peer delivery
+	// acknowledgement before reporting a successful publish. The relay uses it
+	// where "published" must mean "the Host admitted the command".
+	RequireAck bool
 }
 
 // Get returns the first User Property value for key.

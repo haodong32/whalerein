@@ -1,6 +1,7 @@
 package ws
 
 import (
+	"context"
 	"sync"
 	"time"
 )
@@ -155,6 +156,40 @@ func (r *Registry) publish(channel string, body []byte, correlation string, reli
 
 func (r *Registry) publishWithCode(channel string, body []byte, correlation string, reliable bool, deadline time.Time, errorCode uint32) {
 	r.publishFromWithCode(Publisher{}, channel, body, correlation, reliable, deadline, errorCode)
+}
+
+// publishAcknowledged publishes one reliable message and reports whether every
+// current subscriber acknowledged it before ctx ended. An empty subscriber set
+// is a failed delivery: a reliable publish without a receiver is lost.
+func (r *Registry) publishAcknowledged(ctx context.Context, channel string, body []byte, correlation string, deadline time.Time, errorCode uint32) bool {
+	r.mu.RLock()
+	subscribers := make([]*Conn, 0, len(r.channels[channel]))
+	for conn := range r.channels[channel] {
+		subscribers = append(subscribers, conn)
+	}
+	r.mu.RUnlock()
+	if len(subscribers) == 0 {
+		return false
+	}
+	acks := make([]<-chan struct{}, 0, len(subscribers))
+	for _, conn := range subscribers {
+		if conn.isClosed() {
+			return false
+		}
+		ack, ok := conn.deliverWithAck(channel, body, correlation, true, deadline, errorCode, true)
+		if !ok || ack == nil {
+			return false
+		}
+		acks = append(acks, ack)
+	}
+	for _, ack := range acks {
+		select {
+		case <-ack:
+		case <-ctx.Done():
+			return false
+		}
+	}
+	return true
 }
 
 // publishFrom is publish with the authenticated publisher of an inbound
