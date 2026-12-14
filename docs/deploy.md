@@ -287,9 +287,12 @@ rather than migrated in place (see the Cloud release notes).
   channels, and the HTTP submit/read/heartbeat routes are deleted. The
   `requests` table stays until the relay-staging rework, which the pairing and
   notice evidence also depend on.
-- The `requests` table itself stays because relay staging (`relay.Stager`,
-  `relay.Reserve`) and pairing outcome replay read it; deleting it depends on
-  reworking that durability.
+- The `requests` table itself stays because durable command state and relay
+  staging (`relay.Stager`, `relay.Reserve`) read it. Pairing commit evidence now
+  lives in its own `pairing_evidence` table (written in the same transaction as
+  the grant/outcome, with a dedicated outbox forwarder), so pairing no longer
+  writes into `requests`; deleting `requests` entirely still depends on
+  reworking the command-state/relay-staging durability (assessed NO-GO for now).
 - `#14` attachment relay convergence is bounded-done: one shared
   `objectcleanup` lifecycle and one set of store methods with a backend/origin
   predicate serve both the local-disk and S3 backends. The recovery paths,
