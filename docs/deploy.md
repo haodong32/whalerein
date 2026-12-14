@@ -290,15 +290,27 @@ rather than migrated in place (see the Cloud release notes).
 - The `requests` table itself stays because relay staging (`relay.Stager`,
   `relay.Reserve`) and pairing outcome replay read it; deleting it depends on
   reworking that durability.
-- `#14` attachment relay convergence (local disk versus S3 pre-signed uploads)
-  is not started.
+- `#14` attachment relay convergence is bounded-done: one shared
+  `objectcleanup` lifecycle and one set of store methods with a backend/origin
+  predicate serve both the local-disk and S3 backends. The recovery paths,
+  finish/verify and stat/space checks remain backend-specific.
 - `#20` metering slimming is partial: usage now reports over HTTP with Central
   dedupe, but NIC counters, UTC-minute windows and local quota blocking remain
   alongside the report.
 - Wave 3 client work is partly done: `#25` revoked-command identities now live
-  in one anchored table with a one-time import; `#19` shared Cloud account
-  client, `#13` pairing state-machine merge, `#17`/`#18` UniFFI and DTO
-  reduction, and `#15`/`#27` file splits and Codex adapter slimming remain.
+  in one anchored table with a one-time import; `#19` now has a shared
+  `crates/cloud-account` catalogue/transport/read-only calls and the desktop
+  command surface is split by responsibility, while the desktop secret-store
+  adoption and renew-policy sharing remain; `#15` split the oversized hub
+  router modules without behaviour change.
+- `#27` Codex adapter slimming was assessed and deferred: the adapter owns the
+  approval/question state machines, native reference and guard binding and
+  settlement semantics, so moving that state into `host/hub` is a design change,
+  not a bounded extraction. A mechanical first step would move its inline test
+  module into `approval/tests.rs`.
+- `#13` pairing state-machine merge and `#17`/`#18` UniFFI/DTO reduction remain
+  pending a dedicated design pass (cross-client state ownership and iOS
+  contracts).
 - `#22` app-config simplification was reviewed and is deliberately **not
   implemented**. The module is not a redundant three-file protocol: it keeps
   one authoritative app document plus derived per-instance TOML files whose
