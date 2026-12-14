@@ -78,14 +78,19 @@ func TestRunHealthyServerAgainstDatabase(t *testing.T) {
 	}
 	_ = response.Body.Close()
 
-	response, err = http.Get(base + "/readyz")
-	if err != nil {
-		t.Fatal(err)
+	// The in-process WebSocket transport subscribes immediately, so an
+	// otherwise healthy node is ready without any external broker.
+	if err := waitFor(t, 5*time.Second, func() bool {
+		response, err := http.Get(base + "/readyz")
+		if err != nil {
+			return false
+		}
+		defer response.Body.Close()
+		return response.StatusCode == http.StatusOK
+	}); err != nil {
+		cancel()
+		t.Fatalf("server not ready with the in-process transport: %v stderr=%s", err, stderr.String())
 	}
-	if response.StatusCode != http.StatusServiceUnavailable {
-		t.Fatalf("ready should fail without broker = %d", response.StatusCode)
-	}
-	_ = response.Body.Close()
 
 	response, err = http.Get(base + "/v1/hosts")
 	if err != nil {
