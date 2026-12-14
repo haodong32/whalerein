@@ -95,7 +95,7 @@ func (s *Store) ClaimDuePairingEvidence(ctx context.Context, now time.Time, limi
 		SET next_forward_at = ?3, attempts = e.attempts + 1, updated_at = ?1
 		FROM due /* FOR UPDATE SKIP LOCKED */
 		WHERE e.operation_id = due.operation_id
-		RETURNING ` + prefixColumns(pairingEvidenceColumns, "e.")
+		RETURNING ` + pairingEvidenceColumns
 	rows, err := s.db.Query(ctx, query, now, limit, now.Add(lease))
 	if err != nil {
 		return nil, fmt.Errorf("claim pairing evidence: %w", err)

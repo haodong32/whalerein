@@ -3,6 +3,13 @@ package store
 // SQLite is the only Access runtime storage. The adapter keeps the narrow pgx
 // shaped seam the store callers already use, but every query below is native
 // SQLite SQL: no dialect translation layer exists.
+//
+// Concurrency model: Open pins the pool to a single connection
+// (SetMaxOpenConns(1)), so statements are serialized. Claims that used
+// `FOR UPDATE SKIP LOCKED` keep only a comment as the ordering contract; a
+// read-then-write pair still needs to run inside one transaction when its
+// correctness depends on it. SQLite >= 3.35 is required for RETURNING and
+// json_each-based IN lists.
 
 import (
 	"bytes"

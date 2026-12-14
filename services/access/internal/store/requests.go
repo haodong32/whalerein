@@ -409,10 +409,10 @@ func (s *Store) RenewClientLease(ctx context.Context, deviceID, requestID string
 // ExpireClientLeases atomically moves a bounded batch of elapsed live leases to
 // expired. The outer UPDATE repeats the elapsed predicate so a concurrent
 // renewal that commits first makes the expiry a no-op after its row lock is
-// released; renewal and expiry therefore have exactly one winner. Expiry also
-// stops forwarding and records pending exact-cancellation metadata. It never
-// changes the recorded Host result: an expiry timestamp is not proof of native
-// release.
+// released; renewal and expiry therefore have exactly one winner. Expiry only
+// stops forwarding and marks the local claim expired; the Host request deadline
+// is the single cancel path. It never changes the recorded Host result: an
+// expiry timestamp is not proof of native release.
 func (s *Store) ExpireClientLeases(ctx context.Context, limit int) ([]Request, error) {
 	if limit <= 0 {
 		return nil, nil
@@ -706,8 +706,8 @@ func applyHostResult(ctx context.Context, begin func(context.Context) (pgx.Tx, e
 		    notice_attempts = 0,
 		    notice_next_attempt = NULL,
 		    notice_status = CASE WHEN ?13 AND (NOT forward_provenance_known OR published_once OR forward_attempts <> 1) THEN 'unknown' ELSE ?4 END,
-		    notice_updated_at = max(COALESCE(notice_updated_at, ?9), ?9),
-		    updated_at = max(updated_at,?9,?11,?12)
+		    notice_updated_at = max(COALESCE(notice_updated_at, ?9), COALESCE(?9, notice_updated_at)),
+		    updated_at = max(updated_at, COALESCE(?9, updated_at), COALESCE(?11, updated_at), COALESCE(?12, updated_at))
 		WHERE request_id = ?1 AND host_id = ?2 AND device_id = ?3
 		  AND (`+hostResultStatusPredicate+`)`,
 		update.RequestID,

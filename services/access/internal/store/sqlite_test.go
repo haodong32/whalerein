@@ -485,3 +485,58 @@ func TestSQLitePairingCommitWritesEvidenceNotARequestRow(t *testing.T) {
 		t.Fatal("command fence must not find a pairing request row")
 	}
 }
+
+// The pairing-evidence outbox must be claimable: RETURNING cannot use the
+// UPDATE alias, so a prefixed column list silently broke every claim.
+func TestSQLitePairingEvidenceClaimLeasesDueRows(t *testing.T) {
+	ctx := context.Background()
+	path := filepath.Join(t.TempDir(), "access.db")
+	data, err := store.Open(ctx, path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer data.Close()
+	if err := data.Migrate(ctx); err != nil {
+		t.Fatal(err)
+	}
+	now := time.Now().UTC().Truncate(time.Millisecond)
+	const host, device, claim = "host", "device", "claim"
+	if _, err := data.EnsureHost(ctx, host); err != nil {
+		t.Fatal(err)
+	}
+	fingerprint, operation, notice := sqliteCommittedPairingFixture(t, data, ctx, host, device, claim, now)
+	if accepted, err := data.CommitPairing(ctx, operation.TokenHash, host, device, fingerprint, bytes.Repeat([]byte{4}, 32), now, notice, &operation); err != nil || !accepted {
+		t.Fatalf("admit commit: %v %v", accepted, err)
+	}
+	lease := 5 * time.Second
+	claimed, err := data.ClaimDuePairingEvidence(ctx, now, 10, lease)
+	if err != nil {
+		t.Fatalf("first claim: %v", err)
+	}
+	if len(claimed) != 1 || claimed[0].RequestID != notice.RequestId {
+		t.Fatalf("first claim = %+v", claimed)
+	}
+	again, err := data.ClaimDuePairingEvidence(ctx, now, 10, lease)
+	if err != nil {
+		t.Fatalf("lease claim: %v", err)
+	}
+	if len(again) != 0 {
+		t.Fatalf("lease must suppress re-claim, got %+v", again)
+	}
+	later := now.Add(lease + time.Second)
+	reclaimed, err := data.ClaimDuePairingEvidence(ctx, later, 10, lease)
+	if err != nil {
+		t.Fatalf("re-claim: %v", err)
+	}
+	if len(reclaimed) != 1 {
+		t.Fatalf("re-claim after lease = %+v", reclaimed)
+	}
+	expired := operation.ExpiresAt.Add(time.Second)
+	after, err := data.ClaimDuePairingEvidence(ctx, expired, 10, lease)
+	if err != nil {
+		t.Fatalf("expired claim: %v", err)
+	}
+	if len(after) != 0 {
+		t.Fatalf("expired evidence must not be claimed: %+v", after)
+	}
+}
