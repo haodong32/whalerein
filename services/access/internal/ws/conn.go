@@ -2,6 +2,7 @@ package ws
 
 import (
 	"context"
+	"encoding/hex"
 	"errors"
 	"strconv"
 	"strings"
@@ -184,6 +185,13 @@ func (c *Conn) readLoop() {
 		c.bytesIn.Add(uint64(len(raw)))
 		frame, err := Decode(raw, c.server.config.MaxFrame)
 		if err != nil {
+			head := raw
+			if len(head) > 48 {
+				head = head[:48]
+			}
+			c.server.logger.Debug("ws frame rejected",
+				"device", pseudonym(c.principal.DeviceID), "host", pseudonym(c.principal.HostID),
+				"error", err.Error(), "length", len(raw), "head", hex.EncodeToString(head))
 			c.closeWith(websocket.CloseProtocolError, "invalid frame")
 			return
 		}

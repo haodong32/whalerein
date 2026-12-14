@@ -877,6 +877,10 @@ impl DeviceWsClient {
     /// Every channel this connection subscribes to before it is usable. The
     /// request reply lanes are installed before any durable call can be
     /// published, so a receipt can never race its subscription.
+    ///
+    /// The frame flags are part of the wire contract: Access accepts only
+    /// `FLAG_RELIABLE` or zero, never the best-effort marker. Reliability is a
+    /// property of the channel name, so the live lane subscribes with no flag.
     fn subscription_channels(&self) -> Vec<(String, u16)> {
         vec![
             (self.event_channel(), FLAG_RELIABLE),
@@ -885,7 +889,7 @@ impl DeviceWsClient {
             (self.receipt_channel(), FLAG_RELIABLE),
             (self.state_channel(), FLAG_RELIABLE),
             (self.heartbeat_ack_channel(), FLAG_RELIABLE),
-            (self.live_channel(), FLAG_BEST_EFFORT),
+            (self.live_channel(), 0),
         ]
     }
 
@@ -2094,6 +2098,26 @@ mod tests {
 
     fn test_settings() -> WsSettings {
         WsSettings::parse("wss://access.test/v1/ws").expect("settings")
+    }
+
+    #[test]
+    // The frame header is part of the wire contract: Access accepts only the
+    // reliable bit and zero, so a subscription must never carry another flag.
+    #[test]
+    fn subscriptions_use_only_contract_frame_flags() {
+        let client = DeviceWsClient::with_diagnostics(
+            test_settings(),
+            "host",
+            "device",
+            "token",
+            Arc::default(),
+        );
+        for (channel, flags) in client.subscription_channels() {
+            assert!(
+                flags & !FLAG_RELIABLE == 0,
+                "{channel} subscribed with reserved flags {flags:#x}"
+            );
+        }
     }
 
     #[test]

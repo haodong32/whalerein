@@ -49,6 +49,16 @@ class RustScenario(AccessEnvironment):
 
     def close(self):
         try:
+            self.access.output.flush()
+            self.access.output.seek(0)
+            reports = Path("/reports")
+            if reports.is_dir():
+                (reports / f"access-{self.schema}.log").write_text(
+                    self.access.output.read(), encoding="utf-8"
+                )
+        except (OSError, ValueError, AttributeError):
+            pass
+        try:
             super().close()
         finally:
             self._source.close()
@@ -121,6 +131,15 @@ class RustScenario(AccessEnvironment):
                 self.access.output.seek(0)
                 tail = "\n".join(self.access.output.read().splitlines()[-12:])
             except (OSError, ValueError):
+                pass
+            try:
+                reports = Path("/reports")
+                if reports.is_dir():
+                    (reports / ("pair-failure-" + uuid4().hex + ".txt")).write_text(
+                        f"error: {error}\n\nACCESS LOG TAIL:\n{tail}\n",
+                        encoding="utf-8",
+                    )
+            except OSError:
                 pass
             raise AssertionError(f"{error}\nACCESS LOG TAIL:\n{tail}") from error
 
