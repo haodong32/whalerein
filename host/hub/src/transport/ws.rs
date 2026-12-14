@@ -510,7 +510,6 @@ pub async fn run(
         }
     });
     let permits = Arc::new(Semaphore::new(request_concurrency()));
-    let mut requests = tokio::task::JoinSet::new();
     let channels = Channels::new(router.host_id());
     let mut reconnecting = false;
     // One outage produces one diagnostic, not one per retry attempt.
@@ -601,7 +600,6 @@ pub async fn run(
         }
         loop {
             tokio::select! {
-                _ = requests.join_next(), if !requests.is_empty() => {}
                 _ = outbound_overflow.notified() => {
                     router.note_cloud_lost();
                     break;
@@ -771,7 +769,12 @@ pub async fn run(
                                         channels.result.clone()
                                     };
                                     let permits = Arc::clone(&permits);
-                                    requests.spawn(async move {
+                                    // An admitted command must finish and journal its
+                                    // result even when the connection carrying the
+                                    // request is lost: recovery reads the Host
+                                    // journal after a reconnect. The semaphore keeps
+                                    // detached work bounded.
+                                    tokio::spawn(async move {
                                         let Some(Some(result)) = run_with_permit(permits, router.handle(request)).await else { return };
                                         // The router enforces request expiry; the frame
                                         // deadline is advisory on this lane.
@@ -872,7 +875,6 @@ pub async fn run(
         }
         drop(writer_tx);
         let _ = writer.await;
-        requests.abort_all();
         if graceful_shutdown {
             return Ok(());
         }
