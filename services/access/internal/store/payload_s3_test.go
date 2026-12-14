@@ -45,7 +45,7 @@ func TestPayloadS3HelpersCoverTheLifecycle(t *testing.T) {
 	if err != nil || len(pending) != 1 || pending[0].ObjectID != first.ObjectID {
 		t.Fatalf("pending uploads = %#v, %v", pending, err)
 	}
-	stale, err := data.StaleReservedPayloads(ctx, store.PayloadCleanupScope{Backend: store.ObjectBackendS3}, now.Add(time.Minute), 10)
+	stale, err := data.StaleReservedPayloads(ctx, store.PayloadCleanupScope{Backend: store.ObjectBackendS3, Destination: "bucket|endpoint|relay"}, now.Add(time.Minute), 10)
 	if err != nil || len(stale) != 2 {
 		t.Fatalf("stale reserved = %#v, %v", stale, err)
 	}
@@ -56,32 +56,32 @@ func TestPayloadS3HelpersCoverTheLifecycle(t *testing.T) {
 	if list, err := data.S3PendingUploads(ctx, 0); err != nil || list != nil {
 		t.Fatalf("zero limit = %#v, %v", list, err)
 	}
-	if list, err := data.ExpirePayloads(ctx, store.PayloadCleanupScope{Backend: store.ObjectBackendS3}, now, 0); err != nil || list != nil {
+	if list, err := data.ExpirePayloads(ctx, store.PayloadCleanupScope{Backend: store.ObjectBackendS3, Destination: "bucket|endpoint|relay"}, now, 0); err != nil || list != nil {
 		t.Fatalf("zero expire = %#v, %v", list, err)
 	}
-	if list, err := data.StaleReservedPayloads(ctx, store.PayloadCleanupScope{Backend: store.ObjectBackendS3}, now, 0); err != nil || list != nil {
+	if list, err := data.StaleReservedPayloads(ctx, store.PayloadCleanupScope{Backend: store.ObjectBackendS3, Destination: "bucket|endpoint|relay"}, now, 0); err != nil || list != nil {
 		t.Fatalf("zero stale = %#v, %v", list, err)
 	}
 
-	expired, err := data.ExpirePayloads(ctx, store.PayloadCleanupScope{Backend: store.ObjectBackendS3}, now.Add(2*time.Hour), 1)
+	expired, err := data.ExpirePayloads(ctx, store.PayloadCleanupScope{Backend: store.ObjectBackendS3, Destination: "bucket|endpoint|relay"}, now.Add(2*time.Hour), 1)
 	if err != nil || len(expired) != 1 {
 		t.Fatalf("expire = %#v, %v", expired, err)
 	}
-	claimed, err := data.ClaimPayloadCleanup(ctx, store.PayloadCleanupScope{Backend: store.ObjectBackendS3}, now.Add(2*time.Hour), 10, time.Minute)
+	claimed, err := data.ClaimPayloadCleanup(ctx, store.PayloadCleanupScope{Backend: store.ObjectBackendS3, Destination: "bucket|endpoint|relay"}, now.Add(2*time.Hour), 10, time.Minute)
 	if err != nil || len(claimed) != 1 || claimed[0].State != store.PayloadExpired {
 		t.Fatalf("claim = %#v, %v", claimed, err)
 	}
-	if list, err := data.ClaimPayloadCleanup(ctx, store.PayloadCleanupScope{Backend: store.ObjectBackendS3}, now, 0, 0); err != nil || list != nil {
+	if list, err := data.ClaimPayloadCleanup(ctx, store.PayloadCleanupScope{Backend: store.ObjectBackendS3, Destination: "bucket|endpoint|relay"}, now, 0, 0); err != nil || list != nil {
 		t.Fatalf("zero claim = %#v, %v", list, err)
 	}
 	if _, err := data.MarkPayloadDeleted(ctx, claimed[0].ObjectID, now.Add(2*time.Hour)); err != nil {
 		t.Fatal(err)
 	}
-	deleted, err := data.DeletePayloadTombstones(ctx, store.PayloadCleanupScope{Backend: store.ObjectBackendS3}, now.Add(3*time.Hour), 10)
+	deleted, err := data.DeletePayloadTombstones(ctx, store.PayloadCleanupScope{Backend: store.ObjectBackendS3, Destination: "bucket|endpoint|relay"}, now.Add(3*time.Hour), 10)
 	if err != nil || deleted != 1 {
 		t.Fatalf("tombs = %d, %v", deleted, err)
 	}
-	if n, err := data.DeletePayloadTombstones(ctx, store.PayloadCleanupScope{Backend: store.ObjectBackendS3}, now, 0); err != nil || n != 0 {
+	if n, err := data.DeletePayloadTombstones(ctx, store.PayloadCleanupScope{Backend: store.ObjectBackendS3, Destination: "bucket|endpoint|relay"}, now, 0); err != nil || n != 0 {
 		t.Fatalf("zero tombs = %d, %v", n, err)
 	}
 }

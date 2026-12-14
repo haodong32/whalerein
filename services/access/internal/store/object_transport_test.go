@@ -56,7 +56,7 @@ func TestObjectTransportBindingRetainsModeAndDestination(t *testing.T) {
 	}
 
 	// Expiry alone keeps the charge; only a confirmed delete drains it.
-	if _, err := data.ExpirePayloads(ctx, store.PayloadCleanupScope{Backend: store.ObjectBackendS3, OwnerID: "node"}, now.Add(2*time.Hour), 10); err != nil {
+	if _, err := data.ExpirePayloads(ctx, store.PayloadCleanupScope{Backend: store.ObjectBackendS3, OwnerID: "node", Destination: "bucket|endpoint|relay"}, now.Add(2*time.Hour), 10); err != nil {
 		t.Fatalf("expire: %v", err)
 	}
 	if err := data.BindObjectTransport(ctx, store.ObjectBackendHTTP, "/var/lib/payloads"); !errors.Is(err, store.ErrObjectBackendMismatch) {

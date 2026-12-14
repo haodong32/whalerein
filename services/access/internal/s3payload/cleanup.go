@@ -226,12 +226,15 @@ func (s *Service) Cleanup(ctx context.Context) (CleanupResult, error) {
 		return result, fmt.Errorf("%w: service is not initialized", ErrUnavailable)
 	}
 	now := s.now().UTC()
-	scope := store.PayloadCleanupScope{Backend: store.ObjectBackendS3}
+	scope := store.PayloadCleanupScope{Backend: store.ObjectBackendS3, Destination: s.destination}
 	sweep, err := objectcleanup.Sweep(ctx, objectcleanup.Steps{
 		Batch:     cleanupBatch,
 		Lease:     cleanupLease,
 		Retention: tombstoneRetention,
 		Now:       s.now,
+		PruneLeases: func(ctx context.Context, before time.Time, limit int) (int64, error) {
+			return s.store.PruneStalePayloadReaderLeases(ctx, before, limit)
+		},
 		Expire: func(ctx context.Context, now time.Time, limit int) ([]store.PayloadObject, error) {
 			return s.store.ExpirePayloads(ctx, scope, now, limit)
 		},
@@ -295,7 +298,7 @@ func (s *Service) Recover(ctx context.Context) error {
 	}
 	now := s.now().UTC()
 	var errs []error
-	if _, err := s.store.ExpirePayloads(ctx, store.PayloadCleanupScope{Backend: store.ObjectBackendS3}, now, cleanupBatch); err != nil {
+	if _, err := s.store.ExpirePayloads(ctx, store.PayloadCleanupScope{Backend: store.ObjectBackendS3, Destination: s.destination}, now, cleanupBatch); err != nil {
 		errs = append(errs, fmt.Errorf("%w: expiry pass failed", ErrUnavailable))
 	}
 	if _, err := s.SweepIncompleteUploads(ctx, now); err != nil {

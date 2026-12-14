@@ -536,6 +536,9 @@ func (s *Service) Cleanup(ctx context.Context) (CleanupResult, error) {
 		Lease:     s.cleanupLease(),
 		Retention: s.config.Retention,
 		Now:       s.now,
+		PruneLeases: func(ctx context.Context, before time.Time, limit int) (int64, error) {
+			return s.store.PruneStalePayloadReaderLeases(ctx, before, limit)
+		},
 		Expire: func(ctx context.Context, now time.Time, limit int) ([]store.PayloadObject, error) {
 			return s.store.ExpirePayloads(ctx, scope, now, limit)
 		},

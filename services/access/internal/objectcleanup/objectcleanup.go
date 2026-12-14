@@ -13,6 +13,11 @@ import (
 	"github.com/whalerein/whalerein/services/access/internal/store"
 )
 
+// staleReaderLease bounds how long a reader lease may survive without a release.
+// Downloads are bounded by object expiry and connection life; this only clears
+// leases left by a crashed process.
+const staleReaderLease = 6 * time.Hour
+
 // Result is one cleanup pass summary. It carries aggregate counts only; object
 // identities never appear here.
 type Result struct {
@@ -51,6 +56,9 @@ type Steps struct {
 	MarkDeleted func(ctx context.Context, objectID string, now time.Time) (bool, error)
 	// Tombstones removes bounded released metadata. Nil skips the step.
 	Tombstones func(ctx context.Context, before time.Time, limit int) (int64, error)
+	// PruneLeases removes reader leases whose owner crashed, so an expired
+	// object cannot stay pinned by an unreleasable lease. Nil skips the step.
+	PruneLeases func(ctx context.Context, before time.Time, limit int) (int64, error)
 
 	// Keep filters claimed rows this service owns. Nil keeps every row.
 	Keep func(object store.PayloadObject) bool
@@ -64,6 +72,11 @@ func Sweep(ctx context.Context, steps Steps) (Result, error) {
 		return result, errors.New("object cleanup: batch, expire and claim are required")
 	}
 	now := timeNow(steps)
+	if steps.PruneLeases != nil {
+		if _, err := steps.PruneLeases(ctx, now.Add(-staleReaderLease), steps.Batch); err != nil {
+			return result, err
+		}
+	}
 	expired, err := steps.Expire(ctx, now, steps.Batch)
 	if err != nil {
 		return result, err

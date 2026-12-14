@@ -130,6 +130,7 @@ type Store interface {
 	MarkPayloadDeleted(context.Context, string, time.Time) (bool, error)
 	DeletePayloadTombstones(context.Context, store.PayloadCleanupScope, time.Time, int) (int64, error)
 	StaleReservedPayloads(context.Context, store.PayloadCleanupScope, time.Time, int) ([]store.PayloadObject, error)
+	PruneStalePayloadReaderLeases(context.Context, time.Time, int) (int64, error)
 	ReadyPayloadPage(context.Context, string, string, int) ([]store.PayloadObject, error)
 	PayloadStats(context.Context, string, time.Time) (store.PayloadStats, error)
 }

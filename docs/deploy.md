@@ -154,7 +154,15 @@ image directory ownership; a pre-existing volume or bind mount must be chowned
 to the unprivileged Access user before startup or `/readyz` fails the storage
 check. Startup reconciliation repairs stale
 reservations, orphan files and missing ready files in bounded batches; cleanup
-failures stay charged and retry with bounded backoff.
+failures stay charged and retry with bounded backoff. A reader lease left by a
+crashed process older than six hours is pruned and the derived reader count is
+repaired in the same transaction, so it cannot pin an expired object forever.
+Cleanup is bound to the storage destination (bucket/prefix) the rows were
+written for: after a destination change, rows from the previous destination are
+never expired or settled through the new configuration and need a one-off
+operator sweep. The claim lease carries no worker token, so exactly one cleanup
+worker per node is assumed; for `s3`, configure a bucket lifecycle rule as the
+backstop for objects orphaned by eventual-consistency failures.
 
 `/readyz` adds a `storage` check in `access-http` mode when storage is enabled.
 It proves the temp directory is writable and that free space is at least the

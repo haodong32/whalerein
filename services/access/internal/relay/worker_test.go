@@ -49,6 +49,10 @@ func (payloadWorkerStore) DeletePayloadTombstones(context.Context, store.Payload
 func (payloadWorkerStore) StaleReservedPayloads(context.Context, store.PayloadCleanupScope, time.Time, int) ([]store.PayloadObject, error) {
 	return nil, nil
 }
+func (payloadWorkerStore) PruneStalePayloadReaderLeases(context.Context, time.Time, int) (int64, error) {
+	return 0, nil
+}
+
 func (s payloadWorkerStore) ReadyPayloadPage(context.Context, string, string, int) ([]store.PayloadObject, error) {
 	s.onReconcile()
 	return nil, nil

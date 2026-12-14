@@ -33,6 +33,7 @@ type fakeStore struct {
 	deletedFn   func(context.Context, string, time.Time) (bool, error)
 	tombstoneFn func(context.Context, time.Time, int) (int64, error)
 	staleFn     func(context.Context, time.Time, int) ([]store.PayloadObject, error)
+	pruneFn     func(context.Context, time.Time, int) (int64, error)
 	readyPageFn func(context.Context, string, int) ([]store.PayloadObject, error)
 	statsFn     func(context.Context, time.Time) (store.PayloadStats, error)
 
@@ -131,6 +132,13 @@ func (f *fakeStore) StaleReservedPayloads(ctx context.Context, scope store.Paylo
 		f.t.Fatal("unexpected StaleReservedPayloads")
 	}
 	return f.staleFn(ctx, before, limit)
+}
+
+func (f *fakeStore) PruneStalePayloadReaderLeases(ctx context.Context, before time.Time, limit int) (int64, error) {
+	if f.pruneFn != nil {
+		return f.pruneFn(ctx, before, limit)
+	}
+	return 0, nil
 }
 
 func (f *fakeStore) ReadyPayloadPage(ctx context.Context, ownerID, after string, limit int) ([]store.PayloadObject, error) {
