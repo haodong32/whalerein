@@ -299,6 +299,81 @@ func (s *Service) handleDeviceOffline(deviceID, reason string, observedAt time.T
 	}
 }
 
+// PublishRequestReceipt sends the authoritative submission receipt on the
+// device's server-only receipt lane. The correlation carries the request id so
+// the client can match the reply without decoding the body first.
+func (s *Service) PublishRequestReceipt(ctx context.Context, hostID, deviceID string, receipt *whalereinv1.RequestReceipt) error {
+	if !validID(hostID) || !validID(deviceID) || receipt == nil || receipt.GetRequestId() == "" {
+		return ErrInvalidTopic
+	}
+	payload, err := proto.Marshal(receipt)
+	if err != nil {
+		return fmt.Errorf("marshal request receipt: %w", err)
+	}
+	return s.publishDeviceReply(ctx, hostID, deviceID, DeviceReceiptTopic(hostID, deviceID),
+		receipt.GetRequestId(), payload)
+}
+
+// PublishRequestState sends one authoritative request state on the device's
+// server-only state lane.
+func (s *Service) PublishRequestState(ctx context.Context, hostID, deviceID string, state *whalereinv1.RequestState) error {
+	if !validID(hostID) || !validID(deviceID) || state == nil || state.GetRequestId() == "" {
+		return ErrInvalidTopic
+	}
+	payload, err := proto.Marshal(state)
+	if err != nil {
+		return fmt.Errorf("marshal request state: %w", err)
+	}
+	return s.publishDeviceReply(ctx, hostID, deviceID, DeviceStateTopic(hostID, deviceID),
+		state.GetRequestId(), payload)
+}
+
+// PublishHeartbeatAck confirms one renewed client lease on the server-only
+// heartbeat-ack lane. The body is empty; the correlation is the request id.
+func (s *Service) PublishHeartbeatAck(ctx context.Context, hostID, deviceID, requestID string) error {
+	if !validID(hostID) || !validID(deviceID) || !validID(requestID) {
+		return ErrInvalidTopic
+	}
+	return s.publishDeviceReply(ctx, hostID, deviceID, DeviceHeartbeatAckTopic(hostID, deviceID),
+		requestID, nil)
+}
+
+// publishDeviceReply is the single path for Access-authored replies on the
+// request lane. Replies are reliable and carry the request id as correlation.
+func (s *Service) publishDeviceReply(ctx context.Context, hostID, deviceID, topic, requestID string, payload []byte) error {
+	client, tracked := s.clientForwardConnection(deviceID)
+	if uint64(len(payload)) > s.transport.EnvelopeBytes {
+		if tracked {
+			s.observeClientTransport(client, len(payload), ErrMessageBudget)
+		}
+		return transportReject(transportCodeEnvelope, ErrMessageBudget)
+	}
+	session, ok := s.currentSession()
+	if !ok || session == nil {
+		if tracked {
+			s.observeClientTransport(client, len(payload), ErrUnavailable)
+		}
+		return ErrUnavailable
+	}
+	publishCtx, cancel := context.WithTimeout(ctx, s.publishTimeout())
+	defer cancel()
+	err := session.Publish(publishCtx, Message{
+		Topic:   topic,
+		Payload: payload,
+		QoS:     1,
+		Properties: MessageProperties{
+			CorrelationData: []byte(requestID),
+		},
+	})
+	if tracked {
+		s.observeClientTransport(client, len(payload), err)
+	}
+	if err != nil {
+		return fmt.Errorf("publish device reply: %w", err)
+	}
+	return nil
+}
+
 // PublishPresence publishes a bounded control event to one host's exact
 // presence topic. It is used for request/client liveness, not message content.
 func (s *Service) PublishPresence(ctx context.Context, hostID string, payload []byte) error {

@@ -1,0 +1,274 @@
+// Package requestlane serves the durable command lane over the WebSocket
+// transport: submission, authoritative read and client-lease heartbeat. It
+// authorizes with the authenticated publisher carried on each message and
+// publishes its replies on the server-only receipt/state/heartbeat-ack lanes.
+package requestlane
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"log/slog"
+	"regexp"
+	"time"
+
+	whalereinv1 "github.com/whalerein/whalerein/proto/v1/bindings/go"
+	"github.com/whalerein/whalerein/services/access/internal/auth"
+	"github.com/whalerein/whalerein/services/access/internal/broker"
+	"github.com/whalerein/whalerein/services/access/internal/requests"
+	"google.golang.org/protobuf/proto"
+)
+
+// resourceIDPattern mirrors the cross-component identifier contract used by the
+// HTTP request lane so both transports persist exactly the same key space.
+var resourceIDPattern = regexp.MustCompile(`^[A-Za-z0-9_.:-]{1,128}$`)
+
+const (
+	maxChannelIdentifierBytes = 128
+	maxTraceIdentifierBytes   = 64
+)
+
+// Auth authorizes one device session against one host.
+type Auth interface {
+	AuthorizeHost(ctx context.Context, identity auth.Identity, hostID string) error
+}
+
+// Requests is the transport-neutral durable request service.
+type Requests interface {
+	SubmitReceipt(ctx context.Context, input requests.SubmitInput) (*whalereinv1.RequestReceipt, error)
+	ReleaseState(ctx context.Context, deviceID, sessionID, requestID string, deliveryLimitBytes int64) (*whalereinv1.RequestState, error)
+	HostForRequest(ctx context.Context, deviceID, requestID string) (string, error)
+	RenewLease(ctx context.Context, deviceID, sessionID, requestID string) error
+}
+
+// QuotaChecker reports whether a device's workspace is relay-blocked. An error
+// is treated as not blocked: quota is cost protection, never authorization.
+type QuotaChecker interface {
+	RelayBlock(ctx context.Context, deviceID, hostID string) (time.Time, bool, error)
+}
+
+// Publisher writes the authoritative replies on the server-only lanes.
+type Publisher interface {
+	PublishRequestReceipt(ctx context.Context, hostID, deviceID string, receipt *whalereinv1.RequestReceipt) error
+	PublishRequestState(ctx context.Context, hostID, deviceID string, state *whalereinv1.RequestState) error
+	PublishHeartbeatAck(ctx context.Context, hostID, deviceID, requestID string) error
+}
+
+// Dependencies are the request lane's collaborators.
+type Dependencies struct {
+	Auth         Auth
+	Requests     Requests
+	Quota        QuotaChecker
+	Publisher    Publisher
+	MaxBodyBytes int64
+	Logger       *slog.Logger
+}
+
+// Service serves the durable request lane calls.
+type Service struct {
+	deps Dependencies
+}
+
+// New builds the lane service.
+func New(deps Dependencies) (*Service, error) {
+	if deps.Auth == nil || deps.Requests == nil || deps.Publisher == nil {
+		return nil, errors.New("requestlane: auth, requests and publisher are required")
+	}
+	return &Service{deps: deps}, nil
+}
+
+// Submit admits one durable command and replies with the receipt.
+func (s *Service) Submit(ctx context.Context, message broker.Message) {
+	parsed, publisher, ok := s.admit(message, broker.KindDeviceCommand)
+	if !ok {
+		return
+	}
+	requestID := ""
+	if body := message.Payload; s.deps.MaxBodyBytes > 0 && int64(len(body)) > s.deps.MaxBodyBytes {
+		s.rejectReceipt(ctx, parsed.HostID, parsed.DeviceID, requestID)
+		return
+	}
+	var request whalereinv1.HostRequest
+	if err := proto.Unmarshal(message.Payload, &request); err != nil {
+		s.rejectReceipt(ctx, parsed.HostID, parsed.DeviceID, requestID)
+		return
+	}
+	requestID = request.GetRequestId()
+	if !validResourceID(requestID) ||
+		(request.GetCommandId() != "" && !validResourceID(request.GetCommandId())) ||
+		!validWireIdentifier(request.GetChannelId(), maxChannelIdentifierBytes) ||
+		!validWireIdentifier(request.GetTraceId(), maxTraceIdentifierBytes) ||
+		request.GetKind() != whalereinv1.RequestKind_REQUEST_KIND_COMMAND {
+		s.rejectReceipt(ctx, parsed.HostID, parsed.DeviceID, requestID)
+		return
+	}
+	if request.GetHostId() != "" && request.GetHostId() != parsed.HostID {
+		s.rejectReceipt(ctx, parsed.HostID, parsed.DeviceID, requestID)
+		return
+	}
+	if request.GetDeviceId() != "" && request.GetDeviceId() != publisher.DeviceID {
+		s.rejectReceipt(ctx, parsed.HostID, parsed.DeviceID, requestID)
+		return
+	}
+	request.HostId = parsed.HostID
+	request.DeviceId = publisher.DeviceID
+
+	identity := auth.Identity{DeviceID: publisher.DeviceID, SessionID: publisher.SessionID}
+	if err := s.deps.Auth.AuthorizeHost(ctx, identity, parsed.HostID); err != nil {
+		s.rejectReceipt(ctx, parsed.HostID, parsed.DeviceID, requestID)
+		return
+	}
+	if s.blocked(ctx, publisher.DeviceID, parsed.HostID) {
+		s.rejectReceipt(ctx, parsed.HostID, parsed.DeviceID, requestID)
+		return
+	}
+	receipt, err := s.deps.Requests.SubmitReceipt(ctx, requests.SubmitInput{
+		DeviceID:  publisher.DeviceID,
+		SessionID: publisher.SessionID,
+		HostID:    parsed.HostID,
+		Request:   &request,
+	})
+	if err != nil {
+		s.rejectReceipt(ctx, parsed.HostID, parsed.DeviceID, requestID)
+		return
+	}
+	if err := s.deps.Publisher.PublishRequestReceipt(ctx, parsed.HostID, publisher.DeviceID, receipt); err != nil {
+		s.logf("request lane receipt publish failed", err)
+	}
+}
+
+// State returns the authoritative request state for one request id carried as
+// the frame correlation.
+func (s *Service) State(ctx context.Context, message broker.Message) {
+	parsed, publisher, ok := s.admit(message, broker.KindDeviceRead)
+	if !ok {
+		return
+	}
+	requestID := string(message.Properties.CorrelationData)
+	if !validResourceID(requestID) {
+		return
+	}
+	hostID, err := s.deps.Requests.HostForRequest(ctx, publisher.DeviceID, requestID)
+	if err != nil {
+		// A foreign or unknown request must not disclose whether it exists.
+		return
+	}
+	if hostID != parsed.HostID {
+		return
+	}
+	if s.blocked(ctx, publisher.DeviceID, hostID) {
+		return
+	}
+	state, err := s.deps.Requests.ReleaseState(ctx, publisher.DeviceID, publisher.SessionID, requestID, s.deps.MaxBodyBytes)
+	if err != nil {
+		return
+	}
+	if err := s.deps.Publisher.PublishRequestState(ctx, hostID, publisher.DeviceID, state); err != nil {
+		s.logf("request lane state publish failed", err)
+	}
+}
+
+// Renew renews the client lease for one live request.
+func (s *Service) Renew(ctx context.Context, message broker.Message) {
+	parsed, publisher, ok := s.admit(message, broker.KindDeviceHeartbeat)
+	if !ok {
+		return
+	}
+	requestID := string(message.Properties.CorrelationData)
+	if !validResourceID(requestID) {
+		return
+	}
+	hostID, err := s.deps.Requests.HostForRequest(ctx, publisher.DeviceID, requestID)
+	if err != nil {
+		return
+	}
+	if hostID != parsed.HostID {
+		return
+	}
+	if s.blocked(ctx, publisher.DeviceID, hostID) {
+		return
+	}
+	if publisher.SessionID != "" {
+		identity := auth.Identity{DeviceID: publisher.DeviceID, SessionID: publisher.SessionID}
+		if err := s.deps.Auth.AuthorizeHost(ctx, identity, hostID); err != nil {
+			return
+		}
+	}
+	if err := s.deps.Requests.RenewLease(ctx, publisher.DeviceID, publisher.SessionID, requestID); err != nil {
+		return
+	}
+	if err := s.deps.Publisher.PublishHeartbeatAck(ctx, hostID, publisher.DeviceID, requestID); err != nil {
+		s.logf("request lane heartbeat ack publish failed", err)
+	}
+}
+
+// admit verifies that the message arrived on the expected device lane from an
+// authenticated device publisher and that the lane segments match it.
+func (s *Service) admit(message broker.Message, kind broker.TopicKind) (broker.Topic, broker.Publisher, bool) {
+	parsed, err := broker.ParseTopic(message.Topic)
+	if err != nil || parsed.Kind != kind || parsed.DeviceID == "" {
+		return broker.Topic{}, broker.Publisher{}, false
+	}
+	publisher := message.Publisher
+	if publisher.Kind != "device" || publisher.DeviceID == "" || publisher.DeviceID != parsed.DeviceID {
+		return broker.Topic{}, broker.Publisher{}, false
+	}
+	if publisher.HostID != "" && publisher.HostID != parsed.HostID {
+		return broker.Topic{}, broker.Publisher{}, false
+	}
+	return parsed, publisher, true
+}
+
+// blocked applies the relay quota check with the same fail-open rule as HTTP:
+// a local read error is not an authorization denial.
+func (s *Service) blocked(ctx context.Context, deviceID, hostID string) bool {
+	if s.deps.Quota == nil {
+		return false
+	}
+	_, blocked, err := s.deps.Quota.RelayBlock(ctx, deviceID, hostID)
+	if err != nil {
+		s.logf("request lane quota check failed", err)
+		return false
+	}
+	return blocked
+}
+
+// rejectReceipt publishes a typed rejected receipt when the request id is
+// valid, so the client gets a deterministic answer instead of a timeout. A
+// malformed id has no addressable reply and is dropped.
+func (s *Service) rejectReceipt(ctx context.Context, hostID, deviceID, requestID string) {
+	if !validResourceID(requestID) {
+		return
+	}
+	receipt := &whalereinv1.RequestReceipt{
+		RequestId: requestID,
+		Status:    whalereinv1.OnlineStatus_rejected,
+	}
+	if err := s.deps.Publisher.PublishRequestReceipt(ctx, hostID, deviceID, receipt); err != nil {
+		s.logf("request lane rejection publish failed", err)
+	}
+}
+
+func (s *Service) logf(message string, err error) {
+	if s.deps.Logger == nil || err == nil {
+		return
+	}
+	s.deps.Logger.Warn(fmt.Sprintf("%s: %v", message, err))
+}
+
+func validResourceID(value string) bool {
+	return resourceIDPattern.MatchString(value)
+}
+
+func validWireIdentifier(value string, maxBytes int) bool {
+	if len(value) > maxBytes {
+		return false
+	}
+	for i := 0; i < len(value); i++ {
+		character := value[i]
+		if character < 0x21 || character > 0x7e || character == '|' {
+			return false
+		}
+	}
+	return true
+}

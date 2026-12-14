@@ -30,6 +30,7 @@ import (
 	"github.com/whalerein/whalerein/services/access/internal/pairing"
 	"github.com/whalerein/whalerein/services/access/internal/query"
 	"github.com/whalerein/whalerein/services/access/internal/relay"
+	"github.com/whalerein/whalerein/services/access/internal/requestlane"
 	"github.com/whalerein/whalerein/services/access/internal/requests"
 	"github.com/whalerein/whalerein/services/access/internal/revocations"
 	"github.com/whalerein/whalerein/services/access/internal/route"
@@ -512,9 +513,21 @@ func runServerWithStore(ctx context.Context, cfg config.Config, logger *slog.Log
 				return externalService.HandleHostReady(ctx, hostID)
 			}, logger)
 	}
+	var laneQuota requestlane.QuotaChecker
+	if blockEnforcer != nil {
+		laneQuota = blockEnforcer
+	}
+	requestLaneService, err := requestlane.New(requestlane.Dependencies{
+		Auth: authService, Requests: requestService, Quota: laneQuota, Publisher: service,
+		MaxBodyBytes: transport.HTTPBodyBytes, Logger: logger,
+	})
+	if err != nil {
+		return fmt.Errorf("request lane: %w", err)
+	}
 	if err := service.BindHandlers(broker.Handlers{
 		Result: requestService.HandleHostResult, Event: eventService.Handle,
-		Query: queryService, SelfStatus: selfStatusService,
+		RequestLane: requestLaneService,
+		Query:       queryService, SelfStatus: selfStatusService,
 		VerifyReady: verifyReady, Ready: handleReady,
 		RememberKey: authService.RememberHostAuthorizationKey, Connected: enforcer.Reconcile,
 	}); err != nil {

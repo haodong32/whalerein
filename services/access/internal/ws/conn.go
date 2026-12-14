@@ -241,7 +241,13 @@ func (c *Conn) handle(frame Frame) bool {
 			c.sendAck(frame)
 			return true
 		}
-		deadline := time.UnixMilli(frame.Deadline)
+		// A zero deadline means "no deadline", not the Unix epoch. Treating
+		// epoch as a real deadline made every Access-side subscription drop
+		// frames published without one.
+		deadline := time.Time{}
+		if frame.Deadline != 0 {
+			deadline = time.UnixMilli(frame.Deadline)
+		}
 		reliable := !isLiveChannel(frame.Channel)
 		c.server.registry.publishFrom(c.publisher(), frame.Channel, frame.Body, frame.Correlation, reliable, deadline)
 		if frame.MessageID != 0 {

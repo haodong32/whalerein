@@ -23,6 +23,13 @@ const (
 	// bootstrap exchange. Access is the only subscriber and a Device can never
 	// publish or subscribe on this service subtree.
 	SelfStatusReplyFilter = "whalerein/v1/h/+/svc/self-status/reply"
+
+	// Request-lane filters. These carry the durable command submission, its
+	// authoritative read and the client-lease heartbeat. They are device-origin
+	// lanes: Access is the only subscriber and Hosts are denied on all of them.
+	DeviceCommandFilter   = "whalerein/v1/h/+/d/+/command"
+	DeviceReadFilter      = "whalerein/v1/h/+/d/+/read"
+	DeviceHeartbeatFilter = "whalerein/v1/h/+/d/+/heartbeat"
 )
 
 // TopicKind is one of the complete-message wire topic shapes.
@@ -47,6 +54,16 @@ const (
 	// the addressed Host publishes the reply.
 	KindServiceSelfStatusRequest TopicKind = "service_self_status_request"
 	KindServiceSelfStatusReply   TopicKind = "service_self_status_reply"
+
+	// Durable request lane. The device-origin verbs are command, read and
+	// heartbeat; the reply verbs are receipt, state and heartbeat-ack and are
+	// server-only so no client can forge an authoritative answer.
+	KindDeviceCommand      TopicKind = "device_command"
+	KindDeviceRead         TopicKind = "device_read"
+	KindDeviceHeartbeat    TopicKind = "device_heartbeat"
+	KindDeviceReceipt      TopicKind = "device_receipt"
+	KindDeviceState        TopicKind = "device_state"
+	KindDeviceHeartbeatAck TopicKind = "device_heartbeat_ack"
 )
 
 // ErrInvalidTopic is returned for topics outside the wire templates.
@@ -103,6 +120,36 @@ func DeviceQueryTopic(hostID, deviceID string) string {
 // authorized WebSocket Response Topic for a query-lane request.
 func DeviceReplyTopic(hostID, deviceID string) string {
 	return topicRoot + hostID + "/d/" + deviceID + "/reply"
+}
+
+// DeviceCommandTopic is the device -> Access durable command submission topic.
+func DeviceCommandTopic(hostID, deviceID string) string {
+	return topicRoot + hostID + "/d/" + deviceID + "/command"
+}
+
+// DeviceReadTopic is the device -> Access authoritative request-read topic.
+func DeviceReadTopic(hostID, deviceID string) string {
+	return topicRoot + hostID + "/d/" + deviceID + "/read"
+}
+
+// DeviceHeartbeatTopic is the device -> Access client-lease renewal topic.
+func DeviceHeartbeatTopic(hostID, deviceID string) string {
+	return topicRoot + hostID + "/d/" + deviceID + "/heartbeat"
+}
+
+// DeviceReceiptTopic is the server-only Access -> device submission receipt.
+func DeviceReceiptTopic(hostID, deviceID string) string {
+	return topicRoot + hostID + "/d/" + deviceID + "/receipt"
+}
+
+// DeviceStateTopic is the server-only Access -> device request-state reply.
+func DeviceStateTopic(hostID, deviceID string) string {
+	return topicRoot + hostID + "/d/" + deviceID + "/state"
+}
+
+// DeviceHeartbeatAckTopic is the server-only Access -> device lease ack.
+func DeviceHeartbeatAckTopic(hostID, deviceID string) string {
+	return topicRoot + hostID + "/d/" + deviceID + "/heartbeat-ack"
 }
 
 // PresenceTopic is the Access -> host device-presence topic.
@@ -174,6 +221,18 @@ func ParseTopic(topic string) (Topic, error) {
 			kind = KindDeviceReply
 		case "live":
 			kind = KindDeviceLive
+		case "command":
+			kind = KindDeviceCommand
+		case "read":
+			kind = KindDeviceRead
+		case "heartbeat":
+			kind = KindDeviceHeartbeat
+		case "receipt":
+			kind = KindDeviceReceipt
+		case "state":
+			kind = KindDeviceState
+		case "heartbeat-ack":
+			kind = KindDeviceHeartbeatAck
 		default:
 			return Topic{}, ErrInvalidTopic
 		}

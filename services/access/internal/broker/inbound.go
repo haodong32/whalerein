@@ -29,6 +29,12 @@ func (s *Service) HandleMessage(message Message) {
 		s.handleEvent(parsed.HostID, message.Payload)
 	case KindDeviceQuery:
 		s.handleQuery(message)
+	case KindDeviceCommand:
+		s.handleRequestLane(message, KindDeviceCommand)
+	case KindDeviceRead:
+		s.handleRequestLane(message, KindDeviceRead)
+	case KindDeviceHeartbeat:
+		s.handleRequestLane(message, KindDeviceHeartbeat)
 	case KindDeviceReply:
 		// Access publishes device replies; an echoed copy is not input.
 		return
@@ -49,6 +55,29 @@ func (s *Service) HandleMessage(message Message) {
 		// broker/ACL change ever echoes it back, it must not enter result or
 		// event routing.
 		return
+	default:
+		s.metrics.RouteError()
+	}
+}
+
+// handleRequestLane dispatches one durable request-lane call on a bounded
+// context. The handler authorizes with the authenticated publisher carried on
+// the message; an absent handler is a routing error, not a silent success.
+func (s *Service) handleRequestLane(message Message, kind TopicKind) {
+	handler := s.inbound().RequestLane
+	if handler == nil {
+		s.metrics.RouteError()
+		return
+	}
+	ctx, cancel := context.WithTimeout(s.baseContext(), 10*time.Second)
+	defer cancel()
+	switch kind {
+	case KindDeviceCommand:
+		handler.Submit(ctx, message)
+	case KindDeviceRead:
+		handler.State(ctx, message)
+	case KindDeviceHeartbeat:
+		handler.Renew(ctx, message)
 	default:
 		s.metrics.RouteError()
 	}

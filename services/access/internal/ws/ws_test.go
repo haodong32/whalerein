@@ -611,3 +611,38 @@ func TestPublicMountRoutesTheUpgradePath(t *testing.T) {
 	}
 	writeFrame(t, device, Frame{Type: TypeAck, MessageID: delivered.MessageID})
 }
+
+// TestPublishWithoutDeadlineReachesServerSubscriptions proves a zero frame
+// deadline means "no deadline". Treating it as the Unix epoch made every
+// Access-side subscription drop messages published without one.
+func TestPublishWithoutDeadlineReachesServerSubscriptions(t *testing.T) {
+	server := newTestServer(t, newAuthFixture())
+	httpServer := httptest.NewServer(server.Handler())
+	defer httpServer.Close()
+	url := "ws" + strings.TrimPrefix(httpServer.URL, "http") + "/v1/ws"
+
+	received := make(chan ServerMessage, 1)
+	detach := server.AttachServer([]string{"host/*/device/*/command"}, func(message ServerMessage) {
+		select {
+		case received <- message:
+		default:
+		}
+	})
+	defer detach()
+
+	device := dial(t, url, "device-token")
+	writeFrame(t, device, Frame{Type: TypePublish, MessageID: 1, Channel: "host/h/device/d/command", Body: []byte("payload")})
+	_ = readFrame(t, device, TypeAck)
+
+	select {
+	case message := <-received:
+		if !message.Deadline.IsZero() {
+			t.Fatalf("deadline = %v, want zero", message.Deadline)
+		}
+		if string(message.Body) != "payload" || message.Publisher.DeviceID != "d" {
+			t.Fatalf("message = %+v", message)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("server subscription did not receive the publish")
+	}
+}

@@ -49,6 +49,15 @@ type SelfStatusHandler interface {
 	Complete(ctx context.Context, hostID string, result *whalereinv1.HostResult) bool
 }
 
+// RequestLaneHandler serves the durable request lane over WebSocket. It
+// authorizes with Message.Publisher (never the channel segment) and publishes
+// its replies on the server-only receipt/state/heartbeat-ack lanes.
+type RequestLaneHandler interface {
+	Submit(ctx context.Context, message Message)
+	State(ctx context.Context, message Message)
+	Renew(ctx context.Context, message Message)
+}
+
 // ReadyHandler runs host readiness work (revocation replay and route
 // attachment). It receives the validated HostReady body.
 type ReadyHandler func(ctx context.Context, hostID string, ready *whalereinv1.HostReady) error
@@ -177,6 +186,7 @@ type Handlers struct {
 	Result      ResultHandler
 	Event       EventHandler
 	Query       QueryHandler
+	RequestLane RequestLaneHandler
 	SelfStatus  SelfStatusHandler
 	Ready       ReadyHandler
 	VerifyReady ReadyHandler
@@ -280,6 +290,7 @@ func (s *Service) Run(ctx context.Context) error {
 		err = session.Subscribe(subscribeCtx, []string{
 			ResultFilter, EventFilter, DeviceQueryFilter, DeviceReadyFilter,
 			SelfStatusReplyFilter,
+			DeviceCommandFilter, DeviceReadFilter, DeviceHeartbeatFilter,
 		}, 1)
 		cancel()
 		if err != nil {

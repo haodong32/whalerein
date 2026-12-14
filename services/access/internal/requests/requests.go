@@ -521,7 +521,7 @@ func (s *Service) validate(input SubmitInput) (store.Request, error) {
 			reference.BodyReference = encoded
 		}
 	default:
-		return store.Request{}, fmt.Errorf("%w: request kind is not accepted over HTTP", ErrInvalidRequest)
+		return store.Request{}, fmt.Errorf("%w: request kind is not accepted on the durable command lane", ErrInvalidRequest)
 	}
 
 	return store.Request{
