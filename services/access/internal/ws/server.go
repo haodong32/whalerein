@@ -231,8 +231,8 @@ func (s *Server) authenticateHost(ctx context.Context, token string) (Principal,
 	return Principal{Kind: KindHost, HostID: hostID}, nil
 }
 
-func (s *Server) authorize(ctx context.Context, principal Principal, channel string) error {
-	return authorizeChannel(ctx, s.authenticator, principal, channel)
+func (s *Server) authorize(ctx context.Context, principal Principal, channel string, direction Direction) error {
+	return authorizeChannel(ctx, s.authenticator, principal, channel, direction)
 }
 
 func (s *Server) nextMessageID() uint64 { return s.messageID.Add(1) }

@@ -5,12 +5,24 @@ import (
 	"time"
 )
 
+// Publisher identifies the authenticated client connection that produced an
+// inbound message. It is transport-internal: the wire frame carries no
+// publisher, so consumers must use this value and never a channel segment.
+type Publisher struct {
+	Kind       string
+	HostID     string
+	DeviceID   string
+	SessionID  string
+	Connection Ref
+}
+
 // ServerMessage is one message routed to an Access-side subscription.
 type ServerMessage struct {
 	Channel     string
 	Body        []byte
 	Correlation string
 	Deadline    time.Time
+	Publisher   Publisher
 }
 
 // Publish routes one message from Access into the transport. It is the only

@@ -127,21 +127,35 @@ func (c *Conn) invalidateAuth() {
 
 // authorized runs the durable channel check, reusing a recent decision. The
 // cache is short-lived and revocation invalidates it explicitly.
-func (c *Conn) authorized(channel string) error {
+func (c *Conn) authorized(channel string, direction Direction) error {
+	key := string(direction) + "|" + channel
 	c.authMu.Lock()
-	expiry, ok := c.authCache[channel]
+	expiry, ok := c.authCache[key]
 	c.authMu.Unlock()
 	if ok && time.Now().Before(expiry) {
 		return nil
 	}
-	err := c.server.authorize(c.context(), c.principal, channel)
+	err := c.server.authorize(c.context(), c.principal, channel, direction)
 	if err != nil {
 		return err
 	}
 	c.authMu.Lock()
-	c.authCache[channel] = time.Now().Add(authCacheTTL)
+	c.authCache[key] = time.Now().Add(authCacheTTL)
 	c.authMu.Unlock()
 	return nil
+}
+
+// publisher returns the authenticated identity of this connection instance.
+// It travels with inbound messages so downstream handlers never infer the
+// publisher from a client-supplied channel segment.
+func (c *Conn) publisher() Publisher {
+	return Publisher{
+		Kind:       c.principal.Kind,
+		HostID:     c.principal.HostID,
+		DeviceID:   c.principal.DeviceID,
+		SessionID:  c.principal.SessionID,
+		Connection: c.ref(),
+	}
 }
 
 // run owns the connection until it closes. The caller has already completed
@@ -189,7 +203,7 @@ func (c *Conn) handle(frame Frame) bool {
 	}
 	switch frame.Type {
 	case TypeSubscribe:
-		if err := c.authorized(frame.Channel); err != nil {
+		if err := c.authorized(frame.Channel, DirectionSubscribe); err != nil {
 			if errors.Is(err, ErrUnavailable) {
 				c.closeWith(websocket.CloseInternalServerErr, "authority is unavailable")
 				return false
@@ -213,7 +227,7 @@ func (c *Conn) handle(frame Frame) bool {
 			c.ack(frame, statusForbidden)
 			return true
 		}
-		if err := c.authorized(frame.Channel); err != nil {
+		if err := c.authorized(frame.Channel, DirectionPublish); err != nil {
 			if errors.Is(err, ErrUnavailable) {
 				c.closeWith(websocket.CloseInternalServerErr, "authority is unavailable")
 				return false
@@ -229,7 +243,7 @@ func (c *Conn) handle(frame Frame) bool {
 		}
 		deadline := time.UnixMilli(frame.Deadline)
 		reliable := !isLiveChannel(frame.Channel)
-		c.server.registry.publish(frame.Channel, frame.Body, frame.Correlation, reliable, deadline)
+		c.server.registry.publishFrom(c.publisher(), frame.Channel, frame.Body, frame.Correlation, reliable, deadline)
 		if frame.MessageID != 0 {
 			c.sendAck(frame)
 		}

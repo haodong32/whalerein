@@ -74,6 +74,34 @@ type parsedChannel struct {
 	kind   string
 	host   string
 	device string
+	verb   string
+}
+
+// Direction is the operation a principal wants to perform on one channel.
+type Direction string
+
+const (
+	DirectionSubscribe Direction = "subscribe"
+	DirectionPublish   Direction = "publish"
+)
+
+// Device-lane verbs. The request lane splits into device-origin calls and
+// server-origin replies so a client can never forge an authoritative reply.
+const (
+	verbCommand      = "command"
+	verbRead         = "read"
+	verbHeartbeat    = "heartbeat"
+	verbReceipt      = "receipt"
+	verbState        = "state"
+	verbHeartbeatAck = "heartbeat-ack"
+)
+
+func isDeviceOrigin(verb string) bool {
+	return verb == verbCommand || verb == verbRead || verb == verbHeartbeat
+}
+
+func isServerOrigin(verb string) bool {
+	return verb == verbReceipt || verb == verbState || verb == verbHeartbeatAck
 }
 
 // parseChannel recognizes exactly the documented channels. Wildcards and
@@ -105,8 +133,10 @@ func parseChannel(channel string) (parsedChannel, error) {
 		}
 		if len(rest) == 3 && rest[0] == "device" && rest[1] != "" {
 			switch rest[2] {
-			case "event", "notice", "live", "query", "reply", "ack", "ready":
-				return parsedChannel{kind: channelDevice, host: host, device: rest[1]}, nil
+			case "event", "notice", "live", "query", "reply", "ack", "ready",
+				verbCommand, verbRead, verbHeartbeat,
+				verbReceipt, verbState, verbHeartbeatAck:
+				return parsedChannel{kind: channelDevice, host: host, device: rest[1], verb: rest[2]}, nil
 			}
 		}
 	}
@@ -116,7 +146,7 @@ func parseChannel(channel string) (parsedChannel, error) {
 // authorizeChannel is the single place that decides whether one principal may
 // use one channel. It derives everything from the verified principal and the
 // live grant state; a client-supplied channel string is never trusted.
-func authorizeChannel(ctx context.Context, device DeviceAuthenticator, principal Principal, channel string) error {
+func authorizeChannel(ctx context.Context, device DeviceAuthenticator, principal Principal, channel string, direction Direction) error {
 	parsed, err := parseChannel(channel)
 	if err != nil {
 		return err
@@ -126,8 +156,14 @@ func authorizeChannel(ctx context.Context, device DeviceAuthenticator, principal
 		if principal.HostID == "" {
 			return ErrForbidden
 		}
-		// A Host owns every channel scoped to its own identity, including the
-		// device-specific lanes it publishes events on.
+		// A Host owns every data channel scoped to its own identity, including
+		// the device lanes it publishes events on. The request/reply lanes are
+		// not Host-controlled: replies are server-origin and calls are
+		// device-origin, so a Host can neither forge a reply nor read a
+		// device's durable command traffic.
+		if isDeviceOrigin(parsed.verb) || isServerOrigin(parsed.verb) {
+			return ErrForbidden
+		}
 		if parsed.host == principal.HostID &&
 			(parsed.kind == channelHost || parsed.kind == channelDevice || parsed.kind == channelHostPresence) {
 			return nil
@@ -144,6 +180,11 @@ func authorizeChannel(ctx context.Context, device DeviceAuthenticator, principal
 			return ErrForbidden
 		}
 		if parsed.kind == channelDevice && parsed.device != principal.DeviceID {
+			return ErrForbidden
+		}
+		// Reply lanes are server-published only. A device may subscribe to its
+		// own replies but can never publish one.
+		if isServerOrigin(parsed.verb) && direction == DirectionPublish {
 			return ErrForbidden
 		}
 		if parsed.kind != channelDevice && parsed.kind != channelHostPresence {

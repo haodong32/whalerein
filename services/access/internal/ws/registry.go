@@ -138,6 +138,12 @@ func (r *Registry) unsubscribe(conn *Conn, channel string) {
 // matching Access-side subscription. Reliable messages are acknowledged and
 // retried per connection.
 func (r *Registry) publish(channel string, body []byte, correlation string, reliable bool, deadline time.Time) {
+	r.publishFrom(Publisher{}, channel, body, correlation, reliable, deadline)
+}
+
+// publishFrom is publish with the authenticated publisher of an inbound
+// client message. Server-origin publications pass a zero Publisher.
+func (r *Registry) publishFrom(publisher Publisher, channel string, body []byte, correlation string, reliable bool, deadline time.Time) {
 	r.mu.RLock()
 	subscribers := make([]*Conn, 0, len(r.channels[channel]))
 	for conn := range r.channels[channel] {
@@ -159,7 +165,7 @@ func (r *Registry) publish(channel string, body []byte, correlation string, reli
 			conn.deliver(channel, body, correlation, reliable, deadline)
 		}
 	}
-	message := ServerMessage{Channel: channel, Body: body, Correlation: correlation, Deadline: deadline}
+	message := ServerMessage{Channel: channel, Body: body, Correlation: correlation, Deadline: deadline, Publisher: publisher}
 	for _, handler := range serverHandlers {
 		handler(message)
 	}

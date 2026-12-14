@@ -92,7 +92,7 @@ func (s *wsSession) Subscribe(_ context.Context, topics []string, _ byte) error 
 		if !ok {
 			return
 		}
-		inbound := Message{Topic: topic, Payload: message.Body, QoS: 1}
+		inbound := messageFromServer(message, topic)
 		if message.Correlation != "" {
 			inbound.Properties.CorrelationData = []byte(message.Correlation)
 		}
@@ -168,4 +168,22 @@ func ChannelPatternForFilter(filter string) (string, bool) {
 		}
 	}
 	return strings.Join(segments, "/"), true
+}
+
+// messageFromServer converts one routed transport message into the broker
+// message. It carries the authenticated publisher so downstream handlers never
+// infer identity from a channel name.
+func messageFromServer(message ws.ServerMessage, topic string) Message {
+	return Message{
+		Topic:   topic,
+		Payload: message.Body,
+		QoS:     1,
+		Publisher: Publisher{
+			Kind:       message.Publisher.Kind,
+			HostID:     message.Publisher.HostID,
+			DeviceID:   message.Publisher.DeviceID,
+			SessionID:  message.Publisher.SessionID,
+			Connection: ConnectionRef{Epoch: message.Publisher.Connection.Epoch, ID: message.Publisher.Connection.ID},
+		},
+	}
 }

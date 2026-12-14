@@ -94,33 +94,114 @@ func TestChannelAuthorizationIsDerivedFromThePrincipal(t *testing.T) {
 	ctx := context.Background()
 	hostPrincipal := Principal{Kind: KindHost, HostID: "h"}
 	for _, channel := range []string{"host/h/request", "host/h/device/d/query", "presence/h"} {
-		if err := authorizeChannel(ctx, fixture, hostPrincipal, channel); err != nil {
+		if err := authorizeChannel(ctx, fixture, hostPrincipal, channel, DirectionSubscribe); err != nil {
 			t.Fatalf("host channel %q: %v", channel, err)
 		}
 	}
 	for _, channel := range []string{"host/other/request", "presence/other", "presence/device/d"} {
-		if err := authorizeChannel(ctx, fixture, hostPrincipal, channel); !errors.Is(err, ErrForbidden) {
+		if err := authorizeChannel(ctx, fixture, hostPrincipal, channel, DirectionSubscribe); !errors.Is(err, ErrForbidden) {
 			t.Fatalf("host channel %q accepted", channel)
 		}
 	}
 
 	devicePrincipal := Principal{Kind: KindDevice, DeviceID: "d", SessionID: "s"}
-	if err := authorizeChannel(ctx, fixture, devicePrincipal, "host/h/device/d/query"); err != nil {
+	if err := authorizeChannel(ctx, fixture, devicePrincipal, "host/h/device/d/query", DirectionSubscribe); err != nil {
 		t.Fatalf("granted device channel: %v", err)
 	}
-	if err := authorizeChannel(ctx, fixture, devicePrincipal, "presence/h"); err != nil {
+	if err := authorizeChannel(ctx, fixture, devicePrincipal, "presence/h", DirectionSubscribe); err != nil {
 		t.Fatalf("granted device presence: %v", err)
 	}
-	if err := authorizeChannel(ctx, fixture, devicePrincipal, "presence/device/d"); err != nil {
+	if err := authorizeChannel(ctx, fixture, devicePrincipal, "presence/device/d", DirectionSubscribe); err != nil {
 		t.Fatalf("own device presence: %v", err)
 	}
 	for _, channel := range []string{
 		"host/h/request", "host/h/device/other/query", "host/other/device/d/query",
 		"presence/other", "presence/device/other",
 	} {
-		if err := authorizeChannel(ctx, fixture, devicePrincipal, channel); !errors.Is(err, ErrForbidden) {
+		if err := authorizeChannel(ctx, fixture, devicePrincipal, channel, DirectionSubscribe); !errors.Is(err, ErrForbidden) {
 			t.Fatalf("device channel %q accepted", channel)
 		}
+	}
+}
+
+func TestRequestLaneDirectionAndPublisherIdentity(t *testing.T) {
+	fixture := newAuthFixture()
+	server := newTestServer(t, fixture)
+	httpServer := httptest.NewServer(server.Handler())
+	defer httpServer.Close()
+	url := "ws" + strings.TrimPrefix(httpServer.URL, "http") + "/v1/ws"
+
+	received := make(chan ServerMessage, 4)
+	detach := server.AttachServer([]string{"host/h/device/d/command"}, func(message ServerMessage) {
+		received <- message
+	})
+	defer detach()
+
+	device := dial(t, url, "device-token")
+	defer device.Close()
+
+	// Reply lanes are server-origin only: a device that publishes one is
+	// refused and nothing fans out.
+	for index, channel := range []string{
+		"host/h/device/d/receipt", "host/h/device/d/state", "host/h/device/d/heartbeat-ack",
+	} {
+		writeFrame(t, device, Frame{Type: TypePublish, MessageID: uint64(100 + index), Channel: channel, Body: []byte("forged")})
+		if ack := readFrame(t, device, TypeAck); ack.ErrorCode != statusForbidden {
+			t.Fatalf("client publish to server lane %q: status %d", channel, ack.ErrorCode)
+		}
+	}
+	select {
+	case message := <-received:
+		t.Fatalf("server-only lane fanned out: %+v", message)
+	default:
+	}
+
+	// A call lane accepts the owning device and carries its authenticated
+	// identity, not the channel segment.
+	writeFrame(t, device, Frame{Type: TypePublish, MessageID: 200, Channel: "host/h/device/d/command", Body: []byte("call")})
+	if ack := readFrame(t, device, TypeAck); ack.ErrorCode != statusOK {
+		t.Fatalf("device command publish: status %d", ack.ErrorCode)
+	}
+	select {
+	case message := <-received:
+		if message.Publisher.Kind != KindDevice || message.Publisher.DeviceID != "d" ||
+			message.Publisher.SessionID != "s" || message.Publisher.Connection.ID == 0 ||
+			message.Publisher.Connection.Epoch == "" {
+			t.Fatalf("publisher = %+v", message.Publisher)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("device command was not routed")
+	}
+
+	host := dial(t, url, "host:h:host-credential")
+	defer host.Close()
+	for index, channel := range []string{
+		"host/h/device/d/command", "host/h/device/d/read", "host/h/device/d/heartbeat",
+	} {
+		writeFrame(t, host, Frame{Type: TypePublish, MessageID: uint64(300 + index), Channel: channel, Body: []byte("x")})
+		if ack := readFrame(t, host, TypeAck); ack.ErrorCode != statusForbidden {
+			t.Fatalf("host publish to call lane %q: status %d", channel, ack.ErrorCode)
+		}
+	}
+	for index, channel := range []string{
+		"host/h/device/d/receipt", "host/h/device/d/state", "host/h/device/d/heartbeat-ack",
+	} {
+		writeFrame(t, host, Frame{Type: TypeSubscribe, MessageID: uint64(400 + index), Channel: channel})
+		if ack := readFrame(t, host, TypeAck); ack.ErrorCode != statusForbidden {
+			t.Fatalf("host subscribe to reply lane %q: status %d", channel, ack.ErrorCode)
+		}
+	}
+
+	// The owning device may subscribe to its reply lane and receives the
+	// server-published reply.
+	writeFrame(t, device, Frame{Type: TypeSubscribe, MessageID: 500, Channel: "host/h/device/d/receipt"})
+	if ack := readFrame(t, device, TypeAck); ack.ErrorCode != statusOK {
+		t.Fatalf("device subscribe to reply lane: status %d", ack.ErrorCode)
+	}
+	server.Publish("host/h/device/d/receipt", []byte("receipt"), "req-1", true, time.Now().Add(10*time.Second))
+	reply := readFrame(t, device, TypeDeliver)
+	if string(reply.Body) != "receipt" || reply.Correlation != "req-1" {
+		t.Fatalf("reply = %+v", reply)
 	}
 }
 

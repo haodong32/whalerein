@@ -66,6 +66,19 @@ type Message struct {
 	QoS        byte
 	Retain     bool
 	Properties MessageProperties
+	// Publisher is the authenticated client connection that produced an
+	// ingress message. Access-originated messages leave it zero. Handlers must
+	// authorize on this identity instead of a channel segment.
+	Publisher Publisher
+}
+
+// Publisher is the authenticated identity carried with an ingress message.
+type Publisher struct {
+	Kind       string
+	HostID     string
+	DeviceID   string
+	SessionID  string
+	Connection ConnectionRef
 }
 
 // ConnectionRef is the Broker-issued identity of one accepted connection. It
