@@ -24,9 +24,13 @@ def _device_credential(scenario):
     device_id = "device-" + uuid.uuid4().hex[:16]
     token = uuid.uuid4().hex + uuid.uuid4().hex
     digest = hashlib.sha256(token.encode()).hexdigest()
+    # A standalone device authenticates through an active grant, so the case
+    # seeds the device, its credential and one grant to the fixture host.
     scenario.sql_script(
-        "INSERT INTO device_credentials(auth_hash,device_id) "
-        f"VALUES (x'{digest}', '{device_id}')"
+        "INSERT INTO devices(device_id) VALUES ('%s'); "
+        "INSERT INTO device_credentials(auth_hash,device_id) VALUES (x'%s', '%s'); "
+        "INSERT INTO grants(host_id,device_id) VALUES ('%s','%s');"
+        % (device_id, digest, device_id, HOST_ID, device_id)
     )
     return device_id, token
 
@@ -65,7 +69,7 @@ def test_transport_roundtrip_delivers_and_acknowledges(access_scenario):
 
 
 @pytest.mark.description(
-    "A Device cannot subscribe or publish another principal's lane: the subscribe ACK is forbidden and the foreign publish closes the connection with the revoked code."
+    "A Device cannot subscribe or publish another principal's lane: both are refused with the forbidden status and the connection stays usable."
 )
 def test_transport_refuses_foreign_channels(access_scenario):
     access_scenario.start_access()
@@ -95,7 +99,7 @@ def test_transport_tls_roundtrip(access_scenario, tmp_path):
     from tls_environment import certificate
 
     material = certificate("server")
-    access_scenario.configure_tls(material["cert"], material["key"])
+    access_scenario.configure_tls(material["cert"], material["key"], material["ca"])
     access_scenario.start_access()
     device_id, token = _device_credential(access_scenario)
     result = _run_peer(access_scenario, "roundtrip", device_id, token, HOST_ID)

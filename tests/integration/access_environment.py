@@ -150,7 +150,7 @@ log:
                 break
         self.config.write_text("\n".join(lines) + "\n")
 
-    def configure_tls(self, cert_file, key_file):
+    def configure_tls(self, cert_file, key_file, ca_file=None):
         """Serve the WebSocket listener over TLS for this case.
 
         Idempotent: a certificate rotation replaces the previous pair instead of
@@ -169,7 +169,8 @@ log:
         )
         self.config.write_text(updated)
         self.ws_url = f"wss://127.0.0.1:{ACCESS_WS_PORT}/v1/ws"
-        self.ws_ca = cert_file
+        # The peer trusts the case CA, not the leaf certificate.
+        self.ws_ca = ca_file or cert_file
 
     def start_access_process(self):
         """Start Access without waiting for readiness.

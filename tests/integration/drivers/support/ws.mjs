@@ -31,7 +31,8 @@ export function encodeFrame(frame) {
   const channel = Buffer.from(frame.channel ?? '', 'utf8')
   const correlation = Buffer.from(frame.correlation ?? '', 'utf8')
   const body = Buffer.from(frame.body ?? [])
-  const total = 32 + channel.length + correlation.length + body.length
+  // Fixed header plus the three big-endian length prefixes.
+  const total = 32 + 2 + channel.length + 2 + correlation.length + 4 + body.length
   if (total > MAX_FRAME) throw new Error('frame exceeds the wire bound')
   const raw = Buffer.alloc(total)
   raw.writeUInt8(VERSION, 0)
@@ -57,7 +58,7 @@ export function encodeFrame(frame) {
 }
 
 export function decodeFrame(raw) {
-  if (raw.length < 32) throw new Error('frame is truncated')
+  if (raw.length < 40) throw new Error('frame is truncated')
   if (raw.readUInt8(0) !== VERSION) throw new Error('unsupported frame version')
   let offset = 32
   const channelLength = raw.readUInt16BE(offset)

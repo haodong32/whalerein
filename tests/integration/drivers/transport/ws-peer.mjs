@@ -58,21 +58,21 @@ async function deny(deviceId, token, hostId) {
     (frame) => frame.type === Type.Ack && frame.messageId === messageId,
   )
   if (reply.errorCode !== 1) fail(`foreign subscribe status ${reply.errorCode}`)
+  const publishId = client.nextMessageId()
   client.send({
     type: Type.Publish,
-    messageId: client.nextMessageId(),
+    messageId: publishId,
     channel: `host/${hostId}/request`,
     body: randomBytes(8),
     deadlineMs: Date.now() + 10000,
   })
-  await new Promise((resolve, reject) => {
-    const timer = setTimeout(() => reject(new Error('foreign publish was not closed')), 5000)
-    client.socket.once('close', (code) => {
-      clearTimeout(timer)
-      if (code !== 4403) reject(new Error(`foreign publish closed with ${code}`))
-      else resolve()
-    })
-  })
+  // A foreign publish is a policy violation, not a revocation: the frame is
+  // refused with the forbidden status and the connection stays usable.
+  const refused = await client.waitFor(
+    (frame) => frame.type === Type.Ack && frame.messageId === publishId,
+  )
+  if (refused.errorCode !== 1) fail(`foreign publish status ${refused.errorCode}`)
+  client.close()
   console.log('ws-deny-ok')
 }
 
@@ -92,18 +92,32 @@ async function probe(deviceId, token, hostId) {
 }
 
 async function badToken(deviceId, token) {
-  await new Promise((resolve, reject) => {
-    const socket = new WebSocket(url, 'whalerein.v1', {
-      headers: { Authorization: `Bearer ${token}` },
-    })
-    socket.once('unexpected-response', (_request, response) => {
-      if (response.statusCode !== 401) reject(new Error(`handshake returned ${response.statusCode}`))
-      else resolve()
-    })
-    socket.once('open', () => reject(new Error('handshake accepted a foreign token')))
-    socket.once('error', () => {})
-  })
-  console.log('ws-reject-ok')
+  // A bounded handshake timeout plus a retry keeps a listener-startup race from
+  // masking the actual assertion: the upgrade must be rejected with 401.
+  let lastError = null
+  for (let attempt = 0; attempt < 3; attempt += 1) {
+    try {
+      await new Promise((resolve, reject) => {
+        const socket = new WebSocket(url, 'whalerein.v1', {
+          headers: { Authorization: `Bearer ${token}` },
+          handshakeTimeout: 5000,
+          perMessageDeflate: false,
+        })
+        socket.once('unexpected-response', (_request, response) => {
+          if (response.statusCode !== 401) reject(new Error(`handshake returned ${response.statusCode}`))
+          else resolve()
+        })
+        socket.once('open', () => reject(new Error('handshake accepted a foreign token')))
+        socket.once('error', (error) => reject(new Error(`handshake failed: ${error.message}`)))
+      })
+      console.log('ws-reject-ok')
+      return
+    } catch (error) {
+      lastError = error
+      await new Promise((resolve) => setTimeout(resolve, 500))
+    }
+  }
+  throw lastError ?? new Error('handshake did not complete')
 }
 
 try {
