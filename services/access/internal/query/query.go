@@ -48,6 +48,10 @@ var (
 	ErrObject        = errors.New("query: result reference is not authorized")
 )
 
+// reserveExpiryRoundingMs tolerates the Host's whole-second expiry rounding
+// when it reserves a result object for an admitted query.
+const reserveExpiryRoundingMs = 1_000
+
 // Store is the durable authority this service reads and updates.
 type Store interface {
 	AdmissionGrantFor(ctx context.Context, hostID, deviceID string) (store.AdmissionGrant, error)
@@ -565,8 +569,11 @@ func (s *Service) issueReference(ctx context.Context, scope *waiter, grant store
 		}
 		return err
 	}
+	// The Host's whole-second expiry rounding can push a result object just
+	// past the admitted deadline; the same tolerance accepted at reserve time
+	// applies here so a staged result is still handed over.
 	if object.State != store.PayloadReady || !object.ExpiresAt.After(s.config.Now()) ||
-		object.ExpiresAt.After(scope.Deadline) {
+		object.ExpiresAt.After(scope.Deadline.Add(reserveExpiryRoundingMs*time.Millisecond)) {
 		return ErrObject
 	}
 	if object.HostID != scope.HostID || object.DeviceID != scope.DeviceID ||
@@ -640,7 +647,10 @@ func (s *Service) AuthorizeObjectReserve(ctx context.Context, hostID, deviceID, 
 		return "", ErrScope
 	}
 	// The object may not outlive the original admitted deadline.
-	if expiresAtUnixMs <= 0 || expiresAtUnixMs > scope.Deadline.UnixMilli() {
+	// The Host derives the object expiry from whole-second message-expiry
+	// arithmetic, so it can overshoot the admitted deadline by under a second.
+	// That rounding is not a scope violation; a larger overshoot still is.
+	if expiresAtUnixMs <= 0 || expiresAtUnixMs > scope.Deadline.UnixMilli()+reserveExpiryRoundingMs {
 		return "", ErrExpired
 	}
 	grant, err := s.store.AdmissionGrantFor(ctx, hostID, deviceID)

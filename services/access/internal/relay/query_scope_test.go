@@ -75,6 +75,31 @@ func TestDurableCommandResultInheritsLoginFromCommand(t *testing.T) {
 	}
 }
 
+// A Host may echo the connection that carried a command when it stages the
+// command result. That connection can already be closed, so the durable command
+// row stays authoritative and the query-scope path must not run.
+func TestDurableCommandResultWinsOverAnEchoedConnection(t *testing.T) {
+	service, _, metadata, payloads := newTestService(t, true)
+	metadata.grant = testGrant()
+	req := queryReserveRequest()
+	grant := metadata.grant
+	metadata.command = store.Request{RequestID: req.RequestID, Kind: whalereinv1.RequestKind_REQUEST_KIND_COMMAND,
+		HostID: req.HostID, DeviceID: req.DeviceID, ChannelID: req.ChannelID, DeviceSessionID: "command-login",
+		ExpiresAt: time.UnixMilli(req.ExpiresAtUnixMs), Stamp: &store.GrantStamp{GrantGeneration: grant.GrantGeneration,
+			RevocationGeneration: grant.RevocationGeneration, DeviceRevocationGeneration: grant.DeviceRevocationGeneration}}
+	scopes := &fakeQueryScopes{sessionID: "login-session"}
+	service.SetQueryScopes(scopes)
+	if _, err := service.Reserve(context.Background(), req); err != nil {
+		t.Fatal(err)
+	}
+	if got := payloads.reserved[0].AppSession; got != "command-login" {
+		t.Fatalf("app session = %q", got)
+	}
+	if len(scopes.calls) != 0 {
+		t.Fatalf("durable command used the query scope path: %v", scopes.calls)
+	}
+}
+
 func TestRelayQueryReserveRejectsForeignScope(t *testing.T) {
 	cases := []struct {
 		name   string

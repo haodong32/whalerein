@@ -760,3 +760,22 @@ func TestQueryCapacityIsBounded(t *testing.T) {
 		t.Fatalf("per-connection bound = %v", err)
 	}
 }
+
+// The Host derives a result object's expiry from whole-second message-expiry
+// arithmetic, which can overshoot the admitted deadline by under a second. That
+// rounding must not reject the upload; a real overshoot still must.
+func TestQueryObjectReserveToleratesSecondRounding(t *testing.T) {
+	h := newHarness(t)
+	if err := h.service.Admit(context.Background(), h.queryMessage(t, nil)); err != nil {
+		t.Fatal(err)
+	}
+	deadline := h.now.Add(30 * time.Second).UnixMilli()
+	if _, err := h.service.AuthorizeObjectReserve(context.Background(), testHost, testDevice,
+		"channel-1", "request-1", testRef.String(), 3, deadline+900); err != nil {
+		t.Fatalf("sub-second rounding rejected: %v", err)
+	}
+	if _, err := h.service.AuthorizeObjectReserve(context.Background(), testHost, testDevice,
+		"channel-1", "request-1", testRef.String(), 3, deadline+2_500); !errors.Is(err, ErrExpired) {
+		t.Fatalf("overshoot beyond rounding = %v", err)
+	}
+}
