@@ -329,6 +329,13 @@ rather than migrated in place (see the Cloud release notes).
   in one shared `validate_finish_reply` used by both modes. Fully merging the
   client machine with Access's server-side pairing, or the two persistence
   models, is rejected (different security/recovery semantics).
+- Residual (accepted, low severity): a Host that is already subscribed to
+  `presence/device/{id}` keeps receiving that Device's one-byte online/offline
+  transitions if the grant is revoked mid-session; the subscription is
+  re-authorized on every (re)connect and a revoked grant is refused there, and
+  the data is only liveness, not content. Closing it needs an unsubscribe or a
+  per-delivery grant check, which is a protocol addition rather than a bounded
+  fix.
 - `#17`/`#18` UniFFI/DTO reduction: the "16,759 lines" are generated bindings,
   not the 1,826-line hand-written FFI surface; the Swift bridge already holds
   snapshots and applies deltas, while `Presentation/` is view logic. The
