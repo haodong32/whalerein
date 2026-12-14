@@ -13,14 +13,17 @@ use ring::signature::Ed25519KeyPair;
 use serde::de::DeserializeOwned;
 use url::Url;
 use whalerein_proto::{
-    ErrorCode, HostDirectory, HostInfo, HostList, HostRequest, OnlineStatus, PairingClaimRequest,
-    PairingClaimResponse, RequestKind, RequestReceipt, RequestState,
+    ErrorCode, HostDirectory, HostInfo, HostList, HostRequest, PairingClaimRequest,
+    PairingClaimResponse, RequestReceipt, RequestState,
 };
 
 use crate::access::transport::{TransportBudget, RELAY_EPOCH_V6};
 use crate::api::{error_code_name, CoreError, CoreResult};
 use crate::diagnostics::journal::{request_id_for_log, DiagnosticKind, Diagnostics};
 use crate::util::now_unix_ms;
+
+#[cfg(any(test, feature = "test-support"))]
+use whalerein_proto::{OnlineStatus, RequestKind};
 
 mod relay_objects;
 
@@ -56,7 +59,8 @@ pub const TRACE_HEADER: &str = "x-whalerein-trace-id";
 /// Every raw relay-directory request carries the coordinated relay epoch.
 pub const RELAY_EPOCH_HEADER: &str = "WhaleRein-Relay-Epoch";
 pub const DEFAULT_TIMEOUT: Duration = Duration::from_secs(15);
-#[cfg(test)]
+#[cfg(any(test, feature = "test-support"))]
+#[allow(dead_code)]
 pub const DEFAULT_POLL_INTERVAL: Duration = Duration::from_millis(100);
 /// Time held back from an authorized wait for exactly one final authoritative
 /// `GET /v1/requests/{id}`. It is spent only when the wait would otherwise end
@@ -251,7 +255,7 @@ pub struct AccessClient {
     /// Bound for the advisory pre-pair directory read. The production value
     /// matches normal pairing calls; tests shorten it.
     directory_timeout: Duration,
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-support"))]
     poll_interval: Duration,
     transport: TransportBudget,
     response_limit: usize,
@@ -329,7 +333,7 @@ impl AccessClient {
             token,
             request_timeout: DEFAULT_REQUEST_TIMEOUT,
             directory_timeout: DEFAULT_TIMEOUT,
-            #[cfg(test)]
+            #[cfg(any(test, feature = "test-support"))]
             poll_interval: DEFAULT_POLL_INTERVAL,
             transport,
             response_limit: https_body_limit(transport.envelope_bytes),
@@ -431,7 +435,8 @@ impl AccessClient {
     }
 
     /// Override polling behavior for isolated unit tests.
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-support"))]
+    #[allow(dead_code)]
     pub fn set_poll_timing(&mut self, request_timeout: Duration, poll_interval: Duration) {
         self.request_timeout = request_timeout;
         self.poll_interval = poll_interval;
@@ -683,6 +688,8 @@ impl AccessClient {
         Err(parse_error_response(response, self.response_limit).await)
     }
 
+    #[cfg(any(test, feature = "test-support"))]
+    #[allow(dead_code)]
     pub async fn submit_request(
         &self,
         host_id: &str,
@@ -713,6 +720,8 @@ impl AccessClient {
     }
 
     /// Renew the Access client-poll lease without reading the result.
+    #[cfg(any(test, feature = "test-support"))]
+    #[allow(dead_code)]
     pub async fn heartbeat_request(&self, request_id: &str) -> Result<(), AccessError> {
         let url = self.endpoint(&["v1", "requests", request_id, "heartbeat"])?;
         let response = self
@@ -727,6 +736,8 @@ impl AccessClient {
         Err(parse_error_response(response, MAX_ERROR_BODY_BYTES).await)
     }
 
+    #[cfg(any(test, feature = "test-support"))]
+    #[allow(dead_code)]
     pub async fn get_request(&self, request_id: &str) -> Result<RequestState, AccessError> {
         self.read_request(request_id, true, self.response_limit)
             .await
@@ -735,6 +746,8 @@ impl AccessClient {
     /// Read one stored result under an exact admitted bound. The JSON envelope
     /// expands the encrypted result body, so the bound includes encoding
     /// overhead while remaining finite before any allocation.
+    #[cfg(any(test, feature = "test-support"))]
+    #[allow(dead_code)]
     pub async fn get_request_with_limit(
         &self,
         request_id: &str,
@@ -745,6 +758,8 @@ impl AccessClient {
         self.read_request(request_id, true, limit).await
     }
 
+    #[cfg(any(test, feature = "test-support"))]
+    #[allow(dead_code)]
     async fn read_request(
         &self,
         request_id: &str,
@@ -916,7 +931,8 @@ impl AccessClient {
 
     /// Poll one request until it reaches a terminal status (or `host_accepted`
     /// when requested, for control commands).
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-support"))]
+    #[allow(dead_code)]
     pub async fn wait_for_request(
         &self,
         request: &HostRequest,
@@ -1001,6 +1017,8 @@ impl AccessClient {
 
     /// One authoritative status read for a foreground wait. The caller decides
     /// whether the returned status is a proven outcome.
+    #[cfg(any(test, feature = "test-support"))]
+    #[allow(dead_code)]
     pub(crate) async fn read_request_authoritative(
         &self,
         request: &HostRequest,
@@ -1037,6 +1055,8 @@ impl AccessClient {
     }
 }
 
+#[cfg(any(test, feature = "test-support"))]
+#[allow(dead_code)]
 fn status_name(status: i32) -> &'static str {
     OnlineStatus::try_from(status).map_or("unknown", |status| status.as_str_name())
 }
@@ -1045,7 +1065,8 @@ pub(crate) fn receipt_matches_request(receipt: &RequestReceipt, request: &HostRe
     receipt.request_id == request.request_id && receipt.command_id == request.command_id
 }
 
-#[cfg(test)]
+#[cfg(any(test, feature = "test-support"))]
+#[allow(dead_code)]
 pub fn is_terminal(status: i32) -> bool {
     matches!(
         OnlineStatus::try_from(status).unwrap_or(OnlineStatus::Unspecified),

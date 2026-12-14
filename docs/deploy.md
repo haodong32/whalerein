@@ -282,11 +282,11 @@ rather than migrated in place (see the Cloud release notes).
 
 ## Remaining work after this cut
 
-- The durable command lane is served over WebSocket (S1-S5 landed: Core, the Go
-  acceptance harness and the Python integration harness through the
-  `request-lane` helper). The HTTP submit/read/heartbeat routes remain only for
-  the S6 deletion step; the `requests` table stays until the relay-staging
-  rework, which the pairing/notice evidence also depends on.
+- The durable command lane is WebSocket-only: Core, the Go acceptance harness
+  and the Python integration harness all drive `command`/`read`/`heartbeat`
+  channels, and the HTTP submit/read/heartbeat routes are deleted. The
+  `requests` table stays until the relay-staging rework, which the pairing and
+  notice evidence also depend on.
 - The `requests` table itself stays because relay staging (`relay.Stager`,
   `relay.Reserve`) and pairing outcome replay read it; deleting it depends on
   reworking that durability.

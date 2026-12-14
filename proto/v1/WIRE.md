@@ -467,33 +467,24 @@ accepted on this epoch.
 ## Requests and results
 
 > Status: command submission and result persistence are still the durable HTTP
-> lane described here. Moving command submission and its outcome journal to the
-> WebSocket query lane is the remaining #26 work; today the WebSocket lane
-> serves the transient query path and the Core handshake, not command
-> submission.
+The durable command lane runs on the device request channels of the WebSocket
+transport. A Device publishes a `HostRequest` with `kind=COMMAND` to
+`host/{host}/device/{device}/command`; Access authenticates the connection
+principal, checks the active grant, `expires_at`, `protocol_version` (1) and
+`relay_version` (6), validates exactly one body representation, applies the
+same `(host_id, device_id, command_id)` digest idempotency as before, and
+forwards to the Host. A non-matching relay epoch is rejected with
+`protocol_version_incompatible` before admission.
 
-`POST /v1/hosts/{host_id}/requests` accepts a `HostRequest` from an authorized
-device for the durable command lane. Every request validates the application
-`protocol_version` (1) and `relay_version` (6). A non-matching relay epoch is
-rejected with `protocol_version_incompatible` before admission; Access never
-accepts a v2 frame in place of a `HostRequest`. The retired post-pairing HTTPS
-handshake and session-query path is not an alternative ingress: `HANDSHAKE` and
-`QUERY` on this route fail before forwarding. Access:
-
-1. authenticates the device transport token and an active grant;
-2. checks `expires_at`, `protocol_version` and `relay_version`;
-3. validates exactly one body representation. `HANDSHAKE`, `PAIRING_CLAIM` and
-   internal Access notices must carry inline `body` and no `body_reference`.
-   `QUERY` and `COMMAND` carry exactly one of `body` and `body_reference`; both
-   or neither is `invalid_argument`. When `body_reference` is set,
-   `payload_digest` must equal its `sha256`;
-4. for a command, looks up `(host_id, device_id, command_id)`:
-   same digest returns the existing row, different digest returns
-   `payload_digest_mismatch` without forwarding;
-5. if the host has no WebSocket connection, writes `host_offline` with
-   `forward_state=none` and returns;
-6. otherwise inserts `received`, `forward_state=pending`, publishes after the
-   transaction commits, and records `published_once`.
+Successful admission returns a `RequestReceipt` on
+`host/{host}/device/{device}/receipt` with `correlation` equal to the request
+id. A denial returns `status=rejected`; there is no HTTP submission route.
+`HANDSHAKE`, `QUERY`, `PAIRING_CLAIM` and internal Access notices are not
+accepted on the command channel and fail before forwarding. When the Host has
+no WebSocket connection Access records `host_offline` with
+`forward_state=none` and returns that receipt; otherwise it inserts `received`,
+`forward_state=pending`, publishes after the transaction commits, and records
+`published_once`.
 
 The representation is per hop, not per message. Access may receive an inline
 `body` and publish the same complete ciphertext as a `body_reference` on the
@@ -504,10 +495,13 @@ always validates and dispatches the same complete message; it never sees a
 fragment and cannot tell which hop changed representation except from the
 carrier fields.
 
-`GET /v1/requests/{request_id}` returns the status copy for a durable command.
-There is no HTTP route for sessions, messages, interrupts or approvals, and an
-admitted query has no durable row to read. When the complete result body
-was stored rather than inlined, `RequestState.result_reference` locates it.
+A Device publishes an empty frame to `host/{host}/device/{device}/read` with
+`correlation` equal to the request id and receives a `RequestState` on
+`host/{host}/device/{device}/state` with the same correlation. This is the only
+authoritative status read for a durable command; there is no HTTP route for
+sessions, messages, interrupts or approvals, and an admitted query has no
+durable row to read. When the complete result body was stored rather than
+inlined, `RequestState.result_reference` locates it.
 
 `HostResult` from the host conditionally updates the same command row. It
 carries the same required `relay_version=6`. Allowed transitions:
@@ -603,7 +597,7 @@ single packet-sized metadata message. It carries `request_id`, `command_id`,
 status, update time and, only after the complete matching ciphertext is
 readable, `result_reference`. It carries no plaintext content, preview text or
 business payload. Duplicate notices are harmless. A receiver that missed one
-reconciles through `GET /v1/requests/{request_id}` and the original command
+reconciles through the WebSocket `read` channel and the original command
 identity, and performs one final authoritative lookup before an authorized,
 unconfirmed wait expires.
 
@@ -708,8 +702,9 @@ read stay on HTTPS.
    with a retryable transport error; a safe read is reissued within the
    remaining caller deadline.
 7. **Command boundary.** `kind=COMMAND` is not admitted by the query ingress.
-   Command submission, `POST /v1/requests/{request_id}/heartbeat` and the
-   authoritative command result read keep their HTTPS contract.
+   Command submission, lease renewal and the authoritative result read use the
+   dedicated WebSocket request channels (`command`, `heartbeat`, `read`); there
+   is no HTTPS command lane.
 
 Access restart drops transient waiters. A Device then sees no reply and may
 retry the safe read. An object that was already issued remains fetchable within
@@ -875,12 +870,9 @@ stable contract; it is not exhaustive. The authoritative route table is
 POST   /v1/pairing/invitations        admin bearer or host signature
 POST   /v1/pairing/claims              token in body
 GET    /v1/hosts                       device bearer token
-POST   /v1/hosts/{host_id}/requests     device bearer token
 GET    /v1/hosts/{host_id}/authority    device bearer token
-GET    /v1/requests/{request_id}       device bearer token (read-only authoritative request state)
 POST   /v1/hosts/{host_id}/authority    device bearer token (Cloud-signed ScopedAuthority relay)
 GET    /v1/hosts/{host_id}/directory    invitation token (pre-pair display metadata)
-POST   /v1/requests/{request_id}/heartbeat  device bearer token
 DELETE /v1/devices/{device_id}          device bearer token (self) or admin
 POST   /v1/hosts/{host_id}/devices/{device_id}/revocation  host signature
 POST   /v1/enrollments/hosts           portable authorization + Host proof
@@ -1036,19 +1028,20 @@ active uploads             <= bulk_concurrency
 one upload/fetch           <= transfer_timeout_ms
 ```
 
-`POST /v1/requests/{request_id}/heartbeat` renews the non-terminal request
-claim while a one-shot CLI command waits for a terminal result. It carries no
-command body and cannot change a terminal result. A silent claim lease is
-bounded at 10 seconds; expiry stops local forwarding and polling, while the
-Host's hard request deadline (`request.expires_at_unix_ms`) is the only cancel
-path. Access neither publishes a cancel notice nor tracks delivery state.
+A Device renews the non-terminal request claim by publishing an empty frame to
+`host/{host}/device/{device}/heartbeat` with `correlation` equal to the request
+id; Access replies with an empty `heartbeat-ack` on
+`host/{host}/device/{device}/heartbeat-ack`. It carries no command body and
+cannot change a terminal result. A silent claim lease is bounded at 10 seconds;
+expiry stops local forwarding and polling, while the Host's hard request
+deadline (`request.expires_at_unix_ms`) is the only cancel path. Access neither
+publishes a cancel notice nor tracks delivery state.
 
 HTTP errors use `ErrorResponse` JSON with a stable `ErrorCode` value. Success
-bodies are the messages above. The durable command lane is HTTP and all three
-routes are live: `POST /v1/hosts/{host_id}/requests` (submission),
-`GET /v1/requests/{request_id}` (read-only authoritative state) and
-`POST /v1/requests/{request_id}/heartbeat`. Migrating command submission and
-result persistence to the WebSocket query channel is remaining work.
+bodies are the messages above. The durable command lane is WebSocket-only:
+`command`/`read`/`heartbeat` are device-origin channels, and
+`receipt`/`state`/`heartbeat-ack` are server-origin channels that no client may
+publish to.
 
 `ErrorResponse.reason` carries a stable authority reason for a denied
 long-lived observation. A non-empty reason is terminal: a client must not

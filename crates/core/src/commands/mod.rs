@@ -70,7 +70,7 @@ struct CommandHeartbeat {
 
 impl CommandHeartbeat {
     fn start(
-        access: Arc<AccessClient>,
+        _access: Arc<AccessClient>,
         lane: Option<RequestLaneClient>,
         require_lane: bool,
         request_id: String,
@@ -82,7 +82,10 @@ impl CommandHeartbeat {
             loop {
                 let result = match &lane {
                     Some(lane) => lane.heartbeat(&request_id).await,
-                    None => access.heartbeat_request(&request_id).await,
+                    #[cfg(test)]
+                    None => _access.heartbeat_request(&request_id).await,
+                    #[cfg(not(test))]
+                    None => return,
                 };
                 if let Err(error) = result {
                     if !error.is_retryable_transport() {
@@ -1412,17 +1415,7 @@ impl CommandService {
     /// submit fails closed instead of silently using the HTTP client. When the
     /// Host is offline (no running connection) the HTTP journal path remains
     /// the durable submission path until S6 removes it.
-    fn connection_running(&self, host_id: &str) -> bool {
-        self.connection
-            .as_ref()
-            .is_some_and(|connection| connection.host_id() == host_id)
-            || self
-                .connections
-                .as_ref()
-                .and_then(|connections| connections.running(host_id))
-                .is_some()
-    }
-
+    #[allow(dead_code)]
     fn lane_unavailable() -> AccessError {
         AccessError::transport("the host request lane is not ready")
     }
@@ -1430,14 +1423,20 @@ impl CommandService {
     async fn submit_on_lane(&self, request: &HostRequest) -> Result<RequestReceipt, AccessError> {
         match self.request_lane_for(&request.host_id) {
             Some(lane) => lane.submit(request).await,
+            #[cfg(any(test, feature = "test-support"))]
             None => self.access.submit_request(&request.host_id, request).await,
+            #[cfg(not(any(test, feature = "test-support")))]
+            None => Err(Self::lane_unavailable()),
         }
     }
 
     async fn read_authoritative(&self, request: &HostRequest) -> Result<RequestState, AccessError> {
         match self.request_lane_for(&request.host_id) {
             Some(lane) => lane.read(&request.request_id).await,
+            #[cfg(any(test, feature = "test-support"))]
             None => self.access.read_request_authoritative(request).await,
+            #[cfg(not(any(test, feature = "test-support")))]
+            None => Err(Self::lane_unavailable()),
         }
     }
 
@@ -1449,7 +1448,13 @@ impl CommandService {
     ) -> Result<RequestState, AccessError> {
         match self.request_lane_for(host_id) {
             Some(lane) => lane.read(request_id).await,
+            #[cfg(any(test, feature = "test-support"))]
             None => self.access.get_request_with_limit(request_id, limit).await,
+            #[cfg(not(any(test, feature = "test-support")))]
+            None => {
+                let _ = limit;
+                Err(Self::lane_unavailable())
+            }
         }
     }
 

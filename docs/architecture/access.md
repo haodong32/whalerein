@@ -21,7 +21,7 @@ validation. See [the deployment and identity design](access-evolution.md).
 | `internal/httpapi/` | Public/internal routes, protobuf JSON, safe errors. |
 | `internal/auth/` | Credentials, grants, ACL decisions, host signatures, revocation. |
 | `internal/pairing/` | Invitations, HELLO/FINISH, grant creation, host authorization. |
-| `internal/requests/` | Validation, dedupe, forwarding leases/retries, result application. The durable command lane is still HTTP; migrating it to the WebSocket query lane is the remaining #26 work. |
+| `internal/requests/` | Validation, dedupe, forwarding leases/retries, result application for the durable command lane served over the WebSocket request channels. |
 | `internal/broker/` | In-process realtime routing, readiness, presence, disconnect and opaque event routing. |
 | `internal/query/`, `internal/selfstatus/` | Transient query correlation and bounded self-status relay. |
 | `internal/admission/`, `internal/policy/` | Grant admission and the in-process connection policy shared by the WebSocket registry. |
@@ -192,12 +192,9 @@ with status `429` and this stable document:
 {"code":"quota_exhausted","reason":"quota_exhausted","meter":"relay","resetAt":"2030-01-02T03:04:05Z"}
 ```
 
-`GET /v1/hosts/{host_id}/authority`, command submission
-(`POST /v1/hosts/{host_id}/requests`), the authoritative read
-(`GET /v1/requests/{request_id}`) and the heartbeat
-(`POST /v1/requests/{request_id}/heartbeat`) use that refusal. Command
-submission and its durable result journal are still the HTTP lane; moving them
-to the WebSocket query lane is the remaining #26 work. Control-plane calls stay available so a user can
+`GET /v1/hosts/{host_id}/authority` and the WebSocket durable command channels
+(`command`, `read`, `heartbeat`) use that refusal; a blocked publish is refused
+with the forbidden ACK on the request lane. Control-plane calls stay available so a user can
 always sign out or remove a Device: Device removal and revocation, host
 enrollment, credential replacement, pairing and Host listing are exempt. A
 quota check error fails open: the block list is cost protection, never an
@@ -346,13 +343,13 @@ Host that answers without those checks would make the relay an oracle.
 ## Exact request liveness and cancellation
 
 A non-terminal one-shot request owns one client lease on its existing request
-row. Only an explicit `POST /v1/requests/{id}/heartbeat` from the exact
-authenticated device and session renews it. `GET /v1/requests/{id}`, result
+row. Only an explicit `heartbeat` frame on the device request channel, from the
+exact authenticated device and session, renews it. The `read` channel, result
 reads, observation traffic, sibling heartbeats and foreign devices never renew
 it. Renewal uses database time, cannot pass the original `expires_at`, and
-cannot revive a terminal or elapsed lease. A non-renewal is a typed `404`, `410`
-or `409` response, never a silent `204`. A lease that is absent on a historical
-row is unknown, not expired.
+cannot revive a terminal or elapsed lease. A non-renewal returns the typed
+error in the `heartbeat-ack` frame error code, never a silent success. A lease
+that is absent on a historical row is unknown, not expired.
 
 A bounded sweep atomically moves one elapsed live lease to an irreversible
 `expired` state, stops forwarding, and records a retryable pending cancellation

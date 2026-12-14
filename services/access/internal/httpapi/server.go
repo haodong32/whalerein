@@ -22,7 +22,6 @@ import (
 	"github.com/whalerein/whalerein/services/access/internal/clientaddr"
 	"github.com/whalerein/whalerein/services/access/internal/diagnostics"
 	"github.com/whalerein/whalerein/services/access/internal/external"
-	"github.com/whalerein/whalerein/services/access/internal/requests"
 	"github.com/whalerein/whalerein/services/access/internal/selfstatus"
 )
 
@@ -61,14 +60,6 @@ type DirectoryService interface {
 	HostDirectory(ctx context.Context, hostID, invitation string) (*whalereinv1.HostDirectory, error)
 }
 
-// RequestService is the requests package boundary used by HTTP.
-type RequestService interface {
-	SubmitReceipt(ctx context.Context, input requests.SubmitInput) (*whalereinv1.RequestReceipt, error)
-	ReleaseState(ctx context.Context, deviceID, sessionID, requestID string, deliveryLimitBytes int64) (*whalereinv1.RequestState, error)
-	HostForRequest(ctx context.Context, deviceID, requestID string) (string, error)
-	RenewLease(ctx context.Context, deviceID, sessionID, requestID string) error
-}
-
 // SelfStatusService is the bounded bootstrap relay boundary. A nil service
 // keeps the route registered and answers unsupported_capability.
 type SelfStatusService interface {
@@ -82,7 +73,6 @@ type Dependencies struct {
 	SessionAuthorityRevision string
 	Auth                     AuthService
 	Pairing                  PairingService
-	Requests                 RequestService
 	// Directory serves the pre-pair Host display directory. A nil value keeps
 	// the route registered and answers unavailable.
 	Directory       DirectoryService
@@ -132,7 +122,7 @@ type Server struct {
 
 // New constructs the HTTP server.
 func New(deps Dependencies) (*Server, error) {
-	if deps.Auth == nil || deps.Pairing == nil || deps.Requests == nil {
+	if deps.Auth == nil || deps.Pairing == nil {
 		return nil, errors.New("httpapi: auth, pairing and requests are required")
 	}
 	if deps.Readiness == nil {
@@ -181,10 +171,7 @@ func (s *Server) publicRoutes() []routeSpec {
 		{method: http.MethodPost, pattern: "/v1/pairing/claims", handler: s.limitControl(s.handleClaim)},
 		{method: http.MethodGet, pattern: "/v1/hosts", handler: s.handleHosts},
 		{method: http.MethodGet, pattern: "/v1/hosts/{host_id}/directory", handler: s.handleHostDirectory},
-		{method: http.MethodPost, pattern: "/v1/hosts/{host_id}/requests", handler: s.handleSubmit},
 		{method: http.MethodPost, pattern: "/v1/hosts/{host_id}/self-status", handler: s.handleSelfStatus},
-		{method: http.MethodGet, pattern: "/v1/requests/{request_id}", handler: s.handleGetRequest},
-		{method: http.MethodPost, pattern: "/v1/requests/{request_id}/heartbeat", handler: s.handleHeartbeat},
 		{method: http.MethodDelete, pattern: "/v1/devices/{device_id}", handler: s.handleDeleteDevice},
 		{method: http.MethodPost, pattern: "/v1/hosts/{host_id}/devices/{device_id}/revocation", handler: s.limitControl(s.handleHostRevocation)},
 		{method: http.MethodPost, pattern: "/v1/relay/objects", handler: s.handleRelayReserve},

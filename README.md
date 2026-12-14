@@ -32,8 +32,8 @@ WhaleRein Hub (host/hub) ── DSH (@whalerein/dsh-app-server) / Codex App Serv
 - `proto/v1/whalerein.proto` is the only wire contract: proto3 JSON over HTTPS,
   binary protobuf over WebSocket.
 - After pairing, hybrid SIGMA-I handshakes and session queries use the WebSocket query lane;
-  durable commands use `POST /v1/hosts/{host_id}/requests` with result reads by
-  `request_id`.
+  durable commands use the device request channels (`command`, `heartbeat`,
+  `read`) with correlated `receipt`/`state`/`heartbeat-ack` replies.
 - Hybrid post-quantum encryption (ephemeral X25519 + ML-KEM-768, Ed25519 + ML-DSA-65
   authentication) protects all traffic after pairing. Access and the broker see
   routing and transport metadata only.

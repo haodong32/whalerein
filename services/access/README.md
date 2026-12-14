@@ -326,9 +326,6 @@ GET    /metrics     Legacy Prometheus exposition (admin bearer; dedicated listen
 POST   /v1/pairing/invitations
 POST   /v1/pairing/claims
 GET    /v1/hosts
-POST   /v1/hosts/{host_id}/requests
-GET    /v1/requests/{request_id}
-POST   /v1/requests/{request_id}/heartbeat
 DELETE /v1/devices/{device_id}
 POST   /v1/hosts/{host_id}/devices/{device_id}/revocation
 POST   /v1/enrollments/hosts
@@ -484,9 +481,13 @@ operator-authorized re-enrollment, not automatic restoration of revoked access.
 
 ## Request forwarding
 
-`POST /v1/hosts/{host_id}/requests`:
+Durable commands travel over the device WebSocket request channels: a Device
+publishes a `COMMAND` `HostRequest` to `host/{host}/device/{device}/command`,
+reads state on `.../read`, renews its lease on `.../heartbeat`, and receives
+`receipt`/`state`/`heartbeat-ack` frames on the server-origin lanes. The
+handler:
 
-1. authenticates the device bearer token and live grant (HTTP layer);
+1. authenticates the connection principal and live grant;
 2. validates `expires_at`, protocol version, kind and command fields;
 3. deduplicates `(host_id, device_id, command_id)`: same digest returns the
    existing row, a different digest returns `payload_digest_mismatch` without

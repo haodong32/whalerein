@@ -548,6 +548,7 @@ impl QueryPublisher {
 
 /// One reply on the durable request lane.
 #[derive(Debug)]
+#[allow(clippy::large_enum_variant)]
 enum RequestLaneReply {
     Receipt(RequestReceipt),
     State(RequestState),

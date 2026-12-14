@@ -122,7 +122,7 @@ func TestCloudDevicePairingActivationRecoveryAndRevocation(t *testing.T) {
 		t.Fatal(err)
 	}
 	api, err := httpapi.New(httpapi.Dependencies{
-		Auth: &acceptAdmin{}, Pairing: claims, Requests: stubRequests{}, External: service,
+		Auth: &acceptAdmin{}, Pairing: claims, External: service,
 		Readiness: diagnostics.NewReadiness(),
 	})
 	if err != nil {

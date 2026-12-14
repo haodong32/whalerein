@@ -16,6 +16,7 @@ pub use ws::{
 #[cfg(test)]
 pub use ws::BACKOFF_CAP;
 #[cfg(any(test, feature = "test-support"))]
+#[allow(unused_imports)]
 pub use ws::{
     device_command_channel, device_event_channel, device_heartbeat_ack_channel,
     device_heartbeat_channel, device_live_channel, device_notice_channel, device_read_channel,

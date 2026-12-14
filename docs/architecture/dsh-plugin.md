@@ -166,7 +166,7 @@ claim field.
 One-shot CLI commands submit and read results through the Access HTTP API; they
 do not depend on a renewable WebSocket lease. Liveness is exact and durable on the
 request row: only the authenticated device's own
-`POST /v1/requests/{id}/heartbeat` renews that request's 10-second lease, bounded
+A `heartbeat` frame on the device WebSocket request channel renews that request's 10-second lease, bounded
 by its original deadline, using database time. A status `GET`, another request,
 another device and observation or query traffic cannot renew it. A bounded
 sweep atomically expires an elapsed lease exactly once, stops forwarding and

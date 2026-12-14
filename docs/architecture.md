@@ -86,9 +86,8 @@ Preview: Host --WS host live--> Access --WS device live--> Core
 ```
 
 After pairing, hybrid SIGMA-I handshakes and session queries use the WebSocket query lane;
-durable commands still use `POST /v1/hosts/{host_id}/requests` with the exact
-`POST /v1/requests/{request_id}/heartbeat` and an authoritative result read by
-`request_id`. Session operations have no separate HTTP routes, and the retired
+durable commands use the device request channels (`command`, `heartbeat`,
+`read`) and their server-origin replies. Session operations have no separate HTTP routes, and the retired
 post-pairing HTTPS handshake/query path is not a fallback. The Host opens
 outbound connections only and exposes no inbound listener.
 

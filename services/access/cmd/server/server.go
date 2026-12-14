@@ -540,7 +540,6 @@ func runServerWithStore(ctx context.Context, cfg config.Config, logger *slog.Log
 		RequireDeviceSession:     cfg.Mode == "external" && cfg.External.RequireDeviceSession,
 		Auth:                     authService,
 		Pairing:                  pairingService,
-		Requests:                 requestService,
 		Directory:                pairingService,
 		SelfStatus:               selfStatusService,
 		SelfStatusMaxBytes:       selfstatus.MaxRequestBytes,

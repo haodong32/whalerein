@@ -3,7 +3,6 @@ package httpapi
 import (
 	"bytes"
 	"encoding/json"
-	"errors"
 	"fmt"
 	"log/slog"
 	"net/http"
@@ -102,13 +101,6 @@ func TestCrossVersionDecodeIgnoresAdditiveFieldsAndRejectsUnknownEnums(t *testin
 		`{"token":"tok","claimId":"c1","phase":99,"noiseMessage":"bXNn","deviceId":"d1","protocolVersion":1}`), nil)
 	assertError(t, recorder, http.StatusBadRequest, whalereinv1.ErrorCode_protocol_version_incompatible)
 
-	// Unknown RequestKind maps to protocol_version_incompatible (exit 9), not
-	// invalid_argument.
-	recorder = doRequest(t, handler, http.MethodPost, "/v1/hosts/h1/requests", []byte(
-		`{"requestId":"r1","kind":"REQUEST_KIND_FROM_THE_FUTURE","commandId":"c1","payloadDigest":"ZGlnZXN0","expiresAtUnixMs":4102444800000,"protocolVersion":1,"body":"Ym9keQ=="}`),
-		map[string]string{"Authorization": "Bearer device-token"})
-	assertError(t, recorder, http.StatusBadRequest, whalereinv1.ErrorCode_protocol_version_incompatible)
-
 	// A known enum plus an additive field still decodes.
 	f.pairing.claimErr = nil
 	recorder = doRequest(t, handler, http.MethodPost, "/v1/pairing/claims", []byte(
@@ -194,51 +186,6 @@ func decodeHostList(t *testing.T, recorder *httptest.ResponseRecorder) *whalerei
 }
 
 // --- ACC-11: 500 logging through the masker -------------------------------
-
-func TestHandlerErrorsAreMaskedBeforeLogging(t *testing.T) {
-	f := newAPIFixture(t)
-	var logs bytes.Buffer
-	f.server.deps.Logger = slog.New(slog.NewJSONHandler(&logs, nil))
-	detail := "query failed for request r1 (request_id='r1', host_id='h1')\nsecond line " + strings.Repeat("x", 600)
-	f.requests.getErr = errors.New(detail)
-
-	recorder := doRequest(t, f.server.PublicHandler(), http.MethodGet, "/v1/requests/r1", nil,
-		map[string]string{"Authorization": "Bearer device-token"})
-	assertError(t, recorder, http.StatusInternalServerError, whalereinv1.ErrorCode_internal)
-
-	logged := logs.String()
-	masked := f.server.deps.Masker.Request("r1")
-	if !strings.Contains(logged, masked) {
-		t.Fatalf("masked request id %q missing from log: %s", masked, logged)
-	}
-	for _, raw := range []string{"for request r1", "request_id='r1'", "host_id='h1'"} {
-		if strings.Contains(logged, raw) {
-			t.Fatalf("log leaked raw identifier %q: %s", raw, logged)
-		}
-	}
-	if strings.Contains(logged, strings.Repeat("x", 600)) {
-		t.Fatal("log message was not bounded")
-	}
-	var handlerRecord map[string]any
-	for _, line := range strings.Split(strings.TrimSpace(logs.String()), "\n") {
-		var record map[string]any
-		if err := json.Unmarshal([]byte(line), &record); err != nil {
-			t.Fatalf("log line is not one JSON record: %v: %s", err, line)
-		}
-		if record["msg"] == "http handler error" {
-			handlerRecord = record
-		}
-	}
-	if handlerRecord == nil {
-		t.Fatalf("handler error record missing: %s", logs.String())
-	}
-	message, _ := handlerRecord["error"].(string)
-	if strings.ContainsAny(message, "\n\r") {
-		t.Fatalf("log message kept control characters: %q", message)
-	}
-}
-
-// --- ACC-12: method matrix ------------------------------------------------
 
 func TestMethodMatrixAdvertisesAllowAndServesHeadAndOptions(t *testing.T) {
 	f := newAPIFixture(t)
@@ -332,14 +279,12 @@ func TestRouteTableSnapshot(t *testing.T) {
 		"GET /v1/hosts/{host_id}/enrollment",
 		"GET /v1/operations/{operation_id}",
 		"GET /v1/relay/objects/{object_id}",
-		"GET /v1/requests/{request_id}",
 		"POST /v1/enrollments/devices/pairing",
 
 		"POST /v1/enrollments/hosts",
 		"POST /v1/enrollments/hosts/{host_id}/credential",
 		"POST /v1/hosts/{host_id}/authority",
 		"POST /v1/hosts/{host_id}/devices/{device_id}/revocation",
-		"POST /v1/hosts/{host_id}/requests",
 		"POST /v1/hosts/{host_id}/self-status",
 		"POST /v1/pairing/claims",
 		"POST /v1/pairing/invitations",
@@ -347,7 +292,6 @@ func TestRouteTableSnapshot(t *testing.T) {
 		"POST /v1/relay/objects",
 		"POST /v1/relay/objects/{object_id}/finish",
 		"POST /v1/relay/objects/{object_id}/verify",
-		"POST /v1/requests/{request_id}/heartbeat",
 		"POST /v1/sessions/{session_id}/proof",
 		"PUT /v1/relay/objects/{object_id}",
 	}
@@ -474,13 +418,9 @@ func TestBoundedResourceIdentifiersRejectUnsafePathAndBodyValues(t *testing.T) {
 		body   []byte
 		header map[string]string
 	}{
-		{"overlong request id", http.MethodGet, "/v1/requests/" + overlong, nil, device},
-		{"unsafe request id", http.MethodGet, "/v1/requests/bad$id", nil, device},
-		{"overlong heartbeat id", http.MethodPost, "/v1/requests/" + overlong + "/heartbeat", nil, device},
 		{"overlong device id from device", http.MethodDelete, "/v1/devices/" + overlong, nil, device},
 		{"overlong device id from admin", http.MethodDelete, "/v1/devices/" + overlong, nil, admin},
 		{"unsafe device id", http.MethodDelete, "/v1/devices/bad%20id", nil, admin},
-		{"overlong submit host id", http.MethodPost, "/v1/hosts/" + overlong + "/requests", submitBody(), device},
 		{"overlong revocation host id", http.MethodPost, "/v1/hosts/" + overlong + "/devices/d1/revocation", []byte(`{"signedAtUnixMs":"1","signature":"` + testEdSignature + `","pqSignature":"` + testPqSignature + `"}`), nil},
 	}
 	for _, tc := range cases {
@@ -490,21 +430,9 @@ func TestBoundedResourceIdentifiersRejectUnsafePathAndBodyValues(t *testing.T) {
 		})
 	}
 
-	// Client-generated identities in the body are bounded too, so a bad value
-	// cannot become a durable key that later fails as a path id.
-	bodyCases := []string{
-		`{"requestId":"` + overlong + `","kind":"REQUEST_KIND_COMMAND","commandId":"c1","payloadDigest":"ZGlnZXN0","expiresAtUnixMs":4102444800000,"protocolVersion":1}`,
-		`{"requestId":"r1","kind":"REQUEST_KIND_COMMAND","commandId":"bad$id","payloadDigest":"ZGlnZXN0","expiresAtUnixMs":4102444800000,"protocolVersion":1}`,
-	}
-	for _, body := range bodyCases {
-		recorder := doRequest(t, handler, http.MethodPost, "/v1/hosts/h1/requests", []byte(body), device)
-		assertError(t, recorder, http.StatusBadRequest, whalereinv1.ErrorCode_invalid_argument)
-	}
-
 	// No invalid value reached the request service or pairing service.
-	if f.requests.gotRequest != "" || len(f.requests.submitted) != 0 || len(f.auth.hostGrants) != 0 || len(f.auth.revoked) != 0 {
-		t.Fatalf("invalid identifier reached a service: got=%q submitted=%d grants=%v revoked=%v",
-			f.requests.gotRequest, len(f.requests.submitted), f.auth.hostGrants, f.auth.revoked)
+	if len(f.auth.hostGrants) != 0 || len(f.auth.revoked) != 0 {
+		t.Fatalf("invalid identifier reached the auth service: grants=%v revoked=%v", f.auth.hostGrants, f.auth.revoked)
 	}
 
 	recorder := doRequest(t, handler, http.MethodPost, "/v1/pairing/invitations",
@@ -513,15 +441,7 @@ func TestBoundedResourceIdentifiersRejectUnsafePathAndBodyValues(t *testing.T) {
 	if f.pairing.invited != "" {
 		t.Fatalf("invalid host reached pairing: %q", f.pairing.invited)
 	}
-
-	// A well-formed identifier still works.
-	recorder = doRequest(t, handler, http.MethodGet, "/v1/requests/r1", nil, device)
-	if recorder.Code != http.StatusOK {
-		t.Fatalf("valid request id status = %d", recorder.Code)
-	}
 }
-
-// --- ACC-20: internal route surface --------------------------------------
 
 func TestServerRedactionsIgnoreUnknownParameters(t *testing.T) {
 	f := newAPIFixture(t)
@@ -608,4 +528,18 @@ func TestHostSignedRevocationAcceptsFencedRetriesAndRejectsUnauthenticatedProof(
 	f.auth.hostErr = auth.ErrUnauthorized
 	recorder := doRequest(t, handler, http.MethodPost, "/v1/hosts/h1/devices/d1/revocation", body("1700000000003"), nil)
 	assertError(t, recorder, http.StatusUnauthorized, whalereinv1.ErrorCode_unauthorized)
+}
+
+func TestRetiredHTTPRequestLaneIsGone(t *testing.T) {
+	f := newAPIFixture(t)
+	handler := f.server.PublicHandler()
+	device := map[string]string{"Authorization": "Bearer device-token"}
+	for _, testCase := range []struct{ method, path string }{
+		{http.MethodPost, "/v1/hosts/h1/requests"},
+		{http.MethodGet, "/v1/requests/r1"},
+		{http.MethodPost, "/v1/requests/r1/heartbeat"},
+	} {
+		recorder := doRequest(t, handler, testCase.method, testCase.path, nil, device)
+		assertError(t, recorder, http.StatusNotFound, whalereinv1.ErrorCode_not_found)
+	}
 }

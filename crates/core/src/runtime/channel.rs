@@ -551,11 +551,11 @@ async fn send_handshake(
         proof_expected: false,
     };
     let Some(connection) = connection else {
-        #[cfg(test)]
+        #[cfg(any(test, feature = "test-support"))]
         {
             return send_handshake_http(access, request).await;
         }
-        #[cfg(not(test))]
+        #[cfg(not(any(test, feature = "test-support")))]
         {
             return Err(CoreError::Internal(
                 "Noise establishment requires the shared host connection".into(),
@@ -595,7 +595,7 @@ async fn send_handshake(
 /// Test-only handshake over the HTTP request/poll fixture. Production
 /// post-pairing Noise establishment always uses `send_handshake` on the shared
 /// WebSocket query lane.
-#[cfg(test)]
+#[cfg(any(test, feature = "test-support"))]
 async fn send_handshake_http(access: &AccessClient, request: HostRequest) -> CoreResult<Vec<u8>> {
     let receipt = access.submit_request(&request.host_id, &request).await?;
     match OnlineStatus::from_proto(receipt.status) {
