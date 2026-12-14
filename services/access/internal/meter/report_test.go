@@ -3,6 +3,7 @@ package meter
 import (
 	"context"
 	"errors"
+	"fmt"
 	"testing"
 	"time"
 
@@ -111,5 +112,21 @@ func TestReportSubtractsOnlyTheSnapshottedBytes(t *testing.T) {
 	current := m.windows[key]
 	if current == nil || current.in != 5 || current.out != 5 {
 		t.Fatalf("window after report = %+v", current)
+	}
+}
+
+func TestReportDiscardsWindowsWhenCentralBooksNothing(t *testing.T) {
+	reporter := &fakeReporter{enqueueErr: fmt.Errorf("%w: booked 0 of 2 samples", ErrUsageTerminal)}
+	m, metrics := testMeter(t, Config{}, &fakeResolver{}, reporter)
+	base := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+	m.mu.Lock()
+	m.addLocked("workspace", RelayMeter, 10, 20, base)
+	m.mu.Unlock()
+	m.report(context.Background(), base)
+	if len(m.windows) != 0 {
+		t.Fatalf("windows after terminally rejected report = %+v", m.windows)
+	}
+	if value := testutil.ToFloat64(metrics.MeterBatches.WithLabelValues("dropped")); value != 1 {
+		t.Fatalf("dropped batches = %v", value)
 	}
 }

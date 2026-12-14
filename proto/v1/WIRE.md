@@ -1914,11 +1914,19 @@ request and response are `NodeSyncRequest` and `NodeSyncResponse` (proto3 JSON)
 with the per-node bearer credential.
 
 Usage is reported separately as `POST /api/v1/nodes/usage` with the same
-per-node bearer credential. The JSON body carries `nodeId`, a monotonic `seq`
-and per-workspace `samples` (`workspaceId`, `meter`, `bytesIn`, `bytesOut`,
-`windowStartUnixMs`, `windowEndUnixMs`). Central books a report once per
-`(nodeId, seq)` and a 2xx response is the only signal that lets the node clear
-its pending deltas; a lost response retries the same sequence.
+per-node bearer credential. The JSON body carries `nodeId`, a durable random
+`incarnation`, a monotonic `seq`, and per-workspace `samples` (`workspaceId`,
+`meter`, `bytesIn`, `bytesOut`, `windowStartUnixMs`, `windowEndUnixMs`). The
+batch identity is `usage-<incarnation>-<seq>`, so a node database rebuild (which
+draws a new incarnation) never collides with the retained dedupe window.
+Central books a report once per batch and answers `200` with
+`{accepted, dropped}`; a report whose samples were all expired or invalid is
+answered `200` with `accepted: 0` and is logged as an alert, so the node can
+discard those unbookable windows instead of retrying them forever. A sequence at
+or below the durable high-water for the incarnation is answered `409
+usage_seq_rollback`; the node rotates its incarnation (resetting the sequence)
+and retries. Only a 2xx lets the node clear its pending deltas, and a lost
+response retries the same batch id, which Central deduplicates.
 
 - **Modes.** A `poll` request parks for `wait_ms` (Cloud caps it with
   `hints.hold_ms`, default 20 s) and is the sole downlink: `commands`,

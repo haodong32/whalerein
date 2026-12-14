@@ -22,6 +22,8 @@ const DefaultReportInterval = 30 * time.Second
 type SequenceStore interface {
 	UsageReportSequence(ctx context.Context) (uint64, error)
 	AdvanceUsageReportSequence(ctx context.Context, sequence uint64) error
+	UsageReportIncarnation(ctx context.Context) (string, error)
+	RotateUsageReportIncarnation(ctx context.Context) (string, error)
 }
 
 // HTTPReporter posts one aggregated per-workspace usage report to Central.
@@ -42,7 +44,10 @@ type HTTPReporter struct {
 	mu       sync.Mutex
 	next     uint64
 	load     bool
-	inflight bool
+	// incarnation scopes the batch ids of this node database. A rebuild draws
+	// a new one, and a Central 409 rollback rotates it explicitly.
+	incarnation string
+	inflight    bool
 }
 
 // HTTPReporterConfig wires one reporter.
@@ -90,9 +95,10 @@ func NewHTTPReporter(cfg HTTPReporterConfig) (*HTTPReporter, error) {
 func (r *HTTPReporter) ReportInterval() time.Duration { return r.interval }
 
 type usageReportPayload struct {
-	NodeID  string                   `json:"nodeId"`
-	Seq     uint64                   `json:"seq"`
-	Samples []usageReportPayloadItem `json:"samples"`
+	NodeID      string                   `json:"nodeId"`
+	Incarnation string                   `json:"incarnation"`
+	Seq         uint64                   `json:"seq"`
+	Samples     []usageReportPayloadItem `json:"samples"`
 }
 
 type usageReportPayloadItem struct {
@@ -122,7 +128,11 @@ func (r *HTTPReporter) EnqueueEvent(ctx context.Context, kind string, payload *w
 	if err != nil {
 		return "", err
 	}
-	report := usageReportPayload{NodeID: r.nodeID, Seq: sequence}
+	incarnation, err := r.claimIncarnation(ctx)
+	if err != nil {
+		return "", err
+	}
+	report := usageReportPayload{NodeID: r.nodeID, Incarnation: incarnation, Seq: sequence}
 	for _, sample := range batch.GetSamples() {
 		report.Samples = append(report.Samples, usageReportPayloadItem{
 			WorkspaceID:       sample.GetWorkspaceId(),
@@ -148,11 +158,34 @@ func (r *HTTPReporter) EnqueueEvent(ctx context.Context, kind string, payload *w
 		return "", err
 	}
 	defer func() { _ = response.Body.Close() }()
+	if response.StatusCode == http.StatusConflict {
+		_, _ = io.Copy(io.Discard, io.LimitReader(response.Body, 4<<10))
+		// Central saw a sequence rollback. Rotate the incarnation (which resets
+		// the durable sequence) so the next tick books the retained windows
+		// under a fresh batch identity instead of colliding forever.
+		if _, err := r.sequence.RotateUsageReportIncarnation(ctx); err != nil {
+			return "", err
+		}
+		r.mu.Lock()
+		r.load = false
+		r.next = 0
+		r.incarnation = ""
+		r.mu.Unlock()
+		return "", fmt.Errorf("meter: usage report sequence rolled back; incarnation rotated")
+	}
 	if response.StatusCode < 200 || response.StatusCode > 299 {
 		_, _ = io.Copy(io.Discard, io.LimitReader(response.Body, 4<<10))
 		return "", fmt.Errorf("meter: usage report rejected with status %d", response.StatusCode)
 	}
-	_, _ = io.Copy(io.Discard, io.LimitReader(response.Body, 4<<10))
+	var accepted usageReportResponse
+	allDropped := false
+	if err := json.NewDecoder(io.LimitReader(response.Body, 4<<10)).Decode(&accepted); err == nil &&
+		accepted.Accepted == 0 && accepted.Dropped > 0 {
+		// The batch was consumed but booked nothing. Advance the sequence so the
+		// unbookable windows are not retried forever, and surface the event as a
+		// terminal rejection for the meter to log and discard.
+		allDropped = true
+	}
 	// Only a booked report advances the durable sequence. A lost response
 	// repeats the same sequence, which Central deduplicates.
 	if err := r.sequence.AdvanceUsageReportSequence(ctx, sequence); err != nil {
@@ -163,7 +196,30 @@ func (r *HTTPReporter) EnqueueEvent(ctx context.Context, kind string, payload *w
 		r.next = sequence
 	}
 	r.mu.Unlock()
-	return fmt.Sprintf("usage-%d", sequence), nil
+	if allDropped {
+		return "", fmt.Errorf("%w: booked 0 of %d samples", ErrUsageTerminal, accepted.Dropped)
+	}
+	return fmt.Sprintf("usage-%s-%d", incarnation, sequence), nil
+}
+
+type usageReportResponse struct {
+	Accepted int `json:"accepted"`
+	Dropped  int `json:"dropped"`
+}
+
+// claimIncarnation returns the durable incarnation, loading it once.
+func (r *HTTPReporter) claimIncarnation(ctx context.Context) (string, error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.incarnation != "" {
+		return r.incarnation, nil
+	}
+	incarnation, err := r.sequence.UsageReportIncarnation(ctx)
+	if err != nil {
+		return "", err
+	}
+	r.incarnation = incarnation
+	return incarnation, nil
 }
 
 // claimSequence returns the next unused sequence and holds it in memory until

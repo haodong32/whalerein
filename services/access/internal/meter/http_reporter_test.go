@@ -3,6 +3,7 @@ package meter
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"sync"
@@ -12,8 +13,10 @@ import (
 )
 
 type fakeSequenceStore struct {
-	mu   sync.Mutex
-	last uint64
+	mu          sync.Mutex
+	last        uint64
+	incarnation string
+	rotations   int
 }
 
 func (f *fakeSequenceStore) UsageReportSequence(context.Context) (uint64, error) {
@@ -29,6 +32,24 @@ func (f *fakeSequenceStore) AdvanceUsageReportSequence(_ context.Context, sequen
 		f.last = sequence
 	}
 	return nil
+}
+
+func (f *fakeSequenceStore) UsageReportIncarnation(context.Context) (string, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.incarnation == "" {
+		f.incarnation = "inc00001"
+	}
+	return f.incarnation, nil
+}
+
+func (f *fakeSequenceStore) RotateUsageReportIncarnation(context.Context) (string, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.rotations++
+	f.incarnation = "inc0000" + string(rune('1'+f.rotations))
+	f.last = 0
+	return f.incarnation, nil
 }
 
 func usageBatchPayload() *whalereinv1.NodeSyncPayload {
@@ -62,7 +83,7 @@ func TestHTTPReporterPostsTheNodeSequenceAndAdvancesAfterAcceptance(t *testing.T
 	if _, err := reporter.EnqueueEvent(context.Background(), UsageEventKind, usageBatchPayload(), "batch-1"); err != nil {
 		t.Fatal(err)
 	}
-	if body.NodeID != "node-a" || body.Seq != 5 {
+	if body.NodeID != "node-a" || body.Seq != 5 || body.Incarnation != "inc00001" {
 		t.Fatalf("report = %+v", body)
 	}
 	if len(body.Samples) != 1 || body.Samples[0].WorkspaceID != "ws-1" || body.Samples[0].BytesIn != 10 {
@@ -122,5 +143,57 @@ func TestHTTPReporterRejectsAnEmptyBatchOrForeignKind(t *testing.T) {
 	}
 	if reporter.ReportInterval() != DefaultReportInterval {
 		t.Fatalf("interval = %s", reporter.ReportInterval())
+	}
+}
+
+func TestHTTPReporterRotatesTheIncarnationOnSequenceRollback(t *testing.T) {
+	attempts := 0
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		attempts++
+		if attempts == 1 {
+			w.WriteHeader(http.StatusConflict)
+			return
+		}
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte(`{"accepted":1,"dropped":0}`))
+	}))
+	defer server.Close()
+	sequence := &fakeSequenceStore{last: 9}
+	reporter, err := NewHTTPReporter(HTTPReporterConfig{
+		BaseURL: server.URL, NodeID: "node-a", Token: "token", Sequence: sequence,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := reporter.EnqueueEvent(context.Background(), UsageEventKind, usageBatchPayload(), "batch-1"); err == nil {
+		t.Fatal("rollback must surface an error")
+	}
+	if sequence.rotations != 1 || sequence.last != 0 {
+		t.Fatalf("rotations = %d last = %d", sequence.rotations, sequence.last)
+	}
+	if _, err := reporter.EnqueueEvent(context.Background(), UsageEventKind, usageBatchPayload(), "batch-1"); err != nil {
+		t.Fatalf("retry after rotation: %v", err)
+	}
+}
+
+func TestHTTPReporterReportsAnAllDroppedBatchAsTerminal(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte(`{"accepted":0,"dropped":2}`))
+	}))
+	defer server.Close()
+	sequence := &fakeSequenceStore{last: 1}
+	reporter, err := NewHTTPReporter(HTTPReporterConfig{
+		BaseURL: server.URL, NodeID: "node-a", Token: "token", Sequence: sequence,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = reporter.EnqueueEvent(context.Background(), UsageEventKind, usageBatchPayload(), "batch-1")
+	if !errors.Is(err, ErrUsageTerminal) {
+		t.Fatalf("err = %v", err)
+	}
+	if sequence.last != 2 {
+		t.Fatalf("sequence = %d", sequence.last)
 	}
 }

@@ -162,7 +162,9 @@ Quota is enforced from two sources, and both are live today. Access keeps its
 own per-workspace UTC-minute meter windows and durable block list, so a local
 threshold or an operator block takes effect immediately; independently, Access
 periodically reports per-workspace byte deltas to Central
-(`POST /api/v1/nodes/usage`), and Central books them against the monthly quota
+(`POST /api/v1/nodes/usage`), scoped by a durable random node incarnation so a
+node database rebuild cannot collide with Central's retained dedupe window, and
+Central books them against the monthly quota
 and sends `workspace_block` commands when the booked total crosses a threshold.
 The report path reconciles cost and can block later; it does not replace the
 local immediate enforcement described below.

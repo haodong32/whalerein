@@ -68,6 +68,11 @@ type ObjectDownloadChargePruner interface {
 	PruneObjectDownloadCharges(ctx context.Context, now time.Time) (int64, error)
 }
 
+// ErrUsageTerminal marks a batch Central consumed but booked no samples for.
+// Keeping its windows would retry an unbookable batch forever, so the meter
+// logs it as an alert and clears them.
+var ErrUsageTerminal = errors.New("meter: usage batch terminally rejected")
+
 // Reporter is the node sync surface the meter reports through.
 type Reporter interface {
 	EnqueueEvent(ctx context.Context, kind string, payload *whalereinv1.NodeSyncPayload, key string) (string, error)
@@ -579,12 +584,25 @@ func (m *Meter) reportBatch(ctx context.Context, now time.Time, samples []snapsh
 		Body: &whalereinv1.NodeSyncPayload_UsageBatch{UsageBatch: batch},
 	}
 	if _, err := m.reporter.EnqueueEvent(ctx, UsageEventKind, payload, batchID); err != nil {
+		if errors.Is(err, ErrUsageTerminal) {
+			m.countBatch("dropped")
+			m.logger.Error("usage batch booked no samples; windows discarded", "error", err.Error())
+			m.consumeWindows(samples)
+			return true
+		}
 		m.countBatch("failed")
 		m.logger.Warn("usage batch enqueue failed; windows kept for retry", "error", err.Error())
 		return false
 	}
 	m.countBatch("enqueued")
+	m.consumeWindows(samples)
+	return true
+}
+
+// consumeWindows subtracts an accepted batch from the pending windows.
+func (m *Meter) consumeWindows(samples []snapshotSample) {
 	m.mu.Lock()
+	defer m.mu.Unlock()
 	for _, sample := range samples {
 		current := m.windows[sample.key]
 		if current == nil {
@@ -604,8 +622,6 @@ func (m *Meter) reportBatch(ctx context.Context, now time.Time, samples []snapsh
 			delete(m.windows, sample.key)
 		}
 	}
-	m.mu.Unlock()
-	return true
 }
 
 func (m *Meter) countIngest(result string) {

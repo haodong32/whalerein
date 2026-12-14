@@ -540,3 +540,33 @@ func TestSQLitePairingEvidenceClaimLeasesDueRows(t *testing.T) {
 		t.Fatalf("expired evidence must not be claimed: %+v", after)
 	}
 }
+
+func TestSQLiteUsageIncarnationScopesTheReportSequence(t *testing.T) {
+	ctx := context.Background()
+	data, err := store.Open(ctx, filepath.Join(t.TempDir(), "access.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer data.Close()
+	if err := data.Migrate(ctx); err != nil {
+		t.Fatal(err)
+	}
+	first, err := data.UsageReportIncarnation(ctx)
+	if err != nil || len(first) < 8 {
+		t.Fatalf("incarnation = %q, %v", first, err)
+	}
+	again, err := data.UsageReportIncarnation(ctx)
+	if err != nil || again != first {
+		t.Fatalf("incarnation must persist: %q vs %q (%v)", again, first, err)
+	}
+	if err := data.AdvanceUsageReportSequence(ctx, 7); err != nil {
+		t.Fatal(err)
+	}
+	rotated, err := data.RotateUsageReportIncarnation(ctx)
+	if err != nil || rotated == first {
+		t.Fatalf("rotation = %q (%v)", rotated, err)
+	}
+	if sequence, err := data.UsageReportSequence(ctx); err != nil || sequence != 0 {
+		t.Fatalf("sequence after rotation = %d, %v", sequence, err)
+	}
+}
