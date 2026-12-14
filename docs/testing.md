@@ -192,8 +192,13 @@ WHALEREIN_ACCEPTANCE_START_ACCESS='docker start whalerein-access' \
   in-process readiness regression. The `chain` group still fails in setup while
   the CLI pairing call waits out its 90s timeout, so the end-to-end
   CLI/Access/Host journeys are not yet a usable gate; the Host fixture's missing
-  `WHALEREIN_HUB_WS_URL` was fixed on the way, and the remaining timeout needs a
-  dedicated investigation with container-side Access/Host logs.
+  `WHALEREIN_HUB_WS_URL` was fixed on the way. The investigation also found and
+  fixed a real Core wire bug: best effort was encoded as frame flag `2` while
+  Access accepts only zero or the reliable bit, so every Core/CLI connection was
+  rejected with 1002 and reconnected forever. The remaining chain failure is
+  later: after Access logs `pairing finished`, the CLI exits with the `timeout`
+  error code, so the pairing finalisation step (Host confirmation or a lane
+  notification) still needs a dedicated follow-up.
 - E2E, acceptance and benchmark suites are not run on developer machines without
   Docker; they are compile/hygiene checked locally and must run in the container
   CI tier.
