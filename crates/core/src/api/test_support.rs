@@ -84,6 +84,12 @@ impl MockServer {
         }
     }
 
+    /// Stop accepting connections so callers observe a transport failure.
+    #[cfg(test)]
+    pub fn stop(&self) {
+        self.task.abort();
+    }
+
     #[cfg(test)]
     pub async fn start_tls(handler: Handler) -> (Self, Vec<u8>) {
         use rustls::pki_types::PrivatePkcs8KeyDer;

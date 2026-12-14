@@ -1177,3 +1177,25 @@ async fn advisory_directory_failures_keep_pairing_with_empty_preview() {
         assert_eq!(outcome.host_id, "host-1");
     }
 }
+
+#[tokio::test]
+async fn an_unreachable_access_serves_the_cached_directory_offline() {
+    let access = FakeAccess::start().await;
+    let dir = tempfile::tempdir().unwrap();
+    let (core, _) = core(dir.path());
+    core.pair(&access.pairing_uri(), |_| PairingDecision::approve())
+        .await
+        .unwrap();
+    // A directory read stores the cache; the inspection path must not.
+    let online = core.hosts().await.unwrap();
+    assert_eq!(online.len(), 1);
+    assert!(online[0].online);
+
+    // Access closes: the read-only directory degrades to the cache instead of
+    // failing the user-facing command, and the row is explicitly offline.
+    access.server.stop();
+    let cached = core.inspect_regional_hosts().await.unwrap();
+    assert_eq!(cached.len(), 1);
+    assert_eq!(cached[0].host_id, online[0].host_id);
+    assert!(!cached[0].online);
+}

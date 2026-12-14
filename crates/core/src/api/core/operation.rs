@@ -751,9 +751,46 @@ impl Core {
     }
 
     /// Read the regional Host directory without modifying cached or local authorization state.
+    ///
+    /// A closed Access degrades to the last cached directory with `online=false`
+    /// instead of failing the user-facing listing; authorization and revocation
+    /// failures still propagate.
     pub async fn inspect_regional_hosts(&self) -> CoreResult<Vec<HostInfo>> {
         let access = self.access_client().await?;
-        let (hosts, complete) = access.inspect_hosts().await?;
+        let (hosts, complete) = match access.inspect_hosts().await {
+            Ok(listed) => listed,
+            Err(error) => {
+                let error = CoreError::from(error);
+                if error.is_retryable_transport() || matches!(error, CoreError::Unavailable(_)) {
+                    let mut cached = self.sync_service()?.load_hosts()?;
+                    if cached.is_empty() {
+                        // Pairing may predate the first cached directory. The
+                        // profile still knows its authorized hosts, so present
+                        // them as offline instead of an empty list.
+                        if let Ok(config) = self.require_config() {
+                            cached = config
+                                .host_fingerprints
+                                .iter()
+                                .map(|(host_id, fingerprint)| HostInfo {
+                                    host_id: host_id.clone(),
+                                    fingerprint: fingerprint.clone(),
+                                    online: false,
+                                    ..HostInfo::default()
+                                })
+                                .collect();
+                        }
+                    }
+                    return Ok(cached
+                        .into_iter()
+                        .map(|mut host| {
+                            host.online = false;
+                            host
+                        })
+                        .collect());
+                }
+                return Err(error);
+            }
+        };
         if !complete {
             return Err(CoreError::Unavailable(
                 "regional Host listing is incomplete. Select a Host with --host.".into(),

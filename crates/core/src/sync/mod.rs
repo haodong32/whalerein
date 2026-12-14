@@ -32,6 +32,10 @@ impl SyncService {
     pub fn store_hosts(&self, hosts: &[HostInfo]) -> CoreResult<()> {
         Ok(self.cache.put_hosts(hosts)?)
     }
+    /// Last known Host directory, used when Access is unreachable.
+    pub fn load_hosts(&self) -> CoreResult<Vec<HostInfo>> {
+        Ok(self.cache.load_hosts()?)
+    }
     pub fn store_sessions(
         &self,
         host: &str,
