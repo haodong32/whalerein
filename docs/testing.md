@@ -177,3 +177,17 @@ WHALEREIN_ACCEPTANCE_START_ACCESS='docker start whalerein-access' \
   cancellation stops further scheduling while retaining observed results.
 - Follow [case description rules](../tests/integration/README.md#case-descriptions)
   for integration cases and native drivers.
+
+## Known verification gaps
+
+- Managed-session authority renewal is covered by unit tests of the delivery
+  state machine (`crates/core/src/api/core/authority_tests.rs`) and by review of
+  the `ensure_channel_inner` ordering, but there is no end-to-end test that
+  issues a second command after the 60s scoped-authority lifetime and asserts
+  the fresh relay happens before the Host request. The Core test harness has no
+  combined Cloud-account + Access-relay + Host-channel fixture yet.
+- Docker-based integration, e2e, acceptance and benchmark suites are not run on
+  developer machines without Docker; they are compile/hygiene checked locally
+  and must run in the container CI tier.
+- iOS builds require Xcode and a generated project; no Swift compilation is
+  verified by the local suites.
