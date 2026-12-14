@@ -66,7 +66,9 @@ pub const MAX_FRAME_BYTES: usize = 1 << 20;
 /// A delivery that must be acknowledged and may be retried by the sender.
 pub const FLAG_RELIABLE: u16 = 1;
 /// A delivery that may be dropped under backpressure.
-pub const FLAG_BEST_EFFORT: u16 = 2;
+// Best-effort is the absence of the reliable bit; Access accepts only zero and
+// FLAG_RELIABLE in the frame header.
+pub const FLAG_BEST_EFFORT: u16 = 0;
 /// Repeated reliable deliveries are ignored for this long.
 const DEDUPE_WINDOW: Duration = Duration::from_secs(600);
 const DEDUPE_CAPACITY: usize = 4096;
@@ -879,8 +881,8 @@ impl DeviceWsClient {
     /// published, so a receipt can never race its subscription.
     ///
     /// The frame flags are part of the wire contract: Access accepts only
-    /// `FLAG_RELIABLE` or zero, never the best-effort marker. Reliability is a
-    /// property of the channel name, so the live lane subscribes with no flag.
+    /// `FLAG_RELIABLE` or `FLAG_BEST_EFFORT` (zero). Reliability is a property
+    /// of the channel name, so the live lane subscribes without the bit.
     fn subscription_channels(&self) -> Vec<(String, u16)> {
         vec![
             (self.event_channel(), FLAG_RELIABLE),
@@ -889,7 +891,7 @@ impl DeviceWsClient {
             (self.receipt_channel(), FLAG_RELIABLE),
             (self.state_channel(), FLAG_RELIABLE),
             (self.heartbeat_ack_channel(), FLAG_RELIABLE),
-            (self.live_channel(), 0),
+            (self.live_channel(), FLAG_BEST_EFFORT),
         ]
     }
 
@@ -2100,7 +2102,6 @@ mod tests {
         WsSettings::parse("wss://access.test/v1/ws").expect("settings")
     }
 
-    #[test]
     // The frame header is part of the wire contract: Access accepts only the
     // reliable bit and zero, so a subscription must never carry another flag.
     #[test]
