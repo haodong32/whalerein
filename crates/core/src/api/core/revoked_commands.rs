@@ -609,7 +609,9 @@ impl Identity {
     }
 }
 
-fn read_table_file(directory: &std::fs::File) -> CoreResult<std::collections::BTreeMap<String, Identity>> {
+fn read_table_file(
+    directory: &std::fs::File,
+) -> CoreResult<std::collections::BTreeMap<String, Identity>> {
     let file = match anchored::open(directory, IDENTITY_TABLE, false) {
         Ok(file) => file,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
@@ -630,9 +632,7 @@ fn read_table_file(directory: &std::fs::File) -> CoreResult<std::collections::BT
     }
     let table: std::collections::BTreeMap<String, Identity> =
         serde_json::from_slice(&bytes).map_err(|_| failure())?;
-    if table.len() > MAX_IDENTITIES
-        || table.iter().any(|(id, identity)| !identity.valid(id))
-    {
+    if table.len() > MAX_IDENTITIES || table.iter().any(|(id, identity)| !identity.valid(id)) {
         return Err(failure());
     }
     Ok(table)
