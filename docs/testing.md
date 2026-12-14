@@ -208,5 +208,6 @@ WHALEREIN_ACCEPTANCE_START_ACCESS='docker start whalerein-access' \
 - E2E, acceptance and benchmark suites are not run on developer machines without
   Docker; they are compile/hygiene checked locally and must run in the container
   CI tier.
-- iOS builds require Xcode and a generated project; no Swift compilation is
-  verified by the local suites.
+- The iOS simulator build and `./repo test ios-unit` (158/158) now pass locally
+  with Xcode 27.2 and an iPhone 17 Pro simulator; the Android symbol audit is
+  explicitly out of scope for this pass.
