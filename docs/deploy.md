@@ -310,8 +310,7 @@ rather than migrated in place (see the Cloud release notes).
   only the derived instance file's hand-written TOML with typed `serde`
   (roughly 10–20% of production lines) without touching the commit protocol;
   that cleanup is not queued.
-- The request-cancel store surface (`cancel_pending`, `cancel_published_at`,
-  `cancel_attempts`, `PendingCancelRequests`, `MarkCancelPublished`,
-  `MarkCancelAttempt`) is unreferenced after the push-cancel removal but is
-  still written on lease expiry and still covered by store tests; delete it in
-  the same schema rebuild that retires the `requests` table.
+- The retired request-cancel store surface (`cancel_pending`,
+  `cancel_published_at`, `cancel_attempts` and their store methods) has been
+  removed from the schema and store; lease expiry now only marks the local
+  claim expired, and the Host request deadline is the single cancel path.

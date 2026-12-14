@@ -182,17 +182,16 @@ func TestCoordinatedCutoverPreservesRetainedState(t *testing.T) {
 		}
 
 		var statusName, forwardState string
-		var attempts, cancelPending int
-		if err := restored.QueryRowContext(ctx, `SELECT status, forward_state, forward_attempts, cancel_pending FROM requests WHERE request_id=$1`, uncertainRequest).Scan(&statusName, &forwardState, &attempts, &cancelPending); err != nil {
+		var attempts int
+		if err := restored.QueryRowContext(ctx, `SELECT status, forward_state, forward_attempts FROM requests WHERE request_id=$1`, uncertainRequest).Scan(&statusName, &forwardState, &attempts); err != nil {
 			t.Fatalf("read migrated uncertain row: %v", err)
 		}
 		// The migration stops forwarding a retained row. That is not a new
-		// outcome: its proven host_accepted status, attempt history and absent
-		// cancellation metadata stay as recorded.
-		// The retained row keeps its recorded outcome; what matters is that it
-		// is not re-queued for forwarding (`pending`) by the new runtime.
-		if statusName != "host_accepted" || forwardState == "pending" || attempts != 1 || cancelPending != 0 {
-			t.Fatalf("retained uncertain row = %s/%s attempts=%d cancel_pending=%d, want host_accepted and not pending, attempts=1, no cancellation", statusName, forwardState, attempts, cancelPending)
+		// outcome: its proven host_accepted status and attempt history stay as
+		// recorded. The retained row keeps its recorded outcome; what matters
+		// is that it is not re-queued for forwarding (`pending`).
+		if statusName != "host_accepted" || forwardState == "pending" || attempts != 1 {
+			t.Fatalf("retained uncertain row = %s/%s attempts=%d, want host_accepted and not pending, attempts=1", statusName, forwardState, attempts)
 		}
 
 		// Terminal and already-published uncertain rows are retained outcomes,
