@@ -23,15 +23,24 @@ type ServerMessage struct {
 	Correlation string
 	Deadline    time.Time
 	Publisher   Publisher
+	// ErrorCode carries an application-level reply status for server-authored
+	// frames. Zero means success.
+	ErrorCode uint32
 }
 
 // Publish routes one message from Access into the transport. It is the only
 // outbound entry point; there is no broker client and no topic tree.
 func (s *Server) Publish(channel string, body []byte, correlation string, reliable bool, deadline time.Time) {
+	s.PublishWithCode(channel, body, correlation, reliable, deadline, 0)
+}
+
+// PublishWithCode routes one server-authored reply with an application error
+// code. Zero means success; non-zero codes are terminal unless documented.
+func (s *Server) PublishWithCode(channel string, body []byte, correlation string, reliable bool, deadline time.Time, errorCode uint32) {
 	if s == nil {
 		return
 	}
-	s.registry.publish(channel, body, correlation, reliable, deadline)
+	s.registry.publishWithCode(channel, body, correlation, reliable, deadline, errorCode)
 }
 
 // AttachServer registers Access as a routing peer for the given channel

@@ -32,14 +32,17 @@ func (f *fakeAuth) AuthorizeHost(_ context.Context, _ auth.Identity, hostID stri
 }
 
 type fakeRequests struct {
-	receipt   *whalereinv1.RequestReceipt
-	state     *whalereinv1.RequestState
-	host      string
-	err       error
-	submits   int
-	lastInput requests.SubmitInput
-	renewed   int
-	released  int
+	receipt    *whalereinv1.RequestReceipt
+	state      *whalereinv1.RequestState
+	host       string
+	hostErr    error
+	releaseErr error
+	renewErr   error
+	err        error
+	submits    int
+	lastInput  requests.SubmitInput
+	renewed    int
+	released   int
 }
 
 func (f *fakeRequests) SubmitReceipt(_ context.Context, input requests.SubmitInput) (*whalereinv1.RequestReceipt, error) {
@@ -53,22 +56,29 @@ func (f *fakeRequests) SubmitReceipt(_ context.Context, input requests.SubmitInp
 
 func (f *fakeRequests) ReleaseState(_ context.Context, _, _, _ string, _ int64) (*whalereinv1.RequestState, error) {
 	f.released++
-	if f.err != nil {
-		return nil, f.err
+	if err := firstError(f.releaseErr, f.err); err != nil {
+		return nil, err
 	}
 	return f.state, nil
 }
 
+func firstError(primary, fallback error) error {
+	if primary != nil {
+		return primary
+	}
+	return fallback
+}
+
 func (f *fakeRequests) HostForRequest(_ context.Context, _, _ string) (string, error) {
-	if f.err != nil {
-		return "", f.err
+	if err := firstError(f.hostErr, f.err); err != nil {
+		return "", err
 	}
 	return f.host, nil
 }
 
 func (f *fakeRequests) RenewLease(_ context.Context, _, _, _ string) error {
 	f.renewed++
-	return f.err
+	return firstError(f.renewErr, f.err)
 }
 
 type fakeQuota struct {
@@ -81,12 +91,14 @@ func (f *fakeQuota) RelayBlock(context.Context, string, string) (time.Time, bool
 }
 
 type fakePublisher struct {
-	receipts   []*whalereinv1.RequestReceipt
-	states     []*whalereinv1.RequestState
-	acks       []string
-	err        error
-	lastHost   string
-	lastDevice string
+	receipts    []*whalereinv1.RequestReceipt
+	states      []*whalereinv1.RequestState
+	acks        []string
+	stateErrors []uint32
+	ackStatuses []uint32
+	err         error
+	lastHost    string
+	lastDevice  string
 }
 
 func (f *fakePublisher) PublishRequestReceipt(_ context.Context, hostID, deviceID string, receipt *whalereinv1.RequestReceipt) error {
@@ -104,6 +116,18 @@ func (f *fakePublisher) PublishRequestState(_ context.Context, hostID, deviceID 
 func (f *fakePublisher) PublishHeartbeatAck(_ context.Context, hostID, deviceID, requestID string) error {
 	f.lastHost, f.lastDevice = hostID, deviceID
 	f.acks = append(f.acks, requestID)
+	return f.err
+}
+
+func (f *fakePublisher) PublishRequestStateError(_ context.Context, hostID, deviceID, requestID string, errorCode uint32) error {
+	f.lastHost, f.lastDevice = hostID, deviceID
+	f.stateErrors = append(f.stateErrors, errorCode)
+	return f.err
+}
+
+func (f *fakePublisher) PublishHeartbeatAckStatus(_ context.Context, hostID, deviceID, requestID string, errorCode uint32) error {
+	f.lastHost, f.lastDevice = hostID, deviceID
+	f.ackStatuses = append(f.ackStatuses, errorCode)
 	return f.err
 }
 
@@ -272,6 +296,9 @@ func TestStatePublishesOnlyForTheRequestsOwnHost(t *testing.T) {
 	if len(pub.states) != 1 {
 		t.Fatalf("states leaked = %+v", pub.states)
 	}
+	if len(pub.stateErrors) != 1 || pub.stateErrors[0] != ReplyNotFound {
+		t.Fatalf("foreign host read status = %+v, want a generic not-found", pub.stateErrors)
+	}
 }
 
 func TestRenewRequiresAuthorityAndPublishesAck(t *testing.T) {
@@ -292,6 +319,76 @@ func TestRenewRequiresAuthorityAndPublishesAck(t *testing.T) {
 	authn.err = errors.New("revoked")
 	service.Renew(context.Background(), message)
 	if reqs.renewed != 1 || len(pub.acks) != 1 {
-		t.Fatalf("denied renewal leaked: renewed=%d acks=%+v", reqs.renewed, pub.acks)
+		t.Fatalf("denied renewal renewed=%d acks=%+v", reqs.renewed, pub.acks)
+	}
+	if len(pub.ackStatuses) != 1 || pub.ackStatuses[0] != ReplyForbidden {
+		t.Fatalf("denied renewal status = %+v", pub.ackStatuses)
+	}
+}
+
+func TestReadAndHeartbeatReplyWithTerminalAndRetryableStatuses(t *testing.T) {
+	cases := []struct {
+		name       string
+		host       string
+		hostErr    error
+		releaseErr error
+		renewErr   error
+		wantCode   uint32
+	}{
+		{name: "unknown request", hostErr: requests.ErrNotFound, wantCode: ReplyNotFound},
+		{name: "transient lookup", hostErr: errors.New("db down"), wantCode: ReplyUnavailable},
+		{name: "transient release", host: testHost, releaseErr: errors.New("db down"), wantCode: ReplyUnavailable},
+		{name: "terminal release", host: testHost, releaseErr: requests.ErrConflict, wantCode: ReplyConflict},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			reqs := &fakeRequests{host: tc.host, hostErr: tc.hostErr, releaseErr: tc.releaseErr, state: &whalereinv1.RequestState{RequestId: testReq}}
+			pub := &fakePublisher{}
+			service := newService(t, &fakeAuth{}, reqs, nil, pub)
+			service.State(context.Background(), broker.Message{
+				Topic:      broker.DeviceReadTopic(testHost, testDevice),
+				Publisher:  broker.Publisher{Kind: "device", DeviceID: testDevice, SessionID: "session-1"},
+				Properties: broker.MessageProperties{CorrelationData: []byte(testReq)},
+			})
+			if len(pub.states) != 0 {
+				t.Fatalf("unexpected state reply: %+v", pub.states)
+			}
+			if len(pub.stateErrors) != 1 || pub.stateErrors[0] != tc.wantCode {
+				t.Fatalf("state status = %+v, want %d", pub.stateErrors, tc.wantCode)
+			}
+		})
+	}
+
+	// Heartbeat: a transient store failure is retryable, an unavailable
+	// authority check is retryable, and an unknown request is terminal.
+	for _, tc := range []struct {
+		name     string
+		host     string
+		hostErr  error
+		renewErr error
+		authErr  error
+		want     uint32
+	}{
+		{name: "unknown request", hostErr: requests.ErrNotFound, want: ReplyNotFound},
+		{name: "transient renew", host: testHost, renewErr: errors.New("db down"), want: ReplyUnavailable},
+		{name: "authority unavailable", host: testHost, authErr: auth.ErrUnavailable, want: ReplyUnavailable},
+		{name: "authority denied", host: testHost, authErr: auth.ErrForbidden, want: ReplyForbidden},
+	} {
+		t.Run("heartbeat/"+tc.name, func(t *testing.T) {
+			reqs := &fakeRequests{host: tc.host, hostErr: tc.hostErr, renewErr: tc.renewErr}
+			pub := &fakePublisher{}
+			service := newService(t, &fakeAuth{err: tc.authErr}, reqs, nil, pub)
+			service.Renew(context.Background(), broker.Message{
+				Topic:      broker.DeviceHeartbeatTopic(testHost, testDevice),
+				Publisher:  broker.Publisher{Kind: "device", DeviceID: testDevice, SessionID: "session-1"},
+				Properties: broker.MessageProperties{CorrelationData: []byte(testReq)},
+			})
+			if len(pub.acks) != 0 {
+				t.Fatalf("unexpected ack: %+v", pub.acks)
+			}
+			if len(pub.ackStatuses) != 1 || pub.ackStatuses[0] != tc.want {
+				t.Fatalf("heartbeat status = %+v, want %d", pub.ackStatuses, tc.want)
+			}
+		})
 	}
 }

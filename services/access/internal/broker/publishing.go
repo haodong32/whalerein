@@ -311,7 +311,7 @@ func (s *Service) PublishRequestReceipt(ctx context.Context, hostID, deviceID st
 		return fmt.Errorf("marshal request receipt: %w", err)
 	}
 	return s.publishDeviceReply(ctx, hostID, deviceID, DeviceReceiptTopic(hostID, deviceID),
-		receipt.GetRequestId(), payload)
+		receipt.GetRequestId(), payload, 0)
 }
 
 // PublishRequestState sends one authoritative request state on the device's
@@ -325,7 +325,7 @@ func (s *Service) PublishRequestState(ctx context.Context, hostID, deviceID stri
 		return fmt.Errorf("marshal request state: %w", err)
 	}
 	return s.publishDeviceReply(ctx, hostID, deviceID, DeviceStateTopic(hostID, deviceID),
-		state.GetRequestId(), payload)
+		state.GetRequestId(), payload, 0)
 }
 
 // PublishHeartbeatAck confirms one renewed client lease on the server-only
@@ -335,12 +335,32 @@ func (s *Service) PublishHeartbeatAck(ctx context.Context, hostID, deviceID, req
 		return ErrInvalidTopic
 	}
 	return s.publishDeviceReply(ctx, hostID, deviceID, DeviceHeartbeatAckTopic(hostID, deviceID),
-		requestID, nil)
+		requestID, nil, 0)
 }
 
 // publishDeviceReply is the single path for Access-authored replies on the
 // request lane. Replies are reliable and carry the request id as correlation.
-func (s *Service) publishDeviceReply(ctx context.Context, hostID, deviceID, topic, requestID string, payload []byte) error {
+// PublishRequestStateError answers a read with a terminal or retryable status
+// code and no payload. The client sees the code on the frame.
+func (s *Service) PublishRequestStateError(ctx context.Context, hostID, deviceID, requestID string, errorCode uint32) error {
+	if !validID(hostID) || !validID(deviceID) || !validID(requestID) || errorCode == 0 {
+		return ErrInvalidTopic
+	}
+	return s.publishDeviceReply(ctx, hostID, deviceID, DeviceStateTopic(hostID, deviceID),
+		requestID, nil, errorCode)
+}
+
+// PublishHeartbeatAckStatus answers a heartbeat with a status code and no
+// payload.
+func (s *Service) PublishHeartbeatAckStatus(ctx context.Context, hostID, deviceID, requestID string, errorCode uint32) error {
+	if !validID(hostID) || !validID(deviceID) || !validID(requestID) || errorCode == 0 {
+		return ErrInvalidTopic
+	}
+	return s.publishDeviceReply(ctx, hostID, deviceID, DeviceHeartbeatAckTopic(hostID, deviceID),
+		requestID, nil, errorCode)
+}
+
+func (s *Service) publishDeviceReply(ctx context.Context, hostID, deviceID, topic, requestID string, payload []byte, errorCode uint32) error {
 	client, tracked := s.clientForwardConnection(deviceID)
 	if uint64(len(payload)) > s.transport.EnvelopeBytes {
 		if tracked {
@@ -358,9 +378,10 @@ func (s *Service) publishDeviceReply(ctx context.Context, hostID, deviceID, topi
 	publishCtx, cancel := context.WithTimeout(ctx, s.publishTimeout())
 	defer cancel()
 	err := session.Publish(publishCtx, Message{
-		Topic:   topic,
-		Payload: payload,
-		QoS:     1,
+		Topic:     topic,
+		Payload:   payload,
+		ErrorCode: errorCode,
+		QoS:       1,
 		Properties: MessageProperties{
 			CorrelationData: []byte(requestID),
 		},

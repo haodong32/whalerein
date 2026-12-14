@@ -70,8 +70,8 @@ func (s *wsSession) Publish(ctx context.Context, message Message) error {
 	if message.Properties.MessageExpiry != nil {
 		deadline = s.connector.now().Add(time.Duration(*message.Properties.MessageExpiry) * time.Second)
 	}
-	s.connector.server.Publish(channel, message.Payload, string(message.Properties.CorrelationData),
-		message.QoS > 0, deadline)
+	s.connector.server.PublishWithCode(channel, message.Payload, string(message.Properties.CorrelationData),
+		message.QoS > 0, deadline, message.ErrorCode)
 	return nil
 }
 

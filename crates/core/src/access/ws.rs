@@ -51,6 +51,10 @@ const REQUEST_RPC_TIMEOUT: Duration = Duration::from_secs(10);
 /// Upper bound for one socket write or queue handoff. A peer that stops
 /// reading must fail the connection instead of freezing reads, pings and RPCs.
 const WRITE_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// Access reply status meaning "try again": every other non-zero status is a
+/// terminal outcome for the addressed request.
+const REPLY_RETRYABLE: u32 = 503;
 /// Client-lease heartbeats are short and idempotent.
 const HEARTBEAT_RPC_TIMEOUT: Duration = Duration::from_secs(2);
 
@@ -561,6 +565,13 @@ enum RequestLaneReply {
     Receipt(RequestReceipt),
     State(RequestState),
     HeartbeatAck,
+    /// Access answered with an application status instead of a payload.
+    /// `503` is retryable; every other non-zero status is terminal for the
+    /// addressed request.
+    Failure {
+        terminal: bool,
+        detail: &'static str,
+    },
 }
 
 /// The lane a reply arrived on. It must match the kind of waiter it completes.
@@ -1000,10 +1011,16 @@ impl DeviceWsClient {
                 REQUEST_RPC_TIMEOUT,
             )
             .await?;
-        let RequestLaneReply::State(state) = reply else {
-            return Err(AccessError::protocol(
-                "request lane returned the wrong reply kind for a read",
-            ));
+        let state = match reply {
+            RequestLaneReply::State(state) => state,
+            RequestLaneReply::Failure { terminal, detail } => {
+                return Err(reply_failure(terminal, detail))
+            }
+            _ => {
+                return Err(AccessError::protocol(
+                    "request lane returned the wrong reply kind for a read",
+                ))
+            }
         };
         if state.request_id != request_id {
             return Err(AccessError::protocol("request state identity mismatch"));
@@ -1028,6 +1045,7 @@ impl DeviceWsClient {
             .await?;
         match reply {
             RequestLaneReply::HeartbeatAck => Ok(()),
+            RequestLaneReply::Failure { terminal, detail } => Err(reply_failure(terminal, detail)),
             _ => Err(AccessError::protocol(
                 "request lane returned the wrong reply kind for a heartbeat",
             )),
@@ -1302,7 +1320,7 @@ impl DeviceWsClient {
                             }
                         }
                         WsMessage::Ping(payload) => {
-                            if write_message(&mut sink, WsMessage::Pong(payload)).await.is_err() {
+                            if write_message(&mut sink, WsMessage::Pong(payload), WRITE_TIMEOUT).await.is_err() {
                                 return disconnected_from(&AccessError::transport("WebSocket pong failed"));
                             }
                         }
@@ -1495,6 +1513,27 @@ impl DeviceWsClient {
                     );
                     true
                 } else if frame.channel == self.state_channel() {
+                    if frame.error_code != 0 {
+                        let Ok(request_id) = std::str::from_utf8(frame.correlation.as_slice())
+                        else {
+                            return FrameOutcome::Terminal(AccessError::protocol(
+                                "WebSocket request state status correlation is not a request id",
+                            ));
+                        };
+                        if request_id.is_empty() {
+                            return FrameOutcome::Terminal(AccessError::protocol(
+                                "empty WebSocket request state status correlation",
+                            ));
+                        }
+                        let reply =
+                            status_reply(frame.error_code).unwrap_or(RequestLaneReply::Failure {
+                                terminal: true,
+                                detail: "Access reported a request state status",
+                            });
+                        self.requests
+                            .dispatch(generation, RequestLane::State, request_id, reply);
+                        return FrameOutcome::Continue;
+                    }
                     let state = match RequestState::decode(frame.body.as_slice()) {
                         Ok(state) => state,
                         Err(_) => {
@@ -1529,11 +1568,15 @@ impl DeviceWsClient {
                             "empty WebSocket heartbeat acknowledgement correlation",
                         ));
                     }
+                    let reply = match status_reply(frame.error_code) {
+                        Some(failure) => failure,
+                        None => RequestLaneReply::HeartbeatAck,
+                    };
                     self.requests.dispatch(
                         generation,
                         RequestLane::HeartbeatAck,
                         request_id,
-                        RequestLaneReply::HeartbeatAck,
+                        reply,
                     );
                     true
                 } else {
@@ -1598,7 +1641,7 @@ impl DeviceWsClient {
 
     async fn send_frame(&self, sink: &mut Sink, frame: Frame) -> Result<(), AccessError> {
         let encoded = frame.encode()?;
-        write_message(sink, WsMessage::Binary(encoded.into())).await
+        write_message(sink, WsMessage::Binary(encoded.into()), WRITE_TIMEOUT).await
     }
 
     fn authenticated_request(
@@ -1657,11 +1700,37 @@ impl DeviceWsClient {
     }
 }
 
+/// Map an Access reply status to the client error taxonomy: retryable statuses
+/// stay transport errors, every other status is terminal for that request.
+fn reply_failure(terminal: bool, detail: &'static str) -> AccessError {
+    if terminal {
+        AccessError::protocol(detail)
+    } else {
+        AccessError::transport("the WebSocket request lane is temporarily unavailable")
+    }
+}
+
+/// Turn a non-zero Access reply status into a lane failure. Zero means the
+/// frame carries a payload instead.
+fn status_reply(error_code: u32) -> Option<RequestLaneReply> {
+    (error_code != 0).then_some(RequestLaneReply::Failure {
+        terminal: error_code != REPLY_RETRYABLE,
+        detail: "Access reported a request lane status",
+    })
+}
+
 /// Bounded socket write. A peer that stops reading must not freeze the read
 /// loop, pings, reauth or RPC waiters indefinitely; callers treat the error as
 /// a disconnect and reconnect.
-async fn write_message(sink: &mut Sink, message: WsMessage) -> Result<(), AccessError> {
-    match tokio::time::timeout(WRITE_TIMEOUT, sink.send(message)).await {
+async fn write_message<S>(
+    sink: &mut S,
+    message: WsMessage,
+    timeout: Duration,
+) -> Result<(), AccessError>
+where
+    S: futures_util::Sink<WsMessage> + Unpin,
+{
+    match tokio::time::timeout(timeout, sink.send(message)).await {
         Ok(Ok(())) => Ok(()),
         Ok(Err(_)) => Err(AccessError::transport("WebSocket write failed")),
         Err(_) => Err(AccessError::wait_timeout("WebSocket write timed out")),
@@ -1880,6 +1949,72 @@ pub fn device_heartbeat_ack_channel(host_id: &str, device_id: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A sink that never becomes ready, standing in for a peer that stopped
+    /// reading while the socket buffer is full.
+    struct StalledSink;
+
+    impl futures_util::Sink<WsMessage> for StalledSink {
+        type Error = std::io::Error;
+
+        fn poll_ready(
+            self: std::pin::Pin<&mut Self>,
+            _cx: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<Result<(), Self::Error>> {
+            std::task::Poll::Pending
+        }
+
+        fn start_send(self: std::pin::Pin<&mut Self>, _item: WsMessage) -> Result<(), Self::Error> {
+            Ok(())
+        }
+
+        fn poll_flush(
+            self: std::pin::Pin<&mut Self>,
+            _cx: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<Result<(), Self::Error>> {
+            std::task::Poll::Pending
+        }
+
+        fn poll_close(
+            self: std::pin::Pin<&mut Self>,
+            _cx: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<Result<(), Self::Error>> {
+            std::task::Poll::Ready(Ok(()))
+        }
+    }
+
+    #[tokio::test]
+    async fn stalled_peer_write_is_bounded_and_retryable() {
+        let mut sink = StalledSink;
+        let error = write_message(
+            &mut sink,
+            WsMessage::Binary(Vec::new().into()),
+            Duration::from_millis(25),
+        )
+        .await
+        .expect_err("a stalled peer must not block the write forever");
+        assert!(
+            error.is_retryable_transport(),
+            "a stalled write must stay retryable so the client reconnects"
+        );
+    }
+
+    #[test]
+    fn reply_statuses_split_terminal_from_retryable() {
+        assert!(!reply_failure(true, "terminal").is_retryable_transport());
+        assert!(reply_failure(false, "retryable").is_retryable_transport());
+        assert!(status_reply(0).is_none());
+        match status_reply(503) {
+            Some(RequestLaneReply::Failure { terminal, .. }) => assert!(!terminal),
+            _ => panic!("503 must be a retryable lane failure"),
+        }
+        for code in [403u32, 404, 409] {
+            match status_reply(code) {
+                Some(RequestLaneReply::Failure { terminal, .. }) => assert!(terminal),
+                _ => panic!("{code} must be a terminal lane failure"),
+            }
+        }
+    }
 
     fn close(code: u16) -> Option<CloseFrame> {
         Some(CloseFrame {

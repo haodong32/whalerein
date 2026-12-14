@@ -368,8 +368,8 @@ func (c *Conn) writeFrame(frame Frame) bool {
 
 // deliver enqueues one routed message. Reliable messages carry a fresh message
 // id and stay pending until the peer acknowledges them.
-func (c *Conn) deliver(channel string, body []byte, correlation string, reliable bool, deadline time.Time) {
-	frame := Frame{Type: TypeDeliver, Channel: channel, Body: body, Correlation: correlation}
+func (c *Conn) deliver(channel string, body []byte, correlation string, reliable bool, deadline time.Time, errorCode uint32) {
+	frame := Frame{Type: TypeDeliver, Channel: channel, Body: body, Correlation: correlation, ErrorCode: errorCode}
 	if reliable {
 		frame.MessageID = c.server.nextMessageID()
 		frame.Flags = flagReliable

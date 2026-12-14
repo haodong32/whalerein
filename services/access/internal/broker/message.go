@@ -70,6 +70,9 @@ type Message struct {
 	// ingress message. Access-originated messages leave it zero. Handlers must
 	// authorize on this identity instead of a channel segment.
 	Publisher Publisher
+	// ErrorCode is the application-level reply status for server-authored
+	// messages. Zero means success.
+	ErrorCode uint32
 }
 
 // Publisher is the authenticated identity carried with an ingress message.

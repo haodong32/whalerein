@@ -28,6 +28,17 @@ const (
 	maxTraceIdentifierBytes   = 64
 )
 
+// Reply status codes carried by the frame error code on the server-only state
+// and heartbeat-ack lanes. Zero means success; 503 is retryable, every other
+// non-zero code is terminal for the addressed request.
+const (
+	ReplyOK          uint32 = 0
+	ReplyNotFound    uint32 = 404
+	ReplyForbidden   uint32 = 403
+	ReplyConflict    uint32 = 409
+	ReplyUnavailable uint32 = 503
+)
+
 // Auth authorizes one device session against one host.
 type Auth interface {
 	AuthorizeHost(ctx context.Context, identity auth.Identity, hostID string) error
@@ -51,7 +62,9 @@ type QuotaChecker interface {
 type Publisher interface {
 	PublishRequestReceipt(ctx context.Context, hostID, deviceID string, receipt *whalereinv1.RequestReceipt) error
 	PublishRequestState(ctx context.Context, hostID, deviceID string, state *whalereinv1.RequestState) error
+	PublishRequestStateError(ctx context.Context, hostID, deviceID, requestID string, errorCode uint32) error
 	PublishHeartbeatAck(ctx context.Context, hostID, deviceID, requestID string) error
+	PublishHeartbeatAckStatus(ctx context.Context, hostID, deviceID, requestID string, errorCode uint32) error
 }
 
 // Dependencies are the request lane's collaborators.
@@ -150,17 +163,27 @@ func (s *Service) State(ctx context.Context, message broker.Message) {
 	}
 	hostID, err := s.deps.Requests.HostForRequest(ctx, publisher.DeviceID, requestID)
 	if err != nil {
-		// A foreign or unknown request must not disclose whether it exists.
+		// Unknown and foreign requests share one generic status so the lane
+		// never discloses whether another device's request exists; every other
+		// failure is retryable infrastructure.
+		code := requestErrorCode(err)
+		if errors.Is(err, requests.ErrNotFound) {
+			code = ReplyNotFound
+		}
+		s.publishStateError(ctx, parsed.HostID, publisher.DeviceID, requestID, code)
 		return
 	}
 	if hostID != parsed.HostID {
+		s.publishStateError(ctx, parsed.HostID, publisher.DeviceID, requestID, ReplyNotFound)
 		return
 	}
 	if s.blocked(ctx, publisher.DeviceID, hostID) {
+		s.publishStateError(ctx, hostID, publisher.DeviceID, requestID, ReplyForbidden)
 		return
 	}
 	state, err := s.deps.Requests.ReleaseState(ctx, publisher.DeviceID, publisher.SessionID, requestID, s.deps.MaxBodyBytes)
 	if err != nil {
+		s.publishStateError(ctx, hostID, publisher.DeviceID, requestID, requestErrorCode(err))
 		return
 	}
 	if err := s.deps.Publisher.PublishRequestState(ctx, hostID, publisher.DeviceID, state); err != nil {
@@ -180,26 +203,70 @@ func (s *Service) Renew(ctx context.Context, message broker.Message) {
 	}
 	hostID, err := s.deps.Requests.HostForRequest(ctx, publisher.DeviceID, requestID)
 	if err != nil {
+		code := requestErrorCode(err)
+		if errors.Is(err, requests.ErrNotFound) {
+			code = ReplyNotFound
+		}
+		s.publishHeartbeatStatus(ctx, parsed.HostID, publisher.DeviceID, requestID, code)
 		return
 	}
 	if hostID != parsed.HostID {
+		s.publishHeartbeatStatus(ctx, parsed.HostID, publisher.DeviceID, requestID, ReplyNotFound)
 		return
 	}
 	if s.blocked(ctx, publisher.DeviceID, hostID) {
+		s.publishHeartbeatStatus(ctx, hostID, publisher.DeviceID, requestID, ReplyForbidden)
 		return
 	}
 	if publisher.SessionID != "" {
 		identity := auth.Identity{DeviceID: publisher.DeviceID, SessionID: publisher.SessionID}
 		if err := s.deps.Auth.AuthorizeHost(ctx, identity, hostID); err != nil {
+			s.publishHeartbeatStatus(ctx, hostID, publisher.DeviceID, requestID, authorizationErrorCode(err))
 			return
 		}
 	}
 	if err := s.deps.Requests.RenewLease(ctx, publisher.DeviceID, publisher.SessionID, requestID); err != nil {
+		s.publishHeartbeatStatus(ctx, hostID, publisher.DeviceID, requestID, requestErrorCode(err))
 		return
 	}
 	if err := s.deps.Publisher.PublishHeartbeatAck(ctx, hostID, publisher.DeviceID, requestID); err != nil {
 		s.logf("request lane heartbeat ack publish failed", err)
 	}
+}
+
+func (s *Service) publishStateError(ctx context.Context, hostID, deviceID, requestID string, code uint32) {
+	if err := s.deps.Publisher.PublishRequestStateError(ctx, hostID, deviceID, requestID, code); err != nil {
+		s.logf("request lane state error publish failed", err)
+	}
+}
+
+func (s *Service) publishHeartbeatStatus(ctx context.Context, hostID, deviceID, requestID string, code uint32) {
+	if err := s.deps.Publisher.PublishHeartbeatAckStatus(ctx, hostID, deviceID, requestID, code); err != nil {
+		s.logf("request lane heartbeat status publish failed", err)
+	}
+}
+
+// requestErrorCode maps a durable request-service failure to a reply status.
+// Only infrastructure failures are retryable; everything the store reports as
+// a stable request outcome is terminal for that request.
+func requestErrorCode(err error) uint32 {
+	switch {
+	case errors.Is(err, requests.ErrNotFound):
+		return ReplyNotFound
+	case errors.Is(err, requests.ErrForbidden):
+		return ReplyForbidden
+	case errors.Is(err, requests.ErrConflict), errors.Is(err, requests.ErrExpired):
+		return ReplyConflict
+	default:
+		return ReplyUnavailable
+	}
+}
+
+func authorizationErrorCode(err error) uint32 {
+	if errors.Is(err, auth.ErrUnavailable) {
+		return ReplyUnavailable
+	}
+	return ReplyForbidden
 }
 
 // admit verifies that the message arrived on the expected device lane from an
