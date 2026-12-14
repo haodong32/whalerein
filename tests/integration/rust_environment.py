@@ -66,6 +66,7 @@ class RustScenario(AccessEnvironment):
             "WHALEREIN_HUB_DISPLAY_NAME": "WhaleRein integration Host",
             "WHALEREIN_HUB_OS": platform.system(),
             "WHALEREIN_HUB_HOST_KEY_HEX": self.host_key,
+            "WHALEREIN_HUB_WS_URL": ws_url or self.ws_url,
             "WHALEREIN_HUB_WS_USER": f"host:{self.host}",
             "WHALEREIN_HUB_WS_PASSWORD": self.env["WHALEREIN_HOST_PROVISIONING_TOKEN"],
             "WHALEREIN_HUB_ACCESS": "http://127.0.0.1:18080",

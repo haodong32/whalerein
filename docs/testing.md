@@ -186,8 +186,16 @@ WHALEREIN_ACCEPTANCE_START_ACCESS='docker start whalerein-access' \
   issues a second command after the 60s scoped-authority lifetime and asserts
   the fresh relay happens before the Host request. The Core test harness has no
   combined Cloud-account + Access-relay + Host-channel fixture yet.
-- Docker-based integration, e2e, acceptance and benchmark suites are not run on
-  developer machines without Docker; they are compile/hygiene checked locally
-  and must run in the container CI tier.
+- The container WebSocket transport group runs
+  (`./repo test transport`, 7 cases: real round trip, foreign-channel denial,
+  unknown-credential 401 and a wss round trip); it found and now guards the
+  in-process readiness regression. The `chain` group still fails in setup while
+  the CLI pairing call waits out its 90s timeout, so the end-to-end
+  CLI/Access/Host journeys are not yet a usable gate; the Host fixture's missing
+  `WHALEREIN_HUB_WS_URL` was fixed on the way, and the remaining timeout needs a
+  dedicated investigation with container-side Access/Host logs.
+- E2E, acceptance and benchmark suites are not run on developer machines without
+  Docker; they are compile/hygiene checked locally and must run in the container
+  CI tier.
 - iOS builds require Xcode and a generated project; no Swift compilation is
   verified by the local suites.
