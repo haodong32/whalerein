@@ -294,10 +294,20 @@ rather than migrated in place (see the Cloud release notes).
   dedupe, but NIC counters, UTC-minute windows and local quota blocking remain
   alongside the report.
 - Wave 3 client work is partly done: `#25` revoked-command identities now live
-  in one anchored table with a one-time import; `#22` app-config
-  simplification, `#19` shared Cloud account client, `#13` pairing
-  state-machine merge, `#17`/`#18` UniFFI and DTO reduction, and `#15`/`#27`
-  file splits and Codex adapter slimming remain.
+  in one anchored table with a one-time import; `#19` shared Cloud account
+  client, `#13` pairing state-machine merge, `#17`/`#18` UniFFI and DTO
+  reduction, and `#15`/`#27` file splits and Codex adapter slimming remain.
+- `#22` app-config simplification was reviewed and is deliberately **not
+  implemented**. The module is not a redundant three-file protocol: it keeps
+  one authoritative app document plus derived per-instance TOML files whose
+  paths are part of the FFI contract, and it materializes an instance before
+  committing `active_instance`, stages a new CA before promotion and preserves
+  `transport` and unknown keys verbatim through `toml_edit`. A single-file
+  `serde` rewrite would drop unknown keys, CA staging and the rollback
+  guarantees for a modest line saving. A future bounded cleanup could replace
+  only the derived instance file's hand-written TOML with typed `serde`
+  (roughly 10–20% of production lines) without touching the commit protocol;
+  that cleanup is not queued.
 - The request-cancel store surface (`cancel_pending`, `cancel_published_at`,
   `cancel_attempts`, `PendingCancelRequests`, `MarkCancelPublished`,
   `MarkCancelAttempt`) is unreferenced after the push-cancel removal but is
