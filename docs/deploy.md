@@ -368,3 +368,16 @@ rather than migrated in place (see the Cloud release notes).
   `upstream/pin = c2887ed2`.
 - Operators must rebuild both databases (squashed Cloud migration, squashed
   node schema/checksum change) and sign in again afterwards.
+- Node usage reporting is scoped by a durable `incarnation` persisted beside the
+  sequence (`usage-<incarnation>-<seq>`); a rebuilt node rotates the incarnation
+  so Central never mistakes fresh reports for retained duplicates. Central
+  rejects a sequence rollback with `usage_seq_rollback`, reports accepted and
+  dropped sample counts, and surfaces an all-dropped batch instead of silently
+  clearing the node windows.
+- The WebSocket request lane answers `read`/`heartbeat` failures with frame
+  error codes: 404 not-found, 403 forbidden, 409 conflict/expired, 503
+  retryable; Core stops renewal only on terminal codes and retries 503.
+- The development/acceptance stack serves `/v1/ws` on the public listener
+  (`ws://127.0.0.1:8080/v1/ws`); there is no separate plaintext `ws.listen`.
+  CI runs `-check-config` against `config.example.yaml` and the dev compose
+  config so a schema drift fails before deployment.
