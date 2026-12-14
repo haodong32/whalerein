@@ -269,6 +269,11 @@ func pairingOutcome(ctx context.Context, begin func(context.Context) (pgx.Tx, er
 	if _, err = tx.Exec(ctx, `SELECT ?1 /* pg_advisory_xact_lock */`, deviceID); err != nil {
 		return out, err
 	}
+	// The activation trigger compares the transaction-scoped serving authority;
+	// apply it on this path too, exactly like confirmPairingHost.
+	if err = applyDeviceSessionAuthority(ctx, tx); err != nil {
+		return out, err
+	}
 	var requestID string
 	var bindingVerified, confirmationVerified bool
 	load := func() error {

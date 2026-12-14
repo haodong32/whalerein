@@ -383,7 +383,7 @@ SELECT host_id,
 
 CREATE TRIGGER IF NOT EXISTS session_pairing_activation
 BEFORE UPDATE OF host_confirmed, host_confirmation_verified ON pairing_outcomes
-FOR EACH ROW WHEN (new.host_confirmed = 1 AND new.host_confirmation_verified = 1 AND old.host_confirmation_verified = 0)
+FOR EACH ROW WHEN (new.host_confirmed = 1 AND new.host_confirmation_verified = 1 AND NOT (old.host_confirmed = 1 AND old.host_confirmation_verified = 1))
 BEGIN
     SELECT RAISE(ABORT, 'pairing session is inactive')
     WHERE EXISTS (
