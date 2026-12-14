@@ -4,12 +4,36 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 rust-version = "1.85"
-description = "Shared Cloud account catalogue, wire types and read-only account calls"
+description = "Shared Cloud account catalogue, wire types, secret store and renewal policy"
+
+[features]
+default = []
+# OS keyring-backed secret storage. Clients that persist Cloud credentials
+# enable it; headless nodes and unit tests use the memory or file store.
+keyring = ["dep:keyring", "dep:directories", "dep:windows-sys"]
 
 [dependencies]
 reqwest = { workspace = true }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+sha2 = "0.10"
 thiserror = { workspace = true }
 url = "2"
 zeroize = { version = "=1.9.1", features = ["derive"] }
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
+[target.'cfg(target_os = "macos")'.dependencies]
+keyring = { version = "3.6", features = ["apple-native"], optional = true }
+
+[target.'cfg(target_os = "windows")'.dependencies]
+keyring = { version = "3.6", features = ["windows-native"], optional = true }
+directories = { workspace = true, optional = true }
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Security_Cryptography", "Win32_Storage_FileSystem"], optional = true }
+
+[target.'cfg(all(unix, not(target_os = "macos")))'.dependencies]
+keyring = { version = "3.6", features = ["sync-secret-service", "crypto-rust"], optional = true }
+
+[dev-dependencies]
+tempfile = { workspace = true }

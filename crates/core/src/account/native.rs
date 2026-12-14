@@ -13,7 +13,7 @@ use tokio::time::{sleep, timeout_at, Instant};
 use url::Url;
 use zeroize::{ZeroizeOnDrop, Zeroizing};
 
-use whalerein_cloud_account::{AccountApi, AccountError};
+use whalerein_cloud_account::{renewal, AccountApi, AccountError};
 
 use crate::api::instance::{AccountScope, Instance};
 use crate::api::{CoreError, CoreResult, SecretStore};
@@ -228,16 +228,6 @@ pub(crate) struct RegionalSession {
     pub permission: Option<RegionalPermission>,
 }
 
-const MIN_RENEW_LEAD_SECS: u64 = 10;
-const MAX_RENEW_LEAD_SECS: u64 = 60;
-const HARD_RENEW_LEAD_SECS: u64 = 5;
-
-fn compute_renew_after(now: u64, expires_at: u64) -> u64 {
-    let ttl = expires_at.saturating_sub(now);
-    let lead = (ttl / 3).clamp(MIN_RENEW_LEAD_SECS, MAX_RENEW_LEAD_SECS);
-    expires_at.saturating_sub(lead)
-}
-
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct RegionalPermission {
@@ -258,25 +248,15 @@ pub(crate) struct RegionalPermission {
 }
 
 impl RegionalPermission {
-    pub(crate) fn effective_renew_after(&self) -> u64 {
-        if self.renew_after > 0 {
-            self.renew_after
-        } else {
-            self.expires_at.saturating_sub(MIN_RENEW_LEAD_SECS)
-        }
-    }
-
     /// True while the cached permit does not yet need renewal.
     pub(crate) fn is_fresh(&self, now: u64, session_expires: u64) -> bool {
-        self.expires_at > now
-            && (now < self.effective_renew_after() || self.expires_at == session_expires)
+        renewal::is_fresh(self.expires_at, self.renew_after, now, session_expires)
     }
 
     /// True while the cached permit can safely serve foreground calls while a
     /// background renewal refreshes it.
     pub(crate) fn is_usable(&self, now: u64, session_expires: u64) -> bool {
-        self.expires_at > now.saturating_add(HARD_RENEW_LEAD_SECS)
-            || (self.expires_at > now && self.expires_at == session_expires)
+        renewal::is_usable(self.expires_at, now, session_expires)
     }
 }
 
@@ -631,7 +611,7 @@ impl AccountClient {
         {
             return Err(CoreError::ProtocolIncompatible);
         }
-        permission.renew_after = compute_renew_after(now, permission.expires_at);
+        permission.renew_after = renewal::compute_renew_after(now, permission.expires_at);
         // Access admits the signed permit exactly like the previous regional
         // token: as the HTTP bearer and the WebSocket credential.
         regional.token = permission.permit.clone();

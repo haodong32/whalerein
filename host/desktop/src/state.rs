@@ -1283,15 +1283,12 @@ mod harness_tests {
             format!("corrupt-installation-{}\n", std::process::id()).as_bytes(),
         )
         .unwrap();
-        let entry = keyring::Entry::new(
-            "com.whalerein.hub",
-            &format!(
-                "account:production:corrupt-installation-{}",
-                std::process::id()
-            ),
-        )
-        .unwrap();
-        entry.set_secret(b"not-json").unwrap();
+        let store = whalerein_cloud_account::secrets::KeyringSecretStore::new("com.whalerein.hub");
+        let key = format!(
+            "account:production:corrupt-installation-{}",
+            std::process::id()
+        );
+        whalerein_cloud_account::secrets::SecretStore::save(&store, &key, b"not-json").unwrap();
 
         std::env::set_var("WHALEREIN_HUB_STATE_DIR", &dir);
         initialize(&app.handle()).expect("Hub initialization");
@@ -1301,7 +1298,7 @@ mod harness_tests {
         assert_eq!(state.sign_in_status().state, SignInState::Error);
         assert!(state.sign_in_status().error.is_some());
         assert!(state.service_settings().account_email.is_none());
-        entry.delete_credential().unwrap();
+        whalerein_cloud_account::secrets::SecretStore::delete(&store, &key).unwrap();
         tauri::async_runtime::block_on(state.shutdown_gracefully());
     }
 

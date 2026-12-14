@@ -444,7 +444,7 @@ fn regional_permission_renew_after_scales_with_server_ttl() {
         access_origin: Url::parse("https://access.fixture.test").unwrap(),
         expires_at: now + 60,
         permit: "fixture-permit".into(),
-        renew_after: compute_renew_after(now, now + 60),
+        renew_after: renewal::compute_renew_after(now, now + 60),
     };
     assert_eq!(permit_60.renew_after, now + 40);
     assert!(permit_60.is_fresh(now, now + 3600));
@@ -455,9 +455,9 @@ fn regional_permission_renew_after_scales_with_server_ttl() {
     assert!(!permit_60.is_usable(now + 55, now + 3600));
 
     // 15m (900s) server TTL -> clamped to 60s lead -> fresh for 14m.
-    assert_eq!(compute_renew_after(now, now + 900), now + 840);
+    assert_eq!(renewal::compute_renew_after(now, now + 900), now + 840);
     // Short 20s TTL -> clamped to 10s lead -> fresh for 10s.
-    assert_eq!(compute_renew_after(now, now + 20), now + 10);
+    assert_eq!(renewal::compute_renew_after(now, now + 20), now + 10);
 }
 
 #[tokio::test]

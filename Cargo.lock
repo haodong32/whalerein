@@ -6490,11 +6490,17 @@ dependencies = [
 name = "whalerein-cloud-account"
 version = "0.1.0"
 dependencies = [
+ "directories",
+ "keyring",
+ "libc",
  "reqwest 0.12.28",
  "serde",
  "serde_json",
+ "sha2 0.10.9",
+ "tempfile",
  "thiserror 2.0.21",
  "url",
+ "windows-sys 0.61.2",
  "zeroize",
 ]
 
@@ -6511,7 +6517,6 @@ dependencies = [
  "getrandom 0.3.4",
  "hex",
  "hmac",
- "keyring",
  "libc",
  "md-5",
  "proptest",
@@ -6541,7 +6546,6 @@ dependencies = [
  "whalerein-cloud-account",
  "whalerein-crypto",
  "whalerein-proto",
- "windows-sys 0.61.2",
  "zeroize",
 ]
 
@@ -6617,7 +6621,6 @@ dependencies = [
  "http-body-util",
  "hyper",
  "hyper-util",
- "keyring",
  "objc2",
  "objc2-app-kit",
  "objc2-foundation",

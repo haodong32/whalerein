@@ -10,6 +10,8 @@ use reqwest::{Client, Response, StatusCode, Url};
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use sha2::{Digest as _, Sha256};
 
+use whalerein_cloud_account::secrets::{KeyringSecretStore, SecretStore};
+
 use crate::service::{CloudEnvironment, CA_ENV};
 
 const MAX_ATTEMPT: Duration = Duration::from_secs(20 * 60);
@@ -148,22 +150,26 @@ impl AccountClient {
         format!("{}/api/v1/client/{path}", self.api_origin)
     }
 
-    fn entry(&self) -> Result<keyring::Entry, Error> {
-        keyring::Entry::new(
-            "com.whalerein.hub",
-            &format!(
-                "account:{}:{}",
-                self.environment.as_str(),
-                self.installation_id
-            ),
+    /// The account entry keeps its historic Keychain service and account key,
+    /// so upgrading to the shared store reads the existing credential in place
+    /// instead of logging the user out; there is no separate legacy entry to
+    /// migrate.
+    fn secret_store(&self) -> KeyringSecretStore {
+        KeyringSecretStore::new("com.whalerein.hub")
+    }
+
+    fn secret_key(&self) -> String {
+        format!(
+            "account:{}:{}",
+            self.environment.as_str(),
+            self.installation_id
         )
-        .map_err(|_| Error::Keychain)
     }
 
     pub(crate) fn load(&self) -> Result<Option<Account>, Error> {
-        let bytes = match self.entry()?.get_secret() {
-            Ok(bytes) => bytes,
-            Err(keyring::Error::NoEntry) => return Ok(None),
+        let bytes = match self.secret_store().load(&self.secret_key()) {
+            Ok(Some(bytes)) => bytes,
+            Ok(None) => return Ok(None),
             Err(_) => return Err(Error::Keychain),
         };
         let account: Account = serde_json::from_slice(&bytes).map_err(|_| Error::Keychain)?;
@@ -173,16 +179,15 @@ impl AccountClient {
 
     pub(crate) fn save(&self, account: &Account) -> Result<(), Error> {
         let bytes = serde_json::to_vec(account).map_err(|_| Error::Keychain)?;
-        self.entry()?
-            .set_secret(&bytes)
+        self.secret_store()
+            .save(&self.secret_key(), &bytes)
             .map_err(|_| Error::Keychain)
     }
 
     pub(crate) fn clear(&self) -> Result<(), Error> {
-        match self.entry()?.delete_credential() {
-            Ok(()) | Err(keyring::Error::NoEntry) => Ok(()),
-            Err(_) => Err(Error::Keychain),
-        }
+        self.secret_store()
+            .delete(&self.secret_key())
+            .map_err(|_| Error::Keychain)
     }
 
     pub(crate) async fn login(
@@ -1080,15 +1085,12 @@ mod protocol_tests {
         // request.
         let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
         let installation = format!("host-corrupt-entry-{}", std::process::id());
-        let entry = keyring::Entry::new(
-            "com.whalerein.hub",
-            &format!("account:production:{installation}"),
-        )
-        .unwrap();
-        entry.set_secret(b"not-json").unwrap();
+        let store = whalerein_cloud_account::secrets::KeyringSecretStore::new("com.whalerein.hub");
+        let key = format!("account:production:{installation}");
+        store.save(&key, b"not-json").unwrap();
         let client = AccountClient::new(CloudEnvironment::Production, &installation);
         assert_eq!(client.load().err(), Some(Error::Keychain));
-        entry.delete_credential().unwrap();
+        whalerein_cloud_account::secrets::SecretStore::delete(&store, &key).unwrap();
     }
 
     #[tokio::test]

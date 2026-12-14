@@ -6,6 +6,9 @@
 //! own tokens, secret storage, the sign-in flows or any UI state; those stay
 //! with the client that owns the flow.
 
+pub mod renewal;
+pub mod secrets;
+
 use std::time::Duration;
 
 use reqwest::{Client, Method, StatusCode, Url};

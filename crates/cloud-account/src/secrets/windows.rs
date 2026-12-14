@@ -33,9 +33,9 @@ impl Slot {
             .unwrap_or_else(user_directory)?;
         #[cfg(not(test))]
         let directory = user_directory()?;
-        let namespace = crate::util::sha256_hex(store.service.as_bytes());
-        let name = crate::util::sha256_hex(key.as_bytes());
-        let entropy = crate::util::sha256(
+        let namespace = super::sha256_hex(store.service.as_bytes());
+        let name = super::sha256_hex(key.as_bytes());
+        let entropy = super::sha256_bytes(
             format!("whalerein/windows-secrets/v1/{namespace}/{name}").as_bytes(),
         );
         Ok(Self {
@@ -136,8 +136,7 @@ pub(super) fn load(store: &KeyringSecretStore, key: &str) -> Result<Option<Vec<u
 pub(super) fn save(store: &KeyringSecretStore, key: &str, value: &[u8]) -> Result<(), SecretError> {
     let slot = Slot::for_key(store, key)?;
     let ciphertext = crypt(value, &slot.entropy, true)?;
-    crate::configuration::writer::write_atomically(&slot.path, &ciphertext)
-        .map_err(|_| SecretError::Failed)
+    super::write_atomically(&slot.path, &ciphertext)
 }
 
 pub(super) fn delete(store: &KeyringSecretStore, key: &str) -> Result<(), SecretError> {
@@ -152,7 +151,7 @@ pub(super) fn delete(store: &KeyringSecretStore, key: &str) -> Result<(), Secret
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::security::secrets::SecretStore;
+    use crate::secrets::SecretStore;
 
     #[test]
     fn windows_secrets_round_trip_pairing_sized_values_and_bind_slots() {
@@ -182,10 +181,8 @@ mod tests {
     #[test]
     fn windows_secrets_read_and_remove_legacy_credentials() {
         let directory = tempfile::tempdir().unwrap();
-        let mut store = KeyringSecretStore::new(format!(
-            "whalerein-dpapi-test-{}",
-            crate::util::random_id(12)
-        ));
+        let mut store =
+            KeyringSecretStore::new(format!("whalerein-dpapi-test-{}", std::process::id()));
         store.directory = Some(directory.path().to_owned());
         let legacy = store.entry("legacy").unwrap();
         legacy.set_secret(b"fixture credential").unwrap();
