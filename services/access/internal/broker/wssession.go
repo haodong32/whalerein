@@ -3,6 +3,7 @@ package broker
 import (
 	"context"
 	"errors"
+	"fmt"
 	"log/slog"
 	"strings"
 	"time"
@@ -93,17 +94,11 @@ func (s *wsSession) Subscribe(_ context.Context, topics []string, _ byte) error 
 			return
 		}
 		inbound := messageFromServer(message, topic)
-		if message.Correlation != "" {
-			inbound.Properties.CorrelationData = []byte(message.Correlation)
+		properties, ok := inboundProperties(message, topic)
+		if !ok {
+			return
 		}
-		if !message.Deadline.IsZero() {
-			remaining := time.Until(message.Deadline)
-			if remaining <= 0 {
-				return
-			}
-			seconds := uint32(remaining / time.Second)
-			inbound.Properties.MessageExpiry = &seconds
-		}
+		inbound.Properties = properties
 		s.connector.dispatch(inbound)
 	})
 	return nil
@@ -152,6 +147,33 @@ func TopicForChannel(channel string) (string, bool) {
 		parts[1] = "d"
 	}
 	return topicRoot + strings.Join(parts, "/"), true
+}
+
+// inboundProperties maps one WebSocket server frame to the broker property
+// subset the relay contract uses. The WebSocket lane has no response-topic or
+// connection property: a device query's reply lane is fixed by its channel,
+// and the query waiter binds to the authenticated publisher connection.
+func inboundProperties(message ws.ServerMessage, topic string) (MessageProperties, bool) {
+	var properties MessageProperties
+	if parsed, err := ParseTopic(topic); err == nil && parsed.Kind == KindDeviceQuery {
+		properties.ResponseTopic = DeviceReplyTopic(parsed.HostID, parsed.DeviceID)
+	}
+	if ref := message.Publisher.Connection; ref.ID != 0 {
+		properties.UserProperties = append(properties.UserProperties,
+			UserProperty{Key: PropertyConnection, Value: fmt.Sprintf("%s:%d", ref.Epoch, ref.ID)})
+	}
+	if message.Correlation != "" {
+		properties.CorrelationData = []byte(message.Correlation)
+	}
+	if !message.Deadline.IsZero() {
+		remaining := time.Until(message.Deadline)
+		if remaining <= 0 {
+			return MessageProperties{}, false
+		}
+		seconds := uint32(remaining / time.Second)
+		properties.MessageExpiry = &seconds
+	}
+	return properties, true
 }
 
 // ChannelPatternForFilter maps one WebSocket subscription filter to a channel

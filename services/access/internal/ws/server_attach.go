@@ -56,7 +56,7 @@ func (s *Server) AttachServer(patterns []string, handler func(ServerMessage)) fu
 
 // SetPresenceObserver installs the single connectivity-transition sink. The
 // broker's presence registry is fed from here instead of broker notifications.
-func (s *Server) SetPresenceObserver(observer func(Principal, bool)) {
+func (s *Server) SetPresenceObserver(observer func(Principal, Ref, bool)) {
 	if s == nil {
 		return
 	}

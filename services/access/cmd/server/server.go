@@ -36,6 +36,7 @@ import (
 	"github.com/whalerein/whalerein/services/access/internal/revocations"
 	"github.com/whalerein/whalerein/services/access/internal/route"
 	"github.com/whalerein/whalerein/services/access/internal/selfstatus"
+	"github.com/whalerein/whalerein/services/access/internal/store"
 	accesssync "github.com/whalerein/whalerein/services/access/internal/sync"
 	"github.com/whalerein/whalerein/services/access/internal/syncquery"
 	"github.com/whalerein/whalerein/services/access/internal/syncwrite"
@@ -651,13 +652,19 @@ func runServerWithStore(ctx context.Context, cfg config.Config, logger *slog.Log
 	if epoch := wsServer.Epoch(); epoch != "" {
 		service.Presence().SetBrokerEpoch(epoch)
 	}
-	wsServer.SetPresenceObserver(func(principal ws.Principal, online bool) {
+	wsServer.SetPresenceObserver(func(principal ws.Principal, connection ws.Ref, online bool) {
 		now := time.Now().UTC()
 		if principal.HostID != "" {
 			service.Presence().SetHostOnline(principal.HostID, online, now)
 		}
 		if principal.DeviceID != "" {
 			service.Presence().SetDeviceOnline(principal.DeviceID, online, now)
+			ref := store.ConnectionRef{Epoch: connection.Epoch, ID: connection.ID}
+			if online {
+				service.Presence().NoteDeviceConnection(principal.DeviceID, ref, principal.SessionID)
+			} else {
+				service.Presence().DropDeviceConnection(principal.DeviceID, ref)
+			}
 		}
 	})
 	publicServer.Handler = mountWebSocket(api.PublicHandler(), wsServer.Handler())

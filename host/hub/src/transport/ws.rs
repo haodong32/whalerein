@@ -429,10 +429,19 @@ pub enum WsError {
 pub struct Channels {
     pub request: String,
     pub result: String,
-    pub event: String,
     pub self_status_request: String,
     pub self_status_reply: String,
     pub presence: String,
+}
+
+/// Reliable Host event lane for one Device.
+pub fn device_event_channel(host_id: &str, device_id: &str) -> String {
+    format!("host/{host_id}/device/{device_id}/event")
+}
+
+/// Reliable Device query lane the Host subscribes to.
+pub fn device_query_channel(host_id: &str, device_id: &str) -> String {
+    format!("host/{host_id}/device/{device_id}/query")
 }
 
 impl Channels {
@@ -440,7 +449,6 @@ impl Channels {
         Self {
             request: format!("host/{host_id}/request"),
             result: format!("host/{host_id}/result"),
-            event: format!("host/{host_id}/event"),
             self_status_request: format!("host/{host_id}/svc/self-status/request"),
             self_status_reply: format!("host/{host_id}/svc/self-status/reply"),
             presence: format!("presence/{host_id}"),
@@ -460,14 +468,13 @@ struct Outbound {
     reliable: bool,
 }
 
-fn outbound_message(
-    outbound: super::router::Outbound,
-    host_id: &str,
-    event_channel: &str,
-) -> Outbound {
+fn outbound_message(outbound: super::router::Outbound, host_id: &str) -> Outbound {
     match outbound {
-        super::router::Outbound::Event { envelope, .. } => Outbound {
-            channel: event_channel.to_string(),
+        super::router::Outbound::Event {
+            device_id,
+            envelope,
+        } => Outbound {
+            channel: device_event_channel(host_id, &device_id),
             body: envelope.encode_to_vec(),
             reliable: true,
         },
@@ -565,12 +572,21 @@ pub async fn run(
         retry.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         presence.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         // Subscribe before any request can arrive; the ready advertisement
-        // follows the first successful subscription acknowledgement.
-        for channel in [
-            channels.request.as_str(),
-            channels.self_status_request.as_str(),
-            channels.presence.as_str(),
-        ] {
+        // follows the first successful subscription acknowledgement. The
+        // per-device query lanes are explicit in the WebSocket world: every
+        // staged transport peer gets one, and new pairings add theirs below.
+        let mut attempted_subs: std::collections::HashSet<String> =
+            std::collections::HashSet::new();
+        let mut initial_subs = vec![
+            channels.request.clone(),
+            channels.self_status_request.clone(),
+            channels.presence.clone(),
+        ];
+        initial_subs.extend(router.device_query_channels());
+        for channel in initial_subs {
+            if !attempted_subs.insert(channel.clone()) {
+                continue;
+            }
             let _ = send_frame(
                 &writer_tx,
                 Frame {
@@ -580,6 +596,8 @@ pub async fn run(
             )
             .await;
         }
+        let mut grants = tokio::time::interval(Duration::from_secs(2));
+        grants.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         loop {
             tokio::select! {
                 _ = requests.join_next(), if !requests.is_empty() => {}
@@ -588,7 +606,7 @@ pub async fn run(
                     break;
                 }
                 Some(outbound) = outbound_rx.recv(), if ready => {
-                    let Outbound { channel, body, reliable } = outbound_message(outbound, router.host_id(), &channels.event);
+                    let Outbound { channel, body, reliable } = outbound_message(outbound, router.host_id());
                     let message_id = if reliable { next_message_id } else { 0 };
                     if reliable {
                         next_message_id = next_message_id.wrapping_add(1).max(1);
@@ -648,6 +666,21 @@ pub async fn run(
                         if send_frame(&writer_tx, frame).await.is_err() {
                             break;
                         }
+                    }
+                }
+                _ = grants.tick(), if ready => {
+                    for channel in router.device_query_channels() {
+                        if !attempted_subs.insert(channel.clone()) {
+                            continue;
+                        }
+                        let _ = send_frame(
+                            &writer_tx,
+                            Frame {
+                                kind: TYPE_SUBSCRIBE,
+                                ..Frame::new(TYPE_SUBSCRIBE, channel)
+                            },
+                        )
+                        .await;
                     }
                 }
                 _ = shutdown.changed() => {
@@ -725,7 +758,14 @@ pub async fn run(
                                         }
                                         continue;
                                     }
-                                    if frame.channel != channels.request && frame.channel != channels.self_status_request {
+                                    let device_query = frame.channel.starts_with(&format!(
+                                        "host/{}/device/",
+                                        router.host_id()
+                                    )) && frame.channel.ends_with("/query");
+                                    if frame.channel != channels.request
+                                        && frame.channel != channels.self_status_request
+                                        && !device_query
+                                    {
                                         continue;
                                     }
                                     let Ok(request) = HostRequest::decode(frame.body.as_slice()) else { continue };
@@ -1149,11 +1189,31 @@ mod tests {
     }
 
     #[test]
+    fn host_events_route_to_the_device_lane() {
+        let outbound = outbound_message(
+            crate::transport::router::Outbound::Event {
+                device_id: "device-1".into(),
+                envelope: whalerein_proto::EventEnvelope::default(),
+            },
+            "host-1",
+        );
+        assert_eq!(outbound.channel, "host/host-1/device/device-1/event");
+        assert!(outbound.reliable);
+    }
+
+    #[test]
     fn channels_replace_the_ws_topics() {
         let channels = Channels::new("host-1");
         assert_eq!(channels.request, "host/host-1/request");
         assert_eq!(channels.result, "host/host-1/result");
-        assert_eq!(channels.event, "host/host-1/event");
+        assert_eq!(
+            device_event_channel("host-1", "device-1"),
+            "host/host-1/device/device-1/event"
+        );
+        assert_eq!(
+            device_query_channel("host-1", "device-1"),
+            "host/host-1/device/device-1/query"
+        );
         assert_eq!(
             channels.self_status_request,
             "host/host-1/svc/self-status/request"

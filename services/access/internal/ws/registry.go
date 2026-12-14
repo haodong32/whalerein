@@ -21,7 +21,7 @@ type Registry struct {
 	nextServerID uint64
 	// presenceObserver receives every connectivity transition so the broker's
 	// presence registry stays the one liveness source for auth and limits.
-	presenceObserver func(Principal, bool)
+	presenceObserver func(Principal, Ref, bool)
 	// closedUsage keeps the final counters of connections that closed since
 	// the last drain, so a short-lived connection is still accounted.
 	closedUsage []UsageSample
@@ -51,7 +51,7 @@ func (r *Registry) add(conn *Conn) {
 	becameOnline := !wasOnline
 	r.mu.Unlock()
 	if observer != nil && becameOnline {
-		observer(conn.principal, true)
+		observer(conn.principal, conn.ref(), true)
 	}
 }
 
@@ -98,7 +98,7 @@ func (r *Registry) remove(conn *Conn) {
 	observer := r.presenceObserver
 	offline := !r.onlineLocked(conn.principal)
 	if observer != nil && offline {
-		observer(conn.principal, false)
+		observer(conn.principal, conn.ref(), false)
 	}
 }
 

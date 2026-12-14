@@ -441,6 +441,35 @@ func (p *Presence) DeviceConnectionSession(deviceID string, ref ConnectionRef) (
 	return conn.sessionID, ok && !conn.closed
 }
 
+// NoteDeviceConnection records one admitted WebSocket Device connection. The
+// query lane binds a transient waiter to this exact reference, so the identity
+// must come from the authenticated connection, never from a frame.
+func (p *Presence) NoteDeviceConnection(deviceID string, ref ConnectionRef, sessionID string) {
+	if deviceID == "" || !ref.Valid() {
+		return
+	}
+	now := p.now()
+	p.mu.Lock()
+	if p.connections[deviceID] == nil {
+		p.connections[deviceID] = make(map[ConnectionRef]liveConnection)
+	}
+	p.connections[deviceID][ref] = liveConnection{sessionID: sessionID, seq: 0, seenAt: now}
+	p.mu.Unlock()
+}
+
+// DropDeviceConnection removes one closed WebSocket Device connection.
+func (p *Presence) DropDeviceConnection(deviceID string, ref ConnectionRef) {
+	if deviceID == "" || !ref.Valid() {
+		return
+	}
+	p.mu.Lock()
+	delete(p.connections[deviceID], ref)
+	if len(p.connections[deviceID]) == 0 {
+		delete(p.connections, deviceID)
+	}
+	p.mu.Unlock()
+}
+
 // DeviceConnectionRefs returns the current broker connection references for a
 // device, for diagnostics and tests.
 func (p *Presence) DeviceConnectionRefs(deviceID string) []ConnectionRef {
