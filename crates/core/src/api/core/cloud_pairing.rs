@@ -4,7 +4,7 @@ use std::collections::BTreeMap;
 
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
-use whalerein_proto::{ErrorCode, ExternalAuthorization, PairingClaimRequest, PairingPhase};
+use whalerein_proto::{ErrorCode, ExternalAuthorization, PairingClaimRequest};
 
 use super::*;
 use crate::{
@@ -717,23 +717,28 @@ impl Core {
             .pair_cloud_claim(&authorization.authorization, finish)
             .await
             .map_err(CoreError::from_pairing_access)?;
-        if reply.claim_id != operation.id
-            || reply.host_id != operation.host
-            || reply.device_id != operation.device
-            || reply.device_token != finish.device_token
-            || reply.phase != PairingPhase::Finish as i32
-            || reply.protocol_version != whalerein_proto::PROTOCOL_VERSION
-            || !crate::pairing::matches_device_key(&reply, &operation.device_public_key)
-        {
-            return Err(CoreError::Security(
-                "Cloud pairing completion scope mismatch".into(),
-            ));
-        }
+        // The standalone initiator and this flow must apply the same FINISH
+        // checks; only the error surface and the persistence differ.
+        let committed_grant = match crate::pairing::validate_finish_reply(
+            &reply,
+            &operation.id,
+            &operation.host,
+            &operation.device,
+            &operation.device_public_key,
+            &finish.device_token,
+        ) {
+            Ok(grant) => grant,
+            Err(crate::pairing::FinishRejection::GrantId) => {
+                return Err(crate::pairing::PairingError::InvalidGrantId.into());
+            }
+            Err(_) => {
+                return Err(CoreError::Security(
+                    "Cloud pairing completion scope mismatch".into(),
+                ));
+            }
+        };
         // The Host must return its committed opaque grant identity.
-        if !crate::pairing::is_valid_host_grant_id(&reply.grant_id) {
-            return Err(crate::pairing::PairingError::InvalidGrantId.into());
-        }
-        let host_grant_id = (!reply.grant_id.is_empty()).then_some(reply.grant_id.as_str());
+        let host_grant_id = (!committed_grant.is_empty()).then_some(committed_grant.as_str());
         self.commit_cloud_pairing(
             &operation,
             expected_fingerprint,
