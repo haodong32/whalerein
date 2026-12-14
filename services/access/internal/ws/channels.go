@@ -143,10 +143,17 @@ func parseChannel(channel string) (parsedChannel, error) {
 	return parsedChannel{}, ErrForbidden
 }
 
+// HostDeviceGrants reports whether a Host currently holds an active grant for
+// one Device. It gates Host subscriptions to per-device presence lanes so a
+// Host can never observe another tenant's Device.
+type HostDeviceGrants interface {
+	HostHasDeviceGrant(ctx context.Context, hostID, deviceID string) error
+}
+
 // authorizeChannel is the single place that decides whether one principal may
 // use one channel. It derives everything from the verified principal and the
 // live grant state; a client-supplied channel string is never trusted.
-func authorizeChannel(ctx context.Context, device DeviceAuthenticator, principal Principal, channel string, direction Direction) error {
+func authorizeChannel(ctx context.Context, device DeviceAuthenticator, principal Principal, channel string, direction Direction, grants ...HostDeviceGrants) error {
 	parsed, err := parseChannel(channel)
 	if err != nil {
 		return err
@@ -163,6 +170,20 @@ func authorizeChannel(ctx context.Context, device DeviceAuthenticator, principal
 		// device's durable command traffic.
 		if isDeviceOrigin(parsed.verb) || isServerOrigin(parsed.verb) {
 			return ErrForbidden
+		}
+		if parsed.kind == channelDevicePresence {
+			// A Host may follow one Device's presence only while it holds an
+			// active grant for that Device; presence is subscribe-only for it.
+			if direction != DirectionSubscribe || parsed.device == "" || len(grants) == 0 || grants[0] == nil {
+				return ErrForbidden
+			}
+			if err := grants[0].HostHasDeviceGrant(ctx, principal.HostID, parsed.device); err != nil {
+				if errors.Is(err, ErrUnavailable) {
+					return ErrUnavailable
+				}
+				return ErrForbidden
+			}
+			return nil
 		}
 		if parsed.host == principal.HostID &&
 			(parsed.kind == channelHost || parsed.kind == channelDevice || parsed.kind == channelHostPresence) {

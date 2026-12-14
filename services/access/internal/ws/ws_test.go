@@ -663,3 +663,43 @@ func TestPublishWithoutDeadlineReachesServerSubscriptions(t *testing.T) {
 		t.Fatal("server subscription did not receive the publish")
 	}
 }
+
+type fakeHostGrants struct {
+	active map[string]bool
+	fail   bool
+}
+
+func (f fakeHostGrants) HostHasDeviceGrant(_ context.Context, hostID, deviceID string) error {
+	if f.fail {
+		return ErrUnavailable
+	}
+	if f.active[hostID+"/"+deviceID] {
+		return nil
+	}
+	return ErrForbidden
+}
+
+// A Host follows one Device's presence lane only while it holds an active
+// grant for that Device, and never publishes there.
+func TestHostDevicePresenceRequiresAnActiveGrant(t *testing.T) {
+	fixture := newAuthFixture()
+	ctx := context.Background()
+	host := Principal{Kind: KindHost, HostID: "h"}
+	grants := fakeHostGrants{active: map[string]bool{"h/d": true}}
+
+	if err := authorizeChannel(ctx, fixture, host, "presence/device/d", DirectionSubscribe, grants); err != nil {
+		t.Fatalf("granted device presence: %v", err)
+	}
+	if err := authorizeChannel(ctx, fixture, host, "presence/device/other", DirectionSubscribe, grants); !errors.Is(err, ErrForbidden) {
+		t.Fatalf("foreign device presence accepted: %v", err)
+	}
+	if err := authorizeChannel(ctx, fixture, host, "presence/device/d", DirectionPublish, grants); !errors.Is(err, ErrForbidden) {
+		t.Fatalf("host presence publish accepted: %v", err)
+	}
+	if err := authorizeChannel(ctx, fixture, host, "presence/device/d", DirectionSubscribe); !errors.Is(err, ErrForbidden) {
+		t.Fatalf("presence accepted without a grant checker: %v", err)
+	}
+	if err := authorizeChannel(ctx, fixture, host, "presence/device/d", DirectionSubscribe, fakeHostGrants{fail: true}); !errors.Is(err, ErrUnavailable) {
+		t.Fatalf("store failure did not surface as unavailable: %v", err)
+	}
+}

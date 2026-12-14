@@ -645,6 +645,7 @@ func runServerWithStore(ctx context.Context, cfg config.Config, logger *slog.Log
 		_ = publicListener.Close()
 		return fmt.Errorf("ws transport: %w", err)
 	}
+	wsServer.SetHostDeviceGrants(hostDeviceGrants{store: db})
 	connector.SetServer(wsServer)
 	service.SetTransport(wsServer)
 	wsServer.SetBlocker(service.Blocked)
@@ -760,6 +761,25 @@ func mountWebSocket(public, transport http.Handler) http.Handler {
 // wsAuth adapts the auth service to the transport's local identity types, so
 // the transport package never imports the auth domain.
 type wsAuth struct{ service *auth.Service }
+
+// hostDeviceGrants gates Host subscriptions to one Device's presence lane on an
+// active grant. A missing row and a revoked row are indistinguishable to the
+// caller (both forbidden).
+type hostDeviceGrants struct{ store *store.Store }
+
+func (g hostDeviceGrants) HostHasDeviceGrant(ctx context.Context, hostID, deviceID string) error {
+	grant, err := g.store.AdmissionGrantFor(ctx, hostID, deviceID)
+	if err != nil {
+		if errors.Is(err, store.ErrNotFound) {
+			return ws.ErrForbidden
+		}
+		return ws.ErrUnavailable
+	}
+	if !grant.Active {
+		return ws.ErrForbidden
+	}
+	return nil
+}
 
 func (a wsAuth) AuthenticateDeviceToken(ctx context.Context, token string) (ws.DeviceIdentity, error) {
 	identity, err := a.service.AuthenticateDeviceToken(ctx, token)

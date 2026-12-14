@@ -71,6 +71,9 @@ type Server struct {
 	maxPerPrin int
 	prinMu     sync.Mutex
 	prins      map[string]int
+	// hostGrants gates Host subscriptions to per-device presence lanes. A nil
+	// checker denies those subscriptions.
+	hostGrants HostDeviceGrants
 	// blocker reports whether one device or session principal is currently
 	// blocked for quota reasons. A blocked principal is refused before the
 	// upgrade; live connections are closed by the block push itself.
@@ -232,6 +235,9 @@ func (s *Server) authenticateHost(ctx context.Context, token string) (Principal,
 }
 
 func (s *Server) authorize(ctx context.Context, principal Principal, channel string, direction Direction) error {
+	if s.hostGrants != nil {
+		return authorizeChannel(ctx, s.authenticator, principal, channel, direction, s.hostGrants)
+	}
 	return authorizeChannel(ctx, s.authenticator, principal, channel, direction)
 }
 
