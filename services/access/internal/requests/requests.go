@@ -61,9 +61,6 @@ type Store interface {
 	RenewClientLease(ctx context.Context, deviceID, requestID string, lease time.Duration) (bool, error)
 	HeartbeatRequest(ctx context.Context, deviceID, sessionID, requestID string, lease time.Duration) (store.HeartbeatOutcome, error)
 	ExpireClientLeases(ctx context.Context, limit int) ([]store.Request, error)
-	PendingCancelRequests(ctx context.Context, limit int) ([]store.Request, error)
-	MarkCancelPublished(ctx context.Context, requestID string) error
-	MarkCancelAttempt(ctx context.Context, requestID string) error
 	ClaimNoticeIntents(ctx context.Context, now time.Time, limit int, lease time.Duration) ([]store.Request, error)
 	MarkNoticePublished(ctx context.Context, requestID string, status whalereinv1.OnlineStatus, updatedAt time.Time, now time.Time) (bool, error)
 	MarkNoticeFailure(ctx context.Context, requestID string, now, nextAttempt time.Time) error

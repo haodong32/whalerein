@@ -67,18 +67,12 @@ type fakeStore struct {
 	applyResult    *bool
 	applyErr       error
 
-	renewCalls    []renewCall
-	renewResult   bool
-	renewErr      error
-	expireRows    []store.Request
-	expireErr     error
-	expireLimit   int
-	pendingRows   []store.Request
-	pendingErr    error
-	cancelMarked  []string
-	cancelMarkErr error
-	attemptMarked []string
-	attemptErr    error
+	renewCalls  []renewCall
+	renewResult bool
+	renewErr    error
+	expireRows  []store.Request
+	expireErr   error
+	expireLimit int
 
 	releaseOutcome store.ReleaseOutcome
 	releaseErr     error
@@ -237,29 +231,6 @@ func (f *fakeStore) ExpireClientLeases(_ context.Context, limit int) ([]store.Re
 		return nil, f.expireErr
 	}
 	return f.expireRows, nil
-}
-
-func (f *fakeStore) PendingCancelRequests(_ context.Context, _ int) ([]store.Request, error) {
-	if f.pendingErr != nil {
-		return nil, f.pendingErr
-	}
-	return f.pendingRows, nil
-}
-
-func (f *fakeStore) MarkCancelPublished(_ context.Context, requestID string) error {
-	if f.cancelMarkErr != nil {
-		return f.cancelMarkErr
-	}
-	f.cancelMarked = append(f.cancelMarked, requestID)
-	return nil
-}
-
-func (f *fakeStore) MarkCancelAttempt(_ context.Context, requestID string) error {
-	if f.attemptErr != nil {
-		return f.attemptErr
-	}
-	f.attemptMarked = append(f.attemptMarked, requestID)
-	return nil
 }
 
 type fakeBroker struct {
@@ -995,9 +966,6 @@ func TestLeaseExpiryPublishesNoCancellation(t *testing.T) {
 	if len(f.broker.presence) != 0 {
 		t.Fatalf("expiry published a cancel notice: %v", f.broker.presence)
 	}
-	if len(f.store.attemptMarked) != 0 {
-		t.Fatalf("expiry attempted a legacy cancellation publish: %v", f.store.attemptMarked)
-	}
 }
 
 // TestPresenceUnavailableKnownUnknownAndOnlineAreDistinct covers the three
@@ -1085,58 +1053,6 @@ func TestSessionObservationAC29TouchReportsRenewalFailure(t *testing.T) {
 	f.store.renewErr = errors.New("database unavailable")
 	if renewed, err := f.service.Touch(context.Background(), "d1", "r1"); err == nil || renewed {
 		t.Fatalf("renewal failure = %v %v", renewed, err)
-	}
-}
-
-func TestSessionObservationAC30SweepStoreFailuresRetainWork(t *testing.T) {
-	f := newFixture(t)
-	f.store.expireErr = errors.New("database unavailable")
-	f.service.SweepClientLeases(context.Background())
-	if len(f.broker.presence) != 0 {
-		t.Fatal("expiry failure published a notice")
-	}
-
-	f.store.expireErr = nil
-	f.store.pendingErr = errors.New("database unavailable")
-	f.service.SweepClientLeases(context.Background())
-	if len(f.broker.presence) != 0 {
-		t.Fatal("pending query failure published a notice")
-	}
-}
-
-func TestSessionObservationAC30OfflineHostRetainsPendingCancellation(t *testing.T) {
-	f := newFixture(t)
-	f.store.expireRows = []store.Request{{RequestID: "r1", HostID: "h1", DeviceID: "d1", Status: whalereinv1.OnlineStatus_received, ExpiresAt: f.now.Add(time.Minute)}}
-	f.presence.online["h1"] = false
-	f.service.SweepClientLeases(context.Background())
-	if len(f.broker.presence) != 0 || len(f.store.cancelMarked) != 0 || len(f.store.attemptMarked) != 0 {
-		t.Fatalf("offline host was treated as delivered: %v %v %v", f.broker.presence, f.store.cancelMarked, f.store.attemptMarked)
-	}
-
-	unavailable := false
-	f.presence.available = &unavailable
-	f.presence.online["h1"] = true
-	f.service.SweepClientLeases(context.Background())
-	if len(f.broker.presence) != 0 || len(f.store.cancelMarked) != 0 {
-		t.Fatal("unavailable presence published a notice")
-	}
-}
-
-func TestSessionObservationAC35BookkeepingFailuresDoNotClaimRelease(t *testing.T) {
-	f := newFixture(t)
-	f.store.expireRows = []store.Request{{RequestID: "r1", HostID: "h1", DeviceID: "d1", Status: whalereinv1.OnlineStatus_received, ExpiresAt: f.now.Add(time.Minute)}}
-	f.store.cancelMarkErr = errors.New("database unavailable")
-	f.service.SweepClientLeases(context.Background())
-	if len(f.store.attemptMarked) != 0 {
-		t.Fatal("a successful publish was counted as a failed attempt")
-	}
-
-	f.store.cancelMarkErr = nil
-	f.broker.err = errors.New("ws unavailable")
-	f.store.attemptErr = errors.New("database unavailable")
-	f.service.SweepClientLeases(context.Background())
-	if len(f.store.cancelMarked) != 0 {
-		t.Fatal("failed bookkeeping claimed release")
 	}
 }
 

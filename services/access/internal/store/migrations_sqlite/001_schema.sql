@@ -241,9 +241,6 @@ CREATE TABLE IF NOT EXISTS requests (
     forward_provenance_known INTEGER DEFAULT 0 NOT NULL,
     client_lease_until INTEGER,
     client_lease_state text DEFAULT 'live',
-    cancel_pending INTEGER DEFAULT 0 NOT NULL,
-    cancel_published_at INTEGER,
-    cancel_attempts INTEGER DEFAULT 0 NOT NULL,
     device_session_id text,
     device_session_authority text,
     grant_generation INTEGER,
@@ -314,7 +311,6 @@ CREATE INDEX IF NOT EXISTS host_proof_nonces_created_at ON host_proof_nonces (cr
 CREATE INDEX IF NOT EXISTS host_signature_replays_created_at ON host_signature_replays (created_at);
 CREATE INDEX IF NOT EXISTS pairing_operations_expiry ON pairing_operations (expires_at);
 CREATE INDEX IF NOT EXISTS pairing_tokens_expiry_idx ON pairing_tokens (expires_at);
-CREATE INDEX IF NOT EXISTS requests_cancel_pending ON requests (client_lease_until, request_id) WHERE cancel_pending;
 CREATE INDEX IF NOT EXISTS requests_client_lease_due ON requests (client_lease_until, request_id) WHERE ((client_lease_state = 'live') AND (client_lease_until IS NOT NULL));
 CREATE UNIQUE INDEX IF NOT EXISTS requests_command_unique ON requests (host_id, device_id, command_id) WHERE (command_id <> '');
 CREATE INDEX IF NOT EXISTS requests_device_session_live ON requests (device_session_id) WHERE ((device_session_id IS NOT NULL) AND (client_lease_state = 'live'));

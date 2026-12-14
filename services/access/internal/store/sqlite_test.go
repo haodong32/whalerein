@@ -372,19 +372,12 @@ func TestSQLiteExpiresOnlyTheElapsedClientLease(t *testing.T) {
 	if err != nil || len(due) != 1 || due[0].RequestID != "live" {
 		t.Fatalf("expired request remains eligible for forwarding: %v, count %d", err, len(due))
 	}
-	pending, err := data.PendingCancelRequests(ctx, 4)
-	if err != nil || len(pending) != 1 || pending[0].RequestID != "elapsed" || !pending[0].CancelPending {
-		t.Fatalf("pending exact cancellation: %v, count %d", err, len(pending))
-	}
-	if err := data.MarkCancelPublished(ctx, "elapsed"); err != nil {
-		t.Fatalf("record cancellation: %v", err)
-	}
 	stored, err := data.GetRequest(ctx, "elapsed")
-	if err != nil || stored.ClientLeaseState != store.ClientLeaseExpired || stored.CancelPending || stored.CancelPublishedAt == nil {
-		t.Fatalf("expiry or cancellation was not retained: %v", err)
+	if err != nil || stored.ClientLeaseState != store.ClientLeaseExpired {
+		t.Fatalf("expiry was not retained: %v", err)
 	}
 	sibling, err := data.GetRequest(ctx, "live")
-	if err != nil || sibling.ClientLeaseState != store.ClientLeaseLive || sibling.CancelPending || sibling.CancelPublishedAt != nil {
+	if err != nil || sibling.ClientLeaseState != store.ClientLeaseLive {
 		t.Fatalf("live sibling lease changed: %v", err)
 	}
 }

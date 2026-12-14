@@ -133,9 +133,6 @@ func createRequest(ctx context.Context, queryRow func(context.Context, string, .
 		int32(req.ClientTransportVersion),
 		req.ClientLeaseUntil,
 		string(req.ClientLeaseState),
-		req.CancelPending,
-		req.CancelPublishedAt,
-		req.CancelAttempts,
 		stampGrantGeneration(req),
 		stampRevocationGeneration(req),
 		stampDeviceRevocationGeneration(req),
@@ -154,7 +151,7 @@ func createRequest(ctx context.Context, queryRow func(context.Context, string, .
 	if req.CommandID != "" {
 		insertSQL := `
 			INSERT INTO requests (` + requestInsertColumns + `,forward_provenance_known)
-			VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20,?21,?22,?23,?24,?25,?26,?27,?28,?29,?30,?31,?32,?33,?34,?35,?36,?37,?38,?39,?40,true)
+			VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20,?21,?22,?23,?24,?25,?26,?27,?28,?29,?30,?31,?32,?33,?34,?35,?36,?37,true)
 			ON CONFLICT (host_id, device_id, command_id) WHERE command_id <> '' DO NOTHING
 			RETURNING ` + requestColumns
 		row := queryRow(ctx, insertSQL, args...)
@@ -180,7 +177,7 @@ func createRequest(ctx context.Context, queryRow func(context.Context, string, .
 
 	insertSQL := `
 		INSERT INTO requests (` + requestInsertColumns + `,forward_provenance_known)
-		VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20,?21,?22,?23,?24,?25,?26,?27,?28,?29,?30,?31,?32,?33,?34,?35,?36,?37,?38,?39,?40,true)
+		VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20,?21,?22,?23,?24,?25,?26,?27,?28,?29,?30,?31,?32,?33,?34,?35,?36,?37,true)
 		RETURNING ` + requestColumns
 	row := queryRow(ctx, insertSQL, args...)
 	inserted, err := scanRequest(row)
@@ -436,9 +433,6 @@ func (s *Store) ExpireClientLeases(ctx context.Context, limit int) ([]Request, e
 		)
 		UPDATE requests AS r
 		SET client_lease_state = 'expired',
-		    cancel_pending = true,
-		    cancel_published_at = NULL,
-		    cancel_attempts = 0,
 		    forward_state = 'none',
 		    updated_at = max(r.updated_at, (unixepoch()*1000))
 		FROM due /* FOR UPDATE SKIP LOCKED */
@@ -467,66 +461,6 @@ func (s *Store) ExpireClientLeases(ctx context.Context, limit int) ([]Request, e
 		return nil, fmt.Errorf("expire client leases: %w", err)
 	}
 	return out, nil
-}
-
-// PendingCancelRequests reads a bounded batch of expired rows whose exact
-// cancellation has not been published yet. Rows stay here across restart and
-// publication failure until a publish is recorded.
-func (s *Store) PendingCancelRequests(ctx context.Context, limit int) ([]Request, error) {
-	if limit <= 0 {
-		return nil, nil
-	}
-	rows, err := s.db.Query(ctx, `
-		SELECT `+requestColumns+` FROM requests
-		WHERE cancel_pending AND client_lease_state = 'expired'
-		ORDER BY client_lease_until, request_id
-		LIMIT ?1`, limit)
-	if err != nil {
-		return nil, fmt.Errorf("pending cancel requests: %w", err)
-	}
-	defer rows.Close()
-	out := make([]Request, 0, limit)
-	for rows.Next() {
-		req, err := scanRequest(rows)
-		if err != nil {
-			return nil, fmt.Errorf("pending cancel requests: %w", err)
-		}
-		out = append(out, req)
-	}
-	if err := rows.Err(); err != nil {
-		return nil, fmt.Errorf("pending cancel requests: %w", err)
-	}
-	return out, nil
-}
-
-// MarkCancelPublished records a successful exact-cancellation publish. It does
-// not reopen the lease or rewrite the request status: WebSocket publication is not
-// native claim release.
-func (s *Store) MarkCancelPublished(ctx context.Context, requestID string) error {
-	_, err := s.db.Exec(ctx, `
-		UPDATE requests
-		SET cancel_pending = false,
-		    cancel_published_at = (unixepoch()*1000),
-		    updated_at = max(updated_at, (unixepoch()*1000))
-		WHERE request_id = ?1 AND cancel_pending AND client_lease_state = 'expired'`, requestID)
-	if err != nil {
-		return fmt.Errorf("mark cancellation published: %w", err)
-	}
-	return nil
-}
-
-// MarkCancelAttempt records a failed cancellation publish so the bounded
-// attempt count is durable for replay and diagnostics.
-func (s *Store) MarkCancelAttempt(ctx context.Context, requestID string) error {
-	_, err := s.db.Exec(ctx, `
-		UPDATE requests
-		SET cancel_attempts = cancel_attempts + 1,
-		    updated_at = max(updated_at, (unixepoch()*1000))
-		WHERE request_id = ?1 AND cancel_pending AND client_lease_state = 'expired'`, requestID)
-	if err != nil {
-		return fmt.Errorf("mark cancellation attempt: %w", err)
-	}
-	return nil
 }
 
 // ClaimDueRequests leases due pending rows with. The
@@ -866,7 +800,7 @@ func (s *Store) CountRequests(ctx context.Context) (int, error) {
 func (s *Store) DeleteExpiredQueries(ctx context.Context, before time.Time) (int64, error) {
 	result, err := s.db.Exec(ctx, `DELETE FROM requests WHERE request_id IN (
         SELECT request_id FROM requests WHERE expires_at <= ?1 AND command_id=''
-        AND kind IN (1,2) AND NOT cancel_pending ORDER BY expires_at,request_id LIMIT 2000)`, before)
+        AND kind IN (1,2) ORDER BY expires_at,request_id LIMIT 2000)`, before)
 	if err != nil {
 		return 0, fmt.Errorf("delete expired query records: %w", err)
 	}

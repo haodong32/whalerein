@@ -39,23 +39,20 @@ func requestFixtureRow(digest []byte) pgx.Row {
 		*d[21].(*uint32) = 2
 		*d[22].(**time.Time) = nil
 		*d[23].(*string) = "live"
-		*d[24].(*bool) = false
-		*d[25].(**time.Time) = nil
-		*d[26].(*int) = 0
 		grant, revocation, deviceRevocation, resultLimit := int64(1), int64(1), int64(1), int64(16<<20)
-		*d[27].(**int64) = &grant
-		*d[28].(**int64) = &revocation
-		*d[29].(**int64) = &deviceRevocation
-		*d[30].(**int64) = &resultLimit
-		*d[31].(*int32) = 3
-		*d[32].(*[]byte) = []byte{}
-		*d[33].(*[]byte) = []byte{}
-		*d[34].(*bool) = false
-		*d[35].(*int) = 0
+		*d[24].(**int64) = &grant
+		*d[25].(**int64) = &revocation
+		*d[26].(**int64) = &deviceRevocation
+		*d[27].(**int64) = &resultLimit
+		*d[28].(*int32) = 3
+		*d[29].(*[]byte) = []byte{}
+		*d[30].(*[]byte) = []byte{}
+		*d[31].(*bool) = false
+		*d[32].(*int) = 0
+		*d[33].(**time.Time) = nil
+		*d[34].(**time.Time) = nil
+		*d[35].(*string) = ""
 		*d[36].(**time.Time) = nil
-		*d[37].(**time.Time) = nil
-		*d[38].(*string) = ""
-		*d[39].(**time.Time) = nil
 	}}
 }
 func TestCreateRequestDeduplicatesOnlyWithinHostDeviceCommandAndDigest(t *testing.T) {
@@ -78,7 +75,7 @@ func TestCreateRequestDeduplicatesOnlyWithinHostDeviceCommandAndDigest(t *testin
 			query := func(_ context.Context, sql string, args ...any) pgx.Row {
 				calls++
 				if calls == 1 {
-					if !strings.Contains(sql, "ON CONFLICT (host_id, device_id, command_id)") || len(args) != 40 || args[1] != "host" || args[2] != "device" || args[3] != "command" {
+					if !strings.Contains(sql, "ON CONFLICT (host_id, device_id, command_id)") || len(args) != 37 || args[1] != "host" || args[2] != "device" || args[3] != "command" {
 						t.Fatal("insert did not preserve the dedupe scope")
 					}
 					switch tc.mode {
@@ -124,7 +121,7 @@ func TestCreateReadOnlyRequestHasNoCommandDeduplication(t *testing.T) {
 			calls := 0
 			query := func(_ context.Context, sql string, args ...any) pgx.Row {
 				calls++
-				if strings.Contains(sql, "ON CONFLICT") || len(args) != 40 || args[3] != "" {
+				if strings.Contains(sql, "ON CONFLICT") || len(args) != 37 || args[3] != "" {
 					t.Fatal("read-only request was treated as a control")
 				}
 				if tc.scanErr != nil {
