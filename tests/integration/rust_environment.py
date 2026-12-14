@@ -56,6 +56,23 @@ class RustScenario(AccessEnvironment):
                 (reports / f"access-{self.schema}.log").write_text(
                     self.access.output.read(), encoding="utf-8"
                 )
+                try:
+                    self.plugin.output.flush()
+                    self.plugin.output.seek(0)
+                    (reports / f"host-{self.schema}.log").write_text(
+                        self.plugin.output.read(), encoding="utf-8"
+                    )
+                except (OSError, ValueError, AttributeError):
+                    pass
+                try:
+                    import shutil
+                    source = self.env["WHALEREIN_DATABASE_PATH"]
+                    shutil.copyfile(source, reports / f"access-{self.schema}.db")
+                    for suffix in ("-wal", "-shm"):
+                        if Path(source + suffix).is_file():
+                            shutil.copyfile(source + suffix, reports / f"access-{self.schema}.db{suffix}")
+                except (OSError, KeyError, ValueError):
+                    pass
         except (OSError, ValueError, AttributeError):
             pass
         try:

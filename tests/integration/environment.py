@@ -391,6 +391,17 @@ class Device:
         )
         if success and result.returncode != 0:
             code = values[-1].get("error", {}).get("code", "unknown")
+            try:
+                reports = Path("/reports")
+                if reports.is_dir():
+                    import uuid as _uuid
+                    (reports / ("cli-envelope-" + _uuid.uuid4().hex + ".txt")).write_text(
+                        "argv: " + " ".join(self.args(*commands)) + "\n\n"
+                        + result.stdout + "\nSTDERR:\n" + result.stderr,
+                        encoding="utf-8",
+                    )
+            except OSError:
+                pass
             raise FixtureOutcomeError("cli", code)
         return result.returncode, values
 

@@ -211,6 +211,9 @@ func (c *Conn) handle(frame Frame) bool {
 	}
 	switch frame.Type {
 	case TypeSubscribe:
+		c.server.logger.Debug("ws subscribe",
+			"device", pseudonym(c.principal.DeviceID), "host", pseudonym(c.principal.HostID),
+			"channel", frame.Channel)
 		if err := c.authorized(frame.Channel, DirectionSubscribe); err != nil {
 			if errors.Is(err, ErrUnavailable) {
 				c.closeWith(websocket.CloseInternalServerErr, "authority is unavailable")
@@ -245,6 +248,9 @@ func (c *Conn) handle(frame Frame) bool {
 			c.ack(frame, statusForbidden)
 			return true
 		}
+		c.server.logger.Debug("ws publish",
+			"device", pseudonym(c.principal.DeviceID), "host", pseudonym(c.principal.HostID),
+			"channel", frame.Channel, "bytes", len(frame.Body))
 		if frame.MessageID != 0 && c.seenInbound(frame.MessageID) {
 			c.sendAck(frame)
 			return true
@@ -264,6 +270,8 @@ func (c *Conn) handle(frame Frame) bool {
 	case TypeAck:
 		c.acknowledge(frame.MessageID)
 	case TypePing:
+		c.server.logger.Debug("ws ping",
+			"device", pseudonym(c.principal.DeviceID), "host", pseudonym(c.principal.HostID))
 		c.enqueue(Frame{Type: TypePong, MessageID: frame.MessageID})
 		c.lastPong.Store(time.Now().UnixNano())
 	case TypePong:
@@ -309,6 +317,9 @@ const (
 )
 
 func (c *Conn) ack(frame Frame, status uint32) {
+	c.server.logger.Debug("ws ack",
+		"device", pseudonym(c.principal.DeviceID), "host", pseudonym(c.principal.HostID),
+		"message_id", frame.MessageID, "status", status, "correlation", frame.Channel)
 	c.enqueue(Frame{Type: TypeAck, MessageID: frame.MessageID, Correlation: frame.Channel, ErrorCode: status})
 }
 

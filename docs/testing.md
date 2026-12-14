@@ -196,9 +196,17 @@ WHALEREIN_ACCEPTANCE_START_ACCESS='docker start whalerein-access' \
   fixed a real Core wire bug: best effort was encoded as frame flag `2` while
   Access accepts only zero or the reliable bit, so every Core/CLI connection was
   rejected with 1002 and reconnected forever. The remaining chain failure is
-  later: after Access logs `pairing finished`, the CLI exits with the `timeout`
-  error code, so the pairing finalisation step (Host confirmation or a lane
-  notification) still needs a dedicated follow-up.
+  later. Evidence from the persisted Access log and database: pairing and the
+  device WebSocket handshake succeed (all seven subscriptions are acknowledged,
+  the CLId's channel query is published on `host/{h}/device/{d}/query`), but the
+  Host never subscribes to that per-device query lane - it subscribes only to
+  `host/{h}/request`, `host/{h}/svc/self-status/request` and `presence/{h}` - so
+  the query is dropped and Core times out establishing the Host channel. The
+  Host also publishes every `Outbound::Event` on the host-level `.../event`
+  channel although the variant carries `device_id`, while devices subscribe to
+  `.../device/{d}/event`. Both are real WS-cutover gaps in the Host transport
+  and the next unit must add the per-device query subscriptions and route events
+  by `device_id`.
 - E2E, acceptance and benchmark suites are not run on developer machines without
   Docker; they are compile/hygiene checked locally and must run in the container
   CI tier.
