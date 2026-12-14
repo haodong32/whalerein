@@ -173,17 +173,7 @@ pub fn mkcert_ca_path() -> Option<PathBuf> {
     }
 }
 
-pub(crate) fn read_ca(path: &Path) -> Result<Vec<u8>, ConfigurationError> {
-    let bytes = std::fs::read(path).map_err(|error| {
-        let message = if error.kind() == std::io::ErrorKind::NotFound {
-            "the selected CA certificate was not found; install it or choose a valid ca_file"
-        } else {
-            "the selected CA certificate could not be read"
-        };
-        ConfigurationError::InvalidTls {
-            message: message.into(),
-        }
-    })?;
+pub(crate) fn validate_ca_pem(bytes: &[u8]) -> Result<(), ConfigurationError> {
     if !bytes
         .windows(b"-----BEGIN CERTIFICATE-----".len())
         .any(|window| window == b"-----BEGIN CERTIFICATE-----")
@@ -202,5 +192,20 @@ pub(crate) fn read_ca(path: &Path) -> Result<Vec<u8>, ConfigurationError> {
             message: "the selected CA file contains no certificates".into(),
         });
     }
+    Ok(())
+}
+
+pub(crate) fn read_ca(path: &Path) -> Result<Vec<u8>, ConfigurationError> {
+    let bytes = std::fs::read(path).map_err(|error| {
+        let message = if error.kind() == std::io::ErrorKind::NotFound {
+            "the selected CA certificate was not found; install it or choose a valid ca_file"
+        } else {
+            "the selected CA certificate could not be read"
+        };
+        ConfigurationError::InvalidTls {
+            message: message.into(),
+        }
+    })?;
+    validate_ca_pem(&bytes)?;
     Ok(bytes)
 }

@@ -198,7 +198,24 @@ impl Instance {
         Ok(true)
     }
 
+    pub(crate) fn validate_with_ca(
+        config_path: &Path,
+        configuration: &ClientConfig,
+        ca_override: Option<&[u8]>,
+    ) -> CoreResult<()> {
+        let selected = resolve_path(config_path)?;
+        Self::resolve_with_ca(selected, configuration.clone(), ca_override).map(|_| ())
+    }
+
     fn resolve(config_path: PathBuf, configuration: ClientConfig) -> CoreResult<Self> {
+        Self::resolve_with_ca(config_path, configuration, None)
+    }
+
+    fn resolve_with_ca(
+        config_path: PathBuf,
+        configuration: ClientConfig,
+        ca_override: Option<&[u8]>,
+    ) -> CoreResult<Self> {
         let error = |message| config_error(&config_path, message);
         if configuration.version != VERSION {
             return Err(error("unsupported configuration version; use version = 1"));
@@ -293,7 +310,11 @@ impl Instance {
             }
             ClientService::Standalone => None,
         };
-        let ca_pem = if let Some(cloud) = &cloud {
+        let ca_pem = if let Some(override_pem) = ca_override {
+            crate::configuration::trust::validate_ca_pem(override_pem)
+                .map_err(|_| error("invalid TLS CA certificate"))?;
+            Some(override_pem.to_vec())
+        } else if let Some(cloud) = &cloud {
             TrustResolver::new(&config_path)
                 .resolve(cloud)
                 .map_err(|_| error("official Cloud trust is unavailable; install the required CA"))?

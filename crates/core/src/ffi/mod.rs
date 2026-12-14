@@ -15,7 +15,8 @@ mod secret;
 pub use app_config::{
     app_config_bootstrap, app_config_read, app_config_remove_ca, app_config_remove_cloud_ca,
     app_config_remove_instance, app_config_save_instance, app_config_set_active,
-    app_config_set_reasoning_visible, app_config_validate_instance,
+    app_config_set_default_running_delivery, app_config_set_reasoning_visible,
+    app_config_validate_instance,
 };
 pub use controller::{AppStateObserver, MobileAppController};
 pub use diagnostics::{CoreDiagnosticSink, DiagnosticContext, DiagnosticEventView};
