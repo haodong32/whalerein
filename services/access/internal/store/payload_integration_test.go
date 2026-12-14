@@ -189,13 +189,13 @@ func TestPayloadExpiryClosesReadsAndCleanupRespectsReaders(t *testing.T) {
 	if _, err := s.OpenPayloadRead(ctx, scope, "0123456789abcdef0123456789abcdef", now); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := s.ExpirePayloads(ctx, "node-1", now.Add(3*time.Second), 10); err != nil {
+	if _, err := s.ExpirePayloads(ctx, store.PayloadCleanupScope{Backend: store.ObjectBackendHTTP, OwnerID: "node-1"}, now.Add(3*time.Second), 10); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := s.OpenPayloadRead(ctx, scope, "fedcba9876543210fedcba9876543210", now.Add(3*time.Second)); err == nil {
 		t.Fatal("expired object was still readable")
 	}
-	claimed, err := s.ClaimPayloadCleanup(ctx, "node-1", now.Add(4*time.Second), 10, time.Minute)
+	claimed, err := s.ClaimPayloadCleanup(ctx, store.PayloadCleanupScope{Backend: store.ObjectBackendHTTP, OwnerID: "node-1"}, now.Add(4*time.Second), 10, time.Minute)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -205,7 +205,7 @@ func TestPayloadExpiryClosesReadsAndCleanupRespectsReaders(t *testing.T) {
 	if err := s.ReleasePayloadRead(ctx, admission.Object.ObjectID, "0123456789abcdef0123456789abcdef"); err != nil {
 		t.Fatal(err)
 	}
-	claimed, err = s.ClaimPayloadCleanup(ctx, "node-1", now.Add(4*time.Second), 10, time.Minute)
+	claimed, err = s.ClaimPayloadCleanup(ctx, store.PayloadCleanupScope{Backend: store.ObjectBackendHTTP, OwnerID: "node-1"}, now.Add(4*time.Second), 10, time.Minute)
 	if err != nil || len(claimed) != 1 {
 		t.Fatalf("cleanup after reader close = %+v err=%v", claimed, err)
 	}
@@ -274,7 +274,7 @@ func TestPayloadReconciliationQueriesBoundTheirPages(t *testing.T) {
 	if err != nil || admission.Reason != "" {
 		t.Fatalf("admission = %+v err=%v", admission, err)
 	}
-	stale, err := s.StaleReservedPayloads(ctx, "node-1", now.Add(time.Minute), 10)
+	stale, err := s.StaleReservedPayloads(ctx, store.PayloadCleanupScope{Backend: store.ObjectBackendHTTP, OwnerID: "node-1"}, now.Add(time.Minute), 10)
 	if err != nil || len(stale) != 1 {
 		t.Fatalf("stale = %+v err=%v", stale, err)
 	}
@@ -320,7 +320,7 @@ func TestPayloadMaintenanceIsOwnerScoped(t *testing.T) {
 		t.Fatalf("ready page B = %+v err=%v", pageB, err)
 	}
 
-	expired, err := s.ExpirePayloads(ctx, "node-b", now.Add(2*time.Minute), 10)
+	expired, err := s.ExpirePayloads(ctx, store.PayloadCleanupScope{Backend: store.ObjectBackendHTTP, OwnerID: "node-b"}, now.Add(2*time.Minute), 10)
 	if err != nil || len(expired) != 1 || expired[0].ObjectID != readyB.Object.ObjectID {
 		t.Fatalf("expire B = %+v err=%v", expired, err)
 	}
@@ -337,23 +337,23 @@ func TestPayloadMaintenanceIsOwnerScoped(t *testing.T) {
 	if err != nil || staleB.Reason != "" {
 		t.Fatalf("reserve stale B = %+v err=%v", staleB, err)
 	}
-	stale, err := s.StaleReservedPayloads(ctx, "node-a", now.Add(time.Minute), 10)
+	stale, err := s.StaleReservedPayloads(ctx, store.PayloadCleanupScope{Backend: store.ObjectBackendHTTP, OwnerID: "node-a"}, now.Add(time.Minute), 10)
 	if err != nil || len(stale) != 1 || stale[0].ObjectID != staleA.Object.ObjectID {
 		t.Fatalf("stale A = %+v err=%v", stale, err)
 	}
 
-	claimedA, err := s.ClaimPayloadCleanup(ctx, "node-a", now.Add(2*time.Minute), 10, time.Minute)
+	claimedA, err := s.ClaimPayloadCleanup(ctx, store.PayloadCleanupScope{Backend: store.ObjectBackendHTTP, OwnerID: "node-a"}, now.Add(2*time.Minute), 10, time.Minute)
 	if err != nil || len(claimedA) != 0 {
 		t.Fatalf("node A claimed another owner: %+v err=%v", claimedA, err)
 	}
-	claimedB, err := s.ClaimPayloadCleanup(ctx, "node-b", now.Add(2*time.Minute), 10, time.Minute)
+	claimedB, err := s.ClaimPayloadCleanup(ctx, store.PayloadCleanupScope{Backend: store.ObjectBackendHTTP, OwnerID: "node-b"}, now.Add(2*time.Minute), 10, time.Minute)
 	if err != nil || len(claimedB) != 1 || claimedB[0].ObjectID != readyB.Object.ObjectID {
 		t.Fatalf("claim B = %+v err=%v", claimedB, err)
 	}
 	if deleted, err := s.MarkPayloadDeleted(ctx, readyB.Object.ObjectID, now.Add(2*time.Minute)); err != nil || !deleted {
 		t.Fatalf("delete B = %v err=%v", deleted, err)
 	}
-	if count, err := s.DeletePayloadTombstones(ctx, "node-a", now.Add(48*time.Hour), 10); err != nil || count != 0 {
+	if count, err := s.DeletePayloadTombstones(ctx, store.PayloadCleanupScope{Backend: store.ObjectBackendHTTP, OwnerID: "node-a"}, now.Add(48*time.Hour), 10); err != nil || count != 0 {
 		t.Fatalf("node A deleted another owner's tombstone: count=%d err=%v", count, err)
 	}
 	if _, err := s.GetPayload(ctx, readyB.Object.ObjectID); err != nil {

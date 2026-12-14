@@ -14,6 +14,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/whalerein/whalerein/services/access/internal/objectcleanup"
 	"github.com/whalerein/whalerein/services/access/internal/store"
 )
 
@@ -439,12 +440,12 @@ func (s *Service) Recover(ctx context.Context) error {
 	batch := s.config.CleanupBatch
 	var errs []error
 	ownerID := s.ownerID()
-	expired, err := s.store.ExpirePayloads(ctx, ownerID, now, batch)
+	expired, err := s.store.ExpirePayloads(ctx, store.PayloadCleanupScope{Backend: store.ObjectBackendHTTP, OwnerID: ownerID}, now, batch)
 	if err != nil {
 		errs = append(errs, err)
 	}
 	repairs := len(expired)
-	stale, err := s.store.StaleReservedPayloads(ctx, ownerID, now.Add(-s.config.UploadTimeout), batch)
+	stale, err := s.store.StaleReservedPayloads(ctx, store.PayloadCleanupScope{Backend: store.ObjectBackendHTTP, OwnerID: ownerID}, now.Add(-s.config.UploadTimeout), batch)
 	if err != nil {
 		errs = append(errs, err)
 	}
@@ -521,52 +522,45 @@ func (s *Service) Recover(ctx context.Context) error {
 
 // Cleanup expires elapsed objects, deletes files with no active reader,
 // releases capacity once, and retries failed deletions with a bounded backoff.
+// The shared objectcleanup pass owns the quota and lease semantics; this method
+// supplies only the local-file backend hook and the operator metrics.
 func (s *Service) Cleanup(ctx context.Context) (CleanupResult, error) {
 	result := CleanupResult{}
 	if !s.Enabled() {
 		return result, ErrDisabled
 	}
-	now := s.now().UTC()
 	ownerID := s.ownerID()
-	expired, err := s.store.ExpirePayloads(ctx, ownerID, now, s.config.CleanupBatch)
-	if err != nil {
-		return result, err
-	}
-	result.Expired = len(expired)
-	claimed, err := s.store.ClaimPayloadCleanup(ctx, ownerID, now, s.config.CleanupBatch, s.cleanupLease())
-	if err != nil {
-		return result, err
-	}
-	var errs []error
-	for _, object := range claimed {
-		if !s.owns(object) {
-			continue
-		}
-		if err := s.removeObjectFiles(object.ObjectID); err != nil {
-			result.Failed++
-			retry := s.cleanupRetry(object.CleanupTries)
-			if markErr := s.store.MarkPayloadCleanupFailure(ctx, object.ObjectID, s.now().UTC(), retry); markErr != nil {
-				errs = append(errs, markErr)
-			}
-			errs = append(errs, err)
-			continue
-		}
-		deleted, err := s.store.MarkPayloadDeleted(ctx, object.ObjectID, s.now().UTC())
-		if err != nil {
-			errs = append(errs, err)
-			continue
-		}
-		if deleted {
-			result.Deleted++
-			result.ReclaimedBytes += object.Reserved
-		}
-	}
-	tombstones, err := s.store.DeletePayloadTombstones(ctx, ownerID, now.Add(-s.config.Retention), s.config.CleanupBatch)
-	if err != nil {
-		errs = append(errs, err)
-	} else {
-		result.Tombstones = tombstones
-	}
+	scope := store.PayloadCleanupScope{Backend: store.ObjectBackendHTTP, OwnerID: ownerID}
+	sweep, err := objectcleanup.Sweep(ctx, objectcleanup.Steps{
+		Batch:     s.config.CleanupBatch,
+		Lease:     s.cleanupLease(),
+		Retention: s.config.Retention,
+		Now:       s.now,
+		Expire: func(ctx context.Context, now time.Time, limit int) ([]store.PayloadObject, error) {
+			return s.store.ExpirePayloads(ctx, scope, now, limit)
+		},
+		Claim: func(ctx context.Context, now time.Time, limit int, lease time.Duration) ([]store.PayloadObject, error) {
+			return s.store.ClaimPayloadCleanup(ctx, scope, now, limit, lease)
+		},
+		Delete: func(_ context.Context, object store.PayloadObject) error {
+			return s.removeObjectFiles(object.ObjectID)
+		},
+		MarkFailure: func(ctx context.Context, object store.PayloadObject, now time.Time) error {
+			return s.store.MarkPayloadCleanupFailure(ctx, object.ObjectID, now, s.cleanupRetry(object.CleanupTries))
+		},
+		MarkDeleted: func(ctx context.Context, objectID string, now time.Time) (bool, error) {
+			return s.store.MarkPayloadDeleted(ctx, objectID, now)
+		},
+		Tombstones: func(ctx context.Context, before time.Time, limit int) (int64, error) {
+			return s.store.DeletePayloadTombstones(ctx, scope, before, limit)
+		},
+		Keep: s.owns,
+	})
+	result.Expired = sweep.Expired
+	result.Deleted = sweep.Deleted
+	result.Failed = sweep.Failed
+	result.ReclaimedBytes = sweep.ReclaimedBytes
+	result.Tombstones = sweep.Tombstones
 	if s.metrics != nil {
 		s.metrics.PayloadCleanup(result.Deleted, result.ReclaimedBytes, result.Failed)
 	}
@@ -578,7 +572,7 @@ func (s *Service) Cleanup(ctx context.Context) (CleanupResult, error) {
 			"reclaimed_bytes", result.ReclaimedBytes,
 			"failed", result.Failed)
 	}
-	return result, errors.Join(errs...)
+	return result, err
 }
 
 func (s *Service) cleanupLease() time.Duration {

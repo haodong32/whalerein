@@ -37,26 +37,26 @@ func TestS3TransportHelpersFailClosed(t *testing.T) {
 			_, err := data.SetPayloadUploadID(ctx, "0123456789abcdef0123456789abcdef", "upload-1", now)
 			return err
 		}},
-		{"S3ExpirePayloads", func() error {
-			_, err := data.S3ExpirePayloads(ctx, now, 10)
+		{"ExpirePayloads", func() error {
+			_, err := data.ExpirePayloads(ctx, store.PayloadCleanupScope{Backend: store.ObjectBackendS3}, now, 10)
 			return err
 		}},
-		{"S3ClaimPayloadCleanup", func() error {
+		{"ClaimPayloadCleanup", func() error {
 			// A zero lease must fall back to the bounded default, not hang the
 			// claim query with an unbounded retry window.
-			_, err := data.S3ClaimPayloadCleanup(ctx, now, 10, 0)
+			_, err := data.ClaimPayloadCleanup(ctx, store.PayloadCleanupScope{Backend: store.ObjectBackendS3}, now, 10, 0)
 			return err
 		}},
-		{"S3StaleReservedPayloads", func() error {
-			_, err := data.S3StaleReservedPayloads(ctx, now, 10)
+		{"StaleReservedPayloads", func() error {
+			_, err := data.StaleReservedPayloads(ctx, store.PayloadCleanupScope{Backend: store.ObjectBackendS3}, now, 10)
 			return err
 		}},
 		{"S3PendingUploads", func() error {
 			_, err := data.S3PendingUploads(ctx, 10)
 			return err
 		}},
-		{"S3DeletePayloadTombstones", func() error {
-			_, err := data.S3DeletePayloadTombstones(ctx, now, 10)
+		{"DeletePayloadTombstones", func() error {
+			_, err := data.DeletePayloadTombstones(ctx, store.PayloadCleanupScope{Backend: store.ObjectBackendS3}, now, 10)
 			return err
 		}},
 		{"S3PayloadStats", func() error {
@@ -77,11 +77,11 @@ func TestS3ClaimPayloadCleanupDefaultsTheLease(t *testing.T) {
 	data, ctx := openSQLite(t)
 	now := time.Now().UTC().Truncate(time.Millisecond)
 	reserveS3Payload(t, data, ctx, "22222222222222222222222222222222", now.Add(time.Hour))
-	expired, err := data.S3ExpirePayloads(ctx, now.Add(2*time.Hour), 10)
+	expired, err := data.ExpirePayloads(ctx, store.PayloadCleanupScope{Backend: store.ObjectBackendS3}, now.Add(2*time.Hour), 10)
 	if err != nil || len(expired) != 1 {
 		t.Fatalf("expire = %#v, %v", expired, err)
 	}
-	claimed, err := data.S3ClaimPayloadCleanup(ctx, now.Add(2*time.Hour), 10, 0)
+	claimed, err := data.ClaimPayloadCleanup(ctx, store.PayloadCleanupScope{Backend: store.ObjectBackendS3}, now.Add(2*time.Hour), 10, 0)
 	if err != nil || len(claimed) != 1 {
 		t.Fatalf("zero-lease claim = %#v, %v", claimed, err)
 	}

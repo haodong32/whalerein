@@ -33,74 +33,6 @@ func (s *Store) SetPayloadUploadID(ctx context.Context, objectID, uploadID strin
 	return object, nil
 }
 
-// S3ExpirePayloads closes one bounded batch of elapsed S3 objects. It mirrors
-// ExpirePayloads without the owner filter; cleanup still needs a separate pass
-// before any charge is released.
-func (s *Store) S3ExpirePayloads(ctx context.Context, now time.Time, limit int) ([]PayloadObject, error) {
-	if limit <= 0 {
-		return nil, nil
-	}
-	rows, err := s.poolQuery(ctx, `
-		UPDATE temporary_ciphertext_objects
-		SET state = 'expired', next_attempt_at = ?1, updated_at = ?1
-		WHERE object_id IN (
-			SELECT object_id FROM temporary_ciphertext_objects
-			WHERE backend = 's3' AND state IN ('reserved', 'ready') AND expires_at <= ?1
-			ORDER BY expires_at
-			LIMIT ?2
-		)
-		RETURNING `+payloadColumns, now, limit)
-	if err != nil {
-		return nil, err
-	}
-	return collectPayloads(rows)
-}
-
-// S3ClaimPayloadCleanup leases one bounded batch of expired S3 objects with no
-// active reader. Advancing next_attempt_at bounds a crashed cleanup worker
-// without releasing the charge.
-func (s *Store) S3ClaimPayloadCleanup(ctx context.Context, now time.Time, limit int, lease time.Duration) ([]PayloadObject, error) {
-	if limit <= 0 {
-		return nil, nil
-	}
-	if lease <= 0 {
-		lease = time.Minute
-	}
-	rows, err := s.poolQuery(ctx, `
-		UPDATE temporary_ciphertext_objects
-		SET next_attempt_at = ?3, updated_at = ?1
-		WHERE object_id IN (
-			SELECT object_id FROM temporary_ciphertext_objects
-			WHERE backend = 's3' AND state = 'expired' AND reader_count = 0
-				AND (next_attempt_at IS NULL OR next_attempt_at <= ?1)
-			ORDER BY next_attempt_at, object_id
-			LIMIT ?2
-		)
-		RETURNING `+payloadColumns, now, limit, now.Add(lease))
-	if err != nil {
-		return nil, err
-	}
-	return collectPayloads(rows)
-}
-
-// S3StaleReservedPayloads lists reservations that never finished inside the
-// upload window. Restart reconciliation decides whether a committed object can
-// be published or the attempt must be abandoned.
-func (s *Store) S3StaleReservedPayloads(ctx context.Context, before time.Time, limit int) ([]PayloadObject, error) {
-	if limit <= 0 {
-		return nil, nil
-	}
-	rows, err := s.poolQuery(ctx, `SELECT `+payloadColumns+`
-		FROM temporary_ciphertext_objects
-		WHERE backend = 's3' AND state = 'reserved' AND updated_at <= ?1
-		ORDER BY updated_at
-		LIMIT ?2`, before, limit)
-	if err != nil {
-		return nil, err
-	}
-	return collectPayloads(rows)
-}
-
 // S3PendingUploads lists live or pending-cleanup S3 rows that have a provider
 // upload id. These are the only rows restart reconciliation can query against
 // the provider.
@@ -117,25 +49,6 @@ func (s *Store) S3PendingUploads(ctx context.Context, limit int) ([]PayloadObjec
 		return nil, err
 	}
 	return collectPayloads(rows)
-}
-
-// S3DeletePayloadTombstones removes bounded deleted S3 metadata.
-func (s *Store) S3DeletePayloadTombstones(ctx context.Context, before time.Time, limit int) (int64, error) {
-	if limit <= 0 {
-		return 0, nil
-	}
-	tag, err := s.poolExec(ctx, `
-		DELETE FROM temporary_ciphertext_objects
-		WHERE object_id IN (
-			SELECT object_id FROM temporary_ciphertext_objects
-			WHERE backend = 's3' AND state = 'deleted' AND updated_at <= ?1
-			ORDER BY updated_at
-			LIMIT ?2
-		)`, before, limit)
-	if err != nil {
-		return 0, err
-	}
-	return tag.RowsAffected(), nil
 }
 
 // PayloadS3Stats is one aggregate snapshot for S3-backed rows. It mirrors

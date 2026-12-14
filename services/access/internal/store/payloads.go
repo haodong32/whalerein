@@ -502,12 +502,25 @@ func (s *Store) CancelPayload(ctx context.Context, scope PayloadReadScope, now t
 	return object, nil
 }
 
-// ExpirePayloads moves one bounded batch of this owner's elapsed objects to
+// PayloadCleanupScope selects the attachment rows one lifecycle pass may
+// mutate: one backend, optionally restricted to one owner node. A distinct-root
+// node must never delete metadata whose copies live under another root.
+type PayloadCleanupScope struct {
+	Backend string
+	OwnerID string
+}
+
+func (s PayloadCleanupScope) args() (backend string, owner string) {
+	return s.Backend, s.OwnerID
+}
+
+// ExpirePayloads moves one bounded batch of elapsed objects of one backend to
 // expired. Expiry closes admission for reads and staging without waiting for
-// file cleanup. The owner filter keeps a distinct-root node from mutating rows
-// whose files live on another node.
-func (s *Store) ExpirePayloads(ctx context.Context, ownerID string, now time.Time, limit int) ([]PayloadObject, error) {
-	if limit <= 0 || ownerID == "" {
+// file or object cleanup. The owner filter keeps a distinct-root node from
+// mutating rows whose copies live on another node.
+func (s *Store) ExpirePayloads(ctx context.Context, scope PayloadCleanupScope, now time.Time, limit int) ([]PayloadObject, error) {
+	backend, ownerID := scope.args()
+	if limit <= 0 || backend == "" {
 		return nil, nil
 	}
 	rows, err := s.poolQuery(ctx, `
@@ -515,12 +528,12 @@ func (s *Store) ExpirePayloads(ctx context.Context, ownerID string, now time.Tim
 		SET state = 'expired', next_attempt_at = ?1, updated_at = ?1
 		WHERE object_id IN (
 			SELECT object_id FROM temporary_ciphertext_objects
-			WHERE state IN ('reserved', 'ready') AND expires_at <= ?1
-				AND owner_id = ?3
+			WHERE backend = ?3 AND (?4 = '' OR owner_id = ?4)
+				AND state IN ('reserved', 'ready') AND expires_at <= ?1
 			ORDER BY expires_at
 			LIMIT ?2
 		)
-		RETURNING `+payloadColumns, now, limit, ownerID)
+		RETURNING `+payloadColumns, now, limit, backend, ownerID)
 	if err != nil {
 		return nil, err
 	}
@@ -531,8 +544,9 @@ func (s *Store) ExpirePayloads(ctx context.Context, ownerID string, now time.Tim
 // with no active reader. Advancing next_attempt_at bounds a crashed cleanup
 // worker without releasing the charge. Only the owner may delete the file and
 // release the shared metadata row.
-func (s *Store) ClaimPayloadCleanup(ctx context.Context, ownerID string, now time.Time, limit int, lease time.Duration) ([]PayloadObject, error) {
-	if limit <= 0 || ownerID == "" {
+func (s *Store) ClaimPayloadCleanup(ctx context.Context, scope PayloadCleanupScope, now time.Time, limit int, lease time.Duration) ([]PayloadObject, error) {
+	backend, ownerID := scope.args()
+	if limit <= 0 || backend == "" {
 		return nil, nil
 	}
 	if lease <= 0 {
@@ -543,13 +557,13 @@ func (s *Store) ClaimPayloadCleanup(ctx context.Context, ownerID string, now tim
 		SET next_attempt_at = ?3, updated_at = ?1
 		WHERE object_id IN (
 			SELECT object_id FROM temporary_ciphertext_objects
-			WHERE state = 'expired' AND reader_count = 0
+			WHERE backend = ?4 AND (?5 = '' OR owner_id = ?5)
+				AND state = 'expired' AND reader_count = 0
 				AND (next_attempt_at IS NULL OR next_attempt_at <= ?1)
-				AND owner_id = ?4
 			ORDER BY next_attempt_at NULLS FIRST, object_id
 			LIMIT ?2
 		)
-		RETURNING `+payloadColumns, now, limit, now.Add(lease), ownerID)
+		RETURNING `+payloadColumns, now, limit, now.Add(lease), backend, ownerID)
 	if err != nil {
 		return nil, err
 	}
@@ -584,18 +598,20 @@ func (s *Store) MarkPayloadDeleted(ctx context.Context, objectID string, now tim
 }
 
 // DeletePayloadTombstones removes bounded deleted metadata for this owner.
-func (s *Store) DeletePayloadTombstones(ctx context.Context, ownerID string, before time.Time, limit int) (int64, error) {
-	if limit <= 0 || ownerID == "" {
+func (s *Store) DeletePayloadTombstones(ctx context.Context, scope PayloadCleanupScope, before time.Time, limit int) (int64, error) {
+	backend, ownerID := scope.args()
+	if limit <= 0 || backend == "" {
 		return 0, nil
 	}
 	tag, err := s.poolExec(ctx, `
 		DELETE FROM temporary_ciphertext_objects
 		WHERE object_id IN (
 			SELECT object_id FROM temporary_ciphertext_objects
-			WHERE state = 'deleted' AND updated_at <= ?1 AND owner_id = ?3
+			WHERE backend = ?3 AND (?4 = '' OR owner_id = ?4)
+				AND state = 'deleted' AND updated_at <= ?1
 			ORDER BY updated_at
 			LIMIT ?2
-		)`, before, limit, ownerID)
+		)`, before, limit, backend, ownerID)
 	if err != nil {
 		return 0, err
 	}
@@ -605,15 +621,17 @@ func (s *Store) DeletePayloadTombstones(ctx context.Context, ownerID string, bef
 // StaleReservedPayloads lists this owner's reservations that never completed
 // inside the upload window. Reconciliation decides whether a committed file can
 // be published or the reservation must be abandoned.
-func (s *Store) StaleReservedPayloads(ctx context.Context, ownerID string, before time.Time, limit int) ([]PayloadObject, error) {
-	if limit <= 0 || ownerID == "" {
+func (s *Store) StaleReservedPayloads(ctx context.Context, scope PayloadCleanupScope, before time.Time, limit int) ([]PayloadObject, error) {
+	backend, ownerID := scope.args()
+	if limit <= 0 || backend == "" {
 		return nil, nil
 	}
 	rows, err := s.poolQuery(ctx, `SELECT `+payloadColumns+`
 		FROM temporary_ciphertext_objects
-		WHERE state = 'reserved' AND updated_at <= ?1 AND owner_id = ?3
+		WHERE backend = ?3 AND (?4 = '' OR owner_id = ?4)
+			AND state = 'reserved' AND updated_at <= ?1
 		ORDER BY updated_at
-		LIMIT ?2`, before, limit, ownerID)
+		LIMIT ?2`, before, limit, backend, ownerID)
 	if err != nil {
 		return nil, err
 	}
