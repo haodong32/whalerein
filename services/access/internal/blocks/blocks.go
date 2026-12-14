@@ -1,4 +1,4 @@
-package meter
+package blocks
 
 // Block-list enforcement: apply Cloud's durable workspace blocks, push the
 // blocked-principal set to connected clients and kick Device connections in
@@ -15,6 +15,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/whalerein/whalerein/services/access/internal/meter"
 	"github.com/whalerein/whalerein/services/access/internal/store"
 	accesssync "github.com/whalerein/whalerein/services/access/internal/sync"
 )
@@ -87,7 +88,7 @@ func (h *BlockHandler) Apply(ctx context.Context, command accesssync.Command) (a
 		return accesssync.Receipt{}, errors.New("workspace block: invalid workspace id")
 	}
 	switch payload.GetMeter() {
-	case RelayMeter, WorkspaceMeterObject:
+	case meter.RelayMeter, WorkspaceMeterObject:
 	default:
 		return accesssync.Receipt{}, errors.New("workspace block: meter must be relay or object")
 	}
@@ -263,7 +264,7 @@ func (e *Enforcer) Reconcile(ctx context.Context) error {
 	activeRelay := make(map[string]store.WorkspaceBlock)
 	relayRows := make(map[string]store.WorkspaceBlock)
 	for _, row := range rows {
-		if row.Meter != RelayMeter {
+		if row.Meter != meter.RelayMeter {
 			continue
 		}
 		relayRows[row.WorkspaceID] = row
@@ -430,7 +431,7 @@ func (e *Enforcer) RelayBlock(ctx context.Context, deviceID, hostID string) (tim
 		return time.Time{}, false, err
 	}
 	now := e.now()
-	block, ok, err := e.store.ActiveWorkspaceBlock(ctx, workspace, RelayMeter, now)
+	block, ok, err := e.store.ActiveWorkspaceBlock(ctx, workspace, meter.RelayMeter, now)
 	if err != nil {
 		return time.Time{}, false, err
 	}

@@ -5,6 +5,11 @@
 // The meter never decides quota. It counts only positive deltas of the
 // broker's cumulative per-connection counters, so a stale, duplicated or
 // reset counter line cannot produce a negative or repeated charge.
+//
+// This package is accounting only. Quota enforcement (durable workspace
+// blocks, the blocked-principal set, client pushes and Device kicks) lives in
+// package blocks, and NIC counter IO in package hostnic; meter never imports
+// either of them.
 package meter
 
 import (

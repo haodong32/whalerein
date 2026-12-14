@@ -1,4 +1,4 @@
-package meter
+package blocks
 
 import (
 	"context"
@@ -11,6 +11,7 @@ import (
 	"unicode/utf8"
 
 	whalereinv1 "github.com/whalerein/whalerein/proto/v1/bindings/go"
+	"github.com/whalerein/whalerein/services/access/internal/meter"
 	"github.com/whalerein/whalerein/services/access/internal/store"
 	accesssync "github.com/whalerein/whalerein/services/access/internal/sync"
 )
@@ -619,8 +620,8 @@ func TestEnforcerKeepsTheLongestBlockForADeviceInTwoWorkspaces(t *testing.T) {
 	later := now.Add(20 * 24 * time.Hour)
 	store := &fakeBlockStore{
 		blocks: []store.WorkspaceBlock{
-			{WorkspaceID: "ws-1", Meter: RelayMeter, Blocked: true, Until: earlier, Revision: 10},
-			{WorkspaceID: "ws-2", Meter: RelayMeter, Blocked: true, Until: later, Revision: 12},
+			{WorkspaceID: "ws-1", Meter: meter.RelayMeter, Blocked: true, Until: earlier, Revision: 10},
+			{WorkspaceID: "ws-2", Meter: meter.RelayMeter, Blocked: true, Until: later, Revision: 12},
 		},
 		devices: map[string][]string{"ws-1": {"d1"}, "ws-2": {"d1"}},
 	}

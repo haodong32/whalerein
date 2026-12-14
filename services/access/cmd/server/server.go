@@ -20,6 +20,7 @@ import (
 	"github.com/whalerein/whalerein/services/access/internal/clientaddr"
 
 	whalereinv1 "github.com/whalerein/whalerein/proto/v1/bindings/go"
+	"github.com/whalerein/whalerein/services/access/internal/blocks"
 	"github.com/whalerein/whalerein/services/access/internal/config"
 	"github.com/whalerein/whalerein/services/access/internal/diagnostics"
 	"github.com/whalerein/whalerein/services/access/internal/enforce"
@@ -202,17 +203,17 @@ func runServerWithStore(ctx context.Context, cfg config.Config, logger *slog.Log
 	if err != nil {
 		return err
 	}
-	var blockEnforcer *meter.Enforcer
+	var blockEnforcer *blocks.Enforcer
 	if syncClient != nil {
-		blockEnforcer, err = meter.NewEnforcer(meter.EnforcerConfig{}, db, service, logger)
+		blockEnforcer, err = blocks.NewEnforcer(blocks.EnforcerConfig{}, db, service, logger)
 		if err != nil {
 			return fmt.Errorf("workspace block enforcement: %w", err)
 		}
-		blockHandler, handlerErr := meter.NewBlockHandler(db, blockEnforcer.Notify)
+		blockHandler, handlerErr := blocks.NewBlockHandler(db, blockEnforcer.Notify)
 		if handlerErr != nil {
 			return fmt.Errorf("workspace block handler: %w", handlerErr)
 		}
-		if err := syncClient.RegisterCommand(meter.WorkspaceBlockKind, blockHandler); err != nil {
+		if err := syncClient.RegisterCommand(blocks.WorkspaceBlockKind, blockHandler); err != nil {
 			return fmt.Errorf("register workspace block handler: %w", err)
 		}
 	}
