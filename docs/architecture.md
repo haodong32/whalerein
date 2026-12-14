@@ -72,7 +72,29 @@ implementation packages stay under `services/access/internal/`.
 | Directory summary counts | Host (signed `HostReady`) | Access and Central verify signature and track server freshness. |
 | Local client presence | Hub (`OwnerSnapshot`) | Local-only; remote views receive counts only. |
 | WebSocket connection | Access registry | Access derives presence and meters bytes. |
+| Usage collection (per-node counters, report batches) | Access (`meter`) | Durable outbox in SQLite; Cloud dedupes by `(node, incarnation, seq)`. |
+| Billing ledger, node cost and NIC reconciliation | Cloud (`limits`, `node_usage_daily`, `node_nic_daily`) | Access keeps no day/month rollups. |
+| Workspace blocks and quota decisions | Cloud (`limits`); Access `blocks` only enforces | Access mirrors the durable block rows and kicks blocked Devices. |
+| Usage and limit audit | Cloud (`limits_audit`, usage rows) | Access logs only; no local audit replica. |
 | Client connection/channel | Core runtime | Memory only. |
+
+## Metering and enforcement boundary
+
+`services/access/internal/meter` counts bytes only: it turns transport
+counters and relay bodies into attributed deltas, folds them into UTC-minute
+windows and hands durable `usage_batch` events to the Cloud sync outbox. It owns
+no billing period, no day/month rollup and no enforcement decision.
+`services/access/internal/blocks` owns enforcement alone: it applies Cloud's
+`workspace_block` command, keeps the blocked-principal set, pushes it to clients
+and kicks Device connections. NIC counter IO lives in
+`services/access/internal/hostnic`.
+
+Cloud is the single accounting authority: `limits` compares the ledger against
+the effective quota, records `usage_monthly`, `node_usage_daily`,
+`node_nic_daily` and the audit log, and publishes blocks. Keeping the rollups
+only in Cloud is what removes the duplication without dropping billing, audit
+or blocking: Access remains an offline-capable collector whose batches are
+deduplicated by node, incarnation and sequence.
 
 ## Request and event paths
 

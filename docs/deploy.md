@@ -305,14 +305,14 @@ rather than migrated in place (see the Cloud release notes).
   `objectcleanup` lifecycle and one set of store methods with a backend/origin
   predicate serve both the local-disk and S3 backends. The recovery paths,
   finish/verify and stat/space checks remain backend-specific.
-- `#20` metering slimming is partial and its remainder is deliberately **not**
-  implemented. NIC counters feed node cost reconciliation (`node_nic_daily`,
-  24-month retention), the UTC-minute windows are Central's booking granularity
-  (`node_usage_daily`/`usage_monthly`), and blocking is Cloud-driven via
-  `workspace_block` rather than computed in the meter. Deleting them would change
-  billing, audit and enforcement-timing semantics, not remove dead code. A
-  cosmetic follow-up could move the NIC reader out of the meter package into
-  node-sync health.
+- `#20` metering slimming: the architectural cleanup is done (see
+  `docs/architecture.md`, "Metering and enforcement boundary"). Access `meter`
+  now counts only and keeps a durable outbox; `blocks` owns enforcement; NIC IO
+  lives in `hostnic`. Cloud remains the single accounting authority for
+  `usage_monthly`, `node_usage_daily`, `node_nic_daily`, `limits_audit` and
+  `workspace_block`, so billing, audit and blocking are unchanged. Deleting
+  those Cloud-side rollups would change billing and enforcement semantics, so
+  that remainder stays a product decision, not dead-code removal.
 - Wave 3 client work is partly done: `#25` revoked-command identities now live
   in one anchored table with a one-time import; `#19` now has a shared
   `crates/cloud-account` catalogue/transport/read-only calls and the desktop
