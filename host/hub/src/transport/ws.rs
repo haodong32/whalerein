@@ -36,6 +36,13 @@ pub const SUBPROTOCOL: &str = "whalerein.v1";
 const MAX_FRAME: usize = 1 << 20;
 /// Default URL path of the transport endpoint.
 const DEFAULT_PATH: &str = "/v1/ws";
+/// A stalled socket must not wedge the writer; the connection reconnects.
+const WRITE_TIMEOUT: Duration = Duration::from_secs(5);
+/// Outbound reliable publishes are retried this many times before the
+/// connection is recycled (Access re-publishes rows without a result).
+const MAX_PUBLISH_ATTEMPTS: u32 = 5;
+/// The only defined frame flag: a reliable delivery.
+const FLAG_RELIABLE: u16 = 1;
 
 // Frame types. The numeric values are part of the wire contract.
 const TYPE_SUBSCRIBE: u8 = 1;
@@ -254,8 +261,16 @@ impl Frame {
             return Err(WsError::Client("unknown frame type".into()));
         }
         let flags = u16::from_be_bytes([raw[2], raw[3]]);
+        if flags & !FLAG_RELIABLE != 0 {
+            return Err(WsError::Protocol("unknown frame flags".into()));
+        }
         let message_id = u64::from_be_bytes(raw[4..12].try_into().expect("fixed width"));
         let seq = u64::from_be_bytes(raw[12..20].try_into().expect("fixed width"));
+        if seq != 0 {
+            return Err(WsError::Protocol(
+                "reserved sequence field must be zero".into(),
+            ));
+        }
         let deadline_unix_ms =
             u64::from_be_bytes(raw[20..28].try_into().expect("fixed width")) as i64;
         let error_code = u32::from_be_bytes(raw[28..32].try_into().expect("fixed width"));
@@ -405,6 +420,8 @@ pub enum WsError {
     CredentialRejected,
     #[error("relay client failed: {0}")]
     Client(String),
+    #[error("relay protocol error: {0}")]
+    Protocol(String),
 }
 
 /// Channels one Host uses. Channel names replace WebSocket topics one for one.
@@ -521,13 +538,16 @@ pub async fn run(
         router.set_outbox(outbound_tx, outbound_overflow.clone());
         let (result_tx, mut result_rx) = mpsc::channel::<(String, Vec<u8>)>(64);
         let (writer_tx, mut writer_rx) = mpsc::channel::<Message>(OUTBOUND_CAPACITY);
+        let writer_failure = Arc::new(tokio::sync::Notify::new());
+        let writer_signal = Arc::clone(&writer_failure);
         let writer = tokio::spawn(async move {
             while let Some(message) = writer_rx.recv().await {
-                if sink.send(message).await.is_err() {
-                    return;
+                if !write_bounded(&mut sink, message, WRITE_TIMEOUT).await {
+                    break;
                 }
             }
-            let _ = sink.flush().await;
+            let _ = tokio::time::timeout(WRITE_TIMEOUT, sink.flush()).await;
+            writer_signal.notify_one();
         });
         let connection_generation = super::router::next_receive_generation();
         let mut ready = false;
@@ -599,11 +619,26 @@ pub async fn run(
                     }
                 }
                 _ = retry.tick(), if ready && !pending.is_empty() => {
-                    let retries: Vec<PendingPublish> = pending
-                        .values_mut()
-                        .map(|publish| { publish.attempts += 1; publish.clone() })
-                        .filter(|publish| publish.attempts <= 5)
-                        .collect();
+                    let mut exhausted = 0usize;
+                    pending.retain(|_, publish| {
+                        publish.attempts += 1;
+                        if publish.attempts > MAX_PUBLISH_ATTEMPTS {
+                            exhausted += 1;
+                            false
+                        } else {
+                            true
+                        }
+                    });
+                    if exhausted > 0 {
+                        logging::warn(
+                            LogFields::new("transport", "publish_retry_exhausted")
+                                .with_error_code("transport_publish_retry_exhausted"),
+                            "a reliable publish exhausted its retries; recycling the connection",
+                        );
+                        router.note_cloud_lost();
+                        break;
+                    }
+                    let retries: Vec<PendingPublish> = pending.values().cloned().collect();
                     for publish in retries {
                         let frame = Frame { kind: TYPE_PUBLISH, message_id: publish.message_id, body: publish.body, ..Frame::new(TYPE_PUBLISH, publish.channel) };
                         if send_frame(&writer_tx, frame).await.is_err() {
@@ -638,6 +673,13 @@ pub async fn run(
                             break;
                         }
                     }
+                }
+                _ = writer_failure.notified() => {
+                    // The writer stopped (socket error or write timeout). Queued
+                    // sends would fail, so recycle the connection instead of
+                    // leaving a half-dead transport.
+                    router.note_cloud_lost();
+                    break;
                 }
                 message = source.next() => {
                     let Some(Ok(message)) = message else { break };
@@ -704,10 +746,10 @@ pub async fn run(
                                         channels.result.clone()
                                     };
                                     let permits = Arc::clone(&permits);
-                                    let deadline = frame.deadline_unix_ms;
                                     requests.spawn(async move {
                                         let Some(Some(result)) = run_with_permit(permits, router.handle(request)).await else { return };
-                                        let _ = deadline;
+                                        // The router enforces request expiry; the frame
+                                        // deadline is advisory on this lane.
                                         // The loop owns message ids and retries, so a
                                         // handler only hands over the channel and body.
                                         let _ = results.send((result_channel, result.encode_to_vec())).await;
@@ -821,6 +863,19 @@ struct PendingPublish {
     body: Vec<u8>,
     message_id: u64,
     attempts: u32,
+}
+
+/// Write one message with a hard deadline. A peer that stops reading must not
+/// wedge the writer, because that would also stall the read half of the
+/// connection (ACKs, PING, DELIVER).
+async fn write_bounded<S>(sink: &mut S, message: Message, timeout: Duration) -> bool
+where
+    S: futures_util::Sink<Message> + Unpin,
+{
+    matches!(
+        tokio::time::timeout(timeout, sink.send(message)).await,
+        Ok(Ok(()))
+    )
 }
 
 async fn send_frame(writer: &mpsc::Sender<Message>, frame: Frame) -> Result<(), WsError> {
@@ -978,7 +1033,7 @@ mod tests {
             kind: TYPE_PUBLISH,
             flags: 0,
             message_id: 7,
-            seq: 9,
+            seq: 0,
             deadline_unix_ms: 1_700_000_000_000,
             error_code: 0,
             channel: "host/h/result".into(),
@@ -990,6 +1045,71 @@ mod tests {
         assert_eq!(raw[1], TYPE_PUBLISH);
         let decoded = Frame::decode(&raw).expect("decode");
         assert_eq!(decoded, frame);
+    }
+
+    #[test]
+    fn frame_rejects_reserved_bits() {
+        let mut raw = Frame::new(TYPE_PUBLISH, "host/h/result")
+            .encode()
+            .expect("encode");
+        raw[2] = 0;
+        raw[3] = 2; // unknown flag bit
+        assert!(matches!(Frame::decode(&raw), Err(WsError::Protocol(_))));
+        let mut raw = Frame::new(TYPE_PUBLISH, "host/h/result")
+            .encode()
+            .expect("encode");
+        raw[19] = 1; // non-zero reserved sequence
+        assert!(matches!(Frame::decode(&raw), Err(WsError::Protocol(_))));
+        let mut raw = Frame::new(TYPE_PUBLISH, "host/h/result")
+            .encode()
+            .expect("encode");
+        raw[3] = FLAG_RELIABLE as u8; // the defined reliable bit is accepted
+        assert!(Frame::decode(&raw).is_ok());
+    }
+
+    struct StalledSink;
+
+    impl futures_util::Sink<Message> for StalledSink {
+        type Error = std::io::Error;
+        fn poll_ready(
+            self: std::pin::Pin<&mut Self>,
+            _cx: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<Result<(), Self::Error>> {
+            std::task::Poll::Pending
+        }
+        fn start_send(self: std::pin::Pin<&mut Self>, _item: Message) -> Result<(), Self::Error> {
+            unreachable!("stalled sink never accepts a message")
+        }
+        fn poll_flush(
+            self: std::pin::Pin<&mut Self>,
+            _cx: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<Result<(), Self::Error>> {
+            std::task::Poll::Ready(Ok(()))
+        }
+        fn poll_close(
+            self: std::pin::Pin<&mut Self>,
+            _cx: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<Result<(), Self::Error>> {
+            std::task::Poll::Ready(Ok(()))
+        }
+    }
+
+    #[tokio::test]
+    async fn write_bounded_fails_on_a_stalled_peer() {
+        let mut sink = StalledSink;
+        let started = Instant::now();
+        assert!(
+            !write_bounded(
+                &mut sink,
+                Message::Binary(Vec::new().into()),
+                Duration::from_millis(20)
+            )
+            .await
+        );
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "write must be bounded"
+        );
     }
 
     #[test]
