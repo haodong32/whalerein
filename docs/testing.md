@@ -207,9 +207,17 @@ WHALEREIN_ACCEPTANCE_START_ACCESS='docker start whalerein-access' \
   vectors image then builds. A fresh CI cache is unaffected, so protocol vectors
   stay CI-covered; locally, clear that cache stage before re-running. `storage`
   is not a standalone test target in this repository.
-- E2E, acceptance and benchmark suites are not run on developer machines without
-  Docker; they are compile/hygiene checked locally and must run in the container
-  CI tier.
+- The attachment object E2E now runs locally with the local files backend:
+  `./tests/e2e/attachment-cos/run.sh --backend files` passes all ten scenarios
+  (baseline, image, restart, host_metrics, devices, limits, enospc, retention;
+  presign and multipart skip because they need S3/COS). Its investigation fixed
+  the config-example rewriting, the WebSocket probe subprotocol and a real
+  device-presence gap: Access now lets a granted Host follow
+  `presence/device/{id}` and the Host releases that device's channels on the
+  offline transition, so the directory count decrements promptly.
+- Acceptance, S3/COS and benchmark suites are not run on developer machines
+  without their credentials or services; they are compile/hygiene checked
+  locally and run in the container CI tier.
 - The iOS simulator build, `./repo test ios-unit` (158/158) and
   `./repo test ios-ui` (4/4) now pass locally with Xcode 27.2 and an iPhone 17
   Pro simulator; the Android symbol audit is explicitly out of scope for this
