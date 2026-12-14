@@ -319,11 +319,16 @@ rather than migrated in place (see the Cloud release notes).
   command surface is split by responsibility, while the desktop secret-store
   adoption and renew-policy sharing remain; `#15` split the oversized hub
   router modules without behaviour change.
-- `#27` Codex adapter slimming: the inline approval tests were moved to
-  `approval/tests.rs` (production file now 948 lines). Further slimming is
-  deferred: the adapter owns the approval/question state machines, native
-  reference and guard binding and settlement semantics, so moving that state
-  into `host/hub` is a design change, not a bounded extraction.
+- `#27` Codex adapter slimming: done. The approval/question lifecycle state
+  machine now lives once in `host/hub/src/approval.rs` as a protocol-free
+  generic `Registry<K, V>` (pending map plus settling/resolved/retired/uncertain
+  terminals; atomic `settle`, `finish`, `retire`, `retire_all`, `snapshot`). The
+  Codex adapter keeps only request types, guard derivation/validation, native
+  JSON-RPC payloads and decision values, so `approval.rs` dropped to 857 lines.
+  The registry is in-memory by design: a Hub restart drops pending entries, and
+  a recycled native id stays a tombstone that can never settle its replacement.
+  Covered by six Hub unit tests, the existing Codex suites and the approval
+  chain cases.
 - `#13` pairing state-machine merge: the client state machine was already
   unified; the bounded duplicate (FINISH validation + grant commit) now lives
   in one shared `validate_finish_reply` used by both modes. Fully merging the
