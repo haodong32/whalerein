@@ -13,6 +13,19 @@ pub(super) struct ReplyDrop {
     pair_commit_held: usize,
 }
 
+impl ReplyDrop {
+    /// Consume the pending drop when the finished command matches. The command
+    /// still ran and persisted; only its reply is suppressed.
+    pub(super) fn take_dropped_command(&mut self, command_id: &str) -> bool {
+        if self.command.as_deref() != Some(command_id) {
+            return false;
+        }
+        self.command = None;
+        self.dropped += 1;
+        true
+    }
+}
+
 impl HostRouter {
     /// Suppress one successful notification after dispatch and persistence.
     /// Recovery queries and unrelated commands still take the normal path.
@@ -46,5 +59,22 @@ impl HostRouter {
     /// Count successful commit replies that entered the current fixture.
     pub fn fixture_held_pair_commit_replies(&self) -> usize {
         self.fixture_reply_drop.lock().unwrap().pair_commit_held
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::ReplyDrop;
+
+    #[test]
+    fn a_configured_command_reply_drops_exactly_once() {
+        let mut state = ReplyDrop {
+            command: Some("command-1".into()),
+            ..ReplyDrop::default()
+        };
+        assert!(!state.take_dropped_command("command-2"));
+        assert!(state.take_dropped_command("command-1"));
+        assert!(!state.take_dropped_command("command-1"));
+        assert_eq!(state.dropped, 1);
     }
 }

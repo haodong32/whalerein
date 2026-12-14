@@ -63,7 +63,8 @@ impl HostRouter {
                 "request expired",
             ));
         }
-        match kind {
+        let command_id = request.command_id.clone();
+        let result = match kind {
             RequestKind::Handshake => Some(self.handshake(request).await),
             RequestKind::Query | RequestKind::Command => Some(self.encrypted(request).await),
             RequestKind::HostClients => Some(self.host_clients(&request)),
@@ -80,7 +81,8 @@ impl HostRouter {
                 ErrorCode::InvalidArgument,
                 "unsupported request kind",
             )),
-        }
+        };
+        self.apply_fixture_command_reply_drop(&command_id, kind, result)
     }
 
     /// Stage one Cloud-issued scoped authority for a managed Device session.

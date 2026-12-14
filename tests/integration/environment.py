@@ -389,6 +389,18 @@ class Device:
         assert values and all(v.get("schema") == "whalerein/client/v1" for v in values), (
             "Missing selected-client CLI envelope"
         )
+        if not success or result.returncode != 0:
+            try:
+                reports = Path("/reports")
+                if reports.is_dir():
+                    import uuid as _uuid
+                    (reports / ("cli-envelope-" + _uuid.uuid4().hex + ".txt")).write_text(
+                        "argv: " + " ".join(self.args(*commands)) + "\n\n"
+                        + result.stdout + "\nSTDERR:\n" + result.stderr,
+                        encoding="utf-8",
+                    )
+            except OSError:
+                pass
         if success and result.returncode != 0:
             code = values[-1].get("error", {}).get("code", "unknown")
             try:

@@ -1151,3 +1151,39 @@ mod authority_canonical_tests {
         assert!(coalescer.deadline().is_none());
     }
 }
+
+impl HostRouter {
+    /// The fixture suppresses exactly one successful command reply after the
+    /// command ran and persisted, so recovery has to come from the Host journal
+    /// instead of a retried submission.
+    #[cfg(feature = "test-support")]
+    fn apply_fixture_command_reply_drop(
+        &self,
+        command_id: &str,
+        kind: RequestKind,
+        result: Option<HostResult>,
+    ) -> Option<HostResult> {
+        let result = result?;
+        if kind != RequestKind::Command || result.status != OnlineStatus::Succeeded as i32 {
+            return Some(result);
+        }
+        let mut state = self
+            .fixture_reply_drop
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if state.take_dropped_command(command_id) {
+            return None;
+        }
+        Some(result)
+    }
+
+    #[cfg(not(feature = "test-support"))]
+    fn apply_fixture_command_reply_drop(
+        &self,
+        _command_id: &str,
+        _kind: RequestKind,
+        result: Option<HostResult>,
+    ) -> Option<HostResult> {
+        result
+    }
+}
