@@ -42,7 +42,7 @@ LEAVES = {
             "two_node_operation",
             "wait_deadline",
         ),
-        (*CLI, "delivery-driver", "wait-driver", "dsh-host"),
+        (*CLI, "delivery-driver", "wait-driver", "request-lane", "dsh-host"),
     ),
     "native-dsh": Leaf(
         (
@@ -60,7 +60,7 @@ LEAVES = {
             "pair_offline_host_revocation",
             "primary_host_repair",
         ),
-        (*CLI, "dsh-host"),
+        (*CLI, "request-lane", "dsh-host"),
     ),
 }
 TARGETS = tuple(LEAVES)

@@ -6,6 +6,7 @@ import urllib.error
 import urllib.request
 import pytest
 from environment import Process, RelayDirectory, wait
+import ws_lane
 
 pytestmark = pytest.mark.chain
 
@@ -144,7 +145,7 @@ def test_second_node_serves_the_operation_recorded_by_the_first(rust_scenario, r
     """A request admitted through one node reports the same status through the other."""
     scenario, device = rust_scenario, rust_paired_device
     # The first node admits the command. Start its peer before comparing
-    # the same durable receipt through the two independent HTTP listeners.
+    # the same durable receipt through the two independent WebSocket lanes.
     request_id = device.send_confirmed(
         rust_session_id, "synthetic two-node command", delivery="start-if-idle",
     )["request_id"]
@@ -154,9 +155,16 @@ def test_second_node_serves_the_operation_recorded_by_the_first(rust_scenario, r
         status, hosts = read_at(NODE_B, '/v1/hosts', token)
     assert status == 200
     assert scenario.host in {row['hostId'] for row in hosts['hosts']}
+    device_id = device.identity["device_id"]
     with scenario.fixture_bearer(device) as token:
-        first_status, first_body = read_at(18080, f'/v1/requests/{request_id}', token)
-        second_status, second_body = read_at(NODE_B, f'/v1/requests/{request_id}', token)
+        first_status, first_body = ws_lane.read(
+            'ws://127.0.0.1:18082/v1/ws', token, request_id,
+            host_id=scenario.host, device_id=device_id,
+        )
+        second_status, second_body = ws_lane.read(
+            'ws://127.0.0.1:18085/v1/ws', token, request_id,
+            host_id=scenario.host, device_id=device_id,
+        )
     assert first_status == second_status == 200
     assert first_body['status'] == second_body['status']
 

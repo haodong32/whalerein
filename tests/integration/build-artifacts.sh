@@ -28,6 +28,9 @@ for artifact in "$@"; do
             path="tests/integration/drivers/$driver/rust-peer"
             cargo_build --manifest-path "$path/Cargo.toml"
             publish "/cache/target/debug/whalerein-$artifact" "$path/target/debug/whalerein-$artifact" ;;
+        request-lane)
+            mkdir -p /products/target/debug
+            go build -o /products/target/debug/request-lane ./tests/integration/tools/wsrequestlane ;;
         ws-driver|delivery-driver|wait-driver)
             case "$artifact" in
                 ws-driver) example=ws_transport_driver ;;

@@ -216,13 +216,11 @@ def rust_paired_device(rust_scenario, request):
 
     from native_delivery_receipt_helpers import DeliveryReplay
 
-    replay = DeliveryReplay(rust_scenario.host)
+    replay = DeliveryReplay(rust_scenario)
     rust_scenario.delivery_replay = replay
-    try:
-        invitation = replay.proxy.route(rust_scenario.create_invitation()["pairingUri"])
-        yield rust_scenario.pair(invitation=invitation)
-    finally:
-        replay.proxy.close()
+    device = rust_scenario.pair()
+    replay.device = device
+    yield device
 
 
 @pytest.fixture

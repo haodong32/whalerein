@@ -470,6 +470,7 @@ def _expected_paths(artifacts):
         "server-tests": [".verification/bin/server-tests"],
         "dsh-host": ["target/debug/examples/relay_host"],
         "identity-host": ["target/debug/examples/identity_transport"],
+        "request-lane": ["target/debug/request-lane"],
     }
     return {path for artifact in artifacts for path in paths[artifact]}
 

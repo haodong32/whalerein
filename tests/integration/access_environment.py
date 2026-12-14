@@ -60,7 +60,7 @@ log:
   level: error
 """)
 
-    def query(self, statement):
+    def query(self, statement, parameters=()):
         """Run one read statement against the node-local SQLite file."""
         import sqlite3
 
@@ -68,7 +68,7 @@ log:
             f"file:{self.env['WHALEREIN_DATABASE_PATH']}?mode=ro", uri=True, timeout=30
         )
         try:
-            return connection.execute(statement).fetchall()
+            return connection.execute(statement, parameters).fetchall()
         finally:
             connection.close()
 
@@ -234,49 +234,6 @@ log:
                     )
 
         return credential()
-
-    def replay_command(self, device, changed=False, token_override=None, route_host_override=None, include_conflict_code=False):
-        import base64
-        import hashlib
-
-        row = self.query(
-            """SELECT request_id,host_id,device_id,command_id,kind,protocol_version,
-               channel_id,relay_version,hex(request_body),hex(payload_digest)
-               FROM requests WHERE command_id <> '' ORDER BY created_at DESC LIMIT 1"""
-        )[0]
-        payload = {
-            "requestId": row[0], "hostId": row[1], "deviceId": row[2],
-            "commandId": row[3], "kind": row[4], "protocolVersion": row[5],
-            "channelId": row[6], "relayVersion": row[7],
-            "body": base64.b64encode(bytes.fromhex(row[8])).decode(),
-            "payloadDigest": base64.b64encode(bytes.fromhex(row[9])).decode(),
-        }
-        payload["requestId"] = uuid.uuid4().hex
-        payload["expiresAtUnixMs"] = str(int((time.time() + 60) * 1000))
-        if changed:
-            body = base64.b64decode(payload["body"]) + b"changed"
-            payload["body"] = base64.b64encode(body).decode()
-            payload["payloadDigest"] = base64.b64encode(
-                hashlib.sha256(body).digest()
-            ).decode()
-        from contextlib import nullcontext
-
-        credential = (
-            nullcontext(token_override) if token_override is not None else self.fixture_bearer(device)
-        )
-        with credential as token:
-            try:
-                return http(
-                    "/v1/hosts/" + (route_host_override or self.host) + "/requests",
-                    payload,
-                    token,
-                    return_status=True,
-                    include_conflict_code=include_conflict_code,
-                )
-            except RuntimeError as error:
-                if "HTTP 409" in str(error):
-                    return 409, {}
-                raise
 
     def close(self):
         errors = []

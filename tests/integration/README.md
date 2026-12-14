@@ -153,6 +153,16 @@ expiry. The Host-to-Access reference and exact-bytes resolution case is
 unsupported until a measurable Receive Maximum is available; it is reported as a
 skip, never as a pass.
 
+## Durable command lane
+
+Durable command submission, state reads and heartbeat renewal travel over the
+Access WebSocket request lanes (`host/{host}/device/{device}/command|read|heartbeat`
+with replies on `receipt|state|heartbeat-ack`). The container image has no
+protobuf runtime, so `target/debug/request-lane` (built from
+`tests/integration/tools/wsrequestlane`) owns the protobuf encoding and the
+pytest helpers in `ws_lane.py` exchange JSON with it. The helper authenticates
+with the same device credential the retired HTTP submission used.
+
 ## Protocol
 
 `protocol-vectors` covers protocol compatibility checks. Existing fixed fixtures
