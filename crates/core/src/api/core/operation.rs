@@ -382,7 +382,24 @@ impl Core {
             }
             return Ok(record.outcome);
         }
-        let receipt = self.recover_command(host, id, id).await?;
+        // The operation id is not the Host journal's command id. A pending
+        // command keeps both, so recovery must use that binding; the
+        // request-id fallback only serves older records without one.
+        let pending = self
+            .pending_commands()?
+            .into_iter()
+            .find(|pending| pending.request_id == id);
+        eprintln!(
+            "DEBUG-RECOVER id={} pending={:?}",
+            id,
+            pending
+                .as_ref()
+                .map(|p| (&p.request_id, &p.command_id, &p.host_id))
+        );
+        let receipt = match pending {
+            Some(_) => self.recover_pending_command(id).await?,
+            None => self.recover_command(host, id, id).await?,
+        };
         let path = self.send_record_path(id)?;
         let _lock = writer::ConfigLock::acquire(&writer::lock_path(&path))?;
         record = self.read_send_record(id)?;
@@ -704,7 +721,7 @@ impl Core {
             (_, Some("revoked")) => DeviceAccess::Revoked,
             (_, Some("revocation_pending")) => DeviceAccess::RevocationPending,
             _ if !self.is_paired() => DeviceAccess::Unpaired,
-            _ => match tokio::time::timeout(Duration::from_secs(5), self.inspect_regional_hosts())
+            _ => match tokio::time::timeout(Duration::from_secs(5), self.probe_regional_hosts())
                 .await
             {
                 Ok(Ok(hosts))
@@ -756,28 +773,57 @@ impl Core {
     /// instead of failing the user-facing listing; authorization and revocation
     /// failures still propagate.
     pub async fn inspect_regional_hosts(&self) -> CoreResult<Vec<HostInfo>> {
+        self.regional_hosts(true).await
+    }
+
+    /// Strict probe for the status view: a transport failure is reported as
+    /// unavailable instead of degrading to the cached directory.
+    async fn probe_regional_hosts(&self) -> CoreResult<Vec<HostInfo>> {
+        self.regional_hosts(false).await
+    }
+
+    async fn regional_hosts(&self, degrade: bool) -> CoreResult<Vec<HostInfo>> {
         let access = self.access_client().await?;
         let (hosts, complete) = match access.inspect_hosts().await {
             Ok(listed) => listed,
             Err(error) => {
                 let error = CoreError::from(error);
-                if error.is_retryable_transport() || matches!(error, CoreError::Unavailable(_)) {
+                if degrade
+                    && (error.is_retryable_transport()
+                        || matches!(error, CoreError::Unavailable(_)))
+                {
                     let mut cached = self.sync_service()?.load_hosts()?;
                     if cached.is_empty() {
                         // Pairing may predate the first cached directory. The
                         // profile still knows its authorized hosts, so present
                         // them as offline instead of an empty list.
                         if let Ok(config) = self.require_config() {
-                            cached = config
-                                .host_fingerprints
-                                .iter()
-                                .map(|(host_id, fingerprint)| HostInfo {
-                                    host_id: host_id.clone(),
-                                    fingerprint: fingerprint.clone(),
+                            let mut seen = std::collections::HashSet::new();
+                            let mut hosts = Vec::new();
+                            // A standalone profile keeps its primary Host in
+                            // `host_id`/`host_fingerprint`, not in the map.
+                            if !config.host_id.is_empty() && seen.insert(config.host_id.clone()) {
+                                hosts.push(HostInfo {
+                                    host_id: config.host_id.clone(),
+                                    fingerprint: config
+                                        .host_fingerprint
+                                        .clone()
+                                        .unwrap_or_default(),
                                     online: false,
                                     ..HostInfo::default()
-                                })
-                                .collect();
+                                });
+                            }
+                            for (host_id, fingerprint) in &config.host_fingerprints {
+                                if seen.insert(host_id.clone()) {
+                                    hosts.push(HostInfo {
+                                        host_id: host_id.clone(),
+                                        fingerprint: fingerprint.clone(),
+                                        online: false,
+                                        ..HostInfo::default()
+                                    });
+                                }
+                            }
+                            cached = hosts;
                         }
                     }
                     return Ok(cached
@@ -946,6 +992,22 @@ mod tests {
             core.send_operations(),
             Err(CoreError::InvalidInput(_))
         ));
+    }
+
+    // A standalone profile whose cache is still empty must still present its
+    // primary Host as offline instead of an empty directory.
+    #[tokio::test]
+    async fn a_degraded_directory_seeds_the_primary_host() {
+        let (_directory, _path, core, access, _secrets) = paired_instance().await;
+        core.cache().unwrap().put_hosts(&[]).unwrap();
+        let mut config = core.current_config().unwrap();
+        config.host_fingerprints.clear();
+        core.config_store().save(&config).unwrap();
+        access.server.stop();
+        let hosts = core.inspect_regional_hosts().await.unwrap();
+        assert_eq!(hosts.len(), 1);
+        assert_eq!(hosts[0].host_id, config.host_id);
+        assert!(!hosts[0].online);
     }
 
     #[tokio::test]
