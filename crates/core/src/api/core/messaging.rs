@@ -318,17 +318,21 @@ impl Core {
         if !legacy_http {
             self.deliver_authority(host_id).await?;
         }
-        if !force_new
-            && stale_channel_id.is_none()
-            && !self.runtime.is_revoked()
-            && self.connections.running(host_id).is_some()
-        {
-            if let Some(channel) = self
-                .runtime
-                .channel(host_id)
-                .filter(|channel| !channel.rotation_required())
-            {
-                return Ok(channel);
+        if !force_new && stale_channel_id.is_none() && !self.runtime.is_revoked() {
+            // The cached channel is only reusable while the transport
+            // generation that negotiated it is still current; an Access
+            // restart replaces the connection and invalidates the channel even
+            // though the Runtime still holds it.
+            if let Some(connection) = self.connections.running(host_id) {
+                if connection.channel_generation() == connection.generation() {
+                    if let Some(channel) = self
+                        .runtime
+                        .channel(host_id)
+                        .filter(|channel| !channel.rotation_required())
+                    {
+                        return Ok(channel);
+                    }
+                }
             }
         }
         self.diagnostics
@@ -426,6 +430,11 @@ impl Core {
             )),
             Ok(result) => result,
         };
+        if opened.is_ok() {
+            if let Some(connection) = self.connections.running(host_id) {
+                connection.note_channel_generation(connection.generation());
+            }
+        }
         self.diagnostics.record_stage(
             opened
                 .as_ref()

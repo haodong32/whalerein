@@ -389,6 +389,9 @@ pub(crate) struct HostConnection {
     /// Broker session generation. It advances on every CONNACK and fences
     /// waiters created under an older session.
     generation: AtomicU64,
+    /// Generation that installed the channel currently cached in the Runtime.
+    /// Zero means no channel has been installed through this connection.
+    channel_generation: AtomicU64,
     queries: QueryWaiters,
     notices: Arc<NoticeWaiters>,
     publisher: Arc<PublisherSlot>,
@@ -412,6 +415,7 @@ impl HostConnection {
             running: AtomicBool::new(true),
             queue_bytes: input.queue_bytes,
             generation: AtomicU64::new(0),
+            channel_generation: AtomicU64::new(0),
             queries: QueryWaiters::default(),
             notices: Arc::new(NoticeWaiters::default()),
             publisher: Arc::new(PublisherSlot::default()),
@@ -459,6 +463,16 @@ impl HostConnection {
     /// The current broker session generation. Zero means no session yet.
     pub(crate) fn generation(&self) -> u64 {
         self.generation.load(Ordering::SeqCst)
+    }
+
+    /// Record the generation whose transport carried the current handshake. A
+    /// later generation means the cached channel belongs to a dead connection.
+    pub(crate) fn note_channel_generation(&self, generation: u64) {
+        self.channel_generation.store(generation, Ordering::SeqCst);
+    }
+
+    pub(crate) fn channel_generation(&self) -> u64 {
+        self.channel_generation.load(Ordering::SeqCst)
     }
 
     pub(crate) fn is_connected(&self) -> bool {

@@ -136,10 +136,22 @@ impl Core {
         let return_allowance = Duration::from_millis((timeout_ms / 5).min(500));
         let mut stale_channel_id: Option<String> = None;
         let mut saw_timeout_slice = false;
+        // A business timeout proved by an authenticated slice stays valid even
+        // when a later reconnect cannot complete before the deadline: the
+        // caller asked for a timeout observation, not a transport error.
+        let mut proven_timeout: Option<WaitObservation> = None;
         let mut transient_error = None;
+        // A handshake or channel replacement failure means the transport is not
+        // available; that error must win over a previously proven timeout.
+        let mut saw_transport_failure = false;
         loop {
             let now = Instant::now();
             if now >= deadline {
+                if !saw_transport_failure && transient_error.is_none() {
+                    if let Some(observation) = proven_timeout {
+                        return Ok(observation);
+                    }
+                }
                 return Err(transient_error.unwrap_or(CoreError::Timeout));
             }
             let slice_deadline = deadline.min(now + MAX_WAIT_SLICE);
@@ -172,6 +184,10 @@ impl Core {
                 Ok(Ok(result)) => {
                     stale_channel_id = None;
                     transient_error = None;
+                    // An authenticated slice after an outage proves the
+                    // transport recovered, so a later replacement is not a
+                    // persistent failure.
+                    saw_transport_failure = false;
                     result
                 }
                 Ok(Err(error))
@@ -194,6 +210,7 @@ impl Core {
                             return Err(error);
                         }
                     }
+                    saw_transport_failure = true;
                     if stale_channel_id.is_some() {
                         let delay = self.runtime.next_reconnect_delay(&key.host_id);
                         if timeout_at(deadline, tokio::time::sleep(delay))
@@ -212,11 +229,26 @@ impl Core {
                     }
                     continue;
                 }
+                Ok(Err(CoreError::Timeout))
+                    if proven_timeout.is_some()
+                        && !saw_transport_failure
+                        && transient_error.is_none()
+                        && Instant::now() >= deadline =>
+                {
+                    // The slice that proves the business timeout already ran;
+                    // a later slice cut off by the same deadline must not turn
+                    // the proven observation into a transport error.
+                    if let Some(observation) = proven_timeout.take() {
+                        return Ok(observation);
+                    }
+                    return Err(CoreError::Timeout);
+                }
                 Ok(Err(error)) if saw_timeout_slice && retryable_wait_transport(&error) => {
                     // Only a fresh authenticated wait slice may prove a
                     // business timeout. If Access never recovers, preserve
                     // its last transport failure at the original deadline.
                     transient_error = Some(error);
+                    saw_transport_failure = true;
                     stale_channel_id = attempted_channel.or(stale_channel_id);
                     tokio::time::sleep_until(
                         deadline
@@ -230,7 +262,14 @@ impl Core {
                         .await
                         .unwrap_or(Err(CoreError::Timeout));
                 }
-                Err(_) => return Err(transient_error.unwrap_or(CoreError::Timeout)),
+                Err(_) => {
+                    if !saw_transport_failure && transient_error.is_none() {
+                        if let Some(observation) = proven_timeout {
+                            return Ok(observation);
+                        }
+                    }
+                    return Err(transient_error.unwrap_or(CoreError::Timeout));
+                }
             };
             let Some(response_payload::Payload::SessionWaitResult(result)) = response.payload
             else {
@@ -247,12 +286,18 @@ impl Core {
                 Ok(WireReason::WaitIdle) => WaitReason::Idle,
                 Ok(WireReason::WaitInputRequired) => WaitReason::InputRequired,
                 Ok(WireReason::WaitTimeout) => {
+                    let observation = WaitObservation {
+                        session_id: result.session_id.clone(),
+                        reason: WaitReason::Timeout,
+                        state: state.clone(),
+                    };
                     if deadline.saturating_duration_since(Instant::now()) > return_allowance {
                         saw_timeout_slice = true;
+                        proven_timeout = Some(observation);
                         continue;
                     }
                     tokio::time::sleep_until(deadline).await;
-                    WaitReason::Timeout
+                    return Ok(observation);
                 }
                 _ => return Err(CoreError::Internal("invalid wait reason".into())),
             };
