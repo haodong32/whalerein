@@ -178,10 +178,20 @@ impl HostRouter {
             }
         };
         if self.device_revoked(&device, request.grant_generation) {
-            return self.reply(&request, OnlineStatus::Rejected, ErrorCode::Forbidden, "device revoked");
+            return self.reply(
+                &request,
+                OnlineStatus::Rejected,
+                ErrorCode::Forbidden,
+                "device revoked",
+            );
         }
         let Some((peer_key, grant_id)) = self.hub.transport_peer(&device).ok().flatten() else {
-            return self.reply(&request, OnlineStatus::Rejected, ErrorCode::Unauthorized, "device has no active grant");
+            return self.reply(
+                &request,
+                OnlineStatus::Rejected,
+                ErrorCode::Unauthorized,
+                "device has no active grant",
+            );
         };
         let pending = self
             .pending
@@ -205,7 +215,12 @@ impl HostRouter {
             );
         }
         if pending.expires_at_unix_ms <= crate::util::now_unix_ms() {
-            return self.reply(&request, OnlineStatus::Rejected, ErrorCode::Expired, "handshake expired");
+            return self.reply(
+                &request,
+                OnlineStatus::Rejected,
+                ErrorCode::Expired,
+                "handshake expired",
+            );
         }
         let (session, payload) = match pending.handshake.finish(&request.body) {
             Ok(result) => result,
@@ -223,14 +238,24 @@ impl HostRouter {
                         .start_handshake(request, device, peer_key, grant_id)
                         .await;
                 }
-                return self.reply(&request, OnlineStatus::Rejected, ErrorCode::Unauthorized, "handshake finish rejected");
+                return self.reply(
+                    &request,
+                    OnlineStatus::Rejected,
+                    ErrorCode::Unauthorized,
+                    "handshake finish rejected",
+                );
             }
         };
         if !payload.is_empty()
             || session.peer.as_bytes() != &pending.device_key
             || pending.device_key != peer_key
         {
-            return self.reply(&request, OnlineStatus::Rejected, ErrorCode::Unauthorized, "device key or payload mismatch");
+            return self.reply(
+                &request,
+                OnlineStatus::Rejected,
+                ErrorCode::Unauthorized,
+                "device key or payload mismatch",
+            );
         }
         let channel = Arc::new(SecureChannel::new(request.channel_id.clone(), session.keys));
         let now = crate::util::now_unix_ms();
