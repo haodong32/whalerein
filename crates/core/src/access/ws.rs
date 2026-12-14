@@ -7,12 +7,13 @@
 //! device stops reconnecting when the caller's stop predicate becomes true.
 
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use futures_util::{SinkExt, StreamExt};
 use prost::Message;
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, oneshot};
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 use tokio_tungstenite::tungstenite::http::HeaderValue;
 use tokio_tungstenite::tungstenite::protocol::frame::coding::CloseCode;
@@ -21,7 +22,9 @@ use tokio_tungstenite::tungstenite::Message as WsMessage;
 use tokio_tungstenite::WebSocketStream;
 use tokio_tungstenite::{connect_async, connect_async_tls_with_config, Connector, MaybeTlsStream};
 use url::Url;
-use whalerein_proto::{EventEnvelope, HostRequest, HostResult, RequestStateNotice};
+use whalerein_proto::{
+    EventEnvelope, HostRequest, HostResult, RequestReceipt, RequestState, RequestStateNotice,
+};
 
 use super::transport::{self, TransportBudget};
 use super::AccessError;
@@ -43,6 +46,10 @@ pub const BACKOFF_BASE: Duration = Duration::from_millis(500);
 pub const BACKOFF_CAP: Duration = Duration::from_secs(30);
 /// Upper bound for the TCP + TLS + WebSocket upgrade handshake.
 pub const CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
+/// Upper bound for one durable request-lane submission or authoritative read.
+const REQUEST_RPC_TIMEOUT: Duration = Duration::from_secs(10);
+/// Client-lease heartbeats are short and idempotent.
+const HEARTBEAT_RPC_TIMEOUT: Duration = Duration::from_secs(2);
 
 /// Frame envelope version. The version is literal; a peer with another version
 /// is refused as a protocol mismatch.
@@ -483,6 +490,132 @@ impl QueryPublisher {
     }
 }
 
+/// One reply on the durable request lane.
+#[derive(Debug)]
+enum RequestLaneReply {
+    Receipt(RequestReceipt),
+    State(RequestState),
+    HeartbeatAck,
+}
+
+/// The lane a reply arrived on. It must match the kind of waiter it completes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RequestLane {
+    Receipt,
+    State,
+    HeartbeatAck,
+}
+
+struct RequestWaiter {
+    generation: u64,
+    request_id: String,
+    lane: RequestLane,
+    sender: oneshot::Sender<Result<RequestLaneReply, AccessError>>,
+}
+
+/// Pending durable request-lane calls, keyed by an internal id and matched on
+/// connection generation, request id and reply lane. A reply from another
+/// generation or for another lane can never complete a waiter.
+#[derive(Default)]
+struct RequestWaiters {
+    entries: Mutex<HashMap<u64, RequestWaiter>>,
+    next_id: AtomicU64,
+}
+
+struct RequestWaiterGuard<'a> {
+    waiters: &'a RequestWaiters,
+    id: u64,
+}
+
+impl Drop for RequestWaiterGuard<'_> {
+    fn drop(&mut self) {
+        self.waiters
+            .entries
+            .lock()
+            .expect("request waiters")
+            .remove(&self.id);
+    }
+}
+
+impl RequestWaiters {
+    fn register(
+        &self,
+        generation: u64,
+        request_id: &str,
+        lane: RequestLane,
+    ) -> (
+        RequestWaiterGuard<'_>,
+        oneshot::Receiver<Result<RequestLaneReply, AccessError>>,
+    ) {
+        let id = self.next_id.fetch_add(1, Ordering::SeqCst);
+        let (sender, receiver) = oneshot::channel();
+        self.entries.lock().expect("request waiters").insert(
+            id,
+            RequestWaiter {
+                generation,
+                request_id: request_id.to_owned(),
+                lane,
+                sender,
+            },
+        );
+        (RequestWaiterGuard { waiters: self, id }, receiver)
+    }
+
+    /// Complete the exact waiter for this generation, request id and lane.
+    fn dispatch(&self, generation: u64, lane: RequestLane, request_id: &str, reply: RequestLaneReply) {
+        let waiter = {
+            let mut entries = self.entries.lock().expect("request waiters");
+            let found = entries.iter().find_map(|(id, waiter)| {
+                (waiter.generation == generation
+                    && waiter.lane == lane
+                    && waiter.request_id == request_id)
+                    .then_some(*id)
+            });
+            found.and_then(|id| entries.remove(&id))
+        };
+        if let Some(waiter) = waiter {
+            let _ = waiter.sender.send(Ok(reply));
+        }
+    }
+
+    /// Fail every pending call. Callers may retry with the same request id; the
+    /// durable store makes a repeated submission idempotent.
+    fn fail_all(&self, failure: &impl Fn() -> AccessError) {
+        let entries = std::mem::take(&mut *self.entries.lock().expect("request waiters"));
+        for (_, waiter) in entries {
+            let _ = waiter.sender.send(Err(failure()));
+        }
+    }
+}
+
+/// The live connection's request-lane publish handle.
+struct RequestHandle {
+    outbound: mpsc::Sender<Frame>,
+    generation: u64,
+    frame_bytes: u64,
+}
+
+/// Mutable slot the connection fills with its request-lane handle. A call
+/// attempted while the lane is down fails fast instead of hanging.
+#[derive(Default)]
+struct RequestSlot {
+    inner: Mutex<Option<Arc<RequestHandle>>>,
+}
+
+impl RequestSlot {
+    fn set(&self, handle: RequestHandle) {
+        *self.inner.lock().expect("request slot") = Some(Arc::new(handle));
+    }
+
+    fn clear(&self) {
+        *self.inner.lock().expect("request slot") = None;
+    }
+
+    fn get(&self) -> Option<Arc<RequestHandle>> {
+        self.inner.lock().expect("request slot").clone()
+    }
+}
+
 /// Consecutive 4401/4402 disconnects tolerated before the client fails closed.
 const MAX_PERMIT_REJECTIONS: u32 = 3;
 
@@ -516,6 +649,8 @@ pub struct DeviceWsClient {
     connection_id: String,
     session_id: Option<String>,
     permit_refresh: Option<Arc<dyn Fn() -> Option<String> + Send + Sync>>,
+    requests: Arc<RequestWaiters>,
+    request_slot: Arc<RequestSlot>,
 }
 
 impl DeviceWsClient {
@@ -546,6 +681,8 @@ impl DeviceWsClient {
             session_id: None,
             permit_refresh: None,
             diagnostics,
+            requests: Arc::new(RequestWaiters::default()),
+            request_slot: Arc::new(RequestSlot::default()),
         }
     }
 
@@ -617,6 +754,187 @@ impl DeviceWsClient {
         device_reply_channel(&self.host_id, &self.device_id)
     }
 
+    pub fn command_channel(&self) -> String {
+        device_command_channel(&self.host_id, &self.device_id)
+    }
+
+    pub fn read_channel(&self) -> String {
+        device_read_channel(&self.host_id, &self.device_id)
+    }
+
+    pub fn heartbeat_channel(&self) -> String {
+        device_heartbeat_channel(&self.host_id, &self.device_id)
+    }
+
+    pub fn receipt_channel(&self) -> String {
+        device_receipt_channel(&self.host_id, &self.device_id)
+    }
+
+    pub fn state_channel(&self) -> String {
+        device_state_channel(&self.host_id, &self.device_id)
+    }
+
+    pub fn heartbeat_ack_channel(&self) -> String {
+        device_heartbeat_ack_channel(&self.host_id, &self.device_id)
+    }
+
+    /// Every channel this connection subscribes to before it is usable. The
+    /// request reply lanes are installed before any durable call can be
+    /// published, so a receipt can never race its subscription.
+    fn subscription_channels(&self) -> Vec<(String, u16)> {
+        vec![
+            (self.event_channel(), FLAG_RELIABLE),
+            (self.notice_channel(), FLAG_RELIABLE),
+            (self.reply_channel(), FLAG_RELIABLE),
+            (self.receipt_channel(), FLAG_RELIABLE),
+            (self.state_channel(), FLAG_RELIABLE),
+            (self.heartbeat_ack_channel(), FLAG_RELIABLE),
+            (self.live_channel(), FLAG_BEST_EFFORT),
+        ]
+    }
+
+    fn request_handle(&self) -> Result<Arc<RequestHandle>, AccessError> {
+        self.request_slot.get().ok_or_else(|| {
+            AccessError::transport("the WebSocket request lane is not connected")
+        })
+    }
+
+    /// One durable request-lane call: register the waiter, publish the frame,
+    /// and wait for the reply on the matching reply lane.
+    async fn request_lane_call(
+        &self,
+        lane: RequestLane,
+        channel: String,
+        request_id: &str,
+        body: Vec<u8>,
+        deadline_unix_ms: u64,
+        timeout: Duration,
+    ) -> Result<RequestLaneReply, AccessError> {
+        let handle = self.request_handle()?;
+        let (guard, receiver) = self.requests.register(handle.generation, request_id, lane);
+        let frame = Frame {
+            kind: Some(FrameType::Publish),
+            flags: FLAG_RELIABLE,
+            deadline_unix_ms,
+            channel,
+            correlation: request_id.as_bytes().to_vec(),
+            body,
+            ..Frame::default()
+        };
+        let encoded = frame.encode()?;
+        if encoded.len() as u64 > handle.frame_bytes {
+            return Err(AccessError::protocol(
+                "request lane frame exceeds the WebSocket frame budget",
+            ));
+        }
+        if handle.outbound.send(frame).await.is_err() {
+            return Err(AccessError::transport("WebSocket request lane publish failed"));
+        }
+        let outcome = tokio::time::timeout(timeout, receiver).await;
+        drop(guard);
+        match outcome {
+            Ok(Ok(Ok(reply))) => Ok(reply),
+            Ok(Ok(Err(error))) => Err(error),
+            Ok(Err(_)) => Err(AccessError::transport(
+                "the WebSocket request lane reply was dropped",
+            )),
+            Err(_) => Err(AccessError::timeout()),
+        }
+    }
+
+    /// Submit one durable command request over the WebSocket request lane.
+    /// A repeated call with the same request id is idempotent in Access.
+    pub async fn submit_request_ws(
+        &self,
+        request: &HostRequest,
+    ) -> Result<RequestReceipt, AccessError> {
+        if request.request_id.is_empty() {
+            return Err(AccessError::protocol("request id is required"));
+        }
+        if request.host_id != self.host_id {
+            return Err(AccessError::protocol(
+                "request host does not match the WebSocket connection",
+            ));
+        }
+        let deadline = u64::try_from(request.expires_at_unix_ms).unwrap_or(0);
+        let reply = self
+            .request_lane_call(
+                RequestLane::Receipt,
+                self.command_channel(),
+                &request.request_id,
+                request.encode_to_vec(),
+                deadline,
+                REQUEST_RPC_TIMEOUT,
+            )
+            .await?;
+        let RequestLaneReply::Receipt(receipt) = reply else {
+            return Err(AccessError::protocol(
+                "request lane returned the wrong reply kind for a submission",
+            ));
+        };
+        if receipt.request_id != request.request_id {
+            return Err(AccessError::protocol("request receipt identity mismatch"));
+        }
+        if receipt.status == whalerein_proto::OnlineStatus::Rejected as i32 {
+            return Err(AccessError {
+                reason: "Access rejected the command request".to_owned(),
+                status: Some(403),
+                code: Some(whalerein_proto::ErrorCode::Forbidden),
+                ..AccessError::protocol("command request was rejected")
+            });
+        }
+        Ok(receipt)
+    }
+
+    /// Read the authoritative state of one request over the request lane.
+    pub async fn read_request_ws(&self, request_id: &str) -> Result<RequestState, AccessError> {
+        if request_id.is_empty() {
+            return Err(AccessError::protocol("request id is required"));
+        }
+        let reply = self
+            .request_lane_call(
+                RequestLane::State,
+                self.read_channel(),
+                request_id,
+                Vec::new(),
+                0,
+                REQUEST_RPC_TIMEOUT,
+            )
+            .await?;
+        let RequestLaneReply::State(state) = reply else {
+            return Err(AccessError::protocol(
+                "request lane returned the wrong reply kind for a read",
+            ));
+        };
+        if state.request_id != request_id {
+            return Err(AccessError::protocol("request state identity mismatch"));
+        }
+        Ok(state)
+    }
+
+    /// Renew the client lease of one live request over the request lane.
+    pub async fn heartbeat_request_ws(&self, request_id: &str) -> Result<(), AccessError> {
+        if request_id.is_empty() {
+            return Err(AccessError::protocol("request id is required"));
+        }
+        let reply = self
+            .request_lane_call(
+                RequestLane::HeartbeatAck,
+                self.heartbeat_channel(),
+                request_id,
+                Vec::new(),
+                0,
+                HEARTBEAT_RPC_TIMEOUT,
+            )
+            .await?;
+        match reply {
+            RequestLaneReply::HeartbeatAck => Ok(()),
+            _ => Err(AccessError::protocol(
+                "request lane returned the wrong reply kind for a heartbeat",
+            )),
+        }
+    }
+
     /// Run the Device connection until stopped.
     ///
     /// After every successful handshake the Device publishes its receive
@@ -668,8 +986,18 @@ impl DeviceWsClient {
                 )
                 .await;
             match outcome {
-                Outcome::Stopped => return Ok(()),
+                Outcome::Stopped => {
+                    self.request_slot.clear();
+                    self.requests.fail_all(&|| {
+                        AccessError::transport("the WebSocket connection was stopped")
+                    });
+                    return Ok(());
+                }
                 Outcome::Terminal(error) => {
+                    self.request_slot.clear();
+                    self.requests.fail_all(&|| {
+                        AccessError::transport("the WebSocket connection failed")
+                    });
                     return Err(error);
                 }
                 Outcome::Disconnected {
@@ -692,6 +1020,10 @@ impl DeviceWsClient {
                     } else {
                         permit_rejections = 0;
                     }
+                    self.request_slot.clear();
+                    self.requests.fail_all(&|| {
+                        AccessError::transport("the WebSocket request lane disconnected")
+                    });
                     on_state(WsConnectionEvent::Disconnected);
                     let delay = if should_stop() {
                         None
@@ -759,6 +1091,12 @@ impl DeviceWsClient {
                     .min(MAX_FRAME_BYTES as u64),
             }));
         }
+        self.request_slot.set(RequestHandle {
+            outbound: out_tx.clone(),
+            generation: *generation,
+            frame_bytes: u64::from(self.settings.budget.packet_bytes)
+                .min(MAX_FRAME_BYTES as u64),
+        });
         let (mut sink, mut stream) = socket.split();
         // Advertise this connection's receive limits before any Access frame
         // can be routed back to the new session.
@@ -778,12 +1116,7 @@ impl DeviceWsClient {
         if let Err(_error) = self.send_frame(&mut sink, ready).await {
             return disconnected_from(&AccessError::transport("WebSocket ready publish failed"));
         }
-        for (channel, flags) in [
-            (self.event_channel(), FLAG_RELIABLE),
-            (self.notice_channel(), FLAG_RELIABLE),
-            (self.reply_channel(), FLAG_RELIABLE),
-            (self.live_channel(), FLAG_BEST_EFFORT),
-        ] {
+        for (channel, flags) in self.subscription_channels() {
             let subscribe = Frame {
                 kind: Some(FrameType::Subscribe),
                 flags,
@@ -1040,6 +1373,72 @@ impl DeviceWsClient {
                         connection_generation: generation,
                     };
                     on_reply(reply)
+                } else if frame.channel == self.receipt_channel() {
+                    let receipt = match RequestReceipt::decode(frame.body.as_slice()) {
+                        Ok(receipt) => receipt,
+                        Err(_) => {
+                            return FrameOutcome::Terminal(AccessError::protocol(
+                                "invalid WebSocket request receipt",
+                            ))
+                        }
+                    };
+                    if frame.correlation.is_empty()
+                        || frame.correlation != receipt.request_id.as_bytes()
+                    {
+                        return FrameOutcome::Terminal(AccessError::protocol(
+                            "WebSocket request receipt correlation does not match its request",
+                        ));
+                    }
+                    let request_id = receipt.request_id.clone();
+                    self.requests.dispatch(
+                        generation,
+                        RequestLane::Receipt,
+                        &request_id,
+                        RequestLaneReply::Receipt(receipt),
+                    );
+                    true
+                } else if frame.channel == self.state_channel() {
+                    let state = match RequestState::decode(frame.body.as_slice()) {
+                        Ok(state) => state,
+                        Err(_) => {
+                            return FrameOutcome::Terminal(AccessError::protocol(
+                                "invalid WebSocket request state",
+                            ))
+                        }
+                    };
+                    if frame.correlation.is_empty()
+                        || frame.correlation != state.request_id.as_bytes()
+                    {
+                        return FrameOutcome::Terminal(AccessError::protocol(
+                            "WebSocket request state correlation does not match its request",
+                        ));
+                    }
+                    let request_id = state.request_id.clone();
+                    self.requests.dispatch(
+                        generation,
+                        RequestLane::State,
+                        &request_id,
+                        RequestLaneReply::State(state),
+                    );
+                    true
+                } else if frame.channel == self.heartbeat_ack_channel() {
+                    let Ok(request_id) = std::str::from_utf8(frame.correlation.as_slice()) else {
+                        return FrameOutcome::Terminal(AccessError::protocol(
+                            "WebSocket heartbeat acknowledgement correlation is not a request id",
+                        ));
+                    };
+                    if request_id.is_empty() {
+                        return FrameOutcome::Terminal(AccessError::protocol(
+                            "empty WebSocket heartbeat acknowledgement correlation",
+                        ));
+                    }
+                    self.requests.dispatch(
+                        generation,
+                        RequestLane::HeartbeatAck,
+                        request_id,
+                        RequestLaneReply::HeartbeatAck,
+                    );
+                    true
                 } else {
                     // A frame on a foreign channel is an Access defect, never
                     // a message for this receiver; it is not printed or read.
@@ -1342,6 +1741,36 @@ pub fn device_reply_channel(host_id: &str, device_id: &str) -> String {
     format!("host/{host_id}/device/{device_id}/reply")
 }
 
+/// Device-to-Access durable command submission lane.
+pub fn device_command_channel(host_id: &str, device_id: &str) -> String {
+    format!("host/{host_id}/device/{device_id}/command")
+}
+
+/// Device-to-Access authoritative request read lane.
+pub fn device_read_channel(host_id: &str, device_id: &str) -> String {
+    format!("host/{host_id}/device/{device_id}/read")
+}
+
+/// Device-to-Access client-lease heartbeat lane.
+pub fn device_heartbeat_channel(host_id: &str, device_id: &str) -> String {
+    format!("host/{host_id}/device/{device_id}/heartbeat")
+}
+
+/// Access-to-device submission receipt lane.
+pub fn device_receipt_channel(host_id: &str, device_id: &str) -> String {
+    format!("host/{host_id}/device/{device_id}/receipt")
+}
+
+/// Access-to-device authoritative request state lane.
+pub fn device_state_channel(host_id: &str, device_id: &str) -> String {
+    format!("host/{host_id}/device/{device_id}/state")
+}
+
+/// Access-to-device heartbeat acknowledgement lane.
+pub fn device_heartbeat_ack_channel(host_id: &str, device_id: &str) -> String {
+    format!("host/{host_id}/device/{device_id}/heartbeat-ack")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1424,6 +1853,213 @@ mod tests {
 
     fn test_settings() -> WsSettings {
         WsSettings::parse("wss://access.test/v1/ws").expect("settings")
+    }
+
+    #[test]
+    fn request_reply_lanes_are_subscribed_before_any_call() {
+        let client = DeviceWsClient::with_diagnostics(
+            test_settings(),
+            "host",
+            "device",
+            "token",
+            Arc::default(),
+        );
+        let channels = client.subscription_channels();
+        for channel in [
+            device_receipt_channel("host", "device"),
+            device_state_channel("host", "device"),
+            device_heartbeat_ack_channel("host", "device"),
+        ] {
+            assert!(
+                channels
+                    .iter()
+                    .any(|(name, flags)| name == &channel && *flags == FLAG_RELIABLE),
+                "reply lane {channel} is not subscribed reliably"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn request_waiter_matches_only_its_generation_lane_and_request() {
+        let waiters = RequestWaiters::default();
+        let (guard, mut receiver) = waiters.register(7, "req-1", RequestLane::Receipt);
+        // Wrong generation, wrong lane and wrong request must not complete it.
+        waiters.dispatch(
+            6,
+            RequestLane::Receipt,
+            "req-1",
+            RequestLaneReply::Receipt(RequestReceipt::default()),
+        );
+        waiters.dispatch(
+            7,
+            RequestLane::State,
+            "req-1",
+            RequestLaneReply::State(RequestState::default()),
+        );
+        waiters.dispatch(
+            7,
+            RequestLane::Receipt,
+            "req-2",
+            RequestLaneReply::Receipt(RequestReceipt::default()),
+        );
+        assert!(receiver.try_recv().is_err(), "a foreign reply completed it");
+        waiters.dispatch(
+            7,
+            RequestLane::Receipt,
+            "req-1",
+            RequestLaneReply::Receipt(RequestReceipt {
+                request_id: "req-1".to_owned(),
+                ..RequestReceipt::default()
+            }),
+        );
+        match receiver.try_recv() {
+            Ok(Ok(RequestLaneReply::Receipt(receipt))) => assert_eq!(receipt.request_id, "req-1"),
+            other => panic!("matching reply did not complete the waiter: {other:?}"),
+        }
+        drop(guard);
+    }
+
+    fn request_client() -> (DeviceWsClient, mpsc::Receiver<Frame>) {
+        let client = DeviceWsClient::with_diagnostics(
+            test_settings(),
+            "host",
+            "device",
+            "token",
+            Arc::default(),
+        );
+        let (outbound, receiver) = mpsc::channel(8);
+        client.request_slot.set(RequestHandle {
+            outbound,
+            generation: 3,
+            frame_bytes: MAX_FRAME_BYTES as u64,
+        });
+        (client, receiver)
+    }
+
+    fn command_request(request_id: &str) -> HostRequest {
+        HostRequest {
+            request_id: request_id.to_owned(),
+            host_id: "host".to_owned(),
+            device_id: "device".to_owned(),
+            kind: whalerein_proto::RequestKind::Command as i32,
+            expires_at_unix_ms: crate::util::now_unix_ms() + 60_000,
+            ..HostRequest::default()
+        }
+    }
+
+    #[tokio::test]
+    async fn submit_request_ws_completes_on_a_matching_receipt() {
+        let (client, mut outbound) = request_client();
+        let requests = client.requests.clone();
+        let task = tokio::spawn(async move {
+            let frame = outbound.recv().await.expect("command frame");
+            assert_eq!(frame.channel, device_command_channel("host", "device"));
+            assert_eq!(frame.correlation, b"req-1".to_vec());
+            assert_eq!(frame.kind, Some(FrameType::Publish));
+            requests.dispatch(
+                3,
+                RequestLane::Receipt,
+                "req-1",
+                RequestLaneReply::Receipt(RequestReceipt {
+                    request_id: "req-1".to_owned(),
+                    status: whalerein_proto::OnlineStatus::Received as i32,
+                    ..RequestReceipt::default()
+                }),
+            );
+        });
+        let receipt = client
+            .submit_request_ws(&command_request("req-1"))
+            .await
+            .expect("receipt");
+        assert_eq!(receipt.request_id, "req-1");
+        task.await.expect("server task");
+    }
+
+    #[tokio::test]
+    async fn submit_request_ws_maps_a_rejected_receipt_to_a_forbidden_error() {
+        let (client, mut outbound) = request_client();
+        let requests = client.requests.clone();
+        tokio::spawn(async move {
+            let _ = outbound.recv().await;
+            requests.dispatch(
+                3,
+                RequestLane::Receipt,
+                "req-1",
+                RequestLaneReply::Receipt(RequestReceipt {
+                    request_id: "req-1".to_owned(),
+                    status: whalerein_proto::OnlineStatus::Rejected as i32,
+                    ..RequestReceipt::default()
+                }),
+            );
+        });
+        let error = client
+            .submit_request_ws(&command_request("req-1"))
+            .await
+            .expect_err("rejected receipt must fail");
+        assert_eq!(error.status, Some(403));
+        assert_eq!(error.code, Some(whalerein_proto::ErrorCode::Forbidden));
+    }
+
+    #[tokio::test]
+    async fn read_and_heartbeat_round_trips_use_their_own_lanes() {
+        let (client, mut outbound) = request_client();
+        let requests = client.requests.clone();
+        tokio::spawn(async move {
+            let read = outbound.recv().await.expect("read frame");
+            assert_eq!(read.channel, device_read_channel("host", "device"));
+            requests.dispatch(
+                3,
+                RequestLane::State,
+                "req-1",
+                RequestLaneReply::State(RequestState {
+                    request_id: "req-1".to_owned(),
+                    ..RequestState::default()
+                }),
+            );
+            let heartbeat = outbound.recv().await.expect("heartbeat frame");
+            assert_eq!(
+                heartbeat.channel,
+                device_heartbeat_channel("host", "device")
+            );
+            requests.dispatch(3, RequestLane::HeartbeatAck, "req-1", RequestLaneReply::HeartbeatAck);
+        });
+        let state = client.read_request_ws("req-1").await.expect("state");
+        assert_eq!(state.request_id, "req-1");
+        client
+            .heartbeat_request_ws("req-1")
+            .await
+            .expect("heartbeat ack");
+    }
+
+    #[tokio::test]
+    async fn request_lane_call_times_out_and_fails_closed() {
+        let (client, _outbound) = request_client();
+        let error = client
+            .request_lane_call(
+                RequestLane::State,
+                device_read_channel("host", "device"),
+                "req-1",
+                Vec::new(),
+                0,
+                Duration::from_millis(10),
+            )
+            .await
+            .expect_err("no reply must time out");
+        assert_eq!(error.kind, super::super::AccessErrorKind::Timeout);
+    }
+
+    #[tokio::test]
+    async fn pending_calls_fail_retryable_after_a_disconnect() {
+        let waiters = RequestWaiters::default();
+        let (guard, mut receiver) = waiters.register(3, "req-1", RequestLane::Receipt);
+        waiters.fail_all(&|| AccessError::transport("the WebSocket request lane disconnected"));
+        match receiver.try_recv() {
+            Ok(Err(error)) => {
+                assert!(error.is_retryable_transport(), "disconnect must stay retryable")
+            }
+            other => panic!("pending call did not fail: {other:?}"),
+        }
+        drop(guard);
     }
 
     #[test]

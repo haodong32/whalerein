@@ -3016,8 +3016,8 @@ pub async fn next_frame_or_closed(peer: &mut TestWsPeer) -> Option<crate::access
     peer.frames.recv().await
 }
 
-/// Complete the device handshake: receive the ready advertisement and the
-/// four subscriptions, then answer the subscription-confirming ping.
+/// Complete the device handshake: receive the ready advertisement and every
+/// subscription, then answer the subscription-confirming ping.
 pub async fn complete_device_handshake(peer: &mut TestWsPeer) -> Vec<(String, u16)> {
     use tokio_tungstenite::tungstenite::Message as WsMessage;
     let mut subscriptions = Vec::new();
@@ -3038,9 +3038,10 @@ pub async fn complete_device_handshake(peer: &mut TestWsPeer) -> Vec<(String, u1
                 peer.out
                     .send(WsMessage::Binary(pong.into()))
                     .expect("pong send");
-                if subscriptions.len() == 4 {
-                    return subscriptions;
-                }
+                // The client sends every SUBSCRIBE before its confirming ping
+                // on one ordered connection, so the ping proves the full set
+                // is installed. The set is transport-owned and may grow.
+                return subscriptions;
             }
             _ => {}
         }

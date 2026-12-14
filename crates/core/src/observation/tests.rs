@@ -49,38 +49,40 @@ async fn subscribe(listener: &TcpListener) -> TestWsPeer {
     // Give the client's owner one scheduling window to attach its watch before
     // the fixture publishes, so a delivery is never lost to the attach race.
     tokio::time::sleep(std::time::Duration::from_millis(100)).await;
-    assert!(subscriptions[0].0.ends_with("/event"));
-    assert!(subscriptions[1].0.ends_with("/notice"));
-    assert!(subscriptions[2].0.ends_with("/reply"));
-    assert!(subscriptions[3].0.ends_with("/live"));
+    let lane = |suffix: &str| {
+        subscriptions
+            .iter()
+            .find(|(channel, _)| channel.ends_with(suffix))
+            .unwrap_or_else(|| panic!("missing {suffix} subscription"))
+    };
     assert_eq!(
-        subscriptions[0].1,
+        lane("/event").1,
         crate::access::ws::FLAG_RELIABLE,
         "control events subscribe reliably"
     );
     assert_eq!(
-        subscriptions[1].1,
+        lane("/notice").1,
         crate::access::ws::FLAG_RELIABLE,
         "control notices subscribe reliably"
     );
     assert_eq!(
-        subscriptions[2].1,
+        lane("/reply").1,
         crate::access::ws::FLAG_RELIABLE,
         "query replies subscribe reliably"
     );
     assert_eq!(
-        subscriptions[3].1,
+        lane("/live").1,
         crate::access::ws::FLAG_BEST_EFFORT,
         "live previews subscribe best-effort"
     );
-    let prefix = subscriptions[3].0.trim_end_matches("/live").to_owned();
+    let prefix = lane("/live").0.trim_end_matches("/live").to_owned();
     assert_eq!(
-        subscriptions[0].0,
+        lane("/event").0,
         format!("{prefix}/event"),
         "live and control channels share the device scope"
     );
-    assert_eq!(subscriptions[1].0, format!("{prefix}/notice"));
-    assert_eq!(subscriptions[2].0, format!("{prefix}/reply"));
+    assert_eq!(lane("/notice").0, format!("{prefix}/notice"));
+    assert_eq!(lane("/reply").0, format!("{prefix}/reply"));
     peer
 }
 
