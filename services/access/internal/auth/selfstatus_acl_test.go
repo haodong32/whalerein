@@ -5,8 +5,8 @@ import (
 	"slices"
 	"testing"
 
-	"github.com/whalerein/whalerein/services/access/internal/broker"
 	"github.com/whalerein/whalerein/services/access/internal/policy"
+	"github.com/whalerein/whalerein/services/access/internal/ws"
 )
 
 const (
@@ -69,20 +69,20 @@ func TestSelfStatusServiceTopicACLsMatchOnlyTheServicePrincipals(t *testing.T) {
 	}
 }
 
-// TestParseTopicRejectsEveryForeignShape keeps the topic grammar closed: the
+// TestParseChannelRejectsEveryForeignShape keeps the channel grammar closed: the
 // service branch is exact, and no malformed Host/Device segment can reach a
 // policy decision.
-func TestParseTopicRejectsEveryForeignShape(t *testing.T) {
-	for _, topic := range []string{
-		"whalerein/v1/h/", "whalerein/v1/h/h1", "whalerein/v1/h/+/request",
-		"whalerein/v1/h/h1/other", "whalerein/v1/h/h1/svc/self-status",
-		"whalerein/v1/h/h1/svc/other/request", "whalerein/v1/h/h1/svc/self-status/other",
-		"whalerein/v1/h/h1/d//event", "whalerein/v1/h/h1/d/+/event",
-		"whalerein/v1/h/h1/x/d1/event", "whalerein/v1/h/h1/d/d1/other",
-		"whalerein/v1/h/+/svc/self-status/request", "other/v1/h/h1/request",
+func TestParseChannelRejectsEveryForeignShape(t *testing.T) {
+	for _, channel := range []string{
+		"host/", "host/h1", "host/+/request", "host/*/request",
+		"host/h1/other", "host/h1/svc/self-status",
+		"host/h1/svc/other/request", "host/h1/svc/self-status/other",
+		"host/h1/device//event", "host/h1/device/+/event",
+		"host/h1/x/d1/event", "host/h1/device/d1/other",
+		"host/+/svc/self-status/request", "other/h1/request",
 	} {
-		if parsed, err := broker.ParseTopic(topic); err == nil {
-			t.Fatalf("parseTopic(%q) = %+v, want rejection", topic, parsed)
+		if parsed, err := ws.ParseChannel(channel); err == nil {
+			t.Fatalf("ParseChannel(%q) = %+v, want rejection", channel, parsed)
 		}
 	}
 }

@@ -74,10 +74,14 @@ type Server struct {
 	// hostGrants gates Host subscriptions to per-device presence lanes. A nil
 	// checker denies those subscriptions.
 	hostGrants HostDeviceGrants
-	// blocker reports whether one device or session principal is currently
-	// blocked for quota reasons. A blocked principal is refused before the
-	// upgrade; live connections are closed by the block push itself.
+	// blocker is an optional additional quota block gate (tests/custom sinks).
 	blocker func(kind, id string) bool
+	// blocks is the built-in in-process quota block set.
+	blocks blockSet
+	// relay holds the in-process application routing state (handlers, transient
+	// waiters, readiness work pool, transport budget).
+	relay *relayState
+	now   func() time.Time
 }
 
 // New validates the transport configuration.
@@ -88,6 +92,27 @@ func New(config Config, devices DeviceAuthenticator, hosts HostAuthenticator, lo
 	if hosts == nil {
 		return nil, fmt.Errorf("%w: host authenticator is required", ErrNotConfigured)
 	}
+	return newServer(config, devices, hosts, logger)
+}
+
+// NewUnbound constructs a Server whose authenticators will be attached before
+// Serve/Handler accepts traffic. This breaks the startup wiring cycle between
+// auth (which needs transport presence/publish) and the WebSocket server.
+func NewUnbound(config Config, logger *slog.Logger) (*Server, error) {
+	return newServer(config, nil, nil, logger)
+}
+
+// SetAuthenticators installs the device and host authenticators before the
+// server starts accepting connections.
+func (s *Server) SetAuthenticators(devices DeviceAuthenticator, hosts HostAuthenticator) {
+	if s == nil {
+		return
+	}
+	s.authenticator = devices
+	s.hosts = hosts
+}
+
+func newServer(config Config, devices DeviceAuthenticator, hosts HostAuthenticator, logger *slog.Logger) (*Server, error) {
 	if config.MaxFrame <= 0 {
 		config.MaxFrame = MaxFrameSize
 	}
@@ -125,6 +150,8 @@ func New(config Config, devices DeviceAuthenticator, hosts HostAuthenticator, lo
 		maxPerIP:   config.MaxConnectionsPerIP,
 		maxPerPrin: config.MaxConnectionsPerPrincipal,
 		epoch:      hex.EncodeToString(raw),
+		relay:      newRelayState(logger),
+		now:        func() time.Time { return time.Now().UTC() },
 	}
 	server.upgrader = websocket.Upgrader{
 		ReadBufferSize:  4096,

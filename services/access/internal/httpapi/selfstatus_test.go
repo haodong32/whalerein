@@ -10,9 +10,9 @@ import (
 	"time"
 
 	whalereinv1 "github.com/whalerein/whalerein/proto/v1/bindings/go"
-	"github.com/whalerein/whalerein/services/access/internal/broker"
 	"github.com/whalerein/whalerein/services/access/internal/diagnostics"
 	"github.com/whalerein/whalerein/services/access/internal/selfstatus"
+	"github.com/whalerein/whalerein/services/access/internal/ws"
 	"google.golang.org/protobuf/encoding/protojson"
 	"google.golang.org/protobuf/proto"
 )
@@ -258,9 +258,9 @@ func TestSelfStatusRouteCompletesThroughTheRealRelay(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	publisher.onPublish = func(message broker.Message) {
+	publisher.onPublish = func(message ws.ServerMessage) {
 		var request whalereinv1.HostRequest
-		if err := proto.Unmarshal(message.Payload, &request); err != nil {
+		if err := proto.Unmarshal(message.Body, &request); err != nil {
 			t.Error(err)
 			return
 		}
@@ -269,7 +269,7 @@ func TestSelfStatusRouteCompletesThroughTheRealRelay(t *testing.T) {
 		})
 		service.Complete(context.Background(), "h1", &whalereinv1.HostResult{
 			RequestId: request.GetRequestId(), HostId: "h1",
-			Status: whalereinv1.OnlineStatus_succeeded, ResultBody: body, RelayVersion: broker.RelayEpoch,
+			Status: whalereinv1.OnlineStatus_succeeded, ResultBody: body, RelayVersion: ws.RelayEpoch,
 		})
 	}
 	installSelfStatus(f, service)
@@ -320,10 +320,10 @@ type relayTestPresence struct {
 func (p relayTestPresence) HostPresence(string) (bool, bool) { return p.online, p.known }
 
 type relayTestPublisher struct {
-	onPublish func(broker.Message)
+	onPublish func(ws.ServerMessage)
 }
 
-func (p *relayTestPublisher) PublishMessage(_ context.Context, message broker.Message) error {
+func (p *relayTestPublisher) PublishMessage(_ context.Context, message ws.ServerMessage) error {
 	if p.onPublish != nil {
 		p.onPublish(message)
 	}

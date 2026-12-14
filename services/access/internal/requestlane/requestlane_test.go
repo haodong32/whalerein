@@ -8,8 +8,8 @@ import (
 
 	whalereinv1 "github.com/whalerein/whalerein/proto/v1/bindings/go"
 	"github.com/whalerein/whalerein/services/access/internal/auth"
-	"github.com/whalerein/whalerein/services/access/internal/broker"
 	"github.com/whalerein/whalerein/services/access/internal/requests"
+	"github.com/whalerein/whalerein/services/access/internal/ws"
 	"google.golang.org/protobuf/proto"
 )
 
@@ -131,16 +131,16 @@ func (f *fakePublisher) PublishHeartbeatAckStatus(_ context.Context, hostID, dev
 	return f.err
 }
 
-func commandMessage(t *testing.T, device string, request *whalereinv1.HostRequest) broker.Message {
+func commandMessage(t *testing.T, device string, request *whalereinv1.HostRequest) ws.ServerMessage {
 	t.Helper()
 	payload, err := proto.Marshal(request)
 	if err != nil {
 		t.Fatalf("marshal: %v", err)
 	}
-	return broker.Message{
-		Topic:     broker.DeviceCommandTopic(testHost, device),
-		Payload:   payload,
-		Publisher: broker.Publisher{Kind: "device", DeviceID: device, SessionID: "session-1"},
+	return ws.ServerMessage{
+		Channel:   ws.DeviceCommandChannel(testHost, device),
+		Body:      payload,
+		Publisher: ws.Publisher{Kind: "device", DeviceID: device, SessionID: "session-1"},
 	}
 }
 
@@ -150,7 +150,7 @@ func validCommand() *whalereinv1.HostRequest {
 		CommandId:       "cmd-1",
 		Kind:            whalereinv1.RequestKind_REQUEST_KIND_COMMAND,
 		ProtocolVersion: 1,
-		RelayVersion:    broker.RelayEpoch,
+		RelayVersion:    ws.RelayEpoch,
 		ExpiresAtUnixMs: time.Now().Add(time.Minute).UnixMilli(),
 		Body:            []byte("ciphertext"),
 		PayloadDigest:   []byte("digest"),
@@ -251,11 +251,11 @@ func TestSubmitRejectsDeniedAuthorityAndQuota(t *testing.T) {
 }
 
 func TestSubmitRejectsOversizedAndMalformedBodies(t *testing.T) {
-	for name, message := range map[string]broker.Message{
-		"oversized": {Topic: broker.DeviceCommandTopic(testHost, testDevice), Payload: make([]byte, 2<<20),
-			Publisher: broker.Publisher{Kind: "device", DeviceID: testDevice}},
-		"malformed": {Topic: broker.DeviceCommandTopic(testHost, testDevice), Payload: []byte("not-protobuf"),
-			Publisher: broker.Publisher{Kind: "device", DeviceID: testDevice}},
+	for name, message := range map[string]ws.ServerMessage{
+		"oversized": {Channel: ws.DeviceCommandChannel(testHost, testDevice), Body: make([]byte, 2<<20),
+			Publisher: ws.Publisher{Kind: "device", DeviceID: testDevice}},
+		"malformed": {Channel: ws.DeviceCommandChannel(testHost, testDevice), Body: []byte("not-protobuf"),
+			Publisher: ws.Publisher{Kind: "device", DeviceID: testDevice}},
 	} {
 		t.Run(name, func(t *testing.T) {
 			reqs := &fakeRequests{}
@@ -275,10 +275,10 @@ func TestStatePublishesOnlyForTheRequestsOwnHost(t *testing.T) {
 	pub := &fakePublisher{}
 	service := newService(t, authn, reqs, nil, pub)
 
-	service.State(context.Background(), broker.Message{
-		Topic:      broker.DeviceReadTopic(testHost, testDevice),
-		Publisher:  broker.Publisher{Kind: "device", DeviceID: testDevice, SessionID: "session-1"},
-		Properties: broker.MessageProperties{CorrelationData: []byte(testReq)},
+	service.State(context.Background(), ws.ServerMessage{
+		Channel:     ws.DeviceReadChannel(testHost, testDevice),
+		Publisher:   ws.Publisher{Kind: "device", DeviceID: testDevice, SessionID: "session-1"},
+		Correlation: testReq,
 	})
 	if len(pub.states) != 1 || pub.states[0].GetRequestId() != testReq {
 		t.Fatalf("states = %+v", pub.states)
@@ -288,10 +288,10 @@ func TestStatePublishesOnlyForTheRequestsOwnHost(t *testing.T) {
 	// host's lane.
 	reqs.host = "other-host"
 	reqs.state = &whalereinv1.RequestState{RequestId: testReq}
-	service.State(context.Background(), broker.Message{
-		Topic:      broker.DeviceReadTopic(testHost, testDevice),
-		Publisher:  broker.Publisher{Kind: "device", DeviceID: testDevice},
-		Properties: broker.MessageProperties{CorrelationData: []byte(testReq)},
+	service.State(context.Background(), ws.ServerMessage{
+		Channel:     ws.DeviceReadChannel(testHost, testDevice),
+		Publisher:   ws.Publisher{Kind: "device", DeviceID: testDevice},
+		Correlation: testReq,
 	})
 	if len(pub.states) != 1 {
 		t.Fatalf("states leaked = %+v", pub.states)
@@ -306,10 +306,10 @@ func TestRenewRequiresAuthorityAndPublishesAck(t *testing.T) {
 	reqs := &fakeRequests{host: testHost}
 	pub := &fakePublisher{}
 	service := newService(t, authn, reqs, nil, pub)
-	message := broker.Message{
-		Topic:      broker.DeviceHeartbeatTopic(testHost, testDevice),
-		Publisher:  broker.Publisher{Kind: "device", DeviceID: testDevice, SessionID: "session-1"},
-		Properties: broker.MessageProperties{CorrelationData: []byte(testReq)},
+	message := ws.ServerMessage{
+		Channel:     ws.DeviceHeartbeatChannel(testHost, testDevice),
+		Publisher:   ws.Publisher{Kind: "device", DeviceID: testDevice, SessionID: "session-1"},
+		Correlation: testReq,
 	}
 	service.Renew(context.Background(), message)
 	if reqs.renewed != 1 || len(pub.acks) != 1 || pub.acks[0] != testReq {
@@ -345,10 +345,10 @@ func TestReadAndHeartbeatReplyWithTerminalAndRetryableStatuses(t *testing.T) {
 			reqs := &fakeRequests{host: tc.host, hostErr: tc.hostErr, releaseErr: tc.releaseErr, state: &whalereinv1.RequestState{RequestId: testReq}}
 			pub := &fakePublisher{}
 			service := newService(t, &fakeAuth{}, reqs, nil, pub)
-			service.State(context.Background(), broker.Message{
-				Topic:      broker.DeviceReadTopic(testHost, testDevice),
-				Publisher:  broker.Publisher{Kind: "device", DeviceID: testDevice, SessionID: "session-1"},
-				Properties: broker.MessageProperties{CorrelationData: []byte(testReq)},
+			service.State(context.Background(), ws.ServerMessage{
+				Channel:     ws.DeviceReadChannel(testHost, testDevice),
+				Publisher:   ws.Publisher{Kind: "device", DeviceID: testDevice, SessionID: "session-1"},
+				Correlation: testReq,
 			})
 			if len(pub.states) != 0 {
 				t.Fatalf("unexpected state reply: %+v", pub.states)
@@ -378,10 +378,10 @@ func TestReadAndHeartbeatReplyWithTerminalAndRetryableStatuses(t *testing.T) {
 			reqs := &fakeRequests{host: tc.host, hostErr: tc.hostErr, renewErr: tc.renewErr}
 			pub := &fakePublisher{}
 			service := newService(t, &fakeAuth{err: tc.authErr}, reqs, nil, pub)
-			service.Renew(context.Background(), broker.Message{
-				Topic:      broker.DeviceHeartbeatTopic(testHost, testDevice),
-				Publisher:  broker.Publisher{Kind: "device", DeviceID: testDevice, SessionID: "session-1"},
-				Properties: broker.MessageProperties{CorrelationData: []byte(testReq)},
+			service.Renew(context.Background(), ws.ServerMessage{
+				Channel:     ws.DeviceHeartbeatChannel(testHost, testDevice),
+				Publisher:   ws.Publisher{Kind: "device", DeviceID: testDevice, SessionID: "session-1"},
+				Correlation: testReq,
 			})
 			if len(pub.acks) != 0 {
 				t.Fatalf("unexpected ack: %+v", pub.acks)

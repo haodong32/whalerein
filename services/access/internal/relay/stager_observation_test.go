@@ -8,7 +8,6 @@ import (
 	"errors"
 
 	whalereinv1 "github.com/whalerein/whalerein/proto/v1/bindings/go"
-	"github.com/whalerein/whalerein/services/access/internal/broker"
 	"github.com/whalerein/whalerein/services/access/internal/diagnostics"
 )
 
@@ -22,7 +21,7 @@ func TestStagerEmitsReferencedObjectLifecycle(t *testing.T) {
 	service.config.Observation = sink
 	service.config.Metrics = diagnostics.NewMetrics()
 	ciphertext := []byte("sealed command")
-	reference, err := service.Stage(context.Background(), broker.StageRequest{
+	reference, err := service.Stage(context.Background(), StageRequest{
 		HostID: "h1", DeviceID: "d1", ChannelID: "c1", RequestID: "r1", MessageID: "r1",
 		Purpose: whalereinv1.PayloadPurpose_PAYLOAD_PURPOSE_REQUEST, Ciphertext: ciphertext,
 	})
@@ -34,7 +33,7 @@ func TestStagerEmitsReferencedObjectLifecycle(t *testing.T) {
 	}
 	// A failed finish is a verify error, not a successful verification.
 	payloads.finishErr = errTestFinish
-	_, _ = service.Stage(context.Background(), broker.StageRequest{
+	_, _ = service.Stage(context.Background(), StageRequest{
 		HostID: "h1", DeviceID: "d1", ChannelID: "c1", RequestID: "r1", MessageID: "r1",
 		Purpose: whalereinv1.PayloadPurpose_PAYLOAD_PURPOSE_REQUEST, Ciphertext: ciphertext,
 	})

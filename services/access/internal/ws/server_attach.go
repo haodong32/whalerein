@@ -191,14 +191,28 @@ func (s *Server) SetBlocker(blocker func(kind, id string) bool) {
 
 // Blocked reports whether one principal is currently refused admission.
 func (s *Server) Blocked(principal Principal) bool {
-	if s == nil || s.blocker == nil {
+	if s == nil {
 		return false
+	}
+	now := s.nowTime()
+	check := func(kind, id string) bool {
+		if s.blocks.blocked(kind, id, now) {
+			return true
+		}
+		return s.blocker != nil && s.blocker(kind, id)
 	}
 	switch principal.Kind {
 	case KindDevice:
-		return s.blocker("device", principal.DeviceID) || s.blocker("session", principal.SessionID)
+		return check("device", principal.DeviceID) || check("session", principal.SessionID)
 	case KindHost:
-		return s.blocker("host", principal.HostID)
+		return check("host", principal.HostID)
 	}
 	return false
+}
+
+func (s *Server) nowTime() time.Time {
+	if s != nil && s.now != nil {
+		return s.now()
+	}
+	return time.Now().UTC()
 }

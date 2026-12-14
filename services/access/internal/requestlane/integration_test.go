@@ -13,9 +13,6 @@ import (
 	"github.com/gorilla/websocket"
 	whalereinv1 "github.com/whalerein/whalerein/proto/v1/bindings/go"
 	"github.com/whalerein/whalerein/services/access/internal/auth"
-	"github.com/whalerein/whalerein/services/access/internal/broker"
-	"github.com/whalerein/whalerein/services/access/internal/config"
-	"github.com/whalerein/whalerein/services/access/internal/diagnostics"
 	"github.com/whalerein/whalerein/services/access/internal/requestlane"
 	"github.com/whalerein/whalerein/services/access/internal/requests"
 	"github.com/whalerein/whalerein/services/access/internal/ws"
@@ -64,52 +61,26 @@ func (fakeAuth) AuthorizeHost(context.Context, auth.Identity, string) error { re
 
 func TestDevicePublishesACommandAndReceivesAReceiptOverWebSocket(t *testing.T) {
 	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
-	metrics := diagnostics.NewMetrics()
 	server, err := ws.New(ws.Config{MaxFrame: ws.MaxFrameSize, PingInterval: time.Second, IdleTimeout: 5 * time.Second},
 		fakeDeviceAuth{}, fakeHostAuth{}, logger)
 	if err != nil {
 		t.Fatalf("ws.New: %v", err)
 	}
-	var service *broker.Service
-	connector := broker.NewWSConnector(func(message broker.Message) { service.HandleMessage(message) }, logger)
-	connector.SetServer(server)
-	service, err = broker.New(broker.Dependencies{
-		Config:    config.BrokerConfig{PublishTimeout: config.Duration(time.Second)},
-		Presence:  broker.NewPresence(50*time.Millisecond, metrics, logger),
-		Connector: connector, Metrics: metrics, Masker: diagnostics.NewMaskerWithKey([]byte("test")), Logger: logger,
-	})
-	if err != nil {
-		t.Fatalf("broker.New: %v", err)
-	}
 	lane, err := requestlane.New(requestlane.Dependencies{
-		Auth: fakeAuth{}, Requests: fakeRequests{}, Publisher: service, MaxBodyBytes: 1 << 20, Logger: logger,
+		Auth: fakeAuth{}, Requests: fakeRequests{}, Publisher: server, MaxBodyBytes: 1 << 20, Logger: logger,
 	})
 	if err != nil {
 		t.Fatalf("requestlane.New: %v", err)
 	}
-	if err := service.BindHandlers(broker.Handlers{RequestLane: lane}); err != nil {
-		t.Fatalf("BindHandlers: %v", err)
-	}
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
-	go func() { _ = service.Run(ctx) }()
+	if err := server.BindHandlers(ctx, ws.Handlers{RequestLane: lane}); err != nil {
+		t.Fatalf("BindHandlers: %v", err)
+	}
+	defer server.ShutdownRelay()
 
 	httpServer := httptest.NewServer(server.Handler())
 	defer httpServer.Close()
-
-	// Wait until the in-process transport session is subscribed so replies can
-	// be published.
-	deadline := time.Now().Add(5 * time.Second)
-	for {
-		err := service.PublishHeartbeatAck(ctx, itHost, itDevice, "ready-probe")
-		if err == nil {
-			break
-		}
-		if time.Now().After(deadline) {
-			t.Fatalf("transport not ready: %v", err)
-		}
-		time.Sleep(10 * time.Millisecond)
-	}
 
 	url := "ws" + strings.TrimPrefix(httpServer.URL, "http") + "/v1/ws"
 	header := http.Header{
@@ -157,7 +128,7 @@ func TestDevicePublishesACommandAndReceivesAReceiptOverWebSocket(t *testing.T) {
 
 	request := &whalereinv1.HostRequest{
 		RequestId: itReq, CommandId: "cmd-1", Kind: whalereinv1.RequestKind_REQUEST_KIND_COMMAND,
-		ProtocolVersion: 1, RelayVersion: broker.RelayEpoch,
+		ProtocolVersion: 1, RelayVersion: ws.RelayEpoch,
 		ExpiresAtUnixMs: time.Now().Add(time.Minute).UnixMilli(),
 		Body:            []byte("ciphertext"), PayloadDigest: []byte("digest"),
 		ChannelId: "channel-1", TraceId: "trace-1", HostId: itHost, DeviceId: itDevice,

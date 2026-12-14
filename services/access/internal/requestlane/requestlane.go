@@ -14,8 +14,8 @@ import (
 
 	whalereinv1 "github.com/whalerein/whalerein/proto/v1/bindings/go"
 	"github.com/whalerein/whalerein/services/access/internal/auth"
-	"github.com/whalerein/whalerein/services/access/internal/broker"
 	"github.com/whalerein/whalerein/services/access/internal/requests"
+	"github.com/whalerein/whalerein/services/access/internal/ws"
 	"google.golang.org/protobuf/proto"
 )
 
@@ -91,18 +91,18 @@ func New(deps Dependencies) (*Service, error) {
 }
 
 // Submit admits one durable command and replies with the receipt.
-func (s *Service) Submit(ctx context.Context, message broker.Message) {
-	parsed, publisher, ok := s.admit(message, broker.KindDeviceCommand)
+func (s *Service) Submit(ctx context.Context, message ws.ServerMessage) {
+	parsed, publisher, ok := s.admit(message, ws.VerbCommand)
 	if !ok {
 		return
 	}
 	requestID := ""
-	if body := message.Payload; s.deps.MaxBodyBytes > 0 && int64(len(body)) > s.deps.MaxBodyBytes {
+	if body := message.Body; s.deps.MaxBodyBytes > 0 && int64(len(body)) > s.deps.MaxBodyBytes {
 		s.rejectReceipt(ctx, parsed.HostID, parsed.DeviceID, requestID)
 		return
 	}
 	var request whalereinv1.HostRequest
-	if err := proto.Unmarshal(message.Payload, &request); err != nil {
+	if err := proto.Unmarshal(message.Body, &request); err != nil {
 		s.rejectReceipt(ctx, parsed.HostID, parsed.DeviceID, requestID)
 		return
 	}
@@ -152,12 +152,12 @@ func (s *Service) Submit(ctx context.Context, message broker.Message) {
 
 // State returns the authoritative request state for one request id carried as
 // the frame correlation.
-func (s *Service) State(ctx context.Context, message broker.Message) {
-	parsed, publisher, ok := s.admit(message, broker.KindDeviceRead)
+func (s *Service) State(ctx context.Context, message ws.ServerMessage) {
+	parsed, publisher, ok := s.admit(message, ws.VerbRead)
 	if !ok {
 		return
 	}
-	requestID := string(message.Properties.CorrelationData)
+	requestID := message.Correlation
 	if !validResourceID(requestID) {
 		return
 	}
@@ -192,12 +192,12 @@ func (s *Service) State(ctx context.Context, message broker.Message) {
 }
 
 // Renew renews the client lease for one live request.
-func (s *Service) Renew(ctx context.Context, message broker.Message) {
-	parsed, publisher, ok := s.admit(message, broker.KindDeviceHeartbeat)
+func (s *Service) Renew(ctx context.Context, message ws.ServerMessage) {
+	parsed, publisher, ok := s.admit(message, ws.VerbHeartbeat)
 	if !ok {
 		return
 	}
-	requestID := string(message.Properties.CorrelationData)
+	requestID := message.Correlation
 	if !validResourceID(requestID) {
 		return
 	}
@@ -269,19 +269,19 @@ func authorizationErrorCode(err error) uint32 {
 	return ReplyForbidden
 }
 
-// admit verifies that the message arrived on the expected device lane from an
-// authenticated device publisher and that the lane segments match it.
-func (s *Service) admit(message broker.Message, kind broker.TopicKind) (broker.Topic, broker.Publisher, bool) {
-	parsed, err := broker.ParseTopic(message.Topic)
-	if err != nil || parsed.Kind != kind || parsed.DeviceID == "" {
-		return broker.Topic{}, broker.Publisher{}, false
+// admit verifies that the message arrived on the expected device channel from
+// an authenticated device publisher and that the channel segments match it.
+func (s *Service) admit(message ws.ServerMessage, verb string) (ws.ParsedChannel, ws.Publisher, bool) {
+	parsed, err := ws.ParseChannel(message.Channel)
+	if err != nil || parsed.Kind != ws.ChannelDevice || parsed.Verb != verb || parsed.DeviceID == "" {
+		return ws.ParsedChannel{}, ws.Publisher{}, false
 	}
 	publisher := message.Publisher
-	if publisher.Kind != "device" || publisher.DeviceID == "" || publisher.DeviceID != parsed.DeviceID {
-		return broker.Topic{}, broker.Publisher{}, false
+	if publisher.Kind != ws.KindDevice || publisher.DeviceID == "" || publisher.DeviceID != parsed.DeviceID {
+		return ws.ParsedChannel{}, ws.Publisher{}, false
 	}
 	if publisher.HostID != "" && publisher.HostID != parsed.HostID {
-		return broker.Topic{}, broker.Publisher{}, false
+		return ws.ParsedChannel{}, ws.Publisher{}, false
 	}
 	return parsed, publisher, true
 }

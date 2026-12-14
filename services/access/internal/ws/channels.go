@@ -63,12 +63,25 @@ type HostAuthenticator interface {
 
 // Channel kinds.
 const (
-	channelHost           = "host"
-	channelDevice         = "device"
-	channelHostPresence   = "host_presence"
-	channelDevicePresence = "device_presence"
+	ChannelHost           = "host"
+	ChannelDevice         = "device"
+	ChannelHostPresence   = "host_presence"
+	ChannelDevicePresence = "device_presence"
+
+	channelHost           = ChannelHost
+	channelDevice         = ChannelDevice
+	channelHostPresence   = ChannelHostPresence
+	channelDevicePresence = ChannelDevicePresence
 	maxChannelLength      = 512
 )
+
+// ParsedChannel is one validated canonical WebSocket channel.
+type ParsedChannel struct {
+	Kind     string
+	HostID   string
+	DeviceID string
+	Verb     string
+}
 
 type parsedChannel struct {
 	kind   string
@@ -85,16 +98,100 @@ const (
 	DirectionPublish   Direction = "publish"
 )
 
-// Device-lane verbs. The request lane splits into device-origin calls and
-// server-origin replies so a client can never forge an authoritative reply.
+// Canonical channel verbs.
 const (
-	verbCommand      = "command"
-	verbRead         = "read"
-	verbHeartbeat    = "heartbeat"
-	verbReceipt      = "receipt"
-	verbState        = "state"
-	verbHeartbeatAck = "heartbeat-ack"
+	VerbRequest           = "request"
+	VerbResult            = "result"
+	VerbEvent             = "event"
+	VerbLive              = "live"
+	VerbSelfStatusRequest = "self-status/request"
+	VerbSelfStatusReply   = "self-status/reply"
+
+	VerbQuery        = "query"
+	VerbReply        = "reply"
+	VerbNotice       = "notice"
+	VerbAck          = "ack"
+	VerbReady        = "ready"
+	VerbCommand      = "command"
+	VerbRead         = "read"
+	VerbHeartbeat    = "heartbeat"
+	VerbReceipt      = "receipt"
+	VerbState        = "state"
+	VerbHeartbeatAck = "heartbeat-ack"
+
+	verbCommand      = VerbCommand
+	verbRead         = VerbRead
+	verbHeartbeat    = VerbHeartbeat
+	verbReceipt      = VerbReceipt
+	verbState        = VerbState
+	verbHeartbeatAck = VerbHeartbeatAck
 )
+
+// ValidID reports whether one path segment identifier is safe to place in a
+// canonical channel name.
+func ValidID(id string) bool {
+	return id != "" && !strings.ContainsAny(id, "/#+* \t\r\n")
+}
+
+// Canonical channel builders.
+func HostRequestChannel(hostID string) string      { return "host/" + hostID + "/request" }
+func HostResultChannel(hostID string) string       { return "host/" + hostID + "/result" }
+func HostEventChannel(hostID string) string        { return "host/" + hostID + "/event" }
+func HostPresenceChannel(hostID string) string     { return "presence/" + hostID }
+func DevicePresenceChannel(deviceID string) string { return "presence/device/" + deviceID }
+func SelfStatusRequestChannel(hostID string) string {
+	return "host/" + hostID + "/svc/self-status/request"
+}
+func SelfStatusReplyChannel(hostID string) string { return "host/" + hostID + "/svc/self-status/reply" }
+
+func DeviceQueryChannel(hostID, deviceID string) string {
+	return "host/" + hostID + "/device/" + deviceID + "/query"
+}
+func DeviceReplyChannel(hostID, deviceID string) string {
+	return "host/" + hostID + "/device/" + deviceID + "/reply"
+}
+func DeviceEventChannel(hostID, deviceID string) string {
+	return "host/" + hostID + "/device/" + deviceID + "/event"
+}
+func DeviceNoticeChannel(hostID, deviceID string) string {
+	return "host/" + hostID + "/device/" + deviceID + "/notice"
+}
+func DeviceReadyChannel(hostID, deviceID string) string {
+	return "host/" + hostID + "/device/" + deviceID + "/ready"
+}
+func DeviceCommandChannel(hostID, deviceID string) string {
+	return "host/" + hostID + "/device/" + deviceID + "/command"
+}
+func DeviceReadChannel(hostID, deviceID string) string {
+	return "host/" + hostID + "/device/" + deviceID + "/read"
+}
+func DeviceHeartbeatChannel(hostID, deviceID string) string {
+	return "host/" + hostID + "/device/" + deviceID + "/heartbeat"
+}
+func DeviceReceiptChannel(hostID, deviceID string) string {
+	return "host/" + hostID + "/device/" + deviceID + "/receipt"
+}
+func DeviceStateChannel(hostID, deviceID string) string {
+	return "host/" + hostID + "/device/" + deviceID + "/state"
+}
+func DeviceHeartbeatAckChannel(hostID, deviceID string) string {
+	return "host/" + hostID + "/device/" + deviceID + "/heartbeat-ack"
+}
+
+// ParseChannel parses one canonical WebSocket channel. Wildcards and unknown
+// shapes are rejected.
+func ParseChannel(channel string) (ParsedChannel, error) {
+	parsed, err := parseChannel(channel)
+	if err != nil {
+		return ParsedChannel{}, err
+	}
+	return ParsedChannel{
+		Kind:     parsed.kind,
+		HostID:   parsed.host,
+		DeviceID: parsed.device,
+		Verb:     parsed.verb,
+	}, nil
+}
 
 func isDeviceOrigin(verb string) bool {
 	return verb == verbCommand || verb == verbRead || verb == verbHeartbeat
@@ -123,13 +220,13 @@ func parseChannel(channel string) (parsedChannel, error) {
 		if len(rest) == 1 {
 			switch rest[0] {
 			case "request", "result", "event", "live":
-				return parsedChannel{kind: channelHost, host: host}, nil
+				return parsedChannel{kind: channelHost, host: host, verb: rest[0]}, nil
 			}
 			return parsedChannel{}, ErrForbidden
 		}
 		if len(rest) == 3 && rest[0] == "svc" && rest[1] == "self-status" &&
 			(rest[2] == "request" || rest[2] == "reply") {
-			return parsedChannel{kind: channelHost, host: host}, nil
+			return parsedChannel{kind: channelHost, host: host, verb: "self-status/" + rest[2]}, nil
 		}
 		if len(rest) == 3 && rest[0] == "device" && rest[1] != "" {
 			switch rest[2] {

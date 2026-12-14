@@ -9,9 +9,9 @@ import (
 	"time"
 
 	whalereinv1 "github.com/whalerein/whalerein/proto/v1/bindings/go"
-	"github.com/whalerein/whalerein/services/access/internal/broker"
 	"github.com/whalerein/whalerein/services/access/internal/payload"
 	"github.com/whalerein/whalerein/services/access/internal/store"
+	"github.com/whalerein/whalerein/services/access/internal/ws"
 )
 
 func TestStagerS3StagePublishesThroughBackend(t *testing.T) {
@@ -34,7 +34,7 @@ func TestStagerS3StagePublishesThroughBackend(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	reference, err := stager.Stage(context.Background(), broker.StageRequest{
+	reference, err := stager.Stage(context.Background(), StageRequest{
 		HostID: "host-1", DeviceID: "device-1", ChannelID: "channel-1",
 		Purpose:   whalereinv1.PayloadPurpose_PAYLOAD_PURPOSE_EVENT,
 		MessageID: "message-1", Ciphertext: ciphertext,
@@ -140,12 +140,12 @@ func TestStagerS3PendingCompletionIsNotAborted(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	reference, err := stager.Stage(context.Background(), broker.StageRequest{
+	reference, err := stager.Stage(context.Background(), StageRequest{
 		HostID: "host-1", DeviceID: "device-1", ChannelID: "channel-1",
 		Purpose:   whalereinv1.PayloadPurpose_PAYLOAD_PURPOSE_EVENT,
 		MessageID: "message-1", Ciphertext: ciphertext,
 	})
-	if err == nil || !errors.Is(err, broker.ErrPeerTransportUnsupported) {
+	if err == nil || !errors.Is(err, ws.ErrPeerTransportUnsupported) {
 		t.Fatalf("pending staging must fail, got %v", err)
 	}
 	if reference != nil {

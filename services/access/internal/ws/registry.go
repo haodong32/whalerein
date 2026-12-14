@@ -4,6 +4,8 @@ import (
 	"context"
 	"sync"
 	"time"
+
+	"github.com/whalerein/whalerein/services/access/internal/store"
 )
 
 // Registry owns live connections, channel subscriptions and presence.
@@ -77,7 +79,6 @@ func (r *Registry) onlineLocked(principal Principal) bool {
 
 func (r *Registry) remove(conn *Conn) {
 	r.mu.Lock()
-	defer r.mu.Unlock()
 	delete(r.conns, conn)
 	for channel, subscribers := range r.channels {
 		delete(subscribers, conn)
@@ -107,11 +108,13 @@ func (r *Registry) remove(conn *Conn) {
 	observer := r.presenceObserver
 	connectionObserver := r.connectionObserver
 	offline := !r.onlineLocked(conn.principal)
+	ref := conn.ref()
+	r.mu.Unlock()
 	if connectionObserver != nil {
-		connectionObserver(conn.principal, conn.ref(), false)
+		connectionObserver(conn.principal, ref, false)
 	}
 	if observer != nil && offline {
-		observer(conn.principal, conn.ref(), false)
+		observer(conn.principal, ref, false)
 	}
 }
 
@@ -339,6 +342,74 @@ func (r *Registry) DropHostScope(match func(Principal) bool, hostID string) int 
 		}
 	}
 	return dropped
+}
+
+// ServingCounts returns the unique live host and device principal counts.
+func (r *Registry) ServingCounts() (hosts, devices int) {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	return len(r.hosts), len(r.devices)
+}
+
+// HostConnection returns one live connection ref for a Host.
+func (r *Registry) HostConnection(hostID string) (Ref, bool) {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	for conn := range r.conns {
+		if conn.principal.Kind == KindHost && conn.principal.HostID == hostID {
+			return conn.ref(), true
+		}
+	}
+	return Ref{}, false
+}
+
+// HostScopeConnection returns the admitted Host connection identity so
+// revocation can target that exact instance.
+func (r *Registry) HostScopeConnection(hostID string) (store.ScopeConnection, bool) {
+	ref, ok := r.HostConnection(hostID)
+	if !ok {
+		return store.ScopeConnection{}, false
+	}
+	return store.ScopeConnection{
+		Ref:      store.ConnectionRef{Epoch: ref.Epoch, ID: ref.ID},
+		ClientID: "host:" + hostID,
+	}, true
+}
+
+// DeviceConnections returns all live connections for a Device.
+func (r *Registry) DeviceConnections(deviceID string) []store.ScopeConnection {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	out := make([]store.ScopeConnection, 0)
+	for conn := range r.conns {
+		if conn.principal.Kind == KindDevice && conn.principal.DeviceID == deviceID {
+			ref := conn.ref()
+			out = append(out, store.ScopeConnection{
+				Ref:      store.ConnectionRef{Epoch: ref.Epoch, ID: ref.ID},
+				ClientID: "device:" + deviceID,
+			})
+		}
+	}
+	return out
+}
+
+// DeviceConnectionSession returns the authenticated session id bound to one
+// exact live Device connection reference.
+func (r *Registry) DeviceConnectionSession(deviceID string, ref store.ConnectionRef) (string, bool) {
+	if deviceID == "" || ref.Epoch == "" || ref.ID == 0 {
+		return "", false
+	}
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	for conn := range r.conns {
+		if conn.principal.Kind == KindDevice &&
+			conn.principal.DeviceID == deviceID &&
+			conn.epoch == ref.Epoch &&
+			conn.id == ref.ID {
+			return conn.principal.SessionID, true
+		}
+	}
+	return "", false
 }
 
 // HostOnline reports whether at least one connection of that Host is live.

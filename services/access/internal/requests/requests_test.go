@@ -12,9 +12,9 @@ import (
 
 	"github.com/prometheus/client_golang/prometheus/testutil"
 	whalereinv1 "github.com/whalerein/whalerein/proto/v1/bindings/go"
-	"github.com/whalerein/whalerein/services/access/internal/broker"
 	"github.com/whalerein/whalerein/services/access/internal/diagnostics"
 	"github.com/whalerein/whalerein/services/access/internal/store"
+	"github.com/whalerein/whalerein/services/access/internal/ws"
 )
 
 type payloadCheckCall struct {
@@ -845,7 +845,7 @@ func TestHostFailureLogUsesRequestTraceAndWireErrorCode(t *testing.T) {
 }
 
 func TestTransportBudgetAndVersionRejectionsStayDistinctFromHostOffline(t *testing.T) {
-	for _, failure := range []error{broker.ErrPeerTransportUnsupported, broker.ErrMessageBudget} {
+	for _, failure := range []error{ws.ErrPeerTransportUnsupported, ws.ErrMessageBudget} {
 		f := newFixture(t)
 		f.store.claimRows = []store.Request{{RequestID: "r", HostID: "h1", DeviceID: "d1", Kind: whalereinv1.RequestKind_REQUEST_KIND_QUERY, Status: whalereinv1.OnlineStatus_received, ExpiresAt: f.now.Add(time.Minute)}}
 		f.broker.err = failure
@@ -856,7 +856,7 @@ func TestTransportBudgetAndVersionRejectionsStayDistinctFromHostOffline(t *testi
 			t.Fatal("transport failure misreported")
 		}
 		expected := whalereinv1.ErrorCode_protocol_version_incompatible
-		if failure == broker.ErrMessageBudget {
+		if failure == ws.ErrMessageBudget {
 			expected = whalereinv1.ErrorCode_payload_too_large
 		}
 		if f.store.applyCalls[0].ErrorCode != expected {

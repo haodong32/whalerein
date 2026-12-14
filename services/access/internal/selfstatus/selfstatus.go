@@ -26,9 +26,9 @@ import (
 	"time"
 
 	whalereinv1 "github.com/whalerein/whalerein/proto/v1/bindings/go"
-	"github.com/whalerein/whalerein/services/access/internal/broker"
 	"github.com/whalerein/whalerein/services/access/internal/config"
 	"github.com/whalerein/whalerein/services/access/internal/diagnostics"
+	"github.com/whalerein/whalerein/services/access/internal/ws"
 	"google.golang.org/protobuf/proto"
 )
 
@@ -91,7 +91,7 @@ type Presence interface {
 
 // Publisher publishes one complete transport message.
 type Publisher interface {
-	PublishMessage(ctx context.Context, message broker.Message) error
+	PublishMessage(ctx context.Context, message ws.ServerMessage) error
 }
 
 // Input is one bounded HTTPS self-status submission.
@@ -332,7 +332,7 @@ func (s *Service) Submit(ctx context.Context, input Input) (*whalereinv1.SelfSta
 		Kind:            whalereinv1.RequestKind_REQUEST_KIND_SELF_STATUS,
 		ExpiresAtUnixMs: w.deadline.UnixMilli(),
 		ProtocolVersion: config.MinSupportedProtocolVersion,
-		RelayVersion:    broker.RelayEpoch,
+		RelayVersion:    ws.RelayEpoch,
 		Body:            marshalExchange(input, challenge),
 	}
 	if len(input.TraceID) > 0 && len(input.TraceID) <= 64 {
@@ -342,19 +342,11 @@ func (s *Service) Submit(ctx context.Context, input Input) (*whalereinv1.SelfSta
 	if err != nil || len(payload) > s.cfg.MaxFrameBytes+256 {
 		return nil, ErrInvalid
 	}
-	expiry := remainingSeconds(s.cfg.ExchangeTimeout)
-	if expiry == nil {
-		return unavailable(ErrHostUnavailable)
-	}
-	if err := s.publisher.PublishMessage(exchangeCtx, broker.Message{
-		Topic:   broker.SelfStatusRequestTopic(input.HostID),
-		Payload: payload,
-		QoS:     1,
-		Properties: broker.MessageProperties{
-			CorrelationData: []byte(requestID),
-			ResponseTopic:   broker.SelfStatusReplyTopic(input.HostID),
-			MessageExpiry:   expiry,
-		},
+	if err := s.publisher.PublishMessage(exchangeCtx, ws.ServerMessage{
+		Channel:     ws.SelfStatusRequestChannel(input.HostID),
+		Body:        payload,
+		Correlation: requestID,
+		Deadline:    w.deadline,
 	}); err != nil {
 		// A publish error can follow broker acceptance. Retain this challenge
 		// for the replay window and let the caller start a fresh exchange.

@@ -7,9 +7,9 @@ import (
 	"time"
 
 	whalereinv1 "github.com/whalerein/whalerein/proto/v1/bindings/go"
-	"github.com/whalerein/whalerein/services/access/internal/broker"
 	"github.com/whalerein/whalerein/services/access/internal/observation"
 	"github.com/whalerein/whalerein/services/access/internal/store"
+	"github.com/whalerein/whalerein/services/access/internal/ws"
 )
 
 func (s *Service) ForwardDue(ctx context.Context) error {
@@ -106,9 +106,9 @@ func (s *Service) ForwardDue(ctx context.Context) error {
 			continue
 		}
 		if err != nil {
-			if errors.Is(err, broker.ErrPeerTransportUnsupported) || errors.Is(err, broker.ErrMessageBudget) {
+			if errors.Is(err, ws.ErrPeerTransportUnsupported) || errors.Is(err, ws.ErrMessageBudget) {
 				code := whalereinv1.ErrorCode_protocol_version_incompatible
-				if errors.Is(err, broker.ErrMessageBudget) {
+				if errors.Is(err, ws.ErrMessageBudget) {
 					code = whalereinv1.ErrorCode_payload_too_large
 				}
 				if _, applyErr := s.store.ApplyHostResult(ctx, store.HostResultUpdate{RequestID: row.RequestID, HostID: row.HostID, DeviceID: row.DeviceID, Status: whalereinv1.OnlineStatus_rejected, TransportPreflight: true, ErrorCode: code, At: now}); applyErr != nil {

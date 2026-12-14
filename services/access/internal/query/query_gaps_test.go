@@ -7,8 +7,8 @@ import (
 	"time"
 
 	whalereinv1 "github.com/whalerein/whalerein/proto/v1/bindings/go"
-	"github.com/whalerein/whalerein/services/access/internal/broker"
 	"github.com/whalerein/whalerein/services/access/internal/store"
+	"github.com/whalerein/whalerein/services/access/internal/ws"
 )
 
 func TestNewRejectsMissingDependenciesAndAppliesDefaults(t *testing.T) {
@@ -32,49 +32,49 @@ func TestNewRejectsMissingDependenciesAndAppliesDefaults(t *testing.T) {
 func TestQueryAdmissionRejectsMalformedEnvelopes(t *testing.T) {
 	cases := []struct {
 		name   string
-		mutate func(*whalereinv1.HostRequest, *broker.Message)
+		mutate func(*whalereinv1.HostRequest, *ws.ServerMessage)
 		want   error
 	}{
 		{
-			name: "zero qos",
-			mutate: func(_ *whalereinv1.HostRequest, message *broker.Message) {
-				message.QoS = 0
+			name: "invalid channel",
+			mutate: func(_ *whalereinv1.HostRequest, message *ws.ServerMessage) {
+				message.Channel = "invalid/channel"
 			},
 			want: ErrInvalidTopic,
 		},
 		{
 			name: "unparseable payload",
-			mutate: func(_ *whalereinv1.HostRequest, message *broker.Message) {
-				message.Payload = []byte{0xff, 0xff}
+			mutate: func(_ *whalereinv1.HostRequest, message *ws.ServerMessage) {
+				message.Body = []byte{0xff, 0xff}
 			},
 			want: ErrInvalidTopic,
 		},
 		{
 			name: "wrong protocol version",
-			mutate: func(request *whalereinv1.HostRequest, _ *broker.Message) {
+			mutate: func(request *whalereinv1.HostRequest, _ *ws.ServerMessage) {
 				request.ProtocolVersion = 2
 			},
 			want: ErrProtocol,
 		},
 		{
 			name: "missing request id",
-			mutate: func(request *whalereinv1.HostRequest, _ *broker.Message) {
+			mutate: func(request *whalereinv1.HostRequest, _ *ws.ServerMessage) {
 				request.RequestId = ""
 			},
 			want: ErrInvalidBody,
 		},
 		{
 			name: "handshake with a command id",
-			mutate: func(request *whalereinv1.HostRequest, message *broker.Message) {
+			mutate: func(request *whalereinv1.HostRequest, message *ws.ServerMessage) {
 				request.Kind = whalereinv1.RequestKind_REQUEST_KIND_HANDSHAKE
 				request.CommandId = "command-1"
-				message.Properties.CorrelationData = []byte(request.RequestId)
+				message.Correlation = request.RequestId
 			},
 			want: ErrInvalidBody,
 		},
 		{
 			name: "handshake with a reference",
-			mutate: func(request *whalereinv1.HostRequest, _ *broker.Message) {
+			mutate: func(request *whalereinv1.HostRequest, _ *ws.ServerMessage) {
 				request.Kind = whalereinv1.RequestKind_REQUEST_KIND_HANDSHAKE
 				request.BodyReference = &whalereinv1.PayloadReference{ObjectId: "0123456789abcdef0123456789abcdef"}
 			},
@@ -82,22 +82,21 @@ func TestQueryAdmissionRejectsMalformedEnvelopes(t *testing.T) {
 		},
 		{
 			name: "query with no body",
-			mutate: func(request *whalereinv1.HostRequest, _ *broker.Message) {
+			mutate: func(request *whalereinv1.HostRequest, _ *ws.ServerMessage) {
 				request.Body = nil
 			},
 			want: ErrInvalidBody,
 		},
 		{
-			name: "zero message expiry",
-			mutate: func(_ *whalereinv1.HostRequest, message *broker.Message) {
-				expiry := uint32(0)
-				message.Properties.MessageExpiry = &expiry
+			name: "zero message deadline",
+			mutate: func(_ *whalereinv1.HostRequest, message *ws.ServerMessage) {
+				message.Deadline = time.Time{}
 			},
 			want: ErrMessageExpiry,
 		},
 		{
 			name: "deadline beyond the configured maximum",
-			mutate: func(request *whalereinv1.HostRequest, _ *broker.Message) {
+			mutate: func(request *whalereinv1.HostRequest, _ *ws.ServerMessage) {
 				request.ExpiresAtUnixMs = time.UnixMilli(1_800_000_000_000).Add(time.Hour).UnixMilli()
 			},
 			want: ErrExpired,
@@ -123,19 +122,19 @@ func TestQueryAdmissionPropagatesStoreFailure(t *testing.T) {
 
 func TestQueryCompleteIgnoresMalformedAndForeignResults(t *testing.T) {
 	h := newHarness(t)
-	if h.service.Complete(context.Background(), testHost, broker.Message{Payload: []byte{0xff}}) {
+	if h.service.Complete(context.Background(), testHost, ws.ServerMessage{Body: []byte{0xff}}) {
 		t.Fatal("malformed result was consumed")
 	}
-	if h.service.Complete(context.Background(), testHost, broker.Message{Payload: mustMarshal(t, &whalereinv1.HostResult{RelayVersion: broker.RelayEpoch})}) {
+	if h.service.Complete(context.Background(), testHost, ws.ServerMessage{Body: mustMarshal(t, &whalereinv1.HostResult{RelayVersion: ws.RelayEpoch})}) {
 		t.Fatal("result without a request id was consumed")
 	}
 	if err := h.service.Admit(context.Background(), h.queryMessage(t, nil)); err != nil {
 		t.Fatal(err)
 	}
 	foreign := &whalereinv1.HostResult{
-		RequestId: "request-1", HostId: testHost, DeviceId: "d2", RelayVersion: broker.RelayEpoch,
+		RequestId: "request-1", HostId: testHost, DeviceId: "d2", RelayVersion: ws.RelayEpoch,
 	}
-	if h.service.Complete(context.Background(), testHost, broker.Message{Payload: mustMarshal(t, foreign)}) {
+	if h.service.Complete(context.Background(), testHost, ws.ServerMessage{Body: mustMarshal(t, foreign)}) {
 		t.Fatal("foreign device result was consumed")
 	}
 	if _, ok := h.service.waiterFor(testHost, testDevice, "request-1"); !ok {
@@ -143,9 +142,9 @@ func TestQueryCompleteIgnoresMalformedAndForeignResults(t *testing.T) {
 	}
 	// A result that omits device_id still resolves the single waiter.
 	anonymous := &whalereinv1.HostResult{
-		RequestId: "request-1", HostId: testHost, RelayVersion: broker.RelayEpoch,
+		RequestId: "request-1", HostId: testHost, RelayVersion: ws.RelayEpoch,
 	}
-	if !h.service.Complete(context.Background(), testHost, broker.Message{Payload: mustMarshal(t, anonymous)}) {
+	if !h.service.Complete(context.Background(), testHost, ws.ServerMessage{Body: mustMarshal(t, anonymous)}) {
 		t.Fatal("anonymous result was not consumed")
 	}
 	if len(h.publisher.snapshot()) != 2 {
@@ -160,15 +159,15 @@ func TestQueryResultWithoutDeviceRequiresAUniqueWaiter(t *testing.T) {
 		h.service.waiters[key] = &waiter{waiterKey: key}
 	}
 	result := &whalereinv1.HostResult{RequestId: "shared-request"}
-	if w, matched := h.service.takeResultWaiter(testHost, result, broker.MessageProperties{}); w != nil || matched || h.service.waiterCount() != 2 {
+	if w, matched := h.service.takeResultWaiter(testHost, result, ws.ServerMessage{}); w != nil || matched || h.service.waiterCount() != 2 {
 		t.Fatal("ambiguous reply consumed a waiter")
 	}
 	result.DeviceId = "device-b"
-	if w, matched := h.service.takeResultWaiter(testHost, result, broker.MessageProperties{}); w == nil || !matched || w.DeviceID != "device-b" {
+	if w, matched := h.service.takeResultWaiter(testHost, result, ws.ServerMessage{}); w == nil || !matched || w.DeviceID != "device-b" {
 		t.Fatal("addressed reply did not resolve its waiter")
 	}
 	result.DeviceId = ""
-	if w, matched := h.service.takeResultWaiter(testHost, result, broker.MessageProperties{}); w == nil || !matched || w.DeviceID != "device-a" {
+	if w, matched := h.service.takeResultWaiter(testHost, result, ws.ServerMessage{}); w == nil || !matched || w.DeviceID != "device-a" {
 		t.Fatal("anonymous reply did not resolve the remaining waiter")
 	}
 }
@@ -183,9 +182,9 @@ func TestQueryCompleteDropsAChangedGrant(t *testing.T) {
 	h.store.grants[testHost+"\x00"+testDevice] = grant
 	result := &whalereinv1.HostResult{
 		RequestId: "request-1", HostId: testHost, DeviceId: testDevice,
-		Status: whalereinv1.OnlineStatus_succeeded, RelayVersion: broker.RelayEpoch,
+		Status: whalereinv1.OnlineStatus_succeeded, RelayVersion: ws.RelayEpoch,
 	}
-	if !h.service.Complete(context.Background(), testHost, broker.Message{Payload: mustMarshal(t, result)}) {
+	if !h.service.Complete(context.Background(), testHost, ws.ServerMessage{Body: mustMarshal(t, result)}) {
 		t.Fatal("changed-grant result was not consumed")
 	}
 	if len(h.publisher.snapshot()) != 1 {
@@ -251,14 +250,14 @@ func TestQueryIssueReferenceRejectsMalformedObjects(t *testing.T) {
 			}
 			result := &whalereinv1.HostResult{
 				RequestId: "request-1", HostId: testHost, DeviceId: testDevice,
-				Status: whalereinv1.OnlineStatus_succeeded, RelayVersion: broker.RelayEpoch,
+				Status: whalereinv1.OnlineStatus_succeeded, RelayVersion: ws.RelayEpoch,
 				ResultReference: &whalereinv1.PayloadReference{
 					ObjectId: objectID,
 					Purpose:  whalereinv1.PayloadPurpose_PAYLOAD_PURPOSE_RESULT,
 				},
 			}
-			if !h.service.Complete(context.Background(), testHost, broker.Message{
-				Topic: broker.ResultTopic(testHost), Payload: mustMarshal(t, result),
+			if !h.service.Complete(context.Background(), testHost, ws.ServerMessage{
+				Channel: ws.HostResultChannel(testHost), Body: mustMarshal(t, result),
 			}) {
 				t.Fatal("reference result was not consumed")
 			}
@@ -289,24 +288,18 @@ func TestQueryAuthorizeObjectReserveRejectsChangedAuthority(t *testing.T) {
 	}
 }
 
-func TestQueryRemainingExpiryRoundsUpAndCaps(t *testing.T) {
+func TestQueryEffectiveDeadlineCapsAndRejectsElapsed(t *testing.T) {
 	now := time.UnixMilli(1_800_000_000_000)
-	if value := remainingExpiry(now.Add(1500*time.Millisecond), now, nil); value == nil || *value != 2 {
-		t.Fatalf("rounded expiry = %v", value)
+	if value := effectiveDeadline(now.Add(2*time.Second), now, time.Time{}); !value.Equal(now.Add(2 * time.Second)) {
+		t.Fatalf("deadline = %v", value)
 	}
-	upstream := uint32(1)
-	if value := remainingExpiry(now.Add(time.Minute), now, &upstream); value == nil || *value != 1 {
-		t.Fatalf("capped expiry = %v", value)
+	if value := effectiveDeadline(now.Add(time.Minute), now, now.Add(time.Second)); !value.Equal(now.Add(time.Second)) {
+		t.Fatalf("capped deadline = %v", value)
 	}
-	zero := uint32(0)
-	if value := remainingExpiry(now.Add(time.Minute), now, &zero); value != nil {
-		t.Fatalf("zero upstream expiry = %v", value)
+	if value := effectiveDeadline(now.Add(time.Minute), now, now); !value.IsZero() {
+		t.Fatalf("elapsed upstream = %v", value)
 	}
-	if value := remainingExpiry(now, now, nil); value != nil {
+	if value := effectiveDeadline(now, now, time.Time{}); !value.IsZero() {
 		t.Fatalf("elapsed deadline = %v", value)
-	}
-	large := uint32(^uint32(0))
-	if value := remainingExpiry(now.Add(time.Hour), now, &large); value == nil || *value != 3600 {
-		t.Fatalf("long expiry = %v", value)
 	}
 }

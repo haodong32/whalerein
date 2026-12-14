@@ -10,10 +10,11 @@ import (
 	"time"
 
 	whalereinv1 "github.com/whalerein/whalerein/proto/v1/bindings/go"
-	"github.com/whalerein/whalerein/services/access/internal/broker"
 	"github.com/whalerein/whalerein/services/access/internal/config"
 	"github.com/whalerein/whalerein/services/access/internal/diagnostics"
 	"github.com/whalerein/whalerein/services/access/internal/observation"
+	"github.com/whalerein/whalerein/services/access/internal/store"
+	"github.com/whalerein/whalerein/services/access/internal/ws"
 )
 
 func openTestSink(t *testing.T) (*observation.Sink, string) {
@@ -83,12 +84,14 @@ func TestQueryInlineEmitsAdmissionForwardReply(t *testing.T) {
 	result := &whalereinv1.HostResult{
 		RequestId: "request-1", HostId: testHost, DeviceId: testDevice,
 		Status: whalereinv1.OnlineStatus_succeeded, ChannelId: "channel-1",
-		ResultBody: []byte("answer"), ProtocolVersion: config.MinSupportedProtocolVersion, RelayVersion: broker.RelayEpoch,
+		ResultBody: []byte("answer"), ProtocolVersion: config.MinSupportedProtocolVersion, RelayVersion: ws.RelayEpoch,
 	}
-	expiry := uint32(20)
-	message := broker.Message{Topic: broker.ResultTopic(testHost), Payload: mustMarshal(t, result)}
-	message.Properties.CorrelationData = []byte(result.GetRequestId())
-	message.Properties.MessageExpiry = &expiry
+	message := ws.ServerMessage{
+		Channel:     ws.HostResultChannel(testHost),
+		Body:        mustMarshal(t, result),
+		Correlation: result.GetRequestId(),
+		Deadline:    h.now.Add(20 * time.Second),
+	}
 	if !h.service.Complete(context.Background(), testHost, message) {
 		t.Fatal("result was not consumed")
 	}
@@ -136,16 +139,16 @@ func TestQueryExpiredEmitsExpireDisposition(t *testing.T) {
 	h.now = h.now.Add(31 * time.Second)
 	result := &whalereinv1.HostResult{
 		RequestId: "request-1", HostId: testHost, DeviceId: testDevice,
-		Status: whalereinv1.OnlineStatus_succeeded, RelayVersion: broker.RelayEpoch,
+		Status: whalereinv1.OnlineStatus_succeeded, RelayVersion: ws.RelayEpoch,
 	}
-	message := broker.Message{Topic: broker.ResultTopic(testHost), Payload: mustMarshal(t, result)}
+	message := ws.ServerMessage{Channel: ws.HostResultChannel(testHost), Body: mustMarshal(t, result)}
 	if !h.service.Complete(context.Background(), testHost, message) {
 		t.Fatal("expired waiter was not consumed")
 	}
 
-	if err := h.service.Admit(context.Background(), h.queryMessage(t, func(request *whalereinv1.HostRequest, message *broker.Message) {
+	if err := h.service.Admit(context.Background(), h.queryMessage(t, func(request *whalereinv1.HostRequest, message *ws.ServerMessage) {
 		request.RequestId = "request-2"
-		message.Properties.CorrelationData = []byte("request-2")
+		message.Correlation = "request-2"
 	})); err != nil {
 		t.Fatal(err)
 	}
@@ -185,9 +188,9 @@ func TestQueryLateResultSettlesWithoutReply(t *testing.T) {
 	h.now = h.now.Add(31 * time.Second)
 	result := &whalereinv1.HostResult{
 		RequestId: "request-1", HostId: testHost, DeviceId: testDevice,
-		Status: whalereinv1.OnlineStatus_succeeded, RelayVersion: broker.RelayEpoch,
+		Status: whalereinv1.OnlineStatus_succeeded, RelayVersion: ws.RelayEpoch,
 	}
-	message := broker.Message{Topic: broker.ResultTopic(testHost), Payload: mustMarshal(t, result)}
+	message := ws.ServerMessage{Channel: ws.HostResultChannel(testHost), Body: mustMarshal(t, result)}
 	if !h.service.Complete(context.Background(), testHost, message) {
 		t.Fatal("late result was not consumed")
 	}
@@ -220,21 +223,21 @@ func TestQueryLateResultSettlesWithoutReply(t *testing.T) {
 func TestQuerySameIDAcrossDevicesStaysDistinct(t *testing.T) {
 	sink, path := openTestSink(t)
 	h := newObservedHarness(t, sink)
-	otherRef := broker.ConnectionRef{Epoch: testEpoch, ID: 8}
-	h.connections.refs["d2"] = map[broker.ConnectionRef]bool{otherRef: true}
+	otherRef := store.ConnectionRef{Epoch: testEpoch, ID: 8}
+	h.connections.refs["d2"] = map[store.ConnectionRef]bool{otherRef: true}
 	grant := h.store.grants[testHost+"\x00"+testDevice]
 	grant.DeviceID = "d2"
 	h.store.grants[testHost+"\x00d2"] = grant
 
-	messages := []broker.Message{
+	messages := []ws.ServerMessage{
 		h.queryMessage(t, nil),
-		h.queryMessage(t, func(request *whalereinv1.HostRequest, message *broker.Message) {
+		h.queryMessage(t, func(request *whalereinv1.HostRequest, message *ws.ServerMessage) {
 			request.DeviceId = "d2"
 			request.RequestId = "request-1"
-			message.Topic = broker.DeviceQueryTopic(testHost, "d2")
-			message.Properties.ResponseTopic = broker.DeviceReplyTopic(testHost, "d2")
-			message.Properties.CorrelationData = []byte("request-1")
-			message.Properties.UserProperties = []broker.UserProperty{{Key: broker.PropertyConnection, Value: otherRef.String()}}
+			message.Channel = ws.DeviceQueryChannel(testHost, "d2")
+			message.Correlation = "request-1"
+			message.Publisher.DeviceID = "d2"
+			message.Publisher.Connection = ws.Ref{Epoch: otherRef.Epoch, ID: otherRef.ID}
 		}),
 	}
 	var wait sync.WaitGroup

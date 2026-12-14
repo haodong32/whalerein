@@ -17,12 +17,33 @@ import (
 	"time"
 
 	whalereinv1 "github.com/whalerein/whalerein/proto/v1/bindings/go"
-	"github.com/whalerein/whalerein/services/access/internal/broker"
 	"github.com/whalerein/whalerein/services/access/internal/diagnostics"
 	"github.com/whalerein/whalerein/services/access/internal/observation"
 	"github.com/whalerein/whalerein/services/access/internal/payload"
 	"github.com/whalerein/whalerein/services/access/internal/store"
+	"github.com/whalerein/whalerein/services/access/internal/ws"
 )
+
+// Staging sentinel errors.
+var (
+	ErrStagingUnavailable = errors.New("relay: payload staging is unavailable")
+	ErrStagingFailed      = errors.New("relay: payload staging failed")
+)
+
+// StageRequest carries the exact opaque ciphertext Access is about to
+// reference. It never contains plaintext, filenames or credentials.
+type StageRequest struct {
+	HostID     string
+	DeviceID   string
+	ChannelID  string
+	SessionID  string
+	RequestID  string
+	Purpose    whalereinv1.PayloadPurpose
+	PartID     string
+	MessageID  string
+	ExpiresAt  time.Time
+	Ciphertext []byte
+}
 
 // StagerStore is the durable read seam. The payload service owns writes and
 // the store owns all SQL.
@@ -106,12 +127,12 @@ func (s *Stager) owner() string {
 
 // Stage reserves the exact ciphertext, writes it, publishes it and returns the
 // opaque reference only after the object is readable.
-func (s *Stager) Stage(ctx context.Context, request broker.StageRequest) (*whalereinv1.PayloadReference, error) {
+func (s *Stager) Stage(ctx context.Context, request StageRequest) (*whalereinv1.PayloadReference, error) {
 	if !s.Enabled() || s.backend == nil || s.store == nil {
-		return nil, broker.ErrStagingUnavailable
+		return nil, ErrStagingUnavailable
 	}
 	if len(request.Ciphertext) == 0 {
-		return nil, fmt.Errorf("%w: ciphertext is required", broker.ErrStagingFailed)
+		return nil, fmt.Errorf("%w: ciphertext is required", ErrStagingFailed)
 	}
 	digest := sha256.Sum256(request.Ciphertext)
 	input := payload.ReserveInput{
@@ -129,17 +150,17 @@ func (s *Stager) Stage(ctx context.Context, request broker.StageRequest) (*whale
 	case whalereinv1.PayloadPurpose_PAYLOAD_PURPOSE_REQUEST,
 		whalereinv1.PayloadPurpose_PAYLOAD_PURPOSE_RESULT:
 		if request.RequestID == "" {
-			return nil, fmt.Errorf("%w: request identity is required", broker.ErrStagingFailed)
+			return nil, fmt.Errorf("%w: request identity is required", ErrStagingFailed)
 		}
 		row, err := s.store.GetRequest(ctx, request.RequestID)
 		if err != nil {
 			return nil, stagingUnavailable(err)
 		}
 		if row.HostID != request.HostID || (request.DeviceID != "" && row.DeviceID != request.DeviceID) {
-			return nil, fmt.Errorf("%w: request scope mismatch", broker.ErrStagingFailed)
+			return nil, fmt.Errorf("%w: request scope mismatch", ErrStagingFailed)
 		}
 		if row.Stamp == nil {
-			return nil, fmt.Errorf("%w: request has no grant stamp", broker.ErrStagingFailed)
+			return nil, fmt.Errorf("%w: request has no grant stamp", ErrStagingFailed)
 		}
 		input.DeviceID = row.DeviceID
 		input.AppSession = row.DeviceSessionID
@@ -147,7 +168,7 @@ func (s *Stager) Stage(ctx context.Context, request broker.StageRequest) (*whale
 		if input.ChannelID == "" {
 			input.ChannelID = row.ChannelID
 		} else if row.ChannelID != "" && input.ChannelID != row.ChannelID {
-			return nil, fmt.Errorf("%w: request channel mismatch", broker.ErrStagingFailed)
+			return nil, fmt.Errorf("%w: request channel mismatch", ErrStagingFailed)
 		}
 		// A request/result body is scoped by its request identity only. The
 		// broker also derives a composite message identity for the wire, but
@@ -161,7 +182,7 @@ func (s *Stager) Stage(ctx context.Context, request broker.StageRequest) (*whale
 		input.DeviceRevocationGeneration = int64Pointer(row.Stamp.DeviceRevocationGeneration)
 	case whalereinv1.PayloadPurpose_PAYLOAD_PURPOSE_EVENT:
 		if request.DeviceID == "" || input.ChannelID == "" || request.MessageID == "" {
-			return nil, fmt.Errorf("%w: event scope is incomplete", broker.ErrStagingFailed)
+			return nil, fmt.Errorf("%w: event scope is incomplete", ErrStagingFailed)
 		}
 		grant, err := s.store.AdmissionGrantFor(ctx, request.HostID, request.DeviceID)
 		if err != nil || !grant.Active {
@@ -175,7 +196,7 @@ func (s *Stager) Stage(ctx context.Context, request broker.StageRequest) (*whale
 			input.ParentDeadline = s.now().Add(s.config.Retention)
 		}
 	default:
-		return nil, fmt.Errorf("%w: unsupported staging purpose", broker.ErrStagingFailed)
+		return nil, fmt.Errorf("%w: unsupported staging purpose", ErrStagingFailed)
 	}
 	parts, chunks, err := s.stageParts(request.Ciphertext)
 	if err != nil {
@@ -264,7 +285,7 @@ func (s *Stager) stageParts(ciphertext []byte) ([]PartIntent, [][]byte, error) {
 	}
 	count := (len(ciphertext) + stagerS3PartBytes - 1) / stagerS3PartBytes
 	if count > maxObjectParts {
-		return nil, nil, fmt.Errorf("%w: ciphertext needs %d direct parts", broker.ErrMessageBudget, count)
+		return nil, nil, fmt.Errorf("%w: ciphertext needs %d direct parts", ws.ErrMessageBudget, count)
 	}
 	parts := make([]PartIntent, 0, count)
 	chunks := make([][]byte, 0, count)
@@ -290,19 +311,19 @@ func (s *Stager) stageParts(ciphertext []byte) ([]PartIntent, [][]byte, error) {
 // staging contract failure; neither path publishes a reference.
 func (s *Stager) uploadParts(ctx context.Context, grants []PartGrant, chunks [][]byte) ([]PartResult, error) {
 	if len(grants) != len(chunks) {
-		return nil, fmt.Errorf("%w: part grant count does not match the declaration", broker.ErrStagingFailed)
+		return nil, fmt.Errorf("%w: part grant count does not match the declaration", ErrStagingFailed)
 	}
 	results := make([]PartResult, 0, len(chunks))
 	for index, grant := range grants {
 		if grant.Number != uint32(index+1) || grant.Bytes != int64(len(chunks[index])) {
-			return nil, fmt.Errorf("%w: part grant does not match the declared part", broker.ErrStagingFailed)
+			return nil, fmt.Errorf("%w: part grant does not match the declared part", ErrStagingFailed)
 		}
 		result, err := s.backend.UploadPart(ctx, grant, bytes.NewReader(chunks[index]))
 		if err != nil {
 			return nil, err
 		}
 		if result.Number != grant.Number || result.Bytes != grant.Bytes {
-			return nil, fmt.Errorf("%w: part receipt does not match the declared part", broker.ErrStagingFailed)
+			return nil, fmt.Errorf("%w: part receipt does not match the declared part", ErrStagingFailed)
 		}
 		results = append(results, result)
 	}
@@ -401,7 +422,7 @@ func (s *Stager) SweepRevoked(ctx context.Context) (int, error) {
 // explicit transport unavailability. Nothing is published on either path.
 func stagingUnavailable(err error) error {
 	if err == nil {
-		return broker.ErrPeerTransportUnsupported
+		return ws.ErrPeerTransportUnsupported
 	}
 	switch {
 	case errors.Is(err, payload.ErrTooLarge), errors.Is(err, payload.ErrQuota),
@@ -410,9 +431,9 @@ func stagingUnavailable(err error) error {
 		// sentinels before they reach this seam; both forms are the same
 		// permanent payload_too_large class.
 		errors.Is(err, ErrTooLarge), errors.Is(err, ErrQuota):
-		return fmt.Errorf("%w: %w", broker.ErrMessageBudget, err)
+		return fmt.Errorf("%w: %w", ws.ErrMessageBudget, err)
 	default:
-		return fmt.Errorf("%w: %w", broker.ErrPeerTransportUnsupported, err)
+		return fmt.Errorf("%w: %w", ws.ErrPeerTransportUnsupported, err)
 	}
 }
 

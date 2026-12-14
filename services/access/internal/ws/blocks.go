@@ -1,4 +1,4 @@
-package broker
+package ws
 
 import (
 	"context"
@@ -10,9 +10,15 @@ import (
 	"time"
 )
 
+// Principal prefixes used by quota block enforcement.
+const (
+	DevicePrincipalPrefix  = "device:"
+	SessionPrincipalPrefix = "session:"
+)
+
 // blockSet is the in-process blocked-principal gate. The durable block list is
 // reconciled into it; the durable list stays the source of truth, so a restart
-// simply re-pushes the current rows without a plugin or control channel.
+// simply re-pushes the current rows.
 type blockSet struct {
 	mu      sync.RWMutex
 	entries map[string]blockEntry
@@ -78,77 +84,66 @@ func (b *blockSet) apply(clear bool, principals []string, now time.Time) ([]bloc
 func parseBlockLine(line string) (blockEntry, error) {
 	fields := strings.Fields(line)
 	if len(fields) != 5 || fields[0] != "principal" {
-		return blockEntry{}, fmt.Errorf("broker: invalid block principal line")
+		return blockEntry{}, fmt.Errorf("ws: invalid block principal line")
 	}
 	kind, id := fields[1], fields[2]
 	if (kind != "device" && kind != "session") || id == "" || strings.ContainsAny(id, " \t\r\n") {
-		return blockEntry{}, fmt.Errorf("broker: invalid block principal")
+		return blockEntry{}, fmt.Errorf("ws: invalid block principal")
 	}
 	until, err := strconv.ParseInt(fields[3], 10, 64)
 	if err != nil || until <= 0 {
-		return blockEntry{}, fmt.Errorf("broker: invalid block deadline")
+		return blockEntry{}, fmt.Errorf("ws: invalid block deadline")
 	}
 	revision, err := strconv.ParseUint(fields[4], 10, 64)
 	if err != nil {
-		return blockEntry{}, fmt.Errorf("broker: invalid block revision")
+		return blockEntry{}, fmt.Errorf("ws: invalid block revision")
 	}
 	return blockEntry{kind: kind, id: id, until: time.UnixMilli(until).UTC(), revision: revision}, nil
 }
 
-// Blocked reports whether one device or session principal is currently blocked.
-func (s *Service) Blocked(kind, id string) bool {
-	if s == nil {
-		return false
-	}
-	return s.blocks.blocked(kind, id, s.now())
-}
-
 // KickPrincipal disconnects every transport connection with the exact device
 // or session identity. A repeated or late kick is a safe no-op.
-func (s *Service) KickPrincipal(ctx context.Context, principal string) error {
-	if principal == "" {
-		return errors.New("broker: kick principal is required")
-	}
-	server := s.transportServer()
-	if server == nil {
+func (s *Server) KickPrincipal(_ context.Context, principal string) error {
+	if s == nil {
 		return ErrUnavailable
+	}
+	if principal == "" {
+		return errors.New("ws: kick principal is required")
 	}
 	switch {
 	case strings.HasPrefix(principal, DevicePrincipalPrefix) && len(principal) > len(DevicePrincipalPrefix):
-		server.KickDevice(strings.TrimPrefix(principal, DevicePrincipalPrefix))
+		s.KickDevice(strings.TrimPrefix(principal, DevicePrincipalPrefix))
 		return nil
 	case strings.HasPrefix(principal, SessionPrincipalPrefix) && len(principal) > len(SessionPrincipalPrefix):
-		server.KickSession(strings.TrimPrefix(principal, SessionPrincipalPrefix))
+		s.KickSession(strings.TrimPrefix(principal, SessionPrincipalPrefix))
 		return nil
 	}
-	return errors.New("broker: quota kicks target only a named device or session principal")
+	return errors.New("ws: quota kicks target only a named device or session principal")
 }
 
 // PushBlockSet applies the blocked-principal set in-process and closes the
 // connections it now blocks. clear without principals clears the whole set;
 // clear with principals removes only those entries.
-func (s *Service) PushBlockSet(ctx context.Context, clear bool, principals []string) error {
-	blocked, err := s.blocks.apply(clear, principals, s.now())
+func (s *Server) PushBlockSet(_ context.Context, clear bool, principals []string) error {
+	if s == nil {
+		return ErrUnavailable
+	}
+	blocked, err := s.blocks.apply(clear, principals, s.nowTime())
 	if err != nil {
 		return err
-	}
-	server := s.transportServer()
-	if server == nil {
-		return nil
 	}
 	for _, entry := range blocked {
 		switch entry.kind {
 		case "device":
-			server.KickDevice(entry.id)
+			s.KickDevice(entry.id)
 		case "session":
-			server.KickSession(entry.id)
+			s.KickSession(entry.id)
 		}
 	}
 	return nil
 }
 
-// BrokerEpoch returns the transport epoch the presence view belongs to. A
-// change means the process restarted with an empty in-process block set.
-func (s *Service) BrokerEpoch() string {
-	return s.presence.BrokerEpoch()
+// BrokerEpoch returns the transport epoch of this server process.
+func (s *Server) BrokerEpoch() string {
+	return s.Epoch()
 }

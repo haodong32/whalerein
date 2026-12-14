@@ -154,7 +154,6 @@ type ConnectionPresence interface {
 // are scoped through LineEnforcer, never an unfenced username kick.
 type Transport interface {
 	PublishAndAwait(ctx context.Context, hostID string, req *whalereinv1.HostRequest, timeout time.Duration) (*whalereinv1.HostResult, error)
-	Publish(ctx context.Context, hostID string, req *whalereinv1.HostRequest) error
 }
 
 // Config holds auth-relevant settings. Tokens are never logged.
