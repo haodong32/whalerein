@@ -231,7 +231,12 @@ enrollment call; the deployment token is used only where no enrollment exists.
 A host is inserted into `hosts` on its first successful WebSocket handshake.
 Devices authenticate with their signed App-session permit, verified locally by
 Access. Channel authorization is computed from the live grants row; a revoked
-grant denies HTTP and every WebSocket publish and subscribe.
+grant denies HTTP and every WebSocket publish and subscribe. A permit is
+presented in the `Authorization` header at the handshake and never in a URL or
+a log. A connection may outlive one permit only by sending a fresh, unexpired
+permit for the same device and session in a `REAUTH` frame body; Access verifies
+and extends the deadline, and closes `4401` when the permit expires without a
+valid `REAUTH`.
 
 ## Pairing
 
