@@ -23,6 +23,13 @@ import (
 	"github.com/whalerein/whalerein/services/access/internal/store"
 )
 
+// revocationOverlap re-reads a bounded window behind the durable cursor so a
+// lower sequence that commits after a higher one cannot be skipped.
+const revocationOverlap int64 = 100
+
+// sessionRevokedKind is the only revocation kind this node applies.
+const sessionRevokedKind = "session_revoked"
+
 const (
 	// DefaultInterval is the pull cadence. It is shorter than the freshness
 	// window so a transient failure never immediately fences every login.
@@ -147,10 +154,29 @@ func (c *Client) Sync(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
-	entries, next, err := c.fetch(ctx, since)
+	// Cloud assigns the sequence at INSERT time, so a slow transaction can
+	// commit a lower sequence after a later one was already observed. Re-read a
+	// bounded overlap and rely on the idempotent fence so such an entry is not
+	// skipped permanently.
+	readFrom := since - revocationOverlap
+	if readFrom < 0 {
+		readFrom = 0
+	}
+	entries, next, err := c.fetch(ctx, readFrom)
 	if err != nil {
 		return err
 	}
+	known := entries[:0]
+	for _, entry := range entries {
+		if entry.Kind != sessionRevokedKind {
+			// Forward compatibility: an unknown kind must not wedge the cursor
+			// and expire freshness fleet-wide. Log it and move on.
+			c.logger.Warn("revocations: unknown kind skipped", "kind", entry.Kind, "target", entry.TargetID)
+			continue
+		}
+		known = append(known, entry)
+	}
+	entries = known
 	if len(entries) > 0 {
 		if err := c.fence.FenceRevocations(ctx, entries); err != nil {
 			return fmt.Errorf("revocations: commit fence: %w", err)

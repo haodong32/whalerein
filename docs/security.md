@@ -120,6 +120,18 @@ observation and execution regardless of a fresh heartbeat. Cancellation notices
 carry bounded host/device/request/command/digest/deadline metadata and no question
 or answer content.
 
+The node revocation channel carries session revocations only (`session_revoked`).
+Device, host, grant and workspace revocations are enforced by Access-local
+management APIs, and a Cloud-side device revocation does not by itself close an
+existing Access connection unless the affected sessions are revoked. Access
+pulls a bounded overlap behind its durable cursor so a sequence assigned by a
+slow transaction cannot be skipped when a later sequence commits first; fence
+writes and kicks are idempotent, so replay is harmless. Freshness is seeded from
+the durable cursor at startup, which means a restart inside the freshness window
+admits new managed sessions until the first (immediate) poll completes. An
+unknown revocation kind is logged and skipped rather than wedging the cursor and
+expiring freshness fleet-wide.
+
 Object transport is fixed per deployment to `access-http` or `s3`, with no
 client selector and no runtime fallback. In `access-http` mode Access streams
 ciphertext in one authorized request after checking the current

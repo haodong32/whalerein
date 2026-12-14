@@ -129,12 +129,64 @@ func TestSyncFencesBeforeClosingAndAdvancesTheCursor(t *testing.T) {
 		t.Fatal("a stale cursor stayed fresh")
 	}
 
-	// The next poll starts from the persisted cursor and applies nothing new.
+	// The next poll re-reads a bounded overlap behind the cursor so a
+	// late-committed lower sequence cannot be skipped. The fence and the close
+	// are idempotent, so replaying the same two sessions is harmless.
 	if err := client.Sync(context.Background()); err != nil {
 		t.Fatal(err)
 	}
-	if len(fence.fenced) != 1 || len(applier.ended) != 2 {
-		t.Fatal("an empty page replayed the previous one")
+	if fence.seq != 2 {
+		t.Fatalf("cursor = %d after an overlapping poll", fence.seq)
+	}
+	if len(applier.ended) < 2 {
+		t.Fatalf("overlap poll dropped known sessions: %+v", applier.ended)
+	}
+	for _, ended := range applier.ended {
+		if ended != "session-a" && ended != "session-b" {
+			t.Fatalf("overlap poll closed an unexpected session %q", ended)
+		}
+	}
+}
+
+// A lower sequence that commits after a higher one was already observed must
+// still be fenced on the next overlapping poll.
+func TestOverlapAppliesALateCommittedLowerSequence(t *testing.T) {
+	now := time.Now().UTC()
+	fence := &fakeFence{seq: 11}
+	applier := &fakeApplier{}
+	client := newTestClient(t, pageHandler(t, map[int64][]store.RevocationEntry{
+		0: {{Seq: 10, Kind: "session_revoked", TargetID: "late-session", MinRevision: 4}},
+	}), fence, applier, now)
+	if err := client.Sync(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if len(fence.fenced) != 1 || len(fence.fenced[0]) != 1 || fence.fenced[0][0].TargetID != "late-session" {
+		t.Fatalf("late lower sequence was skipped: %+v", fence.fenced)
+	}
+	if len(applier.ended) != 1 || applier.ended[0] != "late-session" {
+		t.Fatalf("late session was not closed: %+v", applier.ended)
+	}
+}
+
+// An unknown kind must not wedge the cursor and expire freshness fleet-wide.
+func TestUnknownKindDoesNotWedgeTheCursor(t *testing.T) {
+	now := time.Now().UTC()
+	fence := &fakeFence{}
+	applier := &fakeApplier{}
+	client := newTestClient(t, pageHandler(t, map[int64][]store.RevocationEntry{
+		0: {
+			{Seq: 1, Kind: "session_revoked", TargetID: "session-a", MinRevision: 1},
+			{Seq: 2, Kind: "future_kind", TargetID: "unknown", MinRevision: 1},
+		},
+	}), fence, applier, now)
+	if err := client.Sync(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if fence.seq != 2 || !client.Fresh(now) {
+		t.Fatalf("unknown kind wedged the cursor: seq=%d fresh=%v", fence.seq, client.Fresh(now))
+	}
+	if len(applier.ended) != 1 || applier.ended[0] != "session-a" {
+		t.Fatalf("closed = %+v", applier.ended)
 	}
 }
 
