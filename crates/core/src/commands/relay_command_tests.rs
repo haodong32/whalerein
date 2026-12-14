@@ -416,7 +416,7 @@ async fn an_exact_heartbeat_stops_on_a_terminal_response() {
     }))
     .await;
     let access = Arc::new(AccessClient::new(server.url(), None).unwrap());
-    let mut heartbeat = CommandHeartbeat::start(access, "r-1".into());
+    let mut heartbeat = CommandHeartbeat::start(access, None, false, "r-1".into());
     tokio::time::timeout(Duration::from_secs(5), &mut heartbeat.task)
         .await
         .expect("terminal heartbeat must stop")
@@ -441,7 +441,7 @@ async fn dropping_the_guard_stops_renewal_without_a_detached_heartbeat() {
     }))
     .await;
     let access = Arc::new(AccessClient::new(server.url(), None).unwrap());
-    let heartbeat = CommandHeartbeat::start(access, "r-1".into());
+    let heartbeat = CommandHeartbeat::start(access, None, false, "r-1".into());
     tokio::time::sleep(Duration::from_millis(50)).await;
     drop(heartbeat);
     let settled = calls.lock().unwrap().len();

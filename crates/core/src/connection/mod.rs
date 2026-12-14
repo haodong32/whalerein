@@ -26,7 +26,8 @@ use tokio::task::JoinHandle;
 use whalerein_proto::{EventEnvelope, HostRequest, HostResult, RequestStateNotice};
 
 use crate::access::{
-    DeliveryClass, DeviceWsClient, PublisherSlot, QueryReply, WsConnectionEvent, WsSettings,
+    DeliveryClass, DeviceWsClient, PublisherSlot, QueryReply, RequestLaneClient, RequestLaneSlot,
+    WsConnectionEvent, WsSettings,
 };
 use crate::api::{Cancellation, CoreError, CoreResult};
 use crate::diagnostics::journal::Diagnostics;
@@ -391,6 +392,7 @@ pub(crate) struct HostConnection {
     queries: QueryWaiters,
     notices: Arc<NoticeWaiters>,
     publisher: Arc<PublisherSlot>,
+    request_lane: Arc<RequestLaneSlot>,
     bench: Arc<BenchContext>,
 }
 
@@ -413,13 +415,19 @@ impl HostConnection {
             queries: QueryWaiters::default(),
             notices: Arc::new(NoticeWaiters::default()),
             publisher: Arc::new(PublisherSlot::default()),
+            request_lane: Arc::new(RequestLaneSlot::default()),
             bench: input.diagnostics.bench().clone(),
         });
         connection.set_state(ConnectionState::Connecting);
         let owner = Arc::downgrade(&connection);
         let publisher = connection.publisher.clone();
-        *connection.task.lock().expect("connection task") =
-            Some(tokio::spawn(Self::run(owner, input, publisher)));
+        let request_lane = connection.request_lane.clone();
+        *connection.task.lock().expect("connection task") = Some(tokio::spawn(Self::run(
+            owner,
+            input,
+            publisher,
+            request_lane,
+        )));
         connection
     }
 
@@ -433,6 +441,11 @@ impl HostConnection {
 
     pub(crate) fn is_running(&self) -> bool {
         self.running.load(Ordering::SeqCst)
+    }
+
+    /// Live durable request-lane handle for this connection, when running.
+    pub(crate) fn request_lane(&self) -> Option<RequestLaneClient> {
+        self.request_lane.get()
     }
 
     pub(crate) fn host_id(&self) -> &str {
@@ -738,7 +751,12 @@ impl HostConnection {
         Some(f(&owner))
     }
 
-    async fn run(owner: Weak<Self>, input: ConnectionInput, publisher: Arc<PublisherSlot>) {
+    async fn run(
+        owner: Weak<Self>,
+        input: ConnectionInput,
+        publisher: Arc<PublisherSlot>,
+        request_lane: Arc<RequestLaneSlot>,
+    ) {
         let mut client = DeviceWsClient::with_diagnostics(
             input.settings,
             &input.host_id,
@@ -752,6 +770,8 @@ impl HostConnection {
         if let Some(refresh) = input.permit_refresh {
             client = client.with_permit_refresh(refresh);
         }
+        let client = Arc::new(client);
+        request_lane.set(RequestLaneClient::new(client.clone()));
         let result = client
             .run(
                 || {
@@ -801,6 +821,7 @@ impl HostConnection {
                 Some(&publisher),
             )
             .await;
+        request_lane.clear();
         Self::while_active(&owner, |owner| {
             match result {
                 Ok(()) => {

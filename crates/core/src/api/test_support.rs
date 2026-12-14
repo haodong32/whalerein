@@ -2834,6 +2834,136 @@ async fn serve_broker_connection(shared: Arc<BrokerShared>, stream: tokio::net::
                 shared.ready.notify_waiters();
             }
             Some(crate::access::ws::FrameType::Publish) => {
+                if frame.channel.ends_with("/read") {
+                    let Ok(request_id) = String::from_utf8(frame.correlation.clone()) else {
+                        continue;
+                    };
+                    let state = shared
+                        .host
+                        .lock()
+                        .unwrap()
+                        .requests
+                        .get(&request_id)
+                        .cloned();
+                    if let Some(state) = state {
+                        let reply_channel =
+                            crate::access::device_state_channel(&state.host_id, &state.device_id);
+                        let message_id = {
+                            let mut inner = shared.state.lock().unwrap();
+                            inner.next_pkid = inner.next_pkid.wrapping_add(1).max(1);
+                            inner.next_pkid
+                        };
+                        let bytes = ws_frame(
+                            crate::access::ws::FrameType::Deliver,
+                            crate::access::ws::FLAG_RELIABLE,
+                            &reply_channel,
+                            request_id.into_bytes(),
+                            state.encode_to_vec(),
+                            u64::from(message_id),
+                        );
+                        let _ = outgoing.send(bytes);
+                    }
+                    continue;
+                }
+                if frame.channel.ends_with("/heartbeat") {
+                    let reply_channel = match frame.channel.rsplit_once("/device/") {
+                        Some((prefix, rest)) => {
+                            let device = rest.trim_end_matches("/heartbeat");
+                            format!("{prefix}/device/{device}/heartbeat-ack")
+                        }
+                        None => continue,
+                    };
+                    let message_id = {
+                        let mut inner = shared.state.lock().unwrap();
+                        inner.next_pkid = inner.next_pkid.wrapping_add(1).max(1);
+                        inner.next_pkid
+                    };
+                    let bytes = ws_frame(
+                        crate::access::ws::FrameType::Deliver,
+                        crate::access::ws::FLAG_RELIABLE,
+                        &reply_channel,
+                        frame.correlation.clone(),
+                        Vec::new(),
+                        u64::from(message_id),
+                    );
+                    let _ = outgoing.send(bytes);
+                    continue;
+                }
+                if frame.channel.ends_with("/command") {
+                    let Ok(request) = HostRequest::decode(frame.body.as_slice()) else {
+                        continue;
+                    };
+                    let (receipt, state) = {
+                        let mut host = shared.host.lock().unwrap();
+                        if !host.host_online {
+                            let state = RequestState {
+                                request_id: request.request_id.clone(),
+                                host_id: request.host_id.clone(),
+                                device_id: request.device_id.clone(),
+                                status: OnlineStatus::HostOffline as i32,
+                                command_id: request.command_id.clone(),
+                                payload_digest: request.payload_digest.clone(),
+                                expires_at_unix_ms: request.expires_at_unix_ms,
+                                ..Default::default()
+                            };
+                            host.requests
+                                .insert(request.request_id.clone(), state.clone());
+                            let receipt = RequestReceipt {
+                                request_id: request.request_id.clone(),
+                                status: OnlineStatus::HostOffline as i32,
+                                command_id: request.command_id.clone(),
+                                expires_at_unix_ms: request.expires_at_unix_ms,
+                            };
+                            (receipt, state)
+                        } else {
+                            let (status, body) = match host.command(&request) {
+                                Ok((status, body)) => (status, body),
+                                Err(_) => (OnlineStatus::Rejected, Vec::new()),
+                            };
+                            let state = RequestState {
+                                request_id: request.request_id.clone(),
+                                host_id: request.host_id.clone(),
+                                device_id: request.device_id.clone(),
+                                status: status as i32,
+                                command_id: request.command_id.clone(),
+                                payload_digest: request.payload_digest.clone(),
+                                expires_at_unix_ms: request.expires_at_unix_ms,
+                                result_body: body,
+                                ..Default::default()
+                            };
+                            host.requests
+                                .insert(request.request_id.clone(), state.clone());
+                            let receipt = RequestReceipt {
+                                request_id: request.request_id.clone(),
+                                status: status as i32,
+                                command_id: request.command_id.clone(),
+                                expires_at_unix_ms: request.expires_at_unix_ms,
+                            };
+                            (receipt, state)
+                        }
+                    };
+                    let _ = state;
+                    if shared.host.lock().unwrap().drop_command_receipts {
+                        continue;
+                    }
+                    let reply_channel =
+                        crate::access::device_receipt_channel(&request.host_id, &request.device_id);
+                    let message_id = {
+                        let mut inner = shared.state.lock().unwrap();
+                        inner.next_pkid = inner.next_pkid.wrapping_add(1).max(1);
+                        inner.next_pkid
+                    };
+                    let bytes = ws_frame(
+                        crate::access::ws::FrameType::Deliver,
+                        crate::access::ws::FLAG_RELIABLE,
+                        &reply_channel,
+                        request.request_id.clone().into_bytes(),
+                        receipt.encode_to_vec(),
+                        u64::from(message_id),
+                    );
+                    let _ = outgoing.send(bytes);
+                    continue;
+                }
                 if !frame.channel.ends_with("/query") {
                     continue;
                 }

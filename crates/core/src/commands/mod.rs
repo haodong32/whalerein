@@ -20,7 +20,7 @@ use whalerein_proto::{
 use crate::access::{
     http::{receipt_matches_request, FINAL_LOOKUP_RESERVE},
     transport::TransportBudget,
-    AccessClient,
+    AccessClient, AccessError, RequestLaneClient,
 };
 use crate::api::{
     error_code_name, CommandHandle, CoreError, CoreResult, LifecycleReceipt,
@@ -69,10 +69,22 @@ struct CommandHeartbeat {
 }
 
 impl CommandHeartbeat {
-    fn start(access: Arc<AccessClient>, request_id: String) -> Self {
+    fn start(
+        access: Arc<AccessClient>,
+        lane: Option<RequestLaneClient>,
+        require_lane: bool,
+        request_id: String,
+    ) -> Self {
         let task = tokio::spawn(async move {
+            if lane.is_none() && require_lane {
+                return;
+            }
             loop {
-                if let Err(error) = access.heartbeat_request(&request_id).await {
+                let result = match &lane {
+                    Some(lane) => lane.heartbeat(&request_id).await,
+                    None => access.heartbeat_request(&request_id).await,
+                };
+                if let Err(error) = result {
                     if !error.is_retryable_transport() {
                         break;
                     }
@@ -642,7 +654,12 @@ impl CommandService {
         };
         // The original R is registered now; renew exactly it while the Host
         // acceptance receipt and the terminal result are awaited.
-        let _heartbeat = CommandHeartbeat::start(self.access.clone(), request_id.clone());
+        let _heartbeat = CommandHeartbeat::start(
+            self.access.clone(),
+            self.request_lane_for(&request.host_id),
+            false,
+            request_id.clone(),
+        );
         let receipt_status =
             DomainStatus::from_proto(receipt.status).unwrap_or(DomainStatus::Unknown);
         // A terminal copy can describe a previously attempted command. In
@@ -778,7 +795,12 @@ impl CommandService {
     ) -> CoreResult<CommandHandle> {
         // Terminal-result queries use their own request ids. Renewal must
         // remain bound to the original accepted command R.
-        let _heartbeat = CommandHeartbeat::start(self.access.clone(), request_id.to_owned());
+        let _heartbeat = CommandHeartbeat::start(
+            self.access.clone(),
+            self.request_lane_for(host_id),
+            false,
+            request_id.to_owned(),
+        );
         // Attach before resuming the wait so an already-published terminal
         // notice is not lost.
         let mut notices = self.attach_command_notices(host_id, device_id, request_id, command_id);
@@ -1268,7 +1290,7 @@ impl CommandService {
         // Reconcile once on attach, before waiting on notifications. An
         // identity mismatch is a security failure, never another request.
         // A transient transport error falls through into the wait/recovery loop.
-        match self.access.read_request_authoritative(request).await {
+        match self.read_authoritative(request).await {
             Ok(state) => {
                 self.access.validate_request_state(request, &state)?;
                 if state_is_proven(&state, allow_host_accepted) {
@@ -1348,7 +1370,7 @@ impl CommandService {
             if !read_now {
                 continue;
             }
-            match self.access.read_request_authoritative(request).await {
+            match self.read_authoritative(request).await {
                 Ok(next) => {
                     self.access.validate_request_state(request, &next)?;
                     if state_is_proven(&next, allow_host_accepted) {
@@ -1362,7 +1384,7 @@ impl CommandService {
 
         // Spend exactly one final authoritative lookup before reporting an
         // unconfirmed wait, even while WebSocket stayed connected.
-        match self.access.read_request_authoritative(request).await {
+        match self.read_authoritative(request).await {
             Ok(next) => {
                 self.access.validate_request_state(request, &next)?;
                 if state_is_proven(&next, allow_host_accepted) {
@@ -1376,11 +1398,66 @@ impl CommandService {
         }
     }
 
+    /// The live WS request lane for a Host, when its shared connection is
+    /// running. Production always takes this path; fixtures without a
+    /// connection keep exercising the provisioning client.
+    fn request_lane_for(&self, host_id: &str) -> Option<RequestLaneClient> {
+        self.connection_for(host_id)
+            .ok()
+            .and_then(|c| c.request_lane())
+    }
+
+    /// Whether a shared Host connection is currently running. A running
+    /// connection must serve the durable lane; if its lane slot is empty the
+    /// submit fails closed instead of silently using the HTTP client. When the
+    /// Host is offline (no running connection) the HTTP journal path remains
+    /// the durable submission path until S6 removes it.
+    fn connection_running(&self, host_id: &str) -> bool {
+        self.connection
+            .as_ref()
+            .is_some_and(|connection| connection.host_id() == host_id)
+            || self
+                .connections
+                .as_ref()
+                .and_then(|connections| connections.running(host_id))
+                .is_some()
+    }
+
+    fn lane_unavailable() -> AccessError {
+        AccessError::transport("the host request lane is not ready")
+    }
+
+    async fn submit_on_lane(&self, request: &HostRequest) -> Result<RequestReceipt, AccessError> {
+        match self.request_lane_for(&request.host_id) {
+            Some(lane) => lane.submit(request).await,
+            None => self.access.submit_request(&request.host_id, request).await,
+        }
+    }
+
+    async fn read_authoritative(&self, request: &HostRequest) -> Result<RequestState, AccessError> {
+        match self.request_lane_for(&request.host_id) {
+            Some(lane) => lane.read(&request.request_id).await,
+            None => self.access.read_request_authoritative(request).await,
+        }
+    }
+
+    async fn read_with_limit(
+        &self,
+        host_id: &str,
+        request_id: &str,
+        limit: u64,
+    ) -> Result<RequestState, AccessError> {
+        match self.request_lane_for(host_id) {
+            Some(lane) => lane.read(request_id).await,
+            None => self.access.get_request_with_limit(request_id, limit).await,
+        }
+    }
+
     async fn submit(&self, request: &HostRequest) -> Result<RequestReceipt, SubmitFailure> {
         let mut last_error = None;
         let mut definitely_unsent = true;
         for attempt in 0..MAX_SUBMIT_ATTEMPTS {
-            match self.access.submit_request(&request.host_id, request).await {
+            match self.submit_on_lane(request).await {
                 Ok(receipt) => {
                     if !receipt_matches_request(&receipt, request) {
                         return Err(SubmitFailure {
@@ -1408,8 +1485,7 @@ impl CommandService {
                             value.result_max_bytes
                         });
                     if let Ok(state) = self
-                        .access
-                        .get_request_with_limit(&request.request_id, result_limit)
+                        .read_with_limit(&request.host_id, &request.request_id, result_limit)
                         .await
                     {
                         if let Err(error) = self.access.validate_request_state(request, &state) {

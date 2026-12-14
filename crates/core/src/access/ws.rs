@@ -435,6 +435,62 @@ impl PublisherSlot {
     }
 }
 
+/// A cloneable handle to the durable request lane of one device connection.
+///
+/// The connection's run loop owns the `DeviceWsClient`; callers hold this
+/// handle and issue submit/read/heartbeat RPCs against the same connection,
+/// generation and reply subscriptions. When the connection is not running the
+/// slot is empty, so a caller can fall back to its provisioning path.
+#[derive(Clone)]
+pub struct RequestLaneClient {
+    client: Arc<DeviceWsClient>,
+}
+
+impl RequestLaneClient {
+    pub(crate) fn new(client: Arc<DeviceWsClient>) -> Self {
+        Self { client }
+    }
+
+    pub async fn submit(&self, request: &HostRequest) -> Result<RequestReceipt, AccessError> {
+        self.client.submit_request_ws(request).await
+    }
+
+    pub async fn read(&self, request_id: &str) -> Result<RequestState, AccessError> {
+        self.client.read_request_ws(request_id).await
+    }
+
+    pub async fn heartbeat(&self, request_id: &str) -> Result<(), AccessError> {
+        self.client.heartbeat_request_ws(request_id).await
+    }
+}
+
+/// Slot holding the live request-lane handle of a connection.
+pub struct RequestLaneSlot {
+    inner: std::sync::Mutex<Option<RequestLaneClient>>,
+}
+
+impl Default for RequestLaneSlot {
+    fn default() -> Self {
+        Self {
+            inner: std::sync::Mutex::new(None),
+        }
+    }
+}
+
+impl RequestLaneSlot {
+    pub(crate) fn set(&self, lane: RequestLaneClient) {
+        *self.inner.lock().expect("ws request lane slot") = Some(lane);
+    }
+
+    pub(crate) fn clear(&self) {
+        *self.inner.lock().expect("ws request lane slot") = None;
+    }
+
+    pub(crate) fn get(&self) -> Option<RequestLaneClient> {
+        self.inner.lock().expect("ws request lane slot").clone()
+    }
+}
+
 /// The one WebSocket query publisher for a device connection.
 ///
 /// A query is a reliable PUBLISH frame carrying the request identity as its
@@ -562,7 +618,13 @@ impl RequestWaiters {
     }
 
     /// Complete the exact waiter for this generation, request id and lane.
-    fn dispatch(&self, generation: u64, lane: RequestLane, request_id: &str, reply: RequestLaneReply) {
+    fn dispatch(
+        &self,
+        generation: u64,
+        lane: RequestLane,
+        request_id: &str,
+        reply: RequestLaneReply,
+    ) {
         let waiter = {
             let mut entries = self.entries.lock().expect("request waiters");
             let found = entries.iter().find_map(|(id, waiter)| {
@@ -794,9 +856,9 @@ impl DeviceWsClient {
     }
 
     fn request_handle(&self) -> Result<Arc<RequestHandle>, AccessError> {
-        self.request_slot.get().ok_or_else(|| {
-            AccessError::transport("the WebSocket request lane is not connected")
-        })
+        self.request_slot
+            .get()
+            .ok_or_else(|| AccessError::transport("the WebSocket request lane is not connected"))
     }
 
     /// One durable request-lane call: register the waiter, publish the frame,
@@ -828,7 +890,9 @@ impl DeviceWsClient {
             ));
         }
         if handle.outbound.send(frame).await.is_err() {
-            return Err(AccessError::transport("WebSocket request lane publish failed"));
+            return Err(AccessError::transport(
+                "WebSocket request lane publish failed",
+            ));
         }
         let outcome = tokio::time::timeout(timeout, receiver).await;
         drop(guard);
@@ -995,9 +1059,8 @@ impl DeviceWsClient {
                 }
                 Outcome::Terminal(error) => {
                     self.request_slot.clear();
-                    self.requests.fail_all(&|| {
-                        AccessError::transport("the WebSocket connection failed")
-                    });
+                    self.requests
+                        .fail_all(&|| AccessError::transport("the WebSocket connection failed"));
                     return Err(error);
                 }
                 Outcome::Disconnected {
@@ -1094,8 +1157,7 @@ impl DeviceWsClient {
         self.request_slot.set(RequestHandle {
             outbound: out_tx.clone(),
             generation: *generation,
-            frame_bytes: u64::from(self.settings.budget.packet_bytes)
-                .min(MAX_FRAME_BYTES as u64),
+            frame_bytes: u64::from(self.settings.budget.packet_bytes).min(MAX_FRAME_BYTES as u64),
         });
         let (mut sink, mut stream) = socket.split();
         // Advertise this connection's receive limits before any Access frame
@@ -2021,7 +2083,12 @@ mod tests {
                 heartbeat.channel,
                 device_heartbeat_channel("host", "device")
             );
-            requests.dispatch(3, RequestLane::HeartbeatAck, "req-1", RequestLaneReply::HeartbeatAck);
+            requests.dispatch(
+                3,
+                RequestLane::HeartbeatAck,
+                "req-1",
+                RequestLaneReply::HeartbeatAck,
+            );
         });
         let state = client.read_request_ws("req-1").await.expect("state");
         assert_eq!(state.request_id, "req-1");
@@ -2055,7 +2122,10 @@ mod tests {
         waiters.fail_all(&|| AccessError::transport("the WebSocket request lane disconnected"));
         match receiver.try_recv() {
             Ok(Err(error)) => {
-                assert!(error.is_retryable_transport(), "disconnect must stay retryable")
+                assert!(
+                    error.is_retryable_transport(),
+                    "disconnect must stay retryable"
+                )
             }
             other => panic!("pending call did not fail: {other:?}"),
         }

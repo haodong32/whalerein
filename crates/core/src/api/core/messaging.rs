@@ -673,12 +673,16 @@ impl Core {
                 "command belongs to a different confirmed Host identity".into(),
             ));
         }
-        match self
-            .access_client()
-            .await?
-            .get_request(&pending.request_id)
-            .await
-        {
+        let access = self.access_client().await?;
+        let lane = self
+            .connections
+            .running(&pending.host_id)
+            .and_then(|connection| connection.request_lane());
+        let read = match lane {
+            Some(lane) => lane.read(&pending.request_id).await,
+            None => access.get_request(&pending.request_id).await,
+        };
+        match read {
             Ok(state) => {
                 if state.request_id != pending.request_id
                     || state.host_id != pending.host_id
