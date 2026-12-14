@@ -107,7 +107,7 @@ fixture_access_status() {
 import pathlib, sys, urllib.error, urllib.request
 port, host, credential_file = sys.argv[1:]
 credential = pathlib.Path(credential_file).read_text().strip()
-request = urllib.request.Request(f"http://127.0.0.1:{port}/v1/hosts/{host}/requests",
+request = urllib.request.Request(f"http://127.0.0.1:{port}/v1/hosts/{host}/authority",
     data=b"{}", headers={"Authorization": f"Bearer {credential}", "Content-Type": "application/json"})
 try:
     with urllib.request.urlopen(request, timeout=5) as response:
