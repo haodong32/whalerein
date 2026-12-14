@@ -561,7 +561,7 @@ pub async fn run(
         let mut pending: HashMap<u64, PendingPublish> = HashMap::new();
         let mut pending_bytes: usize = 0;
         let mut deliveries = Deliveries::default();
-        let mut retry = tokio::time::interval(Duration::from_secs(2));
+        let mut retry = tokio::time::interval(publish_retry_interval());
         retry.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         presence.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         // Subscribe before any request can arrive; the ready advertisement
@@ -633,6 +633,10 @@ pub async fn run(
                         logging::warn(
                             LogFields::new("transport", "publish_retry_exhausted")
                                 .with_error_code("transport_publish_retry_exhausted"),
+                            "a reliable publish exhausted its retries; recycling the connection",
+                        );
+                        router.record_transport_error(
+                            "transport_publish_retry_exhausted",
                             "a reliable publish exhausted its retries; recycling the connection",
                         );
                         router.note_cloud_lost();
@@ -884,6 +888,22 @@ async fn send_frame(writer: &mpsc::Sender<Message>, frame: Frame) -> Result<(), 
         .send(Message::Binary(raw.into()))
         .await
         .map_err(|_| WsError::Client("the transport writer is closed".into()))
+}
+
+/// Reliable-publish retry cadence. Production uses two seconds; the
+/// test-support feature can shorten it so retry exhaustion is testable without
+/// sleeping for the full schedule.
+fn publish_retry_interval() -> Duration {
+    #[cfg(feature = "test-support")]
+    if let Some(ms) = std::env::var("WHALEREIN_HUB_TEST_PUBLISH_RETRY_MS")
+        .ok()
+        .and_then(|value| value.parse::<u64>().ok())
+    {
+        if ms > 0 {
+            return Duration::from_millis(ms);
+        }
+    }
+    Duration::from_secs(2)
 }
 
 fn summary_due(elapsed: Duration, changed: bool) -> bool {
