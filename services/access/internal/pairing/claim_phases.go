@@ -392,13 +392,16 @@ func (s *Service) completeClaim(ctx context.Context, done *completedClaim) (*wha
 		}
 		var err error
 		if done.managed {
-			sessions, ok := s.store.(interface {
-				PublishDuringDeviceSession(context.Context, string, func() error) error
+			// Pairing commits are durably recorded in pairing_evidence, not in
+			// the requests table. Apply the managed-session fence against the
+			// evidence row so a managed claim still publishes exactly once.
+			evidence, ok := s.store.(interface {
+				PublishDuringPairingEvidence(context.Context, string, func() error) error
 			})
 			if !ok {
 				return nil, ErrInternal
 			}
-			err = sessions.PublishDuringDeviceSession(ctx, done.commit.RequestId, publish)
+			err = evidence.PublishDuringPairingEvidence(ctx, done.commit.RequestId, publish)
 		} else {
 			err = publish()
 		}

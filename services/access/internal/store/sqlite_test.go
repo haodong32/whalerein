@@ -469,4 +469,19 @@ func TestSQLitePairingCommitWritesEvidenceNotARequestRow(t *testing.T) {
 	if evidence.Status != whalereinv1.OnlineStatus_received {
 		t.Fatalf("evidence status = %v", evidence.Status)
 	}
+	// A managed pairing claim must publish through the evidence fence, not the
+	// command fence: the request row intentionally does not exist.
+	published := 0
+	if err := data.PublishDuringPairingEvidence(ctx, notice.RequestId, func() error {
+		published++
+		return nil
+	}); err != nil || published != 1 {
+		t.Fatalf("evidence publish = %d, %v", published, err)
+	}
+	if err := data.PublishDuringDeviceSession(ctx, notice.RequestId, func() error {
+		t.Fatal("command fence must not run for pairing evidence")
+		return nil
+	}); err == nil {
+		t.Fatal("command fence must not find a pairing request row")
+	}
 }
