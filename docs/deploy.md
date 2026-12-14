@@ -282,9 +282,11 @@ rather than migrated in place (see the Cloud release notes).
 
 ## Remaining work after this cut
 
-- Command submission, result persistence and heartbeat still use the HTTP
-  request lane; moving them to the WebSocket query channel is required before
-  the `requests` table can be retired.
+- The durable command lane is served over WebSocket (S1-S4 landed) and the Go
+  acceptance harness drives it; the Python integration harness still uses the
+  HTTP JSON routes and needs protobuf/WS bindings before the HTTP routes can be
+  deleted (S6). The `requests` table therefore stays until that port and the
+  relay-staging rework are done.
 - The `requests` table itself stays because relay staging (`relay.Stager`,
   `relay.Reserve`) and pairing outcome replay read it; deleting it depends on
   reworking that durability.
