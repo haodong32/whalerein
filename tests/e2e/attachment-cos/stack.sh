@@ -174,7 +174,8 @@ import sys
 text = pathlib.Path(source).read_text()
 
 def drop_section(text, name):
-    return re.sub(r"(?ms)^" + name + r":\n(?:[ \t]+.*\n|\n)*", "", text, count=1)
+    # Indented lines only: DOTALL would let `.*` swallow the rest of the file.
+    return re.sub(r"(?m)^" + name + r":\n(?:[ \t]+[^\n]*\n|\n)*", "", text, count=1)
 
 text = drop_section(text, "broker")
 text = drop_section(text, "line")
@@ -185,9 +186,8 @@ text = text.replace(
     'database_path: "${WHALEREIN_DATABASE_PATH:-/var/lib/whalerein/data/access.db}"',
     f'database_path: "{work}/data/access.db"', 1)
 text = text.replace('admin_token: "${WHALEREIN_ADMIN_TOKEN}"', 'admin_token: "${WHALEREIN_ADMIN_TOKEN}"', 1)
-text = text.replace('host_provisioning_token: "${WHALEREIN_HOST_PROVISIONING_TOKEN}"',
-                    'host_provisioning_token: "${WHALEREIN_HOST_PROVISIONING_TOKEN}"\n\n'
-                    f'ws:\n  listen: "127.0.0.1:{ws_port}"\n', 1)
+# The example already ships a `ws:` section; only its dedicated listener moves.
+text = text.replace('# listen: "127.0.0.1:8082"', f'listen: "127.0.0.1:{ws_port}"', 1)
 for old, new in {
     'backend: "access-http"': f'backend: "{backend}"',
     'enabled: false': 'enabled: true',
@@ -340,6 +340,7 @@ wait_ws_listener() {
         code=$(curl -s -o /dev/null -w "%{http_code}" --max-time 2 \
             -H "Connection: Upgrade" -H "Upgrade: websocket" \
             -H "Sec-WebSocket-Version: 13" -H "Sec-WebSocket-Key: d2hlcmVpbg==" \
+            -H "Sec-WebSocket-Protocol: whalerein.v1" \
             "http://127.0.0.1:$1/v1/ws")
         [ "$code" = "401" ]
     ' _ "$WS_PORT"
