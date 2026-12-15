@@ -1360,6 +1360,49 @@ async fn device_lifecycle_and_default_host_are_applied() {
 }
 
 #[tokio::test]
+async fn a_stale_shell_refresh_cannot_resurrect_a_forgotten_identity() {
+    let entered = Arc::new(tokio::sync::Notify::new());
+    let release = Arc::new(tokio::sync::Notify::new());
+    let mut backend = BarrierBackend::new();
+    backend.shell_entered = Some(Arc::clone(&entered));
+    backend.shell_release = Some(Arc::clone(&release));
+    backend.shell_first = Some(crate::app_state::backend::ShellStatus {
+        paired: true,
+        hosts: vec![crate::api::HostInfo {
+            host_id: "host-old".into(),
+            display_name: "Old Host".into(),
+            online: true,
+            ..crate::api::HostInfo::default()
+        }],
+        ..crate::app_state::backend::ShellStatus::default()
+    });
+    let controller = AppController::new(Arc::new(backend));
+    let refresh = {
+        let controller = controller.clone();
+        tokio::spawn(async move { controller.dispatch(AppAction::RefreshShell).await })
+    };
+    entered.notified().await;
+
+    controller
+        .dispatch(AppAction::ForgetDevice)
+        .await
+        .expect("forget");
+    release.notify_one();
+    refresh
+        .await
+        .expect("refresh task")
+        .expect("refresh result");
+
+    let snapshot = shell(&controller);
+    assert_eq!(
+        snapshot.auth,
+        crate::app_state::snapshot::AuthState::SignedOut
+    );
+    assert!(snapshot.hosts.is_empty());
+    assert!(!snapshot.loading);
+}
+
+#[tokio::test]
 async fn diagnostics_clear_drops_the_capture() {
     let (controller, _) = scenario_controller("conversation.idle-ready");
     controller
@@ -2005,6 +2048,10 @@ async fn fixed_clock_and_scenario_backend_are_exposed() {
 }
 
 struct BarrierBackend {
+    shell_entered: Option<Arc<tokio::sync::Notify>>,
+    shell_release: Option<Arc<tokio::sync::Notify>>,
+    shell_first: Option<crate::app_state::backend::ShellStatus>,
+    shell_calls: std::sync::atomic::AtomicUsize,
     history_entered: Arc<tokio::sync::Notify>,
     history_release: Arc<tokio::sync::Notify>,
     send_entered: Arc<tokio::sync::Notify>,
@@ -2021,6 +2068,10 @@ struct BarrierBackend {
 impl BarrierBackend {
     fn new() -> Self {
         Self {
+            shell_entered: None,
+            shell_release: None,
+            shell_first: None,
+            shell_calls: std::sync::atomic::AtomicUsize::new(0),
             history_entered: Arc::new(tokio::sync::Notify::new()),
             history_release: Arc::new(tokio::sync::Notify::new()),
             send_entered: Arc::new(tokio::sync::Notify::new()),
@@ -2043,7 +2094,25 @@ impl CoreBackend for BarrierBackend {
         '_,
         crate::api::CoreResult<crate::app_state::backend::ShellStatus>,
     > {
-        Box::pin(async { Ok(crate::app_state::backend::ShellStatus::default()) })
+        let call = self
+            .shell_calls
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        Box::pin(async move {
+            if call == 0 {
+                if let (Some(entered), Some(release)) = (&self.shell_entered, &self.shell_release) {
+                    entered.notify_one();
+                    release.notified().await;
+                }
+            }
+            let status = if call == 0 {
+                self.shell_first
+                    .clone()
+                    .unwrap_or_else(crate::app_state::backend::ShellStatus::default)
+            } else {
+                crate::app_state::backend::ShellStatus::default()
+            };
+            Ok(status)
+        })
     }
     fn forget_device(
         &self,

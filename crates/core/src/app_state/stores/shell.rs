@@ -12,6 +12,7 @@ use crate::app_state::snapshot::{
 };
 use crate::app_state::stores::cloud::CloudStore;
 use crate::app_state::stores::conversation::command_view;
+use crate::app_state::stores::op_fence::{OpFence, OpToken};
 use crate::app_state::stores::pairing::PairingStore;
 
 /// Non-identity environment and config metadata that survives forget/revoke.
@@ -51,6 +52,8 @@ struct ShellIdentity {
 #[derive(Default)]
 pub(crate) struct ShellStore {
     revision: u64,
+    /// Fences asynchronous shell reads against newer reads and identity resets.
+    load: OpFence,
     env: ShellEnv,
     identity: ShellIdentity,
 }
@@ -157,10 +160,26 @@ impl ShellStore {
         self.apply_operation(retained_operation(&operation));
     }
 
-    pub(crate) fn begin_load(&mut self) {
+    pub(crate) fn begin_load(&mut self) -> OpToken {
+        let token = self.load.begin();
         self.identity.loading = true;
         self.identity.error = None;
         self.bump();
+        token
+    }
+
+    pub(crate) fn apply_load(&mut self, token: OpToken, status: ShellStatus) {
+        if !self.load.accepts(token) {
+            return;
+        }
+        self.apply(status);
+    }
+
+    pub(crate) fn fail_load(&mut self, token: OpToken, error: AppError) {
+        if !self.load.accepts(token) {
+            return;
+        }
+        self.fail(error);
     }
 
     pub(crate) fn apply(&mut self, status: ShellStatus) {
@@ -353,6 +372,7 @@ impl ShellStore {
 
     /// Reset identity-scoped view after forget/revoke succeeded.
     pub(crate) fn reset_identity(&mut self) {
+        self.load.invalidate();
         self.identity = ShellIdentity {
             auth: AuthState::SignedOut,
             ..ShellIdentity::default()

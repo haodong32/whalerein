@@ -4,15 +4,17 @@ use super::*;
 
 impl AppController {
     pub(super) async fn refresh_shell(&self) -> AppResult<()> {
-        self.shared.update(|state| state.shell.begin_load());
+        let token = self.shared.mutate_mut(|state| state.shell.begin_load());
         match self.shared.backend.load_shell().await {
             Ok(status) => {
-                self.shared.update(|state| state.shell.apply(status));
+                self.shared
+                    .update(|state| state.shell.apply_load(token, status));
                 Ok(())
             }
             Err(error) => {
                 let error = AppError::from(error);
-                self.shared.update(|state| state.shell.fail(error.clone()));
+                self.shared
+                    .update(|state| state.shell.fail_load(token, error.clone()));
                 Err(error)
             }
         }
