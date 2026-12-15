@@ -255,6 +255,29 @@ func TestHostOnlineIgnoresClosedConnections(t *testing.T) {
 	}
 }
 
+func TestConnectedDeviceIDsIgnoreClosedConnections(t *testing.T) {
+	live := &Conn{
+		id:        1,
+		principal: Principal{Kind: KindDevice, DeviceID: "d1"},
+		closed:    make(chan struct{}),
+	}
+	dead := &Conn{
+		id:        2,
+		principal: Principal{Kind: KindDevice, DeviceID: "d2"},
+		closed:    make(chan struct{}),
+	}
+	close(dead.closed)
+
+	registry := &Registry{
+		conns:   map[*Conn]struct{}{live: {}, dead: {}},
+		devices: map[string]int{"d1": 1, "d2": 1},
+	}
+	ids := registry.ConnectedDeviceIDs()
+	if !ids["d1"] || ids["d2"] {
+		t.Fatalf("ConnectedDeviceIDs returned %+v, want only the live device", ids)
+	}
+}
+
 // One authenticated Device session owns one concurrency bucket regardless of
 // how many Hosts it binds to. The bound Host is not part of the principal id.
 func TestPrincipalCapIsKeyedByTheAuthenticatedIdentity(t *testing.T) {

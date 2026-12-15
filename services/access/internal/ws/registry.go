@@ -547,9 +547,11 @@ func (r *Registry) ConnectedDeviceIDs() map[string]bool {
 	r.mu.RLock()
 	defer r.mu.RUnlock()
 	out := make(map[string]bool, len(r.devices))
-	for id, count := range r.devices {
-		if count > 0 {
-			out[id] = true
+	for conn := range r.conns {
+		if conn.principal.Kind == KindDevice &&
+			conn.principal.DeviceID != "" &&
+			!conn.isClosed() {
+			out[conn.principal.DeviceID] = true
 		}
 	}
 	return out
