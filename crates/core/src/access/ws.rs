@@ -346,6 +346,14 @@ impl RequestLaneClient {
         Self { client }
     }
 
+    /// True while this connection holds a live request-lane handle. The lane is
+    /// cleared for the whole reconnect window, so callers can wait for the next
+    /// subscribed generation instead of issuing a call that is guaranteed to
+    /// fail.
+    pub fn is_ready(&self) -> bool {
+        self.client.request_slot.get().is_some()
+    }
+
     pub async fn submit(&self, request: &HostRequest) -> Result<RequestReceipt, AccessError> {
         self.client.submit_request_ws(request).await
     }
