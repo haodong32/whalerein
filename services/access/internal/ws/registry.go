@@ -632,7 +632,12 @@ func (r *Registry) DeviceConnectionSession(deviceID string, ref store.Connection
 func (r *Registry) HostOnline(hostID string) bool {
 	r.mu.RLock()
 	defer r.mu.RUnlock()
-	return r.hosts[hostID] > 0
+	for conn := range r.conns {
+		if conn.principal.Kind == KindHost && conn.principal.HostID == hostID && !conn.isClosed() {
+			return true
+		}
+	}
+	return false
 }
 
 // Kick closes every connection of one session, device or Host with the given

@@ -228,6 +228,33 @@ func TestDeviceConnectionSessionRejectsClosedConnection(t *testing.T) {
 	}
 }
 
+func TestHostOnlineIgnoresClosedConnections(t *testing.T) {
+	live := &Conn{
+		id:        1,
+		principal: Principal{Kind: KindHost, HostID: "h"},
+		closed:    make(chan struct{}),
+	}
+	dead := &Conn{
+		id:        2,
+		principal: Principal{Kind: KindHost, HostID: "h"},
+		closed:    make(chan struct{}),
+	}
+	close(dead.closed)
+
+	registry := &Registry{
+		conns: map[*Conn]struct{}{live: {}, dead: {}},
+		hosts: map[string]int{"h": 2},
+	}
+	if !registry.HostOnline("h") {
+		t.Fatal("HostOnline reported a Host with a live connection offline")
+	}
+	registry.conns = map[*Conn]struct{}{dead: {}}
+	registry.hosts["h"] = 1
+	if registry.HostOnline("h") {
+		t.Fatal("HostOnline reported a Host with only a closed connection online")
+	}
+}
+
 // One authenticated Device session owns one concurrency bucket regardless of
 // how many Hosts it binds to. The bound Host is not part of the principal id.
 func TestPrincipalCapIsKeyedByTheAuthenticatedIdentity(t *testing.T) {
