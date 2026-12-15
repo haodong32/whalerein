@@ -241,3 +241,84 @@ mod cached_and_recovery_tests {
         assert_eq!(recovered.command.status, AppCommandStatus::Settled);
     }
 }
+
+#[cfg(test)]
+mod backend_projection_tests {
+    use super::super::*;
+    use crate::api::SessionKey;
+    use crate::app_state::backend::CoreBackend;
+    use crate::app_state::snapshot::LastSessionRef;
+
+    #[tokio::test]
+    async fn the_scenario_backend_projects_every_management_surface() {
+        let scenario = scenario_by_id("conversation.idle-ready").expect("scenario");
+        let backend = ScenarioBackend::new(scenario.clone());
+        let host = scenario.host_id.clone();
+        let key = SessionKey {
+            host_id: host.clone(),
+            session_id: scenario.sessions[0].session_id.clone(),
+        };
+
+        assert_eq!(
+            backend.connect_host(&host).await.expect("connect").state,
+            crate::api::ConnectionState::Connected
+        );
+        backend.disconnect_host(&host);
+        assert!(backend.load_session_details(&key).await.is_ok());
+        assert!(backend.load_session_agents(&host).await.is_ok());
+        assert!(backend.load_session_create_agents(&host).await.is_ok());
+        assert!(backend.session_create_supported(&host).await.is_ok());
+        assert!(backend
+            .load_host_model_catalog(&host, Some("agent"))
+            .await
+            .is_ok());
+        assert!(backend.load_session_model_catalog(&key).await.is_ok());
+        assert!(backend.fork_session(&key).await.is_ok());
+        assert!(backend.load_history(&key, None).await.is_ok());
+        assert!(backend.load_cached_history(&key).await.is_ok());
+        assert!(backend.recover_send(&key, "operation").await.is_ok());
+        assert!(backend
+            .recover_retained_send("operation", false)
+            .await
+            .is_ok());
+        assert!(backend.load_cached_message_count(&key).await.is_ok());
+        assert!(backend.refresh_command(&key, "command").await.is_ok());
+        assert!(backend.select_default_host(&host).await.is_ok());
+        assert!(backend.select_default_host("missing").await.is_err());
+        assert!(backend.connect_cloud(&host).await.is_ok());
+        assert!(backend.cloud_directory().await.is_ok());
+        assert!(backend.cloud_account_sessions().await.is_ok());
+        assert!(backend.cloud_revoke_session("session").await.is_ok());
+        assert!(backend.cloud_revoke_all_sessions().await.is_ok());
+        assert!(backend.cloud_auth_start().await.is_ok());
+        assert!(backend.cloud_auth_start_android("production").await.is_ok());
+        assert!(backend.cloud_auth_recover().await.is_ok());
+        assert!(backend
+            .cloud_auth_complete("whalerein://auth/callback")
+            .await
+            .is_ok());
+        assert!(backend.cloud_auth_cancel().await.is_ok());
+        assert!(backend.refresh_cloud_account().await.is_ok());
+        assert!(backend.cloud_sign_out().await.is_ok());
+        assert!(backend.revoke_cloud_host(&host).await.is_ok());
+        assert!(backend.load_draft(&key).await.is_ok());
+        assert!(backend.save_draft(&key, "draft").await.is_ok());
+        assert!(backend.clear_draft(&key).await.is_ok());
+        assert!(backend
+            .set_last_session(LastSessionRef {
+                host_id: host.clone(),
+                session_id: key.session_id.clone(),
+                title: "Synthetic session".to_owned(),
+            })
+            .await
+            .is_ok());
+        assert!(backend.clear_last_session().await.is_ok());
+        assert!(backend.refresh_diagnostics().await.is_ok());
+        assert!(backend.clear_diagnostics().await.is_ok());
+        let _ = backend.describe_attachment(&key, "ref-1").await;
+        assert!(backend.load_retained_operations().await.is_ok());
+        let _ = backend.recover_pending_command("operation").await;
+        assert!(backend.start_host_monitor(Vec::new()).await.is_ok());
+        assert!(backend.stop_host_monitor().await.is_ok());
+    }
+}
