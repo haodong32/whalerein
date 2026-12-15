@@ -231,8 +231,6 @@ func (s *Server) handleRelayMessage(message ServerMessage) {
 			s.handleQuery(message)
 		case VerbCommand, VerbRead, VerbHeartbeat:
 			s.handleRequestLane(message, parsed.Verb)
-		case VerbReady:
-			s.handleDeviceReady(parsed.DeviceID, message.Body)
 		}
 	}
 }
@@ -337,19 +335,6 @@ func (s *Server) handleResult(hostID string, message ServerMessage) {
 	if err := handler(ctx, hostID, &result); err != nil {
 		s.relay.metrics.RouteError()
 		s.logger.Warn("host result rejected", "error", err.Error())
-	}
-}
-
-func (s *Server) handleDeviceReady(deviceID string, payload []byte) {
-	var advertisement whalereinv1.ReceiveAdvertisement
-	if err := proto.Unmarshal(payload, &advertisement); err != nil {
-		s.relay.metrics.RouteError()
-		s.logger.Warn("device receive advertisement decode failed", "device", s.relay.masker.Device(deviceID))
-		return
-	}
-	if _, _, err := validateAdvertisement(&advertisement); err != nil {
-		s.relay.metrics.TransportRejected(transportCodeOf(err), 0, 0)
-		s.logger.Warn("device receive advertisement rejected", "device", s.relay.masker.Device(deviceID), "code", transportCodeOf(err))
 	}
 }
 

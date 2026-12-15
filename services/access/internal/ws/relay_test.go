@@ -280,8 +280,6 @@ func TestRelayDispatchPublishAndEventRouter(t *testing.T) {
 	srv.handleRelayMessage(ServerMessage{Channel: DeviceCommandChannel("h1", "d1")})
 	srv.handleRelayMessage(ServerMessage{Channel: DeviceReadChannel("h1", "d1")})
 	srv.handleRelayMessage(ServerMessage{Channel: DeviceHeartbeatChannel("h1", "d1")})
-	advBytes, _ := proto.Marshal(accessReceiveAdvertisement(config.DefaultTransportEffective(), 1))
-	srv.handleRelayMessage(ServerMessage{Channel: DeviceReadyChannel("h1", "d1"), Body: advBytes})
 
 	ssRes, _ := proto.Marshal(&whalereinv1.HostResult{
 		HostId: "h1", ProtocolVersion: config.MinSupportedProtocolVersion, RelayVersion: RelayEpoch,

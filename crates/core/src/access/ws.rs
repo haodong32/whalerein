@@ -673,6 +673,21 @@ impl RequestWaiters {
         }
     }
 
+    /// Fail any pending waiter for this generation and request id immediately
+    /// (for example when Access rejects a publish with a non-zero TYPE_ACK).
+    fn fail_request(&self, generation: u64, request_id: &str, error: AccessError) {
+        let waiter = {
+            let mut entries = self.entries.lock().expect("request waiters");
+            let found = entries.iter().find_map(|(id, waiter)| {
+                (waiter.generation == generation && waiter.request_id == request_id).then_some(*id)
+            });
+            found.and_then(|id| entries.remove(&id))
+        };
+        if let Some(waiter) = waiter {
+            let _ = waiter.sender.send(Err(error));
+        }
+    }
+
     /// Fail every pending call. Callers may retry with the same request id; the
     /// durable store makes a repeated submission idempotent.
     fn fail_all(&self, failure: &impl Fn() -> AccessError) {
@@ -835,10 +850,6 @@ impl DeviceWsClient {
 
     pub fn live_channel(&self) -> String {
         device_live_channel(&self.host_id, &self.device_id)
-    }
-
-    pub fn ready_channel(&self) -> String {
-        device_ready_channel(&self.host_id, &self.device_id)
     }
 
     pub fn query_channel(&self) -> String {
@@ -1197,27 +1208,9 @@ impl DeviceWsClient {
             frame_bytes: u64::from(self.settings.budget.packet_bytes).min(MAX_FRAME_BYTES as u64),
         });
         let (mut sink, mut stream) = socket.split();
-        // Advertise this connection's receive limits before any Access frame
-        // can be routed back to the new session.
-        let advertisement = match self.settings.budget.advertisement(*generation) {
-            Ok(advertisement) => advertisement,
-            Err(_) => {
-                return Outcome::Terminal(AccessError::protocol("invalid receive advertisement"))
-            }
-        };
-        let ready = Frame {
-            kind: Some(FrameType::Publish),
-            flags: FLAG_RELIABLE,
-            channel: self.ready_channel(),
-            body: advertisement.encode_to_vec(),
-            ..Frame::default()
-        };
-        if let Err(_error) = self.send_frame(&mut sink, ready).await {
-            return disconnected_from(&AccessError::transport("WebSocket ready publish failed"));
-        }
         // Access auto-subscribes all fixed inbound device channels during the
-        // `?host_id=<id>` handshake, so the connection is usable immediately
-        // without sending 7 SUBSCRIBE frames or waiting an extra PING/PONG RTT.
+        // `?host_id=<id>` HTTP upgrade, so the connection is usable immediately
+        // with zero post-upgrade handshake frames.
         self.diagnostics.record(DiagnosticKind::WsSubscribed);
         on_state(WsConnectionEvent::Subscribed {
             generation: *generation,
@@ -1553,6 +1546,24 @@ impl DeviceWsClient {
                     FrameOutcome::Stop
                 }
             }
+            Some(FrameType::Ack) if frame.error_code != 0 => {
+                if let Ok(request_id) = String::from_utf8(frame.correlation) {
+                    if !request_id.is_empty() {
+                        let error = match frame.error_code {
+                            1 => AccessError {
+                                code: Some(whalerein_proto::ErrorCode::Unauthorized),
+                                ..AccessError::protocol("Access refused the WebSocket publish")
+                            },
+                            _ => AccessError::protocol(format!(
+                                "Access rejected WebSocket publish with code {}",
+                                frame.error_code
+                            )),
+                        };
+                        self.requests.fail_request(generation, &request_id, error);
+                    }
+                }
+                FrameOutcome::Continue
+            }
             Some(FrameType::Pong) => FrameOutcome::Continue,
             Some(FrameType::Close) => match frame.error_code {
                 4403 => FrameOutcome::Terminal(AccessError {
@@ -1812,10 +1823,6 @@ pub fn device_notice_channel(host_id: &str, device_id: &str) -> String {
 
 pub fn device_live_channel(host_id: &str, device_id: &str) -> String {
     format!("host/{host_id}/device/{device_id}/live")
-}
-
-pub fn device_ready_channel(host_id: &str, device_id: &str) -> String {
-    format!("host/{host_id}/device/{device_id}/ready")
 }
 
 pub fn device_query_channel(host_id: &str, device_id: &str) -> String {
@@ -2128,6 +2135,29 @@ mod tests {
             .expect_err("rejected receipt must fail");
         assert_eq!(error.status, Some(403));
         assert_eq!(error.code, Some(whalerein_proto::ErrorCode::Forbidden));
+    }
+
+    #[tokio::test]
+    async fn submit_request_ws_fails_fast_on_rejected_ack() {
+        let (client, mut outbound) = request_client();
+        let requests = client.requests.clone();
+        tokio::spawn(async move {
+            let published = outbound.recv().await.expect("command frame");
+            let request_id = String::from_utf8(published.correlation).expect("request id");
+            requests.fail_request(
+                3,
+                &request_id,
+                AccessError {
+                    code: Some(whalerein_proto::ErrorCode::Unauthorized),
+                    ..AccessError::protocol("Access refused the WebSocket publish")
+                },
+            );
+        });
+        let error = client
+            .submit_request_ws(&command_request("req-ack-err"))
+            .await
+            .expect_err("rejected ack must fail fast");
+        assert_eq!(error.code, Some(whalerein_proto::ErrorCode::Unauthorized));
     }
 
     #[tokio::test]

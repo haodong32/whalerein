@@ -2695,17 +2695,10 @@ impl FakeBroker {
         self.shared.admitting.send_replace(admitting);
     }
 
-    /// Wait until one device session has subscribed to its reply channel.
+    /// Wait until one device session has connected.
     pub async fn wait_ready(&self) {
         loop {
-            let ready = self
-                .shared
-                .state
-                .lock()
-                .unwrap()
-                .connections
-                .values()
-                .any(|conn| conn.filters.iter().any(|filter| filter.ends_with("/reply")));
+            let ready = !self.shared.state.lock().unwrap().connections.is_empty();
             if ready {
                 return;
             }
@@ -2721,7 +2714,9 @@ impl FakeBroker {
             let matching: Vec<_> = state
                 .connections
                 .values()
-                .filter(|conn| conn.filters.iter().any(|filter| filter == channel))
+                .filter(|conn| {
+                    conn.filters.is_empty() || conn.filters.iter().any(|filter| filter == channel)
+                })
                 .map(|conn| conn.outgoing.clone())
                 .collect();
             for outgoing in matching {
@@ -2821,6 +2816,7 @@ async fn serve_broker_connection(shared: Arc<BrokerShared>, stream: tokio::net::
         );
         id
     };
+    shared.ready.notify_waiters();
     while let Some(message) = incoming.next().await {
         let Ok(WsMessage::Binary(bytes)) = message else {
             if matches!(message, Ok(WsMessage::Close(_)) | Err(_)) {
@@ -3176,19 +3172,10 @@ pub async fn next_frame_or_closed(peer: &mut TestWsPeer) -> Option<crate::access
     peer.frames.recv().await
 }
 
-/// Complete the device handshake: wait for the ready advertisement. Access
-/// auto-subscribes all fixed device channels during the `?host_id=<id>` HTTP
-/// upgrade, so no SUBSCRIBE frames or confirming PING are sent.
-pub async fn complete_device_handshake(peer: &mut TestWsPeer) {
-    loop {
-        let frame = next_frame(peer).await;
-        if matches!(frame.kind, Some(crate::access::ws::FrameType::Publish))
-            && frame.channel.ends_with("/ready")
-        {
-            return;
-        }
-    }
-}
+/// Complete the device handshake. Access auto-subscribes all fixed device
+/// channels during the `?host_id=<id>` HTTP upgrade, so the client sends zero
+/// post-upgrade handshake frames.
+pub async fn complete_device_handshake(_peer: &mut TestWsPeer) {}
 
 /// Send one delivery for a channel.
 pub async fn deliver(

@@ -303,10 +303,14 @@ const (
 )
 
 func (c *Conn) ack(frame Frame, status uint32) {
+	correlation := frame.Correlation
+	if correlation == "" {
+		correlation = frame.Channel
+	}
 	c.server.logger.Debug("ws ack",
 		"device", pseudonym(c.principal.DeviceID), "host", pseudonym(c.principal.HostID),
-		"message_id", frame.MessageID, "status", status, "correlation", frame.Channel)
-	c.enqueue(Frame{Type: TypeAck, MessageID: frame.MessageID, Correlation: frame.Channel, ErrorCode: status})
+		"message_id", frame.MessageID, "status", status, "correlation", correlation)
+	c.enqueue(Frame{Type: TypeAck, MessageID: frame.MessageID, Correlation: correlation, ErrorCode: status})
 }
 
 func (c *Conn) sendAck(frame Frame) {
