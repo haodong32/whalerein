@@ -51,6 +51,19 @@ func (f fakeSnapshotStore) NextNodeSequenceAt(_ context.Context, at time.Time) (
 	}
 }
 
+type failingSequenceStore struct {
+	fakeSnapshotStore
+	calls atomic.Uint64
+	first uint64
+}
+
+func (f *failingSequenceStore) NextNodeSequenceAt(context.Context, time.Time) (uint64, error) {
+	if f.calls.Add(1) == 1 {
+		return f.first, nil
+	}
+	return 0, errors.New("sequence store unavailable")
+}
+
 type fakePresence struct {
 	online  map[string]bool
 	devices map[string]bool
@@ -479,5 +492,41 @@ func TestHeartbeatSequenceUsesDurableStoreAcrossClockRollback(t *testing.T) {
 	}
 	if len(sequences) != 2 || !(sequences[0] < sequences[1]) {
 		t.Fatalf("durable heartbeat sequence regressed across clock rollback: %v", sequences)
+	}
+}
+
+func TestHeartbeatSequenceDoesNotFallBackAfterStoreFailure(t *testing.T) {
+	var sequences []uint64
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var req HeartbeatRequest
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			t.Errorf("decode heartbeat: %v", err)
+			w.WriteHeader(http.StatusBadRequest)
+			return
+		}
+		sequences = append(sequences, req.Health.Sequence)
+		_ = json.NewEncoder(w).Encode(HeartbeatResponse{ReportIntervalMs: 30_000})
+	}))
+	defer srv.Close()
+
+	clock := time.Date(2026, 12, 15, 16, 0, 0, 0, time.UTC)
+	store := &failingSequenceStore{first: uint64(clock.UnixMilli() + 1_000_000)}
+	client, err := New(Config{
+		BaseURL: srv.URL, Token: "tok-1", NodeID: "node-1", Incarnation: "1",
+		Now:   func() time.Time { return clock },
+		Store: store,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := client.Heartbeat(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	clock = clock.Add(-5 * time.Minute)
+	if _, err := client.Heartbeat(context.Background()); err == nil {
+		t.Fatal("a durable sequence-store failure must not silently use the weaker clock fallback")
+	}
+	if len(sequences) != 1 {
+		t.Fatalf("unexpected heartbeat after sequence-store failure: %v", sequences)
 	}
 }

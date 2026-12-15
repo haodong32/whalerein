@@ -289,7 +289,11 @@ func (c *Client) Heartbeat(ctx context.Context) (HeartbeatResponse, error) {
 	if c.cfg.Health != nil {
 		req.Health = c.cfg.Health(ctx)
 	}
-	req.Health.Sequence = c.nextSequence(ctx)
+	sequence, err := c.nextSequence(ctx)
+	if err != nil {
+		return HeartbeatResponse{}, err
+	}
+	req.Health.Sequence = sequence
 	if err := c.populateState(ctx, &req); err != nil {
 		return HeartbeatResponse{}, err
 	}
@@ -315,15 +319,20 @@ func (c *Client) Heartbeat(ctx context.Context) (HeartbeatResponse, error) {
 
 // nextSequence prefers the store's durable sequence, which is seeded from
 // wall-clock milliseconds on first use and advances across restarts. The
-// in-memory fallback only serves stores that do not implement that capability.
-func (c *Client) nextSequence(ctx context.Context) uint64 {
+// in-memory fallback only serves stores that do not implement that capability;
+// a configured durable store failure is returned instead of silently switching
+// to the weaker clock source.
+func (c *Client) nextSequence(ctx context.Context) (uint64, error) {
 	now := c.cfg.Now()
 	if store, ok := c.cfg.Store.(nodeSequenceStore); ok {
-		if next, err := store.NextNodeSequenceAt(ctx, now); err == nil && next > 0 {
-			return next
-		} else if err != nil {
-			c.logger.Warn("durable heartbeat sequence failed", "error", err.Error())
+		next, err := store.NextNodeSequenceAt(ctx, now)
+		if err != nil {
+			return 0, fmt.Errorf("control: heartbeat sequence: %w", err)
 		}
+		if next == 0 {
+			return 0, errors.New("control: heartbeat sequence is zero")
+		}
+		return next, nil
 	}
 	var nowMs uint64
 	if ms := now.UnixMilli(); ms > 0 {
@@ -336,7 +345,7 @@ func (c *Client) nextSequence(ctx context.Context) uint64 {
 			next = nowMs
 		}
 		if c.seq.CompareAndSwap(prev, next) {
-			return next
+			return next, nil
 		}
 	}
 }
