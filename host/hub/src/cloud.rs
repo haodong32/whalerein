@@ -574,8 +574,10 @@ impl CloudEnrollment {
                 "Access relay credential Host does not match".into(),
             ));
         }
+        let ws_url = string_field(credential, "wsUrl")?;
+        validate_websocket_url(ws_url)?;
         Ok(RelayCredential {
-            ws_url: string_field(credential, "wsUrl")?.into(),
+            ws_url: ws_url.into(),
             username: string_field(credential, "username")?.into(),
             password: password.into(),
             node_id: string_field(credential, "nodeId")?.into(),
@@ -608,6 +610,21 @@ fn validate_origin(origin: &str, allow_loopback: bool) -> Result<(), CloudError>
     {
         return Err(CloudError::Invalid(
             "Cloud service origin must use HTTPS or an enabled loopback HTTP origin".into(),
+        ));
+    }
+    Ok(())
+}
+
+fn validate_websocket_url(value: &str) -> Result<(), CloudError> {
+    let url = reqwest::Url::parse(value)
+        .map_err(|_| CloudError::Protocol("Access relay WebSocket URL is invalid".into()))?;
+    if !matches!(url.scheme(), "ws" | "wss")
+        || url.host_str().is_none()
+        || !url.username().is_empty()
+        || url.password().is_some()
+    {
+        return Err(CloudError::Protocol(
+            "Access relay WebSocket URL is invalid".into(),
         ));
     }
     Ok(())
@@ -937,6 +954,46 @@ mod tests {
         assert_eq!(credential.node_id, "node-1");
         assert_eq!(credential.incarnation, "incarnation-1");
         assert_eq!(credential.authority_verification_key(), Some([1; 32]));
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn credential_exchange_rejects_a_websocket_url_with_credentials() {
+        let (client, listener, origin, identity) = fixture().await;
+        let server = tokio::spawn(async move {
+            let (request, socket) = receive(&listener).await;
+            assert_eq!(request.headers["authorization"], format!("Bearer {BEARER}"));
+            let mut authorization = authorization(&origin, &identity);
+            authorization["authorization"]["purpose"] = json!("host_credential_recovery");
+            respond(socket, "200 OK", &authorization).await;
+
+            let (request, socket) = receive(&listener).await;
+            assert!(request
+                .line
+                .starts_with(&format!("POST /v1/enrollments/hosts/{HOST}/credential ")));
+            let mut credential = access_response()["credential"].clone();
+            credential["wsUrl"] = json!("wss://fixture-user:fixture-password@access.test/v1/ws");
+            respond(
+                socket,
+                "200 OK",
+                &json!({
+                    "credential": credential,
+                    "state": "enrollment_ready",
+                    "revision": "1",
+                }),
+            )
+            .await;
+        });
+
+        let error = client
+            .enroll_with_bearer(BEARER, "workspace-1")
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(error, CloudError::Protocol(_)),
+            "credential WebSocket URL must be rejected: {error:?}"
+        );
+        assert!(!error.to_string().contains("fixture-password"));
         server.await.unwrap();
     }
 
