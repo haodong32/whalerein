@@ -22,8 +22,8 @@ services/access/
 │  ├─ pairing                 invitations and HELLO/FINISH registration
 │  ├─ payload                 temporary ciphertext admission, staging and cleanup
 │  ├─ requests                request copy, dedupe and forwarding lease
-│  ├─ events                  device event routing by outer device_id
-│  ├─ broker                  in-process routing, presence, callbacks support
+│  ├─ ws                      in-process WebSocket transport, presence and channel routing
+│  ├─ control                 stateless Cloud heartbeat and host-eviction client
 │  ├─ store                   node-local SQLite state and migrations
 │  └─ diagnostics             logs, /healthz, /readyz, /metrics
 └─ pkg/                       Go packages shared with Cloud and tools
@@ -31,9 +31,9 @@ services/access/
    └─ routeproof              route and summary signature verification
 ```
 
-Dependency direction: `httpapi -> auth,pairing,requests,payload`; `requests,events ->
-store,broker`; `pairing -> store,broker`; `auth -> store`; `payload -> store`; `auth` never imports
-`broker`, `broker` never imports `auth`, and `httpapi` never touches
+Dependency direction: `httpapi -> auth,pairing,requests,payload`; `requests ->
+store,ws`; `pairing -> store,ws`; `auth -> store`; `payload -> store`; `auth` never imports
+`ws`, `ws` never imports `auth`, and `httpapi` never touches
 SQLite or the WebSocket data plane directly. No other Access node shares its store.
 
 ## Local SQLite schema
@@ -80,7 +80,7 @@ under the same device revocation fence. A matching original FINISH can be
 recovered after cleanup only while that original grant is active and the Host
 confirmation and public-key binding are durable. The proof is derived by Access
 from its trusted database state inside the device-fenced transaction; it is not
-an independent cryptographic signature. Broker topic and request/result identity
+an independent cryptographic signature. Channel and request/result identity
 checks authenticate the Host result before confirmation is recorded. COMMIT
 binding and Host acknowledgement have separate durable proof flags. A legacy
 confirmation is trusted only if both the retained outbox and a matching timely
@@ -136,7 +136,7 @@ same object/upload lifecycle and quota authority. A configured backend that
 differs from the startup-persisted binding is rejected while any object row is
 live or pending cleanup. Object ids, paths, ciphertext and credentials are never
 logged.
-Presence remains broker-derived. No users, subscriptions or payment records
+Presence is derived from the in-process WebSocket registry. No users, subscriptions or payment records
 are stored. Standalone is the default. External account mode validates signed
 Host and Device authorization against the configured issuer and region.
 
@@ -187,15 +187,15 @@ Configuration summary:
 | `host_provisioning_token` | shared deployment provisioning token |
 | `ws.listen` | Optional dedicated WebSocket listener; empty serves `/v1/ws` on the public HTTPS handler. Plaintext is loopback-only, TLS requires a cert/key |
 | `ws.tls_cert` / `ws.tls_key` | In-process TLS identity for the public WebSocket listener |
-| `broker.username` / `broker.password` | Legacy Access client credentials; accepted but unused |
-| `ws.max_frame` / `ws.ping_interval` / `ws.idle_timeout` | Frame bound, keepalive cadence and idle deadline enforced by the data plane |
+| `ws.public_url` | Optional advertised WebSocket endpoint; defaults to `wss://<public-host>/v1/ws` derived from `public_url` |
+| `ws.max_frame` / `ws.ping_interval` / `ws.idle_timeout` | Frame bound, RFC 6455 Ping/Pong keepalive cadence and idle deadline enforced by the data plane |
 | `admission.max_entries` / `ttl` / `load_timeout` | Local grant cache bounds |
 | `admission.max_background_loads` | Bounded asynchronous cold loads |
 | `internal.callback_token` | value of `X-Whalerein-Internal-Token` |
 | `pairing.*` | invitation TTL, claim timeout/TTL, failure budget |
 | `requests.*` | max TTL, forward interval, lease, retry, attempts, batch |
 | `revocation.ack_timeout` | host acknowledgement wait |
-| `presence.cache_ttl` | broker presence cache |
+| `presence.cache_ttl` | WebSocket registry presence cache |
 | `cleanup.*` | cleanup interval and token retention |
 | `storage.backend` | required, exactly `access-http` or `s3`; one fixed object transport per deployment, changed only after drain and verified cleanup |
 | `storage.*` | `access-http` quota directory: enabled/root, node/owner id, per-object/host/node bytes, object and active-upload counts, free-space reserve, retention cap, cleanup and I/O timeouts |
@@ -239,8 +239,8 @@ The window changes automatically; the master key changes only on compromise or
 an explicit annual rotation. Old logs can be correlated only with the master
 key and the `client_ref_window` they recorded.
 
-If `broker.public_url` is omitted, Access derives
-`wss://<public-host>/v1/ws` from `public_url` and logs a warning. Set it
+If `ws.public_url` is omitted, Access derives
+`wss://<public-host>/v1/ws` from `public_url`. Set it
 explicitly when the edge publishes a different WebSocket endpoint.
 
 ## Docker Compose
@@ -264,7 +264,6 @@ Set `WHALEREIN_INTERNAL_ADDR` to a literal loopback address with a port, such as
 `127.0.0.1:9080`, to provide Prometheus `GET /metrics` on a dedicated listener.
 Requests on this listener need no bearer token. The application listener removes
 its legacy authenticated metrics route when the dedicated listener is enabled.
-The broker callback listener and token are configured separately.
 
 Hosted deployments can set `WHALEREIN_RELEASE_VERSION` and
 `WHALEREIN_RELEASE_RING` for the `whalerein_access_info` gauge. The dedicated
@@ -410,12 +409,13 @@ Frames are length-framed binary protobuf envelopes carrying a type, a channel,
 an optional correlation id, a monotonic `message_id`, a deadline and the
 existing payload message. Channels mirror the former topics
 (`host/{h}/request`, `host/{h}/result`, `host/{h}/event`,
-`host/{h}/device/{d}/...`, `presence/{h}`). Reliable channels require an ACK,
-retry until acknowledged and deduplicate repeats for ten minutes; channels
-ending in `/live` are best effort. A slow consumer is disconnected instead of
-growing an unbounded queue. Access closes a revoked connection with code 4403
-only after the durable fence commits, an expired permit with 4401, a failed
-reauth with 4402 and a slow consumer with 4408.
+`host/{h}/device/{d}/...`, `presence/{h}`). Reliable channels require an ACK
+within the connection's pending-ACK budget (no same-TCP retry loop or 10-minute
+dedupe cache); channels ending in `/live` are best effort. A slow consumer is
+disconnected instead of growing an unbounded queue. Access closes a revoked
+connection with code 4403 only after the durable fence commits, an expired
+permit with 4401, a failed reauth with 4402, a slow consumer with 4408, and an
+unanswered keepalive with 4409.
 
 In-process routing replaces the broker plugin: the authenticated handshake
 replaces deferred CONNECT validation, channel authorization replaces the plugin
@@ -487,7 +487,7 @@ handler:
 3. deduplicates `(host_id, device_id, command_id)`: same digest returns the
    existing row, a different digest returns `payload_digest_mismatch` without
    forwarding;
-4. if broker presence says the host is offline, writes `host_offline` with
+4. if registry presence says the host is offline, writes `host_offline` with
    `forward_state=none` and publishes nothing;
 5. otherwise inserts `received`/`pending`, commits, then leases due rows with
    `SELECT ... FOR UPDATE SKIP LOCKED` and publishes binary protobuf outside
@@ -563,7 +563,7 @@ own their listeners instead of reusing development Access credentials. No opt-in
 environment flags or host service setup are needed. See the
 [integration guide](../../tests/integration/README.md).
 
-Production TLS listeners, reverse-proxy ALPN and live broker administration
+Production TLS listeners and reverse-proxy routing
 require deployment smoke tests in the target environment; see [testing policy](../../docs/testing.md).
 
 ### Request and revocation diagnostics
@@ -586,7 +586,7 @@ Access delivers one complete binary frame per delivery and requires
 `relay_version=6` on requests, results, events, readiness proofs and receive
 advertisements. Epoch 5 and earlier are retired and rejected with
 `protocol_version_incompatible`. A hop selects inline or reference from the exact encoded
-packet and the minimum of the local profile, broker and receiver packet limits;
+packet and the minimum of the local profile, `ws.max_frame` and receiver packet limits;
 an oversized durable body is staged as exact ciphertext and published only as a
 packet-sized reference after staging completes. Each connection uses ordered
 per-topic queues with bounded depth, waiting bytes and in-flight work. There are
@@ -595,9 +595,9 @@ no fragments, reassembly buffers, transfer receipts or device ACK topics.
 Live previews are the second delivery class: Access subscribes to
 `whalerein/v1/h/+/live`, checks the same grant as control events and republishes
 the exact opaque `EventEnvelope` to `whalerein/v1/h/{host}/d/{device}/live` at
-QoS 0. Live bypasses the ordered queue and every durable outbox, receipt or
+best effort (no ACK). Live bypasses the ordered queue and every durable outbox, receipt or
 notice; a missing session, failed handoff or full bounded live slot set drops the
-preview instead of blocking control. Control remains QoS 1 and ordered.
+preview instead of blocking control. Control remains reliable and ordered.
 
 Packet, envelope, concurrency, reservation and transfer budgets come from the
 `transport:` configuration block and its packaged profile; `receive_maximum`,

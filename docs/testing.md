@@ -5,7 +5,7 @@
 | Scope | Covers | Environment |
 |---|---|---|
 | Unit | Module behavior, validation, state transitions and errors. | Native toolchains and isolated fixtures. |
-| Integration | Protocol compatibility, PostgreSQL, broker transport, CLI-to-Rust-Host journeys and pinned DSH/browser tests. | Independent Linux Docker container. |
+| Integration | Protocol compatibility, SQLite storage, WebSocket transport, CLI-to-Rust-Host journeys and pinned DSH/browser tests. | Independent Linux Docker container. |
 | Release | Target DSH versions/configurations, platform SecretStore, production TLS and deployment. | Actual target environments. |
 
 Pinned Linux integration covers the repository's test profiles. Release
@@ -122,7 +122,7 @@ Run it serially; never open the node SQLite file while Access is running
 
 Required environment variables (missing restart/stop commands fail instead of
 skipping): `WHALEREIN_ACCEPTANCE=1`, `WHALEREIN_ACCEPTANCE_RESTART_ACCESS`,
-`WHALEREIN_ACCEPTANCE_RESTART_BROKER`, `WHALEREIN_ACCEPTANCE_STOP_ACCESS`,
+`WHALEREIN_ACCEPTANCE_STOP_ACCESS`,
 `WHALEREIN_ACCEPTANCE_START_ACCESS`, `WHALEREIN_ACCEPTANCE_DATA_DIR`,
 `WHALEREIN_ACCEPTANCE_UID`, `WHALEREIN_ACCEPTANCE_GID`. Optional overrides
 (`_DATABASE`, `_ACCESS_CONTAINER`, `_ACCESS_IMAGE`, `_ACCESS_IMAGE`,

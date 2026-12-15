@@ -18,7 +18,7 @@ platform credential stores or a multi-instance deployment.
 ## Graceful shutdown
 
 Access handles `SIGTERM` by stopping its public and internal HTTP servers, then
-cancelling the broker, forwarder, line and cleanup workers. `runServices` gives
+cancelling the WebSocket, forwarder, control and cleanup workers. `runServices` gives
 those components a 10 s budget. A clean stop is an exit code of `0` and the
 `access stopped` log record.
 
@@ -104,7 +104,7 @@ control commands, not with message payloads. Each retained row is small
 
 A pending cancellation means Access has closed its forwarding/renewal authority
 but has not yet confirmed publication to the owning Host. It must not be reported
-as native claim release; it replays after broker or service recovery until
+as native claim release; it replays after transport or service recovery until
 published or until the bounded retention rule removes it.
 
 Choose an installation-specific retention/re-architecture decision before the

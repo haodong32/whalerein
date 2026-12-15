@@ -333,8 +333,8 @@ verified before AEAD or business handling; a failed, truncated, longer or
 corrupt fetch is terminal for that message and never a completed result.
 `ChannelHello` advertises the device
 receive budget with its own monotonic channel generation, and the Device
-publishes the same advertisement on its `.../ready` topic after every successful
-broker connect. `ChannelReady` must name a known packaged profile and carry a
+publishes the same advertisement on its `.../ready` channel after every successful
+WebSocket connect. `ChannelReady` must name a known packaged profile and carry a
 relation-valid budget; a valid override of that profile is accepted without
 clamping, and the profile remains the base label. Outbound requests use the
 lower of the local and peer envelope budgets; a sealed command body above the
@@ -358,7 +358,7 @@ heartbeat and authoritative result read, and its notice handling stays on the
 same owner.
 
 A query deadline covers connection readiness, publication and receipt. Dropping
-the operation releases its correlation entry. A broker credential refusal is
+the operation releases its correlation entry. A WebSocket credential refusal is
 checked against Access before it is treated as a grant decision. Device-scoped
 event topics may carry ciphertext for a sibling connection. An observer opens
 only envelopes addressed to its own Host, Device and Noise channel.

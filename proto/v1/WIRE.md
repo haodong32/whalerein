@@ -825,21 +825,16 @@ authenticated connection is observed.
 `GET /v1/operations/{operation_id}` reports state, bindings and revisions. It
 never returns a credential.
 
-Cloud reads enrollment state over the node-sync `enrollment_status` query. Its
-result carries `presence` with `online`, `offline`, or `unavailable`, the
-Connection-derived observation repaired by ordered lifecycle events and a
-sequence-bounded snapshot. It is not derived from a Device Will, and a
-device-only network loss does not change the Host directory presence. An older
-Access without this field leaves live presence unknown.
+Cloud tracks enrollment presence and route summaries from Access's stateless
+control-plane heartbeat (`POST /api/v1/nodes/heartbeat`), which reports
+connection-derived `online`/`offline` state from the in-process WebSocket
+registry. It is not derived from a Device Will, and a device-only network loss
+does not change the Host directory presence.
 
-The node-sync `host_clients` query returns `HostClients` with `presence`, the
-observing Device IDs and each Device's connected state for one workspace, Host
-and enrollment revision. Access obtains the active Device IDs from an internal
-`REQUEST_KIND_HOST_CLIENTS` request and intersects them with the confirmed
-grants. The Host reports Devices with a live Session observation lease. An
-offline Host has no connected Devices. Missing Host observation returns
-`presence: unavailable` with the confirmed grants. Device request submission
-cannot invoke the internal request kind.
+Host directory summaries (`HostReady`) carry `agent_count` and
+`connected_clients` counts signed by the Host; full per-client identities stay
+local to the Hub. Device request submission cannot invoke internal control
+request kinds.
 
 ### Typed send follow-up
 
