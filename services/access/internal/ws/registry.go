@@ -342,7 +342,7 @@ func newestHostSubset(subscribers []*Conn) []*Conn {
 	var newest *Conn
 	hasHost := false
 	for _, conn := range subscribers {
-		if conn.principal.Kind != KindHost {
+		if conn.principal.Kind != KindHost || conn.isClosed() {
 			continue
 		}
 		hasHost = true

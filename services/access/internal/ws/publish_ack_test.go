@@ -110,21 +110,50 @@ func TestPublishAcknowledgedTargetsTheNewestHostConnection(t *testing.T) {
 func TestHostConnectionSelectsTheHighestGeneration(t *testing.T) {
 	server, url := publishAckServer(t)
 	_ = dial(t, url, "host:h:host-credential")
-	_ = dial(t, url, "host:h:host-credential")
-	waitConnections(t, server, 2)
-
-	var highest uint64
+	waitConnections(t, server, 1)
+	var firstID uint64
 	for conn := range server.registry.conns {
-		if conn.principal.Kind == KindHost && conn.principal.HostID == "h" && conn.id > highest {
-			highest = conn.id
+		if conn.principal.Kind == KindHost && conn.principal.HostID == "h" {
+			firstID = conn.id
 		}
 	}
-	if highest == 0 {
+	if firstID == 0 {
 		t.Fatal("no Host connection was registered")
 	}
+
+	_ = dial(t, url, "host:h:host-credential")
+	waitConnections(t, server, 2)
+	var secondID uint64
+	for conn := range server.registry.conns {
+		if conn.principal.Kind == KindHost && conn.principal.HostID == "h" && conn.id != firstID {
+			secondID = conn.id
+		}
+	}
+	if secondID == 0 {
+		t.Fatal("the second Host connection was not registered")
+	}
 	ref, ok := server.Registry().HostConnection("h")
-	if !ok || ref.ID != highest {
-		t.Fatalf("HostConnection = %+v, want generation %d", ref, highest)
+	if !ok || ref.ID != secondID {
+		t.Fatalf("HostConnection = %+v, want the second connection %d", ref, secondID)
+	}
+}
+
+func TestNewestHostSubsetFallsBackFromAClosedNewestConnection(t *testing.T) {
+	live := &Conn{
+		id:        1,
+		principal: Principal{Kind: KindHost, HostID: "h"},
+		closed:    make(chan struct{}),
+	}
+	dead := &Conn{
+		id:        2,
+		principal: Principal{Kind: KindHost, HostID: "h"},
+		closed:    make(chan struct{}),
+	}
+	close(dead.closed)
+
+	selected := newestHostSubset([]*Conn{live, dead})
+	if len(selected) != 1 || selected[0] != live {
+		t.Fatalf("newestHostSubset selected %+v, want the live older connection", selected)
 	}
 }
 
