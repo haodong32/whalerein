@@ -3050,4 +3050,341 @@ mod tests {
         );
         assert_eq!(server.await.expect("server"), 43);
     }
+
+    #[tokio::test]
+    #[allow(clippy::result_large_err)]
+    async fn a_full_session_subscribes_pings_reauths_publishes_and_reconnects() {
+        use tokio_tungstenite::tungstenite::handshake::server::{ErrorResponse, Request, Response};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let authorizations = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let server_authorizations = Arc::clone(&authorizations);
+        let server = tokio::spawn(async move {
+            // Connection 1: subscribe, answer a server ping, accept REAUTH and
+            // one PUBLISH, then reject the permit with 4401.
+            let (stream, _) = listener.accept().await.expect("first accept");
+            let auth = Arc::clone(&server_authorizations);
+            let mut first = tokio_tungstenite::accept_hdr_async(
+                stream,
+                move |request: &Request, mut response: Response| {
+                    let header = request
+                        .headers()
+                        .get("authorization")
+                        .and_then(|value| value.to_str().ok())
+                        .unwrap_or_default()
+                        .to_owned();
+                    auth.lock().expect("authorizations").push(header);
+                    response.headers_mut().insert(
+                        "sec-websocket-protocol",
+                        tokio_tungstenite::tungstenite::http::HeaderValue::from_static(
+                            WS_SUBPROTOCOL,
+                        ),
+                    );
+                    Ok::<Response, ErrorResponse>(response)
+                },
+            )
+            .await
+            .expect("first handshake");
+            first
+                .send(WsMessage::Ping(b"server-ping".to_vec().into()))
+                .await
+                .expect("server ping");
+            let mut saw_pong = false;
+            let mut saw_reauth = false;
+            let mut saw_publish = false;
+            while !(saw_pong && saw_reauth && saw_publish) {
+                match first.next().await.expect("client frame").expect("socket") {
+                    WsMessage::Pong(payload) => {
+                        assert_eq!(payload.as_ref(), b"server-ping");
+                        saw_pong = true;
+                    }
+                    WsMessage::Ping(payload) => {
+                        first.send(WsMessage::Pong(payload)).await.expect("pong");
+                    }
+                    WsMessage::Binary(bytes) => {
+                        let frame = Frame::decode(&bytes).expect("decode client frame");
+                        match frame.kind {
+                            Some(FrameType::Reauth) => {
+                                assert_eq!(frame.body, b"permit-1");
+                                saw_reauth = true;
+                            }
+                            Some(FrameType::Publish) => {
+                                assert_eq!(frame.correlation, b"req-1");
+                                saw_publish = true;
+                                let ack = Frame {
+                                    kind: Some(FrameType::Ack),
+                                    message_id: frame.message_id,
+                                    ..Frame::default()
+                                };
+                                first
+                                    .send(WsMessage::Binary(ack.encode().unwrap().into()))
+                                    .await
+                                    .expect("publish ack");
+                            }
+                            _ => {}
+                        }
+                    }
+                    WsMessage::Close(_) => break,
+                    _ => {}
+                }
+            }
+            first
+                .close(Some(CloseFrame {
+                    code: CloseCode::Library(4401),
+                    reason: "permit expired".into(),
+                }))
+                .await
+                .expect("permit close");
+            drop(first);
+
+            // Connection 2: the renewed permit must be presented, and the
+            // connection stays healthy until the client is asked to stop.
+            let (stream, _) = listener.accept().await.expect("second accept");
+            let auth = Arc::clone(&server_authorizations);
+            let mut second = tokio_tungstenite::accept_hdr_async(
+                stream,
+                move |request: &Request, mut response: Response| {
+                    let header = request
+                        .headers()
+                        .get("authorization")
+                        .and_then(|value| value.to_str().ok())
+                        .unwrap_or_default()
+                        .to_owned();
+                    auth.lock().expect("authorizations").push(header);
+                    response.headers_mut().insert(
+                        "sec-websocket-protocol",
+                        tokio_tungstenite::tungstenite::http::HeaderValue::from_static(
+                            WS_SUBPROTOCOL,
+                        ),
+                    );
+                    Ok::<Response, ErrorResponse>(response)
+                },
+            )
+            .await
+            .expect("second handshake");
+            second
+                .send(WsMessage::Ping(b"server-ping-2".to_vec().into()))
+                .await
+                .expect("second ping");
+            let mut saw_pong = false;
+            while !saw_pong {
+                match second.next().await.expect("second frame").expect("socket") {
+                    WsMessage::Pong(payload) => {
+                        assert_eq!(payload.as_ref(), b"server-ping-2");
+                        saw_pong = true;
+                    }
+                    WsMessage::Ping(payload) => {
+                        second.send(WsMessage::Pong(payload)).await.expect("pong");
+                    }
+                    WsMessage::Close(_) => return,
+                    _ => {}
+                }
+            }
+            let _ = tokio::time::timeout(Duration::from_secs(5), async {
+                while let Some(Ok(message)) = second.next().await {
+                    if matches!(message, WsMessage::Close(_)) {
+                        break;
+                    }
+                }
+            })
+            .await;
+        });
+
+        let now = crate::util::now_unix_ms();
+        let now_secs = u64::try_from(now).unwrap_or(0) / 1_000;
+        let calls = Arc::new(AtomicU64::new(0));
+        let calls_for_refresh = Arc::clone(&calls);
+        let mut settings = WsSettings::parse(&format!("ws://{addr}/v1/ws")).expect("settings");
+        settings.ping_interval = Duration::from_millis(100);
+        settings.reauth_interval = Some(Duration::from_millis(50));
+        let client = DeviceWsClient::with_diagnostics(
+            settings,
+            "host",
+            "device",
+            "permit-1",
+            Arc::default(),
+        )
+        .with_permit_refresh(Arc::new(move || {
+            let calls = Arc::clone(&calls_for_refresh);
+            Box::pin(async move {
+                if calls.fetch_add(1, Ordering::SeqCst) == 0 {
+                    PermitRefresh::Fresh {
+                        token: "permit-2".to_owned(),
+                        expires_at: now_secs + 240,
+                    }
+                } else {
+                    PermitRefresh::Pending
+                }
+            })
+        }));
+
+        let publisher_slot = Arc::new(PublisherSlot::default());
+        let publisher_for_run = Arc::clone(&publisher_slot);
+        let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let stop_for_run = Arc::clone(&stop);
+        let stop_for_events = Arc::clone(&stop);
+        let events = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let events_for_run = Arc::clone(&events);
+        let runner = tokio::spawn(async move {
+            client
+                .run(
+                    || stop_for_run.load(Ordering::SeqCst),
+                    |_| true,
+                    |_| true,
+                    |_| true,
+                    |_| true,
+                    move |event| {
+                        let label = match event {
+                            WsConnectionEvent::Connected { generation } => {
+                                format!("connected:{generation}")
+                            }
+                            WsConnectionEvent::Subscribed { generation } => {
+                                format!("subscribed:{generation}")
+                            }
+                            WsConnectionEvent::Disconnected => "disconnected".to_owned(),
+                        };
+                        if label == "subscribed:2" {
+                            stop_for_events.store(true, Ordering::SeqCst);
+                        }
+                        events_for_run.lock().expect("events").push(label);
+                    },
+                    Some(&publisher_for_run),
+                )
+                .await
+        });
+
+        // Wait for the first subscribed generation, then publish through the
+        // slot the connection installed.
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                let subscribed = events
+                    .lock()
+                    .expect("events")
+                    .iter()
+                    .any(|event| event == "subscribed:1");
+                if subscribed {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("the first connection must subscribe");
+        let request = HostRequest {
+            request_id: "req-1".to_owned(),
+            host_id: "host".to_owned(),
+            device_id: "device".to_owned(),
+            kind: whalerein_proto::RequestKind::Query as i32,
+            expires_at_unix_ms: now + 30_000,
+            body: vec![1, 2, 3],
+            ..Default::default()
+        };
+        let publisher = publisher_slot
+            .get()
+            .expect("the connection installed a publisher");
+        assert!(publisher.publish(&request).await.expect("publish") > 0);
+
+        let outcome = tokio::time::timeout(Duration::from_secs(10), runner)
+            .await
+            .expect("the connection must reconnect after 4401")
+            .expect("runner task");
+        assert!(outcome.is_ok(), "a renewable permit is not terminal");
+        tokio::time::timeout(Duration::from_secs(5), server)
+            .await
+            .expect("server")
+            .expect("server task");
+
+        let authorizations = authorizations.lock().unwrap();
+        assert_eq!(
+            *authorizations,
+            vec!["Bearer permit-1".to_owned(), "Bearer permit-2".to_owned()],
+            "the reconnect must present the renewed permit"
+        );
+        let events = events.lock().unwrap();
+        assert_eq!(
+            *events,
+            vec![
+                "connected:1".to_owned(),
+                "subscribed:1".to_owned(),
+                "disconnected".to_owned(),
+                "connected:2".to_owned(),
+                "subscribed:2".to_owned(),
+            ]
+        );
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn settings_and_idle_lane_helpers_cover_derived_endpoints_and_fail_closed() {
+        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+        let http = Url::parse("http://access.test:8080/some/path").expect("url");
+        let settings = WsSettings::from_access_url(&http).expect("http settings");
+        assert_eq!(settings.endpoint.as_str(), "ws://access.test:8080/v1/ws");
+        assert!(!settings.secure());
+        assert!(settings.client_config().is_ok());
+        let secure = WsSettings::from_access_url(&Url::parse("https://access.test").expect("url"))
+            .expect("https settings");
+        assert_eq!(secure.endpoint.as_str(), "wss://access.test/v1/ws");
+        assert!(secure.secure());
+        assert!(
+            WsSettings::from_access_url(&Url::parse("ftp://access.test").expect("url")).is_err()
+        );
+        assert!(WsSettings::from_access_url(
+            &Url::parse("https://user:password@access.test").expect("url")
+        )
+        .is_err());
+
+        let client = Arc::new(DeviceWsClient::with_diagnostics(
+            test_settings(),
+            "host",
+            "device",
+            "token",
+            Arc::default(),
+        ));
+        assert!(client.heartbeat_ack_channel().ends_with("/heartbeat-ack"));
+        assert!(!client.permit_was_renewed());
+        client.replace_token("fresh".to_owned());
+        assert!(client.permit_was_renewed());
+        client.note_connection_stable();
+        assert!(!client.permit_was_renewed());
+        assert!(client.request_handle().is_err());
+
+        let request = HostRequest {
+            request_id: "request-1".to_owned(),
+            host_id: "host".to_owned(),
+            ..Default::default()
+        };
+        let lane = RequestLaneClient::new(Arc::clone(&client));
+        assert!(lane.submit(&request).await.is_err());
+        assert!(lane.read("request-1").await.is_err());
+        assert!(lane.heartbeat("request-1").await.is_err());
+
+        let cloud = DeviceWsClient::with_diagnostics(
+            test_settings(),
+            "host",
+            "device",
+            "token",
+            Arc::default(),
+        )
+        .with_cloud_session("session-1".to_owned());
+        assert_eq!(cloud.session_id.as_deref(), Some("session-1"));
+        assert!(cloud.connection_id.starts_with("session-session-1-"));
+
+        // Unknown or missing discriminators are rejected before any write.
+        assert!(Frame::default().encode().is_err());
+        let wire = whalerein_proto::WsFrame {
+            r#type: 99,
+            ..Default::default()
+        };
+        assert!(Frame::decode(&wire.encode_to_vec()).is_err());
+        let oversized = Frame {
+            kind: Some(FrameType::Publish),
+            channel: "x".repeat(u16::MAX as usize + 1),
+            ..Frame::default()
+        };
+        assert!(oversized.encode().is_err());
+    }
 }
