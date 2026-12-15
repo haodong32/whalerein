@@ -7,6 +7,7 @@ fn input(runtime: Arc<Runtime>) -> ConnectionInput {
         settings: WsSettings::parse("ws://127.0.0.1:8443").unwrap(),
         token: "test".into(),
         permit_refresh: None,
+        permit_expires_at: None,
         route_refresh: None,
         cloud_session: None,
         runtime,

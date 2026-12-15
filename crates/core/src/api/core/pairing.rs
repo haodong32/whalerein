@@ -648,21 +648,41 @@ impl Core {
             None => load_device_token(&self.options.secrets, &config.device_id)?
                 .ok_or(CoreError::NotPaired)?,
         };
-        // A managed connection renews its short-lived permit in-band from the
-        // current stored regional session instead of reconnecting with a stale
-        // credential after a 4401 close.
+        // A managed connection renews its short-lived permit asynchronously
+        // while the socket stays up. `cloud_transport` awaits an in-flight
+        // renewal and re-reads the stored session; the connection invokes this
+        // callback from a background task, never from its read loop.
+        let permit_expires_at = regional
+            .as_ref()
+            .and_then(|session| session.permission.as_ref())
+            .map(|permit| permit.expires_at);
         let permit_refresh = regional.is_some().then(|| {
-            let secrets = self.options.secrets.clone();
-            let device_id = config.device_id.clone();
+            let core = self.clone();
             Arc::new(move || {
-                crate::account::native::AccountClient::local_regional_session(
-                    &secrets,
-                    Some(&device_id),
-                )
-                .ok()
-                .flatten()
-                .map(|session| session.token.clone())
-            }) as Arc<dyn Fn() -> Option<String> + Send + Sync>
+                let core = core.clone();
+                Box::pin(async move {
+                    match core.cloud_transport().await {
+                        Ok(Some(session)) => match session.permission.as_ref() {
+                            Some(permit) if !session.token.is_empty() => {
+                                crate::access::ws::PermitRefresh::Fresh {
+                                    token: session.token.clone(),
+                                    expires_at: permit.expires_at,
+                                }
+                            }
+                            _ => crate::access::ws::PermitRefresh::Pending,
+                        },
+                        Ok(None) => crate::access::ws::PermitRefresh::Pending,
+                        Err(
+                            CoreError::AuthenticationRequired
+                            | CoreError::Unauthorized
+                            | CoreError::Revoked,
+                        ) => crate::access::ws::PermitRefresh::Rejected,
+                        Err(_) => crate::access::ws::PermitRefresh::Pending,
+                    }
+                })
+                    as crate::access::ws::PermitRefreshFuture
+            })
+                as crate::access::ws::PermitRefreshFn
         });
         let route_refresh = regional.is_some().then(|| {
             let core = self.clone();
@@ -693,6 +713,7 @@ impl Core {
             settings: self.ws_settings(&config)?,
             token,
             permit_refresh,
+            permit_expires_at,
             route_refresh,
             cloud_session: regional.map(|mut session| std::mem::take(&mut session.id)),
             runtime: self.runtime.clone(),

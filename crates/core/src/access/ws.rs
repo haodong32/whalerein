@@ -617,6 +617,44 @@ impl RequestSlot {
 
 /// Consecutive 4401/4402 disconnects tolerated before the client fails closed.
 const MAX_PERMIT_REJECTIONS: u32 = 3;
+/// The WebSocket layer starts a renewal when one third of the permit TTL is
+/// left. The shared account policy may still consider the permit fresh at that
+/// instant (its lead is capped), so the WS layer retries on this cadence until
+/// a newly minted permit is observed.
+const PERMIT_RENEW_TTL_DIVISOR: u64 = 3;
+const PERMIT_RENEW_RETRY: Duration = Duration::from_secs(10);
+/// Upper bound for one asynchronous renewal attempt. A stuck SecretStore or
+/// Cloud call must not keep the connection without a fresh permit forever.
+const PERMIT_RENEW_TIMEOUT: Duration = Duration::from_secs(15);
+
+/// The boxed future returned by a [`PermitRefreshFn`].
+pub type PermitRefreshFuture =
+    std::pin::Pin<Box<dyn std::future::Future<Output = PermitRefresh> + Send>>;
+/// Asynchronous permit source. It runs outside the WebSocket select loop so a
+/// blocking Keychain/Keystore read or a Cloud renewal round trip never stalls
+/// reads, pings or ACKs.
+pub type PermitRefreshFn = Arc<dyn Fn() -> PermitRefreshFuture + Send + Sync>;
+
+/// Outcome of one asynchronous permit lookup.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PermitRefresh {
+    /// The account store returned a permit and its server-issued expiry. The
+    /// value may equal the one already presented while the shared renewal
+    /// policy still considers it fresh.
+    Fresh { token: String, expires_at: u64 },
+    /// No permit is available yet (renewal in flight or a transient failure).
+    /// The connection stays recoverable and retries with backoff.
+    Pending,
+    /// The Cloud session can no longer mint a permit. Fail closed.
+    Rejected,
+}
+
+/// Seconds until the WebSocket renewal attempt: one third of the permit TTL.
+fn permit_renew_delay(expires_at: u64, now: u64) -> Duration {
+    let ttl = expires_at.saturating_sub(now);
+    let lead = (ttl / PERMIT_RENEW_TTL_DIVISOR).max(1);
+    Duration::from_secs(expires_at.saturating_sub(lead).saturating_sub(now).max(1))
+}
 
 /// Decide what to do after a permit rejection. Returns the new consecutive
 /// rejection count when a reconnect may proceed with a fresh permit, or `None`
@@ -647,7 +685,13 @@ pub struct DeviceWsClient {
     /// credentials and presence.
     connection_id: String,
     session_id: Option<String>,
-    permit_refresh: Option<Arc<dyn Fn() -> Option<String> + Send + Sync>>,
+    permit_refresh: Option<PermitRefreshFn>,
+    /// Server-issued expiry (Unix seconds) of the presented permit, updated by
+    /// every renewal. `None` for a standalone device token.
+    permit_expires_at: std::sync::Mutex<Option<u64>>,
+    /// True once a renewal replaced the permit. A repeated rejection with such
+    /// a permit is a contract failure, not "no fresh permit yet".
+    permit_renewed: std::sync::atomic::AtomicBool,
     /// One TLS configuration per client. The CA bundle and platform roots are
     /// immutable, so rebuilding them on every reconnect only wastes work.
     tls: tokio::sync::OnceCell<Arc<rustls::ClientConfig>>,
@@ -682,6 +726,8 @@ impl DeviceWsClient {
             token: std::sync::Mutex::new(token.into()),
             session_id: None,
             permit_refresh: None,
+            permit_expires_at: std::sync::Mutex::new(None),
+            permit_renewed: std::sync::atomic::AtomicBool::new(false),
             tls: tokio::sync::OnceCell::new(),
             diagnostics,
             requests: Arc::new(RequestWaiters::default()),
@@ -695,13 +741,16 @@ impl DeviceWsClient {
         self
     }
 
-    /// Supply a fresh permit for in-band reauthentication. The transport also
-    /// presents it before the current permit expires.
-    pub fn with_permit_refresh(
-        mut self,
-        refresh: Arc<dyn Fn() -> Option<String> + Send + Sync>,
-    ) -> Self {
+    /// Supply an asynchronous permit source for proactive renewal and in-band
+    /// reauthentication. The callback runs off the read loop.
+    pub fn with_permit_refresh(mut self, refresh: PermitRefreshFn) -> Self {
         self.permit_refresh = Some(refresh);
+        self
+    }
+
+    /// Record the server-issued expiry of the permit handed to the connection.
+    pub fn with_permit_expiry(self, expires_at: u64) -> Self {
+        self.set_permit_expiry(expires_at);
         self
     }
 
@@ -710,27 +759,74 @@ impl DeviceWsClient {
         self.token.lock().expect("ws permit store").clone()
     }
 
-    /// Replace the presented permit after a refresh.
-    fn replace_token(&self, token: String) {
-        *self.token.lock().expect("ws permit store") = token;
+    fn permit_expiry(&self) -> Option<u64> {
+        *self.permit_expires_at.lock().expect("ws permit expiry")
     }
 
-    /// Ask the supplied callback for a fresh permit before reconnecting after
-    /// a 4401/4402 close. The presented permit is only replaced when the
-    /// callback returns a different, non-empty value, so a stalled renewal
-    /// cannot silently loop with the same credential.
-    fn refresh_permit(&self) -> bool {
-        let Some(refresh) = &self.permit_refresh else {
-            return false;
-        };
-        let Some(token) = refresh().filter(|token| !token.is_empty()) else {
-            return false;
-        };
-        if token == self.current_token() {
-            return false;
+    fn set_permit_expiry(&self, expires_at: u64) {
+        if expires_at > 0 {
+            *self.permit_expires_at.lock().expect("ws permit expiry") = Some(expires_at);
         }
-        self.replace_token(token);
-        true
+    }
+
+    /// Replace the presented permit after a refresh. A replacement marks the
+    /// permit as renewed so a later rejection is not mistaken for "no fresh
+    /// permit yet".
+    fn replace_token(&self, token: String) {
+        *self.token.lock().expect("ws permit store") = token;
+        self.permit_renewed
+            .store(true, std::sync::atomic::Ordering::Release);
+    }
+
+    fn permit_was_renewed(&self) -> bool {
+        self.permit_renewed
+            .load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    fn note_connection_stable(&self) {
+        self.permit_renewed
+            .store(false, std::sync::atomic::Ordering::Release);
+    }
+
+    /// Ask the asynchronous source for the stored permit. Returns `Fresh` with
+    /// a newly presented value, `Pending` when the stored permit equals the one
+    /// already presented (the shared policy has not minted yet), or `Rejected`
+    /// when the Cloud session can no longer mint a permit.
+    async fn refresh_permit(&self) -> PermitRefresh {
+        let Some(refresh) = &self.permit_refresh else {
+            return PermitRefresh::Pending;
+        };
+        let outcome = tokio::time::timeout(PERMIT_RENEW_TIMEOUT, refresh()).await;
+        match outcome {
+            Ok(PermitRefresh::Fresh {
+                token,
+                expires_at,
+            }) if !token.is_empty() => {
+                self.set_permit_expiry(expires_at);
+                if token == self.current_token() {
+                    PermitRefresh::Pending
+                } else {
+                    self.replace_token(token.clone());
+                    PermitRefresh::Fresh {
+                        token,
+                        expires_at,
+                    }
+                }
+            }
+            Ok(PermitRefresh::Rejected) => PermitRefresh::Rejected,
+            Ok(_) | Err(_) => PermitRefresh::Pending,
+        }
+    }
+
+    /// Present the current permit in-band. Called on the periodic REAUTH cadence
+    /// and immediately when a renewal publishes a new value.
+    async fn send_reauth(&self, sink: &mut Sink, token: &str) -> Result<(), AccessError> {
+        let frame = Frame {
+            kind: Some(FrameType::Reauth),
+            body: token.as_bytes().to_vec(),
+            ..Frame::default()
+        };
+        self.send_frame(sink, frame).await
     }
 
     pub fn event_channel(&self) -> String {
@@ -1017,16 +1113,51 @@ impl DeviceWsClient {
                     });
                     on_state(WsConnectionEvent::Disconnected);
                     if reason == "permit_expired" {
-                        let refreshed = self.refresh_permit();
-                        let Some(next) = next_permit_rejection(permit_rejections, refreshed) else {
+                        // A standalone device token has no renewal source: its
+                        // rejection is terminal. A managed permit may simply
+                        // not have been renewed yet.
+                        if self.permit_refresh.is_none() {
                             return Err(AccessError {
                                 code: Some(whalerein_proto::ErrorCode::Unauthorized),
                                 ..AccessError::protocol(
-                                    "Access repeatedly rejected the Device permit",
+                                    "Access rejected the Device credential",
                                 )
                             });
+                        }
+                        // "No fresh permit yet" stays retryable with backoff.
+                        // A newly minted permit that Access rejects, or a Cloud
+                        // session that can no longer mint one, fails closed.
+                        let permit = self.refresh_permit().await;
+                        let rejection = match permit {
+                            PermitRefresh::Fresh { .. } => true,
+                            PermitRefresh::Rejected => {
+                                return Err(AccessError {
+                                    code: Some(whalerein_proto::ErrorCode::Unauthorized),
+                                    ..AccessError::protocol(
+                                        "the Cloud session can no longer mint a permit",
+                                    )
+                                })
+                            }
+                            // The stored permit still equals the presented one.
+                            // It counts as a repeated rejection only when the
+                            // presented permit is itself the product of a
+                            // renewal; otherwise the shared policy simply has
+                            // not minted a replacement yet.
+                            PermitRefresh::Pending => self.permit_was_renewed(),
                         };
-                        permit_rejections = next;
+                        if rejection {
+                            let Some(next) =
+                                next_permit_rejection(permit_rejections, true)
+                            else {
+                                return Err(AccessError {
+                                    code: Some(whalerein_proto::ErrorCode::Unauthorized),
+                                    ..AccessError::protocol(
+                                        "Access repeatedly rejected the Device permit",
+                                    )
+                                });
+                            };
+                            permit_rejections = next;
+                        }
                     } else {
                         permit_rejections = 0;
                     }
@@ -1050,6 +1181,8 @@ impl DeviceWsClient {
                     // An accept-then-close peer keeps backing off.
                     if session_stable {
                         attempt = 0;
+                        permit_rejections = 0;
+                        self.note_connection_stable();
                     } else {
                         attempt = attempt.saturating_add(1);
                     }
@@ -1124,12 +1257,28 @@ impl DeviceWsClient {
         ping.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         let idle_timeout = self.settings.ping_interval.saturating_mul(3);
         let mut last_activity = tokio::time::Instant::now();
-        let mut reauth = self.settings.reauth_interval.map(|interval| {
+        let now_secs = crate::util::now_unix_ms() as u64 / 1_000;
+        let permit_expiry = self.permit_expiry();
+        // Send REAUTH no later than half the permit TTL while an async renewal
+        // starts with one third left. The callback is never polled from here.
+        let reauth_cadence = match (self.settings.reauth_interval, permit_expiry) {
+            (Some(configured), Some(expires)) => {
+                let half_ttl = (expires.saturating_sub(now_secs) / 2).max(1);
+                Some(configured.min(Duration::from_secs(half_ttl)))
+            }
+            (configured, _) => configured,
+        };
+        let mut reauth = reauth_cadence.map(|interval| {
             let mut timer =
                 tokio::time::interval_at(tokio::time::Instant::now() + interval, interval);
             timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
             timer
         });
+        let mut renew_at = permit_expiry
+            .filter(|_| self.permit_refresh.is_some())
+            .map(|expires| tokio::time::Instant::now() + permit_renew_delay(expires, now_secs));
+        let (permit_updates_tx, mut permit_updates_rx) = mpsc::channel::<PermitRefresh>(2);
+        let mut renewal_in_flight = false;
         loop {
             if should_stop() {
                 let _ = write_message(
@@ -1149,6 +1298,12 @@ impl DeviceWsClient {
                     Some(timer) => {
                         timer.tick().await;
                     }
+                    None => std::future::pending::<()>().await,
+                }
+            };
+            let renewal_due = async {
+                match renew_at {
+                    Some(at) => tokio::time::sleep_until(at).await,
                     None => std::future::pending::<()>().await,
                 }
             };
@@ -1269,19 +1424,70 @@ impl DeviceWsClient {
                             );
                     }
                 }
+                _ = renewal_due, if renew_at.is_some() && !renewal_in_flight => {
+                    let Some(refresh) = self.permit_refresh.clone() else {
+                        renew_at = None;
+                        continue;
+                    };
+                    // The renewal path performs SecretStore and Cloud I/O in a
+                    // separate task, never on this read loop.
+                    renewal_in_flight = true;
+                    renew_at = Some(tokio::time::Instant::now() + PERMIT_RENEW_RETRY);
+                    let updates = permit_updates_tx.clone();
+                    tokio::spawn(async move {
+                        let outcome =
+                            match tokio::time::timeout(PERMIT_RENEW_TIMEOUT, refresh()).await {
+                                Ok(outcome) => outcome,
+                                Err(_) => PermitRefresh::Pending,
+                            };
+                        let _ = updates.send(outcome).await;
+                    });
+                }
+                update = permit_updates_rx.recv(), if renewal_in_flight => {
+                    renewal_in_flight = false;
+                    match update {
+                        Some(PermitRefresh::Fresh { token, expires_at }) => {
+                            self.set_permit_expiry(expires_at);
+                            if !token.is_empty() && token != self.current_token() {
+                                self.replace_token(token.clone());
+                                if self.send_reauth(&mut sink, &token).await.is_err() {
+                                    return disconnected_from(
+                                        &AccessError::transport("WebSocket reauth failed"),
+                                        session_is_stable(connected_at, saw_healthy),
+                                    );
+                                }
+                            }
+                            let now = crate::util::now_unix_ms() as u64 / 1_000;
+                            renew_at = Some(
+                                tokio::time::Instant::now()
+                                    + permit_renew_delay(expires_at, now),
+                            );
+                        }
+                        Some(PermitRefresh::Rejected) => {
+                            return Outcome::Terminal(AccessError {
+                                code: Some(whalerein_proto::ErrorCode::Unauthorized),
+                                ..AccessError::protocol(
+                                    "the Cloud session can no longer mint a permit",
+                                )
+                            })
+                        }
+                        Some(PermitRefresh::Pending) | None => {
+                            // The shared policy has not minted yet; keep the
+                            // bounded retry cadence while the connection lives.
+                            renew_at =
+                                Some(tokio::time::Instant::now() + PERMIT_RENEW_RETRY);
+                        }
+                    }
+                }
                 _ = reauth_due => {
-                    let Some(refresh) = &self.permit_refresh else { continue };
-                    let Some(token) = refresh().filter(|token| !token.is_empty()) else { continue };
-                    if token == self.current_token() {
+                    if self.permit_refresh.is_none() {
                         continue;
                     }
-                    self.replace_token(token.clone());
-                    let frame = Frame {
-                        kind: Some(FrameType::Reauth),
-                        body: token.into_bytes(),
-                        ..Frame::default()
-                    };
-                    if self.send_frame(&mut sink, frame).await.is_err() {
+                    let token = self.current_token();
+                    if token.is_empty() {
+                        continue;
+                    }
+                    if self.send_reauth(&mut sink, &token).await.is_err() {
                         return disconnected_from(
                             &AccessError::transport("WebSocket reauth failed"),
                             session_is_stable(connected_at, saw_healthy),
@@ -2276,8 +2482,8 @@ mod tests {
         drop(guard);
     }
 
-    #[test]
-    fn permit_refresh_replaces_the_presented_token() {
+    #[tokio::test]
+    async fn permit_refresh_replaces_the_presented_token() {
         let client = DeviceWsClient::with_diagnostics(
             test_settings(),
             "host",
@@ -2285,12 +2491,13 @@ mod tests {
             "stale",
             Arc::default(),
         );
-        assert!(!client.refresh_permit(), "no callback changed the token");
         assert_eq!(
-            client.current_token(),
-            "stale",
-            "no callback kept the token"
+            client.refresh_permit().await,
+            PermitRefresh::Pending,
+            "no callback leaves the permit pending"
         );
+        assert_eq!(client.current_token(), "stale");
+
         let refreshed = DeviceWsClient::with_diagnostics(
             test_settings(),
             "host",
@@ -2298,16 +2505,40 @@ mod tests {
             "stale",
             Arc::default(),
         )
-        .with_permit_refresh(Arc::new(|| Some("fresh".to_owned())));
-        assert!(
-            refreshed.refresh_permit(),
-            "a fresh permit was not replaced"
+        .with_permit_refresh(Arc::new(|| {
+            Box::pin(async {
+                PermitRefresh::Fresh {
+                    token: "fresh".to_owned(),
+                    expires_at: 1_000,
+                }
+            })
+        }));
+        assert_eq!(
+            refreshed.refresh_permit().await,
+            PermitRefresh::Fresh {
+                token: "fresh".to_owned(),
+                expires_at: 1_000,
+            }
         );
         assert_eq!(refreshed.current_token(), "fresh");
-        assert!(
-            !refreshed.refresh_permit(),
-            "an unchanged permit must not be re-sent"
+        assert_eq!(refreshed.permit_expiry(), Some(1_000));
+        assert_eq!(
+            refreshed.refresh_permit().await,
+            PermitRefresh::Pending,
+            "an unchanged permit must not be presented again"
         );
+
+        let rejected = DeviceWsClient::with_diagnostics(
+            test_settings(),
+            "host",
+            "device",
+            "stale",
+            Arc::default(),
+        )
+        .with_permit_refresh(Arc::new(|| Box::pin(async { PermitRefresh::Rejected })));
+        assert_eq!(rejected.refresh_permit().await, PermitRefresh::Rejected);
+        assert_eq!(rejected.current_token(), "stale");
+
         let empty = DeviceWsClient::with_diagnostics(
             test_settings(),
             "host",
@@ -2315,13 +2546,123 @@ mod tests {
             "stale",
             Arc::default(),
         )
-        .with_permit_refresh(Arc::new(|| Some(String::new())));
-        assert!(!empty.refresh_permit());
+        .with_permit_refresh(Arc::new(|| {
+            Box::pin(async {
+                PermitRefresh::Fresh {
+                    token: String::new(),
+                    expires_at: 1_000,
+                }
+            })
+        }));
+        assert_eq!(empty.refresh_permit().await, PermitRefresh::Pending);
         assert_eq!(
             empty.current_token(),
             "stale",
             "an empty permit replaced a live one"
         );
+    }
+
+    #[test]
+    fn renewal_starts_when_a_third_of_the_ttl_remains() {
+        assert_eq!(
+            permit_renew_delay(1_300, 1_000),
+            Duration::from_secs(200),
+            "a five-minute permit starts renewal with 100 s left"
+        );
+        assert_eq!(
+            permit_renew_delay(1_030, 1_000),
+            Duration::from_secs(20),
+            "a short permit keeps a proportional lead"
+        );
+        assert_eq!(
+            permit_renew_delay(1_000, 1_000),
+            Duration::from_secs(1),
+            "an already expiring permit retries without a zero-delay spin"
+        );
+    }
+
+    #[tokio::test]
+    async fn an_idle_connection_renews_and_reauthenticates_without_reconnecting() {
+        use tokio_tungstenite::tungstenite::handshake::server::{ErrorResponse, Request, Response};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.expect("accept");
+            let callback = |_request: &Request, mut response: Response| {
+                response.headers_mut().insert(
+                    "sec-websocket-protocol",
+                    tokio_tungstenite::tungstenite::http::HeaderValue::from_static(WS_SUBPROTOCOL),
+                );
+                Ok::<Response, ErrorResponse>(response)
+            };
+            let mut ws = tokio_tungstenite::accept_hdr_async(stream, callback)
+                .await
+                .expect("ws accept");
+            loop {
+                match ws.next().await {
+                    Some(Ok(WsMessage::Binary(bytes))) => {
+                        let frame = Frame::decode(&bytes).expect("decode client frame");
+                        if frame.kind == Some(FrameType::Reauth) && frame.body == b"permit-2" {
+                            return frame.body;
+                        }
+                    }
+                    Some(Ok(WsMessage::Ping(payload))) => {
+                        let _ = ws.send(WsMessage::Pong(payload)).await;
+                    }
+                    Some(Ok(_)) => {}
+                    Some(Err(_)) | None => return Vec::new(),
+                }
+            }
+        });
+
+        let now = crate::util::now_unix_ms() as u64 / 1_000;
+        let mut settings = WsSettings::parse(&format!("ws://{addr}/v1/ws")).expect("settings");
+        settings.ping_interval = Duration::from_millis(100);
+        let client = Arc::new(
+            DeviceWsClient::with_diagnostics(settings, "host", "device", "permit-1", Arc::default())
+                .with_permit_expiry(now + 2)
+                .with_permit_refresh(Arc::new(move || {
+                    Box::pin(async move {
+                        PermitRefresh::Fresh {
+                            token: "permit-2".to_owned(),
+                            expires_at: now + 120,
+                        }
+                    })
+                })),
+        );
+        let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let stop_for_run = stop.clone();
+        let runner = tokio::spawn(async move {
+            client
+                .run(
+                    || stop_for_run.load(Ordering::SeqCst),
+                    |_| true,
+                    |_| true,
+                    |_| true,
+                    |_| true,
+                    |_| (),
+                    None,
+                )
+                .await
+        });
+
+        let reauth = tokio::time::timeout(Duration::from_secs(5), server)
+            .await
+            .expect("the idle connection must renew its permit")
+            .expect("server");
+        assert_eq!(
+            reauth, b"permit-2",
+            "the renewed permit must be presented in-band"
+        );
+        stop.store(true, Ordering::SeqCst);
+        let outcome = tokio::time::timeout(Duration::from_secs(5), runner)
+            .await
+            .expect("client stops")
+            .expect("runner task");
+        assert!(outcome.is_ok(), "an idle renewal must not end the session");
     }
 
     #[tokio::test]
