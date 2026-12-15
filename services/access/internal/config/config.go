@@ -366,6 +366,10 @@ const (
 	DefaultSyncReportInterval = 60 * time.Second
 	DefaultSyncFreshWindow    = 60 * time.Second
 	MaxSyncFreshWindow        = 5 * time.Minute
+	// MaxExternalClockSkew bounds how far a signed authorization's issue time
+	// may lead the local clock. A larger tolerance would stretch every bearer
+	// permit's accepted lifetime and every key validity window.
+	MaxExternalClockSkew = 60 * time.Second
 )
 
 // Usage meter defaults and bounds. ReportInterval is the initial cadence; a
@@ -586,6 +590,9 @@ func (c Config) validateExternal() []string {
 		require("external.session_authority_revision", c.External.SessionAuthorityRevision)
 	}
 	require("external.ws_url", c.External.WSURL)
+	if c.External.ClockSkew < 0 || c.External.ClockSkew.D() > MaxExternalClockSkew {
+		problems = append(problems, "external.clock_skew must be between 0 and 60s")
+	}
 	controlSet := c.External.ControlURL != "" || c.External.NodeID != "" ||
 		c.External.NodeToken != "" || c.External.Incarnation != ""
 	if controlSet {
