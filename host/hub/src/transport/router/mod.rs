@@ -844,6 +844,8 @@ pub struct HostRouter {
     relay_link: AtomicU8,
     /// Sliding 10-minute window of abnormal WebSocket disconnects / failed connects.
     disconnect_times: Mutex<std::collections::VecDeque<std::time::Instant>>,
+    /// Timestamp when the current WebSocket connection became `LINK_READY`.
+    ready_since: Mutex<Option<std::time::Instant>>,
     /// Woken when abnormal disconnects cross the urgent migration threshold (>= 3).
     disconnect_notify: Arc<tokio::sync::Notify>,
     #[cfg(test)]

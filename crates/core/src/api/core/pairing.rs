@@ -660,12 +660,28 @@ impl Core {
                 .map(|session| session.token.clone())
             }) as Arc<dyn Fn() -> Option<String> + Send + Sync>
         });
+        let route_refresh = regional.is_some().then(|| {
+            let core = self.clone();
+            let host = host_id.to_owned();
+            Arc::new(move || {
+                let core = core.clone();
+                let host = host.clone();
+                Box::pin(async move { core.refresh_cloud_host_route(&host).await.unwrap_or(false) })
+                    as std::pin::Pin<Box<dyn std::future::Future<Output = bool> + Send>>
+            })
+                as Arc<
+                    dyn Fn() -> std::pin::Pin<Box<dyn std::future::Future<Output = bool> + Send>>
+                        + Send
+                        + Sync,
+                >
+        });
         Ok(crate::connection::ConnectionInput {
             host_id: host_id.to_owned(),
             device_id: config.device_id.clone(),
             settings: self.ws_settings(&config)?,
             token,
             permit_refresh,
+            route_refresh,
             cloud_session: regional.map(|mut session| std::mem::take(&mut session.id)),
             runtime: self.runtime.clone(),
             diagnostics: self.diagnostics.clone(),

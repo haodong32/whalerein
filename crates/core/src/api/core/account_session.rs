@@ -112,6 +112,7 @@ impl Core {
         latest.ws_url = target_ws;
         self.config_store().save(&latest)?;
         *self.config.write().expect("config lock") = Some(latest);
+        self.connections.disconnect(host_id);
         self.runtime.disconnect_cloud_session();
         Ok(true)
     }

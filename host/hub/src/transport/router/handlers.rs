@@ -91,6 +91,7 @@ impl HostRouter {
             revocation_gate: RevocationGate::default(),
             relay_link: AtomicU8::new(LINK_CONNECTING),
             disconnect_times: Mutex::new(std::collections::VecDeque::new()),
+            ready_since: Mutex::new(None),
             disconnect_notify: Arc::new(tokio::sync::Notify::new()),
             #[cfg(test)]
             spool_fail_next: AtomicBool::new(false),
@@ -203,6 +204,10 @@ impl HostRouter {
     /// may mark Cloud ready and record the ready timestamp.
     pub fn note_cloud_ready(&self) {
         self.relay_link.store(LINK_READY, Ordering::SeqCst);
+        *self
+            .ready_since
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(std::time::Instant::now());
         if let Some(metrics) = self.hub_metrics() {
             metrics.set_cloud_state(CloudState::Ready);
             metrics.mark_cloud_ready(crate::util::now_unix_ms());
@@ -216,6 +221,10 @@ impl HostRouter {
     pub(crate) fn note_cloud_lost(&self) {
         const WINDOW: std::time::Duration = std::time::Duration::from_secs(600);
         const URGENT_THRESHOLD: usize = 3;
+        *self
+            .ready_since
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = None;
         let now = std::time::Instant::now();
         let count = {
             let mut guard = self
@@ -245,9 +254,27 @@ impl HostRouter {
     }
 
     /// Number of abnormal WebSocket disconnects recorded in the last 10 minutes.
+    /// Returns 0 (and clears stale history) once the connection has remained
+    /// stably `LINK_READY` for at least 60 seconds, so a transient local Wi-Fi
+    /// blip or sleep/wake cycle never triggers a false urgent migration later.
     pub fn recent_disconnect_count(&self) -> usize {
         const WINDOW: std::time::Duration = std::time::Duration::from_secs(600);
+        const STABLE_CLEAR_AFTER: std::time::Duration = std::time::Duration::from_secs(60);
         let now = std::time::Instant::now();
+        if self.relay_link.load(Ordering::SeqCst) == LINK_READY {
+            let stable = self
+                .ready_since
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .is_some_and(|since| now.saturating_duration_since(since) >= STABLE_CLEAR_AFTER);
+            if stable {
+                self.disconnect_times
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .clear();
+                return 0;
+            }
+        }
         let mut guard = self
             .disconnect_times
             .lock()

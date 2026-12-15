@@ -35,6 +35,9 @@ impl Core {
 
     pub async fn select_default_host(&self, host: &str) -> CoreResult<()> {
         self.ensure_authorized_host(host)?;
+        if self.instance.as_ref().is_some_and(|i| i.cloud.is_some()) {
+            let _ = self.refresh_cloud_host_route(host).await;
+        }
         // Only publish a target after its own authenticated query succeeds.
         self.runtime_snapshot(host).await?;
         self.set_default_host(host)

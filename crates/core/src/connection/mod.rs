@@ -85,6 +85,12 @@ pub(crate) struct ConnectionInput {
     /// Supplies a fresh permit for in-band reauthentication. Present for
     /// managed Cloud sessions; absent for standalone device tokens.
     pub permit_refresh: Option<Arc<dyn Fn() -> Option<String> + Send + Sync>>,
+    /// Best-effort async route check invoked on disconnect for Cloud sessions.
+    /// Returns `true` if the Host migrated to a new Access node and this stale
+    /// connection should stop so the caller reconnects to the updated route.
+    pub route_refresh: Option<
+        Arc<dyn Fn() -> std::pin::Pin<Box<dyn std::future::Future<Output = bool> + Send>> + Send + Sync>,
+    >,
     pub cloud_session: Option<String>,
     pub runtime: Arc<Runtime>,
     pub diagnostics: Arc<Diagnostics>,
@@ -784,6 +790,9 @@ impl HostConnection {
         if let Some(refresh) = input.permit_refresh {
             client = client.with_permit_refresh(refresh);
         }
+        let route_refresh = input.route_refresh;
+        let last_route_check_ms = Arc::new(AtomicU64::new(0));
+        let owner_for_refresh = owner.clone();
         let client = Arc::new(client);
         request_lane.set(RequestLaneClient::new(client.clone()));
         let result = client
@@ -829,6 +838,31 @@ impl HostConnection {
                                 CoreError::Unavailable("device connection was interrupted".into())
                             });
                             owner.set_state(ConnectionState::Reconnecting);
+                            if let Some(refresh) = route_refresh.as_ref() {
+                                const DEBOUNCE_MS: u64 = 10_000;
+                                let now = crate::util::now_unix_ms() as u64;
+                                let prev = last_route_check_ms.load(Ordering::Acquire);
+                                if now.saturating_sub(prev) >= DEBOUNCE_MS
+                                    && last_route_check_ms
+                                        .compare_exchange(
+                                            prev,
+                                            now,
+                                            Ordering::AcqRel,
+                                            Ordering::Acquire,
+                                        )
+                                        .is_ok()
+                                {
+                                    let refresh = Arc::clone(refresh);
+                                    let owner_weak = owner_for_refresh.clone();
+                                    tokio::spawn(async move {
+                                        if refresh().await {
+                                            if let Some(conn) = owner_weak.upgrade() {
+                                                conn.stop.store(true, Ordering::SeqCst);
+                                            }
+                                        }
+                                    });
+                                }
+                            }
                         }
                     });
                 },
@@ -900,6 +934,7 @@ pub(crate) fn test_connection(
             settings,
             token: token.to_owned(),
             permit_refresh: None,
+            route_refresh: None,
             cloud_session: None,
             runtime: Arc::new(Runtime::new()),
             diagnostics: Arc::new(Diagnostics::default()),

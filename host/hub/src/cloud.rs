@@ -327,9 +327,12 @@ impl CloudEnrollment {
         parse_candidates_response(response).await
     }
 
-    /// Concurrently measure HTTP `/healthz` RTT (min of 2 probes, 1.5s timeout
-    /// per probe) to each candidate Access node. Unreachable nodes are omitted.
+    /// Concurrently measure HTTP `/healthz` RTT (min of up to 2 probes, 1.5s
+    /// per-probe timeout, 2s total budget) to each candidate Access node.
+    /// A candidate that fails its first probe fast-fails immediately so an
+    /// unreachable overseas node never stalls login or migration.
     pub async fn probe_candidates(&self, candidates: &[CandidateNode]) -> Vec<NodeProbe> {
+        const TOTAL_BUDGET: std::time::Duration = std::time::Duration::from_secs(2);
         let mut set = tokio::task::JoinSet::new();
         for cand in candidates {
             let url = format!("{}/healthz", cand.https_url.trim_end_matches('/'));
@@ -351,15 +354,23 @@ impl CloudEnrollment {
                     if ok {
                         let elapsed = started.elapsed().as_millis().clamp(1, 60_000) as u32;
                         best_ms = Some(best_ms.map_or(elapsed, |prev| prev.min(elapsed)));
+                    } else {
+                        break;
                     }
                 }
                 best_ms.map(|rtt_ms| NodeProbe { node_id, rtt_ms })
             });
         }
+        let deadline = tokio::time::Instant::now() + TOTAL_BUDGET;
         let mut results = Vec::new();
-        while let Some(joined) = set.join_next().await {
-            if let Ok(Some(probe)) = joined {
-                results.push(probe);
+        loop {
+            match tokio::time::timeout_at(deadline, set.join_next()).await {
+                Ok(Some(Ok(Some(probe)))) => results.push(probe),
+                Ok(Some(_)) => {}
+                Ok(None) | Err(_) => {
+                    set.abort_all();
+                    break;
+                }
             }
         }
         results.sort_by(|a, b| a.node_id.cmp(&b.node_id));
