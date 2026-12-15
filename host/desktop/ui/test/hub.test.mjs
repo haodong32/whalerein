@@ -527,6 +527,8 @@ test('Native Hub bridge projects wire snapshots and keeps RPC identities intact'
     const diagnostics = await bridge.diagnosticsEndpoint();
     const settings = await bridge.serviceSettings();
     const signIn = await bridge.signInStatus();
+    replies.sign_in_status = { state: 'waiting', url: 'https://example.invalid:0/login' };
+    const zeroPortSignIn = await bridge.signInStatus();
     const sources = await bridge.listSources();
     const setup = await bridge.applyDshAppServer('source-1');
     const codex = await bridge.connectCodex('source-1');
@@ -557,6 +559,7 @@ test('Native Hub bridge projects wire snapshots and keeps RPC identities intact'
       diagnostics,
       settings,
       signIn,
+      zeroPortSignIn,
       sources,
       setup,
       codex,
@@ -605,6 +608,7 @@ test('Native Hub bridge projects wire snapshots and keeps RPC identities intact'
   assert.equal(result.diagnostics.endpoint, '[::1]:31234');
   assert.equal(result.settings.standaloneRelay, 'wss://relay.example.invalid/v1/ws');
   assert.equal(result.signIn.url, 'https://example.invalid/login');
+  assert.equal(result.zeroPortSignIn.url, null);
   assert.deepEqual(
     result.sources.map((item) => item.appServer.state),
     ['ready']

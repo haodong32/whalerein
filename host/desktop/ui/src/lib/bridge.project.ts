@@ -154,7 +154,8 @@ function safeHttpUrl(raw: unknown): string {
     if (
       (url.protocol === 'https:' || (url.protocol === 'http:' && url.hostname === '127.0.0.1')) &&
       !url.username &&
-      !url.password
+      !url.password &&
+      (url.port === '' || isRelayPort(url.port))
     )
       return url.toString();
   } catch {
