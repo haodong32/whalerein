@@ -190,6 +190,15 @@ func (s *Server) PublishRequestReceipt(_ context.Context, hostID, deviceID strin
 	return s.publishDeviceReply(DeviceReceiptChannel(hostID, deviceID), receipt.GetRequestId(), payload, 0)
 }
 
+// PublishRequestReceiptError answers a submission with a status code and no
+// payload, preserving the retryability of temporary failures.
+func (s *Server) PublishRequestReceiptError(_ context.Context, hostID, deviceID, requestID string, errorCode uint32) error {
+	if !ValidID(hostID) || !ValidID(deviceID) || !ValidID(requestID) || errorCode == 0 {
+		return ErrInvalidChannel
+	}
+	return s.publishDeviceReply(DeviceReceiptChannel(hostID, deviceID), requestID, nil, errorCode)
+}
+
 // PublishRequestState sends an authoritative request state on the Device's
 // server-only state channel.
 func (s *Server) PublishRequestState(_ context.Context, hostID, deviceID string, state *whalereinv1.RequestState) error {

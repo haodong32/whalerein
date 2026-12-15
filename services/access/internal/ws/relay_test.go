@@ -334,6 +334,9 @@ func TestRelayDispatchPublishAndEventRouter(t *testing.T) {
 	if err := srv.PublishRequestReceipt(ctx, "h1", "d1", &whalereinv1.RequestReceipt{RequestId: "r1"}); err != nil {
 		t.Fatalf("PublishRequestReceipt: %v", err)
 	}
+	if err := srv.PublishRequestReceiptError(ctx, "h1", "d1", "r1", 503); err != nil {
+		t.Fatalf("PublishRequestReceiptError: %v", err)
+	}
 	if err := srv.PublishRequestState(ctx, "h1", "d1", &whalereinv1.RequestState{RequestId: "r1"}); err != nil {
 		t.Fatalf("PublishRequestState: %v", err)
 	}

@@ -93,19 +93,26 @@ func (f *fakeQuota) RelayBlock(context.Context, string, string) (time.Time, bool
 }
 
 type fakePublisher struct {
-	receipts    []*whalereinv1.RequestReceipt
-	states      []*whalereinv1.RequestState
-	acks        []string
-	stateErrors []uint32
-	ackStatuses []uint32
-	err         error
-	lastHost    string
-	lastDevice  string
+	receipts      []*whalereinv1.RequestReceipt
+	receiptErrors []uint32
+	states        []*whalereinv1.RequestState
+	acks          []string
+	stateErrors   []uint32
+	ackStatuses   []uint32
+	err           error
+	lastHost      string
+	lastDevice    string
 }
 
 func (f *fakePublisher) PublishRequestReceipt(_ context.Context, hostID, deviceID string, receipt *whalereinv1.RequestReceipt) error {
 	f.lastHost, f.lastDevice = hostID, deviceID
 	f.receipts = append(f.receipts, receipt)
+	return f.err
+}
+
+func (f *fakePublisher) PublishRequestReceiptError(_ context.Context, hostID, deviceID, requestID string, errorCode uint32) error {
+	f.lastHost, f.lastDevice = hostID, deviceID
+	f.receiptErrors = append(f.receiptErrors, errorCode)
 	return f.err
 }
 
@@ -247,6 +254,40 @@ func TestSubmitRejectsDeniedAuthorityAndQuota(t *testing.T) {
 			}
 			if len(pub.receipts) != 1 || pub.receipts[0].GetStatus() != whalereinv1.OnlineStatus_rejected {
 				t.Fatalf("receipts = %+v", pub.receipts)
+			}
+		})
+	}
+}
+
+func TestSubmitPreservesRetryableAuthorityAndStoreFailures(t *testing.T) {
+	for name, test := range map[string]struct {
+		authn      *fakeAuth
+		reqs       *fakeRequests
+		wantSubmit int
+	}{
+		"authority unavailable": {
+			authn:      &fakeAuth{err: &auth.AuthorityDenial{StatusCode: 503}},
+			reqs:       &fakeRequests{},
+			wantSubmit: 0,
+		},
+		"request store unavailable": {
+			authn:      &fakeAuth{},
+			reqs:       &fakeRequests{err: requests.ErrUnavailable},
+			wantSubmit: 1,
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			pub := &fakePublisher{}
+			service := newService(t, test.authn, test.reqs, nil, pub)
+			service.Submit(context.Background(), commandMessage(t, testDevice, validCommand()))
+			if test.reqs.submits != test.wantSubmit {
+				t.Fatalf("submits = %d, want %d", test.reqs.submits, test.wantSubmit)
+			}
+			if len(pub.receipts) != 0 {
+				t.Fatalf("retryable failure published a rejected receipt: %+v", pub.receipts)
+			}
+			if len(pub.receiptErrors) != 1 || pub.receiptErrors[0] != ReplyUnavailable {
+				t.Fatalf("receipt errors = %v, want [%d]", pub.receiptErrors, ReplyUnavailable)
 			}
 		})
 	}

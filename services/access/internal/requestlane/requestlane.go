@@ -61,6 +61,7 @@ type QuotaChecker interface {
 // Publisher writes the authoritative replies on the server-only lanes.
 type Publisher interface {
 	PublishRequestReceipt(ctx context.Context, hostID, deviceID string, receipt *whalereinv1.RequestReceipt) error
+	PublishRequestReceiptError(ctx context.Context, hostID, deviceID, requestID string, errorCode uint32) error
 	PublishRequestState(ctx context.Context, hostID, deviceID string, state *whalereinv1.RequestState) error
 	PublishRequestStateError(ctx context.Context, hostID, deviceID, requestID string, errorCode uint32) error
 	PublishHeartbeatAck(ctx context.Context, hostID, deviceID, requestID string) error
@@ -128,7 +129,7 @@ func (s *Service) Submit(ctx context.Context, message ws.ServerMessage) {
 
 	identity := auth.Identity{DeviceID: publisher.DeviceID, SessionID: publisher.SessionID}
 	if err := s.deps.Auth.AuthorizeHost(ctx, identity, parsed.HostID); err != nil {
-		s.rejectReceipt(ctx, parsed.HostID, parsed.DeviceID, requestID)
+		s.rejectSubmit(ctx, parsed.HostID, parsed.DeviceID, requestID, authorizationErrorCode(err))
 		return
 	}
 	if s.blocked(ctx, publisher.DeviceID, parsed.HostID) {
@@ -142,7 +143,11 @@ func (s *Service) Submit(ctx context.Context, message ws.ServerMessage) {
 		Request:   &request,
 	})
 	if err != nil {
-		s.rejectReceipt(ctx, parsed.HostID, parsed.DeviceID, requestID)
+		if errors.Is(err, requests.ErrUnavailable) {
+			s.publishReceiptError(ctx, parsed.HostID, publisher.DeviceID, requestID, ReplyUnavailable)
+		} else {
+			s.rejectReceipt(ctx, parsed.HostID, parsed.DeviceID, requestID)
+		}
 		return
 	}
 	if err := s.deps.Publisher.PublishRequestReceipt(ctx, parsed.HostID, publisher.DeviceID, receipt); err != nil {
@@ -240,6 +245,23 @@ func (s *Service) Renew(ctx context.Context, message ws.ServerMessage) {
 func (s *Service) publishStateError(ctx context.Context, hostID, deviceID, requestID string, code uint32) {
 	if err := s.deps.Publisher.PublishRequestStateError(ctx, hostID, deviceID, requestID, code); err != nil {
 		s.logf("request lane state error publish failed", err)
+	}
+}
+
+func (s *Service) rejectSubmit(ctx context.Context, hostID, deviceID, requestID string, code uint32) {
+	if code == ReplyUnavailable {
+		s.publishReceiptError(ctx, hostID, deviceID, requestID, code)
+		return
+	}
+	s.rejectReceipt(ctx, hostID, deviceID, requestID)
+}
+
+func (s *Service) publishReceiptError(ctx context.Context, hostID, deviceID, requestID string, code uint32) {
+	if !validResourceID(requestID) {
+		return
+	}
+	if err := s.deps.Publisher.PublishRequestReceiptError(ctx, hostID, deviceID, requestID, code); err != nil {
+		s.logf("request lane receipt status publish failed", err)
 	}
 }
 

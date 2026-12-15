@@ -973,10 +973,16 @@ impl DeviceWsClient {
                 REQUEST_RPC_TIMEOUT,
             )
             .await?;
-        let RequestLaneReply::Receipt(receipt) = reply else {
-            return Err(AccessError::protocol(
-                "request lane returned the wrong reply kind for a submission",
-            ));
+        let receipt = match reply {
+            RequestLaneReply::Receipt(receipt) => receipt,
+            RequestLaneReply::Failure { terminal, detail } => {
+                return Err(reply_failure(terminal, detail))
+            }
+            _ => {
+                return Err(AccessError::protocol(
+                    "request lane returned the wrong reply kind for a submission",
+                ))
+            }
         };
         if receipt.request_id != request.request_id {
             return Err(AccessError::protocol("request receipt identity mismatch"));
@@ -1622,23 +1628,41 @@ impl DeviceWsClient {
                         on_reply(reply)
                     }
                 } else if frame.channel == self.receipt_channel() {
-                    let receipt = match RequestReceipt::decode(frame.body.as_slice()) {
-                        Ok(receipt) => receipt,
-                        Err(_) => return self.drop_frame(&frame, sink).await,
-                    };
-                    if frame.correlation.is_empty()
-                        || frame.correlation != receipt.request_id.as_bytes()
-                    {
-                        return self.drop_frame(&frame, sink).await;
+                    if frame.error_code != 0 {
+                        let Ok(request_id) = std::str::from_utf8(frame.correlation.as_slice())
+                        else {
+                            return self.drop_frame(&frame, sink).await;
+                        };
+                        if request_id.is_empty() {
+                            return self.drop_frame(&frame, sink).await;
+                        }
+                        let reply =
+                            status_reply(frame.error_code).unwrap_or(RequestLaneReply::Failure {
+                                terminal: true,
+                                detail: "Access reported a request receipt status",
+                            });
+                        self.requests
+                            .dispatch(generation, RequestLane::Receipt, request_id, reply);
+                        true
+                    } else {
+                        let receipt = match RequestReceipt::decode(frame.body.as_slice()) {
+                            Ok(receipt) => receipt,
+                            Err(_) => return self.drop_frame(&frame, sink).await,
+                        };
+                        if frame.correlation.is_empty()
+                            || frame.correlation != receipt.request_id.as_bytes()
+                        {
+                            return self.drop_frame(&frame, sink).await;
+                        }
+                        let request_id = receipt.request_id.clone();
+                        self.requests.dispatch(
+                            generation,
+                            RequestLane::Receipt,
+                            &request_id,
+                            RequestLaneReply::Receipt(receipt),
+                        );
+                        true
                     }
-                    let request_id = receipt.request_id.clone();
-                    self.requests.dispatch(
-                        generation,
-                        RequestLane::Receipt,
-                        &request_id,
-                        RequestLaneReply::Receipt(receipt),
-                    );
-                    true
                 } else if frame.channel == self.state_channel() {
                     if frame.error_code != 0 {
                         let Ok(request_id) = std::str::from_utf8(frame.correlation.as_slice())
@@ -2476,6 +2500,86 @@ mod tests {
                 "Access ACK code 1 is forbidden"
             ),
             other => panic!("expected a forbidden ACK failure, got {other:?}"),
+        }
+        drop(guard);
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn submit_request_ws_preserves_a_retryable_receipt_failure() {
+        let (client, mut outbound) = request_client();
+        let requests = client.requests.clone();
+        tokio::spawn(async move {
+            let _ = outbound.recv().await.expect("command frame");
+            requests.dispatch(
+                3,
+                RequestLane::Receipt,
+                "req-1",
+                RequestLaneReply::Failure {
+                    terminal: false,
+                    detail: "temporarily unavailable",
+                },
+            );
+        });
+        let error = client
+            .submit_request_ws(&command_request("req-1"))
+            .await
+            .expect_err("retryable receipt failure must fail the submission");
+        assert!(
+            error.is_retryable_transport(),
+            "a 503 receipt reply must stay retryable, got {error:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_receipt_error_frame_fails_the_pending_submission_retryably() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let server = tokio::spawn(async move {
+            let (tcp, _) = listener.accept().await.expect("accept");
+            let _ws = tokio_tungstenite::accept_async(tcp)
+                .await
+                .expect("ws accept");
+            tokio::time::sleep(Duration::from_secs(1)).await;
+        });
+        let (ws_stream, _) = tokio_tungstenite::connect_async(format!("ws://{addr}"))
+            .await
+            .expect("connect");
+        let (mut sink, _stream) = ws_stream.split();
+
+        let (client, _outbound) = request_client();
+        let (guard, mut waiter) = client
+            .requests
+            .register(3, "req-receipt-503", RequestLane::Receipt)
+            .expect("register waiter");
+        let frame = Frame {
+            kind: Some(FrameType::Deliver),
+            flags: FLAG_RELIABLE,
+            message_id: 7,
+            error_code: 503,
+            channel: client.receipt_channel(),
+            correlation: b"req-receipt-503".to_vec(),
+            ..Frame::default()
+        };
+        let outcome = client
+            .handle_frame(
+                frame,
+                3,
+                &mut |_| true,
+                &mut |_| true,
+                &mut |_| true,
+                &mut |_| true,
+                &mut sink,
+            )
+            .await;
+        assert!(matches!(outcome, FrameOutcome::Continue));
+        match waiter.try_recv() {
+            Ok(Ok(RequestLaneReply::Failure { terminal, .. })) => {
+                assert!(!terminal, "a 503 receipt status must be retryable")
+            }
+            other => panic!("expected a retryable receipt failure, got {other:?}"),
         }
         drop(guard);
         server.abort();
