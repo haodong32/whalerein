@@ -125,13 +125,7 @@ func runServerWithStore(ctx context.Context, cfg config.Config, logger *slog.Log
 		IdleTimeout:                cfg.WS.IdleTimeout.D(),
 		MaxConnectionsPerIP:        cfg.WS.MaxConnectionsPerIP,
 		MaxConnectionsPerPrincipal: cfg.WS.MaxConnectionsPerPrincipal,
-		ClientIP: func(r *http.Request) string {
-			identity := resolver.Resolve(r.RemoteAddr, r.Header)
-			if identity.Address.IsValid() {
-				return identity.Address.String()
-			}
-			return ""
-		},
+		ClientIP:                   wsClientIP(resolver),
 	}, logger)
 	if err != nil {
 		return fmt.Errorf("ws transport: %w", err)
@@ -714,6 +708,18 @@ func runServerWithStore(ctx context.Context, cfg config.Config, logger *slog.Log
 		}, logger, lifecycle)
 }
 
+// wsClientIP adapts the trusted-proxy resolver to the WebSocket admission cap.
+// An unresolvable address becomes the transport's shared fail-closed bucket.
+func wsClientIP(resolver *clientaddr.Resolver) func(*http.Request) string {
+	return func(r *http.Request) string {
+		identity := resolver.Resolve(r.RemoteAddr, r.Header)
+		if identity.Address.IsValid() {
+			return identity.Address.String()
+		}
+		return ""
+	}
+}
+
 // mountWebSocket routes the one transport path on the public handler and leaves
 // every other route untouched. The ingress upgrades /v1/ws on the same public
 // port, so no second listener is required in a deployment.
@@ -726,12 +732,19 @@ func mountWebSocket(public, transport http.Handler) http.Handler {
 
 // wsAuth adapts the auth service to the transport's local identity types, so
 // the transport package never imports the auth domain.
-type wsAuth struct{ service *auth.Service }
+type wsAuth struct{ service wsAuthService }
+
+// admissionGrantReader is the narrow grant lookup the WebSocket presence gate
+// needs. *store.Store implements it; keeping the seam explicit lets tests model
+// a missing, revoked and unavailable grant without a database.
+type admissionGrantReader interface {
+	AdmissionGrantFor(ctx context.Context, hostID, deviceID string) (store.AdmissionGrant, error)
+}
 
 // hostDeviceGrants gates Host subscriptions to one Device's presence lane on an
 // active grant. A missing row and a revoked row are indistinguishable to the
 // caller (both forbidden).
-type hostDeviceGrants struct{ store *store.Store }
+type hostDeviceGrants struct{ store admissionGrantReader }
 
 func (g hostDeviceGrants) HostHasDeviceGrant(ctx context.Context, hostID, deviceID string) error {
 	grant, err := g.store.AdmissionGrantFor(ctx, hostID, deviceID)
@@ -745,6 +758,15 @@ func (g hostDeviceGrants) HostHasDeviceGrant(ctx context.Context, hostID, device
 		return ws.ErrForbidden
 	}
 	return nil
+}
+
+// wsAuthService is the authentication surface the WebSocket transport needs.
+// *auth.Service implements it; the narrow seam keeps the transport adapter
+// testable without a database.
+type wsAuthService interface {
+	AuthenticateDeviceToken(ctx context.Context, token string) (auth.Identity, error)
+	AuthorizeHost(ctx context.Context, identity auth.Identity, hostID string) error
+	AuthenticateHost(ctx context.Context, hostID, credential string) error
 }
 
 func (a wsAuth) AuthenticateDeviceToken(ctx context.Context, token string) (ws.DeviceIdentity, error) {
