@@ -893,10 +893,7 @@ impl AccountClient {
 
     /// Fetch candidates, probe them concurrently, and report RTTs to Central.
     /// The caller owns the cooldown and single-flight gate.
-    pub(crate) async fn probe_and_report_node_quality(
-        &self,
-        device_id: &str,
-    ) -> CoreResult<usize> {
+    pub(crate) async fn probe_and_report_node_quality(&self, device_id: &str) -> CoreResult<usize> {
         let candidates = self.fetch_candidate_nodes().await?;
         if candidates.is_empty() {
             return Ok(0);

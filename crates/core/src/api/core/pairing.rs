@@ -679,10 +679,8 @@ impl Core {
                         ) => crate::access::ws::PermitRefresh::Rejected,
                         Err(_) => crate::access::ws::PermitRefresh::Pending,
                     }
-                })
-                    as crate::access::ws::PermitRefreshFuture
-            })
-                as crate::access::ws::PermitRefreshFn
+                }) as crate::access::ws::PermitRefreshFuture
+            }) as crate::access::ws::PermitRefreshFn
         });
         let route_refresh = regional.is_some().then(|| {
             let core = self.clone();

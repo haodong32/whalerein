@@ -1437,7 +1437,9 @@ fn the_node_probe_gate_is_single_flight_and_per_instance() {
     let first = NodeProbeState::new();
     let second = NodeProbeState::new();
 
-    let held = first.begin(false).expect("the first probe acquires the gate");
+    let held = first
+        .begin(false)
+        .expect("the first probe acquires the gate");
     assert!(
         first.begin(false).is_none(),
         "a concurrent probe for the same profile must not start"

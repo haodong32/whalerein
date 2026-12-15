@@ -39,11 +39,7 @@ pub struct PersistedConfig {
     /// existing profile opens instead of failing as unreadable JSON. The value
     /// is dropped when it is an MQTT scheme because the WebSocket endpoint is
     /// derived from `access_url` and the next save writes only `ws_url`.
-    #[serde(
-        default,
-        skip_serializing_if = "Option::is_none",
-        alias = "mqtt_url"
-    )]
+    #[serde(default, skip_serializing_if = "Option::is_none", alias = "mqtt_url")]
     pub ws_url: Option<String>,
     pub host_id: String,
     pub device_id: String,
@@ -220,9 +216,11 @@ impl ConfigStore {
         // A pre-cutover `regional.json` stored the retired MQTT broker endpoint.
         // The WebSocket transport derives its endpoint from `access_url`, so the
         // retired value is residue, not an explicit WS override.
-        if config.ws_url.as_deref().is_some_and(|url| {
-            url.starts_with("mqtt://") || url.starts_with("mqtts://")
-        }) {
+        if config
+            .ws_url
+            .as_deref()
+            .is_some_and(|url| url.starts_with("mqtt://") || url.starts_with("mqtts://"))
+        {
             config.ws_url = None;
         }
         if config.schema != self.schema {

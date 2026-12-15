@@ -587,7 +587,9 @@ fn candidate_record(loaded: &LoadedDocument, input: &InstanceInput) -> AppResult
         },
         transport: existing.and_then(|record| record.transport.clone()),
         // Unknown keys on a re-saved instance survive the rewrite.
-        extra: existing.map(|record| record.extra.clone()).unwrap_or_default(),
+        extra: existing
+            .map(|record| record.extra.clone())
+            .unwrap_or_default(),
     })
 }
 

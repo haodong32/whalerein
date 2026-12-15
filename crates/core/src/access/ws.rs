@@ -493,7 +493,10 @@ struct RequestWaiterKey {
 #[derive(Default)]
 struct RequestWaiters {
     entries: Mutex<
-        HashMap<RequestWaiterKey, Vec<(u64, oneshot::Sender<Result<RequestLaneReply, AccessError>>)>>,
+        HashMap<
+            RequestWaiterKey,
+            Vec<(u64, oneshot::Sender<Result<RequestLaneReply, AccessError>>)>,
+        >,
     >,
     next_id: AtomicU64,
 }
@@ -566,10 +569,7 @@ impl RequestWaiters {
                 request_id: request_id.to_owned(),
                 lane,
             };
-            self.entries
-                .lock()
-                .expect("request waiters")
-                .remove(&key)
+            self.entries.lock().expect("request waiters").remove(&key)
         };
         if let Some(waiters) = waiters {
             for (_, sender) in waiters {
@@ -823,19 +823,13 @@ impl DeviceWsClient {
         };
         let outcome = tokio::time::timeout(PERMIT_RENEW_TIMEOUT, refresh()).await;
         match outcome {
-            Ok(PermitRefresh::Fresh {
-                token,
-                expires_at,
-            }) if !token.is_empty() => {
+            Ok(PermitRefresh::Fresh { token, expires_at }) if !token.is_empty() => {
                 self.set_permit_expiry(expires_at);
                 if token == self.current_token() {
                     PermitRefresh::Pending
                 } else {
                     self.replace_token(token.clone());
-                    PermitRefresh::Fresh {
-                        token,
-                        expires_at,
-                    }
+                    PermitRefresh::Fresh { token, expires_at }
                 }
             }
             Ok(PermitRefresh::Rejected) => PermitRefresh::Rejected,
@@ -1144,9 +1138,7 @@ impl DeviceWsClient {
                         if self.permit_refresh.is_none() {
                             return Err(AccessError {
                                 code: Some(whalerein_proto::ErrorCode::Unauthorized),
-                                ..AccessError::protocol(
-                                    "Access rejected the Device credential",
-                                )
+                                ..AccessError::protocol("Access rejected the Device credential")
                             });
                         }
                         // "No fresh permit yet" stays retryable with backoff.
@@ -1171,9 +1163,7 @@ impl DeviceWsClient {
                             PermitRefresh::Pending => self.permit_was_renewed(),
                         };
                         if rejection {
-                            let Some(next) =
-                                next_permit_rejection(permit_rejections, true)
-                            else {
+                            let Some(next) = next_permit_rejection(permit_rejections, true) else {
                                 return Err(AccessError {
                                     code: Some(whalerein_proto::ErrorCode::Unauthorized),
                                     ..AccessError::protocol(
@@ -2668,16 +2658,22 @@ mod tests {
         let mut settings = WsSettings::parse(&format!("ws://{addr}/v1/ws")).expect("settings");
         settings.ping_interval = Duration::from_millis(100);
         let client = Arc::new(
-            DeviceWsClient::with_diagnostics(settings, "host", "device", "permit-1", Arc::default())
-                .with_permit_expiry(now + 2)
-                .with_permit_refresh(Arc::new(move || {
-                    Box::pin(async move {
-                        PermitRefresh::Fresh {
-                            token: "permit-2".to_owned(),
-                            expires_at: now + 120,
-                        }
-                    })
-                })),
+            DeviceWsClient::with_diagnostics(
+                settings,
+                "host",
+                "device",
+                "permit-1",
+                Arc::default(),
+            )
+            .with_permit_expiry(now + 2)
+            .with_permit_refresh(Arc::new(move || {
+                Box::pin(async move {
+                    PermitRefresh::Fresh {
+                        token: "permit-2".to_owned(),
+                        expires_at: now + 120,
+                    }
+                })
+            })),
         );
         let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let stop_for_run = stop.clone();
@@ -2808,8 +2804,7 @@ mod tests {
     #[test]
     fn the_upgrade_must_echo_the_whalerein_subprotocol() {
         let response = |protocol: Option<&'static str>| {
-            let mut builder =
-                tokio_tungstenite::tungstenite::http::Response::builder().status(101);
+            let mut builder = tokio_tungstenite::tungstenite::http::Response::builder().status(101);
             if let Some(protocol) = protocol {
                 builder = builder.header("sec-websocket-protocol", protocol);
             }
