@@ -1403,6 +1403,62 @@ async fn a_stale_shell_refresh_cannot_resurrect_a_forgotten_identity() {
 }
 
 #[tokio::test]
+async fn a_late_session_load_cannot_resurrect_a_forgotten_identity() {
+    let entered = Arc::new(tokio::sync::Notify::new());
+    let release = Arc::new(tokio::sync::Notify::new());
+    let mut backend = BarrierBackend::new();
+    backend.sessions_entered = Some(Arc::clone(&entered));
+    backend.sessions_release = Some(Arc::clone(&release));
+    backend.sessions = Some(crate::api::SessionList {
+        sessions: vec![crate::api::SessionSummary {
+            session_id: "session-old".into(),
+            title: "Old session".into(),
+            cwd: "/old".into(),
+            created_at_unix_ms: 1,
+            updated_at_unix_ms: 2,
+            running: false,
+            agent_available: true,
+            blank: true,
+            parent_session_id: String::new(),
+            origin: "local".into(),
+            history_cursor: String::new(),
+            source_capabilities: None,
+            queued_prompts: 0,
+            archived: false,
+            instance_id: "agent".into(),
+            needs_confirmation: false,
+        }],
+        source: "remote".into(),
+        complete: true,
+    });
+    let controller = AppController::new(Arc::new(backend));
+    let load = {
+        let controller = controller.clone();
+        tokio::spawn(async move {
+            controller
+                .dispatch(AppAction::LoadSessions {
+                    host_id: "host-old".into(),
+                })
+                .await
+        })
+    };
+    entered.notified().await;
+
+    controller
+        .dispatch(AppAction::ForgetDevice)
+        .await
+        .expect("forget");
+    release.notify_one();
+    load.await.expect("load task").expect("load result");
+
+    let list = all(&controller).session_list;
+    assert!(
+        list.rows.is_empty(),
+        "a late load must not restore sessions from the forgotten identity"
+    );
+}
+
+#[tokio::test]
 async fn diagnostics_clear_drops_the_capture() {
     let (controller, _) = scenario_controller("conversation.idle-ready");
     controller
@@ -2092,6 +2148,9 @@ struct BarrierBackend {
     shell_release: Option<Arc<tokio::sync::Notify>>,
     shell_first: Option<crate::app_state::backend::ShellStatus>,
     shell_calls: std::sync::atomic::AtomicUsize,
+    sessions_entered: Option<Arc<tokio::sync::Notify>>,
+    sessions_release: Option<Arc<tokio::sync::Notify>>,
+    sessions: Option<crate::api::SessionList>,
     diagnostics_entered: Option<Arc<tokio::sync::Notify>>,
     diagnostics_release: Option<Arc<tokio::sync::Notify>>,
     diagnostics_capture: Option<crate::api::DiagnosticsSnapshot>,
@@ -2115,6 +2174,9 @@ impl BarrierBackend {
             shell_release: None,
             shell_first: None,
             shell_calls: std::sync::atomic::AtomicUsize::new(0),
+            sessions_entered: None,
+            sessions_release: None,
+            sessions: None,
             diagnostics_entered: None,
             diagnostics_release: None,
             diagnostics_capture: None,
@@ -2180,7 +2242,18 @@ impl CoreBackend for BarrierBackend {
         _host_id: &str,
     ) -> crate::app_state::backend::BoxFuture<'_, crate::api::CoreResult<crate::api::SessionList>>
     {
-        Box::pin(async { Err(crate::api::CoreError::Unsupported) })
+        let list = self.sessions.clone();
+        Box::pin(async move {
+            if let (Some(entered), Some(release)) =
+                (&self.sessions_entered, &self.sessions_release)
+            {
+                entered.notify_one();
+                release.notified().await;
+            }
+            list.map(Ok).unwrap_or_else(|| {
+                Err(crate::api::CoreError::Unsupported)
+            })
+        })
     }
     fn load_session_capabilities(
         &self,

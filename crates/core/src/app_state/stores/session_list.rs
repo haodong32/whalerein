@@ -77,6 +77,20 @@ impl SessionListStore {
         token
     }
 
+    /// Drop every identity-scoped row and fence in-flight loads so a result
+    /// from the previous account cannot populate the next account's list.
+    pub(crate) fn reset_identity(&mut self) {
+        self.load.invalidate();
+        self.host_id.clear();
+        self.status = LoadStatus::Idle;
+        self.error = None;
+        self.rows.clear();
+        self.seen_at.clear();
+        self.showing_cached = false;
+        self.complete = false;
+        self.bump();
+    }
+
     pub(crate) fn apply(
         &mut self,
         token: OpToken,
