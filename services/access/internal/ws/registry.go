@@ -225,13 +225,19 @@ func (r *Registry) publishWithCode(channel string, body []byte, correlation stri
 	r.publishFromWithCode(Publisher{}, channel, body, correlation, reliable, deadline, errorCode)
 }
 
-// publishAcknowledged publishes one reliable message and reports whether every
-// current subscriber acknowledged it before ctx ended. An empty subscriber set
-// is a failed delivery: a reliable publish without a receiver is lost.
+// publishAcknowledged publishes one reliable message and reports whether the
+// target peer acknowledged it before ctx ended. An empty subscriber set is a
+// failed delivery: a reliable publish without a receiver is lost.
+//
+// A Host may briefly hold two sockets during a reconnect, and both
+// auto-subscribe to host/<id>/request. Waiting for every duplicate would turn a
+// healthy ACK into a timeout, so host delivery targets the single
+// newest-generation connection and returns on its first ACK.
 func (r *Registry) publishAcknowledged(ctx context.Context, channel string, body []byte, correlation string, deadline time.Time, errorCode uint32) bool {
 	var subscribers []*Conn
 	for {
 		r.mu.RLock()
+		subscribers = subscribers[:0]
 		for conn := range r.channels[channel] {
 			subscribers = append(subscribers, conn)
 		}
@@ -247,6 +253,7 @@ func (r *Registry) publishAcknowledged(ctx context.Context, channel string, body
 		case <-waitCh:
 		}
 	}
+	subscribers = newestHostSubset(subscribers)
 	type ackWait struct {
 		ack    <-chan struct{}
 		closed <-chan struct{}
@@ -265,16 +272,39 @@ func (r *Registry) publishAcknowledged(ctx context.Context, channel string, body
 	if len(subscribers) > 0 && len(acks) == 0 {
 		return false
 	}
+	// Return on the first valid ACK; the target set is one connection for a
+	// Host lane and the documented fan-out otherwise.
 	for _, wait := range acks {
 		select {
 		case <-wait.ack:
+			return true
 		case <-wait.closed:
 			return false
 		case <-ctx.Done():
 			return false
 		}
 	}
-	return true
+	return false
+}
+
+// newestHostSubset keeps only the highest-generation Host connection when the
+// subscriber set contains Hosts. Other principals keep the documented fan-out.
+func newestHostSubset(subscribers []*Conn) []*Conn {
+	var newest *Conn
+	hasHost := false
+	for _, conn := range subscribers {
+		if conn.principal.Kind != KindHost {
+			continue
+		}
+		hasHost = true
+		if newest == nil || conn.id > newest.id {
+			newest = conn
+		}
+	}
+	if !hasHost || newest == nil {
+		return subscribers
+	}
+	return []*Conn{newest}
 }
 
 // publishFrom is publish with the authenticated publisher of an inbound
@@ -439,16 +469,25 @@ func (r *Registry) ConnectedDeviceIDs() map[string]bool {
 	return out
 }
 
-// HostConnection returns one live connection ref for a Host.
+// HostConnection returns the live connection ref for a Host. When a duplicate
+// exists during a reconnect overlap, the highest connection generation wins so
+// readiness and budget advertisements cannot regress.
 func (r *Registry) HostConnection(hostID string) (Ref, bool) {
 	r.mu.RLock()
 	defer r.mu.RUnlock()
+	var newest *Conn
 	for conn := range r.conns {
-		if conn.principal.Kind == KindHost && conn.principal.HostID == hostID {
-			return conn.ref(), true
+		if conn.principal.Kind != KindHost || conn.principal.HostID != hostID {
+			continue
+		}
+		if newest == nil || conn.id > newest.id {
+			newest = conn
 		}
 	}
-	return Ref{}, false
+	if newest == nil {
+		return Ref{}, false
+	}
+	return newest.ref(), true
 }
 
 // HostScopeConnection returns the admitted Host connection identity so

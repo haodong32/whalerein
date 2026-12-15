@@ -312,10 +312,19 @@ func (s *Server) acquireIP(remote string) bool {
 	return true
 }
 
-// principalKey identifies one admission bucket. A device is bucketed by its
-// session (multiple devices of one session are distinct) and a Host by id.
+// principalKey identifies one admission bucket from the authenticated identity.
+// A Device is bucketed by its device and App session, never by the Host it
+// selected with ?host_id=, so a workspace-wide permit cannot open the cap
+// again for every Host it binds to. A Host is bucketed by its Host id.
 func principalKey(principal Principal) string {
-	return string(principal.Kind) + "\x00" + principal.HostID + "\x00" + principal.DeviceID + "\x00" + principal.SessionID
+	switch principal.Kind {
+	case KindHost:
+		return string(KindHost) + "\x00" + principal.HostID
+	case KindDevice:
+		return string(KindDevice) + "\x00" + principal.DeviceID + "\x00" + principal.SessionID
+	default:
+		return string(principal.Kind)
+	}
 }
 
 func (s *Server) acquirePrincipal(principal Principal) bool {

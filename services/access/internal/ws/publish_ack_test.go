@@ -6,6 +6,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/coder/websocket"
 )
 
 func publishAckServer(t *testing.T) (*Server, string) {
@@ -66,5 +68,78 @@ func TestPublishAcknowledgedFailsWithoutSubscribers(t *testing.T) {
 	defer cancel()
 	if server.PublishAcknowledged(ctx, "host/h/request", []byte("body"), "", time.Time{}, 0) {
 		t.Fatal("a publish with no subscriber reported success")
+	}
+}
+
+// Two Host connections for one Host (a reconnect overlap) both auto-subscribe
+// to host/<id>/request. The reliable publish must target the newest generation
+// and succeed on its first ACK instead of timing out on the duplicate.
+func TestPublishAcknowledgedTargetsTheNewestHostConnection(t *testing.T) {
+	server, url := publishAckServer(t)
+	first := dial(t, url, "host:h:host-credential")
+	second := dial(t, url, "host:h:host-credential")
+	waitConnections(t, server, 2)
+	for index, socket := range []*websocket.Conn{first, second} {
+		writeFrame(t, socket, Frame{Type: TypeSubscribe, MessageID: uint64(index + 1), Channel: "host/h/request"})
+		_ = readFrame(t, socket, TypeAck)
+	}
+
+	done := make(chan bool, 1)
+	go func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+		defer cancel()
+		done <- server.PublishAcknowledged(ctx, "host/h/request", []byte("body"), "corr", time.Time{}, 0)
+	}()
+
+	delivery := readFrame(t, second, TypeDeliver)
+	writeFrame(t, second, Frame{Type: TypeAck, MessageID: delivery.MessageID})
+	if ok := <-done; !ok {
+		t.Fatal("the newest Host connection ACK did not complete the publish")
+	}
+
+	// The superseded connection must not receive a duplicate copy.
+	readCtx, cancel := context.WithTimeout(context.Background(), 150*time.Millisecond)
+	defer cancel()
+	if _, _, err := first.Read(readCtx); err == nil {
+		t.Fatal("the superseded Host connection received a duplicate delivery")
+	}
+}
+
+// HostConnection feeds readiness and budget advertisements. With duplicates it
+// must name the deterministic highest generation, not an arbitrary map entry.
+func TestHostConnectionSelectsTheHighestGeneration(t *testing.T) {
+	server, url := publishAckServer(t)
+	_ = dial(t, url, "host:h:host-credential")
+	_ = dial(t, url, "host:h:host-credential")
+	waitConnections(t, server, 2)
+
+	var highest uint64
+	for conn := range server.registry.conns {
+		if conn.principal.Kind == KindHost && conn.principal.HostID == "h" && conn.id > highest {
+			highest = conn.id
+		}
+	}
+	if highest == 0 {
+		t.Fatal("no Host connection was registered")
+	}
+	ref, ok := server.Registry().HostConnection("h")
+	if !ok || ref.ID != highest {
+		t.Fatalf("HostConnection = %+v, want generation %d", ref, highest)
+	}
+}
+
+// One authenticated Device session owns one concurrency bucket regardless of
+// how many Hosts it binds to. The bound Host is not part of the principal id.
+func TestPrincipalCapIsKeyedByTheAuthenticatedIdentity(t *testing.T) {
+	device := Principal{Kind: KindDevice, DeviceID: "d", SessionID: "s", HostID: "h1"}
+	if principalKey(device) != principalKey(Principal{Kind: KindDevice, DeviceID: "d", SessionID: "s", HostID: "h2"}) {
+		t.Fatal("the bound Host changed the Device principal key")
+	}
+	host := Principal{Kind: KindHost, HostID: "h1"}
+	if principalKey(host) == principalKey(Principal{Kind: KindHost, HostID: "h2"}) {
+		t.Fatal("distinct Hosts shared one principal key")
+	}
+	if principalKey(host) == principalKey(device) {
+		t.Fatal("a Host and a Device shared one principal key")
 	}
 }
