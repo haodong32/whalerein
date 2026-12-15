@@ -73,13 +73,9 @@ impl CommandHeartbeat {
     fn start(
         _access: Arc<AccessClient>,
         lane: Option<RequestLaneClient>,
-        require_lane: bool,
         request_id: String,
     ) -> Self {
         let task = tokio::spawn(async move {
-            if lane.is_none() && require_lane {
-                return;
-            }
             loop {
                 let result = match &lane {
                     Some(lane) => lane.heartbeat(&request_id).await,
@@ -661,7 +657,6 @@ impl CommandService {
         let _heartbeat = CommandHeartbeat::start(
             self.access.clone(),
             self.request_lane_for(&request.host_id),
-            false,
             request_id.clone(),
         );
         let receipt_status =
@@ -802,7 +797,6 @@ impl CommandService {
         let _heartbeat = CommandHeartbeat::start(
             self.access.clone(),
             self.request_lane_for(host_id),
-            false,
             request_id.to_owned(),
         );
         // Attach before resuming the wait so an already-published terminal

@@ -131,7 +131,7 @@ impl Frame {
             r#type: kind,
             flags: u32::from(self.flags),
             message_id: self.message_id,
-            deadline_unix_ms: self.deadline_unix_ms as i64,
+            deadline_unix_ms: i64::try_from(self.deadline_unix_ms).unwrap_or(i64::MAX),
             error_code: self.error_code,
             channel: self.channel.clone(),
             correlation: self.correlation.clone(),
@@ -160,7 +160,9 @@ impl Frame {
             kind: Some(kind),
             flags: wire.flags as u16,
             message_id: wire.message_id,
-            deadline_unix_ms: wire.deadline_unix_ms as u64,
+            // A negative wire deadline is invalid; 0 means "no deadline" and
+            // must never turn into a near-infinite u64 through a cast.
+            deadline_unix_ms: u64::try_from(wire.deadline_unix_ms).unwrap_or(0),
             error_code: wire.error_code,
             channel: wire.channel,
             correlation: wire.correlation,
@@ -646,6 +648,9 @@ pub struct DeviceWsClient {
     connection_id: String,
     session_id: Option<String>,
     permit_refresh: Option<Arc<dyn Fn() -> Option<String> + Send + Sync>>,
+    /// One TLS configuration per client. The CA bundle and platform roots are
+    /// immutable, so rebuilding them on every reconnect only wastes work.
+    tls: tokio::sync::OnceCell<Arc<rustls::ClientConfig>>,
     requests: Arc<RequestWaiters>,
     request_slot: Arc<RequestSlot>,
 }
@@ -677,6 +682,7 @@ impl DeviceWsClient {
             token: std::sync::Mutex::new(token.into()),
             session_id: None,
             permit_refresh: None,
+            tls: tokio::sync::OnceCell::new(),
             diagnostics,
             requests: Arc::new(RequestWaiters::default()),
             request_slot: Arc::new(RequestSlot::default()),
@@ -984,10 +990,6 @@ impl DeviceWsClient {
                     &mut generation,
                 )
                 .await;
-            let stable = matches!(
-                &outcome,
-                Outcome::Disconnected { stable: true, .. }
-            );
             match outcome {
                 Outcome::Stopped => {
                     self.request_slot.clear();
@@ -1082,7 +1084,7 @@ impl DeviceWsClient {
         };
         let socket = match self.connect(request).await {
             Ok(socket) => socket,
-            Err(error) if is_credential_rejection(&error) => return Outcome::Terminal(error),
+            Err(error) if is_terminal_handshake(&error) => return Outcome::Terminal(error),
             Err(error) => {
                 return disconnected_from(&error, false);
             }
@@ -1557,16 +1559,24 @@ impl DeviceWsClient {
         // into a retryable error instead of an indefinitely pending future.
         let handshake = async {
             if self.settings.secure() {
-                let connector = Connector::Rustls(self.settings.client_config()?);
-                connect_async_tls_with_config(request, Some(config), true, Some(connector))
-                    .await
-                    .map(|(socket, _)| socket)
-                    .map_err(|error| handshake_error(&error))
+                let tls = self
+                    .tls
+                    .get_or_try_init(|| async { self.settings.client_config() })
+                    .await?
+                    .clone();
+                let connector = Connector::Rustls(tls);
+                let (socket, response) =
+                    connect_async_tls_with_config(request, Some(config), true, Some(connector))
+                        .await
+                        .map_err(|error| handshake_error(&error))?;
+                verify_subprotocol(&response)?;
+                Ok(socket)
             } else {
-                connect_async_with_config(request, Some(config), true)
+                let (socket, response) = connect_async_with_config(request, Some(config), true)
                     .await
-                    .map(|(socket, _)| socket)
-                    .map_err(|error| handshake_error(&error))
+                    .map_err(|error| handshake_error(&error))?;
+                verify_subprotocol(&response)?;
+                Ok(socket)
             }
         };
         match tokio::time::timeout(CONNECT_TIMEOUT, handshake).await {
@@ -1675,6 +1685,35 @@ fn event_representation_error(error: AccessError, detail: &'static str) -> Acces
 /// An HTTP 401/403 during the handshake rejects the Device credential.
 fn is_credential_rejection(error: &AccessError) -> bool {
     error.code == Some(whalerein_proto::ErrorCode::Unauthorized)
+}
+
+/// A handshake failure this client must not retry forever: the credential was
+/// rejected, or the peer did not negotiate the one protocol version this build
+/// speaks. Transport failures stay retryable.
+fn is_terminal_handshake(error: &AccessError) -> bool {
+    is_credential_rejection(error)
+        || error.code == Some(whalerein_proto::ErrorCode::ProtocolVersionIncompatible)
+}
+
+/// The server must echo the single accepted subprotocol. A missing or different
+/// value means this is not a `whalerein.v1` Access endpoint.
+fn verify_subprotocol<B>(
+    response: &tokio_tungstenite::tungstenite::http::Response<B>,
+) -> Result<(), AccessError> {
+    let echoed = response
+        .headers()
+        .get("sec-websocket-protocol")
+        .and_then(|value| value.to_str().ok());
+    if echoed == Some(WS_SUBPROTOCOL) {
+        Ok(())
+    } else {
+        Err(AccessError {
+            code: Some(whalerein_proto::ErrorCode::ProtocolVersionIncompatible),
+            ..AccessError::protocol(
+                "Access did not negotiate the whalerein.v1 WebSocket subprotocol",
+            )
+        })
+    }
 }
 
 fn handshake_error(error: &tokio_tungstenite::tungstenite::Error) -> AccessError {
@@ -2377,6 +2416,44 @@ mod tests {
 
         let acked = server.await.expect("server");
         assert_eq!(acked, vec![41, 42]);
+    }
+
+    #[test]
+    fn the_upgrade_must_echo_the_whalerein_subprotocol() {
+        let response = |protocol: Option<&'static str>| {
+            let mut builder =
+                tokio_tungstenite::tungstenite::http::Response::builder().status(101);
+            if let Some(protocol) = protocol {
+                builder = builder.header("sec-websocket-protocol", protocol);
+            }
+            builder.body(()).expect("response")
+        };
+        assert!(verify_subprotocol(&response(Some(WS_SUBPROTOCOL))).is_ok());
+        let wrong = verify_subprotocol(&response(Some("chat")))
+            .expect_err("a foreign subprotocol must be refused");
+        assert_eq!(
+            wrong.code,
+            Some(whalerein_proto::ErrorCode::ProtocolVersionIncompatible),
+            "a missing contract must fail closed, not reconnect forever"
+        );
+        assert!(
+            verify_subprotocol(&response(None)).is_err(),
+            "an Access node that does not negotiate whalerein.v1 is incompatible"
+        );
+    }
+
+    #[test]
+    fn a_negative_wire_deadline_decodes_as_no_deadline() {
+        let wire = whalerein_proto::WsFrame {
+            r#type: FrameType::Deliver as i32,
+            deadline_unix_ms: -1,
+            ..whalerein_proto::WsFrame::default()
+        };
+        let frame = Frame::decode(&wire.encode_to_vec()).expect("decode");
+        assert_eq!(
+            frame.deadline_unix_ms, 0,
+            "a negative deadline must not become a near-infinite u64"
+        );
     }
 
     #[test]
