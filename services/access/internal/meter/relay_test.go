@@ -35,12 +35,12 @@ func TestRecordRelayBytesAddsToTheOpenMinuteWindow(t *testing.T) {
 		t.Fatalf("batches = %d", len(reporter.batches))
 	}
 	var totalIn, totalOut uint64
-	for _, sample := range reporter.batches[0].GetSamples() {
-		if sample.GetWorkspaceId() != "workspace" || sample.GetMeter() != RelayMeter {
+	for _, sample := range reporter.batches[0] {
+		if sample.WorkspaceID != "workspace" || sample.Meter != RelayMeter {
 			t.Fatalf("sample = %+v", sample)
 		}
-		totalIn += sample.GetBytesIn()
-		totalOut += sample.GetBytesOut()
+		totalIn += sample.BytesIn
+		totalOut += sample.BytesOut
 	}
 	if totalIn != 16 || totalOut != 22 {
 		t.Fatalf("reported = %d/%d", totalIn, totalOut)

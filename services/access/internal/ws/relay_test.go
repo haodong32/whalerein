@@ -223,8 +223,15 @@ func TestBlocksPushKickAndMonotonicRevision(t *testing.T) {
 	if !srv.Blocked(Principal{Kind: KindDevice, DeviceID: "d1"}) {
 		t.Fatal("stale revision cleared block")
 	}
-	// Clear specific principal.
-	if err := srv.PushBlockSet(context.Background(), true, []string{line("device", "d1", until, 2)}); err != nil {
+	// Clear with stale revision must NOT clear a newer block.
+	if err := srv.PushBlockSet(context.Background(), true, []string{line("device", "d1", 0, 1)}); err != nil {
+		t.Fatalf("stale clear: %v", err)
+	}
+	if !srv.Blocked(Principal{Kind: KindDevice, DeviceID: "d1"}) {
+		t.Fatal("stale revision cleared newer block")
+	}
+	// Clear specific principal with until=0 and newer revision (exact format emitted by blocks.Enforcer).
+	if err := srv.PushBlockSet(context.Background(), true, []string{line("device", "d1", 0, 3)}); err != nil {
 		t.Fatalf("clear specific: %v", err)
 	}
 	if srv.Blocked(Principal{Kind: KindDevice, DeviceID: "d1"}) {

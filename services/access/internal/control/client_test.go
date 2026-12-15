@@ -3,15 +3,18 @@ package control
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"io"
 	"net/http"
 	"net/http/httptest"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	whalereinv1 "github.com/whalerein/whalerein/proto/v1/bindings/go"
 	"github.com/whalerein/whalerein/services/access/internal/blocks"
+	"github.com/whalerein/whalerein/services/access/internal/route"
 	"github.com/whalerein/whalerein/services/access/internal/store"
 	"google.golang.org/protobuf/encoding/protojson"
 )
@@ -153,5 +156,154 @@ func TestHeartbeatAndRouteEndpoints(t *testing.T) {
 	ack, err := client.Inventory(context.Background(), "node-1", "inc-1", []*whalereinv1.HostRoute{{HostId: "h1", Generation: 2}})
 	if err != nil || ack.GetInventorySequence() != 7 || len(ack.GetRoutes()) != 1 {
 		t.Fatalf("Inventory: ack=%+v err=%v", ack, err)
+	}
+}
+
+func TestAttachAndCloseMapRefusedOutcomesAndStatuses(t *testing.T) {
+	var mode atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/api/v1/nodes/routes/attach":
+			switch mode.Load() {
+			case 0:
+				out, _ := protojson.Marshal(&whalereinv1.HostRouteAttachReceipt{
+					Outcome: whalereinv1.RouteOutcome_ROUTE_REFUSED,
+				})
+				w.WriteHeader(http.StatusOK)
+				_, _ = w.Write(out)
+			case 1:
+				http.Error(w, "conflict", http.StatusConflict)
+			case 2:
+				http.Error(w, "forbidden", http.StatusForbidden)
+			case 3:
+				http.Error(w, "unavailable", http.StatusServiceUnavailable)
+			}
+		case "/api/v1/nodes/routes/close":
+			out, _ := protojson.Marshal(&whalereinv1.HostRouteCloseReceipt{
+				Outcome: whalereinv1.RouteOutcome_ROUTE_CONFLICT,
+			})
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write(out)
+		}
+	}))
+	defer srv.Close()
+
+	client, err := New(Config{BaseURL: srv.URL, Token: "tok-1", NodeID: "node-1"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	req := &whalereinv1.HostRouteAttach{HostId: "h1", NodeId: "node-1", Generation: 1}
+	for _, m := range []int32{0, 1, 2} {
+		mode.Store(m)
+		if err := client.Attach(context.Background(), req); !errors.Is(err, route.ErrRouteAttachRefused) {
+			t.Fatalf("mode %d: err = %v, want ErrRouteAttachRefused", m, err)
+		}
+	}
+	mode.Store(3)
+	if err := client.Attach(context.Background(), req); err == nil || errors.Is(err, route.ErrRouteAttachRefused) {
+		t.Fatalf("503 attach should be transient, got %v", err)
+	}
+	if err := client.Close(context.Background(), &whalereinv1.HostRouteClose{HostId: "h1", NodeId: "node-1", Generation: 1}); err == nil {
+		t.Fatal("conflict close receipt must return error")
+	}
+}
+
+func TestRunTriggerAndSetDraining(t *testing.T) {
+	var mu sync.Mutex
+	var seen []HeartbeatRequest
+	gotDrain := make(chan struct{}, 1)
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var hb HeartbeatRequest
+		_ = json.NewDecoder(r.Body).Decode(&hb)
+		mu.Lock()
+		seen = append(seen, hb)
+		mu.Unlock()
+		if hb.Draining {
+			select {
+			case gotDrain <- struct{}{}:
+			default:
+			}
+		}
+		_ = json.NewEncoder(w).Encode(HeartbeatResponse{PlacementEligible: !hb.Draining, ReportIntervalMs: 600000})
+	}))
+	defer srv.Close()
+
+	client, err := New(Config{
+		BaseURL: srv.URL, Token: "tok-1", NodeID: "node-1", Interval: time.Hour,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan struct{})
+	go func() {
+		client.Run(ctx)
+		close(done)
+	}()
+
+	client.SetDraining(true)
+	select {
+	case <-gotDrain:
+	case <-time.After(2 * time.Second):
+		t.Fatal("SetDraining did not trigger heartbeat")
+	}
+	cancel()
+	<-done
+
+	mu.Lock()
+	defer mu.Unlock()
+	if len(seen) == 0 || !seen[len(seen)-1].Draining {
+		t.Fatalf("seen heartbeats = %+v", seen)
+	}
+}
+
+func TestControlValidationNilAndErrorPaths(t *testing.T) {
+	if _, err := New(Config{}); err == nil {
+		t.Fatal("expected error for empty config")
+	}
+	if _, err := New(Config{BaseURL: "ftp://bad", Token: "t", NodeID: "n"}); err == nil {
+		t.Fatal("expected error for non-http URL")
+	}
+	var nilClient *Client
+	nilClient.SetDraining(true)
+	nilClient.Trigger()
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/api/v1/nodes/heartbeat":
+			_ = json.NewEncoder(w).Encode(HeartbeatResponse{PlacementEligible: true})
+		default:
+			http.Error(w, "boom", http.StatusInternalServerError)
+		}
+	}))
+	defer srv.Close()
+
+	enforcedAt := time.Date(2026, 5, 1, 0, 0, 0, 0, time.UTC)
+	onSuccessCalled := false
+	client, err := New(Config{
+		BaseURL: srv.URL, Token: "tok-1", NodeID: "node-1",
+		Store: fakeSnapshotStore{
+			enrollments: []store.ExternalEnrollment{{
+				HostID: "h-offline", WorkspaceID: "ws-1", State: "disabled", RemovalEnforcedAt: &enforcedAt,
+			}},
+		},
+		Presence:  fakePresence{online: map[string]bool{"h-offline": false}},
+		OnSuccess: func(time.Time) { onSuccessCalled = true },
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := client.Register(context.Background()); err != nil || !onSuccessCalled {
+		t.Fatalf("Register err=%v onSuccess=%v", err, onSuccessCalled)
+	}
+	if err := client.Attach(context.Background(), nil); err == nil {
+		t.Fatal("expected error for nil attach")
+	}
+	if err := client.Close(context.Background(), nil); err == nil {
+		t.Fatal("expected error for nil close")
+	}
+	if _, err := client.Inventory(context.Background(), "node-1", "inc-1", nil); err == nil {
+		t.Fatal("expected 500 inventory error")
 	}
 }

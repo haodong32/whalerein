@@ -378,7 +378,7 @@ func TestRunServicesRecordsWorkerFailureAndContinuesUntilCancelled(t *testing.T)
 	case <-time.After(2 * time.Second):
 		t.Fatal("service did not stop")
 	}
-	if !strings.Contains(logs.String(), "broker loop stopped") || !strings.Contains(logs.String(), "forward loop stopped") || !strings.Contains(logs.String(), "transport loop stopped") {
+	if !strings.Contains(logs.String(), "relay loop stopped") || !strings.Contains(logs.String(), "forward loop stopped") || !strings.Contains(logs.String(), "transport loop stopped") {
 		t.Fatal("worker failures were not reported")
 	}
 }

@@ -17,6 +17,7 @@ import (
 
 type serviceLifecycle struct {
 	readiness                   *diagnostics.Readiness
+	onDrain                     func()
 	readyDelay, shutdownTimeout time.Duration
 	metrics                     *http.Server
 	metricsListener             net.Listener
@@ -24,7 +25,7 @@ type serviceLifecycle struct {
 
 // runServices owns server and worker shutdown after resources are initialized.
 func runServices(ctx context.Context, publicServer, internalServer *http.Server, publicListener, internalListener net.Listener,
-	runBroker, runForwarder, runNotices, runTransport func(context.Context) error, cleanup func(context.Context), logger *slog.Logger, lifecycle serviceLifecycle) error {
+	runRelay, runForwarder, runNotices, runTransport func(context.Context) error, cleanup func(context.Context), logger *slog.Logger, lifecycle serviceLifecycle) error {
 	runCtx, cancel := context.WithCancel(context.WithoutCancel(ctx))
 	defer cancel()
 
@@ -44,8 +45,8 @@ func runServices(ctx context.Context, publicServer, internalServer *http.Server,
 	workers.Add(4)
 	go func() {
 		defer workers.Done()
-		if err := runBroker(runCtx); err != nil {
-			logger.Warn("broker loop stopped", "error", err.Error())
+		if err := runRelay(runCtx); err != nil {
+			logger.Warn("relay loop stopped", "error", err.Error())
 		}
 	}()
 	go func() {
@@ -75,6 +76,9 @@ func runServices(ctx context.Context, publicServer, internalServer *http.Server,
 	}
 	if lifecycle.readiness != nil {
 		lifecycle.readiness.BeginDrain()
+	}
+	if lifecycle.onDrain != nil {
+		lifecycle.onDrain()
 	}
 	if runErr == nil {
 		// Health probes can observe 503 before the listener closes.

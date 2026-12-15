@@ -4,13 +4,11 @@ import (
 	"context"
 	"fmt"
 	"log/slog"
-	"strings"
 	"testing"
 	"time"
 
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/prometheus/client_golang/prometheus/testutil"
-	whalereinv1 "github.com/whalerein/whalerein/proto/v1/bindings/go"
 	"github.com/whalerein/whalerein/services/access/internal/diagnostics"
 	"github.com/whalerein/whalerein/services/access/internal/store"
 )
@@ -46,28 +44,22 @@ func (f *fakeResolver) WorkspaceForDevice(_ context.Context, hostID, deviceID st
 type fakeReporter struct {
 	interval   time.Duration
 	enqueueErr error
-	batches    []*whalereinv1.UsageBatch
-	keys       []string
-	payloads   []*whalereinv1.NodeSyncPayload
+	batches    [][]UsageSample
 	attempts   int
 	onEnqueue  func()
 }
 
-func (f *fakeReporter) EnqueueEvent(_ context.Context, kind string, payload *whalereinv1.NodeSyncPayload, key string) (string, error) {
+func (f *fakeReporter) ReportUsage(_ context.Context, samples []UsageSample) error {
 	f.attempts++
 	if f.enqueueErr != nil {
-		return "", f.enqueueErr
+		return f.enqueueErr
 	}
-	if kind != UsageEventKind {
-		return "", fmt.Errorf("unexpected event kind %q", kind)
-	}
-	f.batches = append(f.batches, payload.GetUsageBatch())
-	f.payloads = append(f.payloads, payload)
-	f.keys = append(f.keys, key)
+	copied := append([]UsageSample(nil), samples...)
+	f.batches = append(f.batches, copied)
 	if f.onEnqueue != nil {
 		f.onEnqueue()
 	}
-	return key, nil
+	return nil
 }
 
 func (f *fakeReporter) ReportInterval() time.Duration {
@@ -341,22 +333,8 @@ func TestRunConsumesAndReportsThenStops(t *testing.T) {
 	if err := <-done; err != nil {
 		t.Fatalf("Run returned %v", err)
 	}
-	if len(reporter.batches) == 0 || reporter.batches[0].Samples[0].BytesIn != 10 {
+	if len(reporter.batches) == 0 || reporter.batches[0][0].BytesIn != 10 {
 		t.Fatalf("batches = %+v", reporter.batches)
-	}
-}
-
-func TestNewBatchIDIsRandomHex(t *testing.T) {
-	first, err := newBatchID()
-	if err != nil {
-		t.Fatal(err)
-	}
-	second, err := newBatchID()
-	if err != nil {
-		t.Fatal(err)
-	}
-	if len(first) != 32 || first == second || strings.ContainsAny(first, "ghijklmnopqrstuvwxyz") {
-		t.Fatalf("ids = %q %q", first, second)
 	}
 }
 

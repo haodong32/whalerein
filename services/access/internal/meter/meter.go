@@ -1,9 +1,8 @@
-// Package meter ingests broker usage events, attributes them to workspaces
-// and reports durable per-workspace/minute usage batches over the node sync
-// channel.
+// Package meter ingests WebSocket usage events, attributes them to workspaces
+// and reports durable per-workspace/minute usage batches to Central.
 //
 // The meter never decides quota. It counts only positive deltas of the
-// broker's cumulative per-connection counters, so a stale, duplicated or
+// transport's cumulative per-connection counters, so a stale, duplicated or
 // reset counter line cannot produce a negative or repeated charge.
 //
 // This package is accounting only. Quota enforcement (durable workspace
@@ -14,16 +13,12 @@ package meter
 
 import (
 	"context"
-	"crypto/rand"
-	"encoding/hex"
 	"errors"
-	"fmt"
 	"log/slog"
 	"sort"
 	"sync"
 	"time"
 
-	whalereinv1 "github.com/whalerein/whalerein/proto/v1/bindings/go"
 	"github.com/whalerein/whalerein/services/access/internal/diagnostics"
 	"github.com/whalerein/whalerein/services/access/internal/store"
 )
@@ -35,9 +30,6 @@ const (
 	RelayMeter  = "relay"
 	ObjectMeter = "object"
 )
-
-// UsageEventKind is the node sync event kind carrying a UsageBatch.
-const UsageEventKind = "usage_batch"
 
 const (
 	defaultMaxUnresolvedRefs = 2048
@@ -78,9 +70,20 @@ type ObjectDownloadChargePruner interface {
 // logs it as an alert and clears them.
 var ErrUsageTerminal = errors.New("meter: usage batch terminally rejected")
 
-// Reporter is the node sync surface the meter reports through.
+// UsageSample is one aggregated per-workspace, per-meter minute window sent to
+// Central.
+type UsageSample struct {
+	WorkspaceID       string `json:"workspaceId"`
+	Meter             string `json:"meter"`
+	BytesIn           uint64 `json:"bytesIn"`
+	BytesOut          uint64 `json:"bytesOut"`
+	WindowStartUnixMs int64  `json:"windowStartUnixMs"`
+	WindowEndUnixMs   int64  `json:"windowEndUnixMs"`
+}
+
+// Reporter delivers aggregated usage windows to Central.
 type Reporter interface {
-	EnqueueEvent(ctx context.Context, kind string, payload *whalereinv1.NodeSyncPayload, key string) (string, error)
+	ReportUsage(ctx context.Context, samples []UsageSample) error
 	ReportInterval() time.Duration
 }
 
@@ -136,16 +139,13 @@ type Meter struct {
 	metrics    *diagnostics.Metrics
 	logger     *slog.Logger
 
-	now   func() time.Time
-	newID func() (string, error)
-
+	now    func() time.Time
 	ingest chan []Sample
 
 	mu         sync.Mutex
 	refs       map[string]*refState
 	windows    map[windowKey]*window
 	unresolved int
-	sequence   uint64
 }
 
 type refState struct {
@@ -199,7 +199,6 @@ func New(cfg Config, resolver WorkspaceResolver, reporter Reporter, metrics *dia
 		metrics:    metrics,
 		logger:     logger,
 		now:        func() time.Time { return time.Now().UTC() },
-		newID:      newBatchID,
 		ingest:     make(chan []Sample, defaultIngestBuffer),
 		refs:       map[string]*refState{},
 		windows:    map[windowKey]*window{},
@@ -563,21 +562,11 @@ func (m *Meter) report(ctx context.Context, now time.Time) {
 	}
 }
 
-func (m *Meter) reportBatch(ctx context.Context, now time.Time, samples []snapshotSample) bool {
-	batchID, err := m.newID()
-	if err != nil {
-		m.countBatch("failed")
-		m.logger.Warn("usage batch id generation failed", "error", err.Error())
-		return false
-	}
-	m.mu.Lock()
-	m.sequence++
-	sequence := m.sequence
-	m.mu.Unlock()
-	batch := &whalereinv1.UsageBatch{BatchId: batchID, Sequence: sequence}
+func (m *Meter) reportBatch(ctx context.Context, _ time.Time, samples []snapshotSample) bool {
+	batch := make([]UsageSample, 0, len(samples))
 	for _, sample := range samples {
-		batch.Samples = append(batch.Samples, &whalereinv1.UsageSample{
-			WorkspaceId:       sample.key.workspace,
+		batch = append(batch, UsageSample{
+			WorkspaceID:       sample.key.workspace,
 			Meter:             sample.key.meter,
 			BytesIn:           sample.in,
 			BytesOut:          sample.out,
@@ -585,10 +574,7 @@ func (m *Meter) reportBatch(ctx context.Context, now time.Time, samples []snapsh
 			WindowEndUnixMs:   sample.key.start.Add(time.Minute).UnixMilli(),
 		})
 	}
-	payload := &whalereinv1.NodeSyncPayload{
-		Body: &whalereinv1.NodeSyncPayload_UsageBatch{UsageBatch: batch},
-	}
-	if _, err := m.reporter.EnqueueEvent(ctx, UsageEventKind, payload, batchID); err != nil {
+	if err := m.reporter.ReportUsage(ctx, batch); err != nil {
 		if errors.Is(err, ErrUsageTerminal) {
 			m.countBatch("dropped")
 			m.logger.Error("usage batch booked no samples; windows discarded", "error", err.Error())
@@ -596,7 +582,7 @@ func (m *Meter) reportBatch(ctx context.Context, now time.Time, samples []snapsh
 			return true
 		}
 		m.countBatch("failed")
-		m.logger.Warn("usage batch enqueue failed; windows kept for retry", "error", err.Error())
+		m.logger.Warn("usage batch report failed; windows kept for retry", "error", err.Error())
 		return false
 	}
 	m.countBatch("enqueued")
@@ -639,12 +625,4 @@ func (m *Meter) countBatch(result string) {
 	if m.metrics != nil {
 		m.metrics.MeterBatches.WithLabelValues(result).Inc()
 	}
-}
-
-func newBatchID() (string, error) {
-	var raw [16]byte
-	if _, err := rand.Read(raw[:]); err != nil {
-		return "", fmt.Errorf("meter: generate batch id: %w", err)
-	}
-	return hex.EncodeToString(raw[:]), nil
 }

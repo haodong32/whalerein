@@ -103,6 +103,10 @@ func (r *Registry) remove(conn *Conn) {
 		}
 	}
 	if conn.usageOnce.CompareAndSwap(false, true) {
+		const maxClosedUsageSamples = 8192
+		if len(r.closedUsage) >= maxClosedUsageSamples {
+			r.closedUsage = r.closedUsage[1:]
+		}
 		r.closedUsage = append(r.closedUsage, conn.usage())
 	}
 	observer := r.presenceObserver
@@ -193,13 +197,16 @@ func (r *Registry) publishAcknowledged(ctx context.Context, channel string, body
 	acks := make([]<-chan struct{}, 0, len(subscribers))
 	for _, conn := range subscribers {
 		if conn.isClosed() {
-			return false
+			continue
 		}
 		ack, ok := conn.deliverWithAck(channel, body, correlation, true, deadline, errorCode, true)
 		if !ok || ack == nil {
-			return false
+			continue
 		}
 		acks = append(acks, ack)
+	}
+	if len(subscribers) > 0 && len(acks) == 0 {
+		return false
 	}
 	for _, ack := range acks {
 		select {
@@ -224,8 +231,6 @@ func (r *Registry) publishFromWithCode(publisher Publisher, channel string, body
 		subscribers = append(subscribers, conn)
 	}
 	serverHandlers := make([]func(ServerMessage), 0)
-	var patternMatch func(string, string) bool
-	_ = patternMatch
 	for pattern, handlers := range r.server {
 		if matchPattern(pattern, channel) {
 			for _, handler := range handlers {

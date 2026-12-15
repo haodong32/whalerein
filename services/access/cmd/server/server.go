@@ -206,6 +206,9 @@ func runServerWithStore(ctx context.Context, cfg config.Config, logger *slog.Log
 		if err != nil {
 			return fmt.Errorf("control client: %w", err)
 		}
+		if cfg.Drain {
+			controlClient.SetDraining(true)
+		}
 	}
 	var usageMeter *meter.Meter
 	if controlClient != nil && cfg.External.Meter.Enabled {
@@ -509,7 +512,7 @@ func runServerWithStore(ctx context.Context, cfg config.Config, logger *slog.Log
 			identity.Signature(ready.GetRouteSignature(), ready.GetRoutePqSignature()))
 	}
 	handleReady := func(ctx context.Context, hostID string, ready *whalereinv1.HostReady) error {
-		return processHostReady(ctx, hostID, ready, routeService, db.SetHostDirectory,
+		err := processHostReady(ctx, hostID, ready, routeService, db.SetHostDirectory,
 			authService.ReplayPendingRevocations,
 			func(ctx context.Context, hostID string) error {
 				if externalService == nil {
@@ -517,6 +520,10 @@ func runServerWithStore(ctx context.Context, cfg config.Config, logger *slog.Log
 				}
 				return externalService.HandleHostReady(ctx, hostID)
 			}, logger)
+		if err == nil && controlClient != nil {
+			controlClient.Trigger()
+		}
+		return err
 	}
 	var laneQuota requestlane.QuotaChecker
 	if blockEnforcer != nil {
@@ -528,6 +535,11 @@ func runServerWithStore(ctx context.Context, cfg config.Config, logger *slog.Log
 	})
 	if err != nil {
 		return fmt.Errorf("request lane: %w", err)
+	}
+	if controlClient != nil {
+		wsServer.SetPresenceObserver(func(_ ws.Principal, _ ws.Ref, _ bool) {
+			controlClient.Trigger()
+		})
 	}
 	wsServer.SetAuthenticators(wsAuth{service: authService}, wsAuth{service: authService})
 	wsServer.SetHostDeviceGrants(hostDeviceGrants{store: db})
@@ -593,7 +605,14 @@ func runServerWithStore(ctx context.Context, cfg config.Config, logger *slog.Log
 		return fmt.Errorf("listen internal: %w", err)
 	}
 
-	lifecycle := serviceLifecycle{readiness: readiness, readyDelay: time.Second, shutdownTimeout: 120 * time.Second}
+	lifecycle := serviceLifecycle{
+		readiness:       readiness,
+		readyDelay:      time.Second,
+		shutdownTimeout: 120 * time.Second,
+	}
+	if controlClient != nil {
+		lifecycle.onDrain = func() { controlClient.SetDraining(true) }
+	}
 	lifecycle.metrics, lifecycle.metricsListener, err = openMetricsListener(metricsAddr, metrics.Handler())
 	if err != nil {
 		_ = internalListener.Close()
@@ -762,6 +781,9 @@ func (a wsAuth) AuthorizeHost(ctx context.Context, identity ws.DeviceIdentity, h
 func (a wsAuth) AuthenticateBroker(ctx context.Context, clientID, username, password string) (ws.HostIdentity, error) {
 	identity, err := a.service.AuthenticateBroker(ctx, clientID, username, password)
 	if err != nil {
+		if errors.Is(err, auth.ErrUnavailable) {
+			return ws.HostIdentity{}, ws.ErrUnavailable
+		}
 		return ws.HostIdentity{}, err
 	}
 	return ws.HostIdentity{HostID: identity.HostID}, nil

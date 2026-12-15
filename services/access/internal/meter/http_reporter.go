@@ -10,8 +10,6 @@ import (
 	"net/http"
 	"sync"
 	"time"
-
-	whalereinv1 "github.com/whalerein/whalerein/proto/v1/bindings/go"
 )
 
 // DefaultReportInterval is the usage report cadence when the deployment does
@@ -47,7 +45,6 @@ type HTTPReporter struct {
 	// incarnation scopes the batch ids of this node database. A rebuild draws
 	// a new one, and a Central 409 rollback rotates it explicitly.
 	incarnation string
-	inflight    bool
 }
 
 // HTTPReporterConfig wires one reporter.
@@ -95,67 +92,48 @@ func NewHTTPReporter(cfg HTTPReporterConfig) (*HTTPReporter, error) {
 func (r *HTTPReporter) ReportInterval() time.Duration { return r.interval }
 
 type usageReportPayload struct {
-	NodeID      string                   `json:"nodeId"`
-	Incarnation string                   `json:"incarnation"`
-	Seq         uint64                   `json:"seq"`
-	Samples     []usageReportPayloadItem `json:"samples"`
+	NodeID      string        `json:"nodeId"`
+	Incarnation string        `json:"incarnation"`
+	Seq         uint64        `json:"seq"`
+	Samples     []UsageSample `json:"samples"`
 }
 
-type usageReportPayloadItem struct {
-	WorkspaceID       string `json:"workspaceId"`
-	Meter             string `json:"meter"`
-	BytesIn           uint64 `json:"bytesIn"`
-	BytesOut          uint64 `json:"bytesOut"`
-	WindowStartUnixMs int64  `json:"windowStartUnixMs"`
-	WindowEndUnixMs   int64  `json:"windowEndUnixMs"`
-}
-
-// EnqueueEvent implements Reporter. Kind is always UsageEventKind today; any
-// other kind is rejected instead of being silently dropped.
-func (r *HTTPReporter) EnqueueEvent(ctx context.Context, kind string, payload *whalereinv1.NodeSyncPayload, _ string) (string, error) {
+// ReportUsage implements Reporter.
+func (r *HTTPReporter) ReportUsage(ctx context.Context, samples []UsageSample) error {
 	// The meter reports from one run loop, but a caller may still retry; one
 	// report at a time keeps the sequence handshake unambiguous.
 	r.reportMu.Lock()
 	defer r.reportMu.Unlock()
-	if kind != UsageEventKind {
-		return "", fmt.Errorf("meter: unsupported usage event kind %q", kind)
-	}
-	batch := payload.GetUsageBatch()
-	if batch == nil || len(batch.GetSamples()) == 0 {
-		return "", errors.New("meter: usage batch is empty")
+	if len(samples) == 0 {
+		return errors.New("meter: usage batch is empty")
 	}
 	sequence, err := r.claimSequence(ctx)
 	if err != nil {
-		return "", err
+		return err
 	}
 	incarnation, err := r.claimIncarnation(ctx)
 	if err != nil {
-		return "", err
+		return err
 	}
-	report := usageReportPayload{NodeID: r.nodeID, Incarnation: incarnation, Seq: sequence}
-	for _, sample := range batch.GetSamples() {
-		report.Samples = append(report.Samples, usageReportPayloadItem{
-			WorkspaceID:       sample.GetWorkspaceId(),
-			Meter:             sample.GetMeter(),
-			BytesIn:           sample.GetBytesIn(),
-			BytesOut:          sample.GetBytesOut(),
-			WindowStartUnixMs: sample.GetWindowStartUnixMs(),
-			WindowEndUnixMs:   sample.GetWindowEndUnixMs(),
-		})
+	report := usageReportPayload{
+		NodeID:      r.nodeID,
+		Incarnation: incarnation,
+		Seq:         sequence,
+		Samples:     samples,
 	}
 	body, err := json.Marshal(report)
 	if err != nil {
-		return "", err
+		return err
 	}
 	request, err := http.NewRequestWithContext(ctx, http.MethodPost, r.baseURL+"/api/v1/nodes/usage", bytes.NewReader(body))
 	if err != nil {
-		return "", err
+		return err
 	}
 	request.Header.Set("Content-Type", "application/json")
 	request.Header.Set("Authorization", "Bearer "+r.token)
 	response, err := r.client.Do(request)
 	if err != nil {
-		return "", err
+		return err
 	}
 	defer func() { _ = response.Body.Close() }()
 	if response.StatusCode == http.StatusConflict {
@@ -164,18 +142,18 @@ func (r *HTTPReporter) EnqueueEvent(ctx context.Context, kind string, payload *w
 		// the durable sequence) so the next tick books the retained windows
 		// under a fresh batch identity instead of colliding forever.
 		if _, err := r.sequence.RotateUsageReportIncarnation(ctx); err != nil {
-			return "", err
+			return err
 		}
 		r.mu.Lock()
 		r.load = false
 		r.next = 0
 		r.incarnation = ""
 		r.mu.Unlock()
-		return "", fmt.Errorf("meter: usage report sequence rolled back; incarnation rotated")
+		return fmt.Errorf("meter: usage report sequence rolled back; incarnation rotated")
 	}
 	if response.StatusCode < 200 || response.StatusCode > 299 {
 		_, _ = io.Copy(io.Discard, io.LimitReader(response.Body, 4<<10))
-		return "", fmt.Errorf("meter: usage report rejected with status %d", response.StatusCode)
+		return fmt.Errorf("meter: usage report rejected with status %d", response.StatusCode)
 	}
 	var accepted usageReportResponse
 	allDropped := false
@@ -189,7 +167,7 @@ func (r *HTTPReporter) EnqueueEvent(ctx context.Context, kind string, payload *w
 	// Only a booked report advances the durable sequence. A lost response
 	// repeats the same sequence, which Central deduplicates.
 	if err := r.sequence.AdvanceUsageReportSequence(ctx, sequence); err != nil {
-		return "", err
+		return err
 	}
 	r.mu.Lock()
 	if sequence > r.next {
@@ -197,9 +175,9 @@ func (r *HTTPReporter) EnqueueEvent(ctx context.Context, kind string, payload *w
 	}
 	r.mu.Unlock()
 	if allDropped {
-		return "", fmt.Errorf("%w: booked 0 of %d samples", ErrUsageTerminal, accepted.Dropped)
+		return fmt.Errorf("%w: booked 0 of %d samples", ErrUsageTerminal, accepted.Dropped)
 	}
-	return fmt.Sprintf("usage-%s-%d", incarnation, sequence), nil
+	return nil
 }
 
 type usageReportResponse struct {

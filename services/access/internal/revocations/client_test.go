@@ -254,3 +254,125 @@ func TestNewRequiresTheChannelConfiguration(t *testing.T) {
 		t.Fatal("a client without a fence was accepted")
 	}
 }
+
+type fakeCommandApplier struct {
+	removed []string
+	revoked []string
+}
+
+func (f *fakeCommandApplier) RemoveHostFromLog(_ context.Context, hostID, _ string, _ json.RawMessage) error {
+	f.removed = append(f.removed, hostID)
+	return nil
+}
+
+func (f *fakeCommandApplier) RevokeDeviceFromLog(_ context.Context, _, _, deviceID string) error {
+	f.revoked = append(f.revoked, deviceID)
+	return nil
+}
+
+func TestSyncAppliesHostRemovedAndDeviceRevokedAndSkipsOverlapRetrigger(t *testing.T) {
+	entries := []map[string]any{
+		{
+			"seq": 10, "kind": "host_removed", "targetId": "host-1",
+			"payload": map[string]any{"operationId": "op-1", "target": map[string]any{"hostId": "host-1"}},
+		},
+		{
+			"seq": 11, "kind": "device_revoked", "targetId": "dev-1",
+			"payload": map[string]any{"workspaceId": "ws-1", "hostId": "host-1", "deviceId": "dev-1"},
+		},
+	}
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		_ = json.NewEncoder(w).Encode(map[string]any{"entries": entries, "next": 11})
+	}))
+	defer server.Close()
+
+	fence := &fakeFence{}
+	applier := &fakeApplier{}
+	cmds := &fakeCommandApplier{}
+	triggered := 0
+
+	client, err := New(context.Background(), Config{
+		BaseURL: server.URL, Token: "node-token", NodeID: "node-a",
+	}, fence, applier, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	client.SetCommandApplier(cmds, func() { triggered++ })
+
+	// First sync observes seq 10 and 11 (> durable cursor 0): onApplied fires once.
+	if err := client.Sync(context.Background()); err != nil {
+		t.Fatalf("first sync: %v", err)
+	}
+	if fence.seq != 11 || len(cmds.removed) != 1 || len(cmds.revoked) != 1 || triggered != 1 {
+		t.Fatalf("after first sync: seq=%d removed=%v revoked=%v triggered=%d", fence.seq, cmds.removed, cmds.revoked, triggered)
+	}
+
+	// Second sync re-reads overlap (since-100 = 0), sees only seq <= 11: onApplied must NOT fire again.
+	if err := client.Sync(context.Background()); err != nil {
+		t.Fatalf("second sync: %v", err)
+	}
+	if triggered != 1 {
+		t.Fatalf("overlap re-triggered onApplied: triggered=%d, want 1", triggered)
+	}
+}
+
+func TestRunAndCommandErrors(t *testing.T) {
+	synced := make(chan struct{}, 1)
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"entries": []map[string]any{
+				{"seq": 1, "kind": "host_removed", "targetId": "h1", "payload": "not-json-object"},
+				{"seq": 2, "kind": "device_revoked", "targetId": "d1", "payload": "not-json-object"},
+				{"seq": 3, "kind": "unknown_kind", "targetId": "u1"},
+			},
+			"next": 3,
+		})
+		select {
+		case synced <- struct{}{}:
+		default:
+		}
+	}))
+	defer server.Close()
+
+	var nilClient *Client
+	nilClient.SetCommandApplier(nil, nil)
+
+	fence := &fakeFence{}
+	client, err := New(context.Background(), Config{
+		BaseURL: server.URL, Token: "node-token", NodeID: "node-a", Interval: time.Hour,
+	}, fence, &fakeApplier{}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	client.SetCommandApplier(&fakeCommandApplier{}, nil)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan struct{})
+	go func() {
+		client.Run(ctx)
+		close(done)
+	}()
+	select {
+	case <-synced:
+	case <-time.After(2 * time.Second):
+		t.Fatal("Run did not execute initial sync")
+	}
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		fence.mu.Lock()
+		seq := fence.seq
+		fence.mu.Unlock()
+		if seq == 3 {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	cancel()
+	<-done
+	fence.mu.Lock()
+	seq := fence.seq
+	fence.mu.Unlock()
+	if seq != 3 {
+		t.Fatalf("cursor after Run = %d, want 3", seq)
+	}
+}

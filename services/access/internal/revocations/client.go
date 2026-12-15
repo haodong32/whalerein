@@ -170,8 +170,9 @@ func (c *Client) Run(ctx context.Context) {
 	}
 }
 
-// Sync applies one bounded page. The fence commits before any connection is
-// closed, and the cursor advances only after every close succeeds.
+// Sync drains bounded pages from Central. The fence commits before any
+// connection is closed, and the cursor advances only after every close
+// succeeds.
 func (c *Client) Sync(ctx context.Context) error {
 	since, _, err := c.fence.RevocationCursor(ctx)
 	if err != nil {
@@ -185,75 +186,91 @@ func (c *Client) Sync(ctx context.Context) error {
 	if readFrom < 0 {
 		readFrom = 0
 	}
-	rawEntries, next, err := c.fetch(ctx, readFrom)
-	if err != nil {
-		return err
-	}
-	var sessionEntries []store.RevocationEntry
-	appliedAny := false
-	for _, entry := range rawEntries {
-		switch entry.Kind {
-		case sessionRevokedKind:
-			sessionEntries = append(sessionEntries, store.RevocationEntry{
-				Seq: entry.Seq, Kind: entry.Kind, TargetID: entry.TargetID, MinRevision: entry.MinRevision,
-			})
-		case hostRemovedKind:
-			if c.commandApplier == nil {
-				continue
-			}
-			var payload struct {
-				OperationID string          `json:"operationId"`
-				Target      json.RawMessage `json:"target"`
-			}
-			if err := json.Unmarshal(entry.Payload, &payload); err != nil {
-				c.logger.Warn("revocations: invalid host_removed payload", "target", entry.TargetID, "error", err.Error())
-				continue
-			}
-			if err := c.commandApplier.RemoveHostFromLog(ctx, entry.TargetID, payload.OperationID, payload.Target); err != nil {
-				return fmt.Errorf("revocations: remove host: %w", err)
-			}
-			appliedAny = true
-		case deviceRevokedKind:
-			if c.commandApplier == nil {
-				continue
-			}
-			var payload struct {
-				WorkspaceID string `json:"workspaceId"`
-				HostID      string `json:"hostId"`
-				DeviceID    string `json:"deviceId"`
-			}
-			if err := json.Unmarshal(entry.Payload, &payload); err != nil {
-				c.logger.Warn("revocations: invalid device_revoked payload", "target", entry.TargetID, "error", err.Error())
-				continue
-			}
-			if err := c.commandApplier.RevokeDeviceFromLog(ctx, payload.WorkspaceID, payload.HostID, payload.DeviceID); err != nil {
-				return fmt.Errorf("revocations: revoke device: %w", err)
-			}
-			appliedAny = true
-		default:
-			c.logger.Warn("revocations: unknown kind skipped", "kind", entry.Kind, "target", entry.TargetID)
+	const maxPagesPerSync = 16
+	appliedNew := false
+	for page := 0; page < maxPagesPerSync; page++ {
+		rawEntries, next, err := c.fetch(ctx, readFrom)
+		if err != nil {
+			return err
 		}
-	}
-	if len(sessionEntries) > 0 {
-		if err := c.fence.FenceRevocations(ctx, sessionEntries); err != nil {
-			return fmt.Errorf("revocations: commit fence: %w", err)
-		}
-		for _, entry := range sessionEntries {
-			if c.applier == nil {
-				continue
-			}
-			if err := c.applier.EndRevokedSession(ctx, entry.TargetID, entry.MinRevision); err != nil {
-				return fmt.Errorf("revocations: close session: %w", err)
+		var sessionEntries []store.RevocationEntry
+		for _, entry := range rawEntries {
+			switch entry.Kind {
+			case sessionRevokedKind:
+				sessionEntries = append(sessionEntries, store.RevocationEntry{
+					Seq: entry.Seq, Kind: entry.Kind, TargetID: entry.TargetID, MinRevision: entry.MinRevision,
+				})
+				if entry.Seq > since {
+					appliedNew = true
+				}
+			case hostRemovedKind:
+				if c.commandApplier == nil {
+					continue
+				}
+				var payload struct {
+					OperationID string          `json:"operationId"`
+					Target      json.RawMessage `json:"target"`
+				}
+				if err := json.Unmarshal(entry.Payload, &payload); err != nil {
+					c.logger.Warn("revocations: invalid host_removed payload", "target", entry.TargetID, "error", err.Error())
+					continue
+				}
+				if err := c.commandApplier.RemoveHostFromLog(ctx, entry.TargetID, payload.OperationID, payload.Target); err != nil {
+					return fmt.Errorf("revocations: remove host: %w", err)
+				}
+				if entry.Seq > since {
+					appliedNew = true
+				}
+			case deviceRevokedKind:
+				if c.commandApplier == nil {
+					continue
+				}
+				var payload struct {
+					WorkspaceID string `json:"workspaceId"`
+					HostID      string `json:"hostId"`
+					DeviceID    string `json:"deviceId"`
+				}
+				if err := json.Unmarshal(entry.Payload, &payload); err != nil {
+					c.logger.Warn("revocations: invalid device_revoked payload", "target", entry.TargetID, "error", err.Error())
+					continue
+				}
+				if err := c.commandApplier.RevokeDeviceFromLog(ctx, payload.WorkspaceID, payload.HostID, payload.DeviceID); err != nil {
+					return fmt.Errorf("revocations: revoke device: %w", err)
+				}
+				if entry.Seq > since {
+					appliedNew = true
+				}
+			default:
+				c.logger.Warn("revocations: unknown kind skipped", "kind", entry.Kind, "target", entry.TargetID)
 			}
 		}
-		appliedAny = true
+		if len(sessionEntries) > 0 {
+			if err := c.fence.FenceRevocations(ctx, sessionEntries); err != nil {
+				return fmt.Errorf("revocations: commit fence: %w", err)
+			}
+			for _, entry := range sessionEntries {
+				if c.applier == nil {
+					continue
+				}
+				if err := c.applier.EndRevokedSession(ctx, entry.TargetID, entry.MinRevision); err != nil {
+					return fmt.Errorf("revocations: close session: %w", err)
+				}
+			}
+		}
+		if next > since {
+			since = next
+		}
+		now := c.cfg.Now()
+		if err := c.fence.AdvanceRevocationCursor(ctx, since, now); err != nil {
+			return fmt.Errorf("revocations: advance cursor: %w", err)
+		}
+		c.syncedAt.Store(now.UnixMilli())
+		if len(rawEntries) < pageSize || next <= readFrom {
+			break
+		}
+		readFrom = next
 	}
-	now := c.cfg.Now()
-	if err := c.fence.AdvanceRevocationCursor(ctx, next, now); err != nil {
-		return fmt.Errorf("revocations: advance cursor: %w", err)
-	}
-	c.syncedAt.Store(now.UnixMilli())
-	if appliedAny && c.onApplied != nil {
+	if appliedNew && c.onApplied != nil {
 		c.onApplied()
 	}
 	return nil

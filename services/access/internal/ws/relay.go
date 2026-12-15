@@ -200,6 +200,7 @@ func (s *Server) ShutdownRelay() {
 		s.relay.detach()
 		s.relay.detach = nil
 	}
+	s.SetConnectionObserver(nil)
 	s.relay.readyWorkMu.Lock()
 	s.relay.readyWorkClosed = true
 	s.relay.readyWorkMu.Unlock()

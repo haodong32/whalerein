@@ -55,13 +55,13 @@ func (b *blockSet) apply(clear bool, principals []string, now time.Time) ([]bloc
 	}
 	blockedNow := make([]blockEntry, 0, len(principals))
 	for _, line := range principals {
-		entry, err := parseBlockLine(line)
+		entry, err := parseBlockLine(line, clear)
 		if err != nil {
 			return nil, err
 		}
 		key := entry.kind + ":" + entry.id
 		if clear {
-			if previous, ok := b.entries[key]; ok && entry.revision <= previous.revision {
+			if previous, ok := b.entries[key]; ok && entry.revision >= previous.revision {
 				delete(b.entries, key)
 			}
 			continue
@@ -81,7 +81,7 @@ func (b *blockSet) apply(clear bool, principals []string, now time.Time) ([]bloc
 	return blockedNow, nil
 }
 
-func parseBlockLine(line string) (blockEntry, error) {
+func parseBlockLine(line string, clear bool) (blockEntry, error) {
 	fields := strings.Fields(line)
 	if len(fields) != 5 || fields[0] != "principal" {
 		return blockEntry{}, fmt.Errorf("ws: invalid block principal line")
@@ -91,7 +91,7 @@ func parseBlockLine(line string) (blockEntry, error) {
 		return blockEntry{}, fmt.Errorf("ws: invalid block principal")
 	}
 	until, err := strconv.ParseInt(fields[3], 10, 64)
-	if err != nil || until <= 0 {
+	if err != nil || (!clear && until <= 0) || (clear && until < 0) {
 		return blockEntry{}, fmt.Errorf("ws: invalid block deadline")
 	}
 	revision, err := strconv.ParseUint(fields[4], 10, 64)

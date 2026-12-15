@@ -8,7 +8,6 @@ package config
 import (
 	"bytes"
 	"crypto/ed25519"
-	"crypto/x509"
 	"encoding/base64"
 	"errors"
 	"fmt"
@@ -1086,20 +1085,6 @@ func ensureStorageRoot(root string) error {
 	name := file.Name()
 	_ = file.Close()
 	_ = os.Remove(name)
-	return nil
-}
-
-// validateCAFile reads the configured CA bundle at startup so a missing or
-// non-PEM file fails check-config instead of the first TLS handshake.
-func validateCAFile(path string) error {
-	raw, err := os.ReadFile(path)
-	if err != nil {
-		return errors.New("cannot be read")
-	}
-	pool := x509.NewCertPool()
-	if !pool.AppendCertsFromPEM(raw) {
-		return errors.New("contains no PEM certificate")
-	}
 	return nil
 }
 

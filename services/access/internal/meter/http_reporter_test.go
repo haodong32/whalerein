@@ -8,8 +8,6 @@ import (
 	"net/http/httptest"
 	"sync"
 	"testing"
-
-	whalereinv1 "github.com/whalerein/whalerein/proto/v1/bindings/go"
 )
 
 type fakeSequenceStore struct {
@@ -52,12 +50,10 @@ func (f *fakeSequenceStore) RotateUsageReportIncarnation(context.Context) (strin
 	return f.incarnation, nil
 }
 
-func usageBatchPayload() *whalereinv1.NodeSyncPayload {
-	return &whalereinv1.NodeSyncPayload{Body: &whalereinv1.NodeSyncPayload_UsageBatch{
-		UsageBatch: &whalereinv1.UsageBatch{BatchId: "batch-1", Samples: []*whalereinv1.UsageSample{{
-			WorkspaceId: "ws-1", Meter: RelayMeter, BytesIn: 10, BytesOut: 20,
-			WindowStartUnixMs: 1000, WindowEndUnixMs: 61000,
-		}}},
+func usageBatchSamples() []UsageSample {
+	return []UsageSample{{
+		WorkspaceID: "ws-1", Meter: RelayMeter, BytesIn: 10, BytesOut: 20,
+		WindowStartUnixMs: 1000, WindowEndUnixMs: 61000,
 	}}
 }
 
@@ -80,7 +76,7 @@ func TestHTTPReporterPostsTheNodeSequenceAndAdvancesAfterAcceptance(t *testing.T
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := reporter.EnqueueEvent(context.Background(), UsageEventKind, usageBatchPayload(), "batch-1"); err != nil {
+	if err := reporter.ReportUsage(context.Background(), usageBatchSamples()); err != nil {
 		t.Fatal(err)
 	}
 	if body.NodeID != "node-a" || body.Seq != 5 || body.Incarnation != "inc00001" {
@@ -112,13 +108,13 @@ func TestHTTPReporterRetriesTheSameSequenceAfterAFailure(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := reporter.EnqueueEvent(context.Background(), UsageEventKind, usageBatchPayload(), "batch-1"); err == nil {
+	if err := reporter.ReportUsage(context.Background(), usageBatchSamples()); err == nil {
 		t.Fatal("a 503 must surface as an error")
 	}
 	if sequence.last != 0 {
 		t.Fatalf("sequence advanced after failure: %d", sequence.last)
 	}
-	if _, err := reporter.EnqueueEvent(context.Background(), UsageEventKind, usageBatchPayload(), "batch-1"); err != nil {
+	if err := reporter.ReportUsage(context.Background(), usageBatchSamples()); err != nil {
 		t.Fatal(err)
 	}
 	if sequence.last != 1 {
@@ -126,7 +122,7 @@ func TestHTTPReporterRetriesTheSameSequenceAfterAFailure(t *testing.T) {
 	}
 }
 
-func TestHTTPReporterRejectsAnEmptyBatchOrForeignKind(t *testing.T) {
+func TestHTTPReporterRejectsAnEmptyBatch(t *testing.T) {
 	sequence := &fakeSequenceStore{}
 	reporter, err := NewHTTPReporter(HTTPReporterConfig{
 		BaseURL: "http://127.0.0.1:1", NodeID: "node-a", Token: "token", Sequence: sequence,
@@ -134,11 +130,7 @@ func TestHTTPReporterRejectsAnEmptyBatchOrForeignKind(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := reporter.EnqueueEvent(context.Background(), "other", usageBatchPayload(), "batch-1"); err == nil {
-		t.Fatal("foreign kind accepted")
-	}
-	if _, err := reporter.EnqueueEvent(context.Background(), UsageEventKind,
-		&whalereinv1.NodeSyncPayload{}, "batch-1"); err == nil {
+	if err := reporter.ReportUsage(context.Background(), nil); err == nil {
 		t.Fatal("empty batch accepted")
 	}
 	if reporter.ReportInterval() != DefaultReportInterval {
@@ -165,13 +157,13 @@ func TestHTTPReporterRotatesTheIncarnationOnSequenceRollback(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := reporter.EnqueueEvent(context.Background(), UsageEventKind, usageBatchPayload(), "batch-1"); err == nil {
+	if err := reporter.ReportUsage(context.Background(), usageBatchSamples()); err == nil {
 		t.Fatal("rollback must surface an error")
 	}
 	if sequence.rotations != 1 || sequence.last != 0 {
 		t.Fatalf("rotations = %d last = %d", sequence.rotations, sequence.last)
 	}
-	if _, err := reporter.EnqueueEvent(context.Background(), UsageEventKind, usageBatchPayload(), "batch-1"); err != nil {
+	if err := reporter.ReportUsage(context.Background(), usageBatchSamples()); err != nil {
 		t.Fatalf("retry after rotation: %v", err)
 	}
 }
@@ -189,7 +181,7 @@ func TestHTTPReporterReportsAnAllDroppedBatchAsTerminal(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	_, err = reporter.EnqueueEvent(context.Background(), UsageEventKind, usageBatchPayload(), "batch-1")
+	err = reporter.ReportUsage(context.Background(), usageBatchSamples())
 	if !errors.Is(err, ErrUsageTerminal) {
 		t.Fatalf("err = %v", err)
 	}

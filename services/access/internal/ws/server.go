@@ -157,8 +157,6 @@ func newServer(config Config, devices DeviceAuthenticator, hosts HostAuthenticat
 		ReadBufferSize:  4096,
 		WriteBufferSize: 4096,
 		Subprotocols:    []string{Subprotocol},
-		// Authentication is a bearer header, never a cookie, so a browser
-		// origin cannot add ambient credentials on its own.
 		// Authentication is a bearer header, so a browser origin never grants
 		// authority and a permissive origin check is safe. Do not reuse this
 		// transport with cookie authentication without an origin allow-list.
@@ -255,7 +253,13 @@ func (s *Server) authenticateHost(ctx context.Context, token string) (Principal,
 	}
 	hostID, credential := parts[1], parts[2]
 	identity, err := s.hosts.AuthenticateBroker(ctx, "whalerein-host-"+hostID, "host:"+hostID, credential)
-	if err != nil || identity.HostID != hostID {
+	if err != nil {
+		if errors.Is(err, ErrUnavailable) {
+			return Principal{}, ErrUnavailable
+		}
+		return Principal{}, ErrUnauthorized
+	}
+	if identity.HostID != hostID {
 		return Principal{}, ErrUnauthorized
 	}
 	return Principal{Kind: KindHost, HostID: hostID}, nil

@@ -17,11 +17,13 @@ import (
 	"net/http"
 	"net/url"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"time"
 
 	whalereinv1 "github.com/whalerein/whalerein/proto/v1/bindings/go"
 	"github.com/whalerein/whalerein/services/access/internal/blocks"
+	"github.com/whalerein/whalerein/services/access/internal/route"
 	"github.com/whalerein/whalerein/services/access/internal/store"
 	"google.golang.org/protobuf/encoding/protojson"
 	"google.golang.org/protobuf/proto"
@@ -29,6 +31,7 @@ import (
 
 const (
 	DefaultHeartbeatInterval = 15 * time.Second
+	maxHeartbeatInterval     = 5 * time.Minute
 	DefaultTimeout           = 10 * time.Second
 	maxResponseBytes         = 4 << 20
 )
@@ -137,12 +140,13 @@ type Config struct {
 // Client talks to Central's stateless node control endpoints and implements
 // route.ControlClient.
 type Client struct {
-	cfg      Config
-	http     *http.Client
-	logger   *slog.Logger
-	seq      atomic.Uint64
-	draining atomic.Bool
-	trigger  chan struct{}
+	cfg         Config
+	http        *http.Client
+	logger      *slog.Logger
+	heartbeatMu sync.Mutex
+	seq         atomic.Uint64
+	draining    atomic.Bool
+	trigger     chan struct{}
 }
 
 // New validates Config and constructs a control Client.
@@ -230,7 +234,11 @@ func (c *Client) Run(ctx context.Context) {
 				c.logger.Warn("control heartbeat failed", "error", err.Error())
 			}
 		} else if resp.ReportIntervalMs >= 1000 {
-			interval = time.Duration(resp.ReportIntervalMs) * time.Millisecond
+			next := time.Duration(resp.ReportIntervalMs) * time.Millisecond
+			if next > maxHeartbeatInterval {
+				next = maxHeartbeatInterval
+			}
+			interval = next
 		}
 		timer.Reset(interval)
 	}
@@ -239,6 +247,8 @@ func (c *Client) Run(ctx context.Context) {
 // Heartbeat posts one registration + health + state snapshot to Central and
 // applies any active workspace blocks returned in the response.
 func (c *Client) Heartbeat(ctx context.Context) (HeartbeatResponse, error) {
+	c.heartbeatMu.Lock()
+	defer c.heartbeatMu.Unlock()
 	req := HeartbeatRequest{
 		NodeID:      c.cfg.NodeID,
 		Incarnation: c.cfg.Incarnation,
@@ -344,7 +354,26 @@ func (c *Client) Attach(ctx context.Context, req *whalereinv1.HostRouteAttach) e
 	if req == nil {
 		return errors.New("control: route attach request is required")
 	}
-	return c.postProtoJSON(ctx, "/api/v1/nodes/routes/attach", req, nil)
+	receipt := &whalereinv1.HostRouteAttachReceipt{}
+	if err := c.postProtoJSON(ctx, "/api/v1/nodes/routes/attach", req, receipt); err != nil {
+		var statusErr *httpStatusError
+		if errors.As(err, &statusErr) && (statusErr.code == http.StatusConflict ||
+			statusErr.code == http.StatusBadRequest ||
+			statusErr.code == http.StatusForbidden ||
+			statusErr.code == http.StatusNotFound ||
+			statusErr.code == http.StatusUnprocessableEntity) {
+			return fmt.Errorf("%w: %v", route.ErrRouteAttachRefused, err)
+		}
+		return err
+	}
+	switch receipt.GetOutcome() {
+	case whalereinv1.RouteOutcome_ROUTE_OUTCOME_UNSPECIFIED,
+		whalereinv1.RouteOutcome_ROUTE_COMMITTED,
+		whalereinv1.RouteOutcome_ROUTE_IDEMPOTENT:
+		return nil
+	default:
+		return fmt.Errorf("%w: %s", route.ErrRouteAttachRefused, receipt.GetOutcome().String())
+	}
 }
 
 // Close implements route.ControlClient.
@@ -352,7 +381,19 @@ func (c *Client) Close(ctx context.Context, req *whalereinv1.HostRouteClose) err
 	if req == nil {
 		return errors.New("control: route close request is required")
 	}
-	return c.postProtoJSON(ctx, "/api/v1/nodes/routes/close", req, nil)
+	receipt := &whalereinv1.HostRouteCloseReceipt{}
+	if err := c.postProtoJSON(ctx, "/api/v1/nodes/routes/close", req, receipt); err != nil {
+		return err
+	}
+	switch receipt.GetOutcome() {
+	case whalereinv1.RouteOutcome_ROUTE_OUTCOME_UNSPECIFIED,
+		whalereinv1.RouteOutcome_ROUTE_COMMITTED,
+		whalereinv1.RouteOutcome_ROUTE_IDEMPOTENT,
+		whalereinv1.RouteOutcome_ROUTE_STALE:
+		return nil
+	default:
+		return fmt.Errorf("control: route close refused: %s", receipt.GetOutcome().String())
+	}
 }
 
 // Inventory implements route.ControlClient.
@@ -421,7 +462,17 @@ func (c *Client) postRaw(ctx context.Context, path string, encoded []byte) ([]by
 		return nil, fmt.Errorf("control: read %s: %w", path, err)
 	}
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return nil, fmt.Errorf("control: %s returned %d: %s", path, resp.StatusCode, strings.TrimSpace(string(raw)))
+		return nil, &httpStatusError{path: path, code: resp.StatusCode, body: strings.TrimSpace(string(raw))}
 	}
 	return raw, nil
+}
+
+type httpStatusError struct {
+	path string
+	code int
+	body string
+}
+
+func (e *httpStatusError) Error() string {
+	return fmt.Sprintf("control: %s returned %d: %s", e.path, e.code, e.body)
 }
