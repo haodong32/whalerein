@@ -607,6 +607,11 @@ impl Core {
         &self,
         host_id: &str,
     ) -> CoreResult<Arc<crate::connection::HostConnection>> {
+        if self.connections.running(host_id).is_none()
+            && self.instance.as_ref().is_some_and(|i| i.cloud.is_some())
+        {
+            let _ = self.refresh_cloud_host_route(host_id).await;
+        }
         let regional = self.cloud_transport().await?;
         self.host_connection_with(host_id, regional).await
     }

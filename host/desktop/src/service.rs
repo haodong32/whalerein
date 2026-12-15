@@ -127,9 +127,20 @@ pub fn save_credential(
     environment: CloudEnvironment,
     credential: &RelayCredential,
 ) -> Result<(), String> {
+    save_credential_for_env_name(data_dir, environment.as_str(), credential)
+}
+
+pub fn save_credential_for_env_name(
+    data_dir: &Path,
+    env_name: &str,
+    credential: &RelayCredential,
+) -> Result<(), String> {
     let bytes = serde_json::to_vec(credential)
         .map_err(|_| "Cloud broker credential could not be encoded.".to_string())?;
-    write_private_atomic(&credential_path(data_dir, environment), &bytes)
+    write_private_atomic(
+        &data_dir.join(format!("broker-credential-{env_name}.json")),
+        &bytes,
+    )
 }
 
 pub fn read_credential(

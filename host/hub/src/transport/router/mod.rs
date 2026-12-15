@@ -842,6 +842,10 @@ pub struct HostRouter {
     revocation_gate: RevocationGate,
     /// WebSocket link lifecycle. Only a live WS handshake can move this to ready.
     relay_link: AtomicU8,
+    /// Sliding 10-minute window of abnormal WebSocket disconnects / failed connects.
+    disconnect_times: Mutex<std::collections::VecDeque<std::time::Instant>>,
+    /// Woken when abnormal disconnects cross the urgent migration threshold (>= 3).
+    disconnect_notify: Arc<tokio::sync::Notify>,
     #[cfg(test)]
     spool_fail_next: AtomicBool,
 }

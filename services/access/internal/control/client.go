@@ -38,14 +38,17 @@ const (
 
 // Health describes one node health + NIC sample attached to each heartbeat.
 type Health struct {
-	Ready        bool   `json:"ready"`
-	HostCount    uint32 `json:"hostCount"`
-	Sequence     uint64 `json:"sequence"`
-	BootID       string `json:"bootId,omitempty"`
-	NICInterface string `json:"nicInterface,omitempty"`
-	NICScope     string `json:"nicScope,omitempty"`
-	NICTxBytes   uint64 `json:"nicTxBytes,omitempty"`
-	NICRxBytes   uint64 `json:"nicRxBytes,omitempty"`
+	Ready         bool    `json:"ready"`
+	HostCount     uint32  `json:"hostCount"`
+	WSConnections uint32  `json:"wsConnections,omitempty"`
+	CPUPercent    float64 `json:"cpuPercent,omitempty"`
+	MemPercent    float64 `json:"memPercent,omitempty"`
+	Sequence      uint64  `json:"sequence"`
+	BootID        string  `json:"bootId,omitempty"`
+	NICInterface  string  `json:"nicInterface,omitempty"`
+	NICScope      string  `json:"nicScope,omitempty"`
+	NICTxBytes    uint64  `json:"nicTxBytes,omitempty"`
+	NICRxBytes    uint64  `json:"nicRxBytes,omitempty"`
 }
 
 // EnrollmentSnapshot is one Host enrollment reported in a node heartbeat.

@@ -90,6 +90,8 @@ impl HostRouter {
             revocations_pending: AtomicBool::new(false),
             revocation_gate: RevocationGate::default(),
             relay_link: AtomicU8::new(LINK_CONNECTING),
+            disconnect_times: Mutex::new(std::collections::VecDeque::new()),
+            disconnect_notify: Arc::new(tokio::sync::Notify::new()),
             #[cfg(test)]
             spool_fail_next: AtomicBool::new(false),
         };
@@ -207,10 +209,31 @@ impl HostRouter {
         }
     }
 
-    /// The WebSocket connection was lost after becoming ready. A failure before
-    /// the first ready stays `connecting`; there is nothing degraded yet, and
-    /// readiness must not flip either way from a failed attempt.
+    /// The WebSocket connection was lost or failed to reconnect. Always records
+    /// into the 10-minute disconnect sliding window (waking urgent route checks
+    /// once >= 3 disconnects accumulate), while only transitioning link state
+    /// from `ready` -> `degraded`.
     pub(crate) fn note_cloud_lost(&self) {
+        const WINDOW: std::time::Duration = std::time::Duration::from_secs(600);
+        const URGENT_THRESHOLD: usize = 3;
+        let now = std::time::Instant::now();
+        let count = {
+            let mut guard = self
+                .disconnect_times
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            while guard
+                .front()
+                .is_some_and(|ts| now.saturating_duration_since(*ts) > WINDOW)
+            {
+                guard.pop_front();
+            }
+            guard.push_back(now);
+            guard.len()
+        };
+        if count >= URGENT_THRESHOLD {
+            self.disconnect_notify.notify_waiters();
+        }
         let previous = self.relay_link.load(Ordering::SeqCst);
         if previous != LINK_READY {
             return;
@@ -219,6 +242,28 @@ impl HostRouter {
         if let Some(metrics) = self.hub_metrics() {
             metrics.set_cloud_state(CloudState::Degraded);
         }
+    }
+
+    /// Number of abnormal WebSocket disconnects recorded in the last 10 minutes.
+    pub fn recent_disconnect_count(&self) -> usize {
+        const WINDOW: std::time::Duration = std::time::Duration::from_secs(600);
+        let now = std::time::Instant::now();
+        let mut guard = self
+            .disconnect_times
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        while guard
+            .front()
+            .is_some_and(|ts| now.saturating_duration_since(*ts) > WINDOW)
+        {
+            guard.pop_front();
+        }
+        guard.len()
+    }
+
+    /// Notifier woken when recent abnormal disconnects reach the urgent threshold.
+    pub fn disconnect_notifier(&self) -> Arc<tokio::sync::Notify> {
+        Arc::clone(&self.disconnect_notify)
     }
 
     /// The transport loop ended. Readiness reports `stopped` instead of a

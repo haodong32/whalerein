@@ -102,6 +102,15 @@ impl Core {
             return Ok(None);
         };
         let identity = self.device_identity()?;
+        let desired_origin = self
+            .current_config()
+            .map(|c| c.access_url)
+            .filter(|url| !url.is_empty());
+        let origin_matches = |permit: &crate::account::native::RegionalPermission| {
+            desired_origin.as_deref().is_none_or(|want| {
+                permit.access_origin.as_str().trim_end_matches('/') == want.trim_end_matches('/')
+            })
+        };
         let now = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map(|d| d.as_secs())
@@ -115,14 +124,16 @@ impl Core {
         if let Some(region) = local.regional {
             if region.id == local.id {
                 if let Some(permit) = region.permission.as_ref() {
-                    if permit.is_fresh(now, local.expires) {
-                        self.runtime.bind_cloud_session(&region.id);
-                        return Ok(Some(region));
-                    }
-                    if permit.is_usable(now, local.expires) {
-                        self.spawn_background_regional_renewal(identity);
-                        self.runtime.bind_cloud_session(&region.id);
-                        return Ok(Some(region));
+                    if origin_matches(permit) {
+                        if permit.is_fresh(now, local.expires) {
+                            self.runtime.bind_cloud_session(&region.id);
+                            return Ok(Some(region));
+                        }
+                        if permit.is_usable(now, local.expires) {
+                            self.spawn_background_regional_renewal(identity);
+                            self.runtime.bind_cloud_session(&region.id);
+                            return Ok(Some(region));
+                        }
                     }
                 }
             }
@@ -142,7 +153,7 @@ impl Core {
                     && region
                         .permission
                         .as_ref()
-                        .is_some_and(|permit| permit.is_fresh(now, local.expires))
+                        .is_some_and(|permit| permit.is_fresh(now, local.expires) && origin_matches(permit))
                 {
                     self.runtime.bind_cloud_session(&region.id);
                     return Ok(Some(region));
@@ -152,7 +163,7 @@ impl Core {
         let region = self
             .account_client(false)
             .await?
-            .regional_session(&identity)
+            .regional_session_for_origin(&identity, desired_origin.as_deref())
             .await?;
         if self.cloud_session_id()?.as_deref() != Some(&region.id) {
             return Err(CoreError::AuthenticationRequired);
@@ -187,8 +198,14 @@ impl Core {
             }
             let _reset = Reset(core.regional_renewal_in_flight.clone());
             let _guard = core.regional_renewal_lock.lock().await;
+            let desired_origin = core
+                .current_config()
+                .map(|c| c.access_url)
+                .filter(|url| !url.is_empty());
             if let Ok(client) = core.account_client(false).await {
-                let _ = client.regional_session(&identity).await;
+                let _ = client
+                    .regional_session_for_origin(&identity, desired_origin.as_deref())
+                    .await;
             }
         });
     }

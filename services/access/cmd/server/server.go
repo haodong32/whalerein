@@ -160,11 +160,14 @@ func runServerWithStore(ctx context.Context, cfg config.Config, logger *slog.Log
 
 	nicReader := hostnic.New(cfg.External.Meter.NICInterface)
 	healthProvider := func(ctx context.Context) control.Health {
-		ready, hosts, _ := snapshot(ctx)
+		ready, hosts, telemetry := snapshot(ctx)
 		counters := nicReader.Read()
 		return control.Health{
 			Ready: ready, HostCount: hosts,
-			BootID: counters.BootID, NICInterface: cfg.External.Meter.NICInterface,
+			WSConnections: telemetry.WSConnections,
+			CPUPercent:    telemetry.CPUPercent,
+			MemPercent:    telemetry.MemPercent,
+			BootID:        counters.BootID, NICInterface: cfg.External.Meter.NICInterface,
 			NICScope:   cfg.External.Meter.NICScope,
 			NICTxBytes: counters.TxBytes, NICRxBytes: counters.RxBytes,
 		}

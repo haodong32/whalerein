@@ -601,6 +601,7 @@ async fn run_idle_route_monitor(
     const CHECK_INTERVAL: std::time::Duration = std::time::Duration::from_secs(600);
 
     let mut cached_candidates: Vec<whalerein_hub::cloud::CandidateNode> = Vec::new();
+    let disconnect_notify = router.disconnect_notifier();
     let mut first = true;
     loop {
         let wait = if first {
@@ -615,6 +616,7 @@ async fn run_idle_route_monitor(
                     return;
                 }
             }
+            _ = disconnect_notify.notified() => {}
             _ = tokio::time::sleep(wait) => {}
         }
         if *shutdown.borrow() {
@@ -630,6 +632,11 @@ async fn run_idle_route_monitor(
             return;
         }
         let allow_loopback = credential.issuer.starts_with("http://");
+        let ca_pem = if allow_loopback {
+            std::env::var_os("WHALEREIN_HUB_WS_CA").and_then(|p| std::fs::read(p).ok())
+        } else {
+            None
+        };
         let Ok(client) = whalerein_hub::cloud::CloudEnrollment::new(
             whalerein_hub::cloud::CloudEnrollmentConfig {
                 api_origin: credential.issuer.clone(),
@@ -638,7 +645,7 @@ async fn run_idle_route_monitor(
                 service: credential.service.clone(),
                 environment: credential.environment.clone(),
                 allow_loopback,
-                ca_pem: None,
+                ca_pem,
             },
             (*runtime.identity()).clone(),
         ) else {
@@ -659,12 +666,13 @@ async fn run_idle_route_monitor(
         if probes.is_empty() || *shutdown.borrow() || router.connected_client_count() > 0 {
             continue;
         }
+        let recent_disconnects = router.recent_disconnect_count();
         match client
             .check_route(
                 &credential.access_origin,
                 &credential.workspace_id,
                 0,
-                0,
+                recent_disconnects,
                 &probes,
             )
             .await
@@ -681,6 +689,15 @@ async fn run_idle_route_monitor(
                 // client that just connected is never interrupted.
                 if *shutdown.borrow() || router.connected_client_count() > 0 {
                     continue;
+                }
+                // Persist the migrated credential so a Desktop restart does not
+                // reconnect to the old (possibly drained or evicted) node.
+                if let Some(data_dir) = runtime.hub.config().state_dir.parent() {
+                    let _ = crate::service::save_credential_for_env_name(
+                        data_dir,
+                        &next.environment,
+                        &next,
+                    );
                 }
                 let _ = runtime
                     .reconfigure(&installation_id, Some(&next), None)

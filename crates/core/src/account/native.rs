@@ -549,6 +549,14 @@ impl AccountClient {
         &self,
         identity: &DeviceIdentity,
     ) -> CoreResult<RegionalSession> {
+        self.regional_session_for_origin(identity, None).await
+    }
+
+    pub(crate) async fn regional_session_for_origin(
+        &self,
+        identity: &DeviceIdentity,
+        target_origin: Option<&str>,
+    ) -> CoreResult<RegionalSession> {
         let (session, regional) = {
             let _lock = self.lock("account.lock").await?;
             let mut state = load_state(&self.secrets)?;
@@ -573,10 +581,16 @@ impl AccountClient {
                 ));
             }
             let now = unix_now();
+            let origin_matches = |permit: &RegionalPermission| {
+                target_origin.is_none_or(|want| {
+                    permit.access_origin.as_str().trim_end_matches('/')
+                        == want.trim_end_matches('/')
+                })
+            };
             if regional
                 .permission
                 .as_ref()
-                .is_some_and(|permit| permit.is_fresh(now, active.expires))
+                .is_some_and(|permit| permit.is_fresh(now, active.expires) && origin_matches(permit))
             {
                 return Ok(regional.clone());
             }
@@ -590,7 +604,7 @@ impl AccountClient {
 
         self.retry_remote_signout().await?;
         let renewed = self
-            .renew_region(identity, &regional.token, &session.credential)
+            .renew_region(identity, &regional.token, &session.credential, target_origin)
             .await;
         let _lock = self.lock("account.lock").await?;
         let mut state = load_state(&self.secrets)?;
@@ -657,6 +671,7 @@ impl AccountClient {
         identity: &DeviceIdentity,
         regional_token: &str,
         credential: &str,
+        target_origin: Option<&str>,
     ) -> CoreResult<RegionalPermission> {
         #[derive(Serialize)]
         #[serde(rename_all = "camelCase")]
@@ -703,11 +718,15 @@ impl AccountClient {
         );
         let proof =
             URL_SAFE_NO_PAD.encode(identity.key.signing().sign(signed.as_bytes()).as_bytes());
+        let mut body = serde_json::json!({ "challengeId": challenge.challenge_id, "proof": proof });
+        if let Some(origin) = target_origin.filter(|s| !s.is_empty()) {
+            body["accessOrigin"] = serde_json::json!(origin);
+        }
         let response = self
             .http
             .post(self.endpoint("session/permission")?)
             .bearer_auth(credential)
-            .json(&serde_json::json!({ "challengeId": challenge.challenge_id, "proof": proof }))
+            .json(&body)
             .send()
             .await
             .map_err(request_error)?;
