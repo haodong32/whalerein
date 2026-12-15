@@ -628,12 +628,12 @@ impl Core {
         if let Some(existing) = self.connections.running(host_id) {
             return Ok(existing);
         }
-        let input = self.connection_input(host_id, regional).await?;
+        let input = self.connection_input(host_id, regional)?;
         Ok(self.connections.connect(input))
     }
 
     /// Everything a connection needs, gathered from the current authority.
-    async fn connection_input(
+    fn connection_input(
         &self,
         host_id: &str,
         regional: Option<crate::account::native::RegionalSession>,
@@ -666,7 +666,15 @@ impl Core {
             Arc::new(move || {
                 let core = core.clone();
                 let host = host.clone();
-                Box::pin(async move { core.refresh_cloud_host_route(&host).await.unwrap_or(false) })
+                Box::pin(async move {
+                    let changed = core.refresh_cloud_host_route(&host).await.unwrap_or(false);
+                    if changed {
+                        tokio::spawn(async move {
+                            let _ = core.host_connection(&host).await;
+                        });
+                    }
+                    changed
+                })
                     as std::pin::Pin<Box<dyn std::future::Future<Output = bool> + Send>>
             })
                 as Arc<
