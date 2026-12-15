@@ -59,7 +59,7 @@ CREATE TABLE IF NOT EXISTS external_enrollments (
     enrollment_revision text NOT NULL,
     host_signing_public_key BLOB NOT NULL,
     host_pq_public_key BLOB NOT NULL,
-    broker_credential_hash BLOB NOT NULL,
+    relay_credential_hash BLOB NOT NULL,
     operation_id text NOT NULL,
     state text DEFAULT 'enrollment_pending',
     created_at INTEGER DEFAULT (unixepoch()*1000) NOT NULL,

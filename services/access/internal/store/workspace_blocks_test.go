@@ -143,7 +143,7 @@ func TestWorkspaceDeviceAndSessionSelection(t *testing.T) {
 	now := time.Now().UTC().Truncate(time.Millisecond)
 	if _, err := db.db.Exec(ctx, `INSERT INTO external_enrollments
 		(host_id, workspace_id, enrollment_revision, host_signing_public_key, host_pq_public_key,
-		 broker_credential_hash, operation_id, state)
+		 relay_credential_hash, operation_id, state)
 		VALUES ('h1','ws-1','1',x'01',x'02',x'03','op-1','enrollment_ready')`); err != nil {
 		t.Fatal(err)
 	}

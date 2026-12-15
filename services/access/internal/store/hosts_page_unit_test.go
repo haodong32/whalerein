@@ -32,7 +32,7 @@ func TestListDeviceSessionHostsPageAppliesWorkspaceScopeBeforePaging(t *testing.
 			t.Fatal(err)
 		}
 		if _, err := data.db.Exec(ctx, `INSERT INTO external_enrollments
-			(host_id, workspace_id, enrollment_revision, host_signing_public_key, host_pq_public_key, broker_credential_hash, operation_id, state)
+			(host_id, workspace_id, enrollment_revision, host_signing_public_key, host_pq_public_key, relay_credential_hash, operation_id, state)
 			VALUES (?1, ?2, 'revision', X'', X'', X'', ?1, 'enrollment_ready')`, host.id, host.workspace); err != nil {
 			t.Fatal(err)
 		}

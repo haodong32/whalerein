@@ -179,7 +179,7 @@ func (s *Store) EnrollHost(
 	err = scanEnrollment(tx.QueryRow(ctx, `
 		INSERT INTO external_enrollments
 			(host_id, workspace_id, enrollment_revision, generation, host_signing_public_key,
-			 host_pq_public_key, broker_credential_hash, operation_id, state,
+			 host_pq_public_key, relay_credential_hash, operation_id, state,
 			 current_credential_operation_id, credential_generation)
 		VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, 'enrollment_pending', ?8, 1)
 		ON CONFLICT (host_id) DO NOTHING
@@ -224,7 +224,7 @@ func (s *Store) EnrollHost(
 			    generation = ?3,
 			    host_signing_public_key = ?4,
 			    host_pq_public_key = ?5,
-			    broker_credential_hash = ?6,
+			    relay_credential_hash = ?6,
 			    operation_id = ?7,
 			    state = 'enrollment_pending',
 			    disabled_at = NULL,
@@ -453,7 +453,7 @@ func loadEnrollment(ctx context.Context, q querier, hostID string) (ExternalEnro
 func (s *Store) HostRelayCredential(ctx context.Context, hostID string) (EnrollmentCredential, error) {
 	var credential EnrollmentCredential
 	err := s.db.QueryRow(ctx, `
-		SELECT host_id, broker_credential_hash, state, disabled_at
+		SELECT host_id, relay_credential_hash, state, disabled_at
 		FROM external_enrollments WHERE host_id = ?1`, hostID).Scan(
 		&credential.HostID, &credential.RelayCredentialHash,
 		&credential.State, &credential.DisabledAt)
@@ -569,7 +569,7 @@ func (s *Store) ReplaceHostCredential(ctx context.Context, operation ExternalOpe
 	var enrollment ExternalEnrollment
 	err = scanEnrollment(tx.QueryRow(ctx, `
 		UPDATE external_enrollments
-		SET broker_credential_hash = ?2, current_credential_operation_id = ?3,
+		SET relay_credential_hash = ?2, current_credential_operation_id = ?3,
 		    credential_generation = credential_generation + 1
 		WHERE host_id = ?1 AND workspace_id = ?4 AND enrollment_revision = ?5
 		  AND disabled_at IS NULL AND state <> 'enrollment_disabled'

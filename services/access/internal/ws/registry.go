@@ -299,15 +299,38 @@ func (r *Registry) setInboundHandler(handler func(ServerMessage)) {
 }
 
 // publishPresence emits the online transition of one principal. The body is a
-// single byte so the presence channel stays content-free.
+// single byte so the presence channel stays content-free. When a Device was
+// bound to a Host via ?host_id=<id> at handshake time, its transition is also
+// delivered directly to that Host's live connections without requiring the Host
+// to send per-device SUBSCRIBE frames.
 func (r *Registry) publishPresence(principal Principal, online bool) {
 	channels := presenceChannels(principal)
 	body := []byte{0}
 	if online {
 		body = []byte{1}
 	}
+	deadline := time.Now().Add(30 * time.Second)
 	for _, channel := range channels {
-		r.publish(channel, body, "", true, time.Now().Add(30*time.Second))
+		r.publish(channel, body, "", true, deadline)
+	}
+	if principal.Kind == KindDevice && principal.HostID != "" && principal.DeviceID != "" {
+		channel := DevicePresenceChannel(principal.DeviceID)
+		r.mu.RLock()
+		subscribed := r.channels[channel]
+		var targets []*Conn
+		for conn := range r.conns {
+			if conn.principal.Kind != KindHost || conn.principal.HostID != principal.HostID {
+				continue
+			}
+			if _, already := subscribed[conn]; already {
+				continue
+			}
+			targets = append(targets, conn)
+		}
+		r.mu.RUnlock()
+		for _, conn := range targets {
+			conn.deliver(channel, body, "", true, deadline, 0)
+		}
 	}
 }
 

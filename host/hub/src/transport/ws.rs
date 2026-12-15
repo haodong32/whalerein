@@ -393,13 +393,6 @@ pub fn device_query_channel(host_id: &str, device_id: &str) -> String {
     format!("host/{host_id}/device/{device_id}/query")
 }
 
-/// Presence lane one Device publishes its online/offline transition on. The
-/// Host follows these for its staged peers so a disconnect releases that
-/// Device's channels without waiting for a lease.
-pub fn device_presence_channel(device_id: &str) -> String {
-    format!("presence/device/{device_id}")
-}
-
 impl Channels {
     pub fn new(host_id: &str) -> Self {
         Self {
@@ -522,24 +515,8 @@ pub async fn run(
         ack_check.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         presence.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         // Access auto-subscribes the Host's fixed channels (request, self-status,
-        // presence) on WS handshake, so the Host is ready immediately without an
-        // extra SUBSCRIBE/ACK round trip. Only dynamic per-device presence lanes
-        // use explicit SUBSCRIBE frames.
-        let mut attempted_subs: std::collections::HashSet<String> =
-            std::collections::HashSet::new();
-        for channel in router.device_presence_channels() {
-            if !attempted_subs.insert(channel.clone()) {
-                continue;
-            }
-            let _ = send_frame(
-                &writer_tx,
-                Frame {
-                    kind: TYPE_SUBSCRIBE,
-                    ..Frame::new(TYPE_SUBSCRIBE, channel)
-                },
-            )
-            .await;
-        }
+        // presence) on WS handshake and directly routes bound device presence
+        // transitions to this Host, so the Host never sends SUBSCRIBE frames.
         reported_connection_failure = false;
         router.note_transport_connected();
         router.note_cloud_ready();
@@ -639,19 +616,6 @@ pub async fn run(
                     }
                 }
                 _ = presence.tick(), if ready => {
-                    for channel in router.device_presence_channels() {
-                        if !attempted_subs.insert(channel.clone()) {
-                            continue;
-                        }
-                        let _ = send_frame(
-                            &writer_tx,
-                            Frame {
-                                kind: TYPE_SUBSCRIBE,
-                                ..Frame::new(TYPE_SUBSCRIBE, channel)
-                            },
-                        )
-                        .await;
-                    }
                     router.prune_expired();
                     let now = tokio::time::Instant::now();
                     let counts = router.presence_counts();
