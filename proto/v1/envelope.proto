@@ -46,7 +46,7 @@ enum RelayEpoch {
 // application protocol version 1 or the relay epoch.
 enum TransportProfile {
   TRANSPORT_PROFILE_UNSPECIFIED = 0;
-  // 64 KiB packet and 16 MiB logical envelope.
+  // 512 KiB packet and 16 MiB logical envelope.
   TRANSPORT_PROFILE_DEFAULT = 1;
   // Smaller deployment profile; see transport_profiles.json.
   TRANSPORT_PROFILE_COMPACT = 2;
@@ -479,12 +479,21 @@ enum WsFrameType {
 // Single canonical WebSocket transport envelope shared by Access, Core, Hub,
 // and integration drivers.
 message WsFrame {
+  // Frame type. See proto/v1/WIRE.md, "WsFrame envelope".
   WsFrameType type = 1;
+  // Bit 0x1 is FLAG_RELIABLE; every other bit is rejected.
   uint32 flags = 2;
+  // Per-connection delivery identity; an ACK echoes the acknowledged id.
   uint64 message_id = 3;
+  // Absolute application deadline in Unix milliseconds; 0 means no deadline.
   int64 deadline_unix_ms = 4;
+  // ACK status (0, 1, 2) or a server-only receipt/state/heartbeat-ack status
+  // (0, 403, 404, 409, 503). The vocabularies are documented separately.
   uint32 error_code = 5;
+  // Exact canonical channel; never a wildcard or a pattern.
   string channel = 6;
+  // UTF-8 request id, or the request id for command-lane read/heartbeat.
   bytes correlation = 7;
+  // One complete serialized message; empty on the server-only status lanes.
   bytes body = 8;
 }

@@ -392,7 +392,7 @@ rather than migrated in place (see the Cloud release notes).
   6976 passed / 0 failed / 11 skipped with no incomplete scope; the Cloud
   worktree passes `go vet ./...`, `go test -count=1 ./...`, `check:static`,
   `check:docs`, `check:compose` and the ops/repo unit suites at
-  `upstream/pin = c2887ed2`.
+  `upstream/pin`.
 - Operators must rebuild both databases (squashed Cloud migration, squashed
   node schema/checksum change) and sign in again afterwards.
 - Node usage reporting is scoped by a durable `incarnation` persisted beside the

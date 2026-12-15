@@ -100,7 +100,7 @@ type TransportProfile int32
 
 const (
 	TransportProfile_TRANSPORT_PROFILE_UNSPECIFIED TransportProfile = 0
-	// 64 KiB packet and 16 MiB logical envelope.
+	// 512 KiB packet and 16 MiB logical envelope.
 	TransportProfile_TRANSPORT_PROFILE_DEFAULT TransportProfile = 1
 	// Smaller deployment profile; see transport_profiles.json.
 	TransportProfile_TRANSPORT_PROFILE_COMPACT TransportProfile = 2
@@ -2583,17 +2583,26 @@ func (x *EventEnvelope) GetPayloadReference() *PayloadReference {
 // Single canonical WebSocket transport envelope shared by Access, Core, Hub,
 // and integration drivers.
 type WsFrame struct {
-	state          protoimpl.MessageState `protogen:"open.v1"`
-	Type           WsFrameType            `protobuf:"varint,1,opt,name=type,proto3,enum=whalerein.v1.WsFrameType" json:"type,omitempty"`
-	Flags          uint32                 `protobuf:"varint,2,opt,name=flags,proto3" json:"flags,omitempty"`
-	MessageId      uint64                 `protobuf:"varint,3,opt,name=message_id,json=messageId,proto3" json:"message_id,omitempty"`
-	DeadlineUnixMs int64                  `protobuf:"varint,4,opt,name=deadline_unix_ms,json=deadlineUnixMs,proto3" json:"deadline_unix_ms,omitempty"`
-	ErrorCode      uint32                 `protobuf:"varint,5,opt,name=error_code,json=errorCode,proto3" json:"error_code,omitempty"`
-	Channel        string                 `protobuf:"bytes,6,opt,name=channel,proto3" json:"channel,omitempty"`
-	Correlation    []byte                 `protobuf:"bytes,7,opt,name=correlation,proto3" json:"correlation,omitempty"`
-	Body           []byte                 `protobuf:"bytes,8,opt,name=body,proto3" json:"body,omitempty"`
-	unknownFields  protoimpl.UnknownFields
-	sizeCache      protoimpl.SizeCache
+	state protoimpl.MessageState `protogen:"open.v1"`
+	// Frame type. See proto/v1/WIRE.md, "WsFrame envelope".
+	Type WsFrameType `protobuf:"varint,1,opt,name=type,proto3,enum=whalerein.v1.WsFrameType" json:"type,omitempty"`
+	// Bit 0x1 is FLAG_RELIABLE; every other bit is rejected.
+	Flags uint32 `protobuf:"varint,2,opt,name=flags,proto3" json:"flags,omitempty"`
+	// Per-connection delivery identity; an ACK echoes the acknowledged id.
+	MessageId uint64 `protobuf:"varint,3,opt,name=message_id,json=messageId,proto3" json:"message_id,omitempty"`
+	// Absolute application deadline in Unix milliseconds; 0 means no deadline.
+	DeadlineUnixMs int64 `protobuf:"varint,4,opt,name=deadline_unix_ms,json=deadlineUnixMs,proto3" json:"deadline_unix_ms,omitempty"`
+	// ACK status (0, 1, 2) or a server-only receipt/state/heartbeat-ack status
+	// (0, 403, 404, 409, 503). The vocabularies are documented separately.
+	ErrorCode uint32 `protobuf:"varint,5,opt,name=error_code,json=errorCode,proto3" json:"error_code,omitempty"`
+	// Exact canonical channel; never a wildcard or a pattern.
+	Channel string `protobuf:"bytes,6,opt,name=channel,proto3" json:"channel,omitempty"`
+	// UTF-8 request id, or the request id for command-lane read/heartbeat.
+	Correlation []byte `protobuf:"bytes,7,opt,name=correlation,proto3" json:"correlation,omitempty"`
+	// One complete serialized message; empty on the server-only status lanes.
+	Body          []byte `protobuf:"bytes,8,opt,name=body,proto3" json:"body,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
 }
 
 func (x *WsFrame) Reset() {

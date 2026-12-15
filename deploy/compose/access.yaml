@@ -36,11 +36,11 @@ transport:
   # Render the profile from the deployment environment. Both Access and the
   # Host/client profile must select the same packaged name.
   profile: "${WHALEREIN_TRANSPORT_PROFILE:-default}"
-  # The packaged default is a 64 KiB complete encoded frame and a 16 MiB
+  # The packaged default is a 512 KiB complete encoded frame and a 16 MiB
   # logical envelope. Every profile packet budget stays <= the transport
   # ceiling in proto/v1/transport_profiles.json (1 MiB). Override only with
   # the same values on Access, the Host and clients.
-  # packet_bytes: 65536
+  # packet_bytes: 524288
   # packet_overhead_bytes: 4096
   # envelope_bytes: 16777216
   # bulk_concurrency: 4
@@ -69,7 +69,7 @@ cleanup:
 
 # Temporary ciphertext directory for oversized relay payloads and attachment
 # parts. The values below are development defaults that match the packaged
-# default profile (64 KiB packet / 16 MiB envelope) and the Compose payload
+# default profile (512 KiB packet / 16 MiB envelope) and the Compose payload
 # volume. An operator must size max_node_bytes plus free_space_reserve_bytes
 # inside the provisioned volume and keep this directory on one dedicated
 # filesystem. Production TLS/ingress and multi-node owner paths are operator
