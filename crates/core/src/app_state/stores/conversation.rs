@@ -982,7 +982,9 @@ impl ConversationStore {
         ) && delivery != Some(AppDeliveryChoice::Queue);
         if accepted_turn {
             self.running = !should_interrupt;
-        } else if status == AppCommandStatus::Rejected && delivery != Some(AppDeliveryChoice::Queue)
+        } else if status == AppCommandStatus::Rejected
+            && delivery != Some(AppDeliveryChoice::Queue)
+            && !self.newer_turn_settled()
         {
             self.running = self.in_flight_sends.values().any(|send| {
                 send.delivery != AppDeliveryChoice::Queue && !send.interrupt_after_send
@@ -1088,6 +1090,7 @@ impl ConversationStore {
 
     pub(crate) fn fail_send(&mut self, client_id: &str, error: &AppError) {
         let terminal = !matches!(error.code, ErrorCode::UnknownResult | ErrorCode::Timeout);
+        let newer_turn_settled = self.newer_turn_settled();
         let in_flight = if terminal {
             self.in_flight_sends.remove(client_id)
         } else {
@@ -1109,7 +1112,7 @@ impl ConversationStore {
             }
         }
         if let Some(send) = in_flight {
-            if terminal && send.delivery != AppDeliveryChoice::Queue {
+            if terminal && send.delivery != AppDeliveryChoice::Queue && !newer_turn_settled {
                 self.running = self.in_flight_sends.values().any(|other| {
                     other.delivery != AppDeliveryChoice::Queue && !other.interrupt_after_send
                 });
@@ -1145,6 +1148,14 @@ impl ConversationStore {
 
     pub(crate) fn command_status(&self) -> AppCommandStatus {
         self.command.status
+    }
+
+    fn newer_turn_settled(&self) -> bool {
+        self.command.status == AppCommandStatus::Settled
+            && matches!(
+                self.command.delivery,
+                Some(AppDeliveryChoice::Send | AppDeliveryChoice::Steer)
+            )
     }
 
     // -- approvals and questions -------------------------------------------
@@ -2039,6 +2050,90 @@ mod tests {
         assert_eq!(snapshot.command.status, AppCommandStatus::Settled);
         assert_eq!(snapshot.command.command_id.as_deref(), Some("cmd-new"));
         assert_eq!(snapshot.command.message_id.as_deref(), Some("m-new"));
+    }
+
+    fn settled_newer_turn() -> (ConversationStore, String) {
+        let mut store = opened();
+        let older = store.begin_send("first", 3, AppDeliveryChoice::Steer);
+        let newer = store.begin_send("second", 4, AppDeliveryChoice::Steer);
+        store.apply_send_receipt(
+            &newer,
+            &CommandHandle {
+                request_id: "req-new".into(),
+                command_id: "cmd-new".into(),
+                status: OnlineStatus::Succeeded,
+                message_id: Some("m-new".into()),
+                delivery_id: None,
+                model_selection: None,
+                lifecycle_receipt: None,
+                question_receipt: None,
+            },
+        );
+        assert!(store.snapshot().running);
+        (store, older)
+    }
+
+    #[test]
+    fn a_late_failure_does_not_end_a_newer_settled_turn() {
+        let (mut store, older) = settled_newer_turn();
+        store.fail_send(&older, &AppError::from_code("conflict"));
+        let snapshot = store.snapshot();
+        assert_eq!(snapshot.command.status, AppCommandStatus::Settled);
+        assert!(
+            snapshot.running,
+            "a failure for an older send must not clear the newer settled turn"
+        );
+    }
+
+    #[test]
+    fn a_late_rejection_does_not_end_a_newer_settled_turn() {
+        let (mut store, older) = settled_newer_turn();
+        store.apply_send_receipt(
+            &older,
+            &CommandHandle {
+                request_id: "req-old".into(),
+                command_id: "cmd-old".into(),
+                status: OnlineStatus::Rejected,
+                message_id: None,
+                delivery_id: None,
+                model_selection: None,
+                lifecycle_receipt: None,
+                question_receipt: None,
+            },
+        );
+        let snapshot = store.snapshot();
+        assert_eq!(snapshot.command.status, AppCommandStatus::Settled);
+        assert!(
+            snapshot.running,
+            "a rejection for an older send must not clear the newer settled turn"
+        );
+    }
+
+    #[test]
+    fn an_older_failure_still_clears_after_a_queued_send_settles() {
+        let mut store = opened();
+        let older = store.begin_send("first", 3, AppDeliveryChoice::Steer);
+        let newer = store.begin_send("second", 4, AppDeliveryChoice::Queue);
+        store.apply_send_receipt(
+            &newer,
+            &CommandHandle {
+                request_id: "req-new".into(),
+                command_id: "cmd-new".into(),
+                status: OnlineStatus::Succeeded,
+                message_id: Some("m-new".into()),
+                delivery_id: None,
+                model_selection: None,
+                lifecycle_receipt: None,
+                question_receipt: None,
+            },
+        );
+        assert!(store.snapshot().running);
+
+        store.fail_send(&older, &AppError::from_code("conflict"));
+        assert!(
+            !store.snapshot().running,
+            "a queued newer send must not keep a failed running send active"
+        );
     }
 
     #[test]
