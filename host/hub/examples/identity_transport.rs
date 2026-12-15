@@ -47,7 +47,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let access = AccessClient::new(std::env::var("WHALEREIN_ACCESS_URL")?);
     let router = Arc::new(HostRouter::new(Arc::clone(&hub), HOST, identity.clone()));
     router.set_access(access.clone());
-    let relay = std::env::var("WHALEREIN_TEST_WebSocket_URL")?;
+    let relay = std::env::var("WHALEREIN_TEST_WS_URL")?;
     let address = relay
         .split_once("://")
         .ok_or("missing WebSocket URL scheme")?
