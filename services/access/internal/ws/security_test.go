@@ -59,8 +59,10 @@ func TestPresenceIsServerPublishOnly(t *testing.T) {
 			t.Fatal("forged presence reached a subscriber")
 		}
 	}
-	writeFrame(t, forger, Frame{Type: TypePing, MessageID: 3})
-	_ = readFrame(t, forger, TypePong)
+	writeFrame(t, forger, Frame{Type: TypeSubscribe, MessageID: 3, Channel: "host/h/device/d/event"})
+	if ack := readFrame(t, forger, TypeAck); ack.ErrorCode != statusOK {
+		t.Fatalf("forger usability ack = %+v", ack)
+	}
 }
 
 // TestExpiredPermitClosesWithPermitExpired proves the transport enforces the
@@ -74,7 +76,7 @@ func TestExpiredPermitClosesWithPermitExpired(t *testing.T) {
 	url := newTestURL(t, server)
 	socket := dial(t, url, "short-lived")
 	waitConnections(t, server, 1)
-	writeFrame(t, socket, Frame{Type: TypePing, MessageID: 1})
+	writeFrame(t, socket, Frame{Type: TypeSubscribe, MessageID: 1, Channel: "host/h/device/d/event"})
 	if code := closeCode(t, socket); code != ClosePermitExpired {
 		t.Fatalf("close code = %d", code)
 	}
@@ -173,7 +175,9 @@ func TestReauthRequiresAFuturePermit(t *testing.T) {
 	fixture.devices["device-token"] = DeviceIdentity{DeviceID: "d", SessionID: "s", ExpiresAt: time.Now().Add(time.Minute)}
 	writeFrame(t, second, Frame{Type: TypeReauth, Body: []byte("device-token")})
 	// The successful refresh is silent; the socket stays usable.
-	writeFrame(t, second, Frame{Type: TypePing, MessageID: 9})
-	_ = readFrame(t, second, TypePong)
+	writeFrame(t, second, Frame{Type: TypeSubscribe, MessageID: 9, Channel: "host/h/device/d/event"})
+	if ack := readFrame(t, second, TypeAck); ack.ErrorCode != statusOK {
+		t.Fatalf("reauth usability ack = %+v", ack)
+	}
 
 }

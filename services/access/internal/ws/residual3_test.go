@@ -50,13 +50,13 @@ func TestUnresolvableAddressSharesOneFailClosedBucket(t *testing.T) {
 // TestFramesRejectReservedFields proves the envelope reserved parts are
 // enforced rather than silently accepted.
 func TestFramesRejectReservedFields(t *testing.T) {
-	if _, err := Encode(Frame{Type: TypePing, Flags: 2}); err != ErrFrameFlags {
+	if _, err := Encode(Frame{Type: TypeAck, Flags: 2}); err != ErrFrameFlags {
 		t.Fatalf("unknown flags encoded: %v", err)
 	}
-	if _, err := Encode(Frame{Type: TypePing, Seq: 1}); err != ErrFrameSeq {
+	if _, err := Encode(Frame{Type: TypeAck, Seq: 1}); err != ErrFrameSeq {
 		t.Fatalf("reserved sequence encoded: %v", err)
 	}
-	raw, err := Encode(Frame{Type: TypePing})
+	raw, err := Encode(Frame{Type: TypeAck})
 	if err != nil {
 		t.Fatal(err)
 	}

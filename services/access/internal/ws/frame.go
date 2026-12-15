@@ -20,8 +20,6 @@ const (
 	TypePublish     uint8 = 3
 	TypeDeliver     uint8 = 4
 	TypeAck         uint8 = 5
-	TypePing        uint8 = 6
-	TypePong        uint8 = 7
 	TypeReauth      uint8 = 8
 	TypeClose       uint8 = 9
 )
@@ -191,7 +189,7 @@ func readString(raw []byte, offset int) (string, int, error) {
 func knownType(value uint8) bool {
 	switch value {
 	case TypeSubscribe, TypeUnsubscribe, TypePublish, TypeDeliver,
-		TypeAck, TypePing, TypePong, TypeReauth, TypeClose:
+		TypeAck, TypeReauth, TypeClose:
 		return true
 	default:
 		return false

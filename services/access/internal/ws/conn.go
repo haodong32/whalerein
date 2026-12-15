@@ -155,6 +155,14 @@ func (c *Conn) run() {
 	c.server.registry.add(c)
 	c.server.registry.publishPresence(c.principal, true)
 	c.socket.SetReadLimit(int64(c.server.config.MaxFrame))
+	c.socket.SetPongHandler(func(string) error {
+		c.lastPong.Store(time.Now().UnixNano())
+		return nil
+	})
+	c.socket.SetPingHandler(func(appData string) error {
+		c.lastPong.Store(time.Now().UnixNano())
+		return c.socket.WriteControl(websocket.PongMessage, []byte(appData), time.Now().Add(writeTimeout))
+	})
 	go c.writeLoop()
 	c.readLoop()
 	c.closeWith(websocket.CloseNormalClosure, "closed")
@@ -255,13 +263,6 @@ func (c *Conn) handle(frame Frame) bool {
 		}
 	case TypeAck:
 		c.acknowledge(frame.MessageID)
-	case TypePing:
-		c.server.logger.Debug("ws ping",
-			"device", pseudonym(c.principal.DeviceID), "host", pseudonym(c.principal.HostID))
-		c.enqueue(Frame{Type: TypePong, MessageID: frame.MessageID})
-		c.lastPong.Store(time.Now().UnixNano())
-	case TypePong:
-		c.lastPong.Store(time.Now().UnixNano())
 	case TypeReauth:
 		if c.principal.Kind != KindDevice {
 			c.closeWith(ClosePermitExpired, "reauth is not accepted for this principal")
@@ -346,7 +347,8 @@ func (c *Conn) writeLoop() {
 				c.closeWith(CloseIdleTimeout, "idle timeout")
 				return
 			}
-			if !c.writeFrame(Frame{Type: TypePing}) {
+			if err := c.socket.WriteControl(websocket.PingMessage, nil, time.Now().Add(writeTimeout)); err != nil {
+				c.fail()
 				return
 			}
 		}

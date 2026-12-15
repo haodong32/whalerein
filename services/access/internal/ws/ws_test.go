@@ -14,7 +14,7 @@ import (
 )
 
 func TestFrameRoundTripCoversEveryType(t *testing.T) {
-	for _, kind := range []uint8{TypeSubscribe, TypeUnsubscribe, TypePublish, TypeDeliver, TypeAck, TypePing, TypePong, TypeReauth, TypeClose} {
+	for _, kind := range []uint8{TypeSubscribe, TypeUnsubscribe, TypePublish, TypeDeliver, TypeAck, TypeReauth, TypeClose} {
 		frame := Frame{
 			Type: kind, Flags: flagReliable, MessageID: 42, Deadline: 1_700_000_000_000,
 			ErrorCode: 4403, Channel: "host/h/request", Correlation: "corr", Body: []byte{1, 2, 3},
@@ -37,7 +37,7 @@ func TestFrameRoundTripCoversEveryType(t *testing.T) {
 }
 
 func TestFrameRejectsMalformedAndOversizedInput(t *testing.T) {
-	valid, err := Encode(Frame{Type: TypePing, Body: []byte("body")})
+	valid, err := Encode(Frame{Type: TypeAck, Body: []byte("body")})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -311,8 +311,10 @@ func TestReauthRequiresTheSameSession(t *testing.T) {
 	waitConnections(t, server, 1)
 	writeFrame(t, device, Frame{Type: TypeReauth, Body: []byte("device-token")})
 	time.Sleep(50 * time.Millisecond)
-	writeFrame(t, device, Frame{Type: TypePing})
-	readFrame(t, device, TypePong)
+	writeFrame(t, device, Frame{Type: TypeSubscribe, MessageID: 1, Channel: "host/h/device/d/event"})
+	if ack := readFrame(t, device, TypeAck); ack.ErrorCode != statusOK {
+		t.Fatalf("reauth ack = %+v", ack)
+	}
 	writeFrame(t, device, Frame{Type: TypeReauth, Body: []byte("other-session-token")})
 	err := readUntilClosed(t, device)
 	var closeErr *websocket.CloseError
@@ -498,8 +500,8 @@ func TestUsageCountersAreCumulativeWithoutDoubleCounting(t *testing.T) {
 		t.Fatalf("repeated drain = %+v", again)
 	}
 
-	writeFrame(t, device, Frame{Type: TypePing, MessageID: 2})
-	_ = readFrame(t, device, TypePong)
+	writeFrame(t, device, Frame{Type: TypeSubscribe, MessageID: 2, Channel: "host/h/device/d/live"})
+	_ = readFrame(t, device, TypeAck)
 	grown := usageByReference()
 	// The live sample is keyed by the connection reference. Match the same
 	// instance by its stable identity fields instead of re-reading the exact
@@ -540,8 +542,8 @@ func TestUsageCountersAreCumulativeWithoutDoubleCounting(t *testing.T) {
 	// per-reference totals therefore never regress globally.
 	reconnected := dial(t, url, "device-token")
 	waitConnections(t, server, 1)
-	writeFrame(t, reconnected, Frame{Type: TypePing, MessageID: 1})
-	_ = readFrame(t, reconnected, TypePong)
+	writeFrame(t, reconnected, Frame{Type: TypeSubscribe, MessageID: 1, Channel: "host/h/device/d/event"})
+	_ = readFrame(t, reconnected, TypeAck)
 	next := usageByReference()
 	if len(next) != 1 {
 		t.Fatalf("reconnect usage = %+v", next)

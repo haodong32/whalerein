@@ -45,12 +45,9 @@ const MAX_PUBLISH_ATTEMPTS: u32 = 5;
 const FLAG_RELIABLE: u16 = 1;
 
 // Frame types. The numeric values are part of the wire contract.
-const TYPE_SUBSCRIBE: u8 = 1;
 const TYPE_PUBLISH: u8 = 3;
 const TYPE_DELIVER: u8 = 4;
 const TYPE_ACK: u8 = 5;
-const TYPE_PING: u8 = 6;
-const TYPE_PONG: u8 = 7;
 #[allow(dead_code)]
 const TYPE_REAUTH: u8 = 8;
 const TYPE_CLOSE: u8 = 9;
@@ -274,7 +271,10 @@ impl Frame {
 }
 
 fn known_type(kind: u8) -> bool {
-    (TYPE_SUBSCRIBE..=TYPE_CLOSE).contains(&kind)
+    matches!(
+        kind,
+        1 | 2 | TYPE_PUBLISH | TYPE_DELIVER | TYPE_ACK | TYPE_REAUTH | TYPE_CLOSE
+    )
 }
 
 /// One WebSocket endpoint. Credentials stay in memory and never appear in
@@ -727,14 +727,17 @@ pub async fn run(
                                     });
                                 }
                                 TYPE_ACK => {
+                                    if frame.error_code != 0 {
+                                        logging::warn(
+                                            LogFields::new("transport", "publish_rejected")
+                                                .with_error_code("transport_publish_rejected"),
+                                            "Access rejected a Host publish frame",
+                                        );
+                                    }
                                     if let Some(entry) = pending.remove(&frame.message_id) {
                                         pending_bytes = pending_bytes.saturating_sub(entry.bytes);
                                     }
                                 }
-                                TYPE_PING => {
-                                    let _ = send_frame(&writer_tx, Frame { kind: TYPE_PONG, message_id: frame.message_id, ..Frame::new(TYPE_PONG, "") }).await;
-                                }
-                                TYPE_PONG => {}
                                 TYPE_CLOSE => {
                                     if frame.error_code == u32::from(CLOSE_REVOKED) {
                                         return Err(WsError::CredentialRejected);
@@ -762,7 +765,7 @@ pub async fn run(
                             break;
                         }
                         Message::Ping(payload) => {
-                            let _ = send_frame(&writer_tx, Frame { kind: TYPE_PONG, body: payload.to_vec(), ..Frame::new(TYPE_PONG, "") }).await;
+                            let _ = writer_tx.send(Message::Pong(payload)).await;
                         }
                         _ => {}
                     }

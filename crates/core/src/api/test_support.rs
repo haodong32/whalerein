@@ -3036,15 +3036,6 @@ async fn serve_broker_connection(shared: Arc<BrokerShared>, stream: tokio::net::
                     send_reply();
                 }
             }
-            Some(crate::access::ws::FrameType::Ping) => {
-                let pong = crate::access::ws::Frame {
-                    kind: Some(crate::access::ws::FrameType::Pong),
-                    ..Default::default()
-                }
-                .encode()
-                .expect("fixture pong");
-                let _ = outgoing.send(pong);
-            }
             Some(crate::access::ws::FrameType::Close) => break,
             _ => {}
         }

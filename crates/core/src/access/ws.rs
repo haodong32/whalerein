@@ -79,8 +79,6 @@ pub enum FrameType {
     Publish = 3,
     Deliver = 4,
     Ack = 5,
-    Ping = 6,
-    Pong = 7,
     Reauth = 8,
     Close = 9,
 }
@@ -93,8 +91,6 @@ impl FrameType {
             3 => Self::Publish,
             4 => Self::Deliver,
             5 => Self::Ack,
-            6 => Self::Ping,
-            7 => Self::Pong,
             8 => Self::Reauth,
             9 => Self::Close,
             _ => return None,
@@ -1295,8 +1291,7 @@ impl DeviceWsClient {
                     }
                 }
                 _ = ping.tick() => {
-                    let frame = Frame::new(FrameType::Ping);
-                    if self.send_frame(&mut sink, frame).await.is_err() {
+                    if write_message(&mut sink, WsMessage::Ping(Vec::new().into()), WRITE_TIMEOUT).await.is_err() {
                         return disconnected_from(&AccessError::transport("WebSocket ping failed"));
                     }
                 }
@@ -1564,7 +1559,6 @@ impl DeviceWsClient {
                 }
                 FrameOutcome::Continue
             }
-            Some(FrameType::Pong) => FrameOutcome::Continue,
             Some(FrameType::Close) => match frame.error_code {
                 4403 => FrameOutcome::Terminal(AccessError {
                     reason: "session_revoked".to_owned(),
@@ -1581,15 +1575,6 @@ impl DeviceWsClient {
                     "Access closed the WebSocket session",
                 )),
             },
-            Some(FrameType::Ping) => {
-                let pong = Frame::new(FrameType::Pong);
-                if self.send_frame(sink, pong).await.is_err() {
-                    return FrameOutcome::Disconnected(AccessError::transport(
-                        "WebSocket pong failed",
-                    ));
-                }
-                FrameOutcome::Continue
-            }
             _ => FrameOutcome::Continue,
         }
     }

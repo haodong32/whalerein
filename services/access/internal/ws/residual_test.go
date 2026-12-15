@@ -150,7 +150,7 @@ func TestPermitExpiryIsEnforcedWithoutClientFrames(t *testing.T) {
 	refreshing := dial(t, url, "short-lived")
 	time.Sleep(150 * time.Millisecond) // expired, still inside the REAUTH grace
 	writeFrame(t, refreshing, Frame{Type: TypeReauth, MessageID: 7, Body: []byte("refreshed")})
-	writeFrame(t, refreshing, Frame{Type: TypePing, MessageID: 8})
+	writeFrame(t, refreshing, Frame{Type: TypeSubscribe, MessageID: 8, Channel: "host/h/device/d/event"})
 	_ = refreshing.SetReadDeadline(time.Now().Add(2 * time.Second))
 	for {
 		_, raw, err := refreshing.ReadMessage()
@@ -161,7 +161,7 @@ func TestPermitExpiryIsEnforcedWithoutClientFrames(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if frame.Type == TypePong && frame.MessageID == 8 {
+		if frame.Type == TypeAck && frame.MessageID == 8 && frame.ErrorCode == statusOK {
 			break
 		}
 	}
@@ -179,7 +179,9 @@ func TestIdleTimeoutUsesItsOwnCloseCode(t *testing.T) {
 	}
 	url := newTestURL(t, server)
 	socket := dial(t, url, "device-token")
-	// The client never reads, so it never answers a ping.
+	// Suppress gorilla/websocket's automatic RFC 6455 Pong reply so the server
+	// observes an unanswered keepalive.
+	socket.SetPingHandler(func(string) error { return nil })
 	if code := closeCode(t, socket); code != CloseIdleTimeout {
 		t.Fatalf("idle close code = %d, want %d", code, CloseIdleTimeout)
 	}
