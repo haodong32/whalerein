@@ -668,7 +668,14 @@ pub struct FakeHost {
     pub settled_error_code: Option<ErrorCode>,
     pub request_traces: Vec<String>,
     pairing: Option<HandshakeSession>,
-    pending_noise: Option<(String, HandshakeSession)>,
+    /// One in-flight channel handshake per negotiation id. A Device retries an
+    /// unchanged request (at-least-once HTTP) and may overlap handshakes for
+    /// two channels, so state must be keyed by channel rather than consumed as
+    /// a single slot.
+    pending_noise: HashMap<String, HandshakeSession>,
+    /// Completed handshake responses keyed by request id. Retrying a request
+    /// must return the exact earlier response without advancing the responder.
+    handshake_responses: HashMap<String, (OnlineStatus, Vec<u8>)>,
     channel: Option<SecureChannel>,
     device_id: Option<String>,
     requests: HashMap<String, RequestState>,
@@ -1022,7 +1029,8 @@ impl FakeHost {
             settled_error_code: None,
             request_traces: Vec::new(),
             pairing: None,
-            pending_noise: None,
+            pending_noise: HashMap::new(),
+            handshake_responses: HashMap::new(),
             channel: None,
             device_id: None,
             requests: HashMap::new(),
@@ -1190,7 +1198,7 @@ impl FakeHost {
 
     pub fn drop_channel(&mut self) {
         self.channel = None;
-        self.pending_noise = None;
+        self.pending_noise.clear();
     }
 
     fn lifecycle_receipt(
@@ -1619,34 +1627,41 @@ impl FakeHost {
     }
 
     fn handshake(&mut self, request: &HostRequest) -> Result<(OnlineStatus, Vec<u8>), ErrorCode> {
+        // An at-least-once retry of the same request must observe the exact
+        // response the Host already produced, not re-enter the responder state
+        // machine. This also keeps a lost receipt from advancing the handshake.
+        if let Some(response) = self.handshake_responses.get(&request.request_id) {
+            return Ok(response.clone());
+        }
         self.channel_handshake_steps += 1;
         if self.reject_channel_handshakes {
             return Err(ErrorCode::Unauthorized);
         }
         let prologue = channel_prologue(&request.host_id, &request.device_id, &request.channel_id);
-        if let Some((pending_channel_id, mut noise)) = self.pending_noise.take() {
-            if pending_channel_id == request.channel_id {
-                let payload = noise
-                    .read(&request.body)
-                    .map_err(|_| ErrorCode::InvalidArgument)?;
-                if !payload.is_empty() {
-                    return Err(ErrorCode::InvalidArgument);
-                }
-                let split = noise.split_keys().map_err(|_| ErrorCode::Internal)?;
-                self.channel = Some(
-                    SecureChannel::from_split(
-                        split,
-                        &request.channel_id,
-                        &request.host_id,
-                        &request.device_id,
-                    )
-                    .map_err(|_| ErrorCode::Internal)?,
-                );
-                if let Some(channel) = self.channel.as_ref() {
-                    channel.publish_state_for_test();
-                }
-                return Ok((OnlineStatus::Succeeded, Vec::new()));
+        if let Some(mut noise) = self.pending_noise.remove(&request.channel_id) {
+            let payload = noise
+                .read(&request.body)
+                .map_err(|_| ErrorCode::InvalidArgument)?;
+            if !payload.is_empty() {
+                return Err(ErrorCode::InvalidArgument);
             }
+            let split = noise.split_keys().map_err(|_| ErrorCode::Internal)?;
+            self.channel = Some(
+                SecureChannel::from_split(
+                    split,
+                    &request.channel_id,
+                    &request.host_id,
+                    &request.device_id,
+                )
+                .map_err(|_| ErrorCode::Internal)?,
+            );
+            if let Some(channel) = self.channel.as_ref() {
+                channel.publish_state_for_test();
+            }
+            let response = (OnlineStatus::Succeeded, Vec::new());
+            self.handshake_responses
+                .insert(request.request_id.clone(), response.clone());
+            return Ok(response);
         }
 
         let mut noise = HandshakeSession::responder(&self.identity, &prologue)
@@ -1692,8 +1707,11 @@ impl FakeHost {
         let message = noise
             .write(&ready.encode_to_vec())
             .map_err(|_| ErrorCode::Internal)?;
-        self.pending_noise = Some((request.channel_id.clone(), noise));
-        Ok((OnlineStatus::Succeeded, message))
+        self.pending_noise.insert(request.channel_id.clone(), noise);
+        let response = (OnlineStatus::Succeeded, message);
+        self.handshake_responses
+            .insert(request.request_id.clone(), response.clone());
+        Ok(response)
     }
 
     fn query(&mut self, request: &HostRequest) -> Result<Vec<u8>, ErrorCode> {
@@ -3372,11 +3390,7 @@ impl FakeAccess {
             }
         }))
         .await;
-        Self {
-            host,
-            server,
-            ws,
-        }
+        Self { host, server, ws }
     }
 
     pub fn url(&self) -> url::Url {
@@ -3532,5 +3546,151 @@ fn fake_question(
                 | whalerein_proto::QuestionPhase::QuestionContinued
         ),
         content_unavailable: false,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use whalerein_crypto::{EphemeralSeed, Initiator};
+
+    fn handshake_request(request_id: &str, channel_id: &str, body: Vec<u8>) -> HostRequest {
+        HostRequest {
+            request_id: request_id.into(),
+            host_id: "host-1".into(),
+            device_id: "device-1".into(),
+            kind: RequestKind::Handshake as i32,
+            channel_id: channel_id.into(),
+            body,
+            expires_at_unix_ms: 1,
+            ..Default::default()
+        }
+    }
+
+    fn begin_handshake(channel_id: &str) -> (Initiator, Vec<u8>) {
+        let hello = ChannelHello {
+            device_id: "device-1".into(),
+            host_id: "host-1".into(),
+            protocol_version: PROTOCOL_VERSION,
+            capabilities: Some(default_capabilities()),
+            client_nonce: "device-channel-nonce".into(),
+            grant_id: "grant-1".into(),
+            routing_version: 0,
+            ..Default::default()
+        };
+        Initiator::start(
+            &channel_prologue("host-1", "device-1", channel_id),
+            &hello.encode_to_vec(),
+            &EphemeralSeed::generate().expect("ephemeral seed"),
+        )
+        .expect("handshake start")
+    }
+
+    fn complete_handshake(
+        host: &FakeHost,
+        device: &StaticIdentity,
+        initiator: Initiator,
+        ready: &[u8],
+    ) -> Vec<u8> {
+        let authenticated = initiator.receive(ready).expect("authenticate responder");
+        let pin = host.identity.signing().public_key().fingerprint();
+        let (_session, msg3) = authenticated
+            .finish(&pin, device.signing(), &[])
+            .expect("finish handshake");
+        msg3
+    }
+
+    #[test]
+    fn retried_and_overlapping_handshakes_are_idempotent_and_channel_scoped() {
+        let mut host = FakeHost::new();
+        let device = StaticIdentity::generate();
+
+        // First channel: start the handshake, then replay the same request id.
+        let (init_a, msg1_a) = begin_handshake("chan-a");
+        let start_a = handshake_request("req-a-1", "chan-a", msg1_a.clone());
+        let first_a = host.handshake(&start_a).expect("channel a start");
+        let retried_a = host.handshake(&start_a).expect("channel a retry");
+        assert_eq!(
+            first_a.1, retried_a.1,
+            "an at-least-once retry must return the recorded response"
+        );
+        assert_eq!(
+            host.channel_handshake_steps, 1,
+            "a retry must not advance the responder a second time"
+        );
+
+        // A second channel starts while the first is still pending. The
+        // per-channel state must keep both handshakes alive.
+        let (init_b, msg1_b) = begin_handshake("chan-b");
+        let start_b = handshake_request("req-b-1", "chan-b", msg1_b.clone());
+        let first_b = host.handshake(&start_b).expect("channel b start");
+        let retried_b = host.handshake(&start_b).expect("channel b retry");
+        assert_eq!(first_b.1, retried_b.1);
+        assert_eq!(host.channel_handshake_steps, 2);
+
+        // Complete channel a. It becomes the one active encrypted channel.
+        let msg3_a = complete_handshake(&host, &device, init_a, &first_a.1);
+        let finish_a = handshake_request("req-a-2", "chan-a", msg3_a);
+        assert!(host
+            .handshake(&finish_a)
+            .expect("channel a completion")
+            .1
+            .is_empty());
+        assert_eq!(host.channel_id().as_deref(), Some("chan-a"));
+
+        // Replaying the completion is a no-op, not a second responder step.
+        assert!(host
+            .handshake(&finish_a)
+            .expect("channel a completion retry")
+            .1
+            .is_empty());
+        assert_eq!(host.channel_id().as_deref(), Some("chan-a"));
+
+        // Channel b completes later and deterministically replaces channel a.
+        let msg3_b = complete_handshake(&host, &device, init_b, &first_b.1);
+        host.handshake(&handshake_request("req-b-2", "chan-b", msg3_b))
+            .expect("channel b completion");
+        assert_eq!(host.channel_id().as_deref(), Some("chan-b"));
+
+        // A stale retry of channel a's completion cannot restore the old
+        // channel now that the active channel moved to b.
+        host.handshake(&finish_a)
+            .expect("channel a completion replay");
+        assert_eq!(host.channel_id().as_deref(), Some("chan-b"));
+        assert_eq!(host.channel_handshake_steps, 4);
+    }
+
+    #[test]
+    fn a_different_channel_retry_never_consumes_the_pending_handshake() {
+        let mut host = FakeHost::new();
+        let device = StaticIdentity::generate();
+
+        let (init_a, msg1_a) = begin_handshake("chan-a");
+        let start_a = handshake_request("req-a-1", "chan-a", msg1_a);
+        let ready_a = host.handshake(&start_a).expect("channel a start").1;
+
+        // Replaying channel a's start after another channel opened must still
+        // return the originally recorded ready message.
+        let (init_b, msg1_b) = begin_handshake("chan-b");
+        let ready_b = host
+            .handshake(&handshake_request("req-b-1", "chan-b", msg1_b))
+            .expect("channel b start")
+            .1;
+        let replay_a = host
+            .handshake(&start_a)
+            .expect("channel a start replay after overlap")
+            .1;
+        assert_eq!(replay_a, ready_a);
+
+        // Both pending responders are still usable, in either order.
+        let msg3_b = complete_handshake(&host, &device, init_b, &ready_b);
+        host.handshake(&handshake_request("req-b-2", "chan-b", msg3_b))
+            .expect("channel b completion");
+        assert_eq!(host.channel_id().as_deref(), Some("chan-b"));
+
+        let msg3_a = complete_handshake(&host, &device, init_a, &ready_a);
+        host.handshake(&handshake_request("req-a-2", "chan-a", msg3_a))
+            .expect("channel a completion after overlap");
+        assert_eq!(host.channel_id().as_deref(), Some("chan-a"));
     }
 }
