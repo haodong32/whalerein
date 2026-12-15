@@ -425,10 +425,7 @@ impl AppController {
         match self.shared.backend.refresh_cloud_account().await {
             Ok(account) => {
                 self.shared.update(|state| {
-                    if cloud_account_result_applies(
-                        &expected,
-                        state.shell.cloud_account_key(),
-                    ) {
+                    if cloud_account_result_applies(&expected, state.shell.cloud_account_key()) {
                         state.shell.cloud_mutate(|cloud| cloud.account(account));
                     }
                 });
@@ -438,10 +435,7 @@ impl AppController {
                 let error = AppError::from(error);
                 let mut applied = false;
                 self.shared.update(|state| {
-                    if !cloud_account_result_applies(
-                        &expected,
-                        state.shell.cloud_account_key(),
-                    ) {
+                    if !cloud_account_result_applies(&expected, state.shell.cloud_account_key()) {
                         return;
                     }
                     if matches!(
@@ -456,7 +450,10 @@ impl AppController {
                         state.shell.cloud_mutate(|cloud| cloud.signed_out(false));
                     }
                     state.shell.cloud_mutate(|cloud| {
-                        cloud.fail(crate::app_state::stores::cloud::SCOPE_ACCOUNT, error.clone())
+                        cloud.fail(
+                            crate::app_state::stores::cloud::SCOPE_ACCOUNT,
+                            error.clone(),
+                        )
                     });
                     applied = true;
                 });

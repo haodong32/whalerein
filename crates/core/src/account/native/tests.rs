@@ -658,11 +658,9 @@ async fn account_regional_permission_uses_cache_during_outage_and_rejects_stale_
 
 #[tokio::test]
 async fn account_regional_permission_does_not_return_another_origins_cache_during_outage() {
-    let server = MockServer::start(Arc::new(|request| {
-        match request.path.as_str() {
-            "/api/v1/client/session/permission/challenge" => MockResponse::empty(503),
-            _ => MockResponse::empty(404),
-        }
+    let server = MockServer::start(Arc::new(|request| match request.path.as_str() {
+        "/api/v1/client/session/permission/challenge" => MockResponse::empty(503),
+        _ => MockResponse::empty(404),
     }))
     .await;
     let directory = tempfile::tempdir().unwrap();

@@ -308,10 +308,7 @@ async fn opening_a_known_running_session_does_not_offer_start_if_idle() {
     let snapshot = conversation(&controller);
     assert!(snapshot.running);
     assert!(
-        !snapshot
-            .delivery
-            .choices
-            .contains(&AppDeliveryChoice::Send),
+        !snapshot.delivery.choices.contains(&AppDeliveryChoice::Send),
         "start-if-idle must not be offered for a known running session"
     );
     assert!(snapshot.composer.can_interrupt);
@@ -1621,10 +1618,7 @@ async fn a_late_cloud_directory_does_not_cross_into_a_new_account() {
         .expect("directory result");
 
     let cloud = shell(&controller).cloud;
-    assert_eq!(
-        cloud.account.expect("account b").account_id,
-        "account-b"
-    );
+    assert_eq!(cloud.account.expect("account b").account_id, "account-b");
     assert!(
         cloud.directory.is_empty(),
         "a late directory read from account A must not populate account B"
@@ -1658,7 +1652,10 @@ async fn a_late_cloud_account_refresh_does_not_resurrect_a_sign_out() {
         .await
         .expect("sign out");
     release.notify_one();
-    refresh.await.expect("refresh task").expect("refresh result");
+    refresh
+        .await
+        .expect("refresh task")
+        .expect("refresh result");
 
     let cloud = shell(&controller).cloud;
     assert!(
@@ -2567,18 +2564,18 @@ impl CoreBackend for BarrierBackend {
     {
         let list = self.sessions.clone();
         Box::pin(async move {
-            if let (Some(entered), Some(release)) =
-                (&self.sessions_entered, &self.sessions_release)
+            if let (Some(entered), Some(release)) = (&self.sessions_entered, &self.sessions_release)
             {
                 entered.notify_one();
                 release.notified().await;
             }
-            list.map(Ok).unwrap_or_else(|| {
-                Err(crate::api::CoreError::Unsupported)
-            })
+            list.map(Ok)
+                .unwrap_or_else(|| Err(crate::api::CoreError::Unsupported))
         })
     }
-    fn stop_host_monitor(&self) -> crate::app_state::backend::BoxFuture<'_, crate::api::CoreResult<()>> {
+    fn stop_host_monitor(
+        &self,
+    ) -> crate::app_state::backend::BoxFuture<'_, crate::api::CoreResult<()>> {
         self.stop_host_calls
             .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         Box::pin(async { Ok(()) })

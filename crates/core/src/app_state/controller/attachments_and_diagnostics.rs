@@ -236,7 +236,9 @@ impl AppController {
     }
 
     pub(super) async fn load_diagnostics(&self) -> AppResult<()> {
-        let token = self.shared.mutate_mut(|state| state.diagnostics.begin_read());
+        let token = self
+            .shared
+            .mutate_mut(|state| state.diagnostics.begin_read());
         match self.shared.backend.load_diagnostics().await {
             Ok(capture) => {
                 self.shared

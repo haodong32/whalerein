@@ -419,12 +419,7 @@ impl SessionManagementStore {
         token
     }
 
-    pub(crate) fn apply_create_support(
-        &mut self,
-        token: OpToken,
-        host_id: &str,
-        supported: bool,
-    ) {
+    pub(crate) fn apply_create_support(&mut self, token: OpToken, host_id: &str, supported: bool) {
         if !self.support_fence.accepts(token) || !self.accepts_agents_result(host_id) {
             return;
         }
@@ -435,12 +430,7 @@ impl SessionManagementStore {
         self.bump();
     }
 
-    pub(crate) fn fail_create_support(
-        &mut self,
-        token: OpToken,
-        host_id: &str,
-        error: AppError,
-    ) {
+    pub(crate) fn fail_create_support(&mut self, token: OpToken, host_id: &str, error: AppError) {
         if !self.support_fence.accepts(token) || !self.accepts_agents_result(host_id) {
             return;
         }
