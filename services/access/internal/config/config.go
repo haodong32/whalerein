@@ -196,18 +196,13 @@ func (t Timestamp) MarshalYAML() (any, error) {
 // Time returns the instant, or the zero time when the bound is open.
 func (t Timestamp) Time() time.Time { return time.Time(t) }
 
-// BrokerConfig describes the advertised WebSocket endpoint.
-//
-// Username and password are legacy Access client credentials. Access no
-// longer connects to a broker, so they are accepted but unused; only the
-// advertised endpoint and the in-process publish timeout matter.
+// BrokerConfig describes the advertised WebSocket endpoint and in-process
+// publish timeout.
 type BrokerConfig struct {
 	// PublicURL is the advertised WebSocket endpoint, e.g.
 	// wss://access.example.com/v1/ws. An empty value derives it from the
 	// public HTTPS origin.
 	PublicURL      string   `yaml:"public_url"`
-	Username       string   `yaml:"username"`
-	Password       string   `yaml:"password"`
 	PublishTimeout Duration `yaml:"publish_timeout"`
 }
 
@@ -446,7 +441,6 @@ func Default() Config {
 		Listen:         ":8080",
 		InternalListen: "127.0.0.1:8081",
 		Broker: BrokerConfig{
-			Username:       "access",
 			PublishTimeout: Duration(5 * time.Second),
 		},
 		WS: WSConfig{
@@ -1125,7 +1119,6 @@ func (c Config) Redacted() map[string]any {
 		"mode":                                c.Mode,
 		"public_url":                          sanitizeURL(c.PublicURL),
 		"broker_public_url":                   sanitizeURL(c.Broker.PublicURL),
-		"broker_username":                     c.Broker.Username,
 		"ws_listen":                           c.WS.Listen,
 		"admission_entries":                   c.Admission.MaxEntries,
 		"protocol_version":                    c.Protocol.Version,

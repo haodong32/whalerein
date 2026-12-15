@@ -50,15 +50,6 @@ transport:
   # bulk_concurrency: 4
   # reserved_bytes: 33554432
   # transfer_timeout: 120s
-  # Ordered per-connection publisher flow control. This bounds the reliable
-  # channel class only; live channels are best-effort and are not queued here.
-  receive_maximum: 16
-  send_in_flight: 16
-  # Per-destination ordered queue bound and the total waiting bytes across the
-  # publisher. Exhaustion returns a typed error instead of blocking a sibling
-  # flow.
-  send_queue_depth: 1024
-  send_queue_bytes: 33554432
   # Raw ciphertext retained for one encrypted result. Omitted derives from the
   # profile envelope and may not exceed it.
   # result_limit_bytes: 16777216

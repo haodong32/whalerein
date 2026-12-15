@@ -4,7 +4,6 @@ import (
 	"context"
 	"errors"
 	"log/slog"
-	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -85,30 +84,41 @@ func (f *fakeBlockStore) WorkspaceForDevice(_ context.Context, _, _ string) (str
 	return f.workspace, nil
 }
 
-type fakeBlockCall struct {
-	clear      bool
-	principals []string
+type fakeBlockSnapshot struct {
+	devices  map[string]time.Time
+	sessions map[string]time.Time
 }
 
-type fakeBlockBroker struct {
-	calls   []fakeBlockCall
-	kicks   []string
-	epoch   string
-	pushErr error
-	kickErr error
+type fakeBlockGate struct {
+	snapshots []fakeBlockSnapshot
+	kicks     []string
 }
 
-func (f *fakeBlockBroker) PushBlockSet(_ context.Context, clear bool, principals []string) error {
-	f.calls = append(f.calls, fakeBlockCall{clear: clear, principals: append([]string(nil), principals...)})
-	return f.pushErr
+func (f *fakeBlockGate) ReplaceBlocks(devices, sessions map[string]time.Time) {
+	devCopy := make(map[string]time.Time, len(devices))
+	for k, v := range devices {
+		devCopy[k] = v
+	}
+	sessCopy := make(map[string]time.Time, len(sessions))
+	for k, v := range sessions {
+		sessCopy[k] = v
+	}
+	f.snapshots = append(f.snapshots, fakeBlockSnapshot{devices: devCopy, sessions: sessCopy})
 }
 
-func (f *fakeBlockBroker) KickPrincipal(_ context.Context, principal string) error {
-	f.kicks = append(f.kicks, principal)
-	return f.kickErr
+func (f *fakeBlockGate) KickDevice(deviceID string) int {
+	f.kicks = append(f.kicks, "device:"+deviceID)
+	return 1
 }
 
-func (f *fakeBlockBroker) Epoch() string { return f.epoch }
+func (f *fakeBlockGate) KickSession(sessionID string) int {
+	f.kicks = append(f.kicks, "session:"+sessionID)
+	return 1
+}
+
+func (f *fakeBlockGate) last() fakeBlockSnapshot {
+	return f.snapshots[len(f.snapshots)-1]
+}
 
 func blockCommand(workspace, meter string, blocked bool, until time.Time, revision uint64) BlockUpdate {
 	return BlockUpdate{
@@ -121,9 +131,9 @@ func blockCommand(workspace, meter string, blocked bool, until time.Time, revisi
 	}
 }
 
-func testEnforcer(t *testing.T, blocks *fakeBlockStore, broker *fakeBlockBroker, now *time.Time) *Enforcer {
+func testEnforcer(t *testing.T, blocks *fakeBlockStore, gate *fakeBlockGate, now *time.Time) *Enforcer {
 	t.Helper()
-	enforcer, err := NewEnforcer(EnforcerConfig{Tick: time.Hour}, blocks, broker, slog.New(slog.DiscardHandler))
+	enforcer, err := NewEnforcer(EnforcerConfig{Tick: time.Hour}, blocks, gate, slog.New(slog.DiscardHandler))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -217,54 +227,46 @@ func TestEnforcerPushesSetAndKicksDeviceAndSessionOnly(t *testing.T) {
 		devices:  map[string][]string{"ws-1": {"d2", "d1"}},
 		sessions: map[string][]string{"ws-1": {"s1"}},
 	}
-	broker := &fakeBlockBroker{epoch: "broker-1"}
-	enforcer := testEnforcer(t, blocks, broker, &now)
+	gate := &fakeBlockGate{}
+	enforcer := testEnforcer(t, blocks, gate, &now)
 	if err := enforcer.Reconcile(context.Background()); err != nil {
 		t.Fatal(err)
 	}
-	if len(broker.calls) != 2 {
-		t.Fatalf("calls = %#v", broker.calls)
+	if len(gate.snapshots) != 1 {
+		t.Fatalf("snapshots = %#v", gate.snapshots)
 	}
-	if !broker.calls[0].clear || len(broker.calls[0].principals) != 0 {
-		t.Fatalf("startup clear = %#v", broker.calls[0])
+	snap := gate.last()
+	if !snap.devices["d1"].Equal(until) || !snap.devices["d2"].Equal(until) || len(snap.devices) != 2 {
+		t.Fatalf("blocked devices = %#v", snap.devices)
 	}
-	wantSet := []string{
-		"principal device d1 1900003600000 5",
-		"principal device d2 1900003600000 5",
-		"principal session s1 1900003600000 5",
-	}
-	if broker.calls[1].clear || strings.Join(broker.calls[1].principals, "\n") != strings.Join(wantSet, "\n") {
-		t.Fatalf("set = %#v", broker.calls[1])
+	if !snap.sessions["s1"].Equal(until) || len(snap.sessions) != 1 {
+		t.Fatalf("blocked sessions = %#v", snap.sessions)
 	}
 	wantKicks := []string{"device:d1", "device:d2", "session:s1"}
-	if strings.Join(broker.kicks, ",") != strings.Join(wantKicks, ",") {
-		t.Fatalf("kicks = %#v", broker.kicks)
+	if strings.Join(gate.kicks, ",") != strings.Join(wantKicks, ",") {
+		t.Fatalf("kicks = %#v", gate.kicks)
 	}
-	for _, kick := range broker.kicks {
+	for _, kick := range gate.kicks {
 		if strings.HasPrefix(kick, "host:") {
 			t.Fatalf("host kicked: %s", kick)
 		}
 	}
-	if len(enforcer.pushed) != 3 {
-		t.Fatalf("pushed = %#v", enforcer.pushed)
-	}
 
-	// A steady tick does not re-push or re-kick, but a new Device is picked up
-	// and kicked promptly even though the block revision did not change.
+	// A steady tick does not re-kick, but a new Device is picked up and kicked
+	// promptly even though the block revision did not change.
 	blocks.devices["ws-1"] = []string{"d1", "d2", "d3"}
 	if err := enforcer.Reconcile(context.Background()); err != nil {
 		t.Fatal(err)
 	}
-	if len(broker.calls) != 3 || broker.calls[2].clear ||
-		len(broker.calls[2].principals) != 1 || broker.calls[2].principals[0] != "principal device d3 1900003600000 5" {
-		t.Fatalf("new device push = %#v", broker.calls)
+	if !gate.last().devices["d3"].Equal(until) {
+		t.Fatalf("new device missing from gate = %#v", gate.last().devices)
 	}
-	if broker.kicks[len(broker.kicks)-1] != "device:d3" {
-		t.Fatalf("new device kick = %#v", broker.kicks)
+	if len(gate.kicks) != 4 || gate.kicks[3] != "device:d3" {
+		t.Fatalf("new device kick = %#v", gate.kicks)
 	}
 }
 
-func TestEnforcerClearsLiftedBlocksWithTheirRevision(t *testing.T) {
+func TestEnforcerClearsLiftedBlocks(t *testing.T) {
 	now := time.UnixMilli(1_900_000_000_000).UTC()
 	until := now.Add(time.Hour)
 	blocks := &fakeBlockStore{
@@ -273,8 +275,8 @@ func TestEnforcerClearsLiftedBlocksWithTheirRevision(t *testing.T) {
 		}},
 		devices: map[string][]string{"ws-1": {"d1"}},
 	}
-	broker := &fakeBlockBroker{epoch: "broker-1"}
-	enforcer := testEnforcer(t, blocks, broker, &now)
+	gate := &fakeBlockGate{}
+	enforcer := testEnforcer(t, blocks, gate, &now)
 	if err := enforcer.Reconcile(context.Background()); err != nil {
 		t.Fatal(err)
 	}
@@ -284,86 +286,11 @@ func TestEnforcerClearsLiftedBlocksWithTheirRevision(t *testing.T) {
 	if err := enforcer.Reconcile(context.Background()); err != nil {
 		t.Fatal(err)
 	}
-	last := broker.calls[len(broker.calls)-1]
-	if !last.clear || len(last.principals) != 1 || last.principals[0] != "principal device d1 0 7" {
-		t.Fatalf("clear = %#v", last)
+	if len(gate.last().devices) != 0 || len(gate.last().sessions) != 0 {
+		t.Fatalf("lifted block left entries = %#v", gate.last())
 	}
-	if len(enforcer.pushed) != 0 {
-		t.Fatalf("pushed after lift = %#v", enforcer.pushed)
-	}
-	if len(broker.kicks) != 1 {
-		t.Fatalf("lift kicked again: %#v", broker.kicks)
-	}
-}
-
-func TestEnforcerMultiWorkspaceLiftNeverDowngradesBrokerRevision(t *testing.T) {
-	now := time.UnixMilli(1_900_000_000_000).UTC()
-	untilShort := now.Add(time.Hour)
-	untilLong := now.Add(2 * time.Hour)
-	blocks := &fakeBlockStore{
-		blocks: []store.WorkspaceBlock{
-			{WorkspaceID: "ws-1", Meter: "relay", Blocked: true, Until: untilShort, Revision: 5},
-			{WorkspaceID: "ws-2", Meter: "relay", Blocked: true, Until: untilLong, Revision: 10},
-		},
-		devices: map[string][]string{
-			"ws-1": {"d1"},
-			"ws-2": {"d1"},
-		},
-	}
-	broker := &fakeBlockBroker{epoch: "broker-1"}
-	enforcer := testEnforcer(t, blocks, broker, &now)
-	if err := enforcer.Reconcile(context.Background()); err != nil {
-		t.Fatal(err)
-	}
-	// Pass 1 pushes ws-2 (longer deadline, revision 10).
-	last := broker.calls[len(broker.calls)-1]
-	if last.clear || len(last.principals) != 1 || last.principals[0] != "principal device d1 1900007200000 10" {
-		t.Fatalf("pass 1 = %#v", last)
-	}
-
-	// Pass 2: ws-2 lifts (rev 11) while ws-1 stays blocked (rev 5).
-	// The broker plugin fences older revisions, so the update must not drop below rev 10.
-	blocks.blocks = []store.WorkspaceBlock{
-		{WorkspaceID: "ws-1", Meter: "relay", Blocked: true, Until: untilShort, Revision: 5},
-		{WorkspaceID: "ws-2", Meter: "relay", Blocked: false, Revision: 11},
-	}
-	if err := enforcer.Reconcile(context.Background()); err != nil {
-		t.Fatal(err)
-	}
-	last = broker.calls[len(broker.calls)-1]
-	if last.clear || len(last.principals) != 1 {
-		t.Fatalf("pass 2 = %#v", last)
-	}
-	fields := strings.Fields(last.principals[0])
-	if len(fields) != 5 {
-		t.Fatalf("pass 2 line = %q", last.principals[0])
-	}
-	if fields[4] < "10" && len(fields[4]) == 1 {
-		t.Fatalf("pass 2 downgraded revision below 10: %q", last.principals[0])
-	}
-
-	// Pass 3: ws-1 lifts (rev 6). Clear revision must be >= 10 so the broker plugin accepts it.
-	blocks.blocks = []store.WorkspaceBlock{
-		{WorkspaceID: "ws-1", Meter: "relay", Blocked: false, Revision: 6},
-		{WorkspaceID: "ws-2", Meter: "relay", Blocked: false, Revision: 11},
-	}
-	if err := enforcer.Reconcile(context.Background()); err != nil {
-		t.Fatal(err)
-	}
-	last = broker.calls[len(broker.calls)-1]
-	if !last.clear || len(last.principals) != 1 {
-		t.Fatalf("pass 3 = %#v", last)
-	}
-	clearFields := strings.Fields(last.principals[0])
-	if len(clearFields) != 5 || clearFields[0] != "principal" || clearFields[1] != "device" || clearFields[2] != "d1" || clearFields[3] != "0" {
-		t.Fatalf("pass 3 clear line = %q", last.principals[0])
-	}
-	clearRev, err := strconv.ParseUint(clearFields[4], 10, 64)
-	if err != nil {
-		t.Fatalf("parse clear revision %q: %v", last.principals[0], err)
-	}
-	if clearRev < 10 {
-		t.Fatalf("pass 3 clear revision %d < 10 (would be fenced by broker): %q", clearRev, last.principals[0])
+	if len(gate.kicks) != 1 {
+		t.Fatalf("lift kicked again: %#v", gate.kicks)
 	}
 }
 
@@ -376,8 +303,8 @@ func TestEnforcerExpiresLocallyAndDropsExpiredRows(t *testing.T) {
 		}},
 		devices: map[string][]string{"ws-1": {"d1"}},
 	}
-	broker := &fakeBlockBroker{epoch: "broker-1"}
-	enforcer := testEnforcer(t, blocks, broker, &now)
+	gate := &fakeBlockGate{}
+	enforcer := testEnforcer(t, blocks, gate, &now)
 	if err := enforcer.Reconcile(context.Background()); err != nil {
 		t.Fatal(err)
 	}
@@ -385,51 +312,18 @@ func TestEnforcerExpiresLocallyAndDropsExpiredRows(t *testing.T) {
 	if err := enforcer.Reconcile(context.Background()); err != nil {
 		t.Fatal(err)
 	}
-	last := broker.calls[len(broker.calls)-1]
-	if !last.clear || len(last.principals) != 1 || last.principals[0] != "principal device d1 0 5" {
-		t.Fatalf("expiry clear = %#v", last)
+	if len(gate.last().devices) != 0 {
+		t.Fatalf("expired block remained = %#v", gate.last())
 	}
 	if blocks.drops != 2 {
 		t.Fatalf("drop calls = %d", blocks.drops)
 	}
-	if enforcer.kicked["ws-1"].principals != nil {
+	if enforcer.kicked["ws-1"].devices != nil {
 		t.Fatalf("kick state was not pruned: %#v", enforcer.kicked)
 	}
 }
 
-func TestEnforcerRepushesWholeSetAfterBrokerEpochChange(t *testing.T) {
-	now := time.UnixMilli(1_900_000_000_000).UTC()
-	until := now.Add(time.Hour)
-	blocks := &fakeBlockStore{
-		blocks: []store.WorkspaceBlock{{
-			WorkspaceID: "ws-1", Meter: "relay", Blocked: true, Until: until, Revision: 5,
-		}},
-		devices: map[string][]string{"ws-1": {"d1"}},
-	}
-	broker := &fakeBlockBroker{epoch: "broker-1"}
-	enforcer := testEnforcer(t, blocks, broker, &now)
-	if err := enforcer.Reconcile(context.Background()); err != nil {
-		t.Fatal(err)
-	}
-	broker.epoch = "broker-2"
-	if err := enforcer.Reconcile(context.Background()); err != nil {
-		t.Fatal(err)
-	}
-	if len(broker.calls) != 4 {
-		t.Fatalf("calls after epoch change = %#v", broker.calls)
-	}
-	if !broker.calls[2].clear || len(broker.calls[2].principals) != 0 {
-		t.Fatalf("epoch clear = %#v", broker.calls[2])
-	}
-	if broker.calls[3].principals[0] != "principal device d1 1900003600000 5" {
-		t.Fatalf("epoch set = %#v", broker.calls[3])
-	}
-	if len(broker.kicks) != 2 || broker.kicks[0] != "device:d1" || broker.kicks[1] != "device:d1" {
-		t.Fatalf("epoch kicks = %#v", broker.kicks)
-	}
-}
-
-func TestEnforcerReportsPushAndLoadFailuresAndRetries(t *testing.T) {
+func TestEnforcerReportsLoadFailures(t *testing.T) {
 	now := time.UnixMilli(1_900_000_000_000).UTC()
 	blocks := &fakeBlockStore{
 		blocks: []store.WorkspaceBlock{{
@@ -437,19 +331,8 @@ func TestEnforcerReportsPushAndLoadFailuresAndRetries(t *testing.T) {
 		}},
 		devices: map[string][]string{"ws-1": {"d1"}},
 	}
-	broker := &fakeBlockBroker{epoch: "broker-1", pushErr: errors.New("control down")}
-	enforcer := testEnforcer(t, blocks, broker, &now)
-	if err := enforcer.Reconcile(context.Background()); err == nil {
-		t.Fatal("push failure was ignored")
-	}
-	if len(enforcer.pushed) != 0 || len(broker.kicks) != 0 {
-		t.Fatalf("state advanced after failed push: %#v / %#v", enforcer.pushed, broker.kicks)
-	}
-	broker.pushErr = nil
-	if err := enforcer.Reconcile(context.Background()); err != nil {
-		t.Fatal(err)
-	}
-
+	gate := &fakeBlockGate{}
+	enforcer := testEnforcer(t, blocks, gate, &now)
 	blocks.loadErr = errors.New("sqlite")
 	if err := enforcer.Reconcile(context.Background()); err == nil {
 		t.Fatal("load failure was ignored")
@@ -480,7 +363,7 @@ func TestEnforcerRelayBlockFailsOpenForMissingState(t *testing.T) {
 			"ws-1/relay": {WorkspaceID: "ws-1", Meter: "relay", Blocked: true, Until: until, Revision: 5},
 		},
 	}
-	enforcer := testEnforcer(t, blocks, &fakeBlockBroker{}, &now)
+	enforcer := testEnforcer(t, blocks, &fakeBlockGate{}, &now)
 	resetAt, blocked, err := enforcer.RelayBlock(context.Background(), "d1", "h1")
 	if err != nil || !blocked || !resetAt.Equal(until) {
 		t.Fatalf("relay block = %s, %v, %v", resetAt, blocked, err)
@@ -515,8 +398,8 @@ func TestEnforcerRunReconcilesAndStops(t *testing.T) {
 			WorkspaceID: "ws-1", Meter: "relay", Blocked: true, Until: now.Add(time.Hour), Revision: 5,
 		}},
 	}
-	broker := &fakeBlockBroker{epoch: "broker-1"}
-	enforcer, err := NewEnforcer(EnforcerConfig{Tick: 5 * time.Millisecond}, blocks, broker,
+	gate := &fakeBlockGate{}
+	enforcer, err := NewEnforcer(EnforcerConfig{Tick: 5 * time.Millisecond}, blocks, gate,
 		slog.New(slog.DiscardHandler))
 	if err != nil {
 		t.Fatal(err)
@@ -546,13 +429,13 @@ func TestEnforcerRunReconcilesAndStops(t *testing.T) {
 }
 
 func TestEnforcerValidation(t *testing.T) {
-	if _, err := NewEnforcer(EnforcerConfig{}, nil, &fakeBlockBroker{}, nil); err == nil {
+	if _, err := NewEnforcer(EnforcerConfig{}, nil, &fakeBlockGate{}, nil); err == nil {
 		t.Fatal("nil store accepted")
 	}
 	if _, err := NewEnforcer(EnforcerConfig{}, &fakeBlockStore{}, nil, nil); err == nil {
-		t.Fatal("nil broker accepted")
+		t.Fatal("nil gate accepted")
 	}
-	enforcer, err := NewEnforcer(EnforcerConfig{}, &fakeBlockStore{}, &fakeBlockBroker{}, nil)
+	enforcer, err := NewEnforcer(EnforcerConfig{}, &fakeBlockStore{}, &fakeBlockGate{}, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -575,31 +458,6 @@ func TestEnforcerValidation(t *testing.T) {
 	}
 }
 
-func TestEnforcerStartupPushesEvenBeforeBrokerEpochIsKnown(t *testing.T) {
-	now := time.UnixMilli(1_900_000_000_000).UTC()
-	blocks := &fakeBlockStore{
-		blocks: []store.WorkspaceBlock{{
-			WorkspaceID: "ws-1", Meter: "relay", Blocked: true, Until: now.Add(time.Hour), Revision: 5,
-		}},
-		devices: map[string][]string{"ws-1": {"d1"}},
-	}
-	broker := &fakeBlockBroker{}
-	enforcer := testEnforcer(t, blocks, broker, &now)
-	if err := enforcer.Reconcile(context.Background()); err != nil {
-		t.Fatal(err)
-	}
-	if len(broker.calls) != 2 || !broker.calls[0].clear {
-		t.Fatalf("startup calls = %#v", broker.calls)
-	}
-	// An unknown epoch must not force a full rebuild on every tick.
-	if err := enforcer.Reconcile(context.Background()); err != nil {
-		t.Fatal(err)
-	}
-	if len(broker.calls) != 2 {
-		t.Fatalf("steady-state calls = %#v", broker.calls)
-	}
-}
-
 func TestEnforcerKeepsTheLongestBlockForADeviceInTwoWorkspaces(t *testing.T) {
 	now := time.Date(2027, time.January, 10, 0, 0, 0, 0, time.UTC)
 	earlier := now.Add(10 * 24 * time.Hour)
@@ -611,8 +469,8 @@ func TestEnforcerKeepsTheLongestBlockForADeviceInTwoWorkspaces(t *testing.T) {
 		},
 		devices: map[string][]string{"ws-1": {"d1"}, "ws-2": {"d1"}},
 	}
-	broker := &fakeBlockBroker{}
-	enforcer, err := NewEnforcer(EnforcerConfig{}, store, broker, slog.New(slog.DiscardHandler))
+	gate := &fakeBlockGate{}
+	enforcer, err := NewEnforcer(EnforcerConfig{}, store, gate, slog.New(slog.DiscardHandler))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -620,20 +478,8 @@ func TestEnforcerKeepsTheLongestBlockForADeviceInTwoWorkspaces(t *testing.T) {
 	if err := enforcer.Reconcile(context.Background()); err != nil {
 		t.Fatal(err)
 	}
-	var principalLines []string
-	for _, call := range broker.calls {
-		if call.clear {
-			continue
-		}
-		for _, line := range call.principals {
-			if strings.HasPrefix(line, "principal device d1 ") {
-				principalLines = append(principalLines, line)
-			}
-		}
-	}
-	want := "principal device d1 " + strconv.FormatInt(later.UnixMilli(), 10) + " 12"
-	if len(principalLines) != 1 || principalLines[0] != want {
-		t.Fatalf("device principal lines = %#v, want [%q]", principalLines, want)
+	if got := gate.last().devices["d1"]; !got.Equal(later) {
+		t.Fatalf("device deadline = %s, want %s", got, later)
 	}
 
 	// ws-1 lifts; ws-2 still blocks the same Device. The principal must stay.
@@ -641,11 +487,7 @@ func TestEnforcerKeepsTheLongestBlockForADeviceInTwoWorkspaces(t *testing.T) {
 	if err := enforcer.Reconcile(context.Background()); err != nil {
 		t.Fatal(err)
 	}
-	for _, call := range broker.calls {
-		for _, line := range call.principals {
-			if call.clear && strings.HasPrefix(line, "principal device d1 ") {
-				t.Fatalf("lifted ws-1 cleared a Device still blocked by ws-2: %q", line)
-			}
-		}
+	if got := gate.last().devices["d1"]; !got.Equal(later) {
+		t.Fatalf("lifted ws-1 cleared a Device still blocked by ws-2: %s", got)
 	}
 }

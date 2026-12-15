@@ -17,10 +17,6 @@ broker:
   # Official: wss://access.example.com/v1/ws.
   # Self-hosted: wss://access.example.com/v1/ws.
   public_url: "wss://access.example.com/v1/ws"
-  # Legacy Access client credentials: accepted for compatibility with older
-  # deployments but unused now that Access serves the data plane in-process.
-  username: ""
-  password: ""
   publish_timeout: 5s
 
 ws:
@@ -79,13 +75,6 @@ transport:
   # bulk_concurrency: 4
   # reserved_bytes: 33554432
   # transfer_timeout: 120s
-  # CONNECT Receive Maximum and the ordered publisher bounds. Each topic flow
-  # keeps FIFO order with bounded waiting depth and bytes; an exhausted queue
-  # returns a typed error instead of blocking unrelated flows.
-  # receive_maximum: 16
-  # send_in_flight: 16
-  # send_queue_depth: 1024
-  # send_queue_bytes: 33554432
   # Raw ciphertext retained per encrypted result. Omitted derives from the
   # profile envelope and may not exceed it.
   # result_limit_bytes: 16777216

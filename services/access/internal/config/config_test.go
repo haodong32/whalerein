@@ -21,8 +21,6 @@ admin_token: "${ADMIN_TOKEN}"
 host_provisioning_token: "${HOST_TOKEN}"
 broker:
   public_url: "wss://ws.example.com/v1/ws"
-  username: "access"
-  password: "${BROKER_PASSWORD}"
 internal:
   callback_token: "${INTERNAL_TOKEN}"
 storage:
@@ -38,11 +36,10 @@ func env(lookup map[string]string) func(string) (string, bool) {
 
 func validEnv() map[string]string {
 	return map[string]string{
-		"DB_URL":          "postgres://access@db/access",
-		"ADMIN_TOKEN":     "admin-secret",
-		"HOST_TOKEN":      "host-secret",
-		"BROKER_PASSWORD": "broker-secret",
-		"INTERNAL_TOKEN":  "internal-secret",
+		"DB_URL":         "postgres://access@db/access",
+		"ADMIN_TOKEN":    "admin-secret",
+		"HOST_TOKEN":     "host-secret",
+		"INTERNAL_TOKEN": "internal-secret",
 	}
 }
 
@@ -215,7 +212,7 @@ func TestRedactedConfigurationOmitsCredentials(t *testing.T) {
 	cfg := validConfig(t)
 	summary := cfg.Redacted()
 	text := summaryString(summary)
-	for _, secret := range []string{cfg.AdminToken, cfg.HostProvisioningToken, cfg.Broker.Password, cfg.Internal.CallbackToken, cfg.DatabasePath, "url-password"} {
+	for _, secret := range []string{cfg.AdminToken, cfg.HostProvisioningToken, cfg.Internal.CallbackToken, cfg.DatabasePath, "url-password"} {
 		if secret != "" && strings.Contains(text, secret) {
 			t.Fatalf("redacted summary contains secret %q: %s", secret, text)
 		}

@@ -3,7 +3,6 @@ package ws
 import (
 	"context"
 	"errors"
-	"fmt"
 	"io"
 	"log/slog"
 	"net/http"
@@ -194,69 +193,36 @@ func TestBudgetValidationAndErrors(t *testing.T) {
 	}
 }
 
-func TestBlocksPushKickAndMonotonicRevision(t *testing.T) {
+func TestBlocksReplaceAndKick(t *testing.T) {
 	srv := newRelayTestServer(t)
 	now := time.UnixMilli(1_800_000_000_000).UTC()
 	srv.now = func() time.Time { return now }
 	if srv.Epoch() == "" {
 		t.Fatal("empty epoch")
 	}
-	until := now.Add(time.Minute).UnixMilli()
-	line := func(kind, id string, u int64, rev uint64) string {
-		return fmt.Sprintf("principal %s %s %d %d", kind, id, u, rev)
-	}
-	if err := srv.PushBlockSet(context.Background(), false, []string{
-		line("device", "d1", until, 2),
-		line("session", "s1", until, 2),
-	}); err != nil {
-		t.Fatalf("PushBlockSet: %v", err)
-	}
+	until := now.Add(time.Minute)
+	srv.ReplaceBlocks(
+		map[string]time.Time{"d1": until},
+		map[string]time.Time{"s1": until},
+	)
 	if !srv.Blocked(Principal{Kind: KindDevice, DeviceID: "d1"}) || !srv.Blocked(Principal{Kind: KindDevice, SessionID: "s1"}) {
 		t.Fatal("expected blocked principals")
 	}
-	// Stale revision must not clear or shorten a newer block.
-	if err := srv.PushBlockSet(context.Background(), false, []string{
-		line("device", "d1", now.Add(-time.Second).UnixMilli(), 1),
-	}); err != nil {
-		t.Fatalf("stale push: %v", err)
-	}
-	if !srv.Blocked(Principal{Kind: KindDevice, DeviceID: "d1"}) {
-		t.Fatal("stale revision cleared block")
-	}
-	// Clear with stale revision must NOT clear a newer block.
-	if err := srv.PushBlockSet(context.Background(), true, []string{line("device", "d1", 0, 1)}); err != nil {
-		t.Fatalf("stale clear: %v", err)
-	}
-	if !srv.Blocked(Principal{Kind: KindDevice, DeviceID: "d1"}) {
-		t.Fatal("stale revision cleared newer block")
-	}
-	// Clear specific principal with until=0 and newer revision (exact format emitted by blocks.Enforcer).
-	if err := srv.PushBlockSet(context.Background(), true, []string{line("device", "d1", 0, 3)}); err != nil {
-		t.Fatalf("clear specific: %v", err)
-	}
+	// Replacing with only s1 clears d1.
+	srv.ReplaceBlocks(nil, map[string]time.Time{"s1": until})
 	if srv.Blocked(Principal{Kind: KindDevice, DeviceID: "d1"}) {
 		t.Fatal("device still blocked")
 	}
-	// Clear all.
-	if err := srv.PushBlockSet(context.Background(), true, nil); err != nil {
-		t.Fatalf("clear all: %v", err)
+	if !srv.Blocked(Principal{Kind: KindDevice, SessionID: "s1"}) {
+		t.Fatal("session should remain blocked")
 	}
-	if srv.Blocked(Principal{Kind: KindDevice, SessionID: "s1"}) {
-		t.Fatal("session still blocked")
+	// Expired deadline is not blocked.
+	srv.ReplaceBlocks(map[string]time.Time{"d1": now.Add(-time.Second)}, nil)
+	if srv.Blocked(Principal{Kind: KindDevice, DeviceID: "d1"}) || srv.Blocked(Principal{Kind: KindDevice, SessionID: "s1"}) {
+		t.Fatal("expired or cleared principals still blocked")
 	}
-	// Invalid block lines and kicks.
-	if err := srv.PushBlockSet(context.Background(), false, []string{"bad"}); err == nil {
-		t.Fatal("expected invalid block line error")
-	}
-	if err := srv.KickPrincipal(context.Background(), DevicePrincipalPrefix+"d1"); err != nil {
-		t.Fatalf("KickPrincipal device: %v", err)
-	}
-	if err := srv.KickPrincipal(context.Background(), SessionPrincipalPrefix+"s1"); err != nil {
-		t.Fatalf("KickPrincipal session: %v", err)
-	}
-	if err := srv.KickPrincipal(context.Background(), "host:h1"); err == nil {
-		t.Fatal("expected invalid kick principal error")
-	}
+	srv.KickDevice("d1")
+	srv.KickSession("s1")
 }
 
 func TestRelayDispatchPublishAndEventRouter(t *testing.T) {

@@ -91,10 +91,6 @@ func runServerWithStore(ctx context.Context, cfg config.Config, logger *slog.Log
 		"bulk_concurrency", transport.BulkConcurrency,
 		"reserved_bytes", transport.ReservedBytes,
 		"transfer_timeout_ms", transport.TransferTimeout.Milliseconds(),
-		"receive_maximum", transport.MaxReceive(),
-		"send_in_flight", transport.MaxInFlight(),
-		"send_queue_depth", transport.QueueDepth(),
-		"send_queue_bytes", transport.QueueBytes(),
 		"result_limit_bytes", transport.ResultLimitBytes,
 		"http_max_body_bytes", transport.HTTPBodyBytes)
 
@@ -673,9 +669,6 @@ func runServerWithStore(ctx context.Context, cfg config.Config, logger *slog.Log
 		usageWorker = func(runCtx context.Context) error { return runUsageCollection(runCtx, wsServer, usageMeter) }
 	}
 	relayWorker := func(runCtx context.Context) error {
-		if err := enforcer.Reconcile(runCtx); err != nil {
-			logger.Warn("initial revocation reconcile failed", "error", err.Error())
-		}
 		<-runCtx.Done()
 		wsServer.ShutdownRelay()
 		return nil

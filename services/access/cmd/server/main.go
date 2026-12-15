@@ -99,11 +99,10 @@ func runWith(ctx context.Context, args []string, stdout, stderr io.Writer, ops s
 			cfg.Storage.MaxObjectBytes, cfg.Storage.MaxHostBytes, cfg.Storage.MaxNodeBytes,
 			cfg.Storage.MaxObjects, cfg.Storage.MaxActiveUploads,
 			cfg.Storage.FreeSpaceReserveBytes, cfg.Storage.Retention.D(), cfg.Storage.CleanupInterval.D())
-		fmt.Fprintf(stdout, "transport: profile=%s packet_bytes=%d overhead_bytes=%d envelope_bytes=%d bulk_concurrency=%d reserved_bytes=%d transfer_timeout=%s receive_maximum=%d send_in_flight=%d send_queue_depth=%d send_queue_bytes=%d result_limit_bytes=%d http_max_body_bytes=%d\n",
+		fmt.Fprintf(stdout, "transport: profile=%s packet_bytes=%d overhead_bytes=%d envelope_bytes=%d bulk_concurrency=%d reserved_bytes=%d transfer_timeout=%s result_limit_bytes=%d http_max_body_bytes=%d\n",
 			effective.Profile, effective.PacketBytes, effective.PacketOverheadBytes,
 			effective.EnvelopeBytes, effective.BulkConcurrency, effective.ReservedBytes,
-			effective.TransferTimeout, effective.MaxReceive(), effective.MaxInFlight(),
-			effective.QueueDepth(), effective.QueueBytes(),
+			effective.TransferTimeout,
 			effective.ResultLimitBytes, effective.HTTPBodyBytes)
 		fmt.Fprintf(stdout, "sync: enabled=%t hold=%s report_interval=%s request_timeout=%s push_timeout=%s\n",
 			cfg.External.Sync.Enabled, cfg.External.Sync.Hold.D(), cfg.External.Sync.ReportInterval.D(),

@@ -69,8 +69,6 @@ admin_token: "admin-token-value"
 host_provisioning_token: "host-token-value"
 broker:
   public_url: "%s"
-  username: "access"
-  password: "broker-password-value"
   publish_timeout: 100ms
 admission:
   max_entries: 1000
@@ -166,8 +164,6 @@ admin_token: "a"
 host_provisioning_token: "b"
 broker:
   url: "tcp://127.0.0.1:8443"
-  username: "access"
-  password: "c"
 internal:
   callback_token: "d"
 `), 0o600); err != nil {

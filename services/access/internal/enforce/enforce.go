@@ -64,10 +64,6 @@ func (e *Enforcer) ApplyPairing(ctx context.Context, hostID, deviceID string) er
 	return e.admission.Allow(ctx, hostID, deviceID)
 }
 
-// Reconcile is the broker-session readiness hook. In-process authorization
-// reads durable grants on every publish, so no projection has to be replayed.
-func (e *Enforcer) Reconcile(context.Context) error { return nil }
-
 // RevokeGrant fences one exact grant. The connection is kept: the revoked Host
 // scope is refused by live channel authorization while other Hosts remain.
 func (e *Enforcer) RevokeGrant(ctx context.Context, scope store.RevocationScope) (store.EnforcementReceipt, error) {
