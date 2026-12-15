@@ -26,7 +26,7 @@ try:  # POSIX-only accounting; Windows hosts report it as unsupported.
 except ImportError:  # pragma: no cover - exercised on Windows only.
     resource = None
 
-WS_PORT = 18082
+WS_PORT = 18080
 
 
 # ---------------------------------------------------------------------------

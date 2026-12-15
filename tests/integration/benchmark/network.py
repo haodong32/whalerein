@@ -13,15 +13,15 @@ from repo.benchmark.model import NETWORK_PROBE_COUNT, shaped_links
 REFERENCE_ADDRESS = "127.0.0.1"
 HOST_ADDRESS = "127.0.0.2"
 CLIENT_ADDRESS = "127.0.0.3"
-# Access serves the WebSocket transport on the host link. The device shares that
-# listener, so device WebSocket traffic is host-shaped; see the benchmark README.
-WS_PORT = 18082
+# Access serves HTTP and /v1/ws on 0.0.0.0:18080 so Host (127.0.0.2) and
+# Client (127.0.0.3) traffic are shaped independently on lo.
+WS_PORT = 18080
 HTTP_PORT = 18080
 LINK_ADDRESS = {"host": HOST_ADDRESS, "client": CLIENT_ADDRESS}
 PROBE_PORTS = {
     "reference": (REFERENCE_ADDRESS, HTTP_PORT),
     "host": (HOST_ADDRESS, WS_PORT),
-    "client": (CLIENT_ADDRESS, HTTP_PORT),
+    "client": (CLIENT_ADDRESS, WS_PORT),
 }
 NETEM_HANDLE = "20:"
 
@@ -140,7 +140,7 @@ def disconnect_watch():
         "state",
         "established",
         "dst",
-        f"{HOST_ADDRESS}:{WS_PORT}",
+        f"{CLIENT_ADDRESS}:{WS_PORT}",
     ]
     if not subprocess.check_output(["ss", *selector], timeout=5).strip():
         raise RuntimeError("recovery requires an established Watch connection")

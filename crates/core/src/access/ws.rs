@@ -20,7 +20,9 @@ use tokio_tungstenite::tungstenite::protocol::frame::coding::CloseCode;
 use tokio_tungstenite::tungstenite::protocol::CloseFrame;
 use tokio_tungstenite::tungstenite::Message as WsMessage;
 use tokio_tungstenite::WebSocketStream;
-use tokio_tungstenite::{connect_async, connect_async_tls_with_config, Connector, MaybeTlsStream};
+use tokio_tungstenite::{
+    connect_async_tls_with_config, connect_async_with_config, Connector, MaybeTlsStream,
+};
 use url::Url;
 use whalerein_proto::{
     EventEnvelope, HostRequest, HostResult, RequestReceipt, RequestState, RequestStateNotice,
@@ -1624,12 +1626,12 @@ impl DeviceWsClient {
         let handshake = async {
             if self.settings.secure() {
                 let connector = Connector::Rustls(self.settings.client_config()?);
-                connect_async_tls_with_config(request, Some(config), false, Some(connector))
+                connect_async_tls_with_config(request, Some(config), true, Some(connector))
                     .await
                     .map(|(socket, _)| socket)
                     .map_err(|error| handshake_error(&error))
             } else {
-                connect_async(request)
+                connect_async_with_config(request, Some(config), true)
                     .await
                     .map(|(socket, _)| socket)
                     .map_err(|error| handshake_error(&error))

@@ -273,10 +273,10 @@ class Fixture:
             },
         ))
         self.scenario = RustScenario(directory, start, runtime, request, provider)
-        # Access serves HTTP and the WebSocket transport on distinct loopback
-        # addresses so the shaped links keep their meaning: the Host uses the
-        # host link, the device uses the client link for HTTP and shares the
-        # host link for WebSocket.
+        # Access serves HTTP and /v1/ws on 0.0.0.0:18080 so Host and Client
+        # connect to distinct shaped loopback addresses: Host uses 127.0.0.2
+        # (host link), while Client uses 127.0.0.3 (client link) for both HTTP
+        # and WebSocket.
         config = self.scenario.config.read_text()
         config = config.replace(
             'listen: "127.0.0.1:18080"',
@@ -285,17 +285,17 @@ class Fixture:
         )
         config = config.replace(
             'public_url: "http://127.0.0.1:18080"',
-            f'public_url: "http://{network.CLIENT_ADDRESS}:18080"',
+            f'public_url: "http://{network.CLIENT_ADDRESS}:{network.HTTP_PORT}"',
             1,
         )
         config = config.replace(
             'ws:\n  listen: "127.0.0.1:18082"',
-            f'ws:\n  listen: "{network.HOST_ADDRESS}:{network.WS_PORT}"',
+            'ws:\n  listen: ""',
             1,
         )
         config = config.replace(
             'public_url: "ws://127.0.0.1:18082/v1/ws"',
-            f'public_url: "ws://{network.HOST_ADDRESS}:{network.WS_PORT}/v1/ws"',
+            f'public_url: "ws://{network.CLIENT_ADDRESS}:{network.WS_PORT}/v1/ws"',
             1,
         )
         self.scenario.config.write_text(config)
