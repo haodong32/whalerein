@@ -810,6 +810,8 @@ mode, Access admits an enrollment only after two independent checks:
    |{host_id}|{sha256(host_pubkeys, sorted, length-prefixed)}
    |{device_id}|{sha256(device_pubkeys, sorted, length-prefixed)}
    |{issued_at_unix_ms}|{expires_at_unix_ms}|{base64url(nonce)}
+   |{base64url(session_proof_public_key)}
+   |{key_id}
    ```
 
    Field order is fixed. Empty values stay empty. Key sets hash as sorted,
@@ -818,6 +820,16 @@ mode, Access admits an enrollment only after two independent checks:
    purpose, the region, the expiry, and that the signing key was valid at
    `issued_at_unix_ms`. An untrusted issuer, an unknown key id, a failed
    signature or a key outside its window refuses the request.
+
+   The final `key_id` line is inside the signed bytes, not a transport
+   envelope: it selects the pinned verification key and its validity window,
+   so pinning one key under two ids cannot reuse a signature and audit
+   attribution cannot be rewritten. `session_proof_public_key` is the reserved
+   App-session proof key bound at session creation (32 raw bytes, raw-URL
+   base64); it is empty for a host enrollment authorization. For a device
+   session permit, `nonce` is a stable binding to the Device credential the
+   authorization was minted for, not a per-request replay nonce; a host
+   enrollment also carries the nonce into its proof-of-possession input.
 
 2. **The Host's proof of possession.** The Host signs the enrollment proof
    input with the approved Host **signing** key:
@@ -852,6 +864,24 @@ Host directory summaries (`HostReady`) carry `agent_count` and
 `connected_clients` counts signed by the Host; full per-client identities stay
 local to the Hub. Device request submission cannot invoke internal control
 request kinds.
+
+### App-session permit
+
+A Device session permit is the same
+`ExternalAuthorization` message with `purpose=device_session`, carried as one
+unpadded base64url token (`base64.RawURLEncoding`) in
+`Authorization: Bearer <permit>`. The token is a short-lived bearer credential
+whose issue-to-expiry lifetime is at most five minutes; Access verifies the
+signature, issuer, audience, region, environment, authority revision, device
+key, proof key and time window locally against the pinned keys and never calls
+Cloud for admission. Presenting the token within its window is the admission
+proof, so `nonce` is not a per-request challenge.
+
+Access strict-decodes the token before touching the credential digest. A padded
+spelling, a non-zero trailing bit or any other non-canonical base64 form is
+refused, and `credential_hash` is `SHA-256` of the decoded protobuf bytes, never
+of the base64 text. One permit therefore has exactly one accepted spelling and
+one digest; two encodings cannot fence each other out as separate credentials.
 
 ### Typed send follow-up
 
@@ -2026,6 +2056,16 @@ digest/snapshot repair.
   Conflict` with the protobuf receipt.
 - **`GET /api/v1/nodes/revocations`**: monotonic cursor-paged revocation log
   (`session_revoked`, `host_removed`, `device_revoked`) polled by Access nodes.
+  Each page carries `entries`, the next cursor as `next`, and the additive
+  `compactedThrough` int64 watermark: the highest sequence a purge has
+  permanently deleted. A node whose durable cursor is below
+  `compactedThrough`, or whose first retained entry skips past `cursor + 1`,
+  has lost a permanent revocation. It must fail closed with
+  `ErrRevocationGap`, advance neither its cursor nor its freshness timestamp,
+  and remain unavailable until it is rebuilt or re-enrolled. The page and the
+  watermark are read in one transaction, so a concurrent purge cannot hide an
+  entry without reporting the gap; a Central that predates the field omits it
+  and the node reads zero.
 - **`POST /api/v1/nodes/usage`**: per-workspace usage reporting. The JSON body
   carries `nodeId`, a durable random `incarnation`, a monotonic `seq`, and
   per-workspace `samples` (`workspaceId`, `meter`, `bytesIn`, `bytesOut`,
