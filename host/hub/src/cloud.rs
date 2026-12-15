@@ -576,13 +576,15 @@ impl CloudEnrollment {
         }
         let ws_url = string_field(credential, "wsUrl")?;
         validate_websocket_url(ws_url)?;
+        let authority_public_key = string_field(credential, "authorityPublicKey")?;
+        validate_authority_key(authority_public_key)?;
         Ok(RelayCredential {
             ws_url: ws_url.into(),
             username: string_field(credential, "username")?.into(),
             password: password.into(),
             node_id: string_field(credential, "nodeId")?.into(),
             incarnation: string_field(credential, "incarnation")?.into(),
-            authority_public_key: string_field(credential, "authorityPublicKey")?.into(),
+            authority_public_key: authority_public_key.into(),
             access_origin: access_origin.into(),
             issuer: self.config.api_origin.clone(),
             workspace_id: workspace_id.into(),
@@ -628,6 +630,16 @@ fn validate_websocket_url(value: &str) -> Result<(), CloudError> {
         ));
     }
     Ok(())
+}
+
+fn validate_authority_key(value: &str) -> Result<(), CloudError> {
+    STANDARD
+        .decode(value.as_bytes())
+        .or_else(|_| URL_SAFE_NO_PAD.decode(value.as_bytes()))
+        .ok()
+        .filter(|bytes| bytes.len() == 32)
+        .map(|_| ())
+        .ok_or_else(|| CloudError::Protocol("Access relay authority key is invalid".into()))
 }
 
 fn string_field<'a>(value: &'a Value, key: &str) -> Result<&'a str, CloudError> {
@@ -994,6 +1006,46 @@ mod tests {
             "credential WebSocket URL must be rejected: {error:?}"
         );
         assert!(!error.to_string().contains("fixture-password"));
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn credential_exchange_rejects_an_invalid_authority_key() {
+        let (client, listener, origin, identity) = fixture().await;
+        let server = tokio::spawn(async move {
+            let (request, socket) = receive(&listener).await;
+            assert_eq!(request.headers["authorization"], format!("Bearer {BEARER}"));
+            let mut authorization = authorization(&origin, &identity);
+            authorization["authorization"]["purpose"] = json!("host_credential_recovery");
+            respond(socket, "200 OK", &authorization).await;
+
+            let (request, socket) = receive(&listener).await;
+            assert!(request
+                .line
+                .starts_with(&format!("POST /v1/enrollments/hosts/{HOST}/credential ")));
+            let mut credential = access_response()["credential"].clone();
+            credential["authorityPublicKey"] = json!(STANDARD.encode([1; 31]));
+            respond(
+                socket,
+                "200 OK",
+                &json!({
+                    "credential": credential,
+                    "state": "enrollment_ready",
+                    "revision": "1",
+                }),
+            )
+            .await;
+        });
+
+        let error = client
+            .enroll_with_bearer(BEARER, "workspace-1")
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(error, CloudError::Protocol(_)),
+            "the authority key must be rejected: {error:?}"
+        );
+        assert!(!error.to_string().contains("AQEBAQ"));
         server.await.unwrap();
     }
 
