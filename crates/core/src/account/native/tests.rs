@@ -89,6 +89,82 @@ async fn native_test_client(
 }
 
 #[tokio::test]
+async fn node_candidate_probes_are_bounded_and_report_only_successful_rtts() {
+    let reported = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let reported_for_server = Arc::clone(&reported);
+    let server = MockServer::start(Arc::new(move |request| {
+        let origin = format!("http://{}", request.headers["host"]);
+        match (request.method.as_str(), request.path.as_str()) {
+            ("GET", "/api/v1/hub/candidates") => MockResponse::json(
+                200,
+                &json!({
+                    "candidates": [
+                        {"nodeId": "node-b", "regionId": "region-1", "httpsUrl": origin},
+                        {"nodeId": "node-a", "regionId": "region-1", "httpsUrl": origin},
+                        {"nodeId": "bad-scheme", "regionId": "region-1", "httpsUrl": "ftp://example.test"},
+                        {"nodeId": "bad-url", "regionId": "region-1", "httpsUrl": "not a url"},
+                    ]
+                }),
+            ),
+            ("GET", "/healthz") => MockResponse::empty(200),
+            ("POST", "/api/v1/devices/node-probes") => {
+                let body: serde_json::Value =
+                    serde_json::from_slice(&request.body).unwrap_or_default();
+                assert_eq!(body["deviceId"], "fixture-device");
+                reported_for_server
+                    .lock()
+                    .unwrap()
+                    .push(body["probes"].clone());
+                MockResponse::empty(204)
+            }
+            _ => MockResponse::empty(404),
+        }
+    }))
+    .await;
+    let root = tempfile::tempdir().unwrap();
+    let (instance, secrets, _) = native_test_instance(root.path());
+    let client = native_test_client(&instance, &secrets, &server, true).await;
+    client
+        .save(&AccountState {
+            active: Some(seed_session(&client, "fixture-session")),
+            ..AccountState::default()
+        })
+        .unwrap();
+
+    let candidates = client.fetch_candidate_nodes().await.unwrap();
+    assert_eq!(candidates.len(), 4);
+    let probes = client.probe_candidate_nodes(&candidates).await;
+    assert_eq!(
+        probes
+            .iter()
+            .map(|probe| probe.node_id.as_str())
+            .collect::<Vec<_>>(),
+        ["node-a", "node-b"],
+        "invalid candidates are skipped and results are ordered by node id"
+    );
+    assert!(probes.iter().all(|probe| probe.rtt_ms >= 1));
+
+    assert_eq!(
+        client
+            .probe_and_report_node_quality("fixture-device")
+            .await
+            .unwrap(),
+        2
+    );
+    {
+        let reported = reported.lock().unwrap();
+        assert_eq!(reported.len(), 1);
+        assert_eq!(reported[0].as_array().unwrap().len(), 2);
+    }
+    // An empty device or an empty probe set is a no-op, never a Cloud call.
+    assert!(client.report_node_probes("", &probes).await.is_ok());
+    assert!(client
+        .report_node_probes("fixture-device", &[])
+        .await
+        .is_ok());
+}
+
+#[tokio::test]
 async fn account_device_flow_denial_expiry_and_cancellation_leave_no_active_session() {
     for outcome in ["denied", "expired", "cancelled"] {
         let cancel = outcome == "cancelled";

@@ -973,6 +973,32 @@ kg3kmwrRgJT2uxIVgusk+cBIKzWjxMwkC7uvy8RsrQ==
     }
 
     #[test]
+    fn validate_instance_checks_a_candidate_without_touching_the_document() {
+        let root = tempfile::tempdir().unwrap();
+        bootstrap(root.path());
+        let document_path = document(root.path());
+        let path = Path::new(&document_path);
+        let before = fs::read(path).unwrap();
+
+        let view = validate_instance(path, &standalone_input(Some(VALID_PEM))).unwrap();
+        assert!(view
+            .instances
+            .iter()
+            .any(|instance| instance.id == "standalone"));
+        // Validation never materializes the instance or rewrites the document.
+        assert_eq!(fs::read(path).unwrap(), before);
+        assert!(!root.path().join("client/instances/standalone").exists());
+
+        let mut invalid = standalone_input(None);
+        invalid.id = "../escape".into();
+        assert_eq!(
+            validate_instance(path, &invalid).unwrap_err().code,
+            ErrorCode::InvalidInput
+        );
+        assert_eq!(fs::read(path).unwrap(), before);
+    }
+
+    #[test]
     fn valid_pem_is_staged_materialized_and_removable() {
         let root = tempfile::tempdir().unwrap();
         bootstrap(root.path());

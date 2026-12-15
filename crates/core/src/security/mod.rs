@@ -86,6 +86,38 @@ pub enum SecurityError {
 mod tests {
     use super::*;
 
+    #[cfg(unix)]
+    #[test]
+    fn the_file_secret_store_round_trips_and_rejects_public_directories() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let root = tempfile::tempdir().unwrap();
+        let store = FileSecretStore::new(root.path().join("private"));
+        assert_eq!(store.load("device-key").expect("missing store"), None);
+        store.save("device-key", b"secret").expect("save");
+        assert_eq!(
+            store.load("device-key").expect("load").as_deref(),
+            Some(b"secret".as_slice())
+        );
+        store.delete("device-key").expect("delete");
+        assert_eq!(store.load("device-key").expect("load"), None);
+        // Deleting an absent key and using an absent store are both no-ops.
+        store.delete("device-key").expect("idempotent delete");
+        assert!(FileSecretStore::new(root.path().join("absent"))
+            .load("device-key")
+            .expect("absent store")
+            .is_none());
+
+        // A store directory readable by another user must never be trusted.
+        let public = root.path().join("public");
+        std::fs::create_dir(&public).unwrap();
+        std::fs::set_permissions(&public, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let public_store = FileSecretStore::new(&public);
+        assert!(public_store.save("device-key", b"secret").is_err());
+        assert!(public_store.load("device-key").is_err());
+        assert!(public_store.delete("device-key").is_err());
+    }
+
     #[test]
     fn uses_exact_pairing_and_channel_prologues() {
         assert_eq!(

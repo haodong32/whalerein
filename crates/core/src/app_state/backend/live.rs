@@ -1220,6 +1220,70 @@ mod tests {
             .answer_questions(&key, &batch, Vec::<QuestionAnswer>::new())
             .await
             .is_err());
+        assert!(backend.load_session_details(&key).await.is_err());
+        assert!(backend.load_session_agents("host-1").await.is_err());
+        assert!(backend.load_session_create_agents("host-1").await.is_err());
+        assert!(backend.session_create_supported("host-1").await.is_err());
+        assert!(backend
+            .load_host_model_catalog("host-1", Some("ios"))
+            .await
+            .is_err());
+        assert!(backend.load_session_model_catalog(&key).await.is_err());
+        let _ = backend.load_cached_history(&key).await;
+        assert!(backend.recover_send(&key, "operation-1").await.is_err());
+        assert!(backend
+            .recover_retained_send("operation-1", false)
+            .await
+            .is_err());
+        let reference = crate::history::MessageReference::new(
+            key.clone(),
+            "message-1",
+            "source-locator-1",
+            "content-v2",
+        )
+        .expect("message reference");
+        assert!(backend.read_history_message(&reference).await.is_err());
+        let _ = backend.load_cached_message_count(&key).await;
+        assert!(backend
+            .send_message_with_operation_id(
+                "operation-2",
+                &key,
+                "hello",
+                DeliveryMode::EnqueueAfterRun,
+            )
+            .await
+            .is_err());
+        assert!(backend.wait_for_quiescence(&key, 10).await.is_err());
+        assert!(backend.cancel_question(&key, &batch).await.is_err());
+        assert!(backend.refresh_questions(&key).await.is_err());
+        assert!(backend.refresh_approvals(&key).await.is_err());
+        let _ = backend.load_draft(&key).await;
+        let _ = backend.save_draft(&key, "draft").await;
+        let _ = backend.clear_draft(&key).await;
+        let _ = backend.select_default_host("host-1").await;
+        let _ = backend
+            .set_last_session(LastSessionRef {
+                host_id: "host-1".to_owned(),
+                session_id: "session-1".to_owned(),
+                title: "Synthetic session".to_owned(),
+            })
+            .await;
+        let _ = backend.clear_last_session().await;
+        let _ = backend.refresh_diagnostics().await;
+        let _ = backend.clear_diagnostics().await;
+        assert!(backend.describe_attachment(&key, "ref-1").await.is_err());
+        assert!(backend.load_retained_operations().await.is_err());
+        assert!(backend
+            .recover_pending_command("operation-1")
+            .await
+            .is_err());
+        assert!(backend.revoke_cloud_host("host-1").await.is_err());
+        let _ = backend.revoke_device().await;
+        backend.stop_host_monitor().await.expect("stop monitor");
+        backend
+            .forget_local_device()
+            .await
+            .expect("an unpaired profile has no remote grant to revoke");
         assert!(backend
             .observe(&key, ObservationInterests::both())
             .await
@@ -1329,5 +1393,31 @@ mod tests {
         let rendered = format!("{account:?} {session:?} {host:?} {attempt:?} {connected:?}");
         assert!(!rendered.contains("secret"));
         assert!(!rendered.contains("access_url"));
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn the_live_backend_host_monitor_registers_and_releases_hosts() {
+        let (_dir, backend, _key) = fixture();
+        // Empty and duplicate host ids are normalized; an unpaired Core still
+        // owns a monitor task whose failure is reported through the stream.
+        let subscription = backend
+            .start_host_monitor(vec![
+                "".to_owned(),
+                "host-1".to_owned(),
+                "host-1".to_owned(),
+            ])
+            .await
+            .expect("start monitor");
+        backend.stop_host_monitor().await.expect("stop monitor");
+        drop(subscription);
+        let empty = backend
+            .start_host_monitor(Vec::new())
+            .await
+            .expect("empty monitor");
+        assert!(empty.changes.is_empty());
+        backend
+            .stop_host_monitor()
+            .await
+            .expect("stop empty monitor");
     }
 }

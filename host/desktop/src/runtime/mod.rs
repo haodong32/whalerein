@@ -587,6 +587,19 @@ impl HealthProbe for RuntimeProbe {
     }
 }
 
+/// Timing knobs for [`run_idle_route_monitor`]. Production keeps the fixed
+/// cadence below; tests shorten it so one or more idle checks run promptly.
+#[derive(Clone, Copy)]
+struct IdleRouteTiming {
+    initial_delay: Duration,
+    check_interval: Duration,
+}
+
+const IDLE_ROUTE_TIMING: IdleRouteTiming = IdleRouteTiming {
+    initial_delay: Duration::from_secs(30),
+    check_interval: Duration::from_secs(600),
+};
+
 /// Periodically checks with Central while this Cloud-connected Hub has zero
 /// connected clients, migrating smoothly to a better Access node if Central
 /// recommends a switch. Exits immediately when `shutdown` becomes `true`.
@@ -595,11 +608,35 @@ async fn run_idle_route_monitor(
     router: Arc<HostRouter>,
     credential: RelayCredential,
     installation_id: String,
-    mut shutdown: watch::Receiver<bool>,
+    shutdown: watch::Receiver<bool>,
 ) {
-    const INITIAL_DELAY: std::time::Duration = std::time::Duration::from_secs(30);
-    const CHECK_INTERVAL: std::time::Duration = std::time::Duration::from_secs(600);
+    let idle_router = Arc::clone(&router);
+    run_idle_route_monitor_with(
+        weak,
+        router,
+        credential,
+        installation_id,
+        shutdown,
+        IDLE_ROUTE_TIMING,
+        move || idle_router.connected_client_count() == 0,
+    )
+    .await;
+}
 
+/// [`run_idle_route_monitor`] with injectable timing and an idle predicate.
+/// The predicate always derives from the router in production; tests use it to
+/// model a client connecting between the probe and the switch decision.
+async fn run_idle_route_monitor_with<I>(
+    weak: std::sync::Weak<Runtime>,
+    router: Arc<HostRouter>,
+    credential: RelayCredential,
+    installation_id: String,
+    mut shutdown: watch::Receiver<bool>,
+    timing: IdleRouteTiming,
+    mut is_idle: I,
+) where
+    I: FnMut() -> bool,
+{
     let mut cached_candidates: Vec<whalerein_hub::cloud::CandidateNode> = Vec::new();
     let mut cached_client: Option<whalerein_hub::cloud::CloudEnrollment> = None;
     let disconnect_notify = router.disconnect_notifier();
@@ -607,9 +644,9 @@ async fn run_idle_route_monitor(
     loop {
         let wait = if first {
             first = false;
-            INITIAL_DELAY
+            timing.initial_delay
         } else {
-            CHECK_INTERVAL
+            timing.check_interval
         };
         tokio::select! {
             _ = shutdown.changed() => {
@@ -623,7 +660,7 @@ async fn run_idle_route_monitor(
         if *shutdown.borrow() {
             return;
         }
-        if router.connected_client_count() > 0 {
+        if !is_idle() {
             continue;
         }
         let Some(runtime) = weak.upgrade() else {
@@ -676,7 +713,7 @@ async fn run_idle_route_monitor(
             cached_candidates.clear();
             continue;
         }
-        if *shutdown.borrow() || router.connected_client_count() > 0 {
+        if *shutdown.borrow() || !is_idle() {
             continue;
         }
         let recent_disconnects = router.recent_disconnect_count();
@@ -700,7 +737,7 @@ async fn run_idle_route_monitor(
             }) => {
                 // Re-check idle condition right before switching so an active
                 // client that just connected is never interrupted.
-                if *shutdown.borrow() || router.connected_client_count() > 0 {
+                if *shutdown.borrow() || !is_idle() {
                     continue;
                 }
                 // Persist the migrated credential so a Desktop restart does not
@@ -1530,5 +1567,474 @@ mod tests {
             .iter()
             .any(|recent| recent.code == "transport_stopped"));
         runtime.shutdown();
+    }
+
+    /// A loopback Cloud/​Access HTTP fixture. `reply` receives the request
+    /// ordinal, the exact path, and the body, and returns status plus JSON.
+    async fn serve_cloud_http<F>(
+        listener: tokio::net::TcpListener,
+        seen: Arc<Mutex<Vec<(String, Vec<u8>)>>>,
+        reply: F,
+    ) where
+        F: Fn(usize, &str, &[u8]) -> (u16, String) + Send + Sync + 'static,
+    {
+        loop {
+            let Ok((mut stream, _)) = listener.accept().await else {
+                return;
+            };
+            let Some((path, body)) = read_test_http_request(&mut stream).await else {
+                continue;
+            };
+            let index = {
+                let mut seen = seen.lock().unwrap();
+                let index = seen.len();
+                seen.push((path.clone(), body.clone()));
+                index
+            };
+            let (status, body) = reply(index, &path, &body);
+            let reason = match status {
+                200 => "OK",
+                404 => "Not Found",
+                _ => "Internal Server Error",
+            };
+            let response = format!(
+                "HTTP/1.1 {status} {reason}\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            let _ = stream.write_all(response.as_bytes()).await;
+            let _ = stream.flush().await;
+        }
+    }
+
+    async fn read_test_http_request(stream: &mut TcpStream) -> Option<(String, Vec<u8>)> {
+        let mut buffer = Vec::new();
+        let mut chunk = [0u8; 4096];
+        loop {
+            let read = stream.read(&mut chunk).await.ok()?;
+            if read == 0 {
+                return None;
+            }
+            buffer.extend_from_slice(&chunk[..read]);
+            let Some(end) = buffer.windows(4).position(|window| window == b"\r\n\r\n") else {
+                continue;
+            };
+            let head = String::from_utf8_lossy(&buffer[..end]).to_string();
+            let path = head.lines().next()?.split_whitespace().nth(1)?.to_string();
+            let content_length = head
+                .lines()
+                .find_map(|line| {
+                    line.to_ascii_lowercase()
+                        .strip_prefix("content-length:")
+                        .and_then(|value| value.trim().parse::<usize>().ok())
+                })
+                .unwrap_or(0);
+            while buffer.len() < end + 4 + content_length {
+                let read = stream.read(&mut chunk).await.ok()?;
+                if read == 0 {
+                    return None;
+                }
+                buffer.extend_from_slice(&chunk[..read]);
+            }
+            let body = buffer[end + 4..end + 4 + content_length].to_vec();
+            return Some((path, body));
+        }
+    }
+
+    fn cloud_candidates(origin: &str) -> String {
+        serde_json::json!({
+            "candidates": [{
+                "nodeId": "node-2",
+                "regionId": "local",
+                "httpsUrl": origin,
+            }]
+        })
+        .to_string()
+    }
+
+    fn enrollment_authorization(
+        origin: &str,
+        host_id: &str,
+        identity: &HostIdentity,
+    ) -> serde_json::Value {
+        use base64::engine::general_purpose::STANDARD;
+        use base64::Engine as _;
+        serde_json::json!({
+            "authorization": {
+                "authVersion": "whalerein/v1/ext-auth-v1",
+                "purpose": "host_enrollment",
+                "hostId": host_id,
+                "issuer": origin,
+                "audience": origin,
+                "regionId": "local",
+                "expiresAtUnixMs": whalerein_hub::util::now_unix_ms() + 60_000,
+                "hostPublicKeys": [
+                    STANDARD.encode(identity.authorization_public_key()),
+                    STANDARD.encode(identity.pq_public_key()),
+                ],
+                "authorizationId": "authorization-1",
+                "operationId": "op-1",
+                "workspaceId": "ws",
+                "enrollmentRevision": "1",
+                "nonce": STANDARD.encode([7u8; 16]),
+            }
+        })
+    }
+
+    fn enrollment_response(host_id: &str, ws_url: &str) -> String {
+        serde_json::json!({
+            "status": {
+                "hostId": host_id,
+                "workspaceId": "ws",
+                "enrollmentRevision": "1",
+                "operationId": "op-1",
+            },
+            "credential": {
+                "password": "secret",
+                "hostId": host_id,
+                "wsUrl": ws_url,
+                "username": "host",
+                "nodeId": "node-2",
+                "incarnation": "2",
+                "authorityPublicKey": "A".repeat(43),
+            }
+        })
+        .to_string()
+    }
+
+    fn idle_route_credential(issuer: &str, ws_url: String) -> RelayCredential {
+        RelayCredential {
+            ws_url,
+            username: "host".to_string(),
+            password: "secret".to_string(),
+            node_id: "node-1".to_string(),
+            incarnation: "1".to_string(),
+            authority_public_key: "A".repeat(43),
+            access_origin: "https://access.example".to_string(),
+            issuer: issuer.to_string(),
+            workspace_id: "ws".to_string(),
+            region: "local".to_string(),
+            service: "service".to_string(),
+            environment: "local".to_string(),
+            enrollment_revision: "1".to_string(),
+            operation_id: "op".to_string(),
+        }
+    }
+
+    async fn cloud_runtime_with_identity(
+        state: &TempState,
+        identity: Arc<HostIdentity>,
+        credential: RelayCredential,
+    ) -> Arc<Runtime> {
+        let _metrics_guard = METRICS_ENV_LOCK.lock().await;
+        let hub = Hub::open(HubConfig::new(state.path().join("host"))).unwrap();
+        hub.set_authority(
+            AuthorityId::cloud("ws", "local").unwrap(),
+            ServiceMode::Cloud,
+        )
+        .unwrap();
+        Runtime::start_async(hub, identity, Some(credential), "runtime-test", None).await
+    }
+
+    #[tokio::test]
+    async fn idle_route_monitor_switches_and_persists_the_migrated_credential() {
+        let state = TempState::new();
+        let (relay, relay_task) = stalled_ws().await;
+        let (target_relay, target_task) = stalled_ws().await;
+        let identity = Arc::new(HostIdentity::generate());
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("Cloud fixture listener");
+        let origin = format!("http://{}", listener.local_addr().unwrap());
+        let authorization = enrollment_authorization(&origin, "runtime-test", &identity);
+        let target_ws = format!("ws://{target_relay}");
+        let enrolled = enrollment_response("runtime-test", &target_ws);
+        let candidates = cloud_candidates(&origin);
+        let target_origin = origin.clone();
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let server = tokio::spawn(serve_cloud_http(
+            listener,
+            Arc::clone(&seen),
+            move |index, path, _body| match (index, path) {
+                (0, "/api/v1/hub/candidates") => (200, candidates.clone()),
+                (1 | 2, "/healthz") => (200, "{\"status\":\"ok\"}".to_string()),
+                (3, "/api/v1/hub/route-check") => (
+                    200,
+                    serde_json::json!({
+                        "action": "switch",
+                        "reason": "better_node",
+                        "authorization": authorization["authorization"],
+                        "target": {
+                            "accessOrigin": target_origin.clone(),
+                            "region": "local",
+                        },
+                        "candidates": [],
+                    })
+                    .to_string(),
+                ),
+                (4, "/v1/enrollments/hosts") => (200, enrolled.clone()),
+                _ => (404, "{}".to_string()),
+            },
+        ));
+
+        let credential = idle_route_credential(&origin, format!("ws://{relay}"));
+        let runtime = cloud_runtime_with_identity(&state, identity, credential.clone()).await;
+        let router = runtime.router().expect("cloud router");
+        let (_shutdown_tx, shutdown_rx) = watch::channel(false);
+        let monitor = tokio::spawn(run_idle_route_monitor_with(
+            Arc::downgrade(&runtime),
+            router,
+            credential,
+            "runtime-test".to_string(),
+            shutdown_rx,
+            IdleRouteTiming {
+                initial_delay: Duration::from_millis(5),
+                check_interval: Duration::from_millis(5),
+            },
+            || true,
+        ));
+        tokio::time::timeout(Duration::from_secs(10), monitor)
+            .await
+            .expect("the idle monitor must finish after a switch")
+            .expect("monitor task");
+
+        let saved_path = state.path().join("relay-credential-local.json");
+        let saved: RelayCredential = serde_json::from_slice(
+            &std::fs::read(&saved_path).expect("the migrated credential must be persisted"),
+        )
+        .expect("persisted credential");
+        assert_eq!(saved.node_id, "node-2");
+        assert_eq!(saved.ws_url, target_ws);
+        assert_eq!(saved.access_origin, origin);
+
+        let seen = seen.lock().unwrap();
+        assert_eq!(
+            seen.iter()
+                .filter(|(path, _)| path == "/api/v1/hub/candidates")
+                .count(),
+            1
+        );
+        assert!(seen
+            .iter()
+            .any(|(path, _)| path == "/api/v1/hub/route-check"));
+        assert!(seen.iter().any(|(path, _)| path == "/v1/enrollments/hosts"));
+
+        runtime.shutdown();
+        server.abort();
+        relay_task.abort();
+        target_task.abort();
+    }
+
+    #[tokio::test]
+    async fn idle_route_monitor_rechecks_idle_after_the_route_decision() {
+        let state = TempState::new();
+        let (relay, relay_task) = stalled_ws().await;
+        let identity = Arc::new(HostIdentity::generate());
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("Cloud fixture listener");
+        let origin = format!("http://{}", listener.local_addr().unwrap());
+        let authorization = enrollment_authorization(&origin, "runtime-test", &identity);
+        let enrolled = enrollment_response("runtime-test", "ws://127.0.0.1:1");
+        let candidates = cloud_candidates(&origin);
+        let target_origin = origin.clone();
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let server = tokio::spawn(serve_cloud_http(
+            listener,
+            Arc::clone(&seen),
+            move |index, path, _body| match (index, path) {
+                (0, "/api/v1/hub/candidates") => (200, candidates.clone()),
+                (1 | 2, "/healthz") => (200, "{\"status\":\"ok\"}".to_string()),
+                (3, "/api/v1/hub/route-check") => (
+                    200,
+                    serde_json::json!({
+                        "action": "switch",
+                        "reason": "better_node",
+                        "authorization": authorization["authorization"],
+                        "target": {
+                            "accessOrigin": target_origin.clone(),
+                            "region": "local",
+                        },
+                        "candidates": [],
+                    })
+                    .to_string(),
+                ),
+                (4, "/v1/enrollments/hosts") => (200, enrolled.clone()),
+                _ => (500, "{}".to_string()),
+            },
+        ));
+
+        let credential = idle_route_credential(&origin, format!("ws://{relay}"));
+        let runtime = cloud_runtime_with_identity(&state, identity, credential.clone()).await;
+        let router = runtime.router().expect("cloud router");
+        let (shutdown_tx, shutdown_rx) = watch::channel(false);
+        let idle_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let idle_for_monitor = Arc::clone(&idle_calls);
+        let monitor = tokio::spawn(run_idle_route_monitor_with(
+            Arc::downgrade(&runtime),
+            router,
+            credential,
+            "runtime-test".to_string(),
+            shutdown_rx,
+            IdleRouteTiming {
+                initial_delay: Duration::from_millis(5),
+                check_interval: Duration::from_millis(5),
+            },
+            move || idle_for_monitor.fetch_add(1, Ordering::SeqCst) < 2,
+        ));
+
+        tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                let decided = seen
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .any(|(path, _)| path == "/api/v1/hub/route-check");
+                if decided {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("the monitor must consult Central while idle");
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while idle_calls.load(Ordering::SeqCst) < 3 {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("the switch decision must be re-checked against the idle predicate");
+        assert!(
+            !state.path().join("relay-credential-local.json").exists(),
+            "a client that connected before the switch must keep the current route"
+        );
+        shutdown_tx.send(true).unwrap();
+        tokio::time::timeout(Duration::from_secs(5), monitor)
+            .await
+            .expect("the monitor must stop on shutdown")
+            .expect("monitor task");
+        assert!(idle_calls.load(Ordering::SeqCst) >= 3);
+
+        runtime.shutdown();
+        server.abort();
+        relay_task.abort();
+    }
+
+    #[tokio::test]
+    async fn idle_route_monitor_exits_immediately_on_shutdown() {
+        let state = TempState::new();
+        let (relay, relay_task) = stalled_ws().await;
+        let identity = Arc::new(HostIdentity::generate());
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("Cloud fixture listener");
+        let origin = format!("http://{}", listener.local_addr().unwrap());
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let server = tokio::spawn(serve_cloud_http(
+            listener,
+            Arc::clone(&seen),
+            |_index, _path, _body| (500, "{}".to_string()),
+        ));
+        let credential = idle_route_credential(&origin, format!("ws://{relay}"));
+        let runtime = cloud_runtime_with_identity(&state, identity, credential.clone()).await;
+        let router = runtime.router().expect("cloud router");
+        let (shutdown_tx, shutdown_rx) = watch::channel(false);
+        let monitor = tokio::spawn(run_idle_route_monitor_with(
+            Arc::downgrade(&runtime),
+            router,
+            credential,
+            "runtime-test".to_string(),
+            shutdown_rx,
+            IdleRouteTiming {
+                initial_delay: Duration::from_secs(30),
+                check_interval: Duration::from_secs(600),
+            },
+            || true,
+        ));
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        shutdown_tx.send(true).unwrap();
+        tokio::time::timeout(Duration::from_secs(2), monitor)
+            .await
+            .expect("shutdown must interrupt the initial delay")
+            .expect("monitor task");
+        assert!(
+            seen.lock().unwrap().is_empty(),
+            "shutdown during the initial delay must not consult Central"
+        );
+
+        runtime.shutdown();
+        server.abort();
+        relay_task.abort();
+    }
+
+    #[tokio::test]
+    async fn idle_route_monitor_refetches_candidates_after_an_empty_probe_set() {
+        let state = TempState::new();
+        let (relay, relay_task) = stalled_ws().await;
+        let identity = Arc::new(HostIdentity::generate());
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("Cloud fixture listener");
+        let origin = format!("http://{}", listener.local_addr().unwrap());
+        let candidates = cloud_candidates(&origin);
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let server = tokio::spawn(serve_cloud_http(
+            listener,
+            Arc::clone(&seen),
+            move |_index, path, _body| match path {
+                "/api/v1/hub/candidates" => (200, candidates.clone()),
+                "/healthz" => (500, "{}".to_string()),
+                _ => (500, "{}".to_string()),
+            },
+        ));
+        let credential = idle_route_credential(&origin, format!("ws://{relay}"));
+        let runtime = cloud_runtime_with_identity(&state, identity, credential.clone()).await;
+        let router = runtime.router().expect("cloud router");
+        let (shutdown_tx, shutdown_rx) = watch::channel(false);
+        let monitor = tokio::spawn(run_idle_route_monitor_with(
+            Arc::downgrade(&runtime),
+            router,
+            credential,
+            "runtime-test".to_string(),
+            shutdown_rx,
+            IdleRouteTiming {
+                initial_delay: Duration::from_millis(5),
+                check_interval: Duration::from_millis(10),
+            },
+            || true,
+        ));
+        tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                let fetches = seen
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .filter(|(path, _)| path == "/api/v1/hub/candidates")
+                    .count();
+                if fetches >= 2 {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("stale candidates must be cleared before the next check");
+        shutdown_tx.send(true).unwrap();
+        tokio::time::timeout(Duration::from_secs(5), monitor)
+            .await
+            .expect("the monitor must stop on shutdown")
+            .expect("monitor task");
+        let seen = seen.lock().unwrap();
+        assert!(
+            !seen
+                .iter()
+                .any(|(path, _)| path == "/api/v1/hub/route-check"),
+            "an empty probe set must not produce a route decision"
+        );
+
+        runtime.shutdown();
+        server.abort();
+        relay_task.abort();
     }
 }
