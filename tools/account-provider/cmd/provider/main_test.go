@@ -140,6 +140,7 @@ func TestIssuedAuthorizationVerifiesWithThePublishedKey(t *testing.T) {
 		IssuedAtUnixMS:  body.Authorization.IssuedAtUnixMS,
 		ExpiresAtUnixMS: body.Authorization.ExpiresAtUnixMS,
 		Nonce:           mustDecode(t, body.Authorization.Nonce),
+		KeyID:           body.Authorization.KeyID,
 	})
 	if rebuilt != body.CanonicalInput {
 		t.Fatalf("rebuilt input differs:\n%s\n%s", rebuilt, body.CanonicalInput)

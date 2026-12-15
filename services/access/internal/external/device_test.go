@@ -280,12 +280,17 @@ func TestManagedPairingRequiresMatchingSessionPermission(t *testing.T) {
 	a.DevicePublicKeys = [][]byte{make([]byte, identity.PublicKeySize)}
 	claim := &whalereinv1.PairingClaimRequest{ClaimId: a.OperationId, DeviceId: a.DeviceId}
 	a = h.signer.authorize(t, a)
-	const token = "regional fixture token"
+	// The bearer is a raw-URL base64 permit, so the fixture must be canonical.
+	const token = "cmVnaW9uYWwgZml4dHVyZSB0b2tlbg"
+	credentialHash, err := PermitDigest(token)
+	if err != nil {
+		t.Fatal(err)
+	}
 	fingerprint := identity.Fingerprint(a.DevicePublicKeys[0])
 	permission := store.DeviceSession{
 		ID: a.Precondition, DeviceID: a.DeviceId, AuthorityRevision: "serving",
 		WorkspaceID: a.WorkspaceId, RegionID: a.RegionId, KeyFingerprint: fingerprint,
-		CredentialHash: HashBytes([]byte(token)),
+		CredentialHash: credentialHash,
 	}
 	h.service.trust.SessionAuthorityRevision = "serving"
 	data := &sessionFixture{current: permission}

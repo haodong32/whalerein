@@ -30,6 +30,7 @@ func baseFields() Fields {
 		IssuedAtUnixMS:     1000,
 		ExpiresAtUnixMS:    2000,
 		Nonce:              []byte("0123456789abcdef"),
+		KeyID:              "issuer-1",
 	}
 }
 
@@ -58,6 +59,7 @@ func TestInputBindsEveryField(t *testing.T) {
 		"operation id":        func(f *Fields) { f.OperationID = "op-2" },
 		"precondition":        func(f *Fields) { f.Precondition = "" },
 		"expected revision":   func(f *Fields) { f.ExpectedRevision = "7" },
+		"key id":              func(f *Fields) { f.KeyID = "issuer-2" },
 		"host id":             func(f *Fields) { f.HostID = "host-2" },
 		"host keys":           func(f *Fields) { f.HostPubkeys = keys("host-signing", "host-noise-2") },
 		"device id":           func(f *Fields) { f.DeviceID = "device-1" },
@@ -114,8 +116,11 @@ func TestEncodedValuesUseBase64URLWithoutPadding(t *testing.T) {
 	input := Input(fields)
 
 	encodedNonce := base64.RawURLEncoding.EncodeToString(nonce)
-	if !strings.HasSuffix(input, "|"+encodedNonce) {
-		t.Fatalf("the nonce must be encoded as raw URL base64 at the end of the input: %q", input)
+	if !strings.Contains(input, "|"+encodedNonce+"\n|") {
+		t.Fatalf("the nonce must be encoded as raw URL base64 in the input: %q", input)
+	}
+	if !strings.HasSuffix(input, "|"+fields.KeyID) {
+		t.Fatalf("the key id must be signed last: %q", input)
 	}
 	digest := HashKeys(nil)
 	for _, encoded := range []string{encodedNonce, digest} {

@@ -189,6 +189,7 @@ func (p *provider) issue(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusConflict, "authorization_expired", err.Error())
 		return
 	}
+	fields.KeyID = key.ID
 	signature := key.Sign(canonical.Input(fields))
 
 	writeJSON(w, http.StatusCreated, map[string]any{

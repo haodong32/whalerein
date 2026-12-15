@@ -132,7 +132,11 @@ func (s *Service) RegisterSessionProof(ctx context.Context, sessionID, credentia
 		expires-issued > 60_000 || issued > now.Add(5*time.Second).UnixMilli() {
 		return ErrAuthorizationMismatch
 	}
-	permission, err := s.deviceSessions.DeviceSessionByCredential(ctx, HashBytes([]byte(credential)), now)
+	digest, err := PermitDigest(credential)
+	if err != nil {
+		return ErrAuthorizationMismatch
+	}
+	permission, err := s.deviceSessions.DeviceSessionByCredential(ctx, digest, now)
 	if err != nil || permission.ID != sessionID || permission.DeviceID != proof.GetDeviceId() ||
 		permission.AuthorityRevision != s.trust.SessionAuthorityRevision ||
 		len(permission.ProofPublicKey) != ed25519.PublicKeySize {
@@ -259,7 +263,11 @@ func (s *Service) RelayAuthority(ctx context.Context, credential string, authori
 		issued > now.Add(5*time.Second).UnixMilli() || now.Sub(time.UnixMilli(issued)) > 5*time.Minute {
 		return ErrAuthorizationMismatch
 	}
-	permission, err := s.deviceSessions.DeviceSessionByCredential(ctx, HashBytes([]byte(credential)), now)
+	digest, err := PermitDigest(credential)
+	if err != nil {
+		return ErrAuthorizationMismatch
+	}
+	permission, err := s.deviceSessions.DeviceSessionByCredential(ctx, digest, now)
 	if err != nil || permission.ID != authority.GetSessionId() || permission.DeviceID != authority.GetDeviceId() ||
 		permission.AuthorityRevision != s.trust.SessionAuthorityRevision {
 		return ErrAuthorizationMismatch

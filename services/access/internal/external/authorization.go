@@ -68,6 +68,17 @@ func (t Trust) key(id string) (VerificationKey, error) {
 }
 
 // CanonicalInput renders the exact bytes an authorization signs.
+//
+// KeyId is the final field. It selects the pinned verification key and its
+// validity window, so leaving it outside the signature would let one key pinned
+// under two ids reuse a signature across windows and would leave audit
+// attribution unsigned.
+//
+// Nonce is a stable binding to the Device credential the authorization was
+// minted for, not a per-request replay nonce: the signed authorization is a
+// short-lived bearer credential, and presenting it is the admission proof.
+// SessionProofPublicKey is the reserved App-session proof key bound at session
+// creation, never a challenge nonce.
 func CanonicalInput(auth *whalereinv1.ExternalAuthorization) string {
 	version := auth.GetAuthVersion()
 	if version == "" {
@@ -93,6 +104,7 @@ func CanonicalInput(auth *whalereinv1.ExternalAuthorization) string {
 		"|" + strconv.FormatInt(auth.GetExpiresAtUnixMs(), 10),
 		"|" + base64.RawURLEncoding.EncodeToString(auth.GetNonce()),
 		"|" + base64.RawURLEncoding.EncodeToString(auth.GetSessionProofPublicKey()),
+		"|" + auth.GetKeyId(),
 	}
 	return strings.Join(lines, "\n")
 }
