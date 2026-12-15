@@ -368,6 +368,12 @@ func (s *Server) handleHostReady(result *whalereinv1.HostResult, source uint64) 
 		return
 	}
 	if !s.startReadinessWork(60*time.Second, func(ctx context.Context) {
+		if source != 0 {
+			current, ok := s.registry.HostConnection(hostID)
+			if !ok || current.ID != source {
+				return
+			}
+		}
 		if err := handler(ctx, hostID, &ready); err != nil {
 			s.relay.metrics.RouteError()
 			s.logger.Warn("host readiness handling failed", "host", s.relay.masker.Host(hostID), "error", err.Error())
