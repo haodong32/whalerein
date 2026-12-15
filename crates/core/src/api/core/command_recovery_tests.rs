@@ -931,7 +931,7 @@ async fn pending_admission_rechecks_fence_after_lock_is_released() {
         .unwrap();
     let channel = core.ensure_channel("host-1", false).await.unwrap();
     let service = core.command_service().await.unwrap();
-    let held = crate::security::device::ProfileLock::acquire_admission(dir.path()).unwrap();
+    let held = crate::security::device::ProfileLock::acquire_admission_waiting(dir.path()).unwrap();
     // Publish the revocation fence while the admission lock is held. The
     // worker can only acquire the lock after the release below, so the test
     // observes the recheck deterministically instead of racing the marker
@@ -1114,7 +1114,7 @@ async fn held_profile_lock_does_not_block_executor_and_wait_is_cancellable() {
         .unwrap();
     let channel = core.ensure_channel("host-1", false).await.unwrap();
     let service = core.command_service().await.unwrap();
-    let held = crate::security::device::ProfileLock::acquire_admission(dir.path()).unwrap();
+    let held = crate::security::device::ProfileLock::acquire_admission_waiting(dir.path()).unwrap();
     let observed = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
     let flag = observed.clone();
     tokio::spawn(async move {
@@ -1357,7 +1357,7 @@ async fn cleanup_unlinks_only_the_locked_profile_after_path_replacement() {
         .pair(&access.pairing_uri(), |_| PairingDecision::approve())
         .await
         .unwrap();
-    let guard = crate::security::device::ProfileLock::acquire_admission(&original).unwrap();
+    let guard = crate::security::device::ProfileLock::acquire_admission_waiting(&original).unwrap();
     std::fs::write(outside.path().join("config.json"), b"external-config").unwrap();
     std::fs::write(outside.path().join("cache.sqlite3"), b"external-cache").unwrap();
     std::fs::rename(&original, &moved).unwrap();
@@ -1399,7 +1399,8 @@ async fn cleanup_never_mutates_an_untrusted_open_sqlite_connection() {
         )
         .unwrap();
     *core.cache.lock().unwrap() = Some(external.clone());
-    let guard = crate::security::device::ProfileLock::acquire_admission(dir.path()).unwrap();
+    let guard =
+        crate::security::device::ProfileLock::acquire_admission_waiting(dir.path()).unwrap();
     core.clear_local_pairing_credentials(&paired.device_id, guard.directory(), None)
         .unwrap();
     assert!(external.get_command("fixture-request").unwrap().is_some());
@@ -1438,7 +1439,8 @@ async fn cleanup_does_not_modify_untrusted_wal_when_last_cache_reference_drops()
     let before_db = std::fs::read(&path).unwrap();
     let before_wal = std::fs::read(&wal).unwrap();
     *core.cache.lock().unwrap() = Some(external);
-    let guard = crate::security::device::ProfileLock::acquire_admission(dir.path()).unwrap();
+    let guard =
+        crate::security::device::ProfileLock::acquire_admission_waiting(dir.path()).unwrap();
     core.clear_local_pairing_credentials(&paired.device_id, guard.directory(), None)
         .unwrap();
     assert_eq!(
@@ -1534,7 +1536,7 @@ async fn readonly_revocation_snapshot_rejects_profile_after_replacement() {
     }
     let original_foreign = std::fs::read(&foreign_path).unwrap();
     let cache = core.cache().unwrap();
-    let guard = crate::security::device::ProfileLock::acquire_admission(&original).unwrap();
+    let guard = crate::security::device::ProfileLock::acquire_admission_waiting(&original).unwrap();
     std::fs::rename(&original, &moved).unwrap();
     symlink(outside.path(), &original).unwrap();
     assert!(cache
@@ -1559,7 +1561,8 @@ async fn readonly_revocation_snapshot_rejects_wal_or_journal() {
         .unwrap();
     core.pending_commands().unwrap();
     let cache = core.cache().unwrap();
-    let guard = crate::security::device::ProfileLock::acquire_admission(dir.path()).unwrap();
+    let guard =
+        crate::security::device::ProfileLock::acquire_admission_waiting(dir.path()).unwrap();
     assert!(cache
         .pending_commands_from_existing(guard.directory(), dir.path())
         .is_ok());
@@ -1595,7 +1598,8 @@ async fn readonly_revocation_snapshot_fails_closed_while_writer_holds_transactio
     let writer = rusqlite::Connection::open(dir.path().join("cache.sqlite3")).unwrap();
     writer.execute_batch("BEGIN EXCLUSIVE; INSERT INTO commands(request_id,command_id,status,updated_at_unix_ms) VALUES ('fixture','fixture','unknown',1);").unwrap();
     let cache = core.cache().unwrap();
-    let guard = crate::security::device::ProfileLock::acquire_admission(dir.path()).unwrap();
+    let guard =
+        crate::security::device::ProfileLock::acquire_admission_waiting(dir.path()).unwrap();
     assert!(cache
         .pending_commands_from_existing(guard.directory(), dir.path())
         .is_err());
@@ -1621,7 +1625,8 @@ async fn readonly_snapshot_reserves_database_against_concurrent_commit() {
         .unwrap();
     core.pending_commands().unwrap();
     let cache = core.cache().unwrap();
-    let guard = crate::security::device::ProfileLock::acquire_admission(dir.path()).unwrap();
+    let guard =
+        crate::security::device::ProfileLock::acquire_admission_waiting(dir.path()).unwrap();
     let snapshot = cache
         .pending_commands_from_existing(guard.directory(), dir.path())
         .unwrap();
@@ -1678,7 +1683,8 @@ async fn cleanup_rejects_replaced_snapshot_database_before_unlink() {
         .unwrap();
     core.pending_commands().unwrap();
     let cache = core.cache().unwrap();
-    let guard = crate::security::device::ProfileLock::acquire_admission(dir.path()).unwrap();
+    let guard =
+        crate::security::device::ProfileLock::acquire_admission_waiting(dir.path()).unwrap();
     let snapshot = cache
         .pending_commands_from_existing(guard.directory(), dir.path())
         .unwrap();
@@ -1718,7 +1724,8 @@ async fn cleanup_reports_snapshot_database_with_remaining_hardlink() {
         .unwrap();
     core.pending_commands().unwrap();
     let cache = core.cache().unwrap();
-    let guard = crate::security::device::ProfileLock::acquire_admission(dir.path()).unwrap();
+    let guard =
+        crate::security::device::ProfileLock::acquire_admission_waiting(dir.path()).unwrap();
     let snapshot = cache
         .pending_commands_from_existing(guard.directory(), dir.path())
         .unwrap();
@@ -1769,7 +1776,8 @@ except sqlite3.OperationalError as e:
         .unwrap();
     core.pending_commands().unwrap();
     let cache = core.cache().unwrap();
-    let guard = crate::security::device::ProfileLock::acquire_admission(dir.path()).unwrap();
+    let guard =
+        crate::security::device::ProfileLock::acquire_admission_waiting(dir.path()).unwrap();
     let snapshot = cache
         .pending_commands_from_existing(guard.directory(), dir.path())
         .unwrap();
@@ -2231,7 +2239,8 @@ except sqlite3.OperationalError as e:
         )
         .unwrap();
     let cache = core.cache().unwrap();
-    let guard = crate::security::device::ProfileLock::acquire_admission(dir.path()).unwrap();
+    let guard =
+        crate::security::device::ProfileLock::acquire_admission_waiting(dir.path()).unwrap();
     assert!(outside_writer_blocked(&path));
     assert!(matches!(
         cache.pending_commands_from_existing(guard.directory(), dir.path()),
@@ -2260,7 +2269,8 @@ async fn fresh_core_revocation_initializes_and_reuses_existing_cache_connection(
     drop(core);
     let reopened = Core::new(options).unwrap();
     assert!(reopened.cache.lock().unwrap().is_none());
-    let guard = crate::security::device::ProfileLock::acquire_admission(dir.path()).unwrap();
+    let guard =
+        crate::security::device::ProfileLock::acquire_admission_waiting(dir.path()).unwrap();
     assert!(reopened.try_prepare_revocation_cache(guard.directory()));
     let existing = reopened.cache.lock().unwrap().clone().unwrap();
     let connection_id = existing.sqlite_connection_identity();
@@ -2347,7 +2357,8 @@ async fn cache_initialization_cannot_create_key_while_admission_guard_is_held() 
         .unwrap();
     let key = crate::security::keys::cache_key(&paired.device_id);
     secrets.delete(&key).unwrap();
-    let guard = crate::security::device::ProfileLock::acquire_admission(dir.path()).unwrap();
+    let guard =
+        crate::security::device::ProfileLock::acquire_admission_waiting(dir.path()).unwrap();
     assert!(matches!(
         core.pending_commands(),
         Err(CoreError::Unavailable(_))

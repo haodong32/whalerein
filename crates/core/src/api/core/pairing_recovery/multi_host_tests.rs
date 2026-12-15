@@ -269,7 +269,8 @@ async fn contended_pairing_commit_is_retryable_unavailable_and_preserves_credent
     let token = secrets
         .load(&keys::device_token(&primary.device_id))
         .unwrap();
-    let guard = crate::security::device::ProfileLock::acquire_admission(dir.path()).unwrap();
+    let guard =
+        crate::security::device::ProfileLock::acquire_admission_waiting(dir.path()).unwrap();
     let error = core
         .finish_pairing_config(
             pending.config,
@@ -462,7 +463,8 @@ async fn global_revocation_redaction_failure_still_erases_token_and_reports_unve
     // the credential-erasure and unverified-retention assertions run on all OSes.
     #[cfg(unix)]
     {
-        let guard = crate::security::device::ProfileLock::acquire_admission(dir.path()).unwrap();
+        let guard =
+            crate::security::device::ProfileLock::acquire_admission_waiting(dir.path()).unwrap();
         let cache = core.cache().unwrap();
         assert!(cache
             .pending_commands_from_existing(guard.directory(), dir.path())

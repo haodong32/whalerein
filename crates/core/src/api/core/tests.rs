@@ -1228,7 +1228,8 @@ async fn active_pairing_rejects_forget_even_if_admission_is_temporarily_shared()
         .pair(&access.pairing_uri(), |_| PairingDecision::approve())
         .await
         .unwrap();
-    let guard = crate::security::device::ProfileLock::acquire_admission_shared(dir.path()).unwrap();
+    let guard =
+        crate::security::device::ProfileLock::acquire_admission_shared_waiting(dir.path()).unwrap();
     assert!(matches!(core.forget_device(), Err(CoreError::Conflict(_))));
     assert!(matches!(
         core.forget_local_device(),

@@ -182,11 +182,6 @@ impl ProfileLock {
         Self::acquire_file(profile, "admission.lock", false, false)
     }
 
-    #[cfg(all(unix, test))]
-    pub(crate) fn acquire_admission_shared(profile: &Path) -> std::io::Result<Self> {
-        Self::acquire_file(profile, "admission.lock", false, true)
-    }
-
     /// Identity operation guarded by a bounded wait for transient lock
     /// contention. A persistent holder still fails after the budget.
     pub(crate) fn acquire_identity_waiting(profile: &Path) -> std::io::Result<Self> {
