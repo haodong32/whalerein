@@ -206,6 +206,9 @@ pub(super) fn parse_websocket_endpoint(
     let port = parsed
         .port_or_known_default()
         .unwrap_or(if secure { 443 } else { 80 });
+    if port == 0 {
+        return Err(format!("{label} WebSocket port is invalid"));
+    }
     let path = match parsed.path() {
         "" | "/" => "/v1/ws".to_string(),
         other => other.to_string(),
@@ -304,6 +307,18 @@ mod tests {
         assert_eq!(
             (host.as_str(), port, path.as_str(), secure),
             ("relay.example.test", 443, "/v1/ws", true)
+        );
+    }
+
+    #[test]
+    fn websocket_endpoint_rejects_zero_port() {
+        assert_eq!(
+            parse_websocket_endpoint("wss://relay.example.test:0/v1/ws", "Cloud").unwrap_err(),
+            "Cloud WebSocket port is invalid"
+        );
+        assert_eq!(
+            parse_websocket_endpoint("ws://relay.example.test:0", "Standalone").unwrap_err(),
+            "Standalone WebSocket port is invalid"
         );
     }
 

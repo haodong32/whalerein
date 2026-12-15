@@ -165,6 +165,12 @@ function safeHttpUrl(raw: unknown): string {
 
 const RELAY_ADDRESS = /^[a-z0-9.:[\]_-]+:\d{1,5}$/i;
 
+function isRelayPort(port: string): boolean {
+  if (!/^\d{1,5}$/.test(port)) return false;
+  const value = Number(port);
+  return value >= 1 && value <= 65535;
+}
+
 export function isRelayAddress(value: string): boolean {
   const text = value.trim();
   if (!text) return false;
@@ -175,13 +181,14 @@ export function isRelayAddress(value: string): boolean {
         (url.protocol === 'ws:' || url.protocol === 'wss:') &&
         url.hostname.length > 0 &&
         url.username === '' &&
-        url.password === ''
+        url.password === '' &&
+        (url.port === '' || isRelayPort(url.port))
       );
     } catch {
       return false;
     }
   }
-  return RELAY_ADDRESS.test(text);
+  return RELAY_ADDRESS.test(text) && isRelayPort(text.slice(text.lastIndexOf(':') + 1));
 }
 
 export function projectServiceSettings(raw: unknown): ServiceSettings {

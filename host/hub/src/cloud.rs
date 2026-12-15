@@ -624,6 +624,7 @@ fn validate_websocket_url(value: &str) -> Result<(), CloudError> {
         || url.host_str().is_none()
         || !url.username().is_empty()
         || url.password().is_some()
+        || url.port() == Some(0)
     {
         return Err(CloudError::Protocol(
             "Access relay WebSocket URL is invalid".into(),
@@ -1047,6 +1048,13 @@ mod tests {
         );
         assert!(!error.to_string().contains("AQEBAQ"));
         server.await.unwrap();
+    }
+
+    #[test]
+    fn websocket_url_validation_rejects_zero_port() {
+        assert!(validate_websocket_url("wss://access.test:0/v1/ws").is_err());
+        assert!(validate_websocket_url("ws://access.test:0").is_err());
+        assert!(validate_websocket_url("wss://access.test:443/v1/ws").is_ok());
     }
 
     #[tokio::test]

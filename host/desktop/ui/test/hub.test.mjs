@@ -718,6 +718,23 @@ test('test_native_browser_relay_url_credentials_are_rejected', async (t) => {
   await expect(relay).toHaveValue('relay.example.test:8443');
 });
 
+test('test_native_browser_relay_zero_port_is_rejected', async (t) => {
+  const page = await windowTest(t, {
+    route: '/advanced',
+    scenario: 'standalone',
+    owner: 'devices'
+  });
+  const relay = page.getByLabel('Relay address');
+  await relay.fill('wss://relay.example.test:0/v1/ws');
+  await button(page, 'Apply').click();
+  await expect(page.getByRole('alert')).toContainText('Enter a valid relay address.');
+  await page.evaluate(() => {
+    window.location.hash = '#/settings';
+  });
+  await button(page, 'Advanced').click();
+  await expect(relay).toHaveValue('relay.example.test:8443');
+});
+
 test('test_native_settings_advanced_fields_and_network_failure_copy', async (t) => {
   const settings = await windowTest(t, { route: '/advanced', scenario: 'standalone' });
   await expect(settings.getByLabel('Relay address')).toHaveValue('relay.example.test:8443');
