@@ -59,6 +59,14 @@ impl Selection {
     }
 }
 
+fn cloud_account_is_current(current: Option<&Account>, expected: &Account) -> bool {
+    current.is_some_and(|current| {
+        current.workspace() == expected.workspace()
+            && current.email() == expected.email()
+            && current.bearer() == expected.bearer()
+    })
+}
+
 impl AppState {
     pub fn new() -> Self {
         Self {
@@ -357,19 +365,36 @@ impl AppState {
         refresh: bool,
         force: bool,
     ) -> Result<(), String> {
+        let selection = self.selection()?;
+        let client = selection.client();
+        self.sync_cloud_with_client(notify, refresh, force, &client)
+            .await
+    }
+
+    async fn sync_cloud_with_client(
+        &self,
+        notify: &(impl Fn() + Sync),
+        refresh: bool,
+        force: bool,
+        client: &AccountClient,
+    ) -> Result<(), String> {
         let runtime = self.runtime()?;
         let selection = self.selection()?;
         let Some(mut account) = self.service().account.clone() else {
             return Ok(());
         };
+        let expected = account.clone();
         let rejected = runtime.credential_rejected();
         let repair = rejected || !self.service().enrolled;
         if !refresh && !repair && !account.expired() {
             return Ok(());
         }
 
-        let client = selection.client();
-        if let Err(error) = client.revalidate(&mut account).await {
+        let revalidated = client.revalidate(&mut account).await;
+        if !cloud_account_is_current(self.service().account.as_ref(), &expected) {
+            return Ok(());
+        }
+        if let Err(error) = revalidated {
             if error == auth::Error::Expired {
                 return self.expire(notify, &selection, &runtime, &client).await;
             }
@@ -382,7 +407,7 @@ impl AppState {
             .service()
             .account
             .as_ref()
-            .is_none_or(|current| current.changed(&account))
+            .is_some_and(|current| current.changed(&account))
         {
             if let Err(error) = client.save(&account) {
                 self.set_service_error(notify, Some(error.message().to_string()));
@@ -573,6 +598,7 @@ async fn complete_login<R: tauri::Runtime>(
             let _ = window.set_focus();
         }
     }
+    let _guard = state.service_ops.lock().await;
     let _ = state.sync_cloud(&|| changed(&app), false, false).await;
 }
 
@@ -1532,6 +1558,87 @@ mod harness_tests {
         assert_eq!(signed_out, Ok(true), "{signed_out:?}");
         assert_eq!(state.sign_in_status().state, SignInState::Idle);
         assert!(state.service_settings().account_email.is_none());
+    }
+
+    #[tokio::test]
+    async fn a_late_cloud_sync_does_not_apply_an_error_after_sign_out() {
+        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+        let entered = Arc::new(tokio::sync::Notify::new());
+        let release = Arc::new(tokio::sync::Notify::new());
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let origin = format!("http://{}", listener.local_addr().unwrap());
+        let server = {
+            let entered = Arc::clone(&entered);
+            let release = Arc::clone(&release);
+            tokio::spawn(async move {
+                use tokio::io::{AsyncBufReadExt as _, AsyncWriteExt as _};
+
+                let (mut stream, _) = listener.accept().await.unwrap();
+                let mut reader = tokio::io::BufReader::new(&mut stream);
+                loop {
+                    let mut line = String::new();
+                    assert_ne!(reader.read_line(&mut line).await.unwrap(), 0);
+                    if line == "\r\n" {
+                        break;
+                    }
+                }
+                drop(reader);
+                entered.notify_one();
+                release.notified().await;
+                stream
+                    .write_all(
+                        b"HTTP/1.1 500 Internal Server Error\r\ncontent-length: 0\r\nconnection: close\r\n\r\n",
+                    )
+                    .await
+                    .unwrap();
+            })
+        };
+        let app = MockApp::new();
+        app.configure(Mode::Cloud, None);
+        let _runtime = crate::test_support::start_runtime(&app).await;
+        let state = app.state();
+        state.set_service_runtime(ServiceRuntime {
+            data_dir: app.state_dir(),
+            installation_id: crate::test_support::INSTALLATION.to_string(),
+            configured: ServiceConfig {
+                mode: Mode::Cloud,
+                ..ServiceConfig::default()
+            },
+            account: Some(crate::auth::test_account("owner@example.test")),
+            ..ServiceRuntime::default()
+        });
+        let client = crate::auth::AccountClient::new(
+            CloudEnvironment::Production,
+            crate::test_support::INSTALLATION,
+        )
+        .with_api_origin(origin);
+        let app_state: &AppState = &state;
+        let sync = app_state.sync_cloud_with_client(&|| {}, false, false, &client);
+        let clear = async {
+            entered.notified().await;
+            app_state.service().account = None;
+            app_state.service().enrolled = false;
+            app_state.service().error = None;
+            app_state.sign_in().view = SignInView::default();
+            release.notify_one();
+        };
+        let (result, ()) = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            tokio::join!(sync, clear)
+        })
+        .await
+        .expect("account revalidation did not finish");
+        server.await.unwrap();
+
+        assert_eq!(
+            result,
+            Ok(()),
+            "a stale sync failure must not be returned after sign-out"
+        );
+        assert!(
+            state.service_settings().error.is_none(),
+            "a stale sync failure must not be shown after sign-out"
+        );
+        assert!(state.service().account.is_none());
     }
 
     #[tokio::test]

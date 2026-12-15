@@ -118,6 +118,12 @@ impl AccountClient {
         }
     }
 
+    #[cfg(test)]
+    pub(crate) fn with_api_origin(mut self, origin: String) -> Self {
+        self.api_origin = origin.into();
+        self
+    }
+
     fn http_client(environment: CloudEnvironment) -> Result<Client, Error> {
         // The Hub enables reqwest's native-root support. A local CA override
         // below replaces those roots with the configured bundle.
