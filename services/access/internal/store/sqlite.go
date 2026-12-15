@@ -578,7 +578,7 @@ func (s *Store) MigrateSQLite(ctx context.Context) error {
 		err = s.db.QueryRow(ctx, `SELECT checksum FROM schema_migrations WHERE name=?1`, entry.Name()).Scan(&applied)
 		if err == nil {
 			if !bytes.Equal(applied, checksum[:]) {
-				return fmt.Errorf("migration checksum changed: %s", entry.Name())
+				return fmt.Errorf("migration checksum changed for %s: the pre-cutover node database must be rebuilt; see docs/deploy.md", entry.Name())
 			}
 			continue
 		}

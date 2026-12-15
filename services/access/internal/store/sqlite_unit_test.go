@@ -257,8 +257,12 @@ func TestMigrateRefusesChangedChecksum(t *testing.T) {
 	if _, err := data.db.Exec(ctx, `UPDATE schema_migrations SET checksum=x'00' WHERE name='001_schema.sql'`); err != nil {
 		t.Fatal(err)
 	}
-	if err := data.Migrate(ctx); err == nil || !strings.Contains(err.Error(), "checksum changed") {
+	err = data.Migrate(ctx)
+	if err == nil || !strings.Contains(err.Error(), "checksum changed") {
 		t.Fatalf("changed checksum accepted: %v", err)
+	}
+	if !strings.Contains(err.Error(), "must be rebuilt") || !strings.Contains(err.Error(), "docs/deploy.md") {
+		t.Fatalf("checksum error is not actionable: %v", err)
 	}
 }
 
