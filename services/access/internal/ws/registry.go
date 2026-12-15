@@ -595,7 +595,9 @@ func (r *Registry) DeviceConnections(deviceID string) []store.ScopeConnection {
 	defer r.mu.RUnlock()
 	out := make([]store.ScopeConnection, 0)
 	for conn := range r.conns {
-		if conn.principal.Kind == KindDevice && conn.principal.DeviceID == deviceID {
+		if conn.principal.Kind == KindDevice &&
+			conn.principal.DeviceID == deviceID &&
+			!conn.isClosed() {
 			ref := conn.ref()
 			out = append(out, store.ScopeConnection{
 				Ref:      store.ConnectionRef{Epoch: ref.Epoch, ID: ref.ID},
@@ -618,7 +620,8 @@ func (r *Registry) DeviceConnectionSession(deviceID string, ref store.Connection
 		if conn.principal.Kind == KindDevice &&
 			conn.principal.DeviceID == deviceID &&
 			conn.epoch == ref.Epoch &&
-			conn.id == ref.ID {
+			conn.id == ref.ID &&
+			!conn.isClosed() {
 			return conn.principal.SessionID, true
 		}
 	}

@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/coder/websocket"
+	"github.com/whalerein/whalerein/services/access/internal/store"
 )
 
 func publishAckServer(t *testing.T) (*Server, string) {
@@ -176,6 +177,54 @@ func TestHostConnectionFallsBackFromAClosedNewestConnection(t *testing.T) {
 	ref, ok := registry.HostConnection("h")
 	if !ok || ref.ID != live.id {
 		t.Fatalf("HostConnection selected %+v, want the live older connection", ref)
+	}
+}
+
+func TestDeviceConnectionsExcludeClosedConnections(t *testing.T) {
+	live := &Conn{
+		id:        1,
+		principal: Principal{Kind: KindDevice, DeviceID: "d"},
+		closed:    make(chan struct{}),
+	}
+	dead := &Conn{
+		id:        2,
+		principal: Principal{Kind: KindDevice, DeviceID: "d"},
+		closed:    make(chan struct{}),
+	}
+	close(dead.closed)
+
+	registry := &Registry{
+		conns: map[*Conn]struct{}{live: {}, dead: {}},
+	}
+	connections := registry.DeviceConnections("d")
+	if len(connections) != 1 || connections[0].Ref.ID != live.id {
+		t.Fatalf("DeviceConnections returned %+v, want only the live connection", connections)
+	}
+}
+
+func TestDeviceConnectionSessionRejectsClosedConnection(t *testing.T) {
+	live := &Conn{
+		id:        1,
+		epoch:     "e",
+		principal: Principal{Kind: KindDevice, DeviceID: "d", SessionID: "s1"},
+		closed:    make(chan struct{}),
+	}
+	dead := &Conn{
+		id:        2,
+		epoch:     "e",
+		principal: Principal{Kind: KindDevice, DeviceID: "d", SessionID: "s2"},
+		closed:    make(chan struct{}),
+	}
+	close(dead.closed)
+
+	registry := &Registry{
+		conns: map[*Conn]struct{}{live: {}, dead: {}},
+	}
+	if session, ok := registry.DeviceConnectionSession("d", store.ConnectionRef{Epoch: "e", ID: dead.id}); ok || session != "" {
+		t.Fatalf("DeviceConnectionSession returned %q for the closed connection", session)
+	}
+	if session, ok := registry.DeviceConnectionSession("d", store.ConnectionRef{Epoch: "e", ID: live.id}); !ok || session != "s1" {
+		t.Fatalf("DeviceConnectionSession returned %q, %v for the live connection", session, ok)
 	}
 }
 
