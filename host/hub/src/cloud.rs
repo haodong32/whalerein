@@ -604,6 +604,7 @@ fn validate_origin(origin: &str, allow_loopback: bool) -> Result<(), CloudError>
     let tls = url.scheme() == "https" || (allow_loopback && loopback && url.scheme() == "http");
     if !tls
         || url.host().is_none()
+        || url.port() == Some(0)
         || url.path() != "/"
         || !url.username().is_empty()
         || url.password().is_some()
@@ -1223,6 +1224,7 @@ mod tests {
     #[test]
     fn origins_require_https_except_in_enabled_local_fixtures() {
         assert!(validate_origin("https://account.test", false).is_ok());
+        assert!(validate_origin("https://account.test:0", false).is_err());
         assert!(validate_origin("http://127.0.0.1:8080", true).is_ok());
         assert!(validate_origin("http://[::1]:8080", true).is_ok());
         assert!(validate_origin("http://127.0.0.1:8080", false).is_err());
