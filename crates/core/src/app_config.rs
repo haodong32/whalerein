@@ -118,8 +118,19 @@ struct InstanceRecord {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     cloud_ca_certificate: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    transport: Option<TransportSettings>,
+    transport: Option<TransportRecord>,
     /// Forward-compatible per-instance residue.
+    #[serde(flatten)]
+    extra: BTreeMap<String, serde_json::Value>,
+}
+
+/// App-document transport settings plus forward-compatible `[transport]`
+/// residue. The materialized Core config keeps the typed settings; the app
+/// document is authoritative and must not delete keys it does not know.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct TransportRecord {
+    #[serde(flatten)]
+    settings: TransportSettings,
     #[serde(flatten)]
     extra: BTreeMap<String, serde_json::Value>,
 }
@@ -652,7 +663,10 @@ fn client_config(
         cloud_environment: environment,
         standalone_ca_certificate,
         cloud_ca_certificate,
-        transport: record.transport.clone(),
+        transport: record
+            .transport
+            .as_ref()
+            .map(|transport| transport.settings.clone()),
     })
 }
 
@@ -943,6 +957,7 @@ kg3kmwrRgJT2uxIVgusk+cBIKzWjxMwkC7uvy8RsrQ==
         assert!(after.contains("future_root = \"keep\""));
         assert!(after.contains("future_instance = 7"));
         assert!(after.contains("profile = \"compact\""));
+        assert!(after.contains("future_transport = true"));
         assert!(read(&document(root.path())).is_ok());
     }
 
