@@ -201,6 +201,9 @@ impl WsSettings {
                 "Access URL must not carry credentials",
             ));
         }
+        if access.port() == Some(0) {
+            return Err(AccessError::protocol("Access URL port must not be zero"));
+        }
         let scheme = match access.scheme() {
             "https" => "wss",
             "http" => "ws",
@@ -235,6 +238,9 @@ impl WsSettings {
             return Err(AccessError::protocol(
                 "WebSocket URL must not carry credentials",
             ));
+        }
+        if url.port() == Some(0) {
+            return Err(AccessError::protocol("WebSocket URL port must not be zero"));
         }
         let scheme = match url.scheme() {
             "wss" | "https" => "wss",
@@ -2144,6 +2150,20 @@ pub fn device_heartbeat_ack_channel(host_id: &str, device_id: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ws_settings_reject_zero_port_urls() {
+        assert!(WsSettings::parse("wss://access.example.test:0/v1/ws").is_err());
+        assert!(
+            WsSettings::from_access_url(&Url::parse("https://access.example.test:0").unwrap())
+                .is_err()
+        );
+        assert!(WsSettings::parse("wss://access.example.test/v1/ws").is_ok());
+        assert!(
+            WsSettings::from_access_url(&Url::parse("https://access.example.test").unwrap())
+                .is_ok()
+        );
+    }
 
     /// A sink that never becomes ready, standing in for a peer that stopped
     /// reading while the socket buffer is full.
