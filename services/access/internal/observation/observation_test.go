@@ -95,7 +95,7 @@ func TestSinkEmitsManifestValidAccessRecords(t *testing.T) {
 	sink.Command(CommandEvent{Scope: "SCOPE-CANARY", Request: "CMD-CANARY", Attempt: 2, Stage: CommandRecover, Durable: true, Outcome: OutcomeOK, Bytes: 42, HasBytes: true})
 	sink.Relay(RelayEvent{Scope: "SCOPE-CANARY", Request: "CMD-CANARY", ObjectOp: "OBJ-CANARY", Stage: RelayVerify, Route: RouteReference, Bytes: 42, HasBytes: true, Outcome: OutcomeOK})
 	sink.Notice(NoticeEvent{Connection: "CONN-CANARY", Generation: 9, Role: RoleHost, Stage: NoticeReady, Outcome: OutcomeOK})
-	sink.Transport(TransportEvent{Connection: "CONN-CANARY", Generation: 9, Role: RoleClient, Direction: DirectionBrokerToClient, Bytes: 42, Outcome: TransportOutcomeOK})
+	sink.Transport(TransportEvent{Connection: "CONN-CANARY", Generation: 9, Role: RoleClient, Direction: DirectionAccessToClient, Bytes: 42, Outcome: TransportOutcomeOK})
 	if err := sink.Close(); err != nil {
 		t.Fatal(err)
 	}
@@ -157,7 +157,7 @@ func TestOpenOffAndAggregateCreateNoWriter(t *testing.T) {
 			t.Fatalf("%s: expected nil sink", mode)
 		}
 		sink.Query(QueryEvent{Request: "r-1", Attempt: 1, Route: RouteInline, Stage: QueryAdmit})
-		sink.Transport(TransportEvent{Connection: "c-1", Generation: 1, Role: RoleClient, Direction: DirectionBrokerToClient})
+		sink.Transport(TransportEvent{Connection: "c-1", Generation: 1, Role: RoleClient, Direction: DirectionAccessToClient})
 		sink.Close()
 		if _, err := os.Stat(outlet); !errors.Is(err, os.ErrNotExist) {
 			t.Fatalf("%s: outlet was created", mode)
@@ -421,7 +421,7 @@ func TestScopeTokenSeparatesSameRequestIDAcrossDevices(t *testing.T) {
 
 // latency/AC-01.inline latency/AC-11.normal: a transport fact exports exactly
 // the six bounded contract fields, uses the connection token namespace and
-// never carries the raw connection reference, a payload, a topic or a message
+// never carries the raw connection reference, a payload, a channel or a message
 // identity.
 func TestTransportRecordsAreManifestValidAndBounded(t *testing.T) {
 	manifest, _, _ := loadContract(t)
@@ -440,12 +440,12 @@ func TestTransportRecordsAreManifestValidAndBounded(t *testing.T) {
 	} {
 		sink.Transport(TransportEvent{
 			Connection: clientRef, Generation: 7, Role: RoleClient,
-			Direction: DirectionBrokerToClient, Bytes: 42, Outcome: outcome,
+			Direction: DirectionAccessToClient, Bytes: 42, Outcome: outcome,
 		})
 	}
 	sink.Transport(TransportEvent{
 		Connection: "epoch-1:3", Generation: 3, Role: RoleHost,
-		Direction: DirectionHostToBroker, Bytes: 9, Outcome: TransportOutcomeFailed,
+		Direction: DirectionHostToAccess, Bytes: 9, Outcome: TransportOutcomeFailed,
 	})
 	if err := sink.Close(); err != nil {
 		t.Fatal(err)
@@ -514,7 +514,7 @@ func TestTransportRecordsAreManifestValidAndBounded(t *testing.T) {
 }
 
 // latency/AC-06.privacy: the manifest rejects any transport record that adds a
-// payload, topic, message identity or peer address instead of the six bounded
+// payload, channel, message identity or peer address instead of the six bounded
 // fields.
 func TestTransportManifestRejectsUnboundedFields(t *testing.T) {
 	manifest, _, _ := loadContract(t)
@@ -525,12 +525,12 @@ func TestTransportManifestRejectsUnboundedFields(t *testing.T) {
 			"event": "access_transport",
 			"data": map[string]any{
 				"connection": "token", "generation": json.Number("7"),
-				"role": "client", "direction": "broker_to_client",
+				"role": "client", "direction": "access_to_client",
 				"bytes": json.Number("42"), "outcome": "ok",
 			},
 		}
 	}
-	for _, field := range []string{"payload", "topic", "message_id", "peer", "host_id", "stream", "text"} {
+	for _, field := range []string{"payload", "channel", "message_id", "peer", "host_id", "stream", "text"} {
 		record := base()
 		record["data"].(map[string]any)[field] = "canary"
 		if err := manifest.Validate(record); err == nil {
@@ -548,7 +548,7 @@ func TestTransportManifestRejectsUnboundedFields(t *testing.T) {
 			record["data"].(map[string]any)["role"] = "device"
 		},
 		"wrong direction": func(record map[string]any) {
-			record["data"].(map[string]any)["direction"] = "client_to_broker"
+			record["data"].(map[string]any)["direction"] = "client_to_access"
 		},
 		"wrong outcome": func(record map[string]any) {
 			record["data"].(map[string]any)["outcome"] = "sent"

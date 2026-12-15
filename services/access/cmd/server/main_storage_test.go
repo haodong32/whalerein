@@ -51,7 +51,7 @@ func TestStorageSeamConversions(t *testing.T) {
 	}
 }
 
-// TestRunServerWiresTheSelectedBackend reaches the broker configuration step
+// TestRunServerWiresTheSelectedBackend reaches the relay configuration step
 // for each backend, proving startup opens only the configured object path and
 // that an s3 deployment needs no payload directory.
 // TestStorageWorkerSelectsOneBackend keeps the cleanup owner tied to the

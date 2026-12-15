@@ -15,7 +15,7 @@ type ConnectionRef struct {
 	ID    uint64
 }
 
-// String renders the wire form <broker-epoch>:<connection-instance>.
+// String renders the wire form <access-epoch>:<connection-instance>.
 func (r ConnectionRef) String() string {
 	if r.Epoch == "" {
 		return ""

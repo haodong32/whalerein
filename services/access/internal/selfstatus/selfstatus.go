@@ -4,7 +4,7 @@
 // The exchange is a service-only lane: an unauthenticated HTTPS submission is
 // admitted only for the exact SELF_STATUS purpose, relayed to one Host on a
 // private service channel, and answered by that Host. Access never answers a
-// status itself, never persists a row and never creates ordinary broker
+// status itself, never persists a row and never creates ordinary relay
 // admission. A Host reply is accepted only for the exact one-shot tuple that
 // created the waiter; every other reply is indistinguishable from an
 // inaccessible tuple and leaves the caller pending.

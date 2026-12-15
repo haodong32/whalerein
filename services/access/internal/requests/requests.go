@@ -88,7 +88,7 @@ type PayloadChecker interface {
 // Presence is WebSocket-derived host connectivity.
 //
 // Available distinguishes "the WebSocket layer has not reported the current state yet"
-// from "the host is known to be offline". During an Access restart or broker
+// from "the host is known to be offline". During an Access restart or relay
 // reconnect the first answer is unavailable, not offline; treating it as
 // offline would terminally fail every in-flight request.
 type proofSessionReader interface {

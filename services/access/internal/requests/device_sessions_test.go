@@ -49,15 +49,15 @@ func TestManagedRequestFencePreservesOutcomeAndCancellation(t *testing.T) {
 	}
 	f.store.claimRows = []store.Request{row}
 	sessions.ended = true
-	if err := f.service.ForwardDue(ctx); err != nil || len(f.broker.published) != 0 {
-		t.Fatalf("ended session reached the broker count=%d err=%v", len(f.broker.published), err)
+	if err := f.service.ForwardDue(ctx); err != nil || len(f.relay.published) != 0 {
+		t.Fatalf("ended session reached the relay count=%d err=%v", len(f.relay.published), err)
 	}
 	if recovered, err := f.service.Get(ctx, input.DeviceID, row.RequestID); err != nil ||
 		recovered.Status != whalereinv1.OnlineStatus_unknown || recovered.CommandID != "command" {
 		t.Fatalf("uncertain execution not preserved: %+v %v", recovered, err)
 	}
-	if len(f.broker.presence) != 0 {
-		t.Fatalf("expiry must not publish a cancel notice: %v", f.broker.presence)
+	if len(f.relay.presence) != 0 {
+		t.Fatalf("expiry must not publish a cancel notice: %v", f.relay.presence)
 	}
 	row.Status = whalereinv1.OnlineStatus_succeeded
 	f.store.rows[row.RequestID] = row

@@ -1,7 +1,7 @@
 """AC-14 artifact conformance for the version-one session observation contract.
 
 These cases run only local Node.js with the committed compiled protobuf
-descriptor and canonical vectors. They do not need PostgreSQL, a broker, or a
+descriptor and canonical vectors. They do not need PostgreSQL, a relay, or a
 device. A missing required observation field must stay detectable and invalid;
 it must never become an implicit empty Questions collection, an alias reader,
 or a hidden second protocol version.

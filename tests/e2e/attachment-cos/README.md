@@ -220,7 +220,7 @@ The job installs Go 1.27.4, Node.js 26.13.1, pnpm 12.21.0, Rust 1.100.0,
 binding build) and the repository-pinned `dsh` 0.2.2-rc.1 from
 [`tests/integration/native/package-lock.json`](../../integration/native/package-lock.json)
 (public npm, no private registry). Access serves its own WebSocket transport, so
-the harness needs no broker install, plugin build or broker headers. No COS
+the harness needs no relay install, plugin build or relay headers. No COS
 credentials, MinIO, browser or model API key are required.
 
 After building the binaries, the job runs exactly:

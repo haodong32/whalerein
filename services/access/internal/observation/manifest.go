@@ -3,8 +3,8 @@
 //
 // The package emits typed, content-free facts at the boundaries Access owns:
 // query admission/forward/reply/expiry, durable command admission/receipt/
-// recovery/terminal, relay object staging/transfer/verification, broker
-// connection/subscription notices and broker forwarding facts. The normative
+// recovery/terminal, relay object staging/transfer/verification, WebSocket
+// connection/subscription notices and relay forwarding facts. The normative
 // event schema is contracts/latency/observation.json; this package does not
 // define a second vocabulary.
 //

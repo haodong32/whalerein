@@ -2,7 +2,7 @@
 
 The transport is terminated in-process by Access, so a case starts the Access
 fixture, seeds one Device credential in its node-local database and drives the
-documented frame contract from a Node peer. No external broker is started.
+documented frame contract from a Node peer. No external relay is started.
 """
 
 import hashlib

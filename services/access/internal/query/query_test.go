@@ -224,7 +224,7 @@ func TestQueryAdmissionBindsConnectionGrantAndDeadline(t *testing.T) {
 		scope.Grant.EnrollmentGeneration != 3 {
 		t.Fatalf("scope = %+v", scope)
 	}
-	// The Broker's remaining expiry (30s) shortens the application deadline.
+	// The Relay's remaining expiry (30s) shortens the application deadline.
 	if got := scope.Deadline.Sub(h.now); got != 30*time.Second {
 		t.Fatalf("deadline horizon = %v", got)
 	}

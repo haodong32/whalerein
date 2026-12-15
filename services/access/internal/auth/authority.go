@@ -20,7 +20,7 @@ const (
 )
 
 // AuthorityDenial is an authoritative end of authority. It still matches
-// ErrForbidden so existing admission and broker callers keep their 403
+// ErrForbidden so existing admission and relay callers keep their 403
 // behavior, while the HTTP boundary can expose the specific reason.
 type AuthorityDenial struct {
 	Reason     string

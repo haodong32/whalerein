@@ -195,10 +195,10 @@ func TestCloudDeviceRevocationCompletesOnlyAfterEnforcement(t *testing.T) {
 	}
 }
 
-func TestConsoleRevocationStaysPendingUntilTheBrokerConfirmsTheFrozenScope(t *testing.T) {
+func TestConsoleRevocationStaysPendingUntilTheRelayConfirmsTheFrozenScope(t *testing.T) {
 	h := newHarness(t)
 	ctx := context.Background()
-	data := &testDeviceGrants{exists: true, fail: errors.New("broker timeout")}
+	data := &testDeviceGrants{exists: true, fail: errors.New("relay timeout")}
 	configureDeviceGrants(h.service, nil, data, data)
 
 	if err := h.service.RevokeDeviceGrant(ctx, "workspace", "host", "device"); !errors.Is(err, ErrEnforcementUnavailable) {
@@ -210,7 +210,7 @@ func TestConsoleRevocationStaysPendingUntilTheBrokerConfirmsTheFrozenScope(t *te
 
 	// A successful retry re-issues exactly the frozen scope and records the
 	// applied connection.
-	reference := store.ConnectionRef{Epoch: "broker-epoch", ID: 17}
+	reference := store.ConnectionRef{Epoch: "access-epoch", ID: 17}
 	data.fail = nil
 	data.applied = &reference
 	if err := h.service.RevokeDeviceGrant(ctx, "workspace", "host", "device"); err != nil {
@@ -239,7 +239,7 @@ func TestConsoleRevocationStaysPendingUntilTheBrokerConfirmsTheFrozenScope(t *te
 
 func TestPendingRevocationSurvivesRestartAndFreshnessFailure(t *testing.T) {
 	ctx := context.Background()
-	data := &testDeviceGrants{exists: true, fail: errors.New("broker freshness expired")}
+	data := &testDeviceGrants{exists: true, fail: errors.New("relay freshness expired")}
 	first := newHarness(t)
 	configureDeviceGrants(first.service, nil, data, data)
 	if err := first.service.RevokeDeviceGrant(ctx, "workspace", "host", "device"); !errors.Is(err, ErrEnforcementUnavailable) {

@@ -99,7 +99,7 @@ log:
 `
 
 // startRestoredRuntime builds the configured Access binary and starts it, plus
-// a uniquely named broker container, against the restored SQLite snapshot.
+// a uniquely named Access instance, against the restored SQLite snapshot.
 // The required restart commands from newStack are still validated: this case
 // belongs to the deployment suite and must not silently degrade to SQL checks.
 func startRestoredRuntime(t *testing.T, s *stack, snapshotPath string) *restoredRuntime {
@@ -107,7 +107,7 @@ func startRestoredRuntime(t *testing.T, s *stack, snapshotPath string) *restored
 	return startRestoredRuntimeFor(t, s, snapshotPath)
 }
 
-// startRestoredRuntimeFor is the same isolated Access-plus-broker harness as
+// startRestoredRuntimeFor is the same isolated isolated Access harness as
 // startRestoredRuntime, but the caller supplies the retained SQLite file. The
 // coordinated-cutover fixture uses this to start the current build against a
 // stopped-stack snapshot instead of the configured deployment server.
@@ -370,7 +370,7 @@ func (r *restoredRuntime) reconnectReplay(t *testing.T, restored *sql.DB, host *
 // TestHistoricalRestoreRunsRestoredInstallation is the E01 acceptance case. It
 // dumps a live installation, restores it into a scratch database, applies the
 // documented invalidation, and then starts a restored Access process and its
-// own broker. It proves with real HTTP and WebSocket behavior that old tokens and
+// own relay. It proves with real HTTP and WebSocket behavior that old tokens and
 // invitations are refused, restored revocations are replayed to a newly
 // connected Host before replay is recorded, pre-restore queued rows are not
 // autonomously forwarded, an unresolved command is not repeated, and a fresh
@@ -454,7 +454,7 @@ func TestHistoricalRestoreRunsRestoredInstallation(t *testing.T) {
 			t.Fatalf("old device token status = %d, want 401 (%s)", status, body)
 		}
 		if err := tryDeviceHandshake(runtime.wsAddr, oldDevice, oldToken); err == nil {
-			t.Fatal("restored broker accepted the old device credential")
+			t.Fatal("restored relay accepted the old device credential")
 		}
 
 		claim, err := protojson.Marshal(&whalereinv1.PairingClaimRequest{

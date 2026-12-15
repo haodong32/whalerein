@@ -2,7 +2,7 @@
 
 The benchmark measures the real Host → Access → App-Server path inside a
 loopback-only container with a shaped `lo` interface. Access serves both the
-HTTPS API and the in-process WebSocket transport; there is no external broker.
+HTTPS API and the in-process WebSocket transport; there is no external relay.
 
 ## Endpoints
 

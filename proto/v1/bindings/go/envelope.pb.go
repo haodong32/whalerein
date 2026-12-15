@@ -368,10 +368,10 @@ func (x *TransportBudget) GetTransferTimeoutMs() uint32 {
 // A relay receive advertisement. It applies only to the authenticated
 // transport connection generation that carried it; a reconnect starts a new
 // generation, and a delayed or replayed advertisement can never update a newer
-// connection. Access registers an advertisement against the broker-derived
+// connection. Access registers an advertisement against the Access-derived
 // connection identity, and only receive information crosses this seam. A peer
 // cannot raise another peer's limit; every sender takes the minimum of its own
-// limit, the broker limit and every advertised limit on the route.
+// limit, the frame limit, and every advertised limit on the route.
 type ReceiveAdvertisement struct {
 	state                protoimpl.MessageState `protogen:"open.v1"`
 	Profile              TransportProfile       `protobuf:"varint,1,opt,name=profile,proto3,enum=whalerein.v1.TransportProfile" json:"profile,omitempty"`
@@ -551,7 +551,7 @@ type RelayObjectReserveRequest struct {
 	SignedAtUnixMs int64  `protobuf:"varint,11,opt,name=signed_at_unix_ms,json=signedAtUnixMs,proto3" json:"signed_at_unix_ms,omitempty"`
 	Signature      []byte `protobuf:"bytes,12,opt,name=signature,proto3" json:"signature,omitempty"`
 	// Parent request for a result. Transient query results also carry their
-	// Broker connection scope. Pre-admission request bodies have no parent.
+	// WebSocket connection scope. Pre-admission request bodies have no parent.
 	RequestId            string `protobuf:"bytes,13,opt,name=request_id,json=requestId,proto3" json:"request_id,omitempty"`
 	EnrollmentGeneration uint64 `protobuf:"varint,14,opt,name=enrollment_generation,json=enrollmentGeneration,proto3" json:"enrollment_generation,omitempty"`
 	ConnectionRef        string `protobuf:"bytes,15,opt,name=connection_ref,json=connectionRef,proto3" json:"connection_ref,omitempty"`
@@ -1562,9 +1562,9 @@ type HostRequest struct {
 	// PAIRING_CLAIM and internal Access notices are small bootstrap bodies and
 	// must stay inline, so they never carry body_reference.
 	BodyReference *PayloadReference `protobuf:"bytes,16,opt,name=body_reference,json=bodyReference,proto3" json:"body_reference,omitempty"`
-	// Broker-issued `<broker-epoch>:<connection-instance>` for the authenticated
+	// Access-issued `<access-epoch>:<connection-instance>` for the authenticated
 	// Device connection that submitted a query-lane request. Access fills this
-	// from the Broker ingress stamp after admission; a Device cannot set it
+	// from the Access ingress stamp after admission; a Device cannot set it
 	// because it never publishes on the Access -> Host lane. Host binds
 	// observation ownership and reply affinity to it.
 	ConnectionRef string `protobuf:"bytes,17,opt,name=connection_ref,json=connectionRef,proto3" json:"connection_ref,omitempty"`
@@ -2206,7 +2206,7 @@ func (x *RequestState) GetResultReference() *PayloadReference {
 }
 
 // Scoped, packet-sized result notice published by Access on the Device notice
-// topic after the authoritative outcome and durable notice intent commit. It
+// channel after the authoritative outcome and durable notice intent commit. It
 // carries no plaintext content: only status metadata and, once the ciphertext
 // is readable, an opaque reference. Duplicate notices are harmless; Core reads
 // the complete result over HTTPS and reconciles by the original request or

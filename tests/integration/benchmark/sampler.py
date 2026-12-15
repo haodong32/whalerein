@@ -92,7 +92,7 @@ def ws_sockets(sockets, *, port=WS_PORT):
 
 
 def socket_role(socket, *, host_address, client_address):
-    """Classify a socket by the endpoint address that owns the broker peer."""
+    """Classify a socket by the endpoint address that owns the relay peer."""
     for address, role in ((host_address, "host"), (client_address, "client")):
         if not address:
             continue

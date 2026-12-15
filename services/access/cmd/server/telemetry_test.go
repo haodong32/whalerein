@@ -152,7 +152,7 @@ func TestAccessDrainKeepsWorkersAndCallbacksForAnActiveRequest(t *testing.T) {
 	}
 }
 
-func TestNodeSnapshotReportsSampledMachineAndBrokerLoad(t *testing.T) {
+func TestNodeSnapshotReportsSampledMachineAndRelayLoad(t *testing.T) {
 	directory := t.TempDir()
 	write := func(name, value string) {
 		t.Helper()

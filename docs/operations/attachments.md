@@ -205,7 +205,7 @@ The job installs Go 1.27.4, Node.js 26.13.1, pnpm 12.21.0, Rust 1.100.0,
 binding build) and `dsh` 0.2.2-rc.1 from the repository-pinned
 `tests/integration/native/package-lock.json` (public npm; no private registry).
 The harness builds one Access binary whose in-process WebSocket listener
-performs the handshake, channel authorization and metering; there is no broker
+performs the handshake, channel authorization and metering; there is no relay
 or plugin to build.
 
 After building `ACCESS_BIN`, `CLI_BIN` and `RELAY_BIN`, the job runs:

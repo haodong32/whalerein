@@ -205,7 +205,7 @@ func TestSyncKeepsTheCursorWhenTheFenceOrCloseFails(t *testing.T) {
 	}
 
 	fence = &fakeFence{}
-	applier = &fakeApplier{err: errors.New("broker unavailable")}
+	applier = &fakeApplier{err: errors.New("relay unavailable")}
 	if err := newTestClient(t, pageHandler(t, map[int64][]store.RevocationEntry{0: {entry}}), fence, applier, now).
 		Sync(context.Background()); err == nil {
 		t.Fatal("a failed close reported success")

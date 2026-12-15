@@ -3187,7 +3187,7 @@ pub async fn close_peer(peer: &mut TestWsPeer, code: u16) {
 /// Answer one query-lane request through the same dispatch surface the HTTP
 /// fixture uses, then translate the recorded outcome into a `HostResult`.
 fn ws_answer(host: &mut FakeHost, request: &HostRequest) -> (whalerein_proto::HostResult, u64) {
-    // The fake Host models one Host availability for both HTTP and the broker
+    // The fake Host models one Host availability for both HTTP and the relay
     // lane. An offline Host rejects the query lane before dispatch so a client
     // reports host_offline instead of waiting for an uncertain command.
     if !host.host_online {

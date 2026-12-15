@@ -18,8 +18,8 @@ class AccessEnvironment:
         DATABASE_BY_SCHEMA.setdefault(schema, str(Path(directory) / "access.db"))
         self.processes = []
         self.admin = uuid.uuid4().hex
-        # Case-unique namespace: no broker session, subscription or topic can
-        # collide with another case even when a warm broker is shared.
+        # Case-unique namespace: no WebSocket session or channel can
+        # collide with another case even when a warm relay is shared.
         self.host = "host-" + uuid.uuid4().hex[:16]
         self.ws_url = ACCESS_WS_URL
         # Test-only Host attachment policy overrides, injected before start.
@@ -182,7 +182,7 @@ log:
         """Start Access without waiting for readiness.
 
         The internal auth listener is up in well under a second, while the
-        broker starts later. Starting Access first means the Host's first
+        relay starts later. Starting Access first means the Host's first
         deferred CONNECT callback already finds a live endpoint instead of
         failing admission and retrying.
         """

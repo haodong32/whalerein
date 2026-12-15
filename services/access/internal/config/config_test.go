@@ -211,7 +211,7 @@ func TestRedactedConfigurationOmitsCredentials(t *testing.T) {
 		}
 	}
 	if !strings.Contains(text, "wss://ws.example.com/v1/ws") {
-		t.Fatalf("summary missing sanitized broker URL: %s", text)
+		t.Fatalf("summary missing sanitized relay URL: %s", text)
 	}
 }
 

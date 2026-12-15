@@ -888,7 +888,7 @@ impl HealthProbe for RouterHealthProbe {
     }
 }
 
-/// Per-broker-connection revocation replay state.
+/// Per-relay-connection revocation replay state.
 ///
 /// A WebSocket connect starts a new epoch. Every notice registers in flight before
 /// it waits for the apply lock, so a final notice that wins the lock while an

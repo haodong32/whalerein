@@ -240,7 +240,7 @@ func (f *fakeStore) ExpireClientLeases(_ context.Context, limit int) ([]store.Re
 	return f.expireRows, nil
 }
 
-type fakeBroker struct {
+type fakeRelay struct {
 	published []*whalereinv1.HostRequest
 	hosts     []string
 	presence  []string
@@ -249,13 +249,13 @@ type fakeBroker struct {
 	err       error
 }
 
-func (f *fakeBroker) PublishRequest(_ context.Context, hostID string, request *whalereinv1.HostRequest) error {
+func (f *fakeRelay) PublishRequest(_ context.Context, hostID string, request *whalereinv1.HostRequest) error {
 	f.hosts = append(f.hosts, hostID)
 	f.published = append(f.published, request)
 	return f.err
 }
 
-func (f *fakeBroker) PublishDeviceNotice(_ context.Context, _, _ string, notice *whalereinv1.RequestStateNotice) error {
+func (f *fakeRelay) PublishDeviceNotice(_ context.Context, _, _ string, notice *whalereinv1.RequestStateNotice) error {
 	f.notices = append(f.notices, notice)
 	return f.noticeErr
 }
@@ -286,7 +286,7 @@ func (f *fakePresence) Available() bool {
 type fixture struct {
 	service  *Service
 	store    *fakeStore
-	broker   *fakeBroker
+	relay    *fakeRelay
 	presence *fakePresence
 	grants   *fakeGrantAuthority
 	payloads *fakePayloadChecker
@@ -296,16 +296,16 @@ type fixture struct {
 func newFixture(t *testing.T) *fixture {
 	t.Helper()
 	fs := newFakeStore()
-	broker := &fakeBroker{}
+	relay := &fakeRelay{}
 	presence := &fakePresence{online: map[string]bool{"h1": true}}
 	grants := &fakeGrantAuthority{grants: map[string]store.AdmissionGrant{
 		"h1|d1": {HostID: "h1", DeviceID: "d1", Active: true, GrantGeneration: 7, RevocationGeneration: 3, DeviceRevocationGeneration: 2},
 	}}
 	payloads := &fakePayloadChecker{}
 	now := time.Date(2026, 11, 9, 12, 0, 0, 0, time.UTC)
-	ref := &fixture{store: fs, broker: broker, presence: presence, grants: grants, payloads: payloads, now: now}
+	ref := &fixture{store: fs, relay: relay, presence: presence, grants: grants, payloads: payloads, now: now}
 	service, err := New(Dependencies{
-		Store: fs, Transport: broker, Presence: presence, Grants: grants, Payloads: payloads,
+		Store: fs, Transport: relay, Presence: presence, Grants: grants, Payloads: payloads,
 		Config: Config{
 			ProtocolVersion: 1, MaxTTL: time.Hour, ForwardInterval: time.Second,
 			Lease: 30 * time.Second, RetryInterval: 5 * time.Second, MaxAttempts: 3, BatchSize: 10,
@@ -348,12 +348,12 @@ func TestNewRejectsMissingRequiredDependencies(t *testing.T) {
 		t.Fatal("expected error")
 	}
 	if _, err := New(Dependencies{Store: newFakeStore()}); err == nil {
-		t.Fatal("expected broker error")
+		t.Fatal("expected relay error")
 	}
-	if _, err := New(Dependencies{Store: newFakeStore(), Transport: &fakeBroker{}}); err == nil {
+	if _, err := New(Dependencies{Store: newFakeStore(), Transport: &fakeRelay{}}); err == nil {
 		t.Fatal("expected presence error")
 	}
-	if _, err := New(Dependencies{Store: newFakeStore(), Transport: &fakeBroker{}, Presence: &fakePresence{online: map[string]bool{}}}); err == nil {
+	if _, err := New(Dependencies{Store: newFakeStore(), Transport: &fakeRelay{}, Presence: &fakePresence{online: map[string]bool{}}}); err == nil {
 		t.Fatal("expected grant authority error")
 	}
 }
@@ -420,7 +420,7 @@ func TestSubmitMarksOfflineHostWithoutPublishing(t *testing.T) {
 	if row.Status != whalereinv1.OnlineStatus_host_offline || row.ForwardState != store.ForwardNone {
 		t.Fatalf("row = %+v", row)
 	}
-	if len(f.broker.published) != 0 {
+	if len(f.relay.published) != 0 {
 		t.Fatal("host offline request was published")
 	}
 }
@@ -438,7 +438,7 @@ func TestSubmitQueuesWhilePresenceIsUnavailableInsteadOfClosingHostOffline(t *te
 	if row.Status != whalereinv1.OnlineStatus_received || row.ForwardState != store.ForwardPending {
 		t.Fatalf("unavailable presence closed the request: %+v", row)
 	}
-	if len(f.broker.published) != 0 || len(f.store.applyCalls) != 0 {
+	if len(f.relay.published) != 0 || len(f.store.applyCalls) != 0 {
 		t.Fatal("request was published or finalized while presence was unavailable")
 	}
 
@@ -451,8 +451,8 @@ func TestSubmitQueuesWhilePresenceIsUnavailableInsteadOfClosingHostOffline(t *te
 	if err := f.service.ForwardDue(context.Background()); err != nil {
 		t.Fatal(err)
 	}
-	if len(f.broker.published) != 1 || len(f.store.published) != 1 {
-		t.Fatalf("queued request was not forwarded: broker=%d store=%d", len(f.broker.published), len(f.store.published))
+	if len(f.relay.published) != 1 || len(f.store.published) != 1 {
+		t.Fatalf("queued request was not forwarded: relay=%d store=%d", len(f.relay.published), len(f.store.published))
 	}
 }
 
@@ -469,7 +469,7 @@ func TestForwardLoopSkipsUnavailablePresenceAndClosesKnownOfflineHost(t *testing
 	if err := f.service.ForwardDue(context.Background()); err != nil {
 		t.Fatal(err)
 	}
-	if len(f.broker.published) != 0 || len(f.store.applyCalls) != 0 {
+	if len(f.relay.published) != 0 || len(f.store.applyCalls) != 0 {
 		t.Fatal("unavailable presence published or finalized a queued request")
 	}
 
@@ -479,7 +479,7 @@ func TestForwardLoopSkipsUnavailablePresenceAndClosesKnownOfflineHost(t *testing
 	if err := f.service.ForwardDue(context.Background()); err != nil {
 		t.Fatal(err)
 	}
-	if len(f.broker.published) != 0 {
+	if len(f.relay.published) != 0 {
 		t.Fatal("known-offline host received a publish")
 	}
 	if len(f.store.applyCalls) != 1 || f.store.applyCalls[0].Status != whalereinv1.OnlineStatus_host_offline {
@@ -497,7 +497,7 @@ func TestPairingEvidenceRetriesWhileHostIsOffline(t *testing.T) {
 	if err := f.service.ForwardDuePairingEvidence(context.Background()); err != nil {
 		t.Fatal(err)
 	}
-	if len(f.broker.published) != 0 {
+	if len(f.relay.published) != 0 {
 		t.Fatal("pairing evidence was published to an offline host")
 	}
 	if len(f.store.pairingRetries) != 1 || f.store.pairingRetries[0] != "pair-1" {
@@ -517,8 +517,8 @@ func TestPairingEvidencePublishesToOnlineHost(t *testing.T) {
 	if err := f.service.ForwardDuePairingEvidence(context.Background()); err != nil {
 		t.Fatal(err)
 	}
-	if len(f.broker.published) != 1 || f.broker.published[0].GetRequestId() != "pair-2" {
-		t.Fatalf("published = %v", f.broker.published)
+	if len(f.relay.published) != 1 || f.relay.published[0].GetRequestId() != "pair-2" {
+		t.Fatalf("published = %v", f.relay.published)
 	}
 }
 
@@ -544,10 +544,10 @@ func TestSubmitPersistsRequestBeforePublishingOnlineHost(t *testing.T) {
 	if row.Status != whalereinv1.OnlineStatus_received {
 		t.Fatalf("status = %v", row.Status)
 	}
-	if len(f.broker.published) != 1 {
-		t.Fatalf("published = %d", len(f.broker.published))
+	if len(f.relay.published) != 1 {
+		t.Fatalf("published = %d", len(f.relay.published))
 	}
-	published := f.broker.published[0]
+	published := f.relay.published[0]
 	if published.GetRequestId() != "req-1" || published.GetHostId() != "h1" || published.GetKind() != whalereinv1.RequestKind_REQUEST_KIND_COMMAND ||
 		!bytes.Equal(published.GetBody(), []byte("ciphertext")) || !bytes.Equal(published.GetPayloadDigest(), []byte("digest")) {
 		t.Fatalf("published = %+v", published)
@@ -569,7 +569,7 @@ func TestSubmitDeduplicatesMatchingCommandAndRejectsChangedDigest(t *testing.T) 
 	if err != nil || created || row.RequestID != "req-old" {
 		t.Fatalf("row=%+v created=%v err=%v", row, created, err)
 	}
-	if len(f.broker.published) != 0 {
+	if len(f.relay.published) != 0 {
 		t.Fatal("deduped request republished")
 	}
 
@@ -605,10 +605,10 @@ func TestForwardDueRequestsRetriesAndHandlesPublishFailures(t *testing.T) {
 	if err := f.service.ForwardDue(context.Background()); err != nil {
 		t.Fatal(err)
 	}
-	if len(f.broker.published) != 1 || len(f.store.published) != 1 || f.store.published[0] != "r1" || testutil.ToFloat64(f.service.metrics.RequestForwardRetries) != 2 {
+	if len(f.relay.published) != 1 || len(f.store.published) != 1 || f.store.published[0] != "r1" || testutil.ToFloat64(f.service.metrics.RequestForwardRetries) != 2 {
 		t.Fatal("forwarding did not publish, persist, and count retries")
 	}
-	f.broker.err = errors.New("ws down")
+	f.relay.err = errors.New("ws down")
 	if err := f.service.ForwardDue(context.Background()); err != nil {
 		t.Fatal(err)
 	}
@@ -621,7 +621,7 @@ func TestForwardDueRequestsRetriesAndHandlesPublishFailures(t *testing.T) {
 	}
 	f.store.failureErr = nil
 	f.store.publishErr = errors.New("db down")
-	f.broker.err = nil
+	f.relay.err = nil
 	if err := f.service.ForwardDue(context.Background()); err == nil {
 		t.Fatal("expected published mark error")
 	}
@@ -640,11 +640,11 @@ func TestForwardDueRequestsRetriesAndHandlesPublishFailures(t *testing.T) {
 	f.store.claimRows = []store.Request{{RequestID: "r2", HostID: "h1", DeviceID: "d1", ExpiresAt: f.now.Add(time.Hour)}}
 	cancelled, cancel := context.WithCancel(context.Background())
 	cancel()
-	before := len(f.broker.published)
+	before := len(f.relay.published)
 	if err := f.service.ForwardDue(cancelled); err != nil {
 		t.Fatalf("cancelled forward = %v", err)
 	}
-	if len(f.broker.published) != before {
+	if len(f.relay.published) != before {
 		t.Fatal("cancelled worker published its next request")
 	}
 }
@@ -739,7 +739,7 @@ func TestHandleHostResultAppliesOnlyValidStatusTransitions(t *testing.T) {
 
 	cases := []struct {
 		name    string
-		topic   string
+		channel string
 		request *whalereinv1.HostResult
 		wantErr error
 	}{
@@ -757,7 +757,7 @@ func TestHandleHostResultAppliesOnlyValidStatusTransitions(t *testing.T) {
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			err := f.service.HandleHostResult(context.Background(), tc.topic, tc.request)
+			err := f.service.HandleHostResult(context.Background(), tc.channel, tc.request)
 			if !errors.Is(err, tc.wantErr) {
 				t.Fatalf("err = %v, want %v", err, tc.wantErr)
 			}
@@ -785,7 +785,7 @@ func TestHandleHostResultAppliesOnlyValidStatusTransitions(t *testing.T) {
 
 func TestSubmitWithoutOptionalMetricsRecordsOfflineAcceptanceAndInvalidRequestFailure(t *testing.T) {
 	f := newFixture(t)
-	service, err := New(Dependencies{Store: f.store, Transport: f.broker, Presence: f.presence, Grants: f.grants, Config: f.service.cfg, Logger: f.service.logger, Masker: f.service.masker, Now: func() time.Time { return f.now }})
+	service, err := New(Dependencies{Store: f.store, Transport: f.relay, Presence: f.presence, Grants: f.grants, Config: f.service.cfg, Logger: f.service.logger, Masker: f.service.masker, Now: func() time.Time { return f.now }})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -795,7 +795,7 @@ func TestSubmitWithoutOptionalMetricsRecordsOfflineAcceptanceAndInvalidRequestFa
 	f.presence.online["h1"] = false
 	request := validRequest(f.now, "c1")
 	row, _, err := service.Submit(context.Background(), input(request))
-	if err != nil || row.Status != whalereinv1.OnlineStatus_host_offline || len(f.broker.published) != 0 {
+	if err != nil || row.Status != whalereinv1.OnlineStatus_host_offline || len(f.relay.published) != 0 {
 		t.Fatal("offline acceptance changed status or published a command")
 	}
 	if _, _, err := service.Submit(context.Background(), input(nil)); !errors.Is(err, ErrInvalidRequest) {
@@ -843,7 +843,7 @@ func TestTransportBudgetAndVersionRejectionsStayDistinctFromHostOffline(t *testi
 	for _, failure := range []error{ws.ErrPeerTransportUnsupported, ws.ErrMessageBudget} {
 		f := newFixture(t)
 		f.store.claimRows = []store.Request{{RequestID: "r", HostID: "h1", DeviceID: "d1", Kind: whalereinv1.RequestKind_REQUEST_KIND_QUERY, Status: whalereinv1.OnlineStatus_received, ExpiresAt: f.now.Add(time.Minute)}}
-		f.broker.err = failure
+		f.relay.err = failure
 		if err := f.service.ForwardDue(context.Background()); err != nil {
 			t.Fatal(err)
 		}
@@ -874,7 +874,7 @@ func TestRelayEpochSurvivesDurableForwardingAndRejectsForeignEpochs(t *testing.T
 	if err := f.service.ForwardDue(context.Background()); err != nil {
 		t.Fatal(err)
 	}
-	if len(f.broker.published) == 0 || f.broker.published[len(f.broker.published)-1].RelayVersion != RelayEpoch {
+	if len(f.relay.published) == 0 || f.relay.published[len(f.relay.published)-1].RelayVersion != RelayEpoch {
 		t.Fatal("relay epoch lost on replay")
 	}
 	for _, version := range []uint32{0, 2, 3, 4} {
@@ -980,8 +980,8 @@ func TestLeaseExpiryPublishesNoCancellation(t *testing.T) {
 		},
 	}
 	f.service.SweepClientLeases(context.Background())
-	if len(f.broker.presence) != 0 {
-		t.Fatalf("expiry published a cancel notice: %v", f.broker.presence)
+	if len(f.relay.presence) != 0 {
+		t.Fatalf("expiry published a cancel notice: %v", f.relay.presence)
 	}
 }
 
@@ -1047,8 +1047,8 @@ func TestPresenceUnavailableKnownUnknownAndOnlineAreDistinct(t *testing.T) {
 	if err := f.service.ForwardDue(ctx); err != nil {
 		t.Fatal(err)
 	}
-	if len(f.broker.published) != 1 || len(f.store.published) != 1 {
-		t.Fatalf("online request not forwarded: broker=%d store=%d", len(f.broker.published), len(f.store.published))
+	if len(f.relay.published) != 1 || len(f.store.published) != 1 {
+		t.Fatalf("online request not forwarded: relay=%d store=%d", len(f.relay.published), len(f.store.published))
 	}
 }
 
@@ -1086,15 +1086,15 @@ func TestSessionObservationAC30DuplicateSubmitRenewalFailure(t *testing.T) {
 }
 
 func TestNewRejectsMissingDependencies(t *testing.T) {
-	broker := &fakeBroker{}
+	relay := &fakeRelay{}
 	presence := &fakePresence{online: map[string]bool{}}
 	for _, tc := range []struct {
 		name string
 		deps Dependencies
 	}{
-		{"store", Dependencies{Transport: broker, Presence: presence}},
-		{"broker", Dependencies{Store: newFakeStore(), Presence: presence}},
-		{"presence", Dependencies{Store: newFakeStore(), Transport: broker}},
+		{"store", Dependencies{Transport: relay, Presence: presence}},
+		{"relay", Dependencies{Store: newFakeStore(), Presence: presence}},
+		{"presence", Dependencies{Store: newFakeStore(), Transport: relay}},
 	} {
 		if _, err := New(tc.deps); err == nil {
 			t.Fatalf("missing %s accepted", tc.name)
@@ -1154,10 +1154,10 @@ func TestSubmitCapturesDurableStampAndIgnoresCallerGeneration(t *testing.T) {
 	if err := f.service.ForwardDue(context.Background()); err != nil {
 		t.Fatal(err)
 	}
-	if len(f.broker.published) != 1 {
-		t.Fatalf("published = %d", len(f.broker.published))
+	if len(f.relay.published) != 1 {
+		t.Fatalf("published = %d", len(f.relay.published))
 	}
-	forwarded := f.broker.published[0].GetTransport()
+	forwarded := f.relay.published[0].GetTransport()
 	if forwarded.GetGrantGeneration() != 7 || forwarded.GetRevocationGeneration() != 3 {
 		t.Fatalf("forwarded metadata did not carry durable revisions: %+v", forwarded)
 	}
@@ -1201,7 +1201,7 @@ func TestSubmitReplayDoesNotRefreshStoredStamp(t *testing.T) {
 	if row.Stamp == nil || row.Stamp.GrantGeneration != 2 || row.Stamp.ResultLimitBytes != 10 {
 		t.Fatalf("replay refreshed the stored stamp: %+v", row.Stamp)
 	}
-	if len(f.broker.published) != 0 {
+	if len(f.relay.published) != 0 {
 		t.Fatal("replay republished the request")
 	}
 }

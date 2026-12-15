@@ -141,7 +141,7 @@ func testEnforcer(t *testing.T, blocks *fakeBlockStore, gate *fakeBlockGate, now
 	return enforcer
 }
 
-func TestBlockHandlerPersistsAndWakesWithoutBrokerWork(t *testing.T) {
+func TestBlockHandlerPersistsAndWakesWithoutRelayWork(t *testing.T) {
 	blocks := &fakeBlockStore{}
 	notified := 0
 	handler, err := NewBlockHandler(blocks, func() { notified++ })

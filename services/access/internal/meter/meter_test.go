@@ -349,7 +349,7 @@ func TestFirstEmittedFlushChargesTheCountersSinceConnect(t *testing.T) {
 	now := time.Date(2026, 1, 1, 0, 0, 30, 0, time.UTC)
 	m.now = func() time.Time { return now }
 
-	// The broker's connection counters start at zero, and it omits a line
+	// The relay's connection counters start at zero, and it omits a line
 	// until the first flush with traffic. The first line it sends therefore
 	// carries the whole first interval; its sequence starts at 1.
 	m.handle(context.Background(), usageEvent("0123456789abcdef", 1,

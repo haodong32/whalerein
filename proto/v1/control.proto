@@ -273,7 +273,7 @@ message HostEnrollmentRequest {
   bytes host_pq_public_key = 7;
 }
 
-// Broker credentials are issued once, on the call that commits the enrollment.
+// Relay credentials are issued once, on the call that commits the enrollment.
 message HostCredential {
   string host_id = 1;
   string ws_url = 2;
@@ -304,7 +304,7 @@ message HostEnrollmentStatus {
   string operation_id = 5;
   bytes host_signing_public_key = 6;
   reserved 7;
-  // The credential issuance recorded beside the broker credential hash. A
+  // The credential issuance recorded beside the relay credential hash. A
   // legacy enrollment that never recorded one keeps both fields empty/zero.
   string current_credential_operation_id = 8;
   uint64 credential_generation = 9;

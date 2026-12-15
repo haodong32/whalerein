@@ -235,7 +235,7 @@ def events_observed_by_attempt(events):
 
 
 def _transport_summary(events):
-    """Access broker forwarding facts. They carry no stream/sequence identity,
+    """Access relay forwarding facts. They carry no stream/sequence identity,
     so they describe client-bound transport cost without pretending to join a
     preview to one increment."""
     selected = [event for event in events if event["event"] == "access_transport"]

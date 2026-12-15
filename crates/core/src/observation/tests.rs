@@ -1017,7 +1017,7 @@ async fn session_observation_ac_25_ws_loss_reports_reconnecting() {
         .await
         .unwrap();
     // The watch attaches asynchronously; the connection reports Connected only
-    // after the broker acknowledged its subscriptions.
+    // after the relay acknowledged its subscriptions.
     let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
     while core
         .connection_snapshot(&key.host_id)
@@ -1854,7 +1854,7 @@ async fn setup_paged_observation() -> (tempfile::TempDir, Core, FakeAccess, Sess
     core.pair(&access.pairing_uri(), |_| PairingDecision::approve())
         .await
         .unwrap();
-    // The FakeBroker gates the reply lane while still delivering control
+    // The FakeRelay gates the reply lane while still delivering control
     // notifications and other query replies.
     core.use_ws_queries();
     core.sessions("host-1").await.unwrap();

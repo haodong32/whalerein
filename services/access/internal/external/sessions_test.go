@@ -147,13 +147,13 @@ func TestSessionPermitVerifiesEveryScopeLocally(t *testing.T) {
 	}
 }
 
-// Logout keeps the durable regional fence even when the connected broker
+// Logout keeps the durable regional fence even when the connected relay
 // remains unavailable and applies only to the original session.
-func TestDeviceSessionRevocationPersistsBeforeBrokerAcknowledgment(t *testing.T) {
+func TestDeviceSessionRevocationPersistsBeforeRelayAcknowledgment(t *testing.T) {
 	data := &sessionFixture{}
-	broker := &sessionEnforcerFixture{refusal: errors.New("broker unavailable")}
+	relay := &sessionEnforcerFixture{refusal: errors.New("relay unavailable")}
 	service := &Service{}
-	configureDeviceSessions(service, data, broker, true)
+	configureDeviceSessions(service, data, relay, true)
 	ctx := context.Background()
 	if err := service.RevokeDeviceSession(ctx, "session-a", 0); !errors.Is(err, ErrAuthorizationMismatch) {
 		t.Fatalf("invalid revision: %v", err)
@@ -161,10 +161,10 @@ func TestDeviceSessionRevocationPersistsBeforeBrokerAcknowledgment(t *testing.T)
 	if err := service.RevokeDeviceSession(ctx, "session-a", 3); !errors.Is(err, ErrEnforcementUnavailable) {
 		t.Fatalf("expected pending enforcement: %v", err)
 	}
-	if data.endID != "session-a" || data.endRevision != 3 || broker.ended != data.endID {
-		t.Fatal("wrong session revocation fence or broker scope")
+	if data.endID != "session-a" || data.endRevision != 3 || relay.ended != data.endID {
+		t.Fatal("wrong session revocation fence or relay scope")
 	}
-	broker.refusal = nil
+	relay.refusal = nil
 	if err := service.RevokeDeviceSession(ctx, "session-a", 3); err != nil {
 		t.Fatalf("retry could not confirm enforcement: %v", err)
 	}

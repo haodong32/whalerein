@@ -10,7 +10,7 @@ import (
 )
 
 // DisableHostScope applies the realtime side of a durable Host enrollment
-// disable: local admission is fenced for every revoked grant and the Broker
+// disable: local admission is fenced for every revoked grant and the Relay
 // denies exactly the frozen grant generations and closes the admitted Host
 // connection.
 //

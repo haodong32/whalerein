@@ -235,7 +235,7 @@ func TestSelfStatusWithoutConfiguredRelayIsExplicitlyUnsupported(t *testing.T) {
 }
 
 // TestSelfStatusRouteCompletesThroughTheRealRelay wires HTTP -> selfstatus ->
-// a fake Host publisher and proves the whole bounded exchange without a broker.
+// a fake Host publisher and proves the whole bounded exchange without a relay.
 func TestSelfStatusRouteCompletesThroughTheRealRelay(t *testing.T) {
 	f := newAPIFixture(t)
 	value := testChallenge(8)

@@ -25,7 +25,7 @@ const (
 
 // EnsureHost inserts a host on its first WebSocket authentication and refreshes
 // its last-seen timestamp afterwards. Presence still comes only from the
-// broker, never from this timestamp.
+// relay, never from this timestamp.
 func (s *Store) EnsureHost(ctx context.Context, hostID string) (Host, error) {
 	if hostID == "" {
 		return Host{}, errors.New("host_id is required")
@@ -939,7 +939,7 @@ func (s *Store) ListHostGrants(ctx context.Context, hostID string) ([]AdmissionG
 	return grants, nil
 }
 
-// ListDeviceGrants reads every grant revision for one device. Broker policy
+// ListDeviceGrants reads every grant revision for one device. Relay policy
 // projection uses it when a device connects.
 func (s *Store) ListDeviceGrants(ctx context.Context, deviceID string) ([]AdmissionGrant, error) {
 	rows, err := s.db.Query(ctx, `

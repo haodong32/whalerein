@@ -380,7 +380,7 @@ func encodedHostProof(t *testing.T, proof external.HostOwnershipProof) string {
 }
 
 // TestEnrollmentCommitsOnceAndDeliversTheCredentialOnce proves that stock
-// Access enrolls a Host against the independent provider, delivers the broker
+// Access enrolls a Host against the independent provider, delivers the relay
 // credential only on the committing call, and resumes an identical retry
 // without a second credential.
 func TestEnrollmentCommitsOnceAndDeliversTheCredentialOnce(t *testing.T) {

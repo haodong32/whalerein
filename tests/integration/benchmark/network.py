@@ -64,7 +64,7 @@ def configure(settings):
     )
 
     # Traffic in either direction at the selected endpoint addresses traverses
-    # the shaped band once. Access↔broker and fixture traffic use the reference.
+    # the shaped band once. Access↔WebSocket and fixture traffic use the reference.
     priority = 0
     for link in shaped_links(settings):
         for direction in ("dst", "src"):

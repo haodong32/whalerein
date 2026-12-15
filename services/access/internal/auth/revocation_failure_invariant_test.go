@@ -74,7 +74,7 @@ func TestHostGrantRevocationDoesNotNotifyBeforeStoreSuccess(t *testing.T) {
 	}
 }
 
-// A Broker enforcement failure leaves the durable revocation committed but
+// A Relay enforcement failure leaves the durable revocation committed but
 // keeps the operation retryable, and the Host notice is not claimed before the
 // scoped fence is confirmed. A successful retry then delivers the notice.
 func TestHostGrantEnforcementFailureKeepsTheScopedOperationRetryable(t *testing.T) {
@@ -84,15 +84,15 @@ func TestHostGrantEnforcementFailureKeepsTheScopedOperationRetryable(t *testing.
 	fs.pending = []store.Revocation{{HostID: "h1", DeviceID: "d1", GrantGeneration: 4, RevokedAt: time.Unix(10, 0)}}
 	presence.online["h1"] = true
 	transport.awaitFn = successAck
-	enforcer.err = errors.New("synthetic broker failure")
+	enforcer.err = errors.New("synthetic relay failure")
 	if err := service.RevokeHostGrantProof(ctx, testGrantProof("h1", "d1")); err == nil {
-		t.Fatal("Broker enforcement failure was hidden")
+		t.Fatal("Relay enforcement failure was hidden")
 	}
 	if len(transport.awaited) != 0 {
 		t.Fatal("Host notice was claimed before the WebSocket fence was confirmed")
 	}
 	if fs.grants[grantKey("h1", "d1")] {
-		t.Fatal("durable revocation was rolled back by the Broker failure")
+		t.Fatal("durable revocation was rolled back by the Relay failure")
 	}
 	enforcer.err = nil
 	if err := service.RevokeHostGrantProof(ctx, testGrantProof("h1", "d1")); err != nil {

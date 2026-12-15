@@ -883,7 +883,7 @@ func (x *RevocationAck) GetDeviceIds() []string {
 	return nil
 }
 
-// Host -> Access readiness signal, carried as result_body on the result topic
+// Host -> Access readiness signal, carried as result_body on the result channel
 // with an empty request_id and status succeeded. Access answers with a
 // REQUEST_KIND_ACCESS_READY request whose body is Access's own
 // ReceiveAdvertisement, so the Host knows the Host -> Access hop budget.
@@ -891,7 +891,7 @@ type HostReady struct {
 	state             protoimpl.MessageState `protogen:"open.v1"`
 	HostId            string                 `protobuf:"bytes,1,opt,name=host_id,json=hostId,proto3" json:"host_id,omitempty"`
 	ConnectedAtUnixMs int64                  `protobuf:"varint,2,opt,name=connected_at_unix_ms,json=connectedAtUnixMs,proto3" json:"connected_at_unix_ms,omitempty"`
-	// Host receive limits for the authenticated broker connection generation.
+	// Host receive limits for the authenticated WebSocket connection generation.
 	Receive *ReceiveAdvertisement `protobuf:"bytes,5,opt,name=receive,proto3" json:"receive,omitempty"`
 	// Required relay epoch; must equal RELAY_EPOCH_V6 (6). Access refuses to
 	// mark an older or unknown epoch Host ready.

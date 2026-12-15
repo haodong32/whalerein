@@ -16,7 +16,7 @@ explicitly not a goal.
 3. **One managed-session policy path.** A managed Device session is authorized
    from the verified App-session permit plus the durable grants on each frame;
    it either resolves the exact scope or returns an explicit
-   `Denied`/`Unavailable` result. There is no separate broker policy document to
+   `Denied`/`Unavailable` result. There is no separate relay policy document to
    publish, and no empty-policy ambiguity.
 4. **Authority is client-delivered and stateless at Access.** Core fetches the
    signed `ScopedAuthority` from Central and relays it to the Host through

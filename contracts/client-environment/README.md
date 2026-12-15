@@ -47,7 +47,7 @@ Version 1 document rules:
 - Account mode requires all three account fields; standalone mode forbids
   them. A hostname never implies a mode.
 - Managed Access/WebSocket routes are not schema fields. `ws_url`,
-  `access_url`, `region`, broker keys and similar fail as `unknown_field`.
+  `access_url`, `region`, relay keys and similar fail as `unknown_field`.
 - `ca_provider` defaults to `system`; built-in `local` defaults to `mkcert`.
   `mkcert` is only accepted for built-in `local`. `ca_file` is required for
   provider `file` and resolves relative to the configuration file's parent

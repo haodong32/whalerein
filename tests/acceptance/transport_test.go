@@ -10,7 +10,7 @@ import (
 )
 
 // TestWebSocketTransportAcceptance drives the deployed Access node over the
-// real WebSocket data plane. It replaces the retired broker/line suite: every
+// real WebSocket data plane. It replaces the retired WebSocket suite: every
 // assertion is about the in-process transport contract, the durable grant and
 // the revocation fence.
 func TestWebSocketTransportAcceptance(t *testing.T) {

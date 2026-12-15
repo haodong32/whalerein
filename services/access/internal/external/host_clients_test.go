@@ -63,7 +63,7 @@ func TestHostClientsUsesOnlyMatchingConfirmedGrantsAndCurrentHostEvidence(t *tes
 	}{
 		{"online", "known", true, true, func(req *whalereinv1.HostRequest) (*whalereinv1.HostResult, error) { return result(req), nil }, true},
 		{"paused", "known", false, true, nil, false},
-		{"reconciling broker", "unavailable", false, false, nil, false},
+		{"reconciling relay", "unavailable", false, false, nil, false},
 		{"timeout", "unavailable", true, true, func(*whalereinv1.HostRequest) (*whalereinv1.HostResult, error) {
 			return nil, context.DeadlineExceeded
 		}, false},

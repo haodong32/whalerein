@@ -77,10 +77,10 @@ func TestNewLoggerWritesJSONAtConfiguredLevel(t *testing.T) {
 func TestReadinessHandlersReflectDependencyHealth(t *testing.T) {
 	readiness := NewReadiness()
 	readiness.Add("database", func(context.Context) error { return nil })
-	readiness.Add("broker", func(context.Context) error { return errors.New("down") })
+	readiness.Add("relay", func(context.Context) error { return errors.New("down") })
 
 	failures := readiness.Check(context.Background())
-	if len(failures) != 1 || failures["broker"] != "unavailable" {
+	if len(failures) != 1 || failures["relay"] != "unavailable" {
 		t.Fatalf("failures = %v", failures)
 	}
 
@@ -96,11 +96,11 @@ func TestReadinessHandlersReflectDependencyHealth(t *testing.T) {
 	if body["status"] != "unavailable" {
 		t.Fatalf("body = %v", body)
 	}
-	if _, ok := body["checks"].(map[string]any)["broker"]; !ok {
+	if _, ok := body["checks"].(map[string]any)["relay"]; !ok {
 		t.Fatalf("body = %v", body)
 	}
 
-	readiness.Add("broker", func(context.Context) error { return nil })
+	readiness.Add("relay", func(context.Context) error { return nil })
 	recorder = httptest.NewRecorder()
 	readiness.ReadyHandler().ServeHTTP(recorder, httptest.NewRequest(http.MethodGet, "/readyz", nil))
 	if recorder.Code != http.StatusOK || !strings.Contains(recorder.Body.String(), "ready") {

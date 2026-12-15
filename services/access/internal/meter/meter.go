@@ -312,7 +312,7 @@ func (m *Meter) handle(ctx context.Context, samples []Sample) {
 func (m *Meter) applyLocked(ctx context.Context, sample Sample, now time.Time) {
 	state := m.refs[sample.Reference]
 	if state == nil {
-		// The broker reports cumulative counters for one connection reference
+		// The relay reports cumulative counters for one connection reference
 		// and starts its per-reference sequence at 1. Its counters start at
 		// zero and it omits a line until the first flush carries traffic, so a
 		// first line at sequence 1 already contains the whole first interval.

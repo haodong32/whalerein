@@ -45,7 +45,7 @@ loopback listeners require separate production TLS configuration.
 
 The client-environment file is non-secret. It contains environment names,
 public origins, native registration ids and CA references. Managed route fields
-(`access_url`, `ws_url`, broker/region keys) and credential-shaped fields are
+(`access_url`, `ws_url`, relay/region keys) and credential-shaped fields are
 rejected as `unknown_field` rather than stored. Secrets stay in Core
 `SecretStore` and in Host native credential records under their existing names;
 configuration never reads, copies, moves or rekeys them.

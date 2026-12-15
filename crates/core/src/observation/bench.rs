@@ -695,8 +695,8 @@ pub enum AccessNoticeStage {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum TransportDirection {
-    HostToBroker,
-    BrokerToClient,
+    HostToAccess,
+    AccessToClient,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

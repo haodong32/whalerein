@@ -21,7 +21,7 @@ Rust relay Host → DSH App Server → pinned DSH with a local model fixture
 - Access uses an SQLite file in the run directory. A fresh `up` creates it,
   an idempotent `up` reuses it, and successful `down` removes the run directory.
 - Access serves the WebSocket transport itself at `/v1/ws`, so the stack runs no
-  external broker and needs no Docker image for one. Docker is only consulted to
+  external relay and needs no Docker image for one. Docker is only consulted to
   remove containers left by older runs.
 - The Rust Host runs the repository `relay_host` example and discovers the shipped
   App Server in a private DSH profile. The stack installs the pinned DSH tools,
@@ -300,7 +300,7 @@ the disposable test stack.
 `POST /v1/restart` takes `{"target":"access"}` or `{"target":"ws"}`; both
 restart Access, because the WebSocket transport lives in the Access process.
 Transport-loss tests therefore stop or kill Access itself and observe the
-App's reconnect/terminal behaviour rather than an external broker outage.
+App's reconnect/terminal behaviour rather than an external relay outage.
 
 For a stream timing test, call `seed-event stream` from the test process, then
 observe preview and final events through the App/Core. For approvals, call

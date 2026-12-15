@@ -37,7 +37,7 @@ func TestGeneratedTransportProfilesMatchSource(t *testing.T) {
 		t.Fatalf("default %q != %q", source.DefaultProfile, DefaultTransportProfile)
 	}
 	if source.FrameLimitBytes != FrameLimitBytes {
-		t.Fatalf("broker limit %d != %d", source.FrameLimitBytes, FrameLimitBytes)
+		t.Fatalf("frame limit %d != %d", source.FrameLimitBytes, FrameLimitBytes)
 	}
 	if len(source.Profiles) != len(TransportProfileNames()) {
 		t.Fatalf("profile count %d != %d", len(source.Profiles), len(TransportProfileNames()))

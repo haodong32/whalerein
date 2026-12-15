@@ -12,7 +12,7 @@
 //! WHALEREIN_HUB_HOST_ID=hub-local \
 //! WHALEREIN_HUB_HOST_KEY_HEX="$(cat host-key.hex)" \
 //! WHALEREIN_HUB_WS_URL=ws://127.0.0.1:8080/v1/ws \
-//! WHALEREIN_HUB_WS_PASSWORD="$(cat host-broker-token)" \
+//! WHALEREIN_HUB_WS_PASSWORD="$(cat host-relay-token)" \
 //! WHALEREIN_HUB_ACCESS=http://127.0.0.1:8080 \
 //! WHALEREIN_HUB_INVITATION_DIR=/tmp/wr-invitations \
 //! WHALEREIN_DSH_HOME=/tmp/wr-dsh-home \
@@ -149,7 +149,7 @@ fn ws_endpoint(value: &str) -> Result<(String, u16), Box<dyn std::error::Error>>
 
 /// Ask Access for an invitation until the Host is visible to it.
 ///
-/// Access creates the Host row on the first authenticated broker CONNECT, so a
+/// Access creates the Host row on the first authenticated relay CONNECT, so a
 /// freshly started stack can briefly answer `404`. Retrying here keeps the
 /// harness deterministic without a fixed sleep.
 async fn create_invitation(
@@ -170,18 +170,18 @@ async fn create_invitation(
     }
 }
 
-type BrokerTask = (
+type RelayTask = (
     tokio::sync::watch::Sender<bool>,
     tokio::task::JoinHandle<Result<(), ws::WsError>>,
 );
 
-fn start_broker(router: &Arc<HostRouter>, config: &WsConfig) -> BrokerTask {
+fn start_relay(router: &Arc<HostRouter>, config: &WsConfig) -> RelayTask {
     let (shutdown, receiver) = tokio::sync::watch::channel(false);
     let task = tokio::spawn(ws::run(Arc::clone(router), config.clone(), receiver));
     (shutdown, task)
 }
 
-async fn stop_broker(relay: BrokerTask) {
+async fn stop_relay(relay: RelayTask) {
     let (shutdown, mut task) = relay;
     let _ = shutdown.send(true);
     if tokio::time::timeout(Duration::from_secs(2), &mut task)
@@ -271,7 +271,7 @@ async fn fixture_command(
     router: &Arc<HostRouter>,
     access: &AccessClient,
     config: &WsConfig,
-    relay: &mut Option<BrokerTask>,
+    relay: &mut Option<RelayTask>,
     command: OwnerCommand,
     host: (&str, &HostIdentity),
     agent: (&Hub, &str),
@@ -316,14 +316,14 @@ async fn fixture_command(
         }
         Decide { claim_id, approve } => router.decide_pairing(&claim_id, approve)?,
         DisconnectAndApprove { claim_id } => {
-            stop_broker(relay.take().ok_or("fixture broker is stopped")?).await;
+            stop_relay(relay.take().ok_or("fixture relay is stopped")?).await;
             router.decide_pairing(&claim_id, true)?;
         }
         ResumeRelay => {
             if relay.is_some() {
-                return Err("fixture broker is running".into());
+                return Err("fixture relay is running".into());
             }
-            *relay = Some(start_broker(router, config));
+            *relay = Some(start_relay(router, config));
         }
         HoldRevocations => router.set_access(AccessClient::new("http://127.0.0.1:0")),
         ReleaseRevocations => router.set_access(access.clone()),
@@ -369,7 +369,7 @@ async fn run_owner_fixture(
     router: &Arc<HostRouter>,
     access: &AccessClient,
     config: &WsConfig,
-    relay: &mut Option<BrokerTask>,
+    relay: &mut Option<RelayTask>,
     host: (&str, &HostIdentity),
     agent: (&Hub, &str),
 ) -> std::io::Result<()> {
@@ -415,7 +415,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let state = std::env::var("WHALEREIN_HUB_STATE_DIR")
         .unwrap_or_else(|_| "/tmp/whalerein-relay-host".into());
     let host_id = required("WHALEREIN_HUB_HOST_ID")?;
-    let (broker_host, broker_port) = ws_endpoint(&required("WHALEREIN_HUB_WS_URL")?)?;
+    let (ws_host, ws_port) = ws_endpoint(&required("WHALEREIN_HUB_WS_URL")?)?;
     let dsh_home = required("WHALEREIN_DSH_HOME")?;
     let bundle = required("WHALEREIN_DSH_BUNDLE")?;
     let access_url = required("WHALEREIN_HUB_ACCESS")?;
@@ -529,8 +529,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     println!("ATTACHED_INSTANCE={}", instance.public_id);
 
     let config = WsConfig {
-        host: broker_host,
-        port: broker_port,
+        host: ws_host,
+        port: ws_port,
         username: format!("host:{host_id}"),
         password: std::env::var("WHALEREIN_HUB_WS_PASSWORD").unwrap_or_default(),
         tls: optional("WHALEREIN_HUB_WS_CA")
@@ -538,7 +538,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             .transpose()?
             .map(ws::tls_with_ca),
     };
-    let mut relay = Some(start_broker(&router, &config));
+    let mut relay = Some(start_relay(&router, &config));
     // The WebSocket loop connects asynchronously. Invitations retry until Access has
     // observed the Host, so no fixed startup delay is needed here.
 
@@ -590,7 +590,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         }, if owner_directory.is_some() => result?,
     }
     if let Some(relay) = relay {
-        stop_broker(relay).await;
+        stop_relay(relay).await;
     }
     hub.close();
     Ok(())

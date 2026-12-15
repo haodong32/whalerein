@@ -7,7 +7,7 @@ import (
 
 // ACC-5 regression: advertised URL credentials.
 //
-// public_url and broker.public_url are copied into client-visible pairing URIs,
+// public_url and relay.public_url are copied into client-visible pairing URIs,
 // so an embedded URL userinfo credential must be rejected at validation. The
 // process already strips userinfo before logging the same values, which shows
 // the project treats them as secrets.

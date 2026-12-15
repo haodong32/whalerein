@@ -1983,7 +1983,7 @@ func (x *HostEnrollmentRequest) GetHostPqPublicKey() []byte {
 	return nil
 }
 
-// Broker credentials are issued once, on the call that commits the enrollment.
+// Relay credentials are issued once, on the call that commits the enrollment.
 type HostCredential struct {
 	state    protoimpl.MessageState `protogen:"open.v1"`
 	HostId   string                 `protobuf:"bytes,1,opt,name=host_id,json=hostId,proto3" json:"host_id,omitempty"`
@@ -2088,7 +2088,7 @@ type HostEnrollmentStatus struct {
 	State                EnrollmentState        `protobuf:"varint,4,opt,name=state,proto3,enum=whalerein.v1.EnrollmentState" json:"state,omitempty"`
 	OperationId          string                 `protobuf:"bytes,5,opt,name=operation_id,json=operationId,proto3" json:"operation_id,omitempty"`
 	HostSigningPublicKey []byte                 `protobuf:"bytes,6,opt,name=host_signing_public_key,json=hostSigningPublicKey,proto3" json:"host_signing_public_key,omitempty"`
-	// The credential issuance recorded beside the broker credential hash. A
+	// The credential issuance recorded beside the relay credential hash. A
 	// legacy enrollment that never recorded one keeps both fields empty/zero.
 	CurrentCredentialOperationId string `protobuf:"bytes,8,opt,name=current_credential_operation_id,json=currentCredentialOperationId,proto3" json:"current_credential_operation_id,omitempty"`
 	CredentialGeneration         uint64 `protobuf:"varint,9,opt,name=credential_generation,json=credentialGeneration,proto3" json:"credential_generation,omitempty"`

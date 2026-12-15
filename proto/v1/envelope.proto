@@ -78,10 +78,10 @@ message TransportBudget {
 // A relay receive advertisement. It applies only to the authenticated
 // transport connection generation that carried it; a reconnect starts a new
 // generation, and a delayed or replayed advertisement can never update a newer
-// connection. Access registers an advertisement against the broker-derived
+// connection. Access registers an advertisement against the Access-derived
 // connection identity, and only receive information crosses this seam. A peer
 // cannot raise another peer's limit; every sender takes the minimum of its own
-// limit, the broker limit and every advertised limit on the route.
+// limit, the frame limit, and every advertised limit on the route.
 message ReceiveAdvertisement {
   TransportProfile profile = 1;
   TransportBudget budget = 2;
@@ -140,7 +140,7 @@ message RelayObjectReserveRequest {
   int64 signed_at_unix_ms = 11;
   bytes signature = 12;
   // Parent request for a result. Transient query results also carry their
-  // Broker connection scope. Pre-admission request bodies have no parent.
+  // WebSocket connection scope. Pre-admission request bodies have no parent.
   string request_id = 13;
   uint64 enrollment_generation = 14;
   string connection_ref = 15;
@@ -314,9 +314,9 @@ message HostRequest {
   // PAIRING_CLAIM and internal Access notices are small bootstrap bodies and
   // must stay inline, so they never carry body_reference.
   PayloadReference body_reference = 16;
-  // Broker-issued `<broker-epoch>:<connection-instance>` for the authenticated
+  // Access-issued `<access-epoch>:<connection-instance>` for the authenticated
   // Device connection that submitted a query-lane request. Access fills this
-  // from the Broker ingress stamp after admission; a Device cannot set it
+  // from the Access ingress stamp after admission; a Device cannot set it
   // because it never publishes on the Access -> Host lane. Host binds
   // observation ownership and reply affinity to it.
   string connection_ref = 17;
@@ -402,7 +402,7 @@ message RequestState {
 }
 
 // Scoped, packet-sized result notice published by Access on the Device notice
-// topic after the authoritative outcome and durable notice intent commit. It
+// channel after the authoritative outcome and durable notice intent commit. It
 // carries no plaintext content: only status metadata and, once the ciphertext
 // is readable, an opaque reference. Duplicate notices are harmless; Core reads
 // the complete result over HTTPS and reconciles by the original request or

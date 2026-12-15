@@ -82,7 +82,7 @@ The adapter owns the collection stamp: an observation epoch that changes when
 its incarnation or exact native owner object/session changes, and a revision
 that advances only when normalized inventory (ordered membership, content,
 guards, phase, answerability or unavailable metadata) changes. Unchanged reads
-and unrelated token/runtime output keep the same stamp. Broker-only questions
+and unrelated token/runtime output keep the same stamp. Relay-only questions
 participate even without a committed Message, and native question insertion,
 removal, phase/local resolution and root replacement invalidate the inventory.
 A question page certifies the complete inventory it was sampled from and is

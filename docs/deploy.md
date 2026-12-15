@@ -278,7 +278,7 @@ part of this release.
 
 Access stores its state in one SQLite file built from the single squashed
 migration `services/access/internal/store/migrations_sqlite/001_schema.sql`.
-That migration was rewritten during the WebSocket cutover (broker/line tables
+That migration was rewritten during the WebSocket cutover (WebSocket tables
 removed, native SQLite types everywhere), so its checksum changed: an existing
 node database fails `Migrate` with "migration checksum changed".
 

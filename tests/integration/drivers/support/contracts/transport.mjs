@@ -94,7 +94,7 @@ function validateProfileValues(name, profile) {
   if (packetBytes > FRAME_LIMIT_BYTES) {
     throw new AdapterError(
       'invalid_argument',
-      `transport profile ${name} packet budget exceeds the broker ceiling`,
+      `transport profile ${name} packet budget exceeds the frame ceiling`,
     )
   }
   if (!positive(envelopeBytes) || envelopeBytes < packetBytes) {
@@ -124,7 +124,7 @@ export function resolveTransportProfile(profile) {
  * Validate one transport budget and return a frozen normalized copy.
  *
  * Values are checked, never clamped: a sender takes the minimum of its local
- * limit, the broker limit and every advertised receiver limit.
+ * limit, the frame limit and every advertised receiver limit.
  */
 export function validateTransportBudget(budget) {
   if (!budget || typeof budget !== 'object' || Array.isArray(budget)) {
@@ -144,7 +144,7 @@ export function validateTransportBudget(budget) {
   const transferTimeout = wireUint32(transferTimeoutMs)
   if (packet === null) throw new AdapterError('invalid_argument', 'transport packet budget invalid')
   if (packet > FRAME_LIMIT_BYTES) {
-    throw new AdapterError('invalid_argument', 'transport packet budget exceeds the broker ceiling')
+    throw new AdapterError('invalid_argument', 'transport packet budget exceeds the frame ceiling')
   }
   if (envelope === null || envelope <= 0 || envelope < packet) {
     throw new AdapterError('invalid_argument', 'transport envelope budget invalid')

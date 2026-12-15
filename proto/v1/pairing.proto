@@ -128,7 +128,7 @@ message RevocationAck {
   repeated string device_ids = 2;
 }
 
-// Host -> Access readiness signal, carried as result_body on the result topic
+// Host -> Access readiness signal, carried as result_body on the result channel
 // with an empty request_id and status succeeded. Access answers with a
 // REQUEST_KIND_ACCESS_READY request whose body is Access's own
 // ReceiveAdvertisement, so the Host knows the Host -> Access hop budget.
@@ -139,7 +139,7 @@ message HostReady {
   // Retired transport version; the relay epoch replaces it.
   reserved 4;
   reserved "transport_version";
-  // Host receive limits for the authenticated broker connection generation.
+  // Host receive limits for the authenticated WebSocket connection generation.
   ReceiveAdvertisement receive = 5;
   // Required relay epoch; must equal RELAY_EPOCH_V6 (6). Access refuses to
   // mark an older or unknown epoch Host ready.

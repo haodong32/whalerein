@@ -340,7 +340,7 @@ func TestDiagnosticsRoutesReportHealthReadinessAndMetrics(t *testing.T) {
 	if got := recorder.Header().Get(authorityHeader); got != "42" {
 		t.Fatalf("managed readiness authority: %q", got)
 	}
-	f.ready.Add("broker", func(context.Context) error { return errors.New("down") })
+	f.ready.Add("relay", func(context.Context) error { return errors.New("down") })
 	recorder = doRequest(t, f.server.PublicHandler(), http.MethodGet, "/readyz", nil, nil)
 	if recorder.Code != http.StatusServiceUnavailable {
 		t.Fatalf("not ready = %d", recorder.Code)

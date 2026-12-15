@@ -9,7 +9,7 @@ from rust_environment import RustScenario
 
 @contextmanager
 def second_native_host(scenario, name, **source_options):
-    """Start an independent source and Host on the case's Access and broker."""
+    """Start an independent source and Host on the case's Access and relay."""
     directory = scenario.directory / name
     with app_server(directory / "source", **source_options) as (start, _, request, model, runtime):
         with closing(RustScenario(directory, start, runtime, request, model)) as other:

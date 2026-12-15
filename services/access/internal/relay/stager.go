@@ -1,7 +1,7 @@
 package relay
 
 // Production adapter between the in-process WebSocket server and the
-// deployment-selected object backend. The broker only asks for an opaque
+// deployment-selected object backend. The relay only asks for an opaque
 // reference; this file owns scope, grant revisions, exact length/digest,
 // expiry and staging through the relay Backend seam (local payload or S3). It
 // never inspects ciphertext.
@@ -171,7 +171,7 @@ func (s *Stager) Stage(ctx context.Context, request StageRequest) (*whalereinv1.
 			return nil, fmt.Errorf("%w: request channel mismatch", ErrStagingFailed)
 		}
 		// A request/result body is scoped by its request identity only. The
-		// broker also derives a composite message identity for the wire, but
+		// relay also derives a composite message identity for the wire, but
 		// payload admission accepts exactly one parent (request, message or
 		// event); supplying both makes every reference-path body invalid.
 		input.MessageID = ""
@@ -417,7 +417,7 @@ func (s *Stager) SweepRevoked(ctx context.Context) (int, error) {
 	return cancelled, nil
 }
 
-// stagingUnavailable maps payload admission outcomes to the two stable broker
+// stagingUnavailable maps payload admission outcomes to the two stable relay
 // failures: a size/quota refusal is payload_too_large, everything else is an
 // explicit transport unavailability. Nothing is published on either path.
 func stagingUnavailable(err error) error {

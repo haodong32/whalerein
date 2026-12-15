@@ -131,7 +131,7 @@ func TestCheckConfigSucceedsWithoutConnectingToInfrastructure(t *testing.T) {
 	if code != 0 || !strings.Contains(stdout.String(), "config ok:") {
 		t.Fatalf("code=%d output=%q error=%q", code, stdout.String(), stderr.String())
 	}
-	if strings.Contains(stdout.String(), "broker-password-value") || strings.Contains(stdout.String(), "admin-token-value") {
+	if strings.Contains(stdout.String(), "relay-password-value") || strings.Contains(stdout.String(), "admin-token-value") {
 		t.Fatal("config check exposed credentials")
 	}
 }

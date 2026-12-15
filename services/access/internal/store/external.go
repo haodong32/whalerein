@@ -94,7 +94,7 @@ type ExternalEnrollment struct {
 	RevocationCount int
 }
 
-// EnrollmentCredential is the broker admission record for one enrolled Host.
+// EnrollmentCredential is the relay admission record for one enrolled Host.
 // Only the hash is stored; plaintext never enters this row.
 type EnrollmentCredential struct {
 	HostID              string

@@ -331,7 +331,7 @@ func runServerWithStore(ctx context.Context, cfg config.Config, logger *slog.Log
 	}
 
 	// Production staging adapter: exact ciphertext reservation and transfer
-	// through the deployment-selected backend. The broker blocks a reference
+	// through the deployment-selected backend. The relay blocks a reference
 	// publish until Stage returns a readable object.
 	stager, err := relay.NewStagerWithBackend(db, storage.backend, relay.StagerConfig{
 		Enabled:     storageEnabled,

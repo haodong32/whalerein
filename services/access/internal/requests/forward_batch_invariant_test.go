@@ -24,7 +24,7 @@ func TestForwardDueDoesNotPublishOrMarkPartialFailedLeaseBatch(t *testing.T) {
 	if err := f.service.ForwardDue(context.Background()); !errors.Is(err, claimErr) {
 		t.Fatal("claim failure was not returned to the caller")
 	}
-	if len(f.broker.published) != 0 || len(f.store.published) != 0 || len(f.store.failures) != 0 {
+	if len(f.relay.published) != 0 || len(f.store.published) != 0 || len(f.store.failures) != 0 {
 		t.Fatal("a partially observed batch was published or marked")
 	}
 }

@@ -78,7 +78,7 @@ func ValidateTransportProfile(profile TransportProfileValues) error {
 		return fmt.Errorf("transport profile %s: packet overhead must be below the packet budget", profile.Name)
 	}
 	if uint64(profile.PacketBytes) > FrameLimitBytes {
-		return fmt.Errorf("transport profile %s: packet budget exceeds the broker limit", profile.Name)
+		return fmt.Errorf("transport profile %s: packet budget exceeds the frame limit", profile.Name)
 	}
 	if profile.EnvelopeBytes < uint64(profile.PacketBytes) {
 		return fmt.Errorf("transport profile %s: envelope must cover one packet", profile.Name)

@@ -17,7 +17,7 @@ func TestRetryTransportFailureRequestsAtomicHistoryClassification(t *testing.T) 
 			f.store.claimRows = []store.Request{{RequestID: "r", HostID: "h1", DeviceID: "d1",
 				Kind: whalereinv1.RequestKind_REQUEST_KIND_COMMAND, Status: whalereinv1.OnlineStatus_received,
 				PublishedOnce: true, ExpiresAt: f.now.Add(time.Minute)}}
-			f.broker.err = failure
+			f.relay.err = failure
 			if err := f.service.ForwardDue(context.Background()); err != nil {
 				t.Fatal(err)
 			}

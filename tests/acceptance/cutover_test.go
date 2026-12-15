@@ -22,7 +22,7 @@ import (
 // TestCoordinatedCutoverPreservesRetainedState is the V06/AC-15 fixture. It
 // seeds retained identity, pin, grant, invitation, Source-independent request
 // state and a transient queue, takes a stopped-stack snapshot of the node-local
-// SQLite database, and starts the current Access build with a fresh broker
+// SQLite database, and starts the current Access build with a fresh relay
 // against that snapshot. It proves the new contract reopens retained state
 // without rekeying, re-pairing or native replay.
 //
@@ -251,7 +251,7 @@ func TestCoordinatedCutoverPreservesRetainedState(t *testing.T) {
 		}
 
 		// Positive control: the coordinated new artifact still forwards a fresh
-		// version-one command through the same retained identity and broker.
+		// version-one command through the same retained identity and relay.
 		freshRequest := uniqueID("cutover-fresh-request")
 		freshCommand := uniqueID("cutover-fresh-command")
 		body := []byte("cutover-fresh-body")

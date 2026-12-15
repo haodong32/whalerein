@@ -42,9 +42,9 @@ func TestCheckConfigAndMigrateOnlyExitWithoutServing(t *testing.T) {
 	}
 }
 
-// With PostgreSQL available and the broker unavailable, liveness is 200 but readiness
+// With PostgreSQL available and the relay unavailable, liveness is 200 but readiness
 // is 503; public unauthenticated hosts and wrong-token callbacks return 401, while
-// authenticated broker callbacks return 200 and no configured credential is logged.
+// authenticated relay callbacks return 200 and no configured credential is logged.
 func TestRunHealthyServerAgainstDatabase(t *testing.T) {
 	_, db := storetest.NewSQLite(t)
 	publicPort := freePort(t)
@@ -126,7 +126,7 @@ func TestRunHealthyServerAgainstDatabase(t *testing.T) {
 		t.Fatal("run did not stop")
 	}
 	logs := stderr.String()
-	for _, secret := range []string{"admin-token-value", "host-token-value", "broker-password-value"} {
+	for _, secret := range []string{"admin-token-value", "host-token-value", "relay-password-value"} {
 		if strings.Contains(logs, secret) {
 			t.Fatalf("logs contain secret %q: %s", secret, logs)
 		}
@@ -267,7 +267,7 @@ func TestRunCleanupLogsStoreFailures(t *testing.T) {
 	}
 }
 
-// When broker or listener configuration is invalid, Access rejects startup.
+// When relay or listener configuration is invalid, Access rejects startup.
 func TestRunServerRejectsInvalidStartupConfiguration(t *testing.T) {
 	newConfig := func(t *testing.T, db *storetest.DB) config.Config {
 		t.Helper()

@@ -9,7 +9,7 @@ import (
 	"time"
 )
 
-func TestBusinessMetricsExposeBrokerGaugesAndBoundedHTTPLabels(t *testing.T) {
+func TestBusinessMetricsExposeRelayGaugesAndBoundedHTTPLabels(t *testing.T) {
 	metrics := NewMetrics()
 	metrics.ObserveBusinessHTTP(http.MethodGet, "", http.StatusOK, time.Second)
 	metrics.RegisterBusinessMetrics("release-a", "canary", func() (int, int) { return 2, 7 })

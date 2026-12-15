@@ -34,7 +34,7 @@ func newObservedFixture(t *testing.T, sink *observation.Sink) *fixture {
 	t.Helper()
 	f := newFixture(t)
 	service, err := New(Dependencies{
-		Store: f.store, Transport: f.broker, Presence: f.presence, Grants: f.grants, Payloads: f.payloads,
+		Store: f.store, Transport: f.relay, Presence: f.presence, Grants: f.grants, Payloads: f.payloads,
 		Config: Config{
 			ProtocolVersion: 1, MaxTTL: time.Hour, ForwardInterval: time.Second,
 			Lease: 30 * time.Second, RetryInterval: 5 * time.Second, MaxAttempts: 3, BatchSize: 10,
@@ -86,8 +86,8 @@ func TestDurableCommandReconnectKeepsIdentityAndAttempt(t *testing.T) {
 	if err := f.service.ForwardDue(context.Background()); err != nil {
 		t.Fatal(err)
 	}
-	if len(f.broker.published) != 1 {
-		t.Fatalf("reconnect publication = %d", len(f.broker.published))
+	if len(f.relay.published) != 1 {
+		t.Fatalf("reconnect publication = %d", len(f.relay.published))
 	}
 	row.ForwardAttempts = 1
 	f.store.rows["req-1"] = row

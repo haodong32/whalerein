@@ -47,15 +47,15 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let access = AccessClient::new(std::env::var("WHALEREIN_ACCESS_URL")?);
     let router = Arc::new(HostRouter::new(Arc::clone(&hub), HOST, identity.clone()));
     router.set_access(access.clone());
-    let broker = std::env::var("WHALEREIN_TEST_WebSocket_URL")?;
-    let address = broker
+    let relay = std::env::var("WHALEREIN_TEST_WebSocket_URL")?;
+    let address = relay
         .split_once("://")
         .ok_or("missing WebSocket URL scheme")?
         .1;
-    let (broker_host, broker_port) = address.rsplit_once(':').ok_or("missing broker port")?;
+    let (ws_host, ws_port) = address.rsplit_once(':').ok_or("missing relay port")?;
     let config = WsConfig {
-        host: broker_host.into(),
-        port: broker_port.parse()?,
+        host: ws_host.into(),
+        port: ws_port.parse()?,
         username: format!("host:{HOST}"),
         password: std::env::var("WHALEREIN_TEST_HOST_PASSWORD")?,
         tls: None,
@@ -87,7 +87,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             let invitation = access.create_pairing_invitation(HOST, &identity).await?;
             println!("invite:{}", invitation.pairing_uri);
         } else if line == "emit" {
-            // Keep the Host publish under the isolated broker's 1 MiB limit
+            // Keep the Host publish under the isolated relay's 1 MiB limit
             // and above Access's 64 KiB packet budget for the Device hop.
             let count = adapter.emit(
                 SOURCE,

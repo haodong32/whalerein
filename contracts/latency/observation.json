@@ -729,7 +729,7 @@
         "connection": "str",
         "generation": "u64",
         "role": "enum:host,client",
-        "direction": "enum:host_to_broker,broker_to_client",
+        "direction": "enum:host_to_access,access_to_client",
         "bytes": "u64",
         "outcome": "enum:ok,failed,dropped"
       }

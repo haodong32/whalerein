@@ -56,7 +56,7 @@ fn invalid_relations_are_rejected() {
 }
 
 #[test]
-fn a_packet_budget_above_the_broker_limit_is_rejected() {
+fn a_packet_budget_above_the_frame_limit_is_rejected() {
     let mut invalid = *default_transport_profile_values();
     invalid.packet_bytes = (FRAME_LIMIT_BYTES as u32) + 1;
     invalid.packet_overhead_bytes = 0;

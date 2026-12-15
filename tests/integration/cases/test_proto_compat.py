@@ -1,7 +1,7 @@
 """Protocol contract and version-compatibility integration cases.
 
 These cases use only local files and tools (protoc, Python, Node); they do not
-need PostgreSQL, a broker, or a device. They are still part of the ``protocol``
+need PostgreSQL, a relay, or a device. They are still part of the ``protocol``
 group so the coordinator runs them with the rest of the protocol suite.
 """
 

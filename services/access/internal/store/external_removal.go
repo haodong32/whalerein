@@ -61,7 +61,7 @@ func (s *Store) DisableEnrollment(ctx context.Context, hostID string, at time.Ti
 // DisableEnrollmentWithTarget is the durable Host removal. It validates the
 // expected binding under the Host lock before any mutation, freezes the target
 // and the exact revoked grant generations in a removal row, and is idempotent
-// per removal operation id. A retry after the database commit or a lost broker
+// per removal operation id. A retry after the database commit or a lost relay
 // acknowledgement returns the stored target and revocations without revoking a
 // second time.
 func (s *Store) DisableEnrollmentWithTarget(

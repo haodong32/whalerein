@@ -561,7 +561,7 @@ export function initialCloud(scenario: Scenario): MockCloud {
       lastError: mockError(
         'transport_configuration_failed',
         'transport',
-        'The relay transport could not start; check the broker settings and credentials.',
+        'The relay transport could not start; check the relay settings and credentials.',
         Date.now() - 30_000
       ),
       reconnects: 0
@@ -619,7 +619,7 @@ export function initialRecentErrors(scenario: Scenario): RecentError[] {
     mockError(
       'transport_stopped',
       'transport',
-      'The relay transport stopped; check the broker settings and credentials.',
+      'The relay transport stopped; check the relay settings and credentials.',
       Date.now() - 90_000
     ),
     mockError(

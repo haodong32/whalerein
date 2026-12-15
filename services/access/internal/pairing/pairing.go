@@ -214,7 +214,7 @@ func New(deps Dependencies) (*Service, error) {
 }
 
 // advertisedURL removes URL userinfo from a client-visible endpoint. Config
-// validation rejects credentials in public_url and broker.public_url, but this
+// validation rejects credentials in public_url and relay.public_url, but this
 // package accepts a caller-built Config, so strip defensively before the value
 // is copied into a pairing URI that devices and operators can read.
 func advertisedURL(raw string) string {

@@ -67,7 +67,7 @@ row. Migration adds real external ownership only when that mode is implemented.
 | --- | --- |
 | Principal | A user or service identity asserted by a configured authority. It is not a device key. |
 | Workspace | The ownership and policy scope containing Hosts and enrolled devices. A personal account has a personal workspace. |
-| Region | An independent Access installation with its own database and broker. A workspace has exactly one home region initially. |
+| Region | An independent Access installation with its own database and relay. A workspace has exactly one home region initially. |
 | Device | A client cryptographic identity with a separate enrollment and transport credential. |
 | Host | A Connector's cryptographic endpoint, not an Access server or physical machine. |
 | Grant | A regional device-to-Host authorization established through pairing. Membership alone is insufficient. |
@@ -191,12 +191,12 @@ management handler must not acknowledge application separately from the state
 mutation. Keep this transaction inside Access-owned persistence instead of
 exposing SQL pools or inventing a cross-service transaction abstraction.
 
-Enforce those checks on HTTP admission and reads, broker login/ACL callbacks,
+Enforce those checks on HTTP admission and reads, relay login/ACL callbacks,
 queued-work dispatch and Host-to-device event forwarding. A request admitted
 before disablement is rechecked before dispatch; define the dispatch/disable
 ordering transactionally. Work already sent may complete and must retain its
 real outcome. Policy expiry must not prevent revocation delivery or fabricate
-command failure. Broker authorization caches and existing subscriptions must be
+command failure. Relay authorization caches and existing subscriptions must be
 included in the disable/expiry design, not just new HTTP requests.
 
 Do not add a general plugin loader, remote code execution or a global mutable
@@ -260,7 +260,7 @@ these responsibilities inside one process without role flags, standby election
 or relay epochs. Restart-safe state is required now; distributed coordination
 is not.
 
-**API** owns HTTP admission, broker authentication/ACL callbacks, regional
+**API** owns HTTP admission, relay authentication/ACL callbacks, regional
 management admission and operation status reads. API instances use PostgreSQL;
 they do not need a process-local WebSocket waiter or pairing claim to answer a request.
 
@@ -289,9 +289,9 @@ alone cannot prevent a paused old relay from resuming publication. Define and
 test that protocol before enabling automatic standby promotion. Until then,
 replacement requires confirmed termination of the previous relay.
 
-Presence is broker-derived observation with a freshness bound, not durable
+Presence is relay-derived observation with a freshness bound, not durable
 authority. API instances read a regional observation maintained by the relay or
-query broker administration; a restart must not classify every Host as offline
+query relay administration; a restart must not classify every Host as offline
 because an instance missed non-retained lifecycle events. Client events remain
 recoverable through the existing synchronization/snapshot model.
 
@@ -299,7 +299,7 @@ recoverable through the existing synchronization/snapshot model.
 
 1. A Host proves possession of its key when enrolling into a workspace. Managed
    enrollment uses a scoped account authorization, replacing the deployment-wide
-   shared Host provisioning credential. Broker credentials are individually
+   shared Host provisioning credential. Relay credentials are individually
    scoped and revocable. Local enrollment uses operator-approved authority.
 2. A client generates its device key locally and authenticates to its chosen
    account authority. The authority issues a short-lived pairing authorization
@@ -363,12 +363,12 @@ login token as a regional management credential, or treat a service certificate
 as authority to pair an arbitrary device. Regions validate pairing assertions
 locally against explicitly configured issuer keys and current regional state.
 
-Use versioned HTTPS management operations, separately authenticated from broker
+Use versioned HTTPS management operations, separately authenticated from relay
 callbacks and device APIs. mTLS authenticates service identities. Authorization
 maps each identity to its region and permitted operations. Each region has its
 own credentials and cannot write another region's observations or billing data.
 Provision trust during deployment, support overlapping rotation keys, and reject
-unknown issuers. Do not reuse the current broker callback token or admin bearer.
+unknown issuers. Do not reuse the current relay callback token or admin bearer.
 
 Central management sends effective membership/enrollment changes, entitlements
 and disable/revoke operations. Regions report applied versions, revocation
@@ -460,7 +460,7 @@ cloud-account credentials to create machines.
 Adding an API instance means provision, inject scoped identity/configuration,
 verify schema/protocol compatibility, pass role-specific readiness, then register
 with the load balancer. Removing one drains HTTP admission and waits for bounded
-in-flight work. Relay replacement also transfers ownership, rebuilds broker
+in-flight work. Relay replacement also transfers ownership, rebuilds relay
 observations, replays revocations and resolves/restarts incomplete exchanges.
 Readiness is role-specific: an API can serve pending/status responses while relay
 availability is reported separately. Liveness alone never admits traffic.
@@ -478,13 +478,13 @@ revocations and reconciling uncertain commands; it is not DNS failover alone.
 | 1. Current: standalone foundation | Small single-process runtime, installation-scoped identity/enrollment model, versioned migrations, local administration and stable endpoints. | Initial setup, Host enrollment and invitation pairing complete with no central service or official trust root; isolation and migration checks pass. |
 | 2. Current: standalone recovery | Single-process durable pairing operations, credential recovery, queryable status, disable-before-revoke and backup/restore procedures. | Restart or lost responses during pairing/activation recover without changing bound keys, reviving revoked access, invalidating unrelated grants or repeating a control. |
 | 3. Later: external identity | Open-source generic client login/discovery and Access account integration, public management protocol, service identities, atomic management apply operations, minimal identity projections, scoped signed approvals and Core/Host automatic trust. The official account/commerce service remains private. | Stock Access works with an independently implemented compatible account service; same-account login pairs without manual confirmation; wrong region/key/issuer, stale policy and removed devices are rejected; standalone pairing works with no account service. |
-| 4. Later: multi-instance hosting | API/relay deployment roles, readiness/draining, relay fencing, credential rotation and controlled rollout/rollback. | Multi-API admission, paused-old-relay takeover, broker reconnect and rolling replacement preserve revocation gates and outcome recovery. |
+| 4. Later: multi-instance hosting | API/relay deployment roles, readiness/draining, relay fencing, credential rotation and controlled rollout/rollback. | Multi-API admission, paused-old-relay takeover, relay reconnect and rolling replacement preserve revocation gates and outcome recovery. |
 | 5. Later: regional automation | Independent stacks, infrastructure automation, directory routing, usage ingestion and recovery procedures. | Regions operate independently within policy validity; lost/duplicate/out-of-order updates reconcile without cross-region access. |
 
 For each slice use staged affected-project validation and final package coverage
 gates. Select integration groups by the changed protocol, persistence, transport
 or recovery behavior under the [testing policy](../testing.md#choose-checks-for-a-change).
-Production TLS, service certificate rotation, real broker administration and
+Production TLS, service certificate rotation, real relay administration and
 infrastructure replacement require deployment acceptance. These are future gates,
 not verification claims for this design document.
 
