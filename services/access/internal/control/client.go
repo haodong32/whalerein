@@ -282,7 +282,7 @@ func (c *Client) Heartbeat(ctx context.Context) (HeartbeatResponse, error) {
 	if c.cfg.Health != nil {
 		req.Health = c.cfg.Health(ctx)
 	}
-	req.Health.Sequence = c.seq.Add(1)
+	req.Health.Sequence = c.nextSequence()
 	if err := c.populateState(ctx, &req); err != nil {
 		return HeartbeatResponse{}, err
 	}
@@ -304,6 +304,26 @@ func (c *Client) Heartbeat(ctx context.Context) (HeartbeatResponse, error) {
 		c.cfg.OnSuccess(c.cfg.Now())
 	}
 	return resp, nil
+}
+
+// nextSequence returns a strictly increasing heartbeat sequence seeded from
+// wall-clock milliseconds so a restarted Access process with the same
+// incarnation never falls behind Central's stored sequence high-water mark.
+func (c *Client) nextSequence() uint64 {
+	var nowMs uint64
+	if ms := c.cfg.Now().UnixMilli(); ms > 0 {
+		nowMs = uint64(ms)
+	}
+	for {
+		prev := c.seq.Load()
+		next := prev + 1
+		if nowMs > next {
+			next = nowMs
+		}
+		if c.seq.CompareAndSwap(prev, next) {
+			return next
+		}
+	}
 }
 
 func (c *Client) populateState(ctx context.Context, req *HeartbeatRequest) error {

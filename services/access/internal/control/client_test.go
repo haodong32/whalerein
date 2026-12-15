@@ -367,3 +367,53 @@ func TestRunClampsTheReportedIntervalAndStopsDuringTriggerDebounce(t *testing.T)
 		t.Fatalf("heartbeats = %d, want one before the debounce", heartbeats)
 	}
 }
+
+func TestHeartbeatSequenceAdvancesAcrossRestarts(t *testing.T) {
+	var sequences []uint64
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var req HeartbeatRequest
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			t.Errorf("decode heartbeat: %v", err)
+			w.WriteHeader(http.StatusBadRequest)
+			return
+		}
+		sequences = append(sequences, req.Health.Sequence)
+		_ = json.NewEncoder(w).Encode(HeartbeatResponse{ReportIntervalMs: 30_000})
+	}))
+	defer srv.Close()
+
+	clock := time.Date(2026, 12, 15, 16, 0, 0, 0, time.UTC)
+	first, err := New(Config{
+		BaseURL: srv.URL, Token: "tok-1", NodeID: "node-1", Incarnation: "1",
+		Now: func() time.Time { return clock },
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := first.Heartbeat(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := first.Heartbeat(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+
+	// A restarted process with the same incarnation starts after the previous
+	// process's sequence instead of resetting to 1.
+	clock = clock.Add(5 * time.Second)
+	restarted, err := New(Config{
+		BaseURL: srv.URL, Token: "tok-1", NodeID: "node-1", Incarnation: "1",
+		Now: func() time.Time { return clock },
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := restarted.Heartbeat(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if len(sequences) != 3 {
+		t.Fatalf("sequences = %v, want 3 entries", sequences)
+	}
+	if !(sequences[0] < sequences[1] && sequences[1] < sequences[2]) {
+		t.Fatalf("sequences not strictly increasing across restart: %v", sequences)
+	}
+}

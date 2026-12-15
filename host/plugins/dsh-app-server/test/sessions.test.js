@@ -336,6 +336,57 @@ test('models publish route data and accurately report pending and default resolu
   assert.equal(trace.length, before)
 })
 
+test('models use modelController.catalog on DSH 0.3+ and omit catalog methods when unavailable', async () => {
+  const selection = { provider: 'provider-v3', model: 'model-v3', reasoningEffort: 'xhigh' }
+  const normalized = { provider: selection.provider, model: selection.model, effort: selection.reasoningEffort }
+  const session = { session_id: 'session-v3' }
+  const selectCalls = []
+  const sessionController = {
+    projections: async () => ({ kind: 'sequenced', values: { modelSelection: { lastUsed: selection, next: selection } } }),
+    selectModel: async request => {
+      selectCalls.push(request)
+      return { selected: selection }
+    },
+  }
+  const modelController = {
+    catalog: async () => ({
+      default: selection,
+      routableProviders: [selection.provider],
+      groups: [{ id: selection.provider, name: 'Provider V3', models: [{ id: selection.model, name: 'Model V3' }] }],
+      failures: [],
+    }),
+  }
+  const services = { sessionController, modelController }
+  const api = createSessions({ get: key => services[key] })
+  const call = (name, params = {}) => api.methods[name](params, client())
+
+  assert.equal((await call('model.list')).default_selection.effort, 'xhigh')
+  assert.deepEqual((await call('model.read', session)).default_selection, normalized)
+  await assert.rejects(
+    call('model.select', { ...session, provider: selection.provider, model: 'unknown' }),
+    { code: ERROR.INVALID_PARAMS },
+  )
+  assert.equal(selectCalls.length, 0)
+  assert.deepEqual((await call('model.select', { ...session, ...normalized })).selected, normalized)
+  assert.equal(selectCalls.length, 1)
+  api.close()
+
+  let legacyCalls = 0
+  const preferred = createSessions({
+    sessionController: { ...sessionController, modelCatalog: async () => { legacyCalls += 1; return { default: selection, groups: [], failures: [] } } },
+    modelController,
+  })
+  assert.equal((await preferred.methods['model.list']({}, client())).default_selection.provider, selection.provider)
+  assert.equal(legacyCalls, 0)
+  preferred.close()
+
+  const withoutCatalog = createSessions({ get: key => key === 'sessionController' ? sessionController : undefined })
+  assert.equal(withoutCatalog.methods['model.list'], undefined)
+  assert.equal(withoutCatalog.methods['model.read'], undefined)
+  assert.deepEqual((await withoutCatalog.methods['model.select']({ ...session, ...normalized }, client())).selected, normalized)
+  withoutCatalog.close()
+})
+
 test('queue operations serialize by session and enforce a version before native mutation', async () => {
   const { call, session, state, trace } = makeFixture()
   const { version } = await call('queue.read', session)
