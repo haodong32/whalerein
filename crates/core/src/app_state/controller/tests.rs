@@ -1420,6 +1420,46 @@ async fn diagnostics_clear_drops_the_capture() {
     assert_eq!(diagnostics.document_bytes, 0);
 }
 
+#[tokio::test]
+async fn a_clear_diagnostics_drops_an_inflight_refresh_result() {
+    let entered = Arc::new(tokio::sync::Notify::new());
+    let release = Arc::new(tokio::sync::Notify::new());
+    let mut backend = BarrierBackend::new();
+    backend.diagnostics_entered = Some(Arc::clone(&entered));
+    backend.diagnostics_release = Some(Arc::clone(&release));
+    backend.diagnostics_capture = Some(crate::api::DiagnosticsSnapshot {
+        schema: "whalerein/diagnostics/v1".into(),
+        capture_id: "stale-capture".into(),
+        capture_time_unix_ms: 1,
+        bytes: b"stale report".to_vec(),
+        text: "stale report".into(),
+        summary: "stale".into(),
+        redaction_fields: Vec::new(),
+        last_failure_code: None,
+        hosts: Vec::new(),
+    });
+    let controller = AppController::new(Arc::new(backend));
+    let refresh = {
+        let controller = controller.clone();
+        tokio::spawn(async move { controller.dispatch(AppAction::RefreshDiagnostics).await })
+    };
+    entered.notified().await;
+    controller
+        .dispatch(AppAction::ClearDiagnostics)
+        .await
+        .expect("clear diagnostics");
+    release.notify_one();
+    refresh
+        .await
+        .expect("refresh task")
+        .expect("refresh result");
+
+    let diagnostics = all(&controller).diagnostics;
+    assert!(diagnostics.capture_id.is_none());
+    assert!(diagnostics.summary.is_none());
+    assert_eq!(diagnostics.document_bytes, 0);
+}
+
 #[test]
 fn scenario_summaries_cover_every_resolvable_id() {
     let summaries = crate::app_state::scenario::scenario_summaries();
@@ -2052,6 +2092,9 @@ struct BarrierBackend {
     shell_release: Option<Arc<tokio::sync::Notify>>,
     shell_first: Option<crate::app_state::backend::ShellStatus>,
     shell_calls: std::sync::atomic::AtomicUsize,
+    diagnostics_entered: Option<Arc<tokio::sync::Notify>>,
+    diagnostics_release: Option<Arc<tokio::sync::Notify>>,
+    diagnostics_capture: Option<crate::api::DiagnosticsSnapshot>,
     history_entered: Arc<tokio::sync::Notify>,
     history_release: Arc<tokio::sync::Notify>,
     send_entered: Arc<tokio::sync::Notify>,
@@ -2072,6 +2115,9 @@ impl BarrierBackend {
             shell_release: None,
             shell_first: None,
             shell_calls: std::sync::atomic::AtomicUsize::new(0),
+            diagnostics_entered: None,
+            diagnostics_release: None,
+            diagnostics_capture: None,
             history_entered: Arc::new(tokio::sync::Notify::new()),
             history_release: Arc::new(tokio::sync::Notify::new()),
             send_entered: Arc::new(tokio::sync::Notify::new()),
@@ -2427,7 +2473,16 @@ impl CoreBackend for BarrierBackend {
         '_,
         crate::api::CoreResult<crate::api::DiagnosticsSnapshot>,
     > {
-        Box::pin(async { Err(crate::api::CoreError::Unsupported) })
+        let entered = self.diagnostics_entered.clone();
+        let release = self.diagnostics_release.clone();
+        let capture = self.diagnostics_capture.clone();
+        Box::pin(async move {
+            if let (Some(entered), Some(release)) = (entered, release) {
+                entered.notify_one();
+                release.notified().await;
+            }
+            capture.ok_or(crate::api::CoreError::Unsupported)
+        })
     }
     fn export_diagnostics(
         &self,

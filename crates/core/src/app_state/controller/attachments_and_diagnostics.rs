@@ -224,34 +224,36 @@ impl AppController {
     }
 
     pub(super) async fn load_diagnostics(&self) -> AppResult<()> {
+        let token = self.shared.mutate_mut(|state| state.diagnostics.begin_read());
         match self.shared.backend.load_diagnostics().await {
             Ok(capture) => {
                 self.shared
-                    .update(|state| state.diagnostics.apply(&capture));
+                    .update(|state| state.diagnostics.apply_read(token, &capture));
                 Ok(())
             }
             Err(error) => {
                 let error = AppError::from(error);
                 self.shared
-                    .update(|state| state.diagnostics.fail(error.clone()));
+                    .update(|state| state.diagnostics.fail_read(token, error.clone()));
                 Err(error)
             }
         }
     }
 
     pub(super) async fn refresh_diagnostics(&self) -> AppResult<()> {
-        self.shared
-            .update(|state| state.diagnostics.begin_refresh());
+        let token = self
+            .shared
+            .mutate_mut(|state| state.diagnostics.begin_refresh());
         match self.shared.backend.refresh_diagnostics().await {
             Ok(capture) => {
                 self.shared
-                    .update(|state| state.diagnostics.apply(&capture));
+                    .update(|state| state.diagnostics.apply_read(token, &capture));
                 Ok(())
             }
             Err(error) => {
                 let error = AppError::from(error);
                 self.shared
-                    .update(|state| state.diagnostics.fail(error.clone()));
+                    .update(|state| state.diagnostics.fail_read(token, error.clone()));
                 Err(error)
             }
         }
