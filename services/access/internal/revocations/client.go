@@ -157,7 +157,11 @@ func (c *Client) Fresh(now time.Time) bool {
 	if syncedAt <= 0 {
 		return false
 	}
-	return now.Sub(time.UnixMilli(syncedAt)) <= c.cfg.FreshWindow
+	elapsed := now.Sub(time.UnixMilli(syncedAt))
+	// A clock rollback makes elapsed negative. That cannot prove the cursor is
+	// current within the window, so fail closed until a sync establishes a
+	// fresh timestamp again.
+	return elapsed >= 0 && elapsed <= c.cfg.FreshWindow
 }
 
 // Run polls until the context ends. The first poll runs immediately so a

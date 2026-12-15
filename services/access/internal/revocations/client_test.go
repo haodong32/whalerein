@@ -96,6 +96,21 @@ func pageHandler(t *testing.T, pages map[int64][]store.RevocationEntry) http.Han
 	})
 }
 
+func TestFreshRejectsAClockRollback(t *testing.T) {
+	now := time.Date(2026, 3, 4, 5, 6, 7, 0, time.UTC)
+	client := newTestClient(t, http.NotFoundHandler(), &fakeFence{
+		seq:      1,
+		syncedAt: now,
+	}, &fakeApplier{}, now)
+
+	if !client.Fresh(now) {
+		t.Fatal("a freshly synced cursor was not fresh")
+	}
+	if client.Fresh(now.Add(-time.Second)) {
+		t.Fatal("a clock rollback made an unverifiable cursor look fresh")
+	}
+}
+
 func TestSyncFencesBeforeClosingAndAdvancesTheCursor(t *testing.T) {
 	now := time.Date(2026, 3, 4, 5, 6, 7, 0, time.UTC)
 	fence := &fakeFence{}
