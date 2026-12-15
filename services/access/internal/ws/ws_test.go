@@ -325,7 +325,7 @@ func newAuthFixture() *authFixture {
 			"device-token":        {DeviceID: "d", SessionID: "s", ExpiresAt: time.Now().Add(time.Minute)},
 			"other-session-token": {DeviceID: "d", SessionID: "other", ExpiresAt: time.Now().Add(time.Minute)},
 		},
-		grants: map[string]bool{"s/h": true},
+		grants: map[string]bool{"s/h": true, "s/h2": true},
 	}
 }
 
@@ -348,8 +348,8 @@ func (f *authFixture) AuthorizeHost(_ context.Context, identity DeviceIdentity, 
 }
 
 func (f *authFixture) AuthenticateHost(_ context.Context, hostID, credential string) (HostIdentity, error) {
-	if hostID == "h" && credential == "host-credential" {
-		return HostIdentity{HostID: "h"}, nil
+	if (hostID == "h" || hostID == "h2") && credential == "host-credential" {
+		return HostIdentity{HostID: hostID}, nil
 	}
 	return HostIdentity{}, ErrUnauthorized
 }
@@ -723,6 +723,7 @@ func TestDeviceHandshakeAutoSubscribesBoundHostChannels(t *testing.T) {
 	}
 	// Authorized host_id auto-subscribes all 7 fixed channels immediately without SUBSCRIBE frames,
 	// and bound Device presence transitions route directly to the Host without SUBSCRIBE frames.
+	server.SetHostDeviceGrants(fakeHostGrants{active: map[string]bool{"h/d": true}})
 	host := dial(t, wsURL, "host:h:host-credential")
 	waitConnections(t, server, 1)
 	conn := dial(t, wsURL+"?host_id=h", "device-token")
@@ -750,6 +751,7 @@ func TestOverlappingDeviceReconnectDoesNotEmitSpuriousOffline(t *testing.T) {
 	defer httpServer.Close()
 	wsURL := "ws" + strings.TrimPrefix(httpServer.URL, "http") + "/v1/ws"
 
+	server.SetHostDeviceGrants(fakeHostGrants{active: map[string]bool{"h/d": true}})
 	host := dial(t, wsURL, "host:h:host-credential")
 	waitConnections(t, server, 1)
 

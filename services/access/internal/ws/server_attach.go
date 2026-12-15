@@ -70,9 +70,22 @@ func (s *Server) SetInboundHandler(handler func(ServerMessage)) {
 }
 
 // SetHostDeviceGrants installs the Host-to-Device grant checker used by the
-// per-device presence authorization. Without it those subscriptions are denied.
+// per-device presence authorization and by bound-Host presence pushes. Without
+// it those operations fail closed.
 func (s *Server) SetHostDeviceGrants(grants HostDeviceGrants) {
+	if s == nil {
+		return
+	}
 	s.hostGrants = grants
+	if grants == nil {
+		s.registry.setPresenceGrant(nil)
+		return
+	}
+	s.registry.setPresenceGrant(func(hostID, deviceID string) bool {
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		defer cancel()
+		return grants.HostHasDeviceGrant(ctx, hostID, deviceID) == nil
+	})
 }
 
 // SetPresenceObserver installs the single connectivity-transition sink.

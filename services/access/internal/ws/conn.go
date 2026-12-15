@@ -75,7 +75,16 @@ type Conn struct {
 
 	remote string
 
-	permitExpiry atomic.Int64
+	// permitMu serializes the expiry decision with a REAUTH refresh. A refresh
+	// in flight also defers the expiry close so a peer that is refreshing is
+	// never clobbered by the ticker.
+	permitMu       sync.Mutex
+	permitExpiry   atomic.Int64
+	reauthInFlight atomic.Int64
+
+	// fence is the registry fence epoch this connection last proved. Registry
+	// subscription compares it under the registry lock.
+	fence uint64
 
 	ctx       context.Context
 	cancel    context.CancelFunc
@@ -102,10 +111,22 @@ func newConn(server *Server, principal Principal, socket *websocket.Conn, remote
 
 func (c *Conn) context() context.Context { return c.ctx }
 
-// expired reports whether the permit bound to this connection has passed.
-func (c *Conn) expired() bool {
-	expiry := c.permitExpiry.Load()
-	return expiry > 0 && time.Now().UnixMilli() >= expiry
+// closeIfPermitExpired closes the connection with 4401 only when the permit is
+// still expired at the moment of the close and no REAUTH is in flight. The check
+// and the close run under permitMu, the same lock REAUTH uses to publish a
+// refreshed deadline, so a concurrent refresh is never clobbered.
+func (c *Conn) closeIfPermitExpired(now time.Time, grace time.Duration) bool {
+	c.permitMu.Lock()
+	defer c.permitMu.Unlock()
+	if c.reauthInFlight.Load() > 0 {
+		return false
+	}
+	deadline := c.permitExpiry.Load()
+	if deadline <= 0 || now.UnixMilli() < deadline+grace.Milliseconds() {
+		return false
+	}
+	c.closeWith(ClosePermitExpired, "permit expired")
+	return true
 }
 
 // invalidateAuth drops every cached channel decision. Revocation calls it so a
@@ -124,11 +145,22 @@ func (c *Conn) authorized(channel string, direction Direction) error {
 	expiry, ok := c.authCache[key]
 	c.authMu.Unlock()
 	if ok && time.Now().Before(expiry) {
-		return nil
+		// A cached allow is usable only while the principal's fence is unchanged.
+		// If it moved, the durable check below decides again.
+		if c.server.registry.fenceEpoch(c.principal) == c.fence {
+			return nil
+		}
+		c.invalidateAuth()
 	}
+	// Capture the fence before the durable check: a revocation that lands while
+	// the check runs must invalidate the allow before it can be installed.
+	fence := c.server.registry.fenceEpoch(c.principal)
 	err := c.server.authorize(c.context(), c.principal, channel, direction)
 	if err != nil {
 		return err
+	}
+	if !c.server.registry.commitFence(c, fence) {
+		return ErrForbidden
 	}
 	c.authMu.Lock()
 	c.authCache[key] = time.Now().Add(authCacheTTL)
@@ -197,8 +229,7 @@ func (c *Conn) readLoop() {
 func (c *Conn) handle(frame Frame) bool {
 	// An expired permit refuses every frame except an in-band REAUTH, which may
 	// still present a fresh permit for the same session.
-	if c.expired() && frame.Type != TypeReauth {
-		c.closeWith(ClosePermitExpired, "permit expired")
+	if frame.Type != TypeReauth && c.closeIfPermitExpired(time.Now(), 0) {
 		return false
 	}
 	switch frame.Type {
@@ -214,7 +245,15 @@ func (c *Conn) handle(frame Frame) bool {
 			c.ack(frame, statusForbidden)
 			return true
 		}
-		if !c.server.registry.subscribe(c, frame.Channel) {
+		ok, fenced := c.server.registry.subscribe(c, frame.Channel)
+		if fenced {
+			// The fence moved after the allow decision. Drop the cache so the
+			// peer's retry re-runs the durable check instead of reusing the allow.
+			c.invalidateAuth()
+			c.ack(frame, statusForbidden)
+			return true
+		}
+		if !ok {
 			c.ack(frame, statusTooManySubscriptions)
 			return true
 		}
@@ -262,6 +301,8 @@ func (c *Conn) handle(frame Frame) bool {
 			c.closeWith(ClosePermitExpired, "reauth is not accepted for this principal")
 			return false
 		}
+		c.reauthInFlight.Add(1)
+		defer c.reauthInFlight.Add(-1)
 		refreshed, err := c.server.authenticator.AuthenticateDeviceToken(c.context(), string(frame.Body))
 		if err != nil || refreshed.ExpiresAt.IsZero() || !refreshed.ExpiresAt.After(time.Now()) {
 			c.closeWith(CloseReauthFailed, "permit refresh failed")
@@ -275,7 +316,11 @@ func (c *Conn) handle(frame Frame) bool {
 			c.closeWith(ClosePolicyViolation, "principal is blocked")
 			return false
 		}
+		// Keep the refresh and the expiry decision mutually exclusive. The
+		// in-flight marker defers the ticker close while verification runs.
+		c.permitMu.Lock()
 		c.permitExpiry.Store(refreshed.ExpiresAt.UnixMilli())
+		c.permitMu.Unlock()
 		c.invalidateAuth()
 	case TypeDeliver:
 		c.closeWith(int(websocket.StatusProtocolError), "deliver is server-to-client only")
@@ -325,9 +370,7 @@ func (c *Conn) writeLoop() {
 			// A permit that passed its deadline without a successful REAUTH
 			// ends the connection even when the peer sends nothing.
 			now := time.Now()
-			deadline := c.permitExpiry.Load()
-			if deadline > 0 && now.UnixMilli() >= deadline+permitReauthGrace.Milliseconds() {
-				c.closeWith(ClosePermitExpired, "permit expired")
+			if c.closeIfPermitExpired(now, permitReauthGrace) {
 				return
 			}
 			c.pruneExpiredPending(now)
