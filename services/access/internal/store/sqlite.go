@@ -618,13 +618,35 @@ func (s *Store) Snapshot(ctx context.Context, destination string) error {
 // previous sequence instead of appearing stale. A replacement disk starts at
 // one and must register a fresh incarnation.
 func (s *Store) NextNodeSequence(ctx context.Context) (uint64, error) {
+	return s.nextNodeSequence(ctx, 0)
+}
+
+// NextNodeSequenceAt returns the next durable Central report sequence and
+// keeps it at or above the supplied wall-clock floor. The floor lets an
+// upgraded node continue above wall-clock sequences sent by an older process
+// while still surviving a restart with a backdated clock.
+func (s *Store) NextNodeSequenceAt(ctx context.Context, at time.Time) (uint64, error) {
+	var floor int64
+	if at.UnixMilli() > 0 {
+		floor = at.UnixMilli()
+	}
+	return s.nextNodeSequence(ctx, floor)
+}
+
+func (s *Store) nextNodeSequence(ctx context.Context, floor int64) (uint64, error) {
 	if s == nil || s.db == nil {
 		return 0, errors.New("store: no database")
 	}
+	if floor < 0 {
+		floor = 0
+	}
 	var sequence int64
-	err := s.db.QueryRow(ctx, `INSERT INTO app_settings(key,value) VALUES ('control.sequence','1')
-		ON CONFLICT(key) DO UPDATE SET value = CAST(app_settings.value AS INTEGER) + 1
-		RETURNING CAST(value AS INTEGER)`).Scan(&sequence)
+	err := s.db.QueryRow(ctx, `INSERT INTO app_settings(key,value) VALUES ('control.sequence', CASE WHEN ?1 > 1 THEN ?1 ELSE 1 END)
+		ON CONFLICT(key) DO UPDATE SET value = CASE
+			WHEN CAST(app_settings.value AS INTEGER) + 1 > ?1 THEN CAST(app_settings.value AS INTEGER) + 1
+			ELSE ?1
+		END
+		RETURNING CAST(value AS INTEGER)`, floor).Scan(&sequence)
 	if err != nil {
 		return 0, fmt.Errorf("next node sequence: %w", err)
 	}

@@ -112,6 +112,13 @@ type SnapshotStore interface {
 	ListCloudDeviceGrantSnapshots(ctx context.Context) ([]store.CloudDeviceGrantSnapshot, error)
 }
 
+// nodeSequenceStore is the durable Central report sequence capability.
+// Stores that provide it keep the sequence across restarts; stores that do not
+// fall back to the in-memory clock-seeded sequence.
+type nodeSequenceStore interface {
+	NextNodeSequenceAt(ctx context.Context, at time.Time) (uint64, error)
+}
+
 // PresenceReader reports live Host and Device connectivity from the WebSocket
 // server.
 type PresenceReader interface {
@@ -282,7 +289,7 @@ func (c *Client) Heartbeat(ctx context.Context) (HeartbeatResponse, error) {
 	if c.cfg.Health != nil {
 		req.Health = c.cfg.Health(ctx)
 	}
-	req.Health.Sequence = c.nextSequence()
+	req.Health.Sequence = c.nextSequence(ctx)
 	if err := c.populateState(ctx, &req); err != nil {
 		return HeartbeatResponse{}, err
 	}
@@ -306,12 +313,20 @@ func (c *Client) Heartbeat(ctx context.Context) (HeartbeatResponse, error) {
 	return resp, nil
 }
 
-// nextSequence returns a strictly increasing heartbeat sequence seeded from
-// wall-clock milliseconds so a restarted Access process with the same
-// incarnation never falls behind Central's stored sequence high-water mark.
-func (c *Client) nextSequence() uint64 {
+// nextSequence prefers the store's durable sequence, which is seeded from
+// wall-clock milliseconds on first use and advances across restarts. The
+// in-memory fallback only serves stores that do not implement that capability.
+func (c *Client) nextSequence(ctx context.Context) uint64 {
+	now := c.cfg.Now()
+	if store, ok := c.cfg.Store.(nodeSequenceStore); ok {
+		if next, err := store.NextNodeSequenceAt(ctx, now); err == nil && next > 0 {
+			return next
+		} else if err != nil {
+			c.logger.Warn("durable heartbeat sequence failed", "error", err.Error())
+		}
+	}
 	var nowMs uint64
-	if ms := c.cfg.Now().UnixMilli(); ms > 0 {
+	if ms := now.UnixMilli(); ms > 0 {
 		nowMs = uint64(ms)
 	}
 	for {

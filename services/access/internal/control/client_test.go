@@ -23,6 +23,7 @@ type fakeSnapshotStore struct {
 	enrollments []store.ExternalEnrollment
 	grants      []store.CloudDeviceGrantSnapshot
 	revCounts   map[string]int
+	sequence    *atomic.Uint64
 }
 
 func (f fakeSnapshotStore) ListEnrollments(context.Context) ([]store.ExternalEnrollment, error) {
@@ -33,6 +34,21 @@ func (f fakeSnapshotStore) EnrollmentRevocationCount(_ context.Context, hostID s
 }
 func (f fakeSnapshotStore) ListCloudDeviceGrantSnapshots(context.Context) ([]store.CloudDeviceGrantSnapshot, error) {
 	return f.grants, nil
+}
+func (f fakeSnapshotStore) NextNodeSequenceAt(_ context.Context, at time.Time) (uint64, error) {
+	if f.sequence == nil {
+		return 1, nil
+	}
+	for {
+		previous := f.sequence.Load()
+		next := previous + 1
+		if wall := at.UnixMilli(); wall > 0 && uint64(wall) > next {
+			next = uint64(wall)
+		}
+		if f.sequence.CompareAndSwap(previous, next) {
+			return next, nil
+		}
+	}
 }
 
 type fakePresence struct {
@@ -415,5 +431,53 @@ func TestHeartbeatSequenceAdvancesAcrossRestarts(t *testing.T) {
 	}
 	if !(sequences[0] < sequences[1] && sequences[1] < sequences[2]) {
 		t.Fatalf("sequences not strictly increasing across restart: %v", sequences)
+	}
+}
+
+func TestHeartbeatSequenceUsesDurableStoreAcrossClockRollback(t *testing.T) {
+	var sequences []uint64
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var req HeartbeatRequest
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			t.Errorf("decode heartbeat: %v", err)
+			w.WriteHeader(http.StatusBadRequest)
+			return
+		}
+		sequences = append(sequences, req.Health.Sequence)
+		_ = json.NewEncoder(w).Encode(HeartbeatResponse{ReportIntervalMs: 30_000})
+	}))
+	defer srv.Close()
+
+	sequence := &atomic.Uint64{}
+	store := fakeSnapshotStore{sequence: sequence}
+	clock := time.Date(2026, 12, 15, 16, 0, 0, 0, time.UTC)
+	first, err := New(Config{
+		BaseURL: srv.URL, Token: "tok-1", NodeID: "node-1", Incarnation: "1",
+		Now:   func() time.Time { return clock },
+		Store: store,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := first.Heartbeat(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+
+	// A restart with the same incarnation but a backdated wall clock must use
+	// the durable sequence instead of regressing below the previous report.
+	clock = clock.Add(-5 * time.Minute)
+	restarted, err := New(Config{
+		BaseURL: srv.URL, Token: "tok-1", NodeID: "node-1", Incarnation: "1",
+		Now:   func() time.Time { return clock },
+		Store: store,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := restarted.Heartbeat(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if len(sequences) != 2 || !(sequences[0] < sequences[1]) {
+		t.Fatalf("durable heartbeat sequence regressed across clock rollback: %v", sequences)
 	}
 }
