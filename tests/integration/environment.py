@@ -18,11 +18,6 @@ from fixture_outcomes import FixtureOutcomeError
 
 ROOT = Path(__file__).resolve().parents[2]
 
-# Access terminates the WebSocket data plane itself, so no broker credential is
-# shared with a fixture process. The internal token still authenticates the
-# loopback callback Access makes for external principals.
-INTERNAL_TOKEN = uuid.uuid4().hex
-
 # Fixed loopback listeners of one Access fixture. The data plane is a WebSocket
 # listener beside the public HTTPS listener.
 ACCESS_WS_PORT = 18082

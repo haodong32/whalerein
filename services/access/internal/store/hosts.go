@@ -300,20 +300,6 @@ func (s *Store) listHostsPage(ctx context.Context, limit, offset int, query stri
 	return hosts, nil
 }
 
-// ListAuthorizedHostIDs returns the ids of every host with a live grant for the
-// device. Broker presence uses it to publish one event per authorized host.
-func (s *Store) ListAuthorizedHostIDs(ctx context.Context, deviceID string) ([]string, error) {
-	hosts, err := s.ListAuthorizedHosts(ctx, deviceID)
-	if err != nil {
-		return nil, err
-	}
-	hostIDs := make([]string, 0, len(hosts))
-	for _, host := range hosts {
-		hostIDs = append(hostIDs, host.HostID)
-	}
-	return hostIDs, nil
-}
-
 // ActiveDeviceByAuthHash finds a device by the SHA-256 of its transport token,
 // requiring at least one live grant.
 func (s *Store) ActiveDeviceByAuthHash(ctx context.Context, authHash []byte) (Device, error) {

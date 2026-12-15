@@ -18,7 +18,6 @@ and trusting the new CA must recover without re-pairing.
 import subprocess
 from pathlib import Path
 
-from environment import INTERNAL_TOKEN
 
 TLS_DIR = Path("/tmp/whalerein-integration-tls")
 

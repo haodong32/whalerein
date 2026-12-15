@@ -37,31 +37,28 @@ func runServices(ctx context.Context, publicServer *http.Server, publicListener 
 	logger.Info("access listening", "public", publicListener.Addr().String())
 
 	var workers sync.WaitGroup
-	workers.Add(4)
-	go func() {
-		defer workers.Done()
+	workers.Go(func() {
 		if err := runRelay(runCtx); err != nil {
 			logger.Warn("relay loop stopped", "error", err.Error())
 		}
-	}()
-	go func() {
-		defer workers.Done()
+	})
+	workers.Go(func() {
 		if err := runForwarder(runCtx); err != nil {
 			logger.Warn("forward loop stopped", "error", err.Error())
 		}
-	}()
-	go func() {
-		defer workers.Done()
+	})
+	workers.Go(func() {
 		if err := runNotices(runCtx); err != nil {
 			logger.Warn("notice loop stopped", "error", err.Error())
 		}
-	}()
-	go func() {
-		defer workers.Done()
-		if err := runTransport(runCtx); err != nil {
-			logger.Warn("transport loop stopped", "error", err.Error())
-		}
-	}()
+	})
+	if runTransport != nil {
+		workers.Go(func() {
+			if err := runTransport(runCtx); err != nil {
+				logger.Warn("transport loop stopped", "error", err.Error())
+			}
+		})
+	}
 	workers.Go(func() { cleanup(runCtx) })
 
 	var runErr error
@@ -160,11 +157,4 @@ func runUsageCollection(ctx context.Context, server *ws.Server, usage *meter.Met
 			usage.Observe(batch)
 		}
 	}
-}
-
-// idleWorker blocks until the process stops, for a deployment with no usage
-// meter to drive.
-func idleWorker(ctx context.Context) error {
-	<-ctx.Done()
-	return nil
 }

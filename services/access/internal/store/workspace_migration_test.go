@@ -75,10 +75,10 @@ func TestWorkspaceSessionAuthorizesMigratedHostWithoutLocalGrants(t *testing.T) 
 		t.Fatalf("expected ErrNotFound for other workspace, got %v", err)
 	}
 
-	// ListAuthorizedHostIDs includes the migrated workspace host.
-	ids, err := data.ListAuthorizedHostIDs(ctx, "dev-1")
-	if err != nil || len(ids) != 1 || ids[0] != "host-ready" {
-		t.Fatalf("ListAuthorizedHostIDs = %v, err=%v", ids, err)
+	// ListAuthorizedHosts includes the migrated workspace host.
+	listed, err := data.ListAuthorizedHosts(ctx, "dev-1")
+	if err != nil || len(listed) != 1 || listed[0].HostID != "host-ready" {
+		t.Fatalf("ListAuthorizedHosts = %+v, err=%v", listed, err)
 	}
 
 	// Explicit external device revocation fences the migrated host immediately.

@@ -269,7 +269,6 @@ access_env() {
     local -a envs=(
         "WHALEREIN_ADMIN_TOKEN=$(read_token admin-token)"
         "WHALEREIN_HOST_PROVISIONING_TOKEN=$(read_token host-token)"
-        "WHALEREIN_INTERNAL_TOKEN=$(read_token internal-token)"
         "WHALEREIN_CLIENT_REF_KEY=$(read_token client-ref-key)"
         "WHALEREIN_DATABASE_PATH=$WORK_DIR/data/access.db"
     )

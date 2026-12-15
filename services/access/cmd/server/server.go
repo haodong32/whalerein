@@ -663,7 +663,7 @@ func runServerWithStore(ctx context.Context, cfg config.Config, logger *slog.Log
 		}
 	}
 
-	usageWorker := func(runCtx context.Context) error { return idleWorker(runCtx) }
+	var usageWorker func(context.Context) error
 	if usageMeter != nil {
 		usageWorker = func(runCtx context.Context) error { return runUsageCollection(runCtx, wsServer, usageMeter) }
 	}

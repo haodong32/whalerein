@@ -4,7 +4,7 @@ import time
 import uuid
 from pathlib import Path
 
-from environment import ACCESS_WS_PORT, ACCESS_WS_URL, INTERNAL_TOKEN, ROOT, Process, RelayDirectory, http, owns_listener, wait
+from environment import ACCESS_WS_PORT, ACCESS_WS_URL, ROOT, Process, RelayDirectory, http, owns_listener, wait
 
 DATABASE_BY_SCHEMA = {}
 

@@ -195,19 +195,3 @@ func TestListDeviceGrantsFailsClosed(t *testing.T) {
 		})
 	}
 }
-
-func TestListAuthorizedHostIDsPropagatesListingFailures(t *testing.T) {
-	db := &fakeDB{t: t, queryFn: func(context.Context, string, ...any) (pgx.Rows, error) {
-		return nil, errStoreUnit
-	}}
-	if _, err := newStore(db).ListAuthorizedHostIDs(context.Background(), "device"); !errors.Is(err, errStoreUnit) {
-		t.Fatalf("id listing error = %v", err)
-	}
-
-	rows := &fakeRowSet{rows: []pgx.Row{hostRow("host-a", "", 1, time.Now().UTC()), hostRow("host-b", "", 1, time.Now().UTC())}}
-	db = &fakeDB{t: t, queryFn: func(context.Context, string, ...any) (pgx.Rows, error) { return rows, nil }}
-	ids, err := newStore(db).ListAuthorizedHostIDs(context.Background(), "device")
-	if err != nil || len(ids) != 2 || ids[0] != "host-a" || ids[1] != "host-b" {
-		t.Fatalf("ids = %v err=%v", ids, err)
-	}
-}

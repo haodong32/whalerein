@@ -49,12 +49,9 @@ const FLAG_RELIABLE: u16 = 1;
 const TYPE_PUBLISH: u8 = 3;
 const TYPE_DELIVER: u8 = 4;
 const TYPE_ACK: u8 = 5;
-#[allow(dead_code)]
-const TYPE_REAUTH: u8 = 8;
 
 /// Application close codes shared with Access.
 const CLOSE_PERMIT_EXPIRED: u16 = 4401;
-#[allow(dead_code)]
 const CLOSE_REAUTH_FAILED: u16 = 4402;
 const CLOSE_REVOKED: u16 = 4403;
 const CLOSE_SLOW_CONSUMER: u16 = 4408;

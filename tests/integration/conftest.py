@@ -11,7 +11,6 @@ import pytest
 from access_environment import AccessEnvironment
 from environment import (
     ACCESS_WS_URL,
-    INTERNAL_TOKEN,
     Process,
     device_keyring,
     wait,

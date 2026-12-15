@@ -127,19 +127,10 @@ type ExternalMeterConfig struct {
 	MaxInflightObjects int      `yaml:"max_inflight_objects"`
 }
 
-// ExternalSyncConfig bounds the node-initiated sync channel.
-//
-// Hold is the requested long-poll duration; Cloud may cap it with a hint, and
-// the client halves it after repeated proxy timeouts. ReportInterval is the
-// usage-report cadence that Cloud hints may tighten. RequestTimeout bounds one
-// push request and the hold's response wait; PushTimeout bounds a push that
-// must not park.
+// ExternalSyncConfig bounds Access's control heartbeat and revocation cursor
+// freshness window.
 type ExternalSyncConfig struct {
-	Enabled        bool     `yaml:"enabled"`
-	Hold           Duration `yaml:"hold"`
 	ReportInterval Duration `yaml:"report_interval"`
-	RequestTimeout Duration `yaml:"request_timeout"`
-	PushTimeout    Duration `yaml:"push_timeout"`
 	// FreshWindow bounds how long a proven revocation cursor stays usable. A
 	// node that cannot refresh it refuses new managed sessions.
 	FreshWindow Duration `yaml:"fresh_window"`
@@ -371,15 +362,9 @@ const (
 // MaxS3PresignTTL bounds how long an issued part or read URL can stay valid.
 const MaxS3PresignTTL = 7 * 24 * time.Hour
 
-// Node sync channel defaults and bounds. The hold stays below common CDN
-// origin idle timeouts; the bounds keep a misconfiguration from parking a node
-// forever or from hammering Cloud.
+// Control heartbeat and revocation freshness defaults and bounds.
 const (
-	DefaultSyncHold           = 20 * time.Second
-	MaxSyncHold               = 60 * time.Second
 	DefaultSyncReportInterval = 60 * time.Second
-	DefaultSyncRequestTimeout = 10 * time.Second
-	DefaultSyncPushTimeout    = 5 * time.Second
 	DefaultSyncFreshWindow    = 60 * time.Second
 	MaxSyncFreshWindow        = 5 * time.Minute
 )
@@ -494,11 +479,7 @@ func Default() Config {
 		Log:       LogConfig{Level: "info"},
 		External: ExternalConfig{
 			Sync: ExternalSyncConfig{
-				Enabled:        true,
-				Hold:           Duration(DefaultSyncHold),
 				ReportInterval: Duration(DefaultSyncReportInterval),
-				RequestTimeout: Duration(DefaultSyncRequestTimeout),
-				PushTimeout:    Duration(DefaultSyncPushTimeout),
 				FreshWindow:    Duration(DefaultSyncFreshWindow),
 			},
 			Meter: ExternalMeterConfig{
@@ -653,25 +634,14 @@ func (c Config) validateExternal() []string {
 		}
 	}
 	sync := c.External.Sync
-	if sync.Hold == 0 && sync.ReportInterval == 0 && sync.RequestTimeout == 0 && sync.PushTimeout == 0 && sync.FreshWindow == 0 {
+	if sync == (ExternalSyncConfig{}) {
 		// A Config built directly from Go rather than Parse may omit the whole
 		// section. Treat it as the documented defaults instead of refusing an
 		// otherwise complete configuration.
 		sync = Default().External.Sync
 	}
-	if sync.Hold <= 0 {
-		problems = append(problems, "external.sync.hold must be positive")
-	} else if sync.Hold.D() > MaxSyncHold {
-		problems = append(problems, "external.sync.hold must not exceed 60s")
-	}
 	if sync.ReportInterval <= 0 {
 		problems = append(problems, "external.sync.report_interval must be positive")
-	}
-	if sync.RequestTimeout <= 0 {
-		problems = append(problems, "external.sync.request_timeout must be positive")
-	}
-	if sync.PushTimeout <= 0 {
-		problems = append(problems, "external.sync.push_timeout must be positive")
 	}
 	if sync.FreshWindow <= 0 {
 		problems = append(problems, "external.sync.fresh_window must be positive")
@@ -1110,11 +1080,8 @@ func (c Config) Redacted() map[string]any {
 		"storage_s3_endpoint":                 c.Storage.S3.Endpoint,
 		"storage_s3_prefix":                   c.Storage.S3.Prefix,
 		"storage_s3_presign_ttl":              c.Storage.S3.PresignTTL.D().String(),
-		"external_sync_enabled":               c.External.Sync.Enabled,
-		"external_sync_hold":                  c.External.Sync.Hold.D().String(),
 		"external_sync_report_interval":       c.External.Sync.ReportInterval.D().String(),
-		"external_sync_request_timeout":       c.External.Sync.RequestTimeout.D().String(),
-		"external_sync_push_timeout":          c.External.Sync.PushTimeout.D().String(),
+		"external_sync_fresh_window":          c.External.Sync.FreshWindow.D().String(),
 		"external_meter_enabled":              c.External.Meter.Enabled,
 		"external_meter_report_interval":      c.External.Meter.ReportInterval.D().String(),
 		"external_meter_nic_interface":        c.External.Meter.NICInterface,

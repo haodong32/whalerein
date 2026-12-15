@@ -42,7 +42,6 @@ pub const WS_SUBPROTOCOL: &str = "whalerein.v1";
 pub const DEFAULT_PING_INTERVAL: Duration = Duration::from_secs(20);
 /// Reauthentication cadence. A permit lives at most five minutes, so a fresh
 /// permit is presented well before it expires.
-#[allow(dead_code)]
 pub const DEFAULT_REAUTH_INTERVAL: Duration = Duration::from_secs(120);
 pub const BACKOFF_BASE: Duration = Duration::from_millis(500);
 pub const BACKOFF_CAP: Duration = Duration::from_secs(30);
@@ -263,14 +262,6 @@ impl WsSettings {
 
     pub(crate) fn with_transport_budget(mut self, budget: TransportBudget) -> Self {
         self.budget = budget;
-        self
-    }
-
-    /// Present a fresh permit every `interval`; the connection owner supplies
-    /// the token through a refresh callback.
-    #[allow(dead_code)]
-    pub fn with_reauth_interval(mut self, interval: Duration) -> Self {
-        self.reauth_interval = Some(interval);
         self
     }
 
