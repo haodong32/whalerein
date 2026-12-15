@@ -668,7 +668,7 @@ pub struct FakeHost {
     pub settled_error_code: Option<ErrorCode>,
     pub request_traces: Vec<String>,
     pairing: Option<HandshakeSession>,
-    pending_noise: Option<HandshakeSession>,
+    pending_noise: Option<(String, HandshakeSession)>,
     channel: Option<SecureChannel>,
     device_id: Option<String>,
     requests: HashMap<String, RequestState>,
@@ -1624,27 +1624,29 @@ impl FakeHost {
             return Err(ErrorCode::Unauthorized);
         }
         let prologue = channel_prologue(&request.host_id, &request.device_id, &request.channel_id);
-        if let Some(mut noise) = self.pending_noise.take() {
-            let payload = noise
-                .read(&request.body)
-                .map_err(|_| ErrorCode::InvalidArgument)?;
-            if !payload.is_empty() {
-                return Err(ErrorCode::InvalidArgument);
+        if let Some((pending_channel_id, mut noise)) = self.pending_noise.take() {
+            if pending_channel_id == request.channel_id {
+                let payload = noise
+                    .read(&request.body)
+                    .map_err(|_| ErrorCode::InvalidArgument)?;
+                if !payload.is_empty() {
+                    return Err(ErrorCode::InvalidArgument);
+                }
+                let split = noise.split_keys().map_err(|_| ErrorCode::Internal)?;
+                self.channel = Some(
+                    SecureChannel::from_split(
+                        split,
+                        &request.channel_id,
+                        &request.host_id,
+                        &request.device_id,
+                    )
+                    .map_err(|_| ErrorCode::Internal)?,
+                );
+                if let Some(channel) = self.channel.as_ref() {
+                    channel.publish_state_for_test();
+                }
+                return Ok((OnlineStatus::Succeeded, Vec::new()));
             }
-            let split = noise.split_keys().map_err(|_| ErrorCode::Internal)?;
-            self.channel = Some(
-                SecureChannel::from_split(
-                    split,
-                    &request.channel_id,
-                    &request.host_id,
-                    &request.device_id,
-                )
-                .map_err(|_| ErrorCode::Internal)?,
-            );
-            if let Some(channel) = self.channel.as_ref() {
-                channel.publish_state_for_test();
-            }
-            return Ok((OnlineStatus::Succeeded, Vec::new()));
         }
 
         let mut noise = HandshakeSession::responder(&self.identity, &prologue)
@@ -1690,7 +1692,7 @@ impl FakeHost {
         let message = noise
             .write(&ready.encode_to_vec())
             .map_err(|_| ErrorCode::Internal)?;
-        self.pending_noise = Some(noise);
+        self.pending_noise = Some((request.channel_id.clone(), noise));
         Ok((OnlineStatus::Succeeded, message))
     }
 
