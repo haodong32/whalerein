@@ -35,7 +35,7 @@ WhaleRein Hub (host/hub) ── DSH (@whalerein/dsh-app-server) / Codex App Serv
   durable commands use the device request channels (`command`, `heartbeat`,
   `read`) with correlated `receipt`/`state`/`heartbeat-ack` replies.
 - Hybrid post-quantum encryption (ephemeral X25519 + ML-KEM-768, Ed25519 + ML-DSA-65
-  authentication) protects all traffic after pairing. Access and the broker see
+  authentication) protects all traffic after pairing. Access sees
   routing and transport metadata only.
 
 ## Repository layout
@@ -47,7 +47,7 @@ crates/                 # Rust Core, cryptography and mobile bindings
 ui/                     # shared Svelte 5 Soft Glass component library
 proto/                  # wire schemas, fixtures and generated language bindings
 contracts/              # cross-component configuration and observation contracts
-deploy/                 # deployment manifests, images and broker configuration
+deploy/                 # deployment manifests, images and Access configuration
 tests/                  # integration, acceptance and end-to-end tests
 tools/                  # repository runner, development stacks and peer tools
 docs/                   # architecture, operations and developer documentation
@@ -159,10 +159,8 @@ Run `git config core.hooksPath tools/hooks` once to enable the `commit-msg` chec
   is the one-time pairing token the user supplies.
 - TLS is mandatory for public HTTPS and WebSocket. The development plaintext WebSocket
   listener is loopback-only; disable it (`bind = 0`) in production.
-- Access terminates the WebSocket data plane in-process; there is no broker image. Access
-  uses a bootstrapped API key for REST disconnect; the key file is mode 0600
-  and outside Git.
-- Access and the broker plugin share a fixed internal callback token that must differ from
+- Access terminates the WebSocket data plane in-process; there is no broker image.
+- Internal routes require a fixed internal token that must differ from
   the admin token. All deployment secrets live in mode-0600 environment files.
 - Development certificates are generated into `.data/certs` (gitignored) and
   must never be used in production.

@@ -223,7 +223,7 @@ specialized options that the repository interface does not expose.
 
 ## Link performance benchmark
 
-`./repo bench` measures delivery through the Rust Host, broker, Access
+`./repo bench` measures delivery through the Rust Host, Access (in-process WebSocket)
 and CLI in an isolated Linux container. Each Watch attaches before the native DSH fixture
 emits a fixed 32-increment reply at an independent cadence. The first actual
 source emission starts the clock. The fixture checks for zero native sends.
@@ -335,7 +335,7 @@ endpoint listeners and a reference listener before measurement.
   stdout record. Matched edges are unioned inside the increment window; missing
   or ambiguous edges stay explicit and the remainder is `residual_ms`. Host
   coalesced batches join per-frame handoffs by sequence-range containment, not
-  by a merged batch token. `access_transport` covers client-bound broker
+  by a merged batch token. `access_transport` covers client-bound WebSocket
   forwarding only; it has no stream identity, so preview transport is not
   claimed as a per-increment join.
 

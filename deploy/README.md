@@ -69,7 +69,7 @@ Access internal  127.0.0.1:8081
 Access WebSocket ws://127.0.0.1:8080/v1/ws
 ```
 
-Stop the stack while preserving the SQLite data volume (broker state is disposable):
+Stop the stack while preserving the SQLite data volume:
 
 ```bash
 docker compose --env-file deploy/.env -f deploy/compose/stack.yaml down
@@ -173,19 +173,19 @@ whalerein/v1/h/{host_id}/d/{device_id}/ready   control
 whalerein/v1/h/{host_id}/d/{device_id}/live    live
 ```
 
-Access publishes `request` and the Device control topics (`event`, `notice`,
-`reply`); a Host publishes its own `result`, `event`, and direct QoS 0 previews
-to `.../d/{device_id}/live` (the retired `h/{host_id}/live` relay topic is not
+Access publishes `request` and the Device control channels (`event`, `notice`,
+`reply`); a Host publishes its own `result`, `event`, and direct best-effort previews
+to `.../d/{device_id}/live` (the retired `h/{host_id}/live` relay channel is not
 used); a Device publishes `query` and its own `ready` `ReceiveAdvertisement`
 after each authenticated connect and budget change. Access registers each
-advertisement against the broker-derived connection generation. There is no
-acknowledgement topic. Live previews are QoS 0, non-durable, and superseded by
+advertisement against the WebSocket registry's connection generation. There is no
+acknowledgement channel. Live previews are best-effort, non-durable, and superseded by
 the final committed control message.
 
 Run `whalerein-access --check-config --config <file>` to print the resolved
 `transport:` and `storage:` lines. It fails before any listener opens for an
 unknown profile, a non-positive or overflowing value, a packet budget above
-`brokerPacketLimitBytes`, an envelope below the packet budget, reserved bytes
+`ws.max_frame`, an envelope below the packet budget, reserved bytes
 below one envelope, invalid queue bounds, invalid storage limits, a
 `storage.upload_timeout` above `storage.retention`, or an unwritable payload
 directory. Configuration changes take effect on process restart only; reconnect
@@ -355,15 +355,15 @@ are defined in this repository.
 
 ### Flow control and observability
 
-The control class is QoS 1 with the negotiated Receive Maximum and connection
-flow control. Each Access connection has one FIFO queue per control destination
-topic, a bounded global in-flight semaphore and bounded waiting bytes, so a
+The control class is reliable (ACKed) with bounded per-connection flow control.
+Each Access connection has one FIFO queue per control destination
+channel, a bounded global in-flight semaphore and bounded waiting bytes, so a
 blocked bulk flow cannot stall an unrelated small message. A failed control
 publication is retried only at the same complete-message identity; duplicates
 are handled by the existing `request_id`, `command_id`/digest and typed
 event-sequence rules.
 
-The live class is QoS 0 on the two live topics and bypasses the control queue.
+The live class is best-effort on the live channel and bypasses the control queue.
 The Host keeps a bounded per-connection live queue (64 packets / 256 KiB) and
 coalesces text on a 20 ms window; when the queue bound is reached it drops the
 preview instead of blocking control. Access bounds concurrent live handoffs and
@@ -424,17 +424,15 @@ direct previews, not those application identities.
 2. Configure production TLS, the public HTTPS origin, the five relay routes,
    body limits and upload/read timeouts. For `s3`, the ingress does not proxy
    ciphertext bodies, but `POST` reserve/finish JSON still needs the JSON body
-   bound. Configure broker TLS and hostnames. The query and preview classes add
-   no TLS route, listener or service; they use the existing broker connection.
+   bound. Configure WebSocket TLS (`wss://`) and hostnames. The query and preview classes add
+   no TLS route, listener or service; they use the existing `/v1/ws` WebSocket connection.
 3. Set the same transport profile (or the same explicit overrides) on Access,
-   Host and clients. Keep every packet budget at or below the broker ceiling.
-4. Deploy the matching broker configuration/plugin and confirm the nine relay
-   topics: `request`, `result`, `event`, device `event`, `notice`, `ready`,
-   `query`, `reply` and `live`, with no Host `live` topic and no acknowledgement
-   topic. Clients use QoS 1 control/query and direct QoS 0 previews; the plugin
-   ACL is topic-based. Do not duplicate or re-derive ACLs outside the
-   authenticated policy. Confirm the plugin stamps `whalerein-connection` and
-   rejects a client-supplied copy.
+   Host and clients. Keep every packet budget at or below `ws.max_frame`.
+4. Confirm the in-process WebSocket channel matrix: `request`, `result`, `event`,
+   device `event`, `notice`, `ready`, `query`, `reply` and `live`, with no Host
+   `live` channel and no acknowledgement channel. Clients use reliable control/query
+   and direct best-effort previews; channel authorization is enforced in-process
+   by the WebSocket registry from the verified principal and live grants.
 5. Record the release artifact digests and take a coordinated SQLite backup
    using [Backup and restore](#backup-and-restore).
 6. Record unresolved operations: `request_id`, `command_id`, `payload_digest`,
@@ -478,10 +476,9 @@ mismatched operation returns `409 conflict` with `reason=backend_mismatch`.
 
 ### 3. Deploy the epoch-6 set
 
-Start the broker, then Access with the prepared config. Wait for
-`/readyz` to report SQLite, broker and storage readiness. Start the Host
-runtime/DSH plugin, then the supported clients. Start order prevents a Host or
-client from establishing a policy under an incomplete broker.
+Start Access with the prepared config. Wait for `/readyz` to report SQLite,
+WebSocket transport and storage readiness. Start the Host runtime/DSH plugin,
+then the supported clients.
 
 ### 4. Gate readiness on the matching epoch
 
@@ -492,22 +489,23 @@ All of these must hold before reopening traffic:
 - Access accepted the Host's `HostReady` with `relay_version=6` and a valid
   `ReceiveAdvertisement`;
 - each client connected with epoch 6, subscribed its own `event`, `notice`,
-  `reply` and `live` topics, and published `ready`; Access registered the new
-  connection generation and Broker connection reference;
+  `reply` and `live` channels (or used 0-RTT auto-subscribe via
+  `/v1/ws?host_id=<id>`), and published `ready`; Access registered the new
+  connection generation and registry connection reference;
 - an epoch-5 or earlier client or other old artifact is rejected at admission with
   `protocol_version_incompatible` and no business delivery;
-- the broker policy shows the nine topics, the deployed peers use QoS 1
-  control/query and direct QoS 0 previews, and no acknowledgement or Host live
-  topic is accepted;
+- the in-process channel authorization enforces the nine channels, deployed peers
+  use reliable control/query and direct best-effort previews, and no
+  acknowledgement or Host live channel is accepted;
 - a session query reaches Host over the query lane and its reply only reaches the
   admitted device connection; the retired post-pairing HTTPS handshake and query
   polling routes fail before dispatch;
 - payload free space remains above the reserve.
 
 `/readyz` alone does not prove the Host or client epoch, ingress TLS, body limits
-or broker ACLs. This repository has no standalone epoch-readiness endpoint, so
-record the Host/client epoch evidence from their diagnostics and the broker
-policy test instead of inferring it from `/readyz`. Observe
+or channel authorization. This repository has no standalone epoch-readiness endpoint, so
+record the Host/client epoch evidence from their diagnostics and the WebSocket
+transport tests instead of inferring it from `/readyz`. Observe
 `live_preview_dropped_total{reason}` for direct previews: drops show preview
 loss only and never indicate control loss.
 
@@ -529,7 +527,7 @@ following, in order:
 1. Fenced admission: stop new submissions and keep the old/new boundary closed.
 2. Quiesced receivers: stop Host and clients so no receiver observes both
    contracts.
-3. Matching old artifacts and broker policy for the entire set.
+3. Matching old artifacts for the entire set.
 4. A verified recovery path for commands admitted under the new release.
 
 Because epoch 6 applies the new migrations, an old binary refuses the newer
@@ -546,7 +544,7 @@ claiming it did not run.
 Verified in this repository: configuration parsing and validation for both
 object-transport backends, storage readiness/headroom behavior for `access-http`,
 signed-part and download-plan behavior against an in-process S3-compatible fake,
-broker topic and ACL policy tests, relay epoch rejection, the static deployment
+WebSocket channel and authorization tests, relay epoch rejection, the static deployment
 preflight, and the migration-adjacency gate. The Docker matrix additionally
 proves an old binary rejects a newer ledger.
 
@@ -554,7 +552,7 @@ Operator procedure, not proven here: real COS/S3 provider verification (bucket
 policy, CORS, credential scope, clock skew, Complete/Abort and presign expiry),
 production TLS termination, DNS and multi-node owner paths, ingress
 body/timeout configuration, volume provisioning and real disk-pressure drills,
-coordinated backup/restore of a live installation, broker HA, Cloud adoption
+coordinated backup/restore of a live installation, multi-node HA, Cloud adoption
 inputs, and the AC-19 netem measurement. Real-COS verification is an operator
 gate, not a claimed local result. Treat the procedure as a rehearsal checklist
 until it has been executed on the target environment.
@@ -584,9 +582,9 @@ installation. Official Cloud regions use explicit external account mode with
 the configured account service trust and regional identity.
 
 For a deployment beyond the loopback development stack, create independent random
-administrator, Host provisioning, broker and callback credentials using a secret
+administrator, Host provisioning and internal tokens using a secret
 manager or `openssl rand -hex 32`. Store them outside Git, protect the configuration
-files, configure TLS and replace the matching broker and Access credentials.
+files, and configure TLS.
 The Host provisioning credential authorizes first registration in this local
 installation. Confirm the Host's identity fingerprint when pairing each client.
 
