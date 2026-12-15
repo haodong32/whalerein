@@ -48,6 +48,11 @@ pub struct PersistedConfig {
     pub host_id: String,
     pub device_id: String,
     pub protocol_version: u32,
+    /// Last Central route generation applied to this profile. A refresh may
+    /// only advance it, so an older in-flight answer can never roll the
+    /// persisted Access route back.
+    #[serde(default)]
+    pub route_generation: u64,
 }
 
 impl PersistedConfig {
@@ -68,6 +73,7 @@ impl PersistedConfig {
             host_id,
             device_id,
             protocol_version: whalerein_proto::PROTOCOL_VERSION,
+            route_generation: 0,
         }
     }
 
