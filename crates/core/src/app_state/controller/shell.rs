@@ -596,6 +596,7 @@ impl AppController {
         if host_id.is_empty() || host_id.len() > 512 || host_id.chars().any(char::is_control) {
             return Err(AppError::new(ErrorCode::InvalidInput));
         }
+        let expected = self.cloud_account_key();
         self.shared.update(|state| {
             state
                 .shell
@@ -605,24 +606,40 @@ impl AppController {
             Ok(outcome) => outcome,
             Err(error) => {
                 let error = AppError::from(error);
+                let mut applied = false;
                 self.shared.update(|state| {
-                    state
-                        .shell
-                        .cloud_mutate(|cloud| cloud.connect_failed(error.clone()))
+                    if cloud_account_result_applies(&expected, state.shell.cloud_account_key()) {
+                        state
+                            .shell
+                            .cloud_mutate(|cloud| cloud.connect_failed(error.clone()));
+                        applied = true;
+                    }
                 });
+                if !applied {
+                    return Ok(());
+                }
                 return Err(error);
             }
         };
+        let mut applied = false;
         self.shared.update(|state| {
-            state
-                .shell
-                .cloud_mutate(|cloud| cloud.connect_finished(outcome));
+            if cloud_account_result_applies(&expected, state.shell.cloud_account_key()) {
+                state
+                    .shell
+                    .cloud_mutate(|cloud| cloud.connect_finished(outcome));
+                applied = true;
+            }
         });
+        if !applied {
+            return Ok(());
+        }
         // Connecting grants directory visibility; refresh it so the caller sees
         // the confirmed enrollment without a second user action.
         if let Ok(hosts) = self.shared.backend.cloud_directory().await {
             self.shared.update(|state| {
-                state.shell.cloud_mutate(|cloud| cloud.directory(hosts));
+                if cloud_account_result_applies(&expected, state.shell.cloud_account_key()) {
+                    state.shell.cloud_mutate(|cloud| cloud.directory(hosts));
+                }
             });
         }
         Ok(())

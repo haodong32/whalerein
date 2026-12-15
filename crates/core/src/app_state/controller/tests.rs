@@ -1668,6 +1668,71 @@ async fn a_late_cloud_account_refresh_does_not_resurrect_a_sign_out() {
 }
 
 #[tokio::test]
+async fn a_late_cloud_connect_does_not_cross_into_a_new_account() {
+    let entered = Arc::new(tokio::sync::Notify::new());
+    let release = Arc::new(tokio::sync::Notify::new());
+    let mut backend = BarrierBackend::new();
+    backend.cloud_connect_entered = Some(Arc::clone(&entered));
+    backend.cloud_connect_release = Some(Arc::clone(&release));
+    backend.cloud_connect = Some(crate::app_state::snapshot::CloudConnectOutcome {
+        operation_id: Some("connect-a".into()),
+        host_id: "host-a".into(),
+        device_id: "device-a".into(),
+        fingerprint: "ab".repeat(32),
+    });
+    *backend.cloud_account.lock().expect("cloud account") =
+        Some(crate::app_state::scenario::scenario_cloud_account());
+    let backend = Arc::new(backend);
+    let controller = AppController::new(backend.clone());
+    controller
+        .dispatch(AppAction::CloudAuthComplete {
+            callback_url: "whalerein://auth/callback?code=a&state=b".into(),
+        })
+        .await
+        .expect("sign in account a");
+    let connect = {
+        let controller = controller.clone();
+        tokio::spawn(async move {
+            controller
+                .dispatch(AppAction::ConnectCloud {
+                    host_id: "host-a".into(),
+                })
+                .await
+        })
+    };
+    entered.notified().await;
+
+    controller
+        .dispatch(AppAction::CloudSignOut)
+        .await
+        .expect("sign out account a");
+    {
+        let mut account = crate::app_state::scenario::scenario_cloud_account();
+        account.account_id = "account-b".into();
+        account.workspace_id = "workspace-b".into();
+        *backend.cloud_account.lock().expect("cloud account") = Some(account);
+    }
+    controller
+        .dispatch(AppAction::CloudAuthComplete {
+            callback_url: "whalerein://auth/callback?code=b&state=c".into(),
+        })
+        .await
+        .expect("sign in account b");
+    release.notify_one();
+    connect
+        .await
+        .expect("connect task")
+        .expect("connect result");
+
+    let cloud = shell(&controller).cloud;
+    assert_eq!(cloud.account.expect("account b").account_id, "account-b");
+    assert!(
+        cloud.last_connect.is_none(),
+        "a late Cloud connect from account A must not be shown under account B"
+    );
+}
+
+#[tokio::test]
 async fn forgetting_a_device_stops_the_backend_host_monitor() {
     let backend = Arc::new(BarrierBackend::new());
     let controller = AppController::new(backend.clone());
@@ -2391,6 +2456,9 @@ struct BarrierBackend {
     cloud_directory: Option<Vec<crate::app_state::snapshot::CloudDirectoryHostEntry>>,
     cloud_refresh_entered: Option<Arc<tokio::sync::Notify>>,
     cloud_refresh_release: Option<Arc<tokio::sync::Notify>>,
+    cloud_connect_entered: Option<Arc<tokio::sync::Notify>>,
+    cloud_connect_release: Option<Arc<tokio::sync::Notify>>,
+    cloud_connect: Option<crate::app_state::snapshot::CloudConnectOutcome>,
     cloud_account: std::sync::Mutex<Option<crate::app_state::snapshot::CloudAccountProfile>>,
     stop_host_calls: std::sync::atomic::AtomicUsize,
     diagnostics_entered: Option<Arc<tokio::sync::Notify>>,
@@ -2427,6 +2495,9 @@ impl BarrierBackend {
             cloud_directory: None,
             cloud_refresh_entered: None,
             cloud_refresh_release: None,
+            cloud_connect_entered: None,
+            cloud_connect_release: None,
+            cloud_connect: None,
             cloud_account: std::sync::Mutex::new(None),
             stop_host_calls: std::sync::atomic::AtomicUsize::new(0),
             diagnostics_entered: None,
@@ -2556,6 +2627,24 @@ impl CoreBackend for BarrierBackend {
                 release.notified().await;
             }
             account.ok_or(crate::api::CoreError::Unsupported)
+        })
+    }
+    fn connect_cloud(
+        &self,
+        _host_id: &str,
+    ) -> crate::app_state::backend::BoxFuture<
+        '_,
+        crate::api::CoreResult<crate::app_state::snapshot::CloudConnectOutcome>,
+    > {
+        let entered = self.cloud_connect_entered.clone();
+        let release = self.cloud_connect_release.clone();
+        let outcome = self.cloud_connect.clone();
+        Box::pin(async move {
+            if let (Some(entered), Some(release)) = (entered, release) {
+                entered.notify_one();
+                release.notified().await;
+            }
+            outcome.ok_or(crate::api::CoreError::Unsupported)
         })
     }
     fn cloud_directory(
