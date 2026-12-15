@@ -416,6 +416,7 @@ impl AppController {
     }
 
     pub(super) async fn refresh_cloud_account(&self) -> AppResult<()> {
+        let expected = self.cloud_account_key();
         self.shared.update(|state| {
             state
                 .shell
@@ -424,29 +425,44 @@ impl AppController {
         match self.shared.backend.refresh_cloud_account().await {
             Ok(account) => {
                 self.shared.update(|state| {
-                    state.shell.cloud_mutate(|cloud| cloud.account(account));
+                    if cloud_account_result_applies(
+                        &expected,
+                        state.shell.cloud_account_key(),
+                    ) {
+                        state.shell.cloud_mutate(|cloud| cloud.account(account));
+                    }
                 });
                 Ok(())
             }
             Err(error) => {
                 let error = AppError::from(error);
-                if matches!(
-                    error.code,
-                    ErrorCode::Unauthorized
-                        | ErrorCode::AuthenticationRequired
-                        | ErrorCode::AuthorizationExpired
-                ) {
-                    // A revoked or expired session has no retained account; the
-                    // shell must show the sign-in state plus the failure. There
-                    // is no local sign-out left to confirm remotely.
-                    self.shared.update(|state| {
+                let mut applied = false;
+                self.shared.update(|state| {
+                    if !cloud_account_result_applies(
+                        &expected,
+                        state.shell.cloud_account_key(),
+                    ) {
+                        return;
+                    }
+                    if matches!(
+                        error.code,
+                        ErrorCode::Unauthorized
+                            | ErrorCode::AuthenticationRequired
+                            | ErrorCode::AuthorizationExpired
+                    ) {
+                        // A revoked or expired session has no retained account; the
+                        // shell must show the sign-in state plus the failure. There
+                        // is no local sign-out left to confirm remotely.
                         state.shell.cloud_mutate(|cloud| cloud.signed_out(false));
+                    }
+                    state.shell.cloud_mutate(|cloud| {
+                        cloud.fail(crate::app_state::stores::cloud::SCOPE_ACCOUNT, error.clone())
                     });
+                    applied = true;
+                });
+                if !applied {
+                    return Ok(());
                 }
-                self.apply_cloud_failure(
-                    crate::app_state::stores::cloud::SCOPE_ACCOUNT,
-                    error.clone(),
-                );
                 Err(error)
             }
         }
@@ -630,4 +646,13 @@ fn cloud_account_read_applies(
         (_, None) => true,
         (None, Some(_)) => false,
     }
+}
+
+/// Success and failure of an account refresh belong only to the account that
+/// issued the refresh. A signed-out state or a different account ignores it.
+fn cloud_account_result_applies(
+    expected: &Option<(String, String)>,
+    current: Option<(String, String)>,
+) -> bool {
+    matches!((expected, current), (Some(expected), Some(current)) if *expected == current)
 }
