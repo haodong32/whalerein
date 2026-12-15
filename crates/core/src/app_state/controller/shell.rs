@@ -3,18 +3,17 @@
 use super::*;
 
 impl AppController {
-    fn cloud_account_key(&self) -> Option<(String, String)> {
-        self.shared
-            .state
-            .lock()
-            .expect("app state")
-            .shell
-            .cloud_account_key()
+    fn cloud_account_fence(&self) -> (Option<(String, String)>, u64) {
+        let state = self.shared.state.lock().expect("app state");
+        (
+            state.shell.cloud_account_key(),
+            state.shell.cloud_account_generation(),
+        )
     }
 
     pub(super) async fn refresh_shell(&self) -> AppResult<()> {
         loop {
-            let expected = self.cloud_account_key();
+            let (expected, expected_generation) = self.cloud_account_fence();
             let token = self.shared.mutate_mut(|state| state.shell.begin_load());
             match self.shared.backend.load_shell().await {
                 Ok(status) => {
@@ -27,12 +26,15 @@ impl AppController {
                     self.shared.update(|state| {
                         if state.shell.load_accepts(token) {
                             let current = state.shell.cloud_account_key();
+                            let current_generation = state.shell.cloud_account_generation();
                             // A load that started under A can return a status
                             // captured under B after an A -> B -> A switch.
                             let status_matches = expected.is_none()
                                 || status_account.is_none()
                                 || status_account.as_ref() == expected.as_ref();
-                            if current == expected && status_matches {
+                            let generation_matches =
+                                expected.is_none() || current_generation == expected_generation;
+                            if current == expected && status_matches && generation_matches {
                                 state.shell.apply_load(token, status);
                             } else {
                                 retry = true;
@@ -49,7 +51,10 @@ impl AppController {
                     let mut retry = false;
                     self.shared.update(|state| {
                         if state.shell.load_accepts(token) {
-                            if state.shell.cloud_account_key() == expected {
+                            let current = state.shell.cloud_account_key();
+                            let generation_matches = expected.is_none()
+                                || state.shell.cloud_account_generation() == expected_generation;
+                            if current == expected && generation_matches {
                                 state.shell.fail_load(token, error.clone());
                             } else {
                                 retry = true;
@@ -353,13 +358,20 @@ impl AppController {
     fn fail_cloud_account_read(
         &self,
         expected: &Option<(String, String)>,
+        expected_generation: u64,
         scope: &str,
         error: AppError,
     ) -> bool {
         let mut applied = false;
         self.shared.update(|state| {
+            let current_generation = state.shell.cloud_account_generation();
             state.shell.cloud_mutate(|cloud| {
-                if cloud_account_result_applies(expected, cloud.account_key()) {
+                if cloud_account_result_applies(
+                    expected,
+                    expected_generation,
+                    cloud.account_key(),
+                    current_generation,
+                ) {
                     cloud.fail(scope, error);
                     applied = true;
                 }
@@ -529,7 +541,7 @@ impl AppController {
     }
 
     pub(super) async fn refresh_cloud_account(&self) -> AppResult<()> {
-        let expected = self.cloud_account_key();
+        let (expected, expected_generation) = self.cloud_account_fence();
         self.shared.update(|state| {
             state
                 .shell
@@ -538,7 +550,12 @@ impl AppController {
         match self.shared.backend.refresh_cloud_account().await {
             Ok(account) => {
                 self.shared.update(|state| {
-                    if cloud_account_result_applies(&expected, state.shell.cloud_account_key()) {
+                    if cloud_account_result_applies(
+                        &expected,
+                        expected_generation,
+                        state.shell.cloud_account_key(),
+                        state.shell.cloud_account_generation(),
+                    ) {
                         state.shell.cloud_mutate(|cloud| cloud.account(account));
                     }
                 });
@@ -548,7 +565,12 @@ impl AppController {
                 let error = AppError::from(error);
                 let mut applied = false;
                 self.shared.update(|state| {
-                    if !cloud_account_result_applies(&expected, state.shell.cloud_account_key()) {
+                    if !cloud_account_result_applies(
+                        &expected,
+                        expected_generation,
+                        state.shell.cloud_account_key(),
+                        state.shell.cloud_account_generation(),
+                    ) {
                         return;
                     }
                     if matches!(
@@ -579,7 +601,7 @@ impl AppController {
     }
 
     pub(super) async fn cloud_sign_out(&self) -> AppResult<()> {
-        let expected = self.cloud_account_key();
+        let (expected, expected_generation) = self.cloud_account_fence();
         self.shared.update(|state| {
             state
                 .shell
@@ -589,8 +611,11 @@ impl AppController {
             Ok(confirmed) => {
                 let mut applied = false;
                 self.shared.update(|state| {
+                    let current_generation = state.shell.cloud_account_generation();
                     state.shell.cloud_mutate(|cloud| {
-                        if expected.as_ref() == cloud.account_key().as_ref() {
+                        if expected.as_ref() == cloud.account_key().as_ref()
+                            && current_generation == expected_generation
+                        {
                             cloud.signed_out(!confirmed);
                             applied = true;
                         }
@@ -609,8 +634,11 @@ impl AppController {
                 let error = AppError::from(error);
                 let mut applied = false;
                 self.shared.update(|state| {
+                    let current_generation = state.shell.cloud_account_generation();
                     state.shell.cloud_mutate(|cloud| {
-                        if expected.as_ref() == cloud.account_key().as_ref() {
+                        if expected.as_ref() == cloud.account_key().as_ref()
+                            && current_generation == expected_generation
+                        {
                             cloud.fail(
                                 crate::app_state::stores::cloud::SCOPE_SIGNOUT,
                                 error.clone(),
@@ -628,7 +656,7 @@ impl AppController {
     }
 
     pub(super) async fn cloud_account_sessions(&self) -> AppResult<()> {
-        let expected = self.cloud_account_key();
+        let (expected, expected_generation) = self.cloud_account_fence();
         self.shared.update(|state| {
             state
                 .shell
@@ -637,7 +665,12 @@ impl AppController {
         match self.shared.backend.cloud_account_sessions().await {
             Ok(sessions) => {
                 self.shared.update(|state| {
-                    if cloud_account_read_applies(&expected, state.shell.cloud_account_key()) {
+                    if cloud_account_read_applies(
+                        &expected,
+                        expected_generation,
+                        state.shell.cloud_account_key(),
+                        state.shell.cloud_account_generation(),
+                    ) {
                         state.shell.cloud_mutate(|cloud| cloud.sessions(sessions));
                     }
                 });
@@ -647,6 +680,7 @@ impl AppController {
                 let error = AppError::from(error);
                 if !self.fail_cloud_account_read(
                     &expected,
+                    expected_generation,
                     crate::app_state::stores::cloud::SCOPE_SESSIONS,
                     error.clone(),
                 ) {
@@ -666,7 +700,7 @@ impl AppController {
                 return Err(AppError::new(ErrorCode::InvalidInput));
             }
         }
-        let expected = self.cloud_account_key();
+        let (expected, expected_generation) = self.cloud_account_fence();
         self.shared.update(|state| {
             state
                 .shell
@@ -680,7 +714,12 @@ impl AppController {
             Ok(state_name) => {
                 let session_id = session_id.map(str::to_owned);
                 self.shared.update(|state| {
-                    if cloud_account_read_applies(&expected, state.shell.cloud_account_key()) {
+                    if cloud_account_read_applies(
+                        &expected,
+                        expected_generation,
+                        state.shell.cloud_account_key(),
+                        state.shell.cloud_account_generation(),
+                    ) {
                         state.shell.cloud_mutate(|cloud| {
                             cloud.revoked(&state_name, session_id.as_deref());
                         });
@@ -692,6 +731,7 @@ impl AppController {
                 let error = AppError::from(error);
                 if !self.fail_cloud_account_read(
                     &expected,
+                    expected_generation,
                     crate::app_state::stores::cloud::SCOPE_REVOKE,
                     error.clone(),
                 ) {
@@ -703,7 +743,7 @@ impl AppController {
     }
 
     pub(super) async fn cloud_directory(&self) -> AppResult<()> {
-        let expected = self.cloud_account_key();
+        let (expected, expected_generation) = self.cloud_account_fence();
         self.shared.update(|state| {
             state.shell.cloud_mutate(|cloud| {
                 cloud.begin(crate::app_state::stores::cloud::SCOPE_DIRECTORY)
@@ -712,7 +752,12 @@ impl AppController {
         match self.shared.backend.cloud_directory().await {
             Ok(hosts) => {
                 self.shared.update(|state| {
-                    if cloud_account_read_applies(&expected, state.shell.cloud_account_key()) {
+                    if cloud_account_read_applies(
+                        &expected,
+                        expected_generation,
+                        state.shell.cloud_account_key(),
+                        state.shell.cloud_account_generation(),
+                    ) {
                         state.shell.cloud_mutate(|cloud| cloud.directory(hosts));
                     }
                 });
@@ -722,6 +767,7 @@ impl AppController {
                 let error = AppError::from(error);
                 if !self.fail_cloud_account_read(
                     &expected,
+                    expected_generation,
                     crate::app_state::stores::cloud::SCOPE_DIRECTORY,
                     error.clone(),
                 ) {
@@ -736,7 +782,7 @@ impl AppController {
         if host_id.is_empty() || host_id.len() > 512 || host_id.chars().any(char::is_control) {
             return Err(AppError::new(ErrorCode::InvalidInput));
         }
-        let expected = self.cloud_account_key();
+        let (expected, expected_generation) = self.cloud_account_fence();
         self.shared.update(|state| {
             state
                 .shell
@@ -748,7 +794,12 @@ impl AppController {
                 let error = AppError::from(error);
                 let mut applied = false;
                 self.shared.update(|state| {
-                    if cloud_account_result_applies(&expected, state.shell.cloud_account_key()) {
+                    if cloud_account_result_applies(
+                        &expected,
+                        expected_generation,
+                        state.shell.cloud_account_key(),
+                        state.shell.cloud_account_generation(),
+                    ) {
                         state
                             .shell
                             .cloud_mutate(|cloud| cloud.connect_failed(error.clone()));
@@ -763,7 +814,12 @@ impl AppController {
         };
         let mut applied = false;
         self.shared.update(|state| {
-            if cloud_account_result_applies(&expected, state.shell.cloud_account_key()) {
+            if cloud_account_result_applies(
+                &expected,
+                expected_generation,
+                state.shell.cloud_account_key(),
+                state.shell.cloud_account_generation(),
+            ) {
                 state
                     .shell
                     .cloud_mutate(|cloud| cloud.connect_finished(outcome));
@@ -777,7 +833,12 @@ impl AppController {
         // the confirmed enrollment without a second user action.
         if let Ok(hosts) = self.shared.backend.cloud_directory().await {
             self.shared.update(|state| {
-                if cloud_account_result_applies(&expected, state.shell.cloud_account_key()) {
+                if cloud_account_result_applies(
+                    &expected,
+                    expected_generation,
+                    state.shell.cloud_account_key(),
+                    state.shell.cloud_account_generation(),
+                ) {
                     state.shell.cloud_mutate(|cloud| cloud.directory(hosts));
                 }
             });
@@ -796,10 +857,14 @@ impl AppController {
 /// state, but it must never cross into a different signed-in account.
 fn cloud_account_read_applies(
     expected: &Option<(String, String)>,
+    expected_generation: u64,
     current: Option<(String, String)>,
+    current_generation: u64,
 ) -> bool {
     match (expected, current) {
-        (Some(expected), Some(current)) => *expected == current,
+        (Some(expected), Some(current)) => {
+            *expected == current && expected_generation == current_generation
+        }
         (_, None) => true,
         (None, Some(_)) => false,
     }
@@ -809,7 +874,13 @@ fn cloud_account_read_applies(
 /// issued the refresh. A signed-out state or a different account ignores it.
 fn cloud_account_result_applies(
     expected: &Option<(String, String)>,
+    expected_generation: u64,
     current: Option<(String, String)>,
+    current_generation: u64,
 ) -> bool {
-    matches!((expected, current), (Some(expected), Some(current)) if *expected == current)
+    matches!(
+        (expected, current),
+        (Some(expected), Some(current))
+            if *expected == current && expected_generation == current_generation
+    )
 }

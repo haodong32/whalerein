@@ -84,6 +84,7 @@ pub(crate) struct CloudStore {
     error: Option<AppError>,
     error_scope: String,
     auth_generation: u64,
+    account_generation: u64,
 }
 
 impl CloudStore {
@@ -132,6 +133,7 @@ impl CloudStore {
 
     /// Replace the whole projection, used only by deterministic seeding.
     pub(crate) fn replace(&mut self, snapshot: CloudSnapshot) {
+        self.account_generation = self.account_generation.wrapping_add(1);
         self.platform = snapshot.platform;
         self.environment = snapshot.environment;
         self.auth_attempt = snapshot.auth_attempt;
@@ -233,6 +235,16 @@ impl CloudStore {
         self.auth_generation = previous.wrapping_add(1);
     }
 
+    /// Preserve the account-generation fence across an identity reset so
+    /// reads started before the reset can never apply afterward.
+    pub(crate) fn advance_account_generation_from(&mut self, previous: u64) {
+        self.account_generation = previous.wrapping_add(1);
+    }
+
+    pub(crate) fn account_generation(&self) -> u64 {
+        self.account_generation
+    }
+
     pub(crate) fn fail(&mut self, scope: &str, error: AppError) {
         self.loading = false;
         self.error = Some(error);
@@ -260,6 +272,13 @@ impl CloudStore {
     }
 
     pub(crate) fn account(&mut self, account: CloudAccountProfile) {
+        let changes_account = !matches!(
+            &self.identity,
+            CloudIdentity::SignedIn(active) if active.same_identity(&account)
+        );
+        if changes_account {
+            self.account_generation = self.account_generation.wrapping_add(1);
+        }
         self.auth_generation = self.auth_generation.wrapping_add(1);
         self.loading = false;
         self.error = None;
@@ -285,6 +304,7 @@ impl CloudStore {
     }
 
     pub(crate) fn signed_out(&mut self, pending: bool) {
+        self.account_generation = self.account_generation.wrapping_add(1);
         self.auth_generation = self.auth_generation.wrapping_add(1);
         self.loading = false;
         self.error = None;
@@ -350,6 +370,7 @@ impl CloudStore {
             CloudIdentity::SignedOut => false,
         };
         if end_current {
+            self.account_generation = self.account_generation.wrapping_add(1);
             if let CloudIdentity::SignedIn(active) = std::mem::take(&mut self.identity) {
                 // Keep the session listing visible so a settings screen can
                 // render the revocation that just happened.

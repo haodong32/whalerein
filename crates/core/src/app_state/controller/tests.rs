@@ -1527,6 +1527,134 @@ async fn a_shell_refresh_does_not_apply_a_superseded_account_after_an_aba_switch
 }
 
 #[tokio::test]
+async fn a_shell_refresh_does_not_apply_a_stale_same_account_status_after_an_aba_switch() {
+    let entered = Arc::new(tokio::sync::Notify::new());
+    let release = Arc::new(tokio::sync::Notify::new());
+    let account_a = crate::app_state::scenario::scenario_cloud_account();
+    let mut account_b = crate::app_state::scenario::scenario_cloud_account();
+    account_b.account_id = "account-b".into();
+    account_b.workspace_id = "workspace-b".into();
+    let shell_status = |host_id: &str| crate::app_state::backend::ShellStatus {
+        signed_in: true,
+        service: "whalerein_cloud".into(),
+        cloud: crate::app_state::snapshot::CloudSnapshot {
+            account: Some(account_a.clone()),
+            ..Default::default()
+        },
+        hosts: vec![crate::api::HostInfo {
+            host_id: host_id.into(),
+            display_name: host_id.into(),
+            online: true,
+            ..Default::default()
+        }],
+        ..Default::default()
+    };
+    let mut backend = BarrierBackend::new();
+    backend.shell_entered = Some(Arc::clone(&entered));
+    backend.shell_release = Some(Arc::clone(&release));
+    backend.shell_first = Some(shell_status("host-old"));
+    backend.shell_after = Some(shell_status("host-new"));
+    *backend.cloud_account.lock().expect("cloud account") = Some(account_a.clone());
+    let backend = Arc::new(backend);
+    let controller = AppController::new(backend.clone());
+    controller
+        .dispatch(AppAction::CloudAuthComplete {
+            callback_url: "whalerein://auth/callback?code=a&state=b".into(),
+        })
+        .await
+        .expect("sign in account a");
+    let refresh = {
+        let controller = controller.clone();
+        tokio::spawn(async move { controller.dispatch(AppAction::RefreshShell).await })
+    };
+    entered.notified().await;
+
+    *backend.cloud_account.lock().expect("cloud account") = Some(account_b);
+    controller
+        .dispatch(AppAction::CloudAuthComplete {
+            callback_url: "whalerein://auth/callback?code=b&state=c".into(),
+        })
+        .await
+        .expect("sign in account b");
+    *backend.cloud_account.lock().expect("cloud account") = Some(account_a.clone());
+    controller
+        .dispatch(AppAction::CloudAuthComplete {
+            callback_url: "whalerein://auth/callback?code=a2&state=d".into(),
+        })
+        .await
+        .expect("sign in account a again");
+    release.notify_one();
+    refresh
+        .await
+        .expect("refresh task")
+        .expect("refresh result");
+
+    let hosts = shell(&controller).hosts;
+    assert!(
+        hosts.iter().any(|host| host.host_id == "host-new"),
+        "the refreshed shell must show the status loaded after the ABA switch"
+    );
+    assert!(
+        !hosts.iter().any(|host| host.host_id == "host-old"),
+        "a shell status captured before the ABA switch must not overwrite current hosts"
+    );
+}
+
+#[tokio::test]
+async fn a_late_cloud_account_refresh_cannot_apply_an_intermediate_account_after_an_aba_switch() {
+    let entered = Arc::new(tokio::sync::Notify::new());
+    let release = Arc::new(tokio::sync::Notify::new());
+    let account_a = crate::app_state::scenario::scenario_cloud_account();
+    let mut account_b = crate::app_state::scenario::scenario_cloud_account();
+    account_b.account_id = "account-b".into();
+    account_b.workspace_id = "workspace-b".into();
+    let mut backend = BarrierBackend::new();
+    backend.cloud_refresh_entered = Some(Arc::clone(&entered));
+    backend.cloud_refresh_release = Some(Arc::clone(&release));
+    *backend.cloud_account.lock().expect("cloud account") = Some(account_a.clone());
+    let backend = Arc::new(backend);
+    let controller = AppController::new(backend.clone());
+    controller
+        .dispatch(AppAction::CloudAuthComplete {
+            callback_url: "whalerein://auth/callback?code=a&state=b".into(),
+        })
+        .await
+        .expect("sign in account a");
+    *backend.cloud_account.lock().expect("cloud account") = Some(account_b);
+    let refresh = {
+        let controller = controller.clone();
+        tokio::spawn(async move { controller.dispatch(AppAction::RefreshCloudAccount).await })
+    };
+    entered.notified().await;
+
+    controller
+        .dispatch(AppAction::CloudAuthComplete {
+            callback_url: "whalerein://auth/callback?code=b&state=c".into(),
+        })
+        .await
+        .expect("sign in account b");
+    *backend.cloud_account.lock().expect("cloud account") = Some(account_a.clone());
+    controller
+        .dispatch(AppAction::CloudAuthComplete {
+            callback_url: "whalerein://auth/callback?code=a2&state=d".into(),
+        })
+        .await
+        .expect("sign in account a again");
+    release.notify_one();
+    refresh
+        .await
+        .expect("refresh task")
+        .expect("refresh result");
+
+    let cloud = shell(&controller).cloud;
+    assert_eq!(
+        cloud.account.expect("account a").account_id,
+        account_a.account_id,
+        "a late account refresh must not install the intermediate account"
+    );
+}
+
+#[tokio::test]
 async fn a_late_session_load_cannot_resurrect_a_forgotten_identity() {
     let entered = Arc::new(tokio::sync::Notify::new());
     let release = Arc::new(tokio::sync::Notify::new());
@@ -1749,6 +1877,78 @@ async fn a_late_cloud_directory_does_not_cross_into_a_new_account() {
     assert!(
         cloud.directory.is_empty(),
         "a late directory read from account A must not populate account B"
+    );
+}
+
+#[tokio::test]
+async fn a_late_cloud_directory_cannot_apply_an_intermediate_account_after_an_aba_switch() {
+    let entered = Arc::new(tokio::sync::Notify::new());
+    let release = Arc::new(tokio::sync::Notify::new());
+    let account_a = crate::app_state::scenario::scenario_cloud_account();
+    let mut account_b = crate::app_state::scenario::scenario_cloud_account();
+    account_b.account_id = "account-b".into();
+    account_b.workspace_id = "workspace-b".into();
+    let mut backend = BarrierBackend::new();
+    backend.cloud_dir_entered = Some(Arc::clone(&entered));
+    backend.cloud_dir_release = Some(Arc::clone(&release));
+    backend.cloud_directory = Some(vec![crate::app_state::snapshot::CloudDirectoryHostEntry {
+        host_id: "host-b".into(),
+        display_name: "Host B".into(),
+        agent_count: 1,
+        connected_clients: 0,
+        summary_observed_at_unix_ms: 0,
+        summary_stale: false,
+        enrolled: true,
+        online: true,
+        presence: "online".into(),
+        observation: "observed".into(),
+        enrollment_state: "enrolled".into(),
+        pairing_eligible: false,
+        device_access: "granted".into(),
+    }]);
+    *backend.cloud_account.lock().expect("cloud account") = Some(account_a.clone());
+    let backend = Arc::new(backend);
+    let controller = AppController::new(backend.clone());
+    controller
+        .dispatch(AppAction::CloudAuthComplete {
+            callback_url: "whalerein://auth/callback?code=a&state=b".into(),
+        })
+        .await
+        .expect("sign in account a");
+    let directory = {
+        let controller = controller.clone();
+        tokio::spawn(async move { controller.dispatch(AppAction::CloudDirectory).await })
+    };
+    entered.notified().await;
+
+    *backend.cloud_account.lock().expect("cloud account") = Some(account_b);
+    controller
+        .dispatch(AppAction::CloudAuthComplete {
+            callback_url: "whalerein://auth/callback?code=b&state=c".into(),
+        })
+        .await
+        .expect("sign in account b");
+    *backend.cloud_account.lock().expect("cloud account") = Some(account_a.clone());
+    controller
+        .dispatch(AppAction::CloudAuthComplete {
+            callback_url: "whalerein://auth/callback?code=a2&state=d".into(),
+        })
+        .await
+        .expect("sign in account a again");
+    release.notify_one();
+    directory
+        .await
+        .expect("directory task")
+        .expect("directory result");
+
+    let cloud = shell(&controller).cloud;
+    assert_eq!(
+        cloud.account.expect("account a").account_id,
+        account_a.account_id
+    );
+    assert!(
+        cloud.directory.is_empty(),
+        "a directory read captured for the intermediate account must not populate A"
     );
 }
 

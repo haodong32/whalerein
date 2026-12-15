@@ -67,6 +67,10 @@ impl ShellStore {
         self.identity.cloud.account_key()
     }
 
+    pub(crate) fn cloud_account_generation(&self) -> u64 {
+        self.identity.cloud.account_generation()
+    }
+
     fn bump(&mut self) {
         self.revision += 1;
     }
@@ -382,11 +386,15 @@ impl ShellStore {
     pub(crate) fn reset_identity(&mut self) {
         self.load.invalidate();
         let auth_generation = self.identity.cloud.auth_generation();
+        let account_generation = self.identity.cloud.account_generation();
         let mut identity = ShellIdentity {
             auth: AuthState::SignedOut,
             ..ShellIdentity::default()
         };
         identity.cloud.advance_auth_generation_from(auth_generation);
+        identity
+            .cloud
+            .advance_account_generation_from(account_generation);
         self.identity = identity;
         self.bump();
     }
