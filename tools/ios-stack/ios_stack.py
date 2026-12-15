@@ -375,7 +375,6 @@ class Supervisor:
         path = self.directory / "access.yaml"
         text = f"""mode: standalone
 listen: "127.0.0.1:{self.ports['access']}"
-internal_listen: "127.0.0.1:{self.ports['internal']}"
 public_url: "http://127.0.0.1:{self.ports['access']}"
 database_path: "{self.directory}/access.db"
 admin_token: "${{WHALEREIN_ADMIN_TOKEN}}"
@@ -391,8 +390,6 @@ admission:
   ttl: 5m
   load_timeout: 250ms
   max_background_loads: 64
-internal:
-  callback_token: "${{WHALEREIN_INTERNAL_TOKEN}}"
 storage:
   backend: access-http
   enabled: false
@@ -412,7 +409,6 @@ log:
             **os.environ,
             "WHALEREIN_ADMIN_TOKEN": self.secrets["admin-token"],
             "WHALEREIN_HOST_PROVISIONING_TOKEN": self.secrets["host-token"],
-            "WHALEREIN_INTERNAL_TOKEN": self.secrets["internal-token"],
         }
 
     def start_access(self) -> None:

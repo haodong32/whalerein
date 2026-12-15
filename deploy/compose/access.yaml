@@ -2,7 +2,6 @@ mode: standalone
 # Compose-local Access configuration. Secrets come from the compose
 # environment, never from this file.
 listen: "0.0.0.0:8080"
-internal_listen: "0.0.0.0:8081"
 public_url: "http://127.0.0.1:8080"
 database_path: "${WHALEREIN_DATABASE_PATH:-/var/lib/whalerein/data/access.db}"
 admin_token: "${WHALEREIN_ADMIN_TOKEN}"
@@ -22,9 +21,6 @@ admission:
   ttl: 5m
   load_timeout: 250ms
   max_background_loads: 64
-
-internal:
-  callback_token: "${WHALEREIN_INTERNAL_TOKEN}"
 
 pairing:
   invitation_ttl: 10m
@@ -66,9 +62,6 @@ requests:
 
 revocation:
   ack_timeout: 5s
-
-presence:
-  cache_ttl: 60s
 
 cleanup:
   interval: 1m

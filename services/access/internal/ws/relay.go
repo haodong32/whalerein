@@ -4,7 +4,6 @@ import (
 	"context"
 	"crypto/rand"
 	"encoding/hex"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"log/slog"
@@ -61,7 +60,6 @@ type Handlers struct {
 type RelayConfig struct {
 	Transport      config.TransportEffective
 	PublishTimeout time.Duration
-	DeviceHosts    func(ctx context.Context, deviceID string) ([]string, error)
 	Metrics        *diagnostics.Metrics
 	Masker         *diagnostics.Masker
 	Observation    *observation.Sink
@@ -70,7 +68,6 @@ type RelayConfig struct {
 type relayState struct {
 	transport      config.TransportEffective
 	publishTimeout time.Duration
-	deviceHosts    func(ctx context.Context, deviceID string) ([]string, error)
 	metrics        *diagnostics.Metrics
 	masker         *diagnostics.Masker
 	observation    *observation.Sink
@@ -107,8 +104,7 @@ func newRelayState(logger *slog.Logger) *relayState {
 	}
 }
 
-// ConfigureRelay sets the transport budget, observability sinks, and offline
-// host resolver on the Server.
+// ConfigureRelay sets the transport budget and observability sinks on the Server.
 func (s *Server) ConfigureRelay(cfg RelayConfig) {
 	if s == nil {
 		return
@@ -118,9 +114,6 @@ func (s *Server) ConfigureRelay(cfg RelayConfig) {
 	}
 	if cfg.PublishTimeout > 0 {
 		s.relay.publishTimeout = cfg.PublishTimeout
-	}
-	if cfg.DeviceHosts != nil {
-		s.relay.deviceHosts = cfg.DeviceHosts
 	}
 	if cfg.Metrics != nil {
 		s.relay.metrics = cfg.Metrics
@@ -166,10 +159,12 @@ func (s *Server) BindHandlers(ctx context.Context, handlers Handlers) error {
 			return
 		}
 		if principal.Kind == KindDevice && principal.DeviceID != "" {
-			s.handleDeviceOffline(principal.DeviceID, "disconnect", s.nowTime(), store.ConnectionRef{
-				Epoch: ref.Epoch,
-				ID:    ref.ID,
-			})
+			if query := s.inbound().Query; query != nil {
+				connRef := store.ConnectionRef{Epoch: ref.Epoch, ID: ref.ID}
+				if connRef.Valid() {
+					query.CancelConnection(connRef)
+				}
+			}
 		}
 	})
 	return nil
@@ -519,66 +514,6 @@ func (s *Server) deliverTransient(result *whalereinv1.HostResult) bool {
 	default:
 	}
 	return true
-}
-
-type deviceOfflineEvent struct {
-	Event         string `json:"event"`
-	DeviceID      string `json:"device_id"`
-	Reason        string `json:"reason"`
-	ObservedAt    string `json:"observed_at"`
-	ConnectionRef string `json:"connection_ref,omitempty"`
-	RelayEpoch    string `json:"relay_epoch,omitempty"`
-}
-
-func (s *Server) handleDeviceOffline(deviceID, reason string, observedAt time.Time, ref store.ConnectionRef) {
-	if !ValidID(deviceID) {
-		s.relay.metrics.PresenceInvalid()
-		return
-	}
-	if query := s.inbound().Query; query != nil && ref.Valid() {
-		query.CancelConnection(ref)
-	}
-	if s.relay.deviceHosts == nil {
-		return
-	}
-	if observedAt.IsZero() {
-		observedAt = s.nowTime()
-	}
-	ctx, cancel := context.WithTimeout(s.baseContext(), 10*time.Second)
-	defer cancel()
-	hostIDs, err := s.relay.deviceHosts(ctx, deviceID)
-	if err != nil {
-		s.relay.metrics.DeviceOfflinePublishFailed()
-		s.logger.Warn("device offline host lookup failed", "device", s.relay.masker.Device(deviceID), "error", err.Error())
-		return
-	}
-	if len(hostIDs) == 0 {
-		return
-	}
-	payload, err := json.Marshal(deviceOfflineEvent{
-		Event:         "connection_closed",
-		DeviceID:      deviceID,
-		Reason:        reason,
-		ObservedAt:    observedAt.UTC().Format(time.RFC3339Nano),
-		ConnectionRef: ref.String(),
-		RelayEpoch:    ref.Epoch,
-	})
-	if err != nil {
-		s.relay.metrics.DeviceOfflinePublishFailed()
-		return
-	}
-	for _, hostID := range hostIDs {
-		if !ValidID(hostID) {
-			s.relay.metrics.DeviceOfflinePublishFailed()
-			continue
-		}
-		if err := s.PublishPresence(ctx, hostID, payload); err != nil {
-			s.relay.metrics.DeviceOfflinePublishFailed()
-			s.logger.Warn("device offline publish failed", "host", s.relay.masker.Host(hostID), "device", s.relay.masker.Device(deviceID), "error", err.Error())
-			continue
-		}
-		s.logger.Info("device offline published", "host", s.relay.masker.Host(hostID), "device", s.relay.masker.Device(deviceID), "reason", reason)
-	}
 }
 
 func newControlID() string {

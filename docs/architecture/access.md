@@ -507,14 +507,13 @@ cannot affect a newer connection or grant under the same stable ID. Bytes
 already handed to transport may still arrive; no positive release decision is
 cached.
 
-Presence in the Host directory comes from the WebSocket registry. Access
-applies `connected`/`disconnected` transitions once per principal; a transition
-for a superseded connection instance is stale. Cached freshness never
-authorizes grants. A Host is online only after `HostReady` confirms its request
-subscription on the current connection; cached observations expire after
-`presence.cache_ttl` unless a registry transition refreshes them. A device-only
-network loss changes that Device's local connection state, not the Host
-directory status. There is no last-will presence fallback.
+Presence in the Host directory comes directly from the in-process WebSocket
+registry. Access applies `connected`/`disconnected` transitions once per
+principal; a transition for a superseded connection instance is stale. Presence
+never authorizes grants. A Host is online while connected and ready on the
+current WebSocket session. A device-only network loss changes that Device's
+local connection state, not the Host directory status. There is no last-will
+presence fallback.
 
 ## WebSocket listeners and flow control
 

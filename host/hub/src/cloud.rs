@@ -40,7 +40,7 @@ pub enum RouteCheckDecision {
     },
     Switch {
         reason: String,
-        credential: RelayCredential,
+        credential: Box<RelayCredential>,
         candidates: Vec<CandidateNode>,
     },
 }
@@ -336,8 +336,11 @@ impl CloudEnrollment {
         let mut set = tokio::task::JoinSet::new();
         for cand in candidates {
             let url = format!("{}/healthz", cand.https_url.trim_end_matches('/'));
-            if validate_origin(cand.https_url.trim_end_matches('/'), self.config.allow_loopback)
-                .is_err()
+            if validate_origin(
+                cand.https_url.trim_end_matches('/'),
+                self.config.allow_loopback,
+            )
+            .is_err()
             {
                 continue;
             }
@@ -415,10 +418,7 @@ impl CloudEnrollment {
             .cloned()
             .and_then(|v| serde_json::from_value(v).ok())
             .unwrap_or_default();
-        let reason = payload["reason"]
-            .as_str()
-            .unwrap_or_default()
-            .to_string();
+        let reason = payload["reason"].as_str().unwrap_or_default().to_string();
         match payload["action"].as_str() {
             Some("switch") => {
                 let enroll_payload = json!({
@@ -428,7 +428,7 @@ impl CloudEnrollment {
                 let credential = self.enroll(&enroll_payload, expected_workspace).await?;
                 Ok(RouteCheckDecision::Switch {
                     reason,
-                    credential,
+                    credential: Box::new(credential),
                     candidates,
                 })
             }

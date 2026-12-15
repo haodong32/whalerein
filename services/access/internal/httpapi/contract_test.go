@@ -299,9 +299,6 @@ func TestRouteTableSnapshot(t *testing.T) {
 	if strings.Join(gotPublic, "\n") != strings.Join(wantPublic, "\n") {
 		t.Fatalf("public routes changed:\ngot:\n%s\nwant:\n%s", strings.Join(gotPublic, "\n"), strings.Join(wantPublic, "\n"))
 	}
-	if gotInternal := routeTable(f.server.internalRoutes()); len(gotInternal) != 0 {
-		t.Fatalf("internal routes = %v", gotInternal)
-	}
 }
 
 // routeTable renders the registered route surface in a stable order so an

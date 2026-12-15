@@ -24,22 +24,17 @@ type serviceLifecycle struct {
 }
 
 // runServices owns server and worker shutdown after resources are initialized.
-func runServices(ctx context.Context, publicServer, internalServer *http.Server, publicListener, internalListener net.Listener,
+func runServices(ctx context.Context, publicServer *http.Server, publicListener net.Listener,
 	runRelay, runForwarder, runNotices, runTransport func(context.Context) error, cleanup func(context.Context), logger *slog.Logger, lifecycle serviceLifecycle) error {
 	runCtx, cancel := context.WithCancel(context.WithoutCancel(ctx))
 	defer cancel()
 
-	// Start the HTTP listeners before the transport session: callbacks and
-	// probes need the internal endpoint to be serving before traffic starts.
-	errCh := make(chan error, 3)
+	errCh := make(chan error, 2)
 	go serve(publicServer, publicListener, "public", errCh)
-	go serve(internalServer, internalListener, "internal", errCh)
 	if lifecycle.metrics != nil {
 		go serve(lifecycle.metrics, lifecycle.metricsListener, "metrics", errCh)
 	}
-	logger.Info("access listening",
-		"public", publicListener.Addr().String(),
-		"internal", internalListener.Addr().String())
+	logger.Info("access listening", "public", publicListener.Addr().String())
 
 	var workers sync.WaitGroup
 	workers.Add(4)
@@ -87,19 +82,13 @@ func runServices(ctx context.Context, publicServer, internalServer *http.Server,
 
 	shutdownCtx, shutdownCancel := context.WithTimeout(context.Background(), lifecycle.shutdownTimeout)
 	defer shutdownCancel()
-	// Keep broker callbacks and workers available to requests draining on
-	// the public listener. Close internal listeners after the drain.
 	shutdownErr := publicServer.Shutdown(shutdownCtx)
 	if shutdownErr != nil {
 		_ = publicServer.Close()
 	}
-	shutdownErr = errors.Join(shutdownErr, internalServer.Shutdown(shutdownCtx))
 	if lifecycle.metrics != nil {
 		shutdownErr = errors.Join(shutdownErr, lifecycle.metrics.Shutdown(shutdownCtx))
-	}
-	if shutdownErr != nil {
-		_ = internalServer.Close()
-		if lifecycle.metrics != nil {
+		if shutdownErr != nil {
 			_ = lifecycle.metrics.Close()
 		}
 	}

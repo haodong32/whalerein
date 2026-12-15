@@ -618,7 +618,7 @@ func TestReconcileDiscardsExpiredOrRefusedHostSummaries(t *testing.T) {
 	service := &Service{
 		Control: client, Now: func() time.Time { return now },
 		pendingAttaches: map[string]*whalereinv1.HostRouteAttach{
-			"expired": {HostId: "expired", Generation: 1, SummaryReceivedAtUnixMs: now.Add(-time.Minute).UnixMilli()},
+			"expired": {HostId: "expired", Generation: 1, SummaryReceivedAtUnixMs: now.Add(-time.Minute - time.Second).UnixMilli()},
 			"refused": {HostId: "refused", Generation: 1, SummaryReceivedAtUnixMs: now.UnixMilli()},
 		},
 	}

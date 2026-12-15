@@ -103,8 +103,8 @@ impl Core {
             return Ok(false);
         };
         let target_ws = (!route.ws_url.is_empty()).then(|| route.ws_url.clone());
-        let same_https = latest.access_url.trim_end_matches('/')
-            == route.https_url.trim_end_matches('/');
+        let same_https =
+            latest.access_url.trim_end_matches('/') == route.https_url.trim_end_matches('/');
         let same_ws = latest.ws_url == target_ws;
         if same_https && same_ws {
             return Ok(false);

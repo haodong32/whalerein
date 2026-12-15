@@ -679,10 +679,7 @@ jobs:
       - name: Prepare the acceptance data directory
         run: |
           mkdir -p "$WHALEREIN_ACCEPTANCE_DATA_DIR/payloads"
-          internal_token=$(openssl rand -hex 32)
-          echo "::add-mask::$internal_token"
           {
-            echo "WHALEREIN_INTERNAL_TOKEN=$internal_token"
             echo "WHALEREIN_ACCEPTANCE_UID=$(id -u)"
             echo "WHALEREIN_ACCEPTANCE_GID=$(id -g)"
           } >> "$GITHUB_ENV"

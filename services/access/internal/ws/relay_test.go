@@ -230,7 +230,6 @@ func TestRelayDispatchPublishAndEventRouter(t *testing.T) {
 	srv.ConfigureRelay(RelayConfig{
 		Transport:      config.DefaultTransportEffective(),
 		PublishTimeout: 200 * time.Millisecond,
-		DeviceHosts:    func(context.Context, string) ([]string, error) { return []string{"h1"}, nil },
 	})
 	srv.SetTransport(config.DefaultTransportEffective())
 
@@ -349,9 +348,6 @@ func TestRelayDispatchPublishAndEventRouter(t *testing.T) {
 	}
 	if err := srv.PublishHeartbeatAckStatus(ctx, "h1", "d1", "r1", 403); err != nil {
 		t.Fatalf("PublishHeartbeatAckStatus: %v", err)
-	}
-	if err := srv.PublishPresence(ctx, "h1", []byte(`{"event":"connection_closed"}`)); err != nil {
-		t.Fatalf("PublishPresence: %v", err)
 	}
 	if err := srv.PublishMessage(ctx, ServerMessage{Channel: DeviceReplyChannel("h1", "d1"), Body: []byte("ok")}); err != nil {
 		t.Fatalf("PublishMessage reply: %v", err)

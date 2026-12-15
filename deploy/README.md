@@ -105,7 +105,6 @@ The image is built from `deploy/docker/access.Dockerfile`. Its config is
 | `WHALEREIN_DATABASE_PATH` | absolute local SQLite path |
 | `WHALEREIN_ADMIN_TOKEN` | Administrator bearer token for invitations |
 | `WHALEREIN_HOST_PROVISIONING_TOKEN` | Pre-shared token a host uses for enrollment auth |
-| `WHALEREIN_INTERNAL_TOKEN` | Fixed header for internal callback authentication |
 | `WHALEREIN_TRANSPORT_PROFILE` | Packaged transport profile (`default`, `compact` or `roomy`); must match the Host and clients |
 | `WHALEREIN_STORAGE_BACKEND` | Required object transport for this deployment: `access-http` (default) or `s3`, fixed until drained |
 | `WHALEREIN_S3_BUCKET` / `WHALEREIN_S3_REGION` | S3 bucket and region; required only for `s3` |

@@ -1,13 +1,13 @@
 // Package query implements the transient WebSocket query and handshake lane.
 //
 // A Device publishes a deadline-bound HostRequest on
-// whalerein/v1/h/{host}/d/{device}/query. Access admits it only with the
-// Broker-stamped connection reference, the current grant and enrollment, the
-// exact correlation data and the fixed reply topic, then forwards the same
-// envelope on the existing Host request topic. No durable request row is
-// created. A matching HostResult resolves the transient waiter, issues any
-// ciphertext reference and publishes the reply on the Device reply topic with
-// the original connection target.
+// host/{host}/device/{device}/query. Access admits it only with the
+// transport-stamped connection reference, the current grant and enrollment, the
+// exact correlation data and the fixed reply channel, then forwards the same
+// envelope on the Host request channel. No durable request row is created. A
+// matching HostResult resolves the transient waiter, issues any ciphertext
+// reference and publishes the reply on the Device reply channel with the
+// original connection target.
 package query
 
 import (

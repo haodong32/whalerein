@@ -14,15 +14,12 @@ import (
 
 const minimalYAML = `
 listen: "127.0.0.1:18080"
-internal_listen: "127.0.0.1:18081"
 public_url: "https://access.example.com"
 database_path: "${DB_URL}"
 admin_token: "${ADMIN_TOKEN}"
 host_provisioning_token: "${HOST_TOKEN}"
 ws:
   public_url: "wss://ws.example.com/v1/ws"
-internal:
-  callback_token: "${INTERNAL_TOKEN}"
 storage:
   backend: access-http
 `
@@ -48,8 +45,8 @@ func TestParseMinimalConfigurationAppliesDefaults(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Parse: %v", err)
 	}
-	if cfg.Listen != "127.0.0.1:18080" || cfg.InternalListen != "127.0.0.1:18081" {
-		t.Fatalf("listeners = %s / %s", cfg.Listen, cfg.InternalListen)
+	if cfg.Listen != "127.0.0.1:18080" {
+		t.Fatalf("listen = %s", cfg.Listen)
 	}
 	if cfg.Pairing.InvitationTTL.D() != 10*time.Minute || cfg.Requests.Lease.D() != 30*time.Second {
 		t.Fatalf("defaults not applied: %+v", cfg)
@@ -159,11 +156,8 @@ func TestValidateRejectsInvalidConfigurationValues(t *testing.T) {
 		mutate func(*Config)
 		want   string
 	}{
-		{"rejects identical public and internal listeners", func(c *Config) { c.InternalListen = c.Listen }, "internal_listen must differ"},
 		{"rejects unsupported public URL scheme", func(c *Config) { c.PublicURL = "ftp://x" }, "public_url must be"},
 		{"rejects unsupported advertised ws URL scheme", func(c *Config) { c.WS.PublicURL = "http://x" }, "ws.public_url must use"},
-		{"rejects missing internal callback token", func(c *Config) { c.Internal.CallbackToken = "" }, "internal.callback_token is required"},
-		{"rejects callback token matching admin token", func(c *Config) { c.Internal.CallbackToken = c.AdminToken }, "must differ from admin_token"},
 		{"rejects negative HTTP body limit", func(c *Config) { c.HTTP.MaxBodyBytes = -1 }, "max_body_bytes"},
 		{"rejects nonpositive HTTP timeout", func(c *Config) { c.HTTP.ReadTimeout = 0 }, "http timeouts"},
 		{"rejects malformed trusted proxy", func(c *Config) { c.HTTP.ClientAddress.TrustedProxies = []string{"172.18.0.0"} }, "trusted_proxies"},
@@ -178,7 +172,6 @@ func TestValidateRejectsInvalidConfigurationValues(t *testing.T) {
 		{"rejects nonpositive request batch size", func(c *Config) { c.Requests.BatchSize = 0 }, "requests tunables"},
 		{"rejects negative retained result bound", func(c *Config) { c.Requests.MaxResultBytes = -1 }, "max_result_bytes"},
 		{"rejects nonpositive revocation acknowledgement timeout", func(c *Config) { c.Revocation.AckTimeout = 0 }, "ack_timeout"},
-		{"rejects nonpositive presence cache TTL", func(c *Config) { c.Presence.CacheTTL = 0 }, "presence.cache_ttl"},
 		{"rejects nonpositive cleanup interval", func(c *Config) { c.Cleanup.Interval = 0 }, "cleanup durations"},
 		{"rejects negative verify burst", func(c *Config) { c.Storage.Backend = StorageBackendAccessHTTP; c.Storage.VerifyBurst = -1 }, "verify_burst"},
 		{"rejects nonfinite verify rate", func(c *Config) {
@@ -212,7 +205,7 @@ func TestRedactedConfigurationOmitsCredentials(t *testing.T) {
 	cfg := validConfig(t)
 	summary := cfg.Redacted()
 	text := summaryString(summary)
-	for _, secret := range []string{cfg.AdminToken, cfg.HostProvisioningToken, cfg.Internal.CallbackToken, cfg.DatabasePath, "url-password"} {
+	for _, secret := range []string{cfg.AdminToken, cfg.HostProvisioningToken, cfg.DatabasePath, "url-password"} {
 		if secret != "" && strings.Contains(text, secret) {
 			t.Fatalf("redacted summary contains secret %q: %s", secret, text)
 		}

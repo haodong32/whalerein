@@ -1,4 +1,4 @@
-// Package httpapi is the public and internal HTTP surface for WhaleRein Access.
+// Package httpapi is the public HTTP surface for WhaleRein Access.
 //
 // It routes requests, checks bearer credentials and encodes protobuf JSON.
 // The Access services own durable state, authorization and WebSocket operations.
@@ -7,8 +7,6 @@ package httpapi
 import (
 	"context"
 	"crypto/rand"
-	"crypto/sha256"
-	"crypto/subtle"
 	"encoding/hex"
 	"errors"
 	"fmt"
@@ -25,10 +23,9 @@ import (
 	"github.com/whalerein/whalerein/services/access/internal/selfstatus"
 )
 
-// Header names fixed by the HTTP tracing and internal listener contracts.
+// Header names fixed by the HTTP tracing contract.
 const (
-	TraceHeader    = "X-Whalerein-Trace-Id"
-	InternalHeader = "X-Whalerein-Internal-Token"
+	TraceHeader = "X-Whalerein-Trace-Id"
 )
 
 // traceIDPattern is the accepted client-supplied correlation alphabet. It
@@ -79,7 +76,6 @@ type Dependencies struct {
 	Metrics         *diagnostics.Metrics
 	Masker          *diagnostics.Masker
 	Logger          *slog.Logger
-	InternalToken   string
 	MaxBodyBytes    int64
 	ClientAddress   *clientaddr.Resolver
 	ClientReference *clientaddr.Referencer
@@ -111,11 +107,10 @@ type ExternalService interface {
 	RecoverCredential(ctx context.Context, hostID string, authorization *whalereinv1.ExternalAuthorization, proof external.HostOwnershipProof) (*external.CredentialReplacement, error)
 }
 
-// Server owns the public and internal HTTP handlers.
+// Server owns the public HTTP handler.
 type Server struct {
 	deps            Dependencies
 	public          http.Handler
-	internal        http.Handler
 	controlRequests chan struct{}
 }
 
@@ -152,17 +147,12 @@ func New(deps Dependencies) (*Server, error) {
 	s := &Server{deps: deps, controlRequests: make(chan struct{}, 32)}
 	notFound := func(w http.ResponseWriter, r *http.Request) { s.writeError(w, r, errRouteNotFound) }
 	methodError := func(w http.ResponseWriter, r *http.Request) { s.writeError(w, r, errMethod) }
-	s.public = s.instrument(newRouterWithFallbacks(s.publicRoutes(), notFound, methodError), false)
-	s.internal = s.instrument(newRouterWithFallbacks(s.internalRoutes(), notFound, methodError), true)
+	s.public = s.instrument(newRouterWithFallbacks(s.publicRoutes(), notFound, methodError))
 	return s, nil
 }
 
 // PublicHandler returns the handler bound to the configured public listener.
 func (s *Server) PublicHandler() http.Handler { return s.public }
-
-// InternalHandler returns the handler bound to the internal listener. Every
-// route requires the fixed internal callback header.
-func (s *Server) InternalHandler() http.Handler { return s.internal }
 
 func (s *Server) publicRoutes() []routeSpec {
 	routes := []routeSpec{
@@ -216,10 +206,6 @@ func (s *Server) limitControl(handler func(http.ResponseWriter, *http.Request, m
 	}
 }
 
-func (s *Server) internalRoutes() []routeSpec {
-	return []routeSpec{}
-}
-
 func newRouterWithFallbacks(routes []routeSpec, notFound, methodError func(http.ResponseWriter, *http.Request)) *router {
 	r := newRouter(routes)
 	r.notFound = notFound
@@ -227,18 +213,7 @@ func newRouterWithFallbacks(routes []routeSpec, notFound, methodError func(http.
 	return r
 }
 
-func (s *Server) instrument(router *router, internal bool) http.Handler {
-	if internal {
-		base := router
-		guard := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			if !s.internalTokenOK(r.Header.Get(InternalHeader)) {
-				s.writeError(w, r, errInternalToken)
-				return
-			}
-			base.ServeHTTP(w, r)
-		})
-		return s.observe(s.recordRelayUsage(guard))
-	}
+func (s *Server) instrument(router *router) http.Handler {
 	return s.observe(s.recordRelayUsage(router))
 }
 
@@ -306,15 +281,6 @@ func traceID(r *http.Request) string {
 // inject log structure or make two operations share a trace.
 func validTraceID(value string) bool {
 	return traceIDPattern.MatchString(value)
-}
-
-func (s *Server) internalTokenOK(value string) bool {
-	if value == "" || s.deps.InternalToken == "" {
-		return false
-	}
-	left := sha256.Sum256([]byte(value))
-	right := sha256.Sum256([]byte(s.deps.InternalToken))
-	return subtle.ConstantTimeCompare(left[:], right[:]) == 1
 }
 
 type requestMeta struct {

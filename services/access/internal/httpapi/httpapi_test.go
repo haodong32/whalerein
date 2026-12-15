@@ -154,8 +154,8 @@ func newAPIFixture(t *testing.T) *apiFixture {
 	server, err := New(Dependencies{
 		Auth: fa, Pairing: fp, Directory: fd, Readiness: readiness,
 		Metrics: diagnostics.NewMetrics(), Masker: diagnostics.NewMaskerWithKey([]byte("http")),
-		Logger:        slog.New(slog.NewTextHandler(io.Discard, nil)),
-		InternalToken: "internal-token", MaxBodyBytes: 1 << 20,
+		Logger:       slog.New(slog.NewTextHandler(io.Discard, nil)),
+		MaxBodyBytes: 1 << 20,
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -381,12 +381,6 @@ func TestBodyLimitRejectsOversizedRequestsAndPreservesTraceID(t *testing.T) {
 	}
 }
 
-func TestInternalPresenceRouteWasRemoved(t *testing.T) {
-	f := newAPIFixture(t)
-	recorder := doRequest(t, f.server.InternalHandler(), http.MethodPost, "/internal/broker/presence", []byte(`{"event":"client.connected"}`), map[string]string{InternalHeader: "internal-token"})
-	assertError(t, recorder, http.StatusNotFound, whalereinv1.ErrorCode_not_found)
-}
-
 func TestClassifyErrorsMapsProtocolAndServiceFailures(t *testing.T) {
 	cases := []struct {
 		name   string
@@ -402,7 +396,6 @@ func TestClassifyErrorsMapsProtocolAndServiceFailures(t *testing.T) {
 		{"errMissingAuth_maps_Unauthorized", errMissingAuth, http.StatusUnauthorized, whalereinv1.ErrorCode_unauthorized},
 		{"auth_ErrUnauthorized_maps_Unauthorized", auth.ErrUnauthorized, http.StatusUnauthorized, whalereinv1.ErrorCode_unauthorized},
 		{"pairing_ErrUnauthorized_maps_Unauthorized", pairing.ErrUnauthorized, http.StatusUnauthorized, whalereinv1.ErrorCode_unauthorized},
-		{"errInternalToken_maps_Unauthorized", errInternalToken, http.StatusUnauthorized, whalereinv1.ErrorCode_unauthorized},
 		{"auth_ErrForbidden_maps_Forbidden", auth.ErrForbidden, http.StatusForbidden, whalereinv1.ErrorCode_forbidden},
 		{"pairing_ErrHostRejected_maps_Forbidden", pairing.ErrHostRejected, http.StatusForbidden, whalereinv1.ErrorCode_forbidden},
 		{"auth_ErrBadRequest_maps_BadRequest", auth.ErrBadRequest, http.StatusBadRequest, whalereinv1.ErrorCode_invalid_argument},
@@ -464,7 +457,7 @@ func TestBearerTokenParsesAndRejectsMalformedHeaders(t *testing.T) {
 	}
 }
 
-func TestStatusWriterAndInternalTokenEnforceCallbackContract(t *testing.T) {
+func TestStatusWriterRecordsStatusAndFlushes(t *testing.T) {
 	recorder := httptest.NewRecorder()
 	writer := &statusWriter{ResponseWriter: recorder}
 	if writer.Status() != http.StatusOK {
@@ -489,14 +482,6 @@ func TestStatusWriterAndInternalTokenEnforceCallbackContract(t *testing.T) {
 	writer.Flush()
 	if _, ok := writer.Unwrap().(*httptest.ResponseRecorder); !ok {
 		t.Fatal("unwrap")
-	}
-	f := newAPIFixture(t)
-	if f.server.internalTokenOK("") || f.server.internalTokenOK("wrong") || !f.server.internalTokenOK("internal-token") {
-		t.Fatal("internal token check")
-	}
-	empty := &Server{deps: Dependencies{InternalToken: ""}}
-	if empty.internalTokenOK("x") {
-		t.Fatal("empty configured token")
 	}
 }
 
@@ -541,7 +526,7 @@ func TestNewRejectsInvalidDependenciesAndAppliesDefaults(t *testing.T) {
 	}
 	server, err := New(Dependencies{
 		Auth: authFake, Pairing: &fakePairing{},
-		Readiness: readiness, InternalToken: "x",
+		Readiness: readiness,
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -678,11 +663,9 @@ func TestDedicatedMetricsRemovesTheLegacyApplicationRoute(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, handler := range []http.Handler{server.PublicHandler(), server.InternalHandler()} {
-		recorder := doRequest(t, handler, http.MethodGet, "/metrics", nil,
-			map[string]string{"Authorization": "Bearer " + fixture.auth.adminToken, InternalHeader: deps.InternalToken})
-		if recorder.Code != http.StatusNotFound {
-			t.Fatalf("metrics exposed on the application or callback listener: %d", recorder.Code)
-		}
+	recorder := doRequest(t, server.PublicHandler(), http.MethodGet, "/metrics", nil,
+		map[string]string{"Authorization": "Bearer " + fixture.auth.adminToken})
+	if recorder.Code != http.StatusNotFound {
+		t.Fatalf("metrics exposed on the public listener: %d", recorder.Code)
 	}
 }

@@ -116,15 +116,6 @@ func TestRunHealthyServerAgainstDatabase(t *testing.T) {
 		t.Fatalf("metrics = %d %s", response.StatusCode, metrics)
 	}
 
-	internalBase := fmt.Sprintf("http://127.0.0.1:%d", internalPort)
-	// The broker plugin callback is gone: the internal listener exposes no
-	// routes, and an unauthenticated request cannot reach a handler either way.
-	response = postInternal(t, internalBase+"/internal/broker/connect", "clientid=whalerein-host-h1", "internal-token-value")
-	_ = response.Body.Close()
-	if response.StatusCode != http.StatusNotFound {
-		t.Fatalf("retired broker callback = %d", response.StatusCode)
-	}
-
 	cancel()
 	select {
 	case code := <-done:
@@ -135,7 +126,7 @@ func TestRunHealthyServerAgainstDatabase(t *testing.T) {
 		t.Fatal("run did not stop")
 	}
 	logs := stderr.String()
-	for _, secret := range []string{"admin-token-value", "host-token-value", "broker-password-value", "internal-token-value"} {
+	for _, secret := range []string{"admin-token-value", "host-token-value", "broker-password-value"} {
 		if strings.Contains(logs, secret) {
 			t.Fatalf("logs contain secret %q: %s", secret, logs)
 		}
@@ -289,7 +280,7 @@ func TestRunServerRejectsInvalidStartupConfiguration(t *testing.T) {
 	}
 	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
 
-	t.Run("rejects server startup when internal listener cannot bind", func(t *testing.T) {
+	t.Run("rejects server startup when public listener cannot bind", func(t *testing.T) {
 		_, db := storetest.NewSQLite(t)
 		occupied, err := net.Listen("tcp", "127.0.0.1:0")
 		if err != nil {
@@ -297,10 +288,10 @@ func TestRunServerRejectsInvalidStartupConfiguration(t *testing.T) {
 		}
 		defer occupied.Close()
 		cfg := newConfig(t, db)
-		cfg.InternalListen = occupied.Addr().String()
+		cfg.Listen = occupied.Addr().String()
 		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer cancel()
-		if err := runServer(ctx, cfg, logger); err == nil || !strings.Contains(err.Error(), "internal") {
+		if err := runServer(ctx, cfg, logger); err == nil || !strings.Contains(err.Error(), "public") {
 			t.Fatalf("err = %v", err)
 		}
 	})

@@ -145,7 +145,6 @@ func TestRunServicesCancelsWorkersWhenContextStopsOrListenerFails(t *testing.T) 
 			if failure {
 				public = failedListener{}
 			}
-			internal := &blockingListener{closed: make(chan struct{})}
 			started := make(chan struct{}, 4)
 			stopped := make(chan struct{}, 4)
 			cleanupStopped := make(chan struct{})
@@ -158,7 +157,7 @@ func TestRunServicesCancelsWorkersWhenContextStopsOrListenerFails(t *testing.T) 
 			cleanup := func(ctx context.Context) { <-ctx.Done(); close(cleanupStopped) }
 			result := make(chan error, 1)
 			go func() {
-				result <- runServices(ctx, &http.Server{}, &http.Server{}, public, internal, worker, worker, worker, worker, cleanup, slog.New(slog.NewTextHandler(&bytes.Buffer{}, nil)), serviceLifecycle{shutdownTimeout: time.Second})
+				result <- runServices(ctx, &http.Server{}, public, worker, worker, worker, worker, cleanup, slog.New(slog.NewTextHandler(&bytes.Buffer{}, nil)), serviceLifecycle{shutdownTimeout: time.Second})
 			}()
 			for i := 0; i < 4; i++ {
 				select {
@@ -228,7 +227,6 @@ func TestServerStartupFailsClosedAndReleasesOpenedStore(t *testing.T) {
 		{"open failure", "open", "open store", 0, 0},
 		{"migration failure", "migration", "migrate store", 1, 1},
 		{"invalid public listener", "public-listen", "listen public", 1, 1},
-		{"invalid internal listener", "internal-listen", "listen internal", 1, 1},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			closed, migrated := 0, 0
@@ -236,12 +234,8 @@ func TestServerStartupFailsClosedAndReleasesOpenedStore(t *testing.T) {
 			cfg.Storage.Backend = config.StorageBackendAccessHTTP
 			cfg.DatabasePath = "fixture"
 			cfg.Listen = "127.0.0.1:0"
-			cfg.InternalListen = "127.0.0.1:0"
 			if tc.fail == "public-listen" {
 				cfg.Listen = "not-an-address"
-			}
-			if tc.fail == "internal-listen" {
-				cfg.InternalListen = "not-an-address"
 			}
 			ops := startupStoreOps{
 				open: func(context.Context, string) (*store.Store, error) {
@@ -354,13 +348,12 @@ func TestRunServicesRecordsWorkerFailureAndContinuesUntilCancelled(t *testing.T)
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	public := &blockingListener{closed: make(chan struct{})}
-	internal := &blockingListener{closed: make(chan struct{})}
 	finished := make(chan struct{}, 3)
 	worker := func(context.Context) error { finished <- struct{}{}; return errors.New("synthetic worker failure") }
 	var logs safeBuffer
 	result := make(chan error, 1)
 	go func() {
-		result <- runServices(ctx, &http.Server{}, &http.Server{}, public, internal, worker, worker, worker, worker, func(ctx context.Context) { <-ctx.Done() }, slog.New(slog.NewTextHandler(&logs, nil)), serviceLifecycle{shutdownTimeout: time.Second})
+		result <- runServices(ctx, &http.Server{}, public, worker, worker, worker, worker, func(ctx context.Context) { <-ctx.Done() }, slog.New(slog.NewTextHandler(&logs, nil)), serviceLifecycle{shutdownTimeout: time.Second})
 	}()
 	for i := 0; i < 3; i++ {
 		select {
@@ -391,14 +384,12 @@ func TestRunServicesReportsShutdownDeadlineWhenARequestStaysActive(t *testing.T)
 	entered, release := make(chan struct{}), make(chan struct{})
 	handler := http.HandlerFunc(func(http.ResponseWriter, *http.Request) { close(entered); <-release })
 	publicServer := &http.Server{Handler: handler}
-	internalServer := &http.Server{}
-	internal := &blockingListener{closed: make(chan struct{})}
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	worker := func(ctx context.Context) error { <-ctx.Done(); return nil }
 	result := make(chan error, 1)
 	go func() {
-		result <- runServices(ctx, publicServer, internalServer, listener, internal, worker, worker, worker, worker, func(ctx context.Context) { <-ctx.Done() }, slog.New(slog.NewTextHandler(&bytes.Buffer{}, nil)), serviceLifecycle{shutdownTimeout: 100 * time.Millisecond})
+		result <- runServices(ctx, publicServer, listener, worker, worker, worker, worker, func(ctx context.Context) { <-ctx.Done() }, slog.New(slog.NewTextHandler(&bytes.Buffer{}, nil)), serviceLifecycle{shutdownTimeout: 100 * time.Millisecond})
 	}()
 	clientDone := make(chan struct{})
 	go func() {
@@ -534,10 +525,8 @@ func TestRunServerWithStoreStartsServersAndStopsOnCancellation(t *testing.T) {
 	cfg.DatabasePath = "fixture"
 	cfg.PublicURL = "https://access.example.com"
 	cfg.Listen = "127.0.0.1:0"
-	cfg.InternalListen = "127.0.0.1:0"
 	cfg.Requests.ForwardInterval = config.Duration(time.Hour)
 	cfg.Cleanup.Interval = config.Duration(time.Hour)
-	cfg.Presence.CacheTTL = config.Duration(time.Second)
 
 	closed := 0
 	ops := startupStoreOps{

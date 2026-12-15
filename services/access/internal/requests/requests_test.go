@@ -255,11 +255,6 @@ func (f *fakeBroker) PublishRequest(_ context.Context, hostID string, request *w
 	return f.err
 }
 
-func (f *fakeBroker) PublishPresence(_ context.Context, hostID string, payload []byte) error {
-	f.presence = append(f.presence, hostID+"|"+string(payload))
-	return f.err
-}
-
 func (f *fakeBroker) PublishDeviceNotice(_ context.Context, _, _ string, notice *whalereinv1.RequestStateNotice) error {
 	f.notices = append(f.notices, notice)
 	return f.noticeErr

@@ -28,11 +28,9 @@ class AccessEnvironment:
             "WHALEREIN_DATABASE_PATH": str(Path(directory) / "access.db"),
             "WHALEREIN_ADMIN_TOKEN": self.admin,
             "WHALEREIN_HOST_PROVISIONING_TOKEN": uuid.uuid4().hex,
-            "WHALEREIN_INTERNAL_TOKEN": INTERNAL_TOKEN,
         }
         self.config = directory / "access.yaml"
         self.config.write_text("""listen: "127.0.0.1:18080"
-internal_listen: "127.0.0.1:18081"
 public_url: "http://127.0.0.1:18080"
 database_path: "${WHALEREIN_DATABASE_PATH}"
 admin_token: "${WHALEREIN_ADMIN_TOKEN}"
@@ -43,15 +41,11 @@ ws:
   max_frame: 1048576
   ping_interval: 20s
   idle_timeout: 60s
-presence:
-  cache_ttl: 60s
 admission:
   max_entries: 10000
   ttl: 5m
   load_timeout: 250ms
   max_background_loads: 64
-internal:
-  callback_token: "${WHALEREIN_INTERNAL_TOKEN}"
 storage:
   backend: "access-http"
   enabled: false

@@ -92,7 +92,6 @@ func TestExternalModeStartupFailsOnUnusableKeys(t *testing.T) {
 	cfg := externalConfig(broken)
 	cfg.DatabasePath = "fixture"
 	cfg.Listen = "127.0.0.1:0"
-	cfg.InternalListen = "127.0.0.1:0"
 
 	ops := startupStoreOps{
 		open: func(context.Context, string) (*store.Store, error) {

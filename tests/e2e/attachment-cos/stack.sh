@@ -180,7 +180,6 @@ def drop_section(text, name):
 text = drop_section(text, "broker")
 text = drop_section(text, "line")
 text = text.replace('listen: "127.0.0.1:8080"', f'listen: "127.0.0.1:{access_port}"', 1)
-text = text.replace('internal_listen: "127.0.0.1:8081"', f'internal_listen: "127.0.0.1:{internal_port}"', 1)
 text = text.replace('public_url: "https://access.example.com"', f'public_url: "http://127.0.0.1:{access_port}"', 1)
 text = text.replace(
     'database_path: "${WHALEREIN_DATABASE_PATH:-/var/lib/whalerein/data/access.db}"',

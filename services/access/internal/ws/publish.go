@@ -239,18 +239,6 @@ func (s *Server) publishDeviceReply(channel, requestID string, payload []byte, e
 	return nil
 }
 
-// PublishPresence publishes a bounded control event on one Host's presence channel.
-func (s *Server) PublishPresence(_ context.Context, hostID string, payload []byte) error {
-	if s == nil {
-		return ErrUnavailable
-	}
-	if !ValidID(hostID) || len(payload) == 0 {
-		return errors.New("ws: invalid presence publish")
-	}
-	s.Publish(HostPresenceChannel(hostID), payload, "", true, time.Time{})
-	return nil
-}
-
 func (s *Server) publishTimeout() time.Duration {
 	if s != nil && s.relay != nil && s.relay.publishTimeout > 0 {
 		return s.relay.publishTimeout

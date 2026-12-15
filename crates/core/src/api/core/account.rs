@@ -150,10 +150,9 @@ impl Core {
         )? {
             if let Some(region) = local.regional {
                 if region.id == local.id
-                    && region
-                        .permission
-                        .as_ref()
-                        .is_some_and(|permit| permit.is_fresh(now, local.expires) && origin_matches(permit))
+                    && region.permission.as_ref().is_some_and(|permit| {
+                        permit.is_fresh(now, local.expires) && origin_matches(permit)
+                    })
                 {
                     self.runtime.bind_cloud_session(&region.id);
                     return Ok(Some(region));

@@ -593,11 +593,9 @@ impl AccountClient {
                         == want.trim_end_matches('/')
                 })
             };
-            if regional
-                .permission
-                .as_ref()
-                .is_some_and(|permit| permit.is_fresh(now, active.expires) && origin_matches(permit))
-            {
+            if regional.permission.as_ref().is_some_and(|permit| {
+                permit.is_fresh(now, active.expires) && origin_matches(permit)
+            }) {
                 return Ok(regional.clone());
             }
             let regional = regional.clone();
@@ -610,7 +608,12 @@ impl AccountClient {
 
         self.retry_remote_signout().await?;
         let renewed = self
-            .renew_region(identity, &regional.token, &session.credential, target_origin)
+            .renew_region(
+                identity,
+                &regional.token,
+                &session.credential,
+                target_origin,
+            )
             .await;
         let _lock = self.lock("account.lock").await?;
         let mut state = load_state(&self.secrets)?;
@@ -804,7 +807,10 @@ impl AccountClient {
     /// Concurrently measure HTTP `/healthz` RTT (min of up to 2 probes, 1.5s
     /// per-probe timeout, 2s total budget) to each candidate Access node.
     /// Fast-fails a candidate on its first error so unreachable nodes never stall.
-    pub(crate) async fn probe_candidate_nodes(&self, candidates: &[CandidateNode]) -> Vec<NodeProbe> {
+    pub(crate) async fn probe_candidate_nodes(
+        &self,
+        candidates: &[CandidateNode],
+    ) -> Vec<NodeProbe> {
         const TOTAL_BUDGET: Duration = Duration::from_secs(2);
         let mut set = tokio::task::JoinSet::new();
         for cand in candidates {

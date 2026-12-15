@@ -59,9 +59,6 @@ const CLOSE_REAUTH_FAILED: u16 = 4402;
 const CLOSE_REVOKED: u16 = 4403;
 const CLOSE_SLOW_CONSUMER: u16 = 4408;
 
-/// Fixed header size: version, type, flags, message id, seq, deadline, error
-/// code and the three channel/correlation/body length prefixes.
-
 /// Hard bound on unacknowledged outbound payload bytes. Exceeding it resets
 /// the connection instead of growing memory without limit.
 const MAX_PENDING_BYTES: usize = 8 * 1024 * 1024;
@@ -226,10 +223,8 @@ impl Frame {
 }
 
 fn known_type(kind: u8) -> bool {
-    matches!(
-        kind,
-        1 | 2 | TYPE_PUBLISH | TYPE_DELIVER | TYPE_ACK | TYPE_REAUTH
-    )
+    whalerein_proto::WsFrameType::try_from(i32::from(kind))
+        .is_ok_and(|t| t != whalerein_proto::WsFrameType::Unspecified)
 }
 
 /// One WebSocket endpoint. Credentials stay in memory and never appear in
@@ -460,7 +455,6 @@ pub async fn run(
             writer_signal.notify_one();
         });
         let connection_generation = super::router::next_receive_generation();
-        let ready = true;
         let mut presence = tokio::time::interval(Duration::from_millis(1500));
         let mut graceful_shutdown = false;
         let mut next_message_id: u64 = 1;
@@ -469,10 +463,8 @@ pub async fn run(
         let mut ack_check = tokio::time::interval(publish_retry_interval());
         ack_check.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         presence.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-        let mut ping = tokio::time::interval_at(
-            tokio::time::Instant::now() + PING_INTERVAL,
-            PING_INTERVAL,
-        );
+        let mut ping =
+            tokio::time::interval_at(tokio::time::Instant::now() + PING_INTERVAL, PING_INTERVAL);
         ping.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         let mut last_activity = tokio::time::Instant::now();
         // Access auto-subscribes the Host's fixed channels (request, self-status,
@@ -490,6 +482,7 @@ pub async fn run(
             next_message_id = next_message_id.wrapping_add(1).max(1);
             if !remember_pending(&mut pending, &mut pending_bytes, message_id, body.len()) {
                 router.note_cloud_lost();
+                drop(writer_tx);
                 let _ = writer.await;
                 continue;
             }
@@ -515,7 +508,7 @@ pub async fn run(
                     router.note_cloud_lost();
                     break;
                 }
-                Some(outbound) = outbound_rx.recv(), if ready => {
+                Some(outbound) = outbound_rx.recv() => {
                     let Outbound { channel, body, reliable } = outbound_message(outbound, router.host_id());
                     let message_id = if reliable { next_message_id } else { 0 };
                     if reliable {
@@ -531,7 +524,7 @@ pub async fn run(
                         break;
                     }
                 }
-                Some((channel, body)) = result_rx.recv(), if ready => {
+                Some((channel, body)) = result_rx.recv() => {
                     let message_id = next_message_id;
                     next_message_id = next_message_id.wrapping_add(1).max(1);
                     if !remember_pending(&mut pending, &mut pending_bytes, message_id, body.len()) {
@@ -544,7 +537,7 @@ pub async fn run(
                         break;
                     }
                 }
-                _ = ack_check.tick(), if ready && !pending.is_empty() => {
+                _ = ack_check.tick(), if !pending.is_empty() => {
                     let mut timed_out = 0usize;
                     pending.retain(|_, entry| {
                         entry.checks += 1;
@@ -576,7 +569,7 @@ pub async fn run(
                         break;
                     }
                 }
-                _ = presence.tick(), if ready => {
+                _ = presence.tick() => {
                     router.prune_expired();
                     let now = tokio::time::Instant::now();
                     let counts = router.presence_counts();
@@ -747,7 +740,7 @@ pub async fn run(
                 }
             }
         }
-        if graceful_shutdown && ready {
+        if graceful_shutdown {
             let closing = host_ready(&router, true, connection_generation);
             let _ = send_frame(
                 &writer_tx,
@@ -980,7 +973,10 @@ mod tests {
     fn frame_rejects_reserved_bits() {
         // Protobuf wire: field 1 (type) = 3 (Publish), field 2 (flags) = 2.
         let bad_flags = [0x08u8, TYPE_PUBLISH, 0x10, 0x02];
-        assert!(matches!(Frame::decode(&bad_flags), Err(WsError::Protocol(_))));
+        assert!(matches!(
+            Frame::decode(&bad_flags),
+            Err(WsError::Protocol(_))
+        ));
         let ok = Frame {
             flags: FLAG_RELIABLE,
             ..Frame::new(TYPE_PUBLISH, "host/h/result")

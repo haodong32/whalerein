@@ -134,20 +134,12 @@ func TestMetricsExposeExpectedSeriesWithoutIdentityLabels(t *testing.T) {
 	metrics.RouteError()
 	metrics.EventDropped()
 	metrics.ObserveRevocation(100 * time.Millisecond)
-	metrics.PresenceInvalid()
-	metrics.DeviceOfflinePublishFailed()
 
 	if value := testutil.ToFloat64(metrics.HTTPRequestErrors.WithLabelValues("invalid_argument")); value != 1 {
 		t.Fatalf("http errors = %v", value)
 	}
 	if count := testutil.CollectAndCount(metrics.RevocationLatency); count != 1 {
 		t.Fatalf("revocation metric count = %d", count)
-	}
-	if value := testutil.ToFloat64(metrics.PresenceInvalidPayloads); value != 1 {
-		t.Fatalf("invalid payloads = %v", value)
-	}
-	if value := testutil.ToFloat64(metrics.DeviceOfflinePublishFail); value != 1 {
-		t.Fatalf("publish failures = %v", value)
 	}
 
 	families, err := metrics.Registry.Gather()
@@ -240,8 +232,6 @@ func TestTraceContextCorrelatesHostResultMetrics(t *testing.T) {
 	}
 	var absent *Metrics
 	absent.ObserveHostResult(0, 0)
-	absent.PresenceInvalid()
-	absent.DeviceOfflinePublishFailed()
 }
 
 func TestMaskerRedactMasksKnownIdentifiersAndSQLValues(t *testing.T) {

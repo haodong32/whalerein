@@ -62,7 +62,6 @@ func writeConfig(t *testing.T, values configValues) string {
 	}
 	body := fmt.Sprintf(`
 listen: "127.0.0.1:%d"
-internal_listen: "127.0.0.1:%d"
 public_url: "https://access.example.com"
 database_path: "%s"
 admin_token: "admin-token-value"
@@ -75,8 +74,6 @@ admission:
   ttl: 1m
   load_timeout: 100ms
   max_background_loads: 16
-internal:
-  callback_token: "internal-token-value"
 http:
   read_header_timeout: 1s
   read_timeout: 5s
@@ -96,8 +93,6 @@ requests:
   batch_size: 5
 revocation:
   ack_timeout: 100ms
-presence:
-  cache_ttl: 10s
 cleanup:
   interval: %s
   pairing_token_retention: 1h
@@ -108,7 +103,7 @@ protocol:
   version: 1
 log:
   level: "%s"
-`, values.publicPort, values.internalPort, values.databaseURL, values.brokerURL, values.cleanup, values.logLevel)
+`, values.publicPort, values.databaseURL, values.brokerURL, values.cleanup, values.logLevel)
 	path := filepath.Join(t.TempDir(), "config.yaml")
 	if err := os.WriteFile(path, []byte(body), 0o600); err != nil {
 		t.Fatal(err)
@@ -157,15 +152,12 @@ func TestCheckConfigReportsMissingEnvironmentVariable(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "config.yaml")
 	if err := os.WriteFile(path, []byte(`
 listen: "127.0.0.1:1"
-internal_listen: "127.0.0.1:2"
 public_url: "https://access.example.com"
 database_path: "${MISSING_DATABASE_URL}"
 admin_token: "a"
 host_provisioning_token: "b"
 ws:
-  url: "tcp://127.0.0.1:8443"
-internal:
-  callback_token: "d"
+  public_url: "ws://127.0.0.1:8443/v1/ws"
 `), 0o600); err != nil {
 		t.Fatal(err)
 	}

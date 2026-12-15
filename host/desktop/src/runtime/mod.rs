@@ -601,6 +601,7 @@ async fn run_idle_route_monitor(
     const CHECK_INTERVAL: std::time::Duration = std::time::Duration::from_secs(600);
 
     let mut cached_candidates: Vec<whalerein_hub::cloud::CandidateNode> = Vec::new();
+    let mut cached_client: Option<whalerein_hub::cloud::CloudEnrollment> = None;
     let disconnect_notify = router.disconnect_notifier();
     let mut first = true;
     loop {
@@ -631,25 +632,31 @@ async fn run_idle_route_monitor(
         if runtime.stopped.load(Ordering::Acquire) {
             return;
         }
-        let allow_loopback = credential.issuer.starts_with("http://");
-        let ca_pem = if allow_loopback {
-            std::env::var_os("WHALEREIN_HUB_WS_CA").and_then(|p| std::fs::read(p).ok())
-        } else {
-            None
-        };
-        let Ok(client) = whalerein_hub::cloud::CloudEnrollment::new(
-            whalerein_hub::cloud::CloudEnrollmentConfig {
-                api_origin: credential.issuer.clone(),
-                host_id: installation_id.clone(),
-                display_name: String::new(),
-                service: credential.service.clone(),
-                environment: credential.environment.clone(),
-                allow_loopback,
-                ca_pem,
-            },
-            (*runtime.identity()).clone(),
-        ) else {
-            return;
+        let client = match cached_client.as_ref() {
+            Some(existing) => existing,
+            None => {
+                let allow_loopback = credential.issuer.starts_with("http://");
+                let ca_pem = if allow_loopback {
+                    std::env::var_os("WHALEREIN_HUB_WS_CA").and_then(|p| std::fs::read(p).ok())
+                } else {
+                    None
+                };
+                let Ok(built) = whalerein_hub::cloud::CloudEnrollment::new(
+                    whalerein_hub::cloud::CloudEnrollmentConfig {
+                        api_origin: credential.issuer.clone(),
+                        host_id: installation_id.clone(),
+                        display_name: String::new(),
+                        service: credential.service.clone(),
+                        environment: credential.environment.clone(),
+                        allow_loopback,
+                        ca_pem,
+                    },
+                    (*runtime.identity()).clone(),
+                ) else {
+                    return;
+                };
+                cached_client.insert(built)
+            }
         };
         let candidates = if cached_candidates.is_empty() {
             match client.fetch_candidates_with_proof().await {
@@ -663,7 +670,13 @@ async fn run_idle_route_monitor(
             continue;
         }
         let probes = client.probe_candidates(&candidates).await;
-        if probes.is_empty() || *shutdown.borrow() || router.connected_client_count() > 0 {
+        if probes.is_empty() {
+            // Clear stale cached candidates so the next check fetches a fresh
+            // list from Central instead of re-probing retired nodes forever.
+            cached_candidates.clear();
+            continue;
+        }
+        if *shutdown.borrow() || router.connected_client_count() > 0 {
             continue;
         }
         let recent_disconnects = router.recent_disconnect_count();

@@ -129,7 +129,7 @@ func TestResolveTransportOverflowAndRepresentability(t *testing.T) {
 }
 
 func TestParseTransportRejectsGarbageAndDerivesBounds(t *testing.T) {
-	raw := strings.Replace(minimalYAML, "internal:", "transport:\n  profile: roomy\ninternal:", 1)
+	raw := strings.Replace(minimalYAML, "storage:", "transport:\n  profile: roomy\nstorage:", 1)
 	cfg, err := Parse([]byte(raw), env(validEnv()))
 	if err != nil {
 		t.Fatalf("Parse: %v", err)
@@ -138,19 +138,19 @@ func TestParseTransportRejectsGarbageAndDerivesBounds(t *testing.T) {
 		t.Fatalf("derived bounds not materialized: result=%d body=%d", cfg.Requests.MaxResultBytes, cfg.HTTP.MaxBodyBytes)
 	}
 
-	garbage := strings.Replace(minimalYAML, "internal:", "transport:\n  packet_bytes: -1\ninternal:", 1)
+	garbage := strings.Replace(minimalYAML, "storage:", "transport:\n  packet_bytes: -1\nstorage:", 1)
 	if _, err := Parse([]byte(garbage), env(validEnv())); err == nil {
 		t.Fatal("negative byte override accepted")
 	}
-	garbage = strings.Replace(minimalYAML, "internal:", "transport:\n  profile: not-a-profile\ninternal:", 1)
+	garbage = strings.Replace(minimalYAML, "storage:", "transport:\n  profile: not-a-profile\nstorage:", 1)
 	if _, err := Parse([]byte(garbage), env(validEnv())); err == nil {
 		t.Fatal("unknown profile accepted")
 	}
-	garbage = strings.Replace(minimalYAML, "internal:", "transport:\n  packet_bytes: 999999999999\ninternal:", 1)
+	garbage = strings.Replace(minimalYAML, "storage:", "transport:\n  packet_bytes: 999999999999\nstorage:", 1)
 	if _, err := Parse([]byte(garbage), env(validEnv())); err == nil {
 		t.Fatal("overflowing byte override accepted")
 	}
-	garbage = strings.Replace(minimalYAML, "internal:", "transport:\n  packet_bytes: 0\ninternal:", 1)
+	garbage = strings.Replace(minimalYAML, "storage:", "transport:\n  packet_bytes: 0\nstorage:", 1)
 	if _, err := Parse([]byte(garbage), env(validEnv())); err == nil {
 		t.Fatal("zero receive maximum accepted")
 	}

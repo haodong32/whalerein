@@ -510,7 +510,6 @@ func TestRelayErrorMappingAndDisabledCapability(t *testing.T) {
 	f.server.deps.Relay = nil
 	server, err := New(Dependencies{
 		Auth: f.auth, Pairing: f.pairing, Readiness: f.ready,
-		InternalToken: "internal-token",
 	})
 	if err != nil {
 		t.Fatal(err)

@@ -60,7 +60,6 @@ func freeLoopbackPort(t *testing.T) int {
 // environment references so the file itself carries none.
 const restoredAccessConfig = `mode: standalone
 listen: "127.0.0.1:%d"
-internal_listen: "0.0.0.0:%d"
 public_url: "http://127.0.0.1:%d"
 database_path: "${WHALEREIN_RESTORE_DATABASE_PATH}"
 admin_token: "${WHALEREIN_RESTORE_ADMIN_TOKEN}"
@@ -71,9 +70,6 @@ ws:
   max_frame: 1048576
   ping_interval: 20s
   idle_timeout: 60s
-
-presence:
-  cache_ttl: 10s
 
 requests:
   forward_interval: 100ms
@@ -97,9 +93,6 @@ storage:
   cleanup_batch: 100
   upload_timeout: 2m
   read_timeout: 60s
-
-internal:
-  callback_token: "${WHALEREIN_RESTORE_INTERNAL_TOKEN}"
 
 log:
   level: debug
@@ -129,16 +122,14 @@ func startRestoredRuntimeFor(t *testing.T, s *stack, databasePath string) *resto
 	t.Cleanup(func() { _ = os.RemoveAll(workDir) })
 
 	httpPort := freeLoopbackPort(t)
-	internalPort := freeLoopbackPort(t)
 	wsPort := freeLoopbackPort(t)
 	accessURL := fmt.Sprintf("http://127.0.0.1:%d", httpPort)
 	wsAddr := fmt.Sprintf("127.0.0.1:%d", wsPort)
 
 	adminToken := randomSecret(t)
 	hostToken := randomSecret(t)
-	internalToken := randomSecret(t)
 	accessConfigPath := filepath.Join(workDir, "access.yaml")
-	config := fmt.Sprintf(restoredAccessConfig, httpPort, internalPort, httpPort, wsPort)
+	config := fmt.Sprintf(restoredAccessConfig, httpPort, httpPort, wsPort)
 	if err := os.WriteFile(accessConfigPath, []byte(config), 0o600); err != nil {
 		t.Fatalf("write restored Access config: %v", err)
 	}
@@ -179,7 +170,6 @@ func startRestoredRuntimeFor(t *testing.T, s *stack, databasePath string) *resto
 		"WHALEREIN_RESTORE_PAYLOAD_DIR="+payloadDir,
 		"WHALEREIN_RESTORE_ADMIN_TOKEN="+adminToken,
 		"WHALEREIN_RESTORE_HOST_TOKEN="+hostToken,
-		"WHALEREIN_RESTORE_INTERNAL_TOKEN="+internalToken,
 	)
 	process.Stdout = logFile
 	process.Stderr = logFile
@@ -468,12 +458,12 @@ func TestHistoricalRestoreRunsRestoredInstallation(t *testing.T) {
 		}
 
 		claim, err := protojson.Marshal(&whalereinv1.PairingClaimRequest{
-			Token:           oldInvitation,
-			ClaimId:         uniqueID("restore-claim"),
-			DeviceId:        oldDevice,
-			Phase:           whalereinv1.PairingPhase_PAIRING_PHASE_HELLO,
-			NoiseMessage:    []byte("restored-runtime-noise"),
-			ProtocolVersion: 1,
+			Token:            oldInvitation,
+			ClaimId:          uniqueID("restore-claim"),
+			DeviceId:         oldDevice,
+			Phase:            whalereinv1.PairingPhase_PAIRING_PHASE_HELLO,
+			HandshakeMessage: []byte("restored-runtime-noise"),
+			ProtocolVersion:  1,
 		})
 		if err != nil {
 			t.Fatalf("encode restored claim: %v", err)

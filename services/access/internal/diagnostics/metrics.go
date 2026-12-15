@@ -56,9 +56,7 @@ type Metrics struct {
 	ResultBoundRejected   prometheus.Counter
 	ReleaseFenced         prometheus.Counter
 
-	PresenceInvalidPayloads  prometheus.Counter
-	DeviceOfflinePublishFail prometheus.Counter
-	ClientPollStale          prometheus.Counter
+	ClientPollStale prometheus.Counter
 
 	AdmissionHits            prometheus.Counter
 	AdmissionLoads           prometheus.Counter
@@ -206,14 +204,6 @@ func NewMetrics() *Metrics {
 		ReleaseFenced: prometheus.NewCounter(prometheus.CounterOpts{
 			Name: "request_release_fenced_total",
 			Help: "Result GETs whose ciphertext was fenced by grant revisions or retention.",
-		}),
-		PresenceInvalidPayloads: prometheus.NewCounter(prometheus.CounterOpts{
-			Name: "presence_invalid_payloads_total",
-			Help: "Presence payloads or topics dropped as unknown or invalid.",
-		}),
-		DeviceOfflinePublishFail: prometheus.NewCounter(prometheus.CounterOpts{
-			Name: "device_offline_publish_failures_total",
-			Help: "Device offline events that could not be published to a host.",
 		}),
 		ClientPollStale: prometheus.NewCounter(prometheus.CounterOpts{
 			Name: "request_client_stale_total",
@@ -444,8 +434,6 @@ func NewMetrics() *Metrics {
 		m.RequestForwardRetries,
 		m.ResultBoundRejected,
 		m.ReleaseFenced,
-		m.PresenceInvalidPayloads,
-		m.DeviceOfflinePublishFail,
 		m.ClientPollStale,
 		m.AdmissionHits,
 		m.AdmissionLoads,
@@ -596,26 +584,11 @@ func (m *Metrics) ReleaseDenied() {
 	}
 }
 
-// PresenceInvalid records a presence topic or payload that was dropped.
-func (m *Metrics) PresenceInvalid() {
-	if m != nil {
-		m.PresenceInvalidPayloads.Inc()
-	}
-}
-
-// DeviceOfflinePublishFailed records a device offline event that did not reach
-// every authorized host.
 // RequestClaimStale records one request released after its HTTP client
 // stopped polling.
 func (m *Metrics) RequestClaimStale() {
 	if m != nil && m.ClientPollStale != nil {
 		m.ClientPollStale.Inc()
-	}
-}
-
-func (m *Metrics) DeviceOfflinePublishFailed() {
-	if m != nil {
-		m.DeviceOfflinePublishFail.Inc()
 	}
 }
 

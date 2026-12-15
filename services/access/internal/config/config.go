@@ -55,20 +55,17 @@ type Config struct {
 	// placing new Hosts on it.
 	Drain                 bool             `yaml:"drain"`
 	Listen                string           `yaml:"listen"`
-	InternalListen        string           `yaml:"internal_listen"`
 	PublicURL             string           `yaml:"public_url"`
 	DatabasePath          string           `yaml:"database_path"`
 	AdminToken            string           `yaml:"admin_token"`
 	HostProvisioningToken string           `yaml:"host_provisioning_token"`
 	WS                    WSConfig         `yaml:"ws"`
 	Admission             AdmissionConfig  `yaml:"admission"`
-	Internal              InternalConfig   `yaml:"internal"`
 	HTTP                  HTTPConfig       `yaml:"http"`
 	External              ExternalConfig   `yaml:"external"`
 	Pairing               PairingConfig    `yaml:"pairing"`
 	Requests              RequestConfig    `yaml:"requests"`
 	Revocation            RevocationConfig `yaml:"revocation"`
-	Presence              PresenceConfig   `yaml:"presence"`
 	Cleanup               CleanupConfig    `yaml:"cleanup"`
 	Storage               StorageConfig    `yaml:"storage"`
 	Transport             TransportConfig  `yaml:"transport"`
@@ -228,12 +225,7 @@ type AdmissionConfig struct {
 	MaxBackgroundLoads int      `yaml:"max_background_loads"`
 }
 
-// InternalConfig guards the broker callback endpoints.
-type InternalConfig struct {
-	CallbackToken string `yaml:"callback_token"`
-}
-
-// HTTPConfig holds public/internal HTTP server tunables.
+// HTTPConfig holds public HTTP server tunables.
 type HTTPConfig struct {
 	ReadHeaderTimeout Duration              `yaml:"read_header_timeout"`
 	ReadTimeout       Duration              `yaml:"read_timeout"`
@@ -281,11 +273,6 @@ type RequestConfig struct {
 // RevocationConfig holds revocation acknowledgement wait time.
 type RevocationConfig struct {
 	AckTimeout Duration `yaml:"ack_timeout"`
-}
-
-// PresenceConfig controls how long broker presence is cached.
-type PresenceConfig struct {
-	CacheTTL Duration `yaml:"cache_ttl"`
 }
 
 // CleanupConfig controls periodic retention work.
@@ -431,9 +418,8 @@ func loopbackHost(host string) bool {
 // Default returns the baseline configuration used with a YAML overlay.
 func Default() Config {
 	return Config{
-		Mode:           "standalone",
-		Listen:         ":8080",
-		InternalListen: "127.0.0.1:8081",
+		Mode:   "standalone",
+		Listen: ":8080",
 		WS: WSConfig{
 			// Empty Listen by default: the transport is mounted on the public
 			// HTTPS handler and a deployment needs exactly one public port.
@@ -476,7 +462,6 @@ func Default() Config {
 			MaxResultBytes: 0,
 		},
 		Revocation: RevocationConfig{AckTimeout: Duration(10 * time.Second)},
-		Presence:   PresenceConfig{CacheTTL: Duration(45 * time.Second)},
 		Cleanup: CleanupConfig{
 			Interval:              Duration(time.Minute),
 			PairingTokenRetention: Duration(24 * time.Hour),
@@ -796,10 +781,6 @@ func (c Config) Validate() error {
 		}
 	}
 	require("listen", c.Listen)
-	require("internal_listen", c.InternalListen)
-	if c.Listen == c.InternalListen {
-		problems = append(problems, "internal_listen must differ from listen")
-	}
 	require("public_url", c.PublicURL)
 	if c.PublicURL != "" {
 		u, err := url.Parse(c.PublicURL)
@@ -832,10 +813,6 @@ func (c Config) Validate() error {
 				problems = append(problems, "ws.public_url must use ws or wss")
 			}
 		}
-	}
-	require("internal.callback_token", c.Internal.CallbackToken)
-	if c.Internal.CallbackToken != "" && c.Internal.CallbackToken == c.AdminToken {
-		problems = append(problems, "internal.callback_token must differ from admin_token")
 	}
 	effectiveTransport, transportErr := c.ResolveTransport()
 	if transportErr != nil {
@@ -882,9 +859,6 @@ func (c Config) Validate() error {
 	}
 	if c.Revocation.AckTimeout <= 0 {
 		problems = append(problems, "revocation.ack_timeout must be positive")
-	}
-	if c.Presence.CacheTTL <= 0 {
-		problems = append(problems, "presence.cache_ttl must be positive")
 	}
 	if c.Cleanup.Interval <= 0 || c.Cleanup.PairingTokenRetention <= 0 {
 		problems = append(problems, "cleanup durations must be positive")
@@ -1107,7 +1081,6 @@ func sanitizeURL(raw string) string {
 func (c Config) Redacted() map[string]any {
 	return map[string]any{
 		"listen":                              c.Listen,
-		"internal_listen":                     c.InternalListen,
 		"mode":                                c.Mode,
 		"public_url":                          sanitizeURL(c.PublicURL),
 		"ws_public_url":                       sanitizeURL(c.WS.PublicURL),

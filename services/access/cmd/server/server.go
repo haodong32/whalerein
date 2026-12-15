@@ -139,7 +139,6 @@ func runServerWithStore(ctx context.Context, cfg config.Config, logger *slog.Log
 	wsServer.ConfigureRelay(ws.RelayConfig{
 		Transport:      transport,
 		PublishTimeout: cfg.WS.PublishTimeout.D(),
-		DeviceHosts:    db.ListAuthorizedHostIDs,
 		Metrics:        metrics,
 		Masker:         masker,
 		Observation:    sink,
@@ -577,7 +576,6 @@ func runServerWithStore(ctx context.Context, cfg config.Config, logger *slog.Log
 		Metrics:                  metrics,
 		Masker:                   masker,
 		Logger:                   logger,
-		InternalToken:            cfg.Internal.CallbackToken,
 		MaxBodyBytes:             transport.HTTPBodyBytes,
 		ClientAddress:            resolver,
 		ClientReference:          referencer,
@@ -606,11 +604,6 @@ func runServerWithStore(ctx context.Context, cfg config.Config, logger *slog.Log
 	if err != nil {
 		return fmt.Errorf("listen public: %w", err)
 	}
-	internalListener, err := net.Listen("tcp", cfg.InternalListen)
-	if err != nil {
-		_ = publicListener.Close()
-		return fmt.Errorf("listen internal: %w", err)
-	}
 
 	lifecycle := serviceLifecycle{
 		readiness:       readiness,
@@ -622,7 +615,6 @@ func runServerWithStore(ctx context.Context, cfg config.Config, logger *slog.Log
 	}
 	lifecycle.metrics, lifecycle.metricsListener, err = openMetricsListener(metricsAddr, metrics.Handler())
 	if err != nil {
-		_ = internalListener.Close()
 		_ = publicListener.Close()
 		return fmt.Errorf("listen metrics: %w", err)
 	}
@@ -636,29 +628,21 @@ func runServerWithStore(ctx context.Context, cfg config.Config, logger *slog.Log
 		cfg.Storage.UploadTimeout.D(), cfg.Storage.ReadTimeout.D())
 
 	publicServer := &http.Server{
-		Handler:           api.PublicHandler(),
+		Handler:           mountWebSocket(api.PublicHandler(), wsServer.Handler()),
 		ErrorLog:          errorLog,
 		ReadHeaderTimeout: cfg.HTTP.ReadHeaderTimeout.D(),
 		ReadTimeout:       readTimeout,
 		WriteTimeout:      writeTimeout,
 		IdleTimeout:       cfg.HTTP.IdleTimeout.D(),
 	}
-	internalServer := &http.Server{
-		Handler:           api.InternalHandler(),
-		ErrorLog:          errorLog,
-		ReadHeaderTimeout: cfg.HTTP.ReadHeaderTimeout.D(),
-		ReadTimeout:       readTimeout,
-		WriteTimeout:      writeTimeout,
-		IdleTimeout:       cfg.HTTP.IdleTimeout.D(),
-	}
-
-	publicServer.Handler = mountWebSocket(api.PublicHandler(), wsServer.Handler())
 
 	var wsListener net.Listener
 	if cfg.WS.Listen != "" {
 		wsListener, err = net.Listen("tcp", cfg.WS.Listen)
 		if err != nil {
-			_ = internalListener.Close()
+			if lifecycle.metricsListener != nil {
+				_ = lifecycle.metricsListener.Close()
+			}
 			_ = publicListener.Close()
 			return fmt.Errorf("listen ws: %w", err)
 		}
@@ -666,7 +650,9 @@ func runServerWithStore(ctx context.Context, cfg config.Config, logger *slog.Log
 			certificate, err := tls.LoadX509KeyPair(cfg.WS.TLSCert, cfg.WS.TLSKey)
 			if err != nil {
 				_ = wsListener.Close()
-				_ = internalListener.Close()
+				if lifecycle.metricsListener != nil {
+					_ = lifecycle.metricsListener.Close()
+				}
 				_ = publicListener.Close()
 				return fmt.Errorf("ws tls: %w", err)
 			}
@@ -686,7 +672,7 @@ func runServerWithStore(ctx context.Context, cfg config.Config, logger *slog.Log
 		wsServer.ShutdownRelay()
 		return nil
 	}
-	return runServices(ctx, publicServer, internalServer, publicListener, internalListener,
+	return runServices(ctx, publicServer, publicListener,
 		relayWorker, requestService.Run, requestService.RunNotices, usageWorker,
 		func(runCtx context.Context) {
 			var background sync.WaitGroup

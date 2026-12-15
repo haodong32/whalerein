@@ -161,7 +161,6 @@ escapes a literal dollar sign. Missing required variables fail startup.
 export WHALEREIN_DATABASE_PATH='/var/lib/whalerein/data/access.db'
 export WHALEREIN_ADMIN_TOKEN='replace-me'
 export WHALEREIN_HOST_PROVISIONING_TOKEN='replace-me-too'
-export WHALEREIN_INTERNAL_TOKEN='replace-me-four'
 # Required object transport; choose exactly one.
 export WHALEREIN_STORAGE_BACKEND='access-http'
 # s3 only; never commit these values.
@@ -176,7 +175,7 @@ Configuration summary:
 | Key | Meaning |
 |---|---|
 | `mode` | `standalone` (default) or `external` with configured trust and region |
-| `listen` / `internal_listen` | public and internal listener addresses |
+| `listen` | public HTTP + WebSocket listener address |
 | `public_url` | public Access URL used in pairing URIs |
 | `database_path` | absolute path to this node's SQLite database; it is never a network DSN |
 | `external.control_url` | Central base URL for managed node registration and heartbeats |
@@ -191,11 +190,9 @@ Configuration summary:
 | `ws.max_frame` / `ws.ping_interval` / `ws.idle_timeout` | Frame bound, RFC 6455 Ping/Pong keepalive cadence and idle deadline enforced by the data plane |
 | `admission.max_entries` / `ttl` / `load_timeout` | Local grant cache bounds |
 | `admission.max_background_loads` | Bounded asynchronous cold loads |
-| `internal.callback_token` | value of `X-Whalerein-Internal-Token` |
 | `pairing.*` | invitation TTL, claim timeout/TTL, failure budget |
 | `requests.*` | max TTL, forward interval, lease, retry, attempts, batch |
 | `revocation.ack_timeout` | host acknowledgement wait |
-| `presence.cache_ttl` | WebSocket registry presence cache |
 | `cleanup.*` | cleanup interval and token retention |
 | `storage.backend` | required, exactly `access-http` or `s3`; one fixed object transport per deployment, changed only after drain and verified cleanup |
 | `storage.*` | `access-http` quota directory: enabled/root, node/owner id, per-object/host/node bytes, object and active-upload counts, free-space reserve, retention cap, cleanup and I/O timeouts |
@@ -340,12 +337,9 @@ Method handling is explicit:
 - `HEAD` is served by the `GET` route with status and headers but no body.
 - An unknown path is always `404 not_found`.
 
-Internal routes are bound only on `internal_listen` and require the fixed
-header `X-Whalerein-Internal-Token`:
-
 The WebSocket data plane authorizes every connect, subscribe and publish
-in-process against the same admission and policy state. There is no broker
-connect callback, per-operation ACL callback or presence callback.
+in-process against the same admission and policy state. There is no separate
+internal callback listener or external broker callback.
 
 ### Request bodies and version skew
 
@@ -592,17 +586,16 @@ packet-sized reference after staging completes. Each connection uses ordered
 per-topic queues with bounded depth, waiting bytes and in-flight work. There are
 no fragments, reassembly buffers, transfer receipts or device ACK topics.
 
-Live previews are the second delivery class: Access subscribes to
-`whalerein/v1/h/+/live`, checks the same grant as control events and republishes
-the exact opaque `EventEnvelope` to `whalerein/v1/h/{host}/d/{device}/live` at
-best effort (no ACK). Live bypasses the ordered queue and every durable outbox, receipt or
-notice; a missing session, failed handoff or full bounded live slot set drops the
-preview instead of blocking control. Control remains reliable and ordered.
+Live previews are the second delivery class: the Host publishes directly to
+`host/{host}/device/{device}/live` and Access authorizes the grant in-process
+and fans out the exact opaque `EventEnvelope` best effort (no ACK). Live
+bypasses the durable outbox, receipt and notice paths; a missing session or
+full outbound buffer drops the preview instead of blocking control. Control
+remains reliable and ordered.
 
 Packet, envelope, concurrency, reservation and transfer budgets come from the
-`transport:` configuration block and its packaged profile; `receive_maximum`,
-`send_in_flight`, `send_queue_depth` and `send_queue_bytes` bound the ordered
-publisher. Explicit overrides must satisfy the same relations. The HTTP
+`transport:` configuration block and its packaged profile. Explicit overrides
+must satisfy the same relations. The HTTP
 result-body budget derives from the selected profile (24 MiB for the default
 16 MiB envelope) so base64 expansion and JSON framing always fit. Configuration
 changes take effect only after a process restart.

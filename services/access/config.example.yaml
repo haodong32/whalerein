@@ -5,7 +5,6 @@ mode: standalone
 # Tokens and passwords are never written here and are never logged.
 
 listen: "127.0.0.1:8080"
-internal_listen: "127.0.0.1:8081"
 public_url: "https://access.example.com"
 
 database_path: "${WHALEREIN_DATABASE_PATH:-/var/lib/whalerein/data/access.db}"
@@ -36,9 +35,6 @@ admission:
   ttl: 5m
   load_timeout: 250ms
   max_background_loads: 64
-
-internal:
-  callback_token: "${WHALEREIN_INTERNAL_TOKEN}"
 
 http:
   read_header_timeout: 5s
@@ -97,9 +93,6 @@ requests:
 
 revocation:
   ack_timeout: 10s
-
-presence:
-  cache_ttl: 45s
 
 cleanup:
   interval: 1m

@@ -72,11 +72,10 @@ type Store interface {
 	PublishDuringPairingEvidence(ctx context.Context, requestID string, publish func() error) error
 }
 
-// Broker publishes one HostRequest after the transaction commits, the exact
-// cancellation notice and one packet-sized RequestStateNotice.
+// Transport publishes one HostRequest after the transaction commits and one
+// packet-sized RequestStateNotice.
 type Transport interface {
 	PublishRequest(ctx context.Context, hostID string, request *whalereinv1.HostRequest) error
-	PublishPresence(ctx context.Context, hostID string, payload []byte) error
 	PublishDeviceNotice(ctx context.Context, hostID, deviceID string, notice *whalereinv1.RequestStateNotice) error
 }
 

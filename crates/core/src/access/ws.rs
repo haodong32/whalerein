@@ -64,7 +64,7 @@ const HEARTBEAT_RPC_TIMEOUT: Duration = Duration::from_secs(2);
 pub const MAX_FRAME_BYTES: usize = 1 << 20;
 /// A delivery that must be acknowledged.
 pub const FLAG_RELIABLE: u16 = 1;
-#[cfg(test)]
+#[cfg(any(test, feature = "test-support"))]
 pub const FLAG_BEST_EFFORT: u16 = 0;
 
 /// Frame types carried by `whalerein.v1.WsFrame`.
@@ -974,6 +974,7 @@ impl DeviceWsClient {
             if should_stop() {
                 return Ok(());
             }
+            let prev_generation = generation;
             let outcome = self
                 .serve_once(
                     &mut should_stop,
@@ -986,6 +987,9 @@ impl DeviceWsClient {
                     &mut generation,
                 )
                 .await;
+            if generation > prev_generation {
+                attempt = 0;
+            }
             match outcome {
                 Outcome::Stopped => {
                     self.request_slot.clear();
@@ -1006,6 +1010,11 @@ impl DeviceWsClient {
                     bytes,
                     limit,
                 } => {
+                    self.request_slot.clear();
+                    self.requests.fail_all(&|| {
+                        AccessError::transport("the WebSocket request lane disconnected")
+                    });
+                    on_state(WsConnectionEvent::Disconnected);
                     if reason == "permit_expired" {
                         let refreshed = self.refresh_permit();
                         let Some(next) = next_permit_rejection(permit_rejections, refreshed) else {
@@ -1020,11 +1029,6 @@ impl DeviceWsClient {
                     } else {
                         permit_rejections = 0;
                     }
-                    self.request_slot.clear();
-                    self.requests.fail_all(&|| {
-                        AccessError::transport("the WebSocket request lane disconnected")
-                    });
-                    on_state(WsConnectionEvent::Disconnected);
                     let delay = if should_stop() {
                         None
                     } else {
@@ -1329,14 +1333,16 @@ impl DeviceWsClient {
                         && frame.deadline_unix_ms <= crate::util::now_unix_ms() as u64
                     {
                         // An already expired delivery can never complete a
-                        // waiter.
-                        return FrameOutcome::Continue;
+                        // waiter, but a reliable delivery must still be ACKed
+                        // so Access releases its pending slot.
+                        true
+                    } else {
+                        let reply = QueryReply {
+                            result,
+                            connection_generation: generation,
+                        };
+                        on_reply(reply)
                     }
-                    let reply = QueryReply {
-                        result,
-                        connection_generation: generation,
-                    };
-                    on_reply(reply)
                 } else if frame.channel == self.receipt_channel() {
                     let receipt = match RequestReceipt::decode(frame.body.as_slice()) {
                         Ok(receipt) => receipt,
@@ -1381,31 +1387,32 @@ impl DeviceWsClient {
                             });
                         self.requests
                             .dispatch(generation, RequestLane::State, request_id, reply);
-                        return FrameOutcome::Continue;
-                    }
-                    let state = match RequestState::decode(frame.body.as_slice()) {
-                        Ok(state) => state,
-                        Err(_) => {
+                        true
+                    } else {
+                        let state = match RequestState::decode(frame.body.as_slice()) {
+                            Ok(state) => state,
+                            Err(_) => {
+                                return FrameOutcome::Terminal(AccessError::protocol(
+                                    "invalid WebSocket request state",
+                                ))
+                            }
+                        };
+                        if frame.correlation.is_empty()
+                            || frame.correlation != state.request_id.as_bytes()
+                        {
                             return FrameOutcome::Terminal(AccessError::protocol(
-                                "invalid WebSocket request state",
-                            ))
+                                "WebSocket request state correlation does not match its request",
+                            ));
                         }
-                    };
-                    if frame.correlation.is_empty()
-                        || frame.correlation != state.request_id.as_bytes()
-                    {
-                        return FrameOutcome::Terminal(AccessError::protocol(
-                            "WebSocket request state correlation does not match its request",
-                        ));
+                        let request_id = state.request_id.clone();
+                        self.requests.dispatch(
+                            generation,
+                            RequestLane::State,
+                            &request_id,
+                            RequestLaneReply::State(state),
+                        );
+                        true
                     }
-                    let request_id = state.request_id.clone();
-                    self.requests.dispatch(
-                        generation,
-                        RequestLane::State,
-                        &request_id,
-                        RequestLaneReply::State(state),
-                    );
-                    true
                 } else if frame.channel == self.heartbeat_ack_channel() {
                     let Ok(request_id) = std::str::from_utf8(frame.correlation.as_slice()) else {
                         return FrameOutcome::Terminal(AccessError::protocol(
@@ -2176,5 +2183,99 @@ mod tests {
             "stale",
             "an empty permit replaced a live one"
         );
+    }
+
+    #[tokio::test]
+    async fn reliable_state_error_and_expired_reply_still_send_ack() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let server = tokio::spawn(async move {
+            let (tcp, _) = listener.accept().await.expect("accept");
+            let mut ws = tokio_tungstenite::accept_async(tcp)
+                .await
+                .expect("ws accept");
+            let mut acked = Vec::new();
+            for _ in 0..2 {
+                let msg = ws.next().await.expect("ack msg").expect("ws ok");
+                if let WsMessage::Binary(bytes) = msg {
+                    let frame = Frame::decode(&bytes).expect("decode ack");
+                    assert_eq!(frame.kind, Some(FrameType::Ack));
+                    acked.push(frame.message_id);
+                }
+            }
+            acked
+        });
+
+        let (ws_stream, _) = tokio_tungstenite::connect_async(format!("ws://{addr}"))
+            .await
+            .expect("connect");
+        let (mut sink, _stream) = ws_stream.split();
+        let client = DeviceWsClient::with_diagnostics(
+            test_settings(),
+            "host",
+            "device",
+            "token",
+            Arc::default(),
+        );
+
+        // 1. Reliable state error reply (e.g. 404) must still ACK message_id=41.
+        let state_err = Frame {
+            kind: Some(FrameType::Deliver),
+            flags: FLAG_RELIABLE,
+            message_id: 41,
+            error_code: 404,
+            channel: client.state_channel(),
+            correlation: b"req-404".to_vec(),
+            ..Frame::default()
+        };
+        let out = client
+            .handle_frame(
+                state_err,
+                1,
+                &mut |_| true,
+                &mut |_| true,
+                &mut |_| true,
+                &mut |_| true,
+                &mut sink,
+            )
+            .await;
+        assert!(matches!(out, FrameOutcome::Continue));
+
+        // 2. Reliable expired query reply must still ACK message_id=42.
+        let expired_result = HostResult {
+            request_id: "req-exp".to_owned(),
+            host_id: "host".to_owned(),
+            status: whalerein_proto::OnlineStatus::Succeeded as i32,
+            protocol_version: 1,
+            relay_version: transport::RELAY_EPOCH_V6,
+            ..HostResult::default()
+        };
+        let expired_reply = Frame {
+            kind: Some(FrameType::Deliver),
+            flags: FLAG_RELIABLE,
+            message_id: 42,
+            deadline_unix_ms: 1,
+            channel: client.reply_channel(),
+            correlation: b"req-exp".to_vec(),
+            body: expired_result.encode_to_vec(),
+            ..Frame::default()
+        };
+        let out = client
+            .handle_frame(
+                expired_reply,
+                1,
+                &mut |_| true,
+                &mut |_| true,
+                &mut |_| true,
+                &mut |_| panic!("expired reply must not invoke on_reply"),
+                &mut sink,
+            )
+            .await;
+        assert!(matches!(out, FrameOutcome::Continue));
+
+        let acked = server.await.expect("server");
+        assert_eq!(acked, vec![41, 42]);
     }
 }

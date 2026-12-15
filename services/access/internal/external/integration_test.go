@@ -135,12 +135,11 @@ func newHarness(t *testing.T) harness {
 	}
 
 	api, err := httpapi.New(httpapi.Dependencies{
-		Auth:          &acceptAdmin{},
-		Pairing:       stubPairing{},
-		Readiness:     diagnostics.NewReadiness(),
-		Logger:        slog.New(slog.NewTextHandler(os.Stderr, &slog.HandlerOptions{Level: slog.LevelDebug})),
-		InternalToken: "internal",
-		External:      service,
+		Auth:      &acceptAdmin{},
+		Pairing:   stubPairing{},
+		Readiness: diagnostics.NewReadiness(),
+		Logger:    slog.New(slog.NewTextHandler(os.Stderr, &slog.HandlerOptions{Level: slog.LevelDebug})),
+		External:  service,
 	})
 	if err != nil {
 		t.Fatal(err)

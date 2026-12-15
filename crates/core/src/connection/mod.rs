@@ -75,6 +75,10 @@ fn epoch_ms() -> u64 {
         .unwrap_or(0)
 }
 
+pub(crate) type RouteRefreshFn = Arc<
+    dyn Fn() -> std::pin::Pin<Box<dyn std::future::Future<Output = bool> + Send>> + Send + Sync,
+>;
+
 /// Inputs a connection needs. Owned data only: a connection never holds the
 /// `Core` that owns the registry, so the two cannot keep each other alive.
 pub(crate) struct ConnectionInput {
@@ -88,9 +92,7 @@ pub(crate) struct ConnectionInput {
     /// Best-effort async route check invoked on disconnect for Cloud sessions.
     /// Returns `true` if the Host migrated to a new Access node and this stale
     /// connection should stop so the caller reconnects to the updated route.
-    pub route_refresh: Option<
-        Arc<dyn Fn() -> std::pin::Pin<Box<dyn std::future::Future<Output = bool> + Send>> + Send + Sync>,
-    >,
+    pub route_refresh: Option<RouteRefreshFn>,
     pub cloud_session: Option<String>,
     pub runtime: Arc<Runtime>,
     pub diagnostics: Arc<Diagnostics>,

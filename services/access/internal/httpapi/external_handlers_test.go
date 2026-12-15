@@ -57,13 +57,12 @@ func (f *fakeExternal) RecoverCredential(_ context.Context, hostID string, autho
 func newExternalFixture(t *testing.T, fake ExternalService) *Server {
 	t.Helper()
 	server, err := New(Dependencies{
-		Auth:          &fakeAuth{adminToken: "admin-token"},
-		Pairing:       &fakePairing{},
-		Readiness:     diagnostics.NewReadiness(),
-		Logger:        slog.New(slog.NewTextHandler(io.Discard, nil)),
-		InternalToken: "internal",
-		MaxBodyBytes:  1 << 20,
-		External:      fake,
+		Auth:         &fakeAuth{adminToken: "admin-token"},
+		Pairing:      &fakePairing{},
+		Readiness:    diagnostics.NewReadiness(),
+		Logger:       slog.New(slog.NewTextHandler(io.Discard, nil)),
+		MaxBodyBytes: 1 << 20,
+		External:     fake,
 	})
 	if err != nil {
 		t.Fatal(err)

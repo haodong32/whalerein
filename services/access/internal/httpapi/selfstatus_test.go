@@ -234,14 +234,6 @@ func TestSelfStatusWithoutConfiguredRelayIsExplicitlyUnsupported(t *testing.T) {
 	assertError(t, recorder, http.StatusNotImplemented, whalereinv1.ErrorCode_unsupported_capability)
 }
 
-func TestSelfStatusRouteIsNotOnTheInternalListener(t *testing.T) {
-	f := newAPIFixture(t)
-	installSelfStatus(f, &fakeSelfStatusService{})
-	recorder := doRequest(t, f.server.InternalHandler(), http.MethodPost, "/v1/hosts/h1/self-status", []byte("{}"),
-		map[string]string{InternalHeader: "internal-token"})
-	assertError(t, recorder, http.StatusNotFound, whalereinv1.ErrorCode_not_found)
-}
-
 // TestSelfStatusRouteCompletesThroughTheRealRelay wires HTTP -> selfstatus ->
 // a fake Host publisher and proves the whole bounded exchange without a broker.
 func TestSelfStatusRouteCompletesThroughTheRealRelay(t *testing.T) {

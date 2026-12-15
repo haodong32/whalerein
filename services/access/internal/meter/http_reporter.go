@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"strings"
 	"sync"
 	"time"
 )
@@ -79,7 +80,7 @@ func NewHTTPReporter(cfg HTTPReporterConfig) (*HTTPReporter, error) {
 		client = &http.Client{Timeout: timeout}
 	}
 	return &HTTPReporter{
-		baseURL:  cfg.BaseURL,
+		baseURL:  strings.TrimRight(cfg.BaseURL, "/"),
 		nodeID:   cfg.NodeID,
 		token:    cfg.Token,
 		interval: interval,
