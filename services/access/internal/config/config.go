@@ -207,7 +207,6 @@ type WSConfig struct {
 	MaxConnectionsPerPrincipal int `yaml:"max_connections_per_principal"`
 }
 
-// LineConfig bounds Access policy reconciliation.
 // AdmissionConfig bounds the local grant cache.
 type AdmissionConfig struct {
 	MaxEntries         int      `yaml:"max_entries"`

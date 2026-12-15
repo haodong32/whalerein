@@ -104,10 +104,10 @@ type Admission interface {
 	Allow(ctx context.Context, hostID, deviceID string) error
 }
 
-// LineEnforcer applies one frozen revocation scope to the WebSocket policy and
+// RevocationEnforcer applies one frozen revocation scope to the WebSocket policy and
 // closes only the admitted connections that carried it. A revocation response
 // is only complete after this succeeds.
-type LineEnforcer interface {
+type RevocationEnforcer interface {
 	RevokeGrant(ctx context.Context, scope store.RevocationScope) (store.EnforcementReceipt, error)
 	RevokeDevice(ctx context.Context, scope store.RevocationScope) (store.EnforcementReceipt, error)
 	RevokeHost(ctx context.Context, scope store.RevocationScope) (store.EnforcementReceipt, error)
@@ -127,7 +127,7 @@ type ConnectionPresence interface {
 }
 
 // Transport publishes host requests on the Host channel. Explicit disconnects
-// are scoped through LineEnforcer, never an unfenced username kick.
+// are scoped through RevocationEnforcer, never an unfenced username kick.
 type Transport interface {
 	PublishAndAwait(ctx context.Context, hostID string, req *whalereinv1.HostRequest, timeout time.Duration) (*whalereinv1.HostResult, error)
 }
@@ -153,7 +153,7 @@ type Dependencies struct {
 	Permits     PermitVerifier
 	Revocations RevocationFreshness
 	Admission   Admission
-	Enforcer    LineEnforcer
+	Enforcer    RevocationEnforcer
 	Presence    Presence
 	Transport   Transport
 	Config      Config
@@ -170,7 +170,7 @@ type Service struct {
 	permits     PermitVerifier
 	revocations RevocationFreshness
 	admission   Admission
-	enforcer    LineEnforcer
+	enforcer    RevocationEnforcer
 	presence    Presence
 	transport   Transport
 	cfg         Config

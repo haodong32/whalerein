@@ -110,7 +110,6 @@ const (
 	VerbQuery        = "query"
 	VerbReply        = "reply"
 	VerbNotice       = "notice"
-	VerbAck          = "ack"
 	VerbCommand      = "command"
 	VerbRead         = "read"
 	VerbHeartbeat    = "heartbeat"
@@ -226,7 +225,7 @@ func parseChannel(channel string) (parsedChannel, error) {
 		}
 		if len(rest) == 3 && rest[0] == "device" && rest[1] != "" {
 			switch rest[2] {
-			case "event", "notice", "live", "query", "reply", "ack",
+			case "event", "notice", "live", "query", "reply",
 				verbCommand, verbRead, verbHeartbeat,
 				verbReceipt, verbState, verbHeartbeatAck:
 				return parsedChannel{kind: channelDevice, host: host, device: rest[1], verb: rest[2]}, nil
