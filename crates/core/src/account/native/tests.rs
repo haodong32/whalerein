@@ -1894,6 +1894,12 @@ async fn legacy_session_without_proof_requires_sign_in_without_removing_the_acco
     assert!(AccountClient::local_status(&instance, &secrets)
         .unwrap()
         .is_none());
+    assert!(
+        AccountClient::local_session_id(&instance, &secrets)
+            .unwrap()
+            .is_none(),
+        "a legacy session without a proof key must not appear signed in"
+    );
     assert!(matches!(
         client.status().await,
         Err(CoreError::AuthenticationRequired)

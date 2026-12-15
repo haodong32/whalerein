@@ -512,7 +512,7 @@ impl AccountClient {
         }
         Ok(load_state(secrets)?
             .active
-            .filter(|session| session.expires > unix_now())
+            .filter(|session| session.expires > unix_now() && !session.proof_key.is_empty())
             .map(|mut session| std::mem::take(&mut session.id)))
     }
 
