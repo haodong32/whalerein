@@ -39,8 +39,6 @@ type fakeAuth struct {
 	revokeErr       error
 	hostErr         error
 	hostGrants      []string
-	brokerIdentity  auth.BrokerIdentity
-	brokerErr       error
 	deviceAuthCalls int
 }
 
@@ -113,10 +111,6 @@ func (f *fakeAuth) RevokeDevice(_ context.Context, deviceID string) error {
 	return nil
 }
 
-func (f *fakeAuth) AuthenticateBroker(context.Context, string, string, string) (auth.BrokerIdentity, error) {
-	return f.brokerIdentity, f.brokerErr
-}
-
 type fakePairing struct {
 	invitation *whalereinv1.PairingInvitation
 	claim      *whalereinv1.PairingClaimResponse
@@ -147,9 +141,8 @@ func newAPIFixture(t *testing.T) *apiFixture {
 	now := time.Date(2026, 11, 9, 12, 0, 0, 0, time.UTC)
 	fa := &fakeAuth{
 		adminToken: "admin-token", deviceToken: "device-token", deviceID: "d1",
-		activeHosts:    map[string]bool{"h1": true},
-		list:           []auth.HostView{{HostID: "h1", Fingerprint: "fp", ProtocolVersion: 1, Online: true}},
-		brokerIdentity: auth.BrokerIdentity{Kind: auth.KindHost, HostID: "h1"},
+		activeHosts: map[string]bool{"h1": true},
+		list:        []auth.HostView{{HostID: "h1", Fingerprint: "fp", ProtocolVersion: 1, Online: true}},
 	}
 	fp := &fakePairing{
 		invitation: &whalereinv1.PairingInvitation{Token: "pair-token", HostId: "h1", ExpiresAtUnixMs: now.Add(time.Minute).UnixMilli(), PairingUri: "whalerein://pair?v=1"},

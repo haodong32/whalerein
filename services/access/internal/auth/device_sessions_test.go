@@ -5,11 +5,9 @@ import (
 	"context"
 	"errors"
 	"sort"
-	"strings"
 	"testing"
 	"time"
 
-	"github.com/whalerein/whalerein/services/access/internal/policy"
 	"github.com/whalerein/whalerein/services/access/internal/store"
 )
 
@@ -85,19 +83,11 @@ func TestManagedHostPageRequiresACurrentSession(t *testing.T) {
 	if views, truncated, err := service.ListHosts(ctx, identity, 1, 0); views != nil || truncated || !errors.Is(err, ErrUnauthorized) {
 		t.Fatalf("missing session provider: hosts=%v truncated=%v err=%v", views, truncated, err)
 	}
-	if _, err := service.BrokerPolicy(ctx, BrokerIdentity{Kind: KindDevice, DeviceID: identity.DeviceID, SessionID: identity.SessionID}); !errors.Is(err, ErrUnauthorized) {
-		t.Fatalf("missing session provider broker policy = %v", err)
-	}
-	errStorage := errors.New("fixture database unavailable")
-	service.sessions = &managedAuthFixture{permit: store.DeviceSession{ID: identity.SessionID}, err: errStorage}
-	if _, err := service.BrokerPolicy(ctx, BrokerIdentity{Kind: KindDevice, DeviceID: identity.DeviceID, SessionID: identity.SessionID}); !errors.Is(err, ErrUnavailable) {
-		t.Fatalf("unavailable session provider broker policy = %v", err)
-	}
 }
 
-// Managed HTTP and WebSocket both require a current credential and the exact
-// workspace's Host grants. Broker projection omits Device-wide presence.
-func TestManagedAuthorizationScopesHTTPAndBroker(t *testing.T) {
+// Managed device tokens require a current session permit and enforce the exact
+// workspace's Host grants.
+func TestManagedAuthorizationScopesDeviceAccess(t *testing.T) {
 	service, fs, _, _ := newService(t)
 	ctx := context.Background()
 	fixture := &managedAuthFixture{
@@ -121,9 +111,6 @@ func TestManagedAuthorizationScopesHTTPAndBroker(t *testing.T) {
 	if _, err := service.AuthenticateDeviceToken(ctx, "legacy token"); !errors.Is(err, ErrUnauthorized) {
 		t.Fatalf("managed mode accepted old HTTP token: %v", err)
 	}
-	if _, err := service.AuthenticateBroker(ctx, "whalerein-device-device", "device:device", "legacy token"); !errors.Is(err, ErrUnauthorized) {
-		t.Fatalf("managed mode accepted old WebSocket token: %v", err)
-	}
 	identity, err := service.AuthenticateDeviceToken(ctx, "session token")
 	if err != nil || identity.DeviceID != "device" || identity.SessionID != fixture.permit.ID {
 		t.Fatalf("authentication = %+v %v", identity, err)
@@ -137,31 +124,6 @@ func TestManagedAuthorizationScopesHTTPAndBroker(t *testing.T) {
 	if hosts, truncated, err := service.ListHosts(ctx, identity, 10, 0); err != nil || truncated ||
 		len(hosts) != 1 || hosts[0].HostID != "eligible" {
 		t.Fatalf("hosts=%+v truncated=%v err=%v", hosts, truncated, err)
-	}
-	brokerIdentity, err := service.AuthenticateBroker(ctx, "whalerein-session-native-app-1-live", "session:native-app-1", "session token")
-	if err != nil || brokerIdentity.DeviceID != identity.DeviceID || brokerIdentity.SessionID != identity.SessionID {
-		t.Fatalf("broker authentication = %+v %v", brokerIdentity, err)
-	}
-	if _, err := service.AuthenticateBroker(ctx, "whalerein-session-native-app-1-BAD", "session:native-app-1", "session token"); !errors.Is(err, ErrBadRequest) {
-		t.Fatalf("incorrect client ID accepted: %v", err)
-	}
-	if _, err := service.AuthenticateBroker(ctx, "whalerein-session-unrelated", "session:unrelated", "session token"); !errors.Is(err, ErrUnauthorized) {
-		t.Fatalf("credential accepted under another WebSocket username: %v", err)
-	}
-	connection, err := service.BrokerPolicy(ctx, brokerIdentity)
-	if err != nil || connection.SessionID != identity.SessionID || connection.Will != "" ||
-		connection.SessionRevision != 3 || connection.SessionExpiresAt != fixture.permit.ExpiresAt.UnixMilli() ||
-		len(connection.Entries) != 10 {
-		t.Fatalf("connection=%+v err=%v", connection, err)
-	}
-	for _, entry := range connection.Entries {
-		if entry.HostID != "eligible" {
-			t.Fatalf("out of scope policy: %+v", entry)
-		}
-	}
-	service.cfg.SessionAuthorityRevision = "new-revision"
-	if result := service.ManagedBrokerPolicy(ctx, identity.SessionID, identity.DeviceID); result.Outcome != policy.ManagedDenied {
-		t.Fatalf("stale managed session outcome = %+v", result)
 	}
 	// A node that cannot prove its revocation cursor is current refuses the
 	// connection instead of admitting a possibly revoked session.
@@ -184,31 +146,5 @@ func TestManagedAuthorizationScopesHTTPAndBroker(t *testing.T) {
 	}
 	if err := service.AuthorizeHost(ctx, identity, "eligible"); !errors.Is(err, fixture.err) {
 		t.Fatalf("authorize store failure classification: %v", err)
-	}
-	if result := service.ManagedBrokerPolicy(ctx, identity.SessionID, identity.DeviceID); result.Outcome != policy.ManagedUnavailable {
-		t.Fatalf("broker store failure became %+v", result)
-	}
-}
-
-// A managed session without a proof key is ineligible for any authority
-// delivery, so it can never be projected as an authorized broker policy.
-func TestManagedBrokerPolicyRejectsAManagedSessionWithoutAProofKey(t *testing.T) {
-	service, fs, _, _ := newService(t)
-	ctx := context.Background()
-	service.sessions = &managedAuthFixture{
-		permit: store.DeviceSession{
-			ID: "session", DeviceID: "device", AuthorityRevision: "revision",
-			CredentialHash: HashToken("session token"), Revision: 2, ExpiresAt: time.Now().Add(time.Minute),
-		},
-		hosts: map[string]bool{"host": true},
-	}
-	service.cfg.SessionAuthorityRevision = "revision"
-	fs.grants[grantKey("host", "device")] = true
-
-	result := service.ManagedBrokerPolicy(ctx, "session", "device")
-	if result.Outcome != policy.ManagedUnavailable ||
-		!strings.Contains(result.Reason, "proof key") ||
-		len(result.Connection.Entries) != 0 {
-		t.Fatalf("a session without a proof key was projected: %+v", result)
 	}
 }

@@ -42,7 +42,6 @@ func TestReproStandaloneRevokedGrantReportsGrantRevokedReason(t *testing.T) {
 		Transport: &fakeTransport{},
 		Config: Config{
 			AdminToken: "admin-token", HostProvisioningToken: "host-token",
-			AccessUsername: "access", AccessPassword: "access-pass",
 			ProtocolVersion: 1, RevocationAckTimeout: time.Second,
 		},
 		Metrics: diagnostics.NewMetrics(),

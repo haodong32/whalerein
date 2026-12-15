@@ -29,7 +29,6 @@ import (
 	"github.com/whalerein/whalerein/services/access/internal/external"
 	"github.com/whalerein/whalerein/services/access/internal/httpapi"
 	"github.com/whalerein/whalerein/services/access/internal/pairing"
-	"github.com/whalerein/whalerein/services/access/internal/policy"
 	"github.com/whalerein/whalerein/services/access/internal/store"
 	"github.com/whalerein/whalerein/services/access/internal/store/storetest"
 	"github.com/whalerein/whalerein/services/access/pkg/identity"
@@ -566,16 +565,6 @@ func (acceptAdmin) ListHosts(context.Context, auth.Identity, int, int) ([]auth.H
 func (acceptAdmin) RevokeDevice(context.Context, string) error                    { return nil }
 func (acceptAdmin) AuthenticateHostRequest(context.Context, auth.HostProof) error { return nil }
 func (acceptAdmin) RevokeHostGrantProof(context.Context, auth.HostProof) error    { return nil }
-func (acceptAdmin) AuthenticateBroker(context.Context, string, string, string) (auth.BrokerIdentity, error) {
-	return auth.BrokerIdentity{}, errors.New("unused")
-}
-func (acceptAdmin) IdentityFromCredentials(string, string) (auth.BrokerIdentity, error) {
-	return auth.BrokerIdentity{}, errors.New("unused")
-}
-
-func (acceptAdmin) BrokerPolicy(context.Context, auth.BrokerIdentity) (policy.Connection, error) {
-	return policy.Connection{}, nil
-}
 
 type stubPairing struct{}
 

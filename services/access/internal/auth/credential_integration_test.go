@@ -14,10 +14,10 @@ import (
 	"github.com/whalerein/whalerein/services/access/internal/store/storetest"
 )
 
-// When an authorized enrollment is committed, the real broker admission path
+// When an authorized enrollment is committed, the real Host admission path
 // accepts only its per-enrollment credential; the shared provisioning token and
 // a disabled enrollment are denied.
-func TestAuthenticateBrokerUsesARealEnrollmentCredentialHash(t *testing.T) {
+func TestAuthenticateHostUsesARealEnrollmentCredentialHash(t *testing.T) {
 	data, _ := storetest.NewSQLite(t)
 	ctx := context.Background()
 	enrollment, credential, committed, err := data.EnrollHost(ctx, store.ExternalOperation{
@@ -51,23 +51,23 @@ func TestAuthenticateBrokerUsesARealEnrollmentCredentialHash(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	identity, err := service.AuthenticateBroker(ctx, "whalerein-host-host-admission-2", "host:host-admission-2", credential)
+	identity, err := service.AuthenticateHost(ctx, "host-admission-2", credential)
 	if err != nil || identity.Kind != KindHost || identity.HostID != "host-admission-2" {
 		t.Fatalf("identity = %+v err = %v", identity, err)
 	}
 	if _, err := data.GetHost(ctx, "host-admission-2"); err != nil {
 		t.Fatalf("the Host projection row is missing: %v", err)
 	}
-	if _, err := service.AuthenticateBroker(ctx, "whalerein-host-host-admission-2", "host:host-admission-2", "shared-token"); err != ErrUnauthorized {
+	if _, err := service.AuthenticateHost(ctx, "host-admission-2", "shared-token"); err != ErrUnauthorized {
 		t.Fatalf("the shared token must be denied for a managed enrollment: %v", err)
 	}
-	if _, err := service.AuthenticateBroker(ctx, "whalerein-host-unenrolled", "host:unenrolled", "shared-token"); err != ErrUnauthorized {
+	if _, err := service.AuthenticateHost(ctx, "unenrolled", "shared-token"); err != ErrUnauthorized {
 		t.Fatalf("an unenrolled Host must be denied in external mode: %v", err)
 	}
 	if _, err := data.DisableEnrollment(ctx, "host-admission-2", time.Now().UTC()); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := service.AuthenticateBroker(ctx, "whalerein-host-host-admission-2", "host:host-admission-2", credential); err != ErrUnauthorized {
+	if _, err := service.AuthenticateHost(ctx, "host-admission-2", credential); err != ErrUnauthorized {
 		t.Fatalf("a disabled enrollment must be denied: %v", err)
 	}
 }

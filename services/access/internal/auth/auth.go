@@ -12,14 +12,12 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
-	"regexp"
 	"strings"
 	"sync"
 	"time"
 
 	whalereinv1 "github.com/whalerein/whalerein/proto/v1/bindings/go"
 	"github.com/whalerein/whalerein/services/access/internal/diagnostics"
-	"github.com/whalerein/whalerein/services/access/internal/policy"
 	"github.com/whalerein/whalerein/services/access/internal/store"
 )
 
@@ -34,19 +32,14 @@ var (
 	ErrSignatureExpired = errors.New("host signature expired")
 )
 
-// PrincipalKind is the broker role of an authenticated client.
+// PrincipalKind is the role of an authenticated WebSocket client.
 type PrincipalKind string
 
-// Broker roles.
+// Principal roles.
 const (
-	KindAccess PrincipalKind = "access"
 	KindHost   PrincipalKind = "host"
 	KindDevice PrincipalKind = "device"
-	KindProbe  PrincipalKind = "probe"
 )
-
-var probeClientID = regexp.MustCompile(`^whalerein-probe-[0-9a-f]{32}$`)
-var probeHostID = regexp.MustCompile(`^[A-Za-z0-9_.:-]{1,128}$`)
 
 // Identity is an HTTP- or WebSocket-authenticated device.
 type Identity struct {
@@ -160,8 +153,6 @@ type Transport interface {
 type Config struct {
 	AdminToken            string
 	HostProvisioningToken string
-	AccessUsername        string
-	AccessPassword        string
 	ProtocolVersion       uint32
 	RevocationAckTimeout  time.Duration
 	// RequireHostEnrollment is set in external account mode. It removes the
@@ -414,66 +405,7 @@ func (s *Service) ListHosts(ctx context.Context, identity Identity, limit, offse
 	return views, truncated, nil
 }
 
-// IdentityFromCredentials parses the broker username/client id convention
-// without validating the password.
-func validDeviceClientSuffix(suffix string) bool {
-	if suffix == "" || len(suffix) > 32 {
-		return false
-	}
-	for _, character := range suffix {
-		if !(character >= 'a' && character <= 'z') && !(character >= '0' && character <= '9') {
-			return false
-		}
-	}
-	return true
-}
-
-func (s *Service) IdentityFromCredentials(clientID, username string) (BrokerIdentity, error) {
-	switch {
-	case username == s.cfg.AccessUsername && username != "":
-		if clientID == "" {
-			return BrokerIdentity{}, ErrBadRequest
-		}
-		return BrokerIdentity{Kind: KindAccess}, nil
-	case strings.HasPrefix(username, "probe:"):
-		hostID := strings.TrimPrefix(username, "probe:")
-		if !probeClientID.MatchString(clientID) || !probeHostID.MatchString(hostID) {
-			return BrokerIdentity{}, ErrBadRequest
-		}
-		return BrokerIdentity{Kind: KindProbe, HostID: hostID}, nil
-	case strings.HasPrefix(username, "host:"):
-		hostID := strings.TrimPrefix(username, "host:")
-		if hostID == "" || clientID != "whalerein-host-"+hostID {
-			return BrokerIdentity{}, ErrBadRequest
-		}
-		return BrokerIdentity{Kind: KindHost, HostID: hostID}, nil
-	case strings.HasPrefix(username, "session:"):
-		sessionID := strings.TrimPrefix(username, "session:")
-		prefix := "whalerein-session-" + sessionID
-		validClient := clientID == prefix || (strings.HasPrefix(clientID, prefix+"-") && validDeviceClientSuffix(clientID[len(prefix)+1:]))
-		if s.sessions == nil || !managedSessionID.MatchString(sessionID) || !validClient {
-			return BrokerIdentity{}, ErrBadRequest
-		}
-		return BrokerIdentity{Kind: KindDevice, SessionID: sessionID}, nil
-	case strings.HasPrefix(username, "device:"):
-		deviceID := strings.TrimPrefix(username, "device:")
-		prefix := "whalerein-device-" + deviceID
-		// A device may open more than one broker session (a live watch and a
-		// send in another process). The username still carries the device id;
-		// an optional bounded suffix keeps the sessions distinct without
-		// letting one device assume another's identity.
-		validClient := clientID == prefix || (strings.HasPrefix(clientID, prefix+"-") && validDeviceClientSuffix(clientID[len(prefix)+1:]))
-		if deviceID == "" || !validClient {
-			return BrokerIdentity{}, ErrBadRequest
-		}
-		return BrokerIdentity{Kind: KindDevice, DeviceID: deviceID}, nil
-	default:
-		return BrokerIdentity{}, ErrUnauthorized
-	}
-}
-
-// AuthenticateHost verifies a Host's WebSocket bearer credential directly
-// without synthesizing legacy broker clientID/username strings.
+// AuthenticateHost verifies a Host's WebSocket bearer credential directly.
 func (s *Service) AuthenticateHost(ctx context.Context, hostID, password string) (BrokerIdentity, error) {
 	if hostID == "" || password == "" {
 		return BrokerIdentity{}, ErrUnauthorized
@@ -505,95 +437,4 @@ func (s *Service) AuthenticateHost(ctx context.Context, hostID, password string)
 		return BrokerIdentity{}, fmt.Errorf("provision host: %w", err)
 	}
 	return BrokerIdentity{Kind: KindHost, HostID: hostID}, nil
-}
-
-// AuthenticateBroker validates a legacy credential tuple.
-func (s *Service) AuthenticateBroker(ctx context.Context, clientID, username, password string) (BrokerIdentity, error) {
-	identity, err := s.IdentityFromCredentials(clientID, username)
-	if err != nil {
-		return BrokerIdentity{}, err
-	}
-	switch identity.Kind {
-	case KindAccess:
-		if !tokenEqual(password, s.cfg.AccessPassword) {
-			return BrokerIdentity{}, ErrUnauthorized
-		}
-		return identity, nil
-	case KindProbe:
-		// Probe the same credential without provisioning a host or granting topic
-		// access. The ACL default denies every operation for this role.
-		if s.cfg.RequireHostEnrollment || !tokenEqual(password, s.cfg.HostProvisioningToken) {
-			return BrokerIdentity{}, ErrUnauthorized
-		}
-		return identity, nil
-	case KindHost:
-		return s.AuthenticateHost(ctx, identity.HostID, password)
-	case KindDevice:
-		if identity.SessionID != "" {
-			signedIn, err := s.AuthenticateDeviceToken(ctx, password)
-			if err != nil {
-				return BrokerIdentity{}, err
-			}
-			if signedIn.SessionID != identity.SessionID {
-				return BrokerIdentity{}, ErrUnauthorized
-			}
-			identity.DeviceID = signedIn.DeviceID
-			return identity, nil
-		}
-		if s.cfg.RequireDeviceSession {
-			return BrokerIdentity{}, ErrUnauthorized
-		}
-		device, err := s.store.ActiveDeviceByAuthHash(ctx, HashToken(password))
-		if err != nil {
-			if errors.Is(err, store.ErrNotFound) {
-				return BrokerIdentity{}, ErrUnauthorized
-			}
-			return BrokerIdentity{}, fmt.Errorf("authenticate device broker: %w", err)
-		}
-		if device.DeviceID != identity.DeviceID {
-			return BrokerIdentity{}, ErrUnauthorized
-		}
-		return identity, nil
-	default:
-		return BrokerIdentity{}, ErrUnauthorized
-	}
-}
-
-// BrokerPolicy projects the committed grants for one authenticated broker
-// principal. Device policies read the durable grant list; the result is
-// installed by the broker plugin for the life of that connection.
-func (s *Service) BrokerPolicy(ctx context.Context, identity BrokerIdentity) (policy.Connection, error) {
-	if identity.Kind == KindHost {
-		// Host policy carries one direct-preview write per currently authorized
-		// Device. A revoked grant disappears with the next projection.
-		grants, err := s.store.ListHostGrants(ctx, identity.HostID)
-		if err != nil {
-			return policy.Connection{}, fmt.Errorf("broker policy: %w", err)
-		}
-		return policy.Build(string(identity.Kind), identity.HostID, identity.DeviceID, grants), nil
-	}
-	if identity.Kind != KindDevice {
-		return policy.Build(string(identity.Kind), identity.HostID, identity.DeviceID, nil), nil
-	}
-	if identity.SessionID != "" {
-		result := s.ManagedBrokerPolicy(ctx, identity.SessionID, identity.DeviceID)
-		switch result.Outcome {
-		case policy.ManagedAuthorized:
-			return result.Connection, nil
-		case policy.ManagedDenied:
-			return policy.Connection{}, ErrUnauthorized
-		default:
-			return policy.Connection{}, ErrUnavailable
-		}
-	}
-	grants, err := s.store.ListDeviceGrants(ctx, identity.DeviceID)
-	if err != nil {
-		return policy.Connection{}, fmt.Errorf("broker policy: %w", err)
-	}
-	return policy.Build(string(identity.Kind), identity.HostID, identity.DeviceID, grants), nil
-}
-
-// AuthenticateAccessCredentials is used by tests and by configuration checks.
-func (s *Service) AuthenticateAccessCredentials(username, password string) bool {
-	return username == s.cfg.AccessUsername && tokenEqual(password, s.cfg.AccessPassword)
 }

@@ -45,7 +45,6 @@ type AuthService interface {
 	RevokeDevice(ctx context.Context, deviceID string) error
 	AuthenticateHostRequest(ctx context.Context, proof auth.HostProof) error
 	RevokeHostGrantProof(ctx context.Context, proof auth.HostProof) error
-	AuthenticateBroker(ctx context.Context, clientID, username, password string) (auth.BrokerIdentity, error)
 }
 
 // PairingService is the pairing package boundary used by HTTP.

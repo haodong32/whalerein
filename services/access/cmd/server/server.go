@@ -270,8 +270,6 @@ func runServerWithStore(ctx context.Context, cfg config.Config, logger *slog.Log
 		Config: auth.Config{
 			AdminToken:               cfg.AdminToken,
 			HostProvisioningToken:    cfg.HostProvisioningToken,
-			AccessUsername:           cfg.Broker.Username,
-			AccessPassword:           cfg.Broker.Password,
 			ProtocolVersion:          cfg.Protocol.Version,
 			RevocationAckTimeout:     cfg.Revocation.AckTimeout.D(),
 			RequireHostEnrollment:    cfg.Mode == "external",
