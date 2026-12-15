@@ -7,6 +7,8 @@ import (
 	"net/http/httptest"
 	"sync"
 	"testing"
+
+	"github.com/whalerein/whalerein/services/access/internal/auth"
 )
 
 type relayUsageCall struct {
@@ -23,13 +25,10 @@ type relayUsageRecord struct {
 type fakeRelayMeter struct {
 	mu      sync.Mutex
 	device  []relayUsageCall
-	hosts   []string
 	records []relayUsageRecord
 
 	deviceWorkspace string
 	deviceErr       error
-	hostWorkspace   string
-	hostErr         error
 }
 
 func (f *fakeRelayMeter) WorkspaceForDevice(_ context.Context, hostID, deviceID string) (string, error) {
@@ -42,27 +41,16 @@ func (f *fakeRelayMeter) WorkspaceForDevice(_ context.Context, hostID, deviceID 
 	return f.deviceWorkspace, nil
 }
 
-func (f *fakeRelayMeter) WorkspaceForHost(_ context.Context, hostID string) (string, error) {
-	f.mu.Lock()
-	defer f.mu.Unlock()
-	f.hosts = append(f.hosts, hostID)
-	if f.hostErr != nil {
-		return "", f.hostErr
-	}
-	return f.hostWorkspace, nil
-}
-
 func (f *fakeRelayMeter) RecordRelayBytes(_ context.Context, workspace string, in, out uint64) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.records = append(f.records, relayUsageRecord{workspace: workspace, in: in, out: out})
 }
 
-func (f *fakeRelayMeter) snapshot() ([]relayUsageCall, []string, []relayUsageRecord) {
+func (f *fakeRelayMeter) snapshot() ([]relayUsageCall, []relayUsageRecord) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	return append([]relayUsageCall(nil), f.device...),
-		append([]string(nil), f.hosts...),
 		append([]relayUsageRecord(nil), f.records...)
 }
 
@@ -71,45 +59,44 @@ func relayUsageFixture(t *testing.T) (*apiFixture, *fakeRelayMeter) {
 	fixture := newAPIFixture(t)
 	meter := &fakeRelayMeter{
 		deviceWorkspace: "workspace-device",
-		hostWorkspace:   "workspace-host",
 	}
 	fixture.server.deps.Meter = meter
 	return fixture, meter
 }
 
-func TestRelayUsageAttributesHostPrincipal(t *testing.T) {
+func TestRelayUsageAttributesDevicePrincipal(t *testing.T) {
 	fixture, meter := relayUsageFixture(t)
 	handler := fixture.server.recordRelayUsage(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		recordHostIdentity(r.Context(), "h1")
-		_, _ = w.Write([]byte("host-body"))
+		recordDeviceIdentity(r.Context(), auth.Identity{DeviceID: "d1"})
+		_, _ = w.Write([]byte("device-body"))
 	}))
-	meta := &requestMeta{route: "/v1/requests/{request_id}", params: map[string]string{"request_id": "r1"}}
+	meta := &requestMeta{route: "/v1/requests/{request_id}", params: map[string]string{"request_id": "r1", "host_id": "h1"}}
 	request := httptest.NewRequest(http.MethodGet, "/v1/requests/r1", nil)
 	request = request.WithContext(withRequestMeta(request.Context(), meta))
 	handler.ServeHTTP(httptest.NewRecorder(), request)
 
-	deviceCalls, hostCalls, records := meter.snapshot()
-	if len(deviceCalls) != 0 || len(hostCalls) != 1 || hostCalls[0] != "h1" {
-		t.Fatalf("attribution = device %+v host %+v", deviceCalls, hostCalls)
+	deviceCalls, records := meter.snapshot()
+	if len(deviceCalls) != 1 || deviceCalls[0].hostID != "h1" || deviceCalls[0].deviceID != "d1" {
+		t.Fatalf("attribution = %+v", deviceCalls)
 	}
-	if len(records) != 1 || records[0].workspace != "workspace-host" ||
-		records[0].in != 0 || records[0].out != uint64(len("host-body")) {
+	if len(records) != 1 || records[0].workspace != "workspace-device" ||
+		records[0].in != 0 || records[0].out != uint64(len("device-body")) {
 		t.Fatalf("records = %+v", records)
 	}
 }
 
-func TestRelayUsageHostAttributionFailureStaysUnattributed(t *testing.T) {
+func TestRelayUsageDeviceAttributionFailureStaysUnattributed(t *testing.T) {
 	fixture, meter := relayUsageFixture(t)
-	meter.hostErr = errors.New("enrollment gone")
+	meter.deviceErr = errors.New("grant gone")
 	handler := fixture.server.recordRelayUsage(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		recordHostIdentity(r.Context(), "h1")
+		recordDeviceIdentity(r.Context(), auth.Identity{DeviceID: "d1"})
 		_, _ = w.Write([]byte("body"))
 	}))
 	meta := &requestMeta{route: "/v1/requests/{request_id}", params: map[string]string{"request_id": "r1"}}
 	request := httptest.NewRequest(http.MethodGet, "/v1/requests/r1", nil)
 	request = request.WithContext(withRequestMeta(request.Context(), meta))
 	handler.ServeHTTP(httptest.NewRecorder(), request)
-	if _, _, records := meter.snapshot(); len(records) != 0 {
+	if _, records := meter.snapshot(); len(records) != 0 {
 		t.Fatalf("failed attribution recorded: %+v", records)
 	}
 }

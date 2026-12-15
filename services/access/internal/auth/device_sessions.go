@@ -28,15 +28,6 @@ func (s *Service) activeSession(ctx context.Context, identity Identity) (store.D
 	return permission, err
 }
 
-func (s *Service) sessionHosts(ctx context.Context, identity Identity) (store.DeviceSession, map[string]bool, error) {
-	permission, err := s.activeSession(ctx, identity)
-	if err != nil {
-		return store.DeviceSession{}, nil, err
-	}
-	hosts, err := s.sessions.DeviceSessionHosts(ctx, permission)
-	return permission, hosts, err
-}
-
 func (s *Service) sessionAllowsHost(ctx context.Context, identity Identity, hostID string) (bool, error) {
 	permission, err := s.activeSession(ctx, identity)
 	if err != nil {

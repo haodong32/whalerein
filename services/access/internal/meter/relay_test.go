@@ -100,43 +100,24 @@ func TestWorkspaceForIdentityUsesTheMeterResolver(t *testing.T) {
 	if err != nil || workspace != "workspace-device" {
 		t.Fatalf("device workspace = %q, %v", workspace, err)
 	}
-	workspace, err = m.WorkspaceForHost(context.Background(), "host-1")
-	if err != nil || workspace != "workspace-host" {
-		t.Fatalf("host workspace = %q, %v", workspace, err)
-	}
 
 	if workspace, err := m.WorkspaceForDevice(context.Background(), "", "missing"); workspace != "" || err == nil {
 		t.Fatalf("unknown device = %q, %v", workspace, err)
 	}
-	if workspace, err := m.WorkspaceForHost(context.Background(), "missing"); workspace != "" || err == nil {
-		t.Fatalf("unknown host = %q, %v", workspace, err)
-	}
 	if workspace, err := m.WorkspaceForDevice(context.Background(), "", ""); workspace != "" || err != nil {
 		t.Fatalf("empty device = %q, %v", workspace, err)
-	}
-	if workspace, err := m.WorkspaceForHost(context.Background(), ""); workspace != "" || err != nil {
-		t.Fatalf("empty host = %q, %v", workspace, err)
 	}
 
 	resolver.err = store.ErrNotFound
 	if workspace, err := m.WorkspaceForDevice(context.Background(), "", "device-1"); workspace != "" || err == nil {
 		t.Fatalf("resolver error device = %q, %v", workspace, err)
 	}
-	if workspace, err := m.WorkspaceForHost(context.Background(), "host-1"); workspace != "" || err == nil {
-		t.Fatalf("resolver error host = %q, %v", workspace, err)
-	}
 
 	var nilMeter *Meter
 	if workspace, err := nilMeter.WorkspaceForDevice(context.Background(), "", "device-1"); workspace != "" || err != nil {
 		t.Fatalf("nil meter device = %q, %v", workspace, err)
 	}
-	if workspace, err := nilMeter.WorkspaceForHost(context.Background(), "host-1"); workspace != "" || err != nil {
-		t.Fatalf("nil meter host = %q, %v", workspace, err)
-	}
 	if workspace, err := (&Meter{}).WorkspaceForDevice(context.Background(), "", "device-1"); workspace != "" || err != nil {
 		t.Fatalf("resolver-less device = %q, %v", workspace, err)
-	}
-	if workspace, err := (&Meter{}).WorkspaceForHost(context.Background(), "host-1"); workspace != "" || err != nil {
-		t.Fatalf("resolver-less host = %q, %v", workspace, err)
 	}
 }

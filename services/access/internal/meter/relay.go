@@ -36,20 +36,6 @@ func (m *Meter) WorkspaceForDevice(ctx context.Context, hostID, deviceID string)
 	return m.resolver.WorkspaceForDevice(ctx, hostID, deviceID)
 }
 
-// WorkspaceForHost resolves one enrolled Host to its workspace through the
-// current enrollment. A nil meter, missing resolver or empty host resolves to
-// no workspace.
-func (m *Meter) WorkspaceForHost(ctx context.Context, hostID string) (string, error) {
-	if m == nil || m.resolver == nil || hostID == "" {
-		return "", nil
-	}
-	enrollment, err := m.resolver.Enrollment(ctx, hostID)
-	if err != nil {
-		return "", err
-	}
-	return enrollment.WorkspaceID, nil
-}
-
 // RecordObjectDownload adds S3 object download bytes that object admission
 // already charged to workspace. It folds the bytes into the open
 // (workspace, object, UTC minute) window with bytes_in zero, so object usage

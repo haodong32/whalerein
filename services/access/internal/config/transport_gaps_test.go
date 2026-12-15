@@ -11,25 +11,8 @@ import (
 	whalereinv1 "github.com/whalerein/whalerein/proto/v1/bindings/go"
 )
 
-// A resolved budget keeps its packaged wire identity so the peer validates the
-// exact profile rather than a caller-supplied name.
-func TestTransportProfileWireMappingRejectsUnknownNames(t *testing.T) {
-	for _, name := range whalereinv1.TransportProfileNames() {
-		wire, ok := WireNameForProfile(name)
-		if !ok || wire == "" {
-			t.Fatalf("profile %q has no wire name", name)
-		}
-		resolved, ok := ProfileForWireName(wire)
-		if !ok || resolved != name {
-			t.Fatalf("wire %q resolved to %q/%v, want %q", wire, resolved, ok, name)
-		}
-	}
-	if _, ok := WireNameForProfile("not-a-profile"); ok {
-		t.Fatal("unknown profile name resolved")
-	}
-	if _, ok := ProfileForWireName("not.a.wire.Name"); ok {
-		t.Fatal("unknown wire name resolved")
-	}
+// Unknown wire profile names map to the unspecified enum value.
+func TestWireProfileForRejectsUnknownNames(t *testing.T) {
 	if got := wireProfileFor("not.a.wire.Name"); got != whalereinv1.TransportProfile_TRANSPORT_PROFILE_UNSPECIFIED {
 		t.Fatalf("unknown wire profile = %v", got)
 	}

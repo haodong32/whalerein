@@ -89,26 +89,6 @@ func wireProfileFor(wireName string) whalereinv1.TransportProfile {
 	return whalereinv1.TransportProfile_TRANSPORT_PROFILE_UNSPECIFIED
 }
 
-// WireNameForProfile maps a packaged profile name to its enum wire name.
-func WireNameForProfile(name string) (string, bool) {
-	values, ok := whalereinv1.TransportProfileValuesFor(name)
-	if !ok {
-		return "", false
-	}
-	return values.WireName, true
-}
-
-// ProfileForWireName resolves an enum wire name to the packaged profile name.
-func ProfileForWireName(wireName string) (string, bool) {
-	for _, name := range whalereinv1.TransportProfileNames() {
-		values, ok := whalereinv1.TransportProfileValuesFor(name)
-		if ok && values.WireName == wireName {
-			return name, true
-		}
-	}
-	return "", false
-}
-
 // ceilDiv returns ceil(value/divisor). Callers must reject a zero divisor.
 func ceilDiv(value, divisor uint64) uint64 {
 	return value/divisor + boolToUint64(value%divisor != 0)

@@ -63,7 +63,7 @@ func TestParseChannelAcceptsExactlyTheDocumentedNames(t *testing.T) {
 		"host/h/request", "host/h/result", "host/h/event", "host/h/live",
 		"host/h/svc/self-status/request", "host/h/svc/self-status/reply",
 		"host/h/device/d/event", "host/h/device/d/notice", "host/h/device/d/live",
-		"host/h/device/d/query", "host/h/device/d/reply", "host/h/device/d/ack", "host/h/device/d/ready",
+		"host/h/device/d/query", "host/h/device/d/reply", "host/h/device/d/ack",
 		"presence/h", "presence/device/d",
 	}
 	for _, channel := range valid {

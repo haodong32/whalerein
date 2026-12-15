@@ -366,15 +366,6 @@ func TestRevocationScopeHelpers(t *testing.T) {
 	if (ConnectionRef{Epoch: "bad/epoch", ID: 1}).Valid() || (ConnectionRef{}).Valid() {
 		t.Fatal("invalid connection ref accepted")
 	}
-	if parsed, ok := ParseConnectionRef("e:2"); !ok || parsed.ID != 2 {
-		t.Fatal("parse connection ref")
-	}
-	if _, ok := ParseConnectionRef("e:0"); ok {
-		t.Fatal("zero connection accepted")
-	}
-	if _, ok := ParseConnectionRef("bad/epoch:1"); ok {
-		t.Fatal("bad epoch accepted")
-	}
 	if (ScopeConnection{Ref: ref, ClientID: "client"}).Valid() != true || (ScopeConnection{Ref: ref}).Valid() {
 		t.Fatal("scope connection validity")
 	}

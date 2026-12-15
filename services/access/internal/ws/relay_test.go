@@ -132,7 +132,6 @@ func TestChannelConstructorsAndParseChannel(t *testing.T) {
 		DeviceReplyChannel("h1", "d1"),
 		DeviceEventChannel("h1", "d1"),
 		DeviceNoticeChannel("h1", "d1"),
-		DeviceReadyChannel("h1", "d1"),
 		DeviceCommandChannel("h1", "d1"),
 		DeviceReadChannel("h1", "d1"),
 		DeviceHeartbeatChannel("h1", "d1"),

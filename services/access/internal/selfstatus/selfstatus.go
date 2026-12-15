@@ -20,7 +20,6 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
-	"math"
 	"regexp"
 	"sync"
 	"time"
@@ -510,20 +509,6 @@ func ValidateExchange(grantID string, challenge []byte, deviceID string, frame [
 		return ErrInvalid
 	}
 	return nil
-}
-
-// remainingSeconds renders the positive remaining whole seconds for the
-// expiry interval, rounded up.
-func remainingSeconds(timeout time.Duration) *uint32 {
-	if timeout <= 0 {
-		return nil
-	}
-	seconds := uint64(math.Ceil(timeout.Seconds()))
-	if seconds == 0 || seconds > math.MaxUint32 {
-		return nil
-	}
-	value := uint32(seconds)
-	return &value
 }
 
 func (s *Service) observe(stage string, started time.Time, outcome string) {

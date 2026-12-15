@@ -297,10 +297,6 @@ func TestHostsRouteReturnsAuthorizedHostsAndPresence(t *testing.T) {
 	assertError(t, recorder, http.StatusInternalServerError, whalereinv1.ErrorCode_internal)
 }
 
-func submitBody() []byte {
-	return []byte(`{"requestId":"r1","kind":"REQUEST_KIND_COMMAND","commandId":"c1","payloadDigest":"ZGlnZXN0","expiresAtUnixMs":4102444800000,"protocolVersion":1,"body":"Ym9keQ=="}`)
-}
-
 func TestDeleteDeviceRouteRevokesAuthorizedDevice(t *testing.T) {
 	f := newAPIFixture(t)
 	recorder := doRequest(t, f.server.PublicHandler(), http.MethodDelete, "/v1/devices/d1", nil, map[string]string{"Authorization": "Bearer admin-token"})

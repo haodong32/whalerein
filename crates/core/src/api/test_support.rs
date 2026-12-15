@@ -2836,30 +2836,6 @@ async fn serve_broker_connection(shared: Arc<BrokerShared>, stream: tokio::net::
                 shared.ready.notify_waiters();
             }
             Some(crate::access::ws::FrameType::Publish) => {
-                if let Some(rest) = frame.channel.strip_prefix("host/") {
-                    if let Some((host_id, device_part)) = rest.split_once("/device/") {
-                        if let Some(device_id) = device_part.strip_suffix("/ready") {
-                            let mut state = shared.state.lock().unwrap();
-                            if let Some(conn) = state.connections.get_mut(&id) {
-                                for ch in [
-                                    crate::access::device_event_channel(host_id, device_id),
-                                    crate::access::device_notice_channel(host_id, device_id),
-                                    crate::access::device_reply_channel(host_id, device_id),
-                                    crate::access::device_receipt_channel(host_id, device_id),
-                                    crate::access::device_state_channel(host_id, device_id),
-                                    crate::access::device_heartbeat_ack_channel(host_id, device_id),
-                                    crate::access::device_live_channel(host_id, device_id),
-                                ] {
-                                    if !conn.filters.contains(&ch) {
-                                        conn.filters.push(ch);
-                                    }
-                                }
-                            }
-                            shared.ready.notify_waiters();
-                            continue;
-                        }
-                    }
-                }
                 if frame.channel.ends_with("/read") {
                     let Ok(request_id) = String::from_utf8(frame.correlation.clone()) else {
                         continue;

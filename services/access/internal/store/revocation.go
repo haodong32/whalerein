@@ -23,26 +23,12 @@ func (r ConnectionRef) String() string {
 	return r.Epoch + ":" + strconv.FormatUint(r.ID, 10)
 }
 
-// Valid reports whether the reference names a broker epoch and connection.
+// Valid reports whether the reference names a transport epoch and connection.
 func (r ConnectionRef) Valid() bool {
 	return r.Epoch != "" && r.ID != 0 && !strings.ContainsAny(r.Epoch, ":/ \t\r\n")
 }
 
-// ParseConnectionRef parses the reserved connection reference property, the
-// snapshot `ref` field and the durable receipt columns.
-func ParseConnectionRef(value string) (ConnectionRef, bool) {
-	epoch, rawID, ok := strings.Cut(strings.TrimSpace(value), ":")
-	if !ok || epoch == "" || rawID == "" || strings.ContainsAny(epoch, "/ \t\r\n") {
-		return ConnectionRef{}, false
-	}
-	id, err := strconv.ParseUint(rawID, 10, 64)
-	if err != nil || id == 0 {
-		return ConnectionRef{}, false
-	}
-	return ConnectionRef{Epoch: epoch, ID: id}, true
-}
-
-// ScopeConnection is one admitted Broker connection frozen into a revocation
+// ScopeConnection is one admitted transport connection frozen into a revocation
 // scope. ClientID is the actual broker client id, which may carry a bounded
 // suffix for a second device connection.
 type ScopeConnection struct {

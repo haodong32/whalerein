@@ -111,7 +111,6 @@ const (
 	VerbReply        = "reply"
 	VerbNotice       = "notice"
 	VerbAck          = "ack"
-	VerbReady        = "ready"
 	VerbCommand      = "command"
 	VerbRead         = "read"
 	VerbHeartbeat    = "heartbeat"
@@ -155,9 +154,6 @@ func DeviceEventChannel(hostID, deviceID string) string {
 }
 func DeviceNoticeChannel(hostID, deviceID string) string {
 	return "host/" + hostID + "/device/" + deviceID + "/notice"
-}
-func DeviceReadyChannel(hostID, deviceID string) string {
-	return "host/" + hostID + "/device/" + deviceID + "/ready"
 }
 func DeviceCommandChannel(hostID, deviceID string) string {
 	return "host/" + hostID + "/device/" + deviceID + "/command"
@@ -230,7 +226,7 @@ func parseChannel(channel string) (parsedChannel, error) {
 		}
 		if len(rest) == 3 && rest[0] == "device" && rest[1] != "" {
 			switch rest[2] {
-			case "event", "notice", "live", "query", "reply", "ack", "ready",
+			case "event", "notice", "live", "query", "reply", "ack",
 				verbCommand, verbRead, verbHeartbeat,
 				verbReceipt, verbState, verbHeartbeatAck:
 				return parsedChannel{kind: channelDevice, host: host, device: rest[1], verb: rest[2]}, nil

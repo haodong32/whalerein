@@ -4,7 +4,6 @@ import (
 	"bytes"
 	"context"
 	"errors"
-	"math"
 	"testing"
 	"time"
 
@@ -36,18 +35,6 @@ func TestNewRejectsMissingBoundedDependencies(t *testing.T) {
 	})
 	if err != nil || custom.MaxFrameSize() != 128 {
 		t.Fatalf("custom max frame = %d err=%v", custom.MaxFrameSize(), err)
-	}
-}
-
-func TestRemainingSecondsIsBounded(t *testing.T) {
-	if remainingSeconds(0) != nil || remainingSeconds(-time.Second) != nil {
-		t.Fatal("a non-positive timeout must not publish")
-	}
-	if got := remainingSeconds(1500 * time.Millisecond); got == nil || *got != 2 {
-		t.Fatalf("rounded expiry = %v", got)
-	}
-	if remainingSeconds(time.Duration(math.MaxInt64)) != nil {
-		t.Fatal("an expiry above the WebSocket interval ceiling must be omitted")
 	}
 }
 
