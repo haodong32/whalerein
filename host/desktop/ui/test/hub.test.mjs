@@ -212,6 +212,13 @@ test('AC-07/14/15/20/24 Advanced hot-applies Standalone mode and focuses the uns
   await waitForCall(page, 'set_standalone_relay', { address: 'relay.example.test:8443' });
   await expect(relay).toHaveValue('relay.example.test:8443');
   await expect(page.getByText('Relay address unset')).toHaveCount(0);
+  await relay.fill('wss://relay.example.test/v1/ws');
+  await button(page, 'Apply').click();
+  await waitForCall(page, 'set_standalone_relay', {
+    address: 'wss://relay.example.test/v1/ws'
+  });
+  await expect(page.getByRole('alert')).toHaveCount(0);
+  await expect(relay).toHaveValue('wss://relay.example.test/v1/ws');
   await button(page, 'Use Cloud').click();
   await waitForCall(page, 'switch_service_mode', { mode: 'cloud', cloudEnvironment: 'production' });
   await expect(relay).toHaveCount(0);
@@ -479,7 +486,10 @@ test('Native Hub bridge projects wire snapshots and keeps RPC identities intact'
       },
       owner_agent_incarnation: { current_instance_id: 'instance-1', started_at_unix_ms: 42 },
       diagnostics_endpoint: { endpoint: '[::1]:31234' },
-      service_settings: { mode: 'standalone', standaloneRelay: 'relay.example.invalid:8080' },
+      service_settings: {
+        mode: 'standalone',
+        standaloneRelay: 'wss://relay.example.invalid/v1/ws'
+      },
       sign_in_status: { state: 'waiting', url: 'https://example.invalid/login' },
       list_sources: [null, {}, source],
       apply_dsh_app_server: { sources: [source], restartRequired: true },
@@ -527,7 +537,7 @@ test('Native Hub bridge projects wire snapshots and keeps RPC identities intact'
     await bridge.revokeDevice('device-1');
     await bridge.decidePairing('claim-1', true);
     await bridge.switchServiceMode('cloud', 'production');
-    await bridge.setStandaloneRelay('relay.example.invalid:8080');
+    await bridge.setStandaloneRelay('wss://relay.example.invalid/v1/ws');
     await bridge.beginCloudSignIn();
     await bridge.cancelCloudSignIn();
     await bridge.signOutCloud();
@@ -593,7 +603,7 @@ test('Native Hub bridge projects wire snapshots and keeps RPC identities intact'
   );
   assert.equal(result.incarnation.currentInstanceId, 'instance-1');
   assert.equal(result.diagnostics.endpoint, '[::1]:31234');
-  assert.equal(result.settings.standaloneRelay, 'relay.example.invalid:8080');
+  assert.equal(result.settings.standaloneRelay, 'wss://relay.example.invalid/v1/ws');
   assert.equal(result.signIn.url, 'https://example.invalid/login');
   assert.deepEqual(
     result.sources.map((item) => item.appServer.state),
@@ -613,7 +623,7 @@ test('Native Hub bridge projects wire snapshots and keeps RPC identities intact'
     ['revoke_device', { deviceId: 'device-1' }],
     ['decide_pairing', { claimId: 'claim-1', approve: true }],
     ['switch_service_mode', { mode: 'cloud', cloudEnvironment: 'production' }],
-    ['set_standalone_relay', { address: 'relay.example.invalid:8080' }],
+    ['set_standalone_relay', { address: 'wss://relay.example.invalid/v1/ws' }],
     ['begin_cloud_sign_in', {}],
     ['cancel_cloud_sign_in', {}],
     ['sign_out_cloud', {}],

@@ -163,7 +163,21 @@ function safeHttpUrl(raw: unknown): string {
   return '';
 }
 
-export const RELAY_ADDRESS = /^[a-z0-9.:[\]_-]+:\d{1,5}$/i;
+const RELAY_ADDRESS = /^[a-z0-9.:[\]_-]+:\d{1,5}$/i;
+
+export function isRelayAddress(value: string): boolean {
+  const text = value.trim();
+  if (!text) return false;
+  if (text.includes('://')) {
+    try {
+      const url = new URL(text);
+      return (url.protocol === 'ws:' || url.protocol === 'wss:') && url.hostname.length > 0;
+    } catch {
+      return false;
+    }
+  }
+  return RELAY_ADDRESS.test(text);
+}
 
 export function projectServiceSettings(raw: unknown): ServiceSettings {
   const value = (raw ?? {}) as Record<string, unknown>;
@@ -178,7 +192,7 @@ export function projectServiceSettings(raw: unknown): ServiceSettings {
         : 'production',
     allowEnvironmentSelection,
     accountEmail: safeText(value.accountEmail, 254) || null,
-    standaloneRelay: typeof relay === 'string' && RELAY_ADDRESS.test(relay) ? relay : null,
+    standaloneRelay: typeof relay === 'string' && isRelayAddress(relay) ? relay.trim() : null,
     hostName: safeText(value.hostName, 255) || null,
     hostId: ownerId(value.hostId),
     fingerprint: safeText(value.fingerprint, 128) || null,

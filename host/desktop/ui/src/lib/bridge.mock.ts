@@ -1,7 +1,7 @@
 import {
   PAIRING_STATES,
-  RELAY_ADDRESS,
   count,
+  isRelayAddress,
   projectDiagnosticsEndpoint,
   projectIncarnation,
   projectOwnerSnapshot,
@@ -350,7 +350,7 @@ export function createMockBridge(): HubBridge {
     async setStandaloneRelay(address) {
       record('set_standalone_relay', { address });
       ensureNetwork();
-      if (address && !RELAY_ADDRESS.test(address))
+      if (address && !isRelayAddress(address))
         throw new HubBridgeError('Enter a valid relay address.');
       service.standaloneRelay = address || null;
       cloud = initialCloud(address ? 'standalone' : 'standalone-unset');
