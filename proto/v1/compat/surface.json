@@ -35,7 +35,8 @@
     "whalerein.v1.ToolOutcome",
     "whalerein.v1.ToolStage",
     "whalerein.v1.TransportProfile",
-    "whalerein.v1.WaitReason"
+    "whalerein.v1.WaitReason",
+    "whalerein.v1.WsFrameType"
   ],
   "errorCodes": [
     "error_code_unspecified",
@@ -274,7 +275,8 @@
     "whalerein.v1.WaitSession",
     "whalerein.v1.WatchClosed",
     "whalerein.v1.WatchReady",
-    "whalerein.v1.WatchSession"
+    "whalerein.v1.WatchSession",
+    "whalerein.v1.WsFrame"
   ],
   "channels": [
     "host/{host_id}/request",

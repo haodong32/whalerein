@@ -903,6 +903,36 @@
         "name": "WAIT_TIMEOUT",
         "number": 3
       }
+    ],
+    "WsFrameType": [
+      {
+        "name": "WS_FRAME_TYPE_UNSPECIFIED",
+        "number": 0
+      },
+      {
+        "name": "WS_FRAME_TYPE_SUBSCRIBE",
+        "number": 1
+      },
+      {
+        "name": "WS_FRAME_TYPE_UNSUBSCRIBE",
+        "number": 2
+      },
+      {
+        "name": "WS_FRAME_TYPE_PUBLISH",
+        "number": 3
+      },
+      {
+        "name": "WS_FRAME_TYPE_DELIVER",
+        "number": 4
+      },
+      {
+        "name": "WS_FRAME_TYPE_ACK",
+        "number": 5
+      },
+      {
+        "name": "WS_FRAME_TYPE_REAUTH",
+        "number": 8
+      }
     ]
   },
   "file": "proto/v1/whalerein.proto",
@@ -8497,6 +8527,67 @@
           "repeated": false,
           "type": "TYPE_MESSAGE",
           "type_name": "whalerein.v1.ObservationInterests"
+        }
+      ]
+    },
+    "WsFrame": {
+      "fields": [
+        {
+          "json_name": "type",
+          "name": "type",
+          "number": 1,
+          "repeated": false,
+          "type": "TYPE_ENUM",
+          "type_name": "whalerein.v1.WsFrameType"
+        },
+        {
+          "json_name": "flags",
+          "name": "flags",
+          "number": 2,
+          "repeated": false,
+          "type": "TYPE_UINT32"
+        },
+        {
+          "json_name": "messageId",
+          "name": "message_id",
+          "number": 3,
+          "repeated": false,
+          "type": "TYPE_UINT64"
+        },
+        {
+          "json_name": "deadlineUnixMs",
+          "name": "deadline_unix_ms",
+          "number": 4,
+          "repeated": false,
+          "type": "TYPE_INT64"
+        },
+        {
+          "json_name": "errorCode",
+          "name": "error_code",
+          "number": 5,
+          "repeated": false,
+          "type": "TYPE_UINT32"
+        },
+        {
+          "json_name": "channel",
+          "name": "channel",
+          "number": 6,
+          "repeated": false,
+          "type": "TYPE_STRING"
+        },
+        {
+          "json_name": "correlation",
+          "name": "correlation",
+          "number": 7,
+          "repeated": false,
+          "type": "TYPE_BYTES"
+        },
+        {
+          "json_name": "body",
+          "name": "body",
+          "number": 8,
+          "repeated": false,
+          "type": "TYPE_BYTES"
         }
       ]
     }
