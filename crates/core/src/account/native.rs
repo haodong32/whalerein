@@ -283,6 +283,14 @@ pub(crate) struct RegionalPermission {
 }
 
 impl RegionalPermission {
+    /// True when this permit can serve the requested Access origin. `None`
+    /// accepts any origin for callers that only need the current session.
+    pub(crate) fn matches_origin(&self, target_origin: Option<&str>) -> bool {
+        target_origin.is_none_or(|want| {
+            self.access_origin.as_str().trim_end_matches('/') == want.trim_end_matches('/')
+        })
+    }
+
     /// True while the cached permit does not yet need renewal.
     pub(crate) fn is_fresh(&self, now: u64, session_expires: u64) -> bool {
         renewal::is_fresh(self.expires_at, self.renew_after, now, session_expires)
@@ -592,14 +600,8 @@ impl AccountClient {
                 ));
             }
             let now = unix_now();
-            let origin_matches = |permit: &RegionalPermission| {
-                target_origin.is_none_or(|want| {
-                    permit.access_origin.as_str().trim_end_matches('/')
-                        == want.trim_end_matches('/')
-                })
-            };
             if regional.permission.as_ref().is_some_and(|permit| {
-                permit.is_fresh(now, active.expires) && origin_matches(permit)
+                permit.is_fresh(now, active.expires) && permit.matches_origin(target_origin)
             }) {
                 return Ok(regional.clone());
             }
@@ -631,11 +633,9 @@ impl AccountClient {
         let mut permission = match renewed {
             Ok(permission) => permission,
             Err(error @ (CoreError::Timeout | CoreError::Unavailable(_))) => {
-                if regional
-                    .permission
-                    .as_ref()
-                    .is_some_and(|permit| permit.expires_at > unix_now())
-                {
+                if regional.permission.as_ref().is_some_and(|permit| {
+                    permit.expires_at > unix_now() && permit.matches_origin(target_origin)
+                }) {
                     return Ok(regional.clone());
                 }
                 return Err(error);

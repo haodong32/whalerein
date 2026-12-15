@@ -657,6 +657,53 @@ async fn account_regional_permission_uses_cache_during_outage_and_rejects_stale_
 }
 
 #[tokio::test]
+async fn account_regional_permission_does_not_return_another_origins_cache_during_outage() {
+    let server = MockServer::start(Arc::new(|request| {
+        match request.path.as_str() {
+            "/api/v1/client/session/permission/challenge" => MockResponse::empty(503),
+            _ => MockResponse::empty(404),
+        }
+    }))
+    .await;
+    let directory = tempfile::tempdir().unwrap();
+    let (instance, secrets, _) = native_test_instance(directory.path());
+    let client = native_test_client(&instance, &secrets, &server, true).await;
+    let identity = DeviceIdentity {
+        device_id: "fixture-device".into(),
+        key: crate::security::StaticIdentity::generate(),
+    };
+    let mut active = seed_session(&client, "fixture-session");
+    active.regional = Some(RegionalSession {
+        id: active.id.clone(),
+        device_id: identity.device_id.clone(),
+        permission: Some(RegionalPermission {
+            region: "current-region".into(),
+            revision: 1,
+            access_origin: Url::parse("https://current.fixture.test").unwrap(),
+            expires_at: unix_now() + 300,
+            permit: "fixture-permit".into(),
+            renew_after: unix_now().saturating_sub(1),
+        }),
+    });
+    client
+        .save(&AccountState {
+            active: Some(active),
+            ..AccountState::default()
+        })
+        .unwrap();
+
+    // The valid cached permit belongs to a different Access origin. A failed
+    // renewal for the requested origin must not silently fall back to it.
+    let result = client
+        .regional_session_for_origin(&identity, Some("https://other.fixture.test"))
+        .await;
+    assert!(
+        matches!(result, Err(CoreError::Unavailable(_))),
+        "wrong-origin cached permit was returned during an outage"
+    );
+}
+
+#[tokio::test]
 async fn terminal_revocation_responses_remove_pending_signouts() {
     let server = MockServer::start(Arc::new(|request| {
         let status = match request.path.as_str() {
