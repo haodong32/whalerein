@@ -104,57 +104,16 @@ impl AppController {
     }
 
     pub(super) async fn load_session_agents(&self, host_id: &str) -> AppResult<()> {
-        self.shared
-            .update(|state| state.session_management.begin_agents(host_id));
+        let generation = self
+            .shared
+            .mutate_mut(|state| state.session_management.begin_agents(host_id));
         match self.shared.backend.load_session_agents(host_id).await {
             Ok(agents) => {
                 let agents = agents.into_iter().map(Into::into).collect();
-                self.shared
-                    .update(|state| state.session_management.apply_agents(host_id, agents));
-                Ok(())
-            }
-            Err(error) => {
-                let error = AppError::from(error);
-                self.shared
-                    .update(|state| state.session_management.fail_agents(host_id, error.clone()));
-                Err(error)
-            }
-        }
-    }
-
-    pub(super) async fn load_session_create_agents(&self, host_id: &str) -> AppResult<()> {
-        self.shared
-            .update(|state| state.session_management.begin_agents(host_id));
-        match self
-            .shared
-            .backend
-            .load_session_create_agents(host_id)
-            .await
-        {
-            Ok(agents) => {
-                let agents = agents.into_iter().map(Into::into).collect();
-                self.shared
-                    .update(|state| state.session_management.apply_agents(host_id, agents));
-                Ok(())
-            }
-            Err(error) => {
-                let error = AppError::from(error);
-                self.shared
-                    .update(|state| state.session_management.fail_agents(host_id, error.clone()));
-                Err(error)
-            }
-        }
-    }
-
-    pub(super) async fn load_session_create_support(&self, host_id: &str) -> AppResult<()> {
-        self.shared
-            .update(|state| state.session_management.begin_create_support(host_id));
-        match self.shared.backend.session_create_supported(host_id).await {
-            Ok(supported) => {
                 self.shared.update(|state| {
                     state
                         .session_management
-                        .apply_create_support(host_id, supported)
+                        .apply_agents(generation, host_id, agents)
                 });
                 Ok(())
             }
@@ -163,7 +122,63 @@ impl AppController {
                 self.shared.update(|state| {
                     state
                         .session_management
-                        .fail_create_support(host_id, error.clone())
+                        .fail_agents(generation, host_id, error.clone())
+                });
+                Err(error)
+            }
+        }
+    }
+
+    pub(super) async fn load_session_create_agents(&self, host_id: &str) -> AppResult<()> {
+        let generation = self
+            .shared
+            .mutate_mut(|state| state.session_management.begin_agents(host_id));
+        match self
+            .shared
+            .backend
+            .load_session_create_agents(host_id)
+            .await
+        {
+            Ok(agents) => {
+                let agents = agents.into_iter().map(Into::into).collect();
+                self.shared.update(|state| {
+                    state
+                        .session_management
+                        .apply_agents(generation, host_id, agents)
+                });
+                Ok(())
+            }
+            Err(error) => {
+                let error = AppError::from(error);
+                self.shared.update(|state| {
+                    state
+                        .session_management
+                        .fail_agents(generation, host_id, error.clone())
+                });
+                Err(error)
+            }
+        }
+    }
+
+    pub(super) async fn load_session_create_support(&self, host_id: &str) -> AppResult<()> {
+        let generation = self
+            .shared
+            .mutate_mut(|state| state.session_management.begin_create_support(host_id));
+        match self.shared.backend.session_create_supported(host_id).await {
+            Ok(supported) => {
+                self.shared.update(|state| {
+                    state
+                        .session_management
+                        .apply_create_support(generation, host_id, supported)
+                });
+                Ok(())
+            }
+            Err(error) => {
+                let error = AppError::from(error);
+                self.shared.update(|state| {
+                    state
+                        .session_management
+                        .fail_create_support(generation, host_id, error.clone())
                 });
                 Err(error)
             }

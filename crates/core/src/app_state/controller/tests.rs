@@ -1459,6 +1459,29 @@ async fn a_late_session_load_cannot_resurrect_a_forgotten_identity() {
 }
 
 #[tokio::test]
+async fn forgetting_a_device_clears_session_management_projections() {
+    let (controller, _) = scenario_controller("management.model-picker");
+    controller
+        .dispatch(AppAction::LoadSessionAgents {
+            host_id: "host-local".to_owned(),
+        })
+        .await
+        .expect("agents");
+    assert_eq!(all(&controller).session_management.agents.len(), 1);
+
+    controller
+        .dispatch(AppAction::ForgetDevice)
+        .await
+        .expect("forget");
+
+    let management = all(&controller).session_management;
+    assert!(
+        management.agents.is_empty(),
+        "forgetting the device must drop the previous identity's Agent rows"
+    );
+}
+
+#[tokio::test]
 async fn diagnostics_clear_drops_the_capture() {
     let (controller, _) = scenario_controller("conversation.idle-ready");
     controller

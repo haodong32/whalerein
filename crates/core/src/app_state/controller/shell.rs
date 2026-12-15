@@ -108,6 +108,7 @@ impl AppController {
         self.shared.update(|state| {
             state.conversation.close();
             state.session_list.reset_identity();
+            state.session_management.reset_identity();
             state.shell.reset_identity();
         });
         self.refresh_shell().await

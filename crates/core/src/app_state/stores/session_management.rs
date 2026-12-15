@@ -67,8 +67,10 @@ pub(crate) struct SessionManagementStore {
     details_error: Option<AppError>,
     agents: Vec<AppSessionAgent>,
     agents_host_id: String,
+    agents_fence: OpFence,
     agents_status: LoadStatus,
     agents_error: Option<AppError>,
+    support_fence: OpFence,
     create_supported: bool,
     create_supported_known: bool,
     create_supported_error: Option<AppError>,
@@ -83,6 +85,44 @@ impl SessionManagementStore {
 
     fn bump(&mut self) {
         self.revision += 1;
+    }
+
+    /// Drop every identity-scoped projection and invalidate all in-flight
+    /// reads so a result from the previous account cannot repopulate the
+    /// session-management surface after forget or revoke.
+    pub(crate) fn reset_identity(&mut self) {
+        self.catalog_fence.invalidate();
+        self.session_model_fence.invalidate();
+        self.selection_fence.invalidate();
+        self.create_fence.invalidate();
+        self.fork_fence.invalidate();
+        self.details_fence.invalidate();
+        self.agents_fence.invalidate();
+        self.support_fence.invalidate();
+        self.scope = Scope::default();
+        self.catalog = None;
+        self.catalog_status = LoadStatus::Idle;
+        self.catalog_error = None;
+        self.session_model = None;
+        self.session_model_status = LoadStatus::Idle;
+        self.session_model_error = None;
+        self.stale = false;
+        self.selection = ModelSelectionView::default();
+        self.create = CreateSessionView::default();
+        self.fork = ForkSessionView::default();
+        self.details = None;
+        self.details_status = LoadStatus::Idle;
+        self.details_error = None;
+        self.agents.clear();
+        self.agents_host_id.clear();
+        self.agents_status = LoadStatus::Idle;
+        self.agents_error = None;
+        self.create_supported = false;
+        self.create_supported_known = false;
+        self.create_supported_error = None;
+        self.cached_catalogs.clear();
+        self.cached_session_models.clear();
+        self.bump();
     }
 
     pub(crate) fn snapshot(&self) -> SessionManagementSnapshot {
@@ -334,15 +374,22 @@ impl SessionManagementStore {
         self.agents_host_id.is_empty() || self.agents_host_id == host_id
     }
 
-    pub(crate) fn begin_agents(&mut self, host_id: &str) {
+    pub(crate) fn begin_agents(&mut self, host_id: &str) -> OpToken {
         self.switch_agents_host(host_id);
+        let token = self.agents_fence.begin();
         self.agents_status = LoadStatus::Loading;
         self.agents_error = None;
         self.bump();
+        token
     }
 
-    pub(crate) fn apply_agents(&mut self, host_id: &str, agents: Vec<AppSessionAgent>) {
-        if !self.accepts_agents_result(host_id) {
+    pub(crate) fn apply_agents(
+        &mut self,
+        token: OpToken,
+        host_id: &str,
+        agents: Vec<AppSessionAgent>,
+    ) {
+        if !self.agents_fence.accepts(token) || !self.accepts_agents_result(host_id) {
             return;
         }
         self.agents = agents;
@@ -352,8 +399,8 @@ impl SessionManagementStore {
         self.bump();
     }
 
-    pub(crate) fn fail_agents(&mut self, host_id: &str, error: AppError) {
-        if !self.accepts_agents_result(host_id) {
+    pub(crate) fn fail_agents(&mut self, token: OpToken, host_id: &str, error: AppError) {
+        if !self.agents_fence.accepts(token) || !self.accepts_agents_result(host_id) {
             return;
         }
         self.agents.clear();
@@ -363,15 +410,22 @@ impl SessionManagementStore {
         self.bump();
     }
 
-    pub(crate) fn begin_create_support(&mut self, host_id: &str) {
+    pub(crate) fn begin_create_support(&mut self, host_id: &str) -> OpToken {
         self.switch_agents_host(host_id);
+        let token = self.support_fence.begin();
         self.create_supported_known = false;
         self.create_supported_error = None;
         self.bump();
+        token
     }
 
-    pub(crate) fn apply_create_support(&mut self, host_id: &str, supported: bool) {
-        if !self.accepts_agents_result(host_id) {
+    pub(crate) fn apply_create_support(
+        &mut self,
+        token: OpToken,
+        host_id: &str,
+        supported: bool,
+    ) {
+        if !self.support_fence.accepts(token) || !self.accepts_agents_result(host_id) {
             return;
         }
         self.agents_host_id = host_id.to_owned();
@@ -381,8 +435,13 @@ impl SessionManagementStore {
         self.bump();
     }
 
-    pub(crate) fn fail_create_support(&mut self, host_id: &str, error: AppError) {
-        if !self.accepts_agents_result(host_id) {
+    pub(crate) fn fail_create_support(
+        &mut self,
+        token: OpToken,
+        host_id: &str,
+        error: AppError,
+    ) {
+        if !self.support_fence.accepts(token) || !self.accepts_agents_result(host_id) {
             return;
         }
         self.agents_host_id = host_id.to_owned();
@@ -891,16 +950,18 @@ mod tests {
         assert!(snapshot.details.is_none());
         assert_eq!(snapshot.host_id, "host");
 
-        store.begin_agents("host");
-        store.fail_agents("host", AppError::from_code("unavailable"));
+        let agents = store.begin_agents("host");
+        store.fail_agents(agents, "host", AppError::from_code("unavailable"));
         let snapshot = store.snapshot();
         assert_eq!(snapshot.agents_status, LoadStatus::Failed);
         assert!(!snapshot.can_create);
         assert_eq!(snapshot.agents_host_id, "host");
 
-        store.begin_create_support("host");
-        store.apply_create_support("host", true);
+        let support = store.begin_create_support("host");
+        store.apply_create_support(support, "host", true);
+        let agents = store.begin_agents("host");
         store.apply_agents(
+            agents,
             "host",
             vec![AppSessionAgent {
                 agent_id: "a1".into(),
@@ -1006,27 +1067,29 @@ mod tests {
     #[test]
     fn switching_agent_hosts_drops_the_previous_rows_and_support() {
         let mut store = SessionManagementStore::default();
-        store.begin_agents("host-a");
-        store.apply_create_support("host-a", true);
-        store.apply_agents("host-a", vec![agent("a1")]);
+        let agents_a = store.begin_agents("host-a");
+        let support_a = store.begin_create_support("host-a");
+        store.apply_create_support(support_a, "host-a", true);
+        store.apply_agents(agents_a, "host-a", vec![agent("a1")]);
         assert!(store.snapshot().can_create);
 
-        store.begin_agents("host-b");
+        let agents_b = store.begin_agents("host-b");
         let snapshot = store.snapshot();
         assert_eq!(snapshot.agents_host_id, "host-b");
         assert!(snapshot.agents.is_empty());
         assert!(!snapshot.can_create);
 
         // A late response for the previous host must not rebind the projection.
-        store.apply_agents("host-a", vec![agent("a1")]);
-        store.apply_create_support("host-a", true);
+        store.apply_agents(agents_a, "host-a", vec![agent("a1")]);
+        store.apply_create_support(support_a, "host-a", true);
         let snapshot = store.snapshot();
         assert_eq!(snapshot.agents_host_id, "host-b");
         assert!(snapshot.agents.is_empty());
         assert!(!snapshot.can_create);
 
-        store.apply_agents("host-b", vec![agent("b1")]);
-        store.apply_create_support("host-b", true);
+        let support_b = store.begin_create_support("host-b");
+        store.apply_agents(agents_b, "host-b", vec![agent("b1")]);
+        store.apply_create_support(support_b, "host-b", true);
         let snapshot = store.snapshot();
         assert_eq!(snapshot.agents_host_id, "host-b");
         assert_eq!(snapshot.agents.len(), 1);
