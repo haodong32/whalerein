@@ -6,7 +6,6 @@ package main
 
 import (
 	"encoding/base64"
-	"encoding/binary"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -48,68 +47,43 @@ type wireFrame struct {
 }
 
 func encodeFrame(frame wireFrame) []byte {
-	// The fixed header is 32 bytes; the three big-endian length prefixes add
-	// another 8 bytes before their fields.
-	raw := make([]byte, 32+2+len(frame.Channel)+2+len(frame.Correlation)+4+len(frame.Body))
-	raw[0] = frameVersion
-	raw[1] = frame.Type
-	binary.BigEndian.PutUint16(raw[2:], frame.Flags)
-	binary.BigEndian.PutUint64(raw[4:], frame.MessageID)
-	binary.BigEndian.PutUint64(raw[12:], frame.Seq)
-	binary.BigEndian.PutUint64(raw[20:], uint64(frame.Deadline))
-	binary.BigEndian.PutUint32(raw[28:], frame.ErrorCode)
-	offset := 32
-	binary.BigEndian.PutUint16(raw[offset:], uint16(len(frame.Channel)))
-	offset += 2
-	copy(raw[offset:], frame.Channel)
-	offset += len(frame.Channel)
-	binary.BigEndian.PutUint16(raw[offset:], uint16(len(frame.Correlation)))
-	offset += 2
-	copy(raw[offset:], frame.Correlation)
-	offset += len(frame.Correlation)
-	binary.BigEndian.PutUint32(raw[offset:], uint32(len(frame.Body)))
-	offset += 4
-	copy(raw[offset:], frame.Body)
+	wire := &whalereinv1.WsFrame{
+		Type:           whalereinv1.WsFrameType(frame.Type),
+		Flags:          uint32(frame.Flags),
+		MessageId:      frame.MessageID,
+		DeadlineUnixMs: frame.Deadline,
+		ErrorCode:      frame.ErrorCode,
+		Channel:        frame.Channel,
+		Body:           frame.Body,
+	}
+	if frame.Correlation != "" {
+		wire.Correlation = []byte(frame.Correlation)
+	}
+	raw, err := proto.Marshal(wire)
+	if err != nil {
+		panic(err)
+	}
 	return raw
 }
 
 func decodeFrame(raw []byte) (wireFrame, error) {
-	if len(raw) < 40 || raw[0] != frameVersion {
-		return wireFrame{}, errors.New("invalid frame header")
+	if len(raw) == 0 {
+		return wireFrame{}, errors.New("empty frame")
 	}
-	frame := wireFrame{
-		Type:      raw[1],
-		Flags:     binary.BigEndian.Uint16(raw[2:]),
-		MessageID: binary.BigEndian.Uint64(raw[4:]),
-		Seq:       binary.BigEndian.Uint64(raw[12:]),
-		Deadline:  int64(binary.BigEndian.Uint64(raw[20:])),
-		ErrorCode: binary.BigEndian.Uint32(raw[28:]),
+	var wire whalereinv1.WsFrame
+	if err := proto.Unmarshal(raw, &wire); err != nil {
+		return wireFrame{}, err
 	}
-	offset := 32
-	if offset+2 > len(raw) {
-		return wireFrame{}, errors.New("truncated channel length")
-	}
-	channelLength := int(binary.BigEndian.Uint16(raw[offset:]))
-	offset += 2
-	if offset+channelLength+2 > len(raw) {
-		return wireFrame{}, errors.New("truncated channel")
-	}
-	frame.Channel = string(raw[offset : offset+channelLength])
-	offset += channelLength
-	correlationLength := int(binary.BigEndian.Uint16(raw[offset:]))
-	offset += 2
-	if offset+correlationLength+4 > len(raw) {
-		return wireFrame{}, errors.New("truncated correlation")
-	}
-	frame.Correlation = string(raw[offset : offset+correlationLength])
-	offset += correlationLength
-	bodyLength := int(binary.BigEndian.Uint32(raw[offset:]))
-	offset += 4
-	if offset+bodyLength != len(raw) {
-		return wireFrame{}, errors.New("truncated body")
-	}
-	frame.Body = append([]byte(nil), raw[offset:]...)
-	return frame, nil
+	return wireFrame{
+		Type:        uint8(wire.Type),
+		Flags:       uint16(wire.Flags),
+		MessageID:   wire.MessageId,
+		Deadline:    wire.DeadlineUnixMs,
+		ErrorCode:   wire.ErrorCode,
+		Channel:     wire.Channel,
+		Correlation: string(wire.Correlation),
+		Body:        wire.Body,
+	}, nil
 }
 
 type requestInput struct {

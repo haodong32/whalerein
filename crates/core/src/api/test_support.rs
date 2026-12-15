@@ -3036,7 +3036,6 @@ async fn serve_broker_connection(shared: Arc<BrokerShared>, stream: tokio::net::
                     send_reply();
                 }
             }
-            Some(crate::access::ws::FrameType::Close) => break,
             _ => {}
         }
     }

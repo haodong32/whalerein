@@ -28,8 +28,6 @@ use crate::observe::logging::{self, LogFields};
 
 use super::router::HostRouter;
 
-/// The only accepted envelope version.
-const FRAME_VERSION: u8 = 1;
 /// The subprotocol every client must request.
 pub const SUBPROTOCOL: &str = "whalerein.v1";
 /// Default hard bound for one frame, matching Access.
@@ -47,13 +45,12 @@ const MAX_PUBLISH_ATTEMPTS: u32 = 5;
 /// The only defined frame flag: a reliable delivery.
 const FLAG_RELIABLE: u16 = 1;
 
-// Frame types. The numeric values are part of the wire contract.
+// Frame types matching whalerein.v1.WsFrameType.
 const TYPE_PUBLISH: u8 = 3;
 const TYPE_DELIVER: u8 = 4;
 const TYPE_ACK: u8 = 5;
 #[allow(dead_code)]
 const TYPE_REAUTH: u8 = 8;
-const TYPE_CLOSE: u8 = 9;
 
 /// Application close codes shared with Access.
 const CLOSE_PERMIT_EXPIRED: u16 = 4401;
@@ -64,7 +61,6 @@ const CLOSE_SLOW_CONSUMER: u16 = 4408;
 
 /// Fixed header size: version, type, flags, message id, seq, deadline, error
 /// code and the three channel/correlation/body length prefixes.
-const FRAME_OVERHEAD: usize = 1 + 1 + 2 + 8 + 8 + 8 + 4 + 2 + 2 + 4;
 
 /// Hard bound on unacknowledged outbound payload bytes. Exceeding it resets
 /// the connection instead of growing memory without limit.
@@ -140,13 +136,12 @@ async fn run_with_permit<T>(
     Some(task.await)
 }
 
-/// One transport envelope. The body is opaque protobuf.
+/// One transport envelope backed by `whalerein.v1.WsFrame`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Frame {
     pub kind: u8,
     pub flags: u16,
     pub message_id: u64,
-    pub seq: u64,
     pub deadline_unix_ms: i64,
     pub error_code: u32,
     pub channel: String,
@@ -162,7 +157,6 @@ impl Frame {
             kind,
             flags: 0,
             message_id: 0,
-            seq: 0,
             deadline_unix_ms: 0,
             error_code: 0,
             channel: channel.into(),
@@ -171,10 +165,13 @@ impl Frame {
         }
     }
 
-    /// Encode the fixed big-endian layout Access decodes.
+    /// Encode one canonical protobuf `whalerein.v1.WsFrame`.
     pub fn encode(&self) -> Result<Vec<u8>, WsError> {
         if !known_type(self.kind) {
             return Err(WsError::Client("unknown frame type".into()));
+        }
+        if self.flags & !FLAG_RELIABLE != 0 {
+            return Err(WsError::Protocol("unknown frame flags".into()));
         }
         if self.channel.len() > u16::MAX as usize
             || self.correlation.len() > u16::MAX as usize
@@ -182,93 +179,48 @@ impl Frame {
         {
             return Err(WsError::Client("frame exceeds the transport bound".into()));
         }
-        let total = FRAME_OVERHEAD + self.channel.len() + self.correlation.len() + self.body.len();
-        if total > MAX_FRAME {
+        let wire = whalerein_proto::WsFrame {
+            r#type: i32::from(self.kind),
+            flags: u32::from(self.flags),
+            message_id: self.message_id,
+            deadline_unix_ms: self.deadline_unix_ms,
+            error_code: self.error_code,
+            channel: self.channel.clone(),
+            correlation: self.correlation.as_bytes().to_vec(),
+            body: self.body.clone(),
+        };
+        let raw = wire.encode_to_vec();
+        if raw.len() > MAX_FRAME {
             return Err(WsError::Client("frame exceeds the transport bound".into()));
         }
-        let mut raw = Vec::with_capacity(total);
-        raw.push(FRAME_VERSION);
-        raw.push(self.kind);
-        raw.extend_from_slice(&self.flags.to_be_bytes());
-        raw.extend_from_slice(&self.message_id.to_be_bytes());
-        raw.extend_from_slice(&self.seq.to_be_bytes());
-        raw.extend_from_slice(&(self.deadline_unix_ms as u64).to_be_bytes());
-        raw.extend_from_slice(&self.error_code.to_be_bytes());
-        raw.extend_from_slice(&(self.channel.len() as u16).to_be_bytes());
-        raw.extend_from_slice(self.channel.as_bytes());
-        raw.extend_from_slice(&(self.correlation.len() as u16).to_be_bytes());
-        raw.extend_from_slice(self.correlation.as_bytes());
-        raw.extend_from_slice(&(self.body.len() as u32).to_be_bytes());
-        raw.extend_from_slice(&self.body);
         Ok(raw)
     }
 
-    /// Decode one frame and enforce the size bound.
+    /// Decode one canonical protobuf `whalerein.v1.WsFrame` and enforce bounds.
     pub fn decode(raw: &[u8]) -> Result<Self, WsError> {
-        if raw.len() > MAX_FRAME || raw.len() < FRAME_OVERHEAD {
+        if raw.is_empty() || raw.len() > MAX_FRAME {
             return Err(WsError::Client("frame is truncated or too large".into()));
         }
-        if raw[0] != FRAME_VERSION {
-            return Err(WsError::Client("unsupported frame version".into()));
-        }
-        if !known_type(raw[1]) {
-            return Err(WsError::Client("unknown frame type".into()));
-        }
-        let flags = u16::from_be_bytes([raw[2], raw[3]]);
-        if flags & !FLAG_RELIABLE != 0 {
+        let wire = whalerein_proto::WsFrame::decode(raw)
+            .map_err(|_| WsError::Client("malformed WebSocket frame".into()))?;
+        let kind = u8::try_from(wire.r#type)
+            .ok()
+            .filter(|k| known_type(*k))
+            .ok_or_else(|| WsError::Client("unknown frame type".into()))?;
+        if wire.flags & !u32::from(FLAG_RELIABLE) != 0 {
             return Err(WsError::Protocol("unknown frame flags".into()));
         }
-        let message_id = u64::from_be_bytes(raw[4..12].try_into().expect("fixed width"));
-        let seq = u64::from_be_bytes(raw[12..20].try_into().expect("fixed width"));
-        if seq != 0 {
-            return Err(WsError::Protocol(
-                "reserved sequence field must be zero".into(),
-            ));
-        }
-        let deadline_unix_ms =
-            u64::from_be_bytes(raw[20..28].try_into().expect("fixed width")) as i64;
-        let error_code = u32::from_be_bytes(raw[28..32].try_into().expect("fixed width"));
-        let mut offset = 32;
-        let channel_len =
-            u16::from_be_bytes(raw[offset..offset + 2].try_into().expect("fixed width")) as usize;
-        offset += 2;
-        if raw.len() < offset + channel_len {
-            return Err(WsError::Client("frame channel is truncated".into()));
-        }
-        let channel = String::from_utf8(raw[offset..offset + channel_len].to_vec())
-            .map_err(|_| WsError::Client("frame channel is not utf-8".into()))?;
-        offset += channel_len;
-        if raw.len() < offset + 2 {
-            return Err(WsError::Client("frame correlation is truncated".into()));
-        }
-        let correlation_len =
-            u16::from_be_bytes(raw[offset..offset + 2].try_into().expect("fixed width")) as usize;
-        offset += 2;
-        if raw.len() < offset + correlation_len {
-            return Err(WsError::Client("frame correlation is truncated".into()));
-        }
-        let correlation = String::from_utf8(raw[offset..offset + correlation_len].to_vec())
+        let correlation = String::from_utf8(wire.correlation)
             .map_err(|_| WsError::Client("frame correlation is not utf-8".into()))?;
-        offset += correlation_len;
-        if raw.len() < offset + 4 {
-            return Err(WsError::Client("frame body is truncated".into()));
-        }
-        let body_len =
-            u32::from_be_bytes(raw[offset..offset + 4].try_into().expect("fixed width")) as usize;
-        offset += 4;
-        if raw.len() != offset + body_len {
-            return Err(WsError::Client("frame body length does not match".into()));
-        }
         Ok(Self {
-            kind: raw[1],
-            flags,
-            message_id,
-            seq,
-            deadline_unix_ms,
-            error_code,
-            channel,
+            kind,
+            flags: wire.flags as u16,
+            message_id: wire.message_id,
+            deadline_unix_ms: wire.deadline_unix_ms,
+            error_code: wire.error_code,
+            channel: wire.channel,
             correlation,
-            body: raw[offset..].to_vec(),
+            body: wire.body,
         })
     }
 }
@@ -276,7 +228,7 @@ impl Frame {
 fn known_type(kind: u8) -> bool {
     matches!(
         kind,
-        1 | 2 | TYPE_PUBLISH | TYPE_DELIVER | TYPE_ACK | TYPE_REAUTH | TYPE_CLOSE
+        1 | 2 | TYPE_PUBLISH | TYPE_DELIVER | TYPE_ACK | TYPE_REAUTH
     )
 }
 
@@ -763,12 +715,6 @@ pub async fn run(
                                         pending_bytes = pending_bytes.saturating_sub(entry.bytes);
                                     }
                                 }
-                                TYPE_CLOSE => {
-                                    if frame.error_code == u32::from(CLOSE_REVOKED) {
-                                        return Err(WsError::CredentialRejected);
-                                    }
-                                    break;
-                                }
                                 _ => {}
                             }
                         }
@@ -1019,7 +965,6 @@ mod tests {
             kind: TYPE_PUBLISH,
             flags: 0,
             message_id: 7,
-            seq: 0,
             deadline_unix_ms: 1_700_000_000_000,
             error_code: 0,
             channel: "host/h/result".into(),
@@ -1027,30 +972,22 @@ mod tests {
             body: vec![1, 2, 3],
         };
         let raw = frame.encode().expect("encode");
-        assert_eq!(raw[0], FRAME_VERSION);
-        assert_eq!(raw[1], TYPE_PUBLISH);
         let decoded = Frame::decode(&raw).expect("decode");
         assert_eq!(decoded, frame);
     }
 
     #[test]
     fn frame_rejects_reserved_bits() {
-        let mut raw = Frame::new(TYPE_PUBLISH, "host/h/result")
-            .encode()
-            .expect("encode");
-        raw[2] = 0;
-        raw[3] = 2; // unknown flag bit
-        assert!(matches!(Frame::decode(&raw), Err(WsError::Protocol(_))));
-        let mut raw = Frame::new(TYPE_PUBLISH, "host/h/result")
-            .encode()
-            .expect("encode");
-        raw[19] = 1; // non-zero reserved sequence
-        assert!(matches!(Frame::decode(&raw), Err(WsError::Protocol(_))));
-        let mut raw = Frame::new(TYPE_PUBLISH, "host/h/result")
-            .encode()
-            .expect("encode");
-        raw[3] = FLAG_RELIABLE as u8; // the defined reliable bit is accepted
-        assert!(Frame::decode(&raw).is_ok());
+        // Protobuf wire: field 1 (type) = 3 (Publish), field 2 (flags) = 2.
+        let bad_flags = [0x08u8, TYPE_PUBLISH, 0x10, 0x02];
+        assert!(matches!(Frame::decode(&bad_flags), Err(WsError::Protocol(_))));
+        let ok = Frame {
+            flags: FLAG_RELIABLE,
+            ..Frame::new(TYPE_PUBLISH, "host/h/result")
+        }
+        .encode()
+        .expect("encode");
+        assert!(Frame::decode(&ok).is_ok());
     }
 
     struct StalledSink;

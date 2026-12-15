@@ -286,8 +286,6 @@ func (c *Conn) handle(frame Frame) bool {
 		c.permitExpiry.Store(refreshed.ExpiresAt.UnixMilli())
 		c.invalidateAuth()
 		c.lastPong.Store(time.Now().UnixNano())
-	case TypeClose:
-		return false
 	case TypeDeliver:
 		c.closeWith(websocket.CloseProtocolError, "deliver is server-to-client only")
 		return false
@@ -483,16 +481,6 @@ func (c *Conn) closeWith(code int, reason string) {
 			"host", pseudonym(c.principal.HostID), "code", code, "reason", reason)
 		close(c.closed)
 		c.cancel()
-		// A data write may still hold writeMu behind a dead peer. The write
-		// deadline bounds it; TryLock avoids waiting for it here.
-		if c.writeMu.TryLock() {
-			_ = c.socket.SetWriteDeadline(time.Now().Add(closeTimeout))
-			raw, err := Encode(Frame{Type: TypeClose, ErrorCode: uint32(code), Body: []byte(reason)})
-			if err == nil {
-				_ = c.socket.WriteMessage(websocket.BinaryMessage, raw)
-			}
-			c.writeMu.Unlock()
-		}
 		_ = c.socket.WriteControl(websocket.CloseMessage,
 			websocket.FormatCloseMessage(code, reason), time.Now().Add(closeTimeout))
 		// Force the blocking ReadMessage to return so run() always removes the

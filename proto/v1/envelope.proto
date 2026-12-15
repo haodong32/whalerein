@@ -458,3 +458,33 @@ message EventEnvelope {
   // under the same event identity and `nonce`.
   PayloadReference payload_reference = 9;
 }
+
+// ---------------------------------------------------------------------------
+// WebSocket transport frame
+// ---------------------------------------------------------------------------
+
+// Frame types carried inside binary WebSocket messages on `/v1/ws`
+// (subprotocol `whalerein.v1`). Keepalive uses RFC 6455 Ping/Pong control
+// frames and teardown uses RFC 6455 Close frames (codes 4400-4409).
+enum WsFrameType {
+  WS_FRAME_TYPE_UNSPECIFIED = 0;
+  WS_FRAME_TYPE_SUBSCRIBE = 1;
+  WS_FRAME_TYPE_UNSUBSCRIBE = 2;
+  WS_FRAME_TYPE_PUBLISH = 3;
+  WS_FRAME_TYPE_DELIVER = 4;
+  WS_FRAME_TYPE_ACK = 5;
+  WS_FRAME_TYPE_REAUTH = 8;
+}
+
+// Single canonical WebSocket transport envelope shared by Access, Core, Hub,
+// and integration drivers.
+message WsFrame {
+  WsFrameType type = 1;
+  uint32 flags = 2;
+  uint64 message_id = 3;
+  int64 deadline_unix_ms = 4;
+  uint32 error_code = 5;
+  string channel = 6;
+  bytes correlation = 7;
+  bytes body = 8;
+}

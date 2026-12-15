@@ -60,19 +60,14 @@ const REPLY_RETRYABLE: u32 = 503;
 /// Client-lease heartbeats are short and idempotent.
 const HEARTBEAT_RPC_TIMEOUT: Duration = Duration::from_secs(2);
 
-/// Frame envelope version. The version is literal; a peer with another version
-/// is refused as a protocol mismatch.
-pub const FRAME_VERSION: u8 = 1;
 /// Hard bound on one encoded frame, matching the Access listener bound.
 pub const MAX_FRAME_BYTES: usize = 1 << 20;
-/// A delivery that must be acknowledged and may be retried by the sender.
+/// A delivery that must be acknowledged.
 pub const FLAG_RELIABLE: u16 = 1;
-/// A delivery that may be dropped under backpressure.
-// Best-effort is the absence of the reliable bit; Access accepts only zero and
-// FLAG_RELIABLE in the frame header.
+#[cfg(test)]
 pub const FLAG_BEST_EFFORT: u16 = 0;
 
-/// Frame types carried by the binary envelope.
+/// Frame types carried by `whalerein.v1.WsFrame`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(u8)]
 pub enum FrameType {
@@ -82,11 +77,10 @@ pub enum FrameType {
     Deliver = 4,
     Ack = 5,
     Reauth = 8,
-    Close = 9,
 }
 
 impl FrameType {
-    fn from_wire(value: u8) -> Option<Self> {
+    fn from_wire(value: i32) -> Option<Self> {
         Some(match value {
             1 => Self::Subscribe,
             2 => Self::Unsubscribe,
@@ -94,22 +88,17 @@ impl FrameType {
             4 => Self::Deliver,
             5 => Self::Ack,
             8 => Self::Reauth,
-            9 => Self::Close,
             _ => return None,
         })
     }
 }
 
-/// One binary frame. The encoding is fixed by the transport contract:
-/// `version:u8, type:u8, flags:u16, message_id:u64, seq:u64,
-/// deadline_unix_ms:u64, error_code:u32, channel_len:u16, channel,
-/// correlation_len:u16, correlation, body_len:u32, body`, all big-endian.
+/// One binary transport frame backed by `whalerein.v1.WsFrame`.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct Frame {
     pub kind: Option<FrameType>,
     pub flags: u16,
     pub message_id: u64,
-    pub seq: u64,
     pub deadline_unix_ms: u64,
     pub error_code: u32,
     pub channel: String,
@@ -118,165 +107,59 @@ pub struct Frame {
 }
 
 impl Frame {
-    fn new(kind: FrameType) -> Self {
-        Self {
-            kind: Some(kind),
-            ..Self::default()
-        }
-    }
-
-    /// Encode exactly one frame. Lengths are validated against the envelope
-    /// bounds before any byte is written.
+    /// Encode one canonical protobuf `whalerein.v1.WsFrame`.
     pub fn encode(&self) -> Result<Vec<u8>, AccessError> {
         let kind =
             self.kind
-                .ok_or_else(|| AccessError::protocol("frame type is missing"))? as u8;
-        let channel = self.channel.as_bytes();
-        let channel_len = u16::try_from(channel.len())
-            .map_err(|_| AccessError::protocol("frame channel is too long"))?;
-        let correlation_len = u16::try_from(self.correlation.len())
-            .map_err(|_| AccessError::protocol("frame correlation is too long"))?;
-        let body_len = u32::try_from(self.body.len())
-            .map_err(|_| AccessError::protocol("frame body is too long"))?;
-        let total = 1
-            + 1
-            + 2
-            + 8
-            + 8
-            + 8
-            + 4
-            + 2
-            + channel.len()
-            + 2
-            + self.correlation.len()
-            + 4
-            + self.body.len();
-        if total > MAX_FRAME_BYTES {
-            return Err(AccessError::protocol("frame exceeds the size bound"));
-        }
-        let mut out = Vec::with_capacity(total);
-        out.push(FRAME_VERSION);
-        out.push(kind);
-        out.extend_from_slice(&self.flags.to_be_bytes());
-        out.extend_from_slice(&self.message_id.to_be_bytes());
-        out.extend_from_slice(&self.seq.to_be_bytes());
-        out.extend_from_slice(&self.deadline_unix_ms.to_be_bytes());
-        out.extend_from_slice(&self.error_code.to_be_bytes());
-        out.extend_from_slice(&channel_len.to_be_bytes());
-        out.extend_from_slice(channel);
-        out.extend_from_slice(&correlation_len.to_be_bytes());
-        out.extend_from_slice(&self.correlation);
-        out.extend_from_slice(&body_len.to_be_bytes());
-        out.extend_from_slice(&self.body);
-        Ok(out)
-    }
-
-    /// Decode exactly one frame, rejecting any trailing or missing byte.
-    pub fn decode(bytes: &[u8]) -> Result<Self, AccessError> {
-        if bytes.len() > MAX_FRAME_BYTES {
-            return Err(AccessError::protocol("frame exceeds the size bound"));
-        }
-        let mut cursor = Cursor::new(bytes);
-        let version = cursor.u8()?;
-        if version != FRAME_VERSION {
-            return Err(AccessError::protocol("unsupported frame version"));
-        }
-        let kind = FrameType::from_wire(cursor.u8()?)
-            .ok_or_else(|| AccessError::protocol("unknown frame type"))?;
-        let flags = cursor.u16()?;
-        if flags & !FLAG_RELIABLE != 0 {
+                .ok_or_else(|| AccessError::protocol("frame type is missing"))? as i32;
+        if self.flags & !FLAG_RELIABLE != 0 {
             return Err(AccessError::protocol("unknown frame flags"));
         }
-        let message_id = cursor.u64()?;
-        let seq = cursor.u64()?;
-        if seq != 0 {
-            return Err(AccessError::protocol(
-                "reserved frame sequence must be zero",
-            ));
+        if self.channel.len() > u16::MAX as usize
+            || self.correlation.len() > u16::MAX as usize
+            || self.body.len() > MAX_FRAME_BYTES
+        {
+            return Err(AccessError::protocol("frame exceeds the size bound"));
         }
-        let deadline_unix_ms = cursor.u64()?;
-        let error_code = cursor.u32()?;
-        let channel = cursor.string16()?;
-        let correlation = cursor.bytes16()?.to_vec();
-        let body = cursor.bytes32()?.to_vec();
-        if cursor.remaining() != 0 {
-            return Err(AccessError::protocol("frame has trailing bytes"));
+        let wire = whalerein_proto::WsFrame {
+            r#type: kind,
+            flags: u32::from(self.flags),
+            message_id: self.message_id,
+            deadline_unix_ms: self.deadline_unix_ms as i64,
+            error_code: self.error_code,
+            channel: self.channel.clone(),
+            correlation: self.correlation.clone(),
+            body: self.body.clone(),
+        };
+        let encoded = prost::Message::encode_to_vec(&wire);
+        if encoded.len() > MAX_FRAME_BYTES {
+            return Err(AccessError::protocol("frame exceeds the size bound"));
+        }
+        Ok(encoded)
+    }
+
+    /// Decode one canonical protobuf `whalerein.v1.WsFrame`.
+    pub fn decode(bytes: &[u8]) -> Result<Self, AccessError> {
+        if bytes.is_empty() || bytes.len() > MAX_FRAME_BYTES {
+            return Err(AccessError::protocol("frame exceeds the size bound"));
+        }
+        let wire: whalerein_proto::WsFrame = prost::Message::decode(bytes)
+            .map_err(|_| AccessError::protocol("malformed WebSocket frame"))?;
+        let kind = FrameType::from_wire(wire.r#type)
+            .ok_or_else(|| AccessError::protocol("unknown frame type"))?;
+        if wire.flags & !u32::from(FLAG_RELIABLE) != 0 {
+            return Err(AccessError::protocol("unknown frame flags"));
         }
         Ok(Self {
             kind: Some(kind),
-            flags,
-            message_id,
-            seq,
-            deadline_unix_ms,
-            error_code,
-            channel,
-            correlation,
-            body,
+            flags: wire.flags as u16,
+            message_id: wire.message_id,
+            deadline_unix_ms: wire.deadline_unix_ms as u64,
+            error_code: wire.error_code,
+            channel: wire.channel,
+            correlation: wire.correlation,
+            body: wire.body,
         })
-    }
-}
-
-struct Cursor<'a> {
-    bytes: &'a [u8],
-    position: usize,
-}
-
-impl<'a> Cursor<'a> {
-    fn new(bytes: &'a [u8]) -> Self {
-        Self { bytes, position: 0 }
-    }
-
-    fn remaining(&self) -> usize {
-        self.bytes.len().saturating_sub(self.position)
-    }
-
-    fn take(&mut self, length: usize) -> Result<&'a [u8], AccessError> {
-        let end = self
-            .position
-            .checked_add(length)
-            .filter(|end| *end <= self.bytes.len())
-            .ok_or_else(|| AccessError::protocol("truncated frame"))?;
-        let slice = &self.bytes[self.position..end];
-        self.position = end;
-        Ok(slice)
-    }
-
-    fn u8(&mut self) -> Result<u8, AccessError> {
-        Ok(self.take(1)?[0])
-    }
-
-    fn u16(&mut self) -> Result<u16, AccessError> {
-        let bytes = self.take(2)?;
-        Ok(u16::from_be_bytes([bytes[0], bytes[1]]))
-    }
-
-    fn u32(&mut self) -> Result<u32, AccessError> {
-        let bytes = self.take(4)?;
-        Ok(u32::from_be_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]))
-    }
-
-    fn u64(&mut self) -> Result<u64, AccessError> {
-        let bytes = self.take(8)?;
-        let mut array = [0u8; 8];
-        array.copy_from_slice(bytes);
-        Ok(u64::from_be_bytes(array))
-    }
-
-    fn bytes16(&mut self) -> Result<&'a [u8], AccessError> {
-        let length = usize::from(self.u16()?);
-        self.take(length)
-    }
-
-    fn string16(&mut self) -> Result<String, AccessError> {
-        let bytes = self.bytes16()?;
-        String::from_utf8(bytes.to_vec())
-            .map_err(|_| AccessError::protocol("frame channel is not UTF-8"))
-    }
-
-    fn bytes32(&mut self) -> Result<&'a [u8], AccessError> {
-        let length = usize::try_from(self.u32()?)
-            .map_err(|_| AccessError::protocol("frame body is too long"))?;
-        self.take(length)
     }
 }
 
@@ -1236,8 +1119,15 @@ impl DeviceWsClient {
         });
         loop {
             if should_stop() {
-                let close = Frame::new(FrameType::Close);
-                let _ = self.send_frame(&mut sink, close).await;
+                let _ = write_message(
+                    &mut sink,
+                    WsMessage::Close(Some(CloseFrame {
+                        code: CloseCode::Normal,
+                        reason: "closed".into(),
+                    })),
+                    WRITE_TIMEOUT,
+                )
+                .await;
                 let _ = sink.close().await;
                 return Outcome::Stopped;
             }
@@ -1579,22 +1469,6 @@ impl DeviceWsClient {
                 }
                 FrameOutcome::Continue
             }
-            Some(FrameType::Close) => match frame.error_code {
-                4403 => FrameOutcome::Terminal(AccessError {
-                    reason: "session_revoked".to_owned(),
-                    code: Some(whalerein_proto::ErrorCode::Unauthorized),
-                    ..AccessError::protocol("Access revoked the Device session")
-                }),
-                4401 | 4402 => {
-                    FrameOutcome::Disconnected(AccessError::transport("the Device permit expired"))
-                }
-                4408 => FrameOutcome::Disconnected(AccessError::transport(
-                    "Access disconnected a slow consumer",
-                )),
-                _ => FrameOutcome::Disconnected(AccessError::transport(
-                    "Access closed the WebSocket session",
-                )),
-            },
             _ => FrameOutcome::Continue,
         }
     }

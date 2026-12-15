@@ -8,24 +8,22 @@
 package ws
 
 import (
-	"encoding/binary"
 	"errors"
 	"fmt"
+
+	whalereinv1 "github.com/whalerein/whalerein/proto/v1/bindings/go"
+	"google.golang.org/protobuf/proto"
 )
 
-// Frame types. The numeric values are part of the wire contract.
+// Frame types. The numeric values match whalerein.v1.WsFrameType.
 const (
-	TypeSubscribe   uint8 = 1
-	TypeUnsubscribe uint8 = 2
-	TypePublish     uint8 = 3
-	TypeDeliver     uint8 = 4
-	TypeAck         uint8 = 5
-	TypeReauth      uint8 = 8
-	TypeClose       uint8 = 9
+	TypeSubscribe   uint8 = uint8(whalereinv1.WsFrameType_WS_FRAME_TYPE_SUBSCRIBE)
+	TypeUnsubscribe uint8 = uint8(whalereinv1.WsFrameType_WS_FRAME_TYPE_UNSUBSCRIBE)
+	TypePublish     uint8 = uint8(whalereinv1.WsFrameType_WS_FRAME_TYPE_PUBLISH)
+	TypeDeliver     uint8 = uint8(whalereinv1.WsFrameType_WS_FRAME_TYPE_DELIVER)
+	TypeAck         uint8 = uint8(whalereinv1.WsFrameType_WS_FRAME_TYPE_ACK)
+	TypeReauth      uint8 = uint8(whalereinv1.WsFrameType_WS_FRAME_TYPE_REAUTH)
 )
-
-// FrameVersion is the only accepted envelope version.
-const FrameVersion uint8 = 1
 
 // Subprotocol is the WebSocket subprotocol every client must request.
 const Subprotocol = "whalerein.v1"
@@ -33,7 +31,7 @@ const Subprotocol = "whalerein.v1"
 // MaxFrameSize is the default hard bound for one frame.
 const MaxFrameSize = 1 << 20
 
-// Close codes in the application range.
+// Close codes in the application range (RFC 6455 private-use 4000-4999).
 const (
 	// ClosePolicyViolation reports a request the principal may not make. It is
 	// not a revocation: the client may stay connected and correct the request.
@@ -49,24 +47,18 @@ const (
 
 // Stable frame errors.
 var (
-	ErrShortFrame   = errors.New("ws: frame is truncated")
-	ErrFrameVersion = errors.New("ws: unsupported frame version")
-	ErrFrameType    = errors.New("ws: unknown frame type")
-	ErrFrameSize    = errors.New("ws: frame exceeds the configured bound")
-	ErrFrameFlags   = errors.New("ws: unknown frame flags")
-	ErrFrameSeq     = errors.New("ws: reserved sequence field must be zero")
+	ErrShortFrame = errors.New("ws: frame is malformed")
+	ErrFrameType  = errors.New("ws: unknown frame type")
+	ErrFrameSize  = errors.New("ws: frame exceeds the configured bound")
+	ErrFrameFlags = errors.New("ws: unknown frame flags")
 )
 
-// frameOverhead is the fixed part: version, type, flags, three 64-bit fields,
-// one 32-bit field and three 16/16/32-bit length prefixes.
-const frameOverhead = 1 + 1 + 2 + 8 + 8 + 8 + 4 + 2 + 2 + 4
-
-// Frame is one transport envelope. Body is opaque to this package.
+// Frame is one transport envelope backed by whalerein.v1.WsFrame. Body is
+// opaque to this package.
 type Frame struct {
 	Type        uint8
 	Flags       uint16
 	MessageID   uint64
-	Seq         uint64
 	Deadline    int64
 	ErrorCode   uint32
 	Channel     string
@@ -74,122 +66,74 @@ type Frame struct {
 	Body        []byte
 }
 
-// Encode renders the frame in the fixed big-endian layout.
+// Encode renders the frame as a canonical protobuf whalerein.v1.WsFrame.
 func Encode(frame Frame) ([]byte, error) {
 	if !knownType(frame.Type) {
 		return nil, ErrFrameType
 	}
-	if err := validFrameFields(frame); err != nil {
-		return nil, err
+	if frame.Flags&^flagReliable != 0 {
+		return nil, ErrFrameFlags
 	}
 	if len(frame.Channel) > 0xffff || len(frame.Correlation) > 0xffff || len(frame.Body) > MaxFrameSize {
 		return nil, ErrFrameSize
 	}
-	total := frameOverhead + len(frame.Channel) + len(frame.Correlation) + len(frame.Body)
-	if total > MaxFrameSize {
+	wire := &whalereinv1.WsFrame{
+		Type:           whalereinv1.WsFrameType(frame.Type),
+		Flags:          uint32(frame.Flags),
+		MessageId:      frame.MessageID,
+		DeadlineUnixMs: frame.Deadline,
+		ErrorCode:      frame.ErrorCode,
+		Channel:        frame.Channel,
+		Body:           frame.Body,
+	}
+	if frame.Correlation != "" {
+		wire.Correlation = []byte(frame.Correlation)
+	}
+	raw, err := proto.Marshal(wire)
+	if err != nil {
+		return nil, ErrShortFrame
+	}
+	if len(raw) > MaxFrameSize {
 		return nil, ErrFrameSize
 	}
-	raw := make([]byte, total)
-	raw[0] = FrameVersion
-	raw[1] = frame.Type
-	binary.BigEndian.PutUint16(raw[2:], frame.Flags)
-	binary.BigEndian.PutUint64(raw[4:], frame.MessageID)
-	binary.BigEndian.PutUint64(raw[12:], frame.Seq)
-	binary.BigEndian.PutUint64(raw[20:], uint64(frame.Deadline))
-	binary.BigEndian.PutUint32(raw[28:], frame.ErrorCode)
-	offset := 32
-	binary.BigEndian.PutUint16(raw[offset:], uint16(len(frame.Channel)))
-	offset += 2
-	copy(raw[offset:], frame.Channel)
-	offset += len(frame.Channel)
-	binary.BigEndian.PutUint16(raw[offset:], uint16(len(frame.Correlation)))
-	offset += 2
-	copy(raw[offset:], frame.Correlation)
-	offset += len(frame.Correlation)
-	binary.BigEndian.PutUint32(raw[offset:], uint32(len(frame.Body)))
-	offset += 4
-	copy(raw[offset:], frame.Body)
 	return raw, nil
 }
 
-// validFrameFields enforces the reserved parts of the envelope. Only
-// flagReliable is defined; Seq is reserved and must stay zero on every frame.
-func validFrameFields(frame Frame) error {
-	if frame.Flags&^flagReliable != 0 {
-		return ErrFrameFlags
-	}
-	if frame.Seq != 0 {
-		return ErrFrameSeq
-	}
-	return nil
-}
-
-// Decode parses one frame and enforces the configured size bound.
+// Decode parses one canonical protobuf whalerein.v1.WsFrame and enforces the
+// configured size bound.
 func Decode(raw []byte, max int) (Frame, error) {
 	if max <= 0 {
 		max = MaxFrameSize
 	}
-	if len(raw) > max || len(raw) < frameOverhead {
+	if len(raw) == 0 || len(raw) > max {
 		return Frame{}, ErrFrameSize
 	}
-	if raw[0] != FrameVersion {
-		return Frame{}, ErrFrameVersion
+	var wire whalereinv1.WsFrame
+	if err := proto.Unmarshal(raw, &wire); err != nil {
+		return Frame{}, ErrShortFrame
 	}
-	frame := Frame{
-		Type:      raw[1],
-		Flags:     binary.BigEndian.Uint16(raw[2:]),
-		MessageID: binary.BigEndian.Uint64(raw[4:]),
-		Seq:       binary.BigEndian.Uint64(raw[12:]),
-		Deadline:  int64(binary.BigEndian.Uint64(raw[20:])),
-		ErrorCode: binary.BigEndian.Uint32(raw[28:]),
-	}
-	if !knownType(frame.Type) {
+	if wire.Type < 0 || wire.Type > 255 || !knownType(uint8(wire.Type)) {
 		return Frame{}, ErrFrameType
 	}
-	if err := validFrameFields(frame); err != nil {
-		return Frame{}, err
+	if wire.Flags&^uint32(flagReliable) != 0 {
+		return Frame{}, ErrFrameFlags
 	}
-	offset := 32
-	channel, offset, err := readString(raw, offset)
-	if err != nil {
-		return Frame{}, err
-	}
-	correlation, offset, err := readString(raw, offset)
-	if err != nil {
-		return Frame{}, err
-	}
-	if len(raw)-offset < 4 {
-		return Frame{}, ErrShortFrame
-	}
-	bodyLen := int(binary.BigEndian.Uint32(raw[offset:]))
-	offset += 4
-	if bodyLen < 0 || len(raw)-offset != bodyLen {
-		return Frame{}, ErrShortFrame
-	}
-	frame.Channel = channel
-	frame.Correlation = correlation
-	if bodyLen > 0 {
-		frame.Body = raw[offset : offset+bodyLen]
-	}
-	return frame, nil
-}
-
-func readString(raw []byte, offset int) (string, int, error) {
-	if len(raw)-offset < 2 {
-		return "", 0, ErrShortFrame
-	}
-	size := int(binary.BigEndian.Uint16(raw[offset:]))
-	offset += 2
-	if size < 0 || len(raw)-offset < size {
-		return "", 0, ErrShortFrame
-	}
-	return string(raw[offset : offset+size]), offset + size, nil
+	return Frame{
+		Type:        uint8(wire.Type),
+		Flags:       uint16(wire.Flags),
+		MessageID:   wire.MessageId,
+		Deadline:    wire.DeadlineUnixMs,
+		ErrorCode:   wire.ErrorCode,
+		Channel:     wire.Channel,
+		Correlation: string(wire.Correlation),
+		Body:        wire.Body,
+	}, nil
 }
 
 func knownType(value uint8) bool {
 	switch value {
 	case TypeSubscribe, TypeUnsubscribe, TypePublish, TypeDeliver,
-		TypeAck, TypeReauth, TypeClose:
+		TypeAck, TypeReauth:
 		return true
 	default:
 		return false

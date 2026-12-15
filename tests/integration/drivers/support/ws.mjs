@@ -1,17 +1,20 @@
 // WebSocket frame codec shared by the container-owned integration drivers.
-//
-// The wire contract is defined by services/access/internal/ws/frame.go:
-// big-endian u8 version, u8 type, u16 flags, u64 message id, u64 seq,
-// u64 deadline, u32 error code, then length-prefixed channel, correlation and
-// body. Bodies are opaque protobuf payloads; drivers never decode them.
+// Backed by the canonical protobuf descriptor whalerein.v1.WsFrame.
 
 import { readFileSync } from 'node:fs'
 import { createRequire } from 'node:module'
+import { fileURLToPath } from 'node:url'
+import protobuf from 'protobufjs'
 
 const require = createRequire(new URL('../../../../package.json', import.meta.url))
 const WebSocket = require('ws')
 
-export const VERSION = 1
+const PROTO_PATH = fileURLToPath(
+  new URL('../../../../proto/v1/bindings/js/whalerein.json', import.meta.url),
+)
+const wsFrameType = protobuf.Root.fromJSON(JSON.parse(readFileSync(PROTO_PATH, 'utf8')))
+  .lookupType('whalerein.v1.WsFrame')
+
 export const SUBPROTOCOL = 'whalerein.v1'
 export const MAX_FRAME = 1 << 20
 
@@ -21,66 +24,39 @@ export const Type = Object.freeze({
   Publish: 3,
   Deliver: 4,
   Ack: 5,
-  Ping: 6,
-  Pong: 7,
   Reauth: 8,
-  Close: 9,
 })
 
 export function encodeFrame(frame) {
-  const channel = Buffer.from(frame.channel ?? '', 'utf8')
-  const correlation = Buffer.from(frame.correlation ?? '', 'utf8')
-  const body = Buffer.from(frame.body ?? [])
-  // Fixed header plus the three big-endian length prefixes.
-  const total = 32 + 2 + channel.length + 2 + correlation.length + 4 + body.length
-  if (total > MAX_FRAME) throw new Error('frame exceeds the wire bound')
-  const raw = Buffer.alloc(total)
-  raw.writeUInt8(VERSION, 0)
-  raw.writeUInt8(frame.type, 1)
-  raw.writeUInt16BE(frame.flags ?? 0, 2)
-  raw.writeBigUInt64BE(BigInt(frame.messageId ?? 0), 4)
-  raw.writeBigUInt64BE(BigInt(frame.seq ?? 0), 12)
-  raw.writeBigUInt64BE(BigInt(Math.trunc(frame.deadlineMs ?? 0)), 20)
-  raw.writeUInt32BE(frame.errorCode ?? 0, 28)
-  let offset = 32
-  raw.writeUInt16BE(channel.length, offset)
-  offset += 2
-  channel.copy(raw, offset)
-  offset += channel.length
-  raw.writeUInt16BE(correlation.length, offset)
-  offset += 2
-  correlation.copy(raw, offset)
-  offset += correlation.length
-  raw.writeUInt32BE(body.length, offset)
-  offset += 4
-  body.copy(raw, offset)
+  const payload = {
+    type: frame.type,
+    flags: frame.flags ?? 0,
+    message_id: frame.messageId != null ? Number(frame.messageId) : 0,
+    deadline_unix_ms: Math.trunc(frame.deadlineMs ?? 0),
+    error_code: frame.errorCode ?? 0,
+    channel: frame.channel ?? '',
+    correlation: frame.correlation ? Buffer.from(frame.correlation, 'utf8') : undefined,
+    body: frame.body ? Buffer.from(frame.body) : undefined,
+  }
+  const raw = Buffer.from(wsFrameType.encode(wsFrameType.create(payload)).finish())
+  if (raw.length > MAX_FRAME) throw new Error('frame exceeds the wire bound')
   return raw
 }
 
 export function decodeFrame(raw) {
-  if (raw.length < 40) throw new Error('frame is truncated')
-  if (raw.readUInt8(0) !== VERSION) throw new Error('unsupported frame version')
-  let offset = 32
-  const channelLength = raw.readUInt16BE(offset)
-  offset += 2
-  const channel = raw.subarray(offset, offset + channelLength).toString('utf8')
-  offset += channelLength
-  const correlationLength = raw.readUInt16BE(offset)
-  offset += 2
-  const correlation = raw.subarray(offset, offset + correlationLength).toString('utf8')
-  offset += correlationLength
-  const bodyLength = raw.readUInt32BE(offset)
-  offset += 4
+  if (!raw || raw.length === 0 || raw.length > MAX_FRAME) {
+    throw new Error('invalid frame size')
+  }
+  const msg = wsFrameType.decode(raw)
   return {
-    type: raw.readUInt8(1),
-    flags: raw.readUInt16BE(2),
-    messageId: raw.readBigUInt64BE(4),
-    seq: raw.readBigUInt64BE(12),
-    deadlineMs: Number(raw.readBigInt64BE(20)),
-    errorCode: raw.readUInt32BE(28),
-    channel,
-    correlation,
-    body: raw.subarray(offset, offset + bodyLength),
+    type: msg.type,
+    flags: msg.flags ?? 0,
+    messageId: BigInt(msg.message_id ? msg.message_id.toString() : '0'),
+    deadlineMs: msg.deadline_unix_ms ? Number(msg.deadline_unix_ms.toString()) : 0,
+    errorCode: msg.error_code ?? 0,
+    channel: msg.channel ?? '',
+    correlation: msg.correlation ? Buffer.from(msg.correlation).toString('utf8') : '',
+    body: msg.body ? Buffer.from(msg.body) : Buffer.alloc(0),
   }
 }
 

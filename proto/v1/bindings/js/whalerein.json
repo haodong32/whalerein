@@ -951,6 +951,53 @@
                 }
               }
             },
+            "WsFrameType": {
+              "values": {
+                "WS_FRAME_TYPE_UNSPECIFIED": 0,
+                "WS_FRAME_TYPE_SUBSCRIBE": 1,
+                "WS_FRAME_TYPE_UNSUBSCRIBE": 2,
+                "WS_FRAME_TYPE_PUBLISH": 3,
+                "WS_FRAME_TYPE_DELIVER": 4,
+                "WS_FRAME_TYPE_ACK": 5,
+                "WS_FRAME_TYPE_REAUTH": 8
+              }
+            },
+            "WsFrame": {
+              "fields": {
+                "type": {
+                  "type": "WsFrameType",
+                  "id": 1
+                },
+                "flags": {
+                  "type": "uint32",
+                  "id": 2
+                },
+                "message_id": {
+                  "type": "uint64",
+                  "id": 3
+                },
+                "deadline_unix_ms": {
+                  "type": "int64",
+                  "id": 4
+                },
+                "error_code": {
+                  "type": "uint32",
+                  "id": 5
+                },
+                "channel": {
+                  "type": "string",
+                  "id": 6
+                },
+                "correlation": {
+                  "type": "bytes",
+                  "id": 7
+                },
+                "body": {
+                  "type": "bytes",
+                  "id": 8
+                }
+              }
+            },
             "PairingInvitationRequest": {
               "fields": {
                 "host_id": {

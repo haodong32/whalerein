@@ -47,27 +47,16 @@ func TestUnresolvableAddressSharesOneFailClosedBucket(t *testing.T) {
 	waitConnections(t, server, 0)
 }
 
-// TestFramesRejectReservedFields proves the envelope reserved parts are
-// enforced rather than silently accepted.
+// TestFramesRejectReservedFields proves unknown flag bits are enforced rather
+// than silently accepted.
 func TestFramesRejectReservedFields(t *testing.T) {
 	if _, err := Encode(Frame{Type: TypeAck, Flags: 2}); err != ErrFrameFlags {
 		t.Fatalf("unknown flags encoded: %v", err)
 	}
-	if _, err := Encode(Frame{Type: TypeAck, Seq: 1}); err != ErrFrameSeq {
-		t.Fatalf("reserved sequence encoded: %v", err)
-	}
-	raw, err := Encode(Frame{Type: TypeAck})
-	if err != nil {
-		t.Fatal(err)
-	}
-	raw[2], raw[3] = 0, 2 // unknown flag bit
+	// Protobuf wire: field 1 (type) = 5 (Ack), field 2 (flags) = 2.
+	raw := []byte{0x08, 0x05, 0x10, 0x02}
 	if _, err := Decode(raw, MaxFrameSize); err != ErrFrameFlags {
 		t.Fatalf("unknown flags decoded: %v", err)
-	}
-	raw[2], raw[3] = 0, 0
-	raw[19] = 1 // reserved sequence, big-endian low byte
-	if _, err := Decode(raw, MaxFrameSize); err != ErrFrameSeq {
-		t.Fatalf("reserved sequence decoded: %v", err)
 	}
 }
 

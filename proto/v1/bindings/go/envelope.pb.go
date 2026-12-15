@@ -216,6 +216,70 @@ func (PayloadPurpose) EnumDescriptor() ([]byte, []int) {
 	return file_envelope_proto_rawDescGZIP(), []int{2}
 }
 
+// Frame types carried inside binary WebSocket messages on `/v1/ws`
+// (subprotocol `whalerein.v1`). Keepalive uses RFC 6455 Ping/Pong control
+// frames and teardown uses RFC 6455 Close frames (codes 4400-4409).
+type WsFrameType int32
+
+const (
+	WsFrameType_WS_FRAME_TYPE_UNSPECIFIED WsFrameType = 0
+	WsFrameType_WS_FRAME_TYPE_SUBSCRIBE   WsFrameType = 1
+	WsFrameType_WS_FRAME_TYPE_UNSUBSCRIBE WsFrameType = 2
+	WsFrameType_WS_FRAME_TYPE_PUBLISH     WsFrameType = 3
+	WsFrameType_WS_FRAME_TYPE_DELIVER     WsFrameType = 4
+	WsFrameType_WS_FRAME_TYPE_ACK         WsFrameType = 5
+	WsFrameType_WS_FRAME_TYPE_REAUTH      WsFrameType = 8
+)
+
+// Enum value maps for WsFrameType.
+var (
+	WsFrameType_name = map[int32]string{
+		0: "WS_FRAME_TYPE_UNSPECIFIED",
+		1: "WS_FRAME_TYPE_SUBSCRIBE",
+		2: "WS_FRAME_TYPE_UNSUBSCRIBE",
+		3: "WS_FRAME_TYPE_PUBLISH",
+		4: "WS_FRAME_TYPE_DELIVER",
+		5: "WS_FRAME_TYPE_ACK",
+		8: "WS_FRAME_TYPE_REAUTH",
+	}
+	WsFrameType_value = map[string]int32{
+		"WS_FRAME_TYPE_UNSPECIFIED": 0,
+		"WS_FRAME_TYPE_SUBSCRIBE":   1,
+		"WS_FRAME_TYPE_UNSUBSCRIBE": 2,
+		"WS_FRAME_TYPE_PUBLISH":     3,
+		"WS_FRAME_TYPE_DELIVER":     4,
+		"WS_FRAME_TYPE_ACK":         5,
+		"WS_FRAME_TYPE_REAUTH":      8,
+	}
+)
+
+func (x WsFrameType) Enum() *WsFrameType {
+	p := new(WsFrameType)
+	*p = x
+	return p
+}
+
+func (x WsFrameType) String() string {
+	return protoimpl.X.EnumStringOf(x.Descriptor(), protoreflect.EnumNumber(x))
+}
+
+func (WsFrameType) Descriptor() protoreflect.EnumDescriptor {
+	return file_envelope_proto_enumTypes[3].Descriptor()
+}
+
+func (WsFrameType) Type() protoreflect.EnumType {
+	return &file_envelope_proto_enumTypes[3]
+}
+
+func (x WsFrameType) Number() protoreflect.EnumNumber {
+	return protoreflect.EnumNumber(x)
+}
+
+// Deprecated: Use WsFrameType.Descriptor instead.
+func (WsFrameType) EnumDescriptor() ([]byte, []int) {
+	return file_envelope_proto_rawDescGZIP(), []int{3}
+}
+
 // One validated set of encoded receive limits. All byte counts are encoded
 // bytes, never canonical content bytes. A complete message is one WebSocket
 // binary frame; it is never a fragment. `packet_bytes` is the largest complete
@@ -2516,6 +2580,108 @@ func (x *EventEnvelope) GetPayloadReference() *PayloadReference {
 	return nil
 }
 
+// Single canonical WebSocket transport envelope shared by Access, Core, Hub,
+// and integration drivers.
+type WsFrame struct {
+	state          protoimpl.MessageState `protogen:"open.v1"`
+	Type           WsFrameType            `protobuf:"varint,1,opt,name=type,proto3,enum=whalerein.v1.WsFrameType" json:"type,omitempty"`
+	Flags          uint32                 `protobuf:"varint,2,opt,name=flags,proto3" json:"flags,omitempty"`
+	MessageId      uint64                 `protobuf:"varint,3,opt,name=message_id,json=messageId,proto3" json:"message_id,omitempty"`
+	DeadlineUnixMs int64                  `protobuf:"varint,4,opt,name=deadline_unix_ms,json=deadlineUnixMs,proto3" json:"deadline_unix_ms,omitempty"`
+	ErrorCode      uint32                 `protobuf:"varint,5,opt,name=error_code,json=errorCode,proto3" json:"error_code,omitempty"`
+	Channel        string                 `protobuf:"bytes,6,opt,name=channel,proto3" json:"channel,omitempty"`
+	Correlation    []byte                 `protobuf:"bytes,7,opt,name=correlation,proto3" json:"correlation,omitempty"`
+	Body           []byte                 `protobuf:"bytes,8,opt,name=body,proto3" json:"body,omitempty"`
+	unknownFields  protoimpl.UnknownFields
+	sizeCache      protoimpl.SizeCache
+}
+
+func (x *WsFrame) Reset() {
+	*x = WsFrame{}
+	mi := &file_envelope_proto_msgTypes[24]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *WsFrame) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*WsFrame) ProtoMessage() {}
+
+func (x *WsFrame) ProtoReflect() protoreflect.Message {
+	mi := &file_envelope_proto_msgTypes[24]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use WsFrame.ProtoReflect.Descriptor instead.
+func (*WsFrame) Descriptor() ([]byte, []int) {
+	return file_envelope_proto_rawDescGZIP(), []int{24}
+}
+
+func (x *WsFrame) GetType() WsFrameType {
+	if x != nil {
+		return x.Type
+	}
+	return WsFrameType_WS_FRAME_TYPE_UNSPECIFIED
+}
+
+func (x *WsFrame) GetFlags() uint32 {
+	if x != nil {
+		return x.Flags
+	}
+	return 0
+}
+
+func (x *WsFrame) GetMessageId() uint64 {
+	if x != nil {
+		return x.MessageId
+	}
+	return 0
+}
+
+func (x *WsFrame) GetDeadlineUnixMs() int64 {
+	if x != nil {
+		return x.DeadlineUnixMs
+	}
+	return 0
+}
+
+func (x *WsFrame) GetErrorCode() uint32 {
+	if x != nil {
+		return x.ErrorCode
+	}
+	return 0
+}
+
+func (x *WsFrame) GetChannel() string {
+	if x != nil {
+		return x.Channel
+	}
+	return ""
+}
+
+func (x *WsFrame) GetCorrelation() []byte {
+	if x != nil {
+		return x.Correlation
+	}
+	return nil
+}
+
+func (x *WsFrame) GetBody() []byte {
+	if x != nil {
+		return x.Body
+	}
+	return nil
+}
+
 var File_envelope_proto protoreflect.FileDescriptor
 
 const file_envelope_proto_rawDesc = "" +
@@ -2743,7 +2909,18 @@ const file_envelope_proto_rawDesc = "" +
 	"\x12created_at_unix_ms\x18\x06 \x01(\x03R\x0fcreatedAtUnixMs\x12\x19\n" +
 	"\btrace_id\x18\a \x01(\tR\atraceId\x12#\n" +
 	"\rrelay_version\x18\b \x01(\rR\frelayVersion\x12K\n" +
-	"\x11payload_reference\x18\t \x01(\v2\x1e.whalerein.v1.PayloadReferenceR\x10payloadReference*}\n" +
+	"\x11payload_reference\x18\t \x01(\v2\x1e.whalerein.v1.PayloadReferenceR\x10payloadReference\"\x86\x02\n" +
+	"\aWsFrame\x12-\n" +
+	"\x04type\x18\x01 \x01(\x0e2\x19.whalerein.v1.WsFrameTypeR\x04type\x12\x14\n" +
+	"\x05flags\x18\x02 \x01(\rR\x05flags\x12\x1d\n" +
+	"\n" +
+	"message_id\x18\x03 \x01(\x04R\tmessageId\x12(\n" +
+	"\x10deadline_unix_ms\x18\x04 \x01(\x03R\x0edeadlineUnixMs\x12\x1d\n" +
+	"\n" +
+	"error_code\x18\x05 \x01(\rR\terrorCode\x12\x18\n" +
+	"\achannel\x18\x06 \x01(\tR\achannel\x12 \n" +
+	"\vcorrelation\x18\a \x01(\fR\vcorrelation\x12\x12\n" +
+	"\x04body\x18\b \x01(\fR\x04body*}\n" +
 	"\n" +
 	"RelayEpoch\x12\x1b\n" +
 	"\x17RELAY_EPOCH_UNSPECIFIED\x10\x00\x12\x12\n" +
@@ -2760,7 +2937,15 @@ const file_envelope_proto_rawDesc = "" +
 	"\x16PAYLOAD_PURPOSE_RESULT\x10\x02\x12\x19\n" +
 	"\x15PAYLOAD_PURPOSE_EVENT\x10\x03\x12#\n" +
 	"\x1fPAYLOAD_PURPOSE_ATTACHMENT_PART\x10\x04\x12 \n" +
-	"\x1cPAYLOAD_PURPOSE_HISTORY_PAGE\x10\x05BAZ?github.com/whalerein/whalerein/proto/v1/bindings/go;whalereinv1b\x06proto3"
+	"\x1cPAYLOAD_PURPOSE_HISTORY_PAGE\x10\x05*\xcf\x01\n" +
+	"\vWsFrameType\x12\x1d\n" +
+	"\x19WS_FRAME_TYPE_UNSPECIFIED\x10\x00\x12\x1b\n" +
+	"\x17WS_FRAME_TYPE_SUBSCRIBE\x10\x01\x12\x1d\n" +
+	"\x19WS_FRAME_TYPE_UNSUBSCRIBE\x10\x02\x12\x19\n" +
+	"\x15WS_FRAME_TYPE_PUBLISH\x10\x03\x12\x19\n" +
+	"\x15WS_FRAME_TYPE_DELIVER\x10\x04\x12\x15\n" +
+	"\x11WS_FRAME_TYPE_ACK\x10\x05\x12\x18\n" +
+	"\x14WS_FRAME_TYPE_REAUTH\x10\bBAZ?github.com/whalerein/whalerein/proto/v1/bindings/go;whalereinv1b\x06proto3"
 
 var (
 	file_envelope_proto_rawDescOnce sync.Once
@@ -2774,73 +2959,76 @@ func file_envelope_proto_rawDescGZIP() []byte {
 	return file_envelope_proto_rawDescData
 }
 
-var file_envelope_proto_enumTypes = make([]protoimpl.EnumInfo, 3)
-var file_envelope_proto_msgTypes = make([]protoimpl.MessageInfo, 24)
+var file_envelope_proto_enumTypes = make([]protoimpl.EnumInfo, 4)
+var file_envelope_proto_msgTypes = make([]protoimpl.MessageInfo, 25)
 var file_envelope_proto_goTypes = []any{
 	(RelayEpoch)(0),                   // 0: whalerein.v1.RelayEpoch
 	(TransportProfile)(0),             // 1: whalerein.v1.TransportProfile
 	(PayloadPurpose)(0),               // 2: whalerein.v1.PayloadPurpose
-	(*TransportBudget)(nil),           // 3: whalerein.v1.TransportBudget
-	(*ReceiveAdvertisement)(nil),      // 4: whalerein.v1.ReceiveAdvertisement
-	(*PayloadReference)(nil),          // 5: whalerein.v1.PayloadReference
-	(*RelayObjectReserveRequest)(nil), // 6: whalerein.v1.RelayObjectReserveRequest
-	(*RelayObjectPartIntent)(nil),     // 7: whalerein.v1.RelayObjectPartIntent
-	(*RelayObjectPartGrant)(nil),      // 8: whalerein.v1.RelayObjectPartGrant
-	(*RelayObjectHeader)(nil),         // 9: whalerein.v1.RelayObjectHeader
-	(*RelayObjectReservation)(nil),    // 10: whalerein.v1.RelayObjectReservation
-	(*RelayObjectPartResult)(nil),     // 11: whalerein.v1.RelayObjectPartResult
-	(*RelayObjectFinishRequest)(nil),  // 12: whalerein.v1.RelayObjectFinishRequest
-	(*RelayObjectDownloadPlan)(nil),   // 13: whalerein.v1.RelayObjectDownloadPlan
-	(*RelayObject)(nil),               // 14: whalerein.v1.RelayObject
-	(*RelayObjectDeleteResult)(nil),   // 15: whalerein.v1.RelayObjectDeleteResult
-	(*RequestTransportMetadata)(nil),  // 16: whalerein.v1.RequestTransportMetadata
-	(*CapabilitySet)(nil),             // 17: whalerein.v1.CapabilitySet
-	(*HostRequest)(nil),               // 18: whalerein.v1.HostRequest
-	(*HostResult)(nil),                // 19: whalerein.v1.HostResult
-	(*ErrorResponse)(nil),             // 20: whalerein.v1.ErrorResponse
-	(*RequestReceipt)(nil),            // 21: whalerein.v1.RequestReceipt
-	(*RequestState)(nil),              // 22: whalerein.v1.RequestState
-	(*RequestStateNotice)(nil),        // 23: whalerein.v1.RequestStateNotice
-	(*HostInfo)(nil),                  // 24: whalerein.v1.HostInfo
-	(*HostList)(nil),                  // 25: whalerein.v1.HostList
-	(*EventEnvelope)(nil),             // 26: whalerein.v1.EventEnvelope
-	(Capability)(0),                   // 27: whalerein.v1.Capability
-	(RequestKind)(0),                  // 28: whalerein.v1.RequestKind
-	(OnlineStatus)(0),                 // 29: whalerein.v1.OnlineStatus
-	(ErrorCode)(0),                    // 30: whalerein.v1.ErrorCode
+	(WsFrameType)(0),                  // 3: whalerein.v1.WsFrameType
+	(*TransportBudget)(nil),           // 4: whalerein.v1.TransportBudget
+	(*ReceiveAdvertisement)(nil),      // 5: whalerein.v1.ReceiveAdvertisement
+	(*PayloadReference)(nil),          // 6: whalerein.v1.PayloadReference
+	(*RelayObjectReserveRequest)(nil), // 7: whalerein.v1.RelayObjectReserveRequest
+	(*RelayObjectPartIntent)(nil),     // 8: whalerein.v1.RelayObjectPartIntent
+	(*RelayObjectPartGrant)(nil),      // 9: whalerein.v1.RelayObjectPartGrant
+	(*RelayObjectHeader)(nil),         // 10: whalerein.v1.RelayObjectHeader
+	(*RelayObjectReservation)(nil),    // 11: whalerein.v1.RelayObjectReservation
+	(*RelayObjectPartResult)(nil),     // 12: whalerein.v1.RelayObjectPartResult
+	(*RelayObjectFinishRequest)(nil),  // 13: whalerein.v1.RelayObjectFinishRequest
+	(*RelayObjectDownloadPlan)(nil),   // 14: whalerein.v1.RelayObjectDownloadPlan
+	(*RelayObject)(nil),               // 15: whalerein.v1.RelayObject
+	(*RelayObjectDeleteResult)(nil),   // 16: whalerein.v1.RelayObjectDeleteResult
+	(*RequestTransportMetadata)(nil),  // 17: whalerein.v1.RequestTransportMetadata
+	(*CapabilitySet)(nil),             // 18: whalerein.v1.CapabilitySet
+	(*HostRequest)(nil),               // 19: whalerein.v1.HostRequest
+	(*HostResult)(nil),                // 20: whalerein.v1.HostResult
+	(*ErrorResponse)(nil),             // 21: whalerein.v1.ErrorResponse
+	(*RequestReceipt)(nil),            // 22: whalerein.v1.RequestReceipt
+	(*RequestState)(nil),              // 23: whalerein.v1.RequestState
+	(*RequestStateNotice)(nil),        // 24: whalerein.v1.RequestStateNotice
+	(*HostInfo)(nil),                  // 25: whalerein.v1.HostInfo
+	(*HostList)(nil),                  // 26: whalerein.v1.HostList
+	(*EventEnvelope)(nil),             // 27: whalerein.v1.EventEnvelope
+	(*WsFrame)(nil),                   // 28: whalerein.v1.WsFrame
+	(Capability)(0),                   // 29: whalerein.v1.Capability
+	(RequestKind)(0),                  // 30: whalerein.v1.RequestKind
+	(OnlineStatus)(0),                 // 31: whalerein.v1.OnlineStatus
+	(ErrorCode)(0),                    // 32: whalerein.v1.ErrorCode
 }
 var file_envelope_proto_depIdxs = []int32{
 	1,  // 0: whalerein.v1.ReceiveAdvertisement.profile:type_name -> whalerein.v1.TransportProfile
-	3,  // 1: whalerein.v1.ReceiveAdvertisement.budget:type_name -> whalerein.v1.TransportBudget
+	4,  // 1: whalerein.v1.ReceiveAdvertisement.budget:type_name -> whalerein.v1.TransportBudget
 	2,  // 2: whalerein.v1.PayloadReference.purpose:type_name -> whalerein.v1.PayloadPurpose
 	2,  // 3: whalerein.v1.RelayObjectReserveRequest.purpose:type_name -> whalerein.v1.PayloadPurpose
-	7,  // 4: whalerein.v1.RelayObjectReserveRequest.part_intents:type_name -> whalerein.v1.RelayObjectPartIntent
-	9,  // 5: whalerein.v1.RelayObjectPartGrant.headers:type_name -> whalerein.v1.RelayObjectHeader
-	8,  // 6: whalerein.v1.RelayObjectReservation.upload_parts:type_name -> whalerein.v1.RelayObjectPartGrant
-	11, // 7: whalerein.v1.RelayObjectFinishRequest.completed_parts:type_name -> whalerein.v1.RelayObjectPartResult
-	9,  // 8: whalerein.v1.RelayObjectDownloadPlan.headers:type_name -> whalerein.v1.RelayObjectHeader
+	8,  // 4: whalerein.v1.RelayObjectReserveRequest.part_intents:type_name -> whalerein.v1.RelayObjectPartIntent
+	10, // 5: whalerein.v1.RelayObjectPartGrant.headers:type_name -> whalerein.v1.RelayObjectHeader
+	9,  // 6: whalerein.v1.RelayObjectReservation.upload_parts:type_name -> whalerein.v1.RelayObjectPartGrant
+	12, // 7: whalerein.v1.RelayObjectFinishRequest.completed_parts:type_name -> whalerein.v1.RelayObjectPartResult
+	10, // 8: whalerein.v1.RelayObjectDownloadPlan.headers:type_name -> whalerein.v1.RelayObjectHeader
 	2,  // 9: whalerein.v1.RelayObject.purpose:type_name -> whalerein.v1.PayloadPurpose
-	27, // 10: whalerein.v1.CapabilitySet.capabilities:type_name -> whalerein.v1.Capability
-	28, // 11: whalerein.v1.HostRequest.kind:type_name -> whalerein.v1.RequestKind
-	16, // 12: whalerein.v1.HostRequest.transport:type_name -> whalerein.v1.RequestTransportMetadata
-	5,  // 13: whalerein.v1.HostRequest.body_reference:type_name -> whalerein.v1.PayloadReference
-	29, // 14: whalerein.v1.HostResult.status:type_name -> whalerein.v1.OnlineStatus
-	30, // 15: whalerein.v1.HostResult.error_code:type_name -> whalerein.v1.ErrorCode
-	5,  // 16: whalerein.v1.HostResult.result_reference:type_name -> whalerein.v1.PayloadReference
-	30, // 17: whalerein.v1.ErrorResponse.code:type_name -> whalerein.v1.ErrorCode
-	29, // 18: whalerein.v1.RequestReceipt.status:type_name -> whalerein.v1.OnlineStatus
-	29, // 19: whalerein.v1.RequestState.status:type_name -> whalerein.v1.OnlineStatus
-	30, // 20: whalerein.v1.RequestState.error_code:type_name -> whalerein.v1.ErrorCode
-	5,  // 21: whalerein.v1.RequestState.result_reference:type_name -> whalerein.v1.PayloadReference
-	29, // 22: whalerein.v1.RequestStateNotice.status:type_name -> whalerein.v1.OnlineStatus
-	5,  // 23: whalerein.v1.RequestStateNotice.result_reference:type_name -> whalerein.v1.PayloadReference
-	24, // 24: whalerein.v1.HostList.hosts:type_name -> whalerein.v1.HostInfo
-	5,  // 25: whalerein.v1.EventEnvelope.payload_reference:type_name -> whalerein.v1.PayloadReference
-	26, // [26:26] is the sub-list for method output_type
-	26, // [26:26] is the sub-list for method input_type
-	26, // [26:26] is the sub-list for extension type_name
-	26, // [26:26] is the sub-list for extension extendee
-	0,  // [0:26] is the sub-list for field type_name
+	29, // 10: whalerein.v1.CapabilitySet.capabilities:type_name -> whalerein.v1.Capability
+	30, // 11: whalerein.v1.HostRequest.kind:type_name -> whalerein.v1.RequestKind
+	17, // 12: whalerein.v1.HostRequest.transport:type_name -> whalerein.v1.RequestTransportMetadata
+	6,  // 13: whalerein.v1.HostRequest.body_reference:type_name -> whalerein.v1.PayloadReference
+	31, // 14: whalerein.v1.HostResult.status:type_name -> whalerein.v1.OnlineStatus
+	32, // 15: whalerein.v1.HostResult.error_code:type_name -> whalerein.v1.ErrorCode
+	6,  // 16: whalerein.v1.HostResult.result_reference:type_name -> whalerein.v1.PayloadReference
+	32, // 17: whalerein.v1.ErrorResponse.code:type_name -> whalerein.v1.ErrorCode
+	31, // 18: whalerein.v1.RequestReceipt.status:type_name -> whalerein.v1.OnlineStatus
+	31, // 19: whalerein.v1.RequestState.status:type_name -> whalerein.v1.OnlineStatus
+	32, // 20: whalerein.v1.RequestState.error_code:type_name -> whalerein.v1.ErrorCode
+	6,  // 21: whalerein.v1.RequestState.result_reference:type_name -> whalerein.v1.PayloadReference
+	31, // 22: whalerein.v1.RequestStateNotice.status:type_name -> whalerein.v1.OnlineStatus
+	6,  // 23: whalerein.v1.RequestStateNotice.result_reference:type_name -> whalerein.v1.PayloadReference
+	25, // 24: whalerein.v1.HostList.hosts:type_name -> whalerein.v1.HostInfo
+	6,  // 25: whalerein.v1.EventEnvelope.payload_reference:type_name -> whalerein.v1.PayloadReference
+	3,  // 26: whalerein.v1.WsFrame.type:type_name -> whalerein.v1.WsFrameType
+	27, // [27:27] is the sub-list for method output_type
+	27, // [27:27] is the sub-list for method input_type
+	27, // [27:27] is the sub-list for extension type_name
+	27, // [27:27] is the sub-list for extension extendee
+	0,  // [0:27] is the sub-list for field type_name
 }
 
 func init() { file_envelope_proto_init() }
@@ -2854,8 +3042,8 @@ func file_envelope_proto_init() {
 		File: protoimpl.DescBuilder{
 			GoPackagePath: reflect.TypeOf(x{}).PkgPath(),
 			RawDescriptor: unsafe.Slice(unsafe.StringData(file_envelope_proto_rawDesc), len(file_envelope_proto_rawDesc)),
-			NumEnums:      3,
-			NumMessages:   24,
+			NumEnums:      4,
+			NumMessages:   25,
 			NumExtensions: 0,
 			NumServices:   0,
 		},

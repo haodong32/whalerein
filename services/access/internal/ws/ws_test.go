@@ -14,7 +14,7 @@ import (
 )
 
 func TestFrameRoundTripCoversEveryType(t *testing.T) {
-	for _, kind := range []uint8{TypeSubscribe, TypeUnsubscribe, TypePublish, TypeDeliver, TypeAck, TypeReauth, TypeClose} {
+	for _, kind := range []uint8{TypeSubscribe, TypeUnsubscribe, TypePublish, TypeDeliver, TypeAck, TypeReauth} {
 		frame := Frame{
 			Type: kind, Flags: flagReliable, MessageID: 42, Deadline: 1_700_000_000_000,
 			ErrorCode: 4403, Channel: "host/h/request", Correlation: "corr", Body: []byte{1, 2, 3},
@@ -28,7 +28,7 @@ func TestFrameRoundTripCoversEveryType(t *testing.T) {
 			t.Fatalf("type %d: %v", kind, err)
 		}
 		if decoded.Type != frame.Type || decoded.Flags != frame.Flags || decoded.MessageID != frame.MessageID ||
-			decoded.Seq != frame.Seq || decoded.Deadline != frame.Deadline || decoded.ErrorCode != frame.ErrorCode ||
+			decoded.Deadline != frame.Deadline || decoded.ErrorCode != frame.ErrorCode ||
 			decoded.Channel != frame.Channel || decoded.Correlation != frame.Correlation ||
 			!bytes.Equal(decoded.Body, frame.Body) {
 			t.Fatalf("type %d round trip = %+v", kind, decoded)
@@ -44,14 +44,7 @@ func TestFrameRejectsMalformedAndOversizedInput(t *testing.T) {
 	if _, err := Decode(valid[:len(valid)-1], MaxFrameSize); !errors.Is(err, ErrShortFrame) {
 		t.Fatalf("truncated frame = %v", err)
 	}
-	badVersion := append([]byte(nil), valid...)
-	badVersion[0] = 9
-	if _, err := Decode(badVersion, MaxFrameSize); !errors.Is(err, ErrFrameVersion) {
-		t.Fatalf("bad version = %v", err)
-	}
-	badType := append([]byte(nil), valid...)
-	badType[1] = 200
-	if _, err := Decode(badType, MaxFrameSize); !errors.Is(err, ErrFrameType) {
+	if _, err := Decode([]byte{0x08, 0xc8, 0x01}, MaxFrameSize); !errors.Is(err, ErrFrameType) {
 		t.Fatalf("bad type = %v", err)
 	}
 	if _, err := Decode(valid, len(valid)-1); !errors.Is(err, ErrFrameSize) {

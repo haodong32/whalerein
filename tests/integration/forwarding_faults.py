@@ -98,25 +98,12 @@ def _frame(buffer):
 
 
 def _frame_request(frame_body):
-    """Return (channel, protobuf body) for one binary envelope, or None."""
-    if len(frame_body) < HEADER_BYTES + 4:
+    """Return (channel, protobuf body) for one whalerein.v1.WsFrame, or None."""
+    channel = _field(frame_body, 6)
+    body = _field(frame_body, 8)
+    if not isinstance(channel, (bytes, bytearray)) or not isinstance(body, (bytes, bytearray)):
         return None
-    index = HEADER_BYTES
-    channel_length = int.from_bytes(frame_body[index : index + 2], "big")
-    index += 2
-    if index + channel_length + 2 > len(frame_body):
-        return None
-    channel = frame_body[index : index + channel_length].decode("utf-8", "replace")
-    index += channel_length
-    correlation_length = int.from_bytes(frame_body[index : index + 2], "big")
-    index += 2 + correlation_length
-    if index + 4 > len(frame_body):
-        return None
-    body_length = int.from_bytes(frame_body[index : index + 4], "big")
-    index += 4
-    if index + body_length > len(frame_body):
-        return None
-    return channel, frame_body[index : index + body_length]
+    return channel.decode("utf-8", "replace"), bytes(body)
 
 
 def _read_http_head(sock):

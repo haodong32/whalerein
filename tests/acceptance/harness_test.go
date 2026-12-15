@@ -13,7 +13,6 @@ package acceptance
 import (
 	"crypto/ed25519"
 	"database/sql"
-	"encoding/binary"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -65,69 +64,43 @@ type wireFrame struct {
 }
 
 func encodeFrame(frame wireFrame) []byte {
-	raw := make([]byte, 32+len(frame.Channel)+len(frame.Correlation)+len(frame.Body))
-	raw[0] = frameVersion
-	raw[1] = frame.Type
-	binary.BigEndian.PutUint16(raw[2:], frame.Flags)
-	binary.BigEndian.PutUint64(raw[4:], frame.MessageID)
-	binary.BigEndian.PutUint64(raw[12:], frame.Seq)
-	binary.BigEndian.PutUint64(raw[20:], uint64(frame.Deadline))
-	binary.BigEndian.PutUint32(raw[28:], frame.ErrorCode)
-	offset := 32
-	binary.BigEndian.PutUint16(raw[offset:], uint16(len(frame.Channel)))
-	offset += 2
-	copy(raw[offset:], frame.Channel)
-	offset += len(frame.Channel)
-	binary.BigEndian.PutUint16(raw[offset:], uint16(len(frame.Correlation)))
-	offset += 2
-	copy(raw[offset:], frame.Correlation)
-	offset += len(frame.Correlation)
-	binary.BigEndian.PutUint32(raw[offset:], uint32(len(frame.Body)))
-	offset += 4
-	copy(raw[offset:], frame.Body)
+	wire := &whalereinv1.WsFrame{
+		Type:           whalereinv1.WsFrameType(frame.Type),
+		Flags:          uint32(frame.Flags),
+		MessageId:      frame.MessageID,
+		DeadlineUnixMs: frame.Deadline,
+		ErrorCode:      frame.ErrorCode,
+		Channel:        frame.Channel,
+		Body:           frame.Body,
+	}
+	if frame.Correlation != "" {
+		wire.Correlation = []byte(frame.Correlation)
+	}
+	raw, err := proto.Marshal(wire)
+	if err != nil {
+		panic(err)
+	}
 	return raw
 }
 
 func decodeFrame(raw []byte) (wireFrame, error) {
-	if len(raw) < 32 || raw[0] != frameVersion {
-		return wireFrame{}, fmt.Errorf("invalid frame")
+	if len(raw) == 0 || len(raw) > wsFrameLimit {
+		return wireFrame{}, fmt.Errorf("invalid frame size")
 	}
-	frame := wireFrame{
-		Type:      raw[1],
-		Flags:     binary.BigEndian.Uint16(raw[2:]),
-		MessageID: binary.BigEndian.Uint64(raw[4:]),
-		Seq:       binary.BigEndian.Uint64(raw[12:]),
-		Deadline:  int64(binary.BigEndian.Uint64(raw[20:])),
-		ErrorCode: binary.BigEndian.Uint32(raw[28:]),
+	var wire whalereinv1.WsFrame
+	if err := proto.Unmarshal(raw, &wire); err != nil {
+		return wireFrame{}, err
 	}
-	offset := 32
-	channelLength := int(binary.BigEndian.Uint16(raw[offset:]))
-	offset += 2
-	if offset+channelLength > len(raw) {
-		return wireFrame{}, fmt.Errorf("invalid frame channel")
-	}
-	frame.Channel = string(raw[offset : offset+channelLength])
-	offset += channelLength
-	if offset+2 > len(raw) {
-		return wireFrame{}, fmt.Errorf("invalid frame correlation")
-	}
-	correlationLength := int(binary.BigEndian.Uint16(raw[offset:]))
-	offset += 2
-	if offset+correlationLength > len(raw) {
-		return wireFrame{}, fmt.Errorf("invalid frame correlation")
-	}
-	frame.Correlation = string(raw[offset : offset+correlationLength])
-	offset += correlationLength
-	if offset+4 > len(raw) {
-		return wireFrame{}, fmt.Errorf("invalid frame body")
-	}
-	bodyLength := int(binary.BigEndian.Uint32(raw[offset:]))
-	offset += 4
-	if bodyLength > wsFrameLimit || offset+bodyLength != len(raw) {
-		return wireFrame{}, fmt.Errorf("invalid frame body")
-	}
-	frame.Body = append([]byte(nil), raw[offset:offset+bodyLength]...)
-	return frame, nil
+	return wireFrame{
+		Type:        uint8(wire.Type),
+		Flags:       uint16(wire.Flags),
+		MessageID:   wire.MessageId,
+		Deadline:    wire.DeadlineUnixMs,
+		ErrorCode:   wire.ErrorCode,
+		Channel:     wire.Channel,
+		Correlation: string(wire.Correlation),
+		Body:        wire.Body,
+	}, nil
 }
 
 // wsClient is one authenticated WebSocket peer speaking the Access frame
