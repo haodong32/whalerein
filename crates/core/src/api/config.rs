@@ -34,7 +34,16 @@ pub struct PersistedConfig {
     /// host id. Mirrors `host_fingerprints` for multi-Host profiles.
     #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
     pub host_grant_ids: std::collections::BTreeMap<String, String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    /// Explicit WebSocket endpoint override. Pre-cutover profiles persisted the
+    /// retired MQTT broker endpoint as `mqtt_url`; accept the old key so an
+    /// existing profile opens instead of failing as unreadable JSON. The value
+    /// is dropped when it is an MQTT scheme because the WebSocket endpoint is
+    /// derived from `access_url` and the next save writes only `ws_url`.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        alias = "mqtt_url"
+    )]
     pub ws_url: Option<String>,
     pub host_id: String,
     pub device_id: String,
@@ -201,6 +210,15 @@ impl ConfigStore {
         };
         let config: PersistedConfig = serde_json::from_slice(&bytes)
             .map_err(|_| CoreError::Config("configuration is not valid JSON".into()))?;
+        let mut config = config;
+        // A pre-cutover `regional.json` stored the retired MQTT broker endpoint.
+        // The WebSocket transport derives its endpoint from `access_url`, so the
+        // retired value is residue, not an explicit WS override.
+        if config.ws_url.as_deref().is_some_and(|url| {
+            url.starts_with("mqtt://") || url.starts_with("mqtts://")
+        }) {
+            config.ws_url = None;
+        }
         if config.schema != self.schema {
             return Err(CoreError::Config(
                 "unsupported regional state schema".into(),
@@ -430,6 +448,56 @@ mod tests {
         assert!(matches!(value.validate(), Err(CoreError::Config(_))));
         value.host_grant_ids.insert(String::new(), "grant".into());
         assert!(matches!(value.validate(), Err(CoreError::Config(_))));
+    }
+
+    #[test]
+    fn a_pre_cutover_regional_state_with_mqtt_url_still_opens() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = ConfigStore::for_instance(dir.path());
+        let fixture = serde_json::json!({
+            "schema": REGIONAL_SCHEMA,
+            "access_url": "https://access.test/",
+            "host_id": "h-1",
+            "device_id": "d-1",
+            "protocol_version": whalerein_proto::PROTOCOL_VERSION,
+            "mqtt_url": "mqtts://access.test:8883",
+        });
+        let file = dir.path().join(REGIONAL_STATE_FILE);
+        std::fs::write(&file, serde_json::to_vec_pretty(&fixture).unwrap()).unwrap();
+        let loaded = store.load().unwrap().unwrap();
+        assert_eq!(loaded.host_id, "h-1");
+        assert_eq!(loaded.device_id, "d-1");
+        // The retired broker endpoint is residue: the WS endpoint is derived
+        // from `access_url`, never taken from `mqtt_url`.
+        assert_eq!(loaded.ws_url, None);
+        store.save(&loaded).unwrap();
+        let rewritten = std::fs::read_to_string(&file).unwrap();
+        assert!(!rewritten.contains("mqtt_url"));
+        assert!(!rewritten.contains("mqtts://"));
+        assert!(store.load().unwrap().is_some());
+    }
+
+    #[test]
+    fn a_pre_cutover_mqtt_url_that_is_already_a_websocket_override_is_kept() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = ConfigStore::for_instance(dir.path());
+        let fixture = serde_json::json!({
+            "schema": REGIONAL_SCHEMA,
+            "access_url": "https://access.test/",
+            "host_id": "h-1",
+            "device_id": "d-1",
+            "protocol_version": whalerein_proto::PROTOCOL_VERSION,
+            "mqtt_url": "wss://access.test/v1/ws",
+        });
+        std::fs::write(
+            dir.path().join(REGIONAL_STATE_FILE),
+            serde_json::to_vec(&fixture).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            store.load().unwrap().unwrap().ws_url.as_deref(),
+            Some("wss://access.test/v1/ws")
+        );
     }
 
     #[test]
