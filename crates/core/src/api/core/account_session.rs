@@ -16,7 +16,7 @@ impl Core {
         match self.account_client(false).await {
             Ok(client) => {
                 let complete = client.logout().await?;
-                crate::account::native::reset_node_probe_cooldown();
+                self.node_probe.reset();
                 self.runtime
                     .disconnect_cloud_session_if(expected.as_deref());
                 Ok(complete)
@@ -120,8 +120,12 @@ impl Core {
     }
 
     /// Best-effort background Client->Access latency probe and report to
-    /// Central (enforces a 30-minute cooldown unless `force` is true).
+    /// Central. The per-profile gate enforces a 30-minute cooldown and lets one
+    /// probe round run at a time unless `force` is true.
     pub async fn probe_and_report_node_quality(&self, force: bool) -> CoreResult<usize> {
+        let Some(guard) = self.node_probe.begin(force) else {
+            return Ok(0);
+        };
         let Some(device_id) = (if self.options.data_dir.is_dir() {
             crate::security::device::existing_device_id(
                 &self.options.secrets,
@@ -132,10 +136,15 @@ impl Core {
         }) else {
             return Ok(0);
         };
-        self.account_client(false)
+        let probes = self
+            .account_client(false)
             .await?
-            .probe_and_report_node_quality(&device_id, force)
-            .await
+            .probe_and_report_node_quality(&device_id)
+            .await?;
+        if probes > 0 {
+            guard.mark_reported();
+        }
+        Ok(probes)
     }
 
     /// Begin the native iOS authorization-code flow. Core owns the attempt,

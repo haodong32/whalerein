@@ -227,6 +227,7 @@ impl Core {
             http_pool: Arc::new(Mutex::new(None)),
             regional_renewal_lock: Arc::new(tokio::sync::Mutex::new(())),
             regional_renewal_in_flight: Arc::new(AtomicBool::new(false)),
+            node_probe: Arc::new(super::NodeProbeState::new()),
             #[cfg(all(test, unix))]
             fail_waiting_marker: Arc::new(AtomicBool::new(false)),
             #[cfg(test)]
