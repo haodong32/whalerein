@@ -314,6 +314,24 @@ impl AppController {
         applied
     }
 
+    fn fail_cloud_account_read(
+        &self,
+        expected: &Option<(String, String)>,
+        scope: &str,
+        error: AppError,
+    ) -> bool {
+        let mut applied = false;
+        self.shared.update(|state| {
+            state.shell.cloud_mutate(|cloud| {
+                if cloud_account_result_applies(expected, cloud.account_key()) {
+                    cloud.fail(scope, error);
+                    applied = true;
+                }
+            });
+        });
+        applied
+    }
+
     pub(super) async fn cloud_auth_start(&self, android: bool, environment: &str) -> AppResult<()> {
         if environment.len() > 64 || environment.chars().any(char::is_control) {
             return Err(AppError::new(ErrorCode::InvalidInput));
@@ -570,10 +588,13 @@ impl AppController {
             }
             Err(error) => {
                 let error = AppError::from(error);
-                self.apply_cloud_failure(
+                if !self.fail_cloud_account_read(
+                    &expected,
                     crate::app_state::stores::cloud::SCOPE_SESSIONS,
                     error.clone(),
-                );
+                ) {
+                    return Ok(());
+                }
                 Err(error)
             }
         }
@@ -612,10 +633,13 @@ impl AppController {
             }
             Err(error) => {
                 let error = AppError::from(error);
-                self.apply_cloud_failure(
+                if !self.fail_cloud_account_read(
+                    &expected,
                     crate::app_state::stores::cloud::SCOPE_REVOKE,
                     error.clone(),
-                );
+                ) {
+                    return Ok(());
+                }
                 Err(error)
             }
         }
@@ -639,10 +663,13 @@ impl AppController {
             }
             Err(error) => {
                 let error = AppError::from(error);
-                self.apply_cloud_failure(
+                if !self.fail_cloud_account_read(
+                    &expected,
                     crate::app_state::stores::cloud::SCOPE_DIRECTORY,
                     error.clone(),
-                );
+                ) {
+                    return Ok(());
+                }
                 Err(error)
             }
         }

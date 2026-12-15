@@ -1626,6 +1626,43 @@ async fn a_late_cloud_directory_does_not_cross_into_a_new_account() {
 }
 
 #[tokio::test]
+async fn a_late_cloud_directory_error_does_not_outlive_sign_out() {
+    let entered = Arc::new(tokio::sync::Notify::new());
+    let release = Arc::new(tokio::sync::Notify::new());
+    let mut backend = BarrierBackend::new();
+    backend.cloud_dir_entered = Some(Arc::clone(&entered));
+    backend.cloud_dir_release = Some(Arc::clone(&release));
+    *backend.cloud_account.lock().expect("cloud account") =
+        Some(crate::app_state::scenario::scenario_cloud_account());
+    let controller = AppController::new(Arc::new(backend));
+    controller
+        .dispatch(AppAction::CloudAuthComplete {
+            callback_url: "whalerein://auth/callback?code=a&state=b".into(),
+        })
+        .await
+        .expect("sign in");
+    let directory = {
+        let controller = controller.clone();
+        tokio::spawn(async move { controller.dispatch(AppAction::CloudDirectory).await })
+    };
+    entered.notified().await;
+
+    controller
+        .dispatch(AppAction::CloudSignOut)
+        .await
+        .expect("sign out");
+    release.notify_one();
+    let _ = directory.await.expect("directory task");
+
+    let cloud = shell(&controller).cloud;
+    assert!(
+        cloud.error.is_none(),
+        "a late directory failure must not be shown after sign-out"
+    );
+    assert!(cloud.account.is_none());
+}
+
+#[tokio::test]
 async fn a_late_cloud_account_refresh_does_not_resurrect_a_sign_out() {
     let entered = Arc::new(tokio::sync::Notify::new());
     let release = Arc::new(tokio::sync::Notify::new());
