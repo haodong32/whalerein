@@ -179,6 +179,10 @@ impl ShellStore {
         self.apply(status);
     }
 
+    pub(crate) fn load_accepts(&self, token: OpToken) -> bool {
+        self.load.accepts(token)
+    }
+
     pub(crate) fn fail_load(&mut self, token: OpToken, error: AppError) {
         if !self.load.accepts(token) {
             return;

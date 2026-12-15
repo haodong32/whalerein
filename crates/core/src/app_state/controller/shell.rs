@@ -13,18 +13,43 @@ impl AppController {
     }
 
     pub(super) async fn refresh_shell(&self) -> AppResult<()> {
-        let token = self.shared.mutate_mut(|state| state.shell.begin_load());
-        match self.shared.backend.load_shell().await {
-            Ok(status) => {
-                self.shared
-                    .update(|state| state.shell.apply_load(token, status));
-                Ok(())
-            }
-            Err(error) => {
-                let error = AppError::from(error);
-                self.shared
-                    .update(|state| state.shell.fail_load(token, error.clone()));
-                Err(error)
+        loop {
+            let expected = self.cloud_account_key();
+            let token = self.shared.mutate_mut(|state| state.shell.begin_load());
+            match self.shared.backend.load_shell().await {
+                Ok(status) => {
+                    let mut retry = false;
+                    self.shared.update(|state| {
+                        if state.shell.load_accepts(token) {
+                            if state.shell.cloud_account_key() == expected {
+                                state.shell.apply_load(token, status);
+                            } else {
+                                retry = true;
+                            }
+                        }
+                    });
+                    if retry {
+                        continue;
+                    }
+                    return Ok(());
+                }
+                Err(error) => {
+                    let error = AppError::from(error);
+                    let mut retry = false;
+                    self.shared.update(|state| {
+                        if state.shell.load_accepts(token) {
+                            if state.shell.cloud_account_key() == expected {
+                                state.shell.fail_load(token, error.clone());
+                            } else {
+                                retry = true;
+                            }
+                        }
+                    });
+                    if retry {
+                        continue;
+                    }
+                    return Err(error);
+                }
             }
         }
     }

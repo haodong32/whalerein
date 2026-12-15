@@ -1400,6 +1400,66 @@ async fn a_stale_shell_refresh_cannot_resurrect_a_forgotten_identity() {
 }
 
 #[tokio::test]
+async fn a_late_shell_refresh_cannot_restore_a_previous_cloud_account() {
+    let entered = Arc::new(tokio::sync::Notify::new());
+    let release = Arc::new(tokio::sync::Notify::new());
+    let account_a = crate::app_state::scenario::scenario_cloud_account();
+    let mut account_b = crate::app_state::scenario::scenario_cloud_account();
+    account_b.account_id = "account-b".into();
+    account_b.workspace_id = "workspace-b".into();
+    let shell_status = |account: &crate::app_state::snapshot::CloudAccountProfile| {
+        crate::app_state::backend::ShellStatus {
+            signed_in: true,
+            service: "whalerein_cloud".into(),
+            cloud: crate::app_state::snapshot::CloudSnapshot {
+                account: Some(account.clone()),
+                ..Default::default()
+            },
+            ..Default::default()
+        }
+    };
+    let mut backend = BarrierBackend::new();
+    backend.shell_entered = Some(Arc::clone(&entered));
+    backend.shell_release = Some(Arc::clone(&release));
+    backend.shell_first = Some(shell_status(&account_a));
+    backend.shell_after = Some(shell_status(&account_b));
+    *backend.cloud_account.lock().expect("cloud account") = Some(account_a);
+    let backend = Arc::new(backend);
+    let controller = AppController::new(backend.clone());
+    controller
+        .dispatch(AppAction::CloudAuthComplete {
+            callback_url: "whalerein://auth/callback?code=a&state=b".into(),
+        })
+        .await
+        .expect("sign in account a");
+    let refresh = {
+        let controller = controller.clone();
+        tokio::spawn(async move { controller.dispatch(AppAction::RefreshShell).await })
+    };
+    entered.notified().await;
+
+    *backend.cloud_account.lock().expect("cloud account") = Some(account_b);
+    controller
+        .dispatch(AppAction::CloudAuthComplete {
+            callback_url: "whalerein://auth/callback?code=b&state=c".into(),
+        })
+        .await
+        .expect("sign in account b");
+    release.notify_one();
+    refresh
+        .await
+        .expect("refresh task")
+        .expect("refresh result");
+
+    let cloud = shell(&controller).cloud;
+    assert_eq!(
+        cloud.account.expect("account b").account_id,
+        "account-b",
+        "a late shell refresh must not restore the previous Cloud account"
+    );
+}
+
+#[tokio::test]
 async fn a_late_session_load_cannot_resurrect_a_forgotten_identity() {
     let entered = Arc::new(tokio::sync::Notify::new());
     let release = Arc::new(tokio::sync::Notify::new());
@@ -2567,6 +2627,7 @@ struct BarrierBackend {
     shell_entered: Option<Arc<tokio::sync::Notify>>,
     shell_release: Option<Arc<tokio::sync::Notify>>,
     shell_first: Option<crate::app_state::backend::ShellStatus>,
+    shell_after: Option<crate::app_state::backend::ShellStatus>,
     shell_calls: std::sync::atomic::AtomicUsize,
     sessions_entered: Option<Arc<tokio::sync::Notify>>,
     sessions_release: Option<Arc<tokio::sync::Notify>>,
@@ -2610,6 +2671,7 @@ impl BarrierBackend {
             shell_entered: None,
             shell_release: None,
             shell_first: None,
+            shell_after: None,
             shell_calls: std::sync::atomic::AtomicUsize::new(0),
             sessions_entered: None,
             sessions_release: None,
@@ -2669,7 +2731,7 @@ impl CoreBackend for BarrierBackend {
             let status = if call == 0 {
                 self.shell_first.clone().unwrap_or_default()
             } else {
-                crate::app_state::backend::ShellStatus::default()
+                self.shell_after.clone().unwrap_or_default()
             };
             Ok(status)
         })
