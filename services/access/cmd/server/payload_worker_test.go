@@ -78,7 +78,7 @@ public_url: "https://access.example.com"
 database_path: "postgres://127.0.0.1:1/db"
 admin_token: "a"
 host_provisioning_token: "b"
-broker:
+ws:
   public_url: "ws://127.0.0.1:8443/v1/ws"
 internal:
   callback_token: "d"

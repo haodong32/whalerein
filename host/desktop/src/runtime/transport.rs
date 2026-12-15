@@ -161,10 +161,8 @@ pub(super) fn start(
     let config = WsConfig {
         host,
         port,
-        client_id: format!("whalerein-host-{host_id}"),
         username,
         password,
-        keep_alive: std::time::Duration::from_secs(30),
         tls,
     };
     let (shutdown, receiver) = watch::channel(false);
@@ -338,7 +336,6 @@ mod tests {
         assert_eq!(config.password, "env-password");
         assert_eq!(config.host, "127.0.0.1");
         assert_eq!(config.port, 8443);
-        assert_eq!(config.client_id, "whalerein-host-pinned-host");
         assert!(config.tls.is_none());
     }
 

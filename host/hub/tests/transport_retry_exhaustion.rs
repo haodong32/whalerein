@@ -109,7 +109,6 @@ async fn exhausted_publish_recycles_the_connection() {
         port,
         username: "host:host-1".into(),
         password: "fixture".into(),
-        keep_alive: Duration::from_secs(5),
         tls: None,
     };
     let runner = tokio::spawn(ws::run(Arc::clone(&router), config, shutdown_rx));

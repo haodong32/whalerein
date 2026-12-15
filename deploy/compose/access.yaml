@@ -8,7 +8,7 @@ database_path: "${WHALEREIN_DATABASE_PATH:-/var/lib/whalerein/data/access.db}"
 admin_token: "${WHALEREIN_ADMIN_TOKEN}"
 host_provisioning_token: "${WHALEREIN_HOST_PROVISIONING_TOKEN}"
 
-broker:
+ws:
   public_url: "ws://127.0.0.1:8080/v1/ws"
   publish_timeout: 5s
 

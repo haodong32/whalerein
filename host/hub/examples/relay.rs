@@ -151,7 +151,6 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         port: relay_port.parse()?,
         username: format!("host:{host_id}"),
         password: std::env::var("WHALEREIN_HUB_WS_PASSWORD").unwrap_or_default(),
-        keep_alive: Duration::from_secs(30),
         tls: None,
     };
     tokio::spawn(ws::run(router, config, receiver));

@@ -23,9 +23,9 @@ func TestReproAdvertisedURLsRejectCredentials(t *testing.T) {
 			"public_url must not embed credentials",
 		},
 		{
-			"broker.public_url with userinfo",
-			func(c *Config) { c.Broker.PublicURL = "wss://access:secret@ws.example.com:443" },
-			"broker.public_url must not embed credentials",
+			"ws.public_url with userinfo",
+			func(c *Config) { c.WS.PublicURL = "wss://access:secret@ws.example.com:443" },
+			"ws.public_url must not embed credentials",
 		},
 	}
 	for _, tc := range cases {
@@ -42,7 +42,7 @@ func TestReproAdvertisedURLsRejectCredentials(t *testing.T) {
 	// Positive control: the same endpoints without userinfo stay valid.
 	cfg := validConfig(t)
 	cfg.PublicURL = "https://access.example.com"
-	cfg.Broker.PublicURL = "wss://ws.example.com/v1/ws"
+	cfg.WS.PublicURL = "wss://ws.example.com/v1/ws"
 	if err := cfg.Validate(); err != nil {
 		t.Fatalf("credential-free advertised URLs rejected: %v", err)
 	}

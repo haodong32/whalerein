@@ -58,7 +58,6 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         port: broker_port.parse()?,
         username: format!("host:{HOST}"),
         password: std::env::var("WHALEREIN_TEST_HOST_PASSWORD")?,
-        keep_alive: Duration::from_secs(10),
         tls: None,
     };
     let (shutdown, receiver) = tokio::sync::watch::channel(false);

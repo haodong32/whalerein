@@ -60,7 +60,6 @@ type Config struct {
 	DatabasePath          string           `yaml:"database_path"`
 	AdminToken            string           `yaml:"admin_token"`
 	HostProvisioningToken string           `yaml:"host_provisioning_token"`
-	Broker                BrokerConfig     `yaml:"broker"`
 	WS                    WSConfig         `yaml:"ws"`
 	Admission             AdmissionConfig  `yaml:"admission"`
 	Internal              InternalConfig   `yaml:"internal"`
@@ -196,26 +195,21 @@ func (t Timestamp) MarshalYAML() (any, error) {
 // Time returns the instant, or the zero time when the bound is open.
 func (t Timestamp) Time() time.Time { return time.Time(t) }
 
-// BrokerConfig describes the advertised WebSocket endpoint and in-process
-// publish timeout.
-type BrokerConfig struct {
+// WSConfig is the in-process WebSocket transport. Access terminates TLS itself
+// and authenticates every connection with the same signed permit the HTTPS API
+// uses.
+type WSConfig struct {
 	// PublicURL is the advertised WebSocket endpoint, e.g.
 	// wss://access.example.com/v1/ws. An empty value derives it from the
 	// public HTTPS origin.
 	PublicURL      string   `yaml:"public_url"`
 	PublishTimeout Duration `yaml:"publish_timeout"`
-}
-
-// WSConfig is the in-process WebSocket transport. It replaces the external
-// broker: Access terminates TLS itself and authenticates every connection
-// with the same signed permit the HTTPS API uses.
-type WSConfig struct {
-	Listen       string   `yaml:"listen"`
-	TLSCert      string   `yaml:"tls_cert"`
-	TLSKey       string   `yaml:"tls_key"`
-	MaxFrame     int      `yaml:"max_frame"`
-	PingInterval Duration `yaml:"ping_interval"`
-	IdleTimeout  Duration `yaml:"idle_timeout"`
+	Listen         string   `yaml:"listen"`
+	TLSCert        string   `yaml:"tls_cert"`
+	TLSKey         string   `yaml:"tls_key"`
+	MaxFrame       int      `yaml:"max_frame"`
+	PingInterval   Duration `yaml:"ping_interval"`
+	IdleTimeout    Duration `yaml:"idle_timeout"`
 	// MaxConnectionsPerIP bounds one resolved client address; the address comes
 	// from the trusted-proxy resolver, never from a raw RemoteAddr behind an
 	// ingress.
@@ -440,12 +434,10 @@ func Default() Config {
 		Mode:           "standalone",
 		Listen:         ":8080",
 		InternalListen: "127.0.0.1:8081",
-		Broker: BrokerConfig{
-			PublishTimeout: Duration(5 * time.Second),
-		},
 		WS: WSConfig{
-			// Empty by default: the transport is mounted on the public HTTPS
-			// handler and a deployment needs exactly one public port.
+			// Empty Listen by default: the transport is mounted on the public
+			// HTTPS handler and a deployment needs exactly one public port.
+			PublishTimeout:             Duration(5 * time.Second),
 			MaxFrame:                   1 << 20,
 			PingInterval:               Duration(20 * time.Second),
 			IdleTimeout:                Duration(60 * time.Second),
@@ -825,19 +817,19 @@ func (c Config) Validate() error {
 	require("admin_token", c.AdminToken)
 	require("host_provisioning_token", c.HostProvisioningToken)
 	problems = append(problems, c.validateWS()...)
-	if c.Broker.PublicURL != "" {
-		u, err := url.Parse(c.Broker.PublicURL)
+	if c.WS.PublicURL != "" {
+		u, err := url.Parse(c.WS.PublicURL)
 		switch {
 		case err != nil || u.Host == "":
-			problems = append(problems, "broker.public_url must be an absolute URL")
+			problems = append(problems, "ws.public_url must be an absolute URL")
 		case u.User != nil:
-			// The advertised broker endpoint is copied into pairing URIs.
-			problems = append(problems, "broker.public_url must not embed credentials (userinfo)")
+			// The advertised WebSocket endpoint is copied into pairing URIs.
+			problems = append(problems, "ws.public_url must not embed credentials (userinfo)")
 		default:
 			switch u.Scheme {
 			case "ws", "wss":
 			default:
-				problems = append(problems, "broker.public_url must use ws or wss")
+				problems = append(problems, "ws.public_url must use ws or wss")
 			}
 		}
 	}
@@ -903,8 +895,8 @@ func (c Config) Validate() error {
 			"protocol.version %d is unsupported; supported versions: %d-%d",
 			c.Protocol.Version, MinSupportedProtocolVersion, MaxSupportedProtocolVersion))
 	}
-	if c.Broker.PublishTimeout.D() <= 0 {
-		problems = append(problems, "broker.publish_timeout must be positive")
+	if c.WS.PublishTimeout.D() <= 0 {
+		problems = append(problems, "ws.publish_timeout must be positive")
 	}
 	switch c.Log.Level {
 	case "debug", "info", "warn", "error":
@@ -1083,11 +1075,11 @@ func ensureStorageRoot(root string) error {
 }
 
 // ResolveWSPublicURL returns the WebSocket URL advertised in pairing URIs.
-// When broker.public_url is omitted it is derived from public_url and the
+// When ws.public_url is omitted it is derived from public_url and the
 // returned derived flag lets the caller warn about the fallback.
 func (c Config) ResolveWSPublicURL() (string, bool) {
-	if strings.TrimSpace(c.Broker.PublicURL) != "" {
-		return strings.TrimRight(c.Broker.PublicURL, "/"), false
+	if strings.TrimSpace(c.WS.PublicURL) != "" {
+		return strings.TrimRight(c.WS.PublicURL, "/"), false
 	}
 	u, err := url.Parse(c.PublicURL)
 	if err != nil || u.Hostname() == "" {
@@ -1118,7 +1110,7 @@ func (c Config) Redacted() map[string]any {
 		"internal_listen":                     c.InternalListen,
 		"mode":                                c.Mode,
 		"public_url":                          sanitizeURL(c.PublicURL),
-		"broker_public_url":                   sanitizeURL(c.Broker.PublicURL),
+		"ws_public_url":                       sanitizeURL(c.WS.PublicURL),
 		"ws_listen":                           c.WS.Listen,
 		"admission_entries":                   c.Admission.MaxEntries,
 		"protocol_version":                    c.Protocol.Version,

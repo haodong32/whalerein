@@ -35,7 +35,7 @@ external:
 
 	// Positive control: the identical block is valid in the mode that
 	// implements it, so the setting itself is not malformed.
-	external := strings.Replace(minimalYAML, `broker:
+	external := strings.Replace(minimalYAML, `ws:
   public_url:`, `mode: "external"
 external:
   service_identity: "https://access.fixture.test"
@@ -48,7 +48,7 @@ external:
   verification_keys:
     - id: "issuer-1"
       public_key: "`+base64.RawURLEncoding.EncodeToString(make([]byte, 32))+`"
-broker:
+ws:
   public_url:`, 1)
 	cfg, err = Parse([]byte(external), env(validEnv()))
 	if err != nil {

@@ -115,14 +115,14 @@ func TestTimestampRendersOpenAndClosedBounds(t *testing.T) {
 	}
 }
 
-func TestValidationRejectsNonAbsoluteBrokerURLs(t *testing.T) {
+func TestValidationRejectsNonAbsoluteWSURLs(t *testing.T) {
 	cfg := validConfig(t)
-	cfg.Broker.PublicURL = ":::"
+	cfg.WS.PublicURL = ":::"
 	err := cfg.Validate()
 	if err == nil {
-		t.Fatal("non-absolute broker URLs accepted")
+		t.Fatal("non-absolute ws URLs accepted")
 	}
-	for _, want := range []string{"broker.public_url must be an absolute URL"} {
+	for _, want := range []string{"ws.public_url must be an absolute URL"} {
 		if !strings.Contains(err.Error(), want) {
 			t.Fatalf("missing %q in %v", want, err)
 		}

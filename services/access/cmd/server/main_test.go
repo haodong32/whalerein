@@ -67,7 +67,7 @@ public_url: "https://access.example.com"
 database_path: "%s"
 admin_token: "admin-token-value"
 host_provisioning_token: "host-token-value"
-broker:
+ws:
   public_url: "%s"
   publish_timeout: 100ms
 admission:
@@ -162,7 +162,7 @@ public_url: "https://access.example.com"
 database_path: "${MISSING_DATABASE_URL}"
 admin_token: "a"
 host_provisioning_token: "b"
-broker:
+ws:
   url: "tcp://127.0.0.1:8443"
 internal:
   callback_token: "d"

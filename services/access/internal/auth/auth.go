@@ -32,15 +32,6 @@ var (
 	ErrSignatureExpired = errors.New("host signature expired")
 )
 
-// PrincipalKind is the role of an authenticated WebSocket client.
-type PrincipalKind string
-
-// Principal roles.
-const (
-	KindHost   PrincipalKind = "host"
-	KindDevice PrincipalKind = "device"
-)
-
 // Identity is an HTTP- or WebSocket-authenticated device.
 type Identity struct {
 	DeviceID  string
@@ -50,15 +41,7 @@ type Identity struct {
 	ExpiresAt time.Time
 }
 
-// BrokerIdentity is an authenticated broker principal.
-type BrokerIdentity struct {
-	Kind      PrincipalKind
-	HostID    string
-	DeviceID  string
-	SessionID string
-}
-
-// HostView is the device-visible host record plus broker presence.
+// HostView is the device-visible host record plus transport presence.
 type HostView struct {
 	HostID                  string
 	Fingerprint             string
@@ -406,9 +389,9 @@ func (s *Service) ListHosts(ctx context.Context, identity Identity, limit, offse
 }
 
 // AuthenticateHost verifies a Host's WebSocket bearer credential directly.
-func (s *Service) AuthenticateHost(ctx context.Context, hostID, password string) (BrokerIdentity, error) {
+func (s *Service) AuthenticateHost(ctx context.Context, hostID, password string) error {
 	if hostID == "" || password == "" {
-		return BrokerIdentity{}, ErrUnauthorized
+		return ErrUnauthorized
 	}
 	// A managed Host authenticates with the per-enrollment credential hash.
 	// A disabled or unknown enrollment never falls back to another secret.
@@ -416,25 +399,25 @@ func (s *Service) AuthenticateHost(ctx context.Context, hostID, password string)
 	switch {
 	case err == nil:
 		if credential.DisabledAt != nil || credential.State == "enrollment_disabled" {
-			return BrokerIdentity{}, ErrUnauthorized
+			return ErrUnauthorized
 		}
 		presented := HashToken(password)
 		if len(credential.BrokerCredentialHash) != sha256.Size ||
 			subtle.ConstantTimeCompare(presented, credential.BrokerCredentialHash) != 1 {
-			return BrokerIdentity{}, ErrUnauthorized
+			return ErrUnauthorized
 		}
 	case errors.Is(err, store.ErrNotFound):
 		// External account mode denies an unknown enrollment outright. A
 		// Standalone deployment keeps the deployment provisioning token;
 		// managed enrollments never accept that shared token.
 		if s.cfg.RequireHostEnrollment || !tokenEqual(password, s.cfg.HostProvisioningToken) {
-			return BrokerIdentity{}, ErrUnauthorized
+			return ErrUnauthorized
 		}
 	default:
-		return BrokerIdentity{}, fmt.Errorf("authenticate host: %w", err)
+		return fmt.Errorf("authenticate host: %w", err)
 	}
 	if _, err := s.store.EnsureHost(ctx, hostID); err != nil {
-		return BrokerIdentity{}, fmt.Errorf("provision host: %w", err)
+		return fmt.Errorf("provision host: %w", err)
 	}
-	return BrokerIdentity{Kind: KindHost, HostID: hostID}, nil
+	return nil
 }

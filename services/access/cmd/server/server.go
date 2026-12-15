@@ -138,7 +138,7 @@ func runServerWithStore(ctx context.Context, cfg config.Config, logger *slog.Log
 	}
 	wsServer.ConfigureRelay(ws.RelayConfig{
 		Transport:      transport,
-		PublishTimeout: cfg.Broker.PublishTimeout.D(),
+		PublishTimeout: cfg.WS.PublishTimeout.D(),
 		DeviceHosts:    db.ListAuthorizedHostIDs,
 		Metrics:        metrics,
 		Masker:         masker,
@@ -232,7 +232,7 @@ func runServerWithStore(ctx context.Context, cfg config.Config, logger *slog.Log
 
 	wsPublicURL, derived := cfg.ResolveWSPublicURL()
 	if derived {
-		logger.Warn("broker.public_url is not configured; deriving the pairing WebSocket URL",
+		logger.Warn("ws.public_url is not configured; deriving the pairing WebSocket URL",
 			"ws_public_url", wsPublicURL)
 	}
 
@@ -770,12 +770,11 @@ func (a wsAuth) AuthorizeHost(ctx context.Context, identity ws.DeviceIdentity, h
 }
 
 func (a wsAuth) AuthenticateHost(ctx context.Context, hostID, credential string) (ws.HostIdentity, error) {
-	identity, err := a.service.AuthenticateHost(ctx, hostID, credential)
-	if err != nil {
+	if err := a.service.AuthenticateHost(ctx, hostID, credential); err != nil {
 		if errors.Is(err, auth.ErrUnavailable) {
 			return ws.HostIdentity{}, ws.ErrUnavailable
 		}
 		return ws.HostIdentity{}, err
 	}
-	return ws.HostIdentity{HostID: identity.HostID}, nil
+	return ws.HostIdentity{HostID: hostID}, nil
 }

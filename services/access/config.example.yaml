@@ -12,14 +12,12 @@ database_path: "${WHALEREIN_DATABASE_PATH:-/var/lib/whalerein/data/access.db}"
 admin_token: "${WHALEREIN_ADMIN_TOKEN}"
 host_provisioning_token: "${WHALEREIN_HOST_PROVISIONING_TOKEN}"
 
-broker:
+ws:
   # URL advertised to clients in whalerein://pair URIs.
   # Official: wss://access.example.com/v1/ws.
   # Self-hosted: wss://access.example.com/v1/ws.
   public_url: "wss://access.example.com/v1/ws"
   publish_timeout: 5s
-
-ws:
   # Optional dedicated WebSocket listener. Leave empty to serve /v1/ws on the
   # public HTTPS handler (the production shape). Plaintext is loopback-only;
   # TLS requires both a certificate and a key.

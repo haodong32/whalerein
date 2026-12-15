@@ -10,9 +10,9 @@
 //! module owns the Host half of that envelope and never inspects an encrypted
 //! payload.
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::HashMap;
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use futures_util::{SinkExt, StreamExt};
 use prost::Message as _;
@@ -66,13 +66,6 @@ const CLOSE_SLOW_CONSUMER: u16 = 4408;
 /// code and the three channel/correlation/body length prefixes.
 const FRAME_OVERHEAD: usize = 1 + 1 + 2 + 8 + 8 + 8 + 4 + 2 + 2 + 4;
 
-/// Reliable deliveries keep their message id deduplicated for this window. A
-/// lost ACK redelivers the same frame; handling it twice would execute a
-/// command twice.
-const DELIVERY_WINDOW: Duration = Duration::from_secs(600);
-/// Bound on remembered delivery ids. The oldest entry is evicted, never the
-/// whole set, so a burst cannot reopen an already handled id.
-const DELIVERY_CAPACITY: usize = 4096;
 /// Hard bound on unacknowledged outbound payload bytes. Exceeding it resets
 /// the connection instead of growing memory without limit.
 const MAX_PENDING_BYTES: usize = 8 * 1024 * 1024;
@@ -84,47 +77,6 @@ fn presence_transition(body: &[u8]) -> Option<bool> {
         [0] => Some(false),
         [1] => Some(true),
         _ => None,
-    }
-}
-
-/// Bounded, time-windowed inbound delivery de-duplication.
-#[derive(Default)]
-struct Deliveries {
-    seen: HashMap<u64, Instant>,
-    order: VecDeque<u64>,
-}
-
-impl Deliveries {
-    /// Record one inbound reliable delivery. A repeated id inside the window
-    /// is reported as a duplicate and must not be handled again.
-    fn first_delivery(&mut self, message_id: u64) -> bool {
-        if message_id == 0 {
-            return true;
-        }
-        let now = Instant::now();
-        while let Some(oldest) = self.order.front().copied() {
-            let expired = self
-                .seen
-                .get(&oldest)
-                .is_none_or(|at| now.duration_since(*at) > DELIVERY_WINDOW);
-            if expired {
-                self.order.pop_front();
-                self.seen.remove(&oldest);
-                continue;
-            }
-            break;
-        }
-        while self.order.len() >= DELIVERY_CAPACITY {
-            if let Some(oldest) = self.order.pop_front() {
-                self.seen.remove(&oldest);
-            }
-        }
-        if self.seen.contains_key(&message_id) {
-            return false;
-        }
-        self.seen.insert(message_id, now);
-        self.order.push_back(message_id);
-        true
     }
 }
 
@@ -333,7 +285,6 @@ pub struct WsConfig {
     pub port: u16,
     pub username: String,
     pub password: String,
-    pub keep_alive: Duration,
     pub tls: Option<Arc<ClientConfig>>,
 }
 
@@ -345,7 +296,6 @@ impl WsConfig {
             port,
             username: String::new(),
             password: String::new(),
-            keep_alive: Duration::from_secs(30),
             tls: None,
         }
     }
@@ -568,7 +518,6 @@ pub async fn run(
         let mut next_message_id: u64 = 1;
         let mut pending: HashMap<u64, PendingAck> = HashMap::new();
         let mut pending_bytes: usize = 0;
-        let mut deliveries = Deliveries::default();
         let mut ack_check = tokio::time::interval(publish_retry_interval());
         ack_check.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         presence.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -740,21 +689,12 @@ pub async fn run(
                             };
                             match frame.kind {
                                 TYPE_DELIVER => {
-                                    // Reliable deliveries are acknowledged, then
-                                    // de-duplicated by message id, and only then
-                                    // handled. A retry after a lost ACK is therefore
-                                    // acknowledged again without running the work twice.
                                     if frame.message_id != 0 {
                                         let _ = send_frame(&writer_tx, Frame {
                                             kind: TYPE_ACK, message_id: frame.message_id,
                                             correlation: frame.channel.clone(),
                                             ..Frame::new(TYPE_ACK, frame.channel.clone())
                                         }).await;
-                                    }
-                                    if frame.message_id != 0
-                                        && !deliveries.first_delivery(frame.message_id)
-                                    {
-                                        continue;
                                     }
                                     if let Some(device) = frame.channel.strip_prefix("presence/device/") {
                                         // Access publishes the 1-byte transition for every
@@ -1070,6 +1010,8 @@ async fn connect(
 
 #[cfg(test)]
 mod tests {
+    use std::time::Instant;
+
     use super::*;
 
     #[test]
@@ -1204,21 +1146,6 @@ mod tests {
             "host/host-1/svc/self-status/request"
         );
         assert_eq!(channels.presence, "presence/host-1");
-    }
-
-    #[test]
-    fn deliveries_deduplicate_and_evict_oldest() {
-        let mut deliveries = Deliveries::default();
-        assert!(deliveries.first_delivery(1));
-        assert!(!deliveries.first_delivery(1), "a redelivered id ran twice");
-        assert!(deliveries.first_delivery(2));
-        for id in 3..=(DELIVERY_CAPACITY as u64 + 8) {
-            assert!(deliveries.first_delivery(id));
-        }
-        assert!(deliveries.seen.len() <= DELIVERY_CAPACITY);
-        // The newest ids are still remembered after eviction.
-        assert!(!deliveries.first_delivery(DELIVERY_CAPACITY as u64 + 8));
-        assert!(deliveries.first_delivery(1), "the oldest id was evicted");
     }
 
     #[test]

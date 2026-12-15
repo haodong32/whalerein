@@ -19,7 +19,7 @@ public_url: "https://access.example.com"
 database_path: "${DB_URL}"
 admin_token: "${ADMIN_TOKEN}"
 host_provisioning_token: "${HOST_TOKEN}"
-broker:
+ws:
   public_url: "wss://ws.example.com/v1/ws"
 internal:
   callback_token: "${INTERNAL_TOKEN}"
@@ -161,7 +161,7 @@ func TestValidateRejectsInvalidConfigurationValues(t *testing.T) {
 	}{
 		{"rejects identical public and internal listeners", func(c *Config) { c.InternalListen = c.Listen }, "internal_listen must differ"},
 		{"rejects unsupported public URL scheme", func(c *Config) { c.PublicURL = "ftp://x" }, "public_url must be"},
-		{"rejects unsupported advertised broker URL scheme", func(c *Config) { c.Broker.PublicURL = "http://x" }, "broker.public_url must use"},
+		{"rejects unsupported advertised ws URL scheme", func(c *Config) { c.WS.PublicURL = "http://x" }, "ws.public_url must use"},
 		{"rejects missing internal callback token", func(c *Config) { c.Internal.CallbackToken = "" }, "internal.callback_token is required"},
 		{"rejects callback token matching admin token", func(c *Config) { c.Internal.CallbackToken = c.AdminToken }, "must differ from admin_token"},
 		{"rejects negative HTTP body limit", func(c *Config) { c.HTTP.MaxBodyBytes = -1 }, "max_body_bytes"},
@@ -273,7 +273,7 @@ func TestResolveWSPublicURLDerivesEndpointFromAccessScheme(t *testing.T) {
 		want    string
 		derived bool
 	}{
-		{"preserves explicitly configured WebSocket URL", Config{Broker: BrokerConfig{PublicURL: "wss://ws.example.com/v1/ws/"}}, "wss://ws.example.com/v1/ws", false},
+		{"preserves explicitly configured WebSocket URL", Config{WS: WSConfig{PublicURL: "wss://ws.example.com/v1/ws/"}}, "wss://ws.example.com/v1/ws", false},
 		{"derives WebSocket TLS URL from HTTPS origin", Config{PublicURL: "https://access.example.com"}, "wss://access.example.com/v1/ws", true},
 		{"preserves custom HTTPS port in derived WebSocket URL", Config{PublicURL: "https://access.example.com:8443"}, "wss://access.example.com:8443/v1/ws", true},
 		{"derives plaintext WebSocket URL from HTTP endpoint", Config{PublicURL: "http://127.0.0.1:8080"}, "ws://127.0.0.1:8080/v1/ws", true},

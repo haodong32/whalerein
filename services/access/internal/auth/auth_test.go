@@ -613,26 +613,25 @@ func TestDeviceAuthenticationReturnsOnlyGrantedHosts(t *testing.T) {
 func TestAuthenticateHostRejectsInvalidInputAndStoreErrors(t *testing.T) {
 	service, fs, _, _ := newService(t)
 	ctx := context.Background()
-	if _, err := service.AuthenticateHost(ctx, "", "host-token"); !errors.Is(err, ErrUnauthorized) {
+	if err := service.AuthenticateHost(ctx, "", "host-token"); !errors.Is(err, ErrUnauthorized) {
 		t.Fatalf("empty hostID = %v", err)
 	}
-	identity, err := service.AuthenticateHost(ctx, "h1", "host-token")
-	if err != nil || identity.Kind != KindHost || identity.HostID != "h1" {
-		t.Fatalf("identity = %+v err = %v", identity, err)
+	if err := service.AuthenticateHost(ctx, "h1", "host-token"); err != nil {
+		t.Fatalf("AuthenticateHost err = %v", err)
 	}
 	if _, ok := fs.hosts["h1"]; !ok {
 		t.Fatal("host not provisioned")
 	}
-	if _, err := service.AuthenticateHost(ctx, "h1", "wrong"); !errors.Is(err, ErrUnauthorized) {
+	if err := service.AuthenticateHost(ctx, "h1", "wrong"); !errors.Is(err, ErrUnauthorized) {
 		t.Fatalf("host wrong = %v", err)
 	}
 	fs.ensureErr = errors.New("db down")
-	if _, err := service.AuthenticateHost(ctx, "h2", "host-token"); err == nil {
+	if err := service.AuthenticateHost(ctx, "h2", "host-token"); err == nil {
 		t.Fatal("expected ensure host error")
 	}
 	fs.ensureErr = nil
 	service.cfg.HostProvisioningToken = ""
-	if _, err := service.AuthenticateHost(ctx, "h3", ""); !errors.Is(err, ErrUnauthorized) {
+	if err := service.AuthenticateHost(ctx, "h3", ""); !errors.Is(err, ErrUnauthorized) {
 		t.Fatalf("unconfigured provisioning token = %v", err)
 	}
 }
@@ -948,18 +947,14 @@ func TestAuthenticateHostUsesAnEnrollmentCredentialForManagedHosts(t *testing.T)
 		State:                "enrollment_pending",
 	}
 
-	identity, err := service.AuthenticateHost(ctx, "h1", "enrollment-secret")
-	if err != nil {
+	if err := service.AuthenticateHost(ctx, "h1", "enrollment-secret"); err != nil {
 		t.Fatalf("an enrolled Host credential was refused: %v", err)
-	}
-	if identity.Kind != KindHost || identity.HostID != "h1" {
-		t.Fatalf("unexpected identity %+v", identity)
 	}
 	if _, ok := fs.hosts["h1"]; !ok {
 		t.Fatal("the Host projection row was not ensured")
 	}
 	// The shared provisioning token is not accepted for a managed enrollment.
-	if _, err := service.AuthenticateHost(ctx, "h1", "host-token"); !errors.Is(err, ErrUnauthorized) {
+	if err := service.AuthenticateHost(ctx, "h1", "host-token"); !errors.Is(err, ErrUnauthorized) {
 		t.Fatalf("the shared token must not authenticate a managed Host: %v", err)
 	}
 	// A credential issued for another Host is cross-profile and must fail.
@@ -968,7 +963,7 @@ func TestAuthenticateHostUsesAnEnrollmentCredentialForManagedHosts(t *testing.T)
 		BrokerCredentialHash: HashToken("h2-secret"),
 		State:                "enrollment_ready",
 	}
-	if _, err := service.AuthenticateHost(ctx, "h1", "h2-secret"); !errors.Is(err, ErrUnauthorized) {
+	if err := service.AuthenticateHost(ctx, "h1", "h2-secret"); !errors.Is(err, ErrUnauthorized) {
 		t.Fatalf("a cross-profile credential was accepted: %v", err)
 	}
 	// A disabled enrollment is revoked even with the previously valid
@@ -980,10 +975,10 @@ func TestAuthenticateHostUsesAnEnrollmentCredentialForManagedHosts(t *testing.T)
 		State:                "enrollment_disabled",
 		DisabledAt:           &disabled,
 	}
-	if _, err := service.AuthenticateHost(ctx, "h1", "enrollment-secret"); !errors.Is(err, ErrUnauthorized) {
+	if err := service.AuthenticateHost(ctx, "h1", "enrollment-secret"); !errors.Is(err, ErrUnauthorized) {
 		t.Fatalf("a disabled enrollment was accepted: %v", err)
 	}
-	if _, err := service.AuthenticateHost(ctx, "h1", "host-token"); !errors.Is(err, ErrUnauthorized) {
+	if err := service.AuthenticateHost(ctx, "h1", "host-token"); !errors.Is(err, ErrUnauthorized) {
 		t.Fatalf("a disabled enrollment fell back to the shared token: %v", err)
 	}
 }
@@ -994,19 +989,19 @@ func TestAuthenticateHostKeepsStandaloneHostProvisioning(t *testing.T) {
 	// No external enrollment row exists for a Standalone Host. The shared
 	// provisioning token remains the only Standalone credential, so this path
 	// preserves existing deployments and the identity-transport fixture.
-	if _, err := service.AuthenticateHost(ctx, "standalone", "host-token"); err != nil {
+	if err := service.AuthenticateHost(ctx, "standalone", "host-token"); err != nil {
 		t.Fatalf("standalone Host provisioning was refused: %v", err)
 	}
 	if _, ok := fs.hosts["standalone"]; !ok {
 		t.Fatal("the standalone Host projection row was not ensured")
 	}
-	if _, err := service.AuthenticateHost(ctx, "standalone", "wrong"); !errors.Is(err, ErrUnauthorized) {
+	if err := service.AuthenticateHost(ctx, "standalone", "wrong"); !errors.Is(err, ErrUnauthorized) {
 		t.Fatalf("a wrong standalone credential was accepted: %v", err)
 	}
 	// External account mode removes the shared-token fallback entirely, so an
 	// unenrolled Host principal is denied before the projection is created.
 	service.cfg.RequireHostEnrollment = true
-	if _, err := service.AuthenticateHost(ctx, "unknown", "host-token"); !errors.Is(err, ErrUnauthorized) {
+	if err := service.AuthenticateHost(ctx, "unknown", "host-token"); !errors.Is(err, ErrUnauthorized) {
 		t.Fatalf("external mode accepted an unenrolled Host: %v", err)
 	}
 	if _, ok := fs.hosts["unknown"]; ok {
@@ -1015,7 +1010,7 @@ func TestAuthenticateHostKeepsStandaloneHostProvisioning(t *testing.T) {
 	service.cfg.RequireHostEnrollment = false
 
 	fs.credentialErr = errors.New("database unavailable")
-	if _, err := service.AuthenticateHost(ctx, "standalone", "host-token"); err == nil {
+	if err := service.AuthenticateHost(ctx, "standalone", "host-token"); err == nil {
 		t.Fatal("a store failure must be surfaced")
 	}
 }

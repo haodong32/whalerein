@@ -18,8 +18,6 @@ const (
 	sendQueue = 256
 	// maxSubscriptions bounds one connection's channel set.
 	maxSubscriptions = 256
-	// dedupeTTL is how long a received message id stays known.
-	dedupeTTL = 10 * time.Minute
 	// maxPending bounds unacknowledged reliable messages.
 	maxPending = 1024
 	// writeTimeout bounds one socket write. A peer that stops reading must not
@@ -32,8 +30,6 @@ const (
 	maxQueuedBytes = 8 << 20
 	// maxPendingBytes bounds unacknowledged reliable payloads per connection.
 	maxPendingBytes = 8 << 20
-	// maxDedupeEntries bounds the inbound message-id window.
-	maxDedupeEntries = 65536
 	// authCacheTTL bounds how long one channel decision is reused. Revocation
 	// invalidates the cache directly instead of waiting for it to expire.
 	authCacheTTL = 5 * time.Second
@@ -75,9 +71,6 @@ type Conn struct {
 	ackWaiters map[uint64]chan struct{}
 	pending    map[uint64]*pendingMessage
 
-	dedupeMu sync.Mutex
-	dedupe   map[uint64]time.Time
-
 	lastPong atomic.Int64
 	remote   string
 
@@ -90,8 +83,6 @@ type Conn struct {
 
 	authMu    sync.Mutex
 	authCache map[string]time.Time
-
-	dedupeOrder []uint64
 }
 
 func newConn(server *Server, principal Principal, socket *websocket.Conn, remote string, id uint64, epoch string, expiry time.Time) *Conn {
@@ -100,7 +91,6 @@ func newConn(server *Server, principal Principal, socket *websocket.Conn, remote
 		server: server, principal: principal, socket: socket, remote: remote, id: id, epoch: epoch,
 		send: make(chan Frame, sendQueue), closed: make(chan struct{}),
 		pending: map[uint64]*pendingMessage{}, ackWaiters: map[uint64]chan struct{}{},
-		dedupe:    map[uint64]time.Time{},
 		authCache: map[string]time.Time{}, ctx: ctx, cancel: cancel,
 	}
 	conn.lastPong.Store(time.Now().UnixNano())
@@ -251,10 +241,6 @@ func (c *Conn) handle(frame Frame) bool {
 		c.server.logger.Debug("ws publish",
 			"device", pseudonym(c.principal.DeviceID), "host", pseudonym(c.principal.HostID),
 			"channel", frame.Channel, "bytes", len(frame.Body))
-		if frame.MessageID != 0 && c.seenInbound(frame.MessageID) {
-			c.sendAck(frame)
-			return true
-		}
 		// A zero deadline means "no deadline", not the Unix epoch. Treating
 		// epoch as a real deadline made every Access-side subscription drop
 		// frames published without one.
@@ -472,31 +458,6 @@ func (c *Conn) pruneExpiredPendingLocked(nowUnixMs int64) {
 			delete(c.pending, id)
 		}
 	}
-}
-
-// seenInbound records a message id and reports whether it was already handled.
-func (c *Conn) seenInbound(messageID uint64) bool {
-	c.dedupeMu.Lock()
-	defer c.dedupeMu.Unlock()
-	now := time.Now()
-	if _, exists := c.dedupe[messageID]; exists {
-		return true
-	}
-	// Evict expired entries from the front of the insertion ring and enforce a
-	// hard capacity, so a client sending unique ids cannot grow the map for ten
-	// minutes or force a full scan per frame.
-	for len(c.dedupeOrder) > 0 {
-		oldest := c.dedupeOrder[0]
-		at, ok := c.dedupe[oldest]
-		if ok && now.Sub(at) <= dedupeTTL && len(c.dedupe) < maxDedupeEntries {
-			break
-		}
-		c.dedupeOrder = c.dedupeOrder[1:]
-		delete(c.dedupe, oldest)
-	}
-	c.dedupe[messageID] = now
-	c.dedupeOrder = append(c.dedupeOrder, messageID)
-	return false
 }
 
 // closeWith closes the connection once with the given code after a best-effort
