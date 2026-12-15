@@ -278,6 +278,16 @@ pub fn validate_external_url(value: &str) -> Result<String, String> {
     {
         return Err("the URL contains whitespace or control characters".to_string());
     }
+    if let Ok(parsed) = reqwest::Url::parse(value) {
+        if parsed.port() == Some(0) {
+            return Err("the URL port is invalid".to_string());
+        }
+        if parsed.scheme() == "https"
+            && (!parsed.username().is_empty() || parsed.password().is_some())
+        {
+            return Err("the URL contains credentials".to_string());
+        }
+    }
     if let Some(rest) = value.strip_prefix("https://") {
         validate_authority(rest)?;
         return Ok(value.to_string());
@@ -727,6 +737,8 @@ mod tests {
             validate_external_url("http://localhost:8080").unwrap_err(),
             "plain HTTP is only allowed for 127.0.0.1"
         );
+        assert!(validate_external_url("https://user:pass@example.test/").is_err());
+        assert!(validate_external_url("https://example.test:0/").is_err());
         assert_eq!(
             validate_external_url("ftp://example.test").unwrap_err(),
             "only HTTPS URLs can be opened"
