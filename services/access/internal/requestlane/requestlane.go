@@ -161,6 +161,11 @@ func (s *Service) State(ctx context.Context, message ws.ServerMessage) {
 	if !validResourceID(requestID) {
 		return
 	}
+	identity := auth.Identity{DeviceID: publisher.DeviceID, SessionID: publisher.SessionID}
+	if err := s.deps.Auth.AuthorizeHost(ctx, identity, parsed.HostID); err != nil {
+		s.publishStateError(ctx, parsed.HostID, publisher.DeviceID, requestID, authorizationErrorCode(err))
+		return
+	}
 	hostID, err := s.deps.Requests.HostForRequest(ctx, publisher.DeviceID, requestID)
 	if err != nil {
 		// Unknown and foreign requests share one generic status so the lane

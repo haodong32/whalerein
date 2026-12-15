@@ -303,6 +303,40 @@ func TestStatePublishesOnlyForTheRequestsOwnHost(t *testing.T) {
 	}
 }
 
+func TestStateRejectsARequestReadAfterHostAuthorityIsLost(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		err  error
+		want uint32
+	}{
+		{name: "revoked host", err: errors.New("revoked"), want: ReplyForbidden},
+		{name: "authority unavailable", err: auth.ErrUnavailable, want: ReplyUnavailable},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			authn := &fakeAuth{err: tc.err}
+			reqs := &fakeRequests{host: testHost, state: &whalereinv1.RequestState{RequestId: testReq}}
+			pub := &fakePublisher{}
+			service := newService(t, authn, reqs, nil, pub)
+
+			service.State(context.Background(), ws.ServerMessage{
+				Channel:     ws.DeviceReadChannel(testHost, testDevice),
+				Publisher:   ws.Publisher{Kind: "device", DeviceID: testDevice, SessionID: "session-1"},
+				Correlation: testReq,
+			})
+
+			if len(pub.states) != 0 {
+				t.Fatalf("unauthorized read leaked state: %+v", pub.states)
+			}
+			if len(pub.stateErrors) != 1 || pub.stateErrors[0] != tc.want {
+				t.Fatalf("read status = %+v, want %d", pub.stateErrors, tc.want)
+			}
+			if reqs.released != 0 {
+				t.Fatalf("unauthorized read released state %d times", reqs.released)
+			}
+		})
+	}
+}
+
 func TestRenewRequiresAuthorityAndPublishesAck(t *testing.T) {
 	authn := &fakeAuth{}
 	reqs := &fakeRequests{host: testHost}
